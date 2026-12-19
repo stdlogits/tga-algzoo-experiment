@@ -5,7 +5,7 @@ and [docs/findings.md](docs/findings.md) records measured results.
 
 ## What this is
 
-A **private** sister experiment repository (`stdlogits/tga-algzoo-experiment`)
+A public sister experiment repository (`stdlogits/tga-algzoo-experiment`)
 studying small **Triply Gated Attention (TGA) + SwiGLU** model organisms on
 AlgZoo-style algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`,
 `argmedian`, `median`, `argoutlier`).
@@ -39,8 +39,12 @@ Preserve:
 
 ## Boundaries
 
-- **Private:** this repository is private on GitHub. Do not make it public or
-  push its contents to a public remote without explicit approval.
+- **Public:** this repository is public on GitHub, so a push publishes. It went
+  public on 2026-12-19 because its optimizer stack is broadly downstream of the
+  nanogpt speedrun and not experimental optimizer work. New work that might
+  fail the capabilities test (training recipes, scaling fits, new speed work;
+  `pretrain-experiment`'s AGENTS.md has the rules) waits for a9's yes before it
+  lands here.
 - Compact summaries may be tracked under `data/summary/`; raw runs (`runs/`),
   logs (`logs/`), and caches (`data/`) stay untracked.
 - README, docs, and comments name people only by credit handles, with no hosts,
