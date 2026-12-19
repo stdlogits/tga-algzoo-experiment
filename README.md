@@ -17,17 +17,15 @@ in a clean privileged basis.
 The primary organism is `TGATransformer` (`tga_algzoo/models.py`), a small
 pre-RMSNorm transformer matching `pretrain-experiment`'s canonical TGA block:
 
-- **Attention (`attn_mode="tga"`):**
+- **TGA (`--arch tga`, default):**
   - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
   - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)
   - `v = W_v x`
   - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q kᵀ / √d_head + mask) v))`
 - **MLP:** Bias-free SwiGLU (`W_down(SiLU(W_gate h) ⊙ W_up h)`), or omitted
   with `--mlp-dim 0` for attention-only ablations.
-- **Paired controls:** `attn_mode="ga"` drops `SiLU` from `Q` and `K` while
-  keeping the exact same parameter set and initialization order (paired init
-  matching `D` vs `DS`); `attn_mode="vanilla"` also drops QK-RMSNorm and the
-  output gate; `AlgZooRNN` provides the reference 1-layer bias-free ReLU RNN.
+- **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
+  bias-free ReLU RNN for continuous-input tasks.
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
   position (with optional `--eot-token` to separate readout from the final
   input slot).
@@ -55,16 +53,14 @@ exact population evaluation over all $5^5 = 3{,}125$ inputs):
 tga-algzoo train \
   --task longest_cycle --seq-len 5 \
   --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 \
-  --attn-mode tga --steps 10000 --run lc5_tga_d8
+  --steps 10000 --run lc5_tga_d8
 ```
 
-Compare against a paired-init `ga` control (`--seed 0 --data-seed 0`):
+Compare TGA vs. AlgZoo's 1-layer ReLU RNN on `2nd_argmax` (`L = 10`):
 
 ```bash
-tga-algzoo train \
-  --task longest_cycle --seq-len 5 \
-  --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 \
-  --attn-mode ga --steps 10000 --run lc5_ga_d8
+tga-algzoo train --task 2nd_argmax --seq-len 10 --arch tga --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 --steps 10000 --run 2nd10_tga_d8
+tga-algzoo train --task 2nd_argmax --seq-len 10 --arch rnn --d-model 16 --steps 10000 --run 2nd10_rnn_h16
 ```
 
 Inspect unit cleanliness (kurtosis vs. random orthogonal rotation, positive-half
@@ -84,7 +80,7 @@ tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
   enumeration for small discrete tasks.
-- `tga_algzoo/models.py`: `TGATransformer` (`tga`, `ga`, `vanilla`) with
+- `tga_algzoo/models.py`: `TGATransformer` (canonical TGA + SwiGLU) with
   `forward_with_cache`, `pretrain-experiment` scaling init, and reference
   `AlgZooRNN`.
 - `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),

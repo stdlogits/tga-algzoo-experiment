@@ -23,13 +23,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="Train a small model organism.")
     p_train.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_train.add_argument("--seq-len", type=int, required=True)
-    p_train.add_argument("--arch", choices=("transformer", "rnn"), default="transformer")
+    p_train.add_argument("--arch", choices=("tga", "rnn"), default="tga")
     p_train.add_argument("--d-model", type=int, default=8)
     p_train.add_argument("--n-layers", type=int, default=2)
     p_train.add_argument("--n-heads", type=int, default=2)
     p_train.add_argument("--n-kv-heads", type=int, default=None)
     p_train.add_argument("--mlp-dim", type=int, default=16)
-    p_train.add_argument("--attn-mode", choices=("tga", "ga", "vanilla"), default="tga")
     p_train.add_argument("--causal", action="store_true")
     p_train.add_argument("--no-pos-embed", action="store_true")
     p_train.add_argument("--eot-token", action="store_true")
@@ -85,7 +84,6 @@ def main(argv: list[str] | None = None) -> None:
             n_heads=args.n_heads,
             n_kv_heads=args.n_kv_heads,
             mlp_dim=args.mlp_dim,
-            attn_mode=args.attn_mode,
             causal=args.causal,
             pos_embed=not args.no_pos_embed,
             eot_token=args.eot_token,

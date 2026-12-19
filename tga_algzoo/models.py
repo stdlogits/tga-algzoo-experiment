@@ -19,21 +19,19 @@ from .optim import (
 )
 from .tasks import InputType, TaskType, get_task
 
-ArchType = Literal["transformer", "rnn"]
-AttnMode = Literal["tga", "ga", "vanilla"]
+ArchType = Literal["tga", "rnn"]
 
 
 @dataclass
 class ModelConfig:
     task: str
     seq_len: int
-    arch: ArchType = "transformer"
+    arch: ArchType = "tga"
     d_model: int = 8
     n_layers: int = 2
     n_heads: int = 2
     n_kv_heads: int | None = None
     mlp_dim: int = 16
-    attn_mode: AttnMode = "tga"
     causal: bool = False
     pos_embed: bool = True
     eot_token: bool = False
@@ -46,7 +44,7 @@ class ModelConfig:
             self.input_range = self.seq_len
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
-        if self.arch == "transformer":
+        if self.arch == "tga":
             if self.d_model % self.n_heads != 0:
                 raise ValueError(
                     f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
@@ -55,8 +53,6 @@ class ModelConfig:
                 raise ValueError(
                     f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
                 )
-            if self.attn_mode not in ("tga", "ga", "vanilla"):
-                raise ValueError(f"Unsupported attn_mode: {self.attn_mode!r}")
             if self.mlp_dim < 0:
                 raise ValueError(f"mlp_dim must be >= 0, got {self.mlp_dim}")
         elif self.arch == "rnn":
@@ -83,7 +79,7 @@ class ModelConfig:
 
     @property
     def total_seq_len(self) -> int:
-        return self.seq_len + (1 if (self.arch == "transformer" and self.eot_token) else 0)
+        return self.seq_len + (1 if (self.arch == "tga" and self.eot_token) else 0)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -101,7 +97,7 @@ class LayerCache:
     k: torch.Tensor            # [B, T, H_kv, D_h]
     v: torch.Tensor            # [B, T, H_kv, D_h]
     attn_weights: torch.Tensor # [B, H, T, T]
-    attn_gate: torch.Tensor | None  # [B, T, d_model] or None (vanilla)
+    attn_gate: torch.Tensor    # [B, T, d_model]
     ov_units: torch.Tensor     # [B, T, d_model] (post-gate attention output before W_o)
     mlp_gate: torch.Tensor | None   # [B, T, mlp_dim]
     mlp_up: torch.Tensor | None     # [B, T, mlp_dim]
@@ -137,11 +133,7 @@ class RMSNorm(nn.Module):
 
 
 class TGAAttention(nn.Module):
-    """Triply Gated Attention (tga), output-gated (ga), or unprivileged vanilla attention.
-
-    `tga` and `ga` construct the exact same parameters in the exact same order
-    so models with the same seed share paired initializations.
-    """
+    """Canonical Triply Gated Attention matching pretrain-experiment condition S."""
 
     def __init__(
         self,
@@ -149,7 +141,6 @@ class TGAAttention(nn.Module):
         n_heads: int,
         n_kv_heads: int,
         *,
-        attn_mode: AttnMode = "tga",
         causal: bool = False,
         eps: float = 1e-6,
     ) -> None:
@@ -159,7 +150,6 @@ class TGAAttention(nn.Module):
         self.n_kv_heads = n_kv_heads
         self.head_dim = d_model // n_heads
         self.kv_repeat = n_heads // n_kv_heads
-        self.attn_mode = attn_mode
         self.causal = causal
         self.eps = eps
 
@@ -168,33 +158,21 @@ class TGAAttention(nn.Module):
         self.k_proj = nn.Linear(d_model, kv_dim, bias=False)
         self.v_proj = nn.Linear(d_model, kv_dim, bias=False)
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
-
-        if attn_mode in ("tga", "ga"):
-            self.gate_proj = nn.Linear(d_model, d_model, bias=False)
-            self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
-        else:
-            self.gate_proj = None
-            self.q_norm = None
+        self.gate_proj = nn.Linear(d_model, d_model, bias=False)
+        self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
 
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
-    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         B, T, _ = x.shape
         q_pre = self.q_proj(x).view(B, T, self.n_heads, self.head_dim)
         k_pre = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
 
-        if self.attn_mode == "tga":
-            q_act = F.silu(q_pre.float())
-            q = (rms_normalize(q_act, self.eps) * self.q_norm.float()).to(x.dtype)
-            k_act = F.silu(k_pre.float())
-            k = rms_normalize(k_act, self.eps).to(x.dtype)
-        elif self.attn_mode == "ga":
-            q = (rms_normalize(q_pre, self.eps).float() * self.q_norm.float()).to(x.dtype)
-            k = rms_normalize(k_pre, self.eps)
-        else:
-            q = q_pre
-            k = k_pre
+        q_act = F.silu(q_pre.float())
+        q = (rms_normalize(q_act, self.eps) * self.q_norm.float()).to(x.dtype)
+        k_act = F.silu(k_pre.float())
+        k = rms_normalize(k_act, self.eps).to(x.dtype)
 
         if self.kv_repeat > 1:
             k_attn = k.repeat_interleave(self.kv_repeat, dim=2)
@@ -218,13 +196,8 @@ class TGAAttention(nn.Module):
         attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.d_model)
         attn_out = attn_out.to(x.dtype)
 
-        if self.gate_proj is not None:
-            attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
-            ov_units = attn_gate * attn_out
-        else:
-            attn_gate = None
-            ov_units = attn_out
-
+        attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
+        ov_units = attn_gate * attn_out
         out = self.o_proj(ov_units)
         if not return_cache:
             return out
@@ -267,7 +240,6 @@ class TGABlock(nn.Module):
             d_model=cfg.d_model,
             n_heads=cfg.n_heads,
             n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
-            attn_mode=cfg.attn_mode,
             causal=cfg.causal,
             eps=cfg.eps,
         )
@@ -429,7 +401,7 @@ def build_model(cfg: ModelConfig, *, seed: int | None = None) -> nn.Module:
     """Build a model with optional deterministic initialization seed."""
     if seed is not None:
         torch.manual_seed(seed)
-    if cfg.arch == "transformer":
+    if cfg.arch == "tga":
         return TGATransformer(cfg)
     if cfg.arch == "rnn":
         return AlgZooRNN(cfg)

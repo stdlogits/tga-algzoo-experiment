@@ -284,13 +284,11 @@ def inspect_model(
             "q_pos_frac": q_pos_frac,
             "k_pos_frac": k_pos_frac,
             "qk_dot": dot_stats,
-        }
-
-        if lc.attn_gate is not None:
-            layer_entry["attn_gate"] = {
+            "attn_gate": {
                 "mean": lc.attn_gate.float().mean().item(),
                 "gt_half": (lc.attn_gate > 0.5).float().mean().item(),
-            }
+            },
+        }
 
         if lc.mlp_units is not None:
             mlp_stats = unit_cleanliness(
@@ -364,10 +362,14 @@ def format_report(report: dict) -> str:
     cfg = report["model_config"]
     ev = report["eval"]
     ev_str = ", ".join(f"{k}={v:.4f}" for k, v in ev.items())
+    arch_desc = (
+        f"tga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
+        if cfg["arch"] == "tga"
+        else f"rnn (h={cfg['d_model']})"
+    )
     lines = [
-        f"Model: {cfg['arch']} ({cfg['attn_mode']}, d={cfg['d_model']}, "
-        f"L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']}) | "
-        f"params={report['n_params']} | task={cfg['task']} (seq={cfg['seq_len']})",
+        f"Model: {arch_desc} | params={report['n_params']} | "
+        f"task={cfg['task']} (seq={cfg['seq_len']})",
         f"Data: {report['data_source']} | {ev_str}",
         "",
     ]

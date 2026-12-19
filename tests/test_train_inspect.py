@@ -29,7 +29,6 @@ def test_train_eval_inspect_smoke_discrete(tmp_path):
         n_layers=2,
         n_heads=2,
         mlp_dim=8,
-        attn_mode="tga",
     )
     train_cfg = TrainConfig(
         steps=15,
@@ -63,7 +62,7 @@ def test_train_eval_inspect_smoke_discrete(tmp_path):
 
 
 def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
-    for arch in ("transformer", "rnn"):
+    for arch in ("tga", "rnn"):
         model_cfg = ModelConfig(
             task="2nd_argmax",
             seq_len=4,
@@ -72,7 +71,6 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
             n_layers=1,
             n_heads=2,
             mlp_dim=8,
-            attn_mode="tga",
         )
         train_cfg = TrainConfig(
             steps=10,

@@ -26,7 +26,6 @@ def test_parameter_partitioning_complete_and_disjoint():
         n_layers=2,
         n_heads=2,
         mlp_dim=16,
-        attn_mode="tga",
         eot_token=True,
     )
     model = build_model(cfg, seed=0)
@@ -62,7 +61,6 @@ def test_hyperball_preserves_radius_while_control_moves():
         n_layers=1,
         n_heads=2,
         mlp_dim=16,
-        attn_mode="tga",
     )
     model = build_model(cfg, seed=1)
     groups = split_parameters(model)
@@ -98,7 +96,6 @@ def test_zero_lr_preserves_weights_byte_for_byte():
         n_layers=1,
         n_heads=2,
         mlp_dim=8,
-        attn_mode="tga",
     )
     model = build_model(cfg, seed=3)
     before = {k: v.detach().clone() for k, v in model.state_dict().items()}

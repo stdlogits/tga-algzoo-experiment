@@ -280,8 +280,13 @@ def train(
     start_time = time.perf_counter()
 
     if verbose:
+        arch_desc = (
+            f"tga (d={model_cfg.d_model}, L={model_cfg.n_layers}, H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
+            if model_cfg.arch == "tga"
+            else f"rnn (h={model_cfg.d_model})"
+        )
         print(
-            f"Training {model_cfg.arch} ({model_cfg.attn_mode}, mlp={model_cfg.mlp_dim}) "
+            f"Training {arch_desc} "
             f"on {model_cfg.task} L={model_cfg.seq_len} | params={n_params} | "
             f"opt=NorMuonH+NAdam (base_lr={train_cfg.lr:g}, WSD 1-sqrt) | device={dev}"
         )

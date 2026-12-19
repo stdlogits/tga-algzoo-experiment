@@ -14,11 +14,12 @@ AlgZoo-style algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`,
 
 Preserve:
 
-- **Canonical TGA definition:** matches `pretrain-experiment` condition `S` —
-  FP32 `SiLU` before `HeadRMSNorm_q` on queries, FP32 `SiLU` before gain-free
-  `RMSNorm` on keys, linear `V`, and a post-attention sigmoid output gate
-  `sigmoid(W_gate x)` applied before `W_o`. All linear projections are
-  bias-free.
+- **Single canonical attention path (`tga` vs. `rnn` only):** no `attn_mode`
+  ablation knobs. `TGATransformer` always runs canonical TGA (`pretrain-experiment`
+  condition `S`) — FP32 `SiLU` before `HeadRMSNorm_q` on queries, FP32 `SiLU`
+  before gain-free `RMSNorm` on keys, linear `V`, and a post-attention sigmoid
+  output gate `sigmoid(W_gate x)` applied before `W_o`. All linear projections
+  are bias-free.
 - **Optimizer & schedule parity:** matches `pretrain-experiment` — `NorMuonH`
   (Hyperball sphere on hidden 2D projections, free-norm control on output gates
   and RNN recurrence, Nesterov `0.95`, 5-step quintic Newton–Schulz,
@@ -26,10 +27,8 @@ Preserve:
   constant-momentum `NAdam` (`0.95`/`0.95`, `20 × lr` on O(1) embeddings and
   gains, `lr` on `0.02`-scale readout), zero weight decay, and a WSD schedule
   with `1 − √u` cooldown to zero.
-- **Paired initialization:** `attn_mode="tga"` and `attn_mode="ga"` share the
-  exact parameter set, names, shapes, and initialization order for a given
-  `--seed`, and online batches are keyed deterministically by `--data-seed` and
-  step so comparisons across modes are strictly paired.
+- **Deterministic seeding:** model initialization is keyed by `--seed` and
+  online batches are keyed deterministically by `--data-seed` and step.
 - **Exact cache equivalence:** `model.forward_with_cache(x)` must return logits
   matching `model(x)` while exposing pre- and post-nonlinearity `Q`/`K`,
   attention weights, output gate, gated `OV` units, and SwiGLU `MLP` units.
