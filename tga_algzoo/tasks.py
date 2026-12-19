@@ -110,7 +110,15 @@ def sample_batch(
             generator=generator,
         )
     targets = spec.fn(x)
-    return x.to(device), targets.to(device)
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return (
+            x.pin_memory().to(dev, non_blocking=True),
+            targets.pin_memory().to(dev, non_blocking=True),
+        )
+    if dev.type == "cpu":
+        return x, targets
+    return x.to(dev), targets.to(dev)
 
 
 def can_enumerate_discrete(
@@ -151,4 +159,12 @@ def enumerate_discrete(
         cols.append((idx // (high**pos)) % high)
     x = torch.stack(cols, dim=-1)
     targets = spec.fn(x)
-    return x.to(device), targets.to(device)
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return (
+            x.pin_memory().to(dev, non_blocking=True),
+            targets.pin_memory().to(dev, non_blocking=True),
+        )
+    if dev.type == "cpu":
+        return x, targets
+    return x.to(dev), targets.to(dev)

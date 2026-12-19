@@ -95,75 +95,115 @@ def _orthogonalize(direction: Tensor, steps: int = 5) -> Tensor:
     return x.mT if transposed else x
 
 
-def _spectral_norm(
+def _spectral_norm_batched(
     matrix: Tensor,
     vector: Tensor,
     eps: float,
     steps: int = SPECTRAL_POWER_STEPS,
 ) -> tuple[Tensor, Tensor]:
-    """Estimate spectral norm of a 2D matrix via 3 power iterations with energy-row restart."""
-    row = matrix.square().sum(dim=-1).argmax()
-    restart = matrix[row]
-    restart = restart / restart.norm().clamp_min(eps)
+    """Estimate spectral norms of batched 2D matrices [N, R, C] via power iteration."""
+    row = matrix.square().sum(dim=-1).argmax(dim=-1)
+    idx = row[:, None, None].expand(-1, 1, matrix.shape[-1])
+    restart = matrix.gather(1, idx).squeeze(1)
+    restart = restart / restart.norm(dim=-1, keepdim=True).clamp_min(eps)
 
-    warm_image = matrix @ vector
-    restart_image = matrix @ restart
-    use_warm = warm_image.square().sum() > restart_image.square().sum()
+    warm_image = torch.bmm(matrix, vector.unsqueeze(-1)).squeeze(-1)
+    restart_image = torch.bmm(matrix, restart.unsqueeze(-1)).squeeze(-1)
+    use_warm = warm_image.square().sum(dim=-1, keepdim=True) > restart_image.square().sum(
+        dim=-1, keepdim=True
+    )
     image = torch.where(use_warm, warm_image, restart_image)
     cur_vec = vector
+    m_t = matrix.mT
     for iteration in range(steps):
         if iteration:
-            image = matrix @ cur_vec
-        left = image / image.norm().clamp_min(eps)
-        cur_vec = matrix.mT @ left
-        cur_vec = cur_vec / cur_vec.norm().clamp_min(eps)
-    image = matrix @ cur_vec
-    return image.norm(), cur_vec
+            image = torch.bmm(matrix, cur_vec.unsqueeze(-1)).squeeze(-1)
+        left = image / image.norm(dim=-1, keepdim=True).clamp_min(eps)
+        cur_vec = torch.bmm(m_t, left.unsqueeze(-1)).squeeze(-1)
+        cur_vec = cur_vec / cur_vec.norm(dim=-1, keepdim=True).clamp_min(eps)
+    image = torch.bmm(matrix, cur_vec.unsqueeze(-1)).squeeze(-1)
+    return image.norm(dim=-1, keepdim=True).unsqueeze(-1), cur_vec
 
 
-def _spectral_tangent_step(
-    parameter: Tensor,
-    update: Tensor,
+def _batched_normuonh_step(
+    master: Tensor,
+    grad: Tensor,
+    mom: Tensor,
+    sec: Tensor,
     radius: Tensor,
-    vector: Tensor,
-    lr: float,
+    vec: Tensor,
+    step_scale: Tensor,
+    mu: float,
+    beta2: float,
     eps: float,
-) -> tuple[Tensor, Tensor]:
-    """Normalize tangent trial step, scale by spectral norm and aspect ratio, retract to sphere."""
-    update = update / update.norm().clamp_min(eps)
-    weight_sq = parameter.square().sum()
-    radial = (parameter * update).sum() / weight_sq.clamp_min(eps)
-    tangent = update - radial * parameter
-    tangent_norm = tangent.norm()
-    moving = tangent_norm > (32.0 * torch.finfo(parameter.dtype).eps)
-    if not bool(moving) or lr == 0.0:
-        return parameter, vector
-    tangent = tangent / tangent_norm.clamp_min(eps)
-    sigma, vector = _spectral_norm(tangent, vector, eps)
-    factor = math.sqrt(parameter.shape[-2] / parameter.shape[-1])
-    trial = parameter - (lr * factor) * tangent / sigma.clamp_min(eps)
-    projected = radius * trial / trial.norm().clamp_min(eps)
-    return projected, vector
+    ns_steps: int,
+    hyperball: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Branchless, sync-free batched NorMuonH update for [N, R, C] matrices."""
+    updated_mom = torch.lerp(mom, grad, 1.0 - mu)
+    direction = torch.lerp(grad, updated_mom, mu)
+    update = _orthogonalize(direction, steps=ns_steps)
+
+    reduce_dim = -1 if update.shape[-2] >= update.shape[-1] else -2
+    updated_sec = torch.lerp(
+        sec, update.square().mean(dim=reduce_dim, keepdim=True), 1.0 - beta2
+    )
+    adapted = update / (updated_sec.sqrt() + eps)
+
+    tiny = 32.0 * torch.finfo(master.dtype).eps
+    if hyperball:
+        u = adapted / adapted.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
+        weight_sq = master.square().sum(dim=(-2, -1), keepdim=True)
+        radial = (master * u).sum(dim=(-2, -1), keepdim=True) / weight_sq.clamp_min(eps)
+        tangent = u - radial * master
+        t_norm = tangent.norm(dim=(-2, -1), keepdim=True)
+        moving = t_norm > tiny
+        t_unit = tangent / t_norm.clamp_min(eps)
+        sigma, cand_vec = _spectral_norm_batched(t_unit, vec, eps)
+        trial = master - step_scale * t_unit / sigma.clamp_min(eps)
+        projected = radius * trial / trial.norm(dim=(-2, -1), keepdim=True).clamp_min(eps)
+        new_master = torch.where(moving, projected, master)
+        new_vec = torch.where(moving.squeeze(-1), cand_vec, vec)
+    else:
+        u_norm = adapted.norm(dim=(-2, -1), keepdim=True)
+        moving = u_norm > tiny
+        u_unit = adapted / u_norm.clamp_min(eps)
+        sigma, cand_vec = _spectral_norm_batched(u_unit, vec, eps)
+        trial = master - step_scale * u_unit / sigma.clamp_min(eps)
+        new_master = torch.where(moving, trial, master)
+        new_vec = torch.where(moving.squeeze(-1), cand_vec, vec)
+    return new_master, updated_mom, updated_sec, new_vec
 
 
-def _spectral_free_step(
-    parameter: Tensor,
-    update: Tensor,
-    vector: Tensor,
-    lr: float,
-    eps: float,
+def _batched_normuonh_moments_only(
+    grad: Tensor,
+    mom: Tensor,
+    sec: Tensor,
+    mu: float,
+    beta2: float,
+    ns_steps: int,
 ) -> tuple[Tensor, Tensor]:
-    """Take full spectrally scaled step including radial component (no sphere retraction)."""
-    if lr == 0.0:
-        return parameter, vector
-    update_norm = update.norm()
-    if not bool(update_norm > (32.0 * torch.finfo(parameter.dtype).eps)):
-        return parameter, vector
-    update = update / update_norm.clamp_min(eps)
-    sigma, vector = _spectral_norm(update, vector, eps)
-    factor = math.sqrt(parameter.shape[-2] / parameter.shape[-1])
-    trial = parameter - (lr * factor) * update / sigma.clamp_min(eps)
-    return trial, vector
+    """Update momentum and second moment when lr == 0 (preserves weights byte-for-byte)."""
+    updated_mom = torch.lerp(mom, grad, 1.0 - mu)
+    direction = torch.lerp(grad, updated_mom, mu)
+    update = _orthogonalize(direction, steps=ns_steps)
+    reduce_dim = -1 if update.shape[-2] >= update.shape[-1] else -2
+    updated_sec = torch.lerp(
+        sec, update.square().mean(dim=reduce_dim, keepdim=True), 1.0 - beta2
+    )
+    return updated_mom, updated_sec
+
+
+@dataclass
+class _ShapeBucket:
+    params: list[Tensor]
+    master: Tensor
+    momentum: Tensor
+    second_moment: Tensor
+    radius: Tensor
+    spectral_vector: Tensor
+    step_scale: Tensor
+    aspect_factor: float
 
 
 class NorMuonH(torch.optim.Optimizer):
@@ -178,6 +218,7 @@ class NorMuonH(torch.optim.Optimizer):
         eps: float = 1e-8,
         ns_steps: int = 5,
         hyperball: bool = True,
+        compile: bool = False,
     ) -> None:
         defaults = {
             "lr": lr,
@@ -188,11 +229,70 @@ class NorMuonH(torch.optim.Optimizer):
             "hyperball": hyperball,
         }
         super().__init__(params, defaults)
+        self._bucket_cache: dict[tuple[int, tuple[int, ...]], _ShapeBucket] = {}
+        self._step_fn = torch.compile(_batched_normuonh_step) if compile else _batched_normuonh_step
+
+    def _get_or_build_bucket(self, group_idx: int, params: list[Tensor]) -> _ShapeBucket:
+        key = (group_idx, tuple(id(p) for p in params))
+        bucket = self._bucket_cache.get(key)
+        if bucket is not None:
+            # Verify state_dict wasn't externally reloaded with new tensors.
+            first_state = self.state.get(params[0])
+            if (
+                first_state
+                and first_state["master"].data_ptr() == bucket.master.data_ptr()
+                and first_state["master"].device == params[0].device
+            ):
+                return bucket
+
+        n = len(params)
+        rows, cols = params[0].shape
+        dev = params[0].device
+        v_shape = (n, rows, 1) if rows >= cols else (n, 1, cols)
+
+        master = torch.empty((n, rows, cols), dtype=torch.float32, device=dev)
+        mom = torch.zeros((n, rows, cols), dtype=torch.float32, device=dev)
+        sec = torch.zeros(v_shape, dtype=torch.float32, device=dev)
+        radius = torch.empty((n, 1, 1), dtype=torch.float32, device=dev)
+        vec = torch.zeros((n, cols), dtype=torch.float32, device=dev)
+        vec[:, 0] = 1.0
+
+        for i, p in enumerate(params):
+            st = self.state[p]
+            if st:
+                master[i].copy_(st["master"].to(dev, dtype=torch.float32))
+                mom[i].copy_(st["momentum"].to(dev, dtype=torch.float32))
+                sec[i].copy_(st["second_moment"].to(dev, dtype=torch.float32))
+                radius[i].copy_(st["radius"].to(dev, dtype=torch.float32).reshape(1, 1))
+                vec[i].copy_(st["spectral_vector"].to(dev, dtype=torch.float32))
+            else:
+                master[i].copy_(p.detach().float())
+                radius[i].fill_(master[i].norm())
+
+            # Store zero-copy views back into self.state[p] for state_dict compatibility.
+            st["master"] = master[i]
+            st["momentum"] = mom[i]
+            st["second_moment"] = sec[i]
+            st["radius"] = radius[i].squeeze()
+            st["spectral_vector"] = vec[i]
+
+        bucket = _ShapeBucket(
+            params=params,
+            master=master,
+            momentum=mom,
+            second_moment=sec,
+            radius=radius,
+            spectral_vector=vec,
+            step_scale=torch.zeros((), dtype=torch.float32, device=dev),
+            aspect_factor=math.sqrt(rows / cols),
+        )
+        self._bucket_cache[key] = bucket
+        return bucket
 
     @torch.no_grad()
     def step(self, closure=None):
         loss = None if closure is None else closure()
-        for group in self.param_groups:
+        for group_idx, group in enumerate(self.param_groups):
             lr: float = group["lr"]
             mu: float = group["momentum"]
             beta2: float = group["beta2"]
@@ -200,55 +300,47 @@ class NorMuonH(torch.optim.Optimizer):
             ns_steps: int = group["ns_steps"]
             hyperball: bool = group["hyperball"]
 
+            by_shape: dict[tuple[torch.device, torch.dtype, torch.Size], list[Tensor]] = (
+                defaultdict(list)
+            )
             for p in group["params"]:
-                if p.grad is None:
+                if p.grad is not None:
+                    by_shape[(p.device, p.dtype, p.shape)].append(p)
+
+            for (_, dtype, _), params in by_shape.items():
+                bucket = self._get_or_build_bucket(group_idx, params)
+                grad = torch.stack([p.grad.detach().float() for p in params])
+
+                if lr == 0.0:
+                    updated_mom, updated_sec = _batched_normuonh_moments_only(
+                        grad, bucket.momentum, bucket.second_moment, mu, beta2, ns_steps
+                    )
+                    bucket.momentum.copy_(updated_mom)
+                    bucket.second_moment.copy_(updated_sec)
                     continue
-                grad = p.grad.detach().float()
-                state = self.state[p]
-                if not state:
-                    master = p.detach().float().clone()
-                    rows, cols = master.shape
-                    v_shape = (rows, 1) if rows >= cols else (1, cols)
-                    vec = torch.zeros(cols, dtype=torch.float32, device=p.device)
-                    vec[0] = 1.0
-                    state["master"] = master
-                    state["momentum"] = torch.zeros_like(master)
-                    state["second_moment"] = torch.zeros(
-                        v_shape, dtype=torch.float32, device=p.device
-                    )
-                    state["radius"] = master.norm()
-                    state["spectral_vector"] = vec
 
-                master = state["master"]
-                mom = state["momentum"]
-                sec = state["second_moment"]
-                radius = state["radius"]
-                vec = state["spectral_vector"]
-
-                updated_mom = torch.lerp(mom, grad, 1.0 - mu)
-                direction = torch.lerp(grad, updated_mom, mu)
-                update = _orthogonalize(direction, steps=ns_steps)
-
-                reduce_dim = -1 if update.shape[-2] >= update.shape[-1] else -2
-                updated_sec = torch.lerp(
-                    sec, update.square().mean(dim=reduce_dim, keepdim=True), 1.0 - beta2
+                bucket.step_scale.fill_(lr * bucket.aspect_factor)
+                new_master, updated_mom, updated_sec, new_vec = self._step_fn(
+                    bucket.master,
+                    grad,
+                    bucket.momentum,
+                    bucket.second_moment,
+                    bucket.radius,
+                    bucket.spectral_vector,
+                    bucket.step_scale,
+                    mu,
+                    beta2,
+                    eps,
+                    ns_steps,
+                    hyperball,
                 )
-                adapted = update / (updated_sec.sqrt() + eps)
+                bucket.momentum.copy_(updated_mom)
+                bucket.second_moment.copy_(updated_sec)
+                bucket.spectral_vector.copy_(new_vec)
+                bucket.master.copy_(new_master)
 
-                if hyperball:
-                    new_master, new_vec = _spectral_tangent_step(
-                        master, adapted, radius, vec, lr, eps
-                    )
-                else:
-                    new_master, new_vec = _spectral_free_step(
-                        master, adapted, vec, lr, eps
-                    )
-
-                mom.copy_(updated_mom)
-                sec.copy_(updated_sec)
-                vec.copy_(new_vec)
-                master.copy_(new_master)
-                p.copy_(new_master.to(p.dtype))
+                src = new_master if dtype == torch.float32 else new_master.to(dtype)
+                torch._foreach_copy_(params, list(src.unbind(0)))
         return loss
 
 
@@ -304,9 +396,13 @@ class NAdam(torch.optim.Optimizer):
                 if lr != 0.0:
                     g_coeff = -lr * (1.0 - mu) / (1.0 - mu**step)
                     m_coeff = -lr * mu / (1.0 - mu ** (step + 1))
-                    for p, g, m, d in zip(params, grads, exp_avgs, denom):
-                        delta = (g_coeff * g + m_coeff * m) / d
-                        p.add_(delta.to(p.dtype))
+                    if params[0].dtype == torch.float32:
+                        torch._foreach_addcdiv_(params, grads, denom, value=g_coeff)
+                        torch._foreach_addcdiv_(params, exp_avgs, denom, value=m_coeff)
+                    else:
+                        for p, g, m, d in zip(params, grads, exp_avgs, denom):
+                            delta = (g_coeff * g + m_coeff * m) / d
+                            p.add_(delta.to(p.dtype))
 
                 for s in states:
                     s["step"] = step
@@ -388,6 +484,7 @@ def build_optimizers(
     model: torch.nn.Module,
     *,
     lr: float = DEFAULT_LR,
+    compile: bool = False,
 ) -> list[torch.optim.Optimizer]:
     """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
     parameters = split_parameters(model)
@@ -411,6 +508,7 @@ def build_optimizers(
     normuonh = NorMuonH(
         [make_group(name, hyperball=is_hyperball_group(name)) for name in OPTIMIZER_GROUPS[0]],
         lr=budget,
+        compile=compile,
     )
     nadam = NAdam([make_group(name) for name in OPTIMIZER_GROUPS[1]], lr=lr)
     return [normuonh, nadam]

@@ -115,9 +115,7 @@ class ModelCache:
 
 def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Gain-free RMS normalization in FP32, matching pretrain-experiment."""
-    x_f = x.float()
-    inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
-    return (x_f * inv_rms).to(x.dtype)
+    return F.rms_norm(x.float(), (x.shape[-1],), None, eps).to(x.dtype)
 
 
 class RMSNorm(nn.Module):
@@ -127,9 +125,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_f = x.float()
-        inv_rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x_f * inv_rms * self.weight.float()).to(x.dtype)
+        return F.rms_norm(
+            x.float(), (self.weight.shape[0],), self.weight.float(), self.eps
+        ).to(x.dtype)
 
 
 class TGAAttention(nn.Module):
@@ -170,9 +168,28 @@ class TGAAttention(nn.Module):
         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
 
         q_act = F.silu(q_pre.float())
-        q = (rms_normalize(q_act, self.eps) * self.q_norm.float()).to(x.dtype)
+        q = (F.rms_norm(q_act, (self.head_dim,), None, self.eps) * self.q_norm.float()).to(x.dtype)
         k_act = F.silu(k_pre.float())
-        k = rms_normalize(k_act, self.eps).to(x.dtype)
+        k = F.rms_norm(k_act, (self.head_dim,), None, self.eps).to(x.dtype)
+
+        if not return_cache:
+            q_h = q.transpose(1, 2).float()
+            k_h = k.transpose(1, 2).float()
+            v_h = v.transpose(1, 2).float()
+            attn_out = (
+                F.scaled_dot_product_attention(
+                    q_h,
+                    k_h,
+                    v_h,
+                    is_causal=self.causal,
+                    enable_gqa=(self.kv_repeat > 1),
+                )
+                .transpose(1, 2)
+                .reshape(B, T, self.d_model)
+                .to(x.dtype)
+            )
+            attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
+            return self.o_proj(attn_gate * attn_out)
 
         if self.kv_repeat > 1:
             k_attn = k.repeat_interleave(self.kv_repeat, dim=2)
@@ -199,8 +216,6 @@ class TGAAttention(nn.Module):
         attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
         ov_units = attn_gate * attn_out
         out = self.o_proj(ov_units)
-        if not return_cache:
-            return out
         return out, {
             "q_pre": q_pre,
             "q": q,
@@ -350,8 +365,12 @@ class TGATransformer(nn.Module):
             h = torch.cat([h, eot], dim=1)
 
         if self.pos_embed is not None:
-            pos = torch.arange(h.shape[1], dtype=torch.long, device=h.device)[None]
-            h = h + self.pos_embed(pos)
+            seq_len = h.shape[1]
+            if seq_len > self.pos_embed.num_embeddings:
+                raise ValueError(
+                    f"Sequence length {seq_len} exceeds pos_embed size {self.pos_embed.num_embeddings}"
+                )
+            h = h + self.pos_embed.weight[:seq_len].unsqueeze(0)
         return h
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -1,3 +1,4 @@
+import copy
 import math
 
 import torch
@@ -163,3 +164,39 @@ def test_optimizer_rate_ratios():
     assert math.isclose(by_name[FREE_CONTROL_GROUP], DEFAULT_LR * NORMUONH_LR_RATIO * CONTROL_LR_SCALE)
     assert isinstance(optimizers[0], NorMuonH)
     assert isinstance(optimizers[1], NAdam)
+
+
+def test_normuonh_state_dict_roundtrip_preserves_trajectory():
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
+    m1 = build_model(cfg, seed=5)
+    m2 = build_model(cfg, seed=5)
+    opts1 = build_optimizers(m1, lr=1e-3)
+    opts2 = build_optimizers(m2, lr=1e-3)
+
+    for step in range(3):
+        x, y = sample_batch("2nd_argmax", 4, 64, generator=step_generator(0, step))
+        for m, opts in ((m1, opts1), (m2, opts2)):
+            loss = torch.nn.functional.cross_entropy(m(x), y)
+            for opt in opts:
+                opt.zero_grad(set_to_none=True)
+            loss.backward()
+            for opt in opts:
+                opt.step()
+
+    # Reload m2 and its optimizers from deep-copied state dicts.
+    m2.load_state_dict({k: v.clone() for k, v in m1.state_dict().items()})
+    for o1, o2 in zip(opts1, opts2):
+        o2.load_state_dict(copy.deepcopy(o1.state_dict()))
+
+    for step in range(3, 6):
+        x, y = sample_batch("2nd_argmax", 4, 64, generator=step_generator(0, step))
+        for m, opts in ((m1, opts1), (m2, opts2)):
+            loss = torch.nn.functional.cross_entropy(m(x), y)
+            for opt in opts:
+                opt.zero_grad(set_to_none=True)
+            loss.backward()
+            for opt in opts:
+                opt.step()
+
+    for p1, p2 in zip(m1.parameters(), m2.parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6)

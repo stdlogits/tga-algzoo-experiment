@@ -37,6 +37,7 @@ class TrainConfig:
     exact_eval_max: int = 100_000
     save_intermediate: int = 0
     device: str = "auto"
+    compile: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -54,6 +55,15 @@ def resolve_device(device: str = "auto") -> torch.device:
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def compute_loss(
+    out: torch.Tensor, targets: torch.Tensor, task_type: str
+) -> torch.Tensor:
+    """Compute scalar loss tensor without forcing a device-to-host sync."""
+    if task_type == "dist":
+        return F.cross_entropy(out, targets)
+    return F.mse_loss(out.squeeze(-1), targets.float())
 
 
 def compute_loss_and_metric(
@@ -79,46 +89,50 @@ def evaluate(
     data_seed: int = 999_999,
     exact_eval_max: int = 100_000,
     device: torch.device | str | None = None,
+    precomputed_exact: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict:
     """Evaluate exact population loss/metric (small discrete) or deterministic MC sample."""
     model.eval()
     dev = next(model.parameters()).device if device is None else torch.device(device)
     spec = get_task(cfg.task)
 
-    exact = can_enumerate_discrete(
+    exact = precomputed_exact is not None or can_enumerate_discrete(
         cfg.task, cfg.seq_len, input_range=cfg.input_range, max_total=exact_eval_max
     )
     if exact:
-        x_all, y_all = enumerate_discrete(
-            cfg.task,
-            cfg.seq_len,
-            input_range=cfg.input_range,
-            max_total=exact_eval_max,
-            device="cpu",
-        )
+        if precomputed_exact is not None:
+            x_all, y_all = precomputed_exact
+        else:
+            x_all, y_all = enumerate_discrete(
+                cfg.task,
+                cfg.seq_len,
+                input_range=cfg.input_range,
+                max_total=exact_eval_max,
+                device="cpu",
+            )
         total = x_all.shape[0]
-        total_loss = 0.0
-        total_correct = 0
+        total_loss_t = torch.zeros((), dtype=torch.float32, device=dev)
+        total_correct_t = torch.zeros((), dtype=torch.long, device=dev)
         for start in range(0, total, batch_size):
             xb = x_all[start : start + batch_size].to(dev)
             yb = y_all[start : start + batch_size].to(dev)
             out = model(xb)
             if spec.task_type == "dist":
-                total_loss += F.cross_entropy(out, yb, reduction="sum").item()
-                total_correct += (out.argmax(dim=-1) == yb).sum().item()
+                total_loss_t += F.cross_entropy(out, yb, reduction="sum")
+                total_correct_t += (out.argmax(dim=-1) == yb).sum()
             else:
-                total_loss += F.mse_loss(out.squeeze(-1), yb.float(), reduction="sum").item()
-        mean_loss = total_loss / total
+                total_loss_t += F.mse_loss(out.squeeze(-1), yb.float(), reduction="sum")
+        mean_loss = total_loss_t.item() / total
         result = {"loss": mean_loss, "exact": True, "n_eval": total}
         if spec.task_type == "dist":
-            result["accuracy"] = total_correct / total
+            result["accuracy"] = total_correct_t.item() / total
         else:
             result["rmse"] = math.sqrt(max(mean_loss, 0.0))
         return result
 
     total = 0
-    total_loss = 0.0
-    total_correct = 0
+    total_loss_t = torch.zeros((), dtype=torch.float32, device=dev)
+    total_correct_t = torch.zeros((), dtype=torch.long, device=dev)
     n_batches = math.ceil(n_samples / batch_size)
     for b_idx in range(n_batches):
         cur = min(batch_size, n_samples - total)
@@ -133,16 +147,16 @@ def evaluate(
         )
         out = model(xb)
         if spec.task_type == "dist":
-            total_loss += F.cross_entropy(out, yb, reduction="sum").item()
-            total_correct += (out.argmax(dim=-1) == yb).sum().item()
+            total_loss_t += F.cross_entropy(out, yb, reduction="sum")
+            total_correct_t += (out.argmax(dim=-1) == yb).sum()
         else:
-            total_loss += F.mse_loss(out.squeeze(-1), yb.float(), reduction="sum").item()
+            total_loss_t += F.mse_loss(out.squeeze(-1), yb.float(), reduction="sum")
         total += cur
 
-    mean_loss = total_loss / total
+    mean_loss = total_loss_t.item() / total
     result = {"loss": mean_loss, "exact": False, "n_eval": total}
     if spec.task_type == "dist":
-        result["accuracy"] = total_correct / total
+        result["accuracy"] = total_correct_t.item() / total
     else:
         result["rmse"] = math.sqrt(max(mean_loss, 0.0))
     return result
@@ -251,8 +265,8 @@ def train(
     run_path.mkdir(parents=True, exist_ok=True)
 
     dev = resolve_device(train_cfg.device)
-    model = build_model(model_cfg, seed=train_cfg.seed).to(dev)
-    n_params = count_parameters(model)
+    raw_model = build_model(model_cfg, seed=train_cfg.seed).to(dev)
+    n_params = count_parameters(raw_model)
 
     config_doc = {
         "model_config": model_cfg.to_dict(),
@@ -262,12 +276,28 @@ def train(
     }
     (run_path / "config.json").write_text(json.dumps(config_doc, indent=2) + "\n")
 
-    optimizers = build_optimizers(model, lr=train_cfg.lr)
+    optimizers = build_optimizers(raw_model, lr=train_cfg.lr, compile=train_cfg.compile)
+    model: nn.Module = torch.compile(raw_model) if train_cfg.compile else raw_model
     schedule = WSDSchedule(
         total_steps=train_cfg.steps,
         warmup_frac=train_cfg.warmup_frac,
         cooldown_frac=train_cfg.cooldown_frac,
     )
+
+    precomputed_exact: tuple[torch.Tensor, torch.Tensor] | None = None
+    if can_enumerate_discrete(
+        model_cfg.task,
+        model_cfg.seq_len,
+        input_range=model_cfg.input_range,
+        max_total=train_cfg.exact_eval_max,
+    ):
+        precomputed_exact = enumerate_discrete(
+            model_cfg.task,
+            model_cfg.seq_len,
+            input_range=model_cfg.input_range,
+            max_total=train_cfg.exact_eval_max,
+            device=dev,
+        )
 
     save_steps: set[int] = set()
     if train_cfg.save_intermediate > 0 and train_cfg.steps > 1:
@@ -285,16 +315,17 @@ def train(
             if model_cfg.arch == "tga"
             else f"rnn (h={model_cfg.d_model})"
         )
+        comp_tag = " [compiled]" if train_cfg.compile else ""
         print(
             f"Training {arch_desc} "
             f"on {model_cfg.task} L={model_cfg.seq_len} | params={n_params} | "
-            f"opt=NorMuonH+NAdam (base_lr={train_cfg.lr:g}, WSD 1-sqrt) | device={dev}"
+            f"opt=NorMuonH+NAdam (base_lr={train_cfg.lr:g}, WSD 1-sqrt) | device={dev}{comp_tag}"
         )
 
     last_eval: dict = {}
+    raw_model.train()
     with metrics_file.open("w") as f_log:
         for step in range(1, train_cfg.steps + 1):
-            model.train()
             rates = apply_schedule(optimizers, schedule, step)
 
             gen = step_generator(train_cfg.data_seed, step - 1)
@@ -307,7 +338,16 @@ def train(
                 input_range=model_cfg.input_range,
             )
             out = model(x)
-            loss, batch_metric = compute_loss_and_metric(out, targets, model_cfg.task_type)
+            is_eval = (
+                step == 1
+                or step == train_cfg.steps
+                or (train_cfg.eval_every > 0 and step % train_cfg.eval_every == 0)
+            )
+            if is_eval:
+                loss, batch_metric = compute_loss_and_metric(out, targets, model_cfg.task_type)
+            else:
+                loss = compute_loss(out, targets, model_cfg.task_type)
+                batch_metric = 0.0
 
             for opt in optimizers:
                 opt.zero_grad(set_to_none=True)
@@ -315,28 +355,26 @@ def train(
             for opt in optimizers:
                 opt.step()
 
-            is_eval = (
-                step == 1
-                or step == train_cfg.steps
-                or (train_cfg.eval_every > 0 and step % train_cfg.eval_every == 0)
-            )
             if is_eval:
                 ev = evaluate(
-                    model,
+                    raw_model,
                     model_cfg,
                     n_samples=train_cfg.eval_samples,
                     exact_eval_max=train_cfg.exact_eval_max,
                     device=dev,
+                    precomputed_exact=precomputed_exact,
                 )
+                raw_model.train()
                 last_eval = ev
                 elapsed = time.perf_counter() - start_time
+                train_loss_val = loss.item()
                 record = {
                     "step": step,
                     "phase": schedule.phase(step),
                     "elapsed_s": round(elapsed, 3),
                     "lr_nadam": rates["nadam"],
                     "lr_normuonh": rates["normuonh"],
-                    "train_loss": loss.item(),
+                    "train_loss": train_loss_val,
                     f"train_{metric_name}": batch_metric,
                     "eval_loss": ev["loss"],
                     f"eval_{metric_name}": ev[metric_name],
@@ -348,7 +386,7 @@ def train(
                     tag = "exact" if ev["exact"] else f"mc{ev['n_eval']}"
                     print(
                         f"step {step:>6d}/{train_cfg.steps} ({schedule.phase(step):<8s}) | "
-                        f"train_loss={loss.item():.4f} | "
+                        f"train_loss={train_loss_val:.4f} | "
                         f"eval_loss({tag})={ev['loss']:.4f} | "
                         f"eval_{metric_name}={ev[metric_name]:.4f} | "
                         f"t={elapsed:.1f}s"
@@ -356,15 +394,17 @@ def train(
 
             if step in save_steps:
                 ev_ckpt = last_eval if is_eval else evaluate(
-                    model,
+                    raw_model,
                     model_cfg,
                     n_samples=train_cfg.eval_samples,
                     exact_eval_max=train_cfg.exact_eval_max,
                     device=dev,
+                    precomputed_exact=precomputed_exact,
                 )
+                raw_model.train()
                 save_checkpoint(
                     run_path / f"checkpoint_step{step}.pt",
-                    model,
+                    raw_model,
                     model_cfg,
                     train_cfg,
                     step=step,
@@ -374,7 +414,7 @@ def train(
     ckpt_path = run_path / "checkpoint.pt"
     save_checkpoint(
         ckpt_path,
-        model,
+        raw_model,
         model_cfg,
         train_cfg,
         step=train_cfg.steps,
