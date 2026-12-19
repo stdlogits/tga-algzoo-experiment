@@ -6,6 +6,7 @@ from tga_algzoo.cycles import (
     graph_features,
     node_cycle_len,
     node_features,
+    node_heights,
     tail_depth,
 )
 from tga_algzoo.models import ModelConfig, build_model
@@ -28,6 +29,9 @@ def test_node_features_on_known_graph():
     assert feats["dist to cycle"].tolist() == [[0, 0, 0, 0, 1]]
     assert feats["fixed pt"].tolist() == [[0, 0, 0, 1, 0]]
     assert tail_depth(torch.tensor([[1, 2, 3, 3]])).tolist() == [[3, 2, 1, 0]]
+    # chain 0 -> 1 -> 2 -> 3 -> 3: heights 0, 1, 2 on the tail; the fixed point is unbounded (n).
+    assert node_heights(torch.tensor([[1, 2, 3, 3]])).tolist() == [[0, 1, 2, 4]]
+    assert node_heights(x).tolist() == [[5, 5, 5, 5, 0]]
 
 
 def test_cycle_report_runs_end_to_end():
@@ -42,4 +46,9 @@ def test_cycle_report_runs_end_to_end():
     perms = report["errors"]["permutations"]
     assert perms["count"] == 24 and sum(t["count"] for t in perms["by_cycle_type"]) == 24
     assert {tuple(t["cycle_type"]) for t in perms["by_cycle_type"]} == {(1, 1, 1, 1), (2, 1, 1), (2, 2), (3, 1), (4,)}
-    assert "Error structure" in format_cycle_report(report)
+    counting = report["counting"]
+    assert len(counting["readout_by_height"]["heads"]) == cfg.n_heads
+    assert len(counting["node_reach"]["layers"]) == cfg.n_layers - 1
+    assert "predecessor_patch" in counting
+    text = format_cycle_report(report)
+    assert "Error structure" in text and "Node reach" in text

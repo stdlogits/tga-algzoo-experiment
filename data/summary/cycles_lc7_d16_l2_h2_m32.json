@@ -384,31 +384,41 @@
         "long_cycles": 0,
         "long_nodes": 0,
         "count": 349681,
-        "error": 0.0
+        "error": 0.0,
+        "over": 0.0,
+        "under": 0.0
       },
       {
         "long_cycles": 1,
         "long_nodes": 4,
         "count": 35001,
-        "error": 0.0
+        "error": 0.0,
+        "over": 0.0,
+        "under": 0.0
       },
       {
         "long_cycles": 1,
         "long_nodes": 5,
         "count": 12085,
-        "error": 0.0
+        "error": 0.0,
+        "over": 0.0,
+        "under": 0.0
       },
       {
         "long_cycles": 1,
         "long_nodes": 6,
         "count": 2909,
-        "error": 0.0
+        "error": 0.0,
+        "over": 0.0,
+        "under": 0.0
       },
       {
         "long_cycles": 1,
         "long_nodes": 7,
         "count": 324,
-        "error": 0.0
+        "error": 0.0,
+        "over": 0.0,
+        "under": 0.0
       }
     ],
     "by_tail_depth": {
@@ -416,59 +426,81 @@
         {
           "depth": 0,
           "count": 604,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 1,
           "count": 50947,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 2,
           "count": 127699,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 3,
           "count": 101881,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 4,
           "count": 50311,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 5,
           "count": 15716,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 6,
           "count": 2523,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         }
       ],
       "one_long": [
         {
           "depth": 0,
           "count": 1832,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 1,
           "count": 29370,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 2,
           "count": 16631,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         },
         {
           "depth": 3,
           "count": 2486,
-          "error": 0.0
+          "error": 0.0,
+          "over": 0.0,
+          "under": 0.0
         }
       ]
     },
@@ -666,6 +698,195 @@
           }
         }
       ]
+    }
+  },
+  "counting": {
+    "readout_by_height": {
+      "layer": 1,
+      "uniform": 0.125,
+      "heads": [
+        {
+          "head": 0,
+          "per_node": {
+            "leaf": 0.07498004287481308,
+            "h1": 0.11265166103839874,
+            "h2": 0.1109006255865097,
+            "h3": 0.12340950965881348,
+            "h>=4": 0.14649620652198792,
+            "short cycle": 0.19182923436164856,
+            "long cycle": 0.12121545523405075
+          },
+          "eot_self": 0.09860002994537354
+        },
+        {
+          "head": 1,
+          "per_node": {
+            "leaf": 0.08302540332078934,
+            "h1": 0.17239190638065338,
+            "h2": 0.18335966765880585,
+            "h3": 0.17113447189331055,
+            "h>=4": 0.15337662398815155,
+            "short cycle": 0.14056521654129028,
+            "long cycle": 0.16118325293064117
+          },
+          "eot_self": 0.08675859868526459
+        }
+      ]
+    },
+    "readout_count_probes": {
+      "n_inputs": 25105,
+      "count_std": {
+        "|im f^1|": 0.7346828579902649,
+        "|im f^2|": 0.8205628395080566,
+        "|im f^3|": 0.8433687090873718,
+        "|im f^4|": 0.8433687090873718,
+        "cycle nodes": 0.8433687090873718,
+        "short-cycle nodes": 0.7002140879631042,
+        "long-cycle nodes": 0.6227419376373291
+      },
+      "r2": {
+        "L0 out": {
+          "|im f^1|": 0.0936197117665194,
+          "|im f^2|": 0.09461977190142123,
+          "|im f^3|": 0.09207404734411195,
+          "|im f^4|": 0.09207404734411195,
+          "cycle nodes": 0.09207404734411195,
+          "short-cycle nodes": 0.1441973039011154,
+          "long-cycle nodes": 0.020803935542216156
+        },
+        "L1 after attention": {
+          "|im f^1|": 0.8116628903485126,
+          "|im f^2|": 0.5673638583263707,
+          "|im f^3|": 0.5054366701130462,
+          "|im f^4|": 0.5054366701130462,
+          "cycle nodes": 0.5054366701130462,
+          "short-cycle nodes": 0.8022224214415752,
+          "long-cycle nodes": 0.40249160224935854
+        },
+        "L1 after MLP": {
+          "|im f^1|": 0.5703765699374546,
+          "|im f^2|": 0.5693352113647552,
+          "|im f^3|": 0.5829174308401441,
+          "|im f^4|": 0.5829174308401441,
+          "cycle nodes": 0.5829174308401441,
+          "short-cycle nodes": 0.39784055084489445,
+          "long-cycle nodes": 0.9635311214062036
+        },
+        "L1H0 output": {
+          "|im f^1|": 0.49751447204799737,
+          "|im f^2|": 0.4049899499890266,
+          "|im f^3|": 0.3746514739455088,
+          "|im f^4|": 0.3746514739455088,
+          "cycle nodes": 0.3746514739455088,
+          "short-cycle nodes": 0.6664242204284674,
+          "long-cycle nodes": 0.26205193324353737
+        },
+        "L1H1 output": {
+          "|im f^1|": 0.5102625364132352,
+          "|im f^2|": 0.2634928587423586,
+          "|im f^3|": 0.21131963428623735,
+          "|im f^4|": 0.21131963428623735,
+          "cycle nodes": 0.21131963428623735,
+          "short-cycle nodes": 0.33642622400754063,
+          "long-cycle nodes": 0.35578426631874815
+        }
+      },
+      "long_min": 4
+    },
+    "node_reach": {
+      "layers": [
+        {
+          "stream": "L0 out",
+          "height>=k": {
+            "1": 0.952750027179718,
+            "2": 0.8369166851043701,
+            "3": 0.8187500238418579,
+            "4": 0.8209999799728394,
+            "5": 0.8181666731834412
+          },
+          "tall_cycle_vs_tail": {
+            "accuracy": 0.8145101070404053,
+            "count": 4456
+          }
+        }
+      ]
+    },
+    "predecessor_patch": {
+      "inverse_heads": [
+        0
+      ],
+      "inverse_win": [
+        1.0
+      ],
+      "cases": {
+        "leaf -> one-predecessor": {
+          "count": 24145,
+          "clean_accuracy": 1.0,
+          "answer_minus_truth": {
+            "-3": 0.0015,
+            "-2": 0.0067,
+            "-1": 0.0524,
+            "0": 0.8607,
+            "1": 0.0657,
+            "2": 0.0054,
+            "3": 0.0077
+          }
+        },
+        "long-cycle node -> leaf": {
+          "count": 25105,
+          "clean_accuracy": 1.0,
+          "answer_minus_truth": {
+            "-4": 0.009,
+            "-3": 0.3064,
+            "-2": 0.0497,
+            "-1": 0.2449,
+            "0": 0.3899
+          },
+          "by_long_cycle": {
+            "4": {
+              "count": 17554,
+              "unchanged": 0.48929017782211304,
+              "minus_one": 0.02797083370387554,
+              "falls_to_short": 0.48843568563461304
+            },
+            "5": {
+              "count": 5955,
+              "unchanged": 0.16322417557239532,
+              "minus_one": 0.791603684425354,
+              "falls_to_short": 0.04500419646501541
+            },
+            "6": {
+              "count": 1425,
+              "unchanged": 0.14315789937973022,
+              "minus_one": 0.5866666436195374,
+              "falls_to_short": 0.0
+            },
+            "7": {
+              "count": 171,
+              "unchanged": 0.14035087823867798,
+              "minus_one": 0.6315789222717285,
+              "falls_to_short": 0.0
+            }
+          }
+        },
+        "control: long-cycle node -> one-predecessor": {
+          "count": 25105,
+          "clean_accuracy": 1.0,
+          "answer_minus_truth": {
+            "-3": 0.0002,
+            "-2": 0.0063,
+            "-1": 0.044,
+            "0": 0.9495
+          }
+        },
+        "control: leaf -> leaf": {
+          "count": 24145,
+          "clean_accuracy": 1.0,
+          "answer_minus_truth": {
+            "0": 1.0
+          }
+        }
+      }
     }
   }
 }

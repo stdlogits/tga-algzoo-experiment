@@ -429,6 +429,65 @@ could be one 8-cycle or two 4-cycles.
   *(Synthesis)* The count of long-cycle nodes is calibrated on inputs with
   tails, and it slips when there are none.
 
+### How the count is made
+
+The window story leaves one step open: before the remainder can be counted,
+long-cycle nodes must be told apart from tail nodes. The counting block of
+`tga-algzoo cycles` reads that step. The two-layer numbers below span
+`lc7_d16_l2`, `lc8_d16_l2` and `lc10_d32_l2`.
+
+- **After layer 0 one per-node fact is exact: whether a node has a
+  predecessor.** The inverse lookup makes it linearly readable at every node
+  (balanced probe `0.95–1.00`). A longer chain of predecessors above a node is
+  only partly visible (height $\ge 2$–$5$: `0.79–0.84`). Among nodes with at
+  least 3 predecessors in a chain above them, cycle nodes separate from tail
+  nodes at `0.80–0.83`.
+- **The readout does not pick out cycle nodes.** Last-layer EOT attention is
+  close to uniform over nodes, except that leaves get about half weight
+  (`lc7_d16_l2`: leaves `0.075 / 0.083`, every other node group `0.11–0.19`,
+  uniform `0.125`).
+- **In two-layer models the MLP after the readout does the counting.** Right
+  after the readout attention, the EOT stream carries $|\mathrm{im}\, f|$,
+  the number of nodes with a predecessor (held-out $R^2$ `0.72–0.81`), and
+  the count of short-cycle nodes (`0.76–0.80`). The count of long-cycle nodes
+  is weak there (`0.27–0.40`) and linear only after the MLP (`0.88–0.96`).
+- **A causal patch shows the predecessor bit feeds the count.** At one
+  long-cycle node, replace the output of every layer-0 inverse head with the
+  leaf template: those heads' mean output at the same position over inputs
+  where the position has no predecessor. In `lc7_d16_l2` this changes `61%` of
+  the answers. For long cycles of 5–7 the model mostly answers $L - 1$
+  (`59–79%`), so it counts the patched node as a tail node. For a 4-cycle,
+  $L - 1 = 3$ would be a cycle the window sees directly. The model answers 3
+  in only `3%` of those cases; instead it drops the long cycle and answers the
+  longest short cycle (`49%`; `74%` in `lc8_d16_l2`). The reverse patch,
+  giving a leaf a predecessor, leaves `86%` of answers unchanged, so one
+  apparent predecessor does not make a node count. Same-type controls leave
+  `95–100%` unchanged.
+- **Deep tails push the count up.** With one long cycle, the deeper the tail,
+  the more often a tall tail node is counted as a cycle node. In
+  `lc10_d32_l2` at tail depth `4 / 5 / 6`, the error is `0.086 / 0.150 /
+  0.41`, of which `0.040 / 0.129 / 0.41` are answers that are too long.
+- **The count depends on labels.** At $n = 8$, every input with a 4-cycle fed
+  by a 4-node chain has the same shape. Yet `lc8_d16_l2`'s error ranges from
+  `0.7%` to `19%` depending on which positions hold which chain roles: `0.7%`
+  with the depth-2 node at position 2 or 5, `15–19%` at position 1, 6 or 7.
+  That comes from a one-off read over the 4,855 such inputs among 2,000,000
+  random ones. *(Synthesis)* The count is a learned decode of a superposed
+  summary, not a rule applied node by node, which is why its failures depend
+  on labels.
+- **Three layers count in attention.** Composition at layer 1 lets nodes see
+  further back: height $\ge 3$–$5$ is readable at `0.93–0.97` after layer 1,
+  up from `0.75–0.79` after layer 0 (`lc10_d32_l3`, `lc12_d32_l3`). Cycle
+  nodes still separate from tall tail nodes only at `0.86–0.88`. Three of
+  `lc10_d32_l3`'s four readout heads weight a height-3 tail node `2.2–2.9×` as
+  much as a leaf, about as much as a long-cycle node. The long-cycle count is
+  already linear after the readout attention (`0.91` / `0.85`), before any
+  MLP. The predecessor patch disturbs these models less: on long cycles of 5–8
+  it leaves `15–65%` of `lc10_d32_l3`'s answers unchanged and `52–91%` of
+  `lc12_d32_l3`'s, against `5–9%` of `lc10_d32_l2`'s. Its effect grows with
+  cycle length. *(Synthesis)* With a second hop, a node's predecessors reach
+  the readout by more than one route.
+
 ### How many channels the lookup needs
 
 The one-channel-per-position code suggests a head needs $d_h \ge n$. It does
@@ -468,7 +527,10 @@ where it breaks. Pointer composition widens the window with each added layer.
 The three-layer runs never reach their own ambiguity in the tested range
 (5+5 and 6+6 are answered correctly). Their errors come first from how the
 count was learned, on long cycles and tail-free inputs that training rarely
-shows.
+shows. In both depths only one ingredient of the count is exact per node:
+whether a node has a predecessor. Telling a tall tail node from a cycle node
+is left to a learned decode, so deep tails and unseen labelings are where the
+count slips.
 
 *(Speculation)* The one-channel-per-position code fits TGA's key path. After
 `SiLU` and gain-free `RMSNorm`, keys are nearly nonnegative with a fixed norm,
