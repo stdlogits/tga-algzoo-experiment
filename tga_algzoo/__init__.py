@@ -1,3 +1,11 @@
+from .circuit import (
+    benchmark_estimator,
+    build_rank_quadrature,
+    format_trace,
+    measure_subspace_split,
+    mechanistic_estimate,
+    trace_circuit,
+)
 from .inspect import format_report, inspect_model
 from .models import AlgZooRNN, ModelConfig, TGATransformer, build_model, count_parameters
 from .optim import (
@@ -26,17 +34,23 @@ __all__ = [
     "TrainConfig",
     "WSDSchedule",
     "apply_schedule",
+    "benchmark_estimator",
     "build_model",
     "build_optimizers",
+    "build_rank_quadrature",
     "count_parameters",
     "enumerate_discrete",
     "evaluate",
     "evaluate_weight_noise",
     "format_report",
+    "format_trace",
     "get_task",
     "inspect_model",
     "load_checkpoint",
+    "measure_subspace_split",
+    "mechanistic_estimate",
     "sample_batch",
     "split_parameters",
+    "trace_circuit",
     "train",
 ]

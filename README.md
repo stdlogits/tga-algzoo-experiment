@@ -76,6 +76,15 @@ Evaluate accuracy / MSE and weight-noise sensitivity:
 tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 ```
 
+Trace a trained TGA circuit in `neuron-lens` units (QK, OV, SwiGLU MLP neurons,
+plus `val_embed` vs. `pos_embed` subspace split) or deductively estimate
+accuracy/RMSE via symmetry reduction and order-statistic quadrature:
+
+```bash
+tga-algzoo trace runs/2nd10_tga_d8/checkpoint.pt
+tga-algzoo estimate runs/2nd10_tga_d8/checkpoint.pt --compare-mc --noise-stds 0.0 0.005 0.01
+```
+
 ## Layout
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
@@ -91,6 +100,8 @@ tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 - `tga_algzoo/inspect.py`: unit cleanliness diagnostics (kurtosis vs. orthogonal
   rotation, `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top
   activating inputs, and matched Q↔K channel reads).
-- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`).
+- `tga_algzoo/circuit.py`: `neuron-lens`-style QK/OV/MLP circuit tracing,
+  subspace factorization, and deductive mechanistic accuracy/RMSE estimation.
+- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`, `estimate`).
 - `docs/findings.md`: measured runs and mechanistic reads.
 - `tests/`: portable contract tests.

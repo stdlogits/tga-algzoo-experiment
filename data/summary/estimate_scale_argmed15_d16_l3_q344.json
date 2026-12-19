@@ -1,0 +1,78 @@
+{
+  "checkpoint": "runs/scale_argmed15_d16_l3/checkpoint.pt",
+  "n_params": 9136,
+  "estimate": {
+    "task": "argmedian",
+    "seq_len": 15,
+    "target_rank": 7,
+    "accuracy": 0.9998126075381324,
+    "loss": 0.0006794278820355733,
+    "q_points": 48,
+    "shift_passes": 15,
+    "readout_perms": 210,
+    "flops": 63617088,
+    "forward_flops": 320448,
+    "forward_equiv": 198.52546434991012
+  },
+  "benchmark": [
+    {
+      "noise_std": 0.0,
+      "n_trials": 1,
+      "forward_equiv": 198.52546434991012,
+      "true_accuracy_mean": 0.99871826171875,
+      "true_accuracy_std": 0.0,
+      "est_accuracy_mean": 0.9998126075381324,
+      "mech_rmse": 0.0010943458193823918,
+      "mc_se_same_budget": 0.002539294447401913,
+      "rmse_ratio_mc_over_mech": 2.320376614437104
+    },
+    {
+      "noise_std": 0.01,
+      "n_trials": 16,
+      "forward_equiv": 198.52546434991012,
+      "true_accuracy_mean": 0.9942893981933594,
+      "true_accuracy_std": 0.0011281124705882933,
+      "est_accuracy_mean": 0.9994774500528971,
+      "mech_rmse": 0.005326562316681655,
+      "null_rmse": 0.004570281159057099,
+      "mc_se_same_budget": 0.005347373967850311,
+      "rmse_ratio_mc_over_mech": 1.0039071449710593
+    },
+    {
+      "noise_std": 0.03,
+      "n_trials": 16,
+      "forward_equiv": 198.52546434991012,
+      "true_accuracy_mean": 0.9729194641113281,
+      "true_accuracy_std": 0.01742538637473522,
+      "est_accuracy_mean": 0.994804268791562,
+      "mech_rmse": 0.026268780985013437,
+      "null_rmse": 0.031132331237758673,
+      "mc_se_same_budget": 0.011453596189743079,
+      "rmse_ratio_mc_over_mech": 0.43601551957349877
+    },
+    {
+      "noise_std": 0.05,
+      "n_trials": 16,
+      "forward_equiv": 198.52546434991012,
+      "true_accuracy_mean": 0.7927703857421875,
+      "true_accuracy_std": 0.1786455082849867,
+      "est_accuracy_mean": 0.7932202217124757,
+      "mech_rmse": 0.13598548206728087,
+      "null_rmse": 0.2726329863564914,
+      "mc_se_same_budget": 0.02582193477956783,
+      "rmse_ratio_mc_over_mech": 0.18988743788687706
+    },
+    {
+      "noise_std": 0.08,
+      "n_trials": 16,
+      "forward_equiv": 198.52546434991012,
+      "true_accuracy_mean": 0.4970664978027344,
+      "true_accuracy_std": 0.21164660503428886,
+      "est_accuracy_mean": 0.5614950432663872,
+      "mech_rmse": 0.133825612032848,
+      "null_rmse": 0.5444710990149891,
+      "mc_se_same_budget": 0.032149743235591215,
+      "rmse_ratio_mc_over_mech": 0.24023610090197037
+    }
+  ]
+}

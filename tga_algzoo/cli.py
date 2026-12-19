@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .circuit import benchmark_estimator, format_trace, mechanistic_estimate, trace_circuit
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
@@ -48,6 +49,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--eval-samples", type=int, default=16_384)
     p_train.add_argument("--save-intermediate", type=int, default=0)
     p_train.add_argument("--device", default="auto")
+    p_train.add_argument(
+        "--compile",
+        action="store_true",
+        help="Use torch.compile for model and batched NorMuonH updates.",
+    )
     p_train.add_argument("--run", required=True, help="Run directory name under runs/ (or path).")
 
     p_eval = sub.add_parser("eval", help="Evaluate a checkpoint (and optional weight noise).")
@@ -67,6 +73,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--device", default="auto")
     p_insp.add_argument("--json", action="store_true")
     p_insp.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
+
+    p_trace = sub.add_parser(
+        "trace",
+        help="Trace TGA circuit in QK, OV, and MLP neurons plus subspace factorization.",
+    )
+    p_trace.add_argument("checkpoint", type=str)
+    p_trace.add_argument("--n-samples", type=int, default=4096)
+    p_trace.add_argument("--seed", type=int, default=0)
+    p_trace.add_argument("--device", default="auto")
+    p_trace.add_argument("--json", action="store_true")
+    p_trace.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
+
+    p_est = sub.add_parser(
+        "estimate",
+        help="Deductively estimate accuracy/RMSE via symmetry reduction and order-stat quadrature.",
+    )
+    p_est.add_argument("checkpoint", type=str)
+    p_est.add_argument("--n-mid", type=int, default=3, help="Quadrature nodes for target order stat.")
+    p_est.add_argument("--n-hi", type=int, default=5, help="Quadrature nodes for upper gap.")
+    p_est.add_argument("--n-lo", type=int, default=5, help="Quadrature nodes for lower gap.")
+    p_est.add_argument(
+        "--no-pairs",
+        action="store_true",
+        help="Use L cyclic shifts instead of all L*(L-1) ordered target/competitor pairs.",
+    )
+    p_est.add_argument(
+        "--compare-mc",
+        action="store_true",
+        help="Compare against ground-truth evaluation and FLOP-matched Monte Carlo SE.",
+    )
+    p_est.add_argument("--ground-truth-samples", type=int, default=16_384)
+    p_est.add_argument("--noise-stds", type=float, nargs="*", default=[])
+    p_est.add_argument("--noise-trials", type=int, default=8)
+    p_est.add_argument("--seed", type=int, default=0)
+    p_est.add_argument("--device", default="auto")
+    p_est.add_argument("--json", action="store_true")
+    p_est.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     return parser
 
@@ -100,6 +143,7 @@ def main(argv: list[str] | None = None) -> None:
             eval_samples=args.eval_samples,
             save_intermediate=args.save_intermediate,
             device=args.device,
+            compile=args.compile,
         )
         run_dir = Path(args.run) if "/" in args.run else Path("runs") / args.run
         train(model_cfg, train_cfg, run_dir)
@@ -148,6 +192,98 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_report(report))
+        return
+
+    if args.command == "trace":
+        model, cfg, _ = load_checkpoint(args.checkpoint, device=args.device)
+        report = trace_circuit(
+            model,
+            cfg,
+            n_samples=args.n_samples,
+            seed=args.seed,
+        )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_trace(report))
+        return
+
+    if args.command == "estimate":
+        model, cfg, payload = load_checkpoint(args.checkpoint, device=args.device)
+        est = mechanistic_estimate(
+            model,
+            cfg,
+            n_mid=args.n_mid,
+            n_hi=args.n_hi,
+            n_lo=args.n_lo,
+            use_pairs=not args.no_pairs,
+        )
+        out_doc: dict = {
+            "checkpoint": args.checkpoint,
+            "n_params": payload.get("n_params"),
+            "estimate": est,
+        }
+        if args.compare_mc and not args.noise_stds:
+            gt = evaluate(model, cfg, n_samples=args.ground_truth_samples)
+            out_doc["ground_truth"] = gt
+            if cfg.task_type == "dist":
+                p = gt["accuracy"]
+                out_doc["mc_se_same_budget"] = (p * (1.0 - p) / est["forward_equiv"]) ** 0.5
+        if args.noise_stds:
+            out_doc["benchmark"] = benchmark_estimator(
+                model,
+                cfg,
+                noise_stds=args.noise_stds,
+                n_trials=args.noise_trials,
+                n_mid=args.n_mid,
+                n_hi=args.n_hi,
+                n_lo=args.n_lo,
+                use_pairs=not args.no_pairs,
+                ground_truth_samples=args.ground_truth_samples,
+                seed=args.seed,
+            )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(out_doc, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(out_doc, indent=2))
+        else:
+            mk = "accuracy" if cfg.task_type == "dist" else "rmse"
+            print(
+                f"Checkpoint: {args.checkpoint} (params={out_doc['n_params']}, "
+                f"task={cfg.task} L={cfg.seq_len})"
+            )
+            budget = est["forward_equiv"]
+            print(
+                f"Mechanistic estimate (budget = {budget:.1f} forward-pass FLOP equivalents; "
+                f"{est['q_points']} quad points, {est['shift_passes']} shifts): "
+                f"{mk}={est[mk]:.4f}, loss={est['loss']:.4f}"
+            )
+            if "ground_truth" in out_doc:
+                gt_v = out_doc["ground_truth"][mk]
+                err = est[mk] - gt_v
+                extra = (
+                    f", MC({budget:.0f}) SE={out_doc['mc_se_same_budget']:.4f}"
+                    if "mc_se_same_budget" in out_doc
+                    else ""
+                )
+                print(f"Ground truth (n={args.ground_truth_samples}): {mk}={gt_v:.4f} (err={err:+.4f}{extra})")
+            for row in out_doc.get("benchmark", []):
+                null_s = f", null RMSE={row['null_rmse']:.4f}" if "null_rmse" in row else ""
+                mc_s = (
+                    f", MC({row['forward_equiv']:.0f}) SE={row['mc_se_same_budget']:.4f} "
+                    f"({row['rmse_ratio_mc_over_mech']:.2f}x)"
+                    if "mc_se_same_budget" in row
+                    else ""
+                )
+                print(
+                    f"  sigma={row['noise_std']:.3f} (n={row['n_trials']}): "
+                    f"true={row[f'true_{mk}_mean']:.4f}±{row[f'true_{mk}_std']:.4f}, "
+                    f"est={row[f'est_{mk}_mean']:.4f}, Mech RMSE={row['mech_rmse']:.4f}{null_s}{mc_s}"
+                )
         return
 
 
