@@ -57,4 +57,4 @@ Preserve:
 - Runs on CPU, MPS, and CUDA (`--device auto`).
 - Run `pytest` after edits to verify task exactness, paired initialization,
   cache equivalence, TGA normalization/gating contracts, cleanliness metrics,
-  and the train/eval/inspect smoke path.
+  the `longest_cycle` graph reads, and the train/eval/inspect smoke path.

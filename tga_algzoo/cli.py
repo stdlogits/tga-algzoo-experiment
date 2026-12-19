@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .circuit import benchmark_estimator, format_trace, mechanistic_estimate, trace_circuit
+from .cycles import cycle_report, format_cycle_report
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
@@ -84,6 +85,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trace.add_argument("--device", default="auto")
     p_trace.add_argument("--json", action="store_true")
     p_trace.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
+
+    p_cyc = sub.add_parser(
+        "cycles",
+        help="Read a longest_cycle organism: lookups, attention by graph relation, feature probes.",
+    )
+    p_cyc.add_argument("checkpoint", type=str)
+    p_cyc.add_argument("--n-read", type=int, default=32_768, help="Inputs for attention reads.")
+    p_cyc.add_argument("--n-probe", type=int, default=24_000, help="Inputs for linear probes.")
+    p_cyc.add_argument(
+        "--long-min", type=int, default=4,
+        help="Cycle length from which the error read counts a cycle as long (window reach + 1).",
+    )
+    p_cyc.add_argument("--n-error", type=int, default=400_000, help="Random inputs for the error read.")
+    p_cyc.add_argument("--seed", type=int, default=0)
+    p_cyc.add_argument("--device", default="cpu")
+    p_cyc.add_argument("--json", action="store_true")
+    p_cyc.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_est = sub.add_parser(
         "estimate",
@@ -209,6 +227,26 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_trace(report))
+        return
+
+    if args.command == "cycles":
+        model, cfg, _ = load_checkpoint(args.checkpoint, device=args.device)
+        report = cycle_report(
+            model,
+            cfg,
+            n_read=args.n_read,
+            n_probe=args.n_probe,
+            long_min=args.long_min,
+            n_error=args.n_error,
+            seed=args.seed,
+        )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_cycle_report(report))
         return
 
     if args.command == "estimate":

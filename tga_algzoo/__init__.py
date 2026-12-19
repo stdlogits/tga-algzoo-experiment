@@ -6,6 +6,7 @@ from .circuit import (
     mechanistic_estimate,
     trace_circuit,
 )
+from .cycles import cycle_report, format_cycle_report, node_cycle_len
 from .inspect import format_report, inspect_model
 from .models import AlgZooRNN, ModelConfig, TGATransformer, build_model, count_parameters
 from .optim import (
@@ -39,15 +40,18 @@ __all__ = [
     "build_optimizers",
     "build_rank_quadrature",
     "count_parameters",
+    "cycle_report",
     "enumerate_discrete",
     "evaluate",
     "evaluate_weight_noise",
+    "format_cycle_report",
     "format_report",
     "format_trace",
     "get_task",
     "inspect_model",
     "load_checkpoint",
     "measure_subspace_split",
+    "node_cycle_len",
     "mechanistic_estimate",
     "sample_batch",
     "split_parameters",

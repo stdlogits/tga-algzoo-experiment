@@ -85,6 +85,15 @@ tga-algzoo trace runs/2nd10_tga_d8/checkpoint.pt
 tga-algzoo estimate runs/2nd10_tga_d8/checkpoint.pt --compare-mc --noise-stds 0.0 0.005 0.01
 ```
 
+Read a `longest_cycle` organism as a graph algorithm: per-class accuracy,
+attention mass by graph relation (successor, predecessors, cycle nodes),
+layer-0 lookup codes, feature probes, and errors by cycle structure and tail
+depth (`--long-min` sets the cycle length the model's window cannot see):
+
+```bash
+tga-algzoo cycles runs/lc5_tga_d8/checkpoint.pt --long-min 4
+```
+
 ## Layout
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
@@ -102,6 +111,9 @@ tga-algzoo estimate runs/2nd10_tga_d8/checkpoint.pt --compare-mc --noise-stds 0.
   activating inputs, and matched Q↔K channel reads).
 - `tga_algzoo/circuit.py`: `neuron-lens`-style QK/OV/MLP circuit tracing,
   subspace factorization, and deductive mechanistic accuracy/RMSE estimation.
-- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`, `estimate`).
+- `tga_algzoo/cycles.py`: graph-structured reads of `longest_cycle` organisms
+  (pointer lookups, attention by relation, probes, error structure).
+- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
+  `estimate`, `cycles`).
 - `docs/findings.md`: measured runs and mechanistic reads.
 - `tests/`: portable contract tests.

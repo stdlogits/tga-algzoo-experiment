@@ -283,3 +283,195 @@ but across the three probes, per-checkpoint errors at $\sigma \ge 0.05$ are
 positions (`L0_q` leak `0.0017`, `L0_k` leak `0.0060`, `L2_v` `1.077`).
 `scale_2nd10_d32_l4` shows higher `L0_k` leak (`0.427`); *(speculation)* its
 spare capacity lets `L0` keys carry position.
+
+## 3. `longest_cycle`: pointer lookups and a window set by depth
+
+The input $x$ is a function $f(i) = x_i$ on $n$ nodes. The target is the length
+of its longest cycle minus one. Long cycles are rare under the uniform input
+distribution: at $n = 7$ the classes `1…7` have probabilities
+`.318 .355 .201 .088 .030 .007 .001`, and at $n = 10$ a 10-cycle has
+probability $9!/10^{10} \approx 4 \times 10^{-5}$. So overall accuracy hides
+the long classes, and every table here reports them separately. All runs use the
+section 1 optimizer and schedule (`10,000` steps, `batch_size = 2048`,
+`lr = 1e-3`, `seed = data_seed = 0`) with an EOT readout token. Reads come from
+`tga-algzoo cycles` (`tga_algzoo/cycles.py`), with summaries in
+`data/summary/cycles_*.json`. Accuracy is exact over all $n^n$ inputs for
+$n \le 7$ and over `400,000` random inputs otherwise. Error-structure reads
+use another `400,000` random inputs and up to `400,000` permutations. The last
+column gives the lowest per-class accuracy among classes with at least `100`
+inputs:
+
+| Run | $n$ | Layers | `d` / heads / `mlp` | Params | Accuracy | Lowest class |
+|---|---:|---:|---|---:|---:|---|
+| `lc6_d16_l1_h2_m32` | 6 | 1 | 16 / 2 / 32 | 3,200 | 89.35% | `0.544` (5) |
+| `lc6_d8_l2_h2_m16` | 6 | 2 | 8 / 2 / 16 | 1,624 | 99.94% | `0.983` (6) |
+| `lc6_d16_l2_h2_m32` | 6 | 2 | 16 / 2 / 32 | 6,064 | 100% | — |
+| `lc6_d16_l3_h2_m0` | 6 | 3 | 16 / 2 / 0 | 4,272 | 100% | — |
+| `lc7_d16_l2_h2_m32` | 7 | 2 | 16 / 2 / 32 | 6,112 | 100% | — |
+| `lc7_d16_l3_h2_m32` | 7 | 3 | 16 / 2 / 32 | 8,976 | 100% | — |
+| `lc8_d16_l2_h2_m32` | 8 | 2 | 16 / 2 / 32 | 6,160 | 99.96% | `0.916` (8) |
+| `lc8_d32_l3_h4_m64` | 8 | 3 | 32 / 4 / 64 | 34,944 | 100.00% | — |
+| `lc10_d16_l2_h2_m32` | 10 | 2 | 16 / 2 / 32 | 6,256 | 98.29% | `0.557` (9) |
+| `lc10_d32_l2_h4_m64` | 10 | 2 | 32 / 4 / 64 | 23,776 | 99.66% | `0.970` (9) |
+| `lc10_d32_l3_h4_m64` | 10 | 3 | 32 / 4 / 64 | 35,136 | 100.00% | — |
+| `lc12_d32_l2_h4_m64` | 12 | 2 | 32 / 4 / 64 | 23,968 | 97.47% | `0.385` (10) |
+| `lc12_d32_l3_h4_m64` | 12 | 3 | 32 / 4 / 64 | 35,328 | 99.98% | `0.986` (8) |
+| `lc16_d32_l3_h4_m64` | 16 | 3 | 32 / 4 / 64 | 35,712 | 99.08% | `0.898` (7) |
+| `lc16_d64_l3_h4_m128` | 16 | 3 | 64 / 4 / 128 | 139,008 | 99.94% | `0.952` (10) |
+| `lc16_d32_l3_h2_m64` | 16 | 3 | 32 / 2 / 64 | 35,712 | 99.95% | `0.967` (11) |
+| `lc16_d64_l3_h8_m128` | 16 | 3 | 64 / 8 / 128 | 139,008 | 99.95% | `0.967` (11) |
+
+Five more runs are exact on every input (`lc5_d16_l2`, `lc6_d16_l3`,
+`lc6_d32_l2`, `lc7_d32_l3`, `lc7_d32_l4`). One 6,112-parameter model being
+exact on all 823,543 inputs at $n = 7$ rules out a lookup table.
+
+### Layer 0 builds a pointer lookup with one channel per position
+
+In every model with two or more layers, except the narrow $n = 16$ runs
+[below](#how-many-channels-the-lookup-needs), one layer-0 head becomes a
+**forward lookup**: a query of value $v$ attends to position $v$, so token
+$i$ reads the token at $f(i)$ and learns $f(f(i))$. Its mass on $f(i)$ is
+`0.970` at $n = 6$ and `1.000` at $n = 7$ (`d=16`, 2 layers), against a
+uniform `0.125–0.143`. The QK read shows how. Each key position gets its own
+channel. After gain-free `RMSNorm` a one-hot vector has entry
+$\sqrt{d_h} = 2.83$, and the matched key entries are `2.30–2.79`
+(`lc6_d16_l2`, head 1). The query for value $v$ puts a large weight on that
+position's channel (`13.5–25.0` across `lc6_d16_l2` and `lc7_d16_l2`, with
+`q_norm` gains `4.8–9.1`) and small or negative weights elsewhere. The result
+is near-hard attention built from a lookup table in channel space, not from a
+rotational code.
+
+A one-hot code needs a channel per position, so $n = 10$ with $d_h = 8$
+forces sharing. In `lc10_d16_l2` the lookup survives (mass `0.964`, win rate
+`0.90–1.00` per value): the top channels each carry two or three positions at
+`1.4–1.6` (position 4 keeps a one-hot `2.73`), and queries mark the shared
+channels they should not match with negative weights. Those weights come from
+the `SiLU` floor amplified by `RMSNorm` and the gain.
+
+Two-layer models, and most of the wider three-layer ones, also build an
+**inverse lookup**: a query at position $i$
+attends to tokens whose value is $i$, i.e. to $i$'s predecessors (mass
+`0.557 / 0.661 / 0.479` at $n = 6 / 7 / 10$). It covers most positions with win
+rate `0.9–1.0` and leaves one or two at `0`.
+
+### Depth sets the window, and the window predicts the errors
+
+A layer-0 token holds only its own value and position, so after layer 0 a node
+can know at most its predecessors, itself, $f(i)$ and $f(f(i))$. That window
+detects a cycle of length up to 3 at the node: $f(i) = i$, $f(f(i)) = i$, or
+$f(f(i))$ among $i$'s predecessors. A two-layer model reads out at layer 1 with
+no further hop, so for a longer cycle it must infer the length from how many
+cycle nodes remain once the short cycles are accounted for. That works while
+the remainder can only be one cycle. It breaks at 8 remaining nodes, which
+could be one 8-cycle or two 4-cycles.
+
+- **One layer fails:** `lc6_d16_l1` reaches `89.4%`, with per-class accuracy
+  falling from `0.95` to `0.54–0.74` on the long classes. No lookup head forms
+  (mass on $f(i)$ `0.21`).
+- **Two layers are exact through $n = 7$** at `d = 16`: `lc7_d16_l2` (6,112
+  params) is correct on all 823,543 inputs. At `d = 8` (`lc6_d8_l2`, 1,624
+  params) a few long-cycle inputs fail (`99.94%`).
+- **At $n = 8$ the two-layer errors land where the window predicts.**
+  `lc8_d16_l2` errs on `0.04%` of random inputs. Split by the long-cycle
+  nodes $r$ (on cycles of length $\ge 4$), the error rate is `0.000–0.003`
+  for $r \le 7$ and `0.078` (one long cycle) / `0.194` (two) at $r = 8$. Over
+  all 40,320 permutations, 763 of the 770 errors fall on the two cycle types
+  the window cannot tell apart: two 4-cycles (`26.7%` wrong) and one 8-cycle
+  (`8.5%`). The model confuses them only with each other: on two 4-cycles it
+  answers 4 (`74%`) or 8 (`26%`), and on an 8-cycle 8 (`92%`) or 4 (`8%`).
+  Their combined error (`12%`) is below the `20%` of always answering 8, so
+  something beyond the window helps on some labelings.
+- **Deep tails also break the count.** Telling a tail node from a long-cycle
+  node is a window computation too. With one long cycle, the error grows with
+  the deepest tail: `0.0001 / 0.0005 / 0.0075 / 0.088` at depth `1–4`
+  ($n = 8$), and `0.013 / 0.036 / 0.089 / 0.26 / 0.37` at depth `1–5`
+  ($n = 10$).
+- **The ablations agree.** Mean-ablating the inverse head in `lc7_d16_l2` zeroes
+  classes `4–7` (`0.00`) and keeps fixed points (`0.98`). Ablating readout
+  head `L1H1` leaves classes `1–3` exact and zeroes `4–7`: one readout head
+  reports the remainder-inferred long cycle.
+- **Three layers compose pointers.** Layer-1 heads attend to $f(f(i))$
+  (`0.50–0.62`), reading a token that already holds $f^3(i)$ and $f^4(i)$.
+  The three-layer `lc7_d16_l3` leaves its second layer-0 head unused
+  (ablation-free) and has no inverse head. `lc8_d32_l3` keeps one and needs
+  it (ablation drops it to `64%`). Both are exact on every permutation of their
+  $n$, including the 4+4 vs. 8 cases.
+- **Attention alone suffices at $n = 6$.** `lc6_d16_l3_m0` has no MLP and is
+  exact; its readout head `L2H0` puts `0.913` of its mass on cycle nodes and
+  `0.848` on longest-cycle nodes (uniform `0.395 / 0.336`).
+
+### Three layers and the frontier at $n = 10$–$16$
+
+- **Three layers are exact through $n = 10$.** `lc10_d32_l3` makes one error
+  in 400,000 random inputs and errs on `0.02%` of 400,000 random permutations,
+  never on 5+5 or a 10-cycle. Its window reaches $f^4(i)$ through a layer-1 head on
+  $f(f(i))$ (`0.63`), plus predecessors from layer 0 (`0.65`), so it can
+  detect a 5-cycle at the node ($f^4(i)$ among the predecessors).
+- **Two layers degrade along the same lines at $n = 10$–$12$.** `lc10_d32_l2`
+  has error `0.005–0.023` with one long cycle and `0.24 / 0.84` with two
+  (8 / 9 long-cycle nodes). Its 6+4 permutations get 10 (`52%`), the
+  remainder read as one cycle, and 5+4+1 gets 9 in `23%` of cases. With one
+  long cycle, its error rises with tail depth (`0.014 / 0.086 / 0.15 / 0.41` at
+  depth `3–6`).
+- **At $n \ge 12$ the three-layer errors sit on long cycles and on
+  permutations.** Random-input error is `0.02%` (`lc12_d32_l3`) and `0.06%`
+  (`lc16_d64_l3`). It is `≤ 0.0002` with no long cycle or few long-cycle
+  nodes, and `0.005–0.030` once 7–11 nodes sit on one long cycle (8–11 at $n = 16$).
+  Permutations are about 1 in 19,000 inputs at $n = 12$, so they lie almost outside
+  training. There `lc12_d32_l3` errs on `17%` of them and `lc16_d64_l3` on
+  `52%`. At $n = 12$ every 9+3 permutation is answered 8 and every 12-cycle
+  11, both one short, while 6+6 is always answered 6, correctly, so this
+  model's window reaches 6-cycles (it has two predecessor heads). The window
+  resolves 9+3 (the 3-cycle is local and the remainder is one 9-cycle), so
+  this failure is not ambiguity. At $n = 16$ the answers fall short by 1–3
+  (13+3 is answered 10 in `89–99%` of cases). The 12- and 16-cycle classes are
+  nearly absent from training (about 90 of 20 million inputs at $n = 12$).
+  *(Synthesis)* The count of long-cycle nodes is calibrated on inputs with
+  tails, and it slips when there are none.
+
+### How many channels the lookup needs
+
+The one-channel-per-position code suggests a head needs $d_h \ge n$. It does
+not, but at small width the head size decides whether the lookup forms:
+
+- **$d_h = 8$ suffices at $n = 10$–$12$.** The layer-0 lookup forms in every
+  such model (mean per-value win rate `0.87–1.00`), with positions sharing
+  channels as described above.
+- **At $n = 16$ and `d = 32`, no layer-0 lookup forms with $d_h = 8$**, in
+  3 of 3 seeds (best head's mean win rate `0.07–0.23`, mass on $f(i)$
+  `≤ 0.10`). These models take predecessors at layer 0 instead (two heads at
+  `0.57–0.60` in seed 0). Seed 0 forms a softer forward lookup at layer 1
+  (`0.60`). Accuracy is `97.85–99.58%`, with the long classes down to
+  `0.85–0.90`.
+- **The same width with $d_h = 16$ forms it in 2 of 3 seeds** (mass `1.00`),
+  for `99.93–99.95%`. The seed without it reaches `99.81%`, still above all
+  three $d_h = 8$ runs.
+- **At `d = 64`, $d_h = 8$ forms it** (mass `1.00`, one seed, `99.95%`).
+
+*(Speculation)* Eight nonnegative channels can hold 16 positions, as `d = 64`
+shows. At `d = 32` the residual holds 16 values and 16 positions in 32
+dimensions, and an 8-channel projection may not find a sparse enough code in
+it, where a 16-channel one can.
+
+Linear probes agree that the readout computes the target directly. At
+`lc6_d16_l2`'s readout the longest cycle is linear-exact (`1.000`), while the
+number of cycle nodes (`0.522`, majority `0.284`) and of fixed points
+(`0.676`, majority `0.397`) are only partly readable. After layer 0, input
+positions carry local graph features (fixed point `0.969`, $f(f(i)) = i$
+`0.902`, own cycle length `0.853` against a majority of `0.540`).
+
+*(Synthesis)* For two layers the limit is graph distance. A window of radius
+about 2 solves `longest_cycle` exactly when every long cycle can be recovered
+from a count, and fails on the inputs where that count is ambiguous; width
+changes how cleanly the count is learned (`lc10_d16_l2` vs. `lc10_d32_l2`), not
+where it breaks. Pointer composition widens the window with each added layer.
+The three-layer runs never reach their own ambiguity in the tested range
+(5+5 and 6+6 are answered correctly). Their errors come first from how the
+count was learned, on long cycles and tail-free inputs that training rarely
+shows.
+
+*(Speculation)* The one-channel-per-position code fits TGA's key path. After
+`SiLU` and gain-free `RMSNorm`, keys are nearly nonnegative with a fixed norm,
+so a sharp match is easiest as one-hot keys with a large query gain. A rotational
+code would need signed keys. The repository has no standard-attention baseline,
+so whether ordinary attention would also choose one-hot codes here is untested.

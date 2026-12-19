@@ -1,0 +1,614 @@
+{
+  "model_config": {
+    "task": "longest_cycle",
+    "seq_len": 6,
+    "arch": "tga",
+    "d_model": 16,
+    "n_layers": 3,
+    "n_heads": 2,
+    "n_kv_heads": 2,
+    "mlp_dim": 0,
+    "causal": false,
+    "pos_embed": true,
+    "eot_token": true,
+    "input_range": 6,
+    "eps": 1e-06
+  },
+  "n_params": 4272,
+  "exact": true,
+  "n_eval": 46656,
+  "eval": {
+    "accuracy": 1.0,
+    "per_longest_cycle": {
+      "1": {
+        "accuracy": 1.0,
+        "count": 16807
+      },
+      "2": {
+        "accuracy": 1.0,
+        "count": 17025
+      },
+      "3": {
+        "accuracy": 1.0,
+        "count": 8600
+      },
+      "4": {
+        "accuracy": 1.0,
+        "count": 3240
+      },
+      "5": {
+        "accuracy": 1.0,
+        "count": 864
+      },
+      "6": {
+        "accuracy": 1.0,
+        "count": 120
+      }
+    }
+  },
+  "attention": {
+    "uniform": {
+      "self": 0.14285714285714285,
+      "succ f(i)": 0.14285714285714285,
+      "f(f(i))": 0.14285714285714285,
+      "pred (x_j=i)": 0.14285714285714285,
+      "cycle node": 0.39494105747767855,
+      "EOT": 0.14285714285714285
+    },
+    "readout_uniform_cycle": 0.3949410319328308,
+    "readout_uniform_longest": 0.3361380696296692,
+    "heads": [
+      {
+        "layer": 0,
+        "head": 0,
+        "mass": {
+          "self": 0.14243216812610626,
+          "succ f(i)": 0.14840693771839142,
+          "f(f(i))": 0.1477748602628708,
+          "pred (x_j=i)": 0.15933844447135925,
+          "cycle node": 0.4037987291812897,
+          "EOT": 0.12918926775455475
+        },
+        "readout_cycle": 0.43417122960090637,
+        "readout_longest": 0.37060609459877014
+      },
+      {
+        "layer": 0,
+        "head": 1,
+        "mass": {
+          "self": 0.16852356493473053,
+          "succ f(i)": 0.981781005859375,
+          "f(f(i))": 0.3048875629901886,
+          "pred (x_j=i)": 0.3031042814254761,
+          "cycle node": 0.749702513217926,
+          "EOT": 0.0028532641008496284
+        },
+        "readout_cycle": 0.42956456542015076,
+        "readout_longest": 0.3653247058391571
+      },
+      {
+        "layer": 1,
+        "head": 0,
+        "mass": {
+          "self": 0.23603570461273193,
+          "succ f(i)": 0.5875377058982849,
+          "f(f(i))": 0.6183379888534546,
+          "pred (x_j=i)": 0.2675033509731293,
+          "cycle node": 0.8042862415313721,
+          "EOT": 0.009867747314274311
+        },
+        "readout_cycle": 0.49252864718437195,
+        "readout_longest": 0.43499109148979187
+      },
+      {
+        "layer": 1,
+        "head": 1,
+        "mass": {
+          "self": 0.23680563271045685,
+          "succ f(i)": 0.5129497051239014,
+          "f(f(i))": 0.5534250140190125,
+          "pred (x_j=i)": 0.2454376220703125,
+          "cycle node": 0.7467008233070374,
+          "EOT": 0.014039265923202038
+        },
+        "readout_cycle": 0.58277827501297,
+        "readout_longest": 0.5188217759132385
+      },
+      {
+        "layer": 2,
+        "head": 0,
+        "mass": {
+          "self": 0.08561643958091736,
+          "succ f(i)": 0.22808922827243805,
+          "f(f(i))": 0.27311211824417114,
+          "pred (x_j=i)": 0.15937650203704834,
+          "cycle node": 0.7005820870399475,
+          "EOT": 0.06489850580692291
+        },
+        "readout_cycle": 0.9125646352767944,
+        "readout_longest": 0.8478864431381226
+      },
+      {
+        "layer": 2,
+        "head": 1,
+        "mass": {
+          "self": 0.11949057132005692,
+          "succ f(i)": 0.17611850798130035,
+          "f(f(i))": 0.1795475333929062,
+          "pred (x_j=i)": 0.16754640638828278,
+          "cycle node": 0.49236464500427246,
+          "EOT": 0.11587312072515488
+        },
+        "readout_cycle": 0.65220046043396,
+        "readout_longest": 0.6444900035858154
+      }
+    ]
+  },
+  "lookups": [
+    {
+      "head": 0,
+      "forward_win_by_value": [
+        0.28,
+        0.19,
+        0.06,
+        0.11,
+        0.17,
+        0.39
+      ],
+      "inverse_win_by_position": [
+        0.11,
+        0.39,
+        0.61,
+        0.17,
+        0.11,
+        0.61
+      ],
+      "top_forward_channels": [
+        {
+          "channel": 7,
+          "q_norm": 0.52,
+          "forward_strength": -0.02,
+          "q_by_value": [
+            -0.05,
+            0.01,
+            0.15,
+            0.66,
+            -0.02,
+            -0.1
+          ],
+          "k_by_position": [
+            0.19,
+            -0.03,
+            0.14,
+            0.05,
+            0.07,
+            1.87
+          ]
+        },
+        {
+          "channel": 6,
+          "q_norm": -0.1,
+          "forward_strength": 0.01,
+          "q_by_value": [
+            -0.08,
+            -0.08,
+            -0.04,
+            0.01,
+            0.01,
+            -0.23
+          ],
+          "k_by_position": [
+            -0.06,
+            -0.01,
+            2.49,
+            -0.12,
+            1.03,
+            -0.19
+          ]
+        },
+        {
+          "channel": 2,
+          "q_norm": 0.86,
+          "forward_strength": 0.01,
+          "q_by_value": [
+            0.09,
+            0.02,
+            -0.15,
+            -0.19,
+            0.08,
+            -0.28
+          ],
+          "k_by_position": [
+            2.13,
+            1.43,
+            -0.14,
+            1.08,
+            -0.38,
+            0.6
+          ]
+        }
+      ]
+    },
+    {
+      "head": 1,
+      "forward_win_by_value": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "inverse_win_by_position": [
+        0.25,
+        0.28,
+        0.17,
+        0.19,
+        0.17,
+        0.06
+      ],
+      "top_forward_channels": [
+        {
+          "channel": 4,
+          "q_norm": 2.79,
+          "forward_strength": 1.2,
+          "q_by_value": [
+            7.82,
+            -0.16,
+            -0.89,
+            -0.65,
+            -0.93,
+            -0.37
+          ],
+          "k_by_position": [
+            2.77,
+            -0.12,
+            -0.14,
+            -0.14,
+            -0.15,
+            -0.13
+          ]
+        },
+        {
+          "channel": 7,
+          "q_norm": 2.91,
+          "forward_strength": 1.04,
+          "q_by_value": [
+            -0.33,
+            7.18,
+            -0.36,
+            -0.25,
+            -1.04,
+            -0.54
+          ],
+          "k_by_position": [
+            -0.17,
+            2.79,
+            -0.18,
+            0.31,
+            -0.19,
+            0.47
+          ]
+        },
+        {
+          "channel": 0,
+          "q_norm": 2.24,
+          "forward_strength": 0.87,
+          "q_by_value": [
+            -0.3,
+            -0.06,
+            -0.61,
+            -0.53,
+            6.0,
+            -0.35
+          ],
+          "k_by_position": [
+            -0.08,
+            0.06,
+            0.22,
+            -0.13,
+            2.79,
+            -0.06
+          ]
+        }
+      ]
+    }
+  ],
+  "probes": {
+    "majority_node": {
+      "in-degree": 0.3998333333333333,
+      "fixed pt": 0.8336041666666667,
+      "f(f(i))=i": 0.6944375,
+      "on cycle": 0.5397083333333333,
+      "cycle len": 0.5397083333333333,
+      "dist to cycle": 0.46029166666666665
+    },
+    "majority_graph": {
+      "image size": 0.508625,
+      "#cycle nodes": 0.284375,
+      "#fixed pts": 0.396875,
+      "longest cycle": 0.365375
+    },
+    "layers": [
+      {
+        "stream": "embed",
+        "node": {
+          "in-degree": 0.39666667580604553,
+          "fixed pt": 0.8327777981758118,
+          "f(f(i))=i": 0.6884722113609314,
+          "on cycle": 0.5313888788223267,
+          "cycle len": 0.5313888788223267,
+          "dist to cycle": 0.46861112117767334
+        },
+        "graph": {
+          "image size": 0.5012500286102295,
+          "#cycle nodes": 0.28083333373069763,
+          "#fixed pts": 0.38083332777023315,
+          "longest cycle": 0.35208332538604736
+        }
+      },
+      {
+        "stream": "L0",
+        "node": {
+          "in-degree": 0.4234027862548828,
+          "fixed pt": 0.9740277528762817,
+          "f(f(i))=i": 0.8239583373069763,
+          "on cycle": 0.6802083253860474,
+          "cycle len": 0.6753472089767456,
+          "dist to cycle": 0.4915277659893036
+        },
+        "graph": {
+          "image size": 0.5012500286102295,
+          "#cycle nodes": 0.2762500047683716,
+          "#fixed pts": 0.44083333015441895,
+          "longest cycle": 0.42791667580604553
+        }
+      },
+      {
+        "stream": "L1",
+        "node": {
+          "in-degree": 0.5047916769981384,
+          "fixed pt": 0.9952083230018616,
+          "f(f(i))=i": 0.9447916746139526,
+          "on cycle": 0.8503472208976746,
+          "cycle len": 0.8329861164093018,
+          "dist to cycle": 0.6365277767181396
+        },
+        "graph": {
+          "image size": 0.6162499785423279,
+          "#cycle nodes": 0.33916667103767395,
+          "#fixed pts": 0.4399999976158142,
+          "longest cycle": 0.4883333444595337
+        }
+      },
+      {
+        "stream": "L2",
+        "node": {
+          "in-degree": 0.5028471946716309,
+          "fixed pt": 0.992222249507904,
+          "f(f(i))=i": 0.9495139122009277,
+          "on cycle": 0.8484722375869751,
+          "cycle len": 0.8542361259460449,
+          "dist to cycle": 0.6693750023841858
+        },
+        "graph": {
+          "image size": 0.5933333039283752,
+          "#cycle nodes": 0.5445833206176758,
+          "#fixed pts": 0.6779166460037231,
+          "longest cycle": 1.0
+        }
+      }
+    ]
+  },
+  "errors": {
+    "long_min": 5,
+    "n_samples": 400000,
+    "error": 0.0,
+    "by_long_structure": [
+      {
+        "long_cycles": 0,
+        "long_nodes": 0,
+        "count": 391564,
+        "error": 0.0
+      },
+      {
+        "long_cycles": 1,
+        "long_nodes": 5,
+        "count": 7436,
+        "error": 0.0
+      },
+      {
+        "long_cycles": 1,
+        "long_nodes": 6,
+        "count": 1000,
+        "error": 0.0
+      }
+    ],
+    "by_tail_depth": {
+      "no_long": [
+        {
+          "depth": 0,
+          "count": 3883,
+          "error": 0.0
+        },
+        {
+          "depth": 1,
+          "count": 105985,
+          "error": 0.0
+        },
+        {
+          "depth": 2,
+          "count": 150714,
+          "error": 0.0
+        },
+        {
+          "depth": 3,
+          "count": 90667,
+          "error": 0.0
+        },
+        {
+          "depth": 4,
+          "count": 34153,
+          "error": 0.0
+        },
+        {
+          "depth": 5,
+          "count": 6162,
+          "error": 0.0
+        }
+      ],
+      "one_long": [
+        {
+          "depth": 0,
+          "count": 2246,
+          "error": 0.0
+        },
+        {
+          "depth": 1,
+          "count": 6190,
+          "error": 0.0
+        }
+      ]
+    },
+    "permutations": {
+      "count": 720,
+      "error": 0.0,
+      "by_cycle_type": [
+        {
+          "cycle_type": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "count": 1,
+          "error": 0.0,
+          "answers": {
+            "1": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            2,
+            1,
+            1,
+            1,
+            1
+          ],
+          "count": 15,
+          "error": 0.0,
+          "answers": {
+            "2": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            3,
+            1,
+            1,
+            1
+          ],
+          "count": 40,
+          "error": 0.0,
+          "answers": {
+            "3": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            2,
+            2,
+            1,
+            1
+          ],
+          "count": 45,
+          "error": 0.0,
+          "answers": {
+            "2": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            4,
+            1,
+            1
+          ],
+          "count": 90,
+          "error": 0.0,
+          "answers": {
+            "4": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            3,
+            2,
+            1
+          ],
+          "count": 120,
+          "error": 0.0,
+          "answers": {
+            "3": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            5,
+            1
+          ],
+          "count": 144,
+          "error": 0.0,
+          "answers": {
+            "5": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            2,
+            2,
+            2
+          ],
+          "count": 15,
+          "error": 0.0,
+          "answers": {
+            "2": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            4,
+            2
+          ],
+          "count": 90,
+          "error": 0.0,
+          "answers": {
+            "4": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            3,
+            3
+          ],
+          "count": 40,
+          "error": 0.0,
+          "answers": {
+            "3": 1.0
+          }
+        },
+        {
+          "cycle_type": [
+            6
+          ],
+          "count": 120,
+          "error": 0.0,
+          "answers": {
+            "6": 1.0
+          }
+        }
+      ]
+    }
+  }
+}
