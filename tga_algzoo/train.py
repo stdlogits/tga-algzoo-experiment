@@ -13,6 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .models import ModelConfig, build_model, count_parameters
+from .optim import DEFAULT_LR, WSDSchedule, apply_schedule, build_optimizers
 from .tasks import (
     can_enumerate_discrete,
     enumerate_discrete,
@@ -26,10 +27,9 @@ from .tasks import (
 class TrainConfig:
     steps: int = 10_000
     batch_size: int = 1024
-    lr: float = 3e-3
-    weight_decay: float = 1e-3
-    warmup_frac: float = 0.05
-    min_lr_mult: float = 0.01
+    lr: float = DEFAULT_LR
+    warmup_frac: float = 0.02
+    cooldown_frac: float = 0.25
     seed: int = 0
     data_seed: int = 0
     eval_every: int = 500
@@ -54,15 +54,6 @@ def resolve_device(device: str = "auto") -> torch.device:
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
-
-
-def lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_mult: float) -> float:
-    if warmup_steps > 0 and step < warmup_steps:
-        return (step + 1) / warmup_steps
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    progress = min(max(progress, 0.0), 1.0)
-    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return min_mult + (1.0 - min_mult) * cosine
 
 
 def compute_loss_and_metric(
@@ -271,10 +262,12 @@ def train(
     }
     (run_path / "config.json").write_text(json.dumps(config_doc, indent=2) + "\n")
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=train_cfg.lr, weight_decay=train_cfg.weight_decay
+    optimizers = build_optimizers(model, lr=train_cfg.lr)
+    schedule = WSDSchedule(
+        total_steps=train_cfg.steps,
+        warmup_frac=train_cfg.warmup_frac,
+        cooldown_frac=train_cfg.cooldown_frac,
     )
-    warmup_steps = int(round(train_cfg.steps * train_cfg.warmup_frac))
 
     save_steps: set[int] = set()
     if train_cfg.save_intermediate > 0 and train_cfg.steps > 1:
@@ -289,17 +282,15 @@ def train(
     if verbose:
         print(
             f"Training {model_cfg.arch} ({model_cfg.attn_mode}, mlp={model_cfg.mlp_dim}) "
-            f"on {model_cfg.task} L={model_cfg.seq_len} | params={n_params} | device={dev}"
+            f"on {model_cfg.task} L={model_cfg.seq_len} | params={n_params} | "
+            f"opt=NorMuonH+NAdam (base_lr={train_cfg.lr:g}, WSD 1-sqrt) | device={dev}"
         )
 
     last_eval: dict = {}
     with metrics_file.open("w") as f_log:
         for step in range(1, train_cfg.steps + 1):
             model.train()
-            mult = lr_multiplier(step - 1, train_cfg.steps, warmup_steps, train_cfg.min_lr_mult)
-            cur_lr = train_cfg.lr * mult
-            for group in optimizer.param_groups:
-                group["lr"] = cur_lr
+            rates = apply_schedule(optimizers, schedule, step)
 
             gen = step_generator(train_cfg.data_seed, step - 1)
             x, targets = sample_batch(
@@ -313,9 +304,11 @@ def train(
             out = model(x)
             loss, batch_metric = compute_loss_and_metric(out, targets, model_cfg.task_type)
 
-            optimizer.zero_grad(set_to_none=True)
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
             loss.backward()
-            optimizer.step()
+            for opt in optimizers:
+                opt.step()
 
             is_eval = (
                 step == 1
@@ -334,8 +327,10 @@ def train(
                 elapsed = time.perf_counter() - start_time
                 record = {
                     "step": step,
+                    "phase": schedule.phase(step),
                     "elapsed_s": round(elapsed, 3),
-                    "lr": cur_lr,
+                    "lr_nadam": rates["nadam"],
+                    "lr_normuonh": rates["normuonh"],
                     "train_loss": loss.item(),
                     f"train_{metric_name}": batch_metric,
                     "eval_loss": ev["loss"],
@@ -347,7 +342,7 @@ def train(
                 if verbose:
                     tag = "exact" if ev["exact"] else f"mc{ev['n_eval']}"
                     print(
-                        f"step {step:>6d}/{train_cfg.steps} | "
+                        f"step {step:>6d}/{train_cfg.steps} ({schedule.phase(step):<8s}) | "
                         f"train_loss={loss.item():.4f} | "
                         f"eval_loss({tag})={ev['loss']:.4f} | "
                         f"eval_{metric_name}={ev[metric_name]:.4f} | "

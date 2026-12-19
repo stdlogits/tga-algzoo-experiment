@@ -34,7 +34,7 @@ def test_train_eval_inspect_smoke_discrete(tmp_path):
     train_cfg = TrainConfig(
         steps=15,
         batch_size=64,
-        lr=1e-2,
+        lr=1e-3,
         eval_every=10,
         seed=0,
         data_seed=0,
@@ -77,7 +77,7 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
         train_cfg = TrainConfig(
             steps=10,
             batch_size=64,
-            lr=1e-2,
+            lr=1e-3,
             eval_every=10,
             eval_samples=256,
             device="cpu",

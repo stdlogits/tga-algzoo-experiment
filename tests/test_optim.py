@@ -1,0 +1,168 @@
+import math
+
+import torch
+
+from tga_algzoo.models import ModelConfig, build_model
+from tga_algzoo.optim import (
+    CONTROL_LR_SCALE,
+    DEFAULT_LR,
+    FREE_CONTROL_GROUP,
+    NORMUONH_LR_RATIO,
+    NAdam,
+    NorMuonH,
+    WSDSchedule,
+    apply_schedule,
+    build_optimizers,
+    split_parameters,
+)
+from tga_algzoo.tasks import sample_batch, step_generator
+
+
+def test_parameter_partitioning_complete_and_disjoint():
+    cfg = ModelConfig(
+        task="longest_cycle",
+        seq_len=5,
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=16,
+        attn_mode="tga",
+        eot_token=True,
+    )
+    model = build_model(cfg, seed=0)
+    groups = split_parameters(model)
+
+    by_id = {}
+    for gname, params in groups.items():
+        for p in params:
+            assert id(p) not in by_id, f"Parameter assigned twice: {gname} and {by_id[id(p)]}"
+            by_id[id(p)] = gname
+
+    named = dict(model.named_parameters())
+    assert len(by_id) == len(named)
+    for name, p in named.items():
+        assigned = by_id[id(p)]
+        if name.endswith(".attn.gate_proj.weight"):
+            assert assigned == FREE_CONTROL_GROUP
+        elif name == "unembed.weight":
+            assert assigned == "nadam"
+        elif name in ("embed.weight", "pos_embed.weight", "eot_embed") or name.endswith(
+            (".pre_attn_norm.weight", ".pre_mlp_norm.weight", "final_norm.weight", ".attn.q_norm")
+        ):
+            assert assigned == "nadam_gain"
+        else:
+            assert assigned == "normuonh", f"Unexpected group {assigned} for {name}"
+
+
+def test_hyperball_preserves_radius_while_control_moves():
+    cfg = ModelConfig(
+        task="longest_cycle",
+        seq_len=4,
+        d_model=8,
+        n_layers=1,
+        n_heads=2,
+        mlp_dim=16,
+        attn_mode="tga",
+    )
+    model = build_model(cfg, seed=1)
+    groups = split_parameters(model)
+    init_hb_radii = [p.detach().norm().item() for p in groups["normuonh"]]
+    init_ctrl_radii = [p.detach().norm().item() for p in groups[FREE_CONTROL_GROUP]]
+
+    optimizers = build_optimizers(model, lr=1e-3)
+    for step in range(5):
+        x, y = sample_batch("longest_cycle", 4, 64, generator=step_generator(0, step))
+        loss = torch.nn.functional.cross_entropy(model(x), y)
+        for opt in optimizers:
+            opt.zero_grad(set_to_none=True)
+        loss.backward()
+        for opt in optimizers:
+            opt.step()
+
+    for p, r0 in zip(groups["normuonh"], init_hb_radii):
+        assert math.isclose(p.detach().norm().item(), r0, rel_tol=1e-5, abs_tol=1e-6)
+
+    # Free-norm control gate matrix should be allowed to change Frobenius norm.
+    moved = any(
+        not math.isclose(p.detach().norm().item(), r0, rel_tol=1e-4)
+        for p, r0 in zip(groups[FREE_CONTROL_GROUP], init_ctrl_radii)
+    )
+    assert moved
+
+
+def test_zero_lr_preserves_weights_byte_for_byte():
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=4,
+        d_model=8,
+        n_layers=1,
+        n_heads=2,
+        mlp_dim=8,
+        attn_mode="tga",
+    )
+    model = build_model(cfg, seed=3)
+    before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    optimizers = build_optimizers(model, lr=DEFAULT_LR)
+    schedule = WSDSchedule(total_steps=10, warmup_frac=0.1, cooldown_frac=0.2)
+    rates = apply_schedule(optimizers, schedule, step=10)
+    assert all(r == 0.0 for r in rates.values())
+
+    x, y = sample_batch("2nd_argmax", 4, 32, generator=step_generator(0, 0))
+    loss = torch.nn.functional.cross_entropy(model(x), y)
+    loss.backward()
+    for opt in optimizers:
+        opt.step()
+
+    for k, v in model.state_dict().items():
+        assert torch.equal(v, before[k]), f"Zero-LR step modified {k}"
+
+
+def test_nadam_constant_momentum_matches_formula():
+    p = torch.nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float32))
+    lr, mu, beta2, eps = 0.01, 0.95, 0.95, 1e-8
+    opt = NAdam([p], lr=lr, momentum=mu, beta2=beta2, eps=eps)
+
+    g1 = torch.tensor([0.5, -0.25], dtype=torch.float32)
+    p.grad = g1.clone()
+    opt.step()
+
+    m1 = (1 - mu) * g1
+    v1 = (1 - beta2) * (g1**2)
+    denom1 = torch.sqrt(v1 / (1 - beta2)) + eps
+    expected1 = torch.tensor([1.0, -2.0]) - lr * (
+        (1 - mu) * g1 / (1 - mu) + mu * m1 / (1 - mu**2)
+    ) / denom1
+    assert torch.allclose(p.detach(), expected1, atol=1e-6)
+
+
+def test_wsd_schedule_phases_and_one_minus_sqrt():
+    sched = WSDSchedule(total_steps=100, warmup_frac=0.02, cooldown_frac=0.25)
+    assert sched.warmup_steps == 2
+    assert sched.cooldown_steps == 25
+    assert sched.stable_end == 75
+
+    assert sched.phase(1) == "warmup"
+    assert math.isclose(sched.multiplier(1), 0.5)
+    assert math.isclose(sched.multiplier(2), 1.0)
+    assert sched.phase(3) == "stable"
+    assert math.isclose(sched.multiplier(75), 1.0)
+    assert sched.phase(76) == "cooldown"
+    assert math.isclose(sched.multiplier(76), 1.0 - math.sqrt(1 / 25))
+    assert math.isclose(sched.multiplier(100), 0.0)
+
+
+def test_optimizer_rate_ratios():
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=8, n_layers=1, n_heads=2, mlp_dim=8)
+    model = build_model(cfg, seed=0)
+    optimizers = build_optimizers(model, lr=DEFAULT_LR)
+    by_name = {
+        g["rate_name"]: g["stable_lr"]
+        for opt in optimizers
+        for g in opt.param_groups
+    }
+    assert math.isclose(by_name["nadam"], DEFAULT_LR)
+    assert math.isclose(by_name["normuonh"], DEFAULT_LR * NORMUONH_LR_RATIO)
+    assert math.isclose(by_name["nadam_gain"], DEFAULT_LR * NORMUONH_LR_RATIO)
+    assert math.isclose(by_name[FREE_CONTROL_GROUP], DEFAULT_LR * NORMUONH_LR_RATIO * CONTROL_LR_SCALE)
+    assert isinstance(optimizers[0], NorMuonH)
+    assert isinstance(optimizers[1], NAdam)

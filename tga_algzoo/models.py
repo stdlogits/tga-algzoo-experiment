@@ -10,6 +10,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .optim import (
+    BASE_NORMAL_INIT_STD,
+    CONTROL_LR_SCALE,
+    is_control_matrix,
+    is_hyperball_group,
+    matrix_rate_name,
+)
 from .tasks import InputType, TaskType, get_task
 
 ArchType = Literal["transformer", "rnn"]
@@ -327,15 +334,37 @@ class TGATransformer(nn.Module):
             self.pos_embed = None
 
         if cfg.eot_token:
-            self.eot_embed = nn.Parameter(
-                torch.randn(1, 1, cfg.d_model) * (1.0 / math.sqrt(cfg.d_model))
-            )
+            self.eot_embed = nn.Parameter(torch.empty(1, 1, cfg.d_model))
         else:
             self.eot_embed = None
 
         self.blocks = nn.ModuleList([TGABlock(cfg) for _ in range(cfg.n_layers)])
         self.final_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
         self.unembed = nn.Linear(cfg.d_model, cfg.output_size, bias=False)
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Initialize weights to match pretrain-experiment's NorMuonH/NAdam scaling.
+
+        - Hyperball matrices: Normal(0, 1 / sqrt(fan_in))
+        - Free-norm output gates: Normal(0, CONTROL_LR_SCALE / sqrt(fan_in))
+        - Embeddings (embed, pos_embed, eot_embed, val_embed): Normal(0, 1)
+        - Untied readout (unembed): Normal(0, 0.02)
+        - Norm/query gains: ones
+        """
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                rate = matrix_rate_name(name, p)
+                if rate is not None and is_hyperball_group(rate):
+                    nn.init.normal_(p, mean=0.0, std=1.0 / math.sqrt(p.shape[1]))
+                elif is_control_matrix(name):
+                    nn.init.normal_(p, mean=0.0, std=CONTROL_LR_SCALE / math.sqrt(p.shape[1]))
+                elif name == "unembed.weight":
+                    nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
+                elif name in ("embed.weight", "pos_embed.weight", "eot_embed", "val_embed.weight"):
+                    nn.init.normal_(p, mean=0.0, std=1.0)
+                elif name.endswith((".pre_attn_norm.weight", ".pre_mlp_norm.weight", "final_norm.weight", ".attn.q_norm")):
+                    nn.init.ones_(p)
 
     def _embed_inputs(self, x: torch.Tensor) -> torch.Tensor:
         if self.embed is not None:

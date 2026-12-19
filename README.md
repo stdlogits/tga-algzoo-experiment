@@ -31,6 +31,14 @@ pre-RMSNorm transformer matching `pretrain-experiment`'s canonical TGA block:
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
   position (with optional `--eot-token` to separate readout from the final
   input slot).
+- **Optimizer & schedule (`tga_algzoo/optim.py`):** Matches
+  `pretrain-experiment`'s stack — **NorMuonH** (Nesterov momentum `0.95`,
+  5-step quintic Newton–Schulz, longer-axis second moment `0.95`, 3 power
+  iterations, Hyperball sphere retraction on hidden projections and free norm on
+  output gates) + constant-momentum **NAdam** (`0.95`/`0.95`, no warming ramp;
+  `20 × lr` on O(1) embeddings/norms/query gains, `lr` on the `0.02`-scale
+  unembedding), zero weight decay, under a **WSD** schedule (2% linear warmup,
+  stable hold, 25% `1 − √u` cooldown to zero).
 
 ## Quickstart
 
@@ -77,7 +85,11 @@ tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
   enumeration for small discrete tasks.
 - `tga_algzoo/models.py`: `TGATransformer` (`tga`, `ga`, `vanilla`) with
-  `forward_with_cache` and reference `AlgZooRNN`.
+  `forward_with_cache`, `pretrain-experiment` scaling init, and reference
+  `AlgZooRNN`.
+- `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),
+  constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u`
+  cooldown).
 - `tga_algzoo/train.py`: training loop, paired seeding, checkpointing, and
   evaluation.
 - `tga_algzoo/inspect.py`: unit cleanliness diagnostics (kurtosis vs. orthogonal

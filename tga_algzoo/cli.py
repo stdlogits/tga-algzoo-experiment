@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
+from .optim import DEFAULT_LR
 from .tasks import TASK_REGISTRY
 from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
 
@@ -34,10 +35,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--eot-token", action="store_true")
     p_train.add_argument("--steps", type=int, default=10_000)
     p_train.add_argument("--batch-size", type=int, default=1024)
-    p_train.add_argument("--lr", type=float, default=3e-3)
-    p_train.add_argument("--weight-decay", type=float, default=1e-3)
-    p_train.add_argument("--warmup-frac", type=float, default=0.05)
-    p_train.add_argument("--min-lr-mult", type=float, default=0.01)
+    p_train.add_argument(
+        "--lr",
+        type=float,
+        default=DEFAULT_LR,
+        help="Base NAdam rate; NorMuonH and O(1) gains run at 20 * lr.",
+    )
+    p_train.add_argument("--warmup-frac", type=float, default=0.02)
+    p_train.add_argument("--cooldown-frac", type=float, default=0.25)
     p_train.add_argument("--seed", type=int, default=0)
     p_train.add_argument("--data-seed", type=int, default=0)
     p_train.add_argument("--eval-every", type=int, default=500)
@@ -89,9 +94,8 @@ def main(argv: list[str] | None = None) -> None:
             steps=args.steps,
             batch_size=args.batch_size,
             lr=args.lr,
-            weight_decay=args.weight_decay,
             warmup_frac=args.warmup_frac,
-            min_lr_mult=args.min_lr_mult,
+            cooldown_frac=args.cooldown_frac,
             seed=args.seed,
             data_seed=args.data_seed,
             eval_every=args.eval_every,

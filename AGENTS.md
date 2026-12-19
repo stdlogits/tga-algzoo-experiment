@@ -19,6 +19,13 @@ Preserve:
   `RMSNorm` on keys, linear `V`, and a post-attention sigmoid output gate
   `sigmoid(W_gate x)` applied before `W_o`. All linear projections are
   bias-free.
+- **Optimizer & schedule parity:** matches `pretrain-experiment` — `NorMuonH`
+  (Hyperball sphere on hidden 2D projections, free-norm control on output gates
+  and RNN recurrence, Nesterov `0.95`, 5-step quintic Newton–Schulz,
+  longer-axis second moment `0.95`, 3-step spectral power iteration) +
+  constant-momentum `NAdam` (`0.95`/`0.95`, `20 × lr` on O(1) embeddings and
+  gains, `lr` on `0.02`-scale readout), zero weight decay, and a WSD schedule
+  with `1 − √u` cooldown to zero.
 - **Paired initialization:** `attn_mode="tga"` and `attn_mode="ga"` share the
   exact parameter set, names, shapes, and initialization order for a given
   `--seed`, and online batches are keyed deterministically by `--data-seed` and
