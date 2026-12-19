@@ -1,0 +1,23 @@
+# Raw experiment artifacts stay local; compact results in data/summary/ are tracked.
+data/**
+!data/.gitkeep
+!data/summary/
+!data/summary/**
+logs/
+runs/
+tmp/
+
+# Python and local tooling.
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.env
+.DS_Store
+.idea/
+.vscode/
+.claude/
