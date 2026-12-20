@@ -4,7 +4,7 @@ ARC's AlgZoo (`alignment-research-center/alg-zoo`, MIT-0) holds 116 tiny models:
 `2nd_argmax`, `argmedian` and `median`, and two-layer attention-only transformers for
 `longest_cycle`, each the best of 5 seeds over a grid of hidden size x sequence length. A twin
 here is a two-layer TGA model on the same task and sequence length whose parameter count is
-the closest available to the ARC model's (in log ratio), with an EOT readout token. Cells whose
+the closest available to the ARC model's (in log ratio), reading out at its last token. Cells whose
 ARC model is smaller than any TGA model that can attend get the smallest one, and the ratio says
 so. Each twin is trained from 5 seeds with the section 1 recipe; the best seed on a fixed
 evaluation set is the published one.
@@ -218,7 +218,7 @@ def depth_of(rep: dict) -> dict:
         ok = lambda d: d is not None and d["rmse_vs_network"] <= tol
         p = rep["pointer"]
         steps = [(5, "closed form", rep.get("closed_form", {}).get("soft")), (4, "ridge", rep.get("ridge", {}).get("soft")),
-                 (3, "soft pointer", p["soft_pointer_readout_query"]), (2, "token states", p["state_readout"]),
+                 (3, "soft pointer", p["soft_pointer"]), (2, "token states", rep["state_readout"]),
                  (1, "position-free layer 0", rep["position_free_l0"])]
         for level, name, d in steps:
             if ok(d):
@@ -226,7 +226,7 @@ def depth_of(rep: dict) -> dict:
         return {"level": 0, "depth": "network only", "fidelity": None}
     ok = lambda d: d is not None and d["agree"] >= AGREE_MIN
     steps = [(5, "closed form", rep.get("closed_form")), (4, "ridge", rep.get("ridge")), (3, "pointer program", rep["pointer"]),
-             (1, "position-free layer 0", rep["position_free_l0"])]
+             (2, "token states", rep["state_readout"]), (1, "position-free layer 0", rep["position_free_l0"])]
     for level, name, d in steps:
         if ok(d):
             return {"level": level, "depth": name, "fidelity": d["agree"], "fidelity_kind": "agree"}
@@ -345,12 +345,12 @@ def _program_text(cell: str, rep: dict) -> tuple[str, str | None]:
         net = f"network RMSE {rep['network_rmse']:.4f}" if scalar else f"network accuracy {rep['network_acc']:.4f}"
         fmt = (lambda s: f"RMSE vs network {s['rmse_vs_network']:.4f}") if scalar else (lambda s: f"agreement {s['agree']:.4f}")
         lines += ["", f"Checked on {rep['n_eval']:,} random inputs; {net}.", "", "The ladder:", "",
-                  f"1. Layer 0 averaged over positions: {fmt(rep['position_free_l0'])}",
-                  "2. Context numbers kept per layer-0 head: " + ", ".join(str(c["numbers_kept"]) for c in rep["context"]),
-                  f"3. Pointer head {rep['pointer']['head']}, top-{k} of its score over token states: {fmt(rep['pointer'])}"]
-        if scalar:
-            lines += [f"   - readout rebuilt from token states: {fmt(rep['pointer']['state_readout'])}",
-                      f"   - soft pointer, y = sum_i softmax(score)_i x_i: {fmt(rep['pointer']['soft_pointer_readout_query'])}"]
+                  f"1. Layer 0 position-free for the value tokens (the readout token keeps its own position): {fmt(rep['position_free_l0'])}",
+                  f"2. Readout rebuilt from token states (x, pos, c), with "
+                  + ", ".join(str(c["numbers_kept"]) for c in rep["context"]) + f" context number(s) per layer-0 head: {fmt(rep['state_readout'])}",
+                  (f"3. Soft pointer, y = sum_i softmax(score)_i x_i, pointer head {rep['pointer']['head']} with the readout's query: "
+                   f"{fmt(rep['pointer']['soft_pointer'])}") if scalar else
+                  f"3. Pointer head {rep['pointer']['head']}, top-{k} of its score with the readout's query: {fmt(rep['pointer'])}"]
         ans = "the token with the smallest |z|" if k == 1 else f"the {k} tokens with the smallest |z|"
         if rep.get("ridge", {}).get("form") == "units":
             r, prm = rep["ridge"], rep["ridge"]["params"]

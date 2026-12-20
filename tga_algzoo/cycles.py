@@ -6,8 +6,8 @@ longest cycle minus one. These reads ask how a TGA organism follows that graph:
 - exact accuracy per target class (long cycles are rare, so overall accuracy
   hides them);
 - attention mass by graph relation (self, successor f(i), f(f(i)), predecessors,
-  cycle nodes, EOT) per layer and head, and the readout query's mass on cycle and
-  longest-cycle nodes;
+  cycle nodes) per layer and head, and the readout query's mass on cycle and
+  longest-cycle nodes (the readout is node n-1's query in the last layer);
 - layer-0 lookup coverage: for each head, how often the QK score ranks the key at
   position v first for a query of value v (forward lookup, i -> f(i)), and the
   key whose value is i first for a query at position i (inverse lookup,
@@ -388,7 +388,8 @@ def _height_groups(cl: torch.Tensor, h: torch.Tensor, long_min: int) -> dict[str
 
 @torch.no_grad()
 def readout_by_height(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, *, long_min: int) -> dict:
-    """Mean last-layer EOT attention weight per node, by node height group, and on the EOT itself."""
+    """Mean last-layer readout attention weight per node, by node height group (the readout node, n-1,
+    counts in its own group)."""
     n = T = cfg.seq_len
     dev = next(model.parameters()).device
     cl = node_cycle_len(x)
@@ -403,7 +404,6 @@ def readout_by_height(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, 
             {
                 "head": hh,
                 "per_node": {g: (a[m].mean().item() if m.any() else None) for g, m in groups.items()},
-                "eot_self": A[:, hh, T - 1, T - 1].mean().item(),
             }
         )
     return {"layer": last, "uniform": 1.0 / T, "heads": heads}
@@ -422,7 +422,7 @@ def _ridge_r2(feats: torch.Tensor, target: torch.Tensor, lam: float = 1e-3) -> f
 
 @torch.no_grad()
 def readout_count_probes(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, *, long_min: int) -> dict:
-    """Held-out ridge R^2 of candidate counts from the EOT stream, on inputs with one long cycle."""
+    """Held-out ridge R^2 of candidate counts from the readout stream (node n-1), on inputs with one long cycle."""
     n = T = cfg.seq_len
     dev = next(model.parameters()).device
     cl = node_cycle_len(x)
@@ -692,12 +692,9 @@ def _format_counting(c: dict) -> list[str]:
     rb = c["readout_by_height"]
     groups = list(rb["heads"][0]["per_node"])
     lines = ["", f"Readout attention per node by height (layer {rb['layer']}, uniform {rb['uniform']:.3f}):"]
-    lines.append("  " + f"{'':6s}" + "".join(f"{g:>12s}" for g in groups) + f"{'EOT self':>10s}")
+    lines.append("  " + f"{'':6s}" + "".join(f"{g:>12s}" for g in groups))
     for hd in rb["heads"]:
-        lines.append(
-            "  " + f"H{hd['head']:<5d}" + "".join(f"{fmt(hd['per_node'][g]):>12s}" for g in groups)
-            + f"{hd['eot_self']:10.3f}"
-        )
+        lines.append("  " + f"H{hd['head']:<5d}" + "".join(f"{fmt(hd['per_node'][g]):>12s}" for g in groups))
     pr = c["readout_count_probes"]
     keys = list(pr["count_std"])
     lines.append("")

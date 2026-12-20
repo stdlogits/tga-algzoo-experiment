@@ -33,7 +33,9 @@ def _plt():
 
 
 def _summary(run: str) -> dict:
-    return json.loads(Path(f"data/summary/decompile_{run}.json").read_text())
+    """A run's decompile summary: data/summary/zoo/ for twin seeds, data/summary/decompile_<run>.json otherwise."""
+    p = Path(f"data/summary/zoo/{run}.json")
+    return json.loads((p if p.exists() else Path(f"data/summary/decompile_{run}.json")).read_text())
 
 
 def _load(run: str):
@@ -51,11 +53,11 @@ def fig_ladder(out: Path) -> None:
     r = _summary("2nd10_tga_d4_m8")
     steps = [
         ("network", "2-layer TGA, 464 parameters", f"accuracy {r['network_acc']:.2%}"),
-        ("1. layer 0 is position-free", "each token's q, k, v and gate averaged over positions",
+        ("1. layer 0 is position-free", "value tokens' q, k, v and gate averaged over positions; the readout keeps its own",
          f"agrees {r['position_free_l0']['agree']:.2%}"),
         ("2. one context number per token", "layer 0 writes along one direction per value: state (x, pos, c)",
-         f"top direction ≥ {r['context'][0]['top1_share_min']:.1%} of the write"),
-        ("3. a pointer with a constant query", "answer = argmax of the readout score over states",
+         f"agrees {r['state_readout']['agree']:.2%}"),
+        ("3. a pointer", "answer = argmax of one readout head's score over the states",
          f"agrees {r['pointer']['agree']:.2%}"),
         ("4. a ridge", f"z = c − ({r['ridge']['alpha']:.2f} x {'−' if r['ridge']['beta'] < 0 else '+'} {abs(r['ridge']['beta']):.2f});  answer = argmin |z|",
          f"agrees {r['ridge']['agree']:.2%}  (accuracy {r['ridge']['acc']:.2%})"),
@@ -104,7 +106,7 @@ def fig_d4(out: Path) -> None:
     X, C = torch.meshgrid(gx, gc, indexing="ij")
     xs, cs = X.reshape(-1), C.reshape(-1, 1)
     b = torch.bucketize(xs, D.edges)
-    S = torch.stack([D.scores(D.resid(xs, cs, b, pos=torch.full_like(b, p)))[:, 0] for p in range(n)]).mean(0).view(161, 161)
+    S = torch.stack([D.scores(D.resid(xs, cs, b, pos=torch.full_like(b, p)))[:, 0] for p in range(n - 1)]).mean(0).view(161, 161)
     rank = _ranks(x)
     im = ax[0].contourf(gx, gc, S.T, levels=30, cmap=div, norm=TwoSlopeNorm(0, -12, 20), alpha=0.55)
     sel = rank >= 3
@@ -152,7 +154,7 @@ def fig_d4(out: Path) -> None:
     tgt = o2[:, 1]
     ref = model(x2).argmax(-1)
     c2, b2 = D.contexts(x2)
-    s_avg = torch.stack([D.scores(D.resid(x2, c2, b2, pos=torch.full_like(b2, p)))[..., 0] for p in range(n)]).mean(0)
+    s_avg = torch.stack([D.scores(D.resid(x2, c2, b2, pos=torch.full_like(b2, p)))[..., 0] for p in range(n - 1)]).mean(0)
     pc = {k: torch.tensor(v) for k, v in reps[seeds[0]]["closed_form"]["params"].items()}
     zc = torch.cat([closed_form_z(xb, pc) for xb in x2.split(50_000)])
     xs2 = x2.gather(1, o2)
@@ -193,7 +195,7 @@ def fig_median(out: Path) -> None:
         ax[0].plot(np.arange(n) - (n - 1) / 2, by_rank, marker="o", ms=5, lw=2, color=col, label=f"n = {n}")
         D = Decompiler(model, cfg, n_fit=60_000)
         c, b = D.contexts(x[:5000])
-        sp = soft_pointer(x[:5000], D.scores(D.resid(x[:5000], c, b), D.query(x[:5000], c, b))[..., head])
+        sp = soft_pointer(x[:5000], D.scores(D.stack(x[:5000], c, b), D.query(x[:5000], c, b))[..., head])
         ax[1].scatter(y[:5000, 0], sp, s=3, lw=0, alpha=0.5 if n % 2 == 0 else 0.9, color=col, label=f"n = {n}")
     ax[0].set_xlabel("rank of the token, centred on the median")
     ax[0].set_ylabel("readout attention (pointer head)")

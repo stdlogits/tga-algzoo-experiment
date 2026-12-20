@@ -19,7 +19,9 @@ Preserve:
   canonical TGA (`pretrain-experiment` condition `S`) — FP32 `SiLU` before
   `HeadRMSNorm_q` on queries, FP32 `SiLU` before gain-free `RMSNorm` on keys,
   linear `V`, and a post-attention sigmoid output gate `sigmoid(W_gate x)`
-  applied before `W_o`. `HybridTransformer` (`--arch hybrid`) uses
+  applied before `W_o`. There is no EOT token: every model reads out at its last input
+  token, as ARC's AlgZoo models do, so that token is both a value and the readout.
+  `HybridTransformer` (`--arch hybrid`) uses
   `pretrain-experiment`'s plain Gated DeltaNet with negative eigenvalues
   (`beta = 2 sigmoid(b(x))`, width-4 causal depthwise conv, per-head
   L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers

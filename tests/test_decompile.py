@@ -35,6 +35,20 @@ def test_position_free_l0_is_exact_when_positions_agree():
         assert torch.allclose(D.l0_writes(x).sum(2), write, atol=1e-5)
 
 
+def test_position_free_l0_keeps_the_readout_position():
+    # value positions 0..n-2 agree and the readout's differs: position-free layer 0 is still exact
+    model, cfg = _tiny(2)
+    with torch.no_grad():
+        model.pos_embed.weight[: cfg.seq_len - 1] = model.pos_embed.weight[0].clone()
+    x = torch.randn(64, cfg.seq_len, generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        logits, _ = model.forward_with_cache(x)
+        assert torch.allclose(run_position_free_l0(model, cfg, x), logits, atol=1e-5)
+        D = Decompiler(model, cfg, n_fit=2_000, n_bins=20)
+        c, b = D.contexts(x)
+        assert torch.allclose(D.stack(x, c, b)[:, -1], model.forward_with_cache(x)[1].layers[0].resid_out[:, -1], atol=1e-4)
+
+
 def test_closed_form_reduces_to_mean_gap():
     # uniform weights and psi(d) = d (self term 0): z_i = (sum_{j != i} (x_j - x_i)) / n = mean(x) - x_i
     p = {k: torch.tensor(v) for k, v in dict(kappa=0.0, mu=0.0, sig=1.0, A=0.0, tau=1.0, B=1.0, C=0.0, ls=0.0, ps=0.0).items()}
@@ -57,8 +71,9 @@ def test_binned_r2_of_a_function_of_an_integer_key():
 def test_decompile_report_and_format(heads):
     model, cfg = _tiny(heads)
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10)
-    for key in ("position_free_l0", "pointer"):
+    for key in ("position_free_l0", "state_readout", "pointer"):
         assert 0.0 <= rep[key]["agree"] <= 1.0
+    assert 0.0 <= rep["pointer"]["mean_query"]["agree"] <= 1.0
     assert len(rep["context"]) == heads
     one = sum(h["numbers_kept"] for h in rep["context"]) == 1
     assert "ridge" in rep and (rep["ridge"].get("form") == "units") != one and ("closed_form" in rep) == one
@@ -73,7 +88,8 @@ def test_median_decompile_report(n):
     model = build_model(cfg, seed=0).eval()
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10, units=False)
     assert rep["k"] == (2 if n % 2 == 0 else 1)
-    for key in ("state_readout", "soft_pointer", "soft_pointer_readout_query"):
+    assert rep["state_readout"]["rmse_vs_network"] >= 0.0
+    for key in ("soft_pointer", "soft_pointer_mean_query"):
         assert rep["pointer"][key]["rmse_vs_network"] >= 0.0
     if "ridge" in rep:
         assert rep["ridge"]["soft"]["lambda"] > 0.0
@@ -156,7 +172,8 @@ def test_exported_program_matches_closed_form():
     p = {"kappa": 2.2, "mu": 0.67, "sig": 0.83, "A": 1.17, "tau": 0.34, "B": 0.70, "C": -0.59, "ls": -0.51, "ps": 10.5}
     ctx = {"name": "program"}
     rep = {"task": "2nd_argmax", "seq_len": 6, "k": 1, "depth": "closed form", "n_eval": 1, "network_acc": 1.0,
-           "position_free_l0": {"agree": 1.0}, "context": [{"numbers_kept": 1}], "pointer": {"head": 0, "agree": 1.0},
+           "position_free_l0": {"agree": 1.0}, "state_readout": {"agree": 1.0}, "context": [{"numbers_kept": 1}],
+           "pointer": {"head": 0, "agree": 1.0},
            "ridge": {"alpha": 1.9, "beta": -1.6, "agree": 1.0}, "closed_form": {"params": p, "agree": 1.0, "r2_vs_network_z": 1.0}}
     _, py = _program_text("cell", rep)
     exec(py, ctx)

@@ -17,8 +17,8 @@ type. For n <= 6 all n^n inputs are enumerated, and every agreement below is exa
 4. Symbolic states: each node's layer-0 residual is replaced by its mean over all inputs that share
    a tuple of one-hop graph features, such as (i, f(i), f(f(i)), in-degree). The agreement says how
    much of the network's answer those features carry. Only one-hop features are used: a class mean
-   keyed by a global feature such as cycle length would carry the answer into the patch. An EOT
-   token keeps its real residual.
+   keyed by a global feature such as cycle length would carry the answer into the patch. The
+   readout is node n-1, and its state is patched like any other node's.
 5. Layer 1 reads a bag of node states. Short cycles are counted by local cycle class. For long
    cycles the readout MLP is tested against stand-ins: a linear and a quadratic read of its input,
    and a linear read plus named quantities, the local class counts and three pair tests
@@ -337,6 +337,7 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
         "attention_entropy": (-(A * A.clamp_min(1e-12).log()).sum(-1) / math.log(T)).mean(0).tolist(),
         "uniform_attention_agree_by_head": uni,
         "uniform_attention_agree": agree(Rd.answer(A=torch.full_like(A, 1.0 / T))),
+        "mean_query_agree": agree(Rd.answer(q=Rd.q.mean(0, keepdim=True).expand_as(Rd.q), g=Rd.g.mean(0, keepdim=True).expand_as(Rd.g))),
         "cycle_class_bag": {"agree": bag.float().mean().item(), "agree_short": bag[~long].float().mean().item(),
                             "agree_long": bag[long].float().mean().item() if long.any() else None},
         "long_share": long.float().mean().item(),
@@ -395,8 +396,7 @@ def format_decompile_graph_report(rep: dict) -> str:
         L.append("    attention entropy / log T by head: " + " ".join(f"{e:.3f}" for e in rd["attention_entropy"])
                  + "; uniform attention agrees " + " ".join(f"{a:.4f}" for a in rd["uniform_attention_agree_by_head"])
                  + f" (one head at a time), {rd['uniform_attention_agree']:.4f} (all)")
-        if "eot_state_mean_agree" in rd:
-            L.append(f"    readout token's own layer-0 state -> its mean: agree {rd['eot_state_mean_agree']:.4f}")
+        L.append(f"    readout query and gate -> their means over inputs: agree {rd['mean_query_agree']:.4f}")
         cb = rd["cycle_class_bag"]
         lo = "-" if cb["agree_long"] is None else f"{cb['agree_long']:.4f}"
         L.append(f"    nodes' layer-1 keys and values -> means by local cycle class (none/1/2/3): agree {cb['agree']:.4f}"

@@ -1,7 +1,7 @@
 """Unit-level circuit graphs for TGA models.
 
 Nodes are TGA's privileged units: per-channel QK score terms, gated OV units and SwiGLU MLP
-units, with the embeddings (token value or identity, position, EOT) as sources and the answer as
+units, with the embeddings (token value or identity, and position) as sources and the answer as
 the sink. Every unit reads a linear function of an RMS-normed residual, and the residual is a sum
 of upstream writes, so each read can be patched one writer at a time.
 
@@ -16,8 +16,8 @@ over the value positions), every other read is left alone, and the score is how 
 falls. Edges are causal and need
 not sum to anything; writes that cancel each other show up as strong edges.
 
-Only the readout token feeds the answer, so in the last layer only the readout's query, gate and
-MLP reads matter.
+Only the readout token (the last) feeds the answer, so in the last layer only the readout's query,
+gate and MLP reads matter.
 """
 
 from __future__ import annotations
@@ -310,12 +310,11 @@ def circuit_report(model: TGATransformer, cfg: ModelConfig, *, n_samples: int = 
 
 @torch.no_grad()
 def readout_report(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, tok: torch.Tensor, n_tok: int) -> dict:
-    """How the readout selects, and what layer 0's attention to the readout token does.
+    """How the readout selects, and what a token's layer-0 attention to itself does.
 
-    pointer: the readout's attention on the answer's token and how often its most-attended value
-    token is the answer (discrete answers that name a position). eot: layer 0's attention from
-    value tokens to the readout (EOT) token by token group, and the share of answers that change
-    when that attention is blocked; self: the same for a token's attention to itself."""
+    pointer: the readout's attention on the answer's token and how often its most-attended token is
+    the answer (discrete answers that name a position). self: the share of answers that change when
+    layer 0 may not attend from a token to itself."""
     run = unit_forward(model, x)
     n, T = cfg.seq_len, cfg.seq_len
     scalar = cfg.task_type == "scalar"

@@ -37,7 +37,8 @@ pre-RMSNorm blocks:
 - **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
   bias-free ReLU RNN for continuous-input tasks.
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
-  position.
+  input token, as in ARC's AlgZoo models. There is no separate readout (EOT)
+  token: the last token is both a value and the readout.
 - **Optimizer & schedule (`tga_algzoo/optim.py`):** Matches
   `pretrain-experiment`'s stack — **NorMuonH** (Nesterov momentum `0.95`,
   5-step quintic Newton–Schulz, longer-axis second moment `0.95`, 3 power
@@ -108,11 +109,13 @@ tga-algzoo cycles runs/lc5_tga_d8/checkpoint.pt --long-min 4
 
 Decompile a two-layer organism into a short program, checking each step against
 the network's own answers. For pointer tasks (`argmax`, `2nd_argmax`,
-`argmedian`, `median`): layer 0 averaged over positions, each token's state
-reduced to its value, position and one or two context numbers per layer-0 head,
-the readout rebuilt from those states, and (with one context number) a ridge rule
-and a nine-number closed form; `median` reads out a soft pointer, the mean value
-under the pointer head's softmax. It also reads how much of each QK, OV and MLP
+`argmedian`, `median`): layer 0 made position-free for every token but the
+readout (the last token keeps its own position), each token's state reduced to
+its value, position and one or two context numbers per layer-0 head, the readout
+rebuilt from those states, a pointer program under the readout's own query, and a
+ridge rule (a line, or a few units for several context numbers) and a nine-number
+closed form; `median` reads out a soft pointer, the mean value under the pointer
+head's softmax. It also reads how much of each QK, OV and MLP
 unit is a function of the token's value, its state, or the position the pointer
 selects. For `longest_cycle` (n ≤ 6, every input checked): layer-0 attention by
 graph relation, per-node context numbers named by graph features, and per-node
