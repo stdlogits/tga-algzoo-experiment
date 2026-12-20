@@ -1186,3 +1186,77 @@ more. Bag readouts reduce to tests on pairs of tokens, named for `longest_cycle`
 and not yet for even-$n$ median. A readout query that moves with the input,
 as in `argmedian`, fits neither: there each token's number depends on the
 rest of the input.
+
+## 8. The AlgZoo twin grid
+
+Every cell of ARC's AlgZoo grid has a TGA twin: a two-layer, one-head model
+with a readout token, on the same task and sequence length, with the
+parameter count closest to ARC's model. That gives 116 cells over 78
+distinct configs, trained from 5 seeds each (`10,000` steps × `2,048`
+sequences) and decompiled seed by seed. All 390 seeds are published with
+their decompiles and programs at
+[stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
+
+![Twins beside ARC's models: twin minus ARC, in accuracy points or log RMSE
+ratio, per cell of each task's hidden size × n grid](figures/zoo_vs_arc.png)
+
+![How far each twin decompiles: the best seed's depth per cell, with every
+seed's depth as small squares](figures/zoo_depth.png)
+
+| Task | Cells | Twin ≥ ARC | of them param-matched (≤ 1.25×) | Best seed at depth ≥ 4 | Some seed at depth ≥ 4 |
+|---|---:|---:|---:|---:|---:|
+| `2nd_argmax` | 56 | 32 | 15 of 29 | 18 | 20 |
+| `argmedian` | 20 | 13 | 8 of 12 | 1 | 4 |
+| `median` | 20 | 10 | 4 of 12 | 5 | 8 |
+| `longest_cycle` | 20 | 16 | 12 of 16 | 0 (max 3) | 0 (max 3) |
+
+"Twin ≥ ARC" compares the best seed with ARC's number at the precision ARC's
+charts show.
+
+- **Against ARC, size decides who wins.** At matched size the twins trail
+  most around 70–130 parameters, where a twin has $d = 2$. At `2nd_argmax`
+  h8 n4 the twin is at `50.0%`
+  where ARC's RNN is at `98.7%`, with 100 parameters to 104. `argmedian` at
+  hidden size 8 trails by up to `20` points. Above that the twins catch up
+  and pass. At `argmedian` h16 n11 the twin reaches `91.3%` against `46.0%`.
+  On `median`, ARC's RNNs are exact to the precision shown from hidden size 8
+  up at $n \le 5$, and the twins are not (RMSE `0.002`–`0.008`).
+  *(Speculation)* Two dimensions may leave too little room to compare all $n$ values, while an RNN can carry a
+  running comparison across the sequence. Training length is the other
+  suspect: the twins see `20.5M` sequences against ARC's $2^{30}$. Whether
+  more steps close the gap is untested.
+- **Decompilation follows accuracy.** No `2nd_argmax` seed below `95%`
+  accuracy passes any step (0 of 70). Of the 70 seeds above it, 54 reach
+  depth 4 or 5. In `argmedian`, 3 of 50 seeds below `95%` pass even
+  position-free layer 0. An inaccurate network does not run the pointer
+  algorithm the ladder looks for, so the ladder finds nothing.
+- **Some exact networks skip the pointer.** At $n = 2$–$3$, eight
+  `2nd_argmax` and `argmedian` seeds at `99.9`–`100%` reach no step, with
+  pointer agreement `0.13`–`0.50`. They answer without the single pointer
+  readout the ladder assumes.
+- **Most accurate `argmedian` seeds at $n = 5$–$11$ stop at depth 0–1**
+  (15 of 20). In 13 of the 15 the one head keeps two context numbers, and the
+  unit ridge reaches only `0.27`–`0.96`. This is section 7's moving query at
+  the scale of the grid.
+- **At $n = 3$, `2nd_argmax` and `argmedian` are the same task.** The second
+  largest of three values is their median. Inputs depend only on the data
+  seed and step, so twins with the same config and seed train identically
+  in both tasks. Where cells of the two tasks map to the same config, they
+  match number for number.
+- **`median`:** the smallest twins ($d = 2$) reach a closed form at
+  $n = 2$–$3$. Larger twins at $n = 3$–$5$ reach the soft pointer. At
+  $n = 10$ no seed gets past token states (5 of 15 reach them), which is
+  section 5's even-$n$ gap.
+  At $n = 2$, where the median is the mean, the larger twins reach no step.
+- **`longest_cycle`:** the twins have one head and $d = 2$–$5$, and most
+  have no MLP. Every seed's agreement with the local rule is within `0.02`
+  of its own accuracy: the twins run the local rule, some of them
+  imperfectly. Six cells' best seeds reach the one-hop state.
+  `zoo_longest_cycle_n5_d5_h1_m10` is exact, beyond the local rule's `98.3%`,
+  so its 10-unit MLP builds 5-cycles. There the pair-test stand-in from
+  section 7 keeps `0.989` of short answers and `0.837` of long ones.
+
+*(Synthesis)* The twins make the earlier sections' pattern concrete. Depth
+comes from accuracy and from the readout's shape. A twin that solves its task
+with one pointer and one context number decompiles to a formula. One whose
+query moves, or that solves a tiny task some other way, stops early.

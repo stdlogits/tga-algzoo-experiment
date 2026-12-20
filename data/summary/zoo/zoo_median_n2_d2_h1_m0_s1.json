@@ -1,0 +1,93 @@
+{
+  "task": "median",
+  "seq_len": 2,
+  "n_eval": 100000,
+  "k": 2,
+  "network_rmse": 0.00741008622571826,
+  "position_free_l0": {
+    "rmse": 1.0109765529632568,
+    "rmse_vs_network": 1.010919451713562,
+    "agree": 1.0
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 1,
+      "top1_share_min": 0.9999331831932068,
+      "top1_share_median": 0.9999995827674866,
+      "top2_share_min": 1.0
+    }
+  ],
+  "readout_query_spread": [
+    0.013904229737818241
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      1.0
+    ],
+    "rmse": 0.0,
+    "rmse_vs_network": 0.00741008622571826,
+    "agree": 1.0,
+    "agree_with_network_pointer": 1.0,
+    "state_readout": {
+      "rmse": 1.0109796524047852,
+      "rmse_vs_network": 1.0109226703643799
+    },
+    "soft_pointer": {
+      "rmse": 0.567283034324646,
+      "rmse_vs_network": 0.5674583911895752
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.48709315061569214,
+      "rmse_vs_network": 0.487285315990448
+    }
+  },
+  "ridge": {
+    "alpha": 4.734831637875914e-09,
+    "beta": -0.9384532570838928,
+    "z_by_rank_mean": [
+      0.24602121114730835,
+      0.2560102939605713
+    ],
+    "z_by_rank_sd": [
+      0.058508772403001785,
+      0.06972052156925201
+    ],
+    "rmse": 0.0,
+    "rmse_vs_network": 0.00741008622571826,
+    "agree": 1.0,
+    "soft": {
+      "lambda": 0.10000000149011612,
+      "rmse": 0.0008655769051983953,
+      "rmse_vs_network": 0.007479511667042971
+    }
+  },
+  "closed_form": {
+    "params": {
+      "kappa": 3.5390512943267822,
+      "mu": 0.10569099336862564,
+      "sig": 4.614743232727051,
+      "A": -0.01547937747091055,
+      "tau": 1.1926908493041992,
+      "B": 0.014112915843725204,
+      "C": 0.14259587228298187,
+      "ls": -0.8128554821014404,
+      "ps": 7.03875732421875
+    },
+    "r2_vs_network_z": -0.059746503829956055,
+    "rmse": 0.0,
+    "rmse_vs_network": 0.00741008622571826,
+    "agree": 1.0,
+    "soft": {
+      "lambda": 0.10000000149011612,
+      "rmse": 0.0007589927990920842,
+      "rmse_vs_network": 0.0074653541669249535
+    }
+  },
+  "level": 5,
+  "depth": "closed form",
+  "fidelity": 0.0074653541669249535,
+  "fidelity_kind": "rmse_vs_network",
+  "run": "zoo_median_n2_d2_h1_m0_s1"
+}

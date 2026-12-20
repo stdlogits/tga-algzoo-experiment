@@ -1,0 +1,65 @@
+{
+  "task": "2nd_argmax",
+  "seq_len": 5,
+  "n_eval": 100000,
+  "k": 1,
+  "network_acc": 0.9811699986457825,
+  "position_free_l0": {
+    "acc": 0.7860199809074402,
+    "agree": 0.7894999980926514
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9400495290756226,
+      "top1_share_median": 0.9888820648193359,
+      "top2_share_min": 0.9955053329467773
+    }
+  ],
+  "readout_query_spread": [
+    0.06472928076982498
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.3882000148296356
+    ],
+    "acc": 0.20496000349521637,
+    "agree": 0.20559999346733093,
+    "agree_with_network_pointer": 0.7184699773788452
+  },
+  "ridge": {
+    "form": "units",
+    "units": 0,
+    "held_out_agree_by_units": {
+      "0": 0.9803333282470703,
+      "1": 0.9789999723434448,
+      "2": 0.980400025844574,
+      "3": 0.9797999858856201
+    },
+    "inputs": [
+      "c0",
+      "c1",
+      "x"
+    ],
+    "params": {
+      "lin": [
+        1.862748146057129,
+        0.16146372258663177,
+        -2.8007476329803467
+      ],
+      "beta": 1.5954256057739258,
+      "W": [],
+      "b": [],
+      "a": []
+    },
+    "acc": 0.9927999973297119,
+    "agree": 0.9804099798202515
+  },
+  "level": 4,
+  "depth": "ridge",
+  "fidelity": 0.9804099798202515,
+  "fidelity_kind": "agree",
+  "run": "zoo_2nd_argmax_n5_d5_h1_m0_s0"
+}

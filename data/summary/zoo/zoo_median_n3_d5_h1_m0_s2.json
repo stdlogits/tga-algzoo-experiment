@@ -1,0 +1,85 @@
+{
+  "task": "median",
+  "seq_len": 3,
+  "n_eval": 100000,
+  "k": 1,
+  "network_rmse": 0.0024613570421934128,
+  "position_free_l0": {
+    "rmse": 0.00813282560557127,
+    "rmse_vs_network": 0.007779882289469242,
+    "agree": 0.990909993648529
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.7505401372909546,
+      "top1_share_median": 0.9968993067741394,
+      "top2_share_min": 0.9975684285163879
+    }
+  ],
+  "readout_query_spread": [
+    0.059613171964883804
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.9973800182342529
+    ],
+    "rmse": 0.00838085450232029,
+    "rmse_vs_network": 0.008580452762544155,
+    "agree": 0.979200005531311,
+    "agree_with_network_pointer": 0.9798200130462646,
+    "state_readout": {
+      "rmse": 0.008174772374331951,
+      "rmse_vs_network": 0.007824953645467758
+    },
+    "soft_pointer": {
+      "rmse": 0.00809283833950758,
+      "rmse_vs_network": 0.007947909645736217
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.004441316705197096,
+      "rmse_vs_network": 0.004675917327404022
+    }
+  },
+  "ridge": {
+    "form": "units",
+    "units": 0,
+    "held_out_agree_by_units": {
+      "0": 0.9940000176429749,
+      "1": 0.9957333207130432,
+      "2": 0.9941999912261963,
+      "3": 0.996066689491272
+    },
+    "inputs": [
+      "c0",
+      "c1",
+      "x"
+    ],
+    "params": {
+      "lin": [
+        3.21362566947937,
+        0.7991236448287964,
+        -2.366471767425537
+      ],
+      "beta": -0.5702526569366455,
+      "W": [],
+      "b": [],
+      "a": []
+    },
+    "rmse": 0.021833669394254684,
+    "rmse_vs_network": 0.02194141037762165,
+    "agree": 0.9932299852371216,
+    "soft": {
+      "lambda": 14.125375747680664,
+      "rmse": 0.02003416419029236,
+      "rmse_vs_network": 0.020139461383223534
+    }
+  },
+  "level": 3,
+  "depth": "soft pointer",
+  "fidelity": 0.004675917327404022,
+  "fidelity_kind": "rmse_vs_network",
+  "run": "zoo_median_n3_d5_h1_m0_s2"
+}

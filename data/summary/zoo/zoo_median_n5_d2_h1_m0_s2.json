@@ -1,0 +1,95 @@
+{
+  "task": "median",
+  "seq_len": 5,
+  "n_eval": 100000,
+  "k": 1,
+  "network_rmse": 0.06957501173019409,
+  "position_free_l0": {
+    "rmse": 0.0695778951048851,
+    "rmse_vs_network": 0.0038472379092127085,
+    "agree": 0.998009979724884
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.8776573538780212,
+      "top1_share_median": 0.9999997615814209,
+      "top2_share_min": 1.0
+    }
+  ],
+  "readout_query_spread": [
+    0.2628931999206543
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.7070500254631042
+    ],
+    "rmse": 0.29503870010375977,
+    "rmse_vs_network": 0.281608909368515,
+    "agree": 0.7282199859619141,
+    "agree_with_network_pointer": 0.9626500010490417,
+    "state_readout": {
+      "rmse": 0.0695778951048851,
+      "rmse_vs_network": 0.0038472453597933054
+    },
+    "soft_pointer": {
+      "rmse": 0.2562340199947357,
+      "rmse_vs_network": 0.24785101413726807
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.2882819175720215,
+      "rmse_vs_network": 0.28111881017684937
+    }
+  },
+  "ridge": {
+    "form": "units",
+    "units": 1,
+    "held_out_agree_by_units": {
+      "0": 0.8597999811172485,
+      "1": 0.876800000667572,
+      "2": 0.8774666786193848,
+      "3": 0.8762666583061218
+    },
+    "inputs": [
+      "c0",
+      "c1",
+      "x"
+    ],
+    "params": {
+      "lin": [
+        1.5810117721557617,
+        3.8318700790405273,
+        -0.1184975728392601
+      ],
+      "beta": -2.791243076324463,
+      "W": [
+        [
+          1.0764474868774414,
+          -0.47595399618148804,
+          -3.5132880210876465
+        ]
+      ],
+      "b": [
+        2.0174591541290283
+      ],
+      "a": [
+        1.05605947971344
+      ]
+    },
+    "rmse": 0.1269894391298294,
+    "rmse_vs_network": 0.12701478600502014,
+    "agree": 0.8793799877166748,
+    "soft": {
+      "lambda": 0.7943282127380371,
+      "rmse": 0.10471691191196442,
+      "rmse_vs_network": 0.10371940582990646
+    }
+  },
+  "level": 2,
+  "depth": "token states",
+  "fidelity": 0.0038472453597933054,
+  "fidelity_kind": "rmse_vs_network",
+  "run": "zoo_median_n5_d2_h1_m0_s2"
+}

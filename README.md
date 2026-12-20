@@ -144,6 +144,8 @@ Hugging Face model folder `export/tga-algzoo`: per cell, `cell.json` with the be
 every seed's score and depth, and a `seed<k>/` folder per seed (weights, decompile, readable
 program, a standalone closed-form `program.py` where one exists), plus the card and its figures.
 `load_twin(cell_folder)` loads the best seed, and `load_twin(cell_folder, seed=k)` any other.
+The published twins are at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo);
+`docs/findings.md` section 8 compares them with ARC's models and says where they decompile.
 
 ## Layout
 

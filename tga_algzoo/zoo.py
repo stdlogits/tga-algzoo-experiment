@@ -415,7 +415,7 @@ TGA puts SiLU on queries and keys, normalizes them, and gates each head's output
 attention scores and writes sit in a privileged basis. The code, the decompiler and the findings
 behind these cards are in
 [stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment)
-(`docs/findings.md`, sections 4 and 5).
+(`docs/findings.md`, sections 4, 5, 7 and 8).
 
 ## Decompile depth
 
@@ -443,11 +443,38 @@ for `median`, rounded as they show it). Some small cells have no TGA twin as sma
 since a two-layer TGA model with attention needs about 64 parameters at least; those are marked in
 the figures and the table.
 
+{glance}
+
 ## Cells
 
 | Cell | Task | ARC hidden | n | ARC params | Twin params | Twin (best seed) | Seeds | ARC | Depth (seeds as deep) | Fidelity | Folder |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
 """
+
+def _at_least_arc(r: dict) -> bool:
+    """The twin's best seed matches or beats ARC's model, compared at the precision ARC's charts show."""
+    if r["metric"] == "rmse":
+        return round(r["metric_value"], 3) <= r["arc_metric"]
+    return round(100 * r["metric_value"], 1) >= round(100 * r["arc_metric"], 1)
+
+
+def _glance(rows: list[dict]) -> str:
+    L = ["| Task | Cells | Twin ≥ ARC | of them param-matched (≤ 1.25×) | Best seed at depth ≥ 4 | Some seed at depth ≥ 4 |",
+         "|---|---:|---:|---:|---:|---:|"]
+    for task in FAMILIES:
+        R = [r for r in rows if r["task"] == task]
+        if not R:
+            continue
+        pm = [r for r in R if r["params"] <= 1.25 * r["arc_params"]]
+        L.append(f"| `{task}` | {len(R)} | {sum(map(_at_least_arc, R))} | {sum(map(_at_least_arc, pm))} of {len(pm)} | "
+                 f"{sum(r['level'] >= 4 for r in R)} | {sum(max(s['level'] for s in r['seeds']) >= 4 for r in R)} |")
+    return ("At a glance (twin ≥ ARC: the best seed matches or beats ARC's model at the precision ARC shows; "
+            "`longest_cycle` stops at depth 3):\n\n" + "\n".join(L) + "\n\nAt matched size the twins trail ARC's RNNs most around 70–130 "
+            "parameters: `2nd_argmax` at hidden size 6–8 with n ≥ 4 (up to 49 points) and `argmedian` at hidden size 8. "
+            "They also trail on `median` wherever ARC's model is near exact. At matched size they lead most on `argmedian` "
+            "at hidden size 16–32 with n ≥ 7 (up to 45 points). Where the smallest twin is larger than ARC's model (▲), "
+            "it leads by up to 52 points.")
+
 
 CARD_TAIL = """
 ## Files
@@ -502,7 +529,7 @@ def card(rows: list[dict], out: str | Path) -> str:
         lines.append(f"| `{r['cell']}` | {r['task']} | {r['arc_hidden_size']} | {r['seq_len']} | {r['arc_params']:,} | "
                      f"{r['params']:,}{over} | {m(r, r['metric_value'])} (seed {r['best_seed']}) | {spread} | {m(r, r['arc_metric'])} | "
                      f"{r['depth']} ({deep}/{len(vals)}) | {fid(r)} | [{r['path']}]({r['path']}) |")
-    text = CARD_HEAD.format(n_cells=len(rows), seeds=SEEDS, n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
+    text = CARD_HEAD.format(glance=_glance(rows), n_cells=len(rows), seeds=SEEDS, n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
                             steps=ZOO_TRAIN["steps"], batch=ZOO_TRAIN["batch_size"], agree=AGREE_MIN)
     text += "\n".join(lines) + ("\n\nSeeds: the range of the metric over the cell's seeds. Depth: the best seed's, and how many "
                                 "seeds reach at least that depth. ▲ twin has more than 1.25× ARC's parameters.\n") + CARD_TAIL

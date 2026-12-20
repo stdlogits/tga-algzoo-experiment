@@ -1,0 +1,85 @@
+{
+  "task": "median",
+  "seq_len": 2,
+  "n_eval": 100000,
+  "k": 2,
+  "network_rmse": 0.0035538889933377504,
+  "position_free_l0": {
+    "rmse": 0.0035558936651796103,
+    "rmse_vs_network": 0.00013611289614345878,
+    "agree": 1.0
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9756667613983154,
+      "top1_share_median": 0.9999998807907104,
+      "top2_share_min": 1.0
+    }
+  ],
+  "readout_query_spread": [
+    0.5191754698753357
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      1.0
+    ],
+    "rmse": 0.0,
+    "rmse_vs_network": 0.0035538889933377504,
+    "agree": 1.0,
+    "agree_with_network_pointer": 1.0,
+    "state_readout": {
+      "rmse": 0.003555893898010254,
+      "rmse_vs_network": 0.00013611304166261107
+    },
+    "soft_pointer": {
+      "rmse": 0.12760338187217712,
+      "rmse_vs_network": 0.12762831151485443
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.14464667439460754,
+      "rmse_vs_network": 0.14471955597400665
+    }
+  },
+  "ridge": {
+    "form": "units",
+    "units": 0,
+    "held_out_agree_by_units": {
+      "0": 1.0,
+      "1": 1.0,
+      "2": 1.0,
+      "3": 1.0
+    },
+    "inputs": [
+      "c0",
+      "c1",
+      "x"
+    ],
+    "params": {
+      "lin": [
+        5.855946063995361,
+        -21.70624542236328,
+        -1.090262532234192
+      ],
+      "beta": -0.33279839158058167,
+      "W": [],
+      "b": [],
+      "a": []
+    },
+    "rmse": 0.0,
+    "rmse_vs_network": 0.0035538889933377504,
+    "agree": 1.0,
+    "soft": {
+      "lambda": 0.10000000149011612,
+      "rmse": 0.08866742998361588,
+      "rmse_vs_network": 0.08891516923904419
+    }
+  },
+  "level": 2,
+  "depth": "token states",
+  "fidelity": 0.00013611304166261107,
+  "fidelity_kind": "rmse_vs_network",
+  "run": "zoo_median_n2_d2_h1_m2_s2"
+}

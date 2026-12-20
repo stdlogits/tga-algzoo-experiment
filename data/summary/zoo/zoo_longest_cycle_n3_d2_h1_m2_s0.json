@@ -1,0 +1,161 @@
+{
+  "task": "longest_cycle",
+  "seq_len": 3,
+  "n_inputs": 27,
+  "network_acc": 1.0,
+  "class_acc": {
+    "1": 1.0,
+    "2": 1.0,
+    "3": 1.0
+  },
+  "l0_heads": [
+    {
+      "head": 0,
+      "mass_by_relation": {
+        "successor": 0.25759854912757874,
+        "predecessor": 0.26875928044319153,
+        "sibling": 0.17621351778507233,
+        "self": 0.30026501417160034,
+        "second successor": 0.28238558769226074,
+        "eot": 0.22653405368328094
+      },
+      "relation_fit_r2": 0.22619561574703806,
+      "relation_weights": {
+        "successor": -0.03201501443982124,
+        "predecessor": 0.11651831120252609,
+        "sibling": 0.24202772974967957,
+        "self": 0.3275449872016907,
+        "second successor": 0.010933784767985344
+      },
+      "context_share_min": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "context_share_median": [
+        0.9871804714202881,
+        1.0,
+        1.0
+      ]
+    }
+  ],
+  "context_agree": [
+    0.8518518805503845,
+    1.0,
+    1.0
+  ],
+  "context_names": [
+    {
+      "head": 0,
+      "number": 0,
+      "r2_within_type": {
+        "f2": 0.31885647773742676,
+        "indeg": 0.4071364998817444,
+        "preds": 0.42266589403152466,
+        "f2+indeg": 0.5886962711811066,
+        "on_cycle": 0.18951386213302612,
+        "cycle_len": 0.17669367790222168
+      }
+    },
+    {
+      "head": 0,
+      "number": 1,
+      "r2_within_type": {
+        "f2": 0.6623220145702362,
+        "indeg": 0.5104909539222717,
+        "preds": 0.585046112537384,
+        "f2+indeg": 0.9028680771589279,
+        "on_cycle": 0.42980992794036865,
+        "cycle_len": 0.40232670307159424
+      }
+    }
+  ],
+  "feature_states": [
+    {
+      "features": [
+        "i",
+        "f"
+      ],
+      "classes": 9,
+      "agree": 0.8518518805503845,
+      "acc": 0.8518518805503845
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2"
+      ],
+      "classes": 21,
+      "agree": 0.8148148059844971,
+      "acc": 0.8148148059844971
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "indeg"
+      ],
+      "classes": 27,
+      "agree": 0.9259259104728699,
+      "acc": 0.9259259104728699
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2",
+        "indeg"
+      ],
+      "classes": 45,
+      "agree": 0.9259259104728699,
+      "acc": 0.9259259104728699
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "preds"
+      ],
+      "classes": 36,
+      "agree": 0.9259259104728699,
+      "acc": 0.9259259104728699
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2",
+        "preds"
+      ],
+      "classes": 48,
+      "agree": 0.9259259104728699,
+      "acc": 0.9259259104728699
+    }
+  ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.8000833988189697
+    ],
+    "uniform_attention_agree_by_head": [
+      0.4444444477558136
+    ],
+    "uniform_attention_agree": 0.4444444477558136,
+    "cycle_class_bag": {
+      "agree": 0.7037037014961243,
+      "agree_short": 0.7037037014961243,
+      "agree_long": null
+    },
+    "long_share": 0.0,
+    "local_rule": {
+      "acc": 1.0,
+      "agree": 1.0
+    },
+    "eot_state_mean_agree": 0.6666666865348816
+  },
+  "level": 2,
+  "depth": "token states, 1 context number(s) per head",
+  "fidelity": 1.0,
+  "run": "zoo_longest_cycle_n3_d2_h1_m2_s0"
+}
