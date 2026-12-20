@@ -134,5 +134,25 @@
       "acc": 0.95703125
     }
   ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.19538626074790955
+    ],
+    "uniform_attention_agree_by_head": [
+      0.58203125
+    ],
+    "uniform_attention_agree": 0.58203125,
+    "cycle_class_bag": {
+      "agree": 0.58203125,
+      "agree_short": 0.5960000157356262,
+      "agree_long": 0.0
+    },
+    "long_share": 0.0234375,
+    "local_rule": {
+      "acc": 1.0,
+      "agree": 1.0
+    }
+  },
   "checkpoint": "runs/zoo_lc4_d4_m0/checkpoint.pt"
 }

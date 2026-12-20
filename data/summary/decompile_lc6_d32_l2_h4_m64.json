@@ -296,5 +296,32 @@
       "acc": 1.0
     }
   ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.9835458993911743,
+      0.9561359882354736,
+      0.9588114023208618,
+      0.823006272315979
+    ],
+    "uniform_attention_agree_by_head": [
+      1.0,
+      0.9998499751091003,
+      0.9948345422744751,
+      0.7048397064208984
+    ],
+    "uniform_attention_agree": 0.7074974179267883,
+    "cycle_class_bag": {
+      "agree": 0.9094650149345398,
+      "agree_short": 1.0,
+      "agree_long": 0.0
+    },
+    "long_share": 0.09053497761487961,
+    "local_rule": {
+      "acc": 0.9557613134384155,
+      "agree": 0.9557613134384155
+    },
+    "eot_state_mean_agree": 1.0
+  },
   "checkpoint": "runs/lc6_d32_l2_h4_m64/checkpoint.pt"
 }

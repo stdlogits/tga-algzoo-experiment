@@ -823,7 +823,82 @@ The last four columns are agreement with the network.
   `0%` of the time.
 
 *(Synthesis)* After layer 0 a node knows the graph two steps forward and one
-step back. Layer 1 must assemble cycles from those local states, and how it
-does so is the next read. For the AlgZoo twins, the decompile depth of a
-`longest_cycle` model will be how much of its answer this one-hop state
-carries.
+step back.
+
+### `longest_cycle`: layer 1 reads a bag of node states
+
+One node's state already settles whether it sits on a short cycle. If $f(i) = i$,
+it is a fixed point. If $f(f(i)) = i$, it is on a 2-cycle. If $f(f(i))$ is one of
+$i$'s predecessors, then $f^3(i) = i$ and it is on a 3-cycle. Call this the
+node's local cycle class (none, 1, 2 or 3). Cycles of length 4 or more cannot
+be seen from one node. Every input has a cycle, so a function with no short
+cycle has a long one, and the **local rule** is: answer the largest local
+class, or 4 if there is none. It is exact for $n \le 4$, `98.3%` accurate at
+$n = 5$ and `95.6%` at $n = 6$, where `9.1%` of inputs have a longest cycle of 4
+or more.
+
+Layer 1 runs at the readout token only. The tests rebuild it by hand (agreement
+`1.0000` in every model below) and then swap parts for stand-ins. They give
+every head uniform attention, replace the readout token's own layer-0 state by
+its mean over inputs, and replace each node's layer-1 key and value by their
+means within its local cycle class: a readout that sees only how many nodes of
+each class there are.
+
+![longest_cycle layer 1: (a) the exact models' program, with short cycles
+counted by local class and long cycles built by the readout MLP; (b) for each
+model, network accuracy, local-rule accuracy, and agreement of the class-bag
+readout on inputs whose longest cycle is at most 3 or at least 4](figures/cycles_layer1_readout.png)
+
+| Run | $n$ | Accuracy | Local rule accuracy | Network agrees with local rule | Attention entropy / $\log T$ by head | Uniform attention | Readout token's state → mean | Class bag, longest ≤ 3 | Class bag, longest ≥ 4 |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| `zoo_lc4_d4_m0` | 4 | `1.0000` | `1.0000` | `1.0000` | `0.20` | `0.5820` | – | `0.5960` | `0.000` |
+| `zoo_lc5_d4_m0` | 5 | `0.9142` | `0.9827` | `0.9146` | `0.52` | `0.5712` | – | `0.6964` | `0.557` |
+| `zoo_lc6_d6_m0` | 6 | `0.8786` | `0.9558` | `0.8872` | `0.41` / `0.15` | `0.4401` | – | `0.5191` | `0.023` |
+| `zoo_lc6_d6_m0_eot` | 6 | `0.8672` | `0.9558` | `0.8763` | `0.39` / `0.65` | `0.3758` | `0.6517` | `0.4286` | `0.059` |
+| `lc5_d16_l2_h2_m32` | 5 | `1.0000` | `0.9827` | `0.9827` | `0.18` / `0.80` | `0.6010` | `0.9555` | `0.4992` | `0.121` |
+| `lc6_d8_l2_h2_m16` | 6 | `0.9994` | `0.9558` | `0.9556` | `0.76` / `0.72` | `0.4394` | `0.9316` | `0.4541` | `0.158` |
+| `lc6_d16_l2_h2_m32` | 6 | `1.0000` | `0.9558` | `0.9558` | `0.82` / `0.94` | `0.8616` | `0.9997` | `1.0000` | `0.000` |
+| `lc6_d32_l2_h4_m64` | 6 | `1.0000` | `0.9558` | `0.9558` | `0.98` / `0.96` / `0.96` / `0.82` | `0.7075` | `1.0000` | `1.0000` | `0.000` |
+
+The last five columns are agreement with the network.
+
+- **In the widest exact models, layer 1 is a constant query over a bag of
+  node states.** The readout token's own state does not matter (`0.9997`,
+  `1.0000` when replaced by its mean), so its query is effectively fixed.
+  Attention is broad (entropy `0.82`–`0.98` of the maximum), and in
+  `lc6_d32_l2` three of four heads can be made uniform one at a time with
+  agreement `0.995`–`1.000`.
+- **Short cycles are counted by class.** In `lc6_d16_l2` and `lc6_d32_l2`,
+  keys and values that depend only on each node's local cycle class
+  reproduce the network on every input whose longest cycle is 3 or less
+  (`1.0000`, 90.9% of inputs) and on none of the rest. The short half of the
+  readout is the local rule, read as a histogram.
+- **Long cycles use node identity, and the readout MLP builds them.** No
+  class key short of the full state $(i, f, f^2, \text{predecessors})$
+  recovers the long-cycle inputs. The best three-feature key without $i$
+  (class, $f$, $f^2$, predecessors) gets `86.5%` of them in `lc6_d16_l2`, and
+  values that add per-feature embeddings get `0`–`46%`. A linear probe
+  decodes the long cycle's length on those inputs `11`–`31%` of the time from
+  the mean node state, `58`–`60%` after layer-1 attention, and `98.7`–`98.8%`
+  after the readout MLP (least-squares probes, scored on a held-out half of
+  the inputs). The number of nodes on cycles, which with the class counts
+  would give the answer, is never linearly readable (at most `67%` of those
+  inputs), so the network does not take that route. How the MLP combines identities into
+  a long cycle is not decompiled here.
+- **Smaller models read identity even for short cycles.** In `lc5_d16_l2` and
+  `lc6_d8_l2` the class bag reproduces under half of the short-cycle inputs:
+  their layer-1 keys and values vary within a class in ways the answer
+  depends on.
+- **The AlgZoo-sized twins sit below the local rule.** At $n = 5$ and $n = 6$
+  they agree with the local rule `0.88`–`0.91` and are less accurate than it
+  (`0.867`–`0.914` against `0.956`–`0.983`). ARC's own `h = 8` models also
+  sit below it at $n = 6$ (`85.4%`, from AlgZoo's chart) and above it at $n = 5$
+  (`99.7%`). For small `longest_cycle` models, the local rule is a reachable
+  mark with a known program, and it separates learning short cycles from
+  learning long ones.
+
+*(Synthesis)* The exact models' algorithm splits in two. Short cycles are
+local: each node classifies itself, and a near-uniform readout counts the
+classes. Long cycles are global: the readout MLP gets them from which nodes
+point where, which is the one part of the `longest_cycle` program still read
+only by probes.

@@ -190,5 +190,28 @@
       "acc": 0.9933556318283081
     }
   ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.7641633152961731,
+      0.716173529624939
+    ],
+    "uniform_attention_agree_by_head": [
+      0.7210648059844971,
+      0.6543852686882019
+    ],
+    "uniform_attention_agree": 0.4393647015094757,
+    "cycle_class_bag": {
+      "agree": 0.42731910943984985,
+      "agree_short": 0.4541383981704712,
+      "agree_long": 0.15790720283985138
+    },
+    "long_share": 0.09053497761487961,
+    "local_rule": {
+      "acc": 0.9557613134384155,
+      "agree": 0.9555684328079224
+    },
+    "eot_state_mean_agree": 0.9315629005432129
+  },
   "checkpoint": "runs/lc6_d8_l2_h2_m16/checkpoint.pt"
 }

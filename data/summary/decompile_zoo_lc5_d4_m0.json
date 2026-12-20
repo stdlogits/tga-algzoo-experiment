@@ -135,5 +135,25 @@
       "acc": 0.855679988861084
     }
   ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.5155975222587585
+    ],
+    "uniform_attention_agree_by_head": [
+      0.5712000131607056
+    ],
+    "uniform_attention_agree": 0.5712000131607056,
+    "cycle_class_bag": {
+      "agree": 0.6886399984359741,
+      "agree_short": 0.6963741183280945,
+      "agree_long": 0.5574712753295898
+    },
+    "long_share": 0.05567999929189682,
+    "local_rule": {
+      "acc": 0.9827200174331665,
+      "agree": 0.9145600199699402
+    }
+  },
   "checkpoint": "runs/zoo_lc5_d4_m0/checkpoint.pt"
 }

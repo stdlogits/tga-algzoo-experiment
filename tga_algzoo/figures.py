@@ -286,7 +286,69 @@ def fig_cycles(out: Path) -> None:
     plt.close(fig)
 
 
-FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles}
+def fig_cycles_readout(out: Path) -> None:
+    plt = _plt()
+    from matplotlib.patches import FancyBboxPatch
+
+    fig, ax = plt.subplots(1, 2, figsize=(15, 4.6), gridspec_kw={"width_ratios": [1.15, 1]}, constrained_layout=True)
+    a = ax[0]
+    a.set_xlim(0, 11)
+    a.set_ylim(0.6, 6)
+    a.axis("off")
+
+    def box(x, y, w, h, title, body, fc=FILL):
+        a.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0,rounding_size=0.12", fc=fc, ec="none"))
+        a.text(x + 0.18, y + h - 0.3, title, fontsize=9.5, weight="bold", color=INK, va="center")
+        a.text(x + 0.18, y + h - 0.68, body, fontsize=8, color=INK2, va="top", linespacing=1.3)
+
+    def arrow(x0, y0, x1, y1):
+        a.annotate("", (x1, y1), (x0, y0), arrowprops=dict(arrowstyle="-|>", color="#9a9a9a", lw=1.2, shrinkA=2, shrinkB=2))
+
+    box(0.05, 3.6, 3.5, 2.2, "each node, after layer 0", "(i, f(i), f(f(i)), predecessors)\n\nlocal cycle class:\n1 if f(i) = i, 2 if f(f(i)) = i,\n3 if f(f(i)) is a predecessor", fc="#e8f1fc")
+    box(4.05, 3.6, 3.5, 2.2, "layer 1, readout token", "constant query, broad attention:\na bag of node states\n\nshort cycles: counts of each class", fc=FILL)
+    box(8.05, 3.6, 2.9, 2.2, "answer", "largest class seen\n(the local rule; exact\nwhen the longest cycle\nis ≤ 3)", fc=FILL)
+    box(4.05, 0.7, 3.5, 2.3, "readout MLP", "long cycles (≥ 4) from which\nnodes point where; linearly\nreadable only after the MLP\n(not decompiled)", fc="#fbeee6")
+    box(8.05, 0.7, 2.9, 2.3, "answer", "the long cycle's length\nwhen there is one", fc="#fbeee6")
+    arrow(3.55, 4.7, 4.05, 4.7)
+    arrow(7.55, 4.7, 8.05, 4.7)
+    arrow(5.8, 3.6, 5.8, 3.0)
+    arrow(7.55, 1.85, 8.05, 1.85)
+    a.set_title("(a) the exact models' program for longest_cycle (n = 6)", loc="left")
+
+    runs = ["zoo_lc4_d4_m0", "zoo_lc5_d4_m0", "zoo_lc6_d6_m0", "zoo_lc6_d6_m0_eot",
+            "lc5_d16_l2_h2_m32", "lc6_d8_l2_h2_m16", "lc6_d16_l2_h2_m32", "lc6_d32_l2_h4_m64"]
+    b = ax[1]
+    ys = [i + (0.8 if i >= 4 else 0.0) for i in range(len(runs))]
+    labels = []
+    marks = [("network accuracy", lambda r: r["network_acc"], INK, "o"),
+             ("local rule accuracy", lambda r: r["readout"]["local_rule"]["acc"], "#9a9a9a", "|"),
+             ("class bag agreement, longest cycle ≤ 3", lambda r: r["readout"]["cycle_class_bag"]["agree_short"], CAT[0], "o"),
+             ("class bag agreement, longest cycle ≥ 4", lambda r: r["readout"]["cycle_class_bag"]["agree_long"], CAT[1], "o")]
+    for i, (run, y) in enumerate(zip(runs, ys)):
+        r = _summary(run)
+        params = json.loads(Path(f"runs/{run}/config.json").read_text())["n_params"] if Path(f"runs/{run}/config.json").exists() else None
+        labels.append(f"n={r['seq_len']}, {params:,} params" if params else run)
+        b.plot([0, 1], [y, y], color=GRID, lw=0.8, zorder=0)
+        for k, (name, fn, col, mk) in enumerate(marks):
+            v = fn(r)
+            if v is None:
+                continue
+            b.scatter([v], [y + (k - 1.5) * 0.12], s=110 if mk == "|" else 38, marker=mk, color=col, lw=2 if mk == "|" else 0,
+                      zorder=3, label=name if i == 0 else None)
+    b.text(0.005, -0.5, "AlgZoo-sized twins", fontsize=8.5, color=INK2, va="bottom")
+    b.text(0.005, 4.3, "models exact on every input", fontsize=8.5, color=INK2, va="bottom")
+    b.set_yticks(ys, labels)
+    b.set_ylim(-0.75, ys[-1] + 0.5)
+    b.invert_yaxis()
+    b.set_xlim(0, 1.02)
+    b.set_xlabel("share of inputs (every input enumerated)")
+    b.set_title("(b) how much of each model the class bag and the local rule explain", loc="left")
+    b.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2)
+    fig.savefig(out / "cycles_layer1_readout.png")
+    plt.close(fig)
+
+
+FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles, "cycles_readout": fig_cycles_readout}
 
 
 def draw(names=None, out: str = "docs/figures") -> list[str]:

@@ -116,6 +116,16 @@ def test_graph_decompile_is_exact_with_every_direction():
     assert rep["context_agree"][-1] == 1.0  # k = d keeps the whole write
     assert set(rep["l0_heads"][0]["mass_by_relation"]) >= {"successor", "predecessor", "eot"}
     assert "symbolic states" in format_decompile_graph_report(rep)
+    assert rep["readout"]["rebuilt_agree"] == 1.0  # the layer-1 readout rebuilt by hand matches the network
+    assert rep["readout"]["local_rule"]["acc"] == 1.0  # at n = 4 the largest local cycle (else 4) is exact
+
+
+def test_cycle_class_reads_short_cycles_from_one_node():
+    from tga_algzoo.decompile_graph import cycle_class, graph_features
+
+    # 0 -> 0 (fixed), 1 <-> 2, 3 -> 4 -> 5 -> 3, 6 -> 3
+    x = torch.tensor([[0, 2, 1, 4, 5, 3, 3]])
+    assert cycle_class(graph_features(x)).tolist() == [[1, 2, 2, 3, 3, 3, 0]]
 
 
 def test_zoo_plan_matches_arc_grid():

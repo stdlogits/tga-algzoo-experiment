@@ -145,6 +145,53 @@ class GraphLayer0:
         return self.m.unembed(self.m.final_norm(r[:, -1])).argmax(-1)
 
 
+def cycle_class(feats: dict[str, torch.Tensor]) -> torch.Tensor:
+    """[N, n] what one node's own state (i, f(i), f(f(i)), predecessor set) says about its cycle:
+    0 none seen, 1 fixed point (f(i) = i), 2 on a 2-cycle (f(f(i)) = i), 3 on a 3-cycle
+    (f(f(i)) is a predecessor of i)."""
+    i, f, f2, preds = feats["i"], feats["f"], feats["f2"], feats["preds"]
+    c1, c2 = f == i, (f2 == i) & (f != i)
+    c3 = ((preds >> f2) & 1).bool() & ~c1 & ~c2
+    return torch.where(c1, 1, torch.where(c2, 2, torch.where(c3, 3, 0)))
+
+
+class GraphReadout:
+    """Layer 1 at the readout token over a layer-0 residual R [N, T, d]: the readout's query and
+    gate, every token's key and value, then the readout's MLP and unembedding. Any part can be
+    swapped for a stand-in."""
+
+    @torch.no_grad()
+    def __init__(self, model: TGATransformer, cfg: ModelConfig, R: torch.Tensor) -> None:
+        self.m, self.cfg, self.R = model, cfg, R
+        b1, a1 = model.blocks[1], model.blocks[1].attn
+        self.H, self.dh = a1.n_heads, a1.head_dim
+        N, T, _ = R.shape
+        z = b1.pre_attn_norm(R)
+        self.k = _rms(F.silu(a1.k_proj(z).view(N, T, a1.n_kv_heads, self.dh))).repeat_interleave(a1.kv_repeat, -2)
+        self.v = a1.v_proj(z).view(N, T, a1.n_kv_heads, self.dh).repeat_interleave(a1.kv_repeat, -2)
+        self.q, self.g = self.query(R[:, -1])
+
+    def query(self, r: torch.Tensor):
+        a1, z = self.m.blocks[1].attn, self.m.blocks[1].pre_attn_norm(r)
+        q = _rms(F.silu(a1.q_proj(z).view(len(r), self.H, self.dh))) * a1.q_norm
+        return q, torch.sigmoid(a1.gate_proj(z)).view(len(r), self.H, self.dh)
+
+    def attention(self, k: torch.Tensor | None = None, q: torch.Tensor | None = None) -> torch.Tensor:
+        k, q = self.k if k is None else k, self.q if q is None else q
+        return (torch.einsum("bhc,bjhc->bhj", q, k) / math.sqrt(self.dh)).softmax(-1)
+
+    @torch.no_grad()
+    def answer(self, A=None, k=None, v=None, r=None, q=None, g=None) -> torch.Tensor:
+        A = self.attention(k, q) if A is None else A
+        v, g, r = self.v if v is None else v, self.g if g is None else g, self.R[:, -1] if r is None else r
+        b1, Wo, dh = self.m.blocks[1], self.m.blocks[1].attn.o_proj.weight, self.dh
+        o = torch.einsum("bhj,bjhc->bhc", A, v)
+        r = r + sum((g[:, j] * o[:, j]) @ Wo[:, j * dh : (j + 1) * dh].T for j in range(self.H))
+        if self.cfg.mlp_dim > 0:
+            r = r + b1.mlp(b1.pre_mlp_norm(r))
+        return self.m.unembed(self.m.final_norm(r)).argmax(-1)
+
+
 def _relation_fit(L: torch.Tensor, rels: dict[str, torch.Tensor], x: torch.Tensor, n_fit: int = 8_000):
     """R^2 and relation weights of a fit of value-token logits L [N, n, n] to relations plus a
     per-key-type bias (logits are compared within each query, since softmax ignores a constant)."""
@@ -238,6 +285,40 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
         out = G.answer(Rp)
         states.append({"features": list(fs), "classes": int(code.unique().numel()), "agree": agree(out), "acc": acc(out)})
     rep["feature_states"] = states
+
+    # layer 1: the readout over the bag of node states
+    Rd = GraphReadout(model, cfg, R0)
+    cls = cycle_class(feats)
+    short = cls.amax(-1)
+    rule = torch.where(short > 0, short, torch.full_like(short, 4)) - 1  # largest local cycle, else 4
+    long = tgt >= 3
+    A = Rd.attention()
+    T = A.shape[-1]
+    uni = []
+    for j in range(Rd.H):
+        Au = A.clone()
+        Au[:, j] = 1.0 / T
+        uni.append(agree(Rd.answer(A=Au)))
+    flat = cls.reshape(-1)
+    k2, v2 = Rd.k.clone(), Rd.v.clone()
+    k2[:, :n] = _class_means(Rd.k[:, :n].reshape(N * n, -1), flat).view_as(Rd.k[:, :n])
+    v2[:, :n] = _class_means(Rd.v[:, :n].reshape(N * n, -1), flat).view_as(Rd.v[:, :n])
+    bag = Rd.answer(k=k2, v=v2) == ref
+    rd = {
+        "rebuilt_agree": agree(Rd.answer()),
+        "attention_entropy": (-(A * A.clamp_min(1e-12).log()).sum(-1) / math.log(T)).mean(0).tolist(),
+        "uniform_attention_agree_by_head": uni,
+        "uniform_attention_agree": agree(Rd.answer(A=torch.full_like(A, 1.0 / T))),
+        "cycle_class_bag": {"agree": bag.float().mean().item(), "agree_short": bag[~long].float().mean().item(),
+                            "agree_long": bag[long].float().mean().item() if long.any() else None},
+        "long_share": long.float().mean().item(),
+        "local_rule": {"acc": acc(rule), "agree": agree(rule)},
+    }
+    if cfg.eot_token:
+        rm = R0[:, -1].mean(0, keepdim=True).expand_as(R0[:, -1])
+        qm, gm = Rd.query(rm)
+        rd["eot_state_mean_agree"] = agree(Rd.answer(r=rm, q=qm, g=gm))
+    rep["readout"] = rd
     return rep
 
 
@@ -258,4 +339,17 @@ def format_decompile_graph_report(rep: dict) -> str:
     L.append("  symbolic states: each node's layer-0 residual -> its mean over inputs sharing these one-hop features")
     for s in rep["feature_states"]:
         L.append(f"    {'+'.join(s['features']):32s} {s['classes']:5d} classes  agree {s['agree']:.4f}  acc {s['acc']:.4f}")
+    rd = rep.get("readout")
+    if rd:
+        L.append("  layer 1 readout over the bag of node states")
+        L.append("    attention entropy / log T by head: " + " ".join(f"{e:.3f}" for e in rd["attention_entropy"])
+                 + "; uniform attention agrees " + " ".join(f"{a:.4f}" for a in rd["uniform_attention_agree_by_head"])
+                 + f" (one head at a time), {rd['uniform_attention_agree']:.4f} (all)")
+        if "eot_state_mean_agree" in rd:
+            L.append(f"    readout token's own layer-0 state -> its mean: agree {rd['eot_state_mean_agree']:.4f}")
+        cb = rd["cycle_class_bag"]
+        lo = "-" if cb["agree_long"] is None else f"{cb['agree_long']:.4f}"
+        L.append(f"    nodes' layer-1 keys and values -> means by local cycle class (none/1/2/3): agree {cb['agree']:.4f}"
+                 f" (longest cycle <= 3: {cb['agree_short']:.4f}; >= 4, {rd['long_share']:.1%} of inputs: {lo})")
+        L.append(f"    local rule (largest local cycle class, else 4): acc {rd['local_rule']['acc']:.4f}, agrees with the network {rd['local_rule']['agree']:.4f}")
     return "\n".join(L)

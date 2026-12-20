@@ -257,6 +257,17 @@ def _program_text(cell: str, rep: dict) -> tuple[str, str | None]:
                   "", "Layer 0 heads, attention mass by relation (relations overlap, so a head's masses can sum past 1):"]
         for h in rep["l0_heads"]:
             lines.append(f"- head {h['head']}: " + ", ".join(f"{k} {v:.2f}" for k, v in h["mass_by_relation"].items()))
+        rd = rep.get("readout")
+        if rd:
+            cb = rd["cycle_class_bag"]
+            lo = "–" if cb["agree_long"] is None else f"{cb['agree_long']:.4f}"
+            lines += ["", "Layer 1 reads a bag of node states at the readout token. A node's local cycle class is 1 if f(i) = i,",
+                      "2 if f(f(i)) = i, 3 if f(f(i)) is a predecessor of i, else 0. The local rule answers the largest class",
+                      "seen, or 4 if there is none.", "",
+                      f"- local rule: accuracy {rd['local_rule']['acc']:.4f}, agrees with the network {rd['local_rule']['agree']:.4f}",
+                      f"- layer-1 keys and values replaced by their means per local cycle class: agreement {cb['agree_short']:.4f} "
+                      f"where the longest cycle is <= 3, {lo} where it is >= 4 ({rd['long_share']:.1%} of inputs)",
+                      f"- all layer-1 attention uniform: agreement {rd['uniform_attention_agree']:.4f}"]
     else:
         k = rep["k"]
         scalar = t == "median"
