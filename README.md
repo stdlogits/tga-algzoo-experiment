@@ -97,13 +97,17 @@ cannot see:
 tga-algzoo cycles runs/lc5_tga_d8/checkpoint.pt --long-min 4
 ```
 
-Decompile a two-layer selection organism (`argmax`, `2nd_argmax`, `argmedian`)
-into a short program, checking each step against the network's own answers:
-layer 0 averaged over positions, each token's state reduced to its value,
-position and one or two context numbers per layer-0 head, a constant readout
-query, and (with one context number) a ridge rule and a nine-number closed form.
-It also reads how much of each QK, OV and MLP unit is a function of the token's
-value, its state, or the position the pointer selects:
+Decompile a two-layer organism into a short program, checking each step against
+the network's own answers. For pointer tasks (`argmax`, `2nd_argmax`,
+`argmedian`, `median`): layer 0 averaged over positions, each token's state
+reduced to its value, position and one or two context numbers per layer-0 head,
+the readout rebuilt from those states, and (with one context number) a ridge rule
+and a nine-number closed form; `median` reads out a soft pointer, the mean value
+under the pointer head's softmax. It also reads how much of each QK, OV and MLP
+unit is a function of the token's value, its state, or the position the pointer
+selects. For `longest_cycle` (n ≤ 6, every input checked): layer-0 attention by
+graph relation, per-node context numbers named by graph features, and per-node
+states built from named features such as $f(f(i))$ and in-degree:
 
 ```bash
 tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
@@ -129,9 +133,13 @@ tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
 - `tga_algzoo/cycles.py`: graph-structured reads of `longest_cycle` organisms
   (pointer lookups, attention by relation, probes, error structure, counting
   reads and the predecessor patch).
-- `tga_algzoo/decompile.py`: verified decompilation of selection organisms
-  (position-free layer 0, per-token context numbers, constant readout query,
-  ridge rule, closed form) and per-unit reads by variable.
+- `tga_algzoo/decompile.py`: verified decompilation of pointer organisms
+  (position-free layer 0, per-token context numbers, readout from the reduced
+  states, ridge rule, closed form, soft pointer for `median`) and per-unit reads
+  by variable.
+- `tga_algzoo/decompile_graph.py`: decompilation of `longest_cycle` organisms
+  over every input (attention by graph relation, context numbers named by graph
+  features, symbolic per-node states).
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
   `estimate`, `cycles`, `decompile`).
 - `docs/findings.md`: measured runs and mechanistic reads.

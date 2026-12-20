@@ -2,7 +2,6 @@
   "task": "2nd_argmax",
   "seq_len": 10,
   "n_eval": 200000,
-  "network_acc": 0.9813299775123596,
   "position_free_l0": {
     "acc": 0.9812999963760376,
     "agree": 0.9961000084877014
@@ -21,12 +20,12 @@
   ],
   "pointer": {
     "head": 0,
-    "network_pointer_agree_by_head": [
-      0.9783750176429749
-    ],
     "acc": 0.9824150204658508,
     "agree": 0.9774850010871887,
-    "agree_with_network_pointer": 0.9948549866676331
+    "agree_with_network_pointer": 0.9948549866676331,
+    "network_pointer_in_answer_by_head": [
+      0.9783750176429749
+    ]
   },
   "ridge": {
     "alpha": 1.9391344785690308,
@@ -196,5 +195,7 @@
       "r2_pointer_pos": 0.8048141598701477
     }
   ],
-  "checkpoint": "runs/2nd10_tga_d4_m8/checkpoint.pt"
+  "checkpoint": "runs/2nd10_tga_d4_m8/checkpoint.pt",
+  "k": 1,
+  "network_acc": 0.9813299775123596
 }

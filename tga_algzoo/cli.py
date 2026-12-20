@@ -9,6 +9,7 @@ from pathlib import Path
 from .circuit import benchmark_estimator, format_trace, mechanistic_estimate, trace_circuit
 from .cycles import cycle_report, format_cycle_report
 from .decompile import decompile_report, format_decompile_report
+from .decompile_graph import decompile_graph_report, format_decompile_graph_report
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
@@ -106,7 +107,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_dec = sub.add_parser(
         "decompile",
-        help="Decompile a two-layer selection organism into a short program and verify each step.",
+        help="Decompile a two-layer pointer (selection, median) or longest_cycle organism and verify each step.",
     )
     p_dec.add_argument("checkpoint", type=str)
     p_dec.add_argument("--n-eval", type=int, default=200_000, help="Random inputs for agreement checks.")
@@ -245,15 +246,19 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "decompile":
         model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        report = decompile_report(
-            model,
-            cfg,
-            n_eval=args.n_eval,
-            n_fit=args.n_fit,
-            seed=args.seed,
-            fit_steps=args.fit_steps,
-            units=not args.no_units,
-        )
+        graph = cfg.task == "longest_cycle"
+        if graph:
+            report = decompile_graph_report(model, cfg)
+        else:
+            report = decompile_report(
+                model,
+                cfg,
+                n_eval=args.n_eval,
+                n_fit=args.n_fit,
+                seed=args.seed,
+                fit_steps=args.fit_steps,
+                units=not args.no_units,
+            )
         report["checkpoint"] = args.checkpoint
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -261,7 +266,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.json:
             print(json.dumps(report, indent=2))
         else:
-            print(format_decompile_report(report))
+            print(format_decompile_graph_report(report) if graph else format_decompile_report(report))
         return
 
     if args.command == "cycles":

@@ -7,8 +7,10 @@ from tga_algzoo.decompile import (
     closed_form_z,
     decompile_report,
     format_decompile_report,
+    output_tokens,
     run_position_free_l0,
 )
+from tga_algzoo.decompile_graph import all_functions, decompile_graph_report, format_decompile_graph_report, graph_features
 from tga_algzoo.models import ModelConfig, build_model
 
 
@@ -63,3 +65,52 @@ def test_decompile_report_and_format(eot, heads):
     assert {u["unit"] for u in rep["units"]} == {"q", "k", "v", "gate", "OV", "MLP"}
     text = format_decompile_report(rep)
     assert "state program" in text and "units:" in text
+
+
+def test_eot_state_is_exact_when_positions_agree():
+    cfg = ModelConfig(task="median", seq_len=5, d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
+    model = build_model(cfg, seed=0).eval()
+    with torch.no_grad():
+        model.pos_embed.weight[: cfg.seq_len] = model.pos_embed.weight[0].clone()
+        x = torch.randn(64, cfg.seq_len, generator=torch.Generator().manual_seed(1))
+        _, cache = model.forward_with_cache(x)
+        D = Decompiler(model, cfg, n_fit=2_000, n_bins=20)
+        assert torch.allclose(D.eot_resid(x), cache.layers[0].resid_out[:, -1], atol=1e-5)
+
+
+@pytest.mark.parametrize("n", [5, 6])
+def test_median_decompile_report(n):
+    cfg = ModelConfig(task="median", seq_len=n, d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
+    model = build_model(cfg, seed=0).eval()
+    rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10, units=False)
+    assert rep["k"] == (2 if n % 2 == 0 else 1)
+    for key in ("state_readout", "soft_pointer", "soft_pointer_readout_query"):
+        assert rep["pointer"][key]["rmse_vs_network"] >= 0.0
+    if "ridge" in rep:
+        assert rep["ridge"]["soft"]["lambda"] > 0.0 and "soft" in rep["closed_form"]
+    assert "soft pointer" in format_decompile_report(rep)
+
+
+def test_output_tokens_picks_the_middle():
+    x = torch.tensor([[3.0, -1.0, 0.5, 2.0, 0.0]])
+    assert output_tokens(x, torch.tensor([0.5]), 1).nonzero()[:, 1].tolist() == [2]
+    assert sorted(output_tokens(x, torch.tensor([0.25]), 2).nonzero()[:, 1].tolist()) == [2, 4]
+
+
+def test_graph_features_of_a_known_function():
+    f = graph_features(torch.tensor([[1, 2, 0, 0]]))  # cycle 0 -> 1 -> 2 -> 0, node 3 feeds node 0
+    assert f["f2"].tolist() == [[2, 0, 1, 1]]
+    assert f["indeg"].tolist() == [[2, 1, 1, 0]]
+    assert f["on_cycle"].tolist() == [[1, 1, 1, 0]]
+    assert f["cycle_len"].tolist() == [[3, 3, 3, 3]]
+    assert len(all_functions(3)) == 27
+
+
+def test_graph_decompile_is_exact_with_every_direction():
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=2, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=0, eot_token=True)
+    model = build_model(cfg, seed=0).eval()
+    rep = decompile_graph_report(model, cfg)
+    assert rep["n_inputs"] == 256
+    assert rep["context_agree"][-1] == 1.0  # k = d keeps the whole write
+    assert set(rep["l0_heads"][0]["mass_by_relation"]) >= {"successor", "predecessor", "eot"}
+    assert "symbolic states" in format_decompile_graph_report(rep)

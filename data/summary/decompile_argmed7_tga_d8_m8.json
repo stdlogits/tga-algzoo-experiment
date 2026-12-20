@@ -2,7 +2,6 @@
   "task": "argmedian",
   "seq_len": 7,
   "n_eval": 200000,
-  "network_acc": 0.9943550229072571,
   "position_free_l0": {
     "acc": 0.9935899972915649,
     "agree": 0.9976950287818909
@@ -29,13 +28,13 @@
   ],
   "pointer": {
     "head": 1,
-    "network_pointer_agree_by_head": [
-      0.8057900071144104,
-      0.9930750131607056
-    ],
     "acc": 0.9915649890899658,
     "agree": 0.9934700131416321,
-    "agree_with_network_pointer": 0.9933149814605713
+    "agree_with_network_pointer": 0.9933149814605713,
+    "network_pointer_in_answer_by_head": [
+      0.8057900071144104,
+      0.9930750131607056
+    ]
   },
   "units": [
     {
@@ -159,5 +158,7 @@
       "r2_pointer_pos": 0.74031662940979
     }
   ],
-  "checkpoint": "runs/argmed7_tga_d8_m8/checkpoint.pt"
+  "checkpoint": "runs/argmed7_tga_d8_m8/checkpoint.pt",
+  "k": 1,
+  "network_acc": 0.9943550229072571
 }

@@ -1,9 +1,15 @@
-"""Decompile two-layer TGA selection organisms into short programs.
+"""Decompile two-layer TGA pointer organisms into short programs.
 
-A selection task (`argmax`, `2nd_argmax`, `argmedian`) answers with a position.
+A selection task (`argmax`, `2nd_argmax`, `argmedian`) answers with a position;
+`median` answers with the value at one position, or the mean of two for even n.
+Either way the answer is a set of k pointed tokens (k = 2 only for even-n
+median). The network's own answer set is its argmax position, or for `median`
+the k tokens adjacent in sorted order whose mean is nearest its output.
+
 These reads replace the network piece by piece with simpler stand-ins and check
 each one against the network's own answers. No step uses task labels; accuracy
-is reported alongside agreement only to show what each stand-in costs.
+(or RMSE for `median`) is reported alongside agreement only to show what each
+stand-in costs.
 
 1. Layer 0 is position-free. Each value token's q, k, v and output gate are
    replaced by their average over the n positions (`Decompiler.l0_parts`); the
@@ -13,11 +19,12 @@ is reported alongside agreement only to show what each stand-in costs.
    the write is a_h(x) + c_h u_h(x). The number c_h is the token's context, a
    kernel average over the other values, and the token's state is (x, pos, c).
 3. The readout query is constant (its mean over inputs).
-4. The answer is the argmax of one layer-1 head's score, the pointer head: the
-   head whose attention argmax agrees most with the network's answer.
+4. The answer is the top-k of one layer-1 head's score, the pointer head: the
+   head whose attention argmax is most often in the network's answer set. For
+   `median` the program's output is the mean value of the k pointed tokens.
 5. With one layer-0 head, the pointer score over (x, c) is a ridge along a line
-   c = alpha x + beta. With z = c - (alpha x + beta), the answer is
-   argmin_i |z_i|.
+   c = alpha x + beta. With z = c - (alpha x + beta), the answer is the k tokens
+   with the smallest |z_i|.
 6. z has a translation-invariant closed form in the gaps d_ij = x_j - x_i:
 
        z_i = sum_j w_ij psi_ij / sum_j w_ij
@@ -45,6 +52,7 @@ from .models import ModelConfig, TGATransformer
 from .tasks import get_task
 
 SELECTION_TASKS = ("argmax", "2nd_argmax", "argmedian")
+POINTER_TASKS = SELECTION_TASKS + ("median",)
 CLOSED_FORM_INITS = (
     dict(kappa=2.4, mu=0.6, sig=0.7, A=1.0, tau=0.35, B=0.7, C=0.5, ls=0.3, ps=8.0),
     dict(kappa=2.4, mu=0.6, sig=0.7, A=2.0, tau=0.5, B=0.3, C=0.5, ls=0.8, ps=1.0),
@@ -57,7 +65,30 @@ def _rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 def _agree(pred: torch.Tensor, ref: torch.Tensor) -> float:
-    return (pred == ref).float().mean().item()
+    """Share of rows where pred equals ref (whole rows for answer-set masks)."""
+    eq = pred == ref
+    return (eq.all(-1) if eq.dim() > 1 else eq).float().mean().item()
+
+
+def _rmse(a: torch.Tensor, b: torch.Tensor) -> float:
+    return (a - b).pow(2).mean().sqrt().item()
+
+
+def n_pointed(cfg: ModelConfig) -> int:
+    """How many tokens the answer points at: two for even-n median, else one."""
+    return 2 if cfg.task == "median" and cfg.seq_len % 2 == 0 else 1
+
+
+def top_mask(s: torch.Tensor, k: int) -> torch.Tensor:
+    """[N, n] bool: the k largest entries of each row of s."""
+    return torch.zeros_like(s, dtype=torch.bool).scatter_(1, s.topk(k, 1).indices, True)
+
+
+def output_tokens(x: torch.Tensor, y: torch.Tensor, k: int) -> torch.Tensor:
+    """[N, n] bool: the k tokens adjacent in sorted order whose mean value is nearest y."""
+    xs, order = x.sort(-1)
+    j = (xs.unfold(-1, k, 1).mean(-1) - y[:, None]).abs().argmin(-1)
+    return torch.zeros_like(x, dtype=torch.bool).scatter_(1, order.gather(1, j[:, None] + torch.arange(k)), True)
 
 
 def binned_r2(y: torch.Tensor, *keys: torch.Tensor, bins: int = 40) -> float:
@@ -107,8 +138,8 @@ class Decompiler:
         share_min: float = 0.99,
         seed: int = 0,
     ) -> None:
-        if cfg.arch != "tga" or cfg.n_layers != 2 or not cfg.pos_embed or cfg.task not in SELECTION_TASKS:
-            raise ValueError("decompile reads two-layer TGA models with position embeddings on selection tasks")
+        if cfg.arch != "tga" or cfg.n_layers != 2 or not cfg.pos_embed or cfg.task not in POINTER_TASKS:
+            raise ValueError("decompile reads two-layer TGA models with position embeddings on pointer tasks")
         self.m, self.cfg = model, cfg
         self.n, self.d = cfg.seq_len, cfg.d_model
         a0 = model.blocks[0].attn
@@ -206,12 +237,46 @@ class Decompiler:
         b0 = self.m.blocks[0]
         return r + b0.mlp(b0.pre_mlp_norm(r))
 
-    def scores(self, r: torch.Tensor) -> torch.Tensor:
-        """[..., H1] each layer-1 head's readout score for a token with residual r (constant query)."""
+    def eot_resid(self, x: torch.Tensor) -> torch.Tensor:
+        """[N, d] the EOT token's residual after layer 0, from position-free layer 0: its constant
+        query and gate attend over the value tokens' keys and values and the EOT's own."""
+        a0, b0 = self.m.blocks[0].attn, self.m.blocks[0]
+        e = self.m.eot_embed.reshape(-1) + self.m.pos_embed.weight[self.n]
+        h = b0.pre_attn_norm(e)
+        qe = _rms(F.silu(a0.q_proj(h).view(self.H0, self.dh))) * a0.q_norm
+        ge = torch.sigmoid(a0.gate_proj(h)).view(self.H0, self.dh)
+        _, k, v, _ = self.l0_parts(x)
+        ke, ve = self._eot_kv()
+        k = torch.cat([k, ke.expand(k.shape[0], 1, *ke.shape)], 1)
+        v = torch.cat([v, ve.expand(v.shape[0], 1, *ve.shape)], 1)
+        p = (torch.einsum("hc,bjhc->bhj", qe, k) / math.sqrt(self.dh)).softmax(-1)
+        m = torch.einsum("bhj,bjhc->bhc", p, v)
+        r = e + sum((ge[h] * m[:, h]) @ self.Wo[h].T for h in range(self.H0))
+        return r + b0.mlp(b0.pre_mlp_norm(r))
+
+    def stack(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """[N, T, d] residuals after layer 0 rebuilt from the reduced states (and the EOT's)."""
+        R = self.resid(x, c, b)
+        return torch.cat([R, self.eot_resid(x)[:, None]], 1) if self.cfg.eot_token else R
+
+    def readout(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """The network's output computed from the reduced states: layer 1 and the readout run on them."""
+        return self.m.unembed(self.m.final_norm(self.m.blocks[1](self.stack(x, c, b))[:, -1]))
+
+    def query(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """[N, H1, dh] the readout query computed from the readout token's reduced residual."""
+        b1, a1 = self.m.blocks[1], self.m.blocks[1].attn
+        r = self.stack(x, c, b)[:, -1]
+        return _rms(F.silu(a1.q_proj(b1.pre_attn_norm(r)).view(-1, a1.n_heads, a1.head_dim))) * a1.q_norm
+
+    def scores(self, r: torch.Tensor, q: torch.Tensor | None = None) -> torch.Tensor:
+        """[..., H1] each layer-1 head's readout score for a token with residual r, under the constant
+        query, or under per-input queries q [N, H1, dh] (r then [N, n, d])."""
         b1, a1 = self.m.blocks[1], self.m.blocks[1].attn
         k = _rms(F.silu(a1.k_proj(b1.pre_attn_norm(r)).view(*r.shape[:-1], a1.n_kv_heads, a1.head_dim)))
         k = k.repeat_interleave(a1.kv_repeat, -2)
-        return (k * self.qbar).sum(-1) / math.sqrt(a1.head_dim)
+        q = self.qbar if q is None else q[:, None]
+        return (k * q).sum(-1) / math.sqrt(a1.head_dim)
 
 
 def _ranks(x: torch.Tensor) -> torch.Tensor:
@@ -256,7 +321,8 @@ def run_position_free_l0(model: TGATransformer, cfg: ModelConfig, x: torch.Tenso
 def ridge_line(D: Decompiler, head: int, x: torch.Tensor, c: torch.Tensor, ans: torch.Tensor, *, nx: int = 241, nc: int = 241):
     """Fit the pointer score's ridge c*(x) on a position-averaged (x, c) grid; return alpha, beta.
 
-    The line is fit over the central 95% of the values of the tokens the network answers with (`ans`).
+    The line is fit over the central 95% of the values of the tokens the network answers with
+    (`ans`, an [N, n] answer-set mask).
     """
     gx = torch.linspace(-4.0, 4.0, nx)
     lo, hi = torch.quantile(c[..., 0].reshape(-1)[:200_000], torch.tensor([0.0005, 0.9995]))
@@ -266,12 +332,24 @@ def ridge_line(D: Decompiler, head: int, x: torch.Tensor, c: torch.Tensor, ans: 
     b = torch.bucketize(xs, D.edges)
     T = torch.stack([D.scores(D.resid(xs, cs, b, pos=torch.full_like(b, p)))[:, head] for p in range(D.n)]).mean(0)
     cstar = gc[T.view(nx, nc).argmax(1)]
-    xa = x.gather(1, ans[:, None]).squeeze(1)
+    xa = x[ans]
     lo_x, hi_x = torch.quantile(xa[:200_000], torch.tensor([0.025, 0.975]))
     sel = (gx >= lo_x) & (gx <= hi_x)
     A = torch.stack([gx[sel], torch.ones(int(sel.sum()))], 1)
     alpha, beta = torch.linalg.lstsq(A, cstar[sel, None]).solution.squeeze(1).tolist()
     return alpha, beta
+
+
+def soft_pointer(x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+    """The mean value under softmax(logits) over tokens."""
+    return (logits.softmax(-1) * x).sum(-1)
+
+
+def fit_ridge_temperature(x: torch.Tensor, z: torch.Tensor, y: torch.Tensor) -> float:
+    """lambda minimizing the squared error of soft_pointer(x, -lambda z^2) to y, by grid search."""
+    grid = torch.logspace(-1, 3, 161)
+    err = torch.stack([(soft_pointer(x, -lam * z.pow(2)) - y).pow(2).mean() for lam in grid])
+    return grid[err.argmin()].item()
 
 
 def closed_form_z(x: torch.Tensor, p: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -290,6 +368,7 @@ def fit_closed_form(
     z: torch.Tensor,
     ref: torch.Tensor,
     *,
+    k: int = 1,
     steps: int = 3000,
     batch: int = 4096,
     ridge_width: float = 0.5,
@@ -298,8 +377,9 @@ def fit_closed_form(
     """Fit the closed form to z on sequences x from each start in CLOSED_FORM_INITS.
 
     The loss weights tokens near the ridge (|z| small), where the answer is decided. The start
-    kept is the one whose answer, argmin |z|, agrees most with `ref` (the network's answers) on
-    the last fifth of x, which the fit does not see. Returns the parameters and that agreement.
+    kept is the one whose answer, the k tokens of smallest |z|, agrees most with `ref` (the
+    network's answer-set mask) on the last fifth of x, which the fit does not see. Returns the
+    parameters and that agreement.
     """
     n_hold = max(1, len(x) // 5)
     xf, zf, xh, rh = x[:-n_hold], z[:-n_hold], x[-n_hold:], ref[-n_hold:]
@@ -321,7 +401,7 @@ def fit_closed_form(
             opt.step()
         with torch.no_grad():
             p = params()
-            agree = _agree(closed_form_z(xh, p).abs().argmin(1), rh)
+            agree = _agree(top_mask(-closed_form_z(xh, p).abs(), k), rh)
         if best is None or agree > best[1]:
             best = ({k: v.item() for k, v in p.items()}, agree)
     return best
@@ -390,15 +470,37 @@ def decompile_report(
 ) -> dict:
     model.eval()
     n, T = cfg.seq_len, cfg.total_seq_len
+    scalar = cfg.task_type == "scalar"
+    k = n_pointed(cfg)
     D = Decompiler(model, cfg, n_fit=n_fit, seed=seed)
     x = torch.randn(n_eval, n, generator=torch.Generator().manual_seed(seed + 1))
     tgt = get_task(cfg.task).fn(x)
     logits, cache = model.forward_with_cache(x)
-    ref = logits.argmax(-1)
-    rep: dict = {"task": cfg.task, "seq_len": n, "n_eval": n_eval, "network_acc": _agree(ref, tgt)}
 
-    pf = run_position_free_l0(model, cfg, x).argmax(-1)
-    rep["position_free_l0"] = {"acc": _agree(pf, tgt), "agree": _agree(pf, ref)}
+    if scalar:
+        y_net = logits.squeeze(-1)
+        ref = output_tokens(x, y_net, k)
+
+        def judge(mask: torch.Tensor) -> dict:
+            yp = (x * mask).sum(1) / k
+            return {"rmse": _rmse(yp, tgt), "rmse_vs_network": _rmse(yp, y_net), "agree": _agree(mask, ref)}
+
+        def judge_y(yp: torch.Tensor) -> dict:
+            return {"rmse": _rmse(yp, tgt), "rmse_vs_network": _rmse(yp, y_net)}
+
+        rep: dict = {"task": cfg.task, "seq_len": n, "n_eval": n_eval, "k": k, "network_rmse": _rmse(y_net, tgt)}
+        y_pf = run_position_free_l0(model, cfg, x).squeeze(-1)
+        rep["position_free_l0"] = {"rmse": _rmse(y_pf, tgt), "rmse_vs_network": _rmse(y_pf, y_net),
+                                   "agree": _agree(output_tokens(x, y_pf, k), ref)}
+    else:
+        ref = top_mask(logits, 1)
+        tmask = top_mask(F.one_hot(tgt, n).float(), 1)
+
+        def judge(mask: torch.Tensor) -> dict:
+            return {"acc": _agree(mask, tmask), "agree": _agree(mask, ref)}
+
+        rep = {"task": cfg.task, "seq_len": n, "n_eval": n_eval, "k": k, "network_acc": _agree(ref, tmask)}
+        rep["position_free_l0"] = judge(top_mask(run_position_free_l0(model, cfg, x), 1))
     rep["context"] = [
         {
             "head": h,
@@ -413,46 +515,55 @@ def decompile_report(
 
     att = cache.layers[-1].attn_weights[:, :, T - 1, :n].float()  # [N, H1, n]
     net_ptr = att.argmax(-1)
-    head_agree = [_agree(net_ptr[:, g], ref) for g in range(att.shape[1])]
+    head_agree = [ref.gather(1, net_ptr[:, g : g + 1]).float().mean().item() for g in range(att.shape[1])]
     head = int(torch.tensor(head_agree).argmax())
     c, b = D.contexts(x)
     s = D.scores(D.resid(x, c, b))  # [N, n, H1]
-    prog = s[..., head].argmax(1)
+    prog = top_mask(s[..., head], k)
     rep["pointer"] = {
         "head": head,
-        "network_pointer_agree_by_head": head_agree,
-        "acc": _agree(prog, tgt),
-        "agree": _agree(prog, ref),
-        "agree_with_network_pointer": _agree(prog, net_ptr[:, head]),
+        "network_pointer_in_answer_by_head": head_agree,
+        **judge(prog),
+        "agree_with_network_pointer": _agree(prog, top_mask(att[:, head], k)),
     }
+    if scalar:
+        rep["pointer"]["state_readout"] = judge_y(torch.cat([D.readout(*a).squeeze(-1) for a in zip(x.split(50_000), c.split(50_000), b.split(50_000))]))
+        sq = torch.cat([D.scores(D.resid(*a), D.query(*a))[..., head] for a in zip(x.split(50_000), c.split(50_000), b.split(50_000))])
+        rep["pointer"]["soft_pointer"] = judge_y(soft_pointer(x, s[..., head]))
+        rep["pointer"]["soft_pointer_readout_query"] = judge_y(soft_pointer(x, sq))
 
     if len(D.slot_head) == 1:
         alpha, beta = ridge_line(D, head, x, c, ref)
         z = c[..., 0] - (alpha * x + beta)
         zr = z.gather(1, x.argsort(-1, descending=True))
-        ans = z.abs().argmin(1)
         rep["ridge"] = {
             "alpha": alpha,
             "beta": beta,
             "z_by_rank_mean": zr.mean(0).tolist(),
             "z_by_rank_sd": zr.std(0).tolist(),
-            "acc": _agree(ans, tgt),
-            "agree": _agree(ans, ref),
+            **judge(top_mask(-z.abs(), k)),
         }
         xf = torch.randn(75_000, n, generator=torch.Generator().manual_seed(seed + 2))
         cf, _ = D.contexts(xf)
         zf = cf[..., 0] - (alpha * xf + beta)
+        out_f = model(xf)
+        if scalar:
+            lam = fit_ridge_temperature(xf, zf, out_f.squeeze(-1))
+            rep["ridge"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * z.pow(2)))}
+        ref_f = output_tokens(xf, out_f.squeeze(-1), k) if scalar else top_mask(out_f, 1)
         with torch.enable_grad():
-            params, _ = fit_closed_form(xf, zf, model(xf).argmax(-1), steps=fit_steps, seed=seed)
-        pt = {k: torch.tensor(v) for k, v in params.items()}
+            params, _ = fit_closed_form(xf, zf, ref_f, k=k, steps=fit_steps, seed=seed)
+        pt = {kk: torch.tensor(v) for kk, v in params.items()}
         zc = torch.cat([closed_form_z(xb, pt) for xb in x.split(50_000)])
-        ans_c = zc.abs().argmin(1)
         rep["closed_form"] = {
             "params": params,
             "r2_vs_network_z": 1.0 - ((zc - z).var() / z.var()).item(),
-            "acc": _agree(ans_c, tgt),
-            "agree": _agree(ans_c, ref),
+            **judge(top_mask(-zc.abs(), k)),
         }
+        if scalar:
+            zcf = closed_form_z(xf, pt)
+            lam = fit_ridge_temperature(xf, zcf, out_f.squeeze(-1))
+            rep["closed_form"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * zc.pow(2)))}
 
     if units:
         rep["units"] = unit_reads(model, cfg, D, x[:100_000], head)
@@ -460,8 +571,17 @@ def decompile_report(
 
 
 def format_decompile_report(rep: dict) -> str:
-    L = [f"Decompile: {rep['task']} (n={rep['seq_len']}), {rep['n_eval']:,} random inputs; network acc {rep['network_acc']:.4f}"]
-    f = lambda d: f"acc {d['acc']:.4f}  agree {d['agree']:.4f}"
+    net = f"network RMSE {rep['network_rmse']:.4f}" if "network_rmse" in rep else f"network acc {rep['network_acc']:.4f}"
+    L = [f"Decompile: {rep['task']} (n={rep['seq_len']}, answer points at {rep['k']}), {rep['n_eval']:,} random inputs; {net}"]
+
+    def g(d):
+        return f"RMSE {d['rmse']:.4f}  vs network {d['rmse_vs_network']:.4f}"
+
+    def f(d):
+        if "rmse" in d:
+            return f"RMSE {d['rmse']:.4f}  vs network {d['rmse_vs_network']:.4f}  agree {d['agree']:.4f}"
+        return f"acc {d['acc']:.4f}  agree {d['agree']:.4f}"
+
     L.append(f"  layer 0 averaged over positions (q, k, v, gate)      {f(rep['position_free_l0'])}")
     L.append("  context numbers per layer-0 head (share of each head's write within value bins on the top 1 / top 2 directions):")
     for s in rep["context"]:
@@ -469,18 +589,26 @@ def format_decompile_report(rep: dict) -> str:
                  f"  top-2 min {s['top2_share_min']:.4f}")
     L.append("  readout query spread (sd / |mean|) by layer-1 head: " + ", ".join(f"{v:.4f}" for v in rep["readout_query_spread"]))
     p = rep["pointer"]
-    L.append(f"  pointer head {p['head']} (network attention argmax = answer: "
-             + ", ".join(f"h{g} {a:.4f}" for g, a in enumerate(p["network_pointer_agree_by_head"])) + ")")
-    L.append(f"  state program: argmax of head {p['head']} score over (x, pos, c)   {f(p)}  "
+    L.append(f"  pointer head {p['head']} (network attention argmax in its answer: "
+             + ", ".join(f"h{g} {a:.4f}" for g, a in enumerate(p["network_pointer_in_answer_by_head"])) + ")")
+    L.append(f"  state program: top-{rep['k']} of head {p['head']} score over (x, pos, c)   {f(p)}  "
              f"(agrees with the network's pointer {p['agree_with_network_pointer']:.4f})")
+    if "state_readout" in p:
+        L.append(f"  state readout: layer 1 and the readout run on the reduced states    {g(p['state_readout'])}")
+        L.append(f"  soft pointer: mean value under softmax of head {p['head']} score          {g(p['soft_pointer'])}")
+        L.append(f"    with the query from the readout token's state                 {g(p['soft_pointer_readout_query'])}")
     if "ridge" in rep:
         r = rep["ridge"]
-        L.append(f"  ridge: z = c - ({r['alpha']:.3f} x {r['beta']:+.3f}); answer = argmin |z|   {f(r)}")
+        L.append(f"  ridge: z = c - ({r['alpha']:.3f} x {r['beta']:+.3f}); answer = {rep['k']} smallest |z|   {f(r)}")
         L.append("    z by rank, mean: " + " ".join(f"{v:+.2f}" for v in r["z_by_rank_mean"]))
         L.append("               sd: " + " ".join(f"{v:.2f}" for v in r["z_by_rank_sd"]))
+        if "soft" in r:
+            L.append(f"    soft: mean value under softmax(-{r['soft']['lambda']:.2f} z^2)             {g(r['soft'])}")
         cf = rep["closed_form"]
         L.append(f"  closed form (nine numbers, R^2 {cf['r2_vs_network_z']:.3f} vs network z)        {f(cf)}")
         L.append("    " + ", ".join(f"{k}={v:.3f}" for k, v in cf["params"].items()))
+        if "soft" in cf:
+            L.append(f"    soft: mean value under softmax(-{cf['soft']['lambda']:.2f} z^2)             {g(cf['soft'])}")
     if "units" in rep:
         L.append("  units: median binned R^2 over live units")
         for u in rep["units"]:
