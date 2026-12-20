@@ -154,3 +154,41 @@ def test_exported_program_matches_closed_form():
     ref = closed_form_z(x, {k: torch.tensor(v) for k, v in p.items()})
     assert np.allclose(ctx["z"](x.numpy()), ref.numpy(), atol=1e-4)
     assert (ctx["answer"](x.numpy())[:, 0] == ref.abs().argmin(-1).numpy()).all()
+
+
+def test_zoo_export_ships_every_seed(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    pytest.importorskip("safetensors")
+    import json
+    from pathlib import Path
+
+    from tga_algzoo.train import TrainConfig, save_checkpoint
+    from tga_algzoo.zoo import FAMILIES, Cell, export, load_twin
+
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])
+    c = Cell("median", FAMILIES["median"]["hidden"][0], FAMILIES["median"]["seq"][0])
+    scores = {"0": 0.3, "1": 0.1, "2": 0.2}
+    for s in map(int, scores):
+        model = build_model(c.config, seed=s)
+        save_checkpoint(tmp_path / "runs" / c.run(s) / "checkpoint.pt", model, c.config, TrainConfig(seed=s),
+                        step=0, eval_metrics={})
+        (tmp_path / "summary").mkdir(exist_ok=True)
+        (tmp_path / "summary" / f"{c.run(s)}.json").write_text(json.dumps(
+            {"task": "median", "seq_len": c.seq_len, "error": "not decompiled in this test", "level": 0,
+             "depth": "network only", "fidelity": None}))
+    sel = [{"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len, "best_seed": 1, "run": c.run(1),
+            "metric": "rmse", "by_seed": scores}]
+    (tmp_path / "select.json").write_text(json.dumps(sel))
+    out = tmp_path / "export"
+    rows = export(str(tmp_path / "select.json"), str(out), runs_dir=str(tmp_path / "runs"), summary_dir=str(tmp_path / "summary"))
+
+    cell_dir = out / rows[0]["path"]
+    meta = json.loads((cell_dir / "cell.json").read_text())
+    assert meta["best_seed"] == 1 and [e["seed"] for e in meta["seeds"]] == [0, 1, 2]
+    for s in (0, 1, 2):
+        assert (cell_dir / f"seed{s}" / "model.safetensors").exists() and (cell_dir / f"seed{s}" / "program.md").exists()
+    for seed, want in ((None, 1), (2, 2)):
+        model, _ = load_twin(cell_dir, seed=seed)
+        ref = build_model(c.config, seed=want)
+        assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), ref.state_dict().values()))
+    assert "(seed 1)" in (out / "README.md").read_text()

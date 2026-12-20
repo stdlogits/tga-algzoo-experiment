@@ -385,7 +385,7 @@ def draw(names=None, out: str = "docs/figures") -> list[str]:
 LEVEL_COLORS = ["#efefef"] + RAMP  # depth 0 (network only) .. 5 (closed form)
 
 
-def _grid(ax, rows: list[dict], task: str, value, text, cmap=None, norm=None, colors=None):
+def _grid(ax, rows: list[dict], task: str, value, text, cmap=None, norm=None, colors=None, strip=None):
     from .zoo import FAMILIES
 
     hid, seq = FAMILIES[task]["hidden"][::-1], FAMILIES[task]["seq"]
@@ -400,7 +400,15 @@ def _grid(ax, rows: list[dict], task: str, value, text, cmap=None, norm=None, co
             fc = colors[v] if colors is not None else cmap(norm(v))
             ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.48, i - 0.48), 0.96, 0.96, fc=fc, ec="none"))
             lum = np.dot(__import__("matplotlib").colors.to_rgb(fc), [0.299, 0.587, 0.114])
-            ax.text(j, i, text(r), ha="center", va="center", fontsize=6.5, color="white" if lum < 0.5 else INK, linespacing=1.15)
+            sq = strip(r) if strip is not None else []
+            ax.text(j, i - (0.1 if sq else 0), text(r), ha="center", va="center", fontsize=6.5,
+                    color="white" if lum < 0.5 else INK, linespacing=1.15)
+            if sq:  # one square per seed along the bottom, deepest first
+                w = 0.88 / len(sq)
+                ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.46, i + 0.2), 0.92, 0.26, fc="white", ec="none"))
+                for q, c in enumerate(sq):
+                    ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.44 + q * w + 0.01, i + 0.23), w - 0.02, 0.2,
+                                                                          fc=c, ec="none"))
             if r["params"] > 1.25 * r["arc_params"]:
                 ax.plot([j + 0.2, j + 0.46], [i - 0.46, i - 0.46], color=CAT[1], lw=2.2, solid_capstyle="butt")
     ax.set_xlim(-0.5, len(seq) - 0.5)
@@ -434,11 +442,13 @@ def zoo_figures(rows: list[dict], out: Path) -> None:
 
     fig, ax = plt.subplots(1, 4, figsize=(17, 5.4), gridspec_kw={"width_ratios": widths}, constrained_layout=True)
     for a, t in zip(ax, FAMILIES):
-        _grid(a, rows, t, lambda r: r["level"], fid, colors=LEVEL_COLORS)
+        _grid(a, rows, t, lambda r: r["level"], fid, colors=LEVEL_COLORS,
+              strip=lambda r: [LEVEL_COLORS[lv] for lv in sorted((e["level"] for e in r.get("seeds", [])), reverse=True)])
     hand = [Patch(fc=c, label=f"{i}. {d}") for i, (c, d) in enumerate(zip(LEVEL_COLORS, DEPTHS))]
     hand.append(__import__("matplotlib").lines.Line2D([], [], color=CAT[1], lw=2.2, label="twin has > 1.25× ARC's parameters"))
     fig.legend(handles=hand, loc="outside lower center", ncol=7, fontsize=8, title="deepest decompile step that stays faithful "
-               "(cell text: agreement with the network, %; for median, RMSE against the network)", title_fontsize=8.5)
+               "(cell: the best seed; text: its agreement with the network, %, or for median its RMSE against the network; "
+               "squares: every seed's depth, deepest first)", title_fontsize=8.5)
     fig.suptitle("How far each AlgZoo twin decompiles", x=0.01, ha="left", fontsize=11, color=INK)
     fig.savefig(out / "zoo_depth.png")
     plt.close(fig)

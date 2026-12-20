@@ -198,7 +198,7 @@ ZOO_SUMMARY = "data/summary/zoo"
 
 
 def decompile_one(job: tuple[str, str, int, str]) -> str:
-    """Decompile one best-seed twin run into <summary_dir>/<run>.json (skipped if present)."""
+    """Decompile one twin run into <summary_dir>/<run>.json (skipped if present)."""
     run, runs_dir, threads, summary_dir = job
     torch.set_num_threads(threads)
     out = Path(summary_dir) / f"{run}.json"
@@ -224,7 +224,8 @@ def decompile_one(job: tuple[str, str, int, str]) -> str:
 
 def decompile_grid(select_path: str = "data/summary/zoo_select.json", *, workers: int = 8, threads: int = 2,
                    runs_dir: str = "runs", summary_dir: str = ZOO_SUMMARY) -> None:
-    runs = sorted({r["run"] for r in json.loads(Path(select_path).read_text())})
+    runs = sorted({Cell(r["task"], r["hidden"], r["seq_len"]).run(int(s))
+                   for r in json.loads(Path(select_path).read_text()) for s in r["by_seed"]})
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
         for i, r in enumerate(pool.imap_unordered(decompile_one, [(run, runs_dir, threads, summary_dir) for run in runs]), 1):
@@ -313,31 +314,45 @@ def _program_text(cell: str, rep: dict) -> tuple[str, str | None]:
 
 def export(select_path: str = "data/summary/zoo_select.json", out: str = "export/tga-algzoo", runs_dir: str = "runs",
            summary_dir: str = ZOO_SUMMARY) -> list[dict]:
-    """Write the model repo: per cell, weights (safetensors), config, decompile summary and program."""
+    """Write the model repo. Per cell, `cell.json` (ARC's numbers, every seed's score, the best seed) and one
+    folder per seed, `seed<k>/`, with weights (safetensors), config, decompile summary and program."""
     from safetensors.torch import save_file
 
     arc = json.loads(Path("data/summary/arc_zoo_reference.json").read_text())["cells"]
     rows = []
     for sel in json.loads(Path(select_path).read_text()):
-        cell, run = sel["cell"], sel["run"]
-        rep = json.loads((Path(summary_dir) / f"{run}.json").read_text())
-        model, cfg, payload = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
-        d = Path(out) / sel["task"] / f"h{sel['hidden']}_n{sel['seq_len']}"
-        d.mkdir(parents=True, exist_ok=True)
-        save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(d / "model.safetensors"))
+        cell, c = sel["cell"], Cell(sel["task"], sel["hidden"], sel["seq_len"])
+        path = f"{sel['task']}/h{sel['hidden']}_n{sel['seq_len']}"
+        d = Path(out) / path
+        seeds = []
+        for s in sorted(int(k) for k in sel["by_seed"]):
+            run = c.run(s)
+            rep = json.loads((Path(summary_dir) / f"{run}.json").read_text())
+            model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
+            sd = d / f"seed{s}"
+            sd.mkdir(parents=True, exist_ok=True)
+            save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
+            value = sel["by_seed"][str(s)]
+            (sd / "config.json").write_text(json.dumps({
+                "cell": cell, "task": sel["task"], "seed": s, "best": s == sel["best_seed"], "params": count_parameters(model),
+                "model_config": cfg.to_dict(), "train": {**ZOO_TRAIN, "seed": s, "data_seed": s},
+                sel["metric"]: value}, indent=2) + "\n")
+            (sd / "decompile.json").write_text(json.dumps(rep, indent=2) + "\n")
+            text, py = _program_text(f"{cell}, seed {s}", rep)
+            (sd / "program.md").write_text(text)
+            if py:
+                (sd / "program.py").write_text(py)
+            seeds.append({"seed": s, "metric_value": value, "level": rep.get("level", 0), "depth": rep.get("depth", "network only"),
+                          "fidelity": rep.get("fidelity"), "path": f"{path}/seed{s}"})
         meta = {"cell": cell, "task": sel["task"], "arc_hidden_size": sel["hidden"], "seq_len": sel["seq_len"],
-                "arc_params": arc_params(sel["task"], sel["hidden"], sel["seq_len"]), "params": count_parameters(model),
-                "model_config": cfg.to_dict(), "train": {**ZOO_TRAIN, "seed": sel["best_seed"], "data_seed": sel["best_seed"]},
-                "metric": sel["metric"], "by_seed": sel["by_seed"], "arc_metric": arc.get(cell)}
-        (d / "config.json").write_text(json.dumps(meta, indent=2) + "\n")
-        (d / "decompile.json").write_text(json.dumps(rep, indent=2) + "\n")
-        text, py = _program_text(cell, rep)
-        (d / "program.md").write_text(text)
-        if py:
-            (d / "program.py").write_text(py)
-        rows.append({**meta, "metric_value": sel["by_seed"][str(sel["best_seed"])],
-                     "level": rep.get("level", 0), "depth": rep.get("depth", "network only"), "fidelity": rep.get("fidelity"),
-                     "path": f"{sel['task']}/h{sel['hidden']}_n{sel['seq_len']}"})
+                "arc_params": arc_params(sel["task"], sel["hidden"], sel["seq_len"]), "params": tga_params(c.config),
+                "model_config": c.config.to_dict(), "run": c.run(0)[:-3], "train": dict(ZOO_TRAIN),
+                "metric": sel["metric"], "arc_metric": arc.get(cell), "best_seed": sel["best_seed"],
+                "seeds": [{k: v for k, v in e.items() if k != "path"} for e in seeds]}
+        (d / "cell.json").write_text(json.dumps(meta, indent=2) + "\n")
+        best = next(e for e in seeds if e["seed"] == sel["best_seed"])
+        rows.append({**meta, "metric_value": best["metric_value"], "level": best["level"], "depth": best["depth"],
+                     "fidelity": best["fidelity"], "path": path, "seeds": seeds})
     (Path(out) / "index.json").write_text(json.dumps(rows, indent=2) + "\n")
     from .figures import zoo_figures
 
@@ -346,11 +361,13 @@ def export(select_path: str = "data/summary/zoo_select.json", out: str = "export
     return rows
 
 
-def load_twin(path: str | Path):
-    """Load an exported twin folder (config.json + model.safetensors) as (model, ModelConfig)."""
+def load_twin(path: str | Path, seed: int | None = None):
+    """Load an exported twin as (model, ModelConfig): a cell folder (its best seed, or `seed`) or a seed folder."""
     from safetensors.torch import load_file
 
     p = Path(path)
+    if (p / "cell.json").exists():
+        p = p / f"seed{json.loads((p / 'cell.json').read_text())['best_seed'] if seed is None else seed}"
     cfg = ModelConfig.from_dict(json.loads((p / "config.json").read_text())["model_config"])
     model = build_model(cfg, seed=0)
     model.load_state_dict(load_file(str(p / "model.safetensors")))
@@ -379,7 +396,9 @@ AlgZoo is a set of tiny models on algorithmic tasks (`2nd_argmax`, `argmedian`, 
 RNNs for the first three, two-layer attention-only transformers for `longest_cycle`, over a grid of
 hidden size × sequence length. For every cell of that grid this repository holds a two-layer TGA
 model on the same task and sequence length, with the parameter count closest to ARC's model (in log
-ratio) and a readout token, the best of {seeds} seeds. Training is not data-matched: these twins see
+ratio) and a readout token, trained from {seeds} seeds. Every seed is here, each with its own decompile,
+and the cell's twin is its best seed (highest accuracy, or lowest RMSE for `median`). Neighbouring cells
+that map to the same TGA config share its runs. Training is not data-matched: these twins see
 {n_seq} sequences each ({steps:,} steps × {batch:,}), where ARC's models see 2^30.
 
 TGA puts SiLU on queries and keys, normalizes them, and gates each head's output with a sigmoid, so
@@ -416,20 +435,20 @@ the figures and the table.
 
 ## Cells
 
-| Cell | Task | ARC hidden | n | ARC params | Twin params | Twin | ARC | Depth | Fidelity | Folder |
-|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| Cell | Task | ARC hidden | n | ARC params | Twin params | Twin (best seed) | Seeds | ARC | Depth (seeds as deep) | Fidelity | Folder |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
 """
 
 CARD_TAIL = """
 ## Files
 
-Each folder `<task>/h<hidden>_n<n>/` holds:
+Each cell folder `<task>/h<hidden>_n<n>/` holds `cell.json` (ARC's numbers, the model config,
+every seed's score and decompile depth, and the best seed) and one folder per seed, `seed<k>/`, with:
 
-- `model.safetensors`, `config.json`: the twin's weights, model config, training seed and every
-  seed's score.
+- `model.safetensors`, `config.json`: weights, model config, training seed and score.
 - `decompile.json`: the full decompile report.
-- `program.md`: the decompile ladder for that twin in words and numbers.
-- `program.py`: the closed-form program, where the twin reaches depth 5.
+- `program.md`: the decompile ladder for that seed in words and numbers.
+- `program.py`: the closed-form program, where the seed reaches depth 5.
 
 ## Use
 
@@ -442,7 +461,8 @@ from huggingface_hub import snapshot_download
 from tga_algzoo.zoo import load_twin
 
 path = snapshot_download("stdlogits/tga-algzoo", allow_patterns="2nd_argmax/h16_n10/*")
-model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10")
+model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10")          # the best seed
+model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10", seed=2)  # any other
 ```
 
 ## Credits
@@ -466,11 +486,15 @@ def card(rows: list[dict], out: str | Path) -> str:
     lines = []
     for r in sorted(rows, key=lambda r: (order[r["task"]], r["arc_hidden_size"], r["seq_len"])):
         over = " ▲" if r["params"] > 1.25 * r["arc_params"] else ""
+        vals = [e["metric_value"] for e in r["seeds"]]
+        spread = f"{m(r, min(vals))}–{m(r, max(vals))}" if len(vals) > 1 else "–"
+        deep = sum(e["level"] >= r["level"] for e in r["seeds"])
         lines.append(f"| `{r['cell']}` | {r['task']} | {r['arc_hidden_size']} | {r['seq_len']} | {r['arc_params']:,} | "
-                     f"{r['params']:,}{over} | {m(r, r['metric_value'])} | {m(r, r['arc_metric'])} | {r['depth']} | {fid(r)} | "
-                     f"[{r['path']}]({r['path']}) |")
+                     f"{r['params']:,}{over} | {m(r, r['metric_value'])} (seed {r['best_seed']}) | {spread} | {m(r, r['arc_metric'])} | "
+                     f"{r['depth']} ({deep}/{len(vals)}) | {fid(r)} | [{r['path']}]({r['path']}) |")
     text = CARD_HEAD.format(n_cells=len(rows), seeds=SEEDS, n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
                             steps=ZOO_TRAIN["steps"], batch=ZOO_TRAIN["batch_size"], agree=AGREE_MIN)
-    text += "\n".join(lines) + "\n\n▲ twin has more than 1.25× ARC's parameters.\n" + CARD_TAIL
+    text += "\n".join(lines) + ("\n\nSeeds: the range of the metric over the cell's seeds. Depth: the best seed's, and how many "
+                                "seeds reach at least that depth. ▲ twin has more than 1.25× ARC's parameters.\n") + CARD_TAIL
     Path(out, "README.md").write_text(text)
     return text

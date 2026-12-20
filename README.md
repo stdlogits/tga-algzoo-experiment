@@ -127,8 +127,8 @@ Redraw the findings figures into `docs/figures` (needs `uv pip install -e .[figu
 tga-algzoo figures
 ```
 
-Train and select the parameter-matched twins of ARC's 116 AlgZoo models (5 seeds
-per twin, best seed on a fixed evaluation set):
+Train the parameter-matched twins of ARC's 116 AlgZoo models (5 seeds per twin) and
+mark each cell's best seed on a fixed evaluation set:
 
 ```bash
 tga-algzoo zoo plan
@@ -138,10 +138,12 @@ tga-algzoo zoo decompile --out data/summary/zoo_select.json
 tga-algzoo zoo export --out data/summary/zoo_select.json
 ```
 
-`zoo decompile` writes each twin's decompile to `data/summary/zoo/`, with its depth: the
+`zoo decompile` writes every seed's decompile to `data/summary/zoo/`, with its depth: the
 deepest step of the decompile ladder that stays faithful to the network. `zoo export` writes the
-Hugging Face model folder `export/tga-algzoo` (weights, decompiles, readable programs, a
-standalone closed-form `program.py` where one exists, the card and its figures).
+Hugging Face model folder `export/tga-algzoo`: per cell, `cell.json` with the best seed and
+every seed's score and depth, and a `seed<k>/` folder per seed (weights, decompile, readable
+program, a standalone closed-form `program.py` where one exists), plus the card and its figures.
+`load_twin(cell_folder)` loads the best seed, and `load_twin(cell_folder, seed=k)` any other.
 
 ## Layout
 
