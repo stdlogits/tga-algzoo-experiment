@@ -163,7 +163,7 @@ def depth_of(rep: dict) -> dict:
     """The deepest decompile step that stays faithful to the network, and its fidelity.
 
     Pointer tasks: agreement with the network's answers >= AGREE_MIN. `median`: RMSE against the
-    network <= max(the network's own RMSE, 0.01). `longest_cycle`: the one-hop state
+    network <= the network's own RMSE clipped to [0.01, 0.05]. `longest_cycle`: the one-hop state
     (i, f(i), f(f(i)), predecessor set), else the fewest context numbers per head, at >= AGREE_MIN.
     """
     if rep["task"] == "longest_cycle":
@@ -175,7 +175,7 @@ def depth_of(rep: dict) -> dict:
                 return {"level": 2, "depth": f"token states, {k} context number(s) per head", "fidelity": a}
         return {"level": 0, "depth": "network only", "fidelity": None}
     if rep["task"] == "median":
-        tol = max(rep["network_rmse"], 0.01)
+        tol = min(max(rep["network_rmse"], 0.01), 0.05)
         ok = lambda d: d is not None and d["rmse_vs_network"] <= tol
         p = rep["pointer"]
         steps = [(5, "closed form", rep.get("closed_form", {}).get("soft")), (4, "ridge", rep.get("ridge", {}).get("soft")),
@@ -394,7 +394,7 @@ Each twin is decompiled down a ladder of stand-ins, each simpler than the one be
 checked against the network's own answers (random inputs for the pointer tasks; every input for
 `longest_cycle`). A cell's depth is the deepest step that stays faithful: agreement with the network
 of at least {agree:.0%}, or for `median` an RMSE against the network no larger than the network's
-own error (or 0.01).
+own error, clipped to between 0.01 and 0.05.
 
 | Depth | Step | What replaces the network |
 |---:|---|---|

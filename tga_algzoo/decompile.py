@@ -64,6 +64,11 @@ def _rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     return F.rms_norm(x, (x.shape[-1],), None, eps)
 
 
+def _with_mlp(block, r: torch.Tensor) -> torch.Tensor:
+    """r plus the block's MLP write (attention-only blocks have none)."""
+    return r if block.mlp is None else r + block.mlp(block.pre_mlp_norm(r))
+
+
 def _agree(pred: torch.Tensor, ref: torch.Tensor) -> float:
     """Share of rows where pred equals ref (whole rows for answer-set masks)."""
     eq = pred == ref
@@ -235,7 +240,7 @@ class Decompiler:
         r = x[..., None] * self.w + P + self.A[b]
         r = r + sum(c[..., s_ : s_ + 1] * self.U[b, s_] for s_ in range(len(self.slot_head)))
         b0 = self.m.blocks[0]
-        return r + b0.mlp(b0.pre_mlp_norm(r))
+        return _with_mlp(b0, r)
 
     def eot_resid(self, x: torch.Tensor) -> torch.Tensor:
         """[N, d] the EOT token's residual after layer 0, from position-free layer 0: its constant
@@ -252,7 +257,7 @@ class Decompiler:
         p = (torch.einsum("hc,bjhc->bhj", qe, k) / math.sqrt(self.dh)).softmax(-1)
         m = torch.einsum("bhj,bjhc->bhc", p, v)
         r = e + sum((ge[h] * m[:, h]) @ self.Wo[h].T for h in range(self.H0))
-        return r + b0.mlp(b0.pre_mlp_norm(r))
+        return _with_mlp(b0, r)
 
     def stack(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """[N, T, d] residuals after layer 0 rebuilt from the reduced states (and the EOT's)."""
@@ -312,7 +317,7 @@ def run_position_free_l0(model: TGATransformer, cfg: ModelConfig, x: torch.Tenso
     p = (torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(dh)).softmax(-1)
     o = torch.einsum("bhij,bjhc->bihc", p, v)
     r = h + a0.o_proj((g * o).reshape(B, T, -1))
-    r = r + b0.mlp(b0.pre_mlp_norm(r))
+    r = _with_mlp(b0, r)
     r = model.blocks[1](r)
     return model.unembed(model.final_norm(r[:, -1]))
 
