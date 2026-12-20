@@ -131,7 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
     p_zoo.add_argument("--readout", choices=["eot", "none", "hidden"], default="eot",
                        help="Twin readout: EOT token (the grid), last value token, or an EOT that value tokens cannot attend to.")
-    p_zoo.add_argument("--min-level", type=int, default=4, help="Trace circuits of seeds decompiled at least this deep (circuits).")
+    p_zoo.add_argument("--min-level", type=int, default=0, help="Trace circuits of seeds decompiled at least this deep (circuits).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str)

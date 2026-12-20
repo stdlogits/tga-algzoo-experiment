@@ -135,17 +135,17 @@ tga-algzoo zoo plan
 tga-algzoo zoo train --workers 8 --threads 2
 tga-algzoo zoo select --out data/summary/zoo_select.json
 tga-algzoo zoo decompile --out data/summary/zoo_select.json
-tga-algzoo zoo circuits --min-level 4
+tga-algzoo zoo circuits
 tga-algzoo zoo export --out data/summary/zoo_select.json
 ```
 
 `zoo decompile` writes every seed's decompile to `data/summary/zoo/`, with its depth: the
 deepest step of the decompile ladder that stays faithful to the network. `zoo circuits` traces
-the unit circuit of every seed at depth 4 or more into `data/summary/zoo_circuits/`. `zoo export` writes the
+every seed's unit circuit into `data/summary/zoo_circuits/` (`--min-level` keeps the deeper ones). `zoo export` writes the
 Hugging Face model folder `export/tga-algzoo`: per cell, `cell.json` with the best seed and
 every seed's score and depth, and a `seed<k>/` folder per seed (weights, decompile, readable
-program, a standalone closed-form `program.py` where one exists, and the traced circuit at depth
-4–5), plus the card and its figures.
+program, a standalone closed-form `program.py` where one exists, and the unit circuit as JSON
+and a diagram), plus the card and its figures.
 `load_twin(cell_folder)` loads the best seed, and `load_twin(cell_folder, seed=k)` any other.
 The published twins are at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo);
 `docs/findings.md` section 8 compares them with ARC's models and says where they decompile;

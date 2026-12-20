@@ -1332,9 +1332,10 @@ separate capacity from landscape. Neither has been run.
 ## 9. Circuits of the twins that decompile furthest
 
 Section 6 traced six hand-picked models. `tga-algzoo zoo circuits` traces every
-twin seed that the ladder takes to depth 4 or 5, 74 seeds in all. That takes
-about a minute on CPU, and the graphs are in `data/summary/zoo_circuits/`. Two
-measurements were added to each graph:
+twin seed, all 390, in about four minutes on CPU; the graphs are in
+`data/summary/zoo_circuits/`, and each seed's diagram is published with its
+weights. This section reads the 74 seeds that the ladder takes to depth 4 or 5.
+Two measurements were added to each graph:
 
 - **Pointer:** the share of inputs whose most-attended value token, at the
   readout, is the answer.

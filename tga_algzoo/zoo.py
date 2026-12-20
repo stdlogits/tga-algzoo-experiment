@@ -300,8 +300,8 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     return str(out)
 
 
-def circuit_grid(min_level: int = 4, *, readout: str = "eot", workers: int = 8, threads: int = 1, runs_dir: str = "runs") -> None:
-    """Trace the unit circuit of every decompiled seed at depth >= min_level (grid length)."""
+def circuit_grid(min_level: int = 0, *, readout: str = "eot", workers: int = 8, threads: int = 1, runs_dir: str = "runs") -> None:
+    """Trace the unit circuit of every decompiled seed (at depth >= min_level; grid length)."""
     summary_dir, out_dir = summary_dir_for(None, readout), ZOO_CIRCUITS + READOUTS[readout]
     jobs = sorted((p.stem, runs_dir, threads, out_dir) for p in Path(summary_dir).glob("*.json")
                   if json.loads(p.read_text()).get("level", 0) >= min_level)
@@ -404,7 +404,7 @@ def _program_text(cell: str, rep: dict) -> tuple[str, str | None]:
 def export(select_path: str = "data/summary/zoo_select.json", out: str = "export/tga-algzoo", runs_dir: str = "runs",
            summary_dir: str = ZOO_SUMMARY) -> list[dict]:
     """Write the model repo. Per cell, `cell.json` (ARC's numbers, every seed's score, the best seed) and one
-    folder per seed, `seed<k>/`, with weights (safetensors), config, decompile summary, program and, where traced, circuit."""
+    folder per seed, `seed<k>/`, with weights (safetensors), config, decompile summary, program and circuit."""
     from safetensors.torch import save_file
 
     arc = json.loads(Path("data/summary/arc_zoo_reference.json").read_text())["cells"]
@@ -572,8 +572,7 @@ every seed's score and decompile depth, and the best seed) and one folder per se
 - `decompile.json`: the full decompile report.
 - `program.md`: the decompile ladder for that seed in words and numbers.
 - `program.py`: the closed-form program, where the seed reaches depth 5.
-- `circuit.json`, `circuit.png`: the unit circuit, where the seed reaches depth 4 or 5. These are the QK
-  channels, OV units and MLP units that greedy mean ablation keeps, with causal edges between them
+- `circuit.json`, `circuit.png`: the seed's unit circuit. These are the QK channels, OV units and MLP units that greedy mean ablation keeps, with causal edges between them
   from path patching. `circuit.json` also records how sharply the readout points at the answer, and
   how many answers change when layer 0 may not attend to the readout token.
 
