@@ -113,6 +113,14 @@ states built from named features such as $f(f(i))$ and in-degree:
 tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
 ```
 
+Draw a unit circuit: QK channels, OV units and MLP units kept by greedy mean
+ablation, with causal edges between them from path patching (needs the
+`figures` extra):
+
+```bash
+tga-algzoo circuit runs/2nd10_tga_d4_m8/checkpoint.pt --out circuit.png --json circuit.json
+```
+
 Redraw the findings figures into `docs/figures` (needs `uv pip install -e .[figures]`):
 
 ```bash
@@ -165,8 +173,10 @@ standalone closed-form `program.py` where one exists, the card and its figures).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the closest
   TGA config per cell, training, best-seed selection, decompile depth, and the
   Hugging Face export and card).
-- `tga_algzoo/figures.py`: the findings figures.
+- `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with ablation
+  and path patching, greedy circuit search, causal edges, node profiles).
+- `tga_algzoo/figures.py`: the findings figures and circuit diagrams.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
-  `estimate`, `cycles`, `decompile`, `zoo`, `figures`).
+  `estimate`, `cycles`, `decompile`, `circuit`, `zoo`, `figures`).
 - `docs/findings.md`: measured runs and mechanistic reads.
 - `tests/`: portable contract tests.

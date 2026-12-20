@@ -128,6 +128,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
 
+    p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
+    p_circ.add_argument("checkpoint", type=str)
+    p_circ.add_argument("--out", type=str, required=True, help="PNG path for the diagram.")
+    p_circ.add_argument("--json", type=str, default=None, help="Optional JSON path for the graph.")
+    p_circ.add_argument("--n-samples", type=int, default=8192)
+    p_circ.add_argument("--keep", type=float, default=0.97, help="Agreement the circuit must keep.")
+    p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
+    p_circ.add_argument("--title", type=str, default=None)
+
     p_fig = sub.add_parser("figures", help="Redraw the findings figures into docs/figures (needs matplotlib).")
     p_fig.add_argument("--only", nargs="*", default=None, help="Figure names (default: all).")
     p_fig.add_argument("--out", type=str, default="docs/figures")
@@ -256,6 +265,19 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_trace(report))
+        return
+
+    if args.command == "circuit":
+        from .figures import circuit_title, draw_circuit
+        from .unit_graph import circuit_report
+
+        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
+        title = args.title or Path(args.checkpoint).parent.name
+        g = circuit_report(model, cfg, n_samples=args.n_samples, keep=args.keep)
+        draw_circuit(g, Path(args.out), circuit_title(title, g), min_edge=args.min_edge)
+        if args.json:
+            Path(args.json).write_text(json.dumps(g, indent=2) + "\n")
+        print(f"{title}: {len(g['nodes'])} of {g['n_units']} units, circuit {g['circuit_agree']:.4f}; drew {args.out}")
         return
 
     if args.command == "figures":

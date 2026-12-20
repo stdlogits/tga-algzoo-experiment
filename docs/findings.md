@@ -902,3 +902,130 @@ local: each node classifies itself, and a near-uniform readout counts the
 classes. Long cycles are global: the readout MLP gets them from which nodes
 point where, which is the one part of the `longest_cycle` program still read
 only by probes.
+
+## 6. Circuit diagrams: QK, OV and MLP units and the edges between them
+
+Sections 2–5 read units one at a time. `tga-algzoo circuit <checkpoint>` traces
+how they connect, using two standard causal tools, mean ablation and path
+patching, applied to TGA's units:
+
+- **Units.** Each QK channel's term $q_c k_c / \sqrt{d_h}$ in the attention
+  score, each OV channel (value times output gate, written through its column
+  of $W_o$), and each SwiGLU hidden unit.
+- **Circuit.** A unit outside the circuit is replaced by its mean over inputs,
+  per position. Units are dropped greedily, smallest solo effect first, while
+  agreement with the full network stays at or above `0.97` (for `median`,
+  $1 - \text{RMSE}/\text{sd} \ge 0.97$). Passes repeat until no unit can go.
+  The number on a node is the share of answers that change when that unit
+  alone is ablated inside the circuit.
+- **Edges.** An edge from writer $W$ into unit $U$ on one side (query or key
+  of a QK channel, value or gate of an OV channel, gate or up of an MLP unit)
+  replaces $W$'s write by its mean in $U$'s input on that side only, with
+  everything else left as it is. The edge's width is the share of answers
+  that change. The position embedding is patched to its mean over the value
+  positions, so a position edge measures position-dependence.
+- **Node plots.** Blue: the unit's mean at the value tokens, by rank (largest
+  first) or, for `longest_cycle`, by local cycle class. Layer-0 QK channels
+  show their key side, and the last layer's QK channels show the readout's
+  score term towards keys of each rank or class. Green: units at the readout,
+  by the network's answer (by output decile for `median`).
+- The diagrams draw the 50 strongest edges of at least `0.05`. The full graph
+  is in `data/summary/circuit_<run>.json`.
+
+| Run | Task | Units in circuit | Circuit agreement | Edges ≥ `0.05` |
+|---|---|---:|---:|---:|
+| `2nd10_tga_d4_m8` | `2nd_argmax` | 22 / 32 | `0.975` | 93 |
+| `2nd10_tga_d8_m8_eot` | `2nd_argmax` | 23 / 48 | `0.978` | 49 |
+| `argmed7_tga_d8_m8_eot` | `argmedian` | 27 / 48 | `0.971` | 62 |
+| `zoo_med5_d4_m4_eot` | `median` | 18 / 24 | `0.972` ($1 - \text{RMSE}/\text{sd}$) | 40 |
+| `zoo_lc6_d6_m0_eot` | `longest_cycle` | 24 / 24 | `1.000` | 93 |
+| `lc6_d16_l2_h2_m32` | `longest_cycle` | 52 / 128 | `0.970` | 36 |
+
+![Unit circuit of 2nd10_tga_d4_m8: QK channels, OV units and MLP units in
+columns by layer, with causal edges; the spine runs x → L0 OV 0.2 → L0 MLP 1
+→ L1 QK 0.3](figures/circuit_2nd10_tga_d4_m8.png)
+
+- **`2nd10_tga_d4_m8`: the hand trace comes out unaided.** The strongest
+  chain is `x → L0 OV 0.2` (value, `0.89`) `→ L0 MLP 1` (gate, `0.76`) `→ L1
+  QK 0.3` (key, `0.76`). These are the three units §2 traced by hand (`OV
+  h0:c2`, `u1`, `QK h0:c3`). `OV 0.2` falls with rank from `+0.64` to `−1.95`
+  (with a dip to `+0.36` at the largest). `MLP 1` is `−5.27` on the largest
+  value and within `0.09` of zero on the rest. `L1 QK 0.3` scores the second
+  largest at `+14.47`, the largest at `−2.52`, and the rest at `+0.94` or less.
+  `L0 OV 0.0` also feeds `MLP 1`'s gate (`0.51`). Around this spine the
+  circuit is dense: 22 of 32 units and 93 edges of at least `0.05`.
+- **`2nd10_tga_d8_m8_eot`: one max detector feeds two pointers.** `L0 MLP 0`
+  is `+0.97` on the largest value and at most `+0.30` elsewhere, and ablating
+  it changes `83%` of answers. It writes into the keys of one readout channel
+  in each head (`L1 QK 0.1`, `0.53`; `L1 QK 1.3`, `0.50`). Both score the
+  second largest highest (`+46.96`, `+7.68`) and push the largest down
+  (`−17.08`, `−11.04`). Six layer-1 OV units write the answer, with edges of
+  `0.18`–`0.28` each.
+
+![Unit circuit of 2nd10_tga_d8_m8_eot](figures/circuit_2nd10_tga_d8_m8_eot.png)
+
+- **`argmed7_tga_d8_m8_eot`: the median is where neither flag fires.** `L0
+  MLP 7` marks the top (`−15.70`, `−5.81`, `−1.57` on the three largest, then
+  `−0.14` at the median), and `L0 MLP 5` marks the bottom (`+11.16`, `+4.31` on
+  the two smallest, `+0.03` at the median). These are the suppressor pairs of
+  §2, and the circuit keeps one unit of each. Both write into the keys of
+  readout channel `L1 QK 1.1`, which scores the median at `+4.07` and every
+  other rank at `−1.80` or less. Their gates read `L0 OV 1.3` (`0.52`) and
+  `L0 OV 0.1` (`0.44`). The edges into layer 1 are weaker (`0.05`–`0.13`): the
+  readout has more than one path to each flag.
+
+![Unit circuit of argmed7_tga_d8_m8_eot](figures/circuit_argmed7_tga_d8_m8_eot.png)
+
+- **`zoo_med5_d4_m4_eot`: three channels aimed at neighbouring ranks make
+  the soft pointer.** `L1 QK 0.0` favours ranks 2–3 (`+3.74`, `+3.47`), `QK
+  0.1` ranks 1–2 (`+4.39`, `+2.74`), and `QK 0.2` rank 2 (`+1.96`). Their sum
+  is `+8.44` at the median and at most `+1.09` elsewhere. Their keys come from
+  two layer-0 OV units (`OV 0.2` → `QK 0.0` `0.57` and `QK 0.1` `0.52`; `OV
+  0.3` → `QK 0.1` `0.43`). `L1 OV 0.2` carries the value out (`0.59`); its
+  mean falls steadily from `+1.51` to `−1.30` across output deciles. The MLP
+  units barely matter (`5%` or less each), as in §5's soft pointer.
+
+![Unit circuit of zoo_med5_d4_m4_eot](figures/circuit_zoo_med5_d4_m4_eot.png)
+
+- **The attention-only `longest_cycle` twin has no circuit smaller than
+  itself.** In `zoo_lc6_d6_m0_eot` every one of the 24 units changes `4`–`41%`
+  of answers when ablated alone, so none can go, and 93 edges reach `0.05`.
+  This twin sits below the local rule (§5), and the diagram shows no sparse
+  structure to read.
+
+![Unit circuit of zoo_lc6_d6_m0_eot](figures/circuit_zoo_lc6_d6_m0_eot.png)
+
+- **In the exact `longest_cycle` model, layer-0 MLP units are cycle-class
+  detectors.** In `lc6_d16_l2_h2_m32`, `MLP 28` is `−57.4` on nodes with no
+  short cycle and within `3.3` of zero otherwise (`48%` of answers). `MLP 16`
+  is `+43.0` on fixed points (`36%`). `MLP 3` (`−9.8`) also fires on fixed
+  points, `MLP 8` (`+4.7`) and `MLP 31` (`−5.5`) on 2-cycles, and `MLP 7`
+  (`−2.5`) on 3-cycles. These are §5's class histogram, written one unit per
+  class. Edges into layer 1 are thin (at most `0.12`), as a near-uniform read
+  over a bag of nodes would make them.
+
+![Unit circuit of lc6_d16_l2_h2_m32](figures/circuit_lc6_d16_l2_h2_m32.png)
+
+- **A circuit cut at `0.97` overall agreement can drop a rare subtask.** The
+  `lc6_d16_l2` circuit agrees `0.990` on inputs whose longest cycle is 3 or
+  less, but only `0.773` on the `9.1%` whose longest cycle is 4 or more. It
+  keeps 5 of 32 layer-1 MLP units, and §5 places the long-cycle computation
+  in that MLP. Restoring all of them brings long cycles back to `0.989`
+  (overall `0.998`). So read this diagram as the short-cycle circuit.
+
+Caveats:
+
+- The greedy circuit is one small sufficient set, not a unique one. Units
+  near the threshold can swap between runs.
+- Edge weights come from patching one edge at a time, so redundant paths
+  each look weak.
+- The pruned graph, with only the drawn edges, is not itself tested.
+
+*(Synthesis)* The diagrams find the same units the hand reads found, without
+being told where to look, and show what connects them. In the selection
+tasks, an MLP unit is a flag on one value (the largest, the top or the
+bottom), and the readout's QK channels read that flag at the key. In
+`median`, the pointer is a sum of QK channels that each favour a slightly
+different rank. Where a model has a sparse program, its circuit has a short
+spine: OV unit → MLP flag → readout QK channel. Where it does not (the
+attention-only `longest_cycle` twin), the diagram shows that too.
