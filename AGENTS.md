@@ -26,7 +26,9 @@ Preserve:
   `0..L-2`, followed by canonical causal NoPE TGA on layer `L-1` (no positional
   embeddings). `GDNTransformer` (`--arch gdn`) uses that same causal NoPE GDN on
   every layer `0..L-1`. All linear projections are bias-free except GDN's
-  output-gate expansion.
+  output-gate expansion and, in NoPE models, the value embedding: its bias is a
+  learned constant token vector, without which layer 0's `RMSNorm` would reduce
+  every continuous input `x * w` to `sign(x)`.
 - **Optimizer & schedule parity:** matches `pretrain-experiment` — `NorMuonH`
   (Hyperball sphere on hidden 2D projections, free-norm control on output gates,
   GDN scalar controls, and RNN recurrence, free-norm expansion on GDN's

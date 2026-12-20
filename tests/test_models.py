@@ -31,6 +31,13 @@ def test_deterministic_seed_reproducible():
         assert torch.equal(m1.state_dict()[k], m2.state_dict()[k]), f"Mismatch on {k}"
 
 
+def _assert_l2_unit(u: torch.Tensor, pre: torch.Tensor) -> None:
+    """GDN's per-head L2 norm gives unit rows, up to its eps where the SiLU activation is near zero."""
+    act = torch.nn.functional.silu(pre.float()).square().sum(-1)
+    expect = (act / (act + 1e-6)).sqrt()
+    assert torch.allclose(u.float().norm(dim=-1), expect, atol=1e-4)
+
+
 @pytest.mark.parametrize("mlp_dim", [0, 12])
 @pytest.mark.parametrize("causal", [False, True])
 def test_forward_with_cache_matches_forward_discrete(mlp_dim, causal):
@@ -189,12 +196,19 @@ def test_hybrid_gdn_negative_eigenvalues_and_causality():
         assert not torch.allclose(lc1.resid_out[:, -1], lc2.resid_out[:, -1])
 
     gdn_lc = c1.layers[0]
-    assert torch.allclose(gdn_lc.q.norm(dim=-1), torch.ones_like(gdn_lc.q.norm(dim=-1)), atol=1e-3)
-    assert torch.allclose(gdn_lc.k.norm(dim=-1), torch.ones_like(gdn_lc.k.norm(dim=-1)), atol=1e-3)
+    _assert_l2_unit(gdn_lc.q, gdn_lc.q_pre)
+    _assert_l2_unit(gdn_lc.k, gdn_lc.k_pre)
     assert (gdn_lc.gdn_alpha > 0.0).all() and (gdn_lc.gdn_alpha <= 1.0).all()
     assert (gdn_lc.gdn_beta > 0.0).all() and (gdn_lc.gdn_beta < 2.0).all()
-    # Beta = 2 * sigmoid(b_logits) spans (0, 2) so 1 - beta can be negative.
-    assert (gdn_lc.gdn_beta > 1.0).any()
+    # Beta = 2 * sigmoid(b_logits) spans (0, 2) so 1 - beta can be negative: with larger logits it
+    # falls on both sides of 1.
+    betas = []
+    for scale in (50.0, -1.0):  # b_proj scaled by 50, then by -50
+        with torch.no_grad():
+            model.blocks[0].attn.b_proj.weight.mul_(scale)
+        betas.append(model.forward_with_cache(x1)[1].layers[0].gdn_beta)
+    beta = torch.cat(betas)
+    assert (beta > 1.0).any() and (beta < 1.0).any()
 
 
 def test_hybrid_deterministic_seed_reproducible():
@@ -254,8 +268,8 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
         assert lc.mixer == "gdn"
         assert lc.attn_weights is None
         assert lc.gdn_alpha is not None and lc.gdn_beta is not None
-        assert torch.allclose(lc.q.norm(dim=-1), torch.ones_like(lc.q.norm(dim=-1)), atol=1e-3)
-        assert torch.allclose(lc.k.norm(dim=-1), torch.ones_like(lc.k.norm(dim=-1)), atol=1e-3)
+        _assert_l2_unit(lc.q, lc.q_pre)
+        _assert_l2_unit(lc.k, lc.k_pre)
         assert (lc.gdn_beta > 1.0).any()
 
     x2 = x1.clone()
@@ -290,3 +304,14 @@ def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
     assert torch.allclose(out_cpu, out_wy, atol=1e-5)
     assert st_cpu is not None and st_wy is not None
     assert torch.allclose(st_cpu, st_wy, atol=1e-5)
+
+
+def test_nope_layer0_sees_value_magnitude():
+    # without the value embedding's constant, RMSNorm(x w) is sign(x) w / rms(w) for every x
+    cfg = ModelConfig(task="2nd_argmax", seq_len=6, d_model=8, n_layers=2, n_heads=1, mlp_dim=8)
+    model = build_model(cfg, seed=0).eval()
+    x = torch.tensor([[0.3, -1.2, 0.8, 2.0, -0.1, 0.5]])
+    with torch.no_grad():
+        n0 = model.blocks[0].pre_attn_norm(model._embed_inputs(x))
+        n1 = model.blocks[0].pre_attn_norm(model._embed_inputs(3.0 * x))
+    assert (n0 - n1).abs().max() > 0.05

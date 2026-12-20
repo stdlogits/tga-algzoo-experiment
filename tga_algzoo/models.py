@@ -756,7 +756,9 @@ class _NoPETransformer(nn.Module):
             self.val_embed = None
         else:
             self.embed = None
-            self.val_embed = nn.Linear(1, cfg.d_model, bias=False)
+            # The bias is a learned constant token vector. Without a position embedding, x * w is collinear
+            # for every x, and layer 0's RMSNorm would leave only sign(x); the constant keeps |x| visible.
+            self.val_embed = nn.Linear(1, cfg.d_model, bias=True)
 
         self.pos_embed = None
 
@@ -780,7 +782,7 @@ class _NoPETransformer(nn.Module):
                     nn.init.zeros_(p)
                 elif name == "unembed.weight":
                     nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
-                elif name in ("embed.weight", "val_embed.weight"):
+                elif name in ("embed.weight", "val_embed.weight", "val_embed.bias"):
                     nn.init.normal_(p, mean=0.0, std=1.0)
                 elif name.endswith(
                     (

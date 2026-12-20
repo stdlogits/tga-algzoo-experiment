@@ -22,7 +22,9 @@ pre-RMSNorm blocks:
   (`β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` + `SiLU`, per-head
   L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
   `0..L−2`, followed by canonical causal NoPE TGA on the final layer `L−1` (no
-  positional embeddings).
+  positional embeddings). Continuous inputs enter as `x w + c`, with `c` a
+  learned constant: with no position vector beside it, layer 0's `RMSNorm`
+  would reduce `x w` to `sign(x)`.
 - **Pure TGA (`--arch tga`):** `TGATransformer` uses canonical TGA on every layer:
   - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
   - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)

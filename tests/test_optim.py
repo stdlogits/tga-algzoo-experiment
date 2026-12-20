@@ -237,7 +237,7 @@ def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
             assert assigned == FREE_EXPANSION_GROUP, f"{name} -> {assigned}"
         elif name == "unembed.weight":
             assert assigned == "nadam"
-        elif name == "val_embed.weight" or name.endswith(
+        elif name in ("val_embed.weight", "val_embed.bias") or name.endswith(
             (
                 ".pre_attn_norm.weight",
                 ".pre_mlp_norm.weight",
