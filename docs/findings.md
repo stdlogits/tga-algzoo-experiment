@@ -672,8 +672,10 @@ second direction (median top-1 share `0.87`); with two numbers it reaches
 `99.8%`. Every model reduces to a per-token state of value, position and two
 to four context numbers at `98.5`–`99.9%` agreement. The shortfall is largest
 in `argmedian` EOT models, where the readout query moves (spread `0.09`–`0.25`).
-Two-head scores are not a ridge along one line in their context plane, so
-these models are decompiled to the state level only, not to a closed form.
+Two-head scores are not a ridge along one line in their context plane.
+[Section 7](#7-closing-the-decompilers-gaps) fits them as a ridge of a few units
+instead. That takes every `2nd_argmax` model and two of four `argmedian`
+models one step further, to depth 4.
 
 ### What the program says about the errors
 
@@ -883,8 +885,9 @@ The last five columns are agreement with the network.
   after the readout MLP (least-squares probes, scored on a held-out half of
   the inputs). The number of nodes on cycles, which with the class counts
   would give the answer, is never linearly readable (at most `67%` of those
-  inputs), so the network does not take that route. How the MLP combines identities into
-  a long cycle is not decompiled here.
+  inputs), so the network does not take that route. Section 7 shows that a quadratic
+  read of the MLP's input recovers the long cycles; which pairs of node facts it
+  multiplies is not named yet.
 - **Smaller models read identity even for short cycles.** In `lc5_d16_l2` and
   `lc6_d8_l2` the class bag reproduces under half of the short-cycle inputs:
   their layer-1 keys and values vary within a class in ways the answer
@@ -1029,3 +1032,140 @@ bottom), and the readout's QK channels read that flag at the key. In
 different rank. Where a model has a sparse program, its circuit has a short
 spine: OV unit → MLP flag → readout QK channel. Where it does not (the
 attention-only `longest_cycle` twin), the diagram shows that too.
+
+## 7. Closing the decompiler's gaps
+
+Sections 4 and 5 left four places where the ladder stopped short of a
+program:
+
+- readouts over more than one context number;
+- the `argmedian` readout query, which moves with the input;
+- even-$n$ `median`;
+- the `longest_cycle` readout MLP.
+
+This section tries each. The first closes to depth 4 for `2nd_argmax`, but
+not to a closed form. The moving query does not close. The last two reduce
+to the same shape, a quadratic read of a bag, which comes close without
+being named.
+
+### More than one context number: a ridge of a few units
+
+First, a test of shape with no formula. Fit a small network $t(x, c)$ (two
+hidden layers of 32) to the network's answers, with answer
+$\arg\min_i \lvert t_i \rvert$. If it reproduces the network, the readout
+reduces each token to one number, as in `2nd10_tga_d4_m8`. It does: `0.997`
+agreement in `2nd10_tga_d8_m8_eot` and `0.983` in `argmed7_tga_d8_m8_eot`, on
+a held-out fifth of `80,000` inputs. An additive
+$t = \sum_s p_s(c_s) + p_x(x)$ with cubic $p$ reaches `0.956` and `0.873`, so
+the context numbers interact.
+
+The decompiler now fits that number as a **unit ridge**,
+
+$$z = l \cdot u + \beta + \sum_{k=1}^{K} a_k\, \mathrm{silu}(W_k \cdot u + b_k), \qquad u = (c, x),$$
+
+with the fewest units $K \le 3$ that come within `0.003` of the best $K$'s
+held-out agreement ($K = 0$ is a flat hyperplane). It is fit to the network's
+answers on separate inputs and checked against them on `200,000` more.
+
+| Run | Context numbers | Units | Unit ridge | Hyperplane ($K = 0$) | Pointer program | Depth before → now |
+|---|---:|---:|---:|---:|---:|---|
+| `2nd10_tga_d8_m8` | 2 | 2 | `0.989` | `0.984` | `0.998` | 3 → 4 |
+| `2nd10_tga_d8_m8_eot` | 2 | 2 | `0.980` | `0.904` | `0.995` | 3 → 4 |
+| `2nd10_tga_d8_m8_eot_s1` | 4 | 1 | `0.987` | `0.978` | `0.999` | 3 → 4 |
+| `2nd10_tga_d8_m8_eot_s2` | 4 | 0 | `0.978` | `0.978` | `0.998` | 3 → 4 |
+| `argmed7_tga_d8_m8` | 4 | 0 | `0.991` | `0.991` | `0.994` | 3 → 4 |
+| `argmed7_tga_d8_m8_eot` | 4 | 3 | `0.963` | `0.790` | `0.988` | 3 |
+| `argmed7_tga_d8_m8_eot_s1` | 4 | 2 | `0.970` | `0.934` | `0.995` | 3 |
+| `argmed7_tga_d8_m8_eot_s2` | 4 | 3 | `0.991` | `0.947` | `0.985` | 3 → 4 |
+
+The unit ridge and pointer columns are agreement with the network on
+`200,000` inputs; the hyperplane column is held-out agreement during the fit.
+
+- **Every `2nd_argmax` model now reaches depth 4.** Each token reduces to one
+  number $z$, at `0.978`–`0.989` agreement against `0.995`–`0.999` for the
+  pointer program it stands in for.
+- **The curve matters where there is a readout token.** Without one a flat
+  hyperplane in $(c, x)$ already reaches `0.984` and `0.991`. With one, units
+  add up to `0.17` (`argmed7_tga_d8_m8_eot`: `0.790` flat, `0.963` with three).
+  In `2nd10_tga_d8_m8_eot_s2` the fits with units land below the flat one
+  (`0.969`), an optimization miss rather than a better flat answer.
+- **`argmedian` with a readout token stays at depth 3 in two of three seeds.**
+  These are the models whose readout query moves most (section 4). A ridge is
+  one fixed function of each token, and a moving query makes it depend on the
+  rest of the input, which shows up as the `0.963` and `0.970`.
+- **Median models with several context numbers do not move.** The unit ridge
+  picks the median token at `0.986`–`0.988` held-out, but its soft version
+  misses the network's value by RMSE `0.037` and `0.045`, against `0.013`
+  and `0.016` for the soft pointer. In `zoo_med5_d4_m4_eot` it is `0.054`
+  against `0.004`.
+- **The readout token's state does not rescue `argmedian`.** Adding the top
+  two directions of its layer-0 state to $u$ gives `0.955` against `0.959`
+  without (three units, `argmed7_tga_d8_m8_eot`).
+- **No closed form yet.** Fitting each context number with section 4's gap
+  form plus a term linear in $x$ gives $R^2$ `0.86` and `0.38` for the two
+  heads of `2nd10_tga_d8_m8_eot`, and `0.44` and `0.85` in `2nd10_tga_d8_m8`.
+  The unit ridge run on those fitted numbers agrees only `0.48` and `0.41`. In
+  each model one head's kernel is not a single bump in the gap, so these
+  models stop at depth 4.
+
+### Bag readouts: a quadratic read of the readout MLP's input
+
+Even-$n$ `median` and long cycles share a shape. Layer 1 attends broadly, so
+the readout MLP reads an average over token states, a bag. A first stand-in
+for even $n$, $y = \frac1n \sum_i \varphi(x_i, c_i) + \beta$ with $\varphi$ a
+few SiLU units, misses by far. Its RMSE against the network is `0.094` in
+`zoo_med10_d4_m4_eot` and `0.075` in `zoo_med10_d8_m8_eot`, against the
+networks' own errors of `0.017` and `0.008`. The MLP after the average does
+work that per-token votes cannot.
+
+A SwiGLU unit multiplies two linear reads of its input, so the next test is a
+least-squares quadratic function of the MLP's normed input. It is fit on one
+half of the inputs and scored against the network on the other half.
+
+| Run | Linear read | Quadratic read |
+|---|---:|---:|
+| `zoo_med10_d4_m4_eot` (RMSE vs network; own error `0.0167`) | `0.0485` | `0.0200` |
+| `zoo_med10_d8_m8_eot` (own error `0.0082`) | `0.0429` | `0.0149` |
+| `zoo_med5_d4_m4_eot` (own error `0.0070`) | `0.0120` | `0.0058` |
+| `lc5_d16_l2_h2_m32` (agreement, longest cycle ≤ 3 / ≥ 4) | `0.988` / `0.130` | `0.999` / `0.978` |
+| `lc6_d8_l2_h2_m16` | `0.853` / `0.204` | `0.971` / `0.584` |
+| `lc6_d16_l2_h2_m32` | `1.000` / `0.672` | `1.000` / `0.989` |
+| `lc6_d32_l2_h4_m64` | `1.000` / `0.732` | `1.000` / `0.998` |
+
+The `longest_cycle` rows are stored in each model's decompile summary
+(`readout_mlp_stand_in`). In `lc6_d16_l2`:
+
+- **The readout MLP is distributed.** Mean-ablating any one of its 32 units
+  changes at most `3%` of long-cycle answers.
+- **It builds the long cycle's length.** The number of nodes on 4-, 5- and
+  6-cycles is linearly readable from its input at $R^2$ `0.40`, `0.16` and
+  `0.05`, and from its units at `0.83`, `0.89` and `0.94`.
+- **Counts alone are not enough.** The local class counts and the in-degree
+  histogram together fix the long cycle's length on only `83%` of long-cycle
+  inputs, so the readout uses which nodes are related, not only how many of
+  each kind there are.
+
+A quadratic form of an average is a sum over pairs: with the bag
+$b = \frac1n \sum_i \phi(s_i)$, $b^\top Q b = \frac1{n^2} \sum_{i,j}
+\phi(s_i)^\top Q\, \phi(s_j)$. So in the wider exact models, the long-cycle
+answer is close to a sum over pairs of nodes of a function of their two
+states. Which pairs, and what function, is not named yet. *(Speculation)*
+Pairs are enough in principle, because each node's state holds $f^2$ and its
+predecessors. If $f^2(i) = b$ and $f^2(b) = i$, then $i$ lies on a cycle of
+length 1, 2 or 4. If $f^2(b) = d$ and $d$ is one of $i$'s predecessors, then
+$f^5(i) = i$, a cycle of length 1 or 5. At $n = 6$ a 6-cycle is a
+permutation with no short cycle, the conjunction of two bag counts, which a
+product can express.
+
+For `median` the quadratic read narrows the gap but does not close it. It
+stands in for the readout MLP alone, at RMSE `0.020` and `0.015` against the
+network at $n = 10$. That is above the depth rule's tolerance (`0.017` and
+`0.010`) before adding the state level's own cost (`0.027` and `0.014`,
+section 5), so even-$n$ median stays at the state level.
+
+*(Synthesis)* What remains has two shapes. Pointer readouts reduce to one
+number per token: a ridge, straight for one context number and curved for
+more. Bag readouts reduce, approximately, to pairs of tokens. A readout query
+that moves with the input, as in `argmedian`, fits neither: there each
+token's number depends on the rest of the input. The next step for the
+decompiler is to name the pairs.

@@ -181,6 +181,13 @@ class GraphReadout:
         return (torch.einsum("bhc,bjhc->bhj", q, k) / math.sqrt(self.dh)).softmax(-1)
 
     @torch.no_grad()
+    def mlp_input(self) -> torch.Tensor:
+        """[N, d] the readout's normed residual after layer-1 attention: what the readout MLP reads."""
+        A, b1, Wo, dh = self.attention(), self.m.blocks[1], self.m.blocks[1].attn.o_proj.weight, self.dh
+        o = torch.einsum("bhj,bjhc->bhc", A, self.v)
+        r = self.R[:, -1] + sum((self.g[:, j] * o[:, j]) @ Wo[:, j * dh : (j + 1) * dh].T for j in range(self.H))
+        return b1.pre_mlp_norm(r)
+
     def answer(self, A=None, k=None, v=None, r=None, q=None, g=None) -> torch.Tensor:
         A = self.attention(k, q) if A is None else A
         v, g, r = self.v if v is None else v, self.g if g is None else g, self.R[:, -1] if r is None else r
@@ -314,6 +321,21 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
         "long_share": long.float().mean().item(),
         "local_rule": {"acc": acc(rule), "agree": agree(rule)},
     }
+    if cfg.mlp_dim > 0:
+        # one SwiGLU layer multiplies two linear reads, so test a quadratic form of what it reads
+        z = Rd.mlp_input().float()
+        iu = torch.triu_indices(z.shape[1], z.shape[1])
+        feats_lq = {"linear": z, "quadratic": torch.cat([z, (z[:, :, None] * z[:, None, :])[:, iu[0], iu[1]]], 1)}
+        perm = torch.randperm(N, generator=torch.Generator().manual_seed(0))
+        tr, te = perm[: N // 2], perm[N // 2 :]
+        Y = F.one_hot(ref, cfg.output_size).float()
+        rd["readout_mlp_stand_in"] = {}
+        for name, Xf in feats_lq.items():
+            Xb = torch.cat([Xf, torch.ones(N, 1)], 1)
+            pred = (Xb[te] @ torch.linalg.lstsq(Xb[tr], Y[tr]).solution).argmax(-1)
+            hit, lt = pred == ref[te], long[te]
+            rd["readout_mlp_stand_in"][name] = {"agree_short": hit[~lt].float().mean().item(),
+                                                "agree_long": hit[lt].float().mean().item() if lt.any() else None}
     if cfg.eot_token:
         rm = R0[:, -1].mean(0, keepdim=True).expand_as(R0[:, -1])
         qm, gm = Rd.query(rm)
@@ -352,4 +374,8 @@ def format_decompile_graph_report(rep: dict) -> str:
         L.append(f"    nodes' layer-1 keys and values -> means by local cycle class (none/1/2/3): agree {cb['agree']:.4f}"
                  f" (longest cycle <= 3: {cb['agree_short']:.4f}; >= 4, {rd['long_share']:.1%} of inputs: {lo})")
         L.append(f"    local rule (largest local cycle class, else 4): acc {rd['local_rule']['acc']:.4f}, agrees with the network {rd['local_rule']['agree']:.4f}")
+        for name, d in rd.get("readout_mlp_stand_in", {}).items():
+            lo = "-" if d["agree_long"] is None else f"{d['agree_long']:.4f}"
+            L.append(f"    readout MLP -> least-squares {name} read of its input (held-out half): agree {d['agree_short']:.4f}"
+                     f" (longest cycle <= 3), {lo} (>= 4)")
     return "\n".join(L)

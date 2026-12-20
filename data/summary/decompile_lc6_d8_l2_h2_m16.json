@@ -211,6 +211,16 @@
       "acc": 0.9557613134384155,
       "agree": 0.9555684328079224
     },
+    "readout_mlp_stand_in": {
+      "linear": {
+        "agree_short": 0.8533728718757629,
+        "agree_long": 0.20434781908988953
+      },
+      "quadratic": {
+        "agree_short": 0.9708815217018127,
+        "agree_long": 0.5835748910903931
+      }
+    },
     "eot_state_mean_agree": 0.9315629005432129
   },
   "checkpoint": "runs/lc6_d8_l2_h2_m16/checkpoint.pt"
