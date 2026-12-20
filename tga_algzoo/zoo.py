@@ -281,9 +281,19 @@ def _program_text(cell: str, rep: dict) -> tuple[str, str | None]:
         if scalar:
             lines += [f"   - readout rebuilt from token states: {fmt(rep['pointer']['state_readout'])}",
                       f"   - soft pointer, y = sum_i softmax(score)_i x_i: {fmt(rep['pointer']['soft_pointer_readout_query'])}"]
-        if "ridge" in rep:
+        ans = "the token with the smallest |z|" if k == 1 else f"the {k} tokens with the smallest |z|"
+        if rep.get("ridge", {}).get("form") == "units":
+            r, prm = rep["ridge"], rep["ridge"]["params"]
+            u = ", ".join(r["inputs"])
+            lines += [f"4. Unit ridge over u = ({u}), {r['units']} unit(s), answer = {ans}: {fmt(r.get('soft', r) if scalar else r)}",
+                      "   (c0, c1, ... are the context numbers of step 2, in the order of the heads; held-out agreement by number of units: "
+                      + ", ".join(f"{K} {a:.4f}" for K, a in r["held_out_agree_by_units"].items()) + ")", "", "```",
+                      "z = " + " ".join(f"{_signed(v)} {nm}" for v, nm in zip(prm["lin"], r["inputs"])) + f" {_signed(prm['beta'])}"
+                      + "".join(f"\n    {_signed(a_)} silu(" + " ".join(f"{_signed(v)} {nm}" for v, nm in zip(w_, r["inputs"]))
+                                + f" {_signed(b_)})" for a_, w_, b_ in zip(prm["a"], prm["W"], prm["b"])),
+                      (f"y = sum_i softmax(-{r['soft']['lambda']:.4f} z^2)_i x_i" if scalar else f"answer = {ans}"), "```"]
+        elif "ridge" in rep:
             r = rep["ridge"]
-            ans = "the token with the smallest |z|" if k == 1 else f"the {k} tokens with the smallest |z|"
             lines.append(f"4. Ridge: z = c - ({r['alpha']:.4f} x {_signed(r['beta'])}), answer = {ans}: {fmt(r.get('soft', r) if scalar else r)}")
             cf = rep["closed_form"]
             p = cf["params"]
@@ -418,7 +428,7 @@ own error, clipped to between 0.01 and 0.05.
 | Depth | Step | What replaces the network |
 |---:|---|---|
 | 5 | closed form | a nine-number formula over token values (`program.py`, standalone numpy) |
-| 4 | ridge | each token's value x and one context number c; answer = argmin \\|c − (αx + β)\\| |
+| 4 | ridge | each token reduces to one number z: z = c − (αx + β) for one context number c, or a few SiLU units over (x, c) for more; answer = argmin \\|z\\| |
 | 3 | pointer / one-hop state | the readout as a pointer over reduced token states (`median`: a soft pointer); for `longest_cycle`, each node's layer-0 state reduced to (i, f(i), f(f(i)), predecessor set) |
 | 2 | token states | each token's layer-0 output reduced to a few context numbers per head |
 | 1 | position-free layer 0 | layer 0's q, k, v and gate averaged over positions |

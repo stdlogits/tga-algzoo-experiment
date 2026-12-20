@@ -62,7 +62,7 @@ def test_decompile_report_and_format(eot, heads):
         assert 0.0 <= rep[key]["agree"] <= 1.0
     assert len(rep["context"]) == heads
     one = sum(h["numbers_kept"] for h in rep["context"]) == 1
-    assert ("ridge" in rep) == one and ("closed_form" in rep) == one
+    assert "ridge" in rep and (rep["ridge"].get("form") == "units") != one and ("closed_form" in rep) == one
     assert {u["unit"] for u in rep["units"]} == {"q", "k", "v", "gate", "OV", "MLP"}
     text = format_decompile_report(rep)
     assert "state program" in text and "units:" in text
@@ -88,7 +88,8 @@ def test_median_decompile_report(n):
     for key in ("state_readout", "soft_pointer", "soft_pointer_readout_query"):
         assert rep["pointer"][key]["rmse_vs_network"] >= 0.0
     if "ridge" in rep:
-        assert rep["ridge"]["soft"]["lambda"] > 0.0 and "soft" in rep["closed_form"]
+        assert rep["ridge"]["soft"]["lambda"] > 0.0
+        assert ("soft" in rep["closed_form"]) if rep["ridge"].get("form") != "units" else ("closed_form" not in rep)
     assert "soft pointer" in format_decompile_report(rep)
 
 
@@ -192,3 +193,18 @@ def test_zoo_export_ships_every_seed(tmp_path, monkeypatch):
         ref = build_model(c.config, seed=want)
         assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), ref.state_dict().values()))
     assert "(seed 1)" in (out / "README.md").read_text()
+
+
+def test_unit_ridge_recovers_a_curved_ridge():
+    from tga_algzoo.decompile import _agree, fit_unit_ridge, top_mask, unit_ridge_z
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(6000, 6, generator=g)
+    c = torch.randn(6000, 6, 2, generator=g)
+    z = c[..., 0] - torch.nn.functional.silu(2 * x) + 0.5 * c[..., 1]  # the answer is the token nearest this curved ridge
+    ref = top_mask(-z.abs(), 1)
+    u = torch.cat([c, x[..., None]], -1)
+    _, a_lin = fit_unit_ridge(u, ref, K=0, steps=600, starts=1)
+    prm, a_unit = fit_unit_ridge(u, ref, K=1, steps=600, starts=1)
+    assert a_unit > 0.9 and a_unit > a_lin
+    assert _agree(top_mask(-unit_ridge_z(u, prm).abs(), 1), ref) > 0.9

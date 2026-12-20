@@ -25,7 +25,11 @@ stand-in costs.
 5. With one layer-0 head, the pointer score over (x, c) is a ridge along a line
    c = alpha x + beta. With z = c - (alpha x + beta), the answer is the k tokens
    with the smallest |z_i|.
-6. z has a translation-invariant closed form in the gaps d_ij = x_j - x_i:
+   With more than one context number (two heads, or a head that writes two), the ridge is a
+   unit ridge: z = l . u + beta + sum_k a_k silu(W_k . u + b_k) over u = (c, x), with the fewest
+   units K (0 to 3) that match the best K's held-out agreement to within 0.003, fit to the
+   network's answers (`fit_unit_ridge`).
+6. With one context number, z has a translation-invariant closed form in the gaps d_ij = x_j - x_i:
 
        z_i = sum_j w_ij psi_ij / sum_j w_ij
        log w_ij = kappa exp(-(d_ij - mu)^2 / (2 sig^2))     (j != i)
@@ -412,6 +416,53 @@ def fit_closed_form(
     return best
 
 
+UNIT_RIDGE_K = (0, 1, 2, 3)
+
+
+def unit_ridge_z(u: torch.Tensor, p: dict[str, torch.Tensor]) -> torch.Tensor:
+    """z = l . u + beta + sum_k a_k silu(W_k . u + b_k) for token features u [..., F] = (c, x)."""
+    z = u @ p["lin"] + p["beta"]
+    return z + F.silu(u @ p["W"].T + p["b"]) @ p["a"] if p["a"].numel() else z
+
+
+def fit_unit_ridge(
+    u: torch.Tensor, ref: torch.Tensor, *, k: int = 1, K: int = 2, steps: int = 3000, starts: int = 3, seed: int = 0
+) -> tuple[dict[str, torch.Tensor], float]:
+    """Fit a K-unit ridge to the network's answer sets `ref` [N, n] (bool): maximize the softmax mass of
+    -lambda z^2 on the answer set. Returns raw-unit parameters and agreement on the last fifth of u."""
+    n_hold = max(1, len(u) // 5)
+    uf, rf, uh, rh = u[:-n_hold], ref[:-n_hold], u[-n_hold:], ref[-n_hold:]
+    flat = uf.reshape(-1, u.shape[-1])
+    mu, sd = flat.mean(0), flat.std(0) + 1e-6
+    best: tuple[dict[str, torch.Tensor], float] | None = None
+    for s_ in range(starts):
+        g = torch.Generator().manual_seed(seed + s_)
+        prm = {"lin": torch.randn(u.shape[-1], generator=g) * 0.5, "beta": torch.zeros(()), "W": torch.randn(K, u.shape[-1], generator=g) * 0.5,
+               "b": torch.zeros(K), "a": torch.randn(K, generator=g) * 0.5, "lt": torch.zeros(())}
+        with torch.enable_grad():
+            for v in prm.values():
+                v.requires_grad_()
+            opt = torch.optim.Adam(prm.values(), lr=1e-2)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+            for _ in range(steps):
+                idx = torch.randint(0, len(uf), (4096,), generator=g)
+                z = unit_ridge_z((uf[idx] - mu) / sd, prm)
+                logits = -z.pow(2) * prm["lt"].exp()
+                loss = (logits.logsumexp(-1) - logits.masked_fill(~rf[idx], -torch.inf).logsumexp(-1)).mean()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                sched.step()
+        with torch.no_grad():  # fold the standardization into the parameters
+            W = prm["W"] / sd
+            raw = {"lin": prm["lin"] / sd, "beta": prm["beta"] - (prm["lin"] * mu / sd).sum(), "W": W,
+                   "b": prm["b"] - (W * mu).sum(-1), "a": prm["a"].clone()}
+            agree = _agree(top_mask(-unit_ridge_z(uh, raw).abs(), k), rh)
+        if best is None or agree > best[1]:
+            best = (raw, agree)
+    return best
+
+
 @torch.no_grad()
 def unit_reads(
     model: TGATransformer, cfg: ModelConfig, D: Decompiler, x: torch.Tensor, head: int, *, live_tol: float = 1e-3
@@ -570,6 +621,29 @@ def decompile_report(
             lam = fit_ridge_temperature(xf, zcf, out_f.squeeze(-1))
             rep["closed_form"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * zc.pow(2)))}
 
+    if len(D.slot_head) > 1:
+        xf = torch.randn(75_000, n, generator=torch.Generator().manual_seed(seed + 2))
+        cf, _ = D.contexts(xf)
+        out_f = model(xf)
+        ref_f = output_tokens(xf, out_f.squeeze(-1), k) if scalar else top_mask(out_f, 1)
+        uf = torch.cat([cf, xf[..., None]], -1)
+        fits = {K: fit_unit_ridge(uf, ref_f, k=k, K=K, steps=fit_steps, seed=seed) for K in UNIT_RIDGE_K}
+        top = max(a for _, a in fits.values())
+        K = min(K for K, (_, a) in fits.items() if a >= top - 0.003)
+        prm = fits[K][0]
+        z = unit_ridge_z(torch.cat([c, x[..., None]], -1), prm)
+        rep["ridge"] = {
+            "form": "units",
+            "units": K,
+            "held_out_agree_by_units": {str(K_): a for K_, (_, a) in fits.items()},
+            "inputs": [f"c{s_}" for s_ in range(len(D.slot_head))] + ["x"],
+            "params": {kk: v.tolist() for kk, v in prm.items()},
+            **judge(top_mask(-z.abs(), k)),
+        }
+        if scalar:
+            lam = fit_ridge_temperature(xf, unit_ridge_z(uf, prm), out_f.squeeze(-1))
+            rep["ridge"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * z.pow(2)))}
+
     if units:
         rep["units"] = unit_reads(model, cfg, D, x[:100_000], head)
     return rep
@@ -602,7 +676,13 @@ def format_decompile_report(rep: dict) -> str:
         L.append(f"  state readout: layer 1 and the readout run on the reduced states    {g(p['state_readout'])}")
         L.append(f"  soft pointer: mean value under softmax of head {p['head']} score          {g(p['soft_pointer'])}")
         L.append(f"    with the query from the readout token's state                 {g(p['soft_pointer_readout_query'])}")
-    if "ridge" in rep:
+    if rep.get("ridge", {}).get("form") == "units":
+        r = rep["ridge"]
+        L.append(f"  unit ridge over ({', '.join(r['inputs'])}): {r['units']} unit(s); answer = {rep['k']} smallest |z|   {f(r)}")
+        L.append("    held-out agreement by units: " + ", ".join(f"{K}: {a:.4f}" for K, a in r["held_out_agree_by_units"].items()))
+        if "soft" in r:
+            L.append(f"    soft: mean value under softmax(-{r['soft']['lambda']:.2f} z^2)             {g(r['soft'])}")
+    elif "ridge" in rep:
         r = rep["ridge"]
         L.append(f"  ridge: z = c - ({r['alpha']:.3f} x {r['beta']:+.3f}); answer = {rep['k']} smallest |z|   {f(r)}")
         L.append("    z by rank, mean: " + " ".join(f"{v:+.2f}" for v in r["z_by_rank_mean"]))
