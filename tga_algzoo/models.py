@@ -24,6 +24,22 @@ ArchType = Literal["hybrid", "tga", "gdn", "rnn"]
 MixerType = Literal["tga", "gdn"]
 
 DECAY_STEP_RANGE = (1e-3, 1e-1)
+GDN_WY_CHUNK_SIZE = 64
+
+_GDN_MASK_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _gdn_masks(size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cached (tril, strict_tril, eye) masks for WY GDN chunks."""
+    key = (size, device)
+    cached = _GDN_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tril = torch.tril(torch.ones((size, size), dtype=torch.bool, device=device), diagonal=0)
+    strict_tril = torch.tril(torch.ones((size, size), dtype=torch.bool, device=device), diagonal=-1)
+    eye = torch.eye(size, dtype=torch.float32, device=device)
+    _GDN_MASK_CACHE[key] = (tril, strict_tril, eye)
+    return tril, strict_tril, eye
 
 
 @dataclass
@@ -179,17 +195,63 @@ class TGAAttention(nn.Module):
         self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
 
     def forward(
-        self, x: torch.Tensor, *, return_cache: bool = False
+        self, x: torch.Tensor, *, return_cache: bool = False, last_only: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         B, T, _ = x.shape
-        q_pre = self.q_proj(x).view(B, T, self.n_heads, self.head_dim)
-        k_pre = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim)
+        H, H_kv, D_h = self.n_heads, self.n_kv_heads, self.head_dim
+        kv_dim = H_kv * D_h
+
+        if last_only and not return_cache:
+            # Final-layer fast path: only position T-1 needs Q, gate, O, and softmax output.
+            kv = F.linear(x, torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0))
+            k_pre, v = kv.split((kv_dim, kv_dim), dim=-1)
+            k_pre = k_pre.view(B, T, H_kv, D_h)
+            v = v.view(B, T, H_kv, D_h)
+
+            x_last = x[:, -1:]
+            qg = F.linear(x_last, torch.cat((self.q_proj.weight, self.gate_proj.weight), dim=0))
+            q_pre, g_pre = qg.split((self.d_model, self.d_model), dim=-1)
+            q_pre = q_pre.view(B, 1, H, D_h)
+
+            q = (
+                F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float()
+            ).to(x.dtype)
+            k = F.rms_norm(F.silu(k_pre.float()), (D_h,), None, self.eps).to(x.dtype)
+
+            if self.kv_repeat > 1:
+                k = k.repeat_interleave(self.kv_repeat, dim=2)
+                v = v.repeat_interleave(self.kv_repeat, dim=2)
+
+            q_h = q.transpose(1, 2).float()  # [B, H, 1, D_h]
+            k_h = k.transpose(1, 2).float()  # [B, H, T, D_h]
+            v_h = v.transpose(1, 2).float()  # [B, H, T, D_h]
+            scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(D_h))
+            attn_out = (
+                torch.matmul(F.softmax(scores, dim=-1), v_h)
+                .transpose(1, 2)
+                .reshape(B, 1, self.d_model)
+                .to(x.dtype)
+            )
+            attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
+            return self.o_proj(attn_gate * attn_out)
+
+        qkvg = F.linear(
+            x,
+            torch.cat(
+                (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.gate_proj.weight),
+                dim=0,
+            ),
+        )
+        q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
+        q_pre = q_pre.view(B, T, H, D_h)
+        k_pre = k_pre.view(B, T, H_kv, D_h)
+        v = v.view(B, T, H_kv, D_h)
 
         q_act = F.silu(q_pre.float())
-        q = (F.rms_norm(q_act, (self.head_dim,), None, self.eps) * self.q_norm.float()).to(x.dtype)
+        q = (F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.float()).to(x.dtype)
         k_act = F.silu(k_pre.float())
-        k = F.rms_norm(k_act, (self.head_dim,), None, self.eps).to(x.dtype)
+        k = F.rms_norm(k_act, (D_h,), None, self.eps).to(x.dtype)
+        attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
 
         if not return_cache:
             q_h = q.transpose(1, 2).float()
@@ -207,7 +269,6 @@ class TGAAttention(nn.Module):
                 .reshape(B, T, self.d_model)
                 .to(x.dtype)
             )
-            attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
             return self.o_proj(attn_gate * attn_out)
 
         if self.kv_repeat > 1:
@@ -222,7 +283,7 @@ class TGAAttention(nn.Module):
         k_h = k_attn.transpose(1, 2).float()
         v_h = v_attn.transpose(1, 2).float()
 
-        scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+        scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(D_h))
         if self.causal:
             mask = torch.triu(torch.ones((T, T), dtype=torch.bool, device=x.device), diagonal=1)
             scores = scores.masked_fill(mask, float("-inf"))
@@ -230,7 +291,6 @@ class TGAAttention(nn.Module):
         attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.d_model)
         attn_out = attn_out.to(x.dtype)
 
-        attn_gate = torch.sigmoid(self.gate_proj(x).float()).to(x.dtype)
         ov_units = attn_gate * attn_out
         out = self.o_proj(ov_units)
         return out, {
@@ -298,69 +358,216 @@ class GatedDeltaNet(nn.Module):
         dt = torch.empty_like(self.dt_bias).uniform_(math.log(low), math.log(high)).exp()
         self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
-    def _causal_conv(self, x: torch.Tensor, conv: nn.Conv1d) -> torch.Tensor:
-        x_t = x.transpose(1, 2)
-        history = self.conv_size - 1
-        if history > 0:
-            x_t = F.pad(x_t, (history, 0))
-        return F.conv1d(x_t, conv.weight, bias=None, groups=x.shape[-1]).transpose(1, 2)
+    def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
+        """Fused shift-add causal depthwise conv on [B, T, 3*d_model] (no NCHW transpose)."""
+        wf = torch.cat(
+            (self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0
+        ).squeeze(1).transpose(0, 1)  # [K, 3*d_model]
+        K = self.conv_size
+        if K == 1:
+            return qkv * wf[0]
+        T = qkv.shape[1]
+        xp = F.pad(qkv, (0, 0, K - 1, 0))
+        out = xp[:, K - 1 :] * wf[K - 1]
+        for lag in range(1, K):
+            out = out + xp[:, K - 1 - lag : T + K - 1 - lag] * wf[K - 1 - lag]
+        return out
+
+    def _recurrence_cpu(
+        self,
+        q_f: torch.Tensor,
+        k_f: torch.Tensor,
+        v_f: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        last_only: bool = False,
+        need_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        B, T, H, D_h = q_f.shape
+        BH = B * H
+        ks = k_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
+        bks = (beta.unsqueeze(-1) * k_f).transpose(1, 2).reshape(BH, T, D_h).unbind(1)
+        vs = v_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
+        alphas = alpha.transpose(1, 2).reshape(BH, T, 1, 1).unbind(1)
+
+        state = q_f.new_zeros(BH, D_h, D_h)
+        if last_only:
+            for t in range(T):
+                state = state * alphas[t]
+                res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+                state = state + torch.bmm(bks[t].unsqueeze(2), res)
+            q_last = q_f[:, -1].reshape(BH, 1, D_h)
+            out = torch.bmm(q_last, state).view(B, 1, H, D_h)
+            return out, (state.view(B, H, D_h, D_h) if need_state else None)
+
+        qs = q_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
+        outputs = []
+        for t in range(T):
+            state = state * alphas[t]
+            res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+            state = state + torch.bmm(bks[t].unsqueeze(2), res)
+            outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
+        out = torch.stack(outputs, dim=1).view(B, H, T, D_h).transpose(1, 2)
+        return out, (state.view(B, H, D_h, D_h) if need_state else None)
+
+    def _recurrence_wy(
+        self,
+        q_f: torch.Tensor,
+        k_f: torch.Tensor,
+        v_f: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        last_only: bool = False,
+        need_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Exact parallel chunked WY formulation for MPS and CUDA (zero Python loop for T <= 64)."""
+        B, T, H, D_h = q_f.shape
+        q_h = q_f.transpose(1, 2)  # [B, H, T, D_h]
+        k_h = k_f.transpose(1, 2)
+        v_h = v_f.transpose(1, 2)
+        g_h = decay.transpose(1, 2)  # [B, H, T]
+        b_h = beta.transpose(1, 2)   # [B, H, T]
+
+        state: torch.Tensor | None = None
+        chunks_out: list[torch.Tensor] = []
+        for start in range(0, T, GDN_WY_CHUNK_SIZE):
+            end = min(start + GDN_WY_CHUNK_SIZE, T)
+            C = end - start
+            is_last_chunk = end == T
+            tril, strict_tril, eye = _gdn_masks(C, q_f.device)
+
+            kc = k_h[:, :, start:end]
+            vc = v_h[:, :, start:end]
+            gc = g_h[:, :, start:end]
+            bc = b_h[:, :, start:end]
+
+            G = gc.cumsum(dim=-1)  # [B, H, C], <= 0
+            diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+            decay_causal = diff.masked_fill(~tril, 0.0).exp().masked_fill(~tril, 0.0)
+            decay_strict = decay_causal.masked_fill(~strict_tril, 0.0)
+
+            kk = torch.matmul(kc, kc.transpose(-2, -1))
+            M = (bc.unsqueeze(-1) * decay_strict) * kk
+            if state is None:
+                rhs = bc.unsqueeze(-1) * vc
+            else:
+                e_c = G.exp().unsqueeze(-1)
+                rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_c * kc, state))
+
+            U = torch.linalg.solve_triangular(eye + M, rhs, upper=False, unitriangular=True)
+
+            if not last_only or is_last_chunk:
+                if last_only:
+                    qc_last = q_h[:, :, end - 1 : end]
+                    a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
+                    oc = torch.matmul(a_last, U)
+                    if state is not None:
+                        e_last = G[:, :, -1:].exp().unsqueeze(-1)
+                        oc = oc + torch.matmul(e_last * qc_last, state)
+                    chunks_out.append(oc)
+                else:
+                    qc = q_h[:, :, start:end]
+                    A = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
+                    oc = torch.matmul(A, U)
+                    if state is not None:
+                        e_c = G.exp().unsqueeze(-1)
+                        oc = oc + torch.matmul(e_c * qc, state)
+                    chunks_out.append(oc)
+
+            if not is_last_chunk or need_state:
+                g_end = G[:, :, -1:]
+                decay_end = (g_end - G).exp().unsqueeze(-1)
+                state_write = torch.matmul(kc.transpose(-2, -1), decay_end * U)
+                if state is None:
+                    state = state_write
+                else:
+                    state = g_end.exp().unsqueeze(-1) * state + state_write
+
+        out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+        return out_h.transpose(1, 2), state
 
     def forward(
-        self, x: torch.Tensor, *, return_cache: bool = False
+        self, x: torch.Tensor, *, return_cache: bool = False, last_only: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         B, T, _ = x.shape
         H, D_h = self.n_heads, self.head_dim
 
-        q_pre = self._causal_conv(self.q_proj(x), self.q_conv).view(B, T, H, D_h)
-        k_pre = self._causal_conv(self.k_proj(x), self.k_conv).view(B, T, H, D_h)
-        v_pre = self._causal_conv(self.v_proj(x), self.v_conv).view(B, T, H, D_h)
+        qkv = F.linear(
+            x, torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0)
+        )
+        qkv_pre = self._fused_causal_conv(qkv)
+        q_pre, k_pre, v_pre = qkv_pre.split((self.d_model, self.d_model, self.d_model), dim=-1)
+        q_pre = q_pre.view(B, T, H, D_h)
+        k_pre = k_pre.view(B, T, H, D_h)
+        v_pre = v_pre.view(B, T, H, D_h)
 
-        q = _l2norm(F.silu(q_pre.float()), self.eps).to(x.dtype)
-        k = _l2norm(F.silu(k_pre.float()), self.eps).to(x.dtype)
-        v = F.silu(v_pre.float()).to(x.dtype)
+        qkv_act = F.silu(qkv_pre.float())
+        q_act, k_act, v_act = qkv_act.split((self.d_model, self.d_model, self.d_model), dim=-1)
+        q_f_unit = _l2norm(q_act.view(B, T, H, D_h), self.eps)
+        k_f = _l2norm(k_act.view(B, T, H, D_h), self.eps)
+        v_f = v_act.view(B, T, H, D_h)
 
-        raw_decay = self.a_proj(x)
-        b_logits = self.b_proj(x)
+        if last_only and not return_cache:
+            ab = F.linear(x, torch.cat((self.a_proj.weight, self.b_proj.weight), dim=0))
+            raw_decay, b_logits = ab.split((H, H), dim=-1)
+            gate_hidden = self.output_gate_down(x[:, -1:])
+        else:
+            ctrl = F.linear(
+                x,
+                torch.cat(
+                    (self.a_proj.weight, self.b_proj.weight, self.output_gate_down.weight), dim=0
+                ),
+            )
+            raw_decay, b_logits, gate_hidden = ctrl.split((H, H, D_h), dim=-1)
+
         decay = -self.A_log.float().exp()[None, None, :] * F.softplus(
             raw_decay.float() + self.dt_bias.float()[None, None, :]
         )
-        alpha = decay.exp()
         beta = 2.0 * torch.sigmoid(b_logits.float())
+        q_f = q_f_unit * (D_h**-0.5)
 
-        q_f = q.float() * (D_h**-0.5)
-        k_f = k.float()
-        v_f = v.float()
+        if x.device.type in ("mps", "cuda"):
+            output, state = self._recurrence_wy(
+                q_f,
+                k_f,
+                v_f,
+                decay,
+                beta,
+                last_only=(last_only and not return_cache),
+                need_state=return_cache,
+            )
+        else:
+            output, state = self._recurrence_cpu(
+                q_f,
+                k_f,
+                v_f,
+                decay.exp(),
+                beta,
+                last_only=(last_only and not return_cache),
+                need_state=return_cache,
+            )
 
-        state = q_f.new_zeros(B, H, D_h, D_h)
-        outputs = []
-        for t in range(T):
-            q_t = q_f[:, t]
-            k_t = k_f[:, t]
-            v_t = v_f[:, t]
-            state = state * alpha[:, t, :, None, None]
-            residual = v_t - (k_t.unsqueeze(-2) @ state).squeeze(-2)
-            state = state + (beta[:, t, :, None] * k_t).unsqueeze(-1) * residual.unsqueeze(-2)
-            outputs.append((q_t.unsqueeze(-2) @ state).squeeze(-2))
-        output = torch.stack(outputs, dim=1)
-
-        gate_logits = self.output_gate_up(self.output_gate_down(x)).view(B, T, H, D_h)
+        out_t = 1 if (last_only and not return_cache) else T
+        gate_logits = self.output_gate_up(gate_hidden).view(B, out_t, H, D_h)
         normalized = F.rms_norm(output, (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
-        ov_units = (normalized * attn_gate).reshape(B, T, self.d_model)
+        ov_units = (normalized * attn_gate).reshape(B, out_t, self.d_model)
         out = self.o_proj(ov_units)
 
         if not return_cache:
             return out
         return out, {
             "q_pre": q_pre,
-            "q": q,
+            "q": q_f_unit.to(x.dtype),
             "k_pre": k_pre,
-            "k": k,
-            "v": v,
+            "k": k_f.to(x.dtype),
+            "v": v_f.to(x.dtype),
             "attn_weights": None,
             "attn_gate": attn_gate.reshape(B, T, self.d_model),
             "ov_units": ov_units,
-            "gdn_alpha": alpha.to(x.dtype),
+            "gdn_alpha": decay.exp().to(x.dtype),
             "gdn_beta": beta.to(x.dtype),
             "gdn_final_state": state,
         }
@@ -376,8 +583,9 @@ class SwiGLUMLP(nn.Module):
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        gate, up = F.linear(
+            x, torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+        ).chunk(2, dim=-1)
         units = F.silu(gate.float()).to(x.dtype) * up
         out = self.down_proj(units)
         if not return_cache:
@@ -413,10 +621,13 @@ class TGABlock(nn.Module):
             self.mlp = None
 
     def forward(
-        self, x: torch.Tensor, *, return_cache: bool = False
+        self, x: torch.Tensor, *, return_cache: bool = False, last_only: bool = False
     ) -> torch.Tensor | tuple[torch.Tensor, LayerCache]:
         if not return_cache:
-            h = x + self.attn(self.pre_attn_norm(x))
+            if last_only:
+                h = x[:, -1:] + self.attn(self.pre_attn_norm(x), last_only=True)
+            else:
+                h = x + self.attn(self.pre_attn_norm(x))
             if self.mlp is not None:
                 h = h + self.mlp(self.pre_mlp_norm(h))
             return h
@@ -517,9 +728,10 @@ class TGATransformer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)
-        for block in self.blocks:
+        for block in self.blocks[:-1]:
             h = block(h)
-        return self.unembed(self.final_norm(h[:, -1]))
+        h_last = self.blocks[-1](h, last_only=True)[:, 0]
+        return self.unembed(self.final_norm(h_last))
 
     def forward_with_cache(self, x: torch.Tensor) -> tuple[torch.Tensor, ModelCache]:
         h = self._embed_inputs(x)
@@ -589,9 +801,10 @@ class _NoPETransformer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)
-        for block in self.blocks:
+        for block in self.blocks[:-1]:
             h = block(h)
-        return self.unembed(self.final_norm(h[:, -1]))
+        h_last = self.blocks[-1](h, last_only=True)[:, 0]
+        return self.unembed(self.final_norm(h_last))
 
     def forward_with_cache(self, x: torch.Tensor) -> tuple[torch.Tensor, ModelCache]:
         h = self._embed_inputs(x)

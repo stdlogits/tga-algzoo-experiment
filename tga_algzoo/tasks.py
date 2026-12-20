@@ -78,13 +78,17 @@ def get_task(name: str) -> TaskSpec:
     return TASK_REGISTRY[name]
 
 
-def step_generator(data_seed: int, step: int) -> torch.Generator:
-    """Create a deterministic CPU generator keyed by (data_seed, step)."""
-    gen = torch.Generator(device="cpu")
+def seed_step_generator(gen: torch.Generator, data_seed: int, step: int) -> torch.Generator:
+    """Reseed an existing CPU generator deterministically for (data_seed, step)."""
     # Mix seed and step with splitmix-style constant so nearby seeds do not collide.
     mixed = (data_seed * 0x9E3779B97F4A7C15 + (step + 1) * 0xBF58476D1CE4E5B9) & ((1 << 63) - 1)
     gen.manual_seed(mixed)
     return gen
+
+
+def step_generator(data_seed: int, step: int) -> torch.Generator:
+    """Create a deterministic CPU generator keyed by (data_seed, step)."""
+    return seed_step_generator(torch.Generator(device="cpu"), data_seed, step)
 
 
 def sample_batch(
@@ -110,14 +114,14 @@ def sample_batch(
             generator=generator,
         )
     targets = spec.fn(x)
-    dev = torch.device(device)
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cpu":
+        return x, targets
     if dev.type == "cuda":
         return (
             x.pin_memory().to(dev, non_blocking=True),
             targets.pin_memory().to(dev, non_blocking=True),
         )
-    if dev.type == "cpu":
-        return x, targets
     return x.to(dev), targets.to(dev)
 
 

@@ -19,6 +19,7 @@ from .tasks import (
     enumerate_discrete,
     get_task,
     sample_batch,
+    seed_step_generator,
     step_generator,
 )
 
@@ -79,7 +80,7 @@ def compute_loss_and_metric(
     return loss, rmse
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate(
     model: nn.Module,
     cfg: ModelConfig,
@@ -336,20 +337,39 @@ def train(
         )
 
     last_eval: dict = {}
+    trainable_params = [p for p in raw_model.parameters() if p.requires_grad]
+    batch_gen = torch.Generator(device="cpu")
+    async_prefetch = dev.type in ("cuda", "mps")
+
+    def _next_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seed_step_generator(batch_gen, train_cfg.data_seed, step_idx)
+        return sample_batch(
+            model_cfg.task,
+            model_cfg.seq_len,
+            train_cfg.batch_size,
+            generator=batch_gen,
+            device=dev,
+            input_range=model_cfg.input_range,
+        )
+
     raw_model.train()
+    rates: dict[str, float] = {}
+    last_mult: float | None = None
+    next_batch = _next_batch(0) if (async_prefetch and train_cfg.steps >= 1) else None
+
     with metrics_file.open("w") as f_log:
         for step in range(1, train_cfg.steps + 1):
-            rates = apply_schedule(optimizers, schedule, step)
+            mult = schedule.multiplier(step)
+            if mult != last_mult:
+                rates = apply_schedule(optimizers, schedule, step)
+                last_mult = mult
 
-            gen = step_generator(train_cfg.data_seed, step - 1)
-            x, targets = sample_batch(
-                model_cfg.task,
-                model_cfg.seq_len,
-                train_cfg.batch_size,
-                generator=gen,
-                device=dev,
-                input_range=model_cfg.input_range,
-            )
+            if async_prefetch:
+                assert next_batch is not None
+                x, targets = next_batch
+            else:
+                x, targets = _next_batch(step - 1)
+
             out = model(x)
             is_eval = (
                 step == 1
@@ -362,11 +382,15 @@ def train(
                 loss = compute_loss(out, targets, model_cfg.task_type)
                 batch_metric = 0.0
 
-            for opt in optimizers:
-                opt.zero_grad(set_to_none=True)
+            for p in trainable_params:
+                p.grad = None
             loss.backward()
             for opt in optimizers:
                 opt.step()
+
+            # Overlap next step's CPU sampling with asynchronous GPU execution.
+            if async_prefetch and step < train_cfg.steps:
+                next_batch = _next_batch(step)
 
             if is_eval:
                 ev = evaluate(

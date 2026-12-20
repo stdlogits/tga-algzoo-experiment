@@ -103,8 +103,9 @@ def test_estimator_cost_counts_every_matmul(seq_len, n_layers, mlp_dim):
     model = build_model(cfg, seed=0)
     cost = estimator_cost(model, cfg, n_mid=2, n_hi=2, n_lo=2)
     t = cfg.seq_len
-    per_layer = t * (5 * d * d + 3 * d * mlp_dim) + 2 * t * t * d  # projections, MLP, QK and AV
-    assert cost["forward_flops"] == 2 * (n_layers * per_layer + seq_len * d + d * out)
+    full_layer = t * (5 * d * d + 3 * d * mlp_dim) + 2 * t * t * d
+    last_layer = t * (2 * d * d) + (3 * d * d + 3 * d * mlp_dim) + 2 * t * d
+    assert cost["forward_flops"] == 2 * ((n_layers - 1) * full_layer + last_layer + seq_len * d + d * out)
     est = mechanistic_estimate(model, cfg, n_mid=2, n_hi=2, n_lo=2)
     # The Q x L(L-1) readout evaluations cost more than the quadrature and shift passes alone.
     assert est["forward_equiv"] > est["q_points"] + est["shift_passes"]

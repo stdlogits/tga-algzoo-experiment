@@ -267,3 +267,26 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
 
     with pytest.raises(ValueError):
         ModelConfig(task="2nd_argmax", seq_len=5, arch="gdn", n_layers=0)
+
+
+@pytest.mark.parametrize("seq_len", [10, 70])
+@pytest.mark.parametrize("last_only", [False, True])
+def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
+    torch.manual_seed(0)
+    gdn = GatedDeltaNet(d_model=8, n_heads=2, conv_size=4).eval()
+    B, H, D = 4, 2, 4
+    q_f = torch.nn.functional.normalize(torch.randn(B, seq_len, H, D), dim=-1) * (D**-0.5)
+    k_f = torch.nn.functional.normalize(torch.randn(B, seq_len, H, D), dim=-1)
+    v_f = torch.randn(B, seq_len, H, D)
+    decay = -torch.nn.functional.softplus(torch.randn(B, seq_len, H))
+    beta = 2.0 * torch.sigmoid(torch.randn(B, seq_len, H))
+
+    out_cpu, st_cpu = gdn._recurrence_cpu(
+        q_f, k_f, v_f, decay.exp(), beta, last_only=last_only, need_state=True
+    )
+    out_wy, st_wy = gdn._recurrence_wy(
+        q_f, k_f, v_f, decay, beta, last_only=last_only, need_state=True
+    )
+    assert torch.allclose(out_cpu, out_wy, atol=1e-5)
+    assert st_cpu is not None and st_wy is not None
+    assert torch.allclose(st_cpu, st_wy, atol=1e-5)
