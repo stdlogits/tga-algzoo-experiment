@@ -17,7 +17,7 @@ from tga_algzoo.models import ModelConfig, build_model
 
 def _tiny(eot: bool, heads: int, hidden: bool = False) -> tuple:
     cfg = ModelConfig(
-        task="2nd_argmax", seq_len=6, d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8, eot_token=eot,
+        task="2nd_argmax", seq_len=6, arch="tga", d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8, eot_token=eot,
         eot_hidden=hidden,
     )
     return build_model(cfg, seed=0).eval(), cfg
@@ -70,7 +70,7 @@ def test_decompile_report_and_format(eot, heads, hidden):
 
 
 def test_eot_state_is_exact_when_positions_agree():
-    cfg = ModelConfig(task="median", seq_len=5, d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
+    cfg = ModelConfig(task="median", seq_len=5, arch="tga", d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
     model = build_model(cfg, seed=0).eval()
     with torch.no_grad():
         model.pos_embed.weight[: cfg.seq_len] = model.pos_embed.weight[0].clone()
@@ -82,7 +82,7 @@ def test_eot_state_is_exact_when_positions_agree():
 
 @pytest.mark.parametrize("n", [5, 6])
 def test_median_decompile_report(n):
-    cfg = ModelConfig(task="median", seq_len=n, d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
+    cfg = ModelConfig(task="median", seq_len=n, arch="tga", d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
     model = build_model(cfg, seed=0).eval()
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10, units=False)
     assert rep["k"] == (2 if n % 2 == 0 else 1)
@@ -111,7 +111,7 @@ def test_graph_features_of_a_known_function():
 
 
 def test_graph_decompile_is_exact_with_every_direction():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=2, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=0, eot_token=True)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=2, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=0, eot_token=True)
     model = build_model(cfg, seed=0).eval()
     rep = decompile_graph_report(model, cfg)
     assert rep["n_inputs"] == 256
@@ -135,7 +135,7 @@ def test_pair_program_is_exact_up_to_six_nodes():
 
 
 def test_graph_readout_mlp_stand_ins():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=4, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=4, eot_token=True)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=4, eot_token=True)
     rep = decompile_graph_report(build_model(cfg, seed=0).eval(), cfg)
     assert set(rep["readout"]["readout_mlp_stand_in"]) == {"linear", "quadratic", "named"}
     assert rep["readout"]["pair_program"]["acc"] == 1.0

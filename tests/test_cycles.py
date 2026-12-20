@@ -35,7 +35,7 @@ def test_node_features_on_known_graph():
 
 
 def test_cycle_report_runs_end_to_end():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=8, n_layers=2, n_heads=2, mlp_dim=8, eot_token=True)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=8, eot_token=True)
     model = build_model(cfg, seed=0)
     report = cycle_report(model, cfg, n_read=128, n_probe=200, n_error=500)
     assert report["exact"] and report["n_eval"] == 4**4

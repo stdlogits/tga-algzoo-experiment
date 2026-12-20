@@ -62,13 +62,13 @@ def test_train_eval_inspect_smoke_discrete(tmp_path):
 
 
 def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
-    for arch in ("tga", "rnn"):
+    for arch, n_layers in (("hybrid", 2), ("tga", 1), ("gdn", 1), ("rnn", 1)):
         model_cfg = ModelConfig(
             task="2nd_argmax",
             seq_len=4,
             arch=arch,
             d_model=8,
-            n_layers=1,
+            n_layers=n_layers,
             n_heads=2,
             mlp_dim=8,
         )
@@ -86,3 +86,7 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
         report = inspect_model(model, cfg, n_samples=256, top_examples=2, top_units=2)
         text = format_report(report)
         assert len(text) > 0
+        if arch == "hybrid":
+            assert "L0(gdn)" in text and "L1(tga)" in text and "GDN:" in text
+        if arch == "gdn":
+            assert "L0" in text and "GDN:" in text

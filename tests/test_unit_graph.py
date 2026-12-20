@@ -9,10 +9,10 @@ from tga_algzoo.unit_graph import circuit_report, unit_forward, unit_graph, unit
 @pytest.mark.parametrize(
     "cfg",
     [
-        ModelConfig(task="2nd_argmax", seq_len=5, d_model=4, n_layers=2, n_heads=1, mlp_dim=8),
-        ModelConfig(task="median", seq_len=5, d_model=4, n_layers=2, n_heads=2, mlp_dim=0, eot_token=True),
-        ModelConfig(task="2nd_argmax", seq_len=5, d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True, eot_hidden=True),
-        ModelConfig(task="longest_cycle", seq_len=4, d_model=4, n_layers=2, n_heads=2, mlp_dim=4, eot_token=True, input_range=4),
+        ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=8),
+        ModelConfig(task="median", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=2, mlp_dim=0, eot_token=True),
+        ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True, eot_hidden=True),
+        ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=2, mlp_dim=4, eot_token=True, input_range=4),
     ],
 )
 def test_unit_forward_matches_the_model(cfg):
@@ -34,7 +34,7 @@ def test_unit_forward_matches_the_model(cfg):
 
 
 def test_unit_graph_keeps_the_answers():
-    cfg = ModelConfig(task="2nd_argmax", seq_len=4, d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True)
     model = build_model(cfg, seed=1).eval()
     g = unit_graph(model, cfg, n_samples=512, keep=0.9)
     assert g["circuit_agree"] >= 0.9 or len(g["nodes"]) == g["n_units"]
@@ -47,7 +47,7 @@ def test_unit_graph_keeps_the_answers():
 
 
 def test_blocking_attention():
-    cfg = ModelConfig(task="2nd_argmax", seq_len=4, d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True)
     model = build_model(cfg, seed=0).eval()
     x, _ = sample_batch(cfg.task, cfg.seq_len, 64, generator=step_generator(0, 0))
     T = cfg.total_seq_len

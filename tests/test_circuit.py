@@ -45,6 +45,7 @@ def test_trace_circuit_and_format(task, seq_len, eot):
     cfg = ModelConfig(
         task=task,
         seq_len=seq_len,
+        arch="tga",
         d_model=8,
         n_layers=2,
         n_heads=2,
@@ -76,6 +77,7 @@ def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, eot, n_layers, ml
     cfg = ModelConfig(
         task=task,
         seq_len=seq_len,
+        arch="tga",
         d_model=8,
         n_layers=n_layers,
         n_heads=2,
@@ -99,7 +101,7 @@ def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, eot, n_layers, ml
 def test_estimator_cost_counts_every_matmul(seq_len, eot, n_layers, mlp_dim):
     d, out = 8, seq_len
     cfg = ModelConfig(
-        task="2nd_argmax", seq_len=seq_len, d_model=d, n_layers=n_layers, n_heads=2,
+        task="2nd_argmax", seq_len=seq_len, arch="tga", d_model=d, n_layers=n_layers, n_heads=2,
         mlp_dim=mlp_dim, eot_token=eot,
     )
     model = build_model(cfg, seed=0)
@@ -113,7 +115,7 @@ def test_estimator_cost_counts_every_matmul(seq_len, eot, n_layers, mlp_dim):
 
 
 def test_benchmark_estimator_runs():
-    cfg = ModelConfig(task="2nd_argmax", seq_len=5, d_model=6, n_layers=2, n_heads=2, mlp_dim=6, eot_token=True)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=6, n_layers=2, n_heads=2, mlp_dim=6, eot_token=True)
     model = build_model(cfg, seed=0)
     rows = benchmark_estimator(
         model,

@@ -8,7 +8,16 @@ from .circuit import (
 )
 from .cycles import cycle_report, format_cycle_report, node_cycle_len
 from .inspect import format_report, inspect_model
-from .models import AlgZooRNN, ModelConfig, TGATransformer, build_model, count_parameters
+from .models import (
+    AlgZooRNN,
+    GDNTransformer,
+    GatedDeltaNet,
+    HybridTransformer,
+    ModelConfig,
+    TGATransformer,
+    build_model,
+    count_parameters,
+)
 from .optim import (
     DEFAULT_LR,
     NORMUONH_LR_RATIO,
@@ -25,6 +34,9 @@ from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint
 __all__ = [
     "AlgZooRNN",
     "DEFAULT_LR",
+    "GDNTransformer",
+    "GatedDeltaNet",
+    "HybridTransformer",
     "ModelConfig",
     "NORMUONH_LR_RATIO",
     "NAdam",

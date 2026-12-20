@@ -15,7 +15,14 @@ import math
 import torch
 import torch.nn as nn
 
-from .models import AlgZooRNN, ModelConfig, TGATransformer, count_parameters
+from .models import (
+    AlgZooRNN,
+    GDNTransformer,
+    HybridTransformer,
+    ModelConfig,
+    TGATransformer,
+    count_parameters,
+)
 from .tasks import can_enumerate_discrete, enumerate_discrete, sample_batch, step_generator
 
 
@@ -257,7 +264,7 @@ def inspect_model(
         }
         return report
 
-    assert isinstance(model, TGATransformer)
+    assert isinstance(model, (TGATransformer, HybridTransformer, GDNTransformer))
     for layer_idx, lc in enumerate(cache.layers):
         b, t, h, d_h = lc.q.shape
         h_kv = lc.k.shape[2]
@@ -278,6 +285,7 @@ def inspect_model(
 
         layer_entry: dict = {
             "layer": layer_idx,
+            "mixer": lc.mixer,
             "q": {k: v for k, v in q_stats.items() if k != "per_unit_kurt"},
             "k": {k: v for k, v in k_stats.items() if k != "per_unit_kurt"},
             "ov": {k: v for k, v in ov_stats.items() if k != "per_unit_kurt"},
@@ -289,6 +297,12 @@ def inspect_model(
                 "gt_half": (lc.attn_gate > 0.5).float().mean().item(),
             },
         }
+        if lc.gdn_alpha is not None and lc.gdn_beta is not None:
+            layer_entry["gdn"] = {
+                "alpha_mean": lc.gdn_alpha.float().mean().item(),
+                "beta_mean": lc.gdn_beta.float().mean().item(),
+                "neg_eig_frac": (lc.gdn_beta > 1.0).float().mean().item(),
+            }
 
         if lc.mlp_units is not None:
             mlp_stats = unit_cleanliness(
@@ -362,11 +376,20 @@ def format_report(report: dict) -> str:
     cfg = report["model_config"]
     ev = report["eval"]
     ev_str = ", ".join(f"{k}={v:.4f}" for k, v in ev.items())
-    arch_desc = (
-        f"tga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
-        if cfg["arch"] == "tga"
-        else f"rnn (h={cfg['d_model']})"
-    )
+    if cfg["arch"] == "tga":
+        arch_desc = f"tga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
+    elif cfg["arch"] == "hybrid":
+        arch_desc = (
+            f"hybrid (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} GDN + 1 TGA NoPE], "
+            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
+        )
+    elif cfg["arch"] == "gdn":
+        arch_desc = (
+            f"gdn (d={cfg['d_model']}, L={cfg['n_layers']}, "
+            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
+        )
+    else:
+        arch_desc = f"rnn (h={cfg['d_model']})"
     lines = [
         f"Model: {arch_desc} | params={report['n_params']} | "
         f"task={cfg['task']} (seq={cfg['seq_len']})",
@@ -397,8 +420,9 @@ def format_report(report: dict) -> str:
             if "mlp" in ly
             else "-"
         )
+        layer_lbl = f"L{ly['layer']}({ly['mixer']})" if cfg["arch"] == "hybrid" else f"L{ly['layer']}"
         lines.append(
-            f"| L{ly['layer']} "
+            f"| {layer_lbl} "
             f"| {q['kurt_med']:.2f} ({q['rot_kurt_med']:.2f}) "
             f"| {k['kurt_med']:.2f} ({k['rot_kurt_med']:.2f}) "
             f"| {100*ly['q_pos_frac']:.0f}%/{100*ly['k_pos_frac']:.0f}% "
@@ -408,6 +432,14 @@ def format_report(report: dict) -> str:
             f"| {gate_str} "
             f"| {mlp_str} |"
         )
+
+    for ly in report["layers"]:
+        if "gdn" in ly:
+            g = ly["gdn"]
+            lines.append(
+                f"L{ly['layer']} GDN: alpha_mean={g['alpha_mean']:.3f}, "
+                f"beta_mean={g['beta_mean']:.3f}, neg_eig(beta>1)={100*g['neg_eig_frac']:.1f}%"
+            )
 
     for ly in report["layers"]:
         if "top_qk_pairs" in ly:

@@ -14,19 +14,27 @@ AlgZoo-style algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`,
 
 Preserve:
 
-- **Single canonical attention path (`tga` vs. `rnn` only):** no `attn_mode`
-  ablation knobs. `TGATransformer` always runs canonical TGA (`pretrain-experiment`
-  condition `S`) — FP32 `SiLU` before `HeadRMSNorm_q` on queries, FP32 `SiLU`
-  before gain-free `RMSNorm` on keys, linear `V`, and a post-attention sigmoid
-  output gate `sigmoid(W_gate x)` applied before `W_o`. All linear projections
-  are bias-free.
+- **Single canonical mixer paths (`hybrid` default, `tga`, `gdn`, and `rnn` only):**
+  no `attn_mode` ablation knobs. `TGATransformer` (`--arch tga`) always runs
+  canonical TGA (`pretrain-experiment` condition `S`) — FP32 `SiLU` before
+  `HeadRMSNorm_q` on queries, FP32 `SiLU` before gain-free `RMSNorm` on keys,
+  linear `V`, and a post-attention sigmoid output gate `sigmoid(W_gate x)`
+  applied before `W_o`. `HybridTransformer` (`--arch hybrid`, default) uses
+  `pretrain-experiment`'s plain Gated DeltaNet with negative eigenvalues
+  (`beta = 2 sigmoid(b(x))`, width-4 causal depthwise conv, per-head
+  L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
+  `0..L-2`, followed by canonical causal NoPE TGA on layer `L-1` (no positional
+  embeddings). `GDNTransformer` (`--arch gdn`) uses that same causal NoPE GDN on
+  every layer `0..L-1`. All linear projections are bias-free except GDN's
+  output-gate expansion.
 - **Optimizer & schedule parity:** matches `pretrain-experiment` — `NorMuonH`
-  (Hyperball sphere on hidden 2D projections, free-norm control on output gates
-  and RNN recurrence, Nesterov `0.95`, 5-step quintic Newton–Schulz,
+  (Hyperball sphere on hidden 2D projections, free-norm control on output gates,
+  GDN scalar controls, and RNN recurrence, free-norm expansion on GDN's
+  output-gate expansion, Nesterov `0.95`, 5-step quintic Newton–Schulz,
   longer-axis second moment `0.95`, 3-step spectral power iteration) +
-  constant-momentum `NAdam` (`0.95`/`0.95`, `20 × lr` on O(1) embeddings and
-  gains, `lr` on `0.02`-scale readout), zero weight decay, and a WSD schedule
-  with `1 − √u` cooldown to zero.
+  constant-momentum `NAdam` (`0.95`/`0.95`, `20 × lr` on O(1) embeddings,
+  gains, and GDN conv/decay/bias parameters, `lr` on `0.02`-scale readout), zero
+  weight decay, and a WSD schedule with `1 − √u` cooldown to zero.
 - **Deterministic seeding:** model initialization is keyed by `--seed` and
   online batches are keyed deterministically by `--data-seed` and step.
 - **Exact cache equivalence:** `model.forward_with_cache(x)` must return logits

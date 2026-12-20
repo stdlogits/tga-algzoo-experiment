@@ -1,13 +1,16 @@
 import copy
 import math
 
+import pytest
 import torch
 
 from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.optim import (
+    BASE_NORMAL_INIT_STD,
     CONTROL_LR_SCALE,
     DEFAULT_LR,
     FREE_CONTROL_GROUP,
+    FREE_EXPANSION_GROUP,
     NORMUONH_LR_RATIO,
     NAdam,
     NorMuonH,
@@ -23,6 +26,7 @@ def test_parameter_partitioning_complete_and_disjoint():
     cfg = ModelConfig(
         task="longest_cycle",
         seq_len=5,
+        arch="tga",
         d_model=8,
         n_layers=2,
         n_heads=2,
@@ -58,6 +62,7 @@ def test_hyperball_preserves_radius_while_control_moves():
     cfg = ModelConfig(
         task="longest_cycle",
         seq_len=4,
+        arch="tga",
         d_model=8,
         n_layers=1,
         n_heads=2,
@@ -93,6 +98,7 @@ def test_zero_lr_preserves_weights_byte_for_byte():
     cfg = ModelConfig(
         task="2nd_argmax",
         seq_len=4,
+        arch="tga",
         d_model=8,
         n_layers=1,
         n_heads=2,
@@ -150,7 +156,7 @@ def test_wsd_schedule_phases_and_one_minus_sqrt():
 
 
 def test_optimizer_rate_ratios():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=8, n_layers=1, n_heads=2, mlp_dim=8)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=8, n_layers=1, n_heads=2, mlp_dim=8)
     model = build_model(cfg, seed=0)
     optimizers = build_optimizers(model, lr=DEFAULT_LR)
     by_name = {
@@ -167,7 +173,7 @@ def test_optimizer_rate_ratios():
 
 
 def test_normuonh_state_dict_roundtrip_preserves_trajectory():
-    cfg = ModelConfig(task="2nd_argmax", seq_len=4, d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
     m1 = build_model(cfg, seed=5)
     m2 = build_model(cfg, seed=5)
     opts1 = build_optimizers(m1, lr=1e-3)
@@ -200,3 +206,82 @@ def test_normuonh_state_dict_roundtrip_preserves_trajectory():
 
     for p1, p2 in zip(m1.parameters(), m2.parameters()):
         assert torch.allclose(p1, p2, atol=1e-6)
+
+
+@pytest.mark.parametrize("arch", ["hybrid", "gdn"])
+def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=5,
+        arch=arch,
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=16,
+        eot_token=True,
+    )
+    model = build_model(cfg, seed=0)
+    groups = split_parameters(model)
+
+    by_id = {}
+    for gname, params in groups.items():
+        for p in params:
+            assert id(p) not in by_id
+            by_id[id(p)] = gname
+
+    named = dict(model.named_parameters())
+    assert len(by_id) == len(named)
+    for name, p in named.items():
+        assigned = by_id[id(p)]
+        if name.endswith((".attn.gate_proj.weight", ".attn.a_proj.weight", ".attn.b_proj.weight")):
+            assert assigned == FREE_CONTROL_GROUP, f"{name} -> {assigned}"
+        elif name.endswith(".attn.output_gate_up.weight"):
+            assert assigned == FREE_EXPANSION_GROUP, f"{name} -> {assigned}"
+        elif name == "unembed.weight":
+            assert assigned == "nadam"
+        elif name in ("val_embed.weight", "eot_embed") or name.endswith(
+            (
+                ".pre_attn_norm.weight",
+                ".pre_mlp_norm.weight",
+                "final_norm.weight",
+                ".attn.q_norm",
+                ".attn.output_norm",
+                ".attn.output_gate_up.bias",
+                ".attn.A_log",
+                ".attn.dt_bias",
+                ".attn.q_conv.weight",
+                ".attn.k_conv.weight",
+                ".attn.v_conv.weight",
+            )
+        ):
+            assert assigned == "nadam_gain", f"{name} -> {assigned}"
+        else:
+            assert assigned == "normuonh", f"Unexpected group {assigned} for {name}"
+
+    optimizers = build_optimizers(model, lr=DEFAULT_LR)
+    by_name = {
+        g["rate_name"]: g["stable_lr"]
+        for opt in optimizers
+        for g in opt.param_groups
+    }
+    expected_exp_lr = DEFAULT_LR * NORMUONH_LR_RATIO * BASE_NORMAL_INIT_STD * math.sqrt(cfg.head_dim)
+    assert math.isclose(by_name[FREE_EXPANSION_GROUP], expected_exp_lr)
+
+    init_hb = [p.detach().norm().item() for p in groups["normuonh"]]
+    init_ctrl = [p.detach().norm().item() for p in groups[FREE_CONTROL_GROUP]]
+    init_exp = [p.detach().norm().item() for p in groups[FREE_EXPANSION_GROUP]]
+
+    optimizers = build_optimizers(model, lr=1e-3)
+    for step in range(5):
+        x, y = sample_batch("2nd_argmax", 5, 64, generator=step_generator(0, step))
+        loss = torch.nn.functional.cross_entropy(model(x), y)
+        for opt in optimizers:
+            opt.zero_grad(set_to_none=True)
+        loss.backward()
+        for opt in optimizers:
+            opt.step()
+
+    for p, r0 in zip(groups["normuonh"], init_hb):
+        assert math.isclose(p.detach().norm().item(), r0, rel_tol=1e-5, abs_tol=1e-6)
+    assert any(not math.isclose(p.detach().norm().item(), r0, rel_tol=1e-4) for p, r0 in zip(groups[FREE_CONTROL_GROUP], init_ctrl))
+    assert any(not math.isclose(p.detach().norm().item(), r0, rel_tol=1e-4) for p, r0 in zip(groups[FREE_EXPANSION_GROUP], init_exp))

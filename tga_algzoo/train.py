@@ -310,11 +310,24 @@ def train(
     start_time = time.perf_counter()
 
     if verbose:
-        arch_desc = (
-            f"tga (d={model_cfg.d_model}, L={model_cfg.n_layers}, H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
-            if model_cfg.arch == "tga"
-            else f"rnn (h={model_cfg.d_model})"
-        )
+        if model_cfg.arch == "tga":
+            arch_desc = (
+                f"tga (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
+            )
+        elif model_cfg.arch == "hybrid":
+            arch_desc = (
+                f"hybrid (d={model_cfg.d_model}, L={model_cfg.n_layers} "
+                f"[{model_cfg.n_layers - 1} GDN + 1 TGA NoPE], "
+                f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
+            )
+        elif model_cfg.arch == "gdn":
+            arch_desc = (
+                f"gdn (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
+            )
+        else:
+            arch_desc = f"rnn (h={model_cfg.d_model})"
         comp_tag = " [compiled]" if train_cfg.compile else ""
         print(
             f"Training {arch_desc} "

@@ -14,16 +14,24 @@ in a clean privileged basis.
 
 ## Organisms
 
-The primary organism is `TGATransformer` (`tga_algzoo/models.py`), a small
-pre-RMSNorm transformer matching `pretrain-experiment`'s canonical TGA block:
+Models live in `tga_algzoo/models.py`, matching `pretrain-experiment`'s
+pre-RMSNorm blocks:
 
-- **TGA (`--arch tga`, default):**
+- **Hybrid (`--arch hybrid`, default):** `HybridTransformer` uses
+  `pretrain-experiment`'s plain Gated DeltaNet (GDN) with negative eigenvalues
+  (`β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` + `SiLU`, per-head
+  L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
+  `0..L−2`, followed by canonical causal NoPE TGA on the final layer `L−1` (no
+  positional embeddings).
+- **Pure TGA (`--arch tga`):** `TGATransformer` uses canonical TGA on every layer:
   - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
   - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)
   - `v = W_v x`
   - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q kᵀ / √d_head + mask) v))`
+- **Pure GDN (`--arch gdn`):** `GDNTransformer` uses `pretrain-experiment`'s
+  causal NoPE GDN with negative eigenvalues on every layer `0..L−1`.
 - **MLP:** Bias-free SwiGLU (`W_down(SiLU(W_gate h) ⊙ W_up h)`), or omitted
-  with `--mlp-dim 0` for attention-only ablations.
+  with `--mlp-dim 0` for mixer-only ablations.
 - **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
   bias-free ReLU RNN for continuous-input tasks.
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
@@ -51,7 +59,7 @@ exact population evaluation over all $5^5 = 3{,}125$ inputs):
 
 ```bash
 tga-algzoo train \
-  --task longest_cycle --seq-len 5 \
+  --task longest_cycle --seq-len 5 --arch tga \
   --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 \
   --steps 10000 --run lc5_tga_d8
 ```
@@ -155,9 +163,10 @@ section 9 reads the circuits of the ones that decompile furthest.
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
   enumeration for small discrete tasks.
-- `tga_algzoo/models.py`: `TGATransformer` (canonical TGA + SwiGLU) with
-  `forward_with_cache`, `pretrain-experiment` scaling init, and reference
-  `AlgZooRNN`.
+- `tga_algzoo/models.py`: `HybridTransformer` (default; GDN with negative
+  eigenvalues + final-layer NoPE TGA), `TGATransformer` (canonical TGA + SwiGLU),
+  `GDNTransformer` (pure GDN with negative eigenvalues), `forward_with_cache`,
+  `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
 - `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),
   constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u`
   cooldown).
