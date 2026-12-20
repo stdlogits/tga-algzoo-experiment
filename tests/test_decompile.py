@@ -76,7 +76,8 @@ def test_decompile_report_and_format(heads):
     assert 0.0 <= rep["pointer"]["mean_query"]["agree"] <= 1.0
     assert len(rep["context"]) == heads
     one = sum(h["numbers_kept"] for h in rep["context"]) == 1
-    assert "ridge" in rep and (rep["ridge"].get("form") == "units") != one and ("closed_form" in rep) == one
+    assert "ridge" in rep and ("closed_form" in rep) == (one and "ridge_line" not in rep)
+    assert (rep["ridge"].get("form") == "units") == (not one or "ridge_line" in rep)
     assert {u["unit"] for u in rep["units"]} == {"q", "k", "v", "gate", "OV", "MLP"}
     text = format_decompile_report(rep)
     assert "state program" in text and "units:" in text

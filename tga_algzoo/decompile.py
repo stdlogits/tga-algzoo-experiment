@@ -34,7 +34,8 @@ stand-in costs.
    With more than one context number (two heads, or a head that writes two), the ridge is a
    unit ridge: z = l . u + beta + sum_k a_k silu(W_k . u + b_k) over u = (c, x), with the fewest
    units K (0 to 3) that match the best K's held-out agreement to within 0.003, fit to the
-   network's answers (`fit_unit_ridge`).
+   network's answers (`fit_unit_ridge`). A one-number model whose line misses (its readout does not
+   point, as at n = 2) gets the same unit ridge.
 5. With one context number, z has a translation-invariant closed form in the gaps d_ij = x_j - x_i:
 
        z_i = sum_j w_ij psi_ij / sum_j w_ij
@@ -399,6 +400,7 @@ def fit_closed_form(
 
 
 UNIT_RIDGE_K = (0, 1, 2, 3)
+LINE_RIDGE_MIN = 0.97  # below this agreement, a one-number model's line ridge is backed by a unit ridge fit to the answers
 
 
 def unit_ridge_z(u: torch.Tensor, p: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -576,7 +578,33 @@ def decompile_report(
         rep["pointer"]["soft_pointer"] = judge_y(soft_pointer(x, sq))
         rep["pointer"]["soft_pointer_mean_query"] = judge_y(soft_pointer(x, s))
 
-    if len(D.slot_head) == 1:
+    def unit_ridge() -> dict:
+        xf = torch.randn(75_000, n, generator=torch.Generator().manual_seed(seed + 2))
+        cf, _ = D.contexts(xf)
+        out_f = model(xf)
+        ref_f = output_tokens(xf, out_f.squeeze(-1), k) if scalar else top_mask(out_f, 1)
+        uf = torch.cat([cf, xf[..., None]], -1)
+        fits = {K: fit_unit_ridge(uf, ref_f, k=k, K=K, steps=fit_steps, seed=seed) for K in UNIT_RIDGE_K}
+        top = max(a for _, a in fits.values())
+        K = min(K for K, (_, a) in fits.items() if a >= top - 0.003)
+        prm = fits[K][0]
+        z = unit_ridge_z(torch.cat([c, x[..., None]], -1), prm)
+        out = {
+            "form": "units",
+            "units": K,
+            "held_out_agree_by_units": {str(K_): a for K_, (_, a) in fits.items()},
+            "inputs": [f"c{s_}" for s_ in range(len(D.slot_head))] + ["x"],
+            "params": {kk: v.tolist() for kk, v in prm.items()},
+            **judge(top_mask(-z.abs(), k)),
+        }
+        if scalar:
+            lam = fit_ridge_temperature(xf, unit_ridge_z(uf, prm), out_f.squeeze(-1))
+            out["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * z.pow(2)))}
+        return out
+
+    if len(D.slot_head) > 1:
+        rep["ridge"] = unit_ridge()
+    else:
         alpha, beta = ridge_line(D, head, x, c, ref)
         z = c[..., 0] - (alpha * x + beta)
         zr = z.gather(1, x.argsort(-1, descending=True))
@@ -608,29 +636,13 @@ def decompile_report(
             zcf = closed_form_z(xf, pt)
             lam = fit_ridge_temperature(xf, zcf, out_f.squeeze(-1))
             rep["closed_form"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * zc.pow(2)))}
-
-    if len(D.slot_head) > 1:
-        xf = torch.randn(75_000, n, generator=torch.Generator().manual_seed(seed + 2))
-        cf, _ = D.contexts(xf)
-        out_f = model(xf)
-        ref_f = output_tokens(xf, out_f.squeeze(-1), k) if scalar else top_mask(out_f, 1)
-        uf = torch.cat([cf, xf[..., None]], -1)
-        fits = {K: fit_unit_ridge(uf, ref_f, k=k, K=K, steps=fit_steps, seed=seed) for K in UNIT_RIDGE_K}
-        top = max(a for _, a in fits.values())
-        K = min(K for K, (_, a) in fits.items() if a >= top - 0.003)
-        prm = fits[K][0]
-        z = unit_ridge_z(torch.cat([c, x[..., None]], -1), prm)
-        rep["ridge"] = {
-            "form": "units",
-            "units": K,
-            "held_out_agree_by_units": {str(K_): a for K_, (_, a) in fits.items()},
-            "inputs": [f"c{s_}" for s_ in range(len(D.slot_head))] + ["x"],
-            "params": {kk: v.tolist() for kk, v in prm.items()},
-            **judge(top_mask(-z.abs(), k)),
-        }
-        if scalar:
-            lam = fit_ridge_temperature(xf, unit_ridge_z(uf, prm), out_f.squeeze(-1))
-            rep["ridge"]["soft"] = {"lambda": lam, **judge_y(soft_pointer(x, -lam * z.pow(2)))}
+        # The line is read off the pointer score. A readout that does not point (it compares in its own
+        # stream, as at n = 2) leaves no line; a ridge fit to the answers may still exist.
+        if rep["ridge"]["agree"] < LINE_RIDGE_MIN:
+            ur = unit_ridge()
+            if ur["agree"] > rep["ridge"]["agree"]:  # the closed form approximates the line, so it goes with it
+                rep["ridge_line"] = {**rep.pop("ridge"), "closed_form": rep.pop("closed_form")}
+                rep["ridge"] = ur
 
     if units:
         rep["units"] = unit_reads(model, cfg, D, x[:100_000], head)
@@ -667,6 +679,9 @@ def format_decompile_report(rep: dict) -> str:
         L.append(f"    under the mean query                                          {g(p['soft_pointer_mean_query'])}")
     if rep.get("ridge", {}).get("form") == "units":
         r = rep["ridge"]
+        if "ridge_line" in rep:
+            rl = rep["ridge_line"]
+            L.append(f"  ridge line: z = c - ({rl['alpha']:.3f} x {rl['beta']:+.3f})   {f(rl)}  (misses; closed form {f(rl['closed_form'])})")
         L.append(f"  unit ridge over ({', '.join(r['inputs'])}): {r['units']} unit(s); answer = {rep['k']} smallest |z|   {f(r)}")
         L.append("    held-out agreement by units: " + ", ".join(f"{K}: {a:.4f}" for K, a in r["held_out_agree_by_units"].items()))
         if "soft" in r:
