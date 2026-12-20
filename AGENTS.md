@@ -14,12 +14,12 @@ AlgZoo-style algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`,
 
 Preserve:
 
-- **Single canonical mixer paths (`hybrid` default, `tga`, `gdn`, and `rnn` only):**
-  no `attn_mode` ablation knobs. `TGATransformer` (`--arch tga`) always runs
+- **Single canonical mixer paths (`tga` default, `hybrid`, `gdn`, and `rnn` only):**
+  no `attn_mode` ablation knobs. `TGATransformer` (`--arch tga`, default) always runs
   canonical TGA (`pretrain-experiment` condition `S`) — FP32 `SiLU` before
   `HeadRMSNorm_q` on queries, FP32 `SiLU` before gain-free `RMSNorm` on keys,
   linear `V`, and a post-attention sigmoid output gate `sigmoid(W_gate x)`
-  applied before `W_o`. `HybridTransformer` (`--arch hybrid`, default) uses
+  applied before `W_o`. `HybridTransformer` (`--arch hybrid`) uses
   `pretrain-experiment`'s plain Gated DeltaNet with negative eigenvalues
   (`beta = 2 sigmoid(b(x))`, width-4 causal depthwise conv, per-head
   L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers

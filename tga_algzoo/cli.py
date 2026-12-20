@@ -27,7 +27,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="Train a small model organism.")
     p_train.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_train.add_argument("--seq-len", type=int, required=True)
-    p_train.add_argument("--arch", choices=("hybrid", "tga", "gdn", "rnn"), default="hybrid")
+    p_train.add_argument("--arch", choices=("tga", "hybrid", "gdn", "rnn"), default="tga")
     p_train.add_argument("--d-model", type=int, default=8)
     p_train.add_argument("--n-layers", type=int, default=2)
     p_train.add_argument("--n-heads", type=int, default=2)

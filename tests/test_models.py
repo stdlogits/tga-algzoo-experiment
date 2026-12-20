@@ -7,6 +7,7 @@ from tga_algzoo.models import (
     HybridTransformer,
     ModelConfig,
     TGAAttention,
+    TGATransformer,
     build_model,
     count_parameters,
 )
@@ -228,12 +229,12 @@ def test_hybrid_deterministic_seed_reproducible():
         assert torch.equal(m1.state_dict()[k], m2.state_dict()[k]), f"Mismatch on {k}"
 
 
-def test_default_arch_is_hybrid():
+def test_default_arch_is_tga():
     cfg = ModelConfig(task="2nd_argmax", seq_len=5)
-    assert cfg.arch == "hybrid"
-    assert cfg.pos_embed is False
-    assert cfg.causal is True
-    assert isinstance(build_model(cfg, seed=0), HybridTransformer)
+    assert cfg.arch == "tga"
+    assert cfg.pos_embed is True
+    assert cfg.causal is False
+    assert isinstance(build_model(cfg, seed=0), TGATransformer)
 
 
 @pytest.mark.parametrize("n_layers", [1, 2])
@@ -308,7 +309,7 @@ def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
 
 def test_nope_layer0_sees_value_magnitude():
     # without the value embedding's constant, RMSNorm(x w) is sign(x) w / rms(w) for every x
-    cfg = ModelConfig(task="2nd_argmax", seq_len=6, d_model=8, n_layers=2, n_heads=1, mlp_dim=8)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=6, arch="hybrid", d_model=8, n_layers=2, n_heads=1, mlp_dim=8)
     model = build_model(cfg, seed=0).eval()
     x = torch.tensor([[0.3, -1.2, 0.8, 2.0, -0.1, 0.5]])
     with torch.no_grad():

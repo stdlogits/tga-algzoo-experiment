@@ -17,7 +17,12 @@ in a clean privileged basis.
 Models live in `tga_algzoo/models.py`, matching `pretrain-experiment`'s
 pre-RMSNorm blocks:
 
-- **Hybrid (`--arch hybrid`, default):** `HybridTransformer` uses
+- **TGA (`--arch tga`, default):** `TGATransformer` uses canonical TGA on every layer:
+  - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
+  - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)
+  - `v = W_v x`
+  - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q kᵀ / √d_head + mask) v))`
+- **Hybrid (`--arch hybrid`):** `HybridTransformer` uses
   `pretrain-experiment`'s plain Gated DeltaNet (GDN) with negative eigenvalues
   (`β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` + `SiLU`, per-head
   L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
@@ -25,11 +30,6 @@ pre-RMSNorm blocks:
   positional embeddings). Continuous inputs enter as `x w + c`, with `c` a
   learned constant: with no position vector beside it, layer 0's `RMSNorm`
   would reduce `x w` to `sign(x)`.
-- **Pure TGA (`--arch tga`):** `TGATransformer` uses canonical TGA on every layer:
-  - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
-  - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)
-  - `v = W_v x`
-  - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q kᵀ / √d_head + mask) v))`
 - **Pure GDN (`--arch gdn`):** `GDNTransformer` uses `pretrain-experiment`'s
   causal NoPE GDN with negative eigenvalues on every layer `0..L−1`.
 - **MLP:** Bias-free SwiGLU (`W_down(SiLU(W_gate h) ⊙ W_up h)`), or omitted
@@ -164,8 +164,8 @@ section 9 reads the circuits of the ones that decompile furthest.
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
   enumeration for small discrete tasks.
-- `tga_algzoo/models.py`: `HybridTransformer` (default; GDN with negative
-  eigenvalues + final-layer NoPE TGA), `TGATransformer` (canonical TGA + SwiGLU),
+- `tga_algzoo/models.py`: `TGATransformer` (default; canonical TGA + SwiGLU),
+  `HybridTransformer` (GDN with negative eigenvalues + final-layer NoPE TGA),
   `GDNTransformer` (pure GDN with negative eigenvalues), `forward_with_cache`,
   `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
 - `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),

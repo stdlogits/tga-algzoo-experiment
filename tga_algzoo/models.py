@@ -20,7 +20,7 @@ from .optim import (
 )
 from .tasks import InputType, TaskType, get_task
 
-ArchType = Literal["hybrid", "tga", "gdn", "rnn"]
+ArchType = Literal["tga", "hybrid", "gdn", "rnn"]
 MixerType = Literal["tga", "gdn"]
 
 DECAY_STEP_RANGE = (1e-3, 1e-1)
@@ -46,7 +46,7 @@ def _gdn_masks(size: int, device: torch.device) -> tuple[torch.Tensor, torch.Ten
 class ModelConfig:
     task: str
     seq_len: int
-    arch: ArchType = "hybrid"
+    arch: ArchType = "tga"
     d_model: int = 8
     n_layers: int = 2
     n_heads: int = 2
