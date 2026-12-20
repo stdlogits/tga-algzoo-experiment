@@ -1161,7 +1161,8 @@ For `median` the quadratic read narrows the gap but does not close it. It
 stands in for the readout MLP alone, at RMSE `0.020` and `0.015` against the
 network at $n = 10$. That is above the depth rule's tolerance (`0.017` and
 `0.010`) before adding the state level's own cost (`0.027` and `0.014`,
-section 5), so even-$n$ median stays at the state level.
+section 5), so even-$n$ median stays where section 5 left it, with no step
+inside the depth rule's tolerance.
 
 *(Synthesis)* What remains has two shapes. Pointer readouts reduce to one
 number per token: a ridge, straight for one context number and curved for
