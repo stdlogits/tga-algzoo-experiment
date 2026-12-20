@@ -113,6 +113,21 @@ states built from named features such as $f(f(i))$ and in-degree:
 tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
 ```
 
+Redraw the findings figures into `docs/figures` (needs `uv pip install -e .[figures]`):
+
+```bash
+tga-algzoo figures
+```
+
+Train and select the parameter-matched twins of ARC's 116 AlgZoo models (5 seeds
+per twin, best seed on a fixed evaluation set):
+
+```bash
+tga-algzoo zoo plan
+tga-algzoo zoo train --workers 8 --threads 2
+tga-algzoo zoo select --out data/summary/zoo_select.json
+```
+
 ## Layout
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
@@ -140,7 +155,10 @@ tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
 - `tga_algzoo/decompile_graph.py`: decompilation of `longest_cycle` organisms
   over every input (attention by graph relation, context numbers named by graph
   features, symbolic per-node states).
+- `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the closest
+  TGA config per cell, training and best-seed selection).
+- `tga_algzoo/figures.py`: the findings figures.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
-  `estimate`, `cycles`, `decompile`).
+  `estimate`, `cycles`, `decompile`, `zoo`, `figures`).
 - `docs/findings.md`: measured runs and mechanistic reads.
 - `tests/`: portable contract tests.

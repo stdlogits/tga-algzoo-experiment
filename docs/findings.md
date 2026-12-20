@@ -548,6 +548,10 @@ inputs. Summaries are in `data/summary/decompile_*.json`. No step uses task
 labels, and accuracy is listed next to agreement only to show what each
 stand-in costs.
 
+![The decompile ladder for 2nd10_tga_d4_m8: network, position-free layer 0, one
+context number per token, a constant-query pointer, a ridge, and a nine-number
+closed form, with each step's agreement with the network](figures/decompile_ladder.png)
+
 ### Which units are clean
 
 Median held-out binned $R^2$ of live units in `2nd10_tga_d4_m8`, by the
@@ -613,6 +617,12 @@ Each step, checked against the network (`200,000` inputs):
 | 2 | state $(x, \text{pos}, c)$ with a constant readout query; answer = argmax of the pointer score | `98.24%` | `97.75%` |
 | 3 | ridge: $z = c - (1.939x - 1.629)$, answer = $\arg\min_i \lvert z_i \rvert$ | `99.28%` | `98.19%` |
 | 4 | closed form above (nine numbers fit to the network's $z$, $R^2$ `0.948`) | `98.63%` | `97.55%` |
+
+![The d4 program on one page: (a) the readout score over a token's value and
+context with tokens coloured by rank and the ridge dashed; (b) the closed form's
+weight and vote curves for seeds 0 to 2; (c) z by rank, with r1 on the ridge;
+(d) error rate against closeness to a tie for the network, the position-averaged
+program and the closed form](figures/decompile_d4.png)
 
 Most of step 2's `2.25%` disagreement comes from the network's own pointer.
 The network's readout attention argmax matches its answer on `97.84%` of
@@ -736,6 +746,11 @@ softmax, with the query taken from the readout token's state.
 The last three columns are RMSE against the network, to set beside the
 network's own error.
 
+![Median twins: (a) readout attention by rank, peaked on the median at n = 5 and
+nearly flat at n = 10; (b) the soft pointer's output against the network's, on
+the diagonal at n = 5 and scattered at n = 10; (c) each stand-in's RMSE against
+the network beside the network's own error](figures/median_soft_pointer.png)
+
 - **Odd $n$ with an EOT token:** a soft pointer. In `zoo_med5_d4_m4_eot`,
   averaging layer 0 over positions and rebuilding the readout from the states
   cost nothing measurable (`0.0003`, `0.0005`). The soft pointer stays within
@@ -765,6 +780,11 @@ layer-0 residual with its mean over all inputs that share the listed one-hop
 features. Global features such as cycle length are kept out of those states:
 layer 0 cannot compute them, and a class mean keyed by one would carry the
 answer into the patch.
+
+![longest_cycle layer 0: (a) a functional graph with node i, its successor and
+second successor, and its predecessors; (b) agreement with the network on every
+input when each node's layer-0 state keeps only the listed one-hop features, for
+the AlgZoo-sized twins and for models exact on every input](figures/cycles_layer0_state.png)
 
 | Run | $n$ | Params | Accuracy | Lengths 4 / 5 / 6 | Context numbers 0 / 1 / 2 / 3 | $(i, f, f^2, \text{in-degree})$ | $(i, f, f^2, \text{predecessors})$ |
 |---|---:|---:|---:|---|---|---:|---:|

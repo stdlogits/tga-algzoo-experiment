@@ -128,6 +128,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
 
+    p_fig = sub.add_parser("figures", help="Redraw the findings figures into docs/figures (needs matplotlib).")
+    p_fig.add_argument("--only", nargs="*", default=None, help="Figure names (default: all).")
+    p_fig.add_argument("--out", type=str, default="docs/figures")
+
     p_est = sub.add_parser(
         "estimate",
         help="Deductively estimate accuracy/RMSE via symmetry reduction and order-stat quadrature.",
@@ -252,6 +256,12 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_trace(report))
+        return
+
+    if args.command == "figures":
+        from .figures import draw
+
+        print("drew", ", ".join(draw(args.only, args.out)))
         return
 
     if args.command == "zoo":

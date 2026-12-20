@@ -1,0 +1,300 @@
+"""Figures for docs/findings.md (needs matplotlib: `uv pip install -e .[figures]`).
+
+`tga-algzoo figures` redraws them into docs/figures from the summaries in data/summary and the
+local checkpoints in runs/. Colors follow one fixed categorical order, a single-hue ramp for
+ordered steps, and a blue-gray-red diverging map for signed scores.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+INK, INK2, GRID, FILL = "#191919", "#666666", "#e6e6e6", "#f2f2f2"
+CAT = ["#257de0", "#f47230", "#00b894"]
+RAMP = ["#cce3fd", "#7fb4f2", "#338ced", "#1a5fb4", "#0e3d7e"]
+
+
+def _plt():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update({
+        "font.size": 9, "axes.edgecolor": "#cccccc", "axes.labelcolor": INK, "xtick.color": INK2,
+        "ytick.color": INK2, "axes.titlesize": 10, "axes.titlecolor": INK, "axes.spines.top": False,
+        "axes.spines.right": False, "legend.frameon": False, "savefig.dpi": 150, "savefig.facecolor": "white",
+    })
+    return plt
+
+
+def _summary(run: str) -> dict:
+    return json.loads(Path(f"data/summary/decompile_{run}.json").read_text())
+
+
+def _load(run: str):
+    from .train import load_checkpoint
+
+    model, cfg, _ = load_checkpoint(f"runs/{run}/checkpoint.pt", device="cpu")
+    return model.eval(), cfg
+
+
+# ---------------------------------------------------------------- the decompile ladder (section 4)
+def fig_ladder(out: Path) -> None:
+    plt = _plt()
+    from matplotlib.patches import FancyBboxPatch
+
+    r = _summary("2nd10_tga_d4_m8")
+    steps = [
+        ("network", "2-layer TGA, 464 parameters", f"accuracy {r['network_acc']:.2%}"),
+        ("1. layer 0 is position-free", "each token's q, k, v and gate averaged over positions",
+         f"agrees {r['position_free_l0']['agree']:.2%}"),
+        ("2. one context number per token", "layer 0 writes along one direction per value: state (x, pos, c)",
+         f"top direction ≥ {r['context'][0]['top1_share_min']:.1%} of the write"),
+        ("3. a pointer with a constant query", "answer = argmax of the readout score over states",
+         f"agrees {r['pointer']['agree']:.2%}"),
+        ("4. a ridge", f"z = c − ({r['ridge']['alpha']:.2f} x {'−' if r['ridge']['beta'] < 0 else '+'} {abs(r['ridge']['beta']):.2f});  answer = argmin |z|",
+         f"agrees {r['ridge']['agree']:.2%}  (accuracy {r['ridge']['acc']:.2%})"),
+        ("5. a closed form in nine numbers", "z_i = Σ_j w(x_j − x_i) ψ(x_j − x_i) / Σ_j w(x_j − x_i)",
+         f"agrees {r['closed_form']['agree']:.2%}  (accuracy {r['closed_form']['acc']:.2%})"),
+    ]
+    fig, ax = plt.subplots(figsize=(7.2, 6.4))
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, len(steps) * 1.1)
+    ax.axis("off")
+    for k, (title, body, num) in enumerate(steps):
+        y = (len(steps) - 1 - k) * 1.1 + 0.1
+        ax.add_patch(FancyBboxPatch((0.2, y), 9.6, 0.82, boxstyle="round,pad=0,rounding_size=0.12",
+                                    fc=FILL if k else "#e8f1fc", ec="none"))
+        ax.text(0.45, y + 0.56, title, fontsize=10.5, color=INK, weight="bold", va="center")
+        ax.text(0.45, y + 0.25, body, fontsize=8.5, color=INK2, va="center")
+        ax.text(9.55, y + 0.56, num, fontsize=9, color=CAT[0], va="center", ha="right")
+        if k:
+            ax.annotate("", (5, y + 0.82), (5, y + 0.82 + 0.28 - 0.02),
+                        arrowprops=dict(arrowstyle="-|>", color="#9a9a9a", lw=1.2, shrinkA=0, shrinkB=0))
+    ax.set_title("Decompiling 2nd10_tga_d4_m8: each step replaces the network with something simpler,\n"
+                 "checked against the network's own answers on 200,000 random inputs", fontsize=9.5, color=INK, loc="left")
+    fig.savefig(out / "decompile_ladder.png", bbox_inches="tight")
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- the d4 program on one page (section 4)
+@torch.no_grad()
+def fig_d4(out: Path) -> None:
+    plt = _plt()
+    from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+
+    from .decompile import Decompiler, _ranks, closed_form_z
+
+    div = LinearSegmentedColormap.from_list("div", ["#0e3d7e", "#338ced", "#cce3fd", "#efefef", "#f9c4c4", "#ec4647", "#8f1d1e"])
+    seeds = ["2nd10_tga_d4_m8", "2nd10_tga_d4_m8_s1", "2nd10_tga_d4_m8_s2"]
+    reps = {s: _summary(s) for s in seeds}
+    model, cfg = _load(seeds[0])
+    D = Decompiler(model, cfg, n_fit=100_000)
+    n = cfg.seq_len
+    fig, ax = plt.subplots(1, 4, figsize=(20, 4.6), constrained_layout=True)
+
+    x = torch.randn(40_000, n, generator=torch.Generator().manual_seed(80))
+    c = D.contexts(x)[0][..., 0]
+    gx, gc = torch.linspace(-2.5, 3.5, 161), torch.linspace(float(c.min()), float(c.max()), 161)
+    X, C = torch.meshgrid(gx, gc, indexing="ij")
+    xs, cs = X.reshape(-1), C.reshape(-1, 1)
+    b = torch.bucketize(xs, D.edges)
+    S = torch.stack([D.scores(D.resid(xs, cs, b, pos=torch.full_like(b, p)))[:, 0] for p in range(n)]).mean(0).view(161, 161)
+    rank = _ranks(x)
+    im = ax[0].contourf(gx, gc, S.T, levels=30, cmap=div, norm=TwoSlopeNorm(0, -12, 20), alpha=0.55)
+    sel = rank >= 3
+    ax[0].scatter(x[sel][:2500], c[sel][:2500], s=2, color="#8a8a8a", alpha=0.35, lw=0, label="r3 … r9")
+    for r_, col in zip(range(3), CAT):
+        m = rank == r_
+        ax[0].scatter(x[m][:1200], c[m][:1200], s=3, color=col, alpha=0.8, lw=0, label=f"r{r_}")
+    rd = reps[seeds[0]]["ridge"]
+    ax[0].plot(gx, rd["alpha"] * gx + rd["beta"], color=INK, lw=1.2, ls="--")
+    ax[0].text(-0.45, rd["alpha"] * -0.75 + rd["beta"], "ridge z = 0  ", color=INK, fontsize=8, ha="right")
+    ax[0].set_xlim(-2.5, 3.5)
+    ax[0].set_ylim(float(gc[0]), float(gc[-1]))
+    ax[0].set_xlabel("token value x")
+    ax[0].set_ylabel("context c (layer-0 write)")
+    ax[0].set_title("(a) readout score over a token's state (seed 0)")
+    ax[0].legend(markerscale=4, loc="upper left", fontsize=8)
+    fig.colorbar(im, ax=ax[0], shrink=0.75, label="pointer score, mean over positions")
+
+    d = np.linspace(-2.5, 2.5, 401)
+    for s, col in zip(seeds, CAT):
+        p = reps[s]["closed_form"]["params"]
+        lab = f"seed {s[-1] if s.endswith(('_s1', '_s2')) else 0}"
+        ax[1].plot(d, p["A"] * np.tanh(d / p["tau"]) + p["B"] * d + p["C"], color=col, lw=2, label=f"{lab}: vote ψ(d)")
+        ax[1].plot(d, p["kappa"] * np.exp(-(d - p["mu"]) ** 2 / (2 * p["sig"] ** 2)), color=col, lw=1.2, ls=":", label=f"{lab}: log weight")
+    ax[1].axvline(0, color=GRID, lw=1, zorder=0)
+    ax[1].axhline(0, color=GRID, lw=1, zorder=0)
+    ax[1].set_xlabel("gap d = x_j − x_i  (other token minus this token)")
+    ax[1].set_title("(b) the closed form: weight and vote by gap")
+    ax[1].legend(fontsize=7, loc="upper left")
+
+    for k, (s, col) in enumerate(zip(seeds, CAT)):
+        m_, s_ = np.array(reps[s]["ridge"]["z_by_rank_mean"]), np.array(reps[s]["ridge"]["z_by_rank_sd"])
+        ax[2].errorbar(np.arange(n) + (k - 1) * 0.15, m_, yerr=s_, fmt="o", ms=4, color=col, lw=1, capsize=0,
+                       label=f"seed {s[-1] if s.endswith(('_s1', '_s2')) else 0}")
+    ax[2].axhline(0, color=INK, lw=1, ls="--")
+    ax[2].text(6.3, 0.08, "ridge: the answer is the token nearest", fontsize=8, color=INK)
+    ax[2].set_xticks(range(n), [f"r{i}" for i in range(n)])
+    ax[2].set_xlabel("token's rank (r0 = largest)")
+    ax[2].set_ylabel("z  (mean ± sd)")
+    ax[2].set_title("(c) z is a soft count of larger values; r1 sits on the ridge")
+    ax[2].legend(fontsize=8, loc="upper left")
+
+    x2 = torch.randn(150_000, n, generator=torch.Generator().manual_seed(81))
+    o2 = x2.argsort(-1, descending=True)
+    tgt = o2[:, 1]
+    ref = model(x2).argmax(-1)
+    c2, b2 = D.contexts(x2)
+    s_avg = torch.stack([D.scores(D.resid(x2, c2, b2, pos=torch.full_like(b2, p)))[..., 0] for p in range(n)]).mean(0)
+    pc = {k: torch.tensor(v) for k, v in reps[seeds[0]]["closed_form"]["params"].items()}
+    zc = torch.cat([closed_form_z(xb, pc) for xb in x2.split(50_000)])
+    xs2 = x2.gather(1, o2)
+    gmin = torch.minimum(xs2[:, 0] - xs2[:, 1], xs2[:, 1] - xs2[:, 2])
+    edges = np.array([0, 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64])
+    mid = np.sqrt(np.maximum(edges[:-1], 0.005) * edges[1:])
+    for name, pred, col, ls in [("network", ref, INK, "-"), ("program, position averaged out", s_avg.argmax(1), CAT[0], "-"),
+                                ("closed form", zc.abs().argmin(1), CAT[1], "--")]:
+        er = [(pred[(gmin >= a) & (gmin < b_)] != tgt[(gmin >= a) & (gmin < b_)]).float().mean().item() for a, b_ in zip(edges[:-1], edges[1:])]
+        ax[3].plot(mid, er, marker="o", ms=4, color=col, lw=2 if ls == "-" else 1.5, ls=ls, label=name)
+    ax[3].set_xscale("log")
+    ax[3].set_yscale("log")
+    ax[3].set_xlabel("smaller gap around r1: min(x_r0 − x_r1, x_r1 − x_r2)")
+    ax[3].set_ylabel("error rate")
+    ax[3].set_title("(d) errors near ties (seed 0)")
+    ax[3].legend(fontsize=8)
+    ax[3].grid(True, which="major", color=GRID, lw=0.6)
+    fig.savefig(out / "decompile_d4.png")
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- median: a soft pointer (section 5)
+@torch.no_grad()
+def fig_median(out: Path) -> None:
+    plt = _plt()
+    from .decompile import Decompiler, soft_pointer
+
+    odd, even = "zoo_med5_d4_m4_eot", "zoo_med10_d4_m4_eot"
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4.2), constrained_layout=True)
+    for run, col in ((even, CAT[1]), (odd, CAT[0])):  # odd drawn last, on top
+        model, cfg = _load(run)
+        n, T = cfg.seq_len, cfg.total_seq_len
+        x = torch.randn(20_000, n, generator=torch.Generator().manual_seed(7))
+        y, cache = model.forward_with_cache(x)
+        head = _summary(run)["pointer"]["head"]
+        a = cache.layers[-1].attn_weights[:, head, T - 1, :n].float()
+        by_rank = a.gather(1, x.argsort(-1)).mean(0).numpy()
+        ax[0].plot(np.arange(n) - (n - 1) / 2, by_rank, marker="o", ms=5, lw=2, color=col, label=f"n = {n}")
+        D = Decompiler(model, cfg, n_fit=60_000)
+        c, b = D.contexts(x[:5000])
+        sp = soft_pointer(x[:5000], D.scores(D.resid(x[:5000], c, b), D.query(x[:5000], c, b))[..., head])
+        ax[1].scatter(y[:5000, 0], sp, s=3, lw=0, alpha=0.5 if n % 2 == 0 else 0.9, color=col, label=f"n = {n}")
+    ax[0].set_xlabel("rank of the token, centred on the median")
+    ax[0].set_ylabel("readout attention (pointer head)")
+    ax[0].set_title("(a) odd n points at the median; even n spreads out")
+    h_, l_ = ax[0].get_legend_handles_labels()
+    ax[0].legend(h_[::-1], l_[::-1])
+    lim = (-1.6, 1.6)
+    ax[1].plot(lim, lim, color=INK2, lw=1, ls="--")
+    ax[1].text(0.9, 1.25, "y = x", color=INK2, fontsize=8)
+    ax[1].set_xlim(lim)
+    ax[1].set_ylim(lim)
+    ax[1].set_xlabel("network output")
+    ax[1].set_ylabel("soft pointer: mean value under the pointer's softmax")
+    ax[1].set_title("(b) the soft pointer reproduces odd n, not even n")
+    h_, l_ = ax[1].get_legend_handles_labels()
+    ax[1].legend(h_[::-1], l_[::-1], markerscale=4, loc="upper left")
+
+    runs = [("zoo_med5_d4_m4_eot", "n=5, 320 params"), ("med5_tga_d8_m8_eot", "n=5, 1,152 params"),
+            ("zoo_med10_d4_m4_eot", "n=10, 340 params"), ("zoo_med10_d8_m8_eot", "n=10, 1,192 params")]
+    steps = [("layer 0 averaged over positions", lambda r: r["position_free_l0"]["rmse_vs_network"]),
+             ("readout rebuilt from token states", lambda r: r["pointer"]["state_readout"]["rmse_vs_network"]),
+             ("soft pointer", lambda r: r["pointer"]["soft_pointer_readout_query"]["rmse_vs_network"])]
+    for i, (run, lab) in enumerate(runs):
+        r = _summary(run)
+        for j, (name, f) in enumerate(steps):
+            ax[2].barh(i + (j - 1) * 0.26, f(r), height=0.24, color=RAMP[1 + j], label=name if i == 0 else None)
+        ax[2].plot([r["network_rmse"]] * 2, [i - 0.42, i + 0.42], color=INK, lw=2, label="network's own error" if i == 0 else None)
+    ax[2].set_xscale("log")
+    ax[2].set_yticks(range(len(runs)), [l for _, l in runs])
+    ax[2].invert_yaxis()
+    ax[2].set_xlabel("RMSE against the network (log)")
+    ax[2].set_title("(c) how far each stand-in drifts (EOT twins)")
+    ax[2].legend(fontsize=7.5, loc="upper center", bbox_to_anchor=(0.45, -0.16), ncol=2)
+    fig.savefig(out / "median_soft_pointer.png")
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------- longest_cycle: layer 0's state (section 5)
+def fig_cycles(out: Path) -> None:
+    plt = _plt()
+    fig, ax = plt.subplots(1, 2, figsize=(14, 5.2), gridspec_kw={"width_ratios": [1, 1.35]}, constrained_layout=True)
+    # (a) a functional graph and what node i knows after layer 0
+    f = [1, 2, 3, 0, 0, 4]  # 0 -> 1 -> 2 -> 3 -> 0, node 4 feeds 0, node 5 feeds 4
+    pos = {0: (0.0, 1.0), 1: (1.0, 0.0), 2: (0.0, -1.0), 3: (-1.0, 0.0), 4: (0.0, 2.3), 5: (-1.6, 2.3)}
+    role = {0: ("i", INK), 1: ("f(i)", CAT[0]), 2: ("f(f(i))", CAT[0]), 3: ("predecessor", CAT[1]), 4: ("predecessor", CAT[1]),
+            5: ("", "#b5b5b5")}
+    for j, t in enumerate(f):
+        (x0, y0), (x1, y1) = pos[j], pos[t]
+        ax[0].annotate("", (x1, y1), (x0, y0), arrowprops=dict(arrowstyle="-|>", color="#9a9a9a", lw=1.4, shrinkA=15, shrinkB=15,
+                                                              connectionstyle="arc3,rad=-0.25" if j < 4 else "arc3,rad=0"))
+    offs = {0: (0.42, 0.0, "left"), 1: (0.0, -0.42, "center"), 2: (0.0, -0.42, "center"), 3: (-0.42, 0.0, "right"),
+            4: (0.42, 0.0, "left")}
+    for k, (x0, y0) in pos.items():
+        lab, col = role[k]
+        ax[0].scatter([x0], [y0], s=900, color=col, zorder=3, edgecolors="white", linewidths=2)
+        ax[0].text(x0, y0, str(k), color="white", ha="center", va="center", fontsize=11, weight="bold", zorder=4)
+        if lab:
+            dx, dy, ha = offs[k]
+            ax[0].text(x0 + dx, y0 + dy, lab, color=col, ha=ha, va="center" if dy == 0 else "top", fontsize=9)
+    ax[0].text(-2.3, -1.75, "forward-lookup head: reads f(f(i)) through f(i)\ninverse-lookup head: reads which nodes point at i",
+               fontsize=9, color=INK, va="top")
+    ax[0].set_xlim(-2.4, 2.2)
+    ax[0].set_ylim(-2.5, 2.8)
+    ax[0].set_aspect("equal")
+    ax[0].axis("off")
+    ax[0].set_title("(a) after layer 0, node i knows two steps forward and one step back", loc="left")
+    # (b) agreement of symbolic states
+    runs = ["zoo_lc4_d4_m0", "zoo_lc5_d4_m0", "zoo_lc6_d6_m0", "zoo_lc6_d6_m0_eot",
+            "lc5_d16_l2_h2_m32", "lc6_d8_l2_h2_m16", "lc6_d16_l2_h2_m32", "lc6_d32_l2_h4_m64"]
+    sets = [("i+f", "(i, f(i))"), ("i+f+f2", "+ f(f(i))"), ("i+f+f2+indeg", "+ f(f(i)), in-degree"), ("i+f+f2+preds", "+ f(f(i)), predecessor set")]
+    ys = [i + (0.8 if i >= 4 else 0.0) for i in range(len(runs))]
+    for i, (run, y) in enumerate(zip(runs, ys)):
+        r = _summary(run)
+        ag = {"+".join(s["features"]): s["agree"] for s in r["feature_states"]}
+        for j, (key, lab) in enumerate(sets):
+            ax[1].barh(y + (j - 1.5) * 0.2, ag[key], height=0.18, color=RAMP[1 + j], label=lab if i == 0 else None)
+        params = json.loads(Path(f"runs/{run}/config.json").read_text())["n_params"] if Path(f"runs/{run}/config.json").exists() else None
+        ax[1].text(1.005, y, f"acc {r['network_acc']:.3f}", va="center", fontsize=8, color=INK2)
+        runs[i] = f"n={r['seq_len']}, {params:,} params" if params else run
+    ax[1].text(0.205, -0.5, "AlgZoo-sized twins", fontsize=8.5, color=INK2, va="bottom")
+    ax[1].text(0.205, 4.3, "models exact on every input", fontsize=8.5, color=INK2, va="bottom")
+    ax[1].set_yticks(ys, runs)
+    ax[1].set_ylim(-0.75, ys[-1] + 0.5)
+    ax[1].invert_yaxis()
+    ax[1].set_xlim(0.2, 1.0)
+    ax[1].set_xlabel("agreement with the network on every input, after replacing each node's layer-0 state by its feature-class mean")
+    ax[1].set_title("(b) which one-hop features carry the network's answer", loc="left")
+    ax[1].legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=4, title="node state kept", title_fontsize=8)
+    fig.savefig(out / "cycles_layer0_state.png")
+    plt.close(fig)
+
+
+FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles}
+
+
+def draw(names=None, out: str = "docs/figures") -> list[str]:
+    o = Path(out)
+    o.mkdir(parents=True, exist_ok=True)
+    done = []
+    for k, fn in FIGURES.items():
+        if names is None or k in names:
+            fn(o)
+            done.append(k)
+    return done

@@ -16,6 +16,9 @@ dependencies = [
     "torch",
 ]
 
+[project.optional-dependencies]
+figures = ["matplotlib"]
+
 [project.scripts]
 tga-algzoo = "tga_algzoo.cli:main"
 
