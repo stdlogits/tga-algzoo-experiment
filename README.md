@@ -119,6 +119,31 @@ diagram), plus the card and its figure. `load_twin(cell_folder)` loads the best
 seed, and `load_twin(cell_folder, seed=k)` any other. The published twins are
 at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
+## Decompiling and compiling
+
+`tga-algzoo decompile` turns a two-layer checkpoint into a short program,
+printed as plain Python, with each statement annotated by the units that
+carry it; `tga-algzoo compile` turns such a program back into TGA weights with
+no training:
+
+```bash
+tga-algzoo decompile runs/zoo_2nd_argmax_n5_d5_h1_m0_s4/checkpoint.pt --json program.json
+tga-algzoo compile program.json --out runs/compiled_2nd_argmax_n5/checkpoint.pt
+```
+
+Over the whole grid, `zoo decompile` writes every seed's program and report to
+`data/summary/zoo_programs/`, and `zoo round-trip` compiles each program and
+compares the compiled model with the network it came from:
+
+```bash
+tga-algzoo zoo decompile --workers 9 --threads 1   # --redo to redo seeds already decompiled
+tga-algzoo zoo round-trip
+```
+
+[docs/decompile.md](docs/decompile.md) reads the results: what the twins
+compute, how the decompiler finds it and how far to trust each program, and
+how the compiler builds weights.
+
 ## Layout
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
@@ -141,15 +166,23 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
+- `tga_algzoo/program.py`: the program language (counts, reductions,
+  pointer gathers, per-token maps; returns), batched and printed as Python.
+- `tga_algzoo/decompile.py`: automatic decompilation by layer-0 sufficiency,
+  fitted returns and unit reads; decision trees for `longest_cycle`.
+- `tga_algzoo/compile.py`: programs to TGA weights (blocks, scheduler, a
+  hand-written argmax model).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `circuit`, `zoo`).
-- `data/summary/`: ARC's reference numbers, the twin plan and selection, and
-  every twin seed's circuit.
+  `circuit`, `decompile`, `compile`, `zoo`).
+- `data/summary/`: ARC's reference numbers, the twin plan and selection,
+  every twin seed's circuit and decompiled program, and the compiler round
+  trip.
+- `docs/decompile.md`: what the decompiled programs say.
 - `tests/`: portable contract tests.
 
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
-circuit tracer and twins by a9lim and treetowntree (Standard Logits), with
-Claude.
+circuit tracer, twins, decompiler and compiler by a9lim and treetowntree
+(Standard Logits), with Claude.

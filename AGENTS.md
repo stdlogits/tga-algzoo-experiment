@@ -52,26 +52,49 @@ keyed by `seed` and data by `data_seed` and step, so runs reproduce.
   units the answers need, and path patching scores the edges between them.
   Each node also carries its profile by token group (rank, or the cycle a
   node's walk reaches for `longest_cycle`) and by answer.
+- `program.py`: a small program language (counts, reductions, pointer
+  gathers and per-token maps, then a return) that runs batched on tensors and
+  prints as plain Python with loops and `if`s.
+- `decompile.py`: automatic decompilation of two-layer models into programs.
+  It scores per-token variables by layer-0 sufficiency (layer 0's write at the
+  value tokens replaced by its leave-one-out mean given position, value and the
+  variable), breaks ties by how much of layer 0's unit activity the variable
+  explains, fits returns to the network's answers, and annotates the program
+  with unit reads (which OV and MLP units carry the variable, how layer 0 attends, how
+  the readout's answer splits between attention and value votes). Continuous
+  tasks get selection programs; `longest_cycle` gets a decision tree over
+  counts of node kinds. Each program is labeled exact, behavioral or
+  approximate.
+- `compile.py`: programs to TGA weights with no training. A large constant in
+  the residual makes every RMSNorm a fixed scale, SiLU differences make MLP
+  steps and ramps, and query gains make heads hard. `hand_argmax` is a model
+  written matrix by matrix; `Builder` holds the blocks; `compile_program`
+  schedules a whole program.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
-  per cell, training, best-seed selection, circuits, the Hugging Face export
-  and card).
+  per cell, training, best-seed selection, circuits, decompiled programs and
+  their round trip through the compiler, the Hugging Face export and card).
 
 ## Data
 
 `runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
 reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
-selection, and every twin seed's circuit (`zoo_circuits/`). The grid trains in
-well under an hour on an M-series Mac with MPS and CPU workers together, and
-traces every circuit in a few minutes.
+selection, every twin seed's circuit (`zoo_circuits/`), every seed's
+decompiled program and its report (`zoo_programs/`), and the round trip of
+those programs through the compiler (`zoo_round_trip.json`).
+[docs/decompile.md](docs/decompile.md) reads the programs. The grid trains in
+well under an hour on an M-series Mac with MPS and CPU workers together,
+traces every circuit in a few minutes, and decompiles every seed in about half
+an hour on CPU workers.
 
 ## Working here
 
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
-forward and circuit search, and a train/eval/inspect smoke run, in seconds
-on CPU.
+forward and circuit search, the program language, compiled models against
+their programs, decompiling a compiled model, and a train/eval/inspect smoke
+run, in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work
