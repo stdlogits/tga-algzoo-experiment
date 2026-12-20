@@ -181,7 +181,7 @@ class _Vectorize(ast.NodeTransformer):
 
     def visit_Call(self, node):
         self.generic_visit(node)
-        if isinstance(node.func, ast.Name) and node.func.id in ("min", "max", "abs", "int"):
+        if isinstance(node.func, ast.Name) and node.func.id in ("min", "max", "abs", "int", "round"):
             node.func = ast.Name("_" + node.func.id, ast.Load())
         return node
 
@@ -221,21 +221,34 @@ class _Env:
         B = self.B
 
         def _sub(V, I):
-            if isinstance(V, dict) and isinstance(I, tuple):  # a table keyed by tuples
-                parts = torch.broadcast_tensors(*[_t(c, X).long() for c in I])
-                out = torch.zeros(parts[0].shape, device=dev)
-                for key, val in V.items():
-                    hit = torch.ones_like(parts[0], dtype=torch.bool)
-                    for c, kv in zip(parts, key):
-                        hit &= c == kv
-                    out = out + val * hit
-                return out
-            if isinstance(V, dict):  # a lookup table over small non-negative integers
-                I = _t(I, X).long()
-                lut = torch.zeros(max(max(V) + 1, int(I.max()) + 1), device=dev)
-                for key, val in V.items():
-                    lut[key] = val
-                return lut[I.clamp_min(0)]
+            if isinstance(V, dict):
+                ints = all(isinstance(k, int) and k >= 0 for k in V)
+                if ints and not isinstance(I, tuple) and not _t(I, X).is_floating_point():
+                    I = _t(I, X).long()  # a lookup table over small non-negative integers
+                    lut = torch.zeros(max(max(V) + 1, int(I.max()) + 1), device=dev)
+                    for key, val in V.items():
+                        lut[key] = val
+                    return lut[I.clamp_min(0)]
+                # keys are numbers or tuples of numbers: each part snaps to the nearest key value
+                # within a relative 1e-5, then rows match exactly
+                cols = I if isinstance(I, tuple) else (I,)
+                parts = torch.broadcast_tensors(*[_t(c, X).double().cpu() for c in cols])
+                shape = parts[0].shape
+                keys = torch.tensor([k if isinstance(k, tuple) else (k,) for k in V], dtype=torch.float64)
+                keys = keys.reshape(len(V), -1)
+                inf = torch.tensor([float("inf")], dtype=torch.float64)
+                q = []
+                for j, c in enumerate(parts):
+                    kv = torch.cat([-inf, torch.unique(keys[:, j]), inf])
+                    c = c.reshape(-1)
+                    at = torch.searchsorted(kv, c).clamp(1, len(kv) - 1)
+                    lo, hi = kv[at - 1], kv[at]
+                    pick = torch.where((c - lo).abs() <= (hi - c).abs(), lo, hi)
+                    q.append(torch.where((c - pick).abs() <= 1e-5 * pick.abs().clamp_min(1.0), pick, inf))
+                _, inv = torch.unique(torch.cat([keys, torch.stack(q, 1)]), dim=0, return_inverse=True)
+                lut = torch.zeros(int(inv.max()) + 1, dtype=torch.float64)
+                lut[inv[: len(V)]] = torch.tensor([float(v) for v in V.values()], dtype=torch.float64)
+                return lut[inv[len(V):]].reshape(shape).float().to(dev)
             I = _t(I, V).long()
             if I.dim() == 0:
                 return V[:, I].view([B] + [1] * len(axes))
@@ -261,6 +274,7 @@ class _Env:
             _max=lambda a, b: torch.maximum(_t(a, X), _t(b, X)),
             _abs=lambda a: _t(a, X).abs(),
             _int=lambda a: _t(a, X).long(),
+            _round=lambda a, d=0: torch.round(_t(a, X) * 10 ** d) / 10 ** d,
             _num=lambda a: _t(a, X).long() if _t(a, X).dtype == torch.bool else _t(a, X),
         )
         return ns

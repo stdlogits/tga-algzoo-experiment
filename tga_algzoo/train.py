@@ -142,12 +142,13 @@ def evaluate(
             result["rmse"] = math.sqrt(max(mean_loss, 0.0))
         return result
 
-    total = 0
+    total, seen = 0, 0
     total_loss_t = torch.zeros((), dtype=torch.float32, device=dev)
     total_correct_t = torch.zeros((), dtype=torch.long, device=dev)
     n_batches = math.ceil(n_samples / batch_size)
     for b_idx in range(n_batches):
-        cur = min(batch_size, n_samples - total)
+        cur = min(batch_size, n_samples - seen)
+        seen += cur
         gen = step_generator(data_seed, b_idx)
         xb, yb = sample_batch(
             cfg.task,
