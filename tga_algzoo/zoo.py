@@ -51,8 +51,8 @@ def _candidates(task: str, n: int):
             if d % heads or d // heads < 2:
                 continue
             for mlp in (0, d, 2 * d):
-                yield ModelConfig(task=task, seq_len=n, arch="tga", d_model=d, n_layers=2, n_heads=heads,
-                                  n_kv_heads=heads, mlp_dim=mlp, eot_token=True)
+                yield ModelConfig(task=task, seq_len=n, d_model=d, n_layers=2, n_heads=heads, n_kv_heads=heads,
+                                  mlp_dim=mlp, eot_token=True)
 
 
 _PARAMS: dict = {}
