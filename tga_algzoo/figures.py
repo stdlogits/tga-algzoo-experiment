@@ -298,3 +298,92 @@ def draw(names=None, out: str = "docs/figures") -> list[str]:
             fn(o)
             done.append(k)
     return done
+
+
+# ---------------------------------------------------------------- the AlgZoo twins (model card)
+LEVEL_COLORS = ["#efefef"] + RAMP  # depth 0 (network only) .. 5 (closed form)
+
+
+def _grid(ax, rows: list[dict], task: str, value, text, cmap=None, norm=None, colors=None):
+    from .zoo import FAMILIES
+
+    hid, seq = FAMILIES[task]["hidden"][::-1], FAMILIES[task]["seq"]
+    by = {(r["arc_hidden_size"], r["seq_len"]): r for r in rows if r["task"] == task}
+    for i, h in enumerate(hid):
+        for j, n in enumerate(seq):
+            r = by.get((h, n))
+            if r is None:
+                ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.5, i - 0.5), 1, 1, fc="white", ec=GRID, lw=0.6))
+                continue
+            v = value(r)
+            fc = colors[v] if colors is not None else cmap(norm(v))
+            ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.48, i - 0.48), 0.96, 0.96, fc=fc, ec="none"))
+            lum = np.dot(__import__("matplotlib").colors.to_rgb(fc), [0.299, 0.587, 0.114])
+            ax.text(j, i, text(r), ha="center", va="center", fontsize=6.5, color="white" if lum < 0.5 else INK, linespacing=1.15)
+            if r["params"] > 1.25 * r["arc_params"]:
+                ax.plot([j + 0.2, j + 0.46], [i - 0.46, i - 0.46], color=CAT[1], lw=2.2, solid_capstyle="butt")
+    ax.set_xlim(-0.5, len(seq) - 0.5)
+    ax.set_ylim(len(hid) - 0.5, -0.5)
+    ax.set_xticks(range(len(seq)), seq)
+    ax.set_yticks(range(len(hid)), hid)
+    ax.set_xlabel("sequence length n")
+    ax.set_ylabel("ARC hidden size")
+    ax.set_title(task, loc="left")
+    for s in ax.spines.values():
+        s.set_visible(False)
+    ax.tick_params(length=0)
+
+
+def zoo_figures(rows: list[dict], out: Path) -> None:
+    """zoo_depth.png (decompile depth per cell) and zoo_vs_arc.png (twin metric beside ARC's)."""
+    plt = _plt()
+    from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+    from matplotlib.patches import Patch
+
+    from .zoo import DEPTHS, FAMILIES
+
+    out.mkdir(parents=True, exist_ok=True)
+    widths = [len(FAMILIES[t]["seq"]) + 1.2 for t in FAMILIES]
+
+    def fid(r):
+        f = r["fidelity"]
+        if f is None:
+            return "–"
+        return f"{f:.3f}" if r["task"] == "median" else f"{100 * f:.1f}"
+
+    fig, ax = plt.subplots(1, 4, figsize=(17, 5.4), gridspec_kw={"width_ratios": widths}, constrained_layout=True)
+    for a, t in zip(ax, FAMILIES):
+        _grid(a, rows, t, lambda r: r["level"], fid, colors=LEVEL_COLORS)
+    hand = [Patch(fc=c, label=f"{i}. {d}") for i, (c, d) in enumerate(zip(LEVEL_COLORS, DEPTHS))]
+    hand.append(__import__("matplotlib").lines.Line2D([], [], color=CAT[1], lw=2.2, label="twin has > 1.25× ARC's parameters"))
+    fig.legend(handles=hand, loc="outside lower center", ncol=7, fontsize=8, title="deepest decompile step that stays faithful "
+               "(cell text: agreement with the network, %; for median, RMSE against the network)", title_fontsize=8.5)
+    fig.suptitle("How far each AlgZoo twin decompiles", x=0.01, ha="left", fontsize=11, color=INK)
+    fig.savefig(out / "zoo_depth.png")
+    plt.close(fig)
+
+    div = LinearSegmentedColormap.from_list("div", ["#8f1d1e", "#ec4647", "#f9c4c4", "#efefef", "#cce3fd", "#338ced", "#0e3d7e"])
+
+    def gain(r):  # positive: the twin does better than ARC's model
+        if r["arc_metric"] is None:
+            return 0.0
+        if r["metric"] == "rmse":
+            return float(np.log10(max(r["arc_metric"], 1e-3) / max(r["metric_value"], 1e-3)) * 20)
+        return 100 * (r["metric_value"] - r["arc_metric"])
+
+    def txt(r):
+        if r["metric"] == "rmse":
+            return f"{r['metric_value']:.3f}\n{r['arc_metric']:.3f}"
+        return f"{100 * r['metric_value']:.1f}\n{100 * r['arc_metric']:.1f}"
+
+    fig, ax = plt.subplots(1, 4, figsize=(17, 5.4), gridspec_kw={"width_ratios": widths}, constrained_layout=True)
+    norm = TwoSlopeNorm(0, -40, 40)
+    for a, t in zip(ax, FAMILIES):
+        _grid(a, rows, t, gain, txt, cmap=div, norm=norm)
+    sm = plt.cm.ScalarMappable(norm=norm, cmap=div)
+    cb = fig.colorbar(sm, ax=ax, location="bottom", shrink=0.4, pad=0.02)
+    cb.set_label("twin minus ARC, accuracy points (median: 20 · log10 of ARC's RMSE over the twin's)")
+    fig.suptitle("AlgZoo twins beside ARC's models (cell text: twin above, ARC below; accuracy % or RMSE; "
+                 "orange tick: twin has > 1.25× ARC's parameters)", x=0.01, ha="left", fontsize=10, color=INK)
+    fig.savefig(out / "zoo_vs_arc.png")
+    plt.close(fig)

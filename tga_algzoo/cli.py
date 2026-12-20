@@ -119,7 +119,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
-    p_zoo.add_argument("action", choices=["plan", "train", "select"])
+    p_zoo.add_argument("action", choices=["plan", "train", "select", "decompile", "export"])
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--seeds", type=int, default=5)
     p_zoo.add_argument("--workers", type=int, default=8)
@@ -270,6 +270,14 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "train":
             zoo.train_grid(args.tasks, seeds=args.seeds, workers=args.workers, threads=args.threads,
                            runs_dir=args.runs_dir, device=args.device)
+            return
+        if args.action == "export":
+            rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
+            print(f"exported {len(rows)} cells to export/tga-algzoo")
+            return
+        if args.action == "decompile":
+            zoo.decompile_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,
+                               runs_dir=args.runs_dir)
             return
         rows = zoo.plan(args.tasks) if args.action == "plan" else zoo.select_best(args.tasks, seeds=args.seeds, runs_dir=args.runs_dir)
         if args.out:

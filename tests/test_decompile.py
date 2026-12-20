@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 
@@ -126,3 +127,20 @@ def test_zoo_plan_matches_arc_grid():
     cfg = twin_config("2nd_argmax", 16, 10)
     assert cfg.eot_token and cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
     assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest TGA share it
+
+
+def test_exported_program_matches_closed_form():
+    from tga_algzoo.decompile import closed_form_z
+    from tga_algzoo.zoo import _program_text
+
+    p = {"kappa": 2.2, "mu": 0.67, "sig": 0.83, "A": 1.17, "tau": 0.34, "B": 0.70, "C": -0.59, "ls": -0.51, "ps": 10.5}
+    ctx = {"name": "program"}
+    rep = {"task": "2nd_argmax", "seq_len": 6, "k": 1, "depth": "closed form", "n_eval": 1, "network_acc": 1.0,
+           "position_free_l0": {"agree": 1.0}, "context": [{"numbers_kept": 1}], "pointer": {"head": 0, "agree": 1.0},
+           "ridge": {"alpha": 1.9, "beta": -1.6, "agree": 1.0}, "closed_form": {"params": p, "agree": 1.0, "r2_vs_network_z": 1.0}}
+    _, py = _program_text("cell", rep)
+    exec(py, ctx)
+    x = torch.randn(512, 6, generator=torch.Generator().manual_seed(3))
+    ref = closed_form_z(x, {k: torch.tensor(v) for k, v in p.items()})
+    assert np.allclose(ctx["z"](x.numpy()), ref.numpy(), atol=1e-4)
+    assert (ctx["answer"](x.numpy())[:, 0] == ref.abs().argmin(-1).numpy()).all()

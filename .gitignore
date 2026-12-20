@@ -5,6 +5,7 @@ data/**
 !data/summary/**
 logs/
 runs/
+export/
 tmp/
 
 # Python and local tooling.

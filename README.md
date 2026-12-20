@@ -126,7 +126,14 @@ per twin, best seed on a fixed evaluation set):
 tga-algzoo zoo plan
 tga-algzoo zoo train --workers 8 --threads 2
 tga-algzoo zoo select --out data/summary/zoo_select.json
+tga-algzoo zoo decompile --out data/summary/zoo_select.json
+tga-algzoo zoo export --out data/summary/zoo_select.json
 ```
+
+`zoo decompile` writes each twin's decompile to `data/summary/zoo/`, with its depth: the
+deepest step of the decompile ladder that stays faithful to the network. `zoo export` writes the
+Hugging Face model folder `export/tga-algzoo` (weights, decompiles, readable programs, a
+standalone closed-form `program.py` where one exists, the card and its figures).
 
 ## Layout
 
@@ -156,7 +163,8 @@ tga-algzoo zoo select --out data/summary/zoo_select.json
   over every input (attention by graph relation, context numbers named by graph
   features, symbolic per-node states).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the closest
-  TGA config per cell, training and best-seed selection).
+  TGA config per cell, training, best-seed selection, decompile depth, and the
+  Hugging Face export and card).
 - `tga_algzoo/figures.py`: the findings figures.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
   `estimate`, `cycles`, `decompile`, `zoo`, `figures`).

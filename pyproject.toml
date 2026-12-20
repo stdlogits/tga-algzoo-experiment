@@ -13,6 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "a9lim", email = "mx@a9l.im" }, { name = "treetowntree" }]
 dependencies = [
     "numpy",
+    "safetensors",
     "torch",
 ]
 
