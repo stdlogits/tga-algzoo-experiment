@@ -115,3 +115,14 @@ def test_graph_decompile_is_exact_with_every_direction():
     assert rep["context_agree"][-1] == 1.0  # k = d keeps the whole write
     assert set(rep["l0_heads"][0]["mass_by_relation"]) >= {"successor", "predecessor", "eot"}
     assert "symbolic states" in format_decompile_graph_report(rep)
+
+
+def test_zoo_plan_matches_arc_grid():
+    from tga_algzoo.zoo import Cell, arc_params, cells, twin_config, tga_params
+
+    assert len(cells()) == 116
+    assert arc_params("2nd_argmax", 16, 10) == 432  # ARC's example model
+    assert arc_params("median", 32, 5) == 1088
+    cfg = twin_config("2nd_argmax", 16, 10)
+    assert cfg.eot_token and cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
+    assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest TGA share it

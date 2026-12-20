@@ -118,6 +118,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--json", action="store_true")
     p_dec.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
+    p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
+    p_zoo.add_argument("action", choices=["plan", "train", "select"])
+    p_zoo.add_argument("--tasks", nargs="*", default=None)
+    p_zoo.add_argument("--seeds", type=int, default=5)
+    p_zoo.add_argument("--workers", type=int, default=8)
+    p_zoo.add_argument("--threads", type=int, default=2, help="Torch threads per worker.")
+    p_zoo.add_argument("--device", type=str, default="cpu")
+    p_zoo.add_argument("--runs-dir", type=str, default="runs")
+    p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
+
     p_est = sub.add_parser(
         "estimate",
         help="Deductively estimate accuracy/RMSE via symmetry reduction and order-stat quadrature.",
@@ -242,6 +252,21 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_trace(report))
+        return
+
+    if args.command == "zoo":
+        from . import zoo
+
+        if args.action == "train":
+            zoo.train_grid(args.tasks, seeds=args.seeds, workers=args.workers, threads=args.threads,
+                           runs_dir=args.runs_dir, device=args.device)
+            return
+        rows = zoo.plan(args.tasks) if args.action == "plan" else zoo.select_best(args.tasks, seeds=args.seeds, runs_dir=args.runs_dir)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(rows, indent=2) + "\n")
+        for r in rows:
+            print(json.dumps(r))
         return
 
     if args.command == "decompile":
