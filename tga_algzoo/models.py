@@ -39,8 +39,6 @@ class ModelConfig:
     gdn_conv_size: int = 4
     causal: bool = False
     pos_embed: bool = True
-    eot_token: bool = False
-    eot_hidden: bool = False  # value tokens may not attend to the EOT token (it reads, but is not read)
     input_range: int | None = None
     eps: float = 1e-6
 
@@ -50,8 +48,6 @@ class ModelConfig:
             self.input_range = self.seq_len
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
-        if self.eot_hidden and not self.eot_token:
-            raise ValueError("eot_hidden needs eot_token")
         if self.arch in ("tga", "hybrid", "gdn"):
             if self.d_model % self.n_heads != 0:
                 raise ValueError(
@@ -93,20 +89,6 @@ class ModelConfig:
     @property
     def head_dim(self) -> int:
         return self.d_model // self.n_heads
-
-    @property
-    def total_seq_len(self) -> int:
-        return self.seq_len + (
-            1 if (self.arch in ("tga", "hybrid", "gdn") and self.eot_token) else 0
-        )
-
-    def attention_block(self) -> torch.Tensor | None:
-        """[T, T] bool, True where a query token may not attend to a key token (None: no block)."""
-        if not self.eot_hidden:
-            return None
-        m = torch.zeros(self.total_seq_len, self.total_seq_len, dtype=torch.bool)
-        m[: self.seq_len, self.seq_len :] = True
-        return m
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -177,11 +159,9 @@ class TGAAttention(nn.Module):
         n_kv_heads: int,
         *,
         causal: bool = False,
-        block: torch.Tensor | None = None,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
-        self.register_buffer("block", block, persistent=False)
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
@@ -197,15 +177,6 @@ class TGAAttention(nn.Module):
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.gate_proj = nn.Linear(d_model, d_model, bias=False)
         self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
-
-    def _blocked(self, T: int, device) -> torch.Tensor:
-        """[T, T] bool: pairs that get no attention (causal future and/or the config's block)."""
-        m = torch.zeros((T, T), dtype=torch.bool, device=device)
-        if self.causal:
-            m = torch.triu(torch.ones((T, T), dtype=torch.bool, device=device), diagonal=1)
-        if self.block is not None:
-            m = m | self.block.to(device)
-        return m
 
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
@@ -229,8 +200,7 @@ class TGAAttention(nn.Module):
                     q_h,
                     k_h,
                     v_h,
-                    attn_mask=None if self.block is None else ~self._blocked(T, x.device),
-                    is_causal=self.causal and self.block is None,
+                    is_causal=self.causal,
                     enable_gqa=(self.kv_repeat > 1),
                 )
                 .transpose(1, 2)
@@ -253,8 +223,9 @@ class TGAAttention(nn.Module):
         v_h = v_attn.transpose(1, 2).float()
 
         scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
-        if self.causal or self.block is not None:
-            scores = scores.masked_fill(self._blocked(T, x.device), float("-inf"))
+        if self.causal:
+            mask = torch.triu(torch.ones((T, T), dtype=torch.bool, device=x.device), diagonal=1)
+            scores = scores.masked_fill(mask, float("-inf"))
         attn_weights = F.softmax(scores, dim=-1)
         attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.d_model)
         attn_out = attn_out.to(x.dtype)
@@ -432,7 +403,6 @@ class TGABlock(nn.Module):
                 n_heads=cfg.n_heads,
                 n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
                 causal=cfg.causal,
-                block=cfg.attention_block(),
                 eps=cfg.eps,
             )
         if cfg.mlp_dim > 0:
@@ -497,14 +467,9 @@ class TGATransformer(nn.Module):
             self.val_embed = nn.Linear(1, cfg.d_model, bias=False)
 
         if cfg.pos_embed:
-            self.pos_embed = nn.Embedding(cfg.total_seq_len, cfg.d_model)
+            self.pos_embed = nn.Embedding(cfg.seq_len, cfg.d_model)
         else:
             self.pos_embed = None
-
-        if cfg.eot_token:
-            self.eot_embed = nn.Parameter(torch.empty(1, 1, cfg.d_model))
-        else:
-            self.eot_embed = None
 
         self.blocks = nn.ModuleList([TGABlock(cfg) for _ in range(cfg.n_layers)])
         self.final_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
@@ -516,7 +481,7 @@ class TGATransformer(nn.Module):
 
         - Hyperball matrices: Normal(0, 1 / sqrt(fan_in))
         - Free-norm output gates: Normal(0, CONTROL_LR_SCALE / sqrt(fan_in))
-        - Embeddings (embed, pos_embed, eot_embed, val_embed): Normal(0, 1)
+        - Embeddings (embed, pos_embed, val_embed): Normal(0, 1)
         - Untied readout (unembed): Normal(0, 0.02)
         - Norm/query gains: ones
         """
@@ -529,7 +494,7 @@ class TGATransformer(nn.Module):
                     nn.init.normal_(p, mean=0.0, std=CONTROL_LR_SCALE / math.sqrt(p.shape[1]))
                 elif name == "unembed.weight":
                     nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
-                elif name in ("embed.weight", "pos_embed.weight", "eot_embed", "val_embed.weight"):
+                elif name in ("embed.weight", "pos_embed.weight", "val_embed.weight"):
                     nn.init.normal_(p, mean=0.0, std=1.0)
                 elif name.endswith((".pre_attn_norm.weight", ".pre_mlp_norm.weight", "final_norm.weight", ".attn.q_norm")):
                     nn.init.ones_(p)
@@ -540,10 +505,6 @@ class TGATransformer(nn.Module):
         else:
             assert self.val_embed is not None
             h = self.val_embed(x[..., None])
-
-        if self.eot_embed is not None:
-            eot = self.eot_embed.expand(h.shape[0], 1, -1)
-            h = torch.cat([h, eot], dim=1)
 
         if self.pos_embed is not None:
             seq_len = h.shape[1]
@@ -587,11 +548,6 @@ class _NoPETransformer(nn.Module):
 
         self.pos_embed = None
 
-        if cfg.eot_token:
-            self.eot_embed = nn.Parameter(torch.empty(1, 1, cfg.d_model))
-        else:
-            self.eot_embed = None
-
         self.blocks = nn.ModuleList([TGABlock(cfg, mixer=m) for m in mixers])
         self.final_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
         self.unembed = nn.Linear(cfg.d_model, cfg.output_size, bias=False)
@@ -612,7 +568,7 @@ class _NoPETransformer(nn.Module):
                     nn.init.zeros_(p)
                 elif name == "unembed.weight":
                     nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
-                elif name in ("embed.weight", "eot_embed", "val_embed.weight"):
+                elif name in ("embed.weight", "val_embed.weight"):
                     nn.init.normal_(p, mean=0.0, std=1.0)
                 elif name.endswith(
                     (
@@ -627,15 +583,9 @@ class _NoPETransformer(nn.Module):
 
     def _embed_inputs(self, x: torch.Tensor) -> torch.Tensor:
         if self.embed is not None:
-            h = self.embed(x)
-        else:
-            assert self.val_embed is not None
-            h = self.val_embed(x[..., None])
-
-        if self.eot_embed is not None:
-            eot = self.eot_embed.expand(h.shape[0], 1, -1)
-            h = torch.cat([h, eot], dim=1)
-        return h
+            return self.embed(x)
+        assert self.val_embed is not None
+        return self.val_embed(x[..., None])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)

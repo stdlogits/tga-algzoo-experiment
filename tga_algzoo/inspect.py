@@ -161,13 +161,9 @@ def _format_input_example(
     if input_type == "discrete":
         vals = x_row.tolist()
         parts = [f"«{v}»" if i == pos else str(v) for i, v in enumerate(vals)]
-        if pos >= seq_len:
-            parts.append("«EOT»")
         return f"[{', '.join(parts)}] -> y={int(target.item())}"
     vals = [f"{v:+.2f}" for v in x_row.tolist()]
     parts = [f"«{v}»" if i == pos else v for i, v in enumerate(vals)]
-    if pos >= seq_len:
-        parts.append("«EOT»")
     t_str = f"{int(target.item())}" if target.dtype == torch.long else f"{target.item():+.2f}"
     return f"[{', '.join(parts)}] -> y={t_str}"
 

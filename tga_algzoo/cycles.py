@@ -143,14 +143,13 @@ def relation_masks(x: torch.Tensor) -> dict[str, torch.Tensor]:
 def attention_by_relation(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor) -> dict:
     """Mean attention mass by relation for input-position queries, and the readout's targets."""
     dev = next(model.parameters()).device
-    n, T = cfg.seq_len, cfg.total_seq_len
+    n = T = cfg.seq_len
     _, cache = model.forward_with_cache(x.to(dev))
     rel = {k: v.to(dev) for k, v in relation_masks(x).items()}
     cl = node_cycle_len(x).to(dev)
     on_cycle = (cl > 0).float()
     on_longest = (cl == cl.amax(-1, keepdim=True)).float()
     uniform = {k: m.float().sum(-1).mean().item() / T for k, m in rel.items()}
-    uniform["EOT"] = 1.0 / T if T > n else None
     heads = []
     for li, lc in enumerate(cache.layers):
         A = lc.attn_weights.float()
@@ -158,7 +157,6 @@ def attention_by_relation(model: TGATransformer, cfg: ModelConfig, x: torch.Tens
             a = A[:, h, :n, :]
             row = {"layer": li, "head": h}
             row["mass"] = {k: (a[:, :, :n] * m).sum(-1).mean().item() for k, m in rel.items()}
-            row["mass"]["EOT"] = a[:, :, n].mean().item() if T > n else None
             ro = A[:, h, T - 1, :n]
             row["readout_cycle"] = (ro * on_cycle).sum(-1).mean().item()
             row["readout_longest"] = (ro * on_longest).sum(-1).mean().item()
@@ -391,7 +389,7 @@ def _height_groups(cl: torch.Tensor, h: torch.Tensor, long_min: int) -> dict[str
 @torch.no_grad()
 def readout_by_height(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, *, long_min: int) -> dict:
     """Mean last-layer EOT attention weight per node, by node height group, and on the EOT itself."""
-    n, T = cfg.seq_len, cfg.total_seq_len
+    n = T = cfg.seq_len
     dev = next(model.parameters()).device
     cl = node_cycle_len(x)
     groups = _height_groups(cl, node_heights(x, cl), long_min)
@@ -425,7 +423,7 @@ def _ridge_r2(feats: torch.Tensor, target: torch.Tensor, lam: float = 1e-3) -> f
 @torch.no_grad()
 def readout_count_probes(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, *, long_min: int) -> dict:
     """Held-out ridge R^2 of candidate counts from the EOT stream, on inputs with one long cycle."""
-    n, T = cfg.seq_len, cfg.total_seq_len
+    n = T = cfg.seq_len
     dev = next(model.parameters()).device
     cl = node_cycle_len(x)
     keep = _one_long(cl, long_min)
@@ -620,7 +618,7 @@ def format_cycle_report(report: dict) -> str:
     )
     lines = [
         f"longest_cycle n={cfg['seq_len']} | tga (d={cfg['d_model']}, L={cfg['n_layers']}, "
-        f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, eot={cfg['eot_token']}) | params={report['n_params']}",
+        f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}) | params={report['n_params']}",
         f"acc({tag}) = {ev['accuracy']:.4f} | by longest cycle: {per}",
         "",
         "Attention mass by relation (input-position queries):",

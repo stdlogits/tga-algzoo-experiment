@@ -35,8 +35,7 @@ pre-RMSNorm blocks:
 - **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
   bias-free ReLU RNN for continuous-input tasks.
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
-  position (with optional `--eot-token` to separate readout from the final
-  input slot).
+  position.
 - **Optimizer & schedule (`tga_algzoo/optim.py`):** Matches
   `pretrain-experiment`'s stack — **NorMuonH** (Nesterov momentum `0.95`,
   5-step quintic Newton–Schulz, longer-axis second moment `0.95`, 3 power

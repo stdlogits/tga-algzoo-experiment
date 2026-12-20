@@ -263,8 +263,6 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
     for j in range(H):
         a = G.logits[:, j].softmax(-1)
         mass = {k: (a[:, :n, :n] * r).sum(-1).mean().item() for k, r in rels.items()}
-        if cfg.eot_token:
-            mass["eot"] = a[:, :n, n:].sum(-1).mean().item()
         r2, coef = _relation_fit(G.logits[:, j, :n, :n], rels, x)
         Wf = G.W[:, :n, j].reshape(-1, d)
         mus, vts, shares = torch.zeros(n * n, d), torch.zeros(n * n, d, d), torch.zeros(n * n, 3)
@@ -370,10 +368,6 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
             hit, lt = (pred == ref)[te], long[te]
             rd["readout_mlp_stand_in"][name] = {"agree_short": hit[~lt].float().mean().item(),
                                                 "agree_long": hit[lt].float().mean().item() if lt.any() else None}
-    if cfg.eot_token:
-        rm = R0[:, -1].mean(0, keepdim=True).expand_as(R0[:, -1])
-        qm, gm = Rd.query(rm)
-        rd["eot_state_mean_agree"] = agree(Rd.answer(r=rm, q=qm, g=gm))
     rep["readout"] = rd
     return rep
 

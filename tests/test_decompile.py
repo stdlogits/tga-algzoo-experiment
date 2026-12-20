@@ -15,17 +15,15 @@ from tga_algzoo.decompile_graph import all_functions, decompile_graph_report, fo
 from tga_algzoo.models import ModelConfig, build_model
 
 
-def _tiny(eot: bool, heads: int, hidden: bool = False) -> tuple:
+def _tiny(heads: int) -> tuple:
     cfg = ModelConfig(
-        task="2nd_argmax", seq_len=6, arch="tga", d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8, eot_token=eot,
-        eot_hidden=hidden,
+        task="2nd_argmax", seq_len=6, arch="tga", d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8,
     )
     return build_model(cfg, seed=0).eval(), cfg
 
 
-@pytest.mark.parametrize("eot,hidden", [(False, False), (True, False), (True, True)])
-def test_position_free_l0_is_exact_when_positions_agree(eot, hidden):
-    model, cfg = _tiny(eot, 2, hidden)
+def test_position_free_l0_is_exact_when_positions_agree():
+    model, cfg = _tiny(2)
     with torch.no_grad():
         model.pos_embed.weight[: cfg.seq_len] = model.pos_embed.weight[0].clone()
     x = torch.randn(64, cfg.seq_len, generator=torch.Generator().manual_seed(1))
@@ -55,9 +53,9 @@ def test_binned_r2_of_a_function_of_an_integer_key():
     assert binned_r2(pos.float().sin(), pos) == pytest.approx(1.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("eot,heads,hidden", [(False, 1, False), (True, 2, False), (True, 1, True)])
-def test_decompile_report_and_format(eot, heads, hidden):
-    model, cfg = _tiny(eot, heads, hidden)
+@pytest.mark.parametrize("heads", [1, 2])
+def test_decompile_report_and_format(heads):
+    model, cfg = _tiny(heads)
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10)
     for key in ("position_free_l0", "pointer"):
         assert 0.0 <= rep[key]["agree"] <= 1.0
@@ -69,20 +67,9 @@ def test_decompile_report_and_format(eot, heads, hidden):
     assert "state program" in text and "units:" in text
 
 
-def test_eot_state_is_exact_when_positions_agree():
-    cfg = ModelConfig(task="median", seq_len=5, arch="tga", d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
-    model = build_model(cfg, seed=0).eval()
-    with torch.no_grad():
-        model.pos_embed.weight[: cfg.seq_len] = model.pos_embed.weight[0].clone()
-        x = torch.randn(64, cfg.seq_len, generator=torch.Generator().manual_seed(1))
-        _, cache = model.forward_with_cache(x)
-        D = Decompiler(model, cfg, n_fit=2_000, n_bins=20)
-        assert torch.allclose(D.eot_resid(x), cache.layers[0].resid_out[:, -1], atol=1e-5)
-
-
 @pytest.mark.parametrize("n", [5, 6])
 def test_median_decompile_report(n):
-    cfg = ModelConfig(task="median", seq_len=n, arch="tga", d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8, eot_token=True)
+    cfg = ModelConfig(task="median", seq_len=n, arch="tga", d_model=8, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=8)
     model = build_model(cfg, seed=0).eval()
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10, units=False)
     assert rep["k"] == (2 if n % 2 == 0 else 1)
@@ -111,12 +98,12 @@ def test_graph_features_of_a_known_function():
 
 
 def test_graph_decompile_is_exact_with_every_direction():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=2, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=0, eot_token=True)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=2, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=0)
     model = build_model(cfg, seed=0).eval()
     rep = decompile_graph_report(model, cfg)
     assert rep["n_inputs"] == 256
     assert rep["context_agree"][-1] == 1.0  # k = d keeps the whole write
-    assert set(rep["l0_heads"][0]["mass_by_relation"]) >= {"successor", "predecessor", "eot"}
+    assert set(rep["l0_heads"][0]["mass_by_relation"]) >= {"successor", "predecessor"}
     assert "symbolic states" in format_decompile_graph_report(rep)
     assert rep["readout"]["rebuilt_agree"] == 1.0  # the layer-1 readout rebuilt by hand matches the network
     assert rep["readout"]["local_rule"]["acc"] == 1.0  # at n = 4 the largest local cycle (else 4) is exact
@@ -135,7 +122,7 @@ def test_pair_program_is_exact_up_to_six_nodes():
 
 
 def test_graph_readout_mlp_stand_ins():
-    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=4, eot_token=True)
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=4, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=4)
     rep = decompile_graph_report(build_model(cfg, seed=0).eval(), cfg)
     assert set(rep["readout"]["readout_mlp_stand_in"]) == {"linear", "quadratic", "named"}
     assert rep["readout"]["pair_program"]["acc"] == 1.0
@@ -157,15 +144,9 @@ def test_zoo_plan_matches_arc_grid():
     assert arc_params("2nd_argmax", 16, 10) == 432  # ARC's example model
     assert arc_params("median", 32, 5) == 1088
     cfg = twin_config("2nd_argmax", 16, 10)
-    assert cfg.eot_token and cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
-    assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest TGA share it
+    assert cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
+    assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest twin share it
     assert Cell("median", 2, 5).run(0, 524_288) == Cell("median", 2, 5).run(0).replace("_s0", "_t524288_s0")
-    # other readouts keep the EOT twin's shape and add a suffix
-    for ro, suffix in (("none", "_noeot_s0"), ("hidden", "_eothid_s0")):
-        c = Cell("2nd_argmax", 16, 10, ro)
-        assert c.run(0) == Cell("2nd_argmax", 16, 10).run(0).replace("_s0", suffix)
-        assert (c.config.d_model, c.config.mlp_dim) == (cfg.d_model, cfg.mlp_dim)
-    assert not Cell("2nd_argmax", 16, 10, "none").config.eot_token and Cell("2nd_argmax", 16, 10, "hidden").config.eot_hidden
 
 
 def test_exported_program_matches_closed_form():

@@ -197,7 +197,7 @@ class Decompiler:
                     self.U[k, s_] = -self.U[k, s_]
 
         _, cache = model.forward_with_cache(x[:50_000])
-        q = cache.layers[-1].q[:, cfg.total_seq_len - 1].float()  # [N, H1, dh]
+        q = cache.layers[-1].q[:, cfg.seq_len - 1].float()  # [N, H1, dh]
         self.qbar = q.mean(0)
         self.q_spread = (q.std(0).norm(dim=-1) / self.qbar.norm(dim=-1).clamp(min=1e-12)).tolist()
 
@@ -213,20 +213,9 @@ class Decompiler:
         g = torch.sigmoid(a0.gate_proj(h)).view(*sh, self.H0, self.dh)
         return q.mean(-3), k.mean(-3), v.mean(-3), g.mean(-3)
 
-    def _eot_kv(self):
-        a0 = self.m.blocks[0].attn
-        h = self.m.blocks[0].pre_attn_norm(self.m.eot_embed.reshape(-1) + self.m.pos_embed.weight[self.n])
-        k = _rms(F.silu(a0.k_proj(h).view(a0.n_kv_heads, self.dh))).repeat_interleave(a0.kv_repeat, 0)
-        v = a0.v_proj(h).view(a0.n_kv_heads, self.dh).repeat_interleave(a0.kv_repeat, 0)
-        return k, v
-
     def l0_writes(self, x: torch.Tensor) -> torch.Tensor:
         """[N, n, H0, d]: each layer-0 head's write to the residual at each value token."""
         q, k, v, g = self.l0_parts(x)
-        if self.cfg.eot_token and not self.cfg.eot_hidden:  # a hidden EOT is no key for value tokens
-            ke, ve = self._eot_kv()
-            k = torch.cat([k, ke.expand(k.shape[0], 1, *ke.shape)], 1)
-            v = torch.cat([v, ve.expand(v.shape[0], 1, *ve.shape)], 1)
         p = (torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(self.dh)).softmax(-1)
         m = torch.einsum("bhij,bjhc->bihc", p, v)
         return torch.stack([(g[:, :, h] * m[:, :, h]) @ self.Wo[h].T for h in range(self.H0)], 2)
@@ -246,27 +235,9 @@ class Decompiler:
         b0 = self.m.blocks[0]
         return _with_mlp(b0, r)
 
-    def eot_resid(self, x: torch.Tensor) -> torch.Tensor:
-        """[N, d] the EOT token's residual after layer 0, from position-free layer 0: its constant
-        query and gate attend over the value tokens' keys and values and the EOT's own."""
-        a0, b0 = self.m.blocks[0].attn, self.m.blocks[0]
-        e = self.m.eot_embed.reshape(-1) + self.m.pos_embed.weight[self.n]
-        h = b0.pre_attn_norm(e)
-        qe = _rms(F.silu(a0.q_proj(h).view(self.H0, self.dh))) * a0.q_norm
-        ge = torch.sigmoid(a0.gate_proj(h)).view(self.H0, self.dh)
-        _, k, v, _ = self.l0_parts(x)
-        ke, ve = self._eot_kv()
-        k = torch.cat([k, ke.expand(k.shape[0], 1, *ke.shape)], 1)
-        v = torch.cat([v, ve.expand(v.shape[0], 1, *ve.shape)], 1)
-        p = (torch.einsum("hc,bjhc->bhj", qe, k) / math.sqrt(self.dh)).softmax(-1)
-        m = torch.einsum("bhj,bjhc->bhc", p, v)
-        r = e + sum((ge[h] * m[:, h]) @ self.Wo[h].T for h in range(self.H0))
-        return _with_mlp(b0, r)
-
     def stack(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        """[N, T, d] residuals after layer 0 rebuilt from the reduced states (and the EOT's)."""
-        R = self.resid(x, c, b)
-        return torch.cat([R, self.eot_resid(x)[:, None]], 1) if self.cfg.eot_token else R
+        """[N, n, d] residuals after layer 0 rebuilt from the reduced states."""
+        return self.resid(x, c, b)
 
     def readout(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """The network's output computed from the reduced states: layer 1 and the readout run on them."""
@@ -319,8 +290,6 @@ def run_position_free_l0(model: TGATransformer, cfg: ModelConfig, x: torch.Tenso
         t[:, :n] = mt
     q, k, v, g = real
     s = torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(dh)
-    if a0.block is not None:
-        s = s.masked_fill(a0.block, float("-inf"))
     p = s.softmax(-1)
     o = torch.einsum("bhij,bjhc->bihc", p, v)
     r = h + a0.o_proj((g * o).reshape(B, T, -1))
@@ -477,7 +446,7 @@ def unit_reads(
     (layer-1 q/gate/OV/MLP at the readout slot) are read from the position the pointer head selects.
     """
     N, n = x.shape
-    T = cfg.total_seq_len
+    T = cfg.seq_len
     _, cache = model.forward_with_cache(x)
     c, _ = D.contexts(x)
     rank, pos = _ranks(x), torch.arange(n).expand(N, n)
@@ -528,7 +497,7 @@ def decompile_report(
     units: bool = True,
 ) -> dict:
     model.eval()
-    n, T = cfg.seq_len, cfg.total_seq_len
+    n, T = cfg.seq_len, cfg.seq_len
     scalar = cfg.task_type == "scalar"
     k = n_pointed(cfg)
     D = Decompiler(model, cfg, n_fit=n_fit, seed=seed)

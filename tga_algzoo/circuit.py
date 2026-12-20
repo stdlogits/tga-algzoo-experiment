@@ -217,10 +217,6 @@ def measure_subspace_split(model: TGATransformer) -> dict:
         "dp_singular_values": [round(s, 3) for s in sv_dp.tolist()],
         "dp_leak_ratio": leaks,
     }
-    if model.eot_embed is not None:
-        eot_v = model.eot_embed.detach().cpu().squeeze() + model.pos_embed.weight.detach().cpu()[seq_len]
-        out["eot_norm"] = round(eot_v.norm().item(), 3)
-        out["cos_eot_val"] = round(((eot_v @ v_unit) / eot_v.norm().clamp_min(1e-8)).item(), 3)
     return out
 
 
@@ -499,7 +495,7 @@ def format_trace(report: dict) -> str:
     ranks = report["ranks_shown"]
     lines = [
         f"Circuit trace: tga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, "
-        f"mlp={cfg['mlp_dim']}, eot={cfg['eot_token']}) | params={report['n_params']}",
+        f"mlp={cfg['mlp_dim']}) | params={report['n_params']}",
         f"Task: {cfg['task']} (seq={cfg['seq_len']}, target_rank={report['target_rank']}) | {ev_str}",
     ]
 
@@ -673,12 +669,6 @@ def _estimate(
     # 1. Symmetric value-rank forward pass on deterministic quadrature grid X_q (Q passes)
     h = model.val_embed(x_q[..., None]) + p_mean[None, None, :]
     extra = torch.full((1, seq_len, 1), dp_ms, device=dev, dtype=h.dtype)
-    if model.eot_embed is not None:
-        eot_base = model.eot_embed
-        if p_orig is not None:
-            eot_base = eot_base + p_orig[seq_len : seq_len + 1].unsqueeze(0)
-        h = torch.cat([h, eot_base.expand(q_count, 1, -1)], dim=1)
-        extra = torch.cat([extra, torch.zeros((1, 1, 1), device=dev, dtype=h.dtype)], dim=1)
 
     for blk in model.blocks[:-1]:
         h_n = _rms_norm_with_extra(h, blk.pre_attn_norm, extra)
@@ -688,63 +678,42 @@ def _estimate(
 
     b_last = model.blocks[-1]
     h_last_n = _rms_norm_with_extra(h, b_last.pre_attn_norm, extra)
-    attn_last_out, ac_last = b_last.attn(h_last_n, return_cache=True)
+    _, ac_last = b_last.attn(h_last_n, return_cache=True)
 
     # Scalar task (e.g., median): permutation-invariant readout directly from symmetric pass!
     if cfg.task_type == "scalar":
-        if cfg.eot_token:
-            out_mid = h[:, -1] + attn_last_out[:, -1]
-            out_fin = (
-                out_mid + b_last.mlp(b_last.pre_mlp_norm(out_mid))
-                if b_last.mlp is not None
-                else out_mid
-            )
-            preds = model.unembed(model.final_norm(out_fin)).squeeze(-1)
-        else:
-            # Readout sits at position seq_len - 1, which holds a uniformly random rank r_ro in 0..L-1
-            # and carries the exact known position offset dp[seq_len - 1].
-            dp_ro = dp[seq_len - 1]
-            h_ro_all = h[:, :seq_len, :] + dp_ro[None, None, :]  # [Q, L, d]
-            h_ro_n = b_last.pre_attn_norm(h_ro_all)
-            # Recompute readout queries & gates with exact pos_embed[L-1]
-            n_heads, dh = b_last.attn.n_heads, b_last.attn.head_dim
-            q_pre = b_last.attn.q_proj(h_ro_n).view(q_count, seq_len, n_heads, dh)
-            q_act = torch.nn.functional.silu(q_pre.float())
-            q_ro = (
-                torch.nn.functional.rms_norm(q_act, (dh,), None, b_last.attn.eps)
-                * b_last.attn.q_norm.float()
-            ).to(h.dtype)
-            k_sym = ac_last["k"][:, :seq_len, :, :]
-            v_sym = ac_last["v"][:, :seq_len, :, :]
-            if b_last.attn.kv_repeat > 1:
-                k_sym = k_sym.repeat_interleave(b_last.attn.kv_repeat, dim=2)
-                v_sym = v_sym.repeat_interleave(b_last.attn.kv_repeat, dim=2)
-            scores = torch.einsum("qshd,qrhd->qshr", q_ro.float(), k_sym.float()) / math.sqrt(dh)
-            w_attn = scores.softmax(dim=-1)
-            attn_v = torch.einsum("qshr,qrhd->qshd", w_attn, v_sym.float()).to(h.dtype)
-            ro_gate = torch.sigmoid(b_last.attn.gate_proj(h_ro_n).float()).to(h.dtype)
-            ov = ro_gate * attn_v.reshape(q_count, seq_len, cfg.d_model)
-            out_mid = h_ro_all + b_last.attn.o_proj(ov)
-            out_fin = (
-                out_mid + b_last.mlp(b_last.pre_mlp_norm(out_mid))
-                if b_last.mlp is not None
-                else out_mid
-            )
-            preds_all = model.unembed(model.final_norm(out_fin)).squeeze(-1)  # [Q, L]
-            y_q = x_q[:, tgt_rank][:, None]
-            mse = (w_q[:, None] * (preds_all - y_q).pow(2)).sum().item() / seq_len
-            return {
-                "task": cfg.task,
-                "seq_len": seq_len,
-                "target_rank": tgt_rank,
-                "rmse": math.sqrt(max(mse, 0.0)),
-                "loss": mse,
-                "q_points": q_count,
-                "shift_passes": 0,
-            }
-
-        y_q = x_q[:, tgt_rank]
-        mse = (w_q * (preds - y_q).pow(2)).sum().item()
+        # Readout sits at position seq_len - 1, which holds a uniformly random rank r_ro in 0..L-1
+        # and carries the exact known position offset dp[seq_len - 1].
+        dp_ro = dp[seq_len - 1]
+        h_ro_all = h[:, :seq_len, :] + dp_ro[None, None, :]  # [Q, L, d]
+        h_ro_n = b_last.pre_attn_norm(h_ro_all)
+        # Recompute readout queries & gates with exact pos_embed[L-1]
+        n_heads, dh = b_last.attn.n_heads, b_last.attn.head_dim
+        q_pre = b_last.attn.q_proj(h_ro_n).view(q_count, seq_len, n_heads, dh)
+        q_act = torch.nn.functional.silu(q_pre.float())
+        q_ro = (
+            torch.nn.functional.rms_norm(q_act, (dh,), None, b_last.attn.eps)
+            * b_last.attn.q_norm.float()
+        ).to(h.dtype)
+        k_sym = ac_last["k"][:, :seq_len, :, :]
+        v_sym = ac_last["v"][:, :seq_len, :, :]
+        if b_last.attn.kv_repeat > 1:
+            k_sym = k_sym.repeat_interleave(b_last.attn.kv_repeat, dim=2)
+            v_sym = v_sym.repeat_interleave(b_last.attn.kv_repeat, dim=2)
+        scores = torch.einsum("qshd,qrhd->qshr", q_ro.float(), k_sym.float()) / math.sqrt(dh)
+        w_attn = scores.softmax(dim=-1)
+        attn_v = torch.einsum("qshr,qrhd->qshd", w_attn, v_sym.float()).to(h.dtype)
+        ro_gate = torch.sigmoid(b_last.attn.gate_proj(h_ro_n).float()).to(h.dtype)
+        ov = ro_gate * attn_v.reshape(q_count, seq_len, cfg.d_model)
+        out_mid = h_ro_all + b_last.attn.o_proj(ov)
+        out_fin = (
+            out_mid + b_last.mlp(b_last.pre_mlp_norm(out_mid))
+            if b_last.mlp is not None
+            else out_mid
+        )
+        preds_all = model.unembed(model.final_norm(out_fin)).squeeze(-1)  # [Q, L]
+        y_q = x_q[:, tgt_rank][:, None]
+        mse = (w_q[:, None] * (preds_all - y_q).pow(2)).sum().item() / seq_len
         return {
             "task": cfg.task,
             "seq_len": seq_len,
@@ -806,40 +775,28 @@ def _estimate(
     if b_last.attn.kv_repeat > 1:
         k_sym = k_sym.repeat_interleave(b_last.attn.kv_repeat, dim=2)
 
-    if cfg.eot_token:
-        q_ro = ac_last["q"][:, -1, :, :]
-        scores_sym = (q_ro.unsqueeze(1) * k_sym).sum(dim=-1).transpose(1, 2) / math.sqrt(
-            cfg.head_dim
-        )
-        scores_qs = scores_sym[:, None, :, :] + beta_perm[None, :, :, :]
-        w_qs = scores_qs.softmax(dim=-1)
-        attn_out_qs = torch.einsum("qshr,srhd->qshd", w_qs, v_perm)
-        ro_gate = ac_last["attn_gate"][:, -1, :].view(q_count, 1, cfg.n_heads, cfg.head_dim)
-        ov_qs = (attn_out_qs * ro_gate).reshape(q_count, n_perm, cfg.d_model)
-        resid_mid_qs = h[:, -1:, :] + b_last.attn.o_proj(ov_qs)
-    else:
-        # In permutation s, find which rank sits at readout position (seq_len - 1)
-        r_ro_s = (perms == (seq_len - 1)).long().argmax(dim=-1)  # [S]
-        dp_ro = dp[seq_len - 1]
-        h_ro_all = h[:, :seq_len, :] + dp_ro[None, None, :]  # [Q, L, d]
-        h_ro_n = b_last.pre_attn_norm(h_ro_all)
-        n_heads, dh = b_last.attn.n_heads, b_last.attn.head_dim
-        q_pre = b_last.attn.q_proj(h_ro_n).view(q_count, seq_len, n_heads, dh)
-        q_act = torch.nn.functional.silu(q_pre.float())
-        q_ro_all = (
-            torch.nn.functional.rms_norm(q_act, (dh,), None, b_last.attn.eps)
-            * b_last.attn.q_norm.float()
-        ).to(h.dtype)
-        gate_ro_all = torch.sigmoid(b_last.attn.gate_proj(h_ro_n).float()).to(h.dtype)
+    # In permutation s, find which rank sits at readout position (seq_len - 1)
+    r_ro_s = (perms == (seq_len - 1)).long().argmax(dim=-1)  # [S]
+    dp_ro = dp[seq_len - 1]
+    h_ro_all = h[:, :seq_len, :] + dp_ro[None, None, :]  # [Q, L, d]
+    h_ro_n = b_last.pre_attn_norm(h_ro_all)
+    n_heads, dh = b_last.attn.n_heads, b_last.attn.head_dim
+    q_pre = b_last.attn.q_proj(h_ro_n).view(q_count, seq_len, n_heads, dh)
+    q_act = torch.nn.functional.silu(q_pre.float())
+    q_ro_all = (
+        torch.nn.functional.rms_norm(q_act, (dh,), None, b_last.attn.eps)
+        * b_last.attn.q_norm.float()
+    ).to(h.dtype)
+    gate_ro_all = torch.sigmoid(b_last.attn.gate_proj(h_ro_n).float()).to(h.dtype)
 
-        q_ro_s = q_ro_all[:, r_ro_s, :, :]  # [Q, S, H, dh]
-        scores_sym_qs = torch.einsum("qshd,qrhd->qshr", q_ro_s.float(), k_sym.float()) / math.sqrt(dh)
-        scores_qs = scores_sym_qs + beta_perm[None, :, :, :]
-        w_qs = scores_qs.softmax(dim=-1)
-        attn_out_qs = torch.einsum("qshr,srhd->qshd", w_qs, v_perm.float()).to(h.dtype)
-        ro_gate_s = gate_ro_all[:, r_ro_s, :].view(q_count, n_perm, n_heads, dh)
-        ov_qs = (attn_out_qs * ro_gate_s).reshape(q_count, n_perm, cfg.d_model)
-        resid_mid_qs = h_ro_all[:, r_ro_s, :] + b_last.attn.o_proj(ov_qs)
+    q_ro_s = q_ro_all[:, r_ro_s, :, :]  # [Q, S, H, dh]
+    scores_sym_qs = torch.einsum("qshd,qrhd->qshr", q_ro_s.float(), k_sym.float()) / math.sqrt(dh)
+    scores_qs = scores_sym_qs + beta_perm[None, :, :, :]
+    w_qs = scores_qs.softmax(dim=-1)
+    attn_out_qs = torch.einsum("qshr,srhd->qshd", w_qs, v_perm.float()).to(h.dtype)
+    ro_gate_s = gate_ro_all[:, r_ro_s, :].view(q_count, n_perm, n_heads, dh)
+    ov_qs = (attn_out_qs * ro_gate_s).reshape(q_count, n_perm, cfg.d_model)
+    resid_mid_qs = h_ro_all[:, r_ro_s, :] + b_last.attn.o_proj(ov_qs)
 
     resid_out_qs = (
         resid_mid_qs + b_last.mlp(b_last.pre_mlp_norm(resid_mid_qs))

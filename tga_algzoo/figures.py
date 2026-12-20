@@ -184,7 +184,7 @@ def fig_median(out: Path) -> None:
     fig, ax = plt.subplots(1, 3, figsize=(15, 4.2), constrained_layout=True)
     for run, col in ((even, CAT[1]), (odd, CAT[0])):  # odd drawn last, on top
         model, cfg = _load(run)
-        n, T = cfg.seq_len, cfg.total_seq_len
+        n, T = cfg.seq_len, cfg.seq_len
         x = torch.randn(20_000, n, generator=torch.Generator().manual_seed(7))
         y, cache = model.forward_with_cache(x)
         head = _summary(run)["pointer"]["head"]

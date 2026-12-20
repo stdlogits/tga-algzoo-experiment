@@ -53,14 +53,10 @@ def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = No
     block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest)."""
     cfg = model.cfg
     ablate, patch = ablate or set(), patch or {}
-    B, n, T, d = x.shape[0], cfg.seq_len, cfg.total_seq_len, cfg.d_model
+    B, n, T, d = x.shape[0], cfg.seq_len, cfg.seq_len, cfg.d_model
     tok = model.embed(x) if model.embed is not None else model.val_embed(x[..., None])
     src: dict[str, torch.Tensor] = {}
-    src["token" if model.embed is not None else "x"] = torch.cat([tok, torch.zeros(B, T - n, d)], 1) if T > n else tok
-    if model.eot_embed is not None:
-        e = torch.zeros(B, T, d)
-        e[:, -1] = model.eot_embed.reshape(-1)
-        src["eot"] = e
+    src["token" if model.embed is not None else "x"] = tok
     if model.pos_embed is not None:
         src["pos"] = model.pos_embed.weight[:T].expand(B, T, d)
     r = sum(src.values())
@@ -102,8 +98,6 @@ def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = No
                 if ("qk", li, h, c) in ablate:
                     term[:, h, :, :, c] = means[("qk", li, h, c)]
         scores = term.sum(-1)
-        if a.block is not None:
-            scores = scores.masked_fill(a.block, float("-inf"))
         if block and li in block:
             scores = scores.masked_fill(block[li], float("-inf"))
         A = scores.softmax(-1)
@@ -323,7 +317,7 @@ def readout_report(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, tok
     value tokens to the readout (EOT) token by token group, and the share of answers that change
     when that attention is blocked; self: the same for a token's attention to itself."""
     run = unit_forward(model, x)
-    n, T = cfg.seq_len, cfg.total_seq_len
+    n, T = cfg.seq_len, cfg.seq_len
     scalar = cfg.task_type == "scalar"
     ref = run.logits[:, 0] if scalar else run.logits.argmax(-1)
 
@@ -341,10 +335,4 @@ def readout_report(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, tok
     eye = torch.zeros(T, T, dtype=torch.bool)
     eye[torch.arange(n), torch.arange(n)] = True
     out["self"] = {"block_l0_changed": changed({0: eye})}
-    if T > n:
-        A0 = run.layers[0]["A"][:, :, :n, n:].sum(-1).mean(1)  # [B, n] value tokens' attention to the readout token
-        m = torch.zeros(T, T, dtype=torch.bool)
-        m[:n, n:] = True
-        out["eot"] = {"l0_attention_by_group": [A0[tok == g].mean().item() if (tok == g).any() else float("nan") for g in range(n_tok)],
-                      "block_l0_changed": changed({0: m})}
     return out

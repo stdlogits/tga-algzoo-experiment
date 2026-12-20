@@ -32,9 +32,8 @@ def test_deterministic_seed_reproducible():
 
 
 @pytest.mark.parametrize("mlp_dim", [0, 12])
-@pytest.mark.parametrize("eot_token", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
-def test_forward_with_cache_matches_forward_discrete(mlp_dim, eot_token, causal):
+def test_forward_with_cache_matches_forward_discrete(mlp_dim, causal):
     cfg = ModelConfig(
         task="longest_cycle",
         seq_len=4,
@@ -44,7 +43,6 @@ def test_forward_with_cache_matches_forward_discrete(mlp_dim, eot_token, causal)
         n_heads=2,
         n_kv_heads=1,
         mlp_dim=mlp_dim,
-        eot_token=eot_token,
         causal=causal,
     )
     model = build_model(cfg, seed=0).eval()
@@ -122,25 +120,9 @@ def test_algzoo_rnn_cache_matches_forward():
     assert cache.rnn_states.shape == (12, 5, 8)
 
 
-@pytest.mark.parametrize("causal", [False, True])
-def test_hidden_eot_is_read_but_not_a_key(causal):
-    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=8, eot_token=True,
-                      eot_hidden=True, causal=causal)
-    model = build_model(cfg, seed=0).eval()
-    x, _ = sample_batch("2nd_argmax", 5, 16, generator=step_generator(0, 0))
-    out_c, cache = model.forward_with_cache(x)
-    assert torch.allclose(model(x), out_c, atol=1e-6)
-    for lc in cache.layers:
-        assert lc.attn_weights[:, :, :5, 5].abs().max() == 0  # value tokens never attend to the EOT
-        assert lc.attn_weights[:, :, 5, :5].sum(-1).min() > 0  # the EOT still reads them
-    with pytest.raises(ValueError):
-        ModelConfig(task="2nd_argmax", seq_len=5, eot_hidden=True)
-
-
 @pytest.mark.parametrize("n_layers", [2, 3])
 @pytest.mark.parametrize("mlp_dim", [0, 12])
-@pytest.mark.parametrize("eot_token", [False, True])
-def test_hybrid_structure_nope_and_cache_equivalence(n_layers, mlp_dim, eot_token):
+def test_hybrid_structure_nope_and_cache_equivalence(n_layers, mlp_dim):
     cfg = ModelConfig(
         task="2nd_argmax",
         seq_len=5,
@@ -150,7 +132,6 @@ def test_hybrid_structure_nope_and_cache_equivalence(n_layers, mlp_dim, eot_toke
         n_heads=2,
         n_kv_heads=1,
         mlp_dim=mlp_dim,
-        eot_token=eot_token,
     )
     assert cfg.pos_embed is False
     assert cfg.causal is True
@@ -243,8 +224,7 @@ def test_default_arch_is_hybrid():
 
 @pytest.mark.parametrize("n_layers", [1, 2])
 @pytest.mark.parametrize("mlp_dim", [0, 12])
-@pytest.mark.parametrize("eot_token", [False, True])
-def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim, eot_token):
+def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
     cfg = ModelConfig(
         task="2nd_argmax",
         seq_len=5,
@@ -253,7 +233,6 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim, e
         n_layers=n_layers,
         n_heads=2,
         mlp_dim=mlp_dim,
-        eot_token=eot_token,
     )
     assert cfg.pos_embed is False
     assert cfg.causal is True

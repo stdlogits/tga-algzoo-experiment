@@ -33,15 +33,14 @@ def test_rank_quadrature_order_and_moments():
     assert torch.all(x0[:, :-1] >= x0[:, 1:])
 
 
-@pytest.mark.parametrize("task,seq_len,eot", [
-    ("argmax", 5, False),
-    ("2nd_argmax", 6, True),
-    ("argmedian", 5, True),
-    ("median", 5, False),
-    ("median", 5, True),
-    ("longest_cycle", 4, False),
+@pytest.mark.parametrize("task,seq_len", [
+    ("argmax", 5),
+    ("2nd_argmax", 6),
+    ("argmedian", 5),
+    ("median", 5),
+    ("longest_cycle", 4),
 ])
-def test_trace_circuit_and_format(task, seq_len, eot):
+def test_trace_circuit_and_format(task, seq_len):
     cfg = ModelConfig(
         task=task,
         seq_len=seq_len,
@@ -51,7 +50,6 @@ def test_trace_circuit_and_format(task, seq_len, eot):
         n_heads=2,
         n_kv_heads=1,
         mlp_dim=8,
-        eot_token=eot,
     )
     model = build_model(cfg, seed=0)
     report = trace_circuit(model, cfg, n_samples=128, seed=0)
@@ -65,15 +63,14 @@ def test_trace_circuit_and_format(task, seq_len, eot):
     assert "Layer 0" in text and "Layer 1" in text
 
 
-@pytest.mark.parametrize("task,seq_len,eot,n_layers,mlp_dim", [
-    ("argmax", 5, False, 2, 8),
-    ("2nd_argmax", 6, True, 3, 8),
-    ("2nd_argmax", 6, False, 2, 0),
-    ("argmedian", 5, True, 2, 8),
-    ("median", 5, False, 2, 8),
-    ("median", 5, True, 2, 8),
+@pytest.mark.parametrize("task,seq_len,n_layers,mlp_dim", [
+    ("argmax", 5, 2, 8),
+    ("2nd_argmax", 6, 3, 8),
+    ("2nd_argmax", 6, 2, 0),
+    ("argmedian", 5, 2, 8),
+    ("median", 5, 2, 8),
 ])
-def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, eot, n_layers, mlp_dim):
+def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, n_layers, mlp_dim):
     cfg = ModelConfig(
         task=task,
         seq_len=seq_len,
@@ -83,7 +80,6 @@ def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, eot, n_layers, ml
         n_heads=2,
         n_kv_heads=1,
         mlp_dim=mlp_dim,
-        eot_token=eot,
     )
     model = build_model(cfg, seed=1)
     est = mechanistic_estimate(model, cfg, n_mid=2, n_hi=3, n_lo=3)
@@ -97,16 +93,16 @@ def test_mechanistic_estimate_shapes_and_bounds(task, seq_len, eot, n_layers, ml
     assert math.isfinite(est["loss"])
 
 
-@pytest.mark.parametrize("seq_len,eot,n_layers,mlp_dim", [(6, True, 2, 8), (10, False, 3, 0)])
-def test_estimator_cost_counts_every_matmul(seq_len, eot, n_layers, mlp_dim):
+@pytest.mark.parametrize("seq_len,n_layers,mlp_dim", [(6, 2, 8), (10, 3, 0)])
+def test_estimator_cost_counts_every_matmul(seq_len, n_layers, mlp_dim):
     d, out = 8, seq_len
     cfg = ModelConfig(
         task="2nd_argmax", seq_len=seq_len, arch="tga", d_model=d, n_layers=n_layers, n_heads=2,
-        mlp_dim=mlp_dim, eot_token=eot,
+        mlp_dim=mlp_dim,
     )
     model = build_model(cfg, seed=0)
     cost = estimator_cost(model, cfg, n_mid=2, n_hi=2, n_lo=2)
-    t = cfg.total_seq_len
+    t = cfg.seq_len
     per_layer = t * (5 * d * d + 3 * d * mlp_dim) + 2 * t * t * d  # projections, MLP, QK and AV
     assert cost["forward_flops"] == 2 * (n_layers * per_layer + seq_len * d + d * out)
     est = mechanistic_estimate(model, cfg, n_mid=2, n_hi=2, n_lo=2)
@@ -115,7 +111,7 @@ def test_estimator_cost_counts_every_matmul(seq_len, eot, n_layers, mlp_dim):
 
 
 def test_benchmark_estimator_runs():
-    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=6, n_layers=2, n_heads=2, mlp_dim=6, eot_token=True)
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=6, n_layers=2, n_heads=2, mlp_dim=6)
     model = build_model(cfg, seed=0)
     rows = benchmark_estimator(
         model,

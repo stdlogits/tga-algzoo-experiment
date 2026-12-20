@@ -40,7 +40,6 @@ _GAIN_EXACT_NAMES = frozenset(
     {
         "embed.weight",
         "pos_embed.weight",
-        "eot_embed",
         "val_embed.weight",
         "rnn.weight_ih_l0",
     }

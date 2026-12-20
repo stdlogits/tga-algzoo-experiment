@@ -31,7 +31,6 @@ def test_parameter_partitioning_complete_and_disjoint():
         n_layers=2,
         n_heads=2,
         mlp_dim=16,
-        eot_token=True,
     )
     model = build_model(cfg, seed=0)
     groups = split_parameters(model)
@@ -50,7 +49,7 @@ def test_parameter_partitioning_complete_and_disjoint():
             assert assigned == FREE_CONTROL_GROUP
         elif name == "unembed.weight":
             assert assigned == "nadam"
-        elif name in ("embed.weight", "pos_embed.weight", "eot_embed") or name.endswith(
+        elif name in ("embed.weight", "pos_embed.weight") or name.endswith(
             (".pre_attn_norm.weight", ".pre_mlp_norm.weight", "final_norm.weight", ".attn.q_norm")
         ):
             assert assigned == "nadam_gain"
@@ -218,7 +217,6 @@ def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
         n_layers=2,
         n_heads=2,
         mlp_dim=16,
-        eot_token=True,
     )
     model = build_model(cfg, seed=0)
     groups = split_parameters(model)
@@ -239,7 +237,7 @@ def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
             assert assigned == FREE_EXPANSION_GROUP, f"{name} -> {assigned}"
         elif name == "unembed.weight":
             assert assigned == "nadam"
-        elif name in ("val_embed.weight", "eot_embed") or name.endswith(
+        elif name == "val_embed.weight" or name.endswith(
             (
                 ".pre_attn_norm.weight",
                 ".pre_mlp_norm.weight",
