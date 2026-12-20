@@ -40,3 +40,22 @@ def test_unit_graph_keeps_the_answers():
     assert all(e["drop"] >= 0.01 for e in g["edges"])
     rep = circuit_report(model, cfg, n_samples=512, keep=0.9)
     assert "x" in rep["profiles"] and rep["tok_label"].startswith("rank")
+    rd = rep["readout"]
+    assert 0.0 <= rd["pointer"]["attention_on_answer"] <= 1.0 and 0.0 <= rd["eot"]["block_l0_changed"] <= 1.0
+    assert len(rd["eot"]["l0_attention_by_group"]) == cfg.seq_len
+
+
+def test_blocking_attention():
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True)
+    model = build_model(cfg, seed=0).eval()
+    x, _ = sample_batch(cfg.task, cfg.seq_len, 64, generator=step_generator(0, 0))
+    T = cfg.total_seq_len
+    with torch.no_grad():
+        base = unit_forward(model, x)
+        none = unit_forward(model, x, block={0: torch.zeros(T, T, dtype=torch.bool)})
+        assert torch.allclose(none.logits, base.logits, atol=1e-6)
+        m = torch.zeros(T, T, dtype=torch.bool)
+        m[: cfg.seq_len, cfg.seq_len :] = True  # value tokens may not attend to the readout token in layer 0
+        A = unit_forward(model, x, block={0: m}).layers[0]["A"]
+        assert A[:, :, : cfg.seq_len, cfg.seq_len :].abs().max() == 0
+        assert torch.allclose(A.sum(-1), torch.ones_like(A.sum(-1)), atol=1e-5)

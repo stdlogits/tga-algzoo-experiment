@@ -1328,3 +1328,114 @@ of a fixed pair of positions but not a running maximum. That would make the
 position-keyed rule the best this shape can find. A matched-size sweep over
 shapes ($d = 3$ without an MLP, for instance) or over learning rates would
 separate capacity from landscape. Neither has been run.
+
+## 9. Circuits of the twins that decompile furthest
+
+Section 6 traced six hand-picked models. `tga-algzoo zoo circuits` traces every
+twin seed that the ladder takes to depth 4 or 5, 74 seeds in all. That takes
+about a minute on CPU, and the graphs are in `data/summary/zoo_circuits/`. Two
+measurements were added to each graph:
+
+- **Pointer:** the share of inputs whose most-attended value token, at the
+  readout, is the answer.
+- **EOT block:** the share of answers that change when layer 0's value tokens
+  may not attend to the readout (EOT) token. Their softmax then runs over the
+  other tokens only.
+
+The counts below cover the 34 `2nd_argmax` and `argmedian` seeds at
+$n \ge 4$. At $n = 2$–$3$ the circuits are small, and the two tasks share
+their $n = 3$ runs (section 8).
+
+![The readout's QK channels in every twin traced at depth 4–5: the score term
+each channel adds, by the key's rank, with the pointer share and the EOT block
+in each title](figures/zoo_readouts.png)
+
+- **With an MLP, one channel carries the pointer.** In 9 of the 15 MLP
+  seeds, a single readout channel scores the answer's rank at `10`–`51` and
+  every other rank well below it. The readout then puts `0.97`–`0.99` of its
+  attention on the answer. In 8 of the 9, a layer-0 MLP unit singles out the
+  largest value and feeds that channel's key (edges `0.17`–`0.79`). The unit
+  index differs by seed: `MLP 0`, `7`, `5` and `1` in seeds 0–3 of
+  `2nd_argmax` h8 n4. This is section 6's `2nd10_tga_d8_m8_eot` circuit,
+  found again at three more lengths. In
+  `argmedian` n5 the channel is fed by two such units, one on the largest
+  value and one on the smallest, as in section 6's `argmed7`.
+
+  ![Unit circuit of zoo_2nd_argmax_n4_d8_h1_m8_s1: x → L0 MLP 7, which flags
+  the largest value → L1 QK 0.4, which scores the second largest at
+  +48](figures/circuit_zoo_2nd_argmax_n4_d8_h1_m8_s1.png)
+
+- **Without an MLP, the key is softer and often split.** 13 of the 16
+  attention-only `2nd_argmax` seeds have a readout channel that is low on the
+  largest value and high on the values below it. In 10 it is highest on the
+  second largest and falls below that; in 3 it stays flat below. Their
+  readout terms reach `0.7`–`18` (the corner numbers), against `10`–`51` with
+  an MLP. In 11 of the 13, a second channel shares the work. It is high and
+  flat over the top two values and falls below them, and the two sum to a
+  peak at the second largest. The other three seeds show no clear shape.
+
+  ![Unit circuit of zoo_2nd_argmax_n8_d10_h1_m0_s1: the "not the largest"
+  channel L1 QK 0.6 reads layer-0 OV units, and the "large" channel L1 QK 0.1
+  reads the value directly](figures/circuit_zoo_2nd_argmax_n8_d10_h1_m0_s1.png)
+
+- **The readout token is layer 0's null key.** Layer 0's attention leans
+  to larger values: in every `2nd_argmax` seed, the smallest token gives
+  `0.53`–`0.96` of its attention to larger ones. In the seeds that use the
+  EOT, the largest token has nothing larger to attend to and sends
+  `0.23`–`0.41` of its attention to the EOT token instead. The smallest token
+  sends `0.01`–`0.08`. Blocking that attention changes `63`–`99%` of answers
+  in 24 of the 34 seeds, with or without an MLP. Blocking each token's
+  attention to itself changes a median of `7%`. So attention to the EOT
+  token works as a soft "nothing larger than me" flag, and in those seeds
+  the readout's max flag depends on it. In eight seeds blocking changes
+  under `10%` of answers: they do not use it.
+- **Closed forms skip the null key.** Counting distinct `2nd_argmax` and
+  `argmedian` seeds at $n \ge 3$, blocking the EOT changes under `10%` of
+  answers in 6 of the 8 depth-5 seeds. It does so in only 6 of the 33
+  depth-4 seeds. *(Speculation)* With the
+  sink, a token's layer-0 state is a ratio taken over the whole softmax, sink
+  included. The closed-form step fits a linear rule in a few numbers, and
+  that may not reach such a ratio, while the ridge (depth 4) can.
+- **`median` n3: neither the largest nor the smallest.** All four traced
+  seeds read with two mirrored channels, one low on the largest value and
+  one low on the smallest. Their sum peaks at the median. This is the same
+  rule as `argmed7`'s two flags, here written straight into the readout's
+  keys.
+
+  ![Unit circuit of zoo_median_n3_d2_h1_m2_s0](figures/circuit_zoo_median_n3_d2_h1_m2_s0.png)
+
+- **Depth 4 does not mean a sparse circuit or a sharp pointer.** Circuits
+  keep `29`–`95%` of units. In 16 of the 34 seeds the readout's
+  most-attended token is the answer on fewer than `90%` of inputs, and on as
+  few as `9%`. `2nd_argmax_n4_d5_h1_m0_s3` keeps 19 of 20 units. Its
+  readout channels change slowly with rank, none peaks at the answer, and
+  the readout points at the answer on `30%` of inputs. Yet it decompiles at
+  depth 4 (fidelity `0.976`). The ladder's ridge describes each token's
+  state and the argmax over tokens. It does not describe how the readout
+  gets there. In `argmedian` n7 seed 1, the two main channels are steps
+  that switch at the median, one on the values above it and one on those
+  below. Neither peaks there, and the readout puts only `0.16` of its
+  attention on the answer.
+
+  ![Unit circuit of zoo_2nd_argmax_n4_d5_h1_m0_s3: 19 of 20 units kept, no
+  sparse spine](figures/circuit_zoo_2nd_argmax_n4_d5_h1_m0_s3.png)
+
+- **The values carry part of the answer too.** If the readout attends
+  uniformly to every value token, `4`–`69%` of answers survive (median
+  `28%`), against `10`–`25%` by chance. That holds in seeds with sharp
+  pointers too: 69% survive in `argmedian` n5, where the pointer is `1.00`.
+- **Seed 4 is the diffuse one.** At $d = 8$, seed 4 gives the least sparse
+  circuit at $n = 4$, 5 and 6 (24, 36 and 37 of 48 units, pointer
+  `0.09`–`0.45`). Across lengths a seed shares only its embedding
+  initialization, not its projections, so this may be chance.
+
+*(Synthesis)* Across the zoo, the decompilable twins share one idea: rank
+is read against a reference. In layer 0 the reference is the EOT token,
+which a token attends to when nothing is larger than it. In layer 1 it is a
+flag on the largest (and, for medians, the smallest) value. With an MLP the
+flag is one sharp unit and the pointer is one channel. Without one, the flag
+stays soft and the pointer is a sum of two channels. Where several seeds of
+one config reach depth 4, most build the same circuit with different unit
+indices. The ladder's depth measures how simply the answer can be written
+down, not how simply the network computes it: some depth-4 seeds have the
+densest circuits in the zoo.

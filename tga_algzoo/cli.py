@@ -119,7 +119,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
-    p_zoo.add_argument("action", choices=["plan", "train", "select", "decompile", "export", "compare"])
+    p_zoo.add_argument("action", choices=["plan", "train", "select", "decompile", "circuits", "export", "compare"])
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
     p_zoo.add_argument("--steps", type=int, default=None, help="Training length (train, select); default the grid's.")
@@ -129,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--device", type=str, default="cpu")
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
+    p_zoo.add_argument("--min-level", type=int, default=4, help="Trace circuits of seeds decompiled at least this deep (circuits).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str)
@@ -307,6 +308,9 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "export":
             rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
             print(f"exported {len(rows)} cells to export/tga-algzoo")
+            return
+        if args.action == "circuits":
+            zoo.circuit_grid(args.min_level, workers=args.workers, threads=args.threads, runs_dir=args.runs_dir)
             return
         if args.action == "decompile":
             zoo.decompile_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,

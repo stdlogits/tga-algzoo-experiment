@@ -367,6 +367,102 @@ def fig_circuits(out: Path) -> None:
         draw_circuit(g, out / f"circuit_{run}.png", circuit_title(run, g))
 
 
+ZOO_CIRCUIT_RUNS = ["zoo_2nd_argmax_n4_d8_h1_m8_s1", "zoo_2nd_argmax_n8_d10_h1_m0_s1", "zoo_median_n3_d2_h1_m2_s0",
+                    "zoo_2nd_argmax_n4_d5_h1_m0_s3"]
+
+
+def fig_zoo_circuits(out: Path) -> None:
+    """Circuit diagrams of a few twins, from the graphs `tga-algzoo zoo circuits` traced."""
+    for run in ZOO_CIRCUIT_RUNS:
+        g = json.loads(Path(f"data/summary/zoo_circuits/{run}.json").read_text())
+        draw_circuit(g, out / f"circuit_{run}.png", circuit_title(run, g))
+
+
+def _readout_rows() -> list[tuple[str, list[tuple[str, str | None]]]]:
+    """Rows of the readout gallery: (label, [(panel title, run or None)]) per config, seeds 0-4 across."""
+    import re
+
+    levels = {p.stem: json.loads(p.read_text()).get("level", 0) for p in Path("data/summary/zoo").glob("*.json")}
+    traced = {p.stem for p in Path("data/summary/zoo_circuits").glob("*.json")}
+    cfgs: dict[tuple, dict[int, str]] = {}
+    for run in traced:
+        m = re.match(r"zoo_(\w+?)_n(\d+)_d(\d+)_h1_m(\d+)_s(\d)", run)
+        task, n, d, mm, sd = m.group(1), *map(int, m.group(2, 3, 4, 5))
+        if (task == "median" and n == 3) or n >= (4 if task == "2nd_argmax" else 5) and task != "median":
+            cfgs.setdefault((task, n, d, mm), {})[sd] = run
+    order = {"2nd_argmax": 0, "argmedian": 1, "median": 2}
+    rows, med = [], []
+    for (task, n, d, mm), seeds in sorted(cfgs.items(), key=lambda kv: (order[kv[0][0]], kv[0][1], kv[0][2], kv[0][3])):
+        if task == "median":
+            med += [(f"d{d} m{mm} s{sd}", run) for sd, run in sorted(seeds.items())]
+            continue
+        panels = []
+        for sd in range(5):
+            run = f"zoo_{task}_n{n}_d{d}_h1_m{mm}_s{sd}"
+            panels.append((f"s{sd}", seeds.get(sd)) if sd in seeds else (f"s{sd}: depth {levels.get(run, 0)}", None))
+        rows.append((f"{task} n{n}\nd{d} m{mm}", panels))
+    if med:
+        rows.append(("median n3", med))
+    return rows
+
+
+def fig_zoo_readouts(out: Path) -> None:
+    """zoo_readouts.png: the readout's QK channels in every twin traced at depth 4-5, by the key's rank."""
+    plt = _plt()
+    rows = _readout_rows()
+    fig, axes = plt.subplots(len(rows), 5, figsize=(11.5, 1.32 * len(rows) + 0.9), squeeze=False)
+    for (label, panels), axr in zip(rows, axes):
+        axr[0].annotate(label, (-0.08, 0.5), xycoords="axes fraction", ha="right", va="center", fontsize=8.5, color=INK)
+        for ax, (title, run) in zip(axr, panels + [(None, None)] * (5 - len(panels))):
+            ax.set_xticks([]), ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+            if run is None:
+                if title:
+                    ax.text(0.5, 0.5, title, transform=ax.transAxes, ha="center", va="center", fontsize=7.5, color=INK2)
+                continue
+            g = json.loads(Path(f"data/summary/zoo_circuits/{run}.json").read_text())
+            n, task = g["seq_len"], g["task"]
+            target = 1 if task == "2nd_argmax" else (n - 1) // 2
+            nodes = sorted((nd for nd in g["nodes"] if nd["name"].startswith("L1 QK") and nd["inside"] >= 0.05),
+                           key=lambda nd: -nd["inside"])
+            r = np.arange(1, n + 1)
+            ax.axvspan(target + 0.5, target + 1.5, color=FILL, lw=0)
+            ax.axhline(0, color="#cccccc", lw=0.6)
+            for i, nd in enumerate(reversed(nodes)):
+                k = len(nodes) - 1 - i
+                ax.plot(r, g["profiles"][nd["name"]][1], color=CAT[k] if k < 3 else "#b3b3b3", lw=1.5 if k < 3 else 1.0,
+                        marker="o", ms=2.2, zorder=3 + (3 - min(k, 3)))
+            ax.set_xlim(0.5, n + 0.5)
+            ax.spines["bottom"].set_visible(True)
+            ax.set_xticks([1, n], ["1", str(n)], fontsize=6.5)
+            ax.tick_params(length=0, pad=1)
+            peak = max(abs(v) for nd in nodes for v in g["profiles"][nd["name"]][1])
+            ax.text(1.0, 1.0, f"{peak:.0f}" if peak >= 10 else f"{peak:.1f}", transform=ax.transAxes, ha="right", va="top",
+                    fontsize=6.5, color=INK2)
+            rd = g.get("readout", {})
+            bits = [title, f"depth {json.loads(Path(f'data/summary/zoo/{run}.json').read_text())['level']}"]
+            if "pointer" in rd:
+                bits.append(f"ptr {rd['pointer']['answer_is_most_attended']:.2f}")
+            if "eot" in rd:
+                e = rd["eot"]["block_l0_changed"]
+                bits.append(f"EOT {e:.0%}" if task != "median" else f"EOT {e:.2f}")
+            ax.set_title(" · ".join(bits), fontsize=7.2, loc="left", color=INK, pad=2)
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    hand = [Line2D([], [], color=CAT[0], lw=1.5, label="most important readout QK channel"),
+            Line2D([], [], color=CAT[1], lw=1.5, label="second"), Line2D([], [], color=CAT[2], lw=1.5, label="third"),
+            Line2D([], [], color="#b3b3b3", lw=1.0, label="others (≥ 5% each)"), Patch(color=FILL, label="the answer's rank")]
+    fig.legend(handles=hand, loc="lower center", ncol=5, fontsize=8, bbox_to_anchor=(0.5, 0.0))
+    fig.suptitle("Readout score term by the key's rank (1 = largest), every twin traced at depth 4–5; the corner number is the "
+                 "largest |term| drawn.\nptr: share of inputs whose most-attended token is the answer.  EOT: answers changed when "
+                 "layer 0 may not attend to the readout token (median: RMSE / sd)", x=0.01, ha="left", fontsize=8.5, color=INK)
+    fig.subplots_adjust(left=0.115, right=0.99, top=1 - 0.75 / fig.get_figheight(), bottom=0.5 / fig.get_figheight(), hspace=0.55, wspace=0.12)
+    fig.savefig(out / "zoo_readouts.png")
+    plt.close(fig)
+
+
 def fig_long(out: Path) -> None:
     """zoo_long.png: the smallest trailing twins trained to the grid's 20.5M sequences and to ARC's 2^30, beside ARC."""
     plt = _plt()
@@ -412,7 +508,7 @@ def fig_long(out: Path) -> None:
 
 
 FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles, "cycles_readout": fig_cycles_readout,
-           "circuits": fig_circuits, "long": fig_long}
+           "circuits": fig_circuits, "long": fig_long, "zoo_circuits": fig_zoo_circuits, "zoo_readouts": fig_zoo_readouts}
 
 
 def draw(names=None, out: str = "docs/figures") -> list[str]:

@@ -44,12 +44,13 @@ def _norm(r: torch.Tensor, norm) -> torch.Tensor:
 
 
 def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = None, means: dict | None = None,
-                 patch: dict | None = None, write_means: dict | None = None) -> UnitRun:
+                 patch: dict | None = None, write_means: dict | None = None, block: dict | None = None) -> UnitRun:
     """The network recomputed unit by unit.
 
     ablate: unit keys ("qk", l, h, c), ("ov", l, i), ("mlp", l, u) replaced by means[key].
     patch: {(unit key or ("out",), side): [writer names]}; that read sees those writers' writes
-    replaced by write_means[name] (per-position means [T, d])."""
+    replaced by write_means[name] (per-position means [T, d]).
+    block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest)."""
     cfg = model.cfg
     ablate, patch = ablate or set(), patch or {}
     B, n, T, d = x.shape[0], cfg.seq_len, cfg.total_seq_len, cfg.d_model
@@ -100,7 +101,10 @@ def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = No
             for c in range(dh):
                 if ("qk", li, h, c) in ablate:
                     term[:, h, :, :, c] = means[("qk", li, h, c)]
-        A = term.sum(-1).softmax(-1)
+        scores = term.sum(-1)
+        if block and li in block:
+            scores = scores.masked_fill(block[li], float("-inf"))
+        A = scores.softmax(-1)
         o = torch.einsum("bhij,bjhc->bihc", A, v.repeat_interleave(rep, 2))
         ov = (torch.sigmoid(g_pre) * o).reshape(B, T, d)
         for i in range(d):
@@ -162,6 +166,7 @@ def unit_name(key: tuple, dh: int) -> str:
     return f"L{key[1]} MLP {key[2]}"
 
 
+POSITION_TASKS = ("2nd_argmax", "argmax", "argmedian", "argoutlier")  # answers that name a value token
 SIDES = {"qk": ("q", "k"), "ov": ("v", "gate"), "mlp": ("gate", "up"), "out": ("output",)}
 
 
@@ -299,4 +304,41 @@ def circuit_report(model: TGATransformer, cfg: ModelConfig, *, n_samples: int = 
     if cfg.input_type != "discrete":
         g["profiles"]["x"] = ("tok", [x[tok == r].mean().item() for r in range(nt)])
     g["tok_label"], g["ans_label"] = tl, al
+    g["readout"] = readout_report(model, cfg, x, tok, nt)
     return g
+
+
+@torch.no_grad()
+def readout_report(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, tok: torch.Tensor, n_tok: int) -> dict:
+    """How the readout selects, and what layer 0's attention to the readout token does.
+
+    pointer: the readout's attention on the answer's token and how often its most-attended value
+    token is the answer (discrete answers that name a position). eot: layer 0's attention from
+    value tokens to the readout (EOT) token by token group, and the share of answers that change
+    when that attention is blocked; self: the same for a token's attention to itself."""
+    run = unit_forward(model, x)
+    n, T = cfg.seq_len, cfg.total_seq_len
+    scalar = cfg.task_type == "scalar"
+    ref = run.logits[:, 0] if scalar else run.logits.argmax(-1)
+
+    def changed(block):
+        lg = unit_forward(model, x, block=block).logits
+        if scalar:
+            return ((lg[:, 0] - ref).pow(2).mean().sqrt() / ref.std()).item()
+        return (lg.argmax(-1) != ref).float().mean().item()
+
+    out: dict = {"change_metric": "RMSE / sd" if scalar else "answers changed"}
+    if cfg.task in POSITION_TASKS:
+        A = run.layers[-1]["A"][:, :, -1, :n].mean(1)  # readout's attention over value tokens, heads averaged
+        out["pointer"] = {"attention_on_answer": A.gather(1, ref[:, None]).mean().item(),
+                          "answer_is_most_attended": (A.argmax(-1) == ref).float().mean().item()}
+    eye = torch.zeros(T, T, dtype=torch.bool)
+    eye[torch.arange(n), torch.arange(n)] = True
+    out["self"] = {"block_l0_changed": changed({0: eye})}
+    if T > n:
+        A0 = run.layers[0]["A"][:, :, :n, n:].sum(-1).mean(1)  # [B, n] value tokens' attention to the readout token
+        m = torch.zeros(T, T, dtype=torch.bool)
+        m[:n, n:] = True
+        out["eot"] = {"l0_attention_by_group": [A0[tok == g].mean().item() if (tok == g).any() else float("nan") for g in range(n_tok)],
+                      "block_l0_changed": changed({0: m})}
+    return out
