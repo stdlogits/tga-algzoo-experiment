@@ -1,0 +1,494 @@
+"""Decompile two-layer TGA selection organisms into short programs.
+
+A selection task (`argmax`, `2nd_argmax`, `argmedian`) answers with a position.
+These reads replace the network piece by piece with simpler stand-ins and check
+each one against the network's own answers. No step uses task labels; accuracy
+is reported alongside agreement only to show what each stand-in costs.
+
+1. Layer 0 is position-free. Each value token's q, k, v and output gate are
+   replaced by their average over the n positions (`Decompiler.l0_parts`); the
+   EOT token, if any, stays a layer-0 key (a sink).
+2. Each layer-0 head writes one number per token. Within a narrow bin of the
+   token's own value x, the head's write varies along one direction u_h(x), so
+   the write is a_h(x) + c_h u_h(x). The number c_h is the token's context, a
+   kernel average over the other values, and the token's state is (x, pos, c).
+3. The readout query is constant (its mean over inputs).
+4. The answer is the argmax of one layer-1 head's score, the pointer head: the
+   head whose attention argmax agrees most with the network's answer.
+5. With one layer-0 head, the pointer score over (x, c) is a ridge along a line
+   c = alpha x + beta. With z = c - (alpha x + beta), the answer is
+   argmin_i |z_i|.
+6. z has a translation-invariant closed form in the gaps d_ij = x_j - x_i:
+
+       z_i = sum_j w_ij psi_ij / sum_j w_ij
+       log w_ij = kappa exp(-(d_ij - mu)^2 / (2 sig^2))     (j != i)
+       psi_ij   = A tanh(d_ij / tau) + B d_ij + C            (j != i)
+       log w_ii = ls,  psi_ii = ps
+
+   fit by least squares to the network's z, weighted toward the ridge, from a
+   few starts; the start kept is the one whose argmin |z| agrees most with the
+   network's answers on held-out inputs.
+
+`unit_reads` asks the cleanliness question unit by unit: how much of each QK,
+OV and MLP unit is a function of the token's value, of its state (x, pos, c),
+or (at the readout) of the position the pointer selects.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+
+from .models import ModelConfig, TGATransformer
+from .tasks import get_task
+
+SELECTION_TASKS = ("argmax", "2nd_argmax", "argmedian")
+CLOSED_FORM_INITS = (
+    dict(kappa=2.4, mu=0.6, sig=0.7, A=1.0, tau=0.35, B=0.7, C=0.5, ls=0.3, ps=8.0),
+    dict(kappa=2.4, mu=0.6, sig=0.7, A=2.0, tau=0.5, B=0.3, C=0.5, ls=0.8, ps=1.0),
+    dict(kappa=2.0, mu=0.8, sig=1.0, A=1.0, tau=0.3, B=1.0, C=0.0, ls=1.0, ps=12.0),
+)
+
+
+def _rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return F.rms_norm(x, (x.shape[-1],), None, eps)
+
+
+def _agree(pred: torch.Tensor, ref: torch.Tensor) -> float:
+    return (pred == ref).float().mean().item()
+
+
+def binned_r2(y: torch.Tensor, *keys: torch.Tensor, bins: int = 40) -> float:
+    """Held-out R^2 of E[y | keys], each float key cut into quantile bins (integer keys used as-is).
+
+    Cell means come from a random half of the samples and are scored on the other half (an empty
+    cell predicts the overall mean), so adding variables cannot raise R^2 by fitting noise.
+    """
+    codes = torch.zeros_like(y, dtype=torch.long)
+    mult = 1
+    for k in keys:
+        if k.dtype in (torch.long, torch.int64):
+            c = k - k.min()
+            nb = int(c.max()) + 1
+        else:
+            sub = k[torch.randperm(len(k), generator=torch.Generator().manual_seed(0))[:200_000]].float()
+            c = torch.bucketize(k.float().contiguous(), torch.quantile(sub, torch.linspace(0, 1, bins + 1)[1:-1]))
+            nb = bins
+        codes = codes + c * mult
+        mult *= nb
+    y = y.float()
+    perm = torch.randperm(len(y), generator=torch.Generator().manual_seed(1))
+    tr, te = perm[: len(y) // 2], perm[len(y) // 2 :]
+    s = torch.zeros(mult).index_add_(0, codes[tr], y[tr])
+    cnt = torch.zeros(mult).index_add_(0, codes[tr], torch.ones_like(y[tr]))
+    mean = torch.where(cnt > 0, s / cnt.clamp(min=1), y[tr].mean())
+    resid = y[te] - mean[codes[te]]
+    return 1.0 - resid.pow(2).mean().item() / max(y[te].var().item(), 1e-12)
+
+
+class Decompiler:
+    """Position-free layer 0, per-head context numbers, and a constant readout query.
+
+    Each layer-0 head h keeps k_h directions per value bin: one if its top direction carries at
+    least `share_min` of the write's variance in every bin, else two. The context c stacks the
+    kept numbers of all heads, `slot_head` naming the head of each.
+    """
+
+    @torch.no_grad()
+    def __init__(
+        self,
+        model: TGATransformer,
+        cfg: ModelConfig,
+        *,
+        n_fit: int = 100_000,
+        n_bins: int = 160,
+        share_min: float = 0.99,
+        seed: int = 0,
+    ) -> None:
+        if cfg.arch != "tga" or cfg.n_layers != 2 or not cfg.pos_embed or cfg.task not in SELECTION_TASKS:
+            raise ValueError("decompile reads two-layer TGA models with position embeddings on selection tasks")
+        self.m, self.cfg = model, cfg
+        self.n, self.d = cfg.seq_len, cfg.d_model
+        a0 = model.blocks[0].attn
+        self.H0, self.dh = a0.n_heads, a0.head_dim
+        self.P = model.pos_embed.weight[: self.n].detach()
+        self.w = model.val_embed.weight.detach().squeeze(-1)
+        self.Wo = [a0.o_proj.weight[:, h * self.dh : (h + 1) * self.dh] for h in range(self.H0)]
+
+        x = torch.randn(n_fit, self.n, generator=torch.Generator().manual_seed(seed))
+        O = self.l0_writes(x)  # [N, n, H0, d]
+        X = x.reshape(-1)
+        self.edges = torch.quantile(X[:400_000], torch.linspace(0, 1, n_bins + 1)[1:-1])
+        b = torch.bucketize(X, self.edges)
+        mus = torch.zeros(n_bins, self.H0, self.d)
+        dirs = torch.zeros(n_bins, self.H0, 2, self.d)
+        self.share = torch.zeros(n_bins, self.H0, 2)  # cumulative share of the top 1 and top 2 directions
+        for h in range(self.H0):
+            Oh = O[:, :, h].reshape(-1, self.d)
+            prev = None
+            for k in range(n_bins):
+                Z = Oh[b == k]
+                mu = Z.mean(0)
+                ev, evec = torch.linalg.eigh((Z - mu).T @ (Z - mu))
+                u = evec[:, [-1, -2]].T.clone()
+                if prev is not None:
+                    u = u * torch.sign((u * prev).sum(-1, keepdim=True) + 1e-12)
+                prev = u
+                mus[k, h], dirs[k, h] = mu, u
+                tot = ev.sum().clamp(min=1e-12)
+                self.share[k, h] = torch.stack([ev[-1], ev[-1] + ev[-2]]) / tot
+        self.k_head = [1 if self.share[:, h, 0].min() >= share_min else 2 for h in range(self.H0)]
+        self.slot_head = [h for h in range(self.H0) for _ in range(self.k_head[h])]
+        self.U = torch.stack([dirs[:, h, j] for h in range(self.H0) for j in range(self.k_head[h])], 1)  # [NB, S, d]
+        self.A = torch.zeros(n_bins, self.d)
+        for h in range(self.H0):
+            Uh = dirs[:, h, : self.k_head[h]]
+            self.A += mus[:, h] - torch.einsum("bkd,bk->bd", Uh, torch.einsum("bkd,bd->bk", Uh, mus[:, h]))
+        # sign convention: within each bin, each context number rises with the token's rank index
+        c = self.contexts(x)[0]
+        rank = _ranks(x).reshape(-1).float()
+        for s_ in range(len(self.slot_head)):
+            cs = c[..., s_].reshape(-1)
+            for k in range(n_bins):
+                sel = b == k
+                if torch.corrcoef(torch.stack([cs[sel], rank[sel]]))[0, 1] < 0:
+                    self.U[k, s_] = -self.U[k, s_]
+
+        _, cache = model.forward_with_cache(x[:50_000])
+        q = cache.layers[-1].q[:, cfg.total_seq_len - 1].float()  # [N, H1, dh]
+        self.qbar = q.mean(0)
+        self.q_spread = (q.std(0).norm(dim=-1) / self.qbar.norm(dim=-1).clamp(min=1e-12)).tolist()
+
+    # ---- layer 0 as a function of values alone ----
+    def l0_parts(self, x: torch.Tensor):
+        """q, k, v, gate of a value token as functions of its value: averaged over the n positions."""
+        a0 = self.m.blocks[0].attn
+        h = self.m.blocks[0].pre_attn_norm(x[..., None, None] * self.w + self.P)  # [..., n_pos, d]
+        sh = h.shape[:-1]
+        q = _rms(F.silu(a0.q_proj(h).view(*sh, self.H0, self.dh))) * a0.q_norm
+        k = _rms(F.silu(a0.k_proj(h).view(*sh, a0.n_kv_heads, self.dh))).repeat_interleave(a0.kv_repeat, -2)
+        v = a0.v_proj(h).view(*sh, a0.n_kv_heads, self.dh).repeat_interleave(a0.kv_repeat, -2)
+        g = torch.sigmoid(a0.gate_proj(h)).view(*sh, self.H0, self.dh)
+        return q.mean(-3), k.mean(-3), v.mean(-3), g.mean(-3)
+
+    def _eot_kv(self):
+        a0 = self.m.blocks[0].attn
+        h = self.m.blocks[0].pre_attn_norm(self.m.eot_embed.reshape(-1) + self.m.pos_embed.weight[self.n])
+        k = _rms(F.silu(a0.k_proj(h).view(a0.n_kv_heads, self.dh))).repeat_interleave(a0.kv_repeat, 0)
+        v = a0.v_proj(h).view(a0.n_kv_heads, self.dh).repeat_interleave(a0.kv_repeat, 0)
+        return k, v
+
+    def l0_writes(self, x: torch.Tensor) -> torch.Tensor:
+        """[N, n, H0, d]: each layer-0 head's write to the residual at each value token."""
+        q, k, v, g = self.l0_parts(x)
+        if self.cfg.eot_token:
+            ke, ve = self._eot_kv()
+            k = torch.cat([k, ke.expand(k.shape[0], 1, *ke.shape)], 1)
+            v = torch.cat([v, ve.expand(v.shape[0], 1, *ve.shape)], 1)
+        p = (torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(self.dh)).softmax(-1)
+        m = torch.einsum("bhij,bjhc->bihc", p, v)
+        return torch.stack([(g[:, :, h] * m[:, :, h]) @ self.Wo[h].T for h in range(self.H0)], 2)
+
+    def contexts(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """c [N, n, S] (each head's write along its kept value-bin directions) and the bin index."""
+        O = self.l0_writes(x)
+        b = torch.bucketize(x, self.edges)
+        c = torch.stack([(O[:, :, h] * self.U[b, s_]).sum(-1) for s_, h in enumerate(self.slot_head)], -1)
+        return c, b
+
+    # ---- everything downstream as a function of the state (x, pos, c) ----
+    def resid(self, x: torch.Tensor, c: torch.Tensor, b: torch.Tensor, pos: torch.Tensor | None = None) -> torch.Tensor:
+        P = self.P[: x.shape[-1]] if pos is None else self.P[pos]
+        r = x[..., None] * self.w + P + self.A[b]
+        r = r + sum(c[..., s_ : s_ + 1] * self.U[b, s_] for s_ in range(len(self.slot_head)))
+        b0 = self.m.blocks[0]
+        return r + b0.mlp(b0.pre_mlp_norm(r))
+
+    def scores(self, r: torch.Tensor) -> torch.Tensor:
+        """[..., H1] each layer-1 head's readout score for a token with residual r (constant query)."""
+        b1, a1 = self.m.blocks[1], self.m.blocks[1].attn
+        k = _rms(F.silu(a1.k_proj(b1.pre_attn_norm(r)).view(*r.shape[:-1], a1.n_kv_heads, a1.head_dim)))
+        k = k.repeat_interleave(a1.kv_repeat, -2)
+        return (k * self.qbar).sum(-1) / math.sqrt(a1.head_dim)
+
+
+def _ranks(x: torch.Tensor) -> torch.Tensor:
+    order = x.argsort(-1, descending=True)
+    rank = torch.empty_like(order)
+    rank.scatter_(1, order, torch.arange(x.shape[-1]).expand_as(order))
+    return rank
+
+
+@torch.no_grad()
+def run_position_free_l0(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor) -> torch.Tensor:
+    """The network's logits with layer-0 q, k, v and gate of value tokens averaged over positions."""
+    n = cfg.seq_len
+    h = model._embed_inputs(x)
+    B, T, _ = h.shape
+    b0, a0 = model.blocks[0], model.blocks[0].attn
+    H, dh = a0.n_heads, a0.head_dim
+
+    def parts(z):
+        sh = z.shape[:-1]
+        q = _rms(F.silu(a0.q_proj(z).view(*sh, H, dh))) * a0.q_norm
+        k = _rms(F.silu(a0.k_proj(z).view(*sh, a0.n_kv_heads, dh))).repeat_interleave(a0.kv_repeat, -2)
+        v = a0.v_proj(z).view(*sh, a0.n_kv_heads, dh).repeat_interleave(a0.kv_repeat, -2)
+        g = torch.sigmoid(a0.gate_proj(z)).view(*sh, H, dh)
+        return [q, k, v, g]
+
+    real = parts(b0.pre_attn_norm(h))
+    e = x[..., None, None] * model.val_embed.weight.squeeze(-1) + model.pos_embed.weight[:n]
+    marg = [t.mean(2) for t in parts(b0.pre_attn_norm(e))]
+    for t, mt in zip(real, marg):
+        t[:, :n] = mt
+    q, k, v, g = real
+    p = (torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(dh)).softmax(-1)
+    o = torch.einsum("bhij,bjhc->bihc", p, v)
+    r = h + a0.o_proj((g * o).reshape(B, T, -1))
+    r = r + b0.mlp(b0.pre_mlp_norm(r))
+    r = model.blocks[1](r)
+    return model.unembed(model.final_norm(r[:, -1]))
+
+
+@torch.no_grad()
+def ridge_line(D: Decompiler, head: int, x: torch.Tensor, c: torch.Tensor, ans: torch.Tensor, *, nx: int = 241, nc: int = 241):
+    """Fit the pointer score's ridge c*(x) on a position-averaged (x, c) grid; return alpha, beta.
+
+    The line is fit over the central 95% of the values of the tokens the network answers with (`ans`).
+    """
+    gx = torch.linspace(-4.0, 4.0, nx)
+    lo, hi = torch.quantile(c[..., 0].reshape(-1)[:200_000], torch.tensor([0.0005, 0.9995]))
+    gc = torch.linspace(float(lo - 0.1 * (hi - lo)), float(hi + 0.1 * (hi - lo)), nc)
+    X, C = torch.meshgrid(gx, gc, indexing="ij")
+    xs, cs = X.reshape(-1), C.reshape(-1, 1)
+    b = torch.bucketize(xs, D.edges)
+    T = torch.stack([D.scores(D.resid(xs, cs, b, pos=torch.full_like(b, p)))[:, head] for p in range(D.n)]).mean(0)
+    cstar = gc[T.view(nx, nc).argmax(1)]
+    xa = x.gather(1, ans[:, None]).squeeze(1)
+    lo_x, hi_x = torch.quantile(xa[:200_000], torch.tensor([0.025, 0.975]))
+    sel = (gx >= lo_x) & (gx <= hi_x)
+    A = torch.stack([gx[sel], torch.ones(int(sel.sum()))], 1)
+    alpha, beta = torch.linalg.lstsq(A, cstar[sel, None]).solution.squeeze(1).tolist()
+    return alpha, beta
+
+
+def closed_form_z(x: torch.Tensor, p: dict[str, torch.Tensor]) -> torch.Tensor:
+    """z_i from the nine-number closed form (see module docstring)."""
+    d = x[:, None, :] - x[:, :, None]  # d[b, i, j] = x_j - x_i
+    eye = torch.eye(x.shape[-1], dtype=torch.bool, device=x.device)
+    logw = p["kappa"] * torch.exp(-(d - p["mu"]).pow(2) / (2 * p["sig"].pow(2)))
+    psi = p["A"] * torch.tanh(d / p["tau"]) + p["B"] * d + p["C"]
+    logw = torch.where(eye, p["ls"], logw)
+    psi = torch.where(eye, p["ps"], psi)
+    return (logw.softmax(-1) * psi).sum(-1)
+
+
+def fit_closed_form(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    steps: int = 3000,
+    batch: int = 4096,
+    ridge_width: float = 0.5,
+    seed: int = 0,
+) -> tuple[dict[str, float], float]:
+    """Fit the closed form to z on sequences x from each start in CLOSED_FORM_INITS.
+
+    The loss weights tokens near the ridge (|z| small), where the answer is decided. The start
+    kept is the one whose answer, argmin |z|, agrees most with `ref` (the network's answers) on
+    the last fifth of x, which the fit does not see. Returns the parameters and that agreement.
+    """
+    n_hold = max(1, len(x) // 5)
+    xf, zf, xh, rh = x[:-n_hold], z[:-n_hold], x[-n_hold:], ref[-n_hold:]
+    wf = 1.0 + 4.0 * torch.exp(-zf.pow(2) / (2 * ridge_width**2))
+    best: tuple[dict[str, float], float] | None = None
+    for start in CLOSED_FORM_INITS:
+        raw = {k: torch.tensor(math.log(v) if k in ("sig", "tau") else v, requires_grad=True) for k, v in start.items()}
+
+        def params():
+            return {k: (v.exp() if k in ("sig", "tau") else v) for k, v in raw.items()}
+
+        opt = torch.optim.Adam(list(raw.values()), lr=0.02)
+        gen = torch.Generator().manual_seed(seed)
+        for _ in range(steps):
+            idx = torch.randint(0, len(xf), (batch,), generator=gen)
+            loss = (wf[idx] * (closed_form_z(xf[idx], params()) - zf[idx]).pow(2)).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            p = params()
+            agree = _agree(closed_form_z(xh, p).abs().argmin(1), rh)
+        if best is None or agree > best[1]:
+            best = ({k: v.item() for k, v in p.items()}, agree)
+    return best
+
+
+@torch.no_grad()
+def unit_reads(
+    model: TGATransformer, cfg: ModelConfig, D: Decompiler, x: torch.Tensor, head: int, *, live_tol: float = 1e-3
+) -> list[dict]:
+    """Per unit group: median binned R^2 of live units from candidate variables.
+
+    Token units (layer-0 q/k/v/gate/OV/MLP, layer-1 k/v) are read from the token's value x,
+    from (x, pos), from (x, rank), and from the decompiled state (x, pos, c). Readout units
+    (layer-1 q/gate/OV/MLP at the readout slot) are read from the position the pointer head selects.
+    """
+    N, n = x.shape
+    T = cfg.total_seq_len
+    _, cache = model.forward_with_cache(x)
+    c, _ = D.contexts(x)
+    rank, pos = _ranks(x), torch.arange(n).expand(N, n)
+    X, P, R = x.reshape(-1), pos.reshape(-1), rank.reshape(-1)
+    C = [c[..., s_].reshape(-1) for s_ in range(c.shape[-1])]
+    sb = {1: 24, 2: 12}.get(len(C), 6)
+    ptr = cache.layers[-1].attn_weights[:, head, T - 1, :n].argmax(-1)
+    rows = []
+    for li, lc in enumerate(cache.layers):
+        H, dh = model.blocks[li].attn.n_heads, model.blocks[li].attn.head_dim
+        groups = {
+            "q": lc.q,
+            "k": lc.k,
+            "v": lc.v,
+            "gate": lc.attn_gate.view(N, T, H, dh),
+            "OV": lc.ov_units.view(N, T, H, dh),
+            "MLP": None if lc.mlp_units is None else lc.mlp_units[:, :, None, :],
+        }
+        for name, t in groups.items():
+            if t is None:
+                continue
+            readout = li == cfg.n_layers - 1 and name in ("q", "gate", "OV", "MLP")
+            ys = [t[:, T - 1, h, j] if readout else t[:, :n, h, j].reshape(-1) for h in range(t.shape[2]) for j in range(t.shape[3])]
+            live = [y.float() for y in ys if y.float().std() > live_tol * max(1.0, t.float().std().item())]
+            row = {"layer": li, "unit": name, "where": "readout" if readout else "tokens", "n_units": len(ys), "n_live": len(live)}
+            if live:
+                med = lambda vals: float(torch.tensor(vals).median())
+                if readout:
+                    row["r2_pointer_pos"] = med([binned_r2(y, ptr) for y in live])
+                else:
+                    row["r2_x"] = med([binned_r2(y, X) for y in live])
+                    row["r2_x_pos"] = med([binned_r2(y, X, P) for y in live])
+                    row["r2_x_rank"] = med([binned_r2(y, X, R) for y in live])
+                    row["r2_state"] = med([binned_r2(y, X, P, *C, bins=sb) for y in live])
+            rows.append(row)
+    return rows
+
+
+@torch.no_grad()
+def decompile_report(
+    model: TGATransformer,
+    cfg: ModelConfig,
+    *,
+    n_eval: int = 200_000,
+    n_fit: int = 100_000,
+    seed: int = 0,
+    fit_steps: int = 3000,
+    units: bool = True,
+) -> dict:
+    model.eval()
+    n, T = cfg.seq_len, cfg.total_seq_len
+    D = Decompiler(model, cfg, n_fit=n_fit, seed=seed)
+    x = torch.randn(n_eval, n, generator=torch.Generator().manual_seed(seed + 1))
+    tgt = get_task(cfg.task).fn(x)
+    logits, cache = model.forward_with_cache(x)
+    ref = logits.argmax(-1)
+    rep: dict = {"task": cfg.task, "seq_len": n, "n_eval": n_eval, "network_acc": _agree(ref, tgt)}
+
+    pf = run_position_free_l0(model, cfg, x).argmax(-1)
+    rep["position_free_l0"] = {"acc": _agree(pf, tgt), "agree": _agree(pf, ref)}
+    rep["context"] = [
+        {
+            "head": h,
+            "numbers_kept": D.k_head[h],
+            "top1_share_min": D.share[:, h, 0].min().item(),
+            "top1_share_median": D.share[:, h, 0].median().item(),
+            "top2_share_min": D.share[:, h, 1].min().item(),
+        }
+        for h in range(D.H0)
+    ]
+    rep["readout_query_spread"] = D.q_spread
+
+    att = cache.layers[-1].attn_weights[:, :, T - 1, :n].float()  # [N, H1, n]
+    net_ptr = att.argmax(-1)
+    head_agree = [_agree(net_ptr[:, g], ref) for g in range(att.shape[1])]
+    head = int(torch.tensor(head_agree).argmax())
+    c, b = D.contexts(x)
+    s = D.scores(D.resid(x, c, b))  # [N, n, H1]
+    prog = s[..., head].argmax(1)
+    rep["pointer"] = {
+        "head": head,
+        "network_pointer_agree_by_head": head_agree,
+        "acc": _agree(prog, tgt),
+        "agree": _agree(prog, ref),
+        "agree_with_network_pointer": _agree(prog, net_ptr[:, head]),
+    }
+
+    if len(D.slot_head) == 1:
+        alpha, beta = ridge_line(D, head, x, c, ref)
+        z = c[..., 0] - (alpha * x + beta)
+        zr = z.gather(1, x.argsort(-1, descending=True))
+        ans = z.abs().argmin(1)
+        rep["ridge"] = {
+            "alpha": alpha,
+            "beta": beta,
+            "z_by_rank_mean": zr.mean(0).tolist(),
+            "z_by_rank_sd": zr.std(0).tolist(),
+            "acc": _agree(ans, tgt),
+            "agree": _agree(ans, ref),
+        }
+        xf = torch.randn(75_000, n, generator=torch.Generator().manual_seed(seed + 2))
+        cf, _ = D.contexts(xf)
+        zf = cf[..., 0] - (alpha * xf + beta)
+        with torch.enable_grad():
+            params, _ = fit_closed_form(xf, zf, model(xf).argmax(-1), steps=fit_steps, seed=seed)
+        pt = {k: torch.tensor(v) for k, v in params.items()}
+        zc = torch.cat([closed_form_z(xb, pt) for xb in x.split(50_000)])
+        ans_c = zc.abs().argmin(1)
+        rep["closed_form"] = {
+            "params": params,
+            "r2_vs_network_z": 1.0 - ((zc - z).var() / z.var()).item(),
+            "acc": _agree(ans_c, tgt),
+            "agree": _agree(ans_c, ref),
+        }
+
+    if units:
+        rep["units"] = unit_reads(model, cfg, D, x[:100_000], head)
+    return rep
+
+
+def format_decompile_report(rep: dict) -> str:
+    L = [f"Decompile: {rep['task']} (n={rep['seq_len']}), {rep['n_eval']:,} random inputs; network acc {rep['network_acc']:.4f}"]
+    f = lambda d: f"acc {d['acc']:.4f}  agree {d['agree']:.4f}"
+    L.append(f"  layer 0 averaged over positions (q, k, v, gate)      {f(rep['position_free_l0'])}")
+    L.append("  context numbers per layer-0 head (share of each head's write within value bins on the top 1 / top 2 directions):")
+    for s in rep["context"]:
+        L.append(f"    h{s['head']}: keeps {s['numbers_kept']}  top-1 min {s['top1_share_min']:.4f} median {s['top1_share_median']:.4f}"
+                 f"  top-2 min {s['top2_share_min']:.4f}")
+    L.append("  readout query spread (sd / |mean|) by layer-1 head: " + ", ".join(f"{v:.4f}" for v in rep["readout_query_spread"]))
+    p = rep["pointer"]
+    L.append(f"  pointer head {p['head']} (network attention argmax = answer: "
+             + ", ".join(f"h{g} {a:.4f}" for g, a in enumerate(p["network_pointer_agree_by_head"])) + ")")
+    L.append(f"  state program: argmax of head {p['head']} score over (x, pos, c)   {f(p)}  "
+             f"(agrees with the network's pointer {p['agree_with_network_pointer']:.4f})")
+    if "ridge" in rep:
+        r = rep["ridge"]
+        L.append(f"  ridge: z = c - ({r['alpha']:.3f} x {r['beta']:+.3f}); answer = argmin |z|   {f(r)}")
+        L.append("    z by rank, mean: " + " ".join(f"{v:+.2f}" for v in r["z_by_rank_mean"]))
+        L.append("               sd: " + " ".join(f"{v:.2f}" for v in r["z_by_rank_sd"]))
+        cf = rep["closed_form"]
+        L.append(f"  closed form (nine numbers, R^2 {cf['r2_vs_network_z']:.3f} vs network z)        {f(cf)}")
+        L.append("    " + ", ".join(f"{k}={v:.3f}" for k, v in cf["params"].items()))
+    if "units" in rep:
+        L.append("  units: median binned R^2 over live units")
+        for u in rep["units"]:
+            head = f"    L{u['layer']} {u['unit']:4s} {u['where']:7s} live {u['n_live']:2d}/{u['n_units']:2d}"
+            if u["n_live"] == 0:
+                L.append(head)
+            elif u["where"] == "readout":
+                L.append(f"{head}  pointer position {u['r2_pointer_pos']:.3f}")
+            else:
+                L.append(f"{head}  x {u['r2_x']:.3f}  x,pos {u['r2_x_pos']:.3f}  x,rank {u['r2_x_rank']:.3f}  state {u['r2_state']:.3f}")
+    return "\n".join(L)

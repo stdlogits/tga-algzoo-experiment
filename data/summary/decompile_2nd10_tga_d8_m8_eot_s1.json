@@ -1,0 +1,162 @@
+{
+  "task": "2nd_argmax",
+  "seq_len": 10,
+  "n_eval": 200000,
+  "network_acc": 0.9985700249671936,
+  "position_free_l0": {
+    "acc": 0.9986349940299988,
+    "agree": 0.9995149970054626
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9817047119140625,
+      "top1_share_median": 0.9982938766479492,
+      "top2_share_min": 0.9989797472953796
+    },
+    {
+      "head": 1,
+      "numbers_kept": 2,
+      "top1_share_min": 0.8897147178649902,
+      "top1_share_median": 0.9997333288192749,
+      "top2_share_min": 0.9999232292175293
+    }
+  ],
+  "readout_query_spread": [
+    0.02040189690887928,
+    0.007687473203986883
+  ],
+  "pointer": {
+    "head": 1,
+    "network_pointer_agree_by_head": [
+      0.9788950085639954,
+      0.9985349774360657
+    ],
+    "acc": 0.9984300136566162,
+    "agree": 0.9984700083732605,
+    "agree_with_network_pointer": 0.9994649887084961
+  },
+  "units": [
+    {
+      "layer": 0,
+      "unit": "q",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9956538081169128,
+      "r2_x_pos": 0.9957476258277893,
+      "r2_x_rank": 0.9956904053688049,
+      "r2_state": 0.9775235652923584
+    },
+    {
+      "layer": 0,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9976465702056885,
+      "r2_x_pos": 0.997713029384613,
+      "r2_x_rank": 0.9976707696914673,
+      "r2_state": 0.9783989787101746
+    },
+    {
+      "layer": 0,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9976946711540222,
+      "r2_x_pos": 0.9979150891304016,
+      "r2_x_rank": 0.9977291226387024,
+      "r2_state": 0.989241898059845
+    },
+    {
+      "layer": 0,
+      "unit": "gate",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9973715543746948,
+      "r2_x_pos": 0.997429609298706,
+      "r2_x_rank": 0.9973791837692261,
+      "r2_state": 0.9789104461669922
+    },
+    {
+      "layer": 0,
+      "unit": "OV",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.7027693390846252,
+      "r2_x_pos": 0.702640950679779,
+      "r2_x_rank": 0.8948047161102295,
+      "r2_state": 0.9211462736129761
+    },
+    {
+      "layer": 0,
+      "unit": "MLP",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.5305389165878296,
+      "r2_x_pos": 0.9271714687347412,
+      "r2_x_rank": 0.7280035018920898,
+      "r2_state": 0.9240832924842834
+    },
+    {
+      "layer": 1,
+      "unit": "q",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 7,
+      "r2_pointer_pos": -8.397943747695535e-05
+    },
+    {
+      "layer": 1,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.2021193951368332,
+      "r2_x_pos": 0.23224864900112152,
+      "r2_x_rank": 0.7378833293914795,
+      "r2_state": 0.6500304341316223
+    },
+    {
+      "layer": 1,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.07595887035131454,
+      "r2_x_pos": 0.970840334892273,
+      "r2_x_rank": 0.08691815286874771,
+      "r2_state": 0.9838632941246033
+    },
+    {
+      "layer": 1,
+      "unit": "gate",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 0
+    },
+    {
+      "layer": 1,
+      "unit": "OV",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_pointer_pos": 0.9668506383895874
+    },
+    {
+      "layer": 1,
+      "unit": "MLP",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_pointer_pos": 0.8953143954277039
+    }
+  ],
+  "checkpoint": "runs/2nd10_tga_d8_m8_eot_s1/checkpoint.pt"
+}

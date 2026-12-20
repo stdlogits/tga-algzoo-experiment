@@ -537,3 +537,166 @@ count slips.
 so a sharp match is easiest as one-hot keys with a large query gain. A rotational
 code would need signed keys. The repository has no standard-attention baseline,
 so whether ordinary attention would also choose one-hot codes here is untested.
+
+## 4. Decompiling selection organisms into short programs
+
+The question: are TGA's QK, OV and MLP units all clean, and can a model be
+decompiled into a symbolic program? `tga-algzoo decompile <checkpoint>`
+(`tga_algzoo/decompile.py`) replaces the network piece by piece with simpler
+stand-ins and checks each against the network's own answers on 200,000 random
+inputs. Summaries are in `data/summary/decompile_*.json`. No step uses task
+labels, and accuracy is listed next to agreement only to show what each
+stand-in costs.
+
+### Which units are clean
+
+Median held-out binned $R^2$ of live units in `2nd10_tga_d4_m8`, by the
+variables a unit is read against. Token units are read at every input position
+and readout units at the readout slot. The state $(x, \text{pos}, c)$ is the
+token's value, its position and the context number $c$ defined below.
+
+| Units | Value $x$ | $x$, position | $x$, rank | State $(x, \text{pos}, c)$ |
+|---|---:|---:|---:|---:|
+| L0 q / k / v / gate | `0.995` / `0.998` / `0.998` / `0.994` | `0.995`–`0.999` | `0.994`–`0.998` | `0.989`–`0.997` |
+| L0 OV (4 units) | `0.660` | `0.659` | `0.915` | `0.979` |
+| L0 MLP (7 live of 8) | `0.486` | `0.640` | `0.773` | `0.935` |
+| L1 k / v | `0.005` / `0.024` | `0.861` / `0.937` | `0.017` / `0.034` | `0.973` / `0.991` |
+
+At the readout, the L1 query is constant (spread `1.2%` of its norm). The L1
+OV units are functions of the position the pointer selects ($R^2$ `0.963`), as
+are the L1 MLP units (`0.805`) and the live gate units (`0.590`).
+
+- **Clean:** layer-0 q, k, v and gate channels. Each is a curve of the token's
+  own value, and position drops out: averaging them over positions leaves
+  `99.61%` of answers unchanged. *(Synthesis)* This is cheap cleanliness. The
+  input is one scalar plus a position, so any layer-0 unit is a function of
+  little.
+- **Not clean as single neurons:** layer-0 OV and MLP units. OV units mix the
+  token's value with information about the other values. Each MLP unit is a
+  mixture, a function of the state but not of any one named variable.
+- **Clean in the right variable:** within any narrow bin of the token's value,
+  the head's whole OV write moves along one direction (top direction `≥ 99.4%`
+  of the write's variance in every bin). So each token's layer-0 output is one
+  number, $c$, and its whole state is $(x, \text{pos}, c)$. Everything
+  downstream (MLP units, L1 keys and values) is a function of that state.
+
+So "every neuron is clean" is false. "Every stage is a function of a few
+named variables" is true for this model, and that is what decompiles.
+
+### The program for `2nd10_tga_d4_m8`
+
+```
+for each token i:
+    z_i = sum_j w_ij psi_ij / sum_j w_ij               # j runs over all tokens, i included
+    d_ij = x_j - x_i
+    log w_ij = 2.21 exp(-(d_ij - 0.67)^2 / (2 * 0.83^2))     psi_ij = 1.17 tanh(d_ij / 0.33) + 0.70 d_ij + 0.59
+    log w_ii = -0.52                                        psi_ii = 10.6
+answer = argmin_i |z_i|
+```
+
+Each token takes a weighted vote of the others. The vote $\psi$ rises with how
+far above it the other value is. The weight is largest for values about `0.7`
+above it (width about `0.8`), and the token's own term carries a large fixed
+vote at a small weight. $z$ is a soft count of
+larger values: by rank, mean $z$ is `−0.95` at `r0`, `+0.23` at `r1` and `+0.81`
+at `r2`, rising to `+2.64` at `r9`. The answer is the token whose $z$ is
+nearest zero, the one with about one value above it. In this model it is not
+"suppress the max, then take the argmax": `r0` and `r2` sit on opposite sides
+of a ridge and are rejected the same way.
+
+Each step, checked against the network (`200,000` inputs):
+
+| Step | Stand-in | Accuracy | Agreement with network |
+|---|---|---:|---:|
+| — | network | `98.13%` | — |
+| 1 | layer 0 averaged over positions | `98.13%` | `99.61%` |
+| 2 | state $(x, \text{pos}, c)$ with a constant readout query; answer = argmax of the pointer score | `98.24%` | `97.75%` |
+| 3 | ridge: $z = c - (1.939x - 1.629)$, answer = $\arg\min_i \lvert z_i \rvert$ | `99.28%` | `98.19%` |
+| 4 | closed form above (nine numbers fit to the network's $z$, $R^2$ `0.948`) | `98.63%` | `97.55%` |
+
+Most of step 2's `2.25%` disagreement comes from the network's own pointer.
+The network's readout attention argmax matches its answer on `97.84%` of
+inputs, and the state program matches that pointer on `99.49%`. Step 3's line
+is the ridge of the position-averaged pointer score over $(x, c)$.
+
+### Seeds
+
+| Seed | Network | Step 1 | Step 2 (vs. network's pointer) | Ridge $\alpha$, $\beta$ | Step 3 | Step 4 |
+|---|---:|---:|---:|---|---:|---:|
+| 0 | `98.13%` | `99.61%` | `97.75%` (`99.49%`) | `1.939`, `−1.629` | `98.19%` | `97.55%` |
+| 1 | `98.04%` | `99.59%` | `97.90%` (`99.60%`) | `1.434`, `−1.290` | `98.23%` | `97.64%` |
+| 2 | `98.22%` | `99.44%` | `98.32%` (`99.58%`) | `1.363`, `−1.279` | `98.27%` | `97.24%` |
+| 3 | `87.61%` | `40.14%` | `53.27%` (`68.40%`) | — | — | — |
+
+Agreement columns; the program's accuracy at step 3 is `99.28%` / `99.42%` /
+`99.27%` and at step 4 `98.63%` / `98.90%` / `98.24%` for seeds 0–2. The
+closed forms have the same shape across seeds: kernel centre $\mu$ =
+`0.67` / `0.53` / `0.80`, width $\sigma$ = `0.83` / `0.85` / `1.21`, vote scale
+$\tau$ = `0.33` / `0.30` / `0.30`, self vote $\psi_{ii}$ = `10.6` / `11.4` /
+`12.5`. Seed 3, the seed that converged to `87.6%`, fails at step 1. Averaging
+its layer 0 over positions keeps only `40%` of its answers, so it computes with
+positions in layer 0.
+
+*(Synthesis)* [Seed robustness](#seed-robustness) found seed 0's work in one MLP
+unit, while seeds 1 and 2 spread it over 5–7 units. In decompiled variables the
+three are one program with similar parameters. The unit-level difference is in
+how the MLP represents a function of $(x, c)$, not in the algorithm.
+
+### Two-head models
+
+| Run | Network | Step 1 | Context numbers per L0 head | Query spread per L1 head | Pointer head (= answer) | Step 2 (vs. network's pointer) |
+|---|---:|---:|---|---|---|---:|
+| `2nd10_tga_d8_m8` | `99.81%` | `99.90%` | 1, 1 | `0.075`, `0.039` | h1 (`99.87%`) | `99.81%` (`99.90%`) |
+| `2nd10_tga_d8_m8_eot` | `99.83%` | `99.93%` | 1, 1 | `0.0001`, `0.0008` | h0 (`99.52%`) | `99.47%` (`99.89%`) |
+| `2nd10_tga_d8_m8_eot_s1` | `99.86%` | `99.95%` | 2, 2 | `0.020`, `0.008` | h1 (`99.85%`) | `99.85%` (`99.95%`) |
+| `2nd10_tga_d8_m8_eot_s2` | `99.78%` | `99.90%` | 2, 2 | `0.035`, `0.054` | h1 (`99.85%`) | `99.78%` (`99.87%`) |
+| `argmed7_tga_d8_m8` | `99.44%` | `99.77%` | 2, 2 | `0.450`, `0.118` | h1 (`99.31%`) | `99.35%` (`99.33%`) |
+| `argmed7_tga_d8_m8_eot` | `98.77%` | `99.90%` | 2, 2 | `0.239`, `0.253` | h1 (`99.38%`) | `98.77%` (`98.94%`) |
+| `argmed7_tga_d8_m8_eot_s1` | `99.57%` | `99.91%` | 2, 2 | `0.088`, `0.087` | h0 (`99.83%`) | `99.50%` (`99.59%`) |
+| `argmed7_tga_d8_m8_eot_s2` | `99.06%` | `99.83%` | 2, 2 | `0.135`, `0.177` | h1 (`99.57%`) | `98.53%` (`98.66%`) |
+
+A head keeps two context numbers when its top direction falls below `99%` of
+the write's variance in some value bin. With one number per head,
+`2nd10_tga_d8_m8_eot_s2` reached only `94.1%` agreement. Its head 1 holds a
+second direction (median top-1 share `0.87`); with two numbers it reaches
+`99.8%`. Every model reduces to a per-token state of value, position and two
+to four context numbers at `98.5`–`99.9%` agreement. The shortfall is largest
+in `argmedian` EOT models, where the readout query moves (spread `0.09`–`0.25`).
+Two-head scores are not a ridge along one line in their context plane, so
+these models are decompiled to the state level only, not to a closed form.
+
+### What the program says about the errors
+
+`2nd_argmax` is position-symmetric, so any dependence of the readout on
+position can only cost accuracy. Errors per 100,000 inputs, by the smaller of the two gaps around `r1`:
+
+| Seed 0 | gap < `0.01` (`4.0%` of inputs) | `0.01`–`0.03` (`7.6%`) | `0.03`–`0.1` (`22.6%`) | `0.1`–`0.3` (`39.6%`) | ≥ `0.3` (`26.1%`) | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| network | `1,107` | `487` | `197` | `17` | `16` | `1,823` |
+| state program, score with position | `1,036` | `492` | `189` | `18` | `12` | `1,747` |
+| state program, position averaged out of the score | `235` | `231` | `109` | `13` | `7` | `596` |
+
+Seeds 1 and 2 give `1,942` → `617` and `1,720` → `549`. About two thirds of
+each network's errors come from position terms in the readout score, and they
+sit at near-ties. When `r1` is within `0.01` of a neighbour, the two tokens'
+states are nearly identical, so a per-position bias decides between them: the
+network errs on `28%` of those inputs, the position-averaged program on `6%`.
+Away from ties the program and the network err alike and rarely.
+
+### What TGA contributes
+
+- *(Synthesis)* The decompile rests on three facts: layer 0 is
+  position-free, each head writes one or two numbers per token, and the readout
+  query is constant. Only the last ties to a TGA mechanism with a measurement
+  behind it. In EOT models the layer-0 output gate shuts the EOT token's write
+  ([Mechanistic reads](#mechanistic-reads-and-causal-ablations)), which leaves
+  the readout query input-independent (spread `≤ 0.0008` in
+  `2nd10_tga_d8_m8_eot`).
+- The output gate does not make the writes one-dimensional. With the layer-0
+  gate removed, the top direction still carries `≥ 99.4%` of each head's write
+  in every value bin of `2nd10_tga_d8_m8_eot`, and `≥ 99.7%` in
+  `2nd10_tga_d4_m8_s1`. In `2nd10_tga_d4_m8` it falls to `0.71` in one bin
+  (median `0.995`). *(Speculation)* A write is one number because the value
+  curve $V(x')$ is close to straight over the values a token's kernel weighs.
+- The repository has no standard-attention baseline, so whether ordinary
+  attention would decompile as readily is untested.

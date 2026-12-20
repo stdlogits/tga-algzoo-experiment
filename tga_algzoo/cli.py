@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .circuit import benchmark_estimator, format_trace, mechanistic_estimate, trace_circuit
 from .cycles import cycle_report, format_cycle_report
+from .decompile import decompile_report, format_decompile_report
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
@@ -102,6 +103,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cyc.add_argument("--device", default="cpu")
     p_cyc.add_argument("--json", action="store_true")
     p_cyc.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
+
+    p_dec = sub.add_parser(
+        "decompile",
+        help="Decompile a two-layer selection organism into a short program and verify each step.",
+    )
+    p_dec.add_argument("checkpoint", type=str)
+    p_dec.add_argument("--n-eval", type=int, default=200_000, help="Random inputs for agreement checks.")
+    p_dec.add_argument("--n-fit", type=int, default=100_000, help="Random inputs for the context basis.")
+    p_dec.add_argument("--fit-steps", type=int, default=3000, help="Adam steps for the closed-form fit.")
+    p_dec.add_argument("--no-units", action="store_true", help="Skip the per-unit reads.")
+    p_dec.add_argument("--seed", type=int, default=0)
+    p_dec.add_argument("--json", action="store_true")
+    p_dec.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_est = sub.add_parser(
         "estimate",
@@ -227,6 +241,27 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_trace(report))
+        return
+
+    if args.command == "decompile":
+        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
+        report = decompile_report(
+            model,
+            cfg,
+            n_eval=args.n_eval,
+            n_fit=args.n_fit,
+            seed=args.seed,
+            fit_steps=args.fit_steps,
+            units=not args.no_units,
+        )
+        report["checkpoint"] = args.checkpoint
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_decompile_report(report))
         return
 
     if args.command == "cycles":
