@@ -1,73 +1,79 @@
 # AGENTS.md
 
-Notes for coding agents and contributors. [README.md](README.md) is the overview
-and [docs/findings.md](docs/findings.md) records measured results.
+Context for agents working here. [README.md](README.md) has the commands.
 
 ## What this is
 
-A public sister experiment repository (`stdlogits/tga-algzoo-experiment`)
-studying small **Triply Gated Attention (TGA) + SwiGLU** model organisms on
-AlgZoo-style algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`,
-`argmedian`, `median`, `argoutlier`).
+`stdlogits/tga-algzoo-experiment` trains small **Triply Gated Attention (TGA) +
+SwiGLU** model organisms on ARC's AlgZoo tasks and reads them unit by unit. Its
+main product is a grid of parameter-matched TGA twins of ARC's 116 AlgZoo
+models (5 seeds each), published with every seed's unit circuit at
+`stdlogits/tga-algzoo` on Hugging Face. It is a sister to `pretrain-experiment`,
+whose architecture and optimizer it reuses at tiny scale. The repository is
+public, so a push publishes.
 
-## Contracts
+## Models
 
-Preserve:
+`tga_algzoo/models.py` has four paths, chosen by `ModelConfig.arch`:
 
-- **Single canonical mixer paths (`tga` default, `hybrid`, `gdn`, and `rnn` only):**
-  no `attn_mode` ablation knobs. `TGATransformer` (`--arch tga`, default) always runs
-  canonical TGA (`pretrain-experiment` condition `S`) — FP32 `SiLU` before
-  `HeadRMSNorm_q` on queries, FP32 `SiLU` before gain-free `RMSNorm` on keys,
-  linear `V`, and a post-attention sigmoid output gate `sigmoid(W_gate x)`
-  applied before `W_o`. There is no EOT token: every model reads out at its last input
-  token, as ARC's AlgZoo models do, so that token is both a value and the readout.
-  `HybridTransformer` (`--arch hybrid`) uses
-  `pretrain-experiment`'s plain Gated DeltaNet with negative eigenvalues
-  (`beta = 2 sigmoid(b(x))`, width-4 causal depthwise conv, per-head
-  L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
-  `0..L-2`, followed by canonical causal NoPE TGA on layer `L-1` (no positional
-  embeddings). `GDNTransformer` (`--arch gdn`) uses that same causal NoPE GDN on
-  every layer `0..L-1`. All linear projections are bias-free except GDN's
-  output-gate expansion and, in NoPE models, the value embedding: its bias is a
-  learned constant token vector, without which layer 0's `RMSNorm` would reduce
-  every continuous input `x * w` to `sign(x)`.
-- **Optimizer & schedule parity:** matches `pretrain-experiment` — `NorMuonH`
-  (Hyperball sphere on hidden 2D projections, free-norm control on output gates,
-  GDN scalar controls, and RNN recurrence, free-norm expansion on GDN's
-  output-gate expansion, Nesterov `0.95`, 5-step quintic Newton–Schulz,
-  longer-axis second moment `0.95`, 3-step spectral power iteration) +
-  constant-momentum `NAdam` (`0.95`/`0.95`, `20 × lr` on O(1) embeddings,
-  gains, and GDN conv/decay/bias parameters, `lr` on `0.02`-scale readout), zero
-  weight decay, and a WSD schedule with `1 − √u` cooldown to zero.
-- **Deterministic seeding:** model initialization is keyed by `--seed` and
-  online batches are keyed deterministically by `--data-seed` and step.
-- **Exact cache equivalence:** `model.forward_with_cache(x)` must return logits
-  matching `model(x)` while exposing pre- and post-nonlinearity `Q`/`K`,
-  attention weights, output gate, gated `OV` units, and SwiGLU `MLP` units.
-- **AlgZoo task fidelity:** task definitions in `tga_algzoo/tasks.py` match
-  ARC's `alignment-research-center/alg-zoo` (`tasks.py`) verbatim.
-- **Single current path:** keep one clean implementation; remove superseded
-  experiments or shims rather than accumulating legacy flags.
+- `tga` (default): canonical TGA (`pretrain-experiment` condition `S`). Queries
+  are SiLU then a per-head RMSNorm with gain, keys SiLU then gain-free RMSNorm,
+  values linear, and a sigmoid output gate multiplies the attention output
+  before `W_o`. Non-causal, with learned absolute positions. Because SiLU and
+  the norms are elementwise and the gate is per channel, every QK channel, OV
+  unit and SwiGLU unit sits in a privileged basis, which is what the analysis
+  relies on.
+- `hybrid`: `pretrain-experiment`'s Gated DeltaNet (negative eigenvalues) on
+  every layer but the last, then causal NoPE TGA.
+- `gdn`: that GDN on every layer. Both NoPE paths give the continuous value
+  embedding a learned bias; without a position vector, layer 0's RMSNorm would
+  otherwise see only `sign(x)`.
+- `rnn`: ARC's one-layer bias-free ReLU RNN, as a reference.
 
-## Boundaries
+Every model reads out at its last input token, as ARC's do; there is no
+separate readout token. `forward_with_cache` exposes Q/K before and after their
+nonlinearities, attention weights, gates, OV units and MLP units, and returns
+the same logits as `forward`.
 
-- **Public:** this repository is public on GitHub, so a push publishes. It went
-  public on 2026-12-19 because its optimizer stack is broadly downstream of the
-  nanogpt speedrun and not experimental optimizer work. New work that might
-  fail the capabilities test (training recipes, scaling fits, new speed work;
-  `pretrain-experiment`'s AGENTS.md has the rules) waits for a9's yes before it
-  lands here.
-- Compact summaries may be tracked under `data/summary/`; raw runs (`runs/`),
-  logs (`logs/`), and caches (`data/`) stay untracked.
-- README, docs, and comments name people only by credit handles, with no hosts,
-  machines, or local paths.
+`tga_algzoo/optim.py` mirrors `pretrain-experiment`'s stack: NorMuonH
+(Hyperball retraction on hidden matrices, free norm on gates and GDN/RNN
+controls) with constant-momentum NAdam on embeddings, gains and the readout, no
+weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
+keyed by `seed` and data by `data_seed` and step, so runs reproduce.
+`tga_algzoo/tasks.py` copies ARC's task definitions verbatim.
 
-## Runtime and verification
+## Analysis
 
-- Python 3.13 in the shared `~/.venv`: `uv pip install -e .` (no project-local
-  venvs).
-- Runs on CPU, MPS, and CUDA (`--device auto`).
-- Run `pytest` after edits to verify task exactness, paired initialization,
-  cache equivalence, TGA normalization/gating contracts, cleanliness metrics,
-  the `longest_cycle` graph reads, the unit-circuit forward, and the
-  train/eval/inspect smoke path.
+- `inspect.py`: per-unit reads in the spirit of `neuron-lens`: how
+  axis-aligned each unit family is (kurtosis against a random rotation), QK
+  dot-product concentration, gate sparsity, and top-activating inputs.
+- `unit_graph.py`: unit circuits for TGA models. A unit-level forward that can
+  mean-ablate any unit or patch any single read; greedy ablation finds the
+  units the answers need, and path patching scores the edges between them.
+  Each node also carries its profile by token group (rank, or the cycle a
+  node's walk reaches for `longest_cycle`) and by answer.
+- `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
+  `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
+  per cell, training, best-seed selection, circuits, the Hugging Face export
+  and card).
+
+## Data
+
+`runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
+reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
+selection, and every twin seed's circuit (`zoo_circuits/`). The grid trains in
+well under an hour on an M-series Mac with MPS and CPU workers together, and
+traces every circuit in a few minutes.
+
+## Working here
+
+Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
+models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
+equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
+forward and circuit search, and a train/eval/inspect smoke run, in seconds
+on CPU.
+
+Public text names people by their credit handles (a9lim, treetowntree) and
+leaves out hosts, machines and local paths. a9 keeps capabilities work
+(training recipes, scaling fits, new speed work) out of public repos;
+`pretrain-experiment`'s AGENTS.md describes where that line sits.

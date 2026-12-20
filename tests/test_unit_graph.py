@@ -53,3 +53,10 @@ def test_blocking_attention():
         A = unit_forward(model, x, block={0: m}).layers[0]["A"]
         assert A[:, :, torch.arange(T), torch.arange(T)].abs().max() == 0
         assert torch.allclose(A.sum(-1), torch.ones_like(A.sum(-1)), atol=1e-5)
+
+
+def test_cycle_reached():
+    from tga_algzoo.unit_graph import cycle_reached
+
+    x = torch.tensor([[1, 0, 2, 2], [1, 2, 3, 0]])  # a 2-cycle, a fixed point and a tail into it; a 4-cycle
+    assert cycle_reached(x).tolist() == [[1, 1, 0, 0], [3, 3, 3, 3]]

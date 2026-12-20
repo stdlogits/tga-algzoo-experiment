@@ -3,14 +3,13 @@
 Small **Triply Gated Attention (TGA) + SwiGLU** model organisms trained on
 [AlgZoo](https://github.com/alignment-research-center/alg-zoo)-style
 algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`, `argmedian`,
-`median`, `argoutlier`).
+`median`, `argoutlier`), and the tools to read their circuits unit by unit.
 
 This is a sister experiment to `pretrain-experiment` (condition `DS` / Sprout
 TGA) and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman
 ReLU RNNs and unprivileged linear-QK attention-only transformers, this repo
-asks how much of AlgZoo's opacity is an artifact of architecture and capacity
-starvation — and what remains hard even when every Q, K, OV, and MLP unit sits
-in a clean privileged basis.
+trains models whose every Q, K, OV and MLP unit sits in a privileged basis,
+so each one can be read on its own, as in `neuron-lens`.
 
 ## Organisms
 
@@ -50,10 +49,11 @@ pre-RMSNorm blocks:
 
 ## Quickstart
 
-Install editable into the shared Python 3.13 environment:
+Install editable into the shared Python 3.13 environment (the `figures` extra
+adds matplotlib for circuit diagrams):
 
 ```bash
-uv pip install -e .
+uv pip install -e ".[figures]"
 ```
 
 Train a small TGA + SwiGLU organism on `longest_cycle` (sequence length 5,
@@ -66,102 +66,58 @@ tga-algzoo train \
   --steps 10000 --run lc5_tga_d8
 ```
 
-Compare TGA vs. AlgZoo's 1-layer ReLU RNN on `2nd_argmax` (`L = 10`):
+Compare TGA with AlgZoo's 1-layer ReLU RNN on `2nd_argmax` (`L = 10`):
 
 ```bash
 tga-algzoo train --task 2nd_argmax --seq-len 10 --arch tga --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 --steps 10000 --run 2nd10_tga_d8
 tga-algzoo train --task 2nd_argmax --seq-len 10 --arch rnn --d-model 16 --steps 10000 --run 2nd10_rnn_h16
 ```
 
-Inspect unit cleanliness (kurtosis vs. random orthogonal rotation, positive-half
-drift, QK dot-product concentration, gate sparsity, top-activating inputs):
-
-```bash
-tga-algzoo inspect runs/lc5_tga_d8/checkpoint.pt --top-examples 5
-```
-
-Evaluate accuracy / MSE and weight-noise sensitivity:
+Evaluate accuracy / RMSE and weight-noise sensitivity:
 
 ```bash
 tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 ```
 
-Trace a trained TGA circuit in `neuron-lens` units (QK, OV, SwiGLU MLP neurons,
-plus `val_embed` vs. `pos_embed` subspace split) or deductively estimate
-accuracy/RMSE via symmetry reduction and order-statistic quadrature:
+Read every unit: cleanliness (kurtosis against a random orthogonal rotation,
+positive-half drift, QK dot-product concentration, gate sparsity) and each
+unit's top-activating inputs:
 
 ```bash
-tga-algzoo trace runs/2nd10_tga_d8/checkpoint.pt
-tga-algzoo estimate runs/2nd10_tga_d8/checkpoint.pt --compare-mc --noise-stds 0.0 0.005 0.01
+tga-algzoo inspect runs/lc5_tga_d8/checkpoint.pt --top-examples 5
 ```
 
-Read a `longest_cycle` organism as a graph algorithm: per-class accuracy,
-attention mass by graph relation (successor, predecessors, cycle nodes),
-layer-0 lookup codes, feature probes, errors by cycle structure and tail depth,
-and how the readout counts long-cycle nodes (readout attention by node height,
-count probes on the readout stream, and a patch that flips one node's "has a
-predecessor" signal). `--long-min` sets the cycle length the model's window
-cannot see:
+Trace a TGA model's unit circuit and draw it: the QK channels, OV units and MLP
+units that greedy mean ablation keeps, with causal edges between them from path
+patching, and in each node the unit's profile by token group and by answer:
 
 ```bash
-tga-algzoo cycles runs/lc5_tga_d8/checkpoint.pt --long-min 4
+tga-algzoo circuit runs/lc5_tga_d8/checkpoint.pt --out circuit.png --json circuit.json
 ```
 
-Decompile a two-layer organism into a short program, checking each step against
-the network's own answers. For pointer tasks (`argmax`, `2nd_argmax`,
-`argmedian`, `median`): layer 0 made position-free for every token but the
-readout (the last token keeps its own position), each token's state reduced to
-its value, position and one or two context numbers per layer-0 head, the readout
-rebuilt from those states, a pointer program under the readout's own query, and a
-ridge rule (a line, or a few units for several context numbers) and a nine-number
-closed form; `median` reads out a soft pointer, the mean value under the pointer
-head's softmax. It also reads how much of each QK, OV and MLP
-unit is a function of the token's value, its state, or the position the pointer
-selects. For `longest_cycle` (n ≤ 6, every input checked): layer-0 attention by
-graph relation, per-node context numbers named by graph features, and per-node
-states built from named features such as $f(f(i))$ and in-degree:
+## The AlgZoo twins
+
+`tga_algzoo/zoo.py` trains a parameter-matched TGA twin of each of ARC's 116
+AlgZoo models (same task and sequence length, the parameter count closest to
+ARC's model), from 5 seeds each, marks each cell's best seed on a fixed
+evaluation set, traces every seed's circuit, and writes the Hugging Face model
+folder:
 
 ```bash
-tga-algzoo decompile runs/2nd10_tga_d4_m8/checkpoint.pt
-```
-
-Draw a unit circuit: QK channels, OV units and MLP units kept by greedy mean
-ablation, with causal edges between them from path patching (needs the
-`figures` extra):
-
-```bash
-tga-algzoo circuit runs/2nd10_tga_d4_m8/checkpoint.pt --out circuit.png --json circuit.json
-```
-
-Redraw the findings figures into `docs/figures` (needs `uv pip install -e .[figures]`):
-
-```bash
-tga-algzoo figures
-```
-
-Train the parameter-matched twins of ARC's 116 AlgZoo models (5 seeds per twin) and
-mark each cell's best seed on a fixed evaluation set:
-
-```bash
-tga-algzoo zoo plan
+tga-algzoo zoo plan --out data/summary/zoo_plan.json
 tga-algzoo zoo train --workers 8 --threads 2
 tga-algzoo zoo select --out data/summary/zoo_select.json
-tga-algzoo zoo decompile --out data/summary/zoo_select.json
 tga-algzoo zoo circuits
-tga-algzoo zoo export --out data/summary/zoo_select.json
+tga-algzoo zoo export
 ```
 
-`zoo decompile` writes every seed's decompile to `data/summary/zoo/`, with its depth: the
-deepest step of the decompile ladder that stays faithful to the network. `zoo circuits` traces
-every seed's unit circuit into `data/summary/zoo_circuits/` (`--min-level` keeps the deeper ones). `zoo export` writes the
-Hugging Face model folder `export/tga-algzoo`: per cell, `cell.json` with the best seed and
-every seed's score and depth, and a `seed<k>/` folder per seed (weights, decompile, readable
-program, a standalone closed-form `program.py` where one exists, and the unit circuit as JSON
-and a diagram), plus the card and its figures.
-`load_twin(cell_folder)` loads the best seed, and `load_twin(cell_folder, seed=k)` any other.
-The published twins are at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo);
-`docs/findings.md` section 8 compares them with ARC's models and says where they decompile;
-section 9 reads the circuits of the ones that decompile furthest.
+`zoo circuits` writes every seed's circuit to `data/summary/zoo_circuits/`.
+`zoo export` writes `export/tga-algzoo`: per cell, `cell.json` with ARC's
+numbers, every seed's score and circuit size and the best seed, and a
+`seed<k>/` folder per seed (weights, config, and the circuit as JSON and a
+diagram), plus the card and its figure. `load_twin(cell_folder)` loads the best
+seed, and `load_twin(cell_folder, seed=k)` any other. The published twins are
+at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
 ## Layout
 
@@ -176,28 +132,24 @@ section 9 reads the circuits of the ones that decompile furthest.
   cooldown).
 - `tga_algzoo/train.py`: training loop, paired seeding, checkpointing, and
   evaluation.
-- `tga_algzoo/inspect.py`: unit cleanliness diagnostics (kurtosis vs. orthogonal
-  rotation, `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top
-  activating inputs, and matched Q↔K channel reads).
-- `tga_algzoo/circuit.py`: `neuron-lens`-style QK/OV/MLP circuit tracing,
-  subspace factorization, and deductive mechanistic accuracy/RMSE estimation.
-- `tga_algzoo/cycles.py`: graph-structured reads of `longest_cycle` organisms
-  (pointer lookups, attention by relation, probes, error structure, counting
-  reads and the predecessor patch).
-- `tga_algzoo/decompile.py`: verified decompilation of pointer organisms
-  (position-free layer 0, per-token context numbers, readout from the reduced
-  states, ridge rule, closed form, soft pointer for `median`) and per-unit reads
-  by variable.
-- `tga_algzoo/decompile_graph.py`: decompilation of `longest_cycle` organisms
-  over every input (attention by graph relation, context numbers named by graph
-  features, symbolic per-node states).
-- `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the closest
-  TGA config per cell, training, best-seed selection, decompile depth, and the
+- `tga_algzoo/inspect.py`: per-unit reads (kurtosis vs. orthogonal rotation,
+  `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top-activating
+  inputs, and matched Q↔K channel reads).
+- `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with
+  ablation and path patching, greedy circuit search, causal edges, node
+  profiles, readout reads).
+- `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
+  closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
-- `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with ablation
-  and path patching, greedy circuit search, causal edges, node profiles).
-- `tga_algzoo/figures.py`: the findings figures and circuit diagrams.
-- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `trace`,
-  `estimate`, `cycles`, `decompile`, `circuit`, `zoo`, `figures`).
-- `docs/findings.md`: measured runs and mechanistic reads.
+- `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
+- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
+  `circuit`, `zoo`).
+- `data/summary/`: ARC's reference numbers, the twin plan and selection, and
+  every twin seed's circuit.
 - `tests/`: portable contract tests.
+
+## Credits
+
+Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
+circuit tracer and twins by a9lim and treetowntree (Standard Logits), with
+Claude.

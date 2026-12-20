@@ -275,15 +275,27 @@ def unit_profiles(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor, tok_
     return prof
 
 
+def cycle_reached(x: torch.Tensor) -> torch.Tensor:
+    """[N, n] length of the cycle that node i's walk i -> x_i -> ... ends on, minus 1 (0 .. n-1)."""
+    N, n = x.shape
+    p = torch.arange(n).expand(N, n)
+    for _ in range(n):  # after n steps every walk is on its cycle
+        p = x.gather(1, p)
+    length, q = torch.zeros_like(p), x.gather(1, p)
+    for _ in range(n - 1):
+        moving = q != p
+        length, q = length + moving.long(), torch.where(moving, x.gather(1, q), q)
+    return length
+
+
 @torch.no_grad()
 def node_groups(model: TGATransformer, cfg: ModelConfig, x: torch.Tensor):
-    """Token groups and answer groups for the node plots: rank (rank tasks) or local cycle class
-    (longest_cycle) at the value tokens; the network's answer (or its decile, for median)."""
-    from .decompile_graph import cycle_class, graph_features
-
+    """Token groups and answer groups for the node plots: rank (rank tasks) or the length of the
+    cycle a node's walk reaches (longest_cycle) at the value tokens; the network's answer (or its
+    decile, for median)."""
     y = model(x)
     if cfg.task == "longest_cycle":
-        tok, n_tok, tok_label = cycle_class(graph_features(x)), 4, "local cycle class 0–3"
+        tok, n_tok, tok_label = cycle_reached(x), cfg.seq_len, "cycle reached (length − 1)"
     else:
         tok, n_tok, tok_label = x.argsort(-1, descending=True).argsort(-1), cfg.seq_len, "rank (largest first)"
     if cfg.task_type == "scalar":
