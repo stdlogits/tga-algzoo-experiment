@@ -81,14 +81,21 @@ class Cell:
     def config(self) -> ModelConfig:
         return twin_config(self.task, self.hidden, self.seq_len)
 
-    def run(self, seed: int) -> str:
-        """Run name, keyed by the twin's config: cells that share a config share its runs."""
+    def run(self, seed: int, steps: int | None = None) -> str:
+        """Run name, keyed by the twin's config: cells that share a config share its runs. A training
+        length other than the grid's adds `_t<steps>`."""
         c = self.config
-        return f"zoo_{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}_s{seed}"
+        t = "" if steps in (None, ZOO_TRAIN["steps"]) else f"_t{steps}"
+        return f"zoo_{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}_s{seed}"
 
 
-def cells(tasks=None) -> list[Cell]:
-    return [Cell(t, h, n) for t, f in FAMILIES.items() if tasks is None or t in tasks for h in f["hidden"] for n in f["seq"]]
+def cells(tasks=None, names=None) -> list[Cell]:
+    return [c for c in (Cell(t, h, n) for t, f in FAMILIES.items() if tasks is None or t in tasks for h in f["hidden"] for n in f["seq"])
+            if names is None or c.name in names]
+
+
+def summary_dir_for(steps: int | None) -> str:
+    return ZOO_SUMMARY if steps in (None, ZOO_TRAIN["steps"]) else f"{ZOO_SUMMARY}_t{steps}"
 
 
 def plan(tasks=None) -> list[dict]:
@@ -101,27 +108,27 @@ def plan(tasks=None) -> list[dict]:
     return rows
 
 
-def train_one(job: tuple[str, int, int, int, str, str, int]) -> str:
+def train_one(job: tuple[str, int, int, int, str, str, int, int]) -> str:
     """Train one (cell config, seed); skipped if its checkpoint exists. Returns the run directory."""
-    task, h, n, seed, runs_dir, device, threads = job
+    task, h, n, seed, runs_dir, device, threads, steps = job
     torch.set_num_threads(threads)
     c = Cell(task, h, n)
-    run_dir = Path(runs_dir) / c.run(seed)
+    run_dir = Path(runs_dir) / c.run(seed, steps)
     if (run_dir / "checkpoint.pt").exists():
         return str(run_dir)
-    tc = TrainConfig(**ZOO_TRAIN, seed=seed, data_seed=seed, device=device)
+    tc = TrainConfig(**{**ZOO_TRAIN, "steps": steps}, eval_every=max(500, steps // 32), seed=seed, data_seed=seed, device=device)
     train(c.config, tc, run_dir, verbose=False)
     return str(run_dir)
 
 
-def train_grid(tasks=None, *, seeds: int = SEEDS, workers: int = 8, threads: int = 2,
-               runs_dir: str = "runs", device: str = "cpu") -> None:
+def train_grid(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, workers: int = 8,
+               threads: int = 2, runs_dir: str = "runs", device: str = "cpu") -> None:
     jobs, seen = [], set()
-    for c in cells(tasks):
+    for c in cells(tasks, names):
         for s in range(seeds):
-            if c.run(s) not in seen:
-                seen.add(c.run(s))
-                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, device, threads))
+            if c.run(s, steps) not in seen:
+                seen.add(c.run(s, steps))
+                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, device, threads, steps))
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2])))  # big ones first
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
@@ -130,13 +137,14 @@ def train_grid(tasks=None, *, seeds: int = SEEDS, workers: int = 8, threads: int
 
 
 @torch.no_grad()
-def select_best(tasks=None, *, seeds: int = SEEDS, runs_dir: str = "runs", n_eval: int = 200_000) -> list[dict]:
+def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, runs_dir: str = "runs",
+                n_eval: int = 200_000) -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
     rows = []
-    for c in cells(tasks):
+    for c in cells(tasks, names):
         evals = []
         for s in range(seeds):
-            ck = Path(runs_dir) / c.run(s) / "checkpoint.pt"
+            ck = Path(runs_dir) / c.run(s, steps) / "checkpoint.pt"
             if not ck.exists():
                 continue
             model, cfg, _ = load_checkpoint(str(ck), device="cpu")
@@ -148,7 +156,7 @@ def select_best(tasks=None, *, seeds: int = SEEDS, runs_dir: str = "runs", n_eva
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)
         rows.append({"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
-                     "best_seed": best[0], "run": c.run(best[0]),
+                     "best_seed": best[0], "run": c.run(best[0], steps), "steps": steps,
                      "metric": "rmse" if scalar else "accuracy",
                      "by_seed": {s: (e["rmse"] if scalar else e["accuracy"]) for s, e in evals}})
     return rows
@@ -223,13 +231,15 @@ def decompile_one(job: tuple[str, str, int, str]) -> str:
 
 
 def decompile_grid(select_path: str = "data/summary/zoo_select.json", *, workers: int = 8, threads: int = 2,
-                   runs_dir: str = "runs", summary_dir: str = ZOO_SUMMARY) -> None:
-    runs = sorted({Cell(r["task"], r["hidden"], r["seq_len"]).run(int(s))
-                   for r in json.loads(Path(select_path).read_text()) for s in r["by_seed"]})
+                   runs_dir: str = "runs") -> None:
+    """Decompile every seed of every selected cell into the summary folder for its training length."""
+    sel = json.loads(Path(select_path).read_text())
+    jobs = sorted({(Cell(r["task"], r["hidden"], r["seq_len"]).run(int(s), r.get("steps")), runs_dir, threads, summary_dir_for(r.get("steps")))
+                   for r in sel for s in r["by_seed"]})
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
-        for i, r in enumerate(pool.imap_unordered(decompile_one, [(run, runs_dir, threads, summary_dir) for run in runs]), 1):
-            print(f"[{i}/{len(runs)}] {r}", flush=True)
+        for i, r in enumerate(pool.imap_unordered(decompile_one, jobs), 1):
+            print(f"[{i}/{len(jobs)}] {r}", flush=True)
 
 
 # ---------------------------------------------------------------- export for the Hugging Face model repo

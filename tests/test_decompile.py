@@ -158,6 +158,7 @@ def test_zoo_plan_matches_arc_grid():
     cfg = twin_config("2nd_argmax", 16, 10)
     assert cfg.eot_token and cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
     assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest TGA share it
+    assert Cell("median", 2, 5).run(0, 524_288) == Cell("median", 2, 5).run(0).replace("_s0", "_t524288_s0")
 
 
 def test_exported_program_matches_closed_form():
