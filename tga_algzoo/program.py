@@ -24,6 +24,8 @@ Returns:
 - `Decide(counts, tree)`: a decision tree over how many tokens have each flag in `counts` (0/1
   sequences), for answers read from a bag of token states. `tree` is {"return": a} or
   {"if": [name, t], "then": tree, "else": tree}, testing `sum(name) >= t`.
+- `Value(of)`: `of` at the last token, for answers that are a value rather than a position.
+- `Seq(of)`: `of` at every token, for tasks answered at every token (sorting, histograms).
 
 Every statement carries an optional `note`: which layer and units carry it, printed as a comment.
 """
@@ -94,8 +96,20 @@ class Decide:
     note: str = ""
 
 
+@dataclass
+class Value:
+    of: str
+    note: str = ""
+
+
+@dataclass
+class Seq:
+    of: str
+    note: str = ""
+
+
 Stmt = Count | Reduce | Gather | Let
-Ret = Point | Average | Sum | Decide
+Ret = Point | Average | Sum | Decide | Value | Seq
 
 
 def _tree_eval(tree: dict, c: dict[str, torch.Tensor], mask: torch.Tensor, out: torch.Tensor) -> None:
@@ -118,6 +132,11 @@ def _tree_lines(tree: dict, depth: int) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------- batched evaluation
+def _num(node):
+    """Truth values are the integers 0 and 1, as in Python."""
+    return ast.Call(ast.Name("_num", ast.Load()), [node], [])
+
+
 class _Vectorize(ast.NodeTransformer):
     """Rewrite a Python expression over sequences into one over batched tensors."""
 
@@ -140,7 +159,7 @@ class _Vectorize(ast.NodeTransformer):
         out = parts[0]
         for p in parts[1:]:
             out = ast.BinOp(out, ast.BitAnd(), p)
-        return out
+        return _num(out)
 
     def visit_BoolOp(self, node):
         self.generic_visit(node)
@@ -148,12 +167,12 @@ class _Vectorize(ast.NodeTransformer):
         out = ast.Call(ast.Name("_bool", ast.Load()), [node.values[0]], [])
         for v in node.values[1:]:
             out = ast.BinOp(out, op, ast.Call(ast.Name("_bool", ast.Load()), [v], []))
-        return out
+        return _num(out)
 
     def visit_UnaryOp(self, node):
         self.generic_visit(node)
         if isinstance(node.op, ast.Not):
-            return ast.UnaryOp(ast.Invert(), ast.Call(ast.Name("_bool", ast.Load()), [node.operand], []))
+            return _num(ast.UnaryOp(ast.Invert(), ast.Call(ast.Name("_bool", ast.Load()), [node.operand], [])))
         return node
 
     def visit_IfExp(self, node):
@@ -242,6 +261,7 @@ class _Env:
             _max=lambda a, b: torch.maximum(_t(a, X), _t(b, X)),
             _abs=lambda a: _t(a, X).abs(),
             _int=lambda a: _t(a, X).long(),
+            _num=lambda a: _t(a, X).long() if _t(a, X).dtype == torch.bool else _t(a, X),
         )
         return ns
 
@@ -270,7 +290,7 @@ class Program:
 
     @classmethod
     def from_dict(cls, d: dict) -> Program:
-        kinds = {k.__name__: k for k in (Count, Reduce, Gather, Let, Point, Average, Sum, Decide)}
+        kinds = {k.__name__: k for k in (Count, Reduce, Gather, Let, Point, Average, Sum, Decide, Value, Seq)}
 
         def one(e):
             e = dict(e)
@@ -334,6 +354,10 @@ class Program:
             out = torch.zeros(env.B, dtype=torch.long, device=x.device)
             _tree_eval(r.tree, c, torch.ones(env.B, dtype=torch.bool, device=x.device), out)
             return out
+        if isinstance(r, (Value, Seq)):
+            v = env.eval(r.of, "j")
+            v = v.long() if v.dtype == torch.bool else v
+            return v[:, -1] if isinstance(r, Value) else v
         raise TypeError(r)
 
     # --------------------------------------------------------------------------------- printing
@@ -394,6 +418,10 @@ class Program:
         elif isinstance(r, Decide):
             L += [f"    n_{name} = sum({name})" for name in r.counts]
             L += _tree_lines(r.tree, 1)
+        elif isinstance(r, Value):
+            L += ["    j = n - 1", f"    return {r.of}"]
+        elif isinstance(r, Seq):
+            L += [f"    return [{r.of} for j in range(n)]"]
         return "\n".join(L) + "\n"
 
     def as_function(self):
@@ -424,5 +452,8 @@ def check_source(prog: Program, x: torch.Tensor, n_check: int = 200) -> float:
     agree = 0
     for row, b in zip(xs.tolist(), batched.tolist()):
         out = fn(row)
-        agree += (abs(out - b) < 1e-4) if isinstance(b, float) else (out == b)
+        if isinstance(b, list):
+            agree += all((abs(o - v) < 1e-4) if isinstance(v, float) else (o == v) for o, v in zip(out, b))
+        else:
+            agree += (abs(out - b) < 1e-4) if isinstance(b, float) else (out == b)
     return agree / len(xs)

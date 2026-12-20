@@ -58,10 +58,20 @@ def resolve_device(device: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def _flat(out: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Answers at every token count as separate examples: [B, T, C] -> [B T, C]."""
+    if targets.dim() == 2 and out.dim() == 3:
+        return out.reshape(-1, out.shape[-1]), targets.reshape(-1)
+    if targets.dim() == 2 and out.dim() == 2 and out.shape == targets.shape:
+        return out.reshape(-1, 1), targets.reshape(-1)
+    return out, targets
+
+
 def compute_loss(
     out: torch.Tensor, targets: torch.Tensor, task_type: str
 ) -> torch.Tensor:
     """Compute scalar loss tensor without forcing a device-to-host sync."""
+    out, targets = _flat(out, targets)
     if task_type == "dist":
         return F.cross_entropy(out, targets)
     return F.mse_loss(out.squeeze(-1), targets.float())
@@ -70,6 +80,7 @@ def compute_loss(
 def compute_loss_and_metric(
     out: torch.Tensor, targets: torch.Tensor, task_type: str
 ) -> tuple[torch.Tensor, float]:
+    out, targets = _flat(out, targets)
     if task_type == "dist":
         loss = F.cross_entropy(out, targets)
         acc = (out.argmax(dim=-1) == targets).float().mean().item()
@@ -111,13 +122,13 @@ def evaluate(
                 max_total=exact_eval_max,
                 device="cpu",
             )
-        total = x_all.shape[0]
+        total = y_all.numel()
         total_loss_t = torch.zeros((), dtype=torch.float32, device=dev)
         total_correct_t = torch.zeros((), dtype=torch.long, device=dev)
-        for start in range(0, total, batch_size):
+        for start in range(0, x_all.shape[0], batch_size):
             xb = x_all[start : start + batch_size].to(dev)
             yb = y_all[start : start + batch_size].to(dev)
-            out = model(xb)
+            out, yb = _flat(model(xb), yb)
             if spec.task_type == "dist":
                 total_loss_t += F.cross_entropy(out, yb, reduction="sum")
                 total_correct_t += (out.argmax(dim=-1) == yb).sum()
@@ -146,13 +157,13 @@ def evaluate(
             device=dev,
             input_range=cfg.input_range,
         )
-        out = model(xb)
+        out, yb = _flat(model(xb), yb)
         if spec.task_type == "dist":
             total_loss_t += F.cross_entropy(out, yb, reduction="sum")
             total_correct_t += (out.argmax(dim=-1) == yb).sum()
         else:
             total_loss_t += F.mse_loss(out.squeeze(-1), yb.float(), reduction="sum")
-        total += cur
+        total += yb.shape[0]
 
     mean_loss = total_loss_t.item() / total
     result = {"loss": mean_loss, "exact": False, "n_eval": total}
