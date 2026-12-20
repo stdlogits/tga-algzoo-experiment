@@ -1,0 +1,183 @@
+{
+  "task": "longest_cycle",
+  "seq_len": 6,
+  "n_inputs": 46656,
+  "network_acc": 0.5657578706741333,
+  "class_acc": {
+    "1": 0.8892128467559814,
+    "2": 0.6725991368293762,
+    "3": 0.0,
+    "4": 0.0,
+    "5": 0.0,
+    "6": 0.0
+  },
+  "l0_heads": [
+    {
+      "head": 0,
+      "mass_by_relation": {
+        "successor": 0.23241323232650757,
+        "predecessor": 0.24742412567138672,
+        "sibling": 0.10212907195091248,
+        "self": 0.08282382786273956,
+        "second successor": 0.16821692883968353,
+        "eot": 0.16738976538181305
+      },
+      "relation_fit_r2": 0.053634827305268806,
+      "relation_weights": {
+        "successor": 6.838698863983154,
+        "predecessor": 3.8585691452026367,
+        "sibling": -4.46322774887085,
+        "self": -13.386029243469238,
+        "second successor": 0.561316728591919
+      },
+      "context_share_min": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "context_share_median": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  ],
+  "context_agree": [
+    0.9472308158874512,
+    1.0,
+    1.0
+  ],
+  "context_names": [
+    {
+      "head": 0,
+      "number": 0,
+      "r2_within_type": {
+        "f2": 0.06025213003158569,
+        "indeg": 0.06949985027313232,
+        "preds": 0.13543462753295898,
+        "f2+indeg": 0.14252370595932007,
+        "on_cycle": 0.009715080261230469,
+        "cycle_len": 0.018951117992401123
+      }
+    },
+    {
+      "head": 0,
+      "number": 1,
+      "r2_within_type": {
+        "f2": 0.028982043266296387,
+        "indeg": 0.06774210929870605,
+        "preds": 0.13838350772857666,
+        "f2+indeg": 0.11780542135238647,
+        "on_cycle": 0.010343611240386963,
+        "cycle_len": 0.01596856117248535
+      }
+    }
+  ],
+  "feature_states": [
+    {
+      "features": [
+        "i",
+        "f"
+      ],
+      "classes": 36,
+      "agree": 0.9466091990470886,
+      "acc": 0.5418810248374939
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2"
+      ],
+      "classes": 186,
+      "agree": 0.9642060995101929,
+      "acc": 0.5629929900169373
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "indeg"
+      ],
+      "classes": 216,
+      "agree": 0.958311915397644,
+      "acc": 0.5441743731498718
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2",
+        "indeg"
+      ],
+      "classes": 936,
+      "agree": 0.9798096418380737,
+      "acc": 0.5656293034553528
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "preds"
+      ],
+      "classes": 1152,
+      "agree": 0.9803884029388428,
+      "acc": 0.5646647810935974
+    },
+    {
+      "features": [
+        "i",
+        "f",
+        "f2",
+        "preds"
+      ],
+      "classes": 3072,
+      "agree": 0.9807527661323547,
+      "acc": 0.5656293034553528
+    }
+  ],
+  "readout": {
+    "rebuilt_agree": 1.0,
+    "attention_entropy": [
+      0.8915719389915466
+    ],
+    "uniform_attention_agree_by_head": [
+      0.6182270050048828
+    ],
+    "uniform_attention_agree": 0.6182270050048828,
+    "cycle_class_bag": {
+      "agree": 0.5590063333511353,
+      "agree_short": 0.5300716161727905,
+      "agree_long": 0.849668562412262
+    },
+    "long_share": 0.09053497761487961,
+    "local_rule": {
+      "acc": 0.9557613134384155,
+      "agree": 0.5812971591949463
+    },
+    "pair_program": {
+      "acc": 1.0,
+      "agree": 0.5657578706741333,
+      "agree_long": 0.0
+    },
+    "readout_mlp_stand_in": {
+      "linear": {
+        "agree_short": 0.8768463730812073,
+        "agree_long": 0.9178743958473206
+      },
+      "quadratic": {
+        "agree_short": 0.867155909538269,
+        "agree_long": 0.9149758219718933
+      },
+      "named": {
+        "agree_short": 0.8584532737731934,
+        "agree_long": 0.9091787338256836
+      }
+    },
+    "eot_state_mean_agree": 1.0
+  },
+  "level": 3,
+  "depth": "one-hop state (i, f(i), f(f(i)), predecessors)",
+  "fidelity": 0.9807527661323547,
+  "run": "zoo_longest_cycle_n6_d2_h1_m2_t524288_s4"
+}

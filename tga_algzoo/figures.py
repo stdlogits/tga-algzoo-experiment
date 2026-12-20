@@ -367,7 +367,52 @@ def fig_circuits(out: Path) -> None:
         draw_circuit(g, out / f"circuit_{run}.png", circuit_title(run, g))
 
 
-FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles, "cycles_readout": fig_cycles_readout, "circuits": fig_circuits}
+def fig_long(out: Path) -> None:
+    """zoo_long.png: the smallest trailing twins trained to the grid's 20.5M sequences and to ARC's 2^30, beside ARC."""
+    plt = _plt()
+    path = sorted(Path("data/summary").glob("zoo_compare_t*.json"))[-1]
+    rows = json.loads(path.read_text())
+    cols = 4
+    fig, axes = plt.subplots(2, cols, figsize=(13, 6.2), constrained_layout=True)
+    axes = axes.ravel()
+    for ax, r in zip(axes, rows):
+        acc = r["metric"] == "accuracy"
+        f = (lambda v: 100 * v) if acc else (lambda v: v)
+        (short_L, short), (long_L, long) = sorted(r["by_length"].items(), key=lambda kv: int(kv[0]))
+        for color, run in ((CAT[1], short), (CAT[0], long)):
+            for sd in run["seeds"].values():
+                c = np.array(sd["curve"])[1:]  # drop the step-1 eval: chance level, and the long runs' next eval is 34M sequences on
+                ax.plot(c[:, 0], f(c[:, 1]), color=color, lw=0.9, alpha=0.55)
+                ax.plot(c[-1, 0], f(sd["metric_value"]), "o", ms=4.5, color=color, mec="white", mew=1)
+        if r["arc_metric"] is not None:
+            ax.axhline(f(r["arc_metric"]), color=INK2, lw=1.2, ls=(0, (4, 3)))
+            ax.annotate(f"ARC {f(r['arc_metric']):.1f}" if acc else f"ARC {r['arc_metric']:.3f}", (0.0, f(r["arc_metric"])),
+                        xycoords=("axes fraction", "data"), xytext=(3, 3), textcoords="offset points", ha="left", fontsize=8, color=INK2)
+        ax.set_xscale("log")
+        if not acc:
+            ax.set_yscale("log")
+        ax.grid(True, color=GRID, lw=0.6)
+        ax.set_title(f"{r['task']}  h{r['hidden']} n{r['seq_len']}\n{r['params']} params; ARC's model {r['arc_params']}", fontsize=9, loc="left")
+        ax.set_xlabel("sequences seen")
+        ax.set_ylabel("accuracy, %" if acc else "RMSE")
+    for ax in axes[len(rows):]:
+        ax.axis("off")
+    from matplotlib.lines import Line2D
+
+    hand = [Line2D([], [], color=CAT[1], lw=1.2, marker="o", ms=4.5, label="grid: 10,000 steps, 20.5M sequences"),
+            Line2D([], [], color=CAT[0], lw=1.2, marker="o", ms=4.5, label="long: 524,288 steps, 2^30 sequences (ARC's count)"),
+            Line2D([], [], color=INK2, lw=1.2, ls=(0, (4, 3)), label="ARC's model")]
+    axes[-1].legend(handles=hand, loc="center left", fontsize=9,
+                    title="one line per seed, evals every 1M (grid) or 34M (long) sequences;\ndot: final score on 200,000 inputs",
+                    title_fontsize=8.5)
+    fig.suptitle("The smallest trailing AlgZoo twins, trained 52x longer (curves: evals on 16,384 inputs during training; "
+                 "the learning rate is constant until the last quarter, then cools to zero)", x=0.01, ha="left", fontsize=10, color=INK)
+    fig.savefig(out / "zoo_long.png")
+    plt.close(fig)
+
+
+FIGURES = {"ladder": fig_ladder, "d4": fig_d4, "median": fig_median, "cycles": fig_cycles, "cycles_readout": fig_cycles_readout,
+           "circuits": fig_circuits, "long": fig_long}
 
 
 def draw(names=None, out: str = "docs/figures") -> list[str]:

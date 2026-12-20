@@ -162,6 +162,36 @@ def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seed
     return rows
 
 
+def _curve(run_dir: Path, metric: str, batch: int) -> list[list[float]]:
+    """[[sequences seen, eval metric], ...] from a run's metrics log (evals on 16,384 fresh inputs)."""
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines() if line.strip()]
+    return [[r["step"] * batch, r[f"eval_{metric}"]] for r in rows if f"eval_{metric}" in r]
+
+
+def compare_lengths(names, steps: int, *, runs_dir: str = "runs", seeds: int = SEEDS) -> list[dict]:
+    """The grid's runs beside longer ones of the same cells: every seed's final score (200,000 inputs),
+    decompile depth and training curve, with ARC's number."""
+    arc = json.loads(Path("data/summary/arc_zoo_reference.json").read_text())["cells"]
+    lengths = (ZOO_TRAIN["steps"], steps)
+    sel = {L: {r["cell"]: r for r in select_best(names=names, steps=L, seeds=seeds, runs_dir=runs_dir)} for L in lengths}
+    rows = []
+    for c in cells(names=names):
+        row = {"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len, "params": tga_params(c.config),
+               "arc_params": arc_params(c.task, c.hidden, c.seq_len), "arc_metric": arc.get(c.name),
+               "metric": sel[lengths[0]][c.name]["metric"], "by_length": {}}
+        for L in lengths:
+            seeds_ = {}
+            for s, v in sel[L][c.name]["by_seed"].items():
+                run = c.run(int(s), L)
+                summ = Path(summary_dir_for(L)) / f"{run}.json"
+                d = depth_of(json.loads(summ.read_text())) if summ.exists() else None
+                seeds_[s] = {"metric_value": v, "level": d and d["level"], "depth": d and d["depth"],
+                             "curve": _curve(Path(runs_dir) / run, row["metric"], ZOO_TRAIN["batch_size"])}
+            row["by_length"][str(L)] = {"sequences": L * ZOO_TRAIN["batch_size"], "best_seed": sel[L][c.name]["best_seed"], "seeds": seeds_}
+        rows.append(row)
+    return rows
+
+
 # ---------------------------------------------------------------- decompile depth
 DEPTHS = ("network only", "position-free layer 0", "token states", "pointer or one-hop state", "ridge", "closed form")
 AGREE_MIN = 0.97  # a step counts if it agrees with the network on at least this share of inputs (pointer tasks, longest_cycle)

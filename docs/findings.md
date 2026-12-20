@@ -1222,9 +1222,9 @@ charts show.
   On `median`, ARC's RNNs are exact to the precision shown from hidden size 8
   up at $n \le 5$, and the twins are not (RMSE `0.002`–`0.008`).
   *(Speculation)* Two dimensions may leave too little room to compare all $n$ values, while an RNN can carry a
-  running comparison across the sequence. Training length is the other
-  suspect: the twins see `20.5M` sequences against ARC's $2^{30}$. Whether
-  more steps close the gap is untested.
+  running comparison across the sequence. Training length is not the cause:
+  52× longer runs, to ARC's $2^{30}$ sequences, leave the gap in place (next
+  subsection).
 - **Decompilation follows accuracy.** No `2nd_argmax` seed below `95%`
   accuracy passes any step (0 of 70). Of the 70 seeds above it, 54 reach
   depth 4 or 5. In `argmedian`, 3 of 50 seeds below `95%` pass even
@@ -1260,3 +1260,71 @@ charts show.
 comes from accuracy and from the readout's shape. A twin that solves its task
 with one pointer and one context number decompiles to a formula. One whose
 query moves, or that solves a tiny task some other way, stops early.
+
+### Training to ARC's sequence count
+
+The grid trains each twin on `20.5M` sequences, and ARC trained its models on
+$2^{30}$ (`1.07B`). To test whether that difference explains where the twins
+trail, the seven smallest matched cells where they trail were trained again
+for `524,288` steps × `2,048` sequences, which is ARC's count. Each run used
+the same recipe scaled to the new length, all five seeds, one learning rate.
+One cell (`2nd_argmax` h6 n4) trained on Apple's MPS backend and the rest on
+CPU, with each cell's seeds kept on one device.
+
+![The smallest trailing twins at the grid's length (orange) and ARC's
+(blue), every seed, beside ARC's model](figures/zoo_long.png)
+
+| Cell | Params, twin / ARC | ARC | Grid seeds (best) | Long seeds (best) |
+|---|---:|---:|---:|---:|
+| `2nd_argmax` h6 n4 | 72 / 66 | `86.5%` | `43.2`–`55.8%` | `47.0`–`58.1%` |
+| `2nd_argmax` h8 n4 | 100 / 104 | `98.7%` | `46.5`–`50.0%` | `45.0`–`49.9%` |
+| `2nd_argmax` h8 n5 | 104 / 112 | `88.2%` | `35.6`–`48.6%` | `31.1`–`45.2%` |
+| `2nd_argmax` h8 n6 | 132 / 120 | `78.9%` | `33.3`–`43.6%` | `31.9`–`49.0%` |
+| `argmedian` h8 n5 | 104 / 112 | `69.9%` | `38.1`–`49.6%` | `32.8`–`37.8%` |
+| `median` h8 n5 (RMSE) | 68 / 80 | `0.039` | `0.069`–`0.133` | `0.042`–`0.123` |
+| `longest_cycle` h3 n6 | 118 / 126 | `63.1%` | `54.7`–`55.4%` | `54.3`–`57.1%` |
+
+- **The gap stays.** The best seed moves between `−12` and `+5` points, and
+  ARC's lead was `8`–`49` points. In `median`, one seed of five ends at
+  `0.042` against ARC's `0.039`, and the other four end at `0.085`–`0.123`.
+  That reads as one lucky seed, since the spread across seeds is wider than
+  the shift between the two lengths. Every `argmedian` seed ends lower than
+  its grid run. The long run's warmup alone (`2%` of steps, `21M`
+  sequences) is longer than the whole grid run, so a seed follows a
+  different path at each length.
+- **The plateau arrives early.** At the long runs' first eval (`34M`
+  sequences, still at the peak learning rate), each seed already sits in
+  the band it keeps. It wanders inside that band for about `800M`
+  sequences. The cooldown in the last quarter then adds up to `9` points, as
+  it does in the grid runs.
+- **Decompile depth does not change.** Every `2nd_argmax` and `argmedian`
+  seed stays at depth 0 at both lengths. In `median`, only the lucky seed
+  reaches token states (two grid seeds did). `longest_cycle` stays at depth
+  2–3.
+- **The plateau is often a positional rule.** Seed 1 of `2nd_argmax` h8 n4
+  scores `50.0%` after the long run. Over the 12 placements of the largest
+  and second-largest value, it is right on six every time and wrong on the
+  other six every time. It answers position 0 on `0.3%` of inputs.
+
+  | max at ↓, second at → | 0 | 1 | 2 | 3 |
+  |---|---:|---:|---:|---:|
+  | 0 | | `100` | `0` | `100` |
+  | 1 | `0` | | `0` | `100` |
+  | 2 | `0` | `100` | | `100` |
+  | 3 | `1` | `1` | `98` | |
+
+  The same split, six always right and six never, appears in three of the
+  five long h8 n4 seeds and in one of the five grid seeds. At n5 and n6, 19
+  of 20 seeds have placements they never get right (`4`–`20` of `20` or
+  `30`). Longer training made the h8 n4 rules sharper, and none of them
+  escaped.
+
+*(Synthesis)* At `70`–`130` parameters, the twins' shortfall against ARC
+comes from where training lands, not from how long it runs. The $d = 2$
+twins settle within about `10M` sequences, often on a rule keyed to
+positions. A billion sequences at one learning rate then sharpen that rule
+rather than replace it. *(Speculation)* Two dimensions may hold a comparison
+of a fixed pair of positions but not a running maximum. That would make the
+position-keyed rule the best this shape can find. A matched-size sweep over
+shapes ($d = 3$ without an MLP, for instance) or over learning rates would
+separate capacity from landscape. Neither has been run.

@@ -119,7 +119,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
-    p_zoo.add_argument("action", choices=["plan", "train", "select", "decompile", "export"])
+    p_zoo.add_argument("action", choices=["plan", "train", "select", "decompile", "export", "compare"])
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
     p_zoo.add_argument("--steps", type=int, default=None, help="Training length (train, select); default the grid's.")
@@ -294,6 +294,15 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "train":
             zoo.train_grid(args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds,
                            workers=args.workers, threads=args.threads, runs_dir=args.runs_dir, device=args.device)
+            return
+        if args.action == "compare":
+            rows = zoo.compare_lengths(args.cells, args.steps, runs_dir=args.runs_dir, seeds=args.seeds)
+            out = Path(args.out or f"data/summary/zoo_compare_t{args.steps}.json")
+            out.write_text(json.dumps(rows) + "\n")
+            for r in rows:
+                L = list(r["by_length"].values())
+                print(r["cell"], r["arc_metric"], *(max(v["metric_value"] for v in x["seeds"].values()) if r["metric"] == "accuracy"
+                                                      else min(v["metric_value"] for v in x["seeds"].values()) for x in L))
             return
         if args.action == "export":
             rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
