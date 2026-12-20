@@ -12,6 +12,7 @@ evaluation set is the published one.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from dataclasses import dataclass
@@ -30,6 +31,9 @@ FAMILIES: dict[str, dict] = {
 }
 SEEDS = 5
 ZOO_TRAIN = dict(steps=10_000, batch_size=2048, lr=1e-3)
+# How a twin reads out: from its EOT token (the grid's twins), from its last value token (no EOT), or
+# from an EOT token that value tokens may not attend to. The name is a suffix on runs and summaries.
+READOUTS = {"eot": "", "none": "_noeot", "hidden": "_eothid"}
 
 
 def arc_params(task: str, h: int, n: int) -> int:
@@ -72,6 +76,7 @@ class Cell:
     task: str
     hidden: int
     seq_len: int
+    readout: str = "eot"
 
     @property
     def name(self) -> str:
@@ -79,23 +84,27 @@ class Cell:
 
     @property
     def config(self) -> ModelConfig:
-        return twin_config(self.task, self.hidden, self.seq_len)
+        """The twin's config. Other readouts keep the EOT twin's shape (d, heads, MLP width)."""
+        c = twin_config(self.task, self.hidden, self.seq_len)
+        if self.readout == "none":
+            return dataclasses.replace(c, eot_token=False)
+        return dataclasses.replace(c, eot_hidden=True) if self.readout == "hidden" else c
 
     def run(self, seed: int, steps: int | None = None) -> str:
         """Run name, keyed by the twin's config: cells that share a config share its runs. A training
         length other than the grid's adds `_t<steps>`."""
         c = self.config
         t = "" if steps in (None, ZOO_TRAIN["steps"]) else f"_t{steps}"
-        return f"zoo_{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}_s{seed}"
+        return f"zoo_{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}{READOUTS[self.readout]}_s{seed}"
 
 
-def cells(tasks=None, names=None) -> list[Cell]:
-    return [c for c in (Cell(t, h, n) for t, f in FAMILIES.items() if tasks is None or t in tasks for h in f["hidden"] for n in f["seq"])
-            if names is None or c.name in names]
+def cells(tasks=None, names=None, readout: str = "eot") -> list[Cell]:
+    return [c for c in (Cell(t, h, n, readout) for t, f in FAMILIES.items() if tasks is None or t in tasks for h in f["hidden"]
+                        for n in f["seq"]) if names is None or c.name in names]
 
 
-def summary_dir_for(steps: int | None) -> str:
-    return ZOO_SUMMARY if steps in (None, ZOO_TRAIN["steps"]) else f"{ZOO_SUMMARY}_t{steps}"
+def summary_dir_for(steps: int | None, readout: str = "eot") -> str:
+    return (ZOO_SUMMARY if steps in (None, ZOO_TRAIN["steps"]) else f"{ZOO_SUMMARY}_t{steps}") + READOUTS[readout]
 
 
 def plan(tasks=None) -> list[dict]:
@@ -108,11 +117,11 @@ def plan(tasks=None) -> list[dict]:
     return rows
 
 
-def train_one(job: tuple[str, int, int, int, str, str, int, int]) -> str:
+def train_one(job: tuple[str, int, int, int, str, str, int, int, str]) -> str:
     """Train one (cell config, seed); skipped if its checkpoint exists. Returns the run directory."""
-    task, h, n, seed, runs_dir, device, threads, steps = job
+    task, h, n, seed, runs_dir, device, threads, steps, readout = job
     torch.set_num_threads(threads)
-    c = Cell(task, h, n)
+    c = Cell(task, h, n, readout)
     run_dir = Path(runs_dir) / c.run(seed, steps)
     if (run_dir / "checkpoint.pt").exists():
         return str(run_dir)
@@ -122,13 +131,13 @@ def train_one(job: tuple[str, int, int, int, str, str, int, int]) -> str:
 
 
 def train_grid(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, workers: int = 8,
-               threads: int = 2, runs_dir: str = "runs", device: str = "cpu") -> None:
+               threads: int = 2, runs_dir: str = "runs", device: str = "cpu", readout: str = "eot") -> None:
     jobs, seen = [], set()
-    for c in cells(tasks, names):
+    for c in cells(tasks, names, readout):
         for s in range(seeds):
             if c.run(s, steps) not in seen:
                 seen.add(c.run(s, steps))
-                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, device, threads, steps))
+                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, device, threads, steps, readout))
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2])))  # big ones first
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
@@ -138,10 +147,10 @@ def train_grid(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds
 
 @torch.no_grad()
 def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, runs_dir: str = "runs",
-                n_eval: int = 200_000) -> list[dict]:
+                n_eval: int = 200_000, readout: str = "eot") -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
     rows = []
-    for c in cells(tasks, names):
+    for c in cells(tasks, names, readout):
         evals = []
         for s in range(seeds):
             ck = Path(runs_dir) / c.run(s, steps) / "checkpoint.pt"
@@ -156,7 +165,7 @@ def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seed
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)
         rows.append({"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
-                     "best_seed": best[0], "run": c.run(best[0], steps), "steps": steps,
+                     "best_seed": best[0], "run": c.run(best[0], steps), "steps": steps, "readout": readout,
                      "metric": "rmse" if scalar else "accuracy",
                      "by_seed": {s: (e["rmse"] if scalar else e["accuracy"]) for s, e in evals}})
     return rows
@@ -265,8 +274,9 @@ def decompile_grid(select_path: str = "data/summary/zoo_select.json", *, workers
                    runs_dir: str = "runs") -> None:
     """Decompile every seed of every selected cell into the summary folder for its training length."""
     sel = json.loads(Path(select_path).read_text())
-    jobs = sorted({(Cell(r["task"], r["hidden"], r["seq_len"]).run(int(s), r.get("steps")), runs_dir, threads, summary_dir_for(r.get("steps")))
-                   for r in sel for s in r["by_seed"]})
+    ro = lambda r: r.get("readout", "eot")  # noqa: E731
+    jobs = sorted({(Cell(r["task"], r["hidden"], r["seq_len"], ro(r)).run(int(s), r.get("steps")), runs_dir, threads,
+                    summary_dir_for(r.get("steps"), ro(r))) for r in sel for s in r["by_seed"]})
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
         for i, r in enumerate(pool.imap_unordered(decompile_one, jobs), 1):
@@ -290,9 +300,9 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     return str(out)
 
 
-def circuit_grid(min_level: int = 4, *, summary_dir: str = ZOO_SUMMARY, out_dir: str = ZOO_CIRCUITS,
-                 workers: int = 8, threads: int = 1, runs_dir: str = "runs") -> None:
-    """Trace the unit circuit of every decompiled seed at depth >= min_level."""
+def circuit_grid(min_level: int = 4, *, readout: str = "eot", workers: int = 8, threads: int = 1, runs_dir: str = "runs") -> None:
+    """Trace the unit circuit of every decompiled seed at depth >= min_level (grid length)."""
+    summary_dir, out_dir = summary_dir_for(None, readout), ZOO_CIRCUITS + READOUTS[readout]
     jobs = sorted((p.stem, runs_dir, threads, out_dir) for p in Path(summary_dir).glob("*.json")
                   if json.loads(p.read_text()).get("level", 0) >= min_level)
     ctx = torch.multiprocessing.get_context("spawn")

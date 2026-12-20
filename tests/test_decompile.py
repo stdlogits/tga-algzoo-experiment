@@ -15,16 +15,17 @@ from tga_algzoo.decompile_graph import all_functions, decompile_graph_report, fo
 from tga_algzoo.models import ModelConfig, build_model
 
 
-def _tiny(eot: bool, heads: int) -> tuple:
+def _tiny(eot: bool, heads: int, hidden: bool = False) -> tuple:
     cfg = ModelConfig(
-        task="2nd_argmax", seq_len=6, d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8, eot_token=eot
+        task="2nd_argmax", seq_len=6, d_model=8, n_layers=2, n_heads=heads, n_kv_heads=heads, mlp_dim=8, eot_token=eot,
+        eot_hidden=hidden,
     )
     return build_model(cfg, seed=0).eval(), cfg
 
 
-@pytest.mark.parametrize("eot", [False, True])
-def test_position_free_l0_is_exact_when_positions_agree(eot):
-    model, cfg = _tiny(eot, 2)
+@pytest.mark.parametrize("eot,hidden", [(False, False), (True, False), (True, True)])
+def test_position_free_l0_is_exact_when_positions_agree(eot, hidden):
+    model, cfg = _tiny(eot, 2, hidden)
     with torch.no_grad():
         model.pos_embed.weight[: cfg.seq_len] = model.pos_embed.weight[0].clone()
     x = torch.randn(64, cfg.seq_len, generator=torch.Generator().manual_seed(1))
@@ -54,9 +55,9 @@ def test_binned_r2_of_a_function_of_an_integer_key():
     assert binned_r2(pos.float().sin(), pos) == pytest.approx(1.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("eot,heads", [(False, 1), (True, 2)])
-def test_decompile_report_and_format(eot, heads):
-    model, cfg = _tiny(eot, heads)
+@pytest.mark.parametrize("eot,heads,hidden", [(False, 1, False), (True, 2, False), (True, 1, True)])
+def test_decompile_report_and_format(eot, heads, hidden):
+    model, cfg = _tiny(eot, heads, hidden)
     rep = decompile_report(model, cfg, n_eval=2_000, n_fit=2_000, fit_steps=10)
     for key in ("position_free_l0", "pointer"):
         assert 0.0 <= rep[key]["agree"] <= 1.0
@@ -159,6 +160,12 @@ def test_zoo_plan_matches_arc_grid():
     assert cfg.eot_token and cfg.n_layers == 2 and 0.8 < tga_params(cfg) / 432 < 1.25
     assert Cell("median", 2, 5).run(0) == Cell("median", 4, 5).run(0)  # cells below the smallest TGA share it
     assert Cell("median", 2, 5).run(0, 524_288) == Cell("median", 2, 5).run(0).replace("_s0", "_t524288_s0")
+    # other readouts keep the EOT twin's shape and add a suffix
+    for ro, suffix in (("none", "_noeot_s0"), ("hidden", "_eothid_s0")):
+        c = Cell("2nd_argmax", 16, 10, ro)
+        assert c.run(0) == Cell("2nd_argmax", 16, 10).run(0).replace("_s0", suffix)
+        assert (c.config.d_model, c.config.mlp_dim) == (cfg.d_model, cfg.mlp_dim)
+    assert not Cell("2nd_argmax", 16, 10, "none").config.eot_token and Cell("2nd_argmax", 16, 10, "hidden").config.eot_hidden
 
 
 def test_exported_program_matches_closed_form():

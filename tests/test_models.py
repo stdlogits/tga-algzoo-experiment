@@ -108,3 +108,18 @@ def test_algzoo_rnn_cache_matches_forward():
     assert torch.allclose(out, out_c, atol=1e-6)
     assert cache.rnn_states is not None
     assert cache.rnn_states.shape == (12, 5, 8)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_hidden_eot_is_read_but_not_a_key(causal):
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, d_model=8, n_layers=2, n_heads=2, mlp_dim=8, eot_token=True,
+                      eot_hidden=True, causal=causal)
+    model = build_model(cfg, seed=0).eval()
+    x, _ = sample_batch("2nd_argmax", 5, 16, generator=step_generator(0, 0))
+    out_c, cache = model.forward_with_cache(x)
+    assert torch.allclose(model(x), out_c, atol=1e-6)
+    for lc in cache.layers:
+        assert lc.attn_weights[:, :, :5, 5].abs().max() == 0  # value tokens never attend to the EOT
+        assert lc.attn_weights[:, :, 5, :5].sum(-1).min() > 0  # the EOT still reads them
+    with pytest.raises(ValueError):
+        ModelConfig(task="2nd_argmax", seq_len=5, eot_hidden=True)

@@ -223,7 +223,7 @@ class Decompiler:
     def l0_writes(self, x: torch.Tensor) -> torch.Tensor:
         """[N, n, H0, d]: each layer-0 head's write to the residual at each value token."""
         q, k, v, g = self.l0_parts(x)
-        if self.cfg.eot_token:
+        if self.cfg.eot_token and not self.cfg.eot_hidden:  # a hidden EOT is no key for value tokens
             ke, ve = self._eot_kv()
             k = torch.cat([k, ke.expand(k.shape[0], 1, *ke.shape)], 1)
             v = torch.cat([v, ve.expand(v.shape[0], 1, *ve.shape)], 1)
@@ -318,7 +318,10 @@ def run_position_free_l0(model: TGATransformer, cfg: ModelConfig, x: torch.Tenso
     for t, mt in zip(real, marg):
         t[:, :n] = mt
     q, k, v, g = real
-    p = (torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(dh)).softmax(-1)
+    s = torch.einsum("bihc,bjhc->bhij", q, k) / math.sqrt(dh)
+    if a0.block is not None:
+        s = s.masked_fill(a0.block, float("-inf"))
+    p = s.softmax(-1)
     o = torch.einsum("bhij,bjhc->bihc", p, v)
     r = h + a0.o_proj((g * o).reshape(B, T, -1))
     r = _with_mlp(b0, r)

@@ -11,6 +11,7 @@ from tga_algzoo.unit_graph import circuit_report, unit_forward, unit_graph, unit
     [
         ModelConfig(task="2nd_argmax", seq_len=5, d_model=4, n_layers=2, n_heads=1, mlp_dim=8),
         ModelConfig(task="median", seq_len=5, d_model=4, n_layers=2, n_heads=2, mlp_dim=0, eot_token=True),
+        ModelConfig(task="2nd_argmax", seq_len=5, d_model=4, n_layers=2, n_heads=1, mlp_dim=4, eot_token=True, eot_hidden=True),
         ModelConfig(task="longest_cycle", seq_len=4, d_model=4, n_layers=2, n_heads=2, mlp_dim=4, eot_token=True, input_range=4),
     ],
 )

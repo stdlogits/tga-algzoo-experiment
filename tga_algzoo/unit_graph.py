@@ -102,6 +102,8 @@ def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = No
                 if ("qk", li, h, c) in ablate:
                     term[:, h, :, :, c] = means[("qk", li, h, c)]
         scores = term.sum(-1)
+        if a.block is not None:
+            scores = scores.masked_fill(a.block, float("-inf"))
         if block and li in block:
             scores = scores.masked_fill(block[li], float("-inf"))
         A = scores.softmax(-1)

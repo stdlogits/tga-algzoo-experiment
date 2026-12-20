@@ -35,6 +35,7 @@ class ModelConfig:
     causal: bool = False
     pos_embed: bool = True
     eot_token: bool = False
+    eot_hidden: bool = False  # value tokens may not attend to the EOT token (it reads, but is not read)
     input_range: int | None = None
     eps: float = 1e-6
 
@@ -44,6 +45,8 @@ class ModelConfig:
             self.input_range = self.seq_len
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
+        if self.eot_hidden and not self.eot_token:
+            raise ValueError("eot_hidden needs eot_token")
         if self.arch == "tga":
             if self.d_model % self.n_heads != 0:
                 raise ValueError(
@@ -80,6 +83,14 @@ class ModelConfig:
     @property
     def total_seq_len(self) -> int:
         return self.seq_len + (1 if (self.arch == "tga" and self.eot_token) else 0)
+
+    def attention_block(self) -> torch.Tensor | None:
+        """[T, T] bool, True where a query token may not attend to a key token (None: no block)."""
+        if not self.eot_hidden:
+            return None
+        m = torch.zeros(self.total_seq_len, self.total_seq_len, dtype=torch.bool)
+        m[: self.seq_len, self.seq_len :] = True
+        return m
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -140,9 +151,11 @@ class TGAAttention(nn.Module):
         n_kv_heads: int,
         *,
         causal: bool = False,
+        block: torch.Tensor | None = None,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
+        self.register_buffer("block", block, persistent=False)
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
@@ -158,6 +171,15 @@ class TGAAttention(nn.Module):
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.gate_proj = nn.Linear(d_model, d_model, bias=False)
         self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
+
+    def _blocked(self, T: int, device) -> torch.Tensor:
+        """[T, T] bool: pairs that get no attention (causal future and/or the config's block)."""
+        m = torch.zeros((T, T), dtype=torch.bool, device=device)
+        if self.causal:
+            m = torch.triu(torch.ones((T, T), dtype=torch.bool, device=device), diagonal=1)
+        if self.block is not None:
+            m = m | self.block.to(device)
+        return m
 
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False
@@ -181,7 +203,8 @@ class TGAAttention(nn.Module):
                     q_h,
                     k_h,
                     v_h,
-                    is_causal=self.causal,
+                    attn_mask=None if self.block is None else ~self._blocked(T, x.device),
+                    is_causal=self.causal and self.block is None,
                     enable_gqa=(self.kv_repeat > 1),
                 )
                 .transpose(1, 2)
@@ -204,11 +227,8 @@ class TGAAttention(nn.Module):
         v_h = v_attn.transpose(1, 2).float()
 
         scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
-        if self.causal:
-            mask = torch.triu(
-                torch.ones((T, T), dtype=torch.bool, device=x.device), diagonal=1
-            )
-            scores = scores.masked_fill(mask, float("-inf"))
+        if self.causal or self.block is not None:
+            scores = scores.masked_fill(self._blocked(T, x.device), float("-inf"))
         attn_weights = F.softmax(scores, dim=-1)
         attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.d_model)
         attn_out = attn_out.to(x.dtype)
@@ -256,6 +276,7 @@ class TGABlock(nn.Module):
             n_heads=cfg.n_heads,
             n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
             causal=cfg.causal,
+            block=cfg.attention_block(),
             eps=cfg.eps,
         )
         if cfg.mlp_dim > 0:

@@ -129,6 +129,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--device", type=str, default="cpu")
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select).")
+    p_zoo.add_argument("--readout", choices=["eot", "none", "hidden"], default="eot",
+                       help="Twin readout: EOT token (the grid), last value token, or an EOT that value tokens cannot attend to.")
     p_zoo.add_argument("--min-level", type=int, default=4, help="Trace circuits of seeds decompiled at least this deep (circuits).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
@@ -294,7 +296,8 @@ def main(argv: list[str] | None = None) -> None:
 
         if args.action == "train":
             zoo.train_grid(args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds,
-                           workers=args.workers, threads=args.threads, runs_dir=args.runs_dir, device=args.device)
+                           workers=args.workers, threads=args.threads, runs_dir=args.runs_dir, device=args.device,
+                           readout=args.readout)
             return
         if args.action == "compare":
             rows = zoo.compare_lengths(args.cells, args.steps, runs_dir=args.runs_dir, seeds=args.seeds)
@@ -310,14 +313,15 @@ def main(argv: list[str] | None = None) -> None:
             print(f"exported {len(rows)} cells to export/tga-algzoo")
             return
         if args.action == "circuits":
-            zoo.circuit_grid(args.min_level, workers=args.workers, threads=args.threads, runs_dir=args.runs_dir)
+            zoo.circuit_grid(args.min_level, readout=args.readout, workers=args.workers, threads=args.threads, runs_dir=args.runs_dir)
             return
         if args.action == "decompile":
             zoo.decompile_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,
                                runs_dir=args.runs_dir)
             return
         rows = zoo.plan(args.tasks) if args.action == "plan" else zoo.select_best(
-            args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds, runs_dir=args.runs_dir)
+            args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds, runs_dir=args.runs_dir,
+            readout=args.readout)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(rows, indent=2) + "\n")
