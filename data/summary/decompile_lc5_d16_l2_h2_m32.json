@@ -210,6 +210,11 @@
       "acc": 0.9827200174331665,
       "agree": 0.9827200174331665
     },
+    "pair_program": {
+      "acc": 1.0,
+      "agree": 1.0,
+      "agree_long": 1.0
+    },
     "readout_mlp_stand_in": {
       "linear": {
         "agree_short": 0.9884432554244995,
@@ -218,6 +223,10 @@
       "quadratic": {
         "agree_short": 0.9986403584480286,
         "agree_long": 0.97826087474823
+      },
+      "named": {
+        "agree_short": 1.0,
+        "agree_long": 1.0
       }
     },
     "eot_state_mean_agree": 0.95551997423172

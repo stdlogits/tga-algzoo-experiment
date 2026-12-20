@@ -885,9 +885,8 @@ The last five columns are agreement with the network.
   after the readout MLP (least-squares probes, scored on a held-out half of
   the inputs). The number of nodes on cycles, which with the class counts
   would give the answer, is never linearly readable (at most `67%` of those
-  inputs), so the network does not take that route. Section 7 shows that a quadratic
-  read of the MLP's input recovers the long cycles; which pairs of node facts it
-  multiplies is not named yet.
+  inputs), so the network does not take that route. Section 7 names what it does
+  instead: three tests on pairs of node states.
 - **Smaller models read identity even for short cycles.** In `lc5_d16_l2` and
   `lc6_d8_l2` the class bag reproduces under half of the short-cycle inputs:
   their layer-1 keys and values vary within a class in ways the answer
@@ -1045,8 +1044,9 @@ program:
 
 This section tries each. The first closes to depth 4 for `2nd_argmax`, but
 not to a closed form. The moving query does not close. The last two reduce
-to the same shape, a quadratic read of a bag, which comes close without
-being named.
+to the same shape, a quadratic read of a bag. For `longest_cycle` that read
+is named, as three tests on pairs of node states. For even-$n$ median it
+comes close but is not named.
 
 ### More than one context number: a ridge of a few units
 
@@ -1122,18 +1122,18 @@ A SwiGLU unit multiplies two linear reads of its input, so the next test is a
 least-squares quadratic function of the MLP's normed input. It is fit on one
 half of the inputs and scored against the network on the other half.
 
-| Run | Linear read | Quadratic read |
-|---|---:|---:|
-| `zoo_med10_d4_m4_eot` (RMSE vs network; own error `0.0167`) | `0.0485` | `0.0200` |
-| `zoo_med10_d8_m8_eot` (own error `0.0082`) | `0.0429` | `0.0149` |
-| `zoo_med5_d4_m4_eot` (own error `0.0070`) | `0.0120` | `0.0058` |
-| `lc5_d16_l2_h2_m32` (agreement, longest cycle ≤ 3 / ≥ 4) | `0.988` / `0.130` | `0.999` / `0.978` |
-| `lc6_d8_l2_h2_m16` | `0.853` / `0.204` | `0.971` / `0.584` |
-| `lc6_d16_l2_h2_m32` | `1.000` / `0.672` | `1.000` / `0.989` |
-| `lc6_d32_l2_h4_m64` | `1.000` / `0.732` | `1.000` / `0.998` |
+| Run | Linear read | Quadratic read | Linear + pair tests |
+|---|---:|---:|---:|
+| `zoo_med10_d4_m4_eot` (RMSE vs network; own error `0.0167`) | `0.0485` | `0.0200` | — |
+| `zoo_med10_d8_m8_eot` (own error `0.0082`) | `0.0429` | `0.0149` | — |
+| `zoo_med5_d4_m4_eot` (own error `0.0070`) | `0.0120` | `0.0058` | — |
+| `lc5_d16_l2_h2_m32` (agreement, longest cycle ≤ 3 / ≥ 4) | `0.988` / `0.130` | `0.999` / `0.978` | `1.000` / `1.000` |
+| `lc6_d8_l2_h2_m16` | `0.853` / `0.204` | `0.971` / `0.584` | `0.998` / `0.960` |
+| `lc6_d16_l2_h2_m32` | `1.000` / `0.672` | `1.000` / `0.989` | `1.000` / `0.985` |
+| `lc6_d32_l2_h4_m64` | `1.000` / `0.732` | `1.000` / `0.998` | `1.000` / `0.980` |
 
-The `longest_cycle` rows are stored in each model's decompile summary
-(`readout_mlp_stand_in`). In `lc6_d16_l2`:
+The last column is explained below. The `longest_cycle` rows are stored in
+each model's decompile summary (`readout_mlp_stand_in`). In `lc6_d16_l2`:
 
 - **The readout MLP is distributed.** Mean-ablating any one of its 32 units
   changes at most `3%` of long-cycle answers.
@@ -1147,15 +1147,31 @@ The `longest_cycle` rows are stored in each model's decompile summary
 
 A quadratic form of an average is a sum over pairs: with the bag
 $b = \frac1n \sum_i \phi(s_i)$, $b^\top Q b = \frac1{n^2} \sum_{i,j}
-\phi(s_i)^\top Q\, \phi(s_j)$. So in the wider exact models, the long-cycle
-answer is close to a sum over pairs of nodes of a function of their two
-states. Which pairs, and what function, is not named yet. *(Speculation)*
-Pairs are enough in principle, because each node's state holds $f^2$ and its
-predecessors. If $f^2(i) = b$ and $f^2(b) = i$, then $i$ lies on a cycle of
-length 1, 2 or 4. If $f^2(b) = d$ and $d$ is one of $i$'s predecessors, then
-$f^5(i) = i$, a cycle of length 1 or 5. At $n = 6$ a 6-cycle is a
-permutation with no short cycle, the conjunction of two bag counts, which a
-product can express.
+\phi(s_i)^\top Q\, \phi(s_j)$. So the readout can test pairs of nodes, and
+pairs are enough. Each node's state holds $f^2(i)$ and its predecessors, so
+node $i$ can read $f^2(j)$ from node $j = f^2(i)$:
+
+- $f^4(i) = i$ with $f^2(i) \ne i$ puts $i$ on a 4-cycle;
+- $f^4(i)$ a predecessor of $i$, with $f^2(i) \ne i$, puts $i$ on a 5-cycle;
+- every in-degree 1 with no short cycle makes $f$ one $n$-cycle.
+
+With the largest local cycle class, these three tests give the longest cycle
+exactly on every input for $n \le 6$ (`pair_program` in the code). The
+counts behind the first two are the numbers of nodes on 4- and 5-cycles, and
+at $n = 6$ the third is the number on 6-cycles divided by 6. Those are the
+three quantities the readout MLP's units carry in `lc6_d16_l2`, at $R^2$
+`0.83`–`0.94`.
+
+The last column of the table tests this directly. It replaces the readout
+MLP's output with a least-squares function of its input (linear), the local
+class counts and the three tests, and runs the network's readout on that.
+That stand-in keeps every short answer (`0.998`–`1.000`) and `0.960`–`1.000`
+of long ones. Without the pair tests, the same fit keeps only `0.44`–`0.86`
+of long answers. So the readout MLP is close to a linear map plus three
+named pair tests. One caveat: the tests are computed from the graph, not read
+from the units. The stand-in says the MLP's output varies along them; how
+its 32 units build them stays distributed. In `lc6_d16_l2` and `lc6_d32_l2`,
+`1.5`–`2%` of long answers fall outside the stand-in.
 
 For `median` the quadratic read narrows the gap but does not close it. It
 stands in for the readout MLP alone, at RMSE `0.020` and `0.015` against the
@@ -1166,7 +1182,7 @@ inside the depth rule's tolerance.
 
 *(Synthesis)* What remains has two shapes. Pointer readouts reduce to one
 number per token: a ridge, straight for one context number and curved for
-more. Bag readouts reduce, approximately, to pairs of tokens. A readout query
-that moves with the input, as in `argmedian`, fits neither: there each
-token's number depends on the rest of the input. The next step for the
-decompiler is to name the pairs.
+more. Bag readouts reduce to tests on pairs of tokens, named for `longest_cycle`
+and not yet for even-$n$ median. A readout query that moves with the input,
+as in `argmedian`, fits neither: there each token's number depends on the
+rest of the input.

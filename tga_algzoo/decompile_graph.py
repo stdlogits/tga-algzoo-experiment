@@ -19,6 +19,10 @@ type. For n <= 6 all n^n inputs are enumerated, and every agreement below is exa
    much of the network's answer those features carry. Only one-hop features are used: a class mean
    keyed by a global feature such as cycle length would carry the answer into the patch. An EOT
    token keeps its real residual.
+5. Layer 1 reads a bag of node states. Short cycles are counted by local cycle class. For long
+   cycles the readout MLP is tested against stand-ins: a linear and a quadratic read of its input,
+   and a linear read plus named quantities, the local class counts and three pair tests
+   (`pair_tests`), which settle every long cycle for n <= 6.
 """
 
 from __future__ import annotations
@@ -155,6 +159,26 @@ def cycle_class(feats: dict[str, torch.Tensor]) -> torch.Tensor:
     return torch.where(c1, 1, torch.where(c2, 2, torch.where(c3, 3, 0)))
 
 
+def pair_tests(feats: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """[N] long-cycle tests from pairs of one-hop node states (i, f(i), f(f(i)), predecessor set).
+    Node i reads f(f(j)) from j = f(f(i)): f^4(i) = i with f(f(i)) != i puts i on a 4-cycle, and
+    f^4(i) a predecessor of i puts it on a 5-cycle. With every in-degree 1 and no short cycle, f is
+    an n-cycle. For n <= 6 these and the largest local cycle class give the longest cycle exactly."""
+    i, f2, preds = feats["i"], feats["f2"], feats["preds"]
+    f4, moved = f2.gather(1, f2), f2 != i
+    return {"four": ((f4 == i) & moved).sum(1), "five": (((preds >> f4) & 1).bool() & moved).sum(1),
+            "n_cycle": (feats["indeg"] == 1).all(1) & (cycle_class(feats).amax(-1) == 0)}
+
+
+def pair_program(feats: dict[str, torch.Tensor]) -> torch.Tensor:
+    """[N] longest cycle - 1 from the largest local cycle class and the pair tests (exact for n <= 6)."""
+    n, t = feats["i"].shape[1], pair_tests(feats)
+    out = cycle_class(feats).amax(-1)
+    out = torch.where(t["four"] > 0, 4, out)
+    out = torch.where(t["five"] > 0, 5, out)
+    return torch.where(t["n_cycle"], n, out) - 1
+
+
 class GraphReadout:
     """Layer 1 at the readout token over a layer-0 residual R [N, T, d]: the readout's query and
     gate, every token's key and value, then the readout's MLP and unembedding. Any part can be
@@ -181,12 +205,11 @@ class GraphReadout:
         return (torch.einsum("bhc,bjhc->bhj", q, k) / math.sqrt(self.dh)).softmax(-1)
 
     @torch.no_grad()
-    def mlp_input(self) -> torch.Tensor:
-        """[N, d] the readout's normed residual after layer-1 attention: what the readout MLP reads."""
-        A, b1, Wo, dh = self.attention(), self.m.blocks[1], self.m.blocks[1].attn.o_proj.weight, self.dh
+    def mid(self) -> torch.Tensor:
+        """[N, d] the readout's residual after layer-1 attention, before the readout MLP."""
+        A, Wo, dh = self.attention(), self.m.blocks[1].attn.o_proj.weight, self.dh
         o = torch.einsum("bhj,bjhc->bhc", A, self.v)
-        r = self.R[:, -1] + sum((self.g[:, j] * o[:, j]) @ Wo[:, j * dh : (j + 1) * dh].T for j in range(self.H))
-        return b1.pre_mlp_norm(r)
+        return self.R[:, -1] + sum((self.g[:, j] * o[:, j]) @ Wo[:, j * dh : (j + 1) * dh].T for j in range(self.H))
 
     def answer(self, A=None, k=None, v=None, r=None, q=None, g=None) -> torch.Tensor:
         A = self.attention(k, q) if A is None else A
@@ -321,19 +344,30 @@ def decompile_graph_report(model: TGATransformer, cfg: ModelConfig, *, max_input
         "long_share": long.float().mean().item(),
         "local_rule": {"acc": acc(rule), "agree": agree(rule)},
     }
+    pp = pair_program(feats)
+    rd["pair_program"] = {"acc": acc(pp), "agree": agree(pp), "agree_long": (pp == ref)[long].float().mean().item() if long.any() else None}
     if cfg.mlp_dim > 0:
-        # one SwiGLU layer multiplies two linear reads, so test a quadratic form of what it reads
-        z = Rd.mlp_input().float()
-        iu = torch.triu_indices(z.shape[1], z.shape[1])
-        feats_lq = {"linear": z, "quadratic": torch.cat([z, (z[:, :, None] * z[:, None, :])[:, iu[0], iu[1]]], 1)}
+        # Each stand-in is fit by least squares on one half of the inputs and scored on the other.
+        # linear / quadratic: the answer read straight from the MLP's normed input z (a SwiGLU unit
+        # multiplies two linear reads of z). named: the MLP's output replaced by a linear function
+        # of z, the local class counts and the pair tests, then read out by the network.
         perm = torch.randperm(N, generator=torch.Generator().manual_seed(0))
         tr, te = perm[: N // 2], perm[N // 2 :]
+        b1, mid = model.blocks[1], Rd.mid()
+        z = b1.pre_mlp_norm(mid).float()
+        iu = torch.triu_indices(z.shape[1], z.shape[1])
+        fit = lambda X, Y: torch.cat([X, torch.ones(N, 1)], 1) @ torch.linalg.lstsq(torch.cat([X, torch.ones(N, 1)], 1)[tr], Y[tr]).solution
         Y = F.one_hot(ref, cfg.output_size).float()
+        t = pair_tests(feats)
+        named = torch.cat([F.one_hot(cls.amax(-1), 4).float(), torch.stack([(cls == k).sum(1) for k in range(4)], 1).float(),
+                           torch.stack([(feats["indeg"] == k).sum(1) for k in range(n + 1)], 1).float(),
+                           torch.stack([t["four"] > 0, t["five"] > 0, t["n_cycle"]], 1).float()], 1)
+        preds = {"linear": fit(z, Y).argmax(-1),
+                 "quadratic": fit(torch.cat([z, (z[:, :, None] * z[:, None, :])[:, iu[0], iu[1]]], 1), Y).argmax(-1),
+                 "named": model.unembed(model.final_norm(mid + fit(torch.cat([z, named], 1), b1.mlp(z)))).argmax(-1)}
         rd["readout_mlp_stand_in"] = {}
-        for name, Xf in feats_lq.items():
-            Xb = torch.cat([Xf, torch.ones(N, 1)], 1)
-            pred = (Xb[te] @ torch.linalg.lstsq(Xb[tr], Y[tr]).solution).argmax(-1)
-            hit, lt = pred == ref[te], long[te]
+        for name, pred in preds.items():
+            hit, lt = (pred == ref)[te], long[te]
             rd["readout_mlp_stand_in"][name] = {"agree_short": hit[~lt].float().mean().item(),
                                                 "agree_long": hit[lt].float().mean().item() if lt.any() else None}
     if cfg.eot_token:
@@ -374,8 +408,14 @@ def format_decompile_graph_report(rep: dict) -> str:
         L.append(f"    nodes' layer-1 keys and values -> means by local cycle class (none/1/2/3): agree {cb['agree']:.4f}"
                  f" (longest cycle <= 3: {cb['agree_short']:.4f}; >= 4, {rd['long_share']:.1%} of inputs: {lo})")
         L.append(f"    local rule (largest local cycle class, else 4): acc {rd['local_rule']['acc']:.4f}, agrees with the network {rd['local_rule']['agree']:.4f}")
+        if "pair_program" in rd:
+            pp = rd["pair_program"]
+            lo = "-" if pp["agree_long"] is None else f"{pp['agree_long']:.4f}"
+            L.append(f"    pair program (largest local class; f^4(i) = i -> 4; f^4(i) a predecessor of i -> 5; a permutation with no"
+                     f" short cycle -> n): acc {pp['acc']:.4f}, agrees {pp['agree']:.4f} (>= 4: {lo})")
+        what = {"linear": "answer read linearly from its input", "quadratic": "answer read quadratically from its input",
+                "named": "output linear in its input + local counts + pair tests"}
         for name, d in rd.get("readout_mlp_stand_in", {}).items():
             lo = "-" if d["agree_long"] is None else f"{d['agree_long']:.4f}"
-            L.append(f"    readout MLP -> least-squares {name} read of its input (held-out half): agree {d['agree_short']:.4f}"
-                     f" (longest cycle <= 3), {lo} (>= 4)")
+            L.append(f"    readout MLP -> {what[name]} (held-out half): agree {d['agree_short']:.4f} (longest cycle <= 3), {lo} (>= 4)")
     return "\n".join(L)

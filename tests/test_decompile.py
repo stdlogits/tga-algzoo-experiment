@@ -121,6 +121,26 @@ def test_graph_decompile_is_exact_with_every_direction():
     assert rep["readout"]["local_rule"]["acc"] == 1.0  # at n = 4 the largest local cycle (else 4) is exact
 
 
+def test_pair_program_is_exact_up_to_six_nodes():
+    from tga_algzoo.decompile_graph import pair_program, pair_tests
+    from tga_algzoo.tasks import get_task
+
+    # 0 -> 1 -> 2 -> 3 -> 0 (4-cycle), 4 <-> 5
+    t = pair_tests(graph_features(torch.tensor([[1, 2, 3, 0, 5, 4]])))
+    assert (t["four"].item(), t["five"].item(), t["n_cycle"].item()) == (4, 0, False)
+    for n in (4, 5):
+        x = all_functions(n)
+        assert torch.equal(pair_program(graph_features(x)), get_task("longest_cycle").fn(x))
+
+
+def test_graph_readout_mlp_stand_ins():
+    cfg = ModelConfig(task="longest_cycle", seq_len=4, d_model=4, n_layers=2, n_heads=1, n_kv_heads=1, mlp_dim=4, eot_token=True)
+    rep = decompile_graph_report(build_model(cfg, seed=0).eval(), cfg)
+    assert set(rep["readout"]["readout_mlp_stand_in"]) == {"linear", "quadratic", "named"}
+    assert rep["readout"]["pair_program"]["acc"] == 1.0
+    assert "pair program" in format_decompile_graph_report(rep)
+
+
 def test_cycle_class_reads_short_cycles_from_one_node():
     from tga_algzoo.decompile_graph import cycle_class, graph_features
 

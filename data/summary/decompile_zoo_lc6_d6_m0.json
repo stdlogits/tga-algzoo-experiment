@@ -208,6 +208,11 @@
     "local_rule": {
       "acc": 0.9557613134384155,
       "agree": 0.8871741890907288
+    },
+    "pair_program": {
+      "acc": 1.0,
+      "agree": 0.8786008358001709,
+      "agree_long": 0.1271306872367859
     }
   },
   "checkpoint": "runs/zoo_lc6_d6_m0/checkpoint.pt"

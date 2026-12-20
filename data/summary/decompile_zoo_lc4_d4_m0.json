@@ -152,6 +152,11 @@
     "local_rule": {
       "acc": 1.0,
       "agree": 1.0
+    },
+    "pair_program": {
+      "acc": 1.0,
+      "agree": 1.0,
+      "agree_long": 1.0
     }
   },
   "checkpoint": "runs/zoo_lc4_d4_m0/checkpoint.pt"
