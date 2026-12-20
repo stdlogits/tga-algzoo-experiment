@@ -1,0 +1,169 @@
+{
+  "task": "median",
+  "seq_len": 10,
+  "n_eval": 200000,
+  "k": 2,
+  "network_rmse": 0.02319866418838501,
+  "position_free_l0": {
+    "rmse": 0.06410504132509232,
+    "rmse_vs_network": 0.06030566245317459,
+    "agree": 0.8599950075149536
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9831215739250183,
+      "top1_share_median": 0.9995207786560059,
+      "top2_share_min": 0.9999839067459106
+    }
+  ],
+  "readout_query_spread": [
+    0.9083651304244995
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.8160300254821777
+    ],
+    "rmse": 0.3243277668952942,
+    "rmse_vs_network": 0.32380232214927673,
+    "agree": 0.24953000247478485,
+    "agree_with_network_pointer": 0.46482500433921814,
+    "state_readout": {
+      "rmse": 0.06409851461648941,
+      "rmse_vs_network": 0.06030016764998436
+    },
+    "soft_pointer": {
+      "rmse": 0.19613051414489746,
+      "rmse_vs_network": 0.1944676637649536
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.20392116904258728,
+      "rmse_vs_network": 0.20221669971942902
+    }
+  },
+  "units": [
+    {
+      "layer": 0,
+      "unit": "q",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.9871746897697449,
+      "r2_x_pos": 0.9993807673454285,
+      "r2_x_rank": 0.9871616363525391,
+      "r2_state": 0.9967345595359802
+    },
+    {
+      "layer": 0,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.871349573135376,
+      "r2_x_pos": 0.9987274408340454,
+      "r2_x_rank": 0.87127685546875,
+      "r2_state": 0.9929755330085754
+    },
+    {
+      "layer": 0,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.36114194989204407,
+      "r2_x_pos": 0.9994888305664062,
+      "r2_x_rank": 0.3607390522956848,
+      "r2_state": 0.9972831606864929
+    },
+    {
+      "layer": 0,
+      "unit": "gate",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.9085963368415833,
+      "r2_x_pos": 0.9988018870353699,
+      "r2_x_rank": 0.9085306525230408,
+      "r2_state": 0.9934998154640198
+    },
+    {
+      "layer": 0,
+      "unit": "OV",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.38748699426651,
+      "r2_x_pos": 0.4250887632369995,
+      "r2_x_rank": 0.7189322710037231,
+      "r2_state": 0.9470358490943909
+    },
+    {
+      "layer": 0,
+      "unit": "MLP",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 3,
+      "r2_x": 0.7181039452552795,
+      "r2_x_pos": 0.8485144376754761,
+      "r2_x_rank": 0.7992838025093079,
+      "r2_state": 0.979516863822937
+    },
+    {
+      "layer": 1,
+      "unit": "q",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 3,
+      "r2_pointer_pos": 0.013939796946942806
+    },
+    {
+      "layer": 1,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.3342820107936859,
+      "r2_x_pos": 0.7884447574615479,
+      "r2_x_rank": 0.3811953067779541,
+      "r2_state": 0.9697202444076538
+    },
+    {
+      "layer": 1,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.6086192727088928,
+      "r2_x_pos": 0.8234987854957581,
+      "r2_x_rank": 0.7267311811447144,
+      "r2_state": 0.9763079881668091
+    },
+    {
+      "layer": 1,
+      "unit": "gate",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 3,
+      "r2_pointer_pos": 0.004304950125515461
+    },
+    {
+      "layer": 1,
+      "unit": "OV",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": 0.001960350666195154
+    },
+    {
+      "layer": 1,
+      "unit": "MLP",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": 0.0062607587315142155
+    }
+  ],
+  "checkpoint": "runs/zoo_med10_d4_m4/checkpoint.pt"
+}

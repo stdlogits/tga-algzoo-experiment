@@ -1,0 +1,169 @@
+{
+  "task": "median",
+  "seq_len": 10,
+  "n_eval": 200000,
+  "k": 2,
+  "network_rmse": 0.016550961881875992,
+  "position_free_l0": {
+    "rmse": 0.030791938304901123,
+    "rmse_vs_network": 0.02682717703282833,
+    "agree": 0.9825599789619446
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9615479707717896,
+      "top1_share_median": 0.9979032874107361,
+      "top2_share_min": 0.9982970356941223
+    }
+  ],
+  "readout_query_spread": [
+    0.2152053862810135
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.6926349997520447
+    ],
+    "rmse": 0.26552072167396545,
+    "rmse_vs_network": 0.2649214565753937,
+    "agree": 0.31510499119758606,
+    "agree_with_network_pointer": 0.7742599844932556,
+    "state_readout": {
+      "rmse": 0.03079625405371189,
+      "rmse_vs_network": 0.026833193376660347
+    },
+    "soft_pointer": {
+      "rmse": 0.18077728152275085,
+      "rmse_vs_network": 0.18009208142757416
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.1785142719745636,
+      "rmse_vs_network": 0.1778338998556137
+    }
+  },
+  "units": [
+    {
+      "layer": 0,
+      "unit": "q",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.9420331716537476,
+      "r2_x_pos": 0.9977348446846008,
+      "r2_x_rank": 0.94199138879776,
+      "r2_state": 0.9821234941482544
+    },
+    {
+      "layer": 0,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.9970312118530273,
+      "r2_x_pos": 0.9978101849555969,
+      "r2_x_rank": 0.997026801109314,
+      "r2_state": 0.9824084043502808
+    },
+    {
+      "layer": 0,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.9990407824516296,
+      "r2_x_pos": 0.99941086769104,
+      "r2_x_rank": 0.9990326166152954,
+      "r2_state": 0.9941520094871521
+    },
+    {
+      "layer": 0,
+      "unit": "gate",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.6547043919563293,
+      "r2_x_pos": 0.9925517439842224,
+      "r2_x_rank": 0.6550369262695312,
+      "r2_state": 0.9355896711349487
+    },
+    {
+      "layer": 0,
+      "unit": "OV",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.7241951823234558,
+      "r2_x_pos": 0.7942216992378235,
+      "r2_x_rank": 0.8450419306755066,
+      "r2_state": 0.964448869228363
+    },
+    {
+      "layer": 0,
+      "unit": "MLP",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.4847458600997925,
+      "r2_x_pos": 0.7202427387237549,
+      "r2_x_rank": 0.8750507235527039,
+      "r2_state": 0.9012212753295898
+    },
+    {
+      "layer": 1,
+      "unit": "q",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": 7.486950198654085e-05
+    },
+    {
+      "layer": 1,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.30057913064956665,
+      "r2_x_pos": 0.6700826287269592,
+      "r2_x_rank": 0.41630223393440247,
+      "r2_state": 0.9435380697250366
+    },
+    {
+      "layer": 1,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_x": 0.6292980313301086,
+      "r2_x_pos": 0.6368556022644043,
+      "r2_x_rank": 0.916307270526886,
+      "r2_state": 0.9262123107910156
+    },
+    {
+      "layer": 1,
+      "unit": "gate",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": -0.00030308219720609486
+    },
+    {
+      "layer": 1,
+      "unit": "OV",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": 0.0011027235304936767
+    },
+    {
+      "layer": 1,
+      "unit": "MLP",
+      "where": "readout",
+      "n_units": 4,
+      "n_live": 4,
+      "r2_pointer_pos": -0.0001283820456592366
+    }
+  ],
+  "checkpoint": "runs/zoo_med10_d4_m4_eot/checkpoint.pt"
+}

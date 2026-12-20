@@ -1,0 +1,178 @@
+{
+  "task": "median",
+  "seq_len": 10,
+  "n_eval": 200000,
+  "k": 2,
+  "network_rmse": 0.008187398314476013,
+  "position_free_l0": {
+    "rmse": 0.016299841925501823,
+    "rmse_vs_network": 0.01406541746109724,
+    "agree": 0.9853399991989136
+  },
+  "context": [
+    {
+      "head": 0,
+      "numbers_kept": 2,
+      "top1_share_min": 0.9601486325263977,
+      "top1_share_median": 0.9951189160346985,
+      "top2_share_min": 0.9996119737625122
+    },
+    {
+      "head": 1,
+      "numbers_kept": 2,
+      "top1_share_min": 0.8430511951446533,
+      "top1_share_median": 0.960863471031189,
+      "top2_share_min": 0.9999583959579468
+    }
+  ],
+  "readout_query_spread": [
+    0.1857927441596985,
+    0.8544610738754272
+  ],
+  "pointer": {
+    "head": 0,
+    "network_pointer_in_answer_by_head": [
+      0.8099200129508972,
+      0.796180009841919
+    ],
+    "rmse": 0.45551979541778564,
+    "rmse_vs_network": 0.4555954933166504,
+    "agree": 0.4253399968147278,
+    "agree_with_network_pointer": 0.7354999780654907,
+    "state_readout": {
+      "rmse": 0.01636035181581974,
+      "rmse_vs_network": 0.01413627341389656
+    },
+    "soft_pointer": {
+      "rmse": 0.19147026538848877,
+      "rmse_vs_network": 0.19134460389614105
+    },
+    "soft_pointer_readout_query": {
+      "rmse": 0.18990272283554077,
+      "rmse_vs_network": 0.18977274000644684
+    }
+  },
+  "units": [
+    {
+      "layer": 0,
+      "unit": "q",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 7,
+      "r2_x": 0.9859263300895691,
+      "r2_x_pos": 0.9991174340248108,
+      "r2_x_rank": 0.9859081506729126,
+      "r2_state": 0.9852374792098999
+    },
+    {
+      "layer": 0,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.7179320454597473,
+      "r2_x_pos": 0.9980048537254333,
+      "r2_x_rank": 0.7177038192749023,
+      "r2_state": 0.9764737486839294
+    },
+    {
+      "layer": 0,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9956833720207214,
+      "r2_x_pos": 0.9989723563194275,
+      "r2_x_rank": 0.9956777691841125,
+      "r2_state": 0.9833357334136963
+    },
+    {
+      "layer": 0,
+      "unit": "gate",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.9963719248771667,
+      "r2_x_pos": 0.9988117814064026,
+      "r2_x_rank": 0.996368408203125,
+      "r2_state": 0.9831668138504028
+    },
+    {
+      "layer": 0,
+      "unit": "OV",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.3168291449546814,
+      "r2_x_pos": 0.3930509686470032,
+      "r2_x_rank": 0.618983268737793,
+      "r2_state": 0.9379443526268005
+    },
+    {
+      "layer": 0,
+      "unit": "MLP",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.20638614892959595,
+      "r2_x_pos": 0.6112744808197021,
+      "r2_x_rank": 0.414508581161499,
+      "r2_state": 0.9339461326599121
+    },
+    {
+      "layer": 1,
+      "unit": "q",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_pointer_pos": 0.0018656529719009995
+    },
+    {
+      "layer": 1,
+      "unit": "k",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.42240962386131287,
+      "r2_x_pos": 0.42359545826911926,
+      "r2_x_rank": 0.8149688243865967,
+      "r2_state": 0.8648644685745239
+    },
+    {
+      "layer": 1,
+      "unit": "v",
+      "where": "tokens",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_x": 0.5411368012428284,
+      "r2_x_pos": 0.5438842177391052,
+      "r2_x_rank": 0.8824061751365662,
+      "r2_state": 0.9177126288414001
+    },
+    {
+      "layer": 1,
+      "unit": "gate",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 7,
+      "r2_pointer_pos": 0.0011992817744612694
+    },
+    {
+      "layer": 1,
+      "unit": "OV",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_pointer_pos": 0.0008801803924143314
+    },
+    {
+      "layer": 1,
+      "unit": "MLP",
+      "where": "readout",
+      "n_units": 8,
+      "n_live": 8,
+      "r2_pointer_pos": -8.822841664368752e-06
+    }
+  ],
+  "checkpoint": "runs/zoo_med10_d8_m8_eot/checkpoint.pt"
+}

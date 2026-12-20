@@ -11,11 +11,14 @@ type. For n <= 6 all n^n inputs are enumerated, and every agreement below is exa
    Keeping k of them per head reduces each node's state to (i, f(i), c), with k context numbers per
    head. Agreement with the network's answers is reported for k = 0..3.
 3. The two leading context numbers are named by how much of each, within its token type, is a
-   function of a graph feature of node i: f(f(i)), its in-degree, whether it lies on a cycle, and
-   the length of the cycle it reaches.
+   function of a graph feature of node i: f(f(i)), its in-degree, its set of predecessors, and two
+   global features, whether it lies on a cycle and the length of the cycle it reaches. Layer 0
+   sees one hop, so a global feature can only be correlated with, never computed.
 4. Symbolic states: each node's layer-0 residual is replaced by its mean over all inputs that share
-   a tuple of graph features, such as (i, f(i), f(f(i)), in-degree). The agreement says how much of
-   the network's answer those features carry. An EOT token keeps its real residual.
+   a tuple of one-hop graph features, such as (i, f(i), f(f(i)), in-degree). The agreement says how
+   much of the network's answer those features carry. Only one-hop features are used: a class mean
+   keyed by a global feature such as cycle length would carry the answer into the patch. An EOT
+   token keeps its real residual.
 """
 
 from __future__ import annotations
@@ -28,14 +31,15 @@ import torch.nn.functional as F
 from .models import ModelConfig, TGATransformer
 from .tasks import get_task
 
-FEATURE_SETS = (
+FEATURE_SETS = (  # one-hop features only: layer 0 can compute these
     ("i", "f"),
     ("i", "f", "f2"),
     ("i", "f", "indeg"),
     ("i", "f", "f2", "indeg"),
-    ("i", "f", "f2", "indeg", "on_cycle", "cycle_len"),
+    ("i", "f", "preds"),
+    ("i", "f", "f2", "preds"),
 )
-NAMING_FEATURES = ("f2", "indeg", "on_cycle", "cycle_len", "f2+indeg")
+NAMING_FEATURES = ("f2", "indeg", "preds", "f2+indeg", "on_cycle", "cycle_len")
 
 
 def _rms(x: torch.Tensor) -> torch.Tensor:
@@ -48,7 +52,8 @@ def all_functions(n: int) -> torch.Tensor:
 
 
 def graph_features(x: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Per-node graph features [N, n] of the functional graph i -> x_i (integer valued)."""
+    """Per-node graph features [N, n] of the functional graph i -> x_i (integer valued). All but
+    on_cycle and cycle_len are one hop from node i."""
     N, n = x.shape
     ar = torch.arange(n).expand(N, n)
     indeg = torch.zeros(N, n, dtype=torch.long).scatter_add_(1, x, torch.ones_like(x))
@@ -64,8 +69,9 @@ def graph_features(x: torch.Tensor) -> dict[str, torch.Tensor]:
         walk = x.gather(1, walk)
         on_cycle |= walk == ar
     f2 = x.gather(1, x)
-    return {"i": ar, "f": x, "f2": f2, "indeg": indeg, "on_cycle": on_cycle.long(), "cycle_len": clen,
-            "f2+indeg": f2 * (n + 1) + indeg}
+    preds = ((x[:, None, :] == torch.arange(n)[:, None]).long() * (2 ** torch.arange(n))).sum(-1)  # bitmask of j with f(j) = i
+    return {"i": ar, "f": x, "f2": f2, "indeg": indeg, "preds": preds, "f2+indeg": f2 * (n + 1) + indeg,
+            "on_cycle": on_cycle.long(), "cycle_len": clen}
 
 
 def relation_masks(x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -249,7 +255,7 @@ def format_decompile_graph_report(rep: dict) -> str:
              f"{len(rep['context_agree']) - 1}: " + " ".join(f"{v:.4f}" for v in rep["context_agree"]))
     for c in rep["context_names"]:
         L.append(f"    h{c['head']} c{c['number']} R^2 within type from: " + "  ".join(f"{k} {v:.2f}" for k, v in c["r2_within_type"].items()))
-    L.append("  symbolic states: each node's layer-0 residual -> its mean over inputs sharing these features")
+    L.append("  symbolic states: each node's layer-0 residual -> its mean over inputs sharing these one-hop features")
     for s in rep["feature_states"]:
         L.append(f"    {'+'.join(s['features']):32s} {s['classes']:5d} classes  agree {s['agree']:.4f}  acc {s['acc']:.4f}")
     return "\n".join(L)

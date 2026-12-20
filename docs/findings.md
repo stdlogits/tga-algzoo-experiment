@@ -700,3 +700,110 @@ Away from ties the program and the network err alike and rarely.
   curve $V(x')$ is close to straight over the values a token's kernel weighs.
 - The repository has no standard-attention baseline, so whether ordinary
   attention would decompile as readily is untested.
+
+## 5. Decompiling `median` and `longest_cycle`, toward AlgZoo twins
+
+The plan is a TGA twin for each of ARC's 116 AlgZoo models: same task and $n$,
+about the same parameter count, trained with the section 1 recipe (`10,000`
+steps of `2,048`, about $2 \times 10^7$ sequences against ARC's $2^{30}$).
+The `zoo_*` runs below are the first twins. `zoo_med5_d4_m4` (`312` params)
+and `zoo_med10_d4_m4` (`332`) twin ARC's hidden-16 median RNNs (`288`).
+`zoo_lc4_d4_m0` and `zoo_lc5_d4_m0` (`228`, `240`) twin the hidden-4 longest
+cycle transformers (`176`, `188`). `zoo_lc6_d6_m0` (`498`) sits between the
+hidden-6 and hidden-8 ones (`396`, `656`). Reads come from
+`tga-algzoo decompile`, with summaries in `data/summary/decompile_*.json`.
+
+### `median`: a soft pointer, when the readout has its own token
+
+For `median` the answer is a value, so each step is scored by its RMSE against
+the network's output over `200,000` random inputs. The state readout runs layer
+1 and the readout on the reduced token states. An EOT token's state is computed
+exactly from position-free layer 0: a constant query that attends over the
+values. The soft pointer outputs the mean value under the pointer head's
+softmax, with the query taken from the readout token's state.
+
+| Run | Params | Network RMSE | Layer 0 averaged over positions | State readout | Soft pointer |
+|---|---:|---:|---:|---:|---:|
+| `zoo_med5_d4_m4` | 312 | `0.0189` | `0.4182` | `0.4183` | `0.4271` |
+| `zoo_med5_d4_m4_eot` | 320 | `0.0075` | `0.0003` | `0.0005` | `0.0043` |
+| `med5_tga_d8_m8` | 1,136 | `0.0041` | `0.0189` | `0.0189` | `0.0134` |
+| `med5_tga_d8_m8_eot` | 1,152 | `0.0033` | `0.0007` | `0.0015` | `0.0159` |
+| `zoo_med10_d4_m4` | 332 | `0.0232` | `0.0603` | `0.0603` | `0.2022` |
+| `zoo_med10_d4_m4_eot` | 340 | `0.0166` | `0.0268` | `0.0268` | `0.1778` |
+| `zoo_med10_d8_m8` | 1,176 | `0.0091` | `0.1967` | `0.1976` | `0.1116` |
+| `zoo_med10_d8_m8_eot` | 1,192 | `0.0082` | `0.0141` | `0.0141` | `0.1898` |
+
+The last three columns are RMSE against the network, to set beside the
+network's own error.
+
+- **Odd $n$ with an EOT token:** a soft pointer. In `zoo_med5_d4_m4_eot`,
+  averaging layer 0 over positions and rebuilding the readout from the states
+  cost nothing measurable (`0.0003`, `0.0005`). The soft pointer stays within
+  `0.0043` of the network, whose own error is `0.0075`. Readout attention is
+  soft but centred: the non-EOT twin puts `0.82` on the median and about `0.08`
+  on each neighbour, and its output is the attention-weighted mean value to
+  within `0.018`.
+- **Without an EOT token**, the readout is itself a value token, and layer 0
+  uses position: averaging it out costs `0.42` at $n = 5$, `d = 4` and `0.20` at
+  $n = 10$, `d = 8`. *(Synthesis)* A dedicated readout token leaves the value
+  tokens free to be position-free.
+- **Even $n$:** not a soft pointer (`0.18`–`0.20` against the network). At
+  $n = 10$ readout attention is nearly uniform over ranks (`0.09`–`0.12` in
+  `zoo_med10_d4_m4`), so the mean of the two middle values is assembled in the
+  value path. These models decompile to the state level only, and with EOT
+  position-free layer 0 costs `1.6`–`1.7×` the network's own error.
+- EOT twins also train better: `0.0075` vs. `0.0189` ($n = 5$, `d = 4`),
+  `0.0166` vs. `0.0232` ($n = 10$, `d = 4`), `0.0082` vs. `0.0091`
+  ($n = 10$, `d = 8`). The AlgZoo median twins will use an EOT token.
+
+### `longest_cycle`: layer 0 computes $f(f(i))$ and the predecessor set
+
+With $n \le 6$ every input is enumerated, so each agreement is exact. A node's
+token type is $(i, f(i))$. Context numbers are the leading directions of each
+layer-0 head's write within a token type. A symbolic state replaces each node's
+layer-0 residual with its mean over all inputs that share the listed one-hop
+features. Global features such as cycle length are kept out of those states:
+layer 0 cannot compute them, and a class mean keyed by one would carry the
+answer into the patch.
+
+| Run | $n$ | Params | Accuracy | Lengths 4 / 5 / 6 | Context numbers 0 / 1 / 2 / 3 | $(i, f, f^2, \text{in-degree})$ | $(i, f, f^2, \text{predecessors})$ |
+|---|---:|---:|---:|---|---|---:|---:|
+| `zoo_lc4_d4_m0` | 4 | 228 | `1.0000` | `1.00` | `0.586` / `0.770` / `0.969` / `1.000` | `0.9062` | `0.9570` |
+| `zoo_lc5_d4_m0` | 5 | 240 | `0.9142` | `0.01` / `0.00` | `0.599` / `0.900` / `0.972` / `0.998` | `0.9238` | `0.9206` |
+| `zoo_lc6_d6_m0` | 6 | 498 | `0.8786` | `0.16` / `0.02` / `0.00` | `0.325` / `0.845` / `0.941` / `1.000` | `0.8979` | `0.9340` |
+| `zoo_lc6_d6_m0_eot` | 6 | 510 | `0.8672` | `0.26` / `0.08` / `0.00` | `0.562` / `0.901` / `0.990` / `1.000` | `0.9468` | `0.9614` |
+| `lc5_d16_l2_h2_m32` | 5 | 6,016 | `1.0000` | `1.00` / `1.00` | `0.452` / `0.751` / `0.938` / `1.000` | `0.9734` | `0.9987` |
+| `lc6_d8_l2_h2_m16` | 6 | 1,624 | `0.9994` | `1.00` / `1.00` / `0.98` | `0.416` / `0.620` / `0.846` / `0.987` | `0.8853` | `0.9935` |
+| `lc6_d16_l2_h2_m32` | 6 | 6,064 | `1.0000` | `1.00` / `1.00` / `1.00` | `0.360` / `0.622` / `0.840` / `0.910` | `0.8375` | `1.0000` |
+| `lc6_d32_l2_h4_m64` | 6 | 23,392 | `1.0000` | `1.00` / `1.00` / `1.00` | `0.360` / `0.572` / `0.822` / `0.982` | `0.8343` | `1.0000` |
+
+The last four columns are agreement with the network.
+
+- **In the models that are exact on every input, layer 0's per-node state is
+  $(i, f(i), f(f(i)), \text{predecessor set})$.** Replacing each node's
+  layer-0 residual with its class mean over those features leaves every answer
+  unchanged on all `46,656` inputs at $n = 6$ (`lc6_d16_l2`, `lc6_d32_l2`), and
+  nearly so in `lc5_d16_l2` (`0.9987`) and `lc6_d8_l2` (`0.9935`).
+- **The heads split the work.** In `lc6_d16_l2`, head 1's two context numbers
+  are functions of $f(f(i))$ within the token type ($R^2$ `1.00`, `1.00`), and
+  head 0's are functions of the predecessor set (`1.00`, `1.00`).
+  `lc6_d32_l2` splits the same way: heads 0 and 1 carry $f(f(i))$
+  (`0.97`–`1.00`), head 3 the predecessors (`1.00`). These are
+  [section 3](#layer-0-builds-a-pointer-lookup-with-one-channel-per-position)'s
+  forward and inverse lookups, now shown to be the whole layer-0 state.
+- **The count is not enough:** keeping the in-degree instead of the predecessor
+  set gives `0.83`–`0.97`. Layer 1 uses which nodes point at $i$, not only how
+  many.
+- **The tiny twins carry the same features, softly.** $(i, f, f^2,
+  \text{predecessors})$ gives `0.92`–`0.96`. Their layer-0 attention is spread
+  out: a fit of the logits to named relations explains `8`–`58%` of their
+  variance. Two context numbers per head give `0.94`–`0.99` and three are exact,
+  though at `d = 4`–`6` three is most of the write. They solve short cycles and
+  miss long ones: `zoo_lc6_d6_m0` gets lengths 4 / 5 / 6 right `16%` / `2%` /
+  `0%` of the time.
+
+*(Synthesis)* After layer 0 a node knows the graph two steps forward and one
+step back. Layer 1 must assemble cycles from those local states, and how it
+does so is the next read. For the AlgZoo twins, the decompile depth of a
+`longest_cycle` model will be how much of its answer this one-hop state
+carries.

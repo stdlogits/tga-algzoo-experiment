@@ -101,6 +101,7 @@ def test_graph_features_of_a_known_function():
     f = graph_features(torch.tensor([[1, 2, 0, 0]]))  # cycle 0 -> 1 -> 2 -> 0, node 3 feeds node 0
     assert f["f2"].tolist() == [[2, 0, 1, 1]]
     assert f["indeg"].tolist() == [[2, 1, 1, 0]]
+    assert f["preds"].tolist() == [[0b1100, 0b0001, 0b0010, 0]]
     assert f["on_cycle"].tolist() == [[1, 1, 1, 0]]
     assert f["cycle_len"].tolist() == [[3, 3, 3, 3]]
     assert len(all_functions(3)) == 27
