@@ -36,6 +36,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Depthwise causal conv width for GDN layers (--arch hybrid or gdn).",
     )
     p_train.add_argument("--causal", action="store_true")
+    p_train.add_argument("--input-range", type=int, default=None,
+                         help="Token vocabulary for discrete tasks (default: the task's own).")
     p_train.add_argument("--no-pos-embed", action="store_true")
     p_train.add_argument("--steps", type=int, default=10_000)
     p_train.add_argument("--batch-size", type=int, default=1024)
@@ -139,6 +141,7 @@ def main(argv: list[str] | None = None) -> None:
             gdn_conv_size=args.gdn_conv_size,
             causal=args.causal,
             pos_embed=not args.no_pos_embed,
+            input_range=args.input_range,
         )
         train_cfg = TrainConfig(
             steps=args.steps,
