@@ -57,16 +57,6 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 - `program.py`: a small program language (counts, reductions, pointer
   gathers and per-token maps, then a return) that runs batched on tensors and
   prints as plain Python with loops and `if`s.
-- `decompile.py`: automatic decompilation of two-layer models into programs.
-  It scores per-token variables by layer-0 sufficiency (layer 0's write at the
-  value tokens replaced by its leave-one-out mean given position, value and the
-  variable), breaks ties by how much of layer 0's unit activity the variable
-  explains, fits returns to the network's answers, and annotates the program
-  with unit reads (which OV and MLP units carry the variable, how layer 0 attends, how
-  the readout's answer splits between attention and value votes). Continuous
-  tasks get selection programs; `longest_cycle` gets a decision tree over
-  counts of node kinds. Each program is labeled exact, behavioral or
-  approximate.
 - `compile.py`: any program of the language to TGA weights with no training.
   It learns each sequence's values from the program's trace (categorical,
   held one-hot, or numerical), then places each statement at the first
@@ -79,13 +69,15 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   `hand_argmax` is a model written matrix by matrix.
 - `fuzz.py`: random programs over every task; `fuzz` compiles them and checks
   every sequence in the residual against the program's trace.
-- `lift.py`: any TGA model to a program, sublayer by sublayer, with no task
-  hypothesis. Heads become tables of logit levels over a few variables, then
-  predicates or argmax scores, then pointers or counts; MLPs become class
-  variables; tables are searched for short expressions. Exact when heads are
-  hard and inputs discrete or used only through their order.
-  [docs/lift.md](docs/lift.md) reads lifts of compiled, random and trained
-  models.
+- `decompile.py`: any TGA model to a program, sublayer by sublayer, with no
+  task hypothesis. Heads become tables of logit levels over a few variables,
+  then predicates or argmax scores, then pointers, counts, means and lookups
+  (a value found by another the head carries with it); MLPs become class
+  variables; continuous inputs are kept as values too, which heads gather and
+  readouts combine linearly; tables are searched for short expressions. Each
+  program carries its report and is labeled exact, behavioral or approximate.
+  Exact when heads are hard and inputs discrete or used through their order.
+  [docs/decompile.md](docs/decompile.md) reads it on the grid and beyond.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, decompiled programs and
@@ -100,8 +92,8 @@ decompiled program and its report (`zoo_programs/`), and the round trip of
 those programs through the compiler (`zoo_round_trip.json`).
 [docs/decompile.md](docs/decompile.md) reads the programs. The grid trains in
 well under an hour on an M-series Mac with MPS and CPU workers together,
-traces every circuit in a few minutes, and decompiles every seed in about half
-an hour on CPU workers.
+traces every circuit in a few minutes, and decompiles every seed in a few
+minutes on CPU workers.
 
 ## Working here
 
@@ -109,9 +101,8 @@ Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
 forward and circuit search, the program language, compiled models against
-their programs (and random programs), decompiling a compiled model, lifting
-compiled programs back exactly, and a train/eval/inspect smoke run, in about
-half a minute on CPU.
+their programs (and random programs), decompiling compiled programs back
+exactly, and a train/eval/inspect smoke run, in about half a minute on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

@@ -1,927 +1,1234 @@
-"""Automatic decompilation of two-layer TGA models into programs (`program.py`).
+"""Decompile a TGA model into a program, layer by layer, with no hypothesis about its task.
 
-The search follows the network's own shape. In a two-layer model, layer 0 gives every token some
-context and layer 1 reads out at the last token, so the program is a few per-token variables, each
-one select-and-aggregate away from the input, and then a return that picks tokens by those
-variables.
+The decompiler assumes only the architecture. It reads the model once (every input of a small
+discrete task, else a sample) and keeps a pool of per-token *variables*, starting with the token
+(or, for continuous inputs, its rank) and its position. Each sublayer is read as a function of them:
 
-1. Variables. A grammar of candidate statements (counts, extremes, means and positional gathers
-   under comparisons between a key and the query, and their comparisons with the token's own
-   value) is evaluated on the inputs. A candidate is judged by what layer 0 passes on: layer 0's
-   whole write at each token is replaced by its mean over the tokens that share the token's
-   position, a fine bin of its own value, and the candidate's value, and the rest of the network
-   runs on. If the answers survive, layer 0's output depends on its context only through that
-   variable. The simplest candidate within `TOL` of the best is kept.
-2. Return. With the variable as a token type, the network's answers are read as a preference
-   over types (dist tasks), or as an average of the value over a set of types (scalar tasks).
-   Candidate returns are scored by agreement with the network, and the simplest within `TOL` of
-   the best is kept.
-3. Notes. Each statement is annotated with the units that carry it: layer 0's OV and MLP units
-   whose activation the variable explains beyond position and value, how soft layer 0's attention
-   is, and how much of the readout's attention lands on the token the program points to.
+- A head's logits are fit as a table `T(qa(i), kb(k))` over a few query-side and key-side
+  variables, plus a per-query offset that softmax ignores. Quantized into levels, the table says
+  which keys each query attends to: those at the highest level present (hard attention). When the
+  top level is a function of the pair's values it is printed as a predicate (atoms such as
+  `a == b + c` or `a < 3`, joined by `and`/`or`); otherwise the head takes the keys that maximize a
+  score. The head's values are fit as functions of key-side variables. When the top level holds
+  one key the head is a pointer and gathers them; when it holds several, it yields its width,
+  counts of keys whose value equals or is below a query-side variable, means and counts of each
+  value. Only what the head's output units carry stays in the pool.
+- An MLP's output is fit as a function of a few variables and becomes a class variable, one value
+  per distinct output.
+- The readout's logits become a function of a few variables.
 
-The program is then checked end to end against the network and against the task. Discrete inputs
-(`longest_cycle`) use `decompile_discrete`, which reads layer 0 as pointer following over the
-token's own value and reads the answer as a table over a bag of node types.
+Continuous inputs are also kept as values, in a separate pool of numerical variables that are
+never grouped into classes: a head whose values carry one gathers it through its pointer or
+averages it over its selection, and a continuous answer can be an affine function of one.
+
+Variables are chosen greedily by how much of a target's variance their joint value explains, with
+pairs tried when no single variable helps (`x[i] == x[k]` needs both sides at once). In the last
+layer of a model read out at its last token, only that token is fit. Tables are offered to a
+small expression search (unary, binary and affine forms, decision lists), unused statements are
+dropped, and the program is run against the model.
+
+The method is exact when a model's heads are hard and its inputs discrete or used only through
+their order or as values passed along (compiled models, and many trained ones); soft heads make it
+approximate, and each step reports how much of its units' variance its variables explain.
+`docs/decompile.md` reads results.
 """
 
 from __future__ import annotations
 
-import math
+import functools
+import itertools
+import re
 from dataclasses import dataclass, field
 
 import torch
 
-from .models import TGATransformer
-from .program import Average, Count, Decide, Gather, Let, Point, Program, Reduce, Sum
-from .tasks import enumerate_discrete, get_task, sample_batch, step_generator
+from .program import Count, Gather, Let, Program, Reduce, Seq, Value
+from .tasks import (
+    can_enumerate_discrete,
+    enumerate_discrete,
+    get_task,
+    sample_batch,
+    step_generator,
+)
 
-TOL = 0.005          # simplest candidate within this of the best
-X_BINS = 64          # bins of a token's own value when conditioning layer 0's write
-NUM_BINS = 16        # bins of a numeric candidate variable
-MATCH = 0.97         # program-network agreement for a matching program
-SUFFICIENT = 0.97    # layer-0 sufficiency of the program's variable
-RULE_SAMPLES = 16_384  # inputs for fitting, pruning and choosing returns
-BROADCAST = 2.5      # layer 0 broadcasts an extreme: weight on it from the far half of queries, × uniform
-SUFF_BAND = 0.01     # among matching programs, those whose variable is this close to the most sufficient
-FIT_BAND = 0.02      # ... then those whose variable explains layer 0's units about as well as the best
-TOKENS = {"all": slice(None), "values": slice(0, -1), "readout": slice(-1, None)}
-
-
-# ------------------------------------------------------------------------------------------ the network
-@torch.no_grad()
-def layer0(model: TGATransformer, x: torch.Tensor):
-    """Embedding and layer 0's whole write (attention and MLP) at every token."""
-    emb = model._embed_inputs(x)
-    h1 = model.blocks[0](emb)
-    return emb, h1 - emb
+R2_STOP = 0.999      # a fit this good is done
+MAX_VARS = 4         # the most variables one table reads
+LEVEL_GAP = 2.0      # logits closer than this are one level
+FIT_ROWS = 8192      # inputs used to fit a head
+SEL_ROWS = 1024      # inputs used to choose a head's variables
+SEL_TOKENS = 16384   # tokens used to choose an MLP's or the readout's variables
+PAIR_GAIN = 0.02     # when no single variable gains this much, try two at once
+MERGE = 0.02         # MLP outputs closer than this (relative to their spread) are one class
+SEARCH_MAX = 20_000  # tables with more rows than this are not searched for expressions
 
 
-@torch.no_grad()
-def tail(model: TGATransformer, h: torch.Tensor) -> torch.Tensor:
-    """Layer 1 and the readout from the residual after layer 0."""
-    return model.unembed(model.final_norm(model.blocks[1](h, last_only=True)[:, 0]))
+# ------------------------------------------------------------------------------------------ variables
+@dataclass
+class Var:
+    """A per-token variable: its values on every input [B, n], as codes into `values`."""
+
+    name: str
+    codes: torch.Tensor        # [B, n] long
+    values: list               # code -> value
+    src: str = ""              # how it was made, for the report
+
+    @property
+    def card(self) -> int:
+        return len(self.values)
+
+    def value_tensor(self) -> torch.Tensor:
+        return torch.tensor(self.values, dtype=torch.float64)[self.codes]
 
 
-@torch.no_grad()
-def readout_attention(model: TGATransformer, h: torch.Tensor) -> torch.Tensor:
-    """Layer 1's attention from the readout (last) token, [B, n], first head."""
-    a = model.blocks[-1].attn
-    z = model.blocks[-1].pre_attn_norm(h)
-    B, T, _ = z.shape
-    dh = a.head_dim
-    q = a.q_proj(z[:, -1:]).view(B, 1, a.n_heads, dh)[:, :, 0]
-    k = a.k_proj(z).view(B, T, a.n_kv_heads, dh)[:, :, 0]
-    q = torch.nn.functional.rms_norm(torch.nn.functional.silu(q), (dh,), None, a.eps) * a.q_norm[0]
-    k = torch.nn.functional.rms_norm(torch.nn.functional.silu(k), (dh,), None, a.eps)
-    return ((q @ k.transpose(1, 2))[:, 0] / math.sqrt(dh)).softmax(-1)
-
-
-def _qbin(v: torch.Tensor, nb: int) -> torch.Tensor:
-    v = v.float()
-    flat = v.flatten()
-    sample = flat[torch.randperm(len(flat), generator=torch.Generator().manual_seed(0))[:200_000]]
-    qs = torch.quantile(sample, torch.linspace(0, 1, nb + 1)[1:-1]).contiguous()
-    return torch.bucketize(v.contiguous(), qs)
+def _var(name: str, t: torch.Tensor, src: str = "", decimals: int = 6) -> Var:
+    """Codes by value rounded to `decimals`; each code keeps an exact representative, so values
+    derived from it (means of means) do not drift across the rounding."""
+    if not t.is_floating_point():
+        vals, codes = torch.unique(t.long(), return_inverse=True)
+        return Var(name, codes.reshape(t.shape), [int(v) for v in vals.tolist()], src)
+    t = t.double()
+    vals, codes = torch.unique(torch.round(t * 10 ** decimals) / 10 ** decimals, return_inverse=True)
+    flat = codes.reshape(-1)
+    first = torch.full((len(vals),), flat.numel(), dtype=torch.long)
+    first.scatter_reduce_(0, flat, torch.arange(flat.numel()), reduce="amin", include_self=True)
+    rep = t.reshape(-1)[first]
+    values = [round(r) if abs(r - round(r)) < 1e-9 else r for r in rep.tolist()]
+    return Var(name, codes.reshape(t.shape), values, src)
 
 
 def _codes(v: torch.Tensor) -> torch.Tensor:
-    """Small integer codes for a variable: its values if discrete, else quantile bins."""
-    if v.dtype in (torch.bool, torch.long, torch.int32, torch.int64):
-        _, inv = torch.unique(v.long(), return_inverse=True)
-        return inv
-    finite = torch.where(torch.isfinite(v), v, torch.sign(v) * 1e3)
-    return _qbin(finite, NUM_BINS)
+    return torch.unique(v, return_inverse=True)[1]
 
 
-def _loo_means(w: torch.Tensor, groups: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each token's mean of w over the other tokens in its group (leave one out), and whether there
-    were any. Leaving the token out keeps a fine group from handing back the token's own write."""
-    B, n, d = w.shape
-    flat = w.reshape(B * n, d)
-    _, inv = torch.unique(groups.flatten(), return_inverse=True)
-    sums = torch.zeros(int(inv.max()) + 1, d).index_add_(0, inv, flat)
-    cnt = torch.bincount(inv)[inv]
-    loo = (sums[inv] - flat) / (cnt - 1).clamp_min(1)[:, None].float()
-    return loo.reshape(B, n, d), (cnt >= 2).reshape(B, n)
-
-
-def _levels(c: "Candidate | None") -> float:
-    """How many values a candidate's view keeps (coarser views claim more: layer 1 needs only them)."""
-    if c is None or c.coarse is None or c.coarse[0] == "self":
-        return math.inf
-    return 2 if c.coarse[0] == "is" else c.coarse[1] + 1
-
-
-def _own(c: "Candidate", v: torch.Tensor) -> torch.Tensor:
-    """The values a candidate conditions on: its view, or a position variable's raw position."""
-    return c.view(v) if c.coarse is not None and c.coarse[0] != "self" else v
-
-
-def _combine(*codes: torch.Tensor) -> torch.Tensor:
-    g = torch.zeros_like(codes[0])
+def _joint(codes: list[torch.Tensor]) -> torch.Tensor:
+    """One group index per row from several code columns (each [N])."""
+    j = torch.zeros_like(codes[0])
     for c in codes:
-        g = g * (int(c.max()) + 1) + c
-    return g
+        j = torch.unique(j * (int(c.max()) + 1) + c, return_inverse=True)[1]
+    return j
 
 
-@dataclass
-class Probe:
-    """A network, a sample, and its answers, for scoring candidate programs and variables."""
-
-    model: TGATransformer
-    x: torch.Tensor
-    y: torch.Tensor
-    scalar: bool
-    emb: torch.Tensor = field(init=False)
-    w0: torch.Tensor = field(init=False)
-    out: torch.Tensor = field(init=False)
-    answer: torch.Tensor = field(init=False)
-    base_codes: torch.Tensor = field(init=False)
-
-    def __post_init__(self):
-        self.emb, self.w0 = layer0(self.model, self.x)
-        self.out = tail(self.model, self.emb + self.w0)
-        self.attn = readout_attention(self.model, self.emb + self.w0)
-        self.answer = self.out[:, 0] if self.scalar else self.out.argmax(-1)
-        B, n = self.x.shape
-        pos = torch.arange(n).expand(B, n)
-        self.base_codes = _combine(pos, _qbin(self.x, X_BINS)) if self.x.is_floating_point() else _combine(pos, self.x)
-        pm, _ = _loo_means(self.w0, pos)
-        bm, ok = _loo_means(self.w0, self.base_codes)
-        self.base_mean = torch.where(ok[..., None], bm, pm)  # a token alone in its cell falls back to its position
-
-    def agree(self, other: torch.Tensor) -> float:
-        """Agreement of answers (or of raw outputs) with the network's: share of equal answers, or
-        1 - RMSE / sd for a scalar task."""
-        if self.scalar:
-            o = other[:, 0] if other.dim() == 2 else other
-            return float(1 - ((o.float() - self.answer) ** 2).mean().sqrt() / self.answer.std())
-        o = other.argmax(-1) if other.dim() == 2 else other
-        return float((o == self.answer).float().mean())
-
-    def sufficiency(self, *variables: torch.Tensor, at: str = "all") -> float:
-        """How much survives when layer 0's write is replaced by its mean given (position, own value,
-        variables), in the units of `agree`: at every token, at the value tokens (all but the last), or
-        at the readout token alone. Means leave the token out; a token alone in its cell gets its
-        (position, value) mean."""
-        if variables:
-            m, ok = _loo_means(self.w0, _combine(self.base_codes, *[_codes(v) for v in variables]))
-            m = torch.where(ok[..., None], m, self.base_mean)
-        else:
-            m = self.base_mean
-        w = self.w0.clone()
-        w[:, TOKENS[at]] = m[:, TOKENS[at]]
-        return self.agree(tail(self.model, self.emb + w))
+def _r2(Y: torch.Tensor, g: torch.Tensor | None) -> float:
+    """Variance of Y [N, d] explained by the group means of g [N]."""
+    tot = float(((Y - Y.mean(0)) ** 2).sum())
+    if tot <= 1e-12:
+        return 1.0
+    if g is None:
+        return 0.0
+    G = int(g.max()) + 1
+    cnt = torch.bincount(g, minlength=G).double().clamp_min(1)
+    mean = torch.zeros(G, Y.shape[1], dtype=torch.float64).index_add_(0, g, Y) / cnt[:, None]
+    return 1.0 - float(((Y - mean[g]) ** 2).sum()) / tot
 
 
-# ------------------------------------------------------------------------------------------ candidate grammar
-@dataclass
-class Candidate:
-    stmts: list
-    var: str
-    cost: float
-    family: str = ""
-    coarse: tuple | None = None  # ("is", t) or ("cap", t): a coarser view of `var`; ("self",) for a position
-
-    @property
-    def label(self) -> str:
-        if self.coarse is None or self.coarse[0] == "self":
-            return self.var
-        kind, t = self.coarse
-        return f"{self.var} == {t}" if kind == "is" else f"min({self.var}, {t})"
-
-    def view(self, v: torch.Tensor) -> torch.Tensor:
-        """The token types the return reads (a position variable: whether it points at the token itself)."""
-        if self.coarse is None:
-            return v
-        if self.coarse[0] == "self":
-            return (v == torch.arange(v.shape[-1], device=v.device)).long()
-        kind, t = self.coarse
-        return (v == t).long() if kind == "is" else v.clamp(max=t)
-
-    def cond(self, t: int, j: str = "j") -> str:
-        """The condition 'this token's type is t', written over the parent variable."""
-        v = f"{self.var}[{j}]"
-        if self.coarse is None:
-            return f"{v} == {t}"
-        if self.coarse[0] == "self":
-            return f"{v} == {j}" if t == 1 else f"{v} != {j}"
-        kind, c = self.coarse
-        if kind == "is":
-            return f"{v} == {c}" if t == 1 else f"{v} != {c}"
-        return f"{v} == {t}" if t < c else f"{v} >= {c}"
-
-    def expr(self, j: str = "j") -> str:
-        v = f"{self.var}[{j}]"
-        if self.coarse is None:
-            return v
-        if self.coarse[0] == "self":
-            return f"int({v} == {j})"
-        kind, c = self.coarse
-        return f"int({v} == {c})" if kind == "is" else f"min({v}, {c})"
+def _lin_gain(Y: torch.Tensor, g: torch.Tensor | None, z: torch.Tensor) -> float:
+    """Share of Y's [N, d] variance that a linear term in z [N] explains beyond the group means of g."""
+    def res(t):
+        if g is None:
+            return t - t.mean(0)
+        G = int(g.max()) + 1
+        cnt = torch.bincount(g, minlength=G).double().clamp_min(1)
+        return t - (torch.zeros(G, t.shape[1], dtype=torch.float64).index_add_(0, g, t) / cnt[:, None])[g]
+    tot = float(((Y - Y.mean(0)) ** 2).sum())
+    R, zr = res(Y.double()), res(z.double()[:, None])[:, 0]
+    zz = float(zr @ zr)
+    if tot <= 1e-12 or zz <= 1e-12:
+        return 0.0
+    beta = (zr @ R) / zz
+    return float((beta ** 2).sum()) * zz / tot
 
 
-def continuous_library(n: int) -> list[Candidate]:
-    """Per-token variables one select-and-aggregate away from real-valued inputs."""
-    C = []
-    for name, where, fam in (
-        ("above", "x[k] > x[i]", "count"),
-        ("above_before", "k < i and x[k] > x[i]", "count"),
-        ("above_after", "k > i and x[k] > x[i]", "count"),
-    ):
-        C.append(Candidate([Count(name, where)], name, n, fam))
-    reds = (
-        ("top", "max", "x[k]", "True", 0.0),
-        ("bottom", "min", "x[k]", "True", 0.0),
-        ("avg", "mean", "x[k]", "True", 0.0),
-        ("top_other", "max", "x[k]", "k != i", 0.0),
-        ("next_up", "min", "x[k]", "x[k] > x[i]", 9.0),
-        ("next_down", "max", "x[k]", "x[k] < x[i]", -9.0),
-        ("avg_above", "mean", "x[k]", "x[k] > x[i]", 0.0),
-        ("avg_below", "mean", "x[k]", "x[k] < x[i]", 0.0),
-    )
-    for name, how, of, where, default in reds:
-        r = Reduce(name, how, of, where, default)
-        C.append(Candidate([r], name, NUM_BINS + 2, "reduce"))
-    cmp = {"top": "x[i] >= top[i]", "bottom": "x[i] <= bottom[i]", "avg": "x[i] > avg[i]",
-           "top_other": "x[i] > top_other[i]", "next_up": "next_up[i] - x[i] < 0.5", "next_down": "x[i] - next_down[i] < 0.5"}
-    for name, how, of, where, default in reds:
-        if name in cmp:
-            C.append(Candidate([Reduce(name, how, of, where, default), Let(f"{name}_cmp", cmp[name])],
-                               f"{name}_cmp", 2 + 2, "compare"))
-    for name, how in (("top_at", "argmax"), ("bottom_at", "argmin")):  # where the extreme sits
-        C.append(Candidate([Reduce(name, how, "x[k]")], name, n + 2, "position", ("self",)))
-    for s in range(1, n):
-        g = Gather(f"x_plus{s}", "x", f"(i + {s}) % n")
-        C.append(Candidate([g], g.name, NUM_BINS + 4, "gather"))
-        C.append(Candidate([g, Let(f"up_plus{s}", f"x_plus{s}[i] > x[i]")], f"up_plus{s}", 2 + 4, "gather"))
-    return C
+def _compress(Y: torch.Tensor, k: int = 16) -> torch.Tensor:
+    """Y [N, d] on its top principal directions (those that carry all but 1e-7 of its variance)."""
+    Y = Y.double()
+    Y = Y - Y.mean(0)
+    if Y.shape[1] <= k:
+        return Y
+    _, S, Vh = torch.linalg.svd(Y[:8192], full_matrices=False)
+    var = S ** 2
+    keep = int((torch.cumsum(var, 0) < (1 - 1e-7) * var.sum()).sum()) + 1
+    return Y @ Vh[: min(k, keep)].T
 
 
-@torch.no_grad()
-def pointer_candidates(model: TGATransformer, x: torch.Tensor, min_weight: float = 0.8,
-                       set_weight: float = 0.12, cover: float = 0.9) -> list[Candidate]:
-    """Positional selections read off layer 0's attention. If every query position puts most of
-    its weight on one fixed key position, the token reads x there (a pointer). If every query
-    position puts nearly all its weight on a fixed set of key positions, smaller than the whole
-    sequence, the token reduces x over that set (max, min or mean)."""
-    _, cache = model.forward_with_cache(x[:4096])
-    A = cache.layers[0].attn_weights[:, 0].mean(0)  # [query, key]
-    n = A.shape[0]
-    out = []
-    w, at = A.max(-1)
-    if float(w.min()) >= min_weight:
-        table = "{" + ", ".join(f"{i}: {int(a)}" for i, a in enumerate(at)) + "}"
-        g = Gather("pointed", "x", f"{table}[i]")
-        out += [Candidate([g], "pointed", NUM_BINS + 2, "pointer"),
-                Candidate([g, Let("pointed_up", "pointed[i] > x[i]")], "pointed_up", 2 + 2, "pointer")]
-    sets = [tuple(int(k) for k in torch.nonzero(A[i] >= set_weight)[:, 0]) for i in range(n)]
-    covered = all(float(A[i, list(S)].sum()) >= cover for i, S in enumerate(sets) if S)
-    if covered and all(0 < len(S) < n for S in sets) and any(len(S) > 1 for S in sets):
-        groups: dict = {}
-        for i, S in enumerate(sets):
-            groups.setdefault(S, []).append(i)
-        where = " or ".join(f"(i in {tuple(Q)} and k in {S})" if len(groups) > 1 else f"k in {S}" for S, Q in groups.items())
-        for how in ("max", "min", "mean"):
-            r = Reduce(f"partner_{how}", how, "x[k]", where)
-            out += [Candidate([r], r.name, NUM_BINS + 3, "partners"),
-                    Candidate([r, Let(f"partner_{how}_up", f"partner_{how}[i] > x[i]")], f"partner_{how}_up", 2 + 3, "partners")]
-    return out
-
-
-def coarsenings(cand: Candidate, values: torch.Tensor) -> list[Candidate]:
-    """Coarser views of a discrete variable: one value against the rest, or capped."""
-    vals = sorted(int(v) for v in torch.unique(values))
-    out = [Candidate(cand.stmts, cand.var, 2 + 0.5, "coarse", ("is", t)) for t in vals]
-    out += [Candidate(cand.stmts, cand.var, t + 1.5, "coarse", ("cap", t)) for t in vals[1:-1]]
-    return out
-
-
-# ------------------------------------------------------------------------------------------ returns
-@dataclass
-class Family:
-    """One group of terms in a scoring rule: a one-hot over labels (printed as a lookup table) or
-    a single numeric term (printed as a coefficient times its code)."""
-
-    name: str
-    cols: torch.Tensor           # [B, n, m]
-    code: str                    # e.g. "{}[above[j]]", "{}[j] * x[j]", "x[j]"
-    labels: list | None = None   # dict keys for one-hot families
-
-
-def _families(cand: Candidate | None, parent: torch.Tensor | None, x: torch.Tensor) -> list[Family]:
-    B, n = x.shape
-    pos = torch.arange(n).expand(B, n)
-    pos_oh = torch.nn.functional.one_hot(pos, n).float()
-    xl = x[:, -1:].expand(B, n)
-    fams = [Family("x", x[..., None], "x[j]"), Family("x²", x[..., None] ** 2, "x[j] ** 2"),
-            Family("x > x[n-1]", (x > xl).float()[..., None], "(x[j] > x[n - 1])"),
-            Family("position", pos_oh, "{}[j]", list(range(n))),
-            Family("position·x", pos_oh * x[..., None], "{}[j] * x[j]", list(range(n)))]
-    if cand is None:
-        return fams
-    if parent.is_floating_point():
-        v = parent.clamp(-9, 9)
-        vl = v[:, -1:].expand(B, n)
-        e = f"{cand.var}[j]"
-        fams += [Family(cand.var, v[..., None], e), Family(f"x > {cand.var}", (x > v).float()[..., None], f"(x[j] > {e})"),
-                 Family(f"x·{cand.var}", (x * v)[..., None], f"x[j] * {e}"),
-                 Family(f"{cand.var} > x[n-1]", (v > xl).float()[..., None], f"({e} > x[n - 1])"),
-                 Family(f"x > {cand.var}[n-1]", (x > vl).float()[..., None], f"(x[j] > {cand.var}[n - 1])")]
-        return fams
-    types = cand.view(parent).long()
-    labels = sorted(int(t) for t in torch.unique(types))
-    oh = (types[..., None] == torch.tensor(labels)).float()
-    e = cand.expr()
-    fams += [Family(cand.label, oh, "{}[" + e + "]", labels), Family(f"{cand.label}·x", oh * x[..., None], "{}[" + e + "] * x[j]", labels)]
-    if len(labels) <= 6:
-        pairs = [(a, b) for a in labels for b in labels]
-        tl = types[:, -1:].expand(B, n)
-        pair_oh = torch.stack([((types == a) & (tl == b)).float() for a, b in pairs], -1)
-        fams.append(Family(f"({cand.label}, at n-1)", pair_oh, "{}[(" + e + ", " + cand.expr("n - 1") + ")]", pairs))
-    return fams
-
-
-def _design(fams: list[Family]) -> torch.Tensor:
-    return torch.cat([f.cols for f in fams], -1)
-
-
-def _fit_choice(F: torch.Tensor, answer: torch.Tensor, l2: float = 1e-4) -> torch.Tensor:
-    """Conditional logit: P(answer = j) ∝ exp(F_j · w), fit to the network's answers."""
-    mu, sd = F.mean((0, 1)), F.std((0, 1)).clamp_min(1e-6)
-    Z = (F - mu) / sd
-    w = torch.zeros(F.shape[-1], requires_grad=True)
-    opt = torch.optim.LBFGS([w], max_iter=100, line_search_fn="strong_wolfe")
-
-    def closure():
-        opt.zero_grad()
-        loss = torch.nn.functional.cross_entropy(Z @ w, answer) + l2 * w.pow(2).sum()
-        loss.backward()
-        return loss
-
-    with torch.enable_grad():
-        opt.step(closure)
-    return (w.detach() / sd)
-
-
-def _fit_sum(F: torch.Tensor, answer: torch.Tensor) -> torch.Tensor:
-    """Least squares: answer ≈ Σ_j F_j · w."""
-    G = F.sum(1)
-    return torch.linalg.lstsq(G, answer[:, None]).solution[:, 0]
-
-
-def _num(w: float) -> str:
-    return f"{w:.2g}" if abs(w) >= 0.01 else "0"
-
-
-def _rule_code(fams: list[Family], w: torch.Tensor) -> str:
-    parts, o = [], 0
-    for f in fams:
-        m = f.cols.shape[-1]
-        ww = w[o:o + m].tolist()
-        o += m
-        if f.labels is not None:
-            table = "{" + ", ".join(f"{lab}: {_num(v)}" for lab, v in zip(f.labels, ww)) + "}"
-            parts.append(f.code.format(table))
-        else:
-            parts.append(f"{_num(ww[0])} * {f.code}")
-    return " + ".join(parts) if parts else "0"
-
-
-def _rounded(w: torch.Tensor) -> torch.Tensor:
-    return torch.tensor([float(_num(v)) for v in w.tolist()])
-
-
-def _rule_returns(cand, parent, x, answer, scalar: bool, judge) -> list[tuple[object, float]]:
-    """Scoring rules over families of token features, pruned family by family while the
-    network's answers hold (`judge` scores a return on held-out inputs)."""
-    fams = _families(cand, parent, x)
-    make = (lambda code: Sum(code)) if scalar else (lambda code: Point(code))
-    fit = _fit_sum if scalar else _fit_choice
-
-    def build(fs):
-        w = _rounded(fit(_design(fs), answer))
-        r = make(_rule_code(fs, w))
-        return r, judge(r)
-
-    cur = list(fams)
-    r, a = build(cur)
-    out = [(r, sum(f.cols.shape[-1] for f in cur))]
-    full = a
-    while len(cur) > 1:
-        trials = [(build([f for f in cur if f is not g]), g) for g in cur]
-        (r2, a2), g = max(trials, key=lambda t: t[0][1])
-        if a2 < full - TOL:
+def greedy(score, cands: list, pairs, max_vars: int = MAX_VARS, stop: float = R2_STOP) -> tuple[list, float]:
+    """Choose candidates one at a time by `score(chosen, extra) -> R2`; when no single one gains
+    PAIR_GAIN while much is unexplained, try the pairs `pairs(chosen)` yields. Ties go to the
+    earlier candidate."""
+    chosen, best = [], score([], [])
+    while len(chosen) < max_vars and best < stop:
+        sc = {c: score(chosen, [c]) for c in cands if c not in chosen}
+        if not sc:
             break
-        cur = [f for f in cur if f is not g]
-        out.append((r2, sum(f.cols.shape[-1] for f in cur)))
+        c, r = max(sc.items(), key=lambda kv: round(kv[1], 6))
+        if r - best < PAIR_GAIN and best < 0.95 and len(chosen) + 2 <= max_vars:
+            ps = {p: score(chosen, list(p)) for p in pairs(chosen)}
+            if ps:
+                p, rp = max(ps.items(), key=lambda kv: round(kv[1], 6))
+                if rp > max(r, best) + PAIR_GAIN:
+                    chosen += list(p)
+                    best = rp
+                    continue
+        if r <= best + 1e-4:
+            break
+        chosen.append(c)
+        best = r
+    return chosen, best
+
+
+class _Joints:
+    """Joint group indices of candidate columns, caching the chosen prefix."""
+
+    def __init__(self, cols: dict):
+        self.cols, self.cache = cols, {}
+
+    def __call__(self, chosen: list, extra: list) -> torch.Tensor | None:
+        key = tuple(chosen)
+        if key not in self.cache:
+            self.cache = {key: _joint([self.cols[c] for c in chosen]) if chosen else None}
+        base = self.cache[key]
+        parts = ([base] if base is not None else []) + [self.cols[c] for c in extra]
+        return _joint(parts) if parts else None
+
+
+def explain(Y: torch.Tensor, cands: dict, max_vars: int = MAX_VARS, stop: float = R2_STOP,
+            pair_cap: int = 48) -> tuple[list, float]:
+    """The few candidates (name -> codes [N]) whose joint value explains Y [N, d]. Pairs are
+    tried among the first `pair_cap` candidates."""
+    Y = _compress(Y.reshape(Y.shape[0], -1))
+    names = list(cands)
+    J = _Joints(cands)
+
+    def pairs(ch):
+        return itertools.combinations([c for c in names[:pair_cap] if c not in ch], 2)
+    return greedy(lambda ch, ex: _r2(Y, J(ch, ex)), names, pairs, max_vars, stop)
+
+
+# ------------------------------------------------------------------------------------------ tables as text
+def _and(where: str, cond: str) -> str:
+    return cond if where == "True" else f"({where}) and {cond}"
+
+
+def _fmt(v):
+    return int(v) if float(v).is_integer() else round(float(v), 6)
+
+
+def _leaf(nm: str, ax: str) -> str:
+    return ax if nm == "__pos" else f"{nm}[{ax}]"
+
+
+def _table_expr(names: list, axes: list, table: dict) -> str:
+    """A lookup table as an expression of the language: {key: value}.get((a[i], b[k], ...), 0). Keys
+    that are not integers are read rounded, as the table stores them; a key the table does not hold
+    (a combination never seen where it matters) reads 0."""
+    def ref(j, nm, ax):
+        r = _leaf(nm, ax)
+        return f"round({r}, 6)" if any(not float(k[j]).is_integer() for k in table) else r
+    refs = [ref(j, nm, ax) for j, (nm, ax) in enumerate(zip(names, axes))]
+    tab = {k[0]: _fmt(v) for k, v in table.items()} if len(names) == 1 else {k: _fmt(v) for k, v in table.items()}
+    return f"{tab}.get({refs[0] if len(names) == 1 else '(' + ', '.join(refs) + ')'}, 0)"
+
+
+# ------------------------------------------------------------------------------------------ symbolic search
+_CONSTS = range(-2, 7)
+
+
+def _unary(a: str):
+    yield a, lambda v, n: v
+    yield f"-{a}", lambda v, n: -v
+    yield f"n - 1 - {a}", lambda v, n: n - 1 - v
+    for c in _CONSTS:
+        if c:
+            yield (f"{a} + {c}" if c > 0 else f"{a} - {-c}"), lambda v, n, c=c: v + c
+        yield f"({a} == {c})", lambda v, n, c=c: (v == c).double()
+        yield f"({a} > {c})", lambda v, n, c=c: (v > c).double()
+    for m in range(2, 9):
+        yield f"{a} % {m}", lambda v, n, m=m: torch.remainder(v, m)
+        yield f"(-{a}) % {m}", lambda v, n, m=m: torch.remainder(-v, m)
+        yield f"{a} // {m}", lambda v, n, m=m: torch.div(v, m, rounding_mode="floor")
+
+
+def _binary(a: str, b: str):
+    yield f"{a} + {b}", lambda u, v: u + v
+    yield f"{a} - {b}", lambda u, v: u - v
+    for op, f in (("==", torch.eq), ("!=", torch.ne), ("<", torch.lt), (">", torch.gt), ("<=", torch.le), (">=", torch.ge)):
+        yield f"({a} {op} {b})", lambda u, v, f=f: f(u, v).double()
+    yield f"min({a}, {b})", torch.minimum
+    yield f"max({a}, {b})", torch.maximum
+    for c in _CONSTS:
+        if c:
+            yield f"({a} == {b} + {c})", lambda u, v, c=c: (u == v + c).double()
+
+
+def _rounded(leaves: list, cols: torch.Tensor) -> list:
+    """Each leaf's text, read rounded to 6 places when it takes values that are not integers: the
+    search sees values rounded so, and a program's float mean (0.6666667) must test equal to the
+    constant it is compared with (0.666667), as table keys are read."""
+    return [a if a.startswith("round(") or bool((cols[:, c] == cols[:, c].round()).all()) else f"round({a}, 6)"
+            for c, a in enumerate(leaves)]
+
+
+def simplify(leaves: list, cols: torch.Tensor, out: torch.Tensor, n: int, relabel: bool = False):
+    """A short expression over `leaves` (text of each column of cols [R, m], their observed joint
+    values) equal to `out` [R] on every row, or with `relabel` a one-to-one relabeling of it.
+    Returns (text, its values [R]) or None."""
+    out = out.double()
+    leaves = _rounded(leaves, cols)
+    if len(out) > SEARCH_MAX:
+        return None
+
+    def ok(vals: torch.Tensor) -> bool:
+        vals = vals.double().expand_as(out)
+        if not relabel:
+            return bool(torch.allclose(vals, out, atol=1e-6))
+        pairs = torch.unique(torch.stack([out, vals], 1), dim=0)
+        return len(pairs) == len(torch.unique(out)) == len(torch.unique(vals))
+
+    if bool((out == out[0]).all()):
+        return str(_fmt(out[0])), out
+    for c, a in enumerate(leaves):
+        v = cols[:, c].double()
+        for txt, f in _unary(a):
+            vals = f(v, n)
+            if ok(vals):
+                return txt, vals.double()
+    for a_, b_ in itertools.permutations(range(len(leaves)), 2):
+        u, v = cols[:, a_].double(), cols[:, b_].double()
+        for txt, f in _binary(leaves[a_], leaves[b_]):
+            vals = f(u, v)
+            if ok(vals):
+                return txt, vals.double()
+    for a_, b_ in itertools.combinations(range(len(leaves)), 2):  # c1 a + c2 b + c0
+        u, v = cols[:, a_].double(), cols[:, b_].double()
+        for c1, c2 in itertools.product((1, 2, 3), (-3, -2, -1, 1, 2, 3)):
+            vals = c1 * u + c2 * v
+            c0 = 0.0 if relabel else float((out - vals)[0])
+            if ok(vals + c0) and float(c0).is_integer():
+                return _affine(c1, leaves[a_], c2, leaves[b_], int(c0)), vals + c0
+    return None
+
+
+def _affine(c1: int, a: str, c2: int, b: str, c0: int) -> str:
+    t = f"{'' if c1 == 1 else f'{c1} * '}{a} {'+' if c2 > 0 else '-'} {'' if abs(c2) == 1 else f'{abs(c2)} * '}{b}"
+    return t + (f" {'+' if c0 > 0 else '-'} {abs(c0)}" if c0 else "")
+
+
+def decide(leaves: list, cols: torch.Tensor, out: torch.Tensor, n: int, depth: int = 3) -> str | None:
+    """A decision list `c1 if A1 else (c2 if A2 else ...)` over boolean atoms of the leaves, ending
+    in a constant or a short expression, equal to `out` [R] on every row."""
+    if len(out) > SEARCH_MAX or len(torch.unique(out)) > 6:
+        return None
+    atoms = _atoms(leaves, cols, n)
+    if not atoms:
+        return None
+    A = torch.stack([v.bool() for _, v in atoms])
+    texts = [t for t, _ in atoms]
+
+    def go(mask, d):
+        o = out[mask]
+        found = simplify(leaves, cols[mask], o, n)
+        if found is not None and (" if " not in found[0]):
+            return found[0]
+        if d == 0:
+            return None
+        Am = A[:, mask]
+        best = None
+        for c in torch.unique(o).tolist():
+            pure = ~(Am & (o != c)[None]).any(1) & Am.any(1) & (~Am).any(1)   # true only where out == c
+            if not bool(pure.any()):
+                continue
+            a = int(torch.argmax(Am.sum(1) * pure))
+            rest = go(mask & ~A[a], d - 1)
+            if rest is not None:
+                t = f"{_fmt(c)} if {texts[a]} else {('(' + rest + ')') if ' if ' in rest else rest}"
+                if best is None or len(t) < len(best):
+                    best = t
+        return best
+    return go(torch.ones(len(out), dtype=torch.bool), depth)
+
+
+def _atoms(leaves: list, cols: torch.Tensor, n: int) -> list:
+    """Boolean atoms over the leaves (text, values [R]): relations between two leaves, then
+    comparisons of one leaf with a constant. Key-side leaves come first in each relation."""
+    out, m = [], len(leaves)
+    leaves = _rounded(leaves, cols)
+    for a_, b_ in itertools.combinations(reversed(range(m)), 2):
+        a, b, u, v = leaves[a_], leaves[b_], cols[:, a_], cols[:, b_]
+        out += [(f"{a} == {b}", u == v), (f"{a} != {b}", u != v), (f"{a} < {b}", u < v),
+                (f"{a} > {b}", u > v), (f"{a} <= {b}", u <= v), (f"{a} >= {b}", u >= v)]
+        for c in (1, 2, 3):
+            out += [(f"{a} == {b} + {c}", u == v + c), (f"{a} == {b} - {c}", u == v - c)]
+        out.append((f"{a} == n - 1 - {b}", u + v == n - 1))
+        for c in range(2 * n):
+            if c != n - 1:
+                out.append((f"{a} + {b} == {c}", u + v == c))
+    for c in range(m):
+        a, v = leaves[c], cols[:, c]
+        vals = sorted(set(v.tolist()))
+        if len(vals) > 32:
+            continue
+        out += [(f"{a} == {_fmt(t)}", v == t) for t in vals]
+        out += [(f"{a} != {_fmt(t)}", v != t) for t in vals]
+        for t in vals[1:]:
+            out += [(f"{a} < {_fmt(t)}", v < t), (f"{a} >= {_fmt(t)}", v >= t)]
     return out
 
 
-def _simple_returns(cand: Candidate, types: torch.Tensor, x: torch.Tensor, answer: torch.Tensor, scalar: bool):
-    """The cheapest returns: the one token of the winning type, or the mean value over a few types."""
-    vals = sorted(int(v) for v in torch.unique(types))
-    if not scalar:
-        ans_t = types.gather(1, answer[:, None])[:, 0]
-        win = max(vals, key=lambda t: (ans_t == t).float().mean().item())
-        out = [(Point(cand.cond(win)), 1.0)]
-        if (types == win).sum(-1).float().mean() > 1.01:  # often several tokens of that type: break the tie by value
-            out += [(Point(f"({cand.cond(win)}, x[j])"), 2.0), (Point(f"({cand.cond(win)}, -x[j])"), 2.0)]
-        return out
-    feats = []
-    for t in vals:
-        m = (types == t).float()
-        feats.append((m * x).sum(-1) / m.sum(-1).clamp_min(1))
-    coef = torch.linalg.lstsq(torch.stack(feats, -1), answer[:, None]).solution[:, 0]
-    order = sorted(range(len(vals)), key=lambda i: -coef[i].item())
-    out = []
-    for size in (1, 2, 3):
-        S = tuple(sorted(vals[i] for i in order[:size]))
-        where = f"{cand.var}[j] in {S}" if (cand.coarse is None and size > 1) else " or ".join(cand.cond(t) for t in S)
-        out.append((Average("x[j]", where), float(size)))
-    return out
+def synth(atoms: list, P: torch.Tensor, depth: int = 2, width: int = 6) -> str | None:
+    """The shortest predicate of the form `atom`, `atom or Q` or `atom and Q` (Q again of that form,
+    up to `depth` connectives) that equals the boolean P [R] on every row."""
+    if not atoms or len(P) > SEARCH_MAX:
+        return None
+    A = torch.stack([v.bool() for _, v in atoms])
+    texts = [t for t, _ in atoms]
+    P = P.bool()
 
+    def par(q):
+        return f"({q})" if " or " in q or " and " in q else q
 
-# ------------------------------------------------------------------------------------------ decompile
-@dataclass
-class Decompilation:
-    program: Program
-    report: dict
-
-
-def _r2(target: torch.Tensor, codes: torch.Tensor) -> float:
-    t = target.flatten().float()
-    _, inv = torch.unique(codes.flatten(), return_inverse=True)
-    sums = torch.zeros(int(inv.max()) + 1).index_add_(0, inv, t)
-    cnt = torch.bincount(inv).clamp_min(1).float()
-    resid = t - (sums / cnt)[inv]
-    return float(1 - resid.pow(2).mean() / t.var().clamp_min(1e-12))
-
-
-@torch.no_grad()
-def layer0_units(model: TGATransformer, x: torch.Tensor) -> torch.Tensor:
-    """Layer 0's OV and MLP unit activations, [B, n, units]."""
-    _, cache = model.forward_with_cache(x)
-    l0 = cache.layers[0]
-    return torch.cat([l0.ov_units] + ([l0.mlp_units] if l0.mlp_units is not None else []), -1)
-
-
-def unit_fit(U: torch.Tensor, base_codes: torch.Tensor, var: torch.Tensor | None = None) -> float:
-    """How much of layer 0's unit activity (all units, variance-weighted) position, value and the
-    variable explain: 1 - residual / total, with leave-one-out cell means. Sufficiency asks whether
-    layer 1 needs no more than the variable; this asks whether layer 0's units compute it."""
-    B, n, _ = U.shape
-    pm, _ = _loo_means(U, torch.arange(n).expand(B, n))
-    m, ok = _loo_means(U, base_codes)
-    m = torch.where(ok[..., None], m, pm)
-    if var is not None:
-        vm, ok = _loo_means(U, _combine(base_codes, _codes(var)))
-        m = torch.where(ok[..., None], vm, m)
-    return float(1 - (U - m).pow(2).sum() / (U - U.mean((0, 1))).pow(2).sum().clamp_min(1e-12))
-
-
-@torch.no_grad()
-def unit_notes(model: TGATransformer, x: torch.Tensor, base_codes: torch.Tensor, var: torch.Tensor | None) -> dict:
-    """Which of layer 0's units carry the variable, and how layer 0 and the readout attend."""
-    _, cache = model.forward_with_cache(x)
-    n = x.shape[1]
-    vc = _combine(base_codes, _codes(var)) if var is not None else base_codes
-    l0 = cache.layers[0]
-    units = {}
-    sources = [("OV", l0.ov_units)] + ([("MLP", l0.mlp_units)] if l0.mlp_units is not None else [])
-    for kind, U in sources:
-        for i in range(U.shape[-1]):
-            u = U[..., i]
-            units[f"{kind} {i}"] = (_r2(u, base_codes), _r2(u, vc), float(u.std()))
-    A0 = l0.attn_weights[:, 0]
-    ent0 = float(-(A0.clamp_min(1e-12).log() * A0).sum(-1).mean() / math.log(n))
-    L1 = cache.layers[-1]
-    A1 = L1.attn_weights[:, 0, -1]
-    # each key token's vote: its share of the readout's attention output, through W_o, the final norm
-    # (at its actual scale) and the unembedding
-    blk = model.blocks[-1]
-    h_last = L1.resid_out[:, -1]
-    scale = model.final_norm.weight / h_last.pow(2).mean(-1, keepdim=True).add(model.cfg.eps).sqrt()
-    H, D = L1.v.shape[2], L1.v.shape[3]
-    Aall = L1.attn_weights[:, :, -1]                                     # [B, H, T]
-    per = torch.cat([L1.attn_gate[:, -1, None, h * D:(h + 1) * D] * Aall[:, h, :, None] * L1.v[:, :, h]
-                     for h in range(H)], -1)                             # [B, T, d]: each key's gated share
-    votes = (per @ blk.attn.o_proj.weight.T * scale[:, None, :]) @ model.unembed.weight.T  # [B, T, out]
-    h_in = cache.layers[-2].resid_out[:, -1]
-    parts = {"attention": L1.resid_mid[:, -1] - h_in, "MLP": L1.resid_out[:, -1] - L1.resid_mid[:, -1], "residual": h_in}
-    logits = {k: (v * scale) @ model.unembed.weight.T for k, v in parts.items()}  # [B, out] each; they sum to the logits
-    return {"units": units, "l0_entropy": ent0,
-            "readout_attn": A1, "votes": votes, "logits": logits}
-
-
-@torch.no_grad()
-def broadcast(model: TGATransformer, x: torch.Tensor) -> dict[str, float]:
-    """Whether layer 0 sends every token the largest (or smallest) value: the weight on it from the
-    queries in the far half of the ranks, in multiples of uniform. A counting layer 0 attends by
-    similarity of value, so its weight on the max falls with the query's rank; a broadcasting one
-    gives the max the same large weight from every query."""
-    _, cache = model.forward_with_cache(x)
-    A0 = cache.layers[0].attn_weights[:, 0]
-    n = x.shape[1]
-    rank = (x[:, None, :] > x[:, :, None]).sum(-1)
-    wmax = A0.gather(2, x.argmax(-1)[:, None, None].expand(-1, n, 1))[..., 0]
-    wmin = A0.gather(2, x.argmin(-1)[:, None, None].expand(-1, n, 1))[..., 0]
-    return {"max": float(wmax[rank >= n / 2].mean()) * n, "min": float(wmin[rank < n / 2].mean()) * n}
-
-
-def _readout_note(notes: dict, pick: torch.Tensor, n: int) -> str:
-    """Where the readout's answer comes from: the chosen token's own vote (selection by attention),
-    or the other tokens' votes (selection in the values)."""
-    A1, V = notes["readout_attn"], notes["votes"]
-    if V.shape[-1] != n:
-        return ""
-    B = len(pick)
-    sel = V.gather(2, pick[:, None, None].expand(-1, n, 1))[..., 0]           # [B, T] each key's vote for the answer
-    margin = sel - (V.sum(-1) - sel) / (n - 1)
-    own_tok = torch.zeros(B, n, dtype=torch.bool)
-    own_tok[torch.arange(B), pick] = True
-    m_self, m_other = float(margin[own_tok].mean()), float(margin[~own_tok].view(B, n - 1).sum(-1).mean())
-    tot = m_self + m_other
-    if tot <= 0:
-        return ""
-    share = m_self / tot
-    if share > 1.0:
-        return "; its value votes for its own position (the other tokens' votes net slightly against it)"
-    if share >= 0.6:
-        return f"; its value votes for its own position ({share:.0%} of attention's margin)"
-    own = V.gather(2, torch.arange(n)[None, :, None].expand(B, n, 1))[..., 0]
-    own_m = own - (V.sum(-1) - own) / (n - 1)
-    against = float(own_m[~own_tok].mean()) < 0
-    how = "each votes against its own position" if against else "they vote against other positions"
-    return f"; the other tokens decide it: {how} (the chosen token's own vote is {max(share, 0):.0%} of attention's margin)"
-
-
-def _margin_note(notes: dict, pick: torch.Tensor) -> str:
-    """The answer's logit margin over the other answers, split into layer 1's attention, layer 1's MLP,
-    and the readout token's residual from layer 0 (embedding and layer 0's write)."""
-    def margin(L):
-        sel = L.gather(1, pick[:, None])[:, 0]
-        return float((sel - (L.sum(-1) - sel) / (L.shape[-1] - 1)).mean())
-    m = {k: margin(L) for k, L in notes["logits"].items()}
-    if abs(m["MLP"]) < 1e-6 and abs(m["residual"]) < 0.05 * abs(m["attention"]):
-        return ""
-    mlp = f", {m['MLP']:+.1f} from its MLP" if abs(m["MLP"]) > 1e-6 else ""
-    return (f"\nthe answer's logit margin, {sum(m.values()):.1f}: {m['attention']:+.1f} from layer 1's attention{mlp}, "
-            f"{m['residual']:+.1f} from the readout token's own residual")
-
-
-@torch.no_grad()
-def decompile(model: TGATransformer, cfg, *, n_samples: int = 65_536, seed: int = 0) -> Decompilation:
-    """Decompile a two-layer TGA model on a continuous-input task into a program."""
-    spec = get_task(cfg.task)
-    if cfg.n_layers != 2:
-        raise ValueError(f"decompile reads two-layer models (this one has {cfg.n_layers})")
-    if spec.input_type != "continuous":
-        return decompile_discrete(model, cfg, seed=seed)
-    n = cfg.seq_len
-    scalar = spec.task_type == "scalar"
-    x, y = sample_batch(cfg.task, n, n_samples, generator=step_generator(10_000 + seed, 0))
-    pr = Probe(model, x, y, scalar)
-    hold_x, hold_y = sample_batch(cfg.task, n, n_samples, generator=step_generator(20_000 + seed, 0))
-    hold = Probe(model, hold_x, hold_y, scalar)
-
-    # 1. what layer 0 passes on to the other tokens' keys and values (the readout token's own state
-    #    is checked separately below)
-    floor = pr.sufficiency()
-    floor_v = pr.sufficiency(at="values")
-    bc = broadcast(model, x[:16384])
-    sends = [e for e in ("max", "min") if bc[e] >= BROADCAST]
-    scored = []
-    for c in continuous_library(n) + pointer_candidates(model, x):
-        v = Program(cfg.task, n, c.stmts).trace(x)[c.var]
-        scored.append((pr.sufficiency(v, at="values"), c, v))
-    scored.sort(key=lambda t: -t[0])
-    extra = []
-    for _, c, v in [t for t in scored if not t[2].is_floating_point() and t[1].coarse is None][:3]:
-        if int(v.max()) <= 16:
-            for cc in coarsenings(c, v):
-                extra.append((pr.sufficiency(cc.view(v), at="values"), cc, v))
-    scored = sorted(scored + extra, key=lambda t: -t[0])
-
-    # 2. programs: a few of the most sufficient variables (and none), each with its returns
-    picks, seen = [], set()
-    for sv, c, v in scored:  # the most sufficient variable of each parent, then the next few parents
-        if c.var in seen or len(picks) >= 6:
-            continue
-        seen.add(c.var)
-        for sv2, c2, v2 in scored:  # its best view (coarse or not) within TOL comes along too
-            if c2.var == c.var and sv2 >= sv - TOL:
-                picks.append((sv2, c2, v2))
-    progs = []
-
-    sub = slice(0, RULE_SAMPLES)
-    hold_sub = Probe(model, hold_x[sub], hold_y[sub], scalar)
-
-    def judge_for(stmts, probe):
-        def judge(r):
-            return probe.agree(Program(cfg.task, n, [*stmts], r).run(probe.x))
-        return judge
-
-    # the cheap returns of every discrete variable: a variable layer 0 passes in a form the
-    # sufficiency test can't see (a soft code spread over tokens) can still give the right program
-    simple_best = {}
-    for sv, c, v in scored:
-        if v.is_floating_point():
-            continue
-        for r, cost in _simple_returns(c, c.view(v).long(), x, pr.answer, scalar):
-            a = judge_for(c.stmts, hold_sub)(r)
-            progs.append((a, sv, cost + len(c.stmts), Program(cfg.task, n, [*c.stmts], r), c, v))
-            simple_best[c.label] = max(simple_best.get(c.label, 0.0), a)
-    for sv, c, v in picks + [(floor_v, None, None)]:
-        stmts = c.stmts if c is not None else []
-        if c is not None and simple_best.get(c.label, 0.0) >= MATCH:
-            continue
-        rules = _rule_returns(c, v[sub] if v is not None else None, x[sub], pr.answer[sub], scalar, judge_for(stmts, hold_sub))
-        for r, cost in rules:
-            progs.append((judge_for(stmts, hold_sub)(r), sv, cost + len(stmts), Program(cfg.task, n, [*stmts], r), c, v))
-    top = max(p[0] for p in progs)
-    # among the programs that match the network about as well as the best: those whose variable is
-    # about as sufficient as the best one's (layer 1 needs no more), then those whose variable best
-    # explains layer 0's units (layer 0 computes it; a view shares its parent's fit), then the
-    # cheapest, then the coarsest view (the sharpest claim about what layer 1 needs)
-    close = [p for p in progs if p[0] >= top - TOL]
-    best_s = max(p[1] for p in close)
-    close = [p for p in close if p[1] >= best_s - SUFF_BAND]
-    sub = slice(0, 16384)
-    U0 = layer0_units(model, x[sub])
-    fits = {}
-    for p in close:
-        var = p[4].var if p[4] is not None else None
-        if var not in fits:
-            fits[var] = unit_fit(U0, pr.base_codes[sub], p[5][sub] if p[4] is not None else None)
-    best_f = max(fits.values())
-    agree, suff, _, prog, cand, parent = min(close, key=lambda p: (fits[p[4].var if p[4] is not None else None] < best_f - FIT_BAND,
-                                                                   p[2], _levels(p[4]), -p[1]))
-    fit = {"chosen": fits[cand.var if cand is not None else None], "base": unit_fit(U0, pr.base_codes[sub])}
-    agree = hold.agree(prog.run(hold_x))  # judged on a subset; reported on every held-out input
-
-    # 3. checks on held-out inputs
-    p_out = prog.run(hold_x)
-    if scalar:
-        prog_task = float(((p_out - hold_y) ** 2).mean().sqrt())
-        net_task = float(((hold.answer - hold_y) ** 2).mean().sqrt())
-        prog_net = float(((p_out - hold.answer) ** 2).mean().sqrt())
-    else:
-        prog_task = float((p_out == hold_y).float().mean())
-        net_task = float((hold.answer == hold_y).float().mean())
-        prog_net = agree
-        # where the program and the network disagree: how often their picks are neighbours in rank
-        diff = p_out != hold.answer
-        rank = (hold_x[:, None, :] > hold_x[:, :, None]).sum(-1)
-        rp, rn = rank.gather(1, p_out[:, None])[:, 0], rank.gather(1, hold.answer[:, None])[:, 0]
-        near_miss = float(((rp - rn).abs() == 1)[diff].float().mean()) if diff.any() else None
-    second = None
-    if cand is not None:
-        v_hold = Program(cfg.task, n, cand.stmts).trace(hold_x)[cand.var]
-        own = cand.view(v_hold) if not v_hold.is_floating_point() and cand.coarse != ("self",) else v_hold
-        suff_hold = hold.sufficiency(own)
-        by_tokens = {at: hold.sufficiency(own, at=at) for at in ("values", "readout")}
-        # what else layer 0 passes on: the best second variable from a different parent
-        others, seen2 = [], {cand.var}
-        for _, c2, _ in scored:
-            if c2.var not in seen2 and c2.coarse is None:
-                seen2.add(c2.var)
-                others.append(c2)
-            if len(others) >= 8:
+    def go(mask, d):
+        Pm, Am = P[mask], A[:, mask]
+        exact = (Am == Pm).all(1)
+        if bool(exact.any()):  # the atom reading the fewest variables, then the shortest
+            return min((texts[a] for a in exact.nonzero().squeeze(1).tolist()), key=lambda t: (t.count("["), len(t)))
+        if d == 0:
+            return None
+        found = []
+        imp = ~(Am & ~Pm).any(1) & (Am & Pm).any(1)            # atom implies P: P = atom or Q
+        for a in torch.argsort((Am & Pm).sum(1) * imp, descending=True)[:width].tolist():
+            if not bool(imp[a]):
                 break
-        pair = []
-        for c2 in others:
-            v2 = Program(cfg.task, n, c2.stmts).trace(hold_x)[c2.var]
-            pair.append((hold.sufficiency(own, v2), c2.label))
-        if pair:
-            second = max(pair)
-    else:
-        suff_hold = hold.sufficiency()
-        by_tokens = {at: hold.sufficiency(at=at) for at in ("values", "readout")}
-    floor_tokens = {at: hold.sufficiency(at=at) for at in ("values", "readout")}
+            q = go(mask & ~A[a], d - 1)
+            if q is not None:
+                found.append(f"{texts[a]} or {par(q)}")
+                break
+        nec = ~(Pm & ~Am).any(1) & (~Am).any(1)                # P implies atom: P = atom and Q
+        for a in torch.argsort(Am.sum(1) + (~nec) * 10 ** 9)[:width].tolist():
+            if not bool(nec[a]):
+                break
+            q = go(mask & A[a], d - 1)
+            if q is not None:
+                found.append(f"{texts[a]} and {par(q)}")
+                break
+        return min(found, key=len) if found else None
 
-    # 4. notes: the units that carry the variable, and where the readout looks
-    sub = slice(0, 16384)
-    notes = unit_notes(model, x[sub], pr.base_codes[sub], parent[sub] if parent is not None else None)
-    if sends:
-        e = sends[0]
-        soft = (f"every token puts {bc[e] / n:.2f} of its weight on the {'largest' if e == 'max' else 'smallest'} value, "
-                f"{bc[e]:.1f}× uniform, whatever its own rank")
-    else:
-        soft = "a soft kernel over values" if notes["l0_entropy"] > 0.35 else "near-hard selection"
-    if cand is not None:
-        carriers = sorted(((k, b, a) for k, (b, a, sd) in notes["units"].items() if a - b >= 0.1 and sd > 1e-3),
-                          key=lambda t: -(t[2] - t[1]))
-        carry = ", ".join(f"{k} {b:.2f}→{a:.2f}" for k, b, a in carriers[:5]) or "no single unit"
-        what = f"only {cand.label}" if cand.coarse and cand.coarse != ("self",) else cand.var
-        also = f"; with {second[1]} too, {second[0]:.3f}" if second and second[0] > suff_hold + 0.01 else ""
-        split = ""
-        if any(abs(by_tokens[a] - suff_hold) > 0.05 for a in by_tokens):
-            split = (f"\nat the other tokens alone {by_tokens['values']:.3f} (floor {floor_tokens['values']:.3f}); "
-                     f"at the readout token alone {by_tokens['readout']:.3f} (floor {floor_tokens['readout']:.3f})")
-            if by_tokens["values"] >= SUFFICIENT > by_tokens["readout"]:
-                split += f": the readout token's own state carries more than {cand.label}"
-        prog.stmts[0].note = (f"layer 0 · attention ({soft}, entropy {notes['l0_entropy']:.2f} of max)\n"
-                              f"layer 0 passes on {what}: sufficiency {suff_hold:.3f} (position and value alone {floor:.3f}{also}){split}\n"
-                              f"units that carry it (R² from position and value → with {cand.var}; all of layer 0's units "
-                              f"{fit['base']:.2f}→{fit['chosen']:.2f}): {carry}")
-    A1 = notes["readout_attn"]
-    if isinstance(prog.ret, Point):
-        pick = prog.run(x[sub])
-        on_pick = float(A1.gather(1, pick[:, None]).mean())
-        last = pick == n - 1
-        extra_note = ""
-        if last.any() and (~last).any():
-            on_self = float(A1[last, -1].mean())
-            on_other = float(A1[~last].gather(1, pick[~last, None]).mean())
-            if on_self < 0.5 <= on_other:
-                extra_note = (f"\nwhen that token is the readout token itself, it answers from its own state "
-                              f"({on_self:.2f} attention on itself)")
-        prog.ret.note = (f"layer 1 · readout attention: {on_pick:.2f} of its weight on the chosen token"
-                         f"{_readout_note(notes, pick, n)}{extra_note}{_margin_note(notes, pick)}")
-    elif isinstance(prog.ret, Average):
-        tr = Program(cfg.task, n, prog.stmts, Average("1.0", prog.ret.where))
-        tr.run(x[sub])
-        mask = tr._env.eval(prog.ret.where, "j").bool()
-        prog.ret.note = f"layer 1 · readout attention: {float((A1 * mask).sum(-1).mean()):.2f} of its weight on these tokens"
-    else:
-        prog.ret.note = "layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)"
-    prog.name = f"{cfg.task.replace('2nd_', 'second_')}_n{n}"
-
-    norm_agree = agree if not scalar else 1 - prog_net / float(hold.answer.std())
-    if norm_agree >= MATCH:
-        fidelity = "exact" if (cand is not None and suff_hold >= SUFFICIENT) else "behavioral"
-    else:
-        fidelity = "approximate"
-    report = {
-        "task": cfg.task, "n": n, "fidelity": fidelity, "agreement": norm_agree,
-        "net_vs_task": net_task, "program_vs_task": prog_task, "program_vs_net": prog_net,
-        "sufficiency": suff_hold, "sufficiency_floor": floor, "variable": cand.label if cand else None,
-        "sufficiency_by_tokens": by_tokens, "floor_by_tokens": floor_tokens,
-        "layer0_fit": fit, "near_miss": near_miss if not scalar else None,
-        "second_variable": {"var": second[1], "sufficiency": second[0]} if second else None,
-        "candidates": [{"var": c.label, "family": c.family, "sufficiency_values": round(sv, 4)} for sv, c, _ in scored[:12]],
-        "l0_entropy": notes["l0_entropy"], "l0_broadcast": bc,
-        "units": {k: [round(b, 3), round(a, 3)] for k, (b, a, _) in notes["units"].items()},
-    }
-    return Decompilation(prog, report)
+    for d in range(depth + 1):
+        r = go(torch.ones_like(P), d)
+        if r is not None:
+            return r
+    return None
 
 
-# ------------------------------------------------------------------------------------------ discrete inputs
-# longest_cycle: x is a function on n nodes (node i points at x[i]). Layer 0 can follow one pointer and
-# count the pointers into a node; these are the kinds of node that two such steps tell apart.
-GRAPH_STMTS = [Gather("x2", "x", "x[i]"), Count("indeg", "x[k] == i")]
-NODE_KINDS = {
-    "fixed": "x[i] == i",                           # points at itself
-    "cycle2": "x2[i] == i and x[i] != i",           # on a cycle of length 2
-    "to_fixed": "x2[i] == x[i] and x[i] != i",      # points at a fixed point
-    "leaf": "indeg[i] == 0",                        # nothing points at it
-    "hub": "indeg[i] >= 2",                         # two or more point at it
-    "far": "x2[i] != i and x2[i] != x[i]",          # two steps lead somewhere new
-    # relative to the readout node, the last one, which asks the question
-    "to_last": "x[i] == n - 1",                     # points at the readout node
-    "to_last2": "x2[i] == n - 1",                   # reaches it in two steps
-    "meets_last": "x2[i] == x2[n - 1]",             # two steps from it and from the readout node meet
-}
+def monotone(leaves: list, cols: torch.Tensor, lv: torch.Tensor, nq: int, mask: torch.Tensor | None = None):
+    """An expression whose order, among the keys of one query value, is the order of the levels
+    lv [R] (on the rows in `mask`): (text, values [R]) or None. Tries each key-side leaf and
+    lexicographic pairs."""
+    if len(lv) > SEARCH_MAX:
+        return None
+    if mask is None:
+        mask = torch.ones(len(lv), dtype=torch.bool)
+    qg = _joint([_codes(cols[mask, j]) for j in range(nq)]) if nq else torch.zeros(int(mask.sum()), dtype=torch.long)
+    lv_m = lv[mask]
+
+    def ok(vals):
+        vals = vals[mask]
+        lv = lv_m
+        # sorted by query group, then value: neighbours in a group must rise together
+        o = torch.argsort(vals.double(), stable=True)
+        o = o[torch.argsort(qg[o], stable=True)]
+        same = qg[o][1:] == qg[o][:-1]
+        dv, dl = vals[o][1:] - vals[o][:-1], lv[o][1:] - lv[o][:-1]
+        return bool((((dl >= 0) & ((dv == 0) == (dl == 0))) | ~same).all())
+    ks = list(range(nq, len(leaves)))
+    for c in ks:
+        for sgn, txt in ((1, leaves[c]), (-1, f"-{leaves[c]}")):
+            if ok(sgn * cols[:, c]):
+                return txt, sgn * cols[:, c]
+    for a_, b_ in itertools.permutations(ks, 2):
+        u, v = cols[:, a_], cols[:, b_]
+        M = int(v.max() - v.min()) + 1
+        for su, sv in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            vals = su * u * M + sv * v
+            if ok(vals):
+                t = f"{'-' if su < 0 else ''}{leaves[a_]} * {M} {'+' if sv > 0 else '-'} {leaves[b_]}"
+                return t, vals
+    return None
 
 
-def _majority(keys: torch.Tensor, ans: torch.Tensor) -> tuple[int, torch.Tensor]:
-    """Agreement count of the best lookup table key -> answer, and the table's answer per row."""
-    _, inv = torch.unique(keys, dim=0, return_inverse=True)
-    tab = torch.zeros(int(inv.max()) + 1, int(ans.max()) + 1).index_put_((inv, ans), torch.ones(len(ans)), accumulate=True)
-    return int(tab.max(-1).values.sum()), tab.argmax(-1)[inv]
+# ------------------------------------------------------------------------------------- the decompiler
+@dataclass
+class Step:
+    """What the decompiler read from one sublayer."""
+
+    where: str
+    reads: list
+    r2: float
+    note: str = ""
 
 
-def _grow(F: torch.Tensor, ans: torch.Tensor, names: list[str], depth: int) -> dict:
-    """A greedy decision tree on integer features F [B, m]: splits F[:, f] >= t."""
-    vals, cnt = torch.unique(ans, return_counts=True)
-    leaf = {"return": int(vals[cnt.argmax()]), "_n": len(ans), "_hit": int(cnt.max())}
-    if depth == 0 or len(vals) == 1:
-        return leaf
-    def gini(a):
-        c = torch.unique(a, return_counts=True)[1].float()
-        return float(len(a) - (c ** 2).sum() / len(a))  # count-weighted Gini impurity
+@dataclass
+class Decompiled:
+    program: Program
+    steps: list = field(default_factory=list)
+    agreement: float = 0.0
+    fidelity: str = ""
 
-    best = None
-    for f in range(F.shape[1]):
-        for t in torch.unique(F[:, f])[1:].tolist():
-            m = F[:, f] >= t
-            imp = gini(ans[m]) + gini(ans[~m])
-            if best is None or imp < best[0]:
-                best = (imp, f, t, m)
-    if best is None or best[0] >= gini(ans) - 1e-9:
-        return leaf
-    _, f, t, m = best
-    return {"if": [names[f], int(t)], "then": _grow(F[m], ans[m], names, depth - 1),
-            "else": _grow(F[~m], ans[~m], names, depth - 1), "_n": len(ans), "_hit": leaf["_hit"], "_return": leaf["return"]}
+    def report(self) -> str:
+        L = [f"{self.program.name}: agreement with the model {self.agreement:.4f} ({self.fidelity})"]
+        for s in self.steps:
+            L.append(f"  {s.where}: reads {', '.join(s.reads) or '-'} (R2 {s.r2:.4f}) {s.note}")
+        return "\n".join(L)
+
+    def source(self) -> str:
+        """The program as Python, with the report as comments after it."""
+        return self.program.source().rstrip() + "\n\n" + "\n".join("# " + ln for ln in self.report().splitlines()) + "\n"
+
+    def to_dict(self) -> dict:
+        return {"task": self.program.task, "n": self.program.n, "fidelity": self.fidelity, "agreement": self.agreement,
+                "report": self.report(), "program": self.program.to_dict()}
 
 
-def _tree_hits(tree: dict) -> int:
-    return tree["_hit"] if "return" in tree else _tree_hits(tree["then"]) + _tree_hits(tree["else"])
+class Decompiler:
+    def __init__(self, model, task: str, n: int, x: torch.Tensor | None = None, max_inputs: int = 65_536,
+                 seed: int = 0):
+        self.model, self.task, self.n = model.eval(), task, n
+        self.spec = get_task(task)
+        self.discrete = self.spec.input_type == "discrete"
+        if x is None:
+            self.whole = self.discrete and can_enumerate_discrete(task, n, max_total=max_inputs)
+            if self.whole:
+                x = enumerate_discrete(task, n, max_total=max_inputs)[0]
+            else:
+                x = sample_batch(task, n, min(max_inputs, 32_768), generator=step_generator(80_000 + seed, 0))[0]
+        else:
+            self.whole = False
+        self.x = x                          # every input of the task when self.whole, else a sample
+        self.B = x.shape[0]
+        g = torch.Generator().manual_seed(seed)
+        self.rows = torch.randperm(self.B, generator=g)[:FIT_ROWS]
+        self.tok = torch.randperm(self.B * n, generator=g)[:SEL_TOKENS]   # tokens for choosing variables
+        self.logits, self.layers = self.read(model, x)
+        self.vars: dict[str, Var] = {}
+        self.nums: dict[str, torch.Tensor] = {}  # numerical variables [B, n]: values, not classes
+        self.stmts: list = []
+        self.steps: list[Step] = []
+        self.vars["__pos"] = _var("__pos", torch.arange(n).expand(self.B, n), "position")
+        self.base = ["x" if self.discrete else "rank", "__pos"]
+        if self.discrete:
+            self.vars["x"] = _var("x", x, "token")
+        else:  # continuous inputs enter through their ranks, and as values
+            self.vars["rank"] = _var("rank", (x[:, None, :] < x[:, :, None]).sum(-1), "rank of x")
+            self.stmts.append(Count("rank", "x[k] < x[i]"))
+            self.nums["x"] = x.double()
+
+    def read(self, model, x, chunk: int = 4096):
+        """Run the model in chunks, keeping what the decompiler reads: per layer, the queries, keys,
+        values, attention and head outputs at the fit rows, and at every token each MLP's write and
+        the residual after it in the directions the MLP writes (which is what the MLP leaves there
+        when it overwrites a value, rather than adds to it)."""
+        R, keep, logits = len(self.rows), [], []
+        basis = []
+        for blk in model.blocks:
+            mlp = getattr(blk, "mlp", None)
+            if mlp is None:
+                basis.append(None)
+                continue
+            U, sv, _ = torch.linalg.svd(mlp.down_proj.weight.detach().double().cpu(), full_matrices=False)
+            r = int((sv > 1e-6 * sv.max()).sum()) if len(sv) and float(sv.max()) > 0 else 0
+            # only an MLP that writes a proper subspace can leave something there other than the residual
+            basis.append(U[:, :r].float() if 0 < r <= 0.75 * U.shape[0] else None)
+        where = torch.full((self.B,), -1, dtype=torch.long)
+        where[self.rows] = torch.arange(R)
+        with torch.no_grad():
+            for s in range(0, self.B, chunk):
+                lg, cache = model.forward_with_cache(x[s:s + chunk])
+                logits.append(lg)
+                j = where[s:s + chunk]
+                hit = torch.nonzero(j >= 0).squeeze(1)
+                for l, lc in enumerate(cache.layers):
+                    if lc.attn_weights is None:
+                        raise ValueError("the decompiler reads TGA layers only")
+                    if not s:
+                        H = lc.attn_weights.shape[1]
+                        keep.append({"heads": H, "S": torch.zeros(self.B, *lc.attn_weights.shape[1:]),
+                                         "q": torch.zeros(R, *lc.q.shape[1:]), "k": torch.zeros(R, *lc.k.shape[1:]),
+                                         "v": torch.zeros(R, *lc.v.shape[1:]), "attn": torch.zeros(R, *lc.attn_weights.shape[1:]),
+                                         "ov": torch.zeros(R, *lc.ov_units.shape[1:]),
+                                         "mlp": [] if lc.mlp_units is not None else None,
+                                         "post": [] if lc.mlp_units is not None and basis[l] is not None else None})
+                    L = keep[l]
+                    kx = lc.k.repeat_interleave(lc.q.shape[2] // lc.k.shape[2], dim=2)
+                    L["S"][s:s + chunk] = torch.einsum("bihd,bkhd->bhik", lc.q.float(), kx.float()) / lc.q.shape[-1] ** 0.5
+                    for key, t in (("q", lc.q), ("k", lc.k), ("v", lc.v), ("attn", lc.attn_weights), ("ov", lc.ov_units)):
+                        L[key][j[hit]] = t[hit].float()
+                    if L["mlp"] is not None:
+                        L["mlp"].append((lc.resid_out - lc.resid_mid).float())
+                    if L["post"] is not None:
+                        L["post"].append(lc.resid_out.float() @ basis[l].to(lc.resid_out.device))
+                del cache
+        for L in keep:
+            for key in ("mlp", "post"):
+                if L.get(key) is not None:
+                    L[key] = torch.cat(L[key]).cpu()
+        return torch.cat(logits), keep
+
+    # ------------------------------------------------------------------------- helpers
+    def set_live(self, last: bool) -> None:
+        """Query positions whose outputs can reach the answer: in the last layer of a model read
+        out at its last token, only that token."""
+        self.live = torch.zeros(self.n, dtype=torch.bool)
+        self.live[self.n - 1 if last else slice(None)] = True
+        self.tok_live = self.tok[self.live[self.tok % self.n]]
+
+    def flat(self, nm: str, rows=None) -> torch.Tensor:
+        c = self.vars[nm].codes
+        return (c if rows is None else c[rows]).reshape(-1)
+
+    def add(self, name: str, t: torch.Tensor, src: str) -> bool:
+        """Keep a new variable, unless it is constant or a relabeling of one we have."""
+        v = _var(name, t, src)
+        if v.card <= 1:
+            return False
+        vc = v.codes.reshape(-1)
+        for u in self.vars.values():
+            if u.card != v.card:
+                continue
+            uc = u.codes.reshape(-1)
+            if len(torch.unique(uc[self.tok] * v.card + vc[self.tok])) > v.card:
+                continue
+            if len(torch.unique(uc * v.card + vc)) == v.card:
+                return False
+        self.vars[name] = v
+        return True
+
+    def groups(self, names: list):
+        """Group index per token by the joint value of the named variables, each group's first
+        token, and each group's key (a tuple of values)."""
+        g = _joint([self.flat(nm) for nm in names])
+        G = int(g.max()) + 1
+        first = torch.full((G,), len(g), dtype=torch.long)
+        first.scatter_reduce_(0, g, torch.arange(len(g)), reduce="amin", include_self=True)
+        cols = [torch.tensor(self.vars[nm].values, dtype=torch.float64)[self.flat(nm)[first]] for nm in names]
+        keys = [tuple(_fmt(c[gi]) for c in cols) for gi in range(G)]
+        return g, keys, torch.stack(cols, 1)
+
+    def means(self, g: torch.Tensor, Y: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        G = int(g.max()) + 1
+        Y = Y.reshape(len(g), -1).double()
+        if mask is not None:
+            g, Y = g[mask], Y[mask]
+        return torch.zeros(G, Y.shape[1], dtype=torch.float64).index_add_(0, g, Y) / \
+            torch.bincount(g, minlength=G).double().clamp_min(1)[:, None]
+
+    def define(self, name: str, names: list, g: torch.Tensor, keys: list, cols: torch.Tensor,
+               out: torch.Tensor, where: str, r2: float, relabel: bool, gmask: torch.Tensor | None = None) -> bool:
+        """A Let over the named variables, from one output per group (only the groups in `gmask`
+        matter): simplified to an expression where one matches, else a table."""
+        leaves = [_leaf(nm, "i") for nm in names]
+        if gmask is None:
+            gmask = torch.ones(len(out), dtype=torch.bool)
+        vals = torch.zeros(len(out), dtype=torch.float64)
+        found = simplify(leaves, cols[gmask], out[gmask], self.n, relabel=relabel)
+        if found is not None:
+            expr, vals[gmask] = found[0], found[1].double()
+        else:
+            dl = decide(leaves, cols[gmask], out[gmask], self.n)
+            idx = torch.nonzero(gmask).squeeze(1).tolist()
+            expr = dl if dl is not None else _table_expr(names, ["i"] * len(names), {keys[gi]: float(out[gi]) for gi in idx})
+            vals[gmask] = out[gmask].double()
+        ok = self.add(name, vals[g].reshape(self.B, self.n), where)
+        self.steps.append(Step(where, [_leaf(nm, "i") for nm in names], r2,
+                               "" if ok else "(a relabeling of a variable we have)"))
+        if ok:
+            self.stmts.append(Let(name, expr))
+        return ok
+
+    # ------------------------------------------------------------------------- attention
+    def head(self, l: int, h: int) -> None:
+        lc = self.layers[l]
+        n, rows = self.n, self.rows
+        Dh = lc["q"].shape[-1]
+        hk = h * lc["k"].shape[2] // lc["q"].shape[2]
+        S_all = lc["S"][:, h].double()                                   # [B, n, n] attention logits
+        A = lc["attn"][:, h].double()
+        R = len(rows)
+        names = list(self.vars)
+        qpos = torch.nonzero(self.live).squeeze(1)  # the query positions that matter
+        nq = len(qpos)
+
+        def fitter(idx, use):
+            """Fit the logits on the inputs idx as a table over candidate columns plus a per-query offset."""
+            R_ = len(idx)
+            cands = {f"q:{nm}": self.flat(nm, idx).reshape(R_, n)[:, qpos].reshape(R_, nq, 1).expand(R_, nq, n).reshape(-1)
+                     for nm in use}
+            cands.update({f"k:{nm}": self.flat(nm, idx).reshape(R_, 1, n).expand(R_, nq, n).reshape(-1) for nm in use})
+            Sf = S_all[idx][:, qpos].reshape(-1)
+            rowid = torch.arange(R_ * nq).repeat_interleave(n)
+            cen = Sf - (torch.zeros(R_ * nq, dtype=torch.float64).index_add_(0, rowid, Sf) / n)[rowid]
+            tot = float((cen ** 2).sum())
+
+            def fit(chosen):
+                if tot <= 1e-9:
+                    return 1.0, torch.zeros_like(Sf, dtype=torch.long), torch.zeros(1, dtype=torch.float64)
+                g = _joint([cands[c] for c in chosen]) if chosen else torch.zeros_like(Sf, dtype=torch.long)
+                G = int(g.max()) + 1
+                cnt = torch.bincount(g, minlength=G).double()
+                off = torch.zeros(R_ * nq, dtype=torch.float64)
+                for _ in range(4):
+                    T = torch.zeros(G, dtype=torch.float64).index_add_(0, g, Sf - off[rowid]) / cnt
+                    off = torch.zeros(R_ * nq, dtype=torch.float64).index_add_(0, rowid, Sf - T[g]) / n
+                res = Sf - T[g] - off[rowid]
+                return 1.0 - float((res ** 2).sum()) / tot, g, T
+            return fit, list(cands)
+
+        fit_s, cand_names = fitter(rows[:SEL_ROWS], names)
+        qs = [c for c in cand_names if c.startswith("q:")]
+        ks = [c for c in cand_names if c.startswith("k:")]
+        chosen, _ = greedy(lambda ch, ex: fit_s(ch + ex)[0], cand_names,
+                           lambda ch: ((a, b) for a in qs for b in ks if a not in ch and b not in ch))
+        # the table over every (qa, kb) value seen on any input
+        fit, _ = fitter(torch.arange(self.B), list(dict.fromkeys(c[2:] for c in chosen)))
+        r2_qk, g, T = fit(chosen)
+        qa = [c[2:] for c in chosen if c.startswith("q:")]
+        kb = [c[2:] for c in chosen if c.startswith("k:")]
+        G = int(g.max()) + 1
+        first = torch.full((G,), len(g), dtype=torch.long)
+        first.scatter_reduce_(0, g, torch.arange(len(g)), reduce="amin", include_self=True)
+        bb, ii, kk = first // (nq * n), qpos[(first // n) % nq], first % n
+        vt = {nm: self.vars[nm].value_tensor() for nm in qa + kb}
+        qcol = [vt[nm][bb, ii].tolist() for nm in qa]
+        kcol = [vt[nm][bb, kk].tolist() for nm in kb]
+        table = {tuple(_fmt(c[gi]) for c in qcol) + tuple(_fmt(c[gi]) for c in kcol): float(T[gi]) for gi in range(G)}
+        levels = self.levels(table, len(qa))
+        inv, uq = self.pair_index(qa, kb)
+        lv = torch.tensor([levels.get(tuple(_fmt(v) for v in row.tolist()), -1) for row in uq], dtype=torch.float64)
+        lev_all = lv[inv]                                                # [B, n, n]
+        top_full = lev_all == lev_all.amax(-1, keepdim=True)
+        top = top_full[rows][:, qpos]
+        mass = float((A[:, qpos] * top).sum(-1).mean())
+        single = float((top.sum(-1) == 1).double().mean())
+        # values: the key-side variables the value channels carry
+        v = lc["v"][:, :, hk].double().reshape(R * n, -1)
+        kv, r2_v = explain(v, {nm: self.flat(nm, rows) for nm in names})
+        gv = _joint([self.flat(nm, rows) for nm in kv]) if kv else None
+        kn = [nm for nm, t in self.nums.items() if _lin_gain(v, gv, t[rows].reshape(-1)) > PAIR_GAIN]
+        reads = [f"{nm}[i]" for nm in qa] + [f"{nm}[k]" for nm in kb]
+        note = f"the top level holds {mass:.3f} of the attention, one key in {single:.2f} of rows"
+        if mass < 0.5 or not (kv or kn):
+            self.steps.append(Step(f"layer {l} head {h}", reads, r2_qk, note + "; nothing read"))
+            return
+        stmts, where = self.selection(f"_t{l}{h}", qa, kb, inv, uq, lv, top_full)
+        matched = {}  # matched counts and the query-side variable each compares with
+        nums = {}     # numerical variables this head makes
+        lookup = set()  # its lookups (pointers by value, and what they gather) that are classes
+        if single > 0.99:
+            pname = f"p{l}{h}"
+            ptr = top_full.float().argmax(-1)
+            stmts.append(Reduce(pname, "argmax", "k", where))
+            self.add(pname, ptr, f"layer {l} head {h} pointer")
+            for nm in kv:
+                gn = f"g{l}{h}_{nm.strip('_')}"
+                if self.add(gn, self.vars[nm].value_tensor().gather(1, ptr), f"{nm} at p{l}{h}"):
+                    stmts.append(Gather(gn, nm, f"{pname}[i]"))
+            for nm in kn:
+                gn = f"g{l}{h}_{nm.strip('_')}"
+                nums[gn] = self.nums[nm].gather(1, ptr)
+                stmts.append(Gather(gn, nm, f"{pname}[i]"))
+        else:
+            if self.add(f"w{l}{h}", top_full.sum(-1), f"layer {l} head {h} width"):
+                stmts.append(Count(f"w{l}{h}", where))
+            for nm in kv:
+                kvv = self.vars[nm].value_tensor()
+                lhs = _leaf(nm, "k")
+                for un in dict.fromkeys([nm, *qa, *self.base]):  # keys whose kv matches a query-side variable
+                    u = self.vars[un]
+                    if not set(u.values) & set(self.vars[nm].values):
+                        continue
+                    uv = u.value_tensor()[:, :, None]
+                    rels = [("eq", "==", kvv[:, None, :] == uv)]
+                    if self.vars[nm].card > 2:  # and, for ordered values, keys below the query's
+                        rels.append(("lt", "<", kvv[:, None, :] < uv))
+                    for tag, op, rel in rels:
+                        cn = f"c{l}{h}_{nm.strip('_')}_{tag}_{un.strip('_')}"
+                        if self.add(cn, (top_full & rel).sum(-1), f"count of {nm} {op} {un}"):
+                            stmts.append(Count(cn, _and(where, f"{lhs} {op} {_leaf(un, 'i')}")))
+                            matched[cn] = un
+                if self.vars[nm].card > 2:  # the mean of a numerical variable over the selection
+                    w = top_full.double()
+                    mn = f"a{l}{h}_{nm.strip('_')}"
+                    if self.add(mn, (w * kvv[:, None, :]).sum(-1) / w.sum(-1).clamp_min(1), f"mean of {nm}"):
+                        stmts.append(Reduce(mn, "mean", lhs, where))
+                for code, val in enumerate(self.vars[nm].values if self.vars[nm].card <= 8 else []):
+                    cn = f"c{l}{h}_{nm.strip('_')}{_fmt(val)}".replace("-", "m").replace(".", "_")
+                    cnt = (top_full & (self.vars[nm].codes[:, None, :] == code)).sum(-1)
+                    if self.add(cn, cnt, f"count of {nm} == {val}"):
+                        stmts.append(Count(cn, _and(where, f"{lhs} == {_fmt(val)}")))
+        if single <= 0.99:
+            w = top_full.double()
+            for nm in kn:  # the mean of a value over the selection
+                mn = f"a{l}{h}_{nm.strip('_')}"
+                nums[mn] = (w * self.nums[nm][:, None, :]).sum(-1) / w.sum(-1).clamp_min(1)
+                stmts.append(Reduce(mn, "mean", _leaf(nm, "k"), where))
+            lk_stmts = self.lookups(l, h, kv, kn, top_full, where, nums)
+            stmts += lk_stmts
+            lookup = {st.name for st in lk_stmts} - set(nums)
+        # what the head writes: the few variables its output is a function of. Candidates it
+        # does not carry are dropped, so later sublayers read only what is in the residual.
+        ov = lc["ov"][:, :, h * Dh:(h + 1) * Dh].double()[:, qpos].reshape(R * nq, -1)
+        ov_cands = {nm: self.flat(nm, rows).reshape(R, n)[:, qpos].reshape(-1) for nm in self.vars}
+        used, r2_o = explain(ov, ov_cands)
+        if lookup:  # lookups stay only where they explain what the head writes (by 0.1 or more)
+            used0, r2_0 = explain(ov, {nm: c for nm, c in ov_cands.items() if nm not in lookup})
+            if r2_o - r2_0 < 0.1:
+                used, r2_o = used0, r2_0
+            else:
+                lookup = set()
+        made = {st.name for st in stmts}
+        gu = _joint([self.flat(nm, rows).reshape(R, n)[:, qpos].reshape(-1) for nm in used]) if used else None
+        num_used = {nm for nm, t in nums.items() if _lin_gain(ov, gu, t[rows][:, qpos].reshape(-1)) > PAIR_GAIN}
+        if r2_o < R2_STOP:  # a few variables do not hold what the head writes: keep every candidate
+            keep = set(made) - lookup
+        else:
+            keep = (set(used) | num_used) & made
+            sub = self.tok_live
+            for cn, un in matched.items():  # computable from what the head writes and the query's own variable
+                if cn in made and _r2(self.flat(cn)[sub].double()[:, None],
+                                      _joint([self.flat(nm)[sub] for nm in [*used, un]])) > 1 - 1e-9:
+                    keep.add(cn)
+        for st in reversed(stmts):
+            if st.name in keep:
+                keep |= {nm for nm in made if nm in _names(st)}
+        for nm in made - keep:
+            self.vars.pop(nm, None)
+        self.nums.update({nm: t for nm, t in nums.items() if nm in keep})
+        stmts = [st for st in stmts if st.name in keep]
+        self.stmts += stmts
+        self.steps.append(Step(f"layer {l} head {h}", reads, min(r2_qk, r2_v),
+                               note + f"; values carry {', '.join(_leaf(nm, 'k') for nm in kv + kn)}"
+                               f"; output = f({', '.join(used)}) R2 {r2_o:.4f}"))
+
+    def lookups(self, l: int, h: int, kv: list, kn: list, top_full: torch.Tensor, where: str, nums: dict) -> list:
+        """A wide head whose values carry two variables a and b together lets what reads it look
+        one up by the other: for each value r of a held by one selected key, the b of that key.
+        Each lookup is a pointer to the key with a == r, and gathers of what else the values carry."""
+        stmts = []
+        ar = torch.arange(self.n)
+        live = self.live
+        for a in kv:
+            A = self.vars[a]
+            if A.card > 16 or len(kv) + len(kn) < 2:
+                continue
+            for code, r in enumerate(A.values):
+                hit = top_full & (A.codes[:, None, :] == code)
+                if float((hit[:, live].sum(-1) == 1).double().mean()) < 0.9:  # not a lookup: r is not held by one key
+                    continue
+                tag = f"{a.strip('_')}{_fmt(r)}".replace("-", "m").replace(".", "_")
+                pn = f"p{l}{h}_{tag}"
+                ptr = torch.where(hit, ar, -1).amax(-1).clamp_min(0)
+                cond = _and(where, f"{_leaf(a, 'k')} == {_fmt(r)}")
+                if self.add(pn, ptr, f"the key with {a} == {r}"):
+                    stmts.append(Reduce(pn, "argmax", "k", cond))
+                else:
+                    continue
+                for b in kv:
+                    if b in (a, "__pos"):
+                        continue
+                    gn = f"g{l}{h}_{b.strip('_')}_{tag}"
+                    if self.add(gn, self.vars[b].value_tensor().gather(1, ptr), f"{b} at {pn}"):
+                        stmts.append(Gather(gn, b, f"{pn}[i]"))
+                for b in kn:
+                    gn = f"g{l}{h}_{b}_{tag}"
+                    nums[gn] = self.nums[b].gather(1, ptr)
+                    stmts.append(Gather(gn, b, f"{pn}[i]"))
+        return stmts
+
+    def levels(self, table: dict, nq: int) -> dict:
+        """Integer levels per query value: logits within LEVEL_GAP of each other share a level."""
+        byq: dict = {}
+        for key, t in table.items():
+            byq.setdefault(key[:nq], []).append((t, key))
+        out = {}
+        for items in byq.values():
+            items.sort()
+            lv, prev = 0, None
+            for t, key in items:
+                if prev is not None and t - prev > LEVEL_GAP:
+                    lv += 1
+                out[key] = lv
+                prev = t
+        return out
+
+    def pair_index(self, qa, kb):
+        """Index per (b, i, k) into the distinct (qa(i), kb(k)) values [U, m] seen on any input."""
+        n, B = self.n, self.B
+        cols = [self.vars[nm].value_tensor()[:, :, None].expand(B, n, n) for nm in qa] + \
+            [self.vars[nm].value_tensor()[:, None, :].expand(B, n, n) for nm in kb]
+        if not cols:
+            return torch.zeros(B, n, n, dtype=torch.long), torch.zeros(1, 0, dtype=torch.float64)
+        uq, inv = torch.unique(torch.stack(cols, -1).reshape(-1, len(cols)), dim=0, return_inverse=True)
+        return inv.reshape(B, n, n), uq
+
+    def selection(self, tname, qa, kb, inv, uq, lv, top_full):
+        """Statements and a predicate for the keys a head attends to. When the selected keys are a
+        function of the (query, key) values, the predicate is that function; otherwise the head
+        takes the keys that maximize a score, and `tname` holds each query's maximum."""
+        names, axes = qa + kb, ["i"] * len(qa) + ["k"] * len(kb)
+        s_leaves, s_cols, s_nq = self.leaves(qa, kb, uq)
+        U = len(uq)
+        hi, lo, seen = self.top_by_pair(inv, U, top_full)
+        if bool(((hi == lo) | ~seen).all()):
+            P = hi.bool()
+            if bool(P[seen].all()):
+                return [], "True"
+            oq, ok_ = self.opened(qa), self.opened(kb)  # read through table-defined classes first
+            if (oq, ok_) != (qa, kb) and len(oq) + len(ok_) <= MAX_VARS + 2:
+                inv2, uq2 = self.pair_index(oq, ok_)
+                hi2, lo2, seen2 = self.top_by_pair(inv2, len(uq2), top_full)
+                if bool(((hi2 == lo2) | ~seen2).all()):
+                    l2, c2, _ = self.leaves(oq, ok_, uq2, exclude=qa + kb)
+                    e = synth(_atoms(l2, c2[seen2], self.n), hi2.bool()[seen2])
+                    if e is not None:
+                        return [], e
+            e = synth(_atoms(s_leaves, s_cols[seen], self.n), P[seen])
+            if e is None:
+                tab = {tuple(_fmt(v) for v in uq[u].tolist()): int(P[u]) for u in torch.nonzero(seen).squeeze(1).tolist()}
+                e = f"{_table_expr(names, axes, tab)} == 1"
+            return [], e
+        found = monotone(s_leaves, s_cols, lv, s_nq, mask=seen)
+        if found is not None:
+            expr, vals = found
+        else:
+            tab = {tuple(_fmt(v) for v in uq[u].tolist()): float(lv[u]) for u in torch.nonzero(seen).squeeze(1).tolist()}
+            expr, vals = _table_expr(names, axes, tab), lv
+        self.add(tname, vals[inv].amax(-1), "the top score")
+        return [Reduce(tname, "max", expr, "True")], f"{expr} == {tname}[i]"
+
+    def leaves(self, qa: list, kb: list, uq: torch.Tensor, exclude: tuple = ()):
+        """Leaves for a head's search, with their values on the pair rows uq and how many are on the
+        query side: the head's variables and the pool variables that are functions of one side's
+        (derived leaves)."""
+        names, axes = qa + kb, ["i"] * len(qa) + ["k"] * len(kb)
+        leaves = [_leaf(nm, ax) for nm, ax in zip(names, axes)]
+        dq, cq = self.derived(qa, uq[:, :len(qa)], "i", names + list(exclude))
+        dk, ck = self.derived(kb, uq[:, len(qa):], "k", names + list(exclude))
+        return (leaves[:len(qa)] + dq + leaves[len(qa):] + dk, torch.cat([uq[:, :len(qa)], cq, uq[:, len(qa):], ck], 1),
+                len(qa) + len(dq))
+
+    def top_by_pair(self, inv: torch.Tensor, U: int, top_full: torch.Tensor):
+        """Per pair value: whether its keys are ever (hi) and always (lo) at the top level, at the
+        live query positions, and whether it occurs there (seen)."""
+        iv, tf = inv[:, self.live].reshape(-1), top_full[:, self.live].reshape(-1).long()
+        hi = torch.zeros(U, dtype=torch.long).scatter_reduce_(0, iv, tf, "amax", include_self=False)
+        lo = torch.ones(U, dtype=torch.long).scatter_reduce_(0, iv, tf, "amin", include_self=False)
+        return hi, lo, torch.bincount(iv, minlength=U) > 0
+
+    def opened(self, names: list) -> list:
+        """`names`, with each variable that is defined by a table replaced by the variables it reads."""
+        defs = {st.name: st for st in self.stmts if isinstance(st, Let)}
+        out = []
+        for nm in names:
+            st = defs.get(nm)
+            if st is not None and "}.get(" in st.expr:
+                out += ["__pos" if r == "i" else r for r in sorted(_names(st)) if r in self.vars or r == "i"]
+            else:
+                out.append(nm)
+        return list(dict.fromkeys(out))
+
+    def derived(self, side: list, ucols: torch.Tensor, ax: str, exclude: list):
+        """Pool variables (not in `exclude`) that are functions of the variables `side`, as leaves
+        at axis `ax`, with their values on the rows ucols [U, len(side)] of side values."""
+        if not side or len(ucols) > SEARCH_MAX:
+            return [], torch.zeros(len(ucols), 0, dtype=torch.float64)
+        gs = _joint([self.flat(nm)[self.tok] for nm in side])
+        gfull, keys, _ = self.groups(side)
+        rowkey = [tuple(_fmt(v) for v in r) for r in ucols.tolist()]
+        out, cols = [], []
+        for nm, v in self.vars.items():
+            if nm in exclude or nm.startswith("_t") or nm == "__pos" and ax == "k" and "__pos" in side:
+                continue
+            if _r2(self.flat(nm)[self.tok].double()[:, None], gs) < 1 - 1e-9:
+                continue
+            if _r2(self.flat(nm).double()[:, None], gfull) < 1 - 1e-9:
+                continue
+            first = torch.full((len(keys),), len(gfull), dtype=torch.long)
+            first.scatter_reduce_(0, gfull, torch.arange(len(gfull)), reduce="amin", include_self=True)
+            val = torch.tensor(v.values, dtype=torch.float64)[self.flat(nm)[first]]
+            lut = dict(zip(keys, val.tolist()))
+            out.append(_leaf(nm, ax))
+            cols.append(torch.tensor([lut[k_] for k_ in rowkey], dtype=torch.float64))
+            if len(out) >= 6:
+                break
+        return out, (torch.stack(cols, 1) if cols else torch.zeros(len(ucols), 0, dtype=torch.float64))
+
+    # ------------------------------------------------------------------------- MLP and readout
+    def mlp(self, l: int) -> None:
+        tl = self.tok_live
+        cands = {nm: self.flat(nm)[tl] for nm in self.vars}
+        Y = self.layers[l]["mlp"].reshape(self.B * self.n, -1)
+        chosen, r2 = explain(Y[tl], cands)
+        if self.layers[l].get("post") is not None:
+            # what it leaves where it writes, when it overwrites a value: preferred only when that is
+            # explained in full where the write is not, or by fewer variables
+            Yp = self.layers[l]["post"].reshape(self.B * self.n, -1)
+            ch, r2p = explain(Yp[tl], cands)
+            if r2p >= R2_STOP and (r2 < R2_STOP or len(ch) < len(chosen)):
+                Y, chosen, r2 = Yp, ch, r2p
+        where = f"layer {l} MLP"
+        if not chosen:
+            self.steps.append(Step(where, [], r2, "(constant)"))
+            return
+        g, keys, cols = self.groups(chosen)
+        lmask = self.live.repeat(self.B)
+        gm = torch.bincount(g[lmask], minlength=len(keys)) > 0     # groups seen where they matter
+        means = self.means(g, _compress(Y, 64), lmask)[gm]
+        # one class per distinct output, ordered along the outputs' main direction
+        scale = float(means.std(0).norm()) + 1e-12
+        labels, reps = [], torch.zeros(len(means), means.shape[1], dtype=torch.float64)
+        nrep = 0
+        for m_ in means:  # leader clustering: join the first class within MERGE, else start one
+            if nrep:
+                near = torch.nonzero(torch.linalg.vector_norm(reps[:nrep] - m_, dim=1) < MERGE * scale)
+                if len(near):
+                    labels.append(int(near[0]))
+                    continue
+            reps[nrep] = m_
+            labels.append(nrep)
+            nrep += 1
+        reps = list(reps[:nrep])
+        if len(reps) <= 1:
+            self.steps.append(Step(where, [_leaf(nm, "i") for nm in chosen], r2, "(constant)"))
+            return
+        if len(chosen) > 1 and len(reps) == len(means):  # one class per input combination: a re-encoding
+            self.steps.append(Step(where, [_leaf(nm, "i") for nm in chosen], r2, "(re-encodes its inputs)"))
+            return
+        R_ = torch.stack(reps)
+        u = torch.linalg.svd(R_ - R_.mean(0), full_matrices=False)[2][0]
+        rank = torch.argsort(torch.argsort(R_ @ u))
+        out = torch.zeros(len(keys), dtype=torch.float64)
+        out[gm] = rank[torch.tensor(labels)].double()
+        self.define(f"m{l}", chosen, g, keys, cols, out, where, r2, relabel=True, gmask=gm)
+
+    def answer_vars(self, Yf: torch.Tensor, at: torch.Tensor, chosen: list) -> list | None:
+        """At most MAX_VARS variables whose joint value gives the network's answer most often on every
+        input of the task: every pair and triple when the pool is small, else a beam search. None
+        unless they beat `chosen` by 0.001 or more. Among sets within 0.001 of the best, the one with
+        the fewest joint values. (On sampled inputs a larger table always scores better in sample and
+        worse out of it, so there the logits' fit stands.)"""
+        both, nf = torch.cat([at, at]), len(at)
+        tgt = Yf[both[nf:]].argmax(-1)
+        fallback = int(Yf[both[:nf]].mean(0).argmax())
+        cols = {nm: self.flat(nm)[both] for nm in self.vars}
+
+        def score(names: tuple) -> tuple[float, int]:
+            if not names:
+                return float((tgt == fallback).double().mean()), 1
+            g = _joint([cols[nm] for nm in names])
+            gf, gt = g[:nf], g[nf:]
+            G = int(g.max()) + 1
+            ans = torch.zeros(G, Yf.shape[1], dtype=torch.float64).index_add_(0, gf, Yf[both[:nf]]).argmax(-1)
+            seen = torch.bincount(gf, minlength=G) > 0
+            pred = torch.where(seen[gt], ans[gt], torch.full_like(gt, fallback))
+            return float((pred == tgt).double().mean()), G
+
+        base = score(tuple(chosen))[0]
+        if base >= 0.9999:
+            return None
+        names = sorted(cols)
+        found = {(nm,): score((nm,)) for nm in names}
+        k = len(names)
+        upto = 3 if k * (k - 1) * (k - 2) / 6 <= 4000 else 2 if k * (k - 1) / 2 <= 4000 else 1
+        for r in range(2, upto + 1):
+            found.update({c: score(c) for c in itertools.combinations(names, r)})
+        beam = sorted((c for c in found if len(c) == upto), key=lambda c: -found[c][0])[:16]
+        for _ in range(upto, MAX_VARS):  # beyond what was searched in full: grow the best sets
+            if not beam or found[beam[0]][0] >= 0.9999:
+                break
+            cand = {tuple(sorted(b + (nm,))) for b in beam for nm in names if nm not in b} - set(found)
+            scored = {c: score(c) for c in cand}
+            found.update(scored)
+            beam = sorted(scored, key=lambda c: -scored[c][0])[:16]
+        top = max(a for a, _ in found.values())
+        if top < base + 1e-3:
+            return None
+        return list(min((c for c, (a, _) in found.items() if a >= top - 1e-3), key=lambda c: (found[c][1], len(c))))
+
+    def readout(self) -> Program:
+        allpos = self.spec.readout == "all"
+        n, B = self.n, self.B
+        Y = self.logits.double()
+        if not allpos:  # the answer is read at the last token
+            Y = Y[:, None, :].expand(B, n, Y.shape[-1])
+        at = torch.arange(B * n) if allpos else torch.arange(B) * n + n - 1
+        Yf = Y.reshape(B * n, -1)
+        sel = at[torch.randperm(len(at), generator=torch.Generator().manual_seed(1))[:SEL_TOKENS]]
+        chosen, r2 = explain(Yf[sel], {nm: self.flat(nm)[sel] for nm in self.vars})
+        reg = self.spec.task_type != "dist"
+        if not reg and self.whole:  # over every input: the variables that give the network's answer most often
+            better = self.answer_vars(Yf, at, chosen)
+            if better is not None:
+                chosen = better
+                r2 = _r2(Yf[sel], _joint([self.flat(nm)[sel] for nm in chosen]))
+        if chosen and not reg:  # one variable that answers as faithfully is the simpler reading
+            tgt = Yf[at].argmax(-1)
+
+            def agree(names):
+                g = _joint([self.flat(nm)[at] for nm in names])
+                mean = torch.zeros(int(g.max()) + 1, Yf.shape[1], dtype=torch.float64).index_add_(0, g, Yf[at])
+                return float((mean.argmax(-1)[g] == tgt).double().mean())
+            base = agree(chosen)
+            tol = min(1e-3, (1.0 - base) / 2)  # an exact readout stays exact
+            one = [(self.vars[nm].card, nm) for nm in self.vars if agree([nm]) >= base - tol - 1e-12]
+            if one and len(chosen) > 1:
+                chosen = [min(one)[1]]
+                r2 = _r2(Yf[sel], self.flat(chosen[0])[sel])
+        lin = self.affine(Yf[at, 0], at, r2) if reg and self.nums else None
+        if lin is not None:
+            expr, r2, chosen = lin
+            self.stmts.append(Let("out", expr))
+        elif not chosen:
+            m = Yf[at].mean(0)
+            self.stmts.append(Let("out", str(_fmt(m[0]) if reg else int(m.argmax()))))
+        else:
+            g, keys, cols = self.groups(chosen)
+            G = int(g.max()) + 1
+            mask = torch.zeros(B * n, dtype=torch.bool)
+            mask[at] = True
+            mean = torch.zeros(G, Yf.shape[1], dtype=torch.float64).index_add_(0, g[mask], Yf[mask]) / \
+                torch.bincount(g[mask], minlength=G).double().clamp_min(1)[:, None]
+            out = mean[:, 0] if reg else mean.argmax(-1).double()
+            seen = torch.bincount(g[mask], minlength=G) > 0
+            idx = torch.nonzero(seen).squeeze(1)
+            leaves = [_leaf(nm, "i") for nm in chosen]
+            found = simplify(leaves, cols[idx], out[idx], n)
+            expr = found[0] if found else None
+            if expr is None and not reg:
+                expr = self.inline(chosen, Yf, mask)  # read through opaque class variables
+            if expr is None and not reg:
+                expr = decide(leaves, cols[idx], out[idx], n)
+            if expr is None:
+                expr = _table_expr(chosen, ["i"] * len(chosen), {keys[gi]: float(out[gi]) for gi in idx.tolist()})
+            self.stmts.append(Let("out", expr))
+        self.steps.append(Step("readout", [_leaf(nm, "i") for nm in chosen], r2))
+        return Program(self.task, n, self.stmts, (Seq if allpos else Value)("out[j]"), _fn_name(self.task, n))
+
+    def affine(self, y: torch.Tensor, at: torch.Tensor, r2_cat: float):
+        """A continuous answer as a linear combination of a few numerical variables (and a constant),
+        when that explains more than the classes do. Variables are added greedily; coefficients
+        are rounded to the coarsest of 1/2, 1/4, ..., 1/1024 that costs no fit, then to 4 places."""
+        yc = y - y.mean()
+        tot = max(float(yc @ yc), 1e-12)
+        Z = {nm: t.reshape(-1)[at] for nm, t in self.nums.items()}
+
+        def fit(names):
+            A_ = torch.stack([Z[nm] for nm in names] + [torch.ones_like(y)], 1)
+            coef = torch.linalg.lstsq(A_, y[:, None]).solution[:, 0]
+            return 1.0 - float(((y - A_ @ coef) ** 2).sum()) / tot, coef
+
+        chosen, r2 = [], 0.0
+        while len(chosen) < MAX_VARS:
+            best = max(((fit(chosen + [nm])[0], nm) for nm in Z if nm not in chosen), default=None)
+            if best is None or best[0] < r2 + 1e-3:
+                break
+            r2, chosen = best[0], chosen + [best[1]]
+            if r2 >= R2_STOP:
+                break
+        if not chosen or r2 < max(r2_cat + PAIR_GAIN, 0.5):
+            return None
+        _, coef = fit(chosen)
+        A_ = torch.stack([Z[nm] for nm in chosen] + [torch.ones_like(y)], 1)
+        sd = float(y.std())
+        for step in [0.5 ** e for e in range(1, 11)]:  # the coarsest grid that keeps the fit
+            c = torch.round(coef / step) * step
+            if 1.0 - float(((y - A_ @ c) ** 2).sum()) / tot >= r2 - 1e-4:
+                coef = c
+                break
+        else:
+            coef = torch.round(coef * 1e4) / 1e4
+        terms = []
+        for nm, c in zip(chosen, coef[:-1].tolist()):
+            if c == 0:
+                continue
+            t = _leaf(nm, "i") if c == 1 else f"{_fmt(abs(c))} * {_leaf(nm, 'i')}" if abs(c) != 1 else _leaf(nm, "i")
+            terms.append(("- " if c < 0 else "+ ") + t)
+        c0 = float(coef[-1])
+        if abs(c0) >= 0.01 * sd:
+            terms.append(("- " if c0 < 0 else "+ ") + str(_fmt(abs(round(c0, 4)))))
+        expr = " ".join(terms).lstrip("+ ")
+        expr = expr[2:] if expr.startswith("- ") is False and expr.startswith("+ ") else expr
+        if expr.startswith("- "):
+            expr = "-" + expr[2:]
+        return expr, r2, chosen
+
+    def inline(self, chosen: list, Yf: torch.Tensor, mask: torch.Tensor) -> str | None:
+        """The answer as an expression or decision list over the inputs of any chosen class
+        variable that is defined by a table, when those inputs determine it."""
+        names = self.opened(chosen)
+        if names == chosen or len(names) > MAX_VARS + 1:
+            return None
+        g, _keys, cols = self.groups(names)
+        G = int(g.max()) + 1
+        mean = torch.zeros(G, Yf.shape[1], dtype=torch.float64).index_add_(0, g[mask], Yf[mask])
+        seen = torch.bincount(g[mask], minlength=G) > 0
+        idx = torch.nonzero(seen).squeeze(1)
+        out = mean.argmax(-1).double()
+        if _r2(torch.nn.functional.one_hot(out[g[mask]].long()).double(), g[mask]) < 1 - 1e-9:
+            return None
+        leaves = [_leaf(nm, "i") for nm in names]
+        found = simplify(leaves, cols[idx], out[idx], self.n)
+        return found[0] if found else decide(leaves, cols[idx], out[idx], self.n)
+
+    # ------------------------------------------------------------------------- the whole model
+    def run(self) -> Decompiled:
+        for l, lc in enumerate(self.layers):
+            self.set_live(l == len(self.layers) - 1 and self.spec.readout != "all")
+            for h in range(lc["heads"]):
+                self.head(l, h)
+            if lc["mlp"] is not None:
+                self.mlp(l)
+        prog = prune(self.readout())
+        got = prog.run(self.x)
+        if self.spec.task_type == "dist":
+            agree = float((got == self.logits.argmax(-1)).double().mean())
+        else:
+            y = self.logits.squeeze(-1).double()
+            agree = 1.0 - float(((got.double() - y) ** 2).mean().sqrt() / y.std())
+        fid = "exact" if agree >= 0.9999 else ("behavioral" if agree >= 0.99 else "approximate")
+        return Decompiled(prog, self.steps, agree, fid)
 
 
-def _prune(tree: dict, budget: int) -> dict:
-    """Collapse the splits that buy the fewest agreements, while the total lost stays within budget."""
-    while True:
-        cands = []
-
-        def walk(t, path):
-            if "return" in t:
-                return
-            if "return" in t["then"] and "return" in t["else"]:
-                cands.append((_tree_hits(t) - t["_hit"], path))
-            walk(t["then"], path + ["then"])
-            walk(t["else"], path + ["else"])
-        walk(tree, [])
-        if not cands:
-            return tree
-        cost, path = min(cands, key=lambda c: c[0])
-        if cost > budget:
-            return tree
-        budget -= cost
-        if not path:
-            return {"return": tree["_return"], "_hit": tree["_hit"], "_n": tree["_n"]}
-        node = tree
-        for step in path[:-1]:
-            node = node[step]
-        t = node[path[-1]]
-        node[path[-1]] = {"return": t["_return"], "_hit": t["_hit"], "_n": t["_n"]}
+def _fn_name(task: str, n: int) -> str:
+    nm = f"{task.replace('2nd_', 'second_')}_n{n}"
+    return nm if nm.isidentifier() else "p_" + re.sub(r"\W", "_", nm)
 
 
-def _clean(tree: dict) -> dict:
-    if "return" in tree:
-        return {"return": tree["return"]}
-    return {"if": tree["if"], "then": _clean(tree["then"]), "else": _clean(tree["else"])}
+_TABLE = re.compile(r"\{[^{}]*\}")
 
 
-def _tree_size(tree: dict) -> int:
-    return 0 if "return" in tree else 1 + _tree_size(tree["then"]) + _tree_size(tree["else"])
+@functools.lru_cache(maxsize=4096)
+def _reads(text: str) -> frozenset:
+    """Names an expression reads. Table literals hold only numbers, so they are cut out first."""
+    import ast
+    return frozenset(nd.id for nd in ast.walk(ast.parse(_TABLE.sub("{}", text), mode="eval")) if isinstance(nd, ast.Name))
 
 
-@torch.no_grad()
-def decompile_discrete(model: TGATransformer, cfg, *, seed: int = 0) -> Decompilation:
-    """Decompile a two-layer model on longest_cycle, over every input: what layer 0 tells each node
-    about its neighborhood, then a decision tree over how many nodes of each kind there are."""
-    if cfg.task != "longest_cycle":
-        raise NotImplementedError(f"no discrete decompiler for {cfg.task}")
-    n = cfg.seq_len
-    x, y = enumerate_discrete(cfg.task, n)[:2]
-    pr = Probe(model, x, y, False)
-    B = len(x)
+def _names(st) -> set:
+    out = set()
+    for attr in ("expr", "where", "of", "at"):
+        if isinstance(getattr(st, attr, None), str):
+            out |= _reads(getattr(st, attr))
+    return out
 
-    # 1. what layer 0 passes on
-    tr = Program(cfg.task, n, [*GRAPH_STMTS]).trace(x)
-    floor = pr.sufficiency()
-    suff = {"x2": pr.sufficiency(tr["x2"]), "indeg": pr.sufficiency(tr["indeg"]),
-            "x2 and indeg": pr.sufficiency(tr["x2"], tr["indeg"])}
-    _, cache = model.forward_with_cache(x)
-    A0 = cache.layers[0].attn_weights[:, 0]
-    I = torch.arange(n)
-    on_succ = float(A0.gather(2, x[:, :, None]).mean())
-    on_pred = float((A0 * (x[:, None, :] == I[None, :, None])).sum(-1).mean())
-    A1 = cache.layers[-1].attn_weights[:, 0, -1]
-    ent1 = float(-(A1.clamp_min(1e-12).log() * A1).sum(-1).mean())
 
-    # 2. which kinds of node the answer depends on: greedy forward choice by lookup-table agreement
-    kinds = {k: Program(cfg.task, n, [*GRAPH_STMTS, Let(k, e)]).trace(x)[k].long().sum(-1) for k, e in NODE_KINDS.items()}
-    chosen, best = [], _majority(torch.zeros(B, 1, dtype=torch.long), pr.answer)[0]
-    while len(chosen) < len(kinds):
-        scores = {k: _majority(torch.stack([kinds[c] for c in chosen + [k]], -1), pr.answer)[0]
-                  for k in kinds if k not in chosen}
-        k, sc = max(scores.items(), key=lambda kv: kv[1])
-        if sc - best <= TOL * B:
-            break
-        chosen.append(k)
-        best = sc
-    table_agree = best / B
+def prune(prog: Program) -> Program:
+    """Drop statements nothing downstream reads."""
+    need = set(_reads(prog.ret.of))
+    keep = []
+    for st in reversed(prog.stmts):
+        if st.name in need:
+            keep.append(st)
+            need |= _names(st)
+    keep.reverse()
+    return Program(prog.task, prog.n, keep, prog.ret, prog.name)
 
-    # 3. the smallest decision tree within TOL of the full lookup table
-    F = torch.stack([kinds[c] for c in chosen], -1) if chosen else torch.zeros(B, 1, dtype=torch.long)
-    names = chosen or ["fixed"]
-    tree = _grow(F, pr.answer, names, depth=8)
-    tree = _clean(_prune(tree, max(0, _tree_hits(tree) - int((table_agree - TOL) * B))))
-    used = sorted({name for name in names if f"'{name}'" in repr(tree)}, key=names.index)
-    stmts = [*GRAPH_STMTS] + [Let(k, NODE_KINDS[k]) for k in used]
-    prog = Program(cfg.task, n, stmts, Decide(used, tree))
-    agree = pr.agree(prog.run(x))
-    prog_task = float((prog.run(x) == y).float().mean())
-    net_task = float((pr.answer == y).float().mean())
 
-    # 4. notes
-    key = max(suff, key=suff.get)
-    prog.stmts[0].note = (f"layer 0 · attention: {on_succ:.2f} of each node's weight on its successor x[i], "
-                          f"{on_pred:.2f} on its predecessors\n"
-                          f"layer 0 passes on {key}: sufficiency {suff[key]:.3f} (position and node alone {floor:.3f})")
-    prog.ret.note = (f"layer 1 · readout: a bag over the nodes (attention entropy {ent1:.2f} of {math.log(n):.2f}); "
-                     f"the answer, the longest cycle's length minus 1, read from how many nodes of each kind there are\n"
-                     f"a lookup on these counts matches the network on {table_agree:.3f} of inputs, this tree on {agree:.3f}")
-    prog.name = f"longest_cycle_n{n}"
-    fidelity = "approximate" if agree < MATCH else ("exact" if suff[key] >= SUFFICIENT else "behavioral")
-    report = {
-        "task": cfg.task, "n": n, "fidelity": fidelity, "agreement": agree, "net_vs_task": net_task,
-        "program_vs_task": prog_task, "program_vs_net": agree, "sufficiency": suff[key], "sufficiency_floor": floor,
-        "variable": key, "sufficiency_by_variable": suff, "kinds": used, "table_agreement": table_agree,
-        "tree_splits": _tree_size(tree), "l0_on_successor": on_succ, "l0_on_predecessors": on_pred, "readout_entropy": ent1,
-    }
-    return Decompilation(prog, report)
+def decompile(model, task: str, n: int, **kw) -> Decompiled:
+    return Decompiler(model, task, n, **kw).run()

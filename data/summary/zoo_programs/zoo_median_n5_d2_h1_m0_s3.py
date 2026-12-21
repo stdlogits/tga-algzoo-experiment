@@ -1,16 +1,41 @@
 def median_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.91 of max)
-    # layer 0 passes on above: sufficiency 0.651 (position and value alone 0.644; with avg too, 0.767)
-    # at the other tokens alone 0.717 (floor 0.723); at the readout token alone 0.833 (floor 0.800)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.76→0.85): OV 1 0.75→0.86
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.61 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] in (1, 2, 3)]
-    return sum(picked) / len(picked) if picked else 0.0
+    a10_x = [0.0] * n
+    for i in range(n):
+        vals = [x[k] for k in range(n)]
+        a10_x[i] = sum(vals) / len(vals) if vals else 0.0
+
+    p10_rank1 = [0] * n
+    for i in range(n):
+        p10_rank1[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    g10_x_rank1 = [x[p10_rank1[i]] for i in range(n)]
+
+    p10_rank2 = [0] * n
+    for i in range(n):
+        p10_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    g10_x_rank2 = [x[p10_rank2[i]] for i in range(n)]
+
+    p10_rank3 = [0] * n
+    for i in range(n):
+        p10_rank3[i] = max((k for k in range(n) if rank[k] == 3), key=lambda k: k, default=0)
+
+    g10_x_rank3 = [x[p10_rank3[i]] for i in range(n)]
+
+    out = [0.515625 * g10_x_rank2[i] - 0.015625 * a10_x[i] + 0.265625 * g10_x_rank1[i] + 0.234375 * g10_x_rank3[i] + 0.0156 for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n5: agreement with the model 0.7711 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.8285) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k]; output = f(__pos, rank) R2 0.6047
+#   layer 1 head 0: reads rank[i], rank[k], __pos[k] (R2 0.8453) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(p10_rank0, p10_rank1, p10_rank2, p10_rank3) R2 0.3367
+#   readout: reads g10_x_rank2[i], a10_x[i], g10_x_rank1[i], g10_x_rank3[i] (R2 0.9477) 

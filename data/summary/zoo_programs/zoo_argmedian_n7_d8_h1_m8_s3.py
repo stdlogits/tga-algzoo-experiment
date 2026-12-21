@@ -1,19 +1,24 @@
 def argmedian_n7(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.87 of max)
-    # layer 0 passes on only above == 3: sufficiency 0.989 (position and value alone 0.307)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.56→0.83): MLP 2 0.37→0.80, MLP 6 0.40→0.81, MLP 7 0.39→0.79, MLP 5 0.47→0.85, MLP 1 0.39→0.74
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.83 of its weight on the chosen token; its value votes for its own position (97% of attention's margin)
-    # when that token is the readout token itself, it answers from its own state (0.21 attention on itself)
-    # the answer's logit margin, 11.9: +7.3 from layer 1's attention, +3.6 from its MLP, +1.0 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 3:
-            return j
-    return 0
+    p00_rank3 = [0] * n
+    for i in range(n):
+        p00_rank3[i] = max((k for k in range(n) if rank[k] == 3), key=lambda k: k, default=0)
+
+    out = [p00_rank3[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n7: agreement with the model 0.9898 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.6954) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.1568
+#   layer 0 MLP: reads rank[i], i, p00_rank1[i], p00_rank3[i] (R2 0.7179) 
+#   layer 1 head 0: reads m0[i], p00_rank5[i], p00_rank0[i], m0[k] (R2 0.8443) the top level holds 0.938 of the attention, one key in 0.86 of rows; values carry m0[k], k, p00_rank0[k], p00_rank6[k]; output = f(p00_rank3, m0, p00_rank2, p00_rank4) R2 0.8762
+#   layer 1 MLP: reads p00_rank3[i], m0[i], p00_rank4[i], a10_m0[i] (R2 0.9346) 
+#   readout: reads p00_rank3[i] (R2 0.9130) 

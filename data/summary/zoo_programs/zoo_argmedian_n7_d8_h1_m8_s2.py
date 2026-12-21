@@ -1,19 +1,24 @@
 def argmedian_n7(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.86 of max)
-    # layer 0 passes on only above == 3: sufficiency 0.990 (position and value alone 0.251)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.59→0.90): MLP 7 0.36→0.90, MLP 4 0.52→0.88, MLP 2 0.54→0.90, MLP 5 0.57→0.90, MLP 0 0.60→0.90
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.84 of its weight on the chosen token; its value votes for its own position (89% of attention's margin)
-    # when that token is the readout token itself, it answers from its own state (0.25 attention on itself)
-    # the answer's logit margin, 12.9: +10.1 from layer 1's attention, +0.3 from its MLP, +2.5 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 3:
-            return j
-    return 0
+    p00_rank3 = [0] * n
+    for i in range(n):
+        p00_rank3[i] = max((k for k in range(n) if rank[k] == 3), key=lambda k: k, default=0)
+
+    out = [p00_rank3[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n7: agreement with the model 0.9908 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.7045) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.1958
+#   layer 0 MLP: reads rank[i], i, p00_rank2[i], p00_rank3[i] (R2 0.8585) 
+#   layer 1 head 0: reads m0[i], p00_rank5[i], p00_rank1[i], m0[k] (R2 0.8441) the top level holds 0.941 of the attention, one key in 0.86 of rows; values carry m0[k], p00_rank0[k], p00_rank1[k], p00_rank5[k]; output = f(a10_m0, p00_rank4, m0, p00_rank1) R2 0.9289
+#   layer 1 MLP: reads m0[i], a10_m0[i], p00_rank4[i], p00_rank6[i] (R2 0.7837) 
+#   readout: reads p00_rank3[i] (R2 0.8527) 

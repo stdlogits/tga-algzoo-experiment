@@ -1,14 +1,20 @@
 def median_n2(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.38 of max)
-    # layer 0 passes on top_other: sufficiency 0.922 (position and value alone 0.492; with top too, 0.935)
-    # at the other tokens alone 0.973 (floor 0.879); at the readout token alone 0.927 (floor 0.506): the readout token's own state carries more than top_other
-    # units that carry it (R² from position and value → with top_other; all of layer 0's units 0.92→1.00): no single unit
-    top_other = [0.0] * n
+    p10 = [0] * n
     for i in range(n):
-        vals = [x[k] for k in range(n) if k != i]
-        top_other[i] = max(vals) if vals else 0.0
+        p10[i] = max((k for k in range(n) if k < 1), key=lambda k: k, default=0)
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum(0.5 * top_other[j] for j in range(n))
+    g10_x = [x[p10[i]] for i in range(n)]
+
+    out = [0.5 * x[i] + 0.5 * g10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n2: agreement with the model 0.9930 (behavioral)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k] (R2 0.9542) the top level holds 0.924 of the attention, one key in 1.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.9456
+#   layer 0 MLP: reads - (R2 1.0000) (constant)
+#   layer 1 head 0: reads rank[i], __pos[k] (R2 0.8230) the top level holds 0.930 of the attention, one key in 1.00 of rows; values carry k, rank[k], x[k], g00_x[k]; output = f(rank) R2 0.0551
+#   layer 1 MLP: reads rank[i] (R2 0.0002) (a relabeling of a variable we have)
+#   readout: reads x[i], g10_x[i] (R2 1.0000) 

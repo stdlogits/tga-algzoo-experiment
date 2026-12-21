@@ -1,15 +1,29 @@
 def median_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.88 of max)
-    # layer 0 passes on above: sufficiency 0.579 (position and value alone 0.546; with avg too, 0.800)
-    # at the other tokens alone 0.793 (floor 0.695); at the readout token alone 0.621 (floor 0.544)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.58→0.75): OV 0 0.40→0.70, OV 1 0.65→0.77
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum({0: 0.14, 1: 0.15, 2: 0.21}[j] * x[j] + {0: -0.14, 1: 0.77, 2: -0.14}[above[j]] * x[j] + {(0, 0): -0.025, (0, 1): 0, (0, 2): 0.023, (1, 0): -0.025, (1, 1): 0, (1, 2): 0.023, (2, 0): -0.025, (2, 1): 0, (2, 2): 0.023}[(above[j], above[n - 1])] for j in range(n))
+    a00_x = [0.0] * n
+    for i in range(n):
+        vals = [x[k] for k in range(n)]
+        a00_x[i] = sum(vals) / len(vals) if vals else 0.0
+
+    p00_rank1 = [0] * n
+    for i in range(n):
+        p00_rank1[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    g00_x_rank1 = [x[p00_rank1[i]] for i in range(n)]
+
+    out = [0.90625 * g00_x_rank1[i] + 0.09375 * a00_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n3: agreement with the model 0.8473 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.5521) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(__pos, rank) R2 0.4989
+#   layer 1 head 0: reads p00_rank2[i], __pos[k], rank[k] (R2 0.8033) the top level holds 0.990 of the attention, one key in 0.00 of rows; values carry k, rank[k], p00_rank2[k]; output = f(rank) R2 0.1834
+#   readout: reads g00_x_rank1[i], a00_x[i] (R2 0.9767) 

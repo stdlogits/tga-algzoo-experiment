@@ -6,7 +6,7 @@ algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`, `argmedian`,
 `median`, `argoutlier`, and RASP-style sequence tasks: `hist`, `count_prev`,
 `sort`, `reverse`, `mode`, `dyck`, `induction`, `argsort`), the tools to read
 their circuits unit by unit, a compiler from programs to TGA weights, and a
-lifter from TGA weights back to programs.
+decompiler from TGA weights back to programs.
 
 This is a sister experiment to `pretrain-experiment` (condition `DS` / Sprout
 TGA) and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman
@@ -124,41 +124,36 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
 ## Decompiling and compiling
 
-`tga-algzoo decompile` turns a two-layer checkpoint into a short program,
-printed as plain Python, with each statement annotated by the units that
-carry it; `tga-algzoo compile` turns such a program back into TGA weights with
-no training:
+`tga-algzoo decompile` reads any TGA checkpoint back into a program, sublayer by
+sublayer and with no hypothesis about its task, printed as plain Python and
+followed by a report of what each sublayer reads and how well the program
+explains it. `tga-algzoo compile` turns any program of the language, on any
+task, into TGA weights with no training:
 
 ```bash
 tga-algzoo decompile runs/zoo_2nd_argmax_n5_d5_h1_m0_s4/checkpoint.pt --json program.json
 tga-algzoo compile program.json --out runs/compiled_2nd_argmax_n5/checkpoint.pt
+python -c "from tga_algzoo.fuzz import fuzz; print(fuzz(200))"   # random programs, compiled and checked
 ```
+
+A decompile is exact when the model's heads are hard and its inputs discrete
+(or continuous and used through their order, or passed along as values), and
+legible when each sublayer's function is in the search's vocabulary; every
+program is labeled exact, behavioral or approximate by its agreement with the
+model.
 
 Over the whole grid, `zoo decompile` writes every seed's program and report to
 `data/summary/zoo_programs/`, and `zoo round-trip` compiles each program and
 compares the compiled model with the network it came from:
 
 ```bash
-tga-algzoo zoo decompile --workers 9 --threads 1   # --redo to redo seeds already decompiled
+tga-algzoo zoo decompile --workers 8 --threads 1   # --redo to redo seeds already decompiled
 tga-algzoo zoo round-trip
 ```
 
 [docs/decompile.md](docs/decompile.md) reads the results: what the twins
-compute, how the decompiler finds it and how far to trust each program.
-
-`decompile` is built for the AlgZoo tasks. `lift` assumes only the
-architecture: it reads any TGA checkpoint into a program sublayer by
-sublayer, exact when the model's heads are hard and its inputs discrete (or
-used only through their order). The compiler takes any program of the
-language, on any task, and `fuzz.py` checks it on random programs:
-
-```bash
-tga-algzoo lift runs/<run>/checkpoint.pt --json lifted.json
-python -c "from tga_algzoo.fuzz import fuzz; print(fuzz(200))"
-```
-
-[docs/lift.md](docs/lift.md) reads lifts of compiled, random and trained
-models, and says when a lift is exact and when it is legible.
+compute, how far the grid and other models decompile, how both tools work, and
+when a decompile is exact.
 
 ## Layout
 
@@ -185,25 +180,25 @@ models, and says when a lift is exact and when it is legible.
   Hugging Face export and card).
 - `tga_algzoo/program.py`: the program language (counts, reductions,
   pointer gathers, per-token maps; returns), batched and printed as Python.
-- `tga_algzoo/decompile.py`: automatic decompilation by layer-0 sufficiency,
-  fitted returns and unit reads; decision trees for `longest_cycle`.
+- `tga_algzoo/decompile.py`: any TGA model to a program, sublayer by sublayer
+  (head tables, predicates and scores, pointers, counts and lookups, MLP
+  classes, expression search).
 - `tga_algzoo/compile.py`: any program to TGA weights (categorical and
   numerical sequences, blocks, scheduler, a hand-written argmax model).
 - `tga_algzoo/fuzz.py`: random programs, compiled and checked sequence by
   sequence against their trace.
-- `tga_algzoo/lift.py`: any TGA model to a program, layer by layer.
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `circuit`, `decompile`, `lift`, `compile`, `zoo`).
+  `circuit`, `decompile`, `compile`, `zoo`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection,
   every twin seed's circuit and decompiled program, and the compiler round
   trip.
-- `docs/decompile.md`: what the decompiled programs say.
-- `docs/lift.md`: the general compiler and the layer-by-layer lifter.
+- `docs/decompile.md`: the decompiler and the compiler, and what the
+  decompiled programs say.
 - `tests/`: portable contract tests.
 
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
-circuit tracer, twins, decompiler, lifter and compiler by a9lim and treetowntree
+circuit tracer, twins, decompiler and compiler by a9lim and treetowntree
 (Standard Logits), with Claude; the compiler's size pass by Gemini.

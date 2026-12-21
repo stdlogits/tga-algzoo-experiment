@@ -1,13 +1,17 @@
 def median_n2(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.51 of max)
-    # layer 0 passes on top_other: sufficiency 0.972 (position and value alone 0.789)
-    # units that carry it (R² from position and value → with top_other; all of layer 0's units 0.44→0.99): OV 1 0.28→0.99, OV 0 0.71→0.99
-    top_other = [0.0] * n
+    a10_x = [0.0] * n
     for i in range(n):
-        vals = [x[k] for k in range(n) if k != i]
-        top_other[i] = max(vals) if vals else 0.0
+        vals = [x[k] for k in range(n)]
+        a10_x[i] = sum(vals) / len(vals) if vals else 0.0
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum(0.5 * top_other[j] for j in range(n))
+    out = [a10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n2: agreement with the model 0.9809 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[k], __pos[k] (R2 0.3223) the top level holds 0.913 of the attention, one key in 0.50 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0131
+#   layer 1 head 0: reads rank[i], c00_pos0[k], __pos[k] (R2 0.1770) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k], a00_x[k], g00_x_rank1[k]; output = f(rank) R2 0.0296
+#   readout: reads a10_x[i] (R2 0.9996) 

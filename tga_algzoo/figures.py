@@ -5,6 +5,7 @@ map for signed scores.
 
 from __future__ import annotations
 
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -144,7 +145,7 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
     height = max(len(c[1]) for c in cols) * (Hn + gap) + 0.6 * max(1, n_layers)
     for ci, (_, items) in enumerate(cols):
         x0 = ci * (W + 1.5)
-        extra = sum(1 for a, b in zip(items, items[1:]) if a[2] != b[2] or a[1] != b[1]) * 0.25
+        extra = sum(1 for a, b in itertools.pairwise(items) if a[2] != b[2] or a[1] != b[1]) * 0.25
         total = len(items) * (Hn + gap) + extra
         y = (height + total) / 2
         prev = None
@@ -178,7 +179,7 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
             ov = [pos[nm][1] for nm, k, g in items if g == h and k == "ov"]
             if qk and ov:
                 ax.annotate("", (x0 + W + 0.05, max(ov) + Hn * 0.5), (x0 + W + 0.05, min(qk) + Hn * 0.5),
-                            arrowprops=dict(arrowstyle="-|>", color="#b0b0b0", lw=1.0, connectionstyle="arc3,rad=-0.4"))
+                            arrowprops={"arrowstyle": "-|>", "color": "#b0b0b0", "lw": 1.0, "connectionstyle": "arc3,rad=-0.4"})
                 ax.text(x0 + W + 0.28, (min(qk) + max(ov) + Hn) / 2, "routes", fontsize=6.5, color="#9a9a9a", rotation=90, va="center")
 
     # edges, merged by (source, target, side class)

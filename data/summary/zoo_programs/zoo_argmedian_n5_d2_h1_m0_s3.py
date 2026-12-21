@@ -1,16 +1,34 @@
 def argmedian_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.94 of max)
-    # layer 0 passes on above_before: sufficiency 0.634 (position and value alone 0.529; with avg too, 0.763)
-    # at the other tokens alone 0.649 (floor 0.560); at the readout token alone 0.880 (floor 0.823)
-    # units that carry it (R² from position and value → with above_before; all of layer 0's units 0.70→0.78): OV 0 0.61→0.72
-    above_before = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if k < i and x[k] > x[i]:
-                above_before[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.25 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 42% of attention's margin)
-    # the answer's logit margin, 1.5: +2.7 from layer 1's attention, -1.1 from the readout token's own residual
-    return max(range(n), key=lambda j: -0.67 * (x[j] > x[n - 1]) + {0: 2.5, 1: -0.16, 2: -6, 3: 1.8, 4: 1.8}[j] + {0: 0.22, 1: 1, 2: -0.2, 3: -0.39, 4: -0.47}[j] * x[j] + {0: -0.24, 1: -0.46, 2: 1.2, 3: 0.93, 4: 0.22}[above_before[j]] * x[j] + {(0, 0): -0.079, (0, 1): 0.094, (0, 2): 0.32, (0, 3): -0.76, (0, 4): -1.5, (1, 0): 1.7, (1, 1): 0.58, (1, 2): 0.76, (1, 3): -0.26, (1, 4): 0.087, (2, 0): -0.84, (2, 1): -0.6, (2, 2): 0.12, (2, 3): 3.6, (2, 4): 4.3, (3, 0): -4.4, (3, 1): -3.9, (3, 2): -6.6, (3, 3): -0.32, (3, 4): -0.096, (4, 0): 0, (4, 1): 0, (4, 2): 0, (4, 3): 0, (4, 4): 0.38}[(above_before[j], above_before[n - 1])])
+    p00_rank0 = [0] * n
+    for i in range(n):
+        p00_rank0[i] = max((k for k in range(n) if rank[k] == 0), key=lambda k: k, default=0)
+
+    p00_rank1 = [0] * n
+    for i in range(n):
+        p00_rank1[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    p00_rank4 = [0] * n
+    for i in range(n):
+        p00_rank4[i] = max((k for k in range(n) if rank[k] == 4), key=lambda k: k, default=0)
+
+    out = [{(0, 1, 2, 3): 4, (0, 1, 2, 4): 4, (0, 1, 3, 2): 0, (0, 1, 3, 4): 1, (0, 1, 4, 2): 0, (0, 1, 4, 3): 1, (0, 2, 1, 3): 4, (0, 2, 1, 4): 4, (0, 2, 3, 1): 0, (0, 2, 3, 4): 1, (0, 2, 4, 1): 0, (0, 2, 4, 3): 4, (0, 3, 1, 2): 0, (0, 3, 1, 4): 4, (0, 3, 2, 1): 0, (0, 3, 2, 4): 4, (0, 3, 4, 1): 0, (0, 3, 4, 2): 0, (0, 4, 1, 2): 4, (0, 4, 1, 3): 4, (0, 4, 2, 1): 4, (0, 4, 2, 3): 4, (0, 4, 3, 1): 4, (0, 4, 3, 2): 4, (1, 0, 2, 3): 4, (1, 0, 2, 4): 4, (1, 0, 3, 2): 0, (1, 0, 3, 4): 1, (1, 0, 4, 2): 0, (1, 0, 4, 3): 4, (1, 2, 0, 3): 4, (1, 2, 0, 4): 4, (1, 2, 3, 0): 0, (1, 2, 3, 4): 1, (1, 2, 4, 0): 0, (1, 2, 4, 3): 1, (1, 3, 0, 2): 0, (1, 3, 0, 4): 4, (1, 3, 2, 0): 0, (1, 3, 2, 4): 4, (1, 3, 4, 0): 0, (1, 3, 4, 2): 0, (1, 4, 0, 2): 4, (1, 4, 0, 3): 4, (1, 4, 2, 0): 4, (1, 4, 2, 3): 4, (1, 4, 3, 0): 4, (1, 4, 3, 2): 4, (2, 0, 1, 3): 4, (2, 0, 1, 4): 4, (2, 0, 3, 1): 0, (2, 0, 3, 4): 1, (2, 0, 4, 1): 0, (2, 0, 4, 3): 4, (2, 1, 0, 3): 4, (2, 1, 0, 4): 4, (2, 1, 3, 0): 0, (2, 1, 3, 4): 1, (2, 1, 4, 0): 0, (2, 1, 4, 3): 4, (2, 3, 0, 1): 0, (2, 3, 0, 4): 4, (2, 3, 1, 0): 0, (2, 3, 1, 4): 4, (2, 3, 4, 0): 0, (2, 3, 4, 1): 0, (2, 4, 0, 1): 4, (2, 4, 0, 3): 4, (2, 4, 1, 0): 4, (2, 4, 1, 3): 4, (2, 4, 3, 0): 4, (2, 4, 3, 1): 4, (3, 0, 1, 2): 3, (3, 0, 1, 4): 3, (3, 0, 2, 1): 3, (3, 0, 2, 4): 3, (3, 0, 4, 1): 3, (3, 0, 4, 2): 3, (3, 1, 0, 2): 3, (3, 1, 0, 4): 3, (3, 1, 2, 0): 3, (3, 1, 2, 4): 3, (3, 1, 4, 0): 3, (3, 1, 4, 2): 3, (3, 2, 0, 1): 3, (3, 2, 0, 4): 3, (3, 2, 1, 0): 3, (3, 2, 1, 4): 3, (3, 2, 4, 0): 3, (3, 2, 4, 1): 3, (3, 4, 0, 1): 3, (3, 4, 0, 2): 3, (3, 4, 1, 0): 3, (3, 4, 1, 2): 3, (3, 4, 2, 0): 3, (3, 4, 2, 1): 3, (4, 0, 1, 2): 4, (4, 0, 1, 3): 4, (4, 0, 2, 1): 4, (4, 0, 2, 3): 4, (4, 0, 3, 1): 0, (4, 0, 3, 2): 0, (4, 1, 0, 2): 4, (4, 1, 0, 3): 4, (4, 1, 2, 0): 4, (4, 1, 2, 3): 4, (4, 1, 3, 0): 0, (4, 1, 3, 2): 0, (4, 2, 0, 1): 4, (4, 2, 0, 3): 4, (4, 2, 1, 0): 4, (4, 2, 1, 3): 4, (4, 2, 3, 0): 0, (4, 2, 3, 1): 0, (4, 3, 0, 1): 0, (4, 3, 0, 2): 1, (4, 3, 1, 0): 0, (4, 3, 1, 2): 0, (4, 3, 2, 0): 0, (4, 3, 2, 1): 0}.get((p00_rank2[i], p00_rank0[i], p00_rank4[i], p00_rank1[i]), 0) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n5: agreement with the model 0.6895 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.5537) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.2665
+#   layer 1 head 0: reads rank[i], p00_rank1[i], rank[k], __pos[k] (R2 0.7767) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], p00_rank2[k], p00_rank3[k]; output = f(p00_rank2, p00_rank1, p00_rank3, p00_rank0) R2 0.7496
+#   readout: reads p00_rank2[i], p00_rank0[i], p00_rank4[i], p00_rank1[i] (R2 0.7661) 

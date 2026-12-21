@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +32,7 @@ FAMILIES: dict[str, dict] = {
     "longest_cycle": {"hidden": (2, 3, 4, 6, 8), "seq": (3, 4, 5, 6), "arc_arch": "attention-only transformer"},
 }
 SEEDS = 5
-ZOO_TRAIN = dict(steps=10_000, batch_size=2048, lr=1e-3)
+ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3}
 
 
 def arc_params(task: str, h: int, n: int) -> int:
@@ -206,10 +208,10 @@ def decompile_one(job: tuple[str, str, int, str, bool]) -> str:
     from .decompile import decompile
 
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
-    d = decompile(model, cfg)
+    d = decompile(model, cfg.task, cfg.seq_len)
     out.parent.mkdir(parents=True, exist_ok=True)
-    (Path(out_dir) / f"{run}.py").write_text(d.program.source())
-    out.write_text(json.dumps({"run": run, **d.report, "program": d.program.to_dict()}) + "\n")
+    (Path(out_dir) / f"{run}.py").write_text(d.source())
+    out.write_text(json.dumps({"run": run, **d.to_dict()}) + "\n")
     return str(out)
 
 
@@ -227,36 +229,56 @@ def decompile_grid(select_path: str = "data/summary/zoo_select.json", *, tasks=N
 
 
 @torch.no_grad()
-def round_trip_grid(programs_dir: str = ZOO_PROGRAMS, runs_dir: str = "runs",
-                    out: str = "data/summary/zoo_round_trip.json") -> list[dict]:
-    """Compile every decompiled program back into a TGA model and compare it with the network it came
-    from (and with the program). A program the compiler cannot build is recorded with the reason."""
-    from .compile import CompileError, agreement, compile_program
+def round_trip_one(job: tuple) -> dict:
+    """Compile one decompiled program and compare the compiled model with the program and with the
+    network it came from, on 65,536 fresh inputs. A program whose tables hold more than
+    `max_table_rows` rows in all is not compiled: each row costs the compiled model units, and such
+    tables come from weak seeds whose decompile is itself a lookup."""
+    from .compile import CompileError, agreement, compile_program, run_chunked
     from .program import Program
     from .tasks import get_task, sample_batch, step_generator
 
+    path, runs_dir, threads, max_table_rows = job
+    torch.set_num_threads(threads)
+    t0 = time.time()
+    r = json.loads(Path(path).read_text())
+    prog = Program.from_dict(r["program"])
+    row = {"run": r["run"], "fidelity": r["fidelity"], "program_vs_network": round(r["agreement"], 4)}
+    rows = sum(t.count(":") for t in set(re.findall(r"\{[^{}]*\}", prog.source())))  # each table once
+    if rows > max_table_rows:
+        return {**row, "compiled": False, "why": f"tables of {rows} rows"}
+    try:
+        m = compile_program(prog)
+    except CompileError as e:
+        return {**row, "compiled": False, "why": str(e)}
+    net, cfg, _ = load_checkpoint(str(Path(runs_dir) / r["run"] / "checkpoint.pt"), device="cpu")
+    x, _ = sample_batch(cfg.task, cfg.seq_len, 65_536, generator=step_generator(40_000, 0))
+    p, c = prog.run(x), run_chunked(m, x)
+    if get_task(cfg.task).task_type == "dist":
+        vs_prog = float((c.argmax(-1) == p).float().mean())
+    else:
+        vs_prog = 1.0 - float(((c[:, 0] - p) ** 2).mean().sqrt() / p.std())
+    mc = m.cfg
+    return {**row, "compiled": True, "compiled_vs_program": round(vs_prog, 4),
+            "compiled_vs_network": round(agreement(m, net, cfg.task, cfg.seq_len), 4),
+            "compiled_size": {"d_model": mc.d_model, "n_layers": mc.n_layers, "n_heads": mc.n_heads,
+                              "mlp_dim": mc.mlp_dim, "params": sum(q.numel() for q in m.parameters())},
+            "seconds": round(time.time() - t0, 1)}
+
+
+def round_trip_grid(programs_dir: str = ZOO_PROGRAMS, runs_dir: str = "runs",
+                    out: str = "data/summary/zoo_round_trip.json", workers: int = 8, threads: int = 1,
+                    max_table_rows: int = 2048) -> list[dict]:
+    """Compile every decompiled program back into a TGA model and compare it with the network it came
+    from (and with the program). A program the compiler cannot build is recorded with the reason."""
+    jobs = [(str(f), runs_dir, threads, max_table_rows) for f in sorted(Path(programs_dir).glob("*.json"))]
+    ctx = torch.multiprocessing.get_context("spawn")
     rows = []
-    for f in sorted(Path(programs_dir).glob("*.json")):
-        r = json.loads(f.read_text())
-        prog = Program.from_dict(r["program"])
-        row = {"run": r["run"], "fidelity": r["fidelity"], "program_vs_network": round(r["agreement"], 4)}
-        try:
-            m = compile_program(prog)
-        except CompileError as e:
-            rows.append({**row, "compiled": False, "why": str(e)})
-            continue
-        net, cfg, _ = load_checkpoint(str(Path(runs_dir) / r["run"] / "checkpoint.pt"), device="cpu")
-        x, _ = sample_batch(cfg.task, cfg.seq_len, 65_536, generator=step_generator(40_000, 0))
-        p, c = prog.run(x), m(x)
-        if get_task(cfg.task).task_type == "dist":
-            vs_prog = float((c.argmax(-1) == p).float().mean())
-        else:
-            vs_prog = 1.0 - float(((c[:, 0] - p) ** 2).mean().sqrt() / p.std())
-        mc = m.cfg
-        rows.append({**row, "compiled": True, "compiled_vs_program": round(vs_prog, 4),
-                     "compiled_vs_network": round(agreement(m, net, cfg.task, cfg.seq_len), 4),
-                     "compiled_size": {"d_model": mc.d_model, "n_layers": mc.n_layers, "n_heads": mc.n_heads,
-                                       "mlp_dim": mc.mlp_dim}})
+    with ctx.Pool(workers) as pool:
+        for i, r in enumerate(pool.imap_unordered(round_trip_one, jobs), 1):
+            rows.append(r)
+            print(f"[{i}/{len(jobs)}] {r['run']} {r.get('seconds', '-')}s", flush=True)
+    rows.sort(key=lambda r: r["run"])
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(rows, indent=1) + "\n")
     return rows
@@ -344,7 +366,7 @@ tags:
 Parameter-matched **Triply Gated Attention (TGA) + SwiGLU** twins of the {n_cells} models in ARC's
 [AlgZoo](https://github.com/alignment-research-center/alg-zoo), every seed published with its unit
 circuit (the QK channels, OV units and MLP units it needs, and the causal edges between them) and
-its decompiled program: plain Python, written automatically from the network's units and answers.
+its decompiled program: plain Python, read automatically off the network's weights and activations.
 
 AlgZoo is a set of tiny models on algorithmic tasks (`2nd_argmax`, `argmedian`, `median`,
 `longest_cycle`), trained by ARC as targets for mechanistic interpretability and estimation: ReLU
@@ -384,14 +406,14 @@ node's walk reaches) and by the network's answer.
 ## Programs
 
 Each seed is also decompiled, with no one looking at it, into a short program in plain Python
-(`program.py`): what layer 0 computes for every token (a count of larger values, where the maximum
-is, where a node's successor points), then how the readout picks its answer, with each line
-annotated by the units that carry it. `program.json` holds the program and its report. A program
-is labeled **exact** when it matches the network on at least 97% of inputs (for `median`,
-1 − RMSE / sd ≥ 0.97) and layer 0's write, replaced by its mean given position, value and the
-program's variable, keeps at least 97% of the network's answers; **behavioral** when it matches
-but that test doesn't confirm the variable; **approximate** otherwise. Strong seeds that are
-approximate mostly run the task itself, and miss only where the network errs.
+(`program.py`), read off the network sublayer by sublayer with no hypothesis about its task: each
+head becomes a pointer, a count or a mean over the keys a predicate (or the largest score) selects,
+each MLP a class variable, and the readout a function of a few variables. The decompiler's report,
+how much of each sublayer's units its variables explain, follows the program as comments, and
+`program.json` holds both. A program is labeled **exact** when it matches the network on at least
+99.99% of inputs (for `median`, 1 − RMSE / sd), **behavioral** at 99%, and **approximate** below;
+soft attention heads, which spread their weight over keys rather than choosing some, are the usual
+reason for the last.
 [docs/decompile.md](https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/decompile.md)
 reads the programs.
 
@@ -456,8 +478,8 @@ model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10", seed=2)  # any other
 
 ## Credits
 
-Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer, decompiler
-and cards by a9lim and treetowntree (Standard Logits), with Claude.
+Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer, decompiler,
+compiler and cards by a9lim and treetowntree (Standard Logits), with Claude.
 """
 
 

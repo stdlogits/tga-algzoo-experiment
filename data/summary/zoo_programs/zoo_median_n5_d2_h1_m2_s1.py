@@ -1,15 +1,26 @@
 def median_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.96 of max)
-    # layer 0 passes on above: sufficiency 0.700 (position and value alone 0.137; with avg too, 0.731)
-    # at the other tokens alone 0.730 (floor 0.243); at the readout token alone 0.863 (floor 0.691)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.37→0.76): OV 1 0.31→0.76, OV 0 0.27→0.71, MLP 0 0.77→0.95, MLP 1 0.78→0.94
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum({0: -0.021, 1: 0.043, 2: 0.94, 3: 0.044, 4: -0.022}[above[j]] * x[j] for j in range(n))
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    g00_x_rank2 = [x[p00_rank2[i]] for i in range(n)]
+
+    out = [0.984375 * g00_x_rank2[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n5: agreement with the model 0.8727 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.6278) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0417
+#   layer 0 MLP: reads rank[i], p00_rank1[i], p00_rank2[i], p00_rank4[i] (R2 0.6919) 
+#   layer 1 head 0: reads m0[i], p00_rank0[i], p00_rank1[i], m0[k] (R2 0.8016) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry m0[k], p00_rank0[k], p00_rank4[k], p00_rank2[k], x[k], a00_x[k], g00_x_rank1[k], g00_x_rank2[k]; output = f(m0, p00_rank0, a10_m0, p00_rank3) R2 0.0805
+#   layer 1 MLP: reads m0[i], a10_m0[i], p00_rank0[i], p00_rank3[i] (R2 0.0311) 
+#   readout: reads g00_x_rank2[i] (R2 0.9838) 

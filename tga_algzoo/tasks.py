@@ -8,8 +8,9 @@ rather than at the last one.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal
+from typing import Literal
 
 import torch
 
@@ -111,7 +112,7 @@ def task_dyck(x: torch.Tensor) -> torch.Tensor:
 def task_induction(x: torch.Tensor, vocab: int | None = None) -> torch.Tensor:
     """At every token: the token that followed the latest earlier occurrence of its value, or
     `vocab` (none) if it has not occurred before."""
-    B, n = x.shape
+    _B, n = x.shape
     V = int(x.max()) + 1 if vocab is None else vocab
     out = torch.full_like(x, V)
     for i in range(1, n):

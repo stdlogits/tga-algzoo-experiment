@@ -100,13 +100,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
 
-    p_dec = sub.add_parser("decompile", help="Decompile a two-layer checkpoint into a program (printed as Python).")
+    p_dec = sub.add_parser("decompile", help="Decompile any TGA checkpoint into a program, layer by layer (printed as Python).")
     p_dec.add_argument("checkpoint", type=str)
     p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for the report and program.")
-
-    p_lift = sub.add_parser("lift", help="Lift any TGA checkpoint into a program, layer by layer (printed as Python).")
-    p_lift.add_argument("checkpoint", type=str)
-    p_lift.add_argument("--json", type=str, default=None, help="Optional JSON path for the report and program.")
 
     p_comp = sub.add_parser("compile", help="Compile a decompiled program (a decompile JSON) into a TGA checkpoint.")
     p_comp.add_argument("program", type=str, help="JSON from `decompile --json` or data/summary/zoo_programs.")
@@ -212,25 +208,10 @@ def main(argv: list[str] | None = None) -> None:
         from .decompile import decompile
 
         model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        d = decompile(model, cfg)
-        print(d.program.source())
-        r = d.report
-        print(f"# {r['fidelity']}: agrees with the network on {r['agreement']:.3f}; layer-0 sufficiency of "
-              f"{r['variable']} {r['sufficiency']:.3f} (floor {r['sufficiency_floor']:.3f})")
+        d = decompile(model, cfg.task, cfg.seq_len)
+        print(d.source())
         if args.json:
-            Path(args.json).write_text(json.dumps({**r, "program": d.program.to_dict()}, indent=2) + "\n")
-        return
-
-    if args.command == "lift":
-        from .lift import lift
-
-        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        L = lift(model, cfg.task, cfg.seq_len)
-        print(L.program.source())
-        print("\n".join("# " + line for line in L.report().splitlines()))
-        if args.json:
-            Path(args.json).write_text(json.dumps({"agreement": L.agreement, "fidelity": L.fidelity, "report": L.report(),
-                                                   "program": L.program.to_dict()}, indent=2) + "\n")
+            Path(args.json).write_text(json.dumps(d.to_dict(), indent=2) + "\n")
         return
 
     if args.command == "compile":
@@ -264,7 +245,7 @@ def main(argv: list[str] | None = None) -> None:
                                threads=args.threads, runs_dir=args.runs_dir, redo=args.redo)
             return
         if args.action == "round-trip":
-            rows = zoo.round_trip_grid(runs_dir=args.runs_dir)
+            rows = zoo.round_trip_grid(runs_dir=args.runs_dir, workers=args.workers, threads=args.threads)
             done = [r for r in rows if r["compiled"]]
             print(f"compiled {len(done)} of {len(rows)} programs")
             return

@@ -1,15 +1,22 @@
 def second_argmax_n8(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.75 of max)
-    # layer 0 passes on top_other: sufficiency 0.396 (position and value alone 0.263; with above too, 0.549)
-    # at the other tokens alone 0.550 (floor 0.427); at the readout token alone 0.741 (floor 0.658)
-    # units that carry it (R² from position and value → with top_other; all of layer 0's units 0.87→0.90): OV 2 0.55→0.82, OV 3 0.65→0.86, OV 4 0.63→0.78
-    top_other = [0.0] * n
+    rank = [0] * n
     for i in range(n):
-        vals = [x[k] for k in range(n) if k != i]
-        top_other[i] = max(vals) if vals else 0.0
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.07 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 0% of attention's margin)
-    # the answer's logit margin, 6.5: +5.4 from layer 1's attention, +1.1 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: 0.57, 1: 0.94, 2: 0.77, 3: 0.73, 4: 0.36, 5: 0.69, 6: 0.72, 7: 0.86}[j] * x[j] + -3.1 * (x[j] > top_other[j]) + 3.5 * x[j] * top_other[j])
+    p00_rank6 = [0] * n
+    for i in range(n):
+        p00_rank6[i] = max((k for k in range(n) if rank[k] == 6), key=lambda k: k, default=0)
+
+    out = [p00_rank6[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n8: agreement with the model 0.8299 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], rank[k], __pos[k] (R2 0.8098) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.8355
+#   layer 1 head 0: reads rank[i], p00_rank4[i], __pos[k], rank[k] (R2 0.7221) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, p00_rank7[k], p00_rank6[k], rank[k]; output = f(p00_rank7, p00_rank6, p00_rank5, p00_rank4) R2 0.7609
+#   readout: reads p00_rank6[i] (R2 0.5765) 

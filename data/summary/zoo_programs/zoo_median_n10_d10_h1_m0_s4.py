@@ -1,16 +1,30 @@
 def median_n10(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.95 of max)
-    # layer 0 passes on only min(above, 7): sufficiency 0.580 (position and value alone 0.500; with avg too, 0.768)
-    # at the other tokens alone 0.858 (floor 0.694); at the readout token alone 0.636 (floor 0.511)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.75→0.88): OV 4 0.32→0.64, OV 6 0.55→0.82, OV 3 0.71→0.89, OV 7 0.72→0.89, OV 1 0.70→0.86
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.35 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 4 or above[j] == 5]
-    return sum(picked) / len(picked) if picked else 0.0
+    p00_rank4 = [0] * n
+    for i in range(n):
+        p00_rank4[i] = max((k for k in range(n) if rank[k] == 4), key=lambda k: k, default=0)
+
+    g00_x_rank4 = [x[p00_rank4[i]] for i in range(n)]
+
+    p00_rank5 = [0] * n
+    for i in range(n):
+        p00_rank5[i] = max((k for k in range(n) if rank[k] == 5), key=lambda k: k, default=0)
+
+    g00_x_rank5 = [x[p00_rank5[i]] for i in range(n)]
+
+    out = [0.5 * g00_x_rank4[i] + 0.5 * g00_x_rank5[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n10: agreement with the model 0.9632 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.7218) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.4718
+#   layer 1 head 0: reads rank[i], p00_rank0[i], rank[k], p00_rank1[k] (R2 0.7320) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, p00_rank0[k], p00_rank9[k]; output = f(rank, p00_rank2, p00_rank5, p00_rank4) R2 0.5046
+#   readout: reads g00_x_rank4[i], g00_x_rank5[i] (R2 0.9986) 

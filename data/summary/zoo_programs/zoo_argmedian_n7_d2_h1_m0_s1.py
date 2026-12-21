@@ -1,16 +1,18 @@
 def argmedian_n7(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.95 of max)
-    # layer 0 passes on only min(above, 5): sufficiency 0.661 (position and value alone 0.557; with avg too, 0.778)
-    # at the other tokens alone 0.908 (floor 0.865); at the readout token alone 0.645 (floor 0.451)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.51→0.80): OV 0 0.20→0.64, OV 1 0.66→0.88
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.16 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 40% of attention's margin)
-    # the answer's logit margin, 0.6: +1.2 from layer 1's attention, -0.6 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: 4, 1: 3.8, 2: -4.1, 3: -4.1, 4: 3.1, 5: -4.1, 6: 1.6}[j] + {0: -0.025, 1: 0.48, 2: 0.015, 3: 0.019, 4: -0.32, 5: 0.029, 6: -0.1}[j] * x[j] + {(0, 0): -3.6, (0, 1): -0.032, (0, 2): -0.54, (0, 3): -1.2, (0, 4): -0.43, (0, 5): -0.11, (1, 0): 0.5, (1, 1): -0.7, (1, 2): -0.54, (1, 3): -0.88, (1, 4): -0.36, (1, 5): -0.11, (2, 0): 0.5, (2, 1): 0.073, (2, 2): 2.1, (2, 3): -0.61, (2, 4): -0.43, (2, 5): -0.064, (3, 0): 0.57, (3, 1): 0.21, (3, 2): -0.39, (3, 3): 5.1, (3, 4): -0.39, (3, 5): 0.031, (4, 0): 0.72, (4, 1): 0.14, (4, 2): -0.18, (4, 3): -0.8, (4, 4): 2.1, (4, 5): 0.024, (5, 0): 0.67, (5, 1): 0.15, (5, 2): -0.25, (5, 3): -0.81, (5, 4): -0.25, (5, 5): 0.12}[(min(above[j], 5), min(above[n - 1], 5))])
+    out = [1 if rank[i] == 2 else (6 if rank[i] == 3 else (rank[i] == 4)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n7: agreement with the model 0.4986 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.5534) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0842
+#   layer 1 head 0: reads rank[i], p00_rank5[i], rank[k], p00_rank6[k] (R2 0.6172) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, p00_rank6[k], p00_rank0[k], x[k], a00_x[k], g00_x_rank1[k], g00_x_rank2[k], g00_x_rank3[k], g00_x_rank4[k], g00_x_rank5[k]; output = f(rank, p00_rank5, p00_rank4, p00_rank6) R2 0.5545
+#   readout: reads rank[i] (R2 0.5513) 

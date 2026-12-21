@@ -1,18 +1,43 @@
 def argmedian_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.67 of max)
-    # layer 0 passes on above: sufficiency 0.963 (position and value alone 0.582)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.68→0.87): OV 1 0.05→0.40, MLP 0 0.62→0.85, MLP 1 0.71→0.89
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.35 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 34% of attention's margin)
-    # the answer's logit margin, 6.1: +2.6 from layer 1's attention, +2.5 from its MLP, +1.0 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    c00_pos_lt_pos = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if ({(0, 0, 0, 0): 1, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 1, (0, 0, 2, 2): 1, (0, 1, 0, 1): 1, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 1, (0, 2, 0, 2): 1, (0, 2, 1, 0): 0, (0, 2, 1, 1): 0, (0, 2, 2, 0): 1, (0, 2, 2, 1): 1, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 1, (1, 0, 2, 2): 1, (1, 1, 0, 0): 0, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 1, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 1, (1, 2, 2, 1): 1, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 1, (2, 0, 1, 2): 1, (2, 0, 2, 0): 1, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 1, (2, 1, 1, 2): 1, (2, 1, 2, 1): 1, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 1}.get((i, rank[i], k, rank[k]), 0) == 1) and k < i:
+                c00_pos_lt_pos[i] += 1
+
+    a00_rank = [0.0] * n
+    for i in range(n):
+        vals = [rank[k] for k in range(n) if {(0, 0, 0, 0): 1, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 1, (0, 0, 2, 2): 1, (0, 1, 0, 1): 1, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 1, (0, 2, 0, 2): 1, (0, 2, 1, 0): 0, (0, 2, 1, 1): 0, (0, 2, 2, 0): 1, (0, 2, 2, 1): 1, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 1, (1, 0, 2, 2): 1, (1, 1, 0, 0): 0, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 1, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 1, (1, 2, 2, 1): 1, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 1, (2, 0, 1, 2): 1, (2, 0, 2, 0): 1, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 1, (2, 1, 1, 2): 1, (2, 1, 2, 1): 1, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 1}.get((i, rank[i], k, rank[k]), 0) == 1]
+        a00_rank[i] = sum(vals) / len(vals) if vals else 0.0
+
+    m0 = [{(0.5, 2, 1): 0, (1, 0, 0): 9, (1, 0, 2): 8, (1, 1, 0): 7, (1, 1, 2): 6, (1, 2, 0): 4, (1, 2, 1): 4, (1.5, 0, 1): 3, (1.5, 2, 0): 5, (1.5, 2, 1): 4, (2, 1, 0): 2, (2, 1, 1): 1}.get((round(a00_rank[i], 6), rank[i], c00_pos_lt_pos[i]), 0) for i in range(n)]
+
+    _t10 = [0.0] * n
+    for i in range(n):
+        vals = [{(0, 0): 0, (0, 1): 1, (0, 4): 0, (0, 7): 0, (0, 8): 0, (1, 0): 1, (1, 3): 1, (1, 5): 1, (1, 6): 1, (1, 9): 0, (2, 2): 0, (2, 3): 0, (2, 4): 2, (2, 7): 2, (2, 9): 1}.get((rank[i], m0[k]), 0) for k in range(n)]
+        _t10[i] = max(vals) if vals else 0.0
+
+    a10_m0 = [0.0] * n
+    for i in range(n):
+        vals = [m0[k] for k in range(n) if {(0, 0): 0, (0, 1): 1, (0, 4): 0, (0, 7): 0, (0, 8): 0, (1, 0): 1, (1, 3): 1, (1, 5): 1, (1, 6): 1, (1, 9): 0, (2, 2): 0, (2, 3): 0, (2, 4): 2, (2, 7): 2, (2, 9): 1}.get((rank[i], m0[k]), 0) == _t10[i]]
+        a10_m0[i] = sum(vals) / len(vals) if vals else 0.0
+
+    out = [1 if round(a10_m0[i], 6) == 1 else (1 if round(a10_m0[i], 6) == 4 else (2 if round(a10_m0[i], 6) < 5 else 0)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n3: agreement with the model 0.9626 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.8248) the top level holds 0.973 of the attention, one key in 0.11 of rows; values carry k, rank[k], x[k]; output = f(c00_rank_lt_rank, a00_rank, rank, c00_pos_lt_pos) R2 0.3001
+#   layer 0 MLP: reads a00_rank[i], rank[i], c00_pos_lt_pos[i] (R2 0.8277) 
+#   layer 1 head 0: reads rank[i], m0[k] (R2 0.8066) the top level holds 0.961 of the attention, one key in 0.33 of rows; values carry m0[k], a00_rank[k], k; output = f(a10_m0) R2 0.5388
+#   layer 1 MLP: reads a10_m0[i] (R2 0.8438) 
+#   readout: reads a10_m0[i] (R2 0.8397) 

@@ -1,19 +1,43 @@
 def second_argmax_n4(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.84 of max)
-    # layer 0 passes on only above == 1: sufficiency 0.999 (position and value alone 0.422)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.44→0.75): MLP 4 0.08→0.59, MLP 7 0.27→0.71, MLP 3 0.27→0.71, MLP 5 0.41→0.75, MLP 0 0.21→0.46
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.80 of its weight on the chosen token; its value votes for its own position (96% of attention's margin)
-    # when that token is the readout token itself, it answers from its own state (0.22 attention on itself)
-    # the answer's logit margin, 17.5: +11.5 from layer 1's attention, +2.4 from its MLP, +3.6 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    p00_rank0 = [0] * n
+    for i in range(n):
+        p00_rank0[i] = max((k for k in range(n) if rank[k] == 0), key=lambda k: k, default=0)
+
+    p00_rank1 = [0] * n
+    for i in range(n):
+        p00_rank1[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    p00_rank3 = [0] * n
+    for i in range(n):
+        p00_rank3[i] = max((k for k in range(n) if rank[k] == 3), key=lambda k: k, default=0)
+
+    m0 = [{(0, 0, 1, 2): 11, (0, 0, 1, 3): 15, (0, 0, 2, 1): 15, (0, 0, 2, 3): 11, (0, 0, 3, 1): 15, (0, 0, 3, 2): 14, (0, 1, 0, 2): 15, (0, 1, 0, 3): 11, (0, 1, 2, 0): 18, (0, 1, 2, 3): 15, (0, 1, 3, 0): 11, (0, 1, 3, 2): 14, (0, 2, 0, 1): 11, (0, 2, 0, 3): 11, (0, 2, 1, 0): 11, (0, 2, 1, 3): 11, (0, 2, 3, 0): 14, (0, 2, 3, 1): 14, (0, 3, 0, 1): 2, (0, 3, 0, 2): 2, (0, 3, 1, 0): 2, (0, 3, 1, 2): 1, (0, 3, 2, 0): 0, (0, 3, 2, 1): 0, (1, 0, 1, 0): 23, (1, 0, 2, 0): 23, (1, 0, 3, 0): 23, (1, 1, 0, 1): 22, (1, 1, 2, 1): 23, (1, 1, 3, 1): 24, (1, 2, 0, 2): 23, (1, 2, 1, 2): 23, (1, 2, 3, 2): 24, (1, 3, 0, 3): 21, (1, 3, 1, 3): 21, (1, 3, 2, 3): 21, (2, 0, 0, 1): 26, (2, 0, 0, 2): 26, (2, 0, 0, 3): 26, (2, 1, 1, 0): 26, (2, 1, 1, 2): 26, (2, 1, 1, 3): 25, (2, 2, 2, 0): 26, (2, 2, 2, 1): 26, (2, 2, 2, 3): 26, (2, 3, 3, 0): 26, (2, 3, 3, 1): 26, (2, 3, 3, 2): 26, (3, 0, 1, 2): 4, (3, 0, 1, 3): 12, (3, 0, 2, 1): 7, (3, 0, 2, 3): 12, (3, 0, 3, 1): 17, (3, 0, 3, 2): 19, (3, 1, 0, 2): 7, (3, 1, 0, 3): 7, (3, 1, 2, 0): 9, (3, 1, 2, 3): 12, (3, 1, 3, 0): 20, (3, 1, 3, 2): 10, (3, 2, 0, 1): 3, (3, 2, 0, 3): 8, (3, 2, 1, 0): 4, (3, 2, 1, 3): 5, (3, 2, 3, 0): 16, (3, 2, 3, 1): 10, (3, 3, 0, 1): 8, (3, 3, 0, 2): 9, (3, 3, 1, 0): 19, (3, 3, 1, 2): 8, (3, 3, 2, 0): 6, (3, 3, 2, 1): 13}.get((rank[i], i, p00_rank2[i], p00_rank1[i]), 0) for i in range(n)]
+
+    a10_pos = [0.0] * n
+    for i in range(n):
+        vals = [k for k in range(n) if {(0, 0, 3, 0): 0, (0, 0, 3, 7): 0, (0, 0, 3, 23): 0, (0, 0, 3, 26): 1, (0, 1, 3, 0): 0, (0, 1, 3, 9): 0, (0, 1, 3, 23): 0, (0, 1, 3, 26): 1, (1, 0, 3, 1): 0, (1, 0, 3, 4): 0, (1, 0, 3, 23): 0, (1, 0, 3, 26): 1, (2, 1, 3, 2): 0, (2, 1, 3, 7): 0, (2, 1, 3, 23): 0, (2, 1, 3, 26): 1, (2, 2, 3, 2): 0, (2, 2, 3, 3): 0, (2, 2, 3, 4): 0, (2, 2, 3, 22): 0, (2, 2, 3, 23): 0, (2, 2, 3, 26): 1, (6, 3, 1, 6): 0, (6, 3, 1, 18): 0, (6, 3, 1, 23): 0, (6, 3, 1, 26): 1, (8, 3, 0, 8): 0, (8, 3, 0, 11): 0, (8, 3, 0, 23): 0, (8, 3, 0, 26): 1, (8, 3, 2, 8): 0, (8, 3, 2, 11): 0, (8, 3, 2, 22): 0, (8, 3, 2, 26): 1, (9, 3, 1, 9): 0, (9, 3, 1, 15): 0, (9, 3, 1, 23): 0, (9, 3, 1, 26): 1, (13, 3, 0, 13): 0, (13, 3, 0, 15): 0, (13, 3, 0, 23): 0, (13, 3, 0, 26): 1, (19, 3, 2, 11): 0, (19, 3, 2, 19): 0, (19, 3, 2, 23): 0, (19, 3, 2, 26): 1, (21, 0, 1, 12): 0, (21, 0, 1, 15): 0, (21, 0, 1, 21): 0, (21, 0, 1, 26): 1, (21, 0, 2, 11): 0, (21, 0, 2, 12): 0, (21, 0, 2, 21): 0, (21, 0, 2, 25): 1, (21, 1, 0, 11): 0, (21, 1, 0, 12): 0, (21, 1, 0, 21): 0, (21, 1, 0, 26): 1, (21, 1, 2, 7): 0, (21, 1, 2, 11): 0, (21, 1, 2, 21): 0, (21, 1, 2, 26): 1, (21, 2, 0, 5): 0, (21, 2, 0, 15): 0, (21, 2, 0, 21): 0, (21, 2, 0, 25): 1, (21, 2, 1, 8): 0, (21, 2, 1, 11): 0, (21, 2, 1, 21): 0, (21, 2, 1, 26): 1, (26, 0, 1, 14): 0, (26, 0, 1, 19): 1, (26, 0, 1, 24): 1, (26, 0, 1, 26): 0, (26, 0, 2, 14): 0, (26, 0, 2, 17): 1, (26, 0, 2, 24): 1, (26, 0, 2, 26): 0, (26, 1, 0, 10): 1, (26, 1, 0, 14): 0, (26, 1, 0, 24): 1, (26, 1, 0, 26): 0, (26, 1, 2, 14): 0, (26, 1, 2, 20): 1, (26, 1, 2, 23): 1, (26, 1, 2, 26): 0, (26, 2, 0, 10): 1, (26, 2, 0, 15): 0, (26, 2, 0, 24): 1, (26, 2, 0, 26): 0, (26, 2, 1, 11): 0, (26, 2, 1, 16): 1, (26, 2, 1, 23): 1, (26, 2, 1, 26): 0}.get((m0[i], p00_rank3[i], p00_rank0[i], m0[k]), 0) == 1]
+        a10_pos[i] = sum(vals) / len(vals) if vals else 0.0
+
+    out = [3 if m0[i] == 26 else a10_pos[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n4: agreement with the model 0.9993 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.6027) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0996
+#   layer 0 MLP: reads rank[i], i, p00_rank2[i], p00_rank1[i] (R2 0.6741) 
+#   layer 1 head 0: reads m0[i], p00_rank3[i], p00_rank0[i], m0[k] (R2 0.8216) the top level holds 0.925 of the attention, one key in 0.75 of rows; values carry m0[k], k, p00_rank3[k], p00_rank0[k]; output = f(p00_rank2, m0, p00_rank0, p00_rank1) R2 0.5958
+#   layer 1 MLP: reads m0[i], a10_pos[i], p00_rank3[i] (R2 0.6197) 
+#   readout: reads m1[i] (R2 0.9540) 

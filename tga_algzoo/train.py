@@ -9,8 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from .models import ModelConfig, build_model, count_parameters
 from .optim import DEFAULT_LR, WSDSchedule, apply_schedule, build_optimizers
@@ -316,7 +316,7 @@ def train(
     if train_cfg.save_intermediate > 0 and train_cfg.steps > 1:
         for i in range(1, train_cfg.save_intermediate + 1):
             frac = i / (train_cfg.save_intermediate + 1)
-            save_steps.add(max(1, int(round(frac * train_cfg.steps))))
+            save_steps.add(max(1, round(frac * train_cfg.steps)))
 
     metrics_file = run_path / "metrics.jsonl"
     metric_name = "accuracy" if model_cfg.task_type == "dist" else "rmse"

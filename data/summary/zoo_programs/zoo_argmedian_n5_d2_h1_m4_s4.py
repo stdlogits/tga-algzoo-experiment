@@ -1,16 +1,26 @@
 def argmedian_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.96 of max)
-    # layer 0 passes on only min(above, 3): sufficiency 0.836 (position and value alone 0.721; with avg too, 0.912)
-    # at the other tokens alone 0.890 (floor 0.695); at the readout token alone 0.850 (floor 0.629)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.60→0.72): OV 0 0.29→0.72, MLP 2 0.64→0.84, MLP 3 0.57→0.70, MLP 0 0.53→0.63
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.21 of its weight on the chosen token
-    # the answer's logit margin, 2.2: -0.7 from layer 1's attention, +3.8 from its MLP, -0.8 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: -4.7, 1: 3.4, 2: 3.4, 3: -4.7, 4: 2.7}[j] + {0: -0.36, 1: -0.24, 2: 1.1, 3: -0.33}[min(above[j], 3)])
+    c10_rank_lt_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if rank[k] < rank[i]:
+                c10_rank_lt_rank[i] += 1
+
+    out = [1 if c10_rank_lt_rank[i] == 0 else (1 if c10_rank_lt_rank[i] == 3 else (2 if c10_rank_lt_rank[i] != 2 else 4)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n5: agreement with the model 0.8218 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], __pos[k], rank[k] (R2 0.6414) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.6770
+#   layer 0 MLP: reads rank[i], i, p00_rank3[i], p00_rank2[i] (R2 0.6663) 
+#   layer 1 head 0: reads rank[i], p00_rank1[i], __pos[k], m0[k] (R2 0.7609) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], m0[k], p00_rank1[k], p00_rank4[k]; output = f(rank, a10_m0, p00_rank1, p00_rank4) R2 0.7632
+#   layer 1 MLP: reads m0[i], p00_rank0[i], a10_m0[i], p00_rank3[i] (R2 0.7548) 
+#   readout: reads c10_rank_lt_rank[i] (R2 0.8920) 

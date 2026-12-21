@@ -1,15 +1,22 @@
 def second_argmax_n4(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.89 of max)
-    # layer 0 passes on only min(above, 2): sufficiency 0.896 (position and value alone 0.655; with top_other too, 0.913)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.69→0.90): OV 0 0.62→0.87, OV 1 0.79→0.95
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.32 of its weight on the chosen token
-    # the answer's logit margin, 8.5: -9.6 from layer 1's attention, +18.0 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: -4.6, 1: 1.8, 2: 3.7, 3: -0.92}[j] + {(0, 0): 0.057, (0, 1): -2.7, (0, 2): -0.015, (1, 0): -0.015, (1, 1): 7.8, (1, 2): 0, (2, 0): -0.022, (2, 1): -2.7, (2, 2): 0.012}[(min(above[j], 2), min(above[n - 1], 2))])
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    out = [2 if p00_rank2[i] != 3 else 3 for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n4: agreement with the model 0.8979 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.5870) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0699
+#   layer 1 head 0: reads rank[i], p00_rank1[i], p00_rank3[i], rank[k] (R2 0.8196) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k]; output = f(rank, p00_rank3, p00_rank2) R2 0.7651
+#   readout: reads p00_rank2[i] (R2 0.8677) 

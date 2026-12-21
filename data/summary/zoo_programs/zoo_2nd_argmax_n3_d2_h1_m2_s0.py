@@ -1,13 +1,49 @@
 def second_argmax_n3(x):
     n = len(x)
 
-    # layer 0 · attention (near-hard selection, entropy 0.04 of max)
-    # layer 0 passes on bottom_at: sufficiency 0.759 (position and value alone 0.557; with pointed too, 0.962)
-    # units that carry it (R² from position and value → with bottom_at; all of layer 0's units 0.71→0.85): OV 1 0.07→0.49, OV 0 0.08→0.49, MLP 0 0.69→0.85
-    bottom_at = [0] * n
+    rank = [0] * n
     for i in range(n):
-        bottom_at[i] = min(range(n), key=lambda k: x[k])
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.30 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 0% of attention's margin)
-    # the answer's logit margin, 4.7: +2.7 from layer 1's attention, +1.1 from its MLP, +1.0 from the readout token's own residual
-    return max(range(n), key=lambda j: (bottom_at[j] != j, -x[j]))
+    c00_rank_lt_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if ({(0, 0, 0, 0): 0, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 0, (0, 2, 2, 1): 0, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 0, (2, 0, 1, 2): 0, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 0, (2, 1, 1, 2): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) == 1) and rank[k] < rank[i]:
+                c00_rank_lt_rank[i] += 1
+
+    c00_rank_eq_pos = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if ({(0, 0, 0, 0): 0, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 0, (0, 2, 2, 1): 0, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 0, (2, 0, 1, 2): 0, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 0, (2, 1, 1, 2): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) == 1) and rank[k] == i:
+                c00_rank_eq_pos[i] += 1
+
+    a00_rank = [0.0] * n
+    for i in range(n):
+        vals = [rank[k] for k in range(n) if {(0, 0, 0, 0): 0, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 0, (0, 2, 2, 1): 0, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 0, (2, 0, 1, 2): 0, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 0, (2, 1, 1, 2): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) == 1]
+        a00_rank[i] = sum(vals) / len(vals) if vals else 0.0
+
+    c00_rank1 = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if ({(0, 0, 0, 0): 0, (0, 0, 1, 1): 1, (0, 0, 1, 2): 1, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 1, (0, 1, 1, 2): 1, (0, 1, 2, 0): 1, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 0, (0, 2, 2, 1): 0, (1, 0, 0, 1): 1, (1, 0, 0, 2): 1, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 1, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 1, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 0, (2, 0, 1, 2): 0, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 0, (2, 1, 1, 2): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 0, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) == 1) and rank[k] == 1:
+                c00_rank1[i] += 1
+
+    c10_c00_rank_eq_pos_eq_a00_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if (c00_rank_lt_rank[i] >= rank[i] or (c00_rank_eq_pos[k] + c00_rank1[i] == 0 or k == 1)) and c00_rank_eq_pos[k] == a00_rank[i]:
+                c10_c00_rank_eq_pos_eq_a00_rank[i] += 1
+
+    out = [1 if rank[i] == c10_c00_rank_eq_pos_eq_a00_rank[i] else (2 if rank[i] == 1 else (c10_c00_rank_eq_pos_eq_a00_rank[i] > 2)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n3: agreement with the model 0.9469 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.7064) the top level holds 0.973 of the attention, one key in 0.94 of rows; values carry k, rank[k], x[k]; output = f(a00_rank, a00_pos, rank, __pos) R2 0.5291
+#   layer 0 MLP: reads a00_pos[i], a00_rank[i], rank[i], i (R2 0.9433) 
+#   layer 1 head 0: reads rank[i], a00_rank[i], m0[k], __pos[k] (R2 0.9140) the top level holds 0.975 of the attention, one key in 0.34 of rows; values carry m0[k], c00_rank_eq_pos[k], rank[k], k; output = f(c10_c00_rank_eq_pos_eq_a00_rank, rank) R2 0.9077
+#   layer 1 MLP: reads c10_c00_rank_eq_pos_eq_a00_rank[i], rank[i] (R2 0.8656) (re-encodes its inputs)
+#   readout: reads c10_c00_rank_eq_pos_eq_a00_rank[i], rank[i] (R2 0.8175) 

@@ -181,6 +181,8 @@ class _Vectorize(ast.NodeTransformer):
 
     def visit_Call(self, node):
         self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "get":  # table.get(key, default)
+            return ast.Call(ast.Name("_sub", ast.Load()), [node.func.value, *node.args], [])
         if isinstance(node.func, ast.Name) and node.func.id in ("min", "max", "abs", "int", "round"):
             node.func = ast.Name("_" + node.func.id, ast.Load())
         return node
@@ -237,12 +239,12 @@ class _Env:
             ns[a] = torch.arange(n, device=dev).view(s)
         B = self.B
 
-        def _sub(V, I):
-            if isinstance(V, dict):
+        def _sub(V, I, default=0.0):
+            if isinstance(V, dict):  # a table; keys it does not hold read `default`
                 ints = all(isinstance(k, int) and k >= 0 for k in V)
                 if ints and not isinstance(I, tuple) and not _t(I, X).is_floating_point():
                     I = _t(I, X).long()  # a lookup table over small non-negative integers
-                    lut = torch.zeros(max(max(V) + 1, int(I.max()) + 1), device=dev)
+                    lut = torch.full((max(max(V) + 1, int(I.max()) + 1),), float(default), device=dev)
                     for key, val in V.items():
                         lut[key] = val
                     return lut[I.clamp_min(0)]
@@ -263,7 +265,7 @@ class _Env:
                     pick = torch.where((c - lo).abs() <= (hi - c).abs(), lo, hi)
                     q.append(torch.where((c - pick).abs() <= 1e-5 * pick.abs().clamp_min(1.0), pick, inf))
                 _, inv = torch.unique(torch.cat([keys, torch.stack(q, 1)]), dim=0, return_inverse=True)
-                lut = torch.zeros(int(inv.max()) + 1, dtype=torch.float64)
+                lut = torch.full((int(inv.max()) + 1,), float(default), dtype=torch.float64)
                 lut[inv[: len(V)]] = torch.tensor([float(v) for v in V.values()], dtype=torch.float64)
                 return lut[inv[len(V):]].reshape(shape).float().to(dev)
             I = _t(I, V).long()
@@ -459,7 +461,7 @@ class Program:
     def as_function(self):
         """The printed source, executed: a plain-Python function of a list."""
         ns: dict = {}
-        exec(self.source(), {"__builtins__": __builtins__}, ns)
+        exec(self.source(), {"__builtins__": __builtins__}, ns)  # noqa: S102 (runs the printed program)
         return ns[self.name]
 
 

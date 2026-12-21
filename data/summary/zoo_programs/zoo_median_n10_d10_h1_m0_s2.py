@@ -1,16 +1,30 @@
 def median_n10(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.94 of max)
-    # layer 0 passes on only min(above, 6): sufficiency 0.802 (position and value alone 0.632; with avg too, 0.846)
-    # at the other tokens alone 0.840 (floor 0.666); at the readout token alone 0.896 (floor 0.855)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.76→0.88): OV 0 0.64→0.86, OV 6 0.59→0.80, OV 4 0.73→0.91, OV 1 0.71→0.88, OV 8 0.76→0.91
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.29 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 4 or above[j] == 5]
-    return sum(picked) / len(picked) if picked else 0.0
+    p00_rank4 = [0] * n
+    for i in range(n):
+        p00_rank4[i] = max((k for k in range(n) if rank[k] == 4), key=lambda k: k, default=0)
+
+    g00_x_rank4 = [x[p00_rank4[i]] for i in range(n)]
+
+    p00_rank5 = [0] * n
+    for i in range(n):
+        p00_rank5[i] = max((k for k in range(n) if rank[k] == 5), key=lambda k: k, default=0)
+
+    g00_x_rank5 = [x[p00_rank5[i]] for i in range(n)]
+
+    out = [0.5 * g00_x_rank5[i] + 0.5 * g00_x_rank4[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n10: agreement with the model 0.9638 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.7588) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.4050
+#   layer 1 head 0: reads rank[i], p00_rank1[i], rank[k], __pos[k] (R2 0.8002) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, p00_rank0[k], p00_rank9[k]; output = f(rank, p00_rank2, p00_rank5, p00_rank4) R2 0.4842
+#   readout: reads g00_x_rank5[i], g00_x_rank4[i] (R2 0.9987) 

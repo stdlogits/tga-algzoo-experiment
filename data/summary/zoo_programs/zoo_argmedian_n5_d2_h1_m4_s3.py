@@ -1,15 +1,24 @@
 def argmedian_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.91 of max)
-    # layer 0 passes on above: sufficiency 0.856 (position and value alone 0.481)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.68→0.89): OV 0 0.26→0.74, OV 1 0.38→0.78, MLP 2 0.68→0.90, MLP 1 0.69→0.89, MLP 3 0.63→0.80
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.30 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 52% of attention's margin)
-    # the answer's logit margin, 2.4: +1.6 from layer 1's attention, +1.0 from its MLP, -0.2 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: 3.3, 1: 1.8, 2: -0.64, 3: -6.3, 4: 1.8}[j] + {0: -0.88, 1: -0.32, 2: 2.4, 3: -0.29, 4: -0.89}[above[j]])
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    out = [4 if p00_rank2[i] == 4 else (p00_rank2[i] == 1) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n5: agreement with the model 0.8633 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], __pos[k], rank[k] (R2 0.5824) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0071
+#   layer 0 MLP: reads i, rank[i], p00_rank3[i], p00_rank4[i] (R2 0.8754) 
+#   layer 1 head 0: reads m0[i], p00_rank1[i], p00_rank4[i], m0[k] (R2 0.8530) the top level holds 0.961 of the attention, one key in 0.03 of rows; values carry m0[k], k, p00_rank0[k], p00_rank4[k]; output = f(p00_rank2, a10_m0, c10_p00_rank4_lt_p00_rank1, p00_rank4) R2 0.5922
+#   layer 1 MLP: reads p00_rank2[i], a10_m0[i], c10_p00_rank4_lt_p00_rank1[i], p00_rank0[i] (R2 0.5536) 
+#   readout: reads p00_rank2[i] (R2 0.7005) 

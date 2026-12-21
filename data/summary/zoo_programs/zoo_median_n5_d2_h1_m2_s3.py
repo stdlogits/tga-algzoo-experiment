@@ -1,16 +1,31 @@
 def median_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.80 of max)
-    # layer 0 passes on above: sufficiency -0.036 (position and value alone -0.138; with partner_mean too, 0.474)
-    # at the other tokens alone 0.199 (floor -0.021); at the readout token alone 0.375 (floor 0.197)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.43→0.66): OV 1 0.04→0.32, OV 0 0.45→0.68, MLP 0 0.59→0.74
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.19 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 2]
-    return sum(picked) / len(picked) if picked else 0.0
+    a00_x = [0.0] * n
+    for i in range(n):
+        vals = [x[k] for k in range(n) if k < 4 or (rank[i] < 3 and k > i)]
+        a00_x[i] = sum(vals) / len(vals) if vals else 0.0
+
+    p00_rank4 = [0] * n
+    for i in range(n):
+        p00_rank4[i] = max((k for k in range(n) if (k < 4 or (rank[i] < 3 and k > i)) and rank[k] == 4), key=lambda k: k, default=0)
+
+    g00_x_rank4 = [x[p00_rank4[i]] for i in range(n)]
+
+    out = [0.890625 * a00_x[i] + 0.179688 * x[i] - 0.078125 * g00_x_rank4[i] + 0.0703 for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n5: agreement with the model 0.5032 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], __pos[k], rank[k] (R2 0.9125) the top level holds 0.997 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(a00_rank, rank, __pos) R2 0.1916
+#   layer 0 MLP: reads i, c00_rank_lt_rank[i], a00_rank[i], p00_rank3[i] (R2 0.8072) 
+#   layer 1 head 0: reads m0[i], p00_rank4[i], m0[k], __pos[k] (R2 0.7840) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry m0[k], p00_rank4[k]; output = f(m0, p00_rank4, a10_m0, p00_rank3) R2 0.1873
+#   layer 1 MLP: reads a10_m0[i], p00_rank3[i], p00_rank4[i], rank[i] (R2 0.0612) 
+#   readout: reads a00_x[i], x[i], g00_x_rank4[i] (R2 0.7532) 

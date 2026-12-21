@@ -1,16 +1,24 @@
 def median_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 1.00 of max)
-    # layer 0 passes on above: sufficiency 0.441 (position and value alone 0.164; with avg too, 0.874)
-    # at the other tokens alone 0.680 (floor 0.557); at the readout token alone 0.502 (floor 0.265)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.34→0.66): OV 7 0.33→0.66, OV 3 0.34→0.66, OV 1 0.30→0.59, OV 4 0.25→0.39, OV 5 0.46→0.59
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.98 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 1]
-    return sum(picked) / len(picked) if picked else 0.0
+    p10 = [0] * n
+    for i in range(n):
+        p10[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    g10_x = [x[p10[i]] for i in range(n)]
+
+    out = [g10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n3: agreement with the model 0.9980 (behavioral)
+#   layer 0 head 0: reads __pos[i], rank[i], rank[k], __pos[k] (R2 0.2232) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.0106
+#   layer 1 head 0: reads p00_rank1[i], rank[k], __pos[k] (R2 0.7249) the top level holds 0.980 of the attention, one key in 1.00 of rows; values carry rank[k], k, p00_rank1[k], x[k]; output = f(p00_rank1, p00_rank0) R2 0.0736
+#   readout: reads g10_x[i] (R2 1.0000) 

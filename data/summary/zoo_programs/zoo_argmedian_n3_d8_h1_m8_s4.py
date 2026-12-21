@@ -1,15 +1,31 @@
 def argmedian_n3(x):
     n = len(x)
 
-    # layer 0 · attention (near-hard selection, entropy 0.03 of max)
-    # layer 0 passes on bottom_at: sufficiency 0.653 (position and value alone 0.412; with above too, 0.836)
-    # at the other tokens alone 1.000 (floor 0.692); at the readout token alone 0.649 (floor 0.630): the readout token's own state carries more than bottom_at
-    # units that carry it (R² from position and value → with bottom_at; all of layer 0's units 0.35→0.75): OV 7 0.16→0.69, OV 2 0.20→0.69, OV 0 0.27→0.74, OV 1 0.29→0.72, OV 5 0.31→0.73
-    bottom_at = [0] * n
+    rank = [0] * n
     for i in range(n):
-        bottom_at[i] = min(range(n), key=lambda k: x[k])
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.49 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 58% of attention's margin)
-    # when that token is the readout token itself, it answers from its own state (0.07 attention on itself)
-    # the answer's logit margin, 14.1: +11.2 from layer 1's attention, +0.5 from its MLP, +2.4 from the readout token's own residual
-    return max(range(n), key=lambda j: (bottom_at[j] != j, -x[j]))
+    p00 = [0] * n
+    for i in range(n):
+        p00[i] = max((k for k in range(n) if rank[k] + i == 4 or (rank[k] == 0 and i < 2)), key=lambda k: k, default=0)
+
+    g00_rank = [rank[p00[i]] for i in range(n)]
+
+    a10_p00 = [0.0] * n
+    for i in range(n):
+        vals = [p00[k] for k in range(n) if k < p00[i] or (g00_rank[k] == p00[i] or rank[k] == n - 1 - p00[k])]
+        a10_p00[i] = sum(vals) / len(vals) if vals else 0.0
+
+    out = [1 if p00[i] == round(a10_p00[i], 6) - 2 else (1 if round(a10_p00[i], 6) == 0.666667 else (2 if round(a10_p00[i], 6) < 1.333333 else 0)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n3: agreement with the model 0.9997 (behavioral)
+#   layer 0 head 0: reads __pos[i], rank[i], rank[k], __pos[k] (R2 0.7504) the top level holds 0.987 of the attention, one key in 1.00 of rows; values carry k, rank[k]; output = f(p00, __pos, rank) R2 0.9081
+#   layer 0 MLP: reads rank[i], p00[i], i (R2 0.4035) 
+#   layer 1 head 0: reads p00[i], m0[k] (R2 0.9489) the top level holds 0.964 of the attention, one key in 0.17 of rows; values carry m0[k], p00[k]; output = f(a10_p00, p00) R2 0.9471
+#   layer 1 MLP: reads a10_m0[i], a10_p00[i] (R2 0.8783) (re-encodes its inputs)
+#   readout: reads a10_p00[i], p00[i] (R2 0.9808) 

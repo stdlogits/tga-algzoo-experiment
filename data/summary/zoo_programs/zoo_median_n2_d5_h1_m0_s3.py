@@ -1,14 +1,17 @@
 def median_n2(x):
     n = len(x)
 
-    # layer 0 · attention (near-hard selection, entropy 0.00 of max)
-    # layer 0 passes on top_other: sufficiency 0.913 (position and value alone 0.350; with top too, 0.928)
-    # at the other tokens alone 0.993 (floor 0.959); at the readout token alone 0.914 (floor 0.353): the readout token's own state carries more than top_other
-    # units that carry it (R² from position and value → with top_other; all of layer 0's units 0.69→0.99): OV 1 0.08→0.99, OV 0 0.10→0.99, OV 2 0.45→0.99
-    top_other = [0.0] * n
+    a10_x = [0.0] * n
     for i in range(n):
-        vals = [x[k] for k in range(n) if k != i]
-        top_other[i] = max(vals) if vals else 0.0
+        vals = [x[k] for k in range(n)]
+        a10_x[i] = sum(vals) / len(vals) if vals else 0.0
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum(0.5 * top_other[j] for j in range(n))
+    out = [a10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n2: agreement with the model 0.9967 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k] (R2 0.8260) the top level holds 1.000 of the attention, one key in 1.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.6656
+#   layer 1 head 0: reads rank[i], __pos[k] (R2 0.6085) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k], g00_x[k]; output = f(rank) R2 0.1304
+#   readout: reads a10_x[i] (R2 1.0000) 

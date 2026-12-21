@@ -1,16 +1,19 @@
 def median_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.64 of max)
-    # layer 0 passes on above: sufficiency 0.394 (position and value alone 0.298; with avg too, 0.461)
-    # at the other tokens alone 0.843 (floor 0.833); at the readout token alone 0.402 (floor 0.314)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.96→0.97): no single unit
-    above = [0] * n
+    a10_x = [0.0] * n
     for i in range(n):
-        for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+        vals = [x[k] for k in range(n)]
+        a10_x[i] = sum(vals) / len(vals) if vals else 0.0
 
-    # layer 1 · readout attention: 0.66 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] in (1, 2, 3)]
-    return sum(picked) / len(picked) if picked else 0.0
+    out = [0.984375 * a10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n5: agreement with the model 0.5271 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.8719) the top level holds 0.992 of the attention, one key in 0.00 of rows; values carry k, rank[k]; output = f(c00_pos_lt_pos, c00_pos_lt_rank, __pos, rank) R2 0.6008
+#   layer 0 MLP: reads i, rank[i], a00_rank[i] (R2 0.7500) 
+#   layer 1 head 0: reads rank[i], m0[k], a00_rank[k], __pos[k] (R2 0.5958) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry m0[k], x[k]; output = f(a10_m0, rank, c10_m0_lt_m0) R2 0.1134
+#   layer 1 MLP: reads a10_m0[i], rank[i], c10_m0_lt_m0[i] (R2 0.0390) 
+#   readout: reads a10_x[i] (R2 0.7763) 

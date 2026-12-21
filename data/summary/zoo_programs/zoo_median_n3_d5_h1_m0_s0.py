@@ -1,16 +1,28 @@
 def median_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.54 of max)
-    # layer 0 passes on above: sufficiency 0.309 (position and value alone 0.086; with x_plus2 too, 0.565)
-    # at the other tokens alone 0.725 (floor 0.689); at the readout token alone 0.399 (floor 0.176)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.41→0.62): OV 4 0.33→0.60, OV 0 0.35→0.61, OV 2 0.29→0.54, OV 3 0.48→0.62, OV 1 0.59→0.70
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.34 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 1]
-    return sum(picked) / len(picked) if picked else 0.0
+    _t00 = [0.0] * n
+    for i in range(n):
+        vals = [{(0, 0, 0, 0): 0, (0, 0, 1, 1): 0, (0, 0, 1, 2): 0, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 0, (0, 1, 1, 2): 0, (0, 1, 2, 0): 0, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 1, (0, 2, 2, 1): 1, (1, 0, 0, 1): 0, (1, 0, 0, 2): 0, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 0, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 2, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 1, (2, 0, 1, 2): 1, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 1, (2, 1, 1, 2): 1, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 1, (2, 2, 1, 1): 1, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) for k in range(n)]
+        _t00[i] = max(vals) if vals else 0.0
+
+    a00_x = [0.0] * n
+    for i in range(n):
+        vals = [x[k] for k in range(n) if {(0, 0, 0, 0): 0, (0, 0, 1, 1): 0, (0, 0, 1, 2): 0, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 0, (0, 1, 1, 0): 0, (0, 1, 1, 2): 0, (0, 1, 2, 0): 0, (0, 1, 2, 2): 0, (0, 2, 0, 2): 0, (0, 2, 1, 0): 1, (0, 2, 1, 1): 1, (0, 2, 2, 0): 1, (0, 2, 2, 1): 1, (1, 0, 0, 1): 0, (1, 0, 0, 2): 0, (1, 0, 1, 0): 0, (1, 0, 2, 1): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 0, (1, 1, 1, 1): 0, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 2, (1, 2, 0, 1): 1, (1, 2, 1, 2): 0, (1, 2, 2, 0): 0, (1, 2, 2, 1): 0, (2, 0, 0, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 1): 1, (2, 0, 1, 2): 1, (2, 0, 2, 0): 0, (2, 1, 0, 0): 1, (2, 1, 0, 2): 1, (2, 1, 1, 0): 1, (2, 1, 1, 2): 1, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 1, (2, 2, 1, 1): 1, (2, 2, 2, 2): 0}.get((i, rank[i], k, rank[k]), 0) == _t00[i]]
+        a00_x[i] = sum(vals) / len(vals) if vals else 0.0
+
+    out = [0.664062 * a00_x[i] + 0.335938 * x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n3: agreement with the model 0.4947 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k], rank[k] (R2 0.8622) the top level holds 0.981 of the attention, one key in 0.16 of rows; values carry k, rank[k], x[k]; output = f(a00_pos, c00_rank_lt_pos, rank) R2 0.6175
+#   layer 1 head 0: reads rank[i], c00_rank_lt_pos[k], c00_rank0[k], rank[k] (R2 0.7085) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], _t00[k]; output = f(rank, c10_t00_eq_t00) R2 0.3143
+#   readout: reads a00_x[i], x[i] (R2 0.7446) 

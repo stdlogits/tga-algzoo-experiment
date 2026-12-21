@@ -1,14 +1,35 @@
 def second_argmax_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.42 of max)
-    # layer 0 passes on top_at: sufficiency 0.625 (position and value alone 0.447; with above too, 0.811)
-    # at the other tokens alone 0.884 (floor 0.699); at the readout token alone 0.646 (floor 0.576)
-    # units that carry it (R² from position and value → with top_at; all of layer 0's units 0.51→0.69): OV 1 0.51→0.70, OV 0 0.51→0.70
-    top_at = [0] * n
+    rank = [0] * n
     for i in range(n):
-        top_at[i] = max(range(n), key=lambda k: x[k])
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.36 of its weight on the chosen token; its value votes for its own position (the other tokens' votes net slightly against it)
-    # the answer's logit margin, 6.3: +4.6 from layer 1's attention, +1.7 from the readout token's own residual
-    return max(range(n), key=lambda j: (top_at[j] != j, x[j]))
+    c00_pos_eq_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if ({(0, 0, 0, 0): 1, (0, 0, 1, 1): 0, (0, 0, 1, 2): 0, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 1, (0, 1, 0, 2): 1, (0, 1, 1, 0): 1, (0, 1, 2, 1): 0, (0, 1, 2, 2): 0, (0, 2, 0, 1): 1, (0, 2, 0, 2): 1, (0, 2, 1, 1): 1, (0, 2, 1, 2): 1, (0, 2, 2, 0): 1, (1, 0, 0, 1): 1, (1, 0, 1, 0): 1, (1, 0, 1, 2): 1, (1, 0, 2, 0): 1, (1, 0, 2, 2): 1, (1, 1, 0, 0): 0, (1, 1, 0, 2): 1, (1, 1, 1, 1): 1, (1, 1, 2, 0): 1, (1, 1, 2, 2): 1, (1, 2, 0, 0): 0, (1, 2, 0, 2): 0, (1, 2, 1, 0): 0, (1, 2, 1, 2): 0, (1, 2, 2, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 0): 1, (2, 0, 1, 1): 1, (2, 0, 2, 0): 1, (2, 0, 2, 1): 1, (2, 1, 0, 0): 1, (2, 1, 0, 1): 1, (2, 1, 1, 2): 0, (2, 1, 2, 0): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 1, (2, 2, 1, 1): 1, (2, 2, 2, 2): 0}.get((i, rank[i], rank[k], k), 0) == 1) and k == rank[i]:
+                c00_pos_eq_rank[i] += 1
+
+    a00_pos = [0.0] * n
+    for i in range(n):
+        vals = [k for k in range(n) if {(0, 0, 0, 0): 1, (0, 0, 1, 1): 0, (0, 0, 1, 2): 0, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 1, (0, 1, 0, 2): 1, (0, 1, 1, 0): 1, (0, 1, 2, 1): 0, (0, 1, 2, 2): 0, (0, 2, 0, 1): 1, (0, 2, 0, 2): 1, (0, 2, 1, 1): 1, (0, 2, 1, 2): 1, (0, 2, 2, 0): 1, (1, 0, 0, 1): 1, (1, 0, 1, 0): 1, (1, 0, 1, 2): 1, (1, 0, 2, 0): 1, (1, 0, 2, 2): 1, (1, 1, 0, 0): 0, (1, 1, 0, 2): 1, (1, 1, 1, 1): 1, (1, 1, 2, 0): 1, (1, 1, 2, 2): 1, (1, 2, 0, 0): 0, (1, 2, 0, 2): 0, (1, 2, 1, 0): 0, (1, 2, 1, 2): 0, (1, 2, 2, 1): 1, (2, 0, 0, 2): 1, (2, 0, 1, 0): 1, (2, 0, 1, 1): 1, (2, 0, 2, 0): 1, (2, 0, 2, 1): 1, (2, 1, 0, 0): 1, (2, 1, 0, 1): 1, (2, 1, 1, 2): 0, (2, 1, 2, 0): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 1, (2, 2, 0, 1): 1, (2, 2, 1, 0): 1, (2, 2, 1, 1): 1, (2, 2, 2, 2): 0}.get((i, rank[i], rank[k], k), 0) == 1]
+        a00_pos[i] = sum(vals) / len(vals) if vals else 0.0
+
+    c10_a00_pos_eq_c00_pos_eq_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if a00_pos[k] == c00_pos_eq_rank[i]:
+                c10_a00_pos_eq_c00_pos_eq_rank[i] += 1
+
+    out = [2 if rank[i] == 1 else (c10_a00_pos_eq_c00_pos_eq_rank[i] > 0) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n3: agreement with the model 0.7936 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], rank[k], __pos[k] (R2 0.7924) the top level holds 0.962 of the attention, one key in 0.33 of rows; values carry k, rank[k], x[k]; output = f(a00_rank, c00_pos_lt_rank, __pos, c00_pos_eq_rank) R2 0.6540
+#   layer 1 head 0: reads c00_pos_eq_rank[i], a00_rank[k], __pos[k] (R2 0.8789) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], a00_pos[k]; output = f(c10_a00_pos_eq_c00_pos_eq_rank, rank) R2 0.6954
+#   readout: reads c10_a00_pos_eq_c00_pos_eq_rank[i], rank[i] (R2 0.4865) 

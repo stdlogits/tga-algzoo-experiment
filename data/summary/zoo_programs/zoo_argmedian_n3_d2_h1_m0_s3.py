@@ -1,14 +1,30 @@
 def argmedian_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.71 of max)
-    # layer 0 passes on bottom_at: sufficiency 0.656 (position and value alone 0.343; with top_other_cmp too, 0.820)
-    # at the other tokens alone 0.979 (floor 0.951); at the readout token alone 0.664 (floor 0.343): the readout token's own state carries more than bottom_at
-    # units that carry it (R² from position and value → with bottom_at; all of layer 0's units 0.91→0.95): OV 1 0.54→0.78
-    bottom_at = [0] * n
+    rank = [0] * n
     for i in range(n):
-        bottom_at[i] = min(range(n), key=lambda k: x[k])
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.36 of its weight on the chosen token; its value votes for its own position (64% of attention's margin)
-    # the answer's logit margin, 5.8: +4.0 from layer 1's attention, +1.9 from the readout token's own residual
-    return max(range(n), key=lambda j: (bottom_at[j] != j, -x[j]))
+    c00_rank_lt_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if (k < 2 or i < 1) and rank[k] < rank[i]:
+                c00_rank_lt_rank[i] += 1
+
+    c10_c00_rank_lt_rank_eq_c00_rank_lt_rank = [0] * n
+    for i in range(n):
+        for k in range(n):
+            if c00_rank_lt_rank[k] == c00_rank_lt_rank[i]:
+                c10_c00_rank_lt_rank_eq_c00_rank_lt_rank[i] += 1
+
+    out = [0 if c10_c00_rank_lt_rank_eq_c00_rank_lt_rank[i] + rank[i] == 1 else (1 if rank[i] != 1 else 2) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n3: agreement with the model 0.8137 (approximate)
+#   layer 0 head 0: reads __pos[i], __pos[k], rank[k] (R2 0.9977) the top level holds 0.998 of the attention, one key in 0.00 of rows; values carry k, rank[k]; output = f(__pos, c00_rank_lt_rank, a00_rank) R2 0.8307
+#   layer 1 head 0: reads rank[i], c00_rank_lt_rank[k], __pos[k] (R2 0.7662) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, c00_rank_lt_rank[k], c00_rank_eq_pos[k]; output = f(c10_c00_rank_lt_rank1, rank) R2 0.7757
+#   readout: reads rank[i], c10_c00_rank_lt_rank_eq_c00_rank_lt_rank[i] (R2 0.6049) 

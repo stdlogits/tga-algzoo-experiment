@@ -2,7 +2,13 @@ import torch
 
 from tga_algzoo.inspect import format_report, inspect_model, unit_cleanliness
 from tga_algzoo.models import ModelConfig
-from tga_algzoo.train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
+from tga_algzoo.train import (
+    TrainConfig,
+    evaluate,
+    evaluate_weight_noise,
+    load_checkpoint,
+    train,
+)
 
 
 def test_unit_cleanliness_separates_sparse_from_gaussian():

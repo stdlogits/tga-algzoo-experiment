@@ -50,6 +50,7 @@ hand, matrix by matrix.
 from __future__ import annotations
 
 import ast
+import itertools
 import math
 import re
 from dataclasses import dataclass, field
@@ -57,9 +58,30 @@ from dataclasses import dataclass, field
 import torch
 
 from .models import ModelConfig, TGATransformer
-from .program import (Average, Count, Decide, Gather, Let, Point, Program, Reduce, Seq, Sum, Value, _Env,
-                      _tuple_parts, _Vectorize)
-from .tasks import can_enumerate_discrete, enumerate_discrete, get_task, input_vocab, sample_batch, step_generator
+from .program import (
+    Average,
+    Count,
+    Decide,
+    Gather,
+    Let,
+    Point,
+    Program,
+    Reduce,
+    Seq,
+    Sum,
+    Value,
+    _Env,
+    _tuple_parts,
+    _Vectorize,
+)
+from .tasks import (
+    can_enumerate_discrete,
+    enumerate_discrete,
+    get_task,
+    input_vocab,
+    sample_batch,
+    step_generator,
+)
 
 C = 1e5          # the constant slot
 M = 20.0         # an "on" SiLU pre-activation (linear regime)
@@ -467,10 +489,7 @@ class Builder:
         for s_ in self.slots:
             if s_ == "1":
                 keep_slots.append(s_)
-            elif s_ in pos_names:
-                if s_ in real_reads or s_ in prot_until:
-                    keep_slots.append(s_)
-            elif s_ in base_slots:
+            elif s_ in pos_names or s_ in base_slots:
                 if s_ in real_reads or s_ in prot_until:
                     keep_slots.append(s_)
             elif s_ in write_times:
@@ -596,9 +615,9 @@ class Builder:
             sd["pos_embed.weight"][i, idx["1"]] = C
             if f"pos{i}" in idx:
                 sd["pos_embed.weight"][i, idx[f"pos{i}"]] = 1.0
-        for k in sd:
+        for k, w in sd.items():
             if k.endswith("norm.weight"):
-                sd[k].fill_(1.0)
+                w.fill_(1.0)
         for li in range(n_layers):
             L = self.layers[li] if li < len(self.layers) else Layer()
             p = f"blocks.{li}."
@@ -656,15 +675,15 @@ def _pwl_knots(xs: torch.Tensor, f, tol: float = 5e-4, cap: int = 256) -> torch.
 def _grid_knots(vals: list, f: dict, frac: float = 0.25) -> tuple[list, float]:
     """Knots (c, w) of g(u) = sum w relu(u - c) with g = f(v) on [v - h, v + h] around each grid value
     v (h a quarter of the smallest gap), and the ramp sharpness that keeps them sharp."""
-    vals = sorted(set(float(v) for v in vals))
-    gap = min([b - a for a, b in zip(vals, vals[1:])] + [1.0])
+    vals = sorted({float(v) for v in vals})
+    gap = min([b - a for a, b in itertools.pairwise(vals)] + [1.0])
     h = frac * gap
     pts = [(vals[0] - 2 * h, 0.0)] if f.get(vals[0], 0.0) == 0.0 else [(vals[0] - 3 * h, 0.0)]
     for v in vals:
         y = float(f.get(v, f.get(int(v), 0.0)) if float(v).is_integer() else f.get(v, 0.0))
         pts += [(v - h, y), (v + h, y)]
     knots, prev = [], 0.0
-    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+    for (x0, y0), (x1, y1) in itertools.pairwise(pts):
         sl = (y1 - y0) / (x1 - x0)
         if abs(sl - prev) > 1e-12:
             knots.append((x0, sl - prev))
@@ -817,6 +836,33 @@ class _Normalizer:
         self.stmts.append(Let(t, _src(_rename(node, {ax: "i"}))))
         return f"{t}[{ax}]"
 
+    def by_levels(self, st: Reduce, where: str, of) -> None:
+        """A reduction whose value reads the query, when that value is a table with few values: one
+        count per value (`where` and the value equal to it), then the max, min, sum or mean from
+        those counts. A head cannot carry a value that depends on the query, but it can count keys."""
+        levels = _table_levels(of)
+        if levels is None or st.how not in ("max", "min", "sum", "mean") or len(levels) > 8:
+            raise CompileError(f"a reduced value reads the query: {st.of!r}")
+        of_src = _src(of)
+        counts = []
+        for v in levels:
+            c = self.tmp(f"{st.name}_n")
+            self.stmts.append(Count(c, _src(self.lift(_parse(f"({where}) and ({of_src}) == {v!r}"), "ik"))))
+            self.names.add(c)
+            counts.append((v, f"{c}[i]"))
+        if st.how in ("max", "min"):
+            expr = repr(float(st.default))
+            for v, c in sorted(counts, reverse=st.how == "min"):  # the last test made is the first that wins
+                expr = f"({v!r} if {c} > 0 else {expr})"
+        else:
+            tot = " + ".join(f"{v!r} * {c}" for v, c in counts)
+            if st.how == "sum":
+                expr = tot
+            else:
+                n_sel = " + ".join(c for _, c in counts)
+                expr = f"(({tot}) / ({n_sel}) if {n_sel} > 0 else {float(st.default)!r})"
+        self.stmts.append(Let(st.name, _src(self.lift(_parse(expr), "i"))))
+
     def run(self) -> Program:
         p = self.prog
         for st in p.stmts:
@@ -828,7 +874,9 @@ class _Normalizer:
                 where = _src(self.lift(_parse(st.where), "ik"))
                 of = _parse(st.of)
                 if any(ax == "i" for _, ax in _leaves(of, self.names)):
-                    raise CompileError(f"a reduced value reads the query: {st.of!r}")
+                    self.by_levels(st, where, of)
+                    self.names.add(st.name)
+                    continue
                 of = self.plain(_src(of), "k", "of")
                 self.stmts.append(Reduce(st.name, st.how, of, where, st.default))
             elif isinstance(st, Gather):
@@ -883,6 +931,27 @@ class _Normalizer:
         return Program(p.task, p.n, self.stmts, ret, p.name)
 
 
+def _is_table(node) -> bool:
+    """Whether an expression is a `{...}.get(key, default)` lookup."""
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Dict))
+
+
+def _table_levels(node) -> list | None:
+    """The values a `{...}.get(key, default)` expression can take, sorted, or None for any other."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Dict) and len(node.args) in (1, 2)):
+        try:
+            vals = set(ast.literal_eval(node.func.value).values())
+            vals.add(ast.literal_eval(node.args[1]) if len(node.args) == 2 else None)
+        except ValueError:
+            return None
+        if None in vals or not all(isinstance(v, (int, float)) for v in vals):
+            return None
+        return sorted(vals)
+    return None
+
+
 def normalize(prog: Program) -> Program:
     return _Normalizer(prog).run()
 
@@ -914,16 +983,37 @@ def _cv(v) -> int | float:
     return int(r) if abs(v - r) < 1e-6 else round(v, 6)
 
 
+def _snap(t: torch.Tensor) -> torch.Tensor:
+    """A float sequence with each run of values within 1e-5 of each other replaced by its mean: float
+    noise on one value (a mean computed two ways), which the program's table lookups treat as one."""
+    if not t.is_floating_point():
+        return t
+    u = torch.unique(t)
+    if len(u) < 2 or len(u) > 64 * CAT_MAX:
+        return t
+    gap = u[1:] - u[:-1]
+    if bool((gap >= 1e-5).all()):
+        return t
+    group = torch.cat([torch.zeros(1, dtype=torch.long), (gap >= 1e-5).long().cumsum(0)])
+    rep = torch.zeros(int(group[-1]) + 1, dtype=torch.float64).index_add_(0, group, u.double())
+    rep = rep / torch.bincount(group).double()
+    return rep.to(t.dtype)[group[torch.searchsorted(u, t)]]
+
+
 def _kind(t: torch.Tensor) -> tuple[bool, list]:
     """Whether a sequence is categorical (at most CAT_MAX distinct values, at least 1e-4 apart),
-    and its values (or its range)."""
+    and its values (or its range). Values within 1e-5 of each other are float noise on one value
+    (a mean computed two ways) and count as one, as the program's own table lookups do."""
     if t.dtype == torch.bool:
         t = t.long()
     t = t.reshape(-1)
     u = torch.unique(t)
     if len(u) <= CAT_MAX:
-        vals = sorted({_cv(v) for v in u.tolist()})
-        if len(vals) == 1 or min(b - a for a, b in zip(vals, vals[1:])) >= 1e-4:
+        vals = []
+        for v in sorted({_cv(v) for v in u.tolist()}):
+            if not vals or v - vals[-1] >= 1e-5:
+                vals.append(v)
+        if len(vals) == 1 or min(b - a for a, b in itertools.pairwise(vals)) >= 1e-4:
             return True, vals
     return False, [float(t.min()), float(t.max())]
 
@@ -952,7 +1042,7 @@ class _Compiler:
         self.vocab = input_vocab(prog.task, n) if self.discrete else None
         self.prog = normalize(prog)
         self.x = analysis_inputs(prog.task, n) if x is None else x
-        self.trace = {k: (v.long() if v.dtype == torch.bool else v) for k, v in self.prog.trace(self.x).items()}
+        self.trace = {k: _snap(v.long() if v.dtype == torch.bool else v) for k, v in self.prog.trace(self.x).items()}
         self.trace["__pos"] = torch.arange(n).expand(self.x.shape[0], n)
         readout = "all" if isinstance(self.prog.ret, Seq) else "last"
         self.b = Builder(prog.task, n, self.discrete, self.vocab, readout)
@@ -1007,7 +1097,7 @@ class _Compiler:
                 tt = next_mlp(t)
                 vals = s.values
                 steps = []
-                for a, b in zip(vals, vals[1:]):
+                for a, b in itertools.pairwise(vals):
                     gap = float(b - a)
                     h = 0.25 * gap
                     sharp = 20.0 / h
@@ -1111,7 +1201,7 @@ class _Compiler:
         no_oh = [i for i, s in enumerate(leaves) if not self.has_oh(s)]
         if len(no_oh) > 1:
             # Keep the latest-ready (and largest-domain) non-OH input as `free` (pwl); compress earlier ones
-            no_oh.sort(key=lambda i: (-self.num(leaves[i])[1], -len(self.info[leaves[i]].values)))
+            no_oh.sort(key=lambda i: (self.info[leaves[i]].cat, -self.num(leaves[i])[1], -len(self.info[leaves[i]].values)))
             enum_ok = can_enumerate_discrete(self.src.task, self.n, max_total=65_536)
             for i in no_oh[1:]:
                 s_i = leaves[i]
@@ -1174,7 +1264,8 @@ class _Compiler:
         for key, val in table.items():
             groups.setdefault(tuple(key[i] for i in others), {})[key[r]] = val
         other_doms = [self.info[leaves[i]].values for i in others]
-        free_vals = self.info[free].values
+        # the values the free input takes (a numerical sequence's info holds only its range)
+        free_vals = self.info[free].values if self.info[free].cat else sorted({key[r] for key in table})
         if want_oh:
             w_rest = max(out_set, key=lambda w: sum(1 for val in table.values() if _cv(val) == w))
             targets = [("oh", w) for w in out_set if w != w_rest]
@@ -1269,7 +1360,10 @@ class _Compiler:
             info.num, info.num_t = lin_
             return info
         seqs = [s for s, _ in leaves]
-        if all(self.info[s].cat for s in seqs) and not self._fast_cat_cmp(node, seqs):
+        nums = [s for s in seqs if not self.info[s].cat]
+        if (not nums or (len(nums) == 1 and _is_table(node) and len(torch.unique(self.trace[nums[0]])) <= 4096)) \
+                and not self._fast_cat_cmp(node, seqs):
+            # a table, or a table over one number that takes few values: steps on those values
             return self.table(name, seqs, lambda rows: _evaluate(node, self.names, {
                 (s, "i"): rows[:, c] for c, s in enumerate(seqs)}, self.n), want_oh=want_oh)
         v = self.lower(node)
@@ -1289,7 +1383,7 @@ class _Compiler:
             u, t = self.num(seqs[0])
             return Val(u, t, seqs[0])
         if self._fast_cat_cmp(node, seqs):
-            trace = lambda: _evaluate(node, self.names, {(s, ax): self.trace[s] for s, ax in leaves}, self.n)  # noqa: E731
+            trace = lambda: _evaluate(node, self.names, {(s, ax): self.trace[s] for s, ax in leaves}, self.n)
             return self.compare(node, None, -1, trace)
         name = self.tmp("t")
         vals = _evaluate(node, self.names, {(s, ax): self.trace[s] for s, ax in leaves}, self.n)
@@ -1327,7 +1421,7 @@ class _Compiler:
         """A per-token expression with numerical inputs: linear parts are free, comparisons are
         steps, max/min/abs ramps, and products with a categorical gated units."""
         leaves = sorted(_leaves(node, self.names))
-        trace = lambda: _evaluate(node, self.names, {(s, ax): self.trace[s] for s, ax in leaves}, self.n)  # noqa: E731
+        trace = lambda: _evaluate(node, self.names, {(s, ax): self.trace[s] for s, ax in leaves}, self.n)
         if not leaves:
             return Val(one(float(trace())), -1)
         if all(self.info[s].cat for s, _ in leaves):
@@ -1363,7 +1457,7 @@ class _Compiler:
                     return self.smooth_expr(node, nums[0], [])
                 a, b = self.lower(node.left), self.lower(node.right)
                 ta, tb = self.sub_trace(node.left), self.sub_trace(node.right)
-                sq = lambda v: v * v  # noqa: E731
+                sq = lambda v: v * v
                 if ast.dump(node.left) == ast.dump(node.right):
                     return self.smooth(a.lin, a.t, ta, sq)
                 p_ = self.smooth(lsum((a.lin, 1.0), (b.lin, 1.0)), max(a.t, b.t), ta + tb, sq)
@@ -1489,7 +1583,7 @@ class _Compiler:
         knots = kx.tolist()
         ky = f(kx).double().expand(len(kx))
         slopes = ((ky[1:] - ky[:-1]) / (kx[1:] - kx[:-1])).tolist()
-        h = min(b_ - a_ for a_, b_ in zip(knots, knots[1:]))
+        h = min(b_ - a_ for a_, b_ in itertools.pairwise(knots))
         sharp = 8.0 / h
         t = next_mlp(ut) if t is None else t
         dst = dst or self.b.slot(self.tmp("fn"))
@@ -1753,7 +1847,7 @@ class _Compiler:
             cq, ck, ccat = self.split(cl)
             if not ccat:
                 return None
-            cq2, ck2, _, _, cP = self._prune_pred(cl, cq, ck)
+            _cq2, ck2, _, _, cP = self._prune_pred(cl, cq, ck)
             if bool(cP.all()):
                 continue
             if not ck2:
@@ -1787,7 +1881,7 @@ class _Compiler:
         if not (isinstance(where, ast.BoolOp) and isinstance(where.op, ast.Or) and len(where.values) == 2):
             return None
         w0, w1 = where.values
-        q_orig, k_orig, _ = self.split(where)
+        _q_orig, _k_orig, _ = self.split(where)
         # Evaluate w0 and w1 on the full joint (q_orig, k_orig) table, then project via _prune_pred
         best = None
         for first, second in ((w0, w1), (w1, w0)):
@@ -1964,7 +2058,7 @@ class _Compiler:
             if info.cat:
                 vals = {v: coef * (f[v] if f is not None else v) for v in info.values}
                 cv = sorted(set(vals.values()))
-                gaps.append(min([b - a for a, b in zip(cv, cv[1:])] + [1.0]) if len(cv) > 1 else 1.0)
+                gaps.append(min([b - a for a, b in itertools.pairwise(cv)] + [1.0]) if len(cv) > 1 else 1.0)
                 contrib.append((s, f, vals, min(cv), max(cv), coef))
             else:
                 if f is not None:
@@ -2017,11 +2111,7 @@ class _Compiler:
             rest = contrib
             tb_done = False
         for s, f, vals, lo_, hi_, coef in rest:
-            if vals is None:
-                u, ut = self.num(s)
-                chans += self.tilt(lsum((u, coef)), lo_, hi_, tau)
-                big, t = True, max(t, ut)
-            elif f is None and not self.has_oh(s):
+            if vals is None or f is None and not self.has_oh(s):
                 u, ut = self.num(s)
                 chans += self.tilt(lsum((u, coef)), lo_, hi_, tau)
                 big, t = True, max(t, ut)
@@ -2128,7 +2218,7 @@ class _Compiler:
         key = ("flags", _src(where))
         if key in self.cache:
             return self.cache[key]
-        q, k, _ = self.split(where)
+        _q, k, _ = self.split(where)
         out, tmax = [], -1
         for h_ in range(self.n):
             sub = {}
@@ -2143,14 +2233,16 @@ class _Compiler:
                 sub[s] = gname
 
             class R(ast.NodeTransformer):
+                sub_, key = sub, h_  # this key position's renames, bound now
+
                 def visit_Subscript(self_, nd):
                     if isinstance(nd.slice, ast.Name) and nd.slice.id == "k" and isinstance(nd.value, ast.Name):
-                        return ast.Subscript(ast.Name(sub[nd.value.id], ast.Load()), ast.Name("i", ast.Load()), ast.Load())
+                        return ast.Subscript(ast.Name(self_.sub_[nd.value.id], ast.Load()), ast.Name("i", ast.Load()), ast.Load())
                     self_.generic_visit(nd)
                     return nd
 
                 def visit_Name(self_, nd):
-                    return ast.Constant(h_) if nd.id == "k" else nd
+                    return ast.Constant(self_.key) if nd.id == "k" else nd
             node = ast.fix_missing_locations(R().visit(_rename(where, {})))
             v = self.lower(node)
             if v.seq is not None:
@@ -2186,7 +2278,7 @@ class _Compiler:
         q, k, cat = self.split(where)
         if not cat:
             return False
-        q2, k2, _, _, _ = self._prune_pred(where, q, k)
+        _q2, k2, _, _, _ = self._prune_pred(where, q, k)
         if len(k2) <= 1:
             return True
         raw = self._flatten_and(where)
@@ -2708,7 +2800,7 @@ class _Compiler:
         if has_empty:
             q_w, k_w, cat_w = self.split(where)
             if cat_w:
-                q_p, k_p, _, _, _ = self._prune_pred(where, q_w, k_w)
+                _q_p, k_p, _, _, _ = self._prune_pred(where, q_w, k_w)
                 if k_p and k_p != ["__pos"]:
                     self_name = self._self_seq(where)
                     if self.info[self_name].values != [1]:
@@ -2873,7 +2965,7 @@ class _Compiler:
                     vals = sorted({sgn * (f[v] if f else v) for v in info.values})
                 else:
                     vals = sorted({sgn * v for v in torch.unique(self.trace[s].double()).tolist()})
-                gap = min([bb - aa for aa, bb in zip(vals, vals[1:])] + [1.0])
+                gap = min([bb - aa for aa, bb in itertools.pairwise(vals)] + [1.0])
                 w = 1.5 * acc / gap + 1.0 if parts else 1.0
                 parts.insert(0, (s, f, sgn * w))
                 acc += w * (vals[-1] - vals[0])
@@ -2980,8 +3072,7 @@ def trace_errors(prog: Program, x: torch.Tensor | None = None, n_samples: int = 
                 out += coef * (ht[..., idx[s_]] / C if s_ == "1" else ht[..., idx[s_]])
         return out
 
-    trace = {k: v.double() if not v.dtype == torch.bool else v.double()
-             for k, v in c.prog.trace(x).items()}
+    trace = {k: v.double() for k, v in c.prog.trace(x).items()}
     out = {}
     for name, info in c.info.items():
         if name not in trace:
@@ -3014,15 +3105,25 @@ def check(prog: Program, model: TGATransformer, n_samples: int = 65_536, seed: i
         return {"model_vs_program": float((a == p).float().mean()), "model_vs_task": float((a == y).float().mean()),
                 "program_vs_task": float((p == y).float().mean())}
     o = out[..., 0]
-    rm = lambda u, v: float(((u - v) ** 2).mean().sqrt())  # noqa: E731
+    rm = lambda u, v: float(((u - v) ** 2).mean().sqrt())
     return {"model_vs_program": rm(o, p), "model_vs_task": rm(o, y), "program_vs_task": rm(p, y)}
 
 
 @torch.no_grad()
+@torch.no_grad()
+def run_chunked(model: torch.nn.Module, x: torch.Tensor, budget: float = 2e8) -> torch.Tensor:
+    """model(x) in chunks small enough that one chunk's widest activation (the residual, or an MLP
+    as wide as a compiled table) holds about `budget` numbers."""
+    cfg = getattr(model, "cfg", None)
+    width = max(getattr(cfg, "d_model", 1), 2 * getattr(cfg, "mlp_dim", 1), 1) * x.shape[1]
+    step = max(1, int(budget // width))
+    return torch.cat([model(x[i:i + step]) for i in range(0, len(x), step)])
+
+
 def agreement(a: torch.nn.Module, b: torch.nn.Module, task: str, n: int, n_samples: int = 65_536, seed: int = 0) -> float:
     """How often two models give the same answer (a position task), or 1 - RMSE / sd(b) (a scalar one)."""
     x, _ = sample_batch(task, n, n_samples, generator=step_generator(40_000 + seed, 0))
-    oa, ob = a(x), b(x)
+    oa, ob = run_chunked(a, x), run_chunked(b, x)
     if get_task(task).task_type == "dist":
         return float((oa.argmax(-1) == ob.argmax(-1)).float().mean())
     return 1.0 - float(((oa - ob) ** 2).mean().sqrt() / ob.std())

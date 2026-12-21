@@ -1,19 +1,24 @@
 def second_argmax_n4(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.84 of max)
-    # layer 0 passes on only above == 1: sufficiency 0.965 (position and value alone 0.452; with top_other_cmp too, 0.998)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.49→0.82): MLP 0 0.36→0.88, MLP 3 0.28→0.71, MLP 2 0.60→0.94, MLP 1 0.31→0.59, OV 3 0.79→0.96
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.82 of its weight on the chosen token; its value votes for its own position (87% of attention's margin)
-    # when that token is the readout token itself, it answers from its own state (0.31 attention on itself)
-    # the answer's logit margin, 15.0: +8.2 from layer 1's attention, +4.0 from its MLP, +2.7 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    out = [p00_rank2[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n4: agreement with the model 0.9987 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.5972) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0732
+#   layer 0 MLP: reads rank[i], p00_rank2[i], p00_rank0[i], p00_rank1[i] (R2 0.7461) 
+#   layer 1 head 0: reads m0[i], p00_rank1[i], m0[k], __pos[k] (R2 0.8531) the top level holds 0.991 of the attention, one key in 0.75 of rows; values carry m0[k], k; output = f(p00_rank2, m0, a10_m0, p00_rank3) R2 0.5915
+#   layer 1 MLP: reads m0[i], p00_rank2[i], p00_rank3[i], p00_rank0[i] (R2 0.8216) 
+#   readout: reads m1[i] (R2 0.9258) 

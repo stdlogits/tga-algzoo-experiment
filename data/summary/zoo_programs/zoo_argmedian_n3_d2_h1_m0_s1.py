@@ -1,18 +1,22 @@
 def argmedian_n3(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.64 of max)
-    # layer 0 passes on above: sufficiency 0.809 (position and value alone 0.492; with above_after too, 0.855)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.93→0.96): no single unit
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.33 of its weight on the chosen token; its value votes for its own position (the other tokens' votes net slightly against it)
-    # the answer's logit margin, 6.5: +4.6 from layer 1's attention, +1.9 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    p00_rank1 = [0] * n
+    for i in range(n):
+        p00_rank1[i] = max((k for k in range(n) if rank[k] == 1), key=lambda k: k, default=0)
+
+    out = [p00_rank1[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n3: agreement with the model 0.9646 (approximate)
+#   layer 0 head 0: reads __pos[i], __pos[k], rank[k] (R2 0.9584) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.9356
+#   layer 1 head 0: reads p00_rank0[i], p00_rank1[i], __pos[k] (R2 0.5394) the top level holds 0.959 of the attention, one key in 0.17 of rows; values carry rank[k], k, p00_rank0[k], p00_rank1[k], x[k]; output = f(c10_p00_rank0_eq_pos, p00_rank1, p00_rank0) R2 0.5212
+#   readout: reads p00_rank1[i] (R2 0.7324) 

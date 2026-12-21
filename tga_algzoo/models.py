@@ -7,8 +7,8 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from .optim import (
     BASE_NORMAL_INIT_STD,
@@ -426,7 +426,7 @@ class GatedDeltaNet(nn.Module):
         need_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Exact parallel chunked WY formulation for MPS and CUDA (zero Python loop for T <= 64)."""
-        B, T, H, D_h = q_f.shape
+        _B, T, _H, _D_h = q_f.shape
         q_h = q_f.transpose(1, 2)  # [B, H, T, D_h]
         k_h = k_f.transpose(1, 2)
         v_h = v_f.transpose(1, 2)

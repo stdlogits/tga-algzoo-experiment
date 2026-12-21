@@ -1,14 +1,19 @@
 def median_n2(x):
     n = len(x)
 
-    # layer 0 · attention (near-hard selection, entropy 0.15 of max)
-    # layer 0 passes on avg: sufficiency 0.876 (position and value alone 0.360; with x_plus1 too, 0.921)
-    # at the other tokens alone 0.985 (floor 0.980); at the readout token alone 0.878 (floor 0.360): the readout token's own state carries more than avg
-    # units that carry it (R² from position and value → with avg; all of layer 0's units 0.95→1.00): MLP 1 0.30→0.91, OV 0 0.48→0.98, OV 1 0.69→0.98
-    avg = [0.0] * n
+    a10_x = [0.0] * n
     for i in range(n):
         vals = [x[k] for k in range(n)]
-        avg[i] = sum(vals) / len(vals) if vals else 0.0
+        a10_x[i] = sum(vals) / len(vals) if vals else 0.0
 
-    # layer 1 · readout: a weighted vote over the tokens (fit to the network's answers)
-    return sum(0.5 * avg[j] for j in range(n))
+    out = [a10_x[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# median_n2: agreement with the model 0.9794 (approximate)
+#   layer 0 head 0: reads __pos[i], rank[i], __pos[k] (R2 0.5575) the top level holds 0.977 of the attention, one key in 1.00 of rows; values carry k, rank[k], x[k]; output = f(__pos, rank) R2 0.6547
+#   layer 0 MLP: reads i (R2 0.9798) (a relabeling of a variable we have)
+#   layer 1 head 0: reads rank[i], rank[k] (R2 0.0039) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], x[k], g00_x[k]; output = f(rank) R2 0.0144
+#   layer 1 MLP: reads rank[i] (R2 0.0001) (a relabeling of a variable we have)
+#   readout: reads a10_x[i] (R2 0.9996) 

@@ -1,16 +1,22 @@
 def argmedian_n5(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.93 of max)
-    # layer 0 passes on only min(above, 3): sufficiency 0.761 (position and value alone 0.461; with avg too, 0.779)
-    # at the other tokens alone 0.788 (floor 0.528); at the readout token alone 0.894 (floor 0.725)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.83→0.94): OV 0 0.80→0.93
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.26 of its weight on the chosen token; its value votes for its own position (the other tokens' votes net slightly against it)
-    # the answer's logit margin, 2.1: +0.6 from layer 1's attention, +1.5 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: -1, 1: 0.85, 2: -0.09, 3: 1.1, 4: -0.89}[j] + {0: 0, 1: -0.027, 2: 0.16, 3: 0.058, 4: 0.18}[j] * x[j] + {(0, 0): -3.6, (0, 1): -0.52, (0, 2): -1.5, (0, 3): -0.4, (1, 0): 0.77, (1, 1): 0.63, (1, 2): -0.72, (1, 3): -0.091, (2, 0): 1.7, (2, 1): 0.72, (2, 2): 4.4, (2, 3): 0.92, (3, 0): 0.57, (3, 1): -0.43, (3, 2): -1.2, (3, 3): -0.23}[(min(above[j], 3), min(above[n - 1], 3))])
+    p00_rank2 = [0] * n
+    for i in range(n):
+        p00_rank2[i] = max((k for k in range(n) if rank[k] == 2), key=lambda k: k, default=0)
+
+    out = [3 if p00_rank2[i] == 0 else (1 if p00_rank2[i] < 3 else p00_rank2[i]) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n5: agreement with the model 0.7639 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.6484) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.3125
+#   layer 1 head 0: reads rank[i], p00_rank4[i], rank[k], __pos[k] (R2 0.8039) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, rank[k], p00_rank4[k], p00_rank3[k]; output = f(rank, p00_rank2, p00_rank3, p00_rank1) R2 0.7241
+#   readout: reads p00_rank2[i] (R2 0.6451) 

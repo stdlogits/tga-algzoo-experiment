@@ -1,380 +1,471 @@
-# Decompiling the twins into programs, and compiling programs into TGA
+# Decompiling TGA models into programs, and compiling programs into TGA
 
-Every seed of the twin grid (395 two-layer TGA models) is decompiled automatically into a short
-program in plain Python, with each line annotated by the units that carry it. The programs, with
-their reports, are in [`data/summary/zoo_programs/`](../data/summary/zoo_programs/). The reverse
-direction compiles a program into TGA weights with no training. It covers programs built from
-counts, extremes and selections, which is most of the strong seeds' programs;
-[`zoo_round_trip.json`](../data/summary/zoo_round_trip.json) compares each compiled model with the
-network its program came from.
+Two tools that assume only the architecture:
 
-Nobody looked at a model to write any of these programs. The decompiler reads the network's units
-and its answers, and the comments are its own reads.
+- `decompile.py` reads any TGA model back into a program in plain Python, sublayer by sublayer,
+  with no hypothesis about its task. It is level 4 under conditions, set out below: the program
+  is exact when the model's heads are hard and its inputs discrete (or continuous and used through
+  their order, or passed along as values), and legible when a search finds short expressions for
+  what each sublayer computes.
+- `compile.py` writes any program of that language (`program.py`) into TGA weights with no
+  training. That is level 4 for the language: any program, any task.
+
+Every seed of the twin grid (395 two-layer models) is decompiled in
+[`data/summary/zoo_programs/`](../data/summary/zoo_programs/), each program followed by the
+decompiler's report as comments, and
+[`zoo_round_trip.json`](../data/summary/zoo_round_trip.json) compiles each program back and compares
+it with the network it came from. Nobody looked at a model to write any of these programs. Both
+tools also run on tasks beyond AlgZoo: `tasks.py` adds `hist`, `count_prev`, `sort`, `reverse`,
+`mode`, `dyck`, `induction` and `argsort` (answers at every token for most of them), and `fuzz.py`
+draws random programs over all of them.
+
+```bash
+tga-algzoo decompile runs/<run>/checkpoint.pt --json program.json
+tga-algzoo compile program.json --out compiled.pt
+```
 
 ## What the twins compute
 
-### Count the larger values, point at the one with the right count
+The programs below are printed as the decompiler writes them, with the counting loops shortened
+to one line. Continuous inputs enter as `rank`, the number of values below the token's, and as
+the values themselves.
 
-`2nd_argmax`, n = 5, d = 5, seed 4 (99.6% accurate):
+### Count, then point
 
-```python
-def second_argmax_n5(x):
-    n = len(x)
-
-    # layer 0 · attention (a soft kernel over values, entropy 0.83 of max)
-    # layer 0 passes on only min(above, 2): sufficiency 0.990 (position and value alone 0.357)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.64→0.83): OV 0 0.46→0.69, OV 2 0.70→0.93, OV 3 0.61→0.79, OV 1 0.80→0.95
-    above = [0] * n
-    for i in range(n):
-        for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
-
-    # layer 1 · readout attention: 0.98 of its weight on the chosen token; its value votes for its own position (the other tokens' votes net slightly against it)
-    # the answer's logit margin, 11.5: +12.9 from layer 1's attention, -1.5 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
-```
-
-Layer 0 attends from each token to tokens of nearby value, and what it writes is, as far as layer 1
-can tell, the token's rank: replacing layer 0's whole write by its average over inputs with the same
-position, value and rank keeps 99.0% of the network's answers (35.7% survive with position and
-value alone). Layer 1 needs only three cases of it: the largest, the second, or the rest
-(`min(above, 2)`). The readout then puts 98% of its attention on the token with `above == 1`, and
-that token's value carries its own position to the logits. This is the most common shape in the
-grid.
-
-### Same program, but the values decide
-
-`2nd_argmax`, n = 8, d = 10, seed 4 (99.3%). The program is the same, and so is what layer 0
-passes on, but the readout works differently:
+`2nd_argmax`, n = 5, d = 5, seed 4 (99.6% accurate), program agreement 99.64%:
 
 ```python
-    # layer 1 · readout attention: 0.14 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 0% of attention's margin)
-    # the answer's logit margin, 19.3: +17.8 from layer 1's attention, +1.5 from the readout token's own residual
+rank = [count(x[k] < x[i]) for i in range(n)]
+p00_rank3 = [max(k for k in range(n) if rank[k] == 3) for i in range(n)]
+return p00_rank3[n - 1]
 ```
 
-Attention here is close to uniform. Every token whose rank is not 1 writes a vote *against its own
-position*, so the answer is the one position nobody voted against. Selection happens in OV, not in
-QK. Readouts across the grid span the range between the two: over the strong seeds, the weight on
-the chosen token has median 0.60 and quartiles 0.34 and 0.86.
+The answer is the token whose rank is n − 2. Layer 0's head spreads its attention over several
+keys in every input and writes their ranks and positions together, so its output already holds
+where each rank sits; `p00_rank3` is a *lookup* in it, the position of the key ranked 3. A head
+whose values carry two things together lets what reads it find one by the other. Layer 1's head is
+a pointer (0.98 of its attention on one key in every input), and what it writes is explained by
+those lookups and the rank (R² 0.83). A variable's name says where it first becomes available
+(`p00`: layer 0, head 0), not where the network uses it; the report says how much of each
+sublayer's output its variables explain.
 
-### A second algorithm: find the largest, take the largest of the rest
+Of the 86 strong `2nd_argmax` twins, 46 come back as exactly this program, `rank[k] == n - 2`, and
+28 of the 47 strong `argmedian` twins as `rank[k] == (n - 1) / 2`. Most of the others are short
+programs at n = 2 and 3, or twins with MLPs whose classes come back as tables.
 
-`2nd_argmax`, n = 8, d = 10, seed 0 (99.2%):
+### The pointer hides in a bag
+
+`2nd_argmax`, n = 8, d = 10, seed 4 (99.3%) prints the same program, `rank[k] == 6`, but its
+readout head is uniform: the top level holds every key in every input. Nothing in its attention
+points; what it writes is the average of every key's (rank, position), and the readout finds the
+position of rank 6 in that bag (the head's output is explained 0.85 by the rank and three
+lookups). Selection happens in OV, not in QK. The report's line for each head says which kind it
+is: `one key in 1.00 of rows` for a pointer, `0.00` for a bag.
+
+### Same program, a different algorithm
+
+`2nd_argmax`, n = 8, d = 10, seed 0 (99.2%) also prints `rank[k] == 6`, at 99.35%. Read by hand
+(and by the decompiler this one replaced), this seed computes something else first: in layer 0, every token puts about half its attention on
+the largest value whatever its own rank, and its OV units carry where the maximum is; the readout
+then votes against the maximum's position. The decompiler's report shows the difference only in
+layer 0's line (attention on one key in 38% of inputs, where the counting seeds' layer 0 spreads
+over several in every input), not in the program: it has the rank for free, and a lookup by rank
+answers as well as the network does. For a near-perfect network, behavior cannot separate two algorithms that compute
+the same thing; what layer 0 carries can, and that test is not yet in the decompiler.
+
+### The median, as a value
+
+`median`, n = 5, d = 10, seed 1 (RMSE 0.0053), agreement 0.991 (1 − RMSE / sd):
 
 ```python
-def second_argmax_n8(x):
-    n = len(x)
-
-    # layer 0 · attention (every token puts 0.46 of its weight on the largest value, 3.7× uniform, whatever its own rank, entropy 0.51 of max)
-    # layer 0 passes on top_at: sufficiency 0.215 (position and value alone 0.188; with x_plus2 too, 0.296)
-    # at the other tokens alone 0.980 (floor 0.086); at the readout token alone 0.218 (floor 0.227): the readout token's own state carries more than top_at
-    # units that carry it (R² from position and value → with top_at; all of layer 0's units 0.12→0.81): OV 0 0.08→0.94, OV 5 0.05→0.83, OV 8 0.04→0.81, OV 1 0.11→0.84, OV 3 0.11→0.82
-    top_at = [0] * n
-    for i in range(n):
-        top_at[i] = max(range(n), key=lambda k: x[k])
-
-    # layer 1 · readout attention: 0.14 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 14% of attention's margin)
-    # the answer's logit margin, 25.5: +21.7 from layer 1's attention, +3.8 from the readout token's own residual
-    return max(range(n), key=lambda j: (top_at[j] != j, x[j]))
+rank = [count(x[k] < x[i]) for i in range(n)]
+p10 = [max(k for k in range(n) if rank[k] == 2) for i in range(n)]
+g10_x = [x[p10[i]] for i in range(n)]
+return g10_x[n - 1]
 ```
 
-Here layer 0 does not count. Every token, whatever its own rank, puts about half its attention on
-the largest value. What the other tokens pass on is exactly where the maximum sits: replacing
-their layer-0 writes by the average over inputs with the same position, value and `top_at` keeps
-98.0% of the answers (8.6% with position and value alone), and their OV units are almost entirely
-that position (R² from 0.08 to 0.94 once `top_at` is known). The readout token is different: its
-own layer-0 state carries more. Conditioned on `top_at` alone, 21.8% of answers survive; told also
-where the second largest sits, 95.5%. That second variable is the answer itself, so this says only
-that the readout token already holds the answer softly, from layer 0. In layer 1 the other tokens
-vote against the maximum's position (attention adds 21.7 to the answer's logit margin), and the
-readout token's own residual adds 3.8. A second read by Gemini found the split between the readout
-token and the rest.
-
-Five seeds in the grid broadcast the maximum by one measure (weight on it from the lower half of
-ranks at 2.6× uniform or more; every other seed is at 2.1× or less). The two strong ones, n8 d10 s0
-and n10 d10 s1, decompile to this program. In the three weaker ones (n8 d5 s0, n10 d4 s3, and an
-n10 d2 seed below 30% accurate) a counting program matches the answers better. In n8 d5 s0 the
-value tokens still carry `top_at` (0.80, against 0.31 for the count), so there the label
-"approximate" covers the variable as well as the answers.
-
-For a near-perfect network, behavior alone cannot tell these two algorithms apart: the counting
-program and this one both compute 2nd_argmax and agree with this network equally often. What
-decides is what layer 0 carries. Ranked by what the other tokens pass on, `top_at` (0.980) is far
-ahead of the count (0.13), and it explains the layer-0 units (0.12 → 0.81 of their activity) where
-the count doesn't (0.12 → 0.14).
-
-At n = 3, 9 of the 25 seeds decompile to the mirror image: layer 0 finds the *minimum*, and the
-readout takes the smallest of the rest, which at n = 3 is the second largest. In three of them,
-all near-perfect, the value tokens carry exactly where the minimum is. In `2nd_argmax` n = 3,
-d = 4, seed 0 (99.9%), layer 0 attends almost hard (entropy 0.02 of max), and its value tokens carry
-exactly where the minimum is (sufficiency 1.000; the count of larger values, 0.964):
+Layer 1's head points at the middle token and gathers its value. At n = 10 (seed 2, RMSE 0.013) the
+readout head is a uniform bag again, and a linear fit over what it can look up comes back as the
+textbook median, agreement 0.964:
 
 ```python
-    bottom_at = [0] * n
-    for i in range(n):
-        bottom_at[i] = min(range(n), key=lambda k: x[k])
-
-    return max(range(n), key=lambda j: (bottom_at[j] != j, -x[j]))
+return 0.5 * g00_x_rank5[n - 1] + 0.5 * g00_x_rank4[n - 1]   # the values ranked 4 and 5
 ```
 
-### The median: the two middle tokens, read softly
+The coefficients are rounded to the coarsest grid (halves, quarters, ...) that costs no fit, so the
+0.5s are what the network does, not a choice.
 
-`median`, n = 10, d = 10, seed 2 (RMSE 0.013):
+### longest_cycle: exact, not yet legible
 
-```python
-    # layer 0 passes on only min(above, 6): sufficiency 0.802 (position and value alone 0.632; with avg too, 0.846)
-    above = [0] * n
-    for i in range(n):
-        for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
-
-    # layer 1 · readout attention: 0.29 of its weight on these tokens
-    picked = [x[j] for j in range(n) if above[j] == 4 or above[j] == 5]
-    return sum(picked) / len(picked) if picked else 0.0
-```
-
-The program is the textbook median, and it differs from the network by an RMSE of 0.013, but the
-readout puts only 0.29 of its attention on the two middle tokens: the network averages over a
-spread of ranks whose errors cancel. Layer 0's sufficiency for the rank is 0.80 here, because the
-soft spread needs more than the rank.
-
-### longest_cycle: follow one pointer, then count kinds of node
-
-`longest_cycle`, n = 4, d = 5, seed 0 (100%), decompiled over all 256 inputs:
-
-```python
-def longest_cycle_n4(x):
-    n = len(x)
-
-    # layer 0 · attention: 0.61 of each node's weight on its successor x[i], 0.34 on its predecessors
-    # layer 0 passes on x2: sufficiency 0.980 (position and node alone 0.656)
-    x2 = [x[x[i]] for i in range(n)]
-
-    indeg = [0] * n
-    for i in range(n):
-        for k in range(n):
-            if x[k] == i:
-                indeg[i] += 1
-
-    cycle2 = [x2[i] == i and x[i] != i for i in range(n)]
-
-    far = [x2[i] != i and x2[i] != x[i] for i in range(n)]
-
-    leaf = [indeg[i] == 0 for i in range(n)]
-
-    # layer 1 · readout: a bag over the nodes (attention entropy 0.42 of 1.39); the answer, the longest cycle's length minus 1, read from how many nodes of each kind there are
-    # a lookup on these counts matches the network on 1.000 of inputs, this tree on 1.000
-    n_cycle2 = sum(cycle2)
-    n_far = sum(far)
-    n_leaf = sum(leaf)
-    if n_cycle2 >= 2:
-        return 1
-    else:
-        if n_far >= 3:
-            if n_leaf >= 1:
-                return 2
-            else:
-                if n_far >= 4:
-                    return 3
-                else:
-                    return 2
-        else:
-            return 0
-```
-
-Layer 0 follows one pointer: each node attends to its successor and reads where *it* points, so it
-knows `x[x[i]]` (sufficiency 0.980 here, 0.997 at n = 5; at n = 6 the in-degree adds to it, 0.867
-→ 0.940). The readout takes a bag over nodes, and how many nodes there are of each kind (on a
-2-cycle, two steps from anywhere new, with nothing pointing in) decides the answer exactly. The
-in-degree is computed for `leaf`, though layer 0 doesn't need to pass it on. At n = 5 the same
-reading reaches 98% of a perfect network's answers with 16 splits, using kinds relative to the
-readout node (a node whose two-step walk meets the readout node's); at n = 6, 91% with two kinds.
-Past n = 4 the network uses more than counts of local kinds; which nodes they are, plausibly.
+`longest_cycle`, n = 4, d = 5, seed 0 (100%), decompiled over all 256 inputs, agrees on every one,
+but through tables. Layer 0's head puts the successor `x[i]` and the token's predecessors on one
+level (0.61 and 0.34 of its attention), so it is read as a selection rather than as the pointer
+`x[x[i]]`, and what the readout combines (how many nodes there are of each kind) is spread over
+counts and means the search cannot name. Over the grid, `longest_cycle` programs agree with the
+networks closely (median 0.998 on strong seeds) and none is free of tables.
 
 ### A weak twin's heuristic
 
-`2nd_argmax`, n = 4, d = 2, seed 1 (49% accurate), program agreement 0.91:
+`2nd_argmax`, n = 4, d = 2, seed 1 (49% accurate), program agreement 91%:
 
 ```python
-    # layer 0 passes on only min(above, 2): sufficiency 0.904 (position and value alone 0.544; with top_other too, 0.916)
-    ...
-    # layer 1 · readout attention: 0.29 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 20% of attention's margin)
-    return max(range(n), key=lambda j: {0: -4.5, 1: 3.8, 2: 1.6, 3: -0.95}[j] + {(0, 0): 0.75, (0, 1): -2.4, (0, 2): -0.011, (1, 0): -0.25, (1, 1): 7.5, (1, 2): 0.051, (2, 0): -0.27, (2, 1): -2.7, (2, 2): -0.024}[(min(above[j], 2), min(above[n - 1], 2))])
+rank = [count(x[k] < x[i]) for i in range(n)]
+return 3 if rank[n - 1] == 2 else 1
 ```
 
-Two dimensions are enough to count, but not to point: the readout scores each token by its
-position and by its own coarse rank against the readout token's, and the scores (fit to the
-network's answers) show a strong preference for positions 1 and 2. Weak twins' programs are of
-this kind: right variables, fitted preferences.
+Two dimensions are enough to count but not to point: the network answers position 1 unless the
+readout token is itself the second largest. The program captures that heuristic, and agrees with
+the network far more often than the network is right.
 
-## How far the grid decompiles
+## How far it decompiles
 
-Each program gets a label. **Exact**: it matches the network on at least 97% of held-out inputs
-(for median, 1 − RMSE/sd ≥ 0.97) and its layer-0 variable is sufficient at 0.97 or more.
-**Behavioral**: it matches, but the sufficiency test can't confirm the variable. **Approximate**:
-it matches less.
+Every program is run against its model on the inputs it was read from: **exact** at 99.99%
+agreement (for `median`, 1 − RMSE / sd), **behavioral** at 99%, **approximate** below. Strong seeds
+are those at least 90% accurate (RMSE 0.05 or less for `median`).
 
-| task | seeds | exact | behavioral | approximate | strong seeds (≥ 90% accurate) |
+| task | seeds | exact / behavioral / approximate | median agreement, strong seeds | weak seeds | no tables |
 |---|---|---|---|---|---|
-| 2nd_argmax | 140 | 59 | 13 | 68 | 86: 59 / 13 / 14 |
-| argmedian | 80 | 22 | 6 | 52 | 47: 22 / 6 / 19 |
-| median | 75 | 5 | 34 | 36 | (RMSE-scored) |
-| longest_cycle | 100 | 10 | 31 | 59 | 55: 10 / 31 / 14 |
+| 2nd_argmax | 140 | 10 / 60 / 70 | 0.9987 (86) | 0.817 (54) | 86 |
+| argmedian | 80 | 0 / 28 / 52 | 0.9906 (47) | 0.764 (33) | 45 |
+| median | 75 | 0 / 23 / 52 | 0.9892 (51) | 0.781 (24) | 67 |
+| longest_cycle | 100 | 27 / 29 / 44 | 0.9984 (55) | 0.980 (45) | 0 |
 
 Readings of the table:
 
-- In every strong continuous seed labeled approximate, the program *is* the task (it agrees with
-  the task on 100% of inputs) and it agrees with the network exactly as often as the network is
-  right. The disagreements are the network's errors, and most land one rank off
-  (`near_miss` in each report: 53–100% of them, median 98%, over those 33 seeds). Replacing `>` with a sigmoid of
-  any temperature does not reproduce them (0.949 → 0.951 at best), so they are not plain
-  comparison noise.
-- Median's metric is harsh: the answer's own spread is about 0.37 at n = 10, so a program within
-  RMSE 0.013 of the network scores 0.96.
-- Weak seeds (below 90%) get programs that agree with them on a median of 67% (2nd_argmax), 60%
-  (argmedian) and 88% (longest_cycle) of inputs, well above their accuracy: the programs capture
-  their heuristics, partly.
-- Six `longest_cycle` seeds were exact only because of a leak in the sufficiency test (below,
-  step 1); with it fixed they are behavioral.
-- At n = 3, 2nd_argmax and argmedian are the same task and their runs are identical, so those rows
-  appear in both.
+- A strong twin of a continuous task is labeled approximate when its program is the task itself
+  and the network is, say, 98% accurate: the program then agrees with it on 98%, and the
+  disagreements are the network's errors. `argmedian` and `median` have no exact programs for this
+  reason.
+- Weak seeds get programs that agree with them far more often than they are right: the programs
+  capture their heuristics.
+- This decompiler replaced one built for the AlgZoo tasks (a search over counts, extremes and
+  pointer walks, scored by how much of layer 0's write a variable could stand in for). On the same
+  seeds it agrees with the networks more often on `2nd_argmax` (median 0.990 against 0.971),
+  `argmedian` (0.964 against 0.942) and `longest_cycle` (0.993 against 0.939), and as often on
+  `median` (0.975 against 0.974). It reads a few small strong seeds worse: four `2nd_argmax`
+  n = 3, d = 2 seeds (0.76 to 0.82 against 0.91 to 0.97; at n = 3 they are also the `argmedian`
+  seeds), where the old one found the minimum and took the smallest of the rest (in one, the
+  maximum and the largest of the rest), and two `median` n = 3 seeds whose layer 0 is a soft kernel
+  over values (0.49 and 0.53 against 0.97). It also loses that decompiler's two legible readings:
+  the suppress-max algorithm above, and `longest_cycle` as `x[x[i]]` with a decision tree over
+  counts of node kinds.
+
+## Beyond AlgZoo
+
+### A compiled program comes back in other words
+
+The test suite's Dyck program:
+
+```python
+op = [count(x[k] == 0 and k <= i) for i in range(n)]
+depth = [2 * op[i] - i - 1 for i in range(n)]
+neg = [count(depth[k] < 0 and k <= i) for i in range(n)]
+out = [0 if neg[i] > 0 else (2 if depth[i] == 0 else 1) for i in range(n)]
+```
+
+compiles into a two-layer model with d = 10 and 1,780 parameters. The rest of the program reads
+`depth` only through its sign, so the compiler holds it as three classes. What the decompiler reads
+off the weights, exact on all 64 inputs:
+
+```python
+c00_x0 = [count(x[k] == 0 and k <= i) for i in range(n)]
+m0 = [{...}.get((c00_x0[i], i), 0) for i in range(n)]       # a 27-row table
+c10_m00 = [count(m0[k] == 0 and k <= i) for i in range(n)]
+m1 = [2 if c10_m00[i] == m0[i] - 2 else (c10_m00[i] > 0) for i in range(n)]
+out = [2 if m1[i] == 0 else m1[i] - 1 for i in range(n)]
+```
+
+The first count is `op`. The table `m0` is the sign of the depth: class 0 holds every (openers,
+position) pair whose depth `2 * c00_x0 - i - 1` is below zero, class 1 those at zero and class 2
+those above. The second count is `neg`, read as a count of class 0. The last two lines are the
+decision written as arithmetic: `m1` is 2 when the depth is positive and no token so far went
+negative, otherwise whether one did, and `out` maps 2 to 1 (open), 1 to 0 (broken) and 0 to 2
+(balanced).
+
+### A random program, shorter than it was written
+
+`fuzz.py`'s program 45 has six statements, three of which feed nothing:
+
+```python
+n1 = [count(x[k] == x[i]) for i in range(n)]
+n2 = [count(x[k] == n1[i]) for i in range(n)]
+...                                  # r3, g4, r5: unused
+out6 = [n2[i] % 3 for i in range(n)]
+```
+
+The decompiler reads it as:
+
+```python
+c00_x_eq_x = [count(x[k] == x[i]) for i in range(n)]
+m1 = [0 if x[i] + c00_x_eq_x[i] == 1 else (4 if c00_x_eq_x[i] >= 4 else c00_x_eq_x[i]) for i in range(n)]
+out = [2 if m1[i] == 0 else (m1[i] == 1) for i in range(n)]
+```
+
+The tokens are brackets (0 or 1) and `n1` is at least 1, so `n2` counts ones, and only when the
+token is the only one of its kind; with six tokens, a lone 0 leaves five ones (5 % 3 = 2) and a
+lone 1 leaves one. The decompile finds the same two cases: `x[i] + c == 1` is a lone 0 (answer 2),
+and otherwise `c == 1` is a lone 1 (answer 1).
+
+### Trained models
+
+`reverse` (one layer), `hist` (two layers) and `argsort` come back as the programs one would write:
+
+```python
+p00 = [max(k for k in range(n) if k == n - 1 - i) for i in range(n)]   # reverse: a pointer, a gather
+g00_x = [x[p00[i]] for i in range(n)]
+
+c00_x_eq_x = [count(x[k] == x[i]) for i in range(n)]                # hist: a matched count
+out = [c00_x_eq_x[i] for i in range(n)]
+
+p11 = [max(k for k in range(n) if rank[k] == i) for i in range(n)]  # argsort: rank, then a pointer
+out = [p11[i] for i in range(n)]
+```
+
+Trained `mode` decompiles exactly, but through tables, and the tables have a meaning that the
+search does not yet find. Layer 0's head is uniform and writes the mean of `x` and the counts of
+1s, 2s and 3s, so after one head every token holds the whole histogram (the count of 0s is what
+is left of six). Layer 1 then reads the mode off it, and that comes back as tables of a few
+thousand rows: exact, but the mode of a histogram is not a function the search has a word for.
+
+Where trained models decompile only behaviorally, the heads are soft. Trained `count_prev`'s layer
+0 has a nearly uniform head (0.11 to 0.23 of the attention on every key) beside a soft causal one:
+at query 3 it puts 0.27, 0.30 and 0.31 on the earlier keys, 0.10 on itself and at most 0.01
+beyond. Cutting heads like these into levels gives irregular tables, and the counts read through
+them drift (99.95% agreement, nine tables).
+
+### How well it decompiles
+
+Every model below was decompiled with the same settings, eight at a time in guarded workers (the
+largest used 5.1 GB):
+
+| models | decompiled | exact | behavioral | approximate | no tables left | median time |
+|---|---|---|---|---|---|---|
+| the test suite's programs, compiled | 8 | 7 | 1 | 0 | 5 | 0.4 s |
+| random programs (`fuzz.py`, seeds 0–199), compiled | 200 | 187 | 8 | 5 | 166 | 0.3 s |
+| trained sequence models (8 tasks × 2 seeds) | 16 | 7 | 8 | 1 | 6 | 6 s |
+
+The behavioral compiled program is `argsort`, whose compiled model itself matches its program on
+99.96% (near-ties of continuous values); the decompile is the program. Among random programs, three
+of the five approximate ones do arithmetic on continuous values that no linear combination of
+gathered values expresses: 15 multiplies them by positions, 85 returns `x > x ** 2`, and 138 keeps
+the minimum of the earlier values and takes an argmin over it, read off an MLP whose continuous
+output the decompiler's classes, merged within 2%, blur. Of the two discrete ones, 181 (98.98%)
+counts through a uniform head over a class variable with more than eight values, and the decompiler
+writes per-value counts only up to eight; in 33 (94.98%) the greedy choice of a head's variables
+misses: the head needs the query's position and the token before it, and the search picks other
+variables first.
+
+Trained models, by task (agreement of the program with the network, and tables left):
+
+| task | seed 0 | seed 1 |
+|---|---|---|
+| hist | 100% exact, 0 | 100% exact, 0 |
+| reverse | 100% exact, 0 | 100% exact, 0 |
+| mode | 100% exact, 4 | 100% exact, 2 |
+| dyck | 100% exact, 7 | 99.48%, 5 |
+| sort | 99.98%, 8 | 99.98%, 6 |
+| count_prev | 99.95%, 9 | 99.95%, 13 |
+| argsort | 99.96%, 0 | 99.96%, 0 |
+| induction | 98.56%, 15 | 99.97%, 15 |
 
 ## How the decompiler works
 
-`tga_algzoo/decompile.py`, `decompile(model, cfg)`:
+`tga_algzoo/decompile.py`, `decompile(model, task, n)`. The decompiler reads the model once, in
+chunks, on every input when a discrete task has at most 65,536 and on 32,768 samples otherwise. It
+keeps each head's attention logits on every input, and its queries, keys, values and outputs, and
+each MLP's output, on fit subsets. It then keeps a pool of per-token variables, starting with the
+token (`x`, or `rank` for continuous inputs) and its position, and walks the sublayers in order:
 
-1. **What layer 0 passes on.** A library of per-token variables one select-and-aggregate away from
-   the input (counts of larger values, with or without a position condition; max, min, mean,
-   argmax and argmin; values at fixed offsets; pointers read off layer 0's attention when it is
-   positional), each with coarser views (`above == 3`, `min(above, 2)`). Each is scored by
-   **sufficiency**: at every token but the last, layer 0's whole write (attention and MLP) is
-   replaced by its mean over the *other* tokens with the same position, 64-bin value and variable,
-   and the share of the network's answers that survive is the score. These are the tokens the
-   readout attends to; the readout token's own state is checked separately, since it can carry
-   more (the suppress-max seed above). The chosen variable is then also tested at every token,
-   which is what the labels use, and at the readout token alone. Leaving each token out of its own
-   mean matters: with in-sample means, a token alone in its cell gets its own write back, and at
-   `longest_cycle` n = 3 a random label with 12 values scored 0.926, above `x2` and the in-degree
-   together at 0.889. Left out, the label scores 0.481 against a floor of 0.407. Mean replacement,
-   not resampling: within a rank, the remaining variation carries soft gap information that misleads
-   when transplanted between inputs.
-2. **The return.** For each discrete variable, the cheap returns (the token of the winning type;
-   that type broken by value; the mean value over one to three types) are judged against the
-   network's answers on held-out inputs. For the six most sufficient variables, scoring rules are
-   also fit as a conditional logit over the network's answers (families: value, value², position,
-   the variable's type table, pairs with the readout token's type) and pruned family by family
-   while agreement stays within 0.005.
-3. **The choice.** Among programs within 0.005 of the best agreement: those whose variable is
-   within 0.01 of the most sufficient one (layer 1 needs no more than it); of those, the ones
-   whose variable best explains layer 0's units, within 0.02 (layer 0 computes it); then the
-   cheapest; then the coarsest view of the variable, which makes the sharpest claim about what
-   layer 1 needs (`min(above, 2)`: the largest, the second, or the rest). The **unit fit** is the share of all of layer 0's OV and MLP unit activity, weighted
-   by variance, that position, value and the variable explain, with leave-one-out cell means. It
-   relies on TGA's privileged basis: each unit is a coordinate worth explaining on its own.
-   Sufficiency alone can't separate variables that all give layer 1 what it needs. A model
-   compiled from the suppress-max program writes where the maximum is on its OV units, but its
-   lexicographic readout works just as well when told only which token is second, and the cheaper
-   counting program won until the unit fit was added (`top_at` explains its layer-0 units at 1.00,
-   `above == 1` far less).
-4. **The notes.** For each layer-0 OV and MLP unit, the R² of its activation from position and
-   value, and then with the variable (the units that carry it); layer 0's attention (entropy, and
-   whether it broadcasts an extreme); the readout's weight on the chosen token, and each key token's
-   vote through W_o, the final norm and the unembedding, which splits attention's margin between
-   the chosen token's own vote and everyone else's; and the answer's whole logit margin, split
-   into layer 1's attention, layer 1's MLP and the readout token's own residual (at the final
-   norm's actual scale, the three parts add up exactly).
+- **A head** is fit as a table of its logits over a few query-side and key-side variables, plus a
+  per-query offset that softmax ignores. The variables are chosen greedily by how much logit
+  variance their joint value explains, trying pairs when no single variable helps (`x[k] == x[i]`
+  needs both sides at once). The final table is fit on every input. Within each query value,
+  logits less than 2 apart share a level, and the keys at the top level are the ones attended.
+  - When the top level is a function of the (query, key) values, the decompiler searches for a
+    predicate: atoms such as `a == b`, `a < b`, `a == b + c`, `a == n - 1 - b` and comparisons
+    with constants, joined by `and` and `or` up to depth two. The atoms read the head's variables
+    and any pool variable that is a function of one side's (a derived leaf). Otherwise the head
+    takes the keys that maximize a score: a single variable, a lexicographic pair such as
+    `a * M + b`, or a table.
+  - The values are fit as functions of key-side variables. A head whose top level holds one key is
+    a pointer: an argmax `Reduce`, then `Gather`s of what the values carry. A wider one gives its
+    width, counts of keys whose value equals or is below a query-side variable, the mean of what
+    the values carry, counts of each value, and lookups: for a value r of one carried variable held
+    by a single selected key, a pointer to that key and gathers of what else it carries. Lookups
+    stay only where they explain what the head writes, by 0.1 or more of its variance.
+  - What the head writes (its output units) is then explained by at most four variables. When it
+    is, only those (and matched counts computable from them) stay in the pool; when it is not,
+    every candidate stays.
+- **An MLP**'s output is explained by a few variables; the distinct outputs are merged within 2%
+  of their spread and ordered along their main direction, and the order becomes a class variable.
+  An MLP that only re-encodes its inputs (one class per input combination) adds nothing. An MLP
+  that writes a proper subspace of the residual may overwrite what was there (compiled models
+  reuse slots), so what it leaves in that subspace is read too, and used when it is explained in
+  full where the write is not, or by fewer variables.
+- **Values.** Continuous inputs are also kept as values, in a separate pool that is never grouped
+  into classes (a variable with a distinct value per token would explain anything). A head whose
+  values carry one gathers it through its pointer, averages it over its selection, or looks it up.
+- **The readout**'s logits are explained by a few variables, and each value combination gives its
+  answer. For a position or class answer over every input of a discrete task, the variables are
+  then chosen again by how often they give the network's answer (every pair and triple of the
+  pool), since a fit to the logits can miss a small margin that decides the answer. When one variable answers as faithfully (within 0.001, or half the
+  remaining disagreement if less), the one with the fewest values is used alone. A continuous
+  answer can instead be a linear combination of up to four values and a constant.
+- **Liveness.** In the last layer of a model read out at its last token, only that token reaches
+  the answer, so heads and MLPs there are fit at that token alone.
 
-For `longest_cycle`, every one of the n^n inputs is used. Layer 0's candidates are `x[x[i]]` and
-the in-degree; the return is a decision tree (Gini splits, pruned while agreement stays within
-0.005 of the full lookup table) over counts of node kinds, chosen greedily.
+Every table is offered to a small search before it is printed: unary forms (`a + c`, `a % m`,
+`a // m`, `n - 1 - a`, comparisons), binary forms (`a + b`, `a - b`, `min`, `max`, comparisons),
+affine forms `c1 * a + c2 * b + c0`, and decision lists of up to three tests ending in one of those.
+A variable that takes values other than integers is read rounded to six places, as the search saw
+it, so a float mean of 2/3 tests equal to `0.666667`.
+A readout over a class variable that is defined by a table is also tried over that table's own
+inputs, so the classes drop out when the answer is simpler than they are. A table that remains is
+printed as `{...}.get(key, 0)`: a key it does not hold is a combination never seen where it
+matters, and reads 0, as in the batched runner. Unused statements are pruned, and the program is
+run against the model on the same inputs.
 
-What the tests can't see. Sufficiency tests the interface between the layers; layer 1 is checked
-only by behavior, so a return that matches the network's answers is not shown to be how layer 1
-computes them. A variable that is merely correlated with what layer 0 computes can pass too, if
-the correlation is tight enough for layer 1's purposes. And for a near-perfect network every
-correct program matches, so the choice between algorithms has to come from what layer 0 carries,
-not from agreement.
+### When it is level 4
 
-### The levels
+The decompiler makes no assumption about the task, but it does assume things about the model:
 
-1. **By hand.** The suppress-max seed was first read by hand in this work: layer-0 attention by
-   query rank and key rank, then each key token's vote at the readout.
-2. **Patterns.** The grid shows a handful: counting layer 0 with a pointer readout; counting with
-   an elimination readout; broadcast of the maximum with an elimination readout, and its mirror at
-   n = 3 (find the minimum, take the smallest of the rest); the readout token
-   answering from its own state when it is the answer (it attends to itself little, 0.12 in
-   argmedian n7); one pointer step plus a bag for `longest_cycle`; positional preferences in d = 2.
-3. **Automatic.** Every program in `data/summary/zoo_programs/` came out of `zoo decompile` with no
-   one looking at the model. That is the level this work reaches for the whole grid; the labels say
-   how much of each program to trust.
+- **Hard heads.** A head is read as the set of keys at its top logit level. Compiled models and
+  many trained ones have such heads; a soft head (trained `count_prev`, `longest_cycle`'s layer 0)
+  is cut into levels, and the program drifts from the model by however much the lower levels
+  carry, or comes back exact only through tables.
+- **Discrete values, order, or values passed along.** Continuous inputs enter as `rank` and as
+  values that heads can gather, average or look up, and a continuous answer can be a linear
+  combination of them. Programs that do other arithmetic on the values do not decompile: random
+  program 15 multiplies values by positions, and its program agrees on 81%.
+- **Small joint values.** Each table reads at most four variables, and expression searches skip
+  tables over 20,000 rows. A computation that needs more comes back as a large table, still exact
+  but not legible, which is why the report lists the tables left in each program.
+
+So the claim is conditional: for models with hard heads over discrete or ordered inputs, the
+program is exact, and how legible it is depends on whether each sublayer's function is in the
+search's vocabulary. Exact and legible are separate questions, and every program reports both.
 
 ## Compiling programs into TGA
 
-`tga_algzoo/compile.py` writes any program of the language into TGA weights with no training;
-[lift.md](lift.md) describes it in general, with random programs and tasks beyond AlgZoo. In
-short, TGA's nonlinearities can be tamed so that weights can be written by construction:
+TGA's nonlinearities can be tamed so that weights can be written by construction:
 
 - **A dominant constant.** Every position embedding carries C = 1e5 in one residual slot and
   every other slot stays small, so every RMSNorm is a fixed scale √d / C and every read is
   linear in the slots.
 - **SiLU in its two regimes.** A pre-activation of 20 or more is linear and one of exactly 0 is 0,
-  so q and k channels can be indicators. In the MLP, `SiLU(z + ½) − SiLU(z − ½)` is a step and
+  so q and k channels can be indicators. In the MLP, `SiLU(z + h) − SiLU(z − h)` is a step and
   `SiLU(G z) / G` a ramp, so comparisons and integer tests are sums of steps and ramps.
 - **Gains for hardness.** The query gain is free, so any head can be made as hard as needed.
 
 `hand_argmax(n)` is level 1: a one-layer argmax written matrix by matrix (147 nonzero weights at
 n = 10), exact on 65k inputs.
 
-The textbook programs for these tasks (65,536 inputs each):
+The compiler first runs the program on sample inputs to learn each sequence's values: a sequence
+with at most 64 integer values is *categorical* and can be held one-hot, any other is *numerical*
+and is held as one number. Each statement is then placed at the first sublayer whose residual holds
+its inputs. `compile.py`'s docstring lists the blocks; beyond the three ideas above they are
+SwiGLU's product for tables over categorical inputs, keys with a fixed norm so query gains set
+exact scores, and per-channel output gates that let a query keep only the channel at its own
+position.
 
-| program | compiled size | matches the program |
-|---|---|---|
-| 2nd_argmax n10: count larger, return `above == 1` | d 100, 2 layers, 10 heads, MLP 20 | 99.93% |
-| argmedian n7: `above == 3` | d 49, 2 layers, 7 heads, MLP 14 | 99.90% |
-| median n10: mean where `above in (4, 5)` | d 100, 2 layers, 10 heads, MLP 20 | RMSE 0.0072 |
-| 2nd_argmax n8: `top_at`, then the largest of the rest | d 17, 2 layers, 1 head, MLP 16 | 100% |
+A size pass (by Gemini) then shrinks the result without changing what it computes. Values that
+behave alike downstream share a class, so `depth` in the Dyck program is held as its sign. One-hots
+are built from cumulative steps (`K - 1` slots), and a two-valued sequence is one linear slot.
+Counts over a single key read a shared histogram through the attention's output gates, and counts
+over a positional window scale by the window's known width. A reduction detects an empty selection
+in the same head, by a key on the query itself that sits between the matching and the other keys.
+Identical MLP units and heads are merged, and a slot whose value is no longer read is reused,
+erased by one unit before its new value is written. A comparison of values on a grid (counts,
+classes) uses the gentlest step that still puts every grid value 20 off its ramp, and a wide
+gate: a steep one's two SiLU terms cancel at magnitudes near 30,000, where float32 resolves only
+1/512, and a flag that reads 1.002 instead of 1, weighted into a selection head, outweighs a
+continuous tie-break between close keys.
 
-Counting compiles to two layers, like the twins: one positional head per position gathers every
-value to every token, step units compare, a count adds the flags, and the readout's head selects
-the token whose count matches. The misses are near-ties: inputs whose values lie within about
-1e-4, below the steps' resolution. Decompiling a compiled model recovers its program: the
-counting model comes back as counting, the suppress-max model as `top_at`.
+What it covers, checked four ways:
 
-### The round trip
+- **The AlgZoo tasks as one would write them** (65,536 inputs each):
 
-`zoo round-trip` compiles every decompiled program and compares the compiled model with the
-network the program came from (65,536 fresh inputs each):
+  | program | compiled size | matches the program |
+  |---|---|---|
+  | 2nd_argmax n10: count larger, return `above == 1` | d 100, 2 layers, 10 heads, MLP 20 | 99.93% |
+  | argmedian n7: `above == 3` | d 49, 2 layers, 7 heads, MLP 14 | 99.90% |
+  | median n10: mean where `above in (4, 5)` | d 100, 2 layers, 10 heads, MLP 20 | RMSE 0.0072 |
+  | 2nd_argmax n8: where the maximum is, then the largest of the rest | d 17, 2 layers, 1 head, MLP 16 | 100% |
 
-| task | compiled | compiled model vs its program | compiled model vs the original network |
-|---|---|---|---|
-| 2nd_argmax | 140 of 140 | median 99.96%, worst 99.85% | within −0.007 and +0.005 of the program's agreement |
-| argmedian | 80 of 80 | median 99.93%, worst 99.67% | within −0.005 and +0.007 |
-| median | 75 of 75 | 1 − RMSE/sd median 0.989, worst 0.970 | within −0.009 and +0.002 |
-| longest_cycle | 100 of 100 | 100% | within −0.002 and +0.002 |
+  Counting compiles to two layers, like the twins. The misses are near-ties: inputs whose values
+  lie within about 1e-4, below the steps' resolution. Decompiling compiled textbook models gives
+  the same selections back in rank terms (`rank[k] == n - 2`, and for the median at n = 4 the mean
+  of `x` over ranks 1 and 2).
+- **The test suite's programs**, one per new task, written RASP-style. Each compiles and matches
+  its program on every input (`argsort`, on continuous values, on 99.96%):
 
-Every program compiles, fitted scoring rules, reductions over the other tokens and
-`longest_cycle`'s data-dependent pointer `x[x[i]]` with its decision tree included. For example,
-the suppress-max seed above (a trained model with d = 10, 2 layers) compiles back into a model with
-d = 17, one head and 16 MLP units that agrees with the trained network on 99.4% of inputs. The
-compiled `median` programs fall short of the others because a mean of the middle values is a
-continuous answer read through steps with a resolution near 1e-4: near-ties of the middle values
-cost accuracy.
+  | program | compiled size | parameters |
+  |---|---|---|
+  | hist: `count(x[k] == x[i])` | d 6, 1 layer, 1 head, MLP 15 | 576 |
+  | count_prev: `count(x[k] == x[i] and k < i)` | d 12, 2 layers, 1 head, MLP 15 | 2,796 |
+  | reverse: gather `x[n - 1 - i]` | d 18, 1 layer, 1 head, no MLP | 1,998 |
+  | sort: rank with ties broken by position, then the value of rank `i` | d 22, 3 layers, 1 head, MLP 13 | 10,450 |
+  | mode: histogram, score `8 h − x`, the largest | d 6, 2 layers, 1 head, MLP 41 | 1,962 |
+  | dyck: openers, depth, earlier negatives, a decision | d 10, 2 layers, 1 head, MLP 10 | 1,780 |
+  | induction: previous token, last earlier match, its successor | d 21, 3 layers, 1 head, MLP 13 | 9,597 |
+  | argsort: rank, then the position of rank `i` | d 40, 3 layers, 5 heads, MLP 10 | 28,440 |
+
+  Before the size pass these took 2,280 (reverse) to 217,396 (dyck) parameters; dyck needed five
+  layers.
+- **Random programs.** `fuzz.py` draws two to five statements over every task: counts with
+  compound predicates, reductions (max, min, mean, argmax, argmin) with tie-breaking keys,
+  gathers at computed positions, per-token maps with tables, comparisons, `min`/`max`, products
+  and conditionals, and a return the task's readout can hold. `fuzz` reads every sequence back off
+  the compiled model's residual stream at the time it is ready, so a failure names its statement.
+  Of the first 1,200, 1,194 compile and match their programs; five fail by near-ties of
+  continuous values. Over the first 300, compiled sizes have median d 15, 2 layers, MLP 6.5 and
+  3,164 parameters (31,365 before the size pass); the widest has d 90, and the largest 303,548
+  parameters (7.6M before). Compiling takes 0.04 s at the median and under a second for any of them.
+- **The round trip.** `zoo round-trip` compiles every decompiled twin program and compares the
+  compiled model with the network the program came from (65,536 fresh inputs each):
+
+  | task | compiled | matches its program (median, lowest) | matches the network (median) | parameters (median) |
+  |---|---|---|---|---|
+  | 2nd_argmax | 116 of 140 | 99.95%, 99.73% | 99.34% | 14,980 |
+  | argmedian | 63 of 80 | 99.91%, 99.79% | 95.14% | 29,204 |
+  | median | 69 of 75 | 0.980, 0.943 | 0.960 | 10,296 |
+  | longest_cycle | 39 of 100 | 100%, 100% | 98.51% | 629,000 |
+
+  (For `median`, 1 − RMSE / sd.) What compiles matches its program up to near-ties. The `median`
+  programs lose more to them than the others: a pointer to the token ranked 4 finds none when two
+  values lie within the steps' resolution (0.16% of inputs at n = 10), and gathers the wrong value,
+  where a mean over a selection would have been off by the small gap. Of the 108 programs not
+  compiled, 91 hold tables of more than 2,048 rows in all (the round trip's limit: each row costs
+  the compiled model units, and these come from weak seeds and `longest_cycle`, whose decompile is
+  itself a lookup), and 17 key a table by sequences the compiler holds only as numbers, such as an
+  MLP class with more than 64 values read on both the query and the key side. Every program
+  compiles in under five minutes, most in seconds.
+
+  Making the decompiled programs compile found three things in the compiler, each fixed in general:
+  a reduction whose value reads the query (`max` of a head's score table) is now built from one
+  count per value; values within 1e-5 of each other (float noise on one mean) count as one; and a
+  table over one number that takes a few hundred values reads it through steps at those values,
+  where a capped piecewise-linear fit had dropped some.
 
 ## Open threads
 
-- The near-miss errors of strong-but-imperfect twins: not isotropic comparison noise. Position- or
-  value-dependent?
-- `longest_cycle` past n = 4: which node identities the readout combines.
-- What the readout token computes in the broadcast seeds: its own layer-0 state holds both of the
-  top positions, softly.
-- Layer 1 is checked only by behavior. An interchange test (patch the readout's inputs from
-  another input with the same program state) would check the return the way sufficiency checks
-  the variable.
-- The compiler's resolution. Steps and argmax heads separate values about 1e-4 apart, and the
-  argmax head's two large opposite terms cancel in float32. Compiled models need d ≥ n² for the
-  gathers, and query gains up to about 1e6, which would overflow in fp16.
+- What layer 0 carries. Two algorithms that answer alike print alike (the suppress-max seed and
+  the counting seeds); a test of what a sublayer's write can be replaced by, given a variable,
+  would separate them where behavior cannot.
+- Soft heads. A weighted reading (the attention-weighted mean of what the values carry, rather
+  than the top level's) would bring trained `count_prev` and `induction` closer to exact, and
+  `longest_cycle`'s layer 0, whose successor and predecessors share a level, to the pointer
+  `x[x[i]]`.
+- Tables with a meaning. Trained `mode`'s tables are the mode of a histogram held as counts, and
+  `longest_cycle`'s readouts count kinds of node; naming them needs derived variables (the
+  histogram's largest count, a node's kind) that the search does not yet build.
+- Trained `sort` carries, at each position `i`, the count of the value `i` (a histogram spread
+  across positions). What layer 1 does with it comes back as tables over 50,000 rows.
+- Arithmetic on values beyond linear combinations (random program 15).
+- Greedy variable choice. A head that needs a particular set of four variables can be fit with a
+  worse set chosen first (random program 33); a small beam over the first two picks would catch it.
+- Tables over many-valued classes. An MLP class with more than 64 values is held as a number, so a
+  table keyed by two of them does not compile; holding it in a few one-hots of its digits would.
+- The compiler's resolution. Steps and argmax heads separate values about 1e-4 apart. Compiled
+  models need d ≥ n² for gathers of every value to every token, and query gains up to about 1e6,
+  which would overflow in fp16.

@@ -1,19 +1,37 @@
 def argmedian_n3(x):
     n = len(x)
 
-    # layer 0 · attention (near-hard selection, entropy 0.08 of max)
-    # layer 0 passes on above: sufficiency 0.994 (position and value alone 0.624)
-    # at the other tokens alone 0.937 (floor 0.856); at the readout token alone 0.951 (floor 0.649)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.42→0.67): MLP 0 0.42→0.81, OV 4 0.12→0.35, OV 0 0.48→0.70, OV 1 0.12→0.34, MLP 4 0.55→0.74
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.33 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 13% of attention's margin)
-    # the answer's logit margin, 16.0: +4.0 from layer 1's attention, +6.3 from its MLP, +5.7 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    _t00 = [0.0] * n
+    for i in range(n):
+        vals = [{(0, 0, 0, 0): 1, (0, 0, 1, 1): 2, (0, 0, 1, 2): 3, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 2, (0, 1, 0, 2): 3, (0, 1, 1, 0): 1, (0, 1, 2, 1): 0, (0, 1, 2, 2): 0, (0, 2, 0, 1): 1, (0, 2, 0, 2): 2, (0, 2, 1, 1): 1, (0, 2, 1, 2): 2, (0, 2, 2, 0): 0, (1, 0, 0, 1): 2, (1, 0, 1, 0): 1, (1, 0, 1, 2): 3, (1, 0, 2, 0): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 3, (1, 1, 1, 1): 2, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 0, (1, 2, 0, 2): 2, (1, 2, 1, 0): 0, (1, 2, 1, 2): 2, (1, 2, 2, 1): 1, (2, 0, 0, 2): 3, (2, 0, 1, 0): 1, (2, 0, 1, 1): 2, (2, 0, 2, 0): 0, (2, 0, 2, 1): 0, (2, 1, 0, 0): 1, (2, 1, 0, 1): 2, (2, 1, 1, 2): 3, (2, 1, 2, 0): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 0, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 1, (2, 2, 2, 2): 2}.get((rank[i], i, k, rank[k]), 0) for k in range(n)]
+        _t00[i] = max(vals) if vals else 0.0
+
+    p00 = [0] * n
+    for i in range(n):
+        p00[i] = max((k for k in range(n) if {(0, 0, 0, 0): 1, (0, 0, 1, 1): 2, (0, 0, 1, 2): 3, (0, 0, 2, 1): 0, (0, 0, 2, 2): 0, (0, 1, 0, 1): 2, (0, 1, 0, 2): 3, (0, 1, 1, 0): 1, (0, 1, 2, 1): 0, (0, 1, 2, 2): 0, (0, 2, 0, 1): 1, (0, 2, 0, 2): 2, (0, 2, 1, 1): 1, (0, 2, 1, 2): 2, (0, 2, 2, 0): 0, (1, 0, 0, 1): 2, (1, 0, 1, 0): 1, (1, 0, 1, 2): 3, (1, 0, 2, 0): 0, (1, 0, 2, 2): 0, (1, 1, 0, 0): 1, (1, 1, 0, 2): 3, (1, 1, 1, 1): 2, (1, 1, 2, 0): 0, (1, 1, 2, 2): 0, (1, 2, 0, 0): 0, (1, 2, 0, 2): 2, (1, 2, 1, 0): 0, (1, 2, 1, 2): 2, (1, 2, 2, 1): 1, (2, 0, 0, 2): 3, (2, 0, 1, 0): 1, (2, 0, 1, 1): 2, (2, 0, 2, 0): 0, (2, 0, 2, 1): 0, (2, 1, 0, 0): 1, (2, 1, 0, 1): 2, (2, 1, 1, 2): 3, (2, 1, 2, 0): 0, (2, 1, 2, 1): 0, (2, 2, 0, 0): 0, (2, 2, 0, 1): 1, (2, 2, 1, 0): 0, (2, 2, 1, 1): 1, (2, 2, 2, 2): 2}.get((rank[i], i, k, rank[k]), 0) == _t00[i]), key=lambda k: k, default=0)
+
+    m0 = [{(0, 0, 1, 2): 3, (0, 0, 2, 3): 1, (0, 1, 0, 2): 12, (0, 1, 0, 3): 7, (0, 1, 1, 3): 10, (0, 2, 0, 2): 5, (0, 2, 1, 2): 9, (1, 0, 0, 2): 13, (1, 0, 0, 3): 8, (1, 0, 1, 3): 11, (1, 1, 1, 2): 4, (1, 1, 2, 3): 2, (1, 2, 0, 2): 6, (1, 2, 1, 2): 10, (2, 2, 2, 2): 0}.get((p00[i], i, rank[i], _t00[i]), 0) for i in range(n)]
+
+    p10 = [0] * n
+    for i in range(n):
+        p10[i] = max((k for k in range(n) if p00[k] + k == 1), key=lambda k: k, default=0)
+
+    g10_m0 = [m0[p10[i]] for i in range(n)]
+
+    out = [0 if g10_m0[i] == 11 else (2 if g10_m0[i] < 10 else g10_m0[i] % 3) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n3: agreement with the model 0.9991 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], __pos[k], rank[k] (R2 0.5118) the top level holds 0.918 of the attention, one key in 1.00 of rows; values carry rank[k], k, x[k]; output = f(g00_rank, rank, __pos, p00) R2 0.2423
+#   layer 0 MLP: reads p00[i], i, rank[i], _t00[i] (R2 0.7688) 
+#   layer 1 head 0: reads rank[i], m0[k] (R2 0.7994) the top level holds 0.999 of the attention, one key in 1.00 of rows; values carry m0[k], k, x[k]; output = f(g10_m0) R2 0.4521
+#   layer 1 MLP: reads g10_m0[i] (R2 0.7930) 
+#   readout: reads g10_m0[i] (R2 0.9569) 

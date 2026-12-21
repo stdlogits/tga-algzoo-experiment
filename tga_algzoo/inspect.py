@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from .models import (
     AlgZooRNN,
@@ -23,7 +23,12 @@ from .models import (
     TGATransformer,
     count_parameters,
 )
-from .tasks import can_enumerate_discrete, enumerate_discrete, sample_batch, step_generator
+from .tasks import (
+    can_enumerate_discrete,
+    enumerate_discrete,
+    sample_batch,
+    step_generator,
+)
 
 
 def random_orthogonal(dim: int, generator: torch.Generator) -> torch.Tensor:
@@ -112,7 +117,7 @@ def qk_dot_concentration(
     """
     qf = q.detach().cpu().double()
     kf = k.detach().cpu().double()
-    b, t, h, d_h = qf.shape
+    b, _t, h, d_h = qf.shape
     h_kv = kf.shape[2]
     if h_kv != h:
         kf = kf.repeat_interleave(h // h_kv, dim=2)
@@ -387,8 +392,8 @@ def format_report(report: dict) -> str:
     else:
         arch_desc = f"rnn (h={cfg['d_model']})"
     lines = [
-        f"Model: {arch_desc} | params={report['n_params']} | "
-        f"task={cfg['task']} (seq={cfg['seq_len']})",
+        (f"Model: {arch_desc} | params={report['n_params']} | "
+         f"task={cfg['task']} (seq={cfg['seq_len']})"),
         f"Data: {report['data_source']} | {ev_str}",
         "",
     ]

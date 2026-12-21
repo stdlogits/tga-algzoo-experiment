@@ -1,18 +1,24 @@
 def second_argmax_n6(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.81 of max)
-    # layer 0 passes on only above == 1: sufficiency 0.995 (position and value alone 0.361)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.69→0.90): MLP 4 0.33→0.71, MLP 3 0.49→0.84, MLP 7 0.46→0.80, MLP 1 0.49→0.79, MLP 5 0.50→0.79
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.25 of its weight on the chosen token; the other tokens decide it: each votes against its own position (the chosen token's own vote is 12% of attention's margin)
-    # the answer's logit margin, 20.0: +13.7 from layer 1's attention, +3.6 from its MLP, +2.7 from the readout token's own residual
-    for j in range(n):
-        if above[j] == 1:
-            return j
-    return 0
+    p00_rank4 = [0] * n
+    for i in range(n):
+        p00_rank4[i] = max((k for k in range(n) if rank[k] == 4), key=lambda k: k, default=0)
+
+    out = [p00_rank4[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n6: agreement with the model 0.9962 (behavioral)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.6701) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.2092
+#   layer 0 MLP: reads rank[i], i, p00_rank1[i], p00_rank4[i] (R2 0.8683) 
+#   layer 1 head 0: reads m0[i], p00_rank3[i], __pos[k], m0[k] (R2 0.9515) the top level holds 0.995 of the attention, one key in 0.00 of rows; values carry k, m0[k], p00_rank0[k], p00_rank2[k]; output = f(p00_rank4, a10_m0, p00_rank2, p00_rank1) R2 0.8047
+#   layer 1 MLP: reads p00_rank4[i], a10_m0[i], m0[i], p00_rank0[i] (R2 0.8197) 
+#   readout: reads p00_rank4[i] (R2 0.9206) 

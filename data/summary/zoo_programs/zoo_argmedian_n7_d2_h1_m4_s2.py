@@ -1,16 +1,24 @@
 def argmedian_n7(x):
     n = len(x)
 
-    # layer 0 · attention (a soft kernel over values, entropy 0.98 of max)
-    # layer 0 passes on above: sufficiency 0.832 (position and value alone 0.544; with avg too, 0.843)
-    # at the other tokens alone 0.846 (floor 0.542); at the readout token alone 0.924 (floor 0.802)
-    # units that carry it (R² from position and value → with above; all of layer 0's units 0.72→0.90): OV 1 0.33→0.70, OV 0 0.34→0.70, MLP 3 0.39→0.72, MLP 2 0.70→0.90, MLP 1 0.74→0.92
-    above = [0] * n
+    rank = [0] * n
     for i in range(n):
         for k in range(n):
-            if x[k] > x[i]:
-                above[i] += 1
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.15 of its weight on the chosen token
-    # the answer's logit margin, 1.4: -0.4 from layer 1's attention, +1.4 from its MLP, +0.4 from the readout token's own residual
-    return max(range(n), key=lambda j: {0: 3.6, 1: -4.9, 2: 4.4, 3: -4.9, 4: 1.1, 5: -2.4, 6: 3.1}[j] + {0: -0.65, 1: -0.59, 2: 0.22, 3: 2, 4: 0.19, 5: -0.51, 6: -0.7}[above[j]] + {0: 0, 1: 0, 2: -0.37, 3: 0.17, 4: 0.58, 5: 0.15, 6: 0}[above[j]] * x[j])
+    p00_rank3 = [0] * n
+    for i in range(n):
+        p00_rank3[i] = max((k for k in range(n) if rank[k] == 3), key=lambda k: k, default=0)
+
+    out = [0 if p00_rank3[i] == 0 else (0 if p00_rank3[i] == 4 else (2 if p00_rank3[i] != 6 else 6)) for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# argmedian_n7: agreement with the model 0.8193 (approximate)
+#   layer 0 head 0: reads rank[i], __pos[i], rank[k], __pos[k] (R2 0.5361) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry rank[k], k, x[k]; output = f(rank, __pos) R2 0.0292
+#   layer 0 MLP: reads rank[i], i, p00_rank2[i], p00_rank0[i] (R2 0.9183) 
+#   layer 1 head 0: reads m0[i], p00_rank5[i], p00_rank1[i], m0[k] (R2 0.6594) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry m0[k], p00_rank1[k], p00_rank6[k], p00_rank5[k]; output = f(p00_rank3, m0, a10_m0, p00_rank1) R2 0.7207
+#   layer 1 MLP: reads m0[i], a10_m0[i], p00_rank3[i], p00_rank6[i] (R2 0.9166) 
+#   readout: reads p00_rank3[i] (R2 0.5147) 

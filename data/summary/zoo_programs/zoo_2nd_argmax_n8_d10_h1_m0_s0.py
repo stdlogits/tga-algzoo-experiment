@@ -1,14 +1,22 @@
 def second_argmax_n8(x):
     n = len(x)
 
-    # layer 0 · attention (every token puts 0.46 of its weight on the largest value, 3.7× uniform, whatever its own rank, entropy 0.51 of max)
-    # layer 0 passes on top_at: sufficiency 0.215 (position and value alone 0.188; with x_plus2 too, 0.296)
-    # at the other tokens alone 0.980 (floor 0.086); at the readout token alone 0.218 (floor 0.227): the readout token's own state carries more than top_at
-    # units that carry it (R² from position and value → with top_at; all of layer 0's units 0.12→0.81): OV 0 0.08→0.94, OV 5 0.05→0.83, OV 8 0.04→0.81, OV 1 0.11→0.84, OV 3 0.11→0.82
-    top_at = [0] * n
+    rank = [0] * n
     for i in range(n):
-        top_at[i] = max(range(n), key=lambda k: x[k])
+        for k in range(n):
+            if x[k] < x[i]:
+                rank[i] += 1
 
-    # layer 1 · readout attention: 0.14 of its weight on the chosen token; the other tokens decide it: they vote against other positions (the chosen token's own vote is 14% of attention's margin)
-    # the answer's logit margin, 25.5: +21.7 from layer 1's attention, +3.8 from the readout token's own residual
-    return max(range(n), key=lambda j: (top_at[j] != j, x[j]))
+    p10_rank6 = [0] * n
+    for i in range(n):
+        p10_rank6[i] = max((k for k in range(n) if rank[k] == 6), key=lambda k: k, default=0)
+
+    out = [p10_rank6[i] for i in range(n)]
+
+    j = n - 1
+    return out[j]
+
+# second_argmax_n8: agreement with the model 0.9935 (behavioral)
+#   layer 0 head 0: reads __pos[i], rank[i], rank[k], __pos[k] (R2 0.8581) the top level holds 0.982 of the attention, one key in 0.38 of rows; values carry k, rank[k]; output = f(a00_pos, __pos, c00_pos_lt_rank, c00_pos4) R2 0.7408
+#   layer 1 head 0: reads rank[i], a00_pos[k], __pos[k], rank[k] (R2 0.8947) the top level holds 1.000 of the attention, one key in 0.00 of rows; values carry k, a00_pos[k], rank[k], c00_pos5[k]; output = f(p10_rank6, a10_a00_pos, p10_rank0, p10_rank5) R2 0.8813
+#   readout: reads p10_rank6[i] (R2 0.7716) 
