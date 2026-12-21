@@ -26,29 +26,29 @@ left as letters, so this shows the format rather than a working program.
 
 ```
 tga    n 6 d 10 heads 1 10 mlp 4 vocab 4 out 7 readout all
-slots  one is[4] h[4] cnt
+slots  one is[4] freq[4] cnt
 
 embed
-  tok 0   30 * one + is0
-  tok 1   30 * one + is1
-  tok 2   30 * one + is2
-  tok 3   30 * one + is3
+  tok[0]   30 * one + is[0]
+  tok[1]   30 * one + is[1]
+  tok[2]   30 * one + is[2]
+  tok[3]   30 * one + is[3]
 
-L0 attn
-  h0                                  # no qk lines: every key weighs the same
-    ov0   is0, 3 * one, 57 * h0       # h0 ≈ count of 0s
-    ov1   is1, 3 * one, 57 * h1
-    ov2   is2, 3 * one, 57 * h2
-    ov3   is3, 3 * one, 57 * h3
+L[0] attn
+  h[0]                                      # no qk lines: every key weighs the same
+    ov[0]   is[0], 3 * one, 57 * freq[0]    # freq[0] ≈ count of 0s
+    ov[1]   is[1], 3 * one, 57 * freq[1]
+    ov[2]   is[2], 3 * one, 57 * freq[2]
+    ov[3]   is[3], 3 * one, 57 * freq[3]
 
-L0 mlp
-  mlp0   a * is0 - b * one, c * h0, cnt
-  mlp1   a * is1 - b * one, c * h1, cnt
-  mlp2   a * is2 - b * one, c * h2, cnt
-  mlp3   a * is3 - b * one, c * h3, cnt
+L[0] mlp
+  mlp[0]   a * is[0] - b * one, c * freq[0], cnt
+  mlp[1]   a * is[1] - b * one, c * freq[1], cnt
+  mlp[2]   a * is[2] - b * one, c * freq[2], cnt
+  mlp[3]   a * is[3] - b * one, c * freq[3], cnt
 
 readout
-  out3   6 * cnt - 0.3 * one          # 2c·cnt − c², largest at c = cnt
+  out[3]   6 * cnt - 0.3 * one              # 2c·cnt − c², largest at c = cnt
   ...
 ```
 
@@ -60,12 +60,12 @@ its MLP lines; their writes add.
 
 | line | operands | computes |
 |---|---|---|
-| `tok v`, `pos t` | a vector | written at tokens with value v, or at position t |
+| `tok[v]`, `pos[t]` | a vector | written at tokens with value v, or at position t |
 | `val` | a vector | written times the token's value (continuous input) |
-| `qkC` | q read, k read, γ | q = silu(q read), k = silu(k read); each side divided by its RMS over the head's D channels, q then times γ; logit = Σ_C q·k / √D |
-| `ovC` | v read, gate read, write | sigmoid(gate read) × Σ_s attention · (v read at s), along write |
-| `mlpU` | gate read, up read, write | silu(gate read) × up read, along write |
-| `outC` | a read | the logit of class C |
+| `qk[c]` | q read, k read, γ | q = silu(q read), k = silu(k read); each side divided by its RMS over the head's D channels, q then times γ; logit = Σ_c q·k / √D |
+| `ov[c]` | v read, gate read, write | sigmoid(gate read) × Σ_s attention · (v read at s), along write |
+| `mlp[u]` | gate read, up read, write | silu(gate read) × up read, along write |
+| `out[c]` | a read | the logit of class c |
 
 A vector is a sum of `coefficient * slot` terms (a bare slot has coefficient 1). Zero terms,
 lines and rows are left out. Numbers print as the shortest decimal that reads back as the same
@@ -73,9 +73,13 @@ float32, so a listing is exact; rounding for reading is the simplifier's job.
 
 The header gives `n`, `d`, `heads H D` (H heads of D channels), `mlp`, `vocab V` or `in float`,
 `out`, `readout last` or `readout all`, and `causal` when set. With `readout last` the last layer
-runs at the last position only. `slots` lists the frame in order; `is[4]` is the block `is0` to
-`is3`. `#` starts a comment. Unit names match `unit_graph.py`: `L0 h0 qk3` is `L0 QK 0.3`,
-`L0 h0 ov3` is `L0 OV 0.3`, `L0 mlp5` is `L0 MLP 5`.
+runs at the last position only.
+
+`slots` lists the frame in order. There `is[4]` declares a block of four slots, and in the body
+`is[0]` to `is[3]` name them. Anything indexed (layers, heads, units, rows, slots in a block)
+takes its index in square brackets. `#` starts a comment. Unit names match `unit_graph.py`:
+`L[0] h[0] qk[3]` is `L0 QK 0.3`, `L[0] h[0] ov[3]` is `L0 OV 0.3`, and `L[0] mlp[5]` is
+`L0 MLP 5`.
 
 ## Gauges and the frame
 
