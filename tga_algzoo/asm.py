@@ -1,9 +1,9 @@
 """L, a unit-by-unit assembly language for TGA (docs/L.md).
 
 The reader (s-expressions, shared with H), the listing (parsed and printed), the assembler
-(listing to model), the disassembler (model to listing, in a chosen frame), the interpreter (a
-listing run unit by unit, with mean ablation and read patching for `unit_graph.py`), and the
-writer frame (a block per writer, quartimax axes inside each).
+(listing to model), the disassembler (model to listing, in a chosen frame; `frames.py` finds
+frames) and the interpreter (a listing run unit by unit, with mean ablation and read patching for
+`unit_graph.py`).
 
 A listing is held as dense float32 arrays in slot coordinates; omitted forms are their defaults
 (zero vectors, and γ = 1). The assembler places slot j of the frame at model coordinate j, so
@@ -571,99 +571,3 @@ def reframe(lst: Listing, frame: Frame) -> Listing:
     return Listing(n=lst.n, readout=lst.readout, causal=lst.causal, heads=lst.heads, head_dim=lst.head_dim,
                    blocks=list(frame.blocks), vocab=lst.vocab, out=lst.out, embed=rot(lst.embed), pos=rot(lst.pos),
                    qk=rot(lst.qk), gamma=lst.gamma.copy(), ov=rot(lst.ov), mlp=rot(lst.mlp), reads=rot(lst.reads))
-
-
-def _vectors(lst: Listing) -> np.ndarray:
-    """Every read and write vector of a listing, as rows of length d (zero rows left out)."""
-    d = lst.d
-    V = np.concatenate([a.reshape(-1, d) for a in (lst.embed, lst.pos, lst.qk, lst.ov, lst.mlp, lst.reads)])
-    V = V.astype(np.float64)
-    return V[np.linalg.norm(V, axis=1) > 0]
-
-
-def _quartimax(V: np.ndarray, w: np.ndarray, iters: int = 1000) -> np.ndarray:
-    """The rotation R that concentrates the unit rows of V in few columns: R maximizes
-    Σ_i w_i Σ_j (V R)_ij⁴, by the orthomax SVD iteration from the identity."""
-    R, last = np.eye(V.shape[1]), 0.0
-    for _ in range(iters):
-        U, s, Wt = np.linalg.svd(V.T @ (w[:, None] * (V @ R) ** 3))
-        R = U @ Wt
-        if s.sum() - last <= 1e-12 * s.sum():
-            break
-        last = s.sum()
-    return R
-
-
-def _writer_groups(lst: Listing, run: Run) -> list[tuple[str, np.ndarray]]:
-    """What each writer adds to the residual, in the order the residual meets it, as samples
-    [N, d]: the constant (the embedding's mean), the token or value, position, then each layer's
-    attention and MLP writes, each centered."""
-    d = lst.d
-    emb = sum(run.writes[s] for s in ("token", "x", "pos") if s in run.writes).reshape(-1, d).numpy()
-    groups = [("one", emb.mean(0, keepdims=True))]
-    for s in ("token", "x", "pos"):
-        if s in run.writes:
-            w = run.writes[s][0] if s == "pos" else run.writes[s].reshape(-1, d)   # position: the same in every input
-            groups.append((s, (w - w.mean(0)).numpy()))
-    for layer in range(lst.n_layers):
-        for kind, name in (("OV", "attn"), ("MLP", "mlp")):
-            ws = [w for n, w in run.writes.items() if n.startswith(f"L{layer} {kind} ")]
-            if ws:
-                w = sum(ws).reshape(-1, d).numpy()
-                groups.append((f"L{layer} {name}", w - w.mean(0)))
-    return groups
-
-
-def writer_frame(lst: Listing, x: torch.Tensor, *, rel: float = 1e-3) -> tuple[Frame, list[str]]:
-    """A frame with a block per writer, in the order the residual meets them: the constant, the
-    token or value, position, then each layer's attention and MLP. A writer's block is the part of
-    its write the earlier blocks don't hold (directions carrying more than `rel` of its energy);
-    what no writer claims is a last block. Inside each block the axes concentrate every read and
-    write vector in few slots (quartimax, each vector weighted by its share in the block), ordered
-    by the writer's energy and signed so the residual's mean (or skew) along each is positive.
-
-    Energies come from running the listing on x, which makes them unit-scale invariant. Frame.Q is
-    in lst's slot coordinates (for `reframe`, or `disassemble` of the model lst came from in its
-    own coordinates); the names say which writer opened each block."""
-    d = lst.d
-    run = interpret(lst, x)
-    Z = torch.cat([(r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)).reshape(-1, d) for r in run.resid.values()]).numpy()
-    V = _vectors(lst)
-    V /= np.linalg.norm(V, axis=1, keepdims=True)
-    P = np.eye(d)                                   # projector onto what no block holds yet
-    cols, blocks, names = [], [], []
-
-    def add(B: np.ndarray, samples: np.ndarray, name: str) -> None:
-        nonlocal P
-        Vb = V @ B
-        share = (Vb**2).sum(1)
-        keep = share > 1e-6
-        if B.shape[1] > 1 and keep.any():
-            B = B @ _quartimax(Vb[keep] / np.sqrt(share[keep, None]), share[keep])
-        B = B[:, np.argsort(-((samples @ B) ** 2).mean(0), kind="stable")]
-        Y = Z @ B
-        m, sk = Y.mean(0), ((Y - Y.mean(0)) ** 3).mean(0)
-        sign = np.where(np.abs(m) > 1e-3, np.sign(m), np.sign(sk))
-        cols.append(B * np.where(sign == 0, 1.0, sign))
-        blocks.append(B.shape[1])
-        names.append(name)
-        P = P - B @ B.T
-
-    for name, g in _writer_groups(lst, run):
-        energy = float((g**2).sum(1).mean())
-        if sum(blocks) == d or energy == 0:
-            continue
-        lam, U = np.linalg.eigh((g @ P).T @ (g @ P) / len(g))
-        k = min(int((lam > rel * energy).sum()), d - sum(blocks))
-        if k:
-            add(U[:, np.argsort(-lam)[:k]], g, name)
-    if sum(blocks) < d:
-        lam, U = np.linalg.eigh(P)
-        add(U[:, lam > 0.5], Z, "rest")
-    return Frame(np.concatenate(cols, 1), blocks), names
-
-
-def block_comment(names: list[str]) -> str:
-    """A comment line naming the writer that opened each block, for the top of a listing."""
-    say = {"one": "the constant", "token": "token", "x": "value", "pos": "position", "rest": "no writer"}
-    return "; blocks by first writer: " + ", ".join(f"(d {b}) {say.get(n, n)}" for b, n in enumerate(names)) + "\n"

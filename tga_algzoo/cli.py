@@ -112,9 +112,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing (docs/L.md).")
     p_dis.add_argument("checkpoint", type=str)
-    p_dis.add_argument("--frame", choices=["model", "writers"], default="model",
-                       help="The model's own coordinates as one block, or a block per writer (docs/L.md).")
-    p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the writer frame measures energies on.")
+    p_dis.add_argument("--frame", choices=["model", "writers", "quartimax", "joint"], default="model",
+                       help="The model's own coordinates, a block per writer, or one block of quartimax or "
+                            "jointly diagonal slots (docs/L.md).")
+    p_dis.add_argument("--slots", action="store_true", help="Comment each slot with its writers and readers.")
+    p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs that frames and slot comments run on.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
     p_asm = sub.add_parser("asm", help="Assemble an L listing into a TGA checkpoint.")
@@ -240,16 +242,25 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "disasm":
-        from .asm import block_comment, disassemble, format_listing, writer_frame
+        from . import frames
+        from .asm import disassemble, format_listing
         from .tasks import sample_batch, step_generator
 
         model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
         lst, head = disassemble(model), ""
+        x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=step_generator(11, 0),
+                            input_range=cfg.input_range)
         if args.frame == "writers":
-            x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=step_generator(11, 0),
-                                input_range=cfg.input_range)
-            frame, names = writer_frame(lst, x)
-            lst, head = disassemble(model, frame), block_comment(names)
+            frame, names = frames.writer_frame(lst, x)
+            head = frames.block_comment(names)
+        elif args.frame == "quartimax":
+            frame = frames.quartimax_frame(lst, x)
+        elif args.frame == "joint":
+            frame = frames.joint_frame(lst, x)
+        if args.frame != "model":
+            lst = disassemble(model, frame)
+        if args.slots:
+            head += frames.slot_comments(lst, x)
         text = head + format_listing(lst)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)

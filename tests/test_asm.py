@@ -91,24 +91,6 @@ def test_interpreter_ablation_and_patching(cfg):
     assert close(same.logits, run.logits)
 
 
-@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
-def test_writer_frame(cfg):
-    model = build_model(cfg, seed=0).eval()
-    x = _batch(cfg, 512)
-    lst = asm.disassemble(model)
-    frame, names = asm.writer_frame(lst, x)
-    assert np.allclose(frame.Q.T @ frame.Q, np.eye(cfg.d_model), atol=1e-9)
-    assert sum(frame.blocks) == cfg.d_model and len(names) == len(frame.blocks) and names[0] == "one"
-    moved = asm.reframe(lst, frame)
-    assert np.allclose(moved.qk, asm.disassemble(model, frame).qk, atol=1e-6)
-    assert torch.allclose(asm.interpret(moved, x).logits, asm.interpret(lst, x).logits, atol=1e-4)
-    # the constant is the embedding's mean, and the first block holds it
-    emb = sum(asm.interpret(moved, x).writes[s] for s in ("token", "x", "pos") if s in asm.interpret(moved, x).writes)
-    mean = emb.reshape(-1, cfg.d_model).mean(0)
-    assert mean[0] > 0 and mean[1:].abs().max() < 1e-6 * mean[0]
-    assert asm.block_comment(names).startswith("; blocks by first writer: (d 0) the constant")
-
-
 def test_the_doc_listing_counts():
     """docs/L.md's hist listing, with its MLP letters filled in: layer 0's attention counts each value."""
     doc = (Path(__file__).parent.parent / "docs" / "L.md").read_text()
