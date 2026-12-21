@@ -29,6 +29,7 @@ class TaskSpec:
     vocab: int | None = None                   # discrete input values (None: the sequence length)
     classes: Callable[[int, int], int] | None = None  # output classes from (n, vocab); None: n positions
     uses_vocab: bool = False                   # the answer depends on the vocabulary size
+    sampler: Callable[[int, int, torch.Generator | None], torch.Tensor] | None = None  # inputs, when not uniform
 
     def n_classes(self, n: int, vocab: int | None) -> int:
         if self.task_type == "scalar":
@@ -228,11 +229,80 @@ def task_dyck2(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def sample_dyck2(batch: int, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
+    """Brackets that mostly balance, so the answer needs a stack: each step opens a random kind
+    when nothing is open or with probability 1/2, and otherwise closes the innermost. Then half
+    the sequences get one token replaced by a different one, so breaks come at every position and
+    of both kinds (a close that doesn't match, a close with nothing open)."""
+    rand = lambda *shape: torch.rand(shape, generator=generator)
+    stack = torch.zeros(batch, n + 1, dtype=torch.long)
+    depth = torch.zeros(batch, dtype=torch.long)
+    rows = torch.arange(batch)
+    x = torch.empty(batch, n, dtype=torch.long)
+    for t in range(n):
+        kind = (rand(batch) < 0.5).long()
+        opens = (depth == 0) | (rand(batch) < 0.5)
+        top = stack[rows, (depth - 1).clamp(min=0)]
+        x[:, t] = torch.where(opens, 2 * kind, 2 * top + 1)
+        stack[rows, depth] = torch.where(opens, kind, stack[rows, depth])
+        depth = torch.where(opens, depth + 1, depth - 1)
+    hit = rand(batch) < 0.5
+    pos = torch.randint(0, n, (batch,), generator=generator)
+    new = (x[rows, pos] + torch.randint(1, 4, (batch,), generator=generator)) % 4
+    x[rows[hit], pos[hit]] = new[hit]
+    return x
+
+
 def task_rotate(x: torch.Tensor) -> torch.Tensor:
     """At token i: the token at position (i + x_0) mod n."""
     n = x.shape[1]
     idx = (torch.arange(n, device=x.device)[None] + x[:, :1]) % n
     return x.gather(1, idx)
+
+
+def task_rank(x: torch.Tensor) -> torch.Tensor:
+    """At token i: how many tokens hold a smaller value."""
+    return (x[:, None, :] < x[:, :, None]).sum(-1)
+
+
+def task_greater_before(x: torch.Tensor) -> torch.Tensor:
+    """At token i: how many earlier tokens j < i hold a larger value."""
+    n = x.shape[1]
+    earlier = torch.ones(n, n, dtype=torch.bool, device=x.device).tril(-1)
+    return ((x[:, None, :] > x[:, :, None]) & earlier).sum(-1)
+
+
+def task_inversions(x: torch.Tensor) -> torch.Tensor:
+    """How many pairs j < i have x_j > x_i."""
+    return task_greater_before(x).sum(-1)
+
+
+def task_prev_same(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the latest earlier position j < i with x_j = x_i, or n (none)."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    ok = (x[:, None, :] == x[:, :, None]) & (ar[None, :] < ar[:, None])  # [B, i, j]
+    return torch.where(ok, ar, -1).amax(-1).masked_fill_(~ok.any(-1), n)
+
+
+def task_kth_one(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the position of the (i+1)-th 1, or n if there are fewer."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    count = (x == 1).long().cumsum(-1)                              # ones at or before j
+    hit = (x[:, None, :] == 1) & (count[:, None, :] == ar[None, :, None] + 1)   # [B, i, j]
+    return torch.where(hit, ar, n).amin(-1)
+
+
+WINDOW = 3
+
+
+def task_window_argmax(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the position of the largest of the last WINDOW tokens, x_(i-2)..x_i."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    inside = (ar[None, :] <= ar[:, None]) & (ar[None, :] > ar[:, None] - WINDOW)   # [i, j]
+    return x[:, None, :].masked_fill(~inside, float("-inf")).argmax(-1)
 
 
 TASK_REGISTRY: dict[str, TaskSpec] = {
@@ -255,7 +325,7 @@ TASK_REGISTRY: dict[str, TaskSpec] = {
     "position_of": TaskSpec("position_of", task_position_of, "discrete", "dist", "all", None, lambda n, V: n + 1),
     "nearest_smaller": TaskSpec("nearest_smaller", task_nearest_smaller, "continuous", "dist", "all", None,
                                 lambda n, V: n + 1),
-    **{f"hop{k}": TaskSpec(f"hop{k}", _hop(k), "discrete", "dist", "all") for k in (2, 3, 4, 8)},
+    **{f"hop{k}": TaskSpec(f"hop{k}", _hop(k), "discrete", "dist", "all") for k in range(2, 9)},
     "modadd": TaskSpec("modadd", task_modadd, "discrete", "dist", "last", 17, lambda n, V: V, uses_vocab=True),
     "prefix_count": TaskSpec("prefix_count", task_prefix_count, "discrete", "dist", "all", 2, lambda n, V: n + 1),
     "prefix_parity": TaskSpec("prefix_parity", task_prefix_parity, "discrete", "dist", "all", 2, lambda n, V: 2),
@@ -264,8 +334,15 @@ TASK_REGISTRY: dict[str, TaskSpec] = {
                                lambda n, V: n + 1),
     "flip_flop": TaskSpec("flip_flop", task_flip_flop, "discrete", "dist", "all", 8, lambda n, V: 3),
     "since_zero": TaskSpec("since_zero", task_since_zero, "discrete", "dist", "all", 4, lambda n, V: n + 1),
-    "dyck2": TaskSpec("dyck2", task_dyck2, "discrete", "dist", "all", 4, lambda n, V: 3),
+    "dyck2": TaskSpec("dyck2", task_dyck2, "discrete", "dist", "all", 4, lambda n, V: 3, sampler=sample_dyck2),
     "rotate": TaskSpec("rotate", task_rotate, "discrete", "dist", "all", None, lambda n, V: V),
+    "rank": TaskSpec("rank", task_rank, "continuous", "dist", "all"),
+    "greater_before": TaskSpec("greater_before", task_greater_before, "continuous", "dist", "all"),
+    "inversions": TaskSpec("inversions", task_inversions, "continuous", "dist", "last", None,
+                           lambda n, V: n * (n - 1) // 2 + 1),
+    "prev_same": TaskSpec("prev_same", task_prev_same, "discrete", "dist", "all", 4, lambda n, V: n + 1),
+    "kth_one": TaskSpec("kth_one", task_kth_one, "discrete", "dist", "all", 2, lambda n, V: n + 1),
+    "window_argmax": TaskSpec("window_argmax", task_window_argmax, "continuous", "dist", "all"),
 }
 
 
@@ -313,7 +390,9 @@ def sample_batch(
     """Sample inputs on CPU (for cross-device determinism) and compute targets."""
     spec = get_task(task_name)
     high = input_vocab(task_name, seq_len, input_range)
-    if spec.input_type == "continuous":
+    if spec.sampler is not None:
+        x = spec.sampler(batch_size, seq_len, generator)
+    elif spec.input_type == "continuous":
         x = torch.randn((batch_size, seq_len), dtype=torch.float32, generator=generator)
     else:
         x = torch.randint(
@@ -343,7 +422,7 @@ def can_enumerate_discrete(
     max_total: int = 100_000,
 ) -> bool:
     spec = get_task(task_name)
-    if spec.input_type != "discrete":
+    if spec.input_type != "discrete" or spec.sampler is not None:   # enumeration would weigh inputs uniformly
         return False
     high = input_vocab(task_name, seq_len, input_range)
     return (high**seq_len) <= max_total

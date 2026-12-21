@@ -98,6 +98,24 @@ def test_census_tasks_known_cases():
     assert t("dyck2", [0, 2, 3, 1, 0, 3]) == [[1, 1, 1, 2, 1, 0]]               # ( [ ] ) ( ]
     assert t("dyck2", [0, 2, 1, 3]) == [[1, 1, 0, 0]]                           # ( [ ) breaks
     assert t("rotate", [2, 5, 1, 3, 0, 4]) == [[1, 3, 0, 4, 2, 5]]
+    assert t("hop5", [1, 2, 0, 0, 3]) == [[2, 0, 1, 1, 0]]                      # from 0: 1 2 0 1 2
+    assert t("rank", [0.5, -1.0, 2.0, 0.1]) == [[2, 0, 3, 1]]
+    assert t("greater_before", [0.5, -1.0, 2.0, 0.1]) == [[0, 1, 0, 2]]
+    assert t("inversions", [0.5, -1.0, 2.0, 0.1]) == [3]
+    assert t("prev_same", [2, 0, 2, 2, 1, 0]) == [[6, 6, 0, 2, 6, 1]]           # n (6) when none
+    assert t("kth_one", [0, 1, 1, 0, 1, 0]) == [[1, 2, 4, 6, 6, 6]]
+    assert t("window_argmax", [0.1, 0.5, 0.2, 0.0, -1.0, 0.3]) == [[0, 1, 1, 1, 2, 5]]
+
+
+def test_dyck2_samples_mostly_balance():
+    from tga_algzoo.tasks import sample_dyck2
+
+    x = sample_dyck2(4096, 8, step_generator(0, 0))
+    assert torch.equal(x, sample_dyck2(4096, 8, step_generator(0, 0)))
+    y = get_task("dyck2").fn(x)
+    assert x.min() >= 0 and x.max() <= 3
+    assert 0.2 < (y[:, -1] == 0).float().mean() < 0.45      # broken by the one replaced token, or not
+    assert (y[:, 1::2] == 2).float().mean() > 0.15           # balanced prefixes are common
 
 
 def test_census_tasks_sample_in_range():

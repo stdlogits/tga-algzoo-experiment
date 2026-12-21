@@ -164,17 +164,17 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
 `tga_algzoo/census.py` trains small models on AlgZoo tasks and on sequence tasks
 chosen to show how TGA computes each kind of thing shrdlu has to say
-(selection, aggregation, gathers, pointer chasing, `last`, causal state), and
-reads each one: its circuit, each head's attention as relations between query
-and key and its logits by least squares, and each circuit unit's variables.
-[docs/census.md](docs/census.md) is the field guide to what batch 1's 186
-models do:
+(selection, aggregation, gathers, pointer chasing, `last`, comparisons, stacks,
+causal state), and reads each one: its circuit, each head's attention as
+relations between query and key and as a softmax of pair features fit to it,
+and each circuit unit's variables. [docs/census.md](docs/census.md) is the
+field guide to what its two batches, 330 models, do:
 
 ```bash
-tga-algzoo census train --batches 1
-tga-algzoo census read --batches 1
-tga-algzoo census page --batches 1 --out census.md
-tga-algzoo census table --batches 1
+tga-algzoo census train --batches 1 2
+tga-algzoo census read --batches 1 2
+tga-algzoo census page --batches 2 --out census.md
+tga-algzoo census table --batches 2
 ```
 
 ## Layout

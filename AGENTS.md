@@ -44,8 +44,10 @@ keyed by `seed` and data by `data_seed` and step, so runs reproduce.
 sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 `induction`, `argsort`) and the census's (`position_of`, `nearest_smaller`, the
 `hop` pointer chases, `modadd`, prefix counts and parity, `majority`,
-`count_distinct`, `flip_flop`, `since_zero`, `dyck2`, `rotate`), most of them
-answered at every token (`readout="all"`).
+`count_distinct`, `flip_flop`, `since_zero`, `dyck2`, `rotate`, `rank`,
+`greater_before`, `inversions`, `prev_same`, `kth_one`, `window_argmax`), most of
+them answered at every token (`readout="all"`). A task can bring its own input
+sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 
 ## Analysis
 
@@ -83,10 +85,11 @@ answered at every token (`readout="all"`).
 - `census.py`: the census (`docs/census.md`), small models trained on tasks
   chosen to show how TGA computes each kind of thing shrdlu has to say, read for
   the catalog that will pair shrdlu forms with etaoin patterns. Each read has the
-  circuit, each head's attention as named relations between query and key, its
-  clipped logits by least squares on pair features, and each circuit unit's
-  variables. About a fifth of the heads circuits use read as mixed: the reader
-  lacks derived variables such as running depth.
+  circuit, each head's attention as named relations between query and key and
+  as a softmax of pair features fit to it by cross-entropy (with derived
+  variables such as bracket depth, the innermost open bracket and x^k(i)), and
+  each circuit unit's variables. Entries ending in `_c` are trained under the
+  causal mask. About a sixth of the heads circuits use still read as mixed.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -99,8 +102,9 @@ reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
 selection, every twin seed's circuit (`zoo_circuits/`), and the census's reads
 (`census/`). The grid trains in well under an hour on an M-series Mac with MPS
 and CPU workers together, and traces every circuit in about a minute; census
-batch 1 trains in under two hours and reads in under an hour, or about a minute
-with `--redo`, which keeps the circuits.
+batch 1 trains in under two hours and batch 2 in under one; a batch reads in
+under an hour, or in about twenty minutes with `--redo`, which keeps the
+circuits.
 
 ## Working here
 
