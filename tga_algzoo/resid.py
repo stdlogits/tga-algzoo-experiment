@@ -21,11 +21,18 @@ asks the same of a TGA organism, against a control:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import torch
 
 from .models import ModelConfig, TGATransformer, build_model
-from .tasks import can_enumerate_discrete, enumerate_discrete, sample_batch, step_generator
+from .tasks import (
+    can_enumerate_discrete,
+    enumerate_discrete,
+    sample_batch,
+    step_generator,
+)
 
 HELD_BELOW = -1.5         # log10(block-0 write / embedding) under which a direction counts as held
 SPAN_ENERGY = 0.999       # the embedding's span: top eigenvectors holding this share of its energy
@@ -59,23 +66,23 @@ def residual_stream(model: TGATransformer, x: torch.Tensor) -> tuple[list[dict],
     blocks, L = model.blocks, len(model.blocks)
     r = tok + pos
     writes = {"token": tok, "pos": pos}
-    sites = [dict(name="embed", resid=r, where="all", reader="L0 attn", norm=blocks[0].pre_attn_norm,
-                  reads=_attn_reads(blocks[0]))]
+    sites = [{"name": "embed", "resid": r, "where": "all", "reader": "L0 attn", "norm": blocks[0].pre_attn_norm,
+                  "reads": _attn_reads(blocks[0])}]
     for li, (blk, lc) in enumerate(zip(blocks, cache.layers)):
         where = cfg.readout if li == L - 1 else "all"
         writes[f"L{li} attn"] = lc.resid_mid - r
         writes[f"L{li} mlp"] = lc.resid_out - lc.resid_mid
         r = lc.resid_out
         if blk.mlp is not None:
-            sites.append(dict(name=f"L{li} mid", resid=lc.resid_mid, where=where, reader=f"L{li} mlp",
-                              norm=blk.pre_mlp_norm, reads={"gate": blk.mlp.gate_proj.weight * blk.pre_mlp_norm.weight,
-                                                            "up": blk.mlp.up_proj.weight * blk.pre_mlp_norm.weight}))
+            sites.append({"name": f"L{li} mid", "resid": lc.resid_mid, "where": where, "reader": f"L{li} mlp",
+                              "norm": blk.pre_mlp_norm, "reads": {"gate": blk.mlp.gate_proj.weight * blk.pre_mlp_norm.weight,
+                                                            "up": blk.mlp.up_proj.weight * blk.pre_mlp_norm.weight}})
         if li < L - 1:
-            sites.append(dict(name=f"L{li} out", resid=r, where="all", reader=f"L{li + 1} attn",
-                              norm=blocks[li + 1].pre_attn_norm, reads=_attn_reads(blocks[li + 1])))
+            sites.append({"name": f"L{li} out", "resid": r, "where": "all", "reader": f"L{li + 1} attn",
+                              "norm": blocks[li + 1].pre_attn_norm, "reads": _attn_reads(blocks[li + 1])})
         else:
-            sites.append(dict(name=f"L{li} out", resid=r, where=where, reader="final", norm=model.final_norm,
-                              reads={"unembed": model.unembed.weight * model.final_norm.weight}))
+            sites.append({"name": f"L{li} out", "resid": r, "where": where, "reader": "final", "norm": model.final_norm,
+                              "reads": {"unembed": model.unembed.weight * model.final_norm.weight}})
     return sites, writes
 
 
@@ -267,7 +274,7 @@ def residual_report(model: TGATransformer, cfg: ModelConfig, *, n_samples: int =
                     init_seed: int | None = None) -> dict:
     """All four reads for one TGA model; with init_seed, the held summary of its untrained initialization."""
     if not isinstance(model, TGATransformer):
-        raise ValueError("residual reads cover the TGA arch")
+        raise TypeError("residual reads cover the TGA arch")
     model = model.eval().cpu().float()
     x, y, source = _inputs(cfg, n_samples, seed)
     lab = labels(cfg, x)
@@ -291,15 +298,15 @@ def residual_report(model: TGATransformer, cfg: ModelConfig, *, n_samples: int =
 
 
 def _f(v: float, fmt: str = ".2f") -> str:
-    return "  - " if v != v else format(v, fmt)
+    return "  - " if math.isnan(v) else format(v, fmt)
 
 
 def format_residual_report(rep: dict) -> str:
     labs = rep["labels"]
-    lines = [f"Residual stream: {rep['task']} n={rep['seq_len']} d={rep['d_model']} layers={rep['n_layers']} "
-             f"mlp={rep['mlp_dim']} ({rep['source']})", "",
-             "Coordinate privilege: covariance eigenvectors vs. random rotations (score 0 random, 1 axis-aligned; "
-             "p = share of rotations as aligned); spread of log10 per-coordinate variance (rotated)."]
+    lines = [(f"Residual stream: {rep['task']} n={rep['seq_len']} d={rep['d_model']} layers={rep['n_layers']} "
+              f"mlp={rep['mlp_dim']} ({rep['source']})"), "",
+             ("Coordinate privilege: covariance eigenvectors vs. random rotations (score 0 random, 1 axis-aligned; "
+              "p = share of rotations as aligned); spread of log10 per-coordinate variance (rotated).")]
     for s in rep["sites"]:
         p = s["privilege"]
         lines.append(f"  {s['site']:8s} score {p['score']:+.2f}  p={p['p']:.2f}  | spread {p['spread']:.2f} ({p['spread_rotated']:.2f})")
@@ -310,10 +317,10 @@ def format_residual_report(rep: dict) -> str:
                      f"sd stored {g['sd_log_stored']:.2f}  corr {_f(g['rank_corr'], '+.2f')}")
     h = rep["held"]
     nl = h["next_reader"]
-    lines += ["", f"Across block 0: embedding span {h['span']}/{h['d']}; held directions (block-0 write / embedding "
-              f"< 10^{HELD_BELOW}) {h['n_held']}; share of block-0 write outside the span {_f(h['free_share'])}.",
-              f"  {'write/emb':>9} | {'coords (u_i^2 >= .15)':24s} | embed: {' '.join(f'{n[:4]:>4}' for n in labs)} | "
-              f"L0 out: {' '.join(f'{n[:4]:>4}' for n in labs)} | std/rms | L0 read | {nl} read: "
+    lines += ["", (f"Across block 0: embedding span {h['span']}/{h['d']}; held directions (block-0 write / embedding "
+                   f"< 10^{HELD_BELOW}) {h['n_held']}; share of block-0 write outside the span {_f(h['free_share'])}."),
+              (f"  {'write/emb':>9} | {'coords (u_i^2 >= .15)':24s} | embed: {' '.join(f'{n[:4]:>4}' for n in labs)} | "
+               f"L0 out: {' '.join(f'{n[:4]:>4}' for n in labs)} | std/rms | L0 read | {nl} read: ")
               + " ".join(h["directions"][0]["next_read"]) if h.get("directions") else ""]
     for row in h.get("directions", []):
         lr = row["log_write_over_embed"]
@@ -332,7 +339,7 @@ def format_residual_report(rep: dict) -> str:
         lines.append(f"  at init: {summary(rep['held_at_init'])}")
     ap = rep.get("address_patch")
     if ap:
-        lines += ["", f"Address patch at L1's input (copy slot j into answer slot i; share answering j, n={ap['n']}): "
-                  f"held block {ap['held']:.2f} | random same-size subspace {ap['random']:.2f} | "
-                  f"rest of the stream {ap['rest']:.2f} | whole position embedding {ap['position_embedding']:.2f}"]
+        lines += ["", (f"Address patch at L1's input (copy slot j into answer slot i; share answering j, n={ap['n']}): "
+                       f"held block {ap['held']:.2f} | random same-size subspace {ap['random']:.2f} | "
+                       f"rest of the stream {ap['rest']:.2f} | whole position embedding {ap['position_embedding']:.2f}")]
     return "\n".join(lines)

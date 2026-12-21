@@ -6,7 +6,13 @@ import torch
 
 from tga_algzoo.cli import main
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.resid import _gen_eigh, basis_privilege, format_residual_report, residual_report, residual_stream
+from tga_algzoo.resid import (
+    _gen_eigh,
+    basis_privilege,
+    format_residual_report,
+    residual_report,
+    residual_stream,
+)
 from tga_algzoo.tasks import sample_batch, step_generator
 from tga_algzoo.train import TrainConfig, train
 
