@@ -1,7 +1,8 @@
-# L: an assembly language for TGA (sketch)
+# L: an assembly language for TGA
 
-A design sketch by a9lim and Claude; nothing here is built yet. [H.md](H.md) sketches the
-high-level language.
+By a9lim and Claude. L, its assembler, disassembler and interpreter are built
+(`tga_algzoo/asm.py`); the simplifier, compiler and decompiler are not yet. [H.md](H.md) sketches
+the high-level language.
 
 L writes a TGA model one unit per line, in s-expressions. Five programs connect it to H and to
 the weights:
@@ -23,7 +24,8 @@ architecture only.
 ## A listing
 
 `hist` (n = 6, vocab 4), compiled by hand. The attention numbers are worked out; the MLP's are
-left as letters, so this shows the format rather than a working program.
+left as letters, so this shows the format rather than a working program. (`tests/test_asm.py`
+fills the letters in, runs the listing, and checks that `(d 2 c)` holds the count of c.)
 
 ```scheme
 (tga (n 6) (readout all)
@@ -73,10 +75,13 @@ Every unit form reads its gate first, and all three unit kinds are indexed by `c
 channel are the same thing here.
 
 A vector is a slot (`(d 1 0)`), a scaled one (`(* 57 (d 2 0))`), or a sum of those
-(`(+ (* 30 (d 0 0)) (d 1 0))`); `+`, `-` and `*` mean what they do in Scheme. The disassembler prints
-every vector as one `+` of signed terms, so it has one shape. Zero terms and all-zero forms are
-left out. Numbers print as the shortest decimal that reads back as the same float32, so a listing
-is exact; rounding for reading is the simplifier's job.
+(`(+ (* 30 (d 0 0)) (d 1 0))`); `+`, `-` and `*` mean what they do in Scheme, and a zero vector is
+`0`. The disassembler prints every vector as one `+` of signed terms, so it has one shape, with
+zero terms left out and a coefficient of 1 left off. A form that holds only defaults is left out
+too: one that isn't there has zero vectors and γ = 1. Numbers print as the shortest decimal that
+reads back as the same float32, so a listing is exact; rounding for reading is the simplifier's
+job. A unit form takes one line when it fits in 100 columns, and one line per operand when it
+doesn't.
 
 The `tga` form gives `n`, `(readout last)` or `(readout all)`, and `causal` when set; with
 `(readout last)` the last layer runs at the last position only. Then it declares the shapes the
@@ -121,17 +126,46 @@ position (η² 0.99) and reads it 2 to 4 times less than the rest. In induction 
 identity; sort, mode and count_prev keep none. Untrained models have about as many held
 directions, so training decides what they carry. Raw coordinates follow the split only partly,
 so the disassembler rotates into it, then picks axes within each block. It finds blocks by
-structure (which units write and read a direction), never by what a direction holds.
+structure (which units write and read a direction), never by what a direction holds. Until it
+does, it writes the model's own coordinates as one block, `(d 10)`, unless it is handed a frame (an
+orthonormal matrix and block sizes).
 
 A trained grid twin (2 layers, 1 head, d from 2 to 10, at most 10 MLP units) lists in at most
 about 60 unit forms of at most 10 terms per read.
 
+## Using it
+
+```bash
+tga-algzoo disasm runs/<run>/checkpoint.pt --out model.l
+tga-algzoo asm model.l --task hist --out runs/<run>/assembled.pt
+```
+
+In Python, `asm.parse` and `asm.format_listing` read and print listings, `asm.assemble(listing,
+task)` builds the model (the task supplies what a listing doesn't say, and its input type and
+class count are checked against the header), and `asm.disassemble(model, frame)` reads one. The
+assembler puts slot j at model coordinate j with every norm gain 1, so a listing's frame is the
+assembled model's own coordinates.
+
+`asm.interpret(listing, x)` runs a listing unit by unit in float64 and returns the logits, every
+unit's activation (a QK channel's score term q_c k_c / √D for each query and key, an OV or MLP
+unit's value at each position) and every writer's residual write, under the names
+`unit_graph.py` uses (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token` or `x`, `pos`). It can
+replace a unit's activation (`ablate`, with `asm.unit_means` for mean ablation) or let one read
+see chosen writers' writes replaced (`patch`).
+
 ## Checks
 
-- assemble(disassemble(W)) reproduces W's logits on every grid seed and new-task model.
-- disassemble(assemble(P)), given P's frame, returns P less its comments.
-- An L interpreter runs a listing unit by unit, matches the model, and can ablate or patch units
-  as `unit_graph.py` does.
+`tests/test_asm.py` covers random models (2 and 3 heads, 3 layers, continuous input, causal), and
+a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models, 596 models, on
+2,048 inputs each:
+
+- The text round trip is exact: a printed listing parses back to the same float32 numbers, and
+  disassemble(assemble(P)) prints P again, on all 596.
+- assemble(disassemble(W)) and the interpreter both reproduce W's logits to float32 rounding, at
+  most 3e-4 of the logit scale. Answers agree except at ties: one input in 2,048, in a few
+  d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
+- The same holds in a random orthonormal frame split into two blocks.
+- The interpreter's mean ablation and read patching match `unit_graph.py`'s to about 1e-6.
 
 ## Open
 

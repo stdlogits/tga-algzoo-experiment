@@ -16,7 +16,7 @@ from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tga-algzoo",
-        description="Train, evaluate, inspect, read the residual streams of, and trace the circuits of small TGA + SwiGLU AlgZoo organisms.",
+        description="Train, evaluate, inspect, read the residual streams of, trace the circuits of, and disassemble small TGA + SwiGLU AlgZoo organisms.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -106,6 +106,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--keep", type=float, default=0.97, help="Agreement the circuit must keep.")
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
+
+    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing (docs/L.md).")
+    p_dis.add_argument("checkpoint", type=str)
+    p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
+
+    p_asm = sub.add_parser("asm", help="Assemble an L listing into a TGA checkpoint.")
+    p_asm.add_argument("listing", type=str)
+    p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
+    p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
 
     return parser
 
@@ -213,6 +222,31 @@ def main(argv: list[str] | None = None) -> None:
         if args.json:
             Path(args.json).write_text(json.dumps(g, indent=2) + "\n")
         print(f"{title}: {len(g['nodes'])} of {g['n_units']} units, circuit {g['circuit_agree']:.4f}; drew {args.out}")
+        return
+
+    if args.command == "disasm":
+        from .asm import disassemble, format_listing
+
+        model, _, _ = load_checkpoint(args.checkpoint, device="cpu")
+        text = format_listing(disassemble(model))
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+        else:
+            print(text, end="")
+        return
+
+    if args.command == "asm":
+        import torch
+
+        from .asm import assemble, parse
+
+        model = assemble(parse(Path(args.listing).read_text()), args.task)
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"format_version": 1, "step": 0, "n_params": sum(p.numel() for p in model.parameters()),
+                    "model_config": model.cfg.to_dict(),
+                    "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, args.out)
+        print(f"assembled {args.listing} ({model.cfg.task}) into {args.out}")
         return
 
     if args.command == "zoo":

@@ -62,9 +62,13 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   units the answers need, and path patching scores the edges between them.
   Each node also carries its profile by token group (rank, or the cycle a
   node's walk reaches for `longest_cycle`) and by answer.
-- `docs/L.md` and `docs/H.md` sketch two languages and the five programs planned around
-  them (compiler, assembler, disassembler, simplifier, decompiler); none is built yet. Both are
-  s-expressions: L is a unit-by-unit assembly language for TGA, H a small Lisp a person reads.
+- `asm.py`: L, a unit-by-unit assembly language for TGA in s-expressions (`docs/L.md`): the
+  reader, the listing, the assembler and disassembler (exact inverses up to float32 rounding, in
+  any orthonormal frame), and an interpreter that runs a listing unit by unit with mean ablation
+  and read patching under `unit_graph.py`'s unit names. The disassembler writes the model's own
+  coordinates as one block; finding a structured frame is open. `docs/H.md` sketches H, a small
+  Lisp a person reads; the simplifier, compiler and decompiler planned around the two are not
+  built.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -80,11 +84,11 @@ traces every circuit in a few minutes.
 
 ## Working here
 
-Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
-models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
-equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
-forward and circuit search, the residual reads, and train/eval/inspect smoke
-runs (one answering at every token), in seconds on CPU.
+Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
+run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
+equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
+and circuit search, the residual reads, L's round trips and interpreter, and
+train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

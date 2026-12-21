@@ -121,6 +121,14 @@ address from the answer slot's position embedding, copying only the held block
 gets about 90% of the full swap's effect, against about 30% for a random
 subspace of the same size.
 
+Disassemble a TGA model into L, an assembly language that writes the model one unit per line in
+s-expressions ([docs/L.md](docs/L.md)), and assemble a listing back into a checkpoint:
+
+```bash
+tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.l
+tga-algzoo asm lc5.l --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
+```
+
 ## The AlgZoo twins
 
 `tga_algzoo/zoo.py` trains a parameter-matched TGA twin of each of ARC's 116
@@ -168,12 +176,14 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 - `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with
   ablation and path patching, greedy circuit search, causal edges, node
   profiles, readout reads).
+- `tga_algzoo/asm.py`: L (reader, listing, assembler, disassembler, and an interpreter with
+  ablation and patching).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `resid`, `circuit`, `zoo`).
+  `resid`, `circuit`, `disasm`, `asm`, `zoo`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and
   every twin seed's circuit.
 - `tests/`: portable contract tests.
