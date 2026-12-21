@@ -1,8 +1,9 @@
 """L, a unit-by-unit assembly language for TGA (docs/L.md).
 
 The reader (s-expressions, shared with H), the listing (parsed and printed), the assembler
-(listing to model), the disassembler (model to listing, in a chosen frame) and the interpreter (a
-listing run unit by unit, with mean ablation and read patching as in `unit_graph.py`).
+(listing to model), the disassembler (model to listing, in a chosen frame), the interpreter (a
+listing run unit by unit, with mean ablation and read patching for `unit_graph.py`), and the
+writer frame (a block per writer, quartimax axes inside each).
 
 A listing is held as dense float32 arrays in slot coordinates; omitted forms are their defaults
 (zero vectors, and γ = 1). The assembler places slot j of the frame at model coordinate j, so
@@ -365,6 +366,15 @@ def assemble(lst: Listing, task: str) -> TGATransformer:
     return model.eval()
 
 
+def _rotate(a: np.ndarray, Q: np.ndarray) -> np.ndarray:
+    """Rows of vectors into a frame, in float64. Outside the identity frame, a term below float32's
+    resolution of its vector (2⁻²⁴ of its largest term) is rotation noise and becomes an exact 0."""
+    out = a.astype(np.float64) @ Q
+    if not np.array_equal(Q, np.eye(len(Q))):
+        out[np.abs(out) < 2.0**-24 * np.abs(out).max(-1, keepdims=True)] = 0.0
+    return out
+
+
 @dataclass
 class Frame:
     """An orthonormal frame for the residual: Q's columns are the slots, in model coordinates,
@@ -397,7 +407,7 @@ def disassemble(model: TGATransformer, frame: Frame | None = None) -> Listing:
         return t.detach().double().cpu().numpy()
 
     def rot(rows: np.ndarray) -> np.ndarray:   # rows of model-space vectors, into slot coordinates
-        return rows @ Q
+        return _rotate(rows, Q)
 
     embed = W(model.embed.weight) if model.embed is not None else W(model.val_embed.weight).T
     pos = W(model.pos_embed.weight) if model.pos_embed is not None else np.zeros((cfg.seq_len, d))
@@ -445,6 +455,7 @@ class Run:
     units: dict[str, torch.Tensor] = field(default_factory=dict)
     writes: dict[str, torch.Tensor] = field(default_factory=dict)
     layers: list[dict] = field(default_factory=list)      # per layer: attention A [B, H, T, T], keys k [B, T, H, D]
+    resid: dict[str, torch.Tensor] = field(default_factory=dict)  # the residual each site reads [B, T, d]
 
 
 def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
@@ -453,7 +464,8 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
 
     units: a QK channel's score term q_c k_c / √D [B, T, T] (query, key); an OV or MLP unit's
     activation [B, T]. writes: the residual write [B, T, d] of each source ("token" or "x", "pos")
-    and of each OV and MLP unit.
+    and of each OV and MLP unit. resid: the residual [B, T, d] each site reads ("L0 attn", "L0 mlp",
+    ..., "output"), before its norm.
     ablate: {unit name: value}; the unit's activation is replaced by the value (broadcast over
     the batch, e.g. its mean from `unit_means`).
     patch: {(unit name, side): {writer name: write}}; that one read sees those writers' writes
@@ -491,6 +503,7 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
 
     causal = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
     for l in range(lst.n_layers):
+        run.resid[f"L{l} attn"] = r
         qk_names = [f"L{l} QK {h}.{c}" for h in range(H) for c in range(D)]
         ov_names = [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)]
         q_pre = reads(r, T_(lst.qk[l, :, :, 0].reshape(H * D, d)), qk_names, "q").view(B, T, H, D)
@@ -521,6 +534,7 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             run.writes[name] = act[..., u, None] * Wo[u]
         r = r + act @ Wo
         if M:
+            run.resid[f"L{l} mlp"] = r
             names = [f"L{l} MLP {c}" for c in range(M)]
             gate = reads(r, T_(lst.mlp[l, :, 0]), names, "gate")
             up = reads(r, T_(lst.mlp[l, :, 1]), names, "up")
@@ -531,6 +545,7 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
                 run.units[name] = act[..., u]
                 run.writes[name] = act[..., u, None] * Wd[u]
             r = r + act @ Wd
+    run.resid["output"] = r
     swap = patch.get(("output", "read"))
     if swap:
         r = r - sum(run.writes[s] - torch.as_tensor(w, dtype=dtype) for s, w in swap.items())
@@ -542,3 +557,113 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
 def unit_means(run: Run) -> dict[str, torch.Tensor]:
     """Each unit's mean activation over the batch, per position (for mean ablation)."""
     return {name: a.mean(0) for name, a in run.units.items()}
+
+
+def reframe(lst: Listing, frame: Frame) -> Listing:
+    """The same listing in another frame: frame.Q's columns are the new slots, in lst's slots."""
+    Q = np.asarray(frame.Q, dtype=np.float64)
+    if Q.shape != (lst.d, lst.d) or not np.allclose(Q.T @ Q, np.eye(lst.d), atol=1e-9) or sum(frame.blocks) != lst.d:
+        raise ValueError("the frame must be an orthonormal d × d matrix with blocks summing to d")
+
+    def rot(a: np.ndarray) -> np.ndarray:
+        return _rotate(a, Q).astype(np.float32)
+
+    return Listing(n=lst.n, readout=lst.readout, causal=lst.causal, heads=lst.heads, head_dim=lst.head_dim,
+                   blocks=list(frame.blocks), vocab=lst.vocab, out=lst.out, embed=rot(lst.embed), pos=rot(lst.pos),
+                   qk=rot(lst.qk), gamma=lst.gamma.copy(), ov=rot(lst.ov), mlp=rot(lst.mlp), reads=rot(lst.reads))
+
+
+def _vectors(lst: Listing) -> np.ndarray:
+    """Every read and write vector of a listing, as rows of length d (zero rows left out)."""
+    d = lst.d
+    V = np.concatenate([a.reshape(-1, d) for a in (lst.embed, lst.pos, lst.qk, lst.ov, lst.mlp, lst.reads)])
+    V = V.astype(np.float64)
+    return V[np.linalg.norm(V, axis=1) > 0]
+
+
+def _quartimax(V: np.ndarray, w: np.ndarray, iters: int = 1000) -> np.ndarray:
+    """The rotation R that concentrates the unit rows of V in few columns: R maximizes
+    Σ_i w_i Σ_j (V R)_ij⁴, by the orthomax SVD iteration from the identity."""
+    R, last = np.eye(V.shape[1]), 0.0
+    for _ in range(iters):
+        U, s, Wt = np.linalg.svd(V.T @ (w[:, None] * (V @ R) ** 3))
+        R = U @ Wt
+        if s.sum() - last <= 1e-12 * s.sum():
+            break
+        last = s.sum()
+    return R
+
+
+def _writer_groups(lst: Listing, run: Run) -> list[tuple[str, np.ndarray]]:
+    """What each writer adds to the residual, in the order the residual meets it, as samples
+    [N, d]: the constant (the embedding's mean), the token or value, position, then each layer's
+    attention and MLP writes, each centered."""
+    d = lst.d
+    emb = sum(run.writes[s] for s in ("token", "x", "pos") if s in run.writes).reshape(-1, d).numpy()
+    groups = [("one", emb.mean(0, keepdims=True))]
+    for s in ("token", "x", "pos"):
+        if s in run.writes:
+            w = run.writes[s][0] if s == "pos" else run.writes[s].reshape(-1, d)   # position: the same in every input
+            groups.append((s, (w - w.mean(0)).numpy()))
+    for layer in range(lst.n_layers):
+        for kind, name in (("OV", "attn"), ("MLP", "mlp")):
+            ws = [w for n, w in run.writes.items() if n.startswith(f"L{layer} {kind} ")]
+            if ws:
+                w = sum(ws).reshape(-1, d).numpy()
+                groups.append((f"L{layer} {name}", w - w.mean(0)))
+    return groups
+
+
+def writer_frame(lst: Listing, x: torch.Tensor, *, rel: float = 1e-3) -> tuple[Frame, list[str]]:
+    """A frame with a block per writer, in the order the residual meets them: the constant, the
+    token or value, position, then each layer's attention and MLP. A writer's block is the part of
+    its write the earlier blocks don't hold (directions carrying more than `rel` of its energy);
+    what no writer claims is a last block. Inside each block the axes concentrate every read and
+    write vector in few slots (quartimax, each vector weighted by its share in the block), ordered
+    by the writer's energy and signed so the residual's mean (or skew) along each is positive.
+
+    Energies come from running the listing on x, which makes them unit-scale invariant. Frame.Q is
+    in lst's slot coordinates (for `reframe`, or `disassemble` of the model lst came from in its
+    own coordinates); the names say which writer opened each block."""
+    d = lst.d
+    run = interpret(lst, x)
+    Z = torch.cat([(r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)).reshape(-1, d) for r in run.resid.values()]).numpy()
+    V = _vectors(lst)
+    V /= np.linalg.norm(V, axis=1, keepdims=True)
+    P = np.eye(d)                                   # projector onto what no block holds yet
+    cols, blocks, names = [], [], []
+
+    def add(B: np.ndarray, samples: np.ndarray, name: str) -> None:
+        nonlocal P
+        Vb = V @ B
+        share = (Vb**2).sum(1)
+        keep = share > 1e-6
+        if B.shape[1] > 1 and keep.any():
+            B = B @ _quartimax(Vb[keep] / np.sqrt(share[keep, None]), share[keep])
+        B = B[:, np.argsort(-((samples @ B) ** 2).mean(0), kind="stable")]
+        Y = Z @ B
+        m, sk = Y.mean(0), ((Y - Y.mean(0)) ** 3).mean(0)
+        sign = np.where(np.abs(m) > 1e-3, np.sign(m), np.sign(sk))
+        cols.append(B * np.where(sign == 0, 1.0, sign))
+        blocks.append(B.shape[1])
+        names.append(name)
+        P = P - B @ B.T
+
+    for name, g in _writer_groups(lst, run):
+        energy = float((g**2).sum(1).mean())
+        if sum(blocks) == d or energy == 0:
+            continue
+        lam, U = np.linalg.eigh((g @ P).T @ (g @ P) / len(g))
+        k = min(int((lam > rel * energy).sum()), d - sum(blocks))
+        if k:
+            add(U[:, np.argsort(-lam)[:k]], g, name)
+    if sum(blocks) < d:
+        lam, U = np.linalg.eigh(P)
+        add(U[:, lam > 0.5], Z, "rest")
+    return Frame(np.concatenate(cols, 1), blocks), names
+
+
+def block_comment(names: list[str]) -> str:
+    """A comment line naming the writer that opened each block, for the top of a listing."""
+    say = {"one": "the constant", "token": "token", "x": "value", "pos": "position", "rest": "no writer"}
+    return "; blocks by first writer: " + ", ".join(f"(d {b}) {say.get(n, n)}" for b, n in enumerate(names)) + "\n"

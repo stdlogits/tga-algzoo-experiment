@@ -110,6 +110,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing (docs/L.md).")
     p_dis.add_argument("checkpoint", type=str)
+    p_dis.add_argument("--frame", choices=["model", "writers"], default="model",
+                       help="The model's own coordinates as one block, or a block per writer (docs/L.md).")
+    p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the writer frame measures energies on.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
     p_asm = sub.add_parser("asm", help="Assemble an L listing into a TGA checkpoint.")
@@ -234,10 +237,17 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "disasm":
-        from .asm import disassemble, format_listing
+        from .asm import block_comment, disassemble, format_listing, writer_frame
+        from .tasks import sample_batch, step_generator
 
-        model, _, _ = load_checkpoint(args.checkpoint, device="cpu")
-        text = format_listing(disassemble(model))
+        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
+        lst, head = disassemble(model), ""
+        if args.frame == "writers":
+            x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=step_generator(11, 0),
+                                input_range=cfg.input_range)
+            frame, names = writer_frame(lst, x)
+            lst, head = disassemble(model, frame), block_comment(names)
+        text = head + format_listing(lst)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(text)

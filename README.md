@@ -129,6 +129,7 @@ s-expressions ([docs/L.md](docs/L.md)), and assemble a listing back into a check
 
 ```bash
 tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.l
+tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --frame writers   # a block per writer
 tga-algzoo asm lc5.l --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
 ```
 

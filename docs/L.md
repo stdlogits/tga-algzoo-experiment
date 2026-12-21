@@ -124,11 +124,42 @@ axes inside a block are still free. `tga_algzoo/resid.py` finds such a split: in
 argmedian and argsort models with d ≥ 4, layer 0 leaves a block of directions alone that holds
 position (η² 0.99) and reads it 2 to 4 times less than the rest. In induction the block holds token
 identity; sort, mode and count_prev keep none. Untrained models have about as many held
-directions, so training decides what they carry. Raw coordinates follow the split only partly,
-so the disassembler rotates into it, then picks axes within each block. It finds blocks by
-structure (which units write and read a direction), never by what a direction holds. Until it
-does, it writes the model's own coordinates as one block, `(d 10)`, unless it is handed a frame (an
-orthonormal matrix and block sizes).
+directions, so training decides what they carry. Raw coordinates follow the split only partly.
+
+By default the disassembler writes the model's own coordinates as one block, `(d 10)`. It also
+writes any frame it is handed (an orthonormal matrix and block sizes), and `asm.reframe` moves a
+listing from one frame to another. The **writer frame** (`asm.writer_frame`, `tga-algzoo disasm
+--frame writers`) finds one by structure, never by what a direction holds:
+
+- **Blocks by first writer**, in the order the residual meets them: the constant (the
+  embedding's mean), the token or value, position, then each layer's attention and MLP. A
+  writer's block is the part of its write that no earlier block holds: the directions carrying
+  more than 1e-3 of its write energy. What no writer claims is a last block.
+- **Axes inside a block by quartimax**: the rotation that concentrates every read and write
+  vector in the fewest slots, each vector weighted by its share in the block. Axes are ordered
+  by the writer's energy and signed so the residual's mean (or skew) along each is positive.
+- Energies are measured by running the listing on inputs, so they don't change with unit scale.
+  The listing doesn't name its blocks; a comment line above the header says which writer opened
+  each, `; blocks by first writer: (d 0) the constant, (d 1) value, (d 2) position`.
+
+In the d = 10 2nd_argmax twin it gives `(d 1 1 8)`. Every position row then has about 2.5 on
+`(d 0 0)`, the value has its own slot, and the 8-slot position block is the held block above. One
+QK channel reads the value slot on both sides; another reads mostly the constant. Over the grid
+its blocks follow the task. In the position-answer twins, position takes whatever the constant
+and the value leave (8 slots at d = 10). In median, whose answer ignores order, position gets 1 to
+3 slots even at d = 10. In longest_cycle the token block claims first, and position keeps 0 to 2
+slots.
+
+Other frames read worse by eye:
+
+- Orthogonal ICA on the residual each read sees (r/ρ, pooled over sites) makes dense listings.
+  It finds directions where the activations are far from Gaussian, which mix position codes. The
+  structure that makes a listing short is in the weights.
+- Global quartimax over all read and write vectors gives the fewest terms (10 to 25% fewer than
+  the model's coordinates at d ≥ 8), but its slots have no order and no blocks.
+- On terms per vector, the writer frame ties the model's own coordinates over the grid (fewer at
+  d = 5 and 10, more at d = 2 and 8). At d = 16 and 32 every frame leaves about half the slots in
+  each vector, so making a wide listing short is the simplifier's job, not the frame's.
 
 A trained grid twin (2 layers, 1 head, d from 2 to 10, at most 10 MLP units) lists in at most
 about 60 unit forms of at most 10 terms per read.
@@ -167,7 +198,9 @@ a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models
 - assemble(disassemble(W)) and the interpreter both reproduce W's logits to float32 rounding, at
   most 3e-4 of the logit scale. Answers agree except at ties: one input in 2,048, in a few
   d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
-- The same holds in a random orthonormal frame split into two blocks.
+- The same holds in a random orthonormal frame split into two blocks, and in the writer frame:
+  on all 596 the text round trip is exact, logits stay within 1.1e-4 of their scale, and every
+  answer is the same.
 - The interpreter's mean ablation and read patching matched the model-based unit forward that
   `unit_graph.py` used before it ran on listings, to about 1e-6. Traced on listings, 15 of 16
   sampled twins gave the tracked circuit exactly (nodes, agreement, edges); the 16th, a
@@ -176,7 +209,10 @@ a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models
 
 ## Open
 
-- How the disassembler finds blocks (per-layer read and write strength) and axes within them.
-- A canonical order for blocks, such as by the first unit that writes each (the embedding, then
-  each layer in turn), which the hist listing follows; and how to break ties within one writer.
+- Whether the writer frame should be the disassembler's default. It runs the listing on inputs
+  to measure energies, though it names nothing.
+- Order dependence: the first writer claims the directions it shares with later ones, as token
+  does over position in longest_cycle.
+- Units within a writer: the frame splits by writer group (a layer's attention, its MLP), not
+  by unit.
 - Grouped-query heads (`n_kv_heads < n_heads`); no grid model uses them.
