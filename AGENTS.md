@@ -67,12 +67,14 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   (`docs/L.md`): the reader, the listing, the assembler and disassembler (exact
   inverses up to float32 rounding, in any orthonormal frame), and an interpreter
   that runs a listing unit by unit with mean ablation and read patching under
-  `unit_graph.py`'s unit names. Slots are flat, `(d i)`. `frame.py` gives the
-  disassembler its canonical frame, the rotation that jointly diagonalizes every
-  writer's write energy and every reader's read matrix, and comments each slot
-  with the writers and readers that hold the most of theirs there. `docs/H.md`
-  sketches H, a small Lisp a person reads; the simplifier, compiler and
-  decompiler planned around the two are not built.
+  `unit_graph.py`'s unit names, computing units and writes only when read and
+  reusing an earlier run's unchanged sites. Slots are flat, `(d i)`. `frame.py`
+  gives the disassembler its canonical frame, the rotation that jointly
+  diagonalizes every writer's write energy and every reader's read matrix
+  (Jacobi sweeps compiled with numba), and comments each slot with the writers
+  and readers that hold the most of theirs there. `docs/H.md` sketches H, a
+  small Lisp a person reads; the simplifier, compiler and decompiler planned
+  around the two are not built.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -84,7 +86,7 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
 selection, and every twin seed's circuit (`zoo_circuits/`). The grid trains in
 well under an hour on an M-series Mac with MPS and CPU workers together, and
-traces every circuit in a few minutes.
+traces every circuit in about a minute.
 
 ## Working here
 

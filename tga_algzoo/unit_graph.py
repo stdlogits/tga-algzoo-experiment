@@ -72,27 +72,29 @@ def unit_graph(lst: Listing, cfg: ModelConfig, *, n_samples: int = 8192, seed: i
             return 1.0 - ((logits[..., 0] - ref).pow(2).mean().sqrt() / ref.std()).item()
         return (logits.argmax(-1) == ref).float().mean().item()
 
-    def ablated(units, **kw):
-        return interpret(lst, x, ablate={u: means[u] for u in units}, **kw).logits
+    def ablated(units, base, **kw):  # each run reuses base's sites before the first one it changes
+        return interpret(lst, x, ablate={u: means[u] for u in units}, base=base, **kw)
 
-    solo = {u: 1.0 - judge(ablated([u])) for u in means}
+    solo = {u: 1.0 - judge(ablated([u], run).logits) for u in means}
     dropped: list[str] = []
+    crun = run                          # the run with `dropped` ablated
     for _ in range(3):  # passes until nothing more can go
         before = len(dropped)
         for u in sorted((u for u in means if u not in dropped), key=lambda u: solo[u]):
-            if judge(ablated([*dropped, u])) >= keep:
+            trial = ablated([*dropped, u], crun)
+            if judge(trial.logits) >= keep:
                 dropped.append(u)
+                crun = trial
         if len(dropped) == before:
             break
     kept = [u for u in means if u not in dropped]
-    crun = interpret(lst, x, ablate={u: means[u] for u in dropped})
     circuit = judge(crun.logits)
     wmeans = {s: w.mean(0) for s, w in crun.writes.items()}
     if "pos" in wmeans:  # position is the same in every input: patch it to its mean over the value positions
         n = cfg.seq_len
         wmeans["pos"] = wmeans["pos"].clone()
         wmeans["pos"][:n] = wmeans["pos"][:n].mean(0)
-    inside = {u: circuit - judge(ablated([*dropped, u])) for u in kept}
+    inside = {u: circuit - judge(ablated([*dropped, u], crun).logits) for u in kept}
 
     def upstream(target: str) -> list[str]:
         """Writers that can feed a read of `target`: embeddings and kept OV/MLP units before it."""
@@ -109,7 +111,7 @@ def unit_graph(lst: Listing, cfg: ModelConfig, *, n_samples: int = 8192, seed: i
         for side in SIDES[unit_kind(target)[0]]:
             read = ("output", "read") if target == "output" else (target, side)
             for s in upstream(target):
-                lg = interpret(lst, x, ablate={u: means[u] for u in dropped}, patch={read: {s: wmeans[s]}}).logits
+                lg = ablated(dropped, crun, patch={read: {s: wmeans[s]}}).logits
                 drop = circuit - judge(lg)
                 if drop >= min_edge:
                     edges.append({"source": s, "target": target, "side": side, "drop": drop})

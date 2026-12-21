@@ -12,6 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "a9lim", email = "mx@a9l.im" }, { name = "treetowntree" }]
 dependencies = [
+    "numba",
     "numpy",
     "safetensors",
     "torch",

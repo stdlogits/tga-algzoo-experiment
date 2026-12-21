@@ -124,7 +124,8 @@ its job. It chooses by structure, never by what a direction holds (`tga_algzoo/f
   read matrix: its unit-length read vectors, each weighted by its unit's importance (the RMS of a
   QK channel's score term, or of an OV or MLP unit's output).
 - The **canonical frame** is the rotation that makes all of these, each normalized to trace 1,
-  as diagonal as possible at once (Jacobi joint diagonalization, after Cardoso and Souloumiac).
+  as diagonal as possible at once (Jacobi joint diagonalization, after Cardoso and Souloumiac,
+  its sweeps compiled with numba).
   Each slot is then, as far as one rotation allows, a line between a few writers and readers.
 - Slots are ordered by their first writer (the earliest writer holding a tenth of the slot's
   writer shares), then by the residual's energy. Each is signed so the residual's mean, or if
@@ -141,24 +142,25 @@ assembled and disassembled again, comes back identical.
 The d = 10 2nd_argmax twin opens:
 
 ```scheme
-; (d 0)  w: x 1.00 L0 attn 0.97 one 0.63  r: L0 v 0.82 L0 k 0.73 L0 q 0.59 L1 k 0.26
-; (d 1)  w: one 0.32  r: L0 gate 0.80 L1 k 0.38 L0 q 0.38 L0 k 0.25
-; (d 2)  w: L1 attn 0.79 pos 0.17  r: L1 q 0.32 L1 k 0.19 L1 gate 0.11
-; (d 3)  w: pos 0.15  r: L1 gate 0.25 out 0.13
+; (d 0)  w: x 1.00 L0 attn 0.97 one 0.67  r: L0 v 0.81 L0 k 0.71 L1 k 0.70 L0 q 0.58
+; (d 1)  w: one 0.28  r: L0 gate 0.81 L0 q 0.40 L0 k 0.27 L1 v 0.17
+; (d 2)  w: -  r: -
+; (d 3)  w: L1 attn 0.34 pos 0.21  r: L1 q 0.77 L1 k 0.13
 ```
 
-`(d 0)` is the value, into which layer 0's attention writes 97% of its energy, read by layer 0's
-v, k and q, and the value embedding is one term. `(d 1)` is the constant, read by layer 0's gate.
-`(d 2)` is where layer 1's attention writes. Position spreads thinly over `(d 2)` to `(d 9)`,
-read by layer 1 and the readout.
+`(d 0)` is the value, into which layer 0's attention writes 97% of its energy. Layer 0's v, k
+and q read it, and so does layer 1's k: the readout attends by value. The value embedding is one
+term. `(d 1)` is the constant, read by layer 0's gate. `(d 3)` holds 77% of what layer 1's query
+reads. Position spreads thinly over `(d 3)` to `(d 8)`, read by the readout, and `(d 2)` is quiet:
+no writer or reader holds a tenth of itself there.
 
 In a 4-layer d = 64 2nd_argmax model the comments read as a wiring diagram:
 
 - One slot is a value bus, written by the value and then by layers 1 and 2's attention, and read
   by layers 1 and 2's MLP gates.
 - One slot carries layer 0's attention to layer 1's q, and another layer 0's MLP to layer 1's k.
-- One slot is read only by layer 3's k, which puts 0.75 of its read there.
-- 46 of the 64 slots hold none of any writer's energy above 4/d: most of the residual carries
+- One slot is read only by layer 3's k, which puts 0.84 of its read there.
+- 45 of the 64 slots hold none of any writer's energy above 4/d: most of the residual carries
   little of anyone.
 
 Other frames read worse:
@@ -199,9 +201,13 @@ at model coordinate j with every norm gain 1.
 `asm.interpret(listing, x)` runs a listing unit by unit in float64 and returns the logits, every
 unit's activation (a QK channel's score term q_c k_c / √D for each query and key, an OV or MLP
 unit's value at each position) and every writer's residual write, under the names
-`unit_graph.py` uses (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token` or `x`, `pos`). It can
-replace a unit's activation (`ablate`, with `asm.unit_means` for mean ablation), let one read
-see chosen writers' writes replaced (`patch`), or block chosen attention pairs (`block`).
+`unit_graph.py` uses (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token` or `x`, `pos`). Activations
+and writes are computed when first read. With `(readout last)` the last layer runs at the last
+position only, as in the model. The interpreter can replace a unit's activation (`ablate`, with
+`asm.unit_means` for mean ablation), let one read see chosen writers' writes replaced (`patch`),
+or block chosen attention pairs (`block`). Given `base`, an earlier run on the same inputs, it
+takes every site before the first one whose ablations, patches or blocks differ from base's,
+which is how the circuit search avoids rerunning what it already ran.
 
 Circuits are traced on listings: `unit_graph.py` runs its search through the interpreter, and
 `tga-algzoo circuit` takes a checkpoint or a listing with `--task`. A circuit doesn't depend on
@@ -216,21 +222,22 @@ a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models
 - The text round trip is exact: a printed listing parses back to the same float32 numbers, and
   disassemble(assemble(P)) in the model's own coordinates prints P again.
 - The canonical frame is canonical: a canonical listing, assembled and disassembled again,
-  comes back identical, on all 596 and on four 4-layer models at d = 64 and 128.
+  comes back identical, on all 596 and on four 4-layer models at d = 64 and 128. Disassembling
+  takes at most 1.1 s on any of them (0.2 s at d = 64, 0.7 s at d = 128).
 - assemble(disassemble(W)) and the interpreter both reproduce W's logits to float32 rounding, at
   most 2e-4 of the logit scale. Answers agree except at ties: one input in 2,048, in a few
   d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
 - The same holds in the model's own coordinates and in a random orthonormal frame.
 - The interpreter's mean ablation and read patching matched the model-based unit forward that
-  `unit_graph.py` used before it ran on listings, to about 1e-6. Traced on listings, 15 of 16
-  sampled twins gave the tracked circuit exactly (nodes, agreement, edges); the 16th, a
-  longest_cycle twin with 27 possible inputs and 13 units whose solo ablation costs nothing, kept
-  a different but equally exact circuit, since the search now breaks such ties in unit order.
+  `unit_graph.py` used before it ran on listings, to about 1e-6. Traced on listings, the 395
+  tracked twin circuits (`data/summary/zoo_circuits`, traced with that forward) come back with
+  the same nodes and edges in 375: 313 exactly, 55 median twins with the agreement changed in
+  its last digits, 7 with a few inputs' answers changed. In the other 20 (15 longest_cycle, 5
+  2nd_argmax at d = 8) the greedy search took another path at a near-tie, such as a longest_cycle
+  twin with 27 possible inputs and units whose solo ablation costs nothing, and kept a different
+  but equally exact circuit. A twin's circuit takes 1 to 9 s on one thread.
 
 ## Open
 
 - Writer and reader groups are per layer; per head, or per unit, would be finer.
-- The joint diagonalization's Jacobi sweeps take a few seconds at d = 64 and about a minute at
-  d = 128, and the interpreter keeps every unit's write, so its memory grows with the square of
-  the width. The frame needs only per-group sums.
 - Grouped-query heads (`n_kv_heads < n_heads`); no grid model uses them.

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cache, reduce
 
 import numpy as np
 import torch
@@ -29,32 +30,35 @@ WIDTH = 100
 
 # --- s-expressions -------------------------------------------------------------------------------
 
+_TOKEN = re.compile(r"[()]|[^\s()]+")
+
+
 def read(text: str) -> list:
     """Every form in `text`. Numbers become floats, other atoms stay strings; `;` starts a comment."""
-    toks = re.findall(r"[()]|[^\s()]+", re.sub(r";[^\n]*", "", text))
-
-    def form(i: int):
-        if toks[i] == ")":
-            raise SyntaxError("unexpected )")
-        if toks[i] == "(":
-            out, i = [], i + 1
-            while toks[i] != ")":
-                x, i = form(i)
-                out.append(x)
-            return out, i + 1
-        try:
-            return float(toks[i]), i + 1
-        except ValueError:
-            return toks[i], i + 1
-
-    forms, i = [], 0
-    try:
-        while i < len(toks):
-            x, i = form(i)
-            forms.append(x)
-    except IndexError:
-        raise SyntaxError("unbalanced parentheses") from None
-    return forms
+    if ";" in text:
+        text = re.sub(r";[^\n]*", "", text)
+    atoms: dict[str, float | str] = {}
+    stack: list[list] = [[]]
+    for tok in _TOKEN.findall(text):
+        if tok == "(":
+            stack.append([])
+        elif tok == ")":
+            if len(stack) == 1:
+                raise SyntaxError("unexpected )")
+            done = stack.pop()
+            stack[-1].append(done)
+        else:
+            atom = atoms.get(tok)
+            if atom is None:
+                try:
+                    atom = float(tok)
+                except ValueError:
+                    atom = tok
+                atoms[tok] = atom
+            stack[-1].append(atom)
+    if len(stack) != 1:
+        raise SyntaxError("unbalanced parentheses")
+    return stack[0]
 
 
 def num(x) -> str:
@@ -113,6 +117,23 @@ class _Vectors:
     def __init__(self, d: int) -> None:
         self.d = d
 
+    def _terms(self, e) -> np.ndarray | None:
+        """A vector in the shape the disassembler prints, (+ t ...) or one t, each t a slot (d i)
+        or (* c (d i)): the same numbers eval gives, without building a vector per term. None for
+        anything else, which eval then reads (and reports)."""
+        v = np.zeros(self.d)
+        for t in (e[1:] if isinstance(e, list) and e[:1] == ["+"] else [e]):
+            if not isinstance(t, list):
+                return None
+            if len(t) == 3 and t[0] == "*" and isinstance(t[1], float) and isinstance(t[2], list):
+                c, t = t[1], t[2]
+            else:
+                c = 1.0
+            if len(t) != 2 or t[0] != "d" or not isinstance(t[1], float) or not t[1].is_integer() or not 0 <= t[1] < self.d:
+                return None
+            v[int(t[1])] += c
+        return v
+
     def eval(self, e):
         if isinstance(e, float):
             return e
@@ -144,6 +165,9 @@ class _Vectors:
         raise SyntaxError(f"unknown operator {op!r}")
 
     def vector(self, e) -> np.ndarray:
+        v = self._terms(e)                 # the printed shape, filled in directly
+        if v is not None:
+            return v
         v = self.eval(e)
         if isinstance(v, float):
             if v != 0:
@@ -255,7 +279,8 @@ def parse(text: str) -> Listing:
 
 
 def _vec_str(v: np.ndarray, slots: list[str]) -> str:
-    terms = [s if c == 1 else f"(* {num(c)} {s})" for c, s in zip(v, slots) if c != 0]
+    nz = np.flatnonzero(v)
+    terms = [slots[i] if c == 1 else f"(* {num(c)} {slots[i]})" for i, c in zip(nz.tolist(), v[nz].tolist())]
     if not terms:
         return "0"
     return terms[0] if len(terms) == 1 else "(+ " + " ".join(terms) + ")"
@@ -430,117 +455,260 @@ def _listing(model: TGATransformer, Q: np.ndarray) -> Listing:
 
 # --- interpreter ---------------------------------------------------------------------------------
 
+@cache
+def _layer_names(l: int, H: int, D: int, M: int) -> tuple[list[str], list[str], list[str]]:
+    return ([f"L{l} QK {h}.{c}" for h in range(H) for c in range(D)],
+            [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)],
+            [f"L{l} MLP {c}" for c in range(M)])
+
+
 def unit_names(lst: Listing) -> list[str]:
     """Every unit, named as in `unit_graph.py`: "L0 QK 0.3", "L0 OV 0.3", "L0 MLP 5"."""
-    H, D = lst.heads, lst.head_dim
-    out = []
-    for l in range(lst.n_layers):
-        out += [f"L{l} QK {h}.{c}" for h in range(H) for c in range(D)]
-        out += [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)]
-        out += [f"L{l} MLP {c}" for c in range(lst.mlp_dim)]
-    return out
+    return [u for l in range(lst.n_layers) for names in _layer_names(l, lst.heads, lst.head_dim, lst.mlp_dim)
+            for u in names]
+
+
+@cache
+def _site_order(L: int, M: int) -> dict[str, int]:
+    """The read sites in order: "L0 attn", "L0 mlp" (with MLP units), ..., "output"."""
+    sites = [s for l in range(L) for s in ((f"L{l} attn", f"L{l} mlp") if M else (f"L{l} attn",))]
+    return {s: i for i, s in enumerate([*sites, "output"])}
+
+
+def _site(name: str) -> str:
+    """The site of a unit, or of a read patched on it."""
+    if name == "output":
+        return "output"
+    layer, kind = name.split()[:2]
+    return f"{layer} {'mlp' if kind == 'MLP' else 'attn'}"
+
+
+class Lazy(Mapping):
+    """A mapping whose values are made on first use: the interpreter names every unit's activation
+    and write, and computes one only when it is read."""
+
+    def __init__(self) -> None:
+        self._make: dict = {}
+        self._made: dict = {}
+
+    def put(self, key, value) -> None:
+        self._make[key] = None
+        self._made[key] = value
+
+    def defer(self, key, make, *args) -> None:
+        self._make[key] = (make, args)
+
+    def take(self, other: Lazy, keys) -> None:
+        """Share other's entries for keys, made or not."""
+        for key in keys:
+            self._make[key] = other._make[key]
+            if key in other._made:
+                self._made[key] = other._made[key]
+
+    def __getitem__(self, key):
+        if key not in self._made:
+            make, args = self._make[key]
+            self._made[key] = make(*args)
+        return self._made[key]
+
+    def __contains__(self, key) -> bool:
+        return key in self._make
+
+    def __iter__(self):
+        return iter(self._make)
+
+    def __len__(self) -> int:
+        return len(self._make)
 
 
 @dataclass
 class Run:
+    """An interpreted run. With (readout last) the last layer runs at the last position only, as in
+    the model, so its units, writes and residuals have one position."""
+
     logits: torch.Tensor | None = None                    # [B, T, out] (readout all) or [B, out]
-    units: dict[str, torch.Tensor] = field(default_factory=dict)
-    writes: dict[str, torch.Tensor] = field(default_factory=dict)
-    layers: list[dict] = field(default_factory=list)      # per layer: attention A [B, H, T, T], keys k [B, T, H, D]
+    units: Lazy = field(default_factory=Lazy)
+    writes: Lazy = field(default_factory=Lazy)
+    layers: list[dict] = field(default_factory=list)      # per layer: attention A [B, H, Tq, T]; q [B, Tq, H, D]
+    #   and k [B, T, H, D] (a QK channel's term is q_c k_c); the OV and MLP units' activations "ov" [B, Tq, H·D]
+    #   and "mlp" [B, Tq, M]; and the attention's and MLP's total writes "attn write", "mlp write" [B, Tq, d]
     resid: dict[str, torch.Tensor] = field(default_factory=dict)  # the residual each site reads [B, T, d]
+    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block), for `base`
 
 
+def _same(a, b) -> bool:
+    """The same ablation value, block or patch: the same objects."""
+    if a is b:
+        return True
+    return isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys() and all(a[k] is b[k] for k in a)
+
+
+def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, base: Run) -> int:
+    """The first site whose ablations, patches or blocks differ from base's run."""
+    blst, bx, bdtype, bablate, bpatch, bblock = base.setup
+    if blst is not lst or bx is not x or bdtype != dtype:
+        raise ValueError("base must be a run of the same listing on the same inputs")
+    order = _site_order(lst.n_layers, lst.mlp_dim)
+    first = order["output"]
+    for new, old in ((ablate, bablate), (patch, bpatch)):
+        for key in new.keys() | old.keys():
+            if not _same(new.get(key), old.get(key)):
+                first = min(first, order[_site(key[0] if isinstance(key, tuple) else key)])
+    for l in block.keys() | bblock.keys():
+        if not _same(block.get(l), bblock.get(l)):
+            first = min(first, order[f"L{l} attn"])
+    return first
+
+
+def _term(q: torch.Tensor, k: torch.Tensor, h: int, c: int) -> torch.Tensor:
+    return q[:, :, None, h, c] * k[:, None, :, h, c]
+
+
+def _column(t: torch.Tensor, u: int) -> torch.Tensor:
+    return t[..., u]
+
+
+def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
+    return act[..., u, None] * W[u]
+
+
+@torch.no_grad()
 def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
-              block: dict | None = None, dtype: torch.dtype = torch.float64) -> Run:
+              block: dict | None = None, base: Run | None = None, dtype: torch.dtype = torch.float64) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
-    units: a QK channel's score term q_c k_c / √D [B, T, T] (query, key); an OV or MLP unit's
-    activation [B, T]. writes: the residual write [B, T, d] of each source ("token" or "x", "pos")
-    and of each OV and MLP unit. resid: the residual [B, T, d] each site reads ("L0 attn", "L0 mlp",
-    ..., "output"), before its norm.
+    units: a QK channel's score term q_c k_c / √D [B, Tq, T] (query, key); an OV or MLP unit's
+    activation [B, Tq]. writes: the residual write of each source ("token" or "x", "pos") [B, T, d]
+    and of each OV and MLP unit [B, Tq, d]. Tq is T, or 1 in the last layer with (readout last).
+    Units and writes are computed when first read. resid: the residual each site reads ("L0 attn",
+    "L0 mlp", ..., "output"), before its norm.
     ablate: {unit name: value}; the unit's activation is replaced by the value (broadcast over
     the batch, e.g. its mean from `unit_means`).
     patch: {(unit name, side): {writer name: write}}; that one read sees those writers' writes
-    replaced. Sides are q, k (QK), gate, v (OV), gate, up (MLP), and ("output", "read").
-    block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest)."""
-    ablate, patch = ablate or {}, patch or {}
+    replaced (a write broadcasts against [B, T, d]). Sides are q, k (QK), gate, v (OV), gate, up
+    (MLP), and ("output", "read").
+    block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest).
+    base: a run of the same listing on the same x (the same objects). Every site before the first
+    whose ablations, patches or blocks differ from base's is taken from it, not recomputed; the run
+    is the same."""
+    ablate, patch, block = ablate or {}, patch or {}, block or {}
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype)
     B, T = x.shape
-    H, D, d, M = lst.heads, lst.head_dim, lst.d, lst.mlp_dim
-    run = Run()
-    if lst.vocab is not None:
-        run.writes["token"] = T_(lst.embed)[x]
+    H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
+    HD, last = H * D, lst.readout == "last"
+    order = _site_order(L, M)
+    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, base)
+    run = Run(setup=(lst, x, dtype, ablate, patch, block))
+    inp = "token" if lst.vocab is not None else "x"
+    if start:
+        run.writes.take(base.writes, [inp, "pos"])
+        r = base.resid[list(order)[start]]
     else:
-        run.writes["x"] = x.to(dtype)[..., None] * T_(lst.embed[0])
-    run.writes["pos"] = T_(lst.pos)[:T].expand(B, T, d)
-    r = run.writes["token" if lst.vocab is not None else "x"] + run.writes["pos"]
+        run.writes.put(inp, T_(lst.embed)[x] if lst.vocab is not None else x.to(dtype)[..., None] * T_(lst.embed[0]))
+        run.writes.put("pos", T_(lst.pos)[:T].expand(B, T, d))
+        r = run.writes[inp] + run.writes["pos"]
 
     def norm(r_: torch.Tensor) -> torch.Tensor:
         return r_ / torch.sqrt(r_.pow(2).mean(-1, keepdim=True) + EPS)
 
-    def reads(r_: torch.Tensor, W: torch.Tensor, names: list[str], side: str) -> torch.Tensor:
-        """norm(r) @ W.T [B, T, U], with any patched read recomputed on its patched residual."""
-        out = norm(r_) @ W.T
-        for u, name in enumerate(names):
-            swap = patch.get((name, side))
-            if swap:
-                rp = r_ - sum(run.writes[s] - torch.as_tensor(w, dtype=dtype) for s, w in swap.items())
-                out[..., u] = norm(rp) @ W[u]
+    def reads(r_: torch.Tensor, nr: torch.Tensor, W: torch.Tensor, sides: list[tuple[list[str], str]],
+              at: slice) -> torch.Tensor:
+        """The reads W [U, d] of norm(r_) = nr at positions `at`, W's rows the units of each
+        (names, side) in turn, with any patched read recomputed on its patched residual."""
+        out = nr[:, at] @ W.T
+        if patch:
+            col = 0
+            for names, side in sides:
+                for u, name in enumerate(names):
+                    swap = patch.get((name, side))
+                    if swap:
+                        rp = r_[:, at] - sum(run.writes[s][:, at] - _at(w, at) for s, w in swap.items())
+                        out[..., col + u] = norm(rp) @ W[col + u]
+                col += len(names)
         return out
 
-    def ablated(name: str, act: torch.Tensor) -> torch.Tensor:
-        if name in ablate:
-            return torch.as_tensor(ablate[name], dtype=dtype).expand_as(act).clone()
-        return act
+    def _at(w, at: slice) -> torch.Tensor:
+        """A patched write at positions `at`: [.., T, d] is sliced, a [d] vector broadcasts."""
+        w = torch.as_tensor(w, dtype=dtype)
+        return w[..., at, :] if w.dim() > 1 else w
+
+    def ablated(name: str, shape: tuple) -> torch.Tensor:
+        return torch.as_tensor(ablate[name], dtype=dtype).expand(shape).clone()
 
     causal = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
-    for l in range(lst.n_layers):
-        run.resid[f"L{l} attn"] = r
-        qk_names = [f"L{l} QK {h}.{c}" for h in range(H) for c in range(D)]
-        ov_names = [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)]
-        q_pre = reads(r, T_(lst.qk[l, :, :, 0].reshape(H * D, d)), qk_names, "q").view(B, T, H, D)
-        k_pre = reads(r, T_(lst.qk[l, :, :, 1].reshape(H * D, d)), qk_names, "k").view(B, T, H, D)
-        g_pre = reads(r, T_(lst.ov[l, :, :, 0].reshape(H * D, d)), ov_names, "gate")
-        v = reads(r, T_(lst.ov[l, :, :, 1].reshape(H * D, d)), ov_names, "v").view(B, T, H, D)
-        q = F.rms_norm(F.silu(q_pre), (D,), None, EPS) * T_(lst.gamma[l])
-        k = F.rms_norm(F.silu(k_pre), (D,), None, EPS)
-        term = torch.einsum("bihc,bjhc->bhcij", q, k) / math.sqrt(D)       # [B, H, D, T, T]
-        for h in range(H):
-            for c in range(D):
-                name = f"L{l} QK {h}.{c}"
-                term[:, h, c] = ablated(name, term[:, h, c])
-                run.units[name] = term[:, h, c]
-        scores = term.sum(2)
-        if lst.causal:
-            scores = scores.masked_fill(causal, float("-inf"))
-        if block and l in block:
-            scores = scores.masked_fill(block[l], float("-inf"))
-        A = scores.softmax(-1)
-        run.layers.append({"A": A, "k": k})
-        o = torch.einsum("bhij,bjhc->bihc", A, v).reshape(B, T, H * D)
-        act = torch.sigmoid(g_pre) * o
-        Wo = T_(lst.ov[l, :, :, 2].reshape(H * D, d))
-        for u, name in enumerate(ov_names):
-            act[..., u] = ablated(name, act[..., u])
-            run.units[name] = act[..., u]
-            run.writes[name] = act[..., u, None] * Wo[u]
-        r = r + act @ Wo
-        if M:
+    every = slice(None)
+    for l in range(L):
+        qk_names, ov_names, mlp_names = _layer_names(l, H, D, M)
+        at = slice(-1, None) if last and l == L - 1 else every   # the query positions this layer runs at
+        Tq = 1 if at != every else T
+        if order[f"L{l} attn"] < start:
+            run.resid[f"L{l} attn"] = base.resid[f"L{l} attn"]
+            run.units.take(base.units, qk_names + ov_names)
+            run.writes.take(base.writes, ov_names)
+            run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
+        else:
+            run.resid[f"L{l} attn"] = r
+            nr = norm(r)
+            stack = lambda *ws: T_(np.stack(ws).reshape(len(ws) * HD, d))
+            q_pre, g_pre = reads(r, nr, stack(lst.qk[l, :, :, 0], lst.ov[l, :, :, 0]),
+                                 [(qk_names, "q"), (ov_names, "gate")], at).split(HD, -1)
+            k_pre, v = reads(r, nr, stack(lst.qk[l, :, :, 1], lst.ov[l, :, :, 1]),
+                             [(qk_names, "k"), (ov_names, "v")], every).split(HD, -1)
+            q = F.rms_norm(F.silu(q_pre.reshape(B, Tq, H, D)), (D,), None, EPS) * (T_(lst.gamma[l]) / math.sqrt(D))
+            k = F.rms_norm(F.silu(k_pre.reshape(B, T, H, D)), (D,), None, EPS)
+            scores = torch.einsum("bihc,bjhc->bhij", q, k)    # the sum of every channel's term
+            for u, name in enumerate(qk_names):
+                h, c = divmod(u, D)
+                if name in ablate:
+                    a = ablated(name, (B, Tq, T))
+                    scores[:, h] += a - _term(q, k, h, c)
+                    run.units.put(name, a)
+                else:
+                    run.units.defer(name, _term, q, k, h, c)
+            if lst.causal:
+                scores = scores.masked_fill(causal[at], float("-inf"))
+            if l in block:
+                scores = scores.masked_fill(block[l][at], float("-inf"))
+            A = scores.softmax(-1)
+            o = torch.einsum("bhij,bjhc->bihc", A, v.reshape(B, T, H, D)).reshape(B, Tq, HD)
+            act = torch.sigmoid(g_pre) * o
+            for u, name in enumerate(ov_names):
+                if name in ablate:
+                    act[..., u] = ablated(name, (B, Tq))
+            Wo = T_(lst.ov[l, :, :, 2].reshape(HD, d))
+            for u, name in enumerate(ov_names):
+                run.units.defer(name, _column, act, u)
+                run.writes.defer(name, _write, act, Wo, u)
+            write = act @ Wo
+            run.layers.append({"A": A, "q": q, "k": k, "ov": act, "attn write": write})
+            r = r[:, at] + write
+        if not M:
+            continue
+        if order[f"L{l} mlp"] < start:
+            run.resid[f"L{l} mlp"] = base.resid[f"L{l} mlp"]
+            run.units.take(base.units, mlp_names)
+            run.writes.take(base.writes, mlp_names)
+            run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
+        else:
             run.resid[f"L{l} mlp"] = r
-            names = [f"L{l} MLP {c}" for c in range(M)]
-            gate = reads(r, T_(lst.mlp[l, :, 0]), names, "gate")
-            up = reads(r, T_(lst.mlp[l, :, 1]), names, "up")
+            W = T_(lst.mlp[l, :, :2].transpose(1, 0, 2).reshape(2 * M, d))
+            gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M, -1)
             act = F.silu(gate) * up
+            for u, name in enumerate(mlp_names):
+                if name in ablate:
+                    act[..., u] = ablated(name, (B, Tq))
             Wd = T_(lst.mlp[l, :, 2])
-            for u, name in enumerate(names):
-                act[..., u] = ablated(name, act[..., u])
-                run.units[name] = act[..., u]
-                run.writes[name] = act[..., u, None] * Wd[u]
-            r = r + act @ Wd
+            for u, name in enumerate(mlp_names):
+                run.units.defer(name, _column, act, u)
+                run.writes.defer(name, _write, act, Wd, u)
+            write = act @ Wd
+            run.layers[l].update({"mlp": act, "mlp write": write})
+            r = r + write
     run.resid["output"] = r
     swap = patch.get(("output", "read"))
     if swap:
-        r = r - sum(run.writes[s] - torch.as_tensor(w, dtype=dtype) for s, w in swap.items())
+        at = slice(-1, None) if last else every
+        r = r - sum(run.writes[s][:, at] - _at(w, at) for s, w in swap.items())
     logits = norm(r) @ T_(lst.reads).T
     run.logits = logits if lst.readout == "all" else logits[:, -1]
     return run

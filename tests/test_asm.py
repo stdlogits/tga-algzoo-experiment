@@ -123,3 +123,32 @@ def test_the_doc_listing_counts():
 def test_bad_listings(bad):
     with pytest.raises(SyntaxError):
         asm.parse(bad)
+
+
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
+def test_a_run_from_a_base_is_the_same_run(cfg):
+    lst = asm.disassemble(build_model(cfg, seed=0).eval(), np.eye(cfg.d_model))
+    x = _batch(cfg)
+    base = asm.interpret(lst, x)
+    means = asm.unit_means(base)
+    last = lst.n_layers - 1
+    last_ov = f"L{last} OV 0.0"
+    writer = next(u for u in means if "OV" in u)
+    cases = [dict(ablate={f"L{last} QK 0.0": means[f"L{last} QK 0.0"]}),
+             dict(ablate={last_ov: means[last_ov]}),
+             dict(ablate={"L0 OV 0.0": means["L0 OV 0.0"]}),
+             dict(patch={("output", "read"): {writer: base.writes[writer].mean(0)}}),
+             dict(patch={(f"L{last} QK 0.0", "q"): {"pos": base.writes["pos"].mean(0)}})]
+    if lst.mlp_dim:
+        mlp = f"L{last} MLP 0"
+        cases.append(dict(ablate={mlp: means[mlp]}))
+    for kw in cases:
+        fresh = asm.interpret(lst, x, **kw)
+        again = asm.interpret(lst, x, base=base, **kw)
+        assert torch.equal(fresh.logits, again.logits)
+        assert all(torch.equal(fresh.resid[s], again.resid[s]) for s in fresh.resid)
+        assert all(torch.equal(fresh.units[u], again.units[u]) for u in fresh.units)
+        chained = asm.interpret(lst, x, base=again, **kw)   # nothing differs: only the readout reruns
+        assert torch.equal(chained.logits, fresh.logits)
+    with pytest.raises(ValueError):
+        asm.interpret(lst, x.clone(), base=base)
