@@ -31,26 +31,26 @@ left as letters, so this shows the format rather than a working program.
      (d 1 4 4 1))                                ; one, is, freq, cnt
 
 (embed
-  (tok 0 (+ (* 30 (d 0)) (d 1 0)))
-  (tok 1 (+ (* 30 (d 0)) (d 1 1)))
-  (tok 2 (+ (* 30 (d 0)) (d 1 2)))
-  (tok 3 (+ (* 30 (d 0)) (d 1 3))))
+  (tok 0 (+ (* 30 (d 0 0)) (d 1 0)))
+  (tok 1 (+ (* 30 (d 0 0)) (d 1 1)))
+  (tok 2 (+ (* 30 (d 0 0)) (d 1 2)))
+  (tok 3 (+ (* 30 (d 0 0)) (d 1 3))))
 
 (L 0 attn
   (h 0                                           ; no qk forms: every key weighs the same
-    (ov 0 (* 3 (d 0)) (d 1 0) (* 57 (d 2 0)))    ; (d 2 0) ≈ count of 0s
-    (ov 1 (* 3 (d 0)) (d 1 1) (* 57 (d 2 1)))
-    (ov 2 (* 3 (d 0)) (d 1 2) (* 57 (d 2 2)))
-    (ov 3 (* 3 (d 0)) (d 1 3) (* 57 (d 2 3)))))
+    (ov 0 (* 3 (d 0 0)) (d 1 0) (* 57 (d 2 0)))  ; (d 2 0) ≈ count of 0s
+    (ov 1 (* 3 (d 0 0)) (d 1 1) (* 57 (d 2 1)))
+    (ov 2 (* 3 (d 0 0)) (d 1 2) (* 57 (d 2 2)))
+    (ov 3 (* 3 (d 0 0)) (d 1 3) (* 57 (d 2 3)))))
 
 (L 0 mlp
-  (mlp 0 (- (* a (d 1 0)) (* b (d 0))) (* c (d 2 0)) (d 3))
-  (mlp 1 (- (* a (d 1 1)) (* b (d 0))) (* c (d 2 1)) (d 3))
-  (mlp 2 (- (* a (d 1 2)) (* b (d 0))) (* c (d 2 2)) (d 3))
-  (mlp 3 (- (* a (d 1 3)) (* b (d 0))) (* c (d 2 3)) (d 3)))
+  (mlp 0 (- (* a (d 1 0)) (* b (d 0 0))) (* c (d 2 0)) (d 3 0))
+  (mlp 1 (- (* a (d 1 1)) (* b (d 0 0))) (* c (d 2 1)) (d 3 0))
+  (mlp 2 (- (* a (d 1 2)) (* b (d 0 0))) (* c (d 2 2)) (d 3 0))
+  (mlp 3 (- (* a (d 1 3)) (* b (d 0 0))) (* c (d 2 3)) (d 3 0)))
 
 (readout
-  (out 3 (- (* 6 (d 3)) (* 0.3 (d 0))))          ; 2c·(d 3) − c², largest at c = (d 3)
+  (out 3 (- (* 6 (d 3 0)) (* 0.3 (d 0 0))))      ; 2c·(d 3 0) − c², largest at c = (d 3 0)
   ...)
 ```
 
@@ -72,8 +72,8 @@ its MLP units; their writes add.
 Every unit form reads its gate first, and all three unit kinds are indexed by `c`: a unit and a
 channel are the same thing here.
 
-A vector is a slot (`(d 3)`, `(d 1 0)`), a scaled one (`(* 57 (d 2 0))`), or a sum of those
-(`(+ (* 30 (d 0)) (d 1 0))`); `+`, `-` and `*` mean what they do in Scheme. The disassembler prints
+A vector is a slot (`(d 1 0)`), a scaled one (`(* 57 (d 2 0))`), or a sum of those
+(`(+ (* 30 (d 0 0)) (d 1 0))`); `+`, `-` and `*` mean what they do in Scheme. The disassembler prints
 every vector as one `+` of signed terms, so it has one shape. Zero terms and all-zero forms are
 left out. Numbers print as the shortest decimal that reads back as the same float32, so a listing
 is exact; rounding for reading is the simplifier's job.
@@ -83,9 +83,10 @@ The `tga` form gives `n`, `(readout last)` or `(readout all)`, and `causal` when
 body indexes: `(h 1 10)` one head of ten channels (each head has that many QK channels and OV
 units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a continuous
 input), and `(out 7)` classes. Last, `(d 1 4 4 1)` splits the residual into blocks of those
-sizes, in order, so its width is their sum. In the body `(d b i)` is slot i of block b, and a
-one-slot block is just `(d b)`. A model with no split is `(d 10)`, with slots `(d 0 0)` to
-`(d 0 9)`.
+sizes, in order, so its width is their sum. In the body a slot is always written in full, as
+`(d b i)` for slot i of block b: a one-slot block's slot is `(d 0 0)`, and a model with no split,
+`(d 10)`, has slots `(d 0 0)` to `(d 0 9)`. So a reference has one shape, and it means the same
+thing in every listing.
 
 Slots and blocks have no names. Choosing the frame is structure; saying what a direction holds is
 interpretation, and that belongs to the decompiler (H names its streams with `let*`), not to the
