@@ -79,7 +79,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
-    p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "decompile", "round-trip", "export"])
+    p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "export"])
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
     p_zoo.add_argument("--steps", type=int, default=None, help="Training length (train, select); default the grid's.")
@@ -88,8 +88,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--threads", type=int, default=2, help="Torch threads per worker.")
     p_zoo.add_argument("--device", type=str, default="cpu")
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
-    p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, decompile, export).")
-    p_zoo.add_argument("--redo", action="store_true", help="Decompile seeds that already have a program (decompile).")
+    p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str)
@@ -99,14 +98,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--keep", type=float, default=0.97, help="Agreement the circuit must keep.")
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
-
-    p_dec = sub.add_parser("decompile", help="Decompile any TGA checkpoint into a program, layer by layer (printed as Python).")
-    p_dec.add_argument("checkpoint", type=str)
-    p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for the report and program.")
-
-    p_comp = sub.add_parser("compile", help="Compile a decompiled program (a decompile JSON) into a TGA checkpoint.")
-    p_comp.add_argument("program", type=str, help="JSON from `decompile --json` or data/summary/zoo_programs.")
-    p_comp.add_argument("--out", type=str, required=True, help="Checkpoint path to write.")
 
     return parser
 
@@ -152,7 +143,7 @@ def main(argv: list[str] | None = None) -> None:
         out_doc: dict = {
             "checkpoint": args.checkpoint,
             "step": payload.get("step"),
-            "n_params": sum(p.numel() for p in model.parameters()),
+            "n_params": payload.get("n_params"),
             "eval": res,
         }
         if args.noise_stds:
@@ -204,31 +195,6 @@ def main(argv: list[str] | None = None) -> None:
         print(f"{title}: {len(g['nodes'])} of {g['n_units']} units, circuit {g['circuit_agree']:.4f}; drew {args.out}")
         return
 
-    if args.command == "decompile":
-        from .decompile import decompile
-
-        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        d = decompile(model, cfg.task, cfg.seq_len)
-        print(d.source())
-        if args.json:
-            Path(args.json).write_text(json.dumps(d.to_dict(), indent=2) + "\n")
-        return
-
-    if args.command == "compile":
-        import torch
-
-        from .compile import check, compile_program
-        from .program import Program
-
-        prog = Program.from_dict(json.loads(Path(args.program).read_text())["program"])
-        model = compile_program(prog)
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"model_config": model.cfg.to_dict(), "state_dict": model.state_dict()}, args.out)
-        c = model.cfg
-        print(f"compiled {prog.name}: d_model {c.d_model}, {c.n_layers} layers, {c.n_heads} heads, mlp {c.mlp_dim}; "
-              + ", ".join(f"{k} {v:.4f}" for k, v in check(prog, model, 16_384).items()))
-        return
-
     if args.command == "zoo":
         from . import zoo
 
@@ -239,15 +205,6 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "export":
             rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
             print(f"exported {len(rows)} cells to export/tga-algzoo")
-            return
-        if args.action == "decompile":
-            zoo.decompile_grid(args.out or "data/summary/zoo_select.json", tasks=args.tasks, workers=args.workers,
-                               threads=args.threads, runs_dir=args.runs_dir, redo=args.redo)
-            return
-        if args.action == "round-trip":
-            rows = zoo.round_trip_grid(runs_dir=args.runs_dir, workers=args.workers, threads=args.threads)
-            done = [r for r in rows if r["compiled"]]
-            print(f"compiled {len(done)} of {len(rows)} programs")
             return
         if args.action == "circuits":
             zoo.circuit_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,

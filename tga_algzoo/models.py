@@ -7,8 +7,8 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from torch import nn
 
 from .optim import (
     BASE_NORMAL_INIT_STD,
@@ -57,14 +57,11 @@ class ModelConfig:
     pos_embed: bool = True
     input_range: int | None = None
     eps: float = 1e-6
-    readout: str = ""   # "last" or "all" (every token answers); "" takes the task's
 
     def __post_init__(self) -> None:
         spec = get_task(self.task)
         if self.input_range is None and spec.input_type == "discrete":
-            self.input_range = spec.vocab if spec.vocab is not None else self.seq_len
-        if not self.readout:
-            self.readout = spec.readout
+            self.input_range = self.seq_len
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
         if self.arch in ("tga", "hybrid", "gdn"):
@@ -103,7 +100,7 @@ class ModelConfig:
 
     @property
     def output_size(self) -> int:
-        return get_task(self.task).n_classes(self.seq_len, self.input_range)
+        return self.seq_len if self.task_type == "dist" else 1
 
     @property
     def head_dim(self) -> int:
@@ -426,7 +423,7 @@ class GatedDeltaNet(nn.Module):
         need_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Exact parallel chunked WY formulation for MPS and CUDA (zero Python loop for T <= 64)."""
-        _B, T, _H, _D_h = q_f.shape
+        B, T, H, D_h = q_f.shape
         q_h = q_f.transpose(1, 2)  # [B, H, T, D_h]
         k_h = k_f.transpose(1, 2)
         v_h = v_f.transpose(1, 2)
@@ -731,10 +728,6 @@ class TGATransformer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)
-        if self.cfg.readout == "all":
-            for block in self.blocks:
-                h = block(h)
-            return self.unembed(self.final_norm(h))
         for block in self.blocks[:-1]:
             h = block(h)
         h_last = self.blocks[-1](h, last_only=True)[:, 0]
@@ -746,7 +739,7 @@ class TGATransformer(nn.Module):
         for block in self.blocks:
             h, lc = block(h, return_cache=True)
             layer_caches.append(lc)
-        final_h = self.final_norm(h if self.cfg.readout == "all" else h[:, -1])
+        final_h = self.final_norm(h[:, -1])
         out = self.unembed(final_h)
         return out, ModelCache(layers=layer_caches, final_hidden=final_h)
 
@@ -810,10 +803,6 @@ class _NoPETransformer(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)
-        if self.cfg.readout == "all":
-            for block in self.blocks:
-                h = block(h)
-            return self.unembed(self.final_norm(h))
         for block in self.blocks[:-1]:
             h = block(h)
         h_last = self.blocks[-1](h, last_only=True)[:, 0]
@@ -825,7 +814,7 @@ class _NoPETransformer(nn.Module):
         for block in self.blocks:
             h, lc = block(h, return_cache=True)
             layer_caches.append(lc)
-        final_h = self.final_norm(h if self.cfg.readout == "all" else h[:, -1])
+        final_h = self.final_norm(h[:, -1])
         out = self.unembed(final_h)
         return out, ModelCache(layers=layer_caches, final_hidden=final_h)
 

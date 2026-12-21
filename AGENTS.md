@@ -40,9 +40,7 @@ the same logits as `forward`.
 controls) with constant-momentum NAdam on embeddings, gains and the readout, no
 weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
-`tga_algzoo/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
-sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
-`induction`, `argsort`), most of them answered at every token (`readout="all"`).
+`tga_algzoo/tasks.py` copies ARC's task definitions verbatim.
 
 ## Analysis
 
@@ -54,55 +52,26 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   units the answers need, and path patching scores the edges between them.
   Each node also carries its profile by token group (rank, or the cycle a
   node's walk reaches for `longest_cycle`) and by answer.
-- `program.py`: a small program language (counts, reductions, pointer
-  gathers and per-token maps, then a return) that runs batched on tensors and
-  prints as plain Python with loops and `if`s.
-- `compile.py`: any program of the language to TGA weights with no training.
-  It learns each sequence's values from the program's trace (categorical,
-  held one-hot, or numerical), then places each statement at the first
-  sublayer whose residual holds its inputs. A large constant in the residual
-  makes every RMSNorm a fixed scale, SiLU's linear and zero regimes make
-  indicators, steps and ramps, SwiGLU products make tables, and query gains
-  make heads hard. A size pass then merges values that behave alike, shares
-  histograms, merges identical units and heads, and reuses dead slots (erased by
-  one unit), so `trace_errors` reads each sequence at the time it is ready.
-  `hand_argmax` is a model written matrix by matrix.
-- `fuzz.py`: random programs over every task; `fuzz` compiles them and checks
-  every sequence in the residual against the program's trace.
-- `decompile.py`: any TGA model to a program, sublayer by sublayer, with no
-  task hypothesis. Heads become tables of logit levels over a few variables,
-  then predicates or argmax scores, then pointers, counts, means and lookups
-  (a value found by another the head carries with it); MLPs become class
-  variables; continuous inputs are kept as values too, which heads gather and
-  readouts combine linearly; tables are searched for short expressions. Each
-  program carries its report and is labeled exact, behavioral or approximate.
-  Exact when heads are hard and inputs discrete or used through their order.
-  [docs/decompile.md](docs/decompile.md) reads it on the grid and beyond.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
-  per cell, training, best-seed selection, circuits, decompiled programs and
-  their round trip through the compiler, the Hugging Face export and card).
+  per cell, training, best-seed selection, circuits, the Hugging Face export
+  and card).
 
 ## Data
 
 `runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
 reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
-selection, every twin seed's circuit (`zoo_circuits/`), every seed's
-decompiled program and its report (`zoo_programs/`), and the round trip of
-those programs through the compiler (`zoo_round_trip.json`).
-[docs/decompile.md](docs/decompile.md) reads the programs. The grid trains in
-well under an hour on an M-series Mac with MPS and CPU workers together,
-traces every circuit in a few minutes, and decompiles every seed in a few
-minutes on CPU workers.
+selection, and every twin seed's circuit (`zoo_circuits/`). The grid trains in
+well under an hour on an M-series Mac with MPS and CPU workers together, and
+traces every circuit in a few minutes.
 
 ## Working here
 
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
-forward and circuit search, the program language, compiled models against
-their programs (and random programs), decompiling compiled programs back
-exactly, and a train/eval/inspect smoke run, in about half a minute on CPU.
+forward and circuit search, and a train/eval/inspect smoke run, in seconds
+on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

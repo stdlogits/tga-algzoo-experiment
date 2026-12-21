@@ -2,8 +2,8 @@ import pytest
 import torch
 
 from tga_algzoo.models import (
-    GatedDeltaNet,
     GDNTransformer,
+    GatedDeltaNet,
     HybridTransformer,
     ModelConfig,
     TGAAttention,
