@@ -160,10 +160,27 @@ diagram), plus the card and its figure. `load_twin(cell_folder)` loads the best
 seed, and `load_twin(cell_folder, seed=k)` any other. The published twins are
 at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
+## The census
+
+`tga_algzoo/census.py` trains small models on AlgZoo tasks and on sequence tasks
+chosen to show how TGA computes each kind of thing shrdlu has to say
+(selection, aggregation, gathers, pointer chasing, `last`, causal state), and
+reads each one: its circuit, each head's attention as relations between query
+and key and its logits by least squares, and each circuit unit's variables.
+[docs/census.md](docs/census.md) is the field guide to what batch 1's 186
+models do:
+
+```bash
+tga-algzoo census train --batches 1
+tga-algzoo census read --batches 1
+tga-algzoo census page --batches 1 --out census.md
+tga-algzoo census table --batches 1
+```
+
 ## Layout
 
-- `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
-  enumeration for small discrete tasks.
+- `tga_algzoo/tasks.py`: AlgZoo task registry, the census's sequence tasks,
+  online batch sampling, and exact enumeration for small discrete tasks.
 - `tga_algzoo/models.py`: `TGATransformer` (default; canonical TGA + SwiGLU),
   `HybridTransformer` (GDN with negative eigenvalues + final-layer NoPE TGA),
   `GDNTransformer` (pure GDN with negative eigenvalues), `forward_with_cache`,
@@ -190,11 +207,13 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
+- `tga_algzoo/census.py`: the census (batches of small models, training, and
+  the circuit, head and unit reads, the page and the table).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `resid`, `circuit`, `disasm`, `asm`, `zoo`).
-- `data/summary/`: ARC's reference numbers, the twin plan and selection, and
-  every twin seed's circuit.
+  `resid`, `circuit`, `disasm`, `asm`, `zoo`, `census`).
+- `data/summary/`: ARC's reference numbers, the twin plan and selection,
+  every twin seed's circuit, and the census's reads (`census/`).
 - `tests/`: portable contract tests.
 
 ## Credits

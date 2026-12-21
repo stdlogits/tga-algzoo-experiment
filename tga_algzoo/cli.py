@@ -102,6 +102,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
+    p_cen = sub.add_parser("census", help="Train and read the census: small models on tasks chosen to inform shrdlu "
+                                           "(docs/census.md).")
+    p_cen.add_argument("action", choices=["train", "read", "page", "table"])
+    p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
+    p_cen.add_argument("--mps", type=int, default=6, help="MPS training workers (train).")
+    p_cen.add_argument("--cpu", type=int, default=10, help="CPU training workers (train).")
+    p_cen.add_argument("--workers", type=int, default=14, help="Reading workers (read).")
+    p_cen.add_argument("--runs-dir", type=str, default="runs")
+    p_cen.add_argument("--out", type=str, default=None, help="Markdown path for the page or table.")
+    p_cen.add_argument("--redo", action="store_true", help="Read runs again, keeping their circuits (read).")
+
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an etaoin listing (with --task).")
     p_circ.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
@@ -263,6 +274,21 @@ def main(argv: list[str] | None = None) -> None:
                     "model_config": model.cfg.to_dict(),
                     "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, args.out)
         print(f"assembled {args.listing} ({model.cfg.task}) into {args.out}")
+        return
+
+    if args.command == "census":
+        from . import census
+
+        if args.action == "train":
+            census.train_batches(args.batches, mps=args.mps, cpu=args.cpu, runs_dir=args.runs_dir)
+        elif args.action == "read":
+            census.read_batches(args.batches, workers=args.workers, runs_dir=args.runs_dir, redo=args.redo)
+        else:
+            text = census.page(args.batches) if args.action == "page" else census.table(args.batches)
+            if args.out:
+                Path(args.out).write_text(text + "\n")
+            else:
+                print(text)
         return
 
     if args.command == "zoo":

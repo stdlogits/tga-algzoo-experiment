@@ -3,7 +3,8 @@
 The AlgZoo tasks mirror ARC's alignment-research-center/alg-zoo verbatim so organisms trained
 here are directly comparable to AlgZoo models. The tasks after them are classic small sequence
 algorithms (histograms, sorting, balanced brackets, induction), several answered at every token
-rather than at the last one.
+rather than at the last one, and then the census tasks (`census.py`), each chosen to show how a
+trained model computes one kind of thing that shrdlu has to be able to say.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ class TaskSpec:
     readout: Literal["last", "all"] = "last"   # answer at the last token, or at every token
     vocab: int | None = None                   # discrete input values (None: the sequence length)
     classes: Callable[[int, int], int] | None = None  # output classes from (n, vocab); None: n positions
+    uses_vocab: bool = False                   # the answer depends on the vocabulary size
 
     def n_classes(self, n: int, vocab: int | None) -> int:
         if self.task_type == "scalar":
@@ -129,6 +131,110 @@ def task_argsort(x: torch.Tensor) -> torch.Tensor:
     return x.argsort(-1)
 
 
+# --------------------------------------------------------------------------- census
+def task_position_of(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the first position holding the value i, or n (none) if no token does."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    match = x[:, None, :] == ar[None, :, None]                      # [B, i, j]: x_j == i
+    return torch.where(match, ar, n).amin(-1)
+
+
+def task_nearest_smaller(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the nearest earlier position j < i with x_j < x_i, or n (none)."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    ok = (x[:, None, :] < x[:, :, None]) & (ar[None, :] < ar[:, None])  # [B, i, j]
+    return torch.where(ok, ar, -1).amax(-1).masked_fill_(~ok.any(-1), n)
+
+
+def _hop(k: int) -> Callable[[torch.Tensor], torch.Tensor]:
+    def task(x: torch.Tensor) -> torch.Tensor:
+        p = torch.arange(x.shape[1], device=x.device).expand(*x.shape)
+        for _ in range(k):
+            p = x.gather(1, p)
+        return p
+
+    task.__doc__ = f"At token i: x applied {k} times to i (x as a function on positions)."
+    return task
+
+
+def task_modadd(x: torch.Tensor, vocab: int | None = None) -> torch.Tensor:
+    """The sum of the tokens mod the vocabulary size (n = 2 is (a + b) mod p)."""
+    V = int(x.max()) + 1 if vocab is None else vocab
+    return x.sum(-1) % V
+
+
+def task_prefix_count(x: torch.Tensor) -> torch.Tensor:
+    """At token i: how many of x_0..x_i are 1."""
+    return (x == 1).long().cumsum(-1)
+
+
+def task_prefix_parity(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the parity of how many of x_0..x_i are 1."""
+    return (x == 1).long().cumsum(-1) % 2
+
+
+def task_majority(x: torch.Tensor) -> torch.Tensor:
+    """1 if more than half the tokens are 1."""
+    return ((x == 1).long().sum(-1) * 2 > x.shape[1]).long()
+
+
+def task_count_distinct(x: torch.Tensor) -> torch.Tensor:
+    """How many distinct values the sequence holds."""
+    n = x.shape[1]
+    earlier = torch.ones(n, n, dtype=torch.bool, device=x.device).tril(-1)
+    seen = ((x[:, :, None] == x[:, None, :]) & earlier).any(-1)     # x_i occurred before i
+    return (~seen).long().sum(-1)
+
+
+def task_flip_flop(x: torch.Tensor) -> torch.Tensor:
+    """Tokens 0 and 1 write that bit; larger tokens are ignored. At token i: the bit last written
+    at or before i, or 2 (none) if nothing has been written yet."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    write = x < 2
+    last = torch.where(write, ar, -1).cummax(-1).values
+    bit = x.gather(1, last.clamp(min=0))
+    return torch.where(last >= 0, bit, 2)
+
+
+def task_since_zero(x: torch.Tensor) -> torch.Tensor:
+    """At token i: how many tokens since the latest 0 at or before i (0 at a 0), or i + 1 if none."""
+    n = x.shape[1]
+    ar = torch.arange(n, device=x.device)
+    last = torch.where(x == 0, ar, -1).cummax(-1).values
+    return ar - last
+
+
+def task_dyck2(x: torch.Tensor) -> torch.Tensor:
+    """Two bracket types: 0 "(", 1 ")", 2 "[", 3 "]". At every token: 0 if the prefix has closed a
+    bracket that wasn't open or doesn't match, 1 if it is still open, 2 if it is balanced."""
+    B, n = x.shape
+    stack = torch.zeros(B, n + 1, dtype=torch.long, device=x.device)
+    depth = torch.zeros(B, dtype=torch.long, device=x.device)
+    broken = torch.zeros(B, dtype=torch.bool, device=x.device)
+    rows = torch.arange(B, device=x.device)
+    out = torch.empty_like(x)
+    for t in range(n):
+        tok = x[:, t]
+        opens, kind = tok % 2 == 0, tok // 2
+        top = stack[rows, (depth - 1).clamp(min=0)]
+        bad = ~opens & ((depth == 0) | (top != kind))
+        broken |= bad
+        stack[rows, depth] = torch.where(opens, kind, stack[rows, depth])
+        depth = torch.where(opens, depth + 1, torch.where(bad, depth, depth - 1))
+        out[:, t] = torch.where(broken, 0, torch.where(depth == 0, 2, 1))
+    return out
+
+
+def task_rotate(x: torch.Tensor) -> torch.Tensor:
+    """At token i: the token at position (i + x_0) mod n."""
+    n = x.shape[1]
+    idx = (torch.arange(n, device=x.device)[None] + x[:, :1]) % n
+    return x.gather(1, idx)
+
+
 TASK_REGISTRY: dict[str, TaskSpec] = {
     "2nd_argmax": TaskSpec("2nd_argmax", task_2nd_argmax, "continuous", "dist"),
     "argmax": TaskSpec("argmax", task_argmax, "continuous", "dist"),
@@ -140,18 +246,32 @@ TASK_REGISTRY: dict[str, TaskSpec] = {
     "count_prev": TaskSpec("count_prev", task_count_prev, "discrete", "dist", "all", 4, lambda n, V: n),
     "sort": TaskSpec("sort", task_sort, "discrete", "dist", "all", 6, lambda n, V: V),
     "reverse": TaskSpec("reverse", task_reverse, "discrete", "dist", "all", 6, lambda n, V: V),
-    "mode": TaskSpec("mode", task_mode, "discrete", "dist", "last", 4, lambda n, V: V),
+    "mode": TaskSpec("mode", task_mode, "discrete", "dist", "last", 4, lambda n, V: V, uses_vocab=True),
     "dyck": TaskSpec("dyck", task_dyck, "discrete", "dist", "all", 2, lambda n, V: 3),
-    "induction": TaskSpec("induction", task_induction, "discrete", "dist", "all", 4, lambda n, V: V + 1),
+    "induction": TaskSpec("induction", task_induction, "discrete", "dist", "all", 4, lambda n, V: V + 1,
+                          uses_vocab=True),
     "argsort": TaskSpec("argsort", task_argsort, "continuous", "dist", "all"),
+    # census
+    "position_of": TaskSpec("position_of", task_position_of, "discrete", "dist", "all", None, lambda n, V: n + 1),
+    "nearest_smaller": TaskSpec("nearest_smaller", task_nearest_smaller, "continuous", "dist", "all", None,
+                                lambda n, V: n + 1),
+    **{f"hop{k}": TaskSpec(f"hop{k}", _hop(k), "discrete", "dist", "all") for k in (2, 3, 4, 8)},
+    "modadd": TaskSpec("modadd", task_modadd, "discrete", "dist", "last", 17, lambda n, V: V, uses_vocab=True),
+    "prefix_count": TaskSpec("prefix_count", task_prefix_count, "discrete", "dist", "all", 2, lambda n, V: n + 1),
+    "prefix_parity": TaskSpec("prefix_parity", task_prefix_parity, "discrete", "dist", "all", 2, lambda n, V: 2),
+    "majority": TaskSpec("majority", task_majority, "discrete", "dist", "last", 2, lambda n, V: 2),
+    "count_distinct": TaskSpec("count_distinct", task_count_distinct, "discrete", "dist", "last", 6,
+                               lambda n, V: n + 1),
+    "flip_flop": TaskSpec("flip_flop", task_flip_flop, "discrete", "dist", "all", 8, lambda n, V: 3),
+    "since_zero": TaskSpec("since_zero", task_since_zero, "discrete", "dist", "all", 4, lambda n, V: n + 1),
+    "dyck2": TaskSpec("dyck2", task_dyck2, "discrete", "dist", "all", 4, lambda n, V: 3),
+    "rotate": TaskSpec("rotate", task_rotate, "discrete", "dist", "all", None, lambda n, V: V),
 }
 
 
 def task_targets(spec: TaskSpec, x: torch.Tensor, vocab: int | None) -> torch.Tensor:
     """The task's answers; tasks whose answer names a value get the vocabulary size."""
-    if spec.fn in (task_mode, task_induction):
-        return spec.fn(x, vocab)
-    return spec.fn(x)
+    return spec.fn(x, vocab) if spec.uses_vocab else spec.fn(x)
 
 
 def input_vocab(task_name: str, seq_len: int, input_range: int | None = None) -> int:

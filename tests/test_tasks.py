@@ -81,3 +81,32 @@ def test_sequence_tasks_sample_in_range():
         _x, y = sample_batch(name, 6, 256, generator=step_generator(0, 0))
         assert y.shape == ((256, 6) if spec.readout == "all" else (256,))
         assert int(y.min()) >= 0 and int(y.max()) < spec.n_classes(6, spec.vocab)
+
+
+def test_census_tasks_known_cases():
+    t = lambda name, seq: get_task(name).fn(torch.tensor([seq])).tolist()
+    assert t("position_of", [2, 0, 2, 5, 1, 0]) == [[1, 4, 0, 6, 6, 3]]       # n (6) when absent
+    assert t("nearest_smaller", [0.5, 0.2, 0.9, 0.3, 0.1, 0.4]) == [[6, 6, 1, 1, 6, 4]]
+    assert t("hop2", [1, 2, 0, 0, 3]) == [[2, 0, 1, 1, 0]]
+    assert get_task("modadd").fn(torch.tensor([[9, 12]]), 17).tolist() == [4]
+    assert t("prefix_count", [1, 0, 1, 1, 0]) == [[1, 1, 2, 3, 3]]
+    assert t("prefix_parity", [1, 0, 1, 1, 0]) == [[1, 1, 0, 1, 1]]
+    assert t("majority", [1, 0, 1, 1, 0]) == [1] and t("majority", [1, 0, 0, 1, 0]) == [0]
+    assert t("count_distinct", [2, 0, 2, 1, 2, 0]) == [3]
+    assert t("flip_flop", [5, 1, 4, 3, 0, 7, 6]) == [[2, 1, 1, 1, 0, 0, 0]]
+    assert t("since_zero", [3, 0, 2, 1, 0, 0, 2]) == [[1, 0, 1, 2, 0, 0, 1]]
+    assert t("dyck2", [0, 2, 3, 1, 0, 3]) == [[1, 1, 1, 2, 1, 0]]               # ( [ ] ) ( ]
+    assert t("dyck2", [0, 2, 1, 3]) == [[1, 1, 0, 0]]                           # ( [ ) breaks
+    assert t("rotate", [2, 5, 1, 3, 0, 4]) == [[1, 3, 0, 4, 2, 5]]
+
+
+def test_census_tasks_sample_in_range():
+    from tga_algzoo.census import entries
+
+    for e in entries():
+        cfg = e.config("s")
+        spec = get_task(e.task)
+        _x, y = sample_batch(e.task, e.n, 256, generator=step_generator(0, 0), input_range=cfg.input_range)
+        assert y.shape == ((256, e.n) if spec.readout == "all" else (256,))
+        if spec.task_type == "dist":
+            assert int(y.min()) >= 0 and int(y.max()) < cfg.output_size

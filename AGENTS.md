@@ -42,7 +42,10 @@ weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
 `tga_algzoo/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
 sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
-`induction`, `argsort`), most of them answered at every token (`readout="all"`).
+`induction`, `argsort`) and the census's (`position_of`, `nearest_smaller`, the
+`hop` pointer chases, `modadd`, prefix counts and parity, `majority`,
+`count_distinct`, `flip_flop`, `since_zero`, `dyck2`, `rotate`), most of them
+answered at every token (`readout="all"`).
 
 ## Analysis
 
@@ -77,6 +80,13 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   decompiler planned around the two are not built. The names are etaoin shrdlu,
   a Linotype keyboard's first two columns; listings are `.etaoin` files,
   programs `.shrdlu`.
+- `census.py`: the census (`docs/census.md`), small models trained on tasks
+  chosen to show how TGA computes each kind of thing shrdlu has to say, read for
+  the catalog that will pair shrdlu forms with etaoin patterns. Each read has the
+  circuit, each head's attention as named relations between query and key, its
+  clipped logits by least squares on pair features, and each circuit unit's
+  variables. About a fifth of the heads circuits use read as mixed: the reader
+  lacks derived variables such as running depth.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -86,16 +96,19 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 
 `runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
 reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
-selection, and every twin seed's circuit (`zoo_circuits/`). The grid trains in
-well under an hour on an M-series Mac with MPS and CPU workers together, and
-traces every circuit in about a minute.
+selection, every twin seed's circuit (`zoo_circuits/`), and the census's reads
+(`census/`). The grid trains in well under an hour on an M-series Mac with MPS
+and CPU workers together, and traces every circuit in about a minute; census
+batch 1 trains in under two hours and reads in under an hour, or about a minute
+with `--redo`, which keeps the circuits.
 
 ## Working here
 
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
-and circuit search, the residual reads, etaoin's round trips and interpreter, and
+and circuit search, the residual reads, etaoin's round trips and interpreter, the
+census's tasks and reader, and
 train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
