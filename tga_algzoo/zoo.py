@@ -230,7 +230,7 @@ def decompile_grid(select_path: str = "data/summary/zoo_select.json", *, tasks=N
 def round_trip_grid(programs_dir: str = ZOO_PROGRAMS, runs_dir: str = "runs",
                     out: str = "data/summary/zoo_round_trip.json") -> list[dict]:
     """Compile every decompiled program back into a TGA model and compare it with the network it came
-    from (and with the program). Programs whose return is a fitted scoring rule are not compiled."""
+    from (and with the program). A program the compiler cannot build is recorded with the reason."""
     from .compile import CompileError, agreement, compile_program
     from .program import Program
     from .tasks import get_task, sample_batch, step_generator

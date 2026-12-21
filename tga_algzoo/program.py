@@ -257,7 +257,7 @@ class _Env:
                 q = []
                 for j, c in enumerate(parts):
                     kv = torch.cat([-inf, torch.unique(keys[:, j]), inf])
-                    c = c.reshape(-1)
+                    c = c.reshape(-1).contiguous()
                     at = torch.searchsorted(kv, c).clamp(1, len(kv) - 1)
                     lo, hi = kv[at - 1], kv[at]
                     pick = torch.where((c - lo).abs() <= (hi - c).abs(), lo, hi)

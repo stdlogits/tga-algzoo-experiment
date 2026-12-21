@@ -40,7 +40,9 @@ the same logits as `forward`.
 controls) with constant-momentum NAdam on embeddings, gains and the readout, no
 weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
-`tga_algzoo/tasks.py` copies ARC's task definitions verbatim.
+`tga_algzoo/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
+sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
+`induction`, `argsort`), most of them answered at every token (`readout="all"`).
 
 ## Analysis
 
@@ -65,11 +67,22 @@ keyed by `seed` and data by `data_seed` and step, so runs reproduce.
   tasks get selection programs; `longest_cycle` gets a decision tree over
   counts of node kinds. Each program is labeled exact, behavioral or
   approximate.
-- `compile.py`: programs to TGA weights with no training. A large constant in
-  the residual makes every RMSNorm a fixed scale, SiLU differences make MLP
-  steps and ramps, and query gains make heads hard. `hand_argmax` is a model
-  written matrix by matrix; `Builder` holds the blocks; `compile_program`
-  schedules a whole program.
+- `compile.py`: any program of the language to TGA weights with no training.
+  It learns each sequence's values from the program's trace (categorical,
+  held one-hot, or numerical), then places each statement at the first
+  sublayer whose residual holds its inputs. A large constant in the residual
+  makes every RMSNorm a fixed scale, SiLU's linear and zero regimes make
+  indicators, steps and ramps, SwiGLU products make tables, and query gains
+  make heads hard. `hand_argmax` is a model written matrix by matrix.
+- `fuzz.py`: random programs over every task; `fuzz` compiles them and checks
+  every sequence in the residual against the program's trace.
+- `lift.py`: any TGA model to a program, sublayer by sublayer, with no task
+  hypothesis. Heads become tables of logit levels over a few variables, then
+  predicates or argmax scores, then pointers or counts; MLPs become class
+  variables; tables are searched for short expressions. Exact when heads are
+  hard and inputs discrete or used only through their order.
+  [docs/lift.md](docs/lift.md) reads lifts of compiled, random and trained
+  models.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, decompiled programs and
@@ -93,8 +106,9 @@ Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
 forward and circuit search, the program language, compiled models against
-their programs, decompiling a compiled model, and a train/eval/inspect smoke
-run, in seconds on CPU.
+their programs (and random programs), decompiling a compiled model, lifting
+compiled programs back exactly, and a train/eval/inspect smoke run, in about
+half a minute on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

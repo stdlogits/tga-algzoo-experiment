@@ -315,43 +315,35 @@ not from agreement.
 
 ## Compiling programs into TGA
 
-`tga_algzoo/compile.py`. TGA's nonlinearities can be tamed so that weights can be written by
-construction:
+`tga_algzoo/compile.py` writes any program of the language into TGA weights with no training;
+[lift.md](lift.md) describes it in general, with random programs and tasks beyond AlgZoo. In
+short, TGA's nonlinearities can be tamed so that weights can be written by construction:
 
-- **A dominant constant.** Every position embedding carries C = 1000 in one residual slot, and
-  every other slot stays small (values, counts, flags). The residual's norm then varies by about
-  1e-4 across inputs, so every RMSNorm is a fixed scale √d / C, and every read of a token shares
-  the same small error factor, which leaves signs and comparisons exact.
+- **A dominant constant.** Every position embedding carries C = 1e5 in one residual slot and
+  every other slot stays small, so every RMSNorm is a fixed scale √d / C and every read is
+  linear in the slots.
 - **SiLU in its two regimes.** A pre-activation of 20 or more is linear and one of exactly 0 is 0,
-  so q and k can be one-hot (positions) or near-constant (a large constant channel tilted by a
-  value). In the MLP, `SiLU(z + ½) − SiLU(z − ½)` is a step and `SiLU(G z) / G` a ramp, so counts,
-  comparisons and integer tests are sums of steps and ramps. Integer tests are flat for ±0.25
-  around each integer, so a count read back slightly shrunk by the norm stays on its value.
+  so q and k channels can be indicators. In the MLP, `SiLU(z + ½) − SiLU(z − ½)` is a step and
+  `SiLU(G z) / G` a ramp, so comparisons and integer tests are sums of steps and ramps.
 - **Gains for hardness.** The query gain is free, so any head can be made as hard as needed.
 
-Blocks (`Builder`): a positional head; an argmax head (key `(B + a·score, B − a·score)`, query
-gains `(g, −g)`); a select head whose key is a constant channel plus one ramp per knot of an integer
-function, with the knot weights as query gains, so the readout itself tests `above[j] == t`;
-MLP steps, ramps and piecewise-linear integer functions; a one-hot product for `v[j] == j`.
-`compile_program` schedules each statement at the first layer whose residual holds its inputs.
 `hand_argmax(n)` is level 1: a one-layer argmax written matrix by matrix (147 nonzero weights at
 n = 10), exact on 65k inputs.
 
-Compiled textbook programs:
+The textbook programs for these tasks (65,536 inputs each):
 
 | program | compiled size | matches the program |
 |---|---|---|
-| 2nd_argmax n10: count larger, return `above == 1` | d 100, 2 layers, 10 heads, MLP 20 | 99.89% |
-| argmedian n7: `above == 3` | d 49, 2 layers, 7 heads, MLP 14 | 99.85% |
+| 2nd_argmax n10: count larger, return `above == 1` | d 150, 2 layers, 10 heads, MLP 20 | 99.93% |
+| argmedian n7: `above == 3` | d 84, 2 layers, 7 heads, MLP 14 | 99.90% |
 | median n10: mean where `above in (4, 5)` | d 100, 2 layers, 10 heads, MLP 20 | RMSE 0.0072 |
-| 2nd_argmax n8: `top_at`, then the largest of the rest | d 27, 2 layers, 1 head, MLP 8 | 99.84% |
+| 2nd_argmax n8: `top_at`, then the largest of the rest | d 27, 2 layers, 1 head, MLP 8 | 100% |
 
 Counting compiles to two layers, like the twins: one positional head per position gathers every
-value to every token, two step units per position count, and the readout's key tests the count.
-The misses are near-ties: inputs whose values lie within about 1e-4, below the steps' resolution
-(the median error of the compiled median is 4e-6). Decompiling a compiled model recovers its
-program: the counting model comes back as counting (sufficiency 0.998), the suppress-max model as
-`top_at` (its layer-0 units explained at 1.00).
+value to every token, step units compare, a count adds the flags, and the readout's head selects
+the token whose count matches. The misses are near-ties: inputs whose values lie within about
+1e-4, below the steps' resolution. Decompiling a compiled model recovers its program: the
+counting model comes back as counting, the suppress-max model as `top_at`.
 
 ### The round trip
 
@@ -360,16 +352,18 @@ network the program came from (65,536 fresh inputs each):
 
 | task | compiled | compiled model vs its program | compiled model vs the original network |
 |---|---|---|---|
-| 2nd_argmax | 77 of 140 (77 of 86 strong) | median 99.92%, worst 99.80% | as close as the program, within ±0.003 |
-| argmedian | 49 of 80 (46 of 47 strong) | median 99.89%, worst 99.75% | as close as the program, within ±0.003 |
-| median | 37 of 75 | 1 − RMSE/sd median 0.985, worst 0.980 | within 0.01 of the program's |
-| longest_cycle | 0 of 100 | | |
+| 2nd_argmax | 140 of 140 | median 99.96%, worst 99.85% | within −0.007 and +0.005 of the program's agreement |
+| argmedian | 80 of 80 | median 99.93%, worst 99.67% | within −0.005 and +0.007 |
+| median | 75 of 75 | 1 − RMSE/sd median 0.989, worst 0.970 | within −0.009 and +0.002 |
+| longest_cycle | 100 of 100 | 100% | within −0.003 and +0.002 |
 
-For example, the suppress-max seed above (a trained model with d = 10, 2 layers) compiles back into
-a model with d = 27, one head and 8 MLP units that agrees with the trained network on 99.3% of
-inputs. Not compiled yet: fitted scoring rules (the weak twins, 97 programs), reductions over
-other tokens or means (35: `top_other` and `avg`, mostly median n = 2, and a few nearest-neighbour
-values) and `longest_cycle`'s data-dependent pointer `x[x[i]]` with its decision tree (100).
+Every program compiles, fitted scoring rules, reductions over the other tokens and
+`longest_cycle`'s data-dependent pointer `x[x[i]]` with its decision tree included. For example,
+the suppress-max seed above (a trained model with d = 10, 2 layers) compiles back into a model with
+d = 27, one head and 8 MLP units that agrees with the trained network on 99.4% of inputs. The
+compiled `median` programs fall short of the others because a mean of the middle values is a
+continuous answer read through steps with a resolution near 1e-4: near-ties of the middle values
+cost accuracy.
 
 ## Open threads
 
@@ -381,9 +375,6 @@ values) and `longest_cycle`'s data-dependent pointer `x[x[i]]` with its decision
 - Layer 1 is checked only by behavior. An interchange test (patch the readout's inputs from
   another input with the same program state) would check the return the way sufficiency checks
   the variable.
-- Compiling fitted scoring rules, `top_other`, and `longest_cycle`'s pointer and decision tree.
-  The blocks can build these: a gather of `x` at `x[i]` is a data-dependent pointer head, and the
-  bag readout needs counts of node kinds.
 - The compiler's resolution. Steps and argmax heads separate values about 1e-4 apart, and the
   argmax head's two large opposite terms cancel in float32. Compiled models need d ≥ n² for the
   gathers, and query gains up to about 1e6, which would overflow in fp16.

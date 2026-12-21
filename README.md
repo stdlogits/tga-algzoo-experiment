@@ -3,7 +3,10 @@
 Small **Triply Gated Attention (TGA) + SwiGLU** model organisms trained on
 [AlgZoo](https://github.com/alignment-research-center/alg-zoo)-style
 algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`, `argmedian`,
-`median`, `argoutlier`), and the tools to read their circuits unit by unit.
+`median`, `argoutlier`, and RASP-style sequence tasks: `hist`, `count_prev`,
+`sort`, `reverse`, `mode`, `dyck`, `induction`, `argsort`), the tools to read
+their circuits unit by unit, a compiler from programs to TGA weights, and a
+lifter from TGA weights back to programs.
 
 This is a sister experiment to `pretrain-experiment` (condition `DS` / Sprout
 TGA) and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman
@@ -141,13 +144,27 @@ tga-algzoo zoo round-trip
 ```
 
 [docs/decompile.md](docs/decompile.md) reads the results: what the twins
-compute, how the decompiler finds it and how far to trust each program, and
-how the compiler builds weights.
+compute, how the decompiler finds it and how far to trust each program.
+
+`decompile` is built for the AlgZoo tasks. `lift` assumes only the
+architecture: it reads any TGA checkpoint into a program sublayer by
+sublayer, exact when the model's heads are hard and its inputs discrete (or
+used only through their order). The compiler takes any program of the
+language, on any task, and `fuzz.py` checks it on random programs:
+
+```bash
+tga-algzoo lift runs/<run>/checkpoint.pt --json lifted.json
+python -c "from tga_algzoo.fuzz import fuzz; print(fuzz(200))"
+```
+
+[docs/lift.md](docs/lift.md) reads lifts of compiled, random and trained
+models, and says when a lift is exact and when it is legible.
 
 ## Layout
 
-- `tga_algzoo/tasks.py`: AlgZoo task registry, online batch sampling, and exact
-  enumeration for small discrete tasks.
+- `tga_algzoo/tasks.py`: AlgZoo and sequence task registry (answers at the
+  last token or at every token), online batch sampling, and exact enumeration
+  for small discrete tasks.
 - `tga_algzoo/models.py`: `TGATransformer` (default; canonical TGA + SwiGLU),
   `HybridTransformer` (GDN with negative eigenvalues + final-layer NoPE TGA),
   `GDNTransformer` (pure GDN with negative eigenvalues), `forward_with_cache`,
@@ -170,19 +187,23 @@ how the compiler builds weights.
   pointer gathers, per-token maps; returns), batched and printed as Python.
 - `tga_algzoo/decompile.py`: automatic decompilation by layer-0 sufficiency,
   fitted returns and unit reads; decision trees for `longest_cycle`.
-- `tga_algzoo/compile.py`: programs to TGA weights (blocks, scheduler, a
-  hand-written argmax model).
+- `tga_algzoo/compile.py`: any program to TGA weights (categorical and
+  numerical sequences, blocks, scheduler, a hand-written argmax model).
+- `tga_algzoo/fuzz.py`: random programs, compiled and checked sequence by
+  sequence against their trace.
+- `tga_algzoo/lift.py`: any TGA model to a program, layer by layer.
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `circuit`, `decompile`, `compile`, `zoo`).
+  `circuit`, `decompile`, `lift`, `compile`, `zoo`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection,
   every twin seed's circuit and decompiled program, and the compiler round
   trip.
 - `docs/decompile.md`: what the decompiled programs say.
+- `docs/lift.md`: the general compiler and the layer-by-layer lifter.
 - `tests/`: portable contract tests.
 
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
-circuit tracer, twins, decompiler and compiler by a9lim and treetowntree
+circuit tracer, twins, decompiler, lifter and compiler by a9lim and treetowntree
 (Standard Logits), with Claude.

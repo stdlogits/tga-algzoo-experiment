@@ -104,6 +104,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("checkpoint", type=str)
     p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for the report and program.")
 
+    p_lift = sub.add_parser("lift", help="Lift any TGA checkpoint into a program, layer by layer (printed as Python).")
+    p_lift.add_argument("checkpoint", type=str)
+    p_lift.add_argument("--json", type=str, default=None, help="Optional JSON path for the report and program.")
+
     p_comp = sub.add_parser("compile", help="Compile a decompiled program (a decompile JSON) into a TGA checkpoint.")
     p_comp.add_argument("program", type=str, help="JSON from `decompile --json` or data/summary/zoo_programs.")
     p_comp.add_argument("--out", type=str, required=True, help="Checkpoint path to write.")
@@ -215,6 +219,18 @@ def main(argv: list[str] | None = None) -> None:
               f"{r['variable']} {r['sufficiency']:.3f} (floor {r['sufficiency_floor']:.3f})")
         if args.json:
             Path(args.json).write_text(json.dumps({**r, "program": d.program.to_dict()}, indent=2) + "\n")
+        return
+
+    if args.command == "lift":
+        from .lift import lift
+
+        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
+        L = lift(model, cfg.task, cfg.seq_len)
+        print(L.program.source())
+        print("\n".join("# " + line for line in L.report().splitlines()))
+        if args.json:
+            Path(args.json).write_text(json.dumps({"agreement": L.agreement, "fidelity": L.fidelity, "report": L.report(),
+                                                   "program": L.program.to_dict()}, indent=2) + "\n")
         return
 
     if args.command == "compile":
