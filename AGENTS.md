@@ -73,7 +73,10 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   sublayer whose residual holds its inputs. A large constant in the residual
   makes every RMSNorm a fixed scale, SiLU's linear and zero regimes make
   indicators, steps and ramps, SwiGLU products make tables, and query gains
-  make heads hard. `hand_argmax` is a model written matrix by matrix.
+  make heads hard. A size pass then merges values that behave alike, shares
+  histograms, merges identical units and heads, and reuses dead slots (erased by
+  one unit), so `trace_errors` reads each sequence at the time it is ready.
+  `hand_argmax` is a model written matrix by matrix.
 - `fuzz.py`: random programs over every task; `fuzz` compiles them and checks
   every sequence in the residual against the program's trace.
 - `lift.py`: any TGA model to a program, sublayer by sublayer, with no task

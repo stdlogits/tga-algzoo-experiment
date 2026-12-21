@@ -23,7 +23,7 @@ tga-algzoo lift runs/<run>/checkpoint.pt --json lifted.json
 
 ### A compiled program comes back in other words
 
-The test suite's Dyck program, compiled into a five-layer model:
+The test suite's Dyck program:
 
 ```python
 op = [count(x[k] == 0 and k <= i) for i in range(n)]
@@ -32,22 +32,24 @@ neg = [count(depth[k] < 0 and k <= i) for i in range(n)]
 out = [0 if neg[i] > 0 else (2 if depth[i] == 0 else 1) for i in range(n)]
 ```
 
-and what the lifter reads off the weights, exact on all 64 inputs (shortened here: each count is a
-loop in the printed program):
+compiles into a two-layer model with d = 10 and 1,780 parameters. The rest of the program reads
+`depth` only through its sign, so the compiler holds it as three classes. What the lifter reads off
+the weights, exact on all 64 inputs (shortened: each count is a loop in the printed program):
 
 ```python
-w10 = [count(k == i or (x[k] == 0 and k < i)) for i in range(n)]
-m1 = [w10[i] - x[i] for i in range(n)]
-m2 = [2 * m1[i] - i for i in range(n)]
-w30 = [count(k == i or (m2[k] < 1 and k < i)) for i in range(n)]
-out = [0 if w30[i] != 1 else (1 if w30[i] < m2[i] else (-m2[i]) % 3) for i in range(n)]
+c00_x0 = [count(x[k] == 0 and k <= i) for i in range(n)]
+m0 = [{...}[(c00_x0[i], i)] for i in range(n)]           # a 27-row table
+c10_m00 = [count(m0[k] == 0 and k <= i) for i in range(n)]
+m1 = [2 if c10_m00[i] == m0[i] - 2 else (c10_m00[i] > 0) for i in range(n)]
+out = [2 if m1[i] == 0 else m1[i] - 1 for i in range(n)]
 ```
 
-It is the same algorithm in other variables. The compiled count head attends to itself as well as
-to earlier openers (`w10` is one more than the openers before `i`), so `m1` is the openers up to
-and including `i`, and `m2` is `depth + 1`. The second head counts earlier tokens below depth 0,
-again plus itself. The answer is 0 when any earlier token went negative, 1 when the depth is
-positive, and otherwise `(-m2) % 3`, which is 2 at depth 0 and 0 at depth −1.
+The first count is `op`. The table `m0` is the sign of the depth: class 0 holds every (openers,
+position) pair whose depth `2 * c00_x0 - i - 1` is below zero, class 1 those at zero and class 2
+those above. The second count is `neg`, read as a count of class 0. The last two lines are the
+decision written as arithmetic: `m1` is 2 when the depth is positive and no token so far went
+negative, otherwise whether one did, and `out` maps 2 to 1 (open), 1 to 0 (broken) and 0 to 2
+(balanced).
 
 ### A random program, shorter than it was written
 
@@ -64,13 +66,14 @@ The lifter reads it as:
 
 ```python
 c00_x_eq_x = [count(x[k] == x[i]) for i in range(n)]
-m2 = [2 if c00_x_eq_x[i] != 1 else x[i] for i in range(n)]
-out = [2 if m2[i] == 0 else (m2[i] == 1) for i in range(n)]
+m1 = [0 if x[i] + c00_x_eq_x[i] == 1 else (4 if c00_x_eq_x[i] >= 4 else c00_x_eq_x[i]) for i in range(n)]
+out = [2 if m1[i] == 0 else (m1[i] == 1) for i in range(n)]
 ```
 
 The tokens are brackets (0 or 1) and `n1` is at least 1, so `n2` counts ones, and only when the
 token is the only one of its kind; with six tokens, a lone 0 leaves five ones (5 % 3 = 2) and a
-lone 1 leaves one. The lift says that directly.
+lone 1 leaves one. The lift finds the same two cases: `x[i] + c == 1` is a lone 0 (answer 2), and
+otherwise `c == 1` is a lone 1 (answer 1).
 
 ### Trained models
 
@@ -112,24 +115,26 @@ tables, and the counts read through them drift (99.95% agreement, nine tables).
 
 ## How well it lifts
 
-Every model below was lifted with the same settings, in a guarded worker (three or four at a
-time, each capped at 6 GB; the largest used 4.2 GB):
+Every model below was lifted with the same settings, in a guarded worker (four at a time, each
+capped at 6 GB; the largest used 2.7 GB):
 
 | models | lifted | exact | behavioral | approximate | no tables left | median time |
 |---|---|---|---|---|---|---|
-| the test suite's programs, compiled | 8 | 7 | 1 | 0 | 7 | 0.5 s |
-| random programs (`fuzz.py`, seeds 0–199), compiled | 200 | 188 | 8 | 4 | 162 | 0.5 s |
-| trained sequence models (8 tasks × 2 seeds) | 16 | 8 | 7 | 1 | 6 | 3.3 s |
-| AlgZoo twins | 14 | 1 | 7 | 6 | 7 | 1.4 s |
+| the test suite's programs, compiled | 8 | 7 | 1 | 0 | 5 | 0.4 s |
+| random programs (`fuzz.py`, seeds 0–199), compiled | 200 | 187 | 8 | 5 | 165 | 0.3 s |
+| trained sequence models (8 tasks × 2 seeds) | 16 | 7 | 8 | 1 | 6 | 3.5 s |
+| AlgZoo twins | 14 | 1 | 8 | 5 | 7 | 1.2 s |
 
 The behavioral compiled program is `argsort`, whose compiled model itself matches its program on
-99.94% (near-ties of continuous values); the lift is the program. Among random programs, three of
-the four approximate ones hold continuous values as numbers: 15 multiplies them by positions, 85
+99.96% (near-ties of continuous values); the lift is the program. Among random programs, three of
+the five approximate ones hold continuous values as numbers: 15 multiplies them by positions, 85
 returns `x > x ** 2`, which no ordering of the values decides, and 138 keeps the minimum of the
 earlier values and takes an argmin over it (an order-only answer, but read off an MLP whose output
-is a continuous value, which the lifter's classes, merged within 2%, blur). The fourth (181,
-discrete) counts through a uniform head over a class variable with more than eight values, and the
-lifter writes per-value counts only up to eight.
+is a continuous value, which the lifter's classes, merged within 2%, blur). Of the two discrete
+ones, 181 (98.98%) counts through a uniform head over a class variable with more than eight
+values, and the lifter writes per-value counts only up to eight; in 33 (94.98%) the greedy choice
+of a head's variables misses: the head needs the query's position and the token before it, and
+the search picks other variables first.
 
 Trained models, by task (agreement of the lifted program with the network, and tables left):
 
@@ -138,11 +143,11 @@ Trained models, by task (agreement of the lifted program with the network, and t
 | hist | 100% exact, 0 | 100% exact, 0 |
 | reverse | 100% exact, 0 | 100% exact, 0 |
 | mode | 100% exact, 4 | 100% exact, 2 |
-| dyck | 100% exact, 7 | 99.48%, 6 |
-| sort | 99.94%, 3 | 100% exact, 7 |
-| count_prev | 99.95%, 9 | 99.91%, 14 |
+| dyck | 100% exact, 7 | 99.48%, 5 |
+| sort | 99.98%, 8 | 99.98%, 6 |
+| count_prev | 99.95%, 9 | 99.95%, 13 |
 | argsort | 99.96%, 0 | 99.96%, 0 |
-| induction | 98.54%, 16 | 99.93%, 14 |
+| induction | 98.56%, 15 | 99.97%, 15 |
 
 Both trained `argsort` networks lift to the textbook program, a count and a pointer
 (`rank[k] == i`); they are 99.96% accurate, so their lifts sit at the networks' own near-tie floor.
@@ -159,10 +164,10 @@ The AlgZoo twins, beside `decompile.py`'s programs for the same seeds (agreement
 | argmedian n5, d 8 | 99.69% | 99.69% | 99.72% | 0 |
 | argmedian n7, d 5 | 97.90% | 97.98% | 97.81% | 0 |
 | argmedian n11, d 10 | 97.62% | 97.57% | 97.71% | 0 |
-| longest_cycle n4, d 5 | 100% | 100% | 100% | 10 |
+| longest_cycle n4, d 5 | 100% | 100% | 100% | 11 |
 | longest_cycle n5, d 3 | 91.36% | 96.67% | 99.90% | 13 |
-| longest_cycle n5, d 5 | 100% | 98.18% | 99.55% | 9 |
-| longest_cycle n6, d 5 | 95.18% | 88.99% | 98.79% | 17 |
+| longest_cycle n5, d 5 | 100% | 98.18% | 99.84% | 10 |
+| longest_cycle n6, d 5 | 95.18% | 88.99% | 99.33% | 17 |
 | median n3, d 10 | RMSE 0.0014 | 0.998 | 0.000 | 0 |
 | median n5, d 10 | RMSE 0.0053 | 0.991 | 0.000 | 1 |
 
@@ -200,14 +205,17 @@ position, and walks the sublayers in order:
     or a table.
   - The values are fit as functions of key-side variables. A head whose top level holds one key is
     a pointer: an argmax `Reduce`, then `Gather`s of what the values carry. A wider one gives its
-    width, counts of keys whose value matches a query-side variable, the mean of what the values
-    carry, and counts of each value.
+    width, counts of keys whose value equals or is below a query-side variable, the mean of what
+    the values carry, and counts of each value.
   - What the head writes (its output units) is then explained by at most four variables. When it
     is, only those (and matched counts computable from them) stay in the pool; when it is not,
     every candidate stays.
 - **An MLP**'s output is explained by a few variables; the distinct outputs are merged within 2%
   of their spread and ordered along their main direction, and the order becomes a class variable.
-  An MLP that only re-encodes its inputs (one class per input combination) adds nothing.
+  An MLP that only re-encodes its inputs (one class per input combination) adds nothing. An MLP
+  that writes a proper subspace of the residual may overwrite what was there (compiled models
+  reuse slots), so what it leaves in that subspace is read too, and used when it is explained in
+  full where the write is not, or by fewer variables.
 - **The readout**'s logits are explained by a few variables, and each value combination gives its
   answer.
 - **Liveness.** In the last layer of a model read out at its last token, only that token reaches
@@ -251,37 +259,46 @@ SwiGLU's product for tables over categorical inputs, keys with a fixed norm so q
 exact scores, and per-channel output gates that let a query keep only the channel at its own
 position.
 
+A size pass (by Gemini) then shrinks the result without changing what it computes. Values that
+behave alike downstream share a class, so `depth` in the Dyck program is held as its sign. One-hots
+are built from cumulative steps (`K - 1` slots), and a two-valued sequence is one linear slot.
+Counts over a single key read a shared histogram through the attention's output gates, and counts
+over a positional window scale by the window's known width. A reduction detects an empty selection
+in the same head, by a key on the query itself that sits between the matching and the other keys.
+Identical MLP units and heads are merged, and a slot whose value is no longer read is reused,
+erased by one unit before its new value is written.
+
 What it covers, checked three ways:
 
 - **The test suite's programs**, one per new task, written RASP-style. Each compiles and matches
-  its program on every input (`argsort`, on continuous values, on 99.94%):
+  its program on every input (`argsort`, on continuous values, on 99.96%):
 
   | program | compiled size | parameters |
   |---|---|---|
-  | hist: `count(x[k] == x[i])` | d 22, 2 layers, 1 head, MLP 22 | 8,272 |
-  | count_prev: `count(x[k] == x[i] and k <= i)` | d 30, 2 layers, 1 head, MLP 22 | 13,650 |
-  | reverse: gather `x[n - 1 - i]` | d 19, 1 layer, 1 head, MLP 1 | 2,280 |
-  | sort: rank with ties broken by position, then the value of rank `i` | d 78, 3 layers, 1 head, MLP 22 | 108,888 |
-  | mode: histogram, score `8 h − x`, the largest | d 55, 2 layers, 1 head, MLP 74 | 55,825 |
-  | dyck: openers, depth, earlier negatives, a decision | d 68, 5 layers, 1 head, MLP 98 | 217,396 |
-  | induction: previous token, last earlier match, its successor | d 72, 4 layers, 2 heads, MLP 30 | 131,616 |
-  | argsort: rank, then the position of rank `i` | d 75, 3 layers, 5 heads, MLP 18 | 98,100 |
+  | hist: `count(x[k] == x[i])` | d 6, 1 layer, 1 head, MLP 15 | 576 |
+  | count_prev: `count(x[k] == x[i] and k < i)` | d 12, 2 layers, 1 head, MLP 15 | 2,796 |
+  | reverse: gather `x[n - 1 - i]` | d 18, 1 layer, 1 head, no MLP | 1,998 |
+  | sort: rank with ties broken by position, then the value of rank `i` | d 22, 3 layers, 1 head, MLP 13 | 10,450 |
+  | mode: histogram, score `8 h − x`, the largest | d 6, 2 layers, 1 head, MLP 41 | 1,962 |
+  | dyck: openers, depth, earlier negatives, a decision | d 10, 2 layers, 1 head, MLP 10 | 1,780 |
+  | induction: previous token, last earlier match, its successor | d 21, 3 layers, 1 head, MLP 13 | 9,597 |
+  | argsort: rank, then the position of rank `i` | d 40, 3 layers, 5 heads, MLP 10 | 28,440 |
 
+  Before the size pass these took 2,280 (reverse) to 217,396 (dyck) parameters; dyck needed five
+  layers.
 - **Random programs.** `fuzz.py` draws two to five statements over every task: counts with
   compound predicates, reductions (max, min, mean, argmax, argmin) with tie-breaking keys,
   gathers at computed positions, per-token maps with tables, comparisons, `min`/`max`, products
   and conditionals, and a return the task's readout can hold. `fuzz` reads every sequence back off
-  the compiled model's residual stream, so a failure names its statement. Of 300 programs, 298
-  match their trace; the other two (117 and 213) compare continuous values that come within the
-  steps' resolution, about 1e-4. Compiled sizes: median d 40, 3 layers, MLP 18, 31,000
-  parameters; the largest has d 492 and 7.6M parameters. Compiling takes 0.04 s at the median
-  and under a second for any of them.
+  the compiled model's residual stream at the time it is ready, so a failure names its statement.
+  Of the first 1,200, 1,193 compile and match their programs; six fail by near-ties of
+  continuous values or of a predicate's levels under a continuous tie-break (one, 1030, since the
+  size pass). Over the first 300, compiled sizes have median d 15, 2 layers, MLP 6.5 and 3,164
+  parameters (31,365 before the size pass); the largest has d 90 and 303,548 parameters (7.6M
+  before). Compiling takes 0.04 s at the median and under a second for any of them.
 - **The AlgZoo round trip.** Every one of the 395 programs that `decompile.py` wrote for the twin
   grid compiles, including fitted scoring rules and `longest_cycle`'s data-dependent pointer and
   decision tree; [decompile.md](decompile.md) has the table.
-
-The compiled models are wide rather than deep: categorical sequences are held one-hot, and a
-predicate over continuous values gathers every value to every token, so d grows with n² for those.
 
 ## Open threads
 
@@ -294,3 +311,8 @@ predicate over continuous values gathers every value to every token, so d grows 
   across positions). What layer 1 does with it comes back as tables over 50,000 rows.
 - Magnitudes. Continuous programs that do arithmetic on values (the `median` twins, random
   program 15) need variables that are values, not ranks.
+- The size pass's predicate levels. Random program 1030 takes an argmax by a continuous value over
+  keys passing an `or`; a key passing both halves scores about 940 logits (of 254,000) above one
+  passing one half, which outweighs the value's 300-logit tilt between close keys.
+- Greedy variable choice. A head that needs a particular set of four variables can be fit with a
+  worse set chosen first (random program 33); a small beam over the first two picks would catch it.

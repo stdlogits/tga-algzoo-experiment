@@ -334,10 +334,10 @@ The textbook programs for these tasks (65,536 inputs each):
 
 | program | compiled size | matches the program |
 |---|---|---|
-| 2nd_argmax n10: count larger, return `above == 1` | d 150, 2 layers, 10 heads, MLP 20 | 99.93% |
-| argmedian n7: `above == 3` | d 84, 2 layers, 7 heads, MLP 14 | 99.90% |
+| 2nd_argmax n10: count larger, return `above == 1` | d 100, 2 layers, 10 heads, MLP 20 | 99.93% |
+| argmedian n7: `above == 3` | d 49, 2 layers, 7 heads, MLP 14 | 99.90% |
 | median n10: mean where `above in (4, 5)` | d 100, 2 layers, 10 heads, MLP 20 | RMSE 0.0072 |
-| 2nd_argmax n8: `top_at`, then the largest of the rest | d 27, 2 layers, 1 head, MLP 8 | 100% |
+| 2nd_argmax n8: `top_at`, then the largest of the rest | d 17, 2 layers, 1 head, MLP 16 | 100% |
 
 Counting compiles to two layers, like the twins: one positional head per position gathers every
 value to every token, step units compare, a count adds the flags, and the readout's head selects
@@ -355,12 +355,12 @@ network the program came from (65,536 fresh inputs each):
 | 2nd_argmax | 140 of 140 | median 99.96%, worst 99.85% | within −0.007 and +0.005 of the program's agreement |
 | argmedian | 80 of 80 | median 99.93%, worst 99.67% | within −0.005 and +0.007 |
 | median | 75 of 75 | 1 − RMSE/sd median 0.989, worst 0.970 | within −0.009 and +0.002 |
-| longest_cycle | 100 of 100 | 100% | within −0.003 and +0.002 |
+| longest_cycle | 100 of 100 | 100% | within −0.002 and +0.002 |
 
 Every program compiles, fitted scoring rules, reductions over the other tokens and
 `longest_cycle`'s data-dependent pointer `x[x[i]]` with its decision tree included. For example,
 the suppress-max seed above (a trained model with d = 10, 2 layers) compiles back into a model with
-d = 27, one head and 8 MLP units that agrees with the trained network on 99.4% of inputs. The
+d = 17, one head and 16 MLP units that agrees with the trained network on 99.4% of inputs. The
 compiled `median` programs fall short of the others because a mean of the middle values is a
 continuous answer read through steps with a resolution near 1e-4: near-ties of the middle values
 cost accuracy.

@@ -210,7 +210,7 @@ def _unary(a: str):
     yield f"n - 1 - {a}", lambda v, n: n - 1 - v
     for c in _CONSTS:
         if c:
-            yield f"{a} + {c}", lambda v, n, c=c: v + c
+            yield (f"{a} + {c}" if c > 0 else f"{a} - {-c}"), lambda v, n, c=c: v + c
         yield f"({a} == {c})", lambda v, n, c=c: (v == c).double()
         yield f"({a} > {c})", lambda v, n, c=c: (v > c).double()
     for m in range(2, 9):
@@ -471,8 +471,20 @@ class Lifter:
 
     def read(self, model, x, chunk: int = 4096):
         """Run the model in chunks, keeping what the lifter reads: per layer, the queries, keys,
-        values, attention and head outputs at the fit rows, and each MLP's write at every token."""
+        values, attention and head outputs at the fit rows, and at every token each MLP's write and
+        the residual after it in the directions the MLP writes (which is what the MLP leaves there
+        when it overwrites a value, rather than adds to it)."""
         R, keep, logits = len(self.rows), [], []
+        basis = []
+        for blk in model.blocks:
+            mlp = getattr(blk, "mlp", None)
+            if mlp is None:
+                basis.append(None)
+                continue
+            U, sv, _ = torch.linalg.svd(mlp.down_proj.weight.detach().double().cpu(), full_matrices=False)
+            r = int((sv > 1e-6 * sv.max()).sum()) if len(sv) and float(sv.max()) > 0 else 0
+            # only an MLP that writes a proper subspace can leave something there other than the residual
+            basis.append(U[:, :r].float() if 0 < r <= 0.75 * U.shape[0] else None)
         where = torch.full((self.B,), -1, dtype=torch.long)
         where[self.rows] = torch.arange(R)
         with torch.no_grad():
@@ -490,7 +502,8 @@ class Lifter:
                                          q=torch.zeros(R, *lc.q.shape[1:]), k=torch.zeros(R, *lc.k.shape[1:]),
                                          v=torch.zeros(R, *lc.v.shape[1:]), attn=torch.zeros(R, *lc.attn_weights.shape[1:]),
                                          ov=torch.zeros(R, *lc.ov_units.shape[1:]),
-                                         mlp=[] if lc.mlp_units is not None else None))
+                                         mlp=[] if lc.mlp_units is not None else None,
+                                         post=[] if lc.mlp_units is not None and basis[l] is not None else None))
                     L = keep[l]
                     kx = lc.k.repeat_interleave(lc.q.shape[2] // lc.k.shape[2], dim=2)
                     L["S"][s:s + chunk] = torch.einsum("bihd,bkhd->bhik", lc.q.float(), kx.float()) / lc.q.shape[-1] ** 0.5
@@ -498,10 +511,13 @@ class Lifter:
                         L[key][j[hit]] = t[hit].float()
                     if L["mlp"] is not None:
                         L["mlp"].append((lc.resid_out - lc.resid_mid).float())
+                    if L["post"] is not None:
+                        L["post"].append(lc.resid_out.float() @ basis[l].to(lc.resid_out.device))
                 del cache
         for L in keep:
-            if L["mlp"] is not None:
-                L["mlp"] = torch.cat(L["mlp"])
+            for key in ("mlp", "post"):
+                if L.get(key) is not None:
+                    L[key] = torch.cat(L[key]).cpu()
         return torch.cat(logits), keep
 
     # ------------------------------------------------------------------------- helpers
@@ -668,11 +684,15 @@ class Lifter:
                     u = self.vars[un]
                     if not set(u.values) & set(self.vars[nm].values):
                         continue
-                    cnt = (top_full & (kvv[:, None, :] == u.value_tensor()[:, :, None])).sum(-1)
-                    cn = f"c{l}{h}_{nm.strip('_')}_eq_{un.strip('_')}"
-                    if self.add(cn, cnt, f"count of {nm} == {un}"):
-                        stmts.append(Count(cn, _and(where, f"{lhs} == {_leaf(un, 'i')}")))
-                        matched[cn] = un
+                    uv = u.value_tensor()[:, :, None]
+                    rels = [("eq", "==", kvv[:, None, :] == uv)]
+                    if self.vars[nm].card > 2:  # and, for ordered values, keys below the query's
+                        rels.append(("lt", "<", kvv[:, None, :] < uv))
+                    for tag, op, rel in rels:
+                        cn = f"c{l}{h}_{nm.strip('_')}_{tag}_{un.strip('_')}"
+                        if self.add(cn, (top_full & rel).sum(-1), f"count of {nm} {op} {un}"):
+                            stmts.append(Count(cn, _and(where, f"{lhs} {op} {_leaf(un, 'i')}")))
+                            matched[cn] = un
                 if self.vars[nm].card > 2:  # the mean of a numerical variable over the selection
                     w = top_full.double()
                     mn = f"a{l}{h}_{nm.strip('_')}"
@@ -828,9 +848,17 @@ class Lifter:
 
     # ------------------------------------------------------------------------- MLP and readout
     def mlp(self, l: int) -> None:
-        Y = self.layers[l]["mlp"].reshape(self.B * self.n, -1)
         tl = self.tok_live
-        chosen, r2 = explain(Y[tl], {nm: self.flat(nm)[tl] for nm in self.vars})
+        cands = {nm: self.flat(nm)[tl] for nm in self.vars}
+        Y = self.layers[l]["mlp"].reshape(self.B * self.n, -1)
+        chosen, r2 = explain(Y[tl], cands)
+        if self.layers[l].get("post") is not None:
+            # what it leaves where it writes, when it overwrites a value: preferred only when that is
+            # explained in full where the write is not, or by fewer variables
+            Yp = self.layers[l]["post"].reshape(self.B * self.n, -1)
+            ch, r2p = explain(Yp[tl], cands)
+            if r2p >= R2_STOP and (r2 < R2_STOP or len(ch) < len(chosen)):
+                Y, chosen, r2 = Yp, ch, r2p
         where = f"layer {l} MLP"
         if not chosen:
             self.steps.append(Step(where, [], r2, "(constant)"))

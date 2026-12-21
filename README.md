@@ -206,4 +206,4 @@ models, and says when a lift is exact and when it is legible.
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
 circuit tracer, twins, decompiler, lifter and compiler by a9lim and treetowntree
-(Standard Logits), with Claude.
+(Standard Logits), with Claude; the compiler's size pass by Gemini.
