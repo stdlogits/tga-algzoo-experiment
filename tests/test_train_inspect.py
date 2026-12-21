@@ -2,7 +2,13 @@ import torch
 
 from tga_algzoo.inspect import format_report, inspect_model, unit_cleanliness
 from tga_algzoo.models import ModelConfig
-from tga_algzoo.train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
+from tga_algzoo.train import (
+    TrainConfig,
+    evaluate,
+    evaluate_weight_noise,
+    load_checkpoint,
+    train,
+)
 
 
 def test_unit_cleanliness_separates_sparse_from_gaussian():
@@ -59,6 +65,16 @@ def test_train_eval_inspect_smoke_discrete(tmp_path):
     report = inspect_model(model, cfg, top_examples=2, top_units=2)
     text = format_report(report)
     assert "L0" in text and "L1" in text
+
+
+def test_every_token_readout(tmp_path):
+    model_cfg = ModelConfig(task="hist", seq_len=4, d_model=8, n_layers=1, n_heads=1, mlp_dim=8)
+    train_cfg = TrainConfig(steps=10, batch_size=64, lr=1e-3, eval_every=10, seed=0, data_seed=0, device="cpu")
+    res = train(model_cfg, train_cfg, tmp_path / "hist_smoke", verbose=False)
+    assert res["eval_metrics"]["exact"] is True
+    assert res["eval_metrics"]["n_eval"] == 4**4 * 4  # every token of every input counts
+    model, _cfg, _ = load_checkpoint(tmp_path / "hist_smoke" / "checkpoint.pt", device="cpu")
+    assert model(torch.zeros(2, 4, dtype=torch.long)).shape == (2, 4, 5)  # counts 0..4 at each token
 
 
 def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):

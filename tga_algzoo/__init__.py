@@ -1,8 +1,8 @@
 from .inspect import format_report, inspect_model
 from .models import (
     AlgZooRNN,
-    GDNTransformer,
     GatedDeltaNet,
+    GDNTransformer,
     HybridTransformer,
     ModelConfig,
     TGATransformer,
@@ -23,16 +23,16 @@ from .tasks import TASK_REGISTRY, TaskSpec, enumerate_discrete, get_task, sample
 from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
 
 __all__ = [
-    "AlgZooRNN",
     "DEFAULT_LR",
+    "NORMUONH_LR_RATIO",
+    "TASK_REGISTRY",
+    "AlgZooRNN",
     "GDNTransformer",
     "GatedDeltaNet",
     "HybridTransformer",
     "ModelConfig",
-    "NORMUONH_LR_RATIO",
     "NAdam",
     "NorMuonH",
-    "TASK_REGISTRY",
     "TGATransformer",
     "TaskSpec",
     "TrainConfig",

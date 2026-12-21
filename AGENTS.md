@@ -40,7 +40,9 @@ the same logits as `forward`.
 controls) with constant-momentum NAdam on embeddings, gains and the readout, no
 weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
-`tga_algzoo/tasks.py` copies ARC's task definitions verbatim.
+`tga_algzoo/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
+sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
+`induction`, `argsort`), most of them answered at every token (`readout="all"`).
 
 ## Analysis
 
@@ -70,7 +72,8 @@ traces every circuit in a few minutes.
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
-forward and circuit search, and a train/eval/inspect smoke run, in seconds
+forward and circuit search, and train/eval/inspect smoke runs (one answering
+at every token), in seconds
 on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

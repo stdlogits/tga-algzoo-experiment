@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> None:
         out_doc: dict = {
             "checkpoint": args.checkpoint,
             "step": payload.get("step"),
-            "n_params": payload.get("n_params"),
+            "n_params": sum(p.numel() for p in model.parameters()),
             "eval": res,
         }
         if args.noise_stds:

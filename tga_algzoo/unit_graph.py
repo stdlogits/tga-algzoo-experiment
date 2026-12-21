@@ -53,7 +53,7 @@ def unit_forward(model: TGATransformer, x: torch.Tensor, ablate: set | None = No
     block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest)."""
     cfg = model.cfg
     ablate, patch = ablate or set(), patch or {}
-    B, n, T, d = x.shape[0], cfg.seq_len, cfg.seq_len, cfg.d_model
+    B, T, d = x.shape[0], cfg.seq_len, cfg.d_model
     tok = model.embed(x) if model.embed is not None else model.val_embed(x[..., None])
     src: dict[str, torch.Tensor] = {}
     src["token" if model.embed is not None else "x"] = tok

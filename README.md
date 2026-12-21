@@ -3,7 +3,9 @@
 Small **Triply Gated Attention (TGA) + SwiGLU** model organisms trained on
 [AlgZoo](https://github.com/alignment-research-center/alg-zoo)-style
 algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`, `argmedian`,
-`median`, `argoutlier`), and the tools to read their circuits unit by unit.
+`median`, `argoutlier`, and RASP-style sequence tasks: `hist`, `count_prev`,
+`sort`, `reverse`, `mode`, `dyck`, `induction`, `argsort`), and the tools to
+read their circuits unit by unit.
 
 This is a sister experiment to `pretrain-experiment` (condition `DS` / Sprout
 TGA) and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman

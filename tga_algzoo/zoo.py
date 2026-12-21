@@ -30,7 +30,7 @@ FAMILIES: dict[str, dict] = {
     "longest_cycle": {"hidden": (2, 3, 4, 6, 8), "seq": (3, 4, 5, 6), "arc_arch": "attention-only transformer"},
 }
 SEEDS = 5
-ZOO_TRAIN = dict(steps=10_000, batch_size=2048, lr=1e-3)
+ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3}
 
 
 def arc_params(task: str, h: int, n: int) -> int:

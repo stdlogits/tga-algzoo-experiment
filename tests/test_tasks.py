@@ -9,8 +9,10 @@ from tga_algzoo.tasks import (
     task_argmax,
     task_argmedian,
     task_argoutlier,
+    task_induction,
     task_longest_cycle,
     task_median,
+    task_mode,
 )
 
 
@@ -55,3 +57,27 @@ def test_step_generator_determinism():
     assert torch.equal(y1, y2)
     assert not torch.equal(x1, x3)
     assert get_task("longest_cycle").input_type == "discrete"
+
+
+def test_sequence_tasks_known_cases():
+    x = torch.tensor([[2, 0, 2, 1, 2, 0]])
+    assert get_task("hist").fn(x).tolist() == [[3, 2, 3, 1, 3, 2]]
+    assert get_task("count_prev").fn(x).tolist() == [[0, 0, 1, 0, 2, 1]]
+    assert get_task("sort").fn(x).tolist() == [[0, 0, 1, 2, 2, 2]]
+    assert get_task("reverse").fn(x).tolist() == [[0, 2, 1, 2, 0, 2]]
+    assert task_mode(x, 4).tolist() == [2]
+    assert task_mode(torch.tensor([[1, 0, 1, 0]]), 4).tolist() == [0]  # ties go to the smaller value
+    # induction: the token after the latest earlier occurrence of x[i], or vocab (4) if none
+    assert task_induction(torch.tensor([[1, 3, 1, 2, 1, 0]]), 4).tolist() == [[4, 4, 3, 4, 2, 4]]
+    # dyck: 0 opens, 1 closes; 0 = broken, 1 = still open, 2 = balanced
+    assert get_task("dyck").fn(torch.tensor([[0, 1, 0, 0, 1, 1]])).tolist() == [[1, 2, 1, 1, 1, 2]]
+    assert get_task("dyck").fn(torch.tensor([[1, 0, 0, 1, 1, 0]])).tolist() == [[0, 0, 0, 0, 0, 0]]
+    assert get_task("argsort").fn(torch.tensor([[0.5, -1.0, 2.0]])).tolist() == [[1, 0, 2]]
+
+
+def test_sequence_tasks_sample_in_range():
+    for name in ("hist", "count_prev", "sort", "reverse", "mode", "dyck", "induction", "argsort"):
+        spec = get_task(name)
+        _x, y = sample_batch(name, 6, 256, generator=step_generator(0, 0))
+        assert y.shape == ((256, 6) if spec.readout == "all" else (256,))
+        assert int(y.min()) >= 0 and int(y.max()) < spec.n_classes(6, spec.vocab)

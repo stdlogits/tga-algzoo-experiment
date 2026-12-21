@@ -3,7 +3,7 @@ import torch
 
 from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.tasks import sample_batch, step_generator
-from tga_algzoo.unit_graph import circuit_report, unit_forward, unit_graph, unit_means
+from tga_algzoo.unit_graph import circuit_report, unit_forward, unit_graph
 
 
 @pytest.mark.parametrize(

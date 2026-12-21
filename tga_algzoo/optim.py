@@ -570,11 +570,11 @@ class WSDSchedule:
 
     @property
     def warmup_steps(self) -> int:
-        return int(round(self.warmup_frac * self.total_steps))
+        return round(self.warmup_frac * self.total_steps)
 
     @property
     def cooldown_steps(self) -> int:
-        return int(round(self.cooldown_frac * self.total_steps))
+        return round(self.cooldown_frac * self.total_steps)
 
     @property
     def stable_end(self) -> int:
