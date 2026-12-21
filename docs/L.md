@@ -229,13 +229,12 @@ a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models
   d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
 - The same holds in the model's own coordinates and in a random orthonormal frame.
 - The interpreter's mean ablation and read patching matched the model-based unit forward that
-  `unit_graph.py` used before it ran on listings, to about 1e-6. Traced on listings, the 395
-  tracked twin circuits (`data/summary/zoo_circuits`, traced with that forward) come back with
-  the same nodes and edges in 375: 313 exactly, 55 median twins with the agreement changed in
-  its last digits, 7 with a few inputs' answers changed. In the other 20 (15 longest_cycle, 5
-  2nd_argmax at d = 8) the greedy search took another path at a near-tie, such as a longest_cycle
-  twin with 27 possible inputs and units whose solo ablation costs nothing, and kept a different
-  but equally exact circuit. A twin's circuit takes 1 to 9 s on one thread.
+  `unit_graph.py` used before it ran on listings, to about 1e-6. The tracked twin circuits
+  (`data/summary/zoo_circuits`, and the published ones) are traced on listings; against the
+  earlier forward's, 375 of 395 kept the same nodes and edges, and in the other 20 (15
+  longest_cycle, 5 2nd_argmax at d = 8) the greedy search took another path at a near-tie, such
+  as a longest_cycle twin with 27 possible inputs and units whose solo ablation costs nothing. A
+  twin's circuit takes 1 to 9 s on one thread.
 
 ## Open
 
