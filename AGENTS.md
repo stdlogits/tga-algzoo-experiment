@@ -62,6 +62,9 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   units the answers need, and path patching scores the edges between them.
   Each node also carries its profile by token group (rank, or the cycle a
   node's walk reaches for `longest_cycle`) and by answer.
+- `docs/assembly.md` sketches L, a unit-by-unit assembly language for TGA, and the five
+  programs planned around it (compiler, assembler, disassembler, simplifier, decompiler); none
+  is built yet.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
