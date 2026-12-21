@@ -193,12 +193,14 @@ class Builder:
 
     # ------------------------------------------------------------------------------- MLP pieces
     def step(self, t: int, d: dict, dst: str, weight: float = 1.0, at: float = 0.0, up: dict | None = None,
-             sharp: float = STEP_G) -> None:
-        """dst += weight * [d > at] (times `up`)."""
+             sharp: float = STEP_G, half_w: float = 0.5) -> None:
+        """dst += weight * [d > at] (times `up`); `half_w` is the gate half-width (2*half_w in
+        pre-activation units, scaled by 1/(2*half_w) in `up` to limit float32 cancellation)."""
         up = up or one()
-        for off, sgn in ((0.5, 1.0), (-0.5, -1.0)):
+        up_s = up if half_w == 0.5 else lsum((up, 0.5 / half_w))
+        for off, sgn in ((half_w, 1.0), (-half_w, -1.0)):
             gate = lsum((d, sharp), (one(-sharp * at + off), 1.0))
-            self.unit(t, gate, up, [(dst, sgn * weight)])
+            self.unit(t, gate, up_s, [(dst, sgn * weight)])
 
     def ramp(self, t: int, d: dict, dst: str, weight: float, sharp: float = RAMP_G, gate_extra: dict | None = None,
              up: dict | None = None) -> None:
@@ -1555,27 +1557,33 @@ class _Compiler:
         span = float(d.abs().max()) + 1e-9
         nz = d.abs()[d.abs() > 0]
         ties = bool((d == 0).any())
-        delta = float(torch.quantile(nz[:1_000_000], 1e-3)) if len(nz) else 1.0
-        sharp = min(STEP_G, Z_MAX / span)
-        ties = ties and len(torch.unique(d[:1_000_000])) <= 4 * CAT_MAX  # differences on a grid
-        if ties:  # exact ties and wide gaps (values on a grid): switch halfway to the smallest gap, 20 off it
-            sharp = min(Z_MAX / span, max(sharp, 40.0 / delta))
-            half = delta / 2
-        else:  # values closer than ~6 / sharp are at risk (and a tie reads ~0.01 off 0)
-            half = 0.0
+        u = torch.unique(d[:1_000_000])
+        on_grid = len(u) <= 4 * CAT_MAX
+        delta = (min(float(nz.min()), float((u[1:] - u[:-1]).min())) if len(u) > 1 else float(nz.min())) \
+            if (on_grid and len(nz)) else 1.0
         t = next_mlp(max(a.t, b.t, ut))
         dst = self.b.slot(self.tmp("cmp"))
         diff = lsum((a.lin, 1.0), (b.lin, -1.0))
+        if on_grid and (ties or delta >= 1e-4):
+            # Grid differences (categoricals / counts): smallest sharpness placing every grid
+            # value >=20 off the ramp, with a wide half-width (up to 20) to prevent float32
+            # cancellation in SiLU(z + half_w) - SiLU(z - half_w).
+            half = delta / 2
+            sharp = min(Z_MAX / span, 80.0 / delta)
+            half_w = max(0.5, min(20.0, sharp * half - 20.0))
+            at_off = half
+        else:  # values closer than ~6 / sharp are at risk (and a tie reads ~0.01 off 0)
+            sharp = min(STEP_G, Z_MAX / span)
+            half_w = 0.5
+            at_off = 6.0 / sharp
         if op is ast.Gt:
-            self.b.step(t, diff, dst, 1.0, at=half if ties else 6.0 / sharp, up=up, sharp=sharp)
+            self.b.step(t, diff, dst, 1.0, at=at_off, up=up, sharp=sharp, half_w=half_w)
         elif op is ast.GtE:
-            self.b.step(t, diff, dst, 1.0, at=-half if ties else -6.0 / sharp, up=up, sharp=sharp)
-        else:  # [|d| < half]: a step up at -half and down at +half
-            if not ties:
-                half = 6.0 / sharp
+            self.b.step(t, diff, dst, 1.0, at=-at_off, up=up, sharp=sharp, half_w=half_w)
+        else:  # [|d| < at_off]: a step up at -at_off and down at +at_off
             sgn = 1.0 if op is ast.Eq else -1.0
-            self.b.step(t, diff, dst, sgn, at=-half, up=up, sharp=sharp)
-            self.b.step(t, diff, dst, -sgn, at=half, up=up, sharp=sharp)
+            self.b.step(t, diff, dst, sgn, at=-at_off, up=up, sharp=sharp, half_w=half_w)
+            self.b.step(t, diff, dst, -sgn, at=at_off, up=up, sharp=sharp, half_w=half_w)
             if op is ast.NotEq:
                 return self.materialize(lsum(({dst: 1.0}, 1.0), (up or one(), 1.0)), t, trace())
         return self.materialize({dst: 1.0}, t, trace())

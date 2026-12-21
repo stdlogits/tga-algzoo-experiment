@@ -266,7 +266,11 @@ Counts over a single key read a shared histogram through the attention's output 
 over a positional window scale by the window's known width. A reduction detects an empty selection
 in the same head, by a key on the query itself that sits between the matching and the other keys.
 Identical MLP units and heads are merged, and a slot whose value is no longer read is reused,
-erased by one unit before its new value is written.
+erased by one unit before its new value is written. A comparison of values on a grid (counts,
+classes) uses the gentlest step that still puts every grid value 20 off its ramp, and a wide
+gate: a steep one's two SiLU terms cancel at magnitudes near 30,000, where float32 resolves only
+1/512, and a flag that reads 1.002 instead of 1, weighted into a selection head, outweighs a
+continuous tie-break between close keys.
 
 What it covers, checked three ways:
 
@@ -291,9 +295,8 @@ What it covers, checked three ways:
   gathers at computed positions, per-token maps with tables, comparisons, `min`/`max`, products
   and conditionals, and a return the task's readout can hold. `fuzz` reads every sequence back off
   the compiled model's residual stream at the time it is ready, so a failure names its statement.
-  Of the first 1,200, 1,193 compile and match their programs; six fail by near-ties of
-  continuous values or of a predicate's levels under a continuous tie-break (one, 1030, since the
-  size pass). Over the first 300, compiled sizes have median d 15, 2 layers, MLP 6.5 and 3,164
+  Of the first 1,200, 1,194 compile and match their programs; five fail by near-ties of
+  continuous values. Over the first 300, compiled sizes have median d 15, 2 layers, MLP 6.5 and 3,164
   parameters (31,365 before the size pass); the largest has d 90 and 303,548 parameters (7.6M
   before). Compiling takes 0.04 s at the median and under a second for any of them.
 - **The AlgZoo round trip.** Every one of the 395 programs that `decompile.py` wrote for the twin
@@ -311,8 +314,5 @@ What it covers, checked three ways:
   across positions). What layer 1 does with it comes back as tables over 50,000 rows.
 - Magnitudes. Continuous programs that do arithmetic on values (the `median` twins, random
   program 15) need variables that are values, not ranks.
-- The size pass's predicate levels. Random program 1030 takes an argmax by a continuous value over
-  keys passing an `or`; a key passing both halves scores about 940 logits (of 254,000) above one
-  passing one half, which outweighs the value's 300-logit tilt between close keys.
 - Greedy variable choice. A head that needs a particular set of four variables can be fit with a
   worse set chosen first (random program 33); a small beam over the first two picks would catch it.
