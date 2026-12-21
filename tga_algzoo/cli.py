@@ -99,7 +99,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
-    p_circ.add_argument("checkpoint", type=str)
+    p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an L listing (with --task).")
+    p_circ.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
     p_circ.add_argument("--out", type=str, required=True, help="PNG path for the diagram.")
     p_circ.add_argument("--json", type=str, default=None, help="Optional JSON path for the graph.")
     p_circ.add_argument("--n-samples", type=int, default=8192)
@@ -212,12 +213,20 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "circuit":
+        from .asm import config, disassemble, parse
         from .figures import circuit_title, draw_circuit
         from .unit_graph import circuit_report
 
-        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        title = args.title or Path(args.checkpoint).parent.name
-        g = circuit_report(model, cfg, n_samples=args.n_samples, keep=args.keep)
+        if args.checkpoint.endswith(".pt"):
+            model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
+            lst, title = disassemble(model), Path(args.checkpoint).parent.name
+        else:
+            if args.task is None:
+                raise SystemExit("a listing needs --task")
+            lst = parse(Path(args.checkpoint).read_text())
+            cfg, title = config(lst, args.task), Path(args.checkpoint).stem
+        title = args.title or title
+        g = circuit_report(lst, cfg, n_samples=args.n_samples, keep=args.keep)
         draw_circuit(g, Path(args.out), circuit_title(title, g), min_edge=args.min_edge)
         if args.json:
             Path(args.json).write_text(json.dumps(g, indent=2) + "\n")

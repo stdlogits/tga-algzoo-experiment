@@ -57,11 +57,12 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   and an address patch for position-answer tasks. On the twins the structure is
   basis-free more than coordinate-aligned: selection twins park position in a
   block that layer 0 neither writes nor reads much.
-- `unit_graph.py`: unit circuits for TGA models. A unit-level forward that can
-  mean-ablate any unit or patch any single read; greedy ablation finds the
-  units the answers need, and path patching scores the edges between them.
-  Each node also carries its profile by token group (rank, or the cycle a
-  node's walk reaches for `longest_cycle`) and by answer.
+- `unit_graph.py`: unit circuits, traced on L listings through `asm.interpret`
+  (a disassembled model or any other listing): greedy mean ablation finds the
+  units the answers (every token's, with readout all) need, and path patching
+  scores the edges between them. Each node also carries its profile by token
+  group (rank, or the cycle a node's walk reaches for `longest_cycle`) and by
+  answer.
 - `asm.py`: L, a unit-by-unit assembly language for TGA in s-expressions (`docs/L.md`): the
   reader, the listing, the assembler and disassembler (exact inverses up to float32 rounding, in
   any orthonormal frame), and an interpreter that runs a listing unit by unit with mean ablation

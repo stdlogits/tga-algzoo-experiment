@@ -170,10 +170,11 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     out = Path(out_dir) / f"{run}.json"
     if out.exists():
         return str(out)
+    from .asm import disassemble
     from .unit_graph import circuit_report
 
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
-    g = circuit_report(model, cfg)
+    g = circuit_report(disassemble(model), cfg)
     g["run"] = run
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(g) + "\n")

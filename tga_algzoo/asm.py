@@ -322,11 +322,9 @@ def format_listing(lst: Listing) -> str:
 
 # --- assembler and disassembler ------------------------------------------------------------------
 
-def assemble(lst: Listing, task: str) -> TGATransformer:
-    """The TGA model a listing describes, slot j at model coordinate j and every norm gain 1.
-
-    The task supplies what the listing doesn't say (the input type and class count are checked
-    against it)."""
+def config(lst: Listing, task: str) -> ModelConfig:
+    """The model config a listing describes. The task supplies what the listing doesn't say; its
+    input type and class count are checked against the header."""
     cfg = ModelConfig(task=task, seq_len=lst.n, arch="tga", d_model=lst.d, n_layers=lst.n_layers,
                       n_heads=lst.heads, mlp_dim=lst.mlp_dim, causal=lst.causal, readout=lst.readout,
                       input_range=lst.vocab, eps=EPS)
@@ -334,7 +332,12 @@ def assemble(lst: Listing, task: str) -> TGATransformer:
         raise ValueError(f"task {task} has {cfg.input_type} input")
     if cfg.output_size != lst.out:
         raise ValueError(f"task {task} has {cfg.output_size} classes, the listing {lst.out}")
-    model = TGATransformer(cfg)
+    return cfg
+
+
+def assemble(lst: Listing, task: str) -> TGATransformer:
+    """The TGA model a listing describes, slot j at model coordinate j and every norm gain 1."""
+    model = TGATransformer(config(lst, task))
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32)
     H, D, d = lst.heads, lst.head_dim, lst.d
     with torch.no_grad():
@@ -441,10 +444,11 @@ class Run:
     logits: torch.Tensor | None = None                    # [B, T, out] (readout all) or [B, out]
     units: dict[str, torch.Tensor] = field(default_factory=dict)
     writes: dict[str, torch.Tensor] = field(default_factory=dict)
+    layers: list[dict] = field(default_factory=list)      # per layer: attention A [B, H, T, T], keys k [B, T, H, D]
 
 
 def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
-              dtype: torch.dtype = torch.float64) -> Run:
+              block: dict | None = None, dtype: torch.dtype = torch.float64) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
     units: a QK channel's score term q_c k_c / √D [B, T, T] (query, key); an OV or MLP unit's
@@ -453,7 +457,8 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
     ablate: {unit name: value}; the unit's activation is replaced by the value (broadcast over
     the batch, e.g. its mean from `unit_means`).
     patch: {(unit name, side): {writer name: write}}; that one read sees those writers' writes
-    replaced. Sides are q, k (QK), gate, v (OV), gate, up (MLP), and ("output", "read")."""
+    replaced. Sides are q, k (QK), gate, v (OV), gate, up (MLP), and ("output", "read").
+    block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest)."""
     ablate, patch = ablate or {}, patch or {}
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype)
     B, T = x.shape
@@ -503,7 +508,11 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
         scores = term.sum(2)
         if lst.causal:
             scores = scores.masked_fill(causal, float("-inf"))
-        o = torch.einsum("bhij,bjhc->bihc", scores.softmax(-1), v).reshape(B, T, H * D)
+        if block and l in block:
+            scores = scores.masked_fill(block[l], float("-inf"))
+        A = scores.softmax(-1)
+        run.layers.append({"A": A, "k": k})
+        o = torch.einsum("bhij,bjhc->bihc", A, v).reshape(B, T, H * D)
         act = torch.sigmoid(g_pre) * o
         Wo = T_(lst.ov[l, :, :, 2].reshape(H * D, d))
         for u, name in enumerate(ov_names):

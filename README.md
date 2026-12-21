@@ -97,6 +97,9 @@ patching, and in each node the unit's profile by token group and by answer:
 tga-algzoo circuit runs/lc5_tga_d8/checkpoint.pt --out circuit.png --json circuit.json
 ```
 
+The tracer runs on L listings (below), so it also takes a listing: `tga-algzoo circuit lc5.l
+--task longest_cycle --out circuit.png`.
+
 Read the residual stream, with the questions Caleb Briggs asks of Gemma in
 [the residual stream is already clean](https://www.lesswrong.com/posts/JfCBrTKsNzH9Kj4iH/the-residual-stream-is-already-clean-an-exploration),
 each against a control: whether covariance eigenvectors align with coordinates
@@ -173,8 +176,8 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
   random rotations, norm gains against storage scale, held/written/free
   directions across block 0 with an initialization control, and the address
   patch).
-- `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with
-  ablation and path patching, greedy circuit search, causal edges, node
+- `tga_algzoo/unit_graph.py`: unit circuits traced on L listings (greedy
+  circuit search by mean ablation, causal edges by path patching, node
   profiles, readout reads).
 - `tga_algzoo/asm.py`: L (reader, listing, assembler, disassembler, and an interpreter with
   ablation and patching).

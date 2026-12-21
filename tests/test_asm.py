@@ -8,7 +8,6 @@ import torch
 from tga_algzoo import asm
 from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.tasks import sample_batch, step_generator
-from tga_algzoo.unit_graph import unit_forward, unit_means
 
 ARRAYS = ("embed", "pos", "qk", "gamma", "ov", "mlp", "reads")
 CONFIGS = [
@@ -56,32 +55,40 @@ def test_round_trips(cfg):
         assert torch.allclose(asm.assemble(asm.parse(asm.format_listing(rot)), cfg.task)(x), y, atol=1e-4)
 
 
-@pytest.mark.parametrize("cfg", [c for c in CONFIGS if not c.causal], ids=lambda c: c.task)
-def test_interpreter_ablates_and_patches_like_unit_graph(cfg):
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
+def test_interpreter_ablation_and_patching(cfg):
+    """Each intervention against an edit of the listing that should do the same thing."""
+    import copy
+
     model = build_model(cfg, seed=0).eval()
     x = _batch(cfg, 256)
     lst = asm.disassemble(model)
-    with torch.no_grad():
-        base = unit_forward(model, x)
-        means = unit_means(base, model)
-        keys = [("qk", 0, 0, 1), ("ov", 1, 0), ("mlp", 0, 1) if cfg.mlp_dim else ("ov", 0, 1)]
-        y_ug = unit_forward(model, x, set(keys), means).logits
-        wm = {k: v.mean(0) for k, v in base.writes.items()}
-        target = ("ov", 1, 1)
-        p_ug = unit_forward(model, x, patch={(target, "gate"): ["L0 OV 0.0"], (("out",), "output"): ["pos"]},
-                            write_means=wm).logits
     run = asm.interpret(lst, x)
-    m = asm.unit_means(run)
-    dh = cfg.head_dim
-    names = ["L0 QK 0.1", "L1 OV 0.0", "L0 MLP 1" if cfg.mlp_dim else "L0 OV 0.1"]
-    y = asm.interpret(lst, x, ablate={n: m[n] for n in names}).logits
-    wmi = {k: v.mean(0) for k, v in run.writes.items()}
-    p = asm.interpret(lst, x, patch={(f"L1 OV {1 // dh}.{1 % dh}", "gate"): {"L0 OV 0.0": wmi["L0 OV 0.0"]},
-                                     ("output", "read"): {"pos": wmi["pos"]}}).logits
-    last = (lambda t: t[:, -1]) if cfg.readout == "all" else (lambda t: t)
-    assert torch.allclose(last(y).float(), y_ug, atol=1e-4)
-    assert torch.allclose(last(p).float(), p_ug, atol=1e-4)
-    assert not torch.allclose(y_ug, base.logits, atol=1e-3)  # the ablation did something
+    close = lambda a, b: torch.allclose(a, b, atol=1e-9)
+    D = cfg.head_dim
+    # zeroing an OV or MLP unit is zeroing its write
+    edited = copy.deepcopy(lst)
+    edited.ov[1, 0, 1, 2] = 0
+    if cfg.mlp_dim:
+        edited.mlp[0, 1, 2] = 0
+    zero = {"L1 OV 0.1": 0.0, **({"L0 MLP 1": 0.0} if cfg.mlp_dim else {})}
+    assert close(asm.interpret(lst, x, ablate=zero).logits, asm.interpret(edited, x).logits)
+    # ablating a unit with its own activation changes nothing
+    own = {n: run.units[n] for n in ("L0 QK 0.1", "L1 OV 0.0")}
+    assert close(asm.interpret(lst, x, ablate=own).logits, run.logits)
+    # a read that sees every writer replaced by zero reads nothing: the same as zeroing that read
+    writers = [w for w in run.writes if not w.startswith(("L1", "L2"))]  # everything written before layer 1
+    blank = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in writers}
+    edited = copy.deepcopy(lst)
+    edited.ov[1, 0, 1, 0] = 0      # L1 OV 0.1's gate read
+    edited.qk[1, 0, 0, 0] = 0      # L1 QK 0.0's q read
+    patched = asm.interpret(lst, x, patch={("L1 OV 0.1", "gate"): blank, ("L1 QK 0.0", "q"): blank})
+    assert close(patched.logits, asm.interpret(edited, x).logits)
+    # patching a writer with its own write changes nothing
+    target = f"L1 OV {1 // D}.{1 % D}"
+    same = asm.interpret(lst, x, patch={(target, "v"): {"L0 OV 0.0": run.writes["L0 OV 0.0"]},
+                                       ("output", "read"): {"pos": run.writes["pos"]}})
+    assert close(same.logits, run.logits)
 
 
 def test_the_doc_listing_counts():

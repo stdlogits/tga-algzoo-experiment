@@ -150,8 +150,11 @@ assembled model's own coordinates.
 unit's activation (a QK channel's score term q_c k_c / √D for each query and key, an OV or MLP
 unit's value at each position) and every writer's residual write, under the names
 `unit_graph.py` uses (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token` or `x`, `pos`). It can
-replace a unit's activation (`ablate`, with `asm.unit_means` for mean ablation) or let one read
-see chosen writers' writes replaced (`patch`).
+replace a unit's activation (`ablate`, with `asm.unit_means` for mean ablation), let one read
+see chosen writers' writes replaced (`patch`), or block chosen attention pairs (`block`).
+
+Circuits are traced on listings: `unit_graph.py` runs its search through the interpreter, and
+`tga-algzoo circuit` takes a checkpoint (which it disassembles) or a listing with `--task`.
 
 ## Checks
 
@@ -165,7 +168,11 @@ a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models
   most 3e-4 of the logit scale. Answers agree except at ties: one input in 2,048, in a few
   d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
 - The same holds in a random orthonormal frame split into two blocks.
-- The interpreter's mean ablation and read patching match `unit_graph.py`'s to about 1e-6.
+- The interpreter's mean ablation and read patching matched the model-based unit forward that
+  `unit_graph.py` used before it ran on listings, to about 1e-6. Traced on listings, 15 of 16
+  sampled twins gave the tracked circuit exactly (nodes, agreement, edges); the 16th, a
+  longest_cycle twin with 27 possible inputs and 13 units whose solo ablation costs nothing, kept
+  a different but equally exact circuit, since the search now breaks such ties in unit order.
 
 ## Open
 
