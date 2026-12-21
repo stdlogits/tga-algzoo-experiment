@@ -27,8 +27,8 @@ left as letters, so this shows the format rather than a working program.
 
 ```scheme
 (tga (n 6) (readout all)
-     (d 10) (h 1 10) (mlp 4) (tok 4) (out 7))
-(slots one (is 4) (freq 4) cnt)
+     (h 1 10) (mlp 4) (tok 4) (out 7)
+     (d 10 one (is 4) (freq 4) cnt))
 
 (embed
   (tok 0 (+ (* 30 one) (is 0)))
@@ -80,14 +80,14 @@ is exact; rounding for reading is the simplifier's job.
 
 The `tga` form gives `n`, `(readout last)` or `(readout all)`, and `causal` when set; with
 `(readout last)` the last layer runs at the last position only. Then it declares the shapes the
-body indexes: `(d 10)` slots, `(h 1 10)` one head of ten channels (each head has that many QK
-channels and OV units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a
-continuous input), and `(out 7)` classes.
+body indexes: `(h 1 10)` one head of ten channels (each head has that many QK channels and OV
+units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a continuous
+input), and `(out 7)` classes. Last, `(d 10 …)` gives the residual's width and names its slots,
+the frame, in order. There `(is 4)` declares a block of four slots, and in the body `(is 0)` to
+`(is 3)` name them; the assembler checks that they number 10.
 
-`slots` lists the frame in order. There `(is 4)` declares a block of four slots, and in the body
-`(is 0)` to `(is 3)` name them. Unit names match `unit_graph.py`: `(qk 3 …)` in `(h 0 …)` of
-`(L 0 attn …)` is `L0 QK 0.3`, the `(ov 3 …)` beside it is `L0 OV 0.3`, and `(mlp 5 …)` in
-`(L 0 mlp …)` is `L0 MLP 5`.
+Unit names match `unit_graph.py`: `(qk 3 …)` in `(h 0 …)` of `(L 0 attn …)` is `L0 QK 0.3`, the
+`(ov 3 …)` beside it is `L0 OV 0.3`, and `(mlp 5 …)` in `(L 0 mlp …)` is `L0 MLP 5`.
 
 L is all s-expressions, like H, so one reader handles both: its whole grammar is numbers, symbols,
 parenthesized lists and `;` comments. A listing is a sequence of top-level forms.
