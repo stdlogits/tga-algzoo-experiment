@@ -28,7 +28,9 @@ variance its variables explain.
 
 from __future__ import annotations
 
+import functools
 import itertools
+import re
 from dataclasses import dataclass, field
 
 import torch
@@ -255,7 +257,53 @@ def simplify(leaves: list, cols: torch.Tensor, out: torch.Tensor, n: int, relabe
             vals = f(u, v)
             if ok(vals):
                 return txt, vals.double()
+    for a_, b_ in itertools.combinations(range(len(leaves)), 2):  # c1 a + c2 b + c0
+        u, v = cols[:, a_].double(), cols[:, b_].double()
+        for c1, c2 in itertools.product((1, 2, 3), (-3, -2, -1, 1, 2, 3)):
+            vals = c1 * u + c2 * v
+            c0 = 0.0 if relabel else float((out - vals)[0])
+            if ok(vals + c0) and float(c0).is_integer():
+                return _affine(c1, leaves[a_], c2, leaves[b_], int(c0)), vals + c0
     return None
+
+
+def _affine(c1: int, a: str, c2: int, b: str, c0: int) -> str:
+    t = f"{'' if c1 == 1 else f'{c1} * '}{a} {'+' if c2 > 0 else '-'} {'' if abs(c2) == 1 else f'{abs(c2)} * '}{b}"
+    return t + (f" {'+' if c0 > 0 else '-'} {abs(c0)}" if c0 else "")
+
+
+def decide(leaves: list, cols: torch.Tensor, out: torch.Tensor, n: int, depth: int = 3) -> str | None:
+    """A decision list `c1 if A1 else (c2 if A2 else ...)` over boolean atoms of the leaves, ending
+    in a constant or a short expression, equal to `out` [R] on every row."""
+    if len(out) > SEARCH_MAX or len(torch.unique(out)) > 6:
+        return None
+    atoms = _atoms(leaves, cols, n)
+    if not atoms:
+        return None
+    A = torch.stack([v.bool() for _, v in atoms])
+    texts = [t for t, _ in atoms]
+
+    def go(mask, d):
+        o = out[mask]
+        found = simplify(leaves, cols[mask], o, n)
+        if found is not None and (" if " not in found[0]):
+            return found[0]
+        if d == 0:
+            return None
+        Am = A[:, mask]
+        best = None
+        for c in torch.unique(o).tolist():
+            pure = ~(Am & (o != c)[None]).any(1) & Am.any(1) & (~Am).any(1)   # true only where out == c
+            if not bool(pure.any()):
+                continue
+            a = int(torch.argmax(Am.sum(1) * pure))
+            rest = go(mask & ~A[a], d - 1)
+            if rest is not None:
+                t = f"{_fmt(c)} if {texts[a]} else {('(' + rest + ')') if ' if ' in rest else rest}"
+                if best is None or len(t) < len(best):
+                    best = t
+        return best
+    return go(torch.ones(len(out), dtype=torch.bool), depth)
 
 
 def _atoms(leaves: list, cols: torch.Tensor, n: int) -> list:
@@ -275,7 +323,7 @@ def _atoms(leaves: list, cols: torch.Tensor, n: int) -> list:
     for c in range(m):
         a, v = leaves[c], cols[:, c]
         vals = sorted(set(v.tolist()))
-        if len(vals) > 16:
+        if len(vals) > 32:
             continue
         out += [(f"{a} == {_fmt(t)}", v == t) for t in vals]
         out += [(f"{a} != {_fmt(t)}", v != t) for t in vals]
@@ -429,11 +477,14 @@ class Lifter:
                         raise ValueError("the lifter reads TGA layers only")
                     if not s:
                         H = lc.attn_weights.shape[1]
-                        keep.append(dict(heads=H, q=torch.zeros(R, *lc.q.shape[1:]), k=torch.zeros(R, *lc.k.shape[1:]),
+                        keep.append(dict(heads=H, S=torch.zeros(self.B, *lc.attn_weights.shape[1:]),
+                                         q=torch.zeros(R, *lc.q.shape[1:]), k=torch.zeros(R, *lc.k.shape[1:]),
                                          v=torch.zeros(R, *lc.v.shape[1:]), attn=torch.zeros(R, *lc.attn_weights.shape[1:]),
                                          ov=torch.zeros(R, *lc.ov_units.shape[1:]),
                                          mlp=[] if lc.mlp_units is not None else None))
                     L = keep[l]
+                    kx = lc.k.repeat_interleave(lc.q.shape[2] // lc.k.shape[2], dim=2)
+                    L["S"][s:s + chunk] = torch.einsum("bihd,bkhd->bhik", lc.q.float(), kx.float()) / lc.q.shape[-1] ** 0.5
                     for key, t in (("q", lc.q), ("k", lc.k), ("v", lc.v), ("attn", lc.attn_weights), ("ov", lc.ov_units)):
                         L[key][j[hit]] = t[hit].float()
                     if L["mlp"] is not None:
@@ -487,11 +538,14 @@ class Lifter:
                out: torch.Tensor, where: str, r2: float, relabel: bool) -> bool:
         """A Let over the named variables, from one output per group: simplified to an expression
         where one matches, else a table."""
-        found = simplify([_leaf(nm, "i") for nm in names], cols, out, self.n, relabel=relabel)
+        leaves = [_leaf(nm, "i") for nm in names]
+        found = simplify(leaves, cols, out, self.n, relabel=relabel)
         if found is not None:
             expr, vals = found
         else:
-            expr, vals = _table_expr(names, ["i"] * len(names), dict(zip(keys, out.tolist()))), out
+            dl = decide(leaves, cols, out, self.n)
+            expr = dl if dl is not None else _table_expr(names, ["i"] * len(names), dict(zip(keys, out.tolist())))
+            vals = out
         ok = self.add(name, vals.double()[g].reshape(self.B, self.n), where)
         self.steps.append(Step(where, [_leaf(nm, "i") for nm in names], r2,
                                "" if ok else "(a relabeling of a variable we have)"))
@@ -505,20 +559,17 @@ class Lifter:
         n, rows = self.n, self.rows
         Dh = lc["q"].shape[-1]
         hk = h * lc["k"].shape[2] // lc["q"].shape[2]
-        q, k = lc["q"][:, :, h].double(), lc["k"][:, :, hk].double()
-        S = torch.einsum("bid,bkd->bik", q, k) / Dh ** 0.5          # [R, n, n]
+        S_all = lc["S"][:, h].double()                                   # [B, n, n] attention logits
         A = lc["attn"][:, h].double()
         R = len(rows)
         names = list(self.vars)
 
-        def cols(R_):
-            qc = {f"q:{nm}": self.flat(nm, rows[:R_]).reshape(R_, n, 1).expand(R_, n, n).reshape(-1) for nm in names}
-            kc = {f"k:{nm}": self.flat(nm, rows[:R_]).reshape(R_, 1, n).expand(R_, n, n).reshape(-1) for nm in names}
-            return {**qc, **kc}
-
-        def fitter(R_):
-            cands = cols(R_)
-            Sf = S[:R_].reshape(-1)
+        def fitter(idx, use):
+            """Fit the logits on the inputs idx as a table over candidate columns plus a per-query offset."""
+            R_ = len(idx)
+            cands = {f"q:{nm}": self.flat(nm, idx).reshape(R_, n, 1).expand(R_, n, n).reshape(-1) for nm in use}
+            cands.update({f"k:{nm}": self.flat(nm, idx).reshape(R_, 1, n).expand(R_, n, n).reshape(-1) for nm in use})
+            Sf = S_all[idx].reshape(-1)
             rowid = torch.arange(R_ * n).repeat_interleave(n)
             cen = Sf - (torch.zeros(R_ * n, dtype=torch.float64).index_add_(0, rowid, Sf) / n)[rowid]
             tot = float((cen ** 2).sum())
@@ -537,21 +588,21 @@ class Lifter:
                 return 1.0 - float((res ** 2).sum()) / tot, g, T
             return fit, list(cands)
 
-        fit_s, cand_names = fitter(min(SEL_ROWS, R))
+        fit_s, cand_names = fitter(rows[:SEL_ROWS], names)
         qs = [c for c in cand_names if c.startswith("q:")]
         ks = [c for c in cand_names if c.startswith("k:")]
         chosen, _ = greedy(lambda ch, ex: fit_s(ch + ex)[0], cand_names,
                            lambda ch: ((a, b) for a in qs for b in ks if a not in ch and b not in ch))
-        fit, _ = fitter(R)
+        # the table over every (qa, kb) value seen on any input
+        fit, _ = fitter(torch.arange(self.B), list(dict.fromkeys(c[2:] for c in chosen)))
         r2_qk, g, T = fit(chosen)
         qa = [c[2:] for c in chosen if c.startswith("q:")]
         kb = [c[2:] for c in chosen if c.startswith("k:")]
-        # the table over observed (qa, kb) values
         G = int(g.max()) + 1
         first = torch.full((G,), len(g), dtype=torch.long)
         first.scatter_reduce_(0, g, torch.arange(len(g)), reduce="amin", include_self=True)
         bb, ii, kk = first // (n * n), (first // n) % n, first % n
-        vt = {nm: self.vars[nm].value_tensor()[rows] for nm in qa + kb}
+        vt = {nm: self.vars[nm].value_tensor() for nm in qa + kb}
         qcol = [vt[nm][bb, ii].tolist() for nm in qa]
         kcol = [vt[nm][bb, kk].tolist() for nm in kb]
         table = {tuple(_fmt(c[gi]) for c in qcol) + tuple(_fmt(c[gi]) for c in kcol): float(T[gi]) for gi in range(G)}
@@ -663,6 +714,11 @@ class Lifter:
         takes the keys that maximize a score, and `tname` holds each query's maximum."""
         names, axes = qa + kb, ["i"] * len(qa) + ["k"] * len(kb)
         leaves = [_leaf(nm, ax) for nm, ax in zip(names, axes)]
+        # variables that are functions of one side's reads join the search as leaves of their own
+        dq, cq = self.derived(qa, uq[:, :len(qa)], "i", names)
+        dk, ck = self.derived(kb, uq[:, len(qa):], "k", names)
+        s_leaves = leaves[:len(qa)] + dq + leaves[len(qa):] + dk
+        s_cols = torch.cat([uq[:, :len(qa)], cq, uq[:, len(qa):], ck], 1)
         U = len(uq)
         iv, tf = inv.reshape(-1), top_full.reshape(-1).long()
         hi = torch.zeros(U, dtype=torch.long).scatter_reduce_(0, iv, tf, "amax", include_self=False)
@@ -672,12 +728,12 @@ class Lifter:
             P = hi.bool()
             if bool(P[seen].all()):
                 return [], "True"
-            e = synth(_atoms(leaves, uq[seen], self.n), P[seen])
+            e = synth(_atoms(s_leaves, s_cols[seen], self.n), P[seen])
             if e is None:
                 tab = {tuple(_fmt(v) for v in uq[u].tolist()): int(P[u]) for u in torch.nonzero(seen).squeeze(1).tolist()}
                 e = f"{_table_expr(names, axes, tab)} == 1"
             return [], e
-        found = monotone(leaves, uq, lv, len(qa))
+        found = monotone(s_leaves, s_cols, lv, len(qa) + len(dq))
         if found is not None:
             expr, vals = found
         else:
@@ -685,6 +741,32 @@ class Lifter:
             expr, vals = _table_expr(names, axes, tab), lv
         self.add(tname, vals[inv].amax(-1), "the top score")
         return [Reduce(tname, "max", expr, "True")], f"{expr} == {tname}[i]"
+
+    def derived(self, side: list, ucols: torch.Tensor, ax: str, exclude: list):
+        """Pool variables (not in `exclude`) that are functions of the variables `side`, as leaves
+        at axis `ax`, with their values on the rows ucols [U, len(side)] of side values."""
+        if not side or len(ucols) > SEARCH_MAX:
+            return [], torch.zeros(len(ucols), 0, dtype=torch.float64)
+        gs = _joint([self.flat(nm)[self.tok] for nm in side])
+        gfull, keys, _ = self.groups(side)
+        rowkey = [tuple(_fmt(v) for v in r) for r in ucols.tolist()]
+        out, cols = [], []
+        for nm, v in self.vars.items():
+            if nm in exclude or nm.startswith("_t") or nm == "__pos" and ax == "k" and "__pos" in side:
+                continue
+            if _r2(self.flat(nm)[self.tok].double()[:, None], gs) < 1 - 1e-9:
+                continue
+            if _r2(self.flat(nm).double()[:, None], gfull) < 1 - 1e-9:
+                continue
+            first = torch.full((len(keys),), len(gfull), dtype=torch.long)
+            first.scatter_reduce_(0, gfull, torch.arange(len(gfull)), reduce="amin", include_self=True)
+            val = torch.tensor(v.values, dtype=torch.float64)[self.flat(nm)[first]]
+            lut = dict(zip(keys, val.tolist()))
+            out.append(_leaf(nm, ax))
+            cols.append(torch.tensor([lut[k_] for k_ in rowkey], dtype=torch.float64))
+            if len(out) >= 6:
+                break
+        return out, (torch.stack(cols, 1) if cols else torch.zeros(len(ucols), 0, dtype=torch.float64))
 
     # ------------------------------------------------------------------------- MLP and readout
     def mlp(self, l: int) -> None:
@@ -698,17 +780,23 @@ class Lifter:
         means = self.means(g, _compress(Y, 64))
         # one class per distinct output, ordered along the outputs' main direction
         scale = float(means.std(0).norm()) + 1e-12
-        labels, reps = [], []
-        for m_ in means:
-            for li, r_ in enumerate(reps):
-                if float((m_ - r_).norm()) < MERGE * scale:
-                    labels.append(li)
-                    break
-            else:
-                reps.append(m_)
-                labels.append(len(reps) - 1)
+        labels, reps = [], torch.zeros(len(means), means.shape[1], dtype=torch.float64)
+        nrep = 0
+        for m_ in means:  # leader clustering: join the first class within MERGE, else start one
+            if nrep:
+                near = torch.nonzero(torch.linalg.vector_norm(reps[:nrep] - m_, dim=1) < MERGE * scale)
+                if len(near):
+                    labels.append(int(near[0]))
+                    continue
+            reps[nrep] = m_
+            labels.append(nrep)
+            nrep += 1
+        reps = list(reps[:nrep])
         if len(reps) <= 1:
             self.steps.append(Step(where, [_leaf(nm, "i") for nm in chosen], r2, "(constant)"))
+            return
+        if len(chosen) > 1 and len(reps) == len(means):  # one class per input combination: a re-encoding
+            self.steps.append(Step(where, [_leaf(nm, "i") for nm in chosen], r2, "(re-encodes its inputs)"))
             return
         R_ = torch.stack(reps)
         u = torch.linalg.svd(R_ - R_.mean(0), full_matrices=False)[2][0]
@@ -740,12 +828,44 @@ class Lifter:
             out = mean[:, 0] if reg else mean.argmax(-1).double()
             seen = torch.bincount(g[mask], minlength=G) > 0
             idx = torch.nonzero(seen).squeeze(1)
-            found = simplify([_leaf(nm, "i") for nm in chosen], cols[idx], out[idx], n)
-            expr = found[0] if found else _table_expr(chosen, ["i"] * len(chosen),
-                                                     {keys[gi]: float(out[gi]) for gi in idx.tolist()})
+            leaves = [_leaf(nm, "i") for nm in chosen]
+            found = simplify(leaves, cols[idx], out[idx], n)
+            expr = found[0] if found else None
+            if expr is None and not reg:
+                expr = self.inline(chosen, Yf, mask)  # read through opaque class variables
+            if expr is None and not reg:
+                expr = decide(leaves, cols[idx], out[idx], n)
+            if expr is None:
+                expr = _table_expr(chosen, ["i"] * len(chosen), {keys[gi]: float(out[gi]) for gi in idx.tolist()})
             self.stmts.append(Let("out", expr))
         self.steps.append(Step("readout", [_leaf(nm, "i") for nm in chosen], r2))
         return Program(self.task, n, self.stmts, (Seq if allpos else Value)("out[j]"), f"lifted_{self.task}_n{n}")
+
+    def inline(self, chosen: list, Yf: torch.Tensor, mask: torch.Tensor) -> str | None:
+        """The answer as an expression or decision list over the inputs of any chosen class
+        variable that is defined by a table, when those inputs determine it."""
+        defs = {st.name: st for st in self.stmts if isinstance(st, Let)}
+        names = []
+        for nm in chosen:
+            st = defs.get(nm)
+            if st is not None and "}[" in st.expr:
+                names += [r for r in _names(st) if r in self.vars or r == "i"]
+            else:
+                names.append(nm)
+        names = list(dict.fromkeys("__pos" if r == "i" else r for r in names))
+        if names == chosen or len(names) > MAX_VARS + 1:
+            return None
+        g, keys, cols = self.groups(names)
+        G = int(g.max()) + 1
+        mean = torch.zeros(G, Yf.shape[1], dtype=torch.float64).index_add_(0, g[mask], Yf[mask])
+        seen = torch.bincount(g[mask], minlength=G) > 0
+        idx = torch.nonzero(seen).squeeze(1)
+        out = mean.argmax(-1).double()
+        if _r2(torch.nn.functional.one_hot(out[g[mask]].long()).double(), g[mask]) < 1 - 1e-9:
+            return None
+        leaves = [_leaf(nm, "i") for nm in names]
+        found = simplify(leaves, cols[idx], out[idx], self.n)
+        return found[0] if found else decide(leaves, cols[idx], out[idx], self.n)
 
     # ------------------------------------------------------------------------- the whole model
     def run(self) -> Lifted:
@@ -765,29 +885,32 @@ class Lifter:
         return Lifted(prog, self.steps, agree, fid)
 
 
-def _names(st) -> set:
+_TABLE = re.compile(r"\{[^{}]*\}")
+
+
+@functools.lru_cache(maxsize=4096)
+def _reads(text: str) -> frozenset:
+    """Names an expression reads. Table literals hold only numbers, so they are cut out first."""
     import ast
+    return frozenset(nd.id for nd in ast.walk(ast.parse(_TABLE.sub("0", text), mode="eval")) if isinstance(nd, ast.Name))
+
+
+def _names(st) -> set:
     out = set()
     for attr in ("expr", "where", "of", "at"):
         if isinstance(getattr(st, attr, None), str):
-            out |= {nd.id for nd in ast.walk(ast.parse(getattr(st, attr), mode="eval")) if isinstance(nd, ast.Name)}
+            out |= _reads(getattr(st, attr))
     return out
 
 
 def prune(prog: Program) -> Program:
     """Drop statements nothing downstream reads."""
-    import ast
-
-    def reads(text: str) -> set:
-        return {nd.id for nd in ast.walk(ast.parse(text, mode="eval")) if isinstance(nd, ast.Name)}
-    need = reads(prog.ret.of)
+    need = set(_reads(prog.ret.of))
     keep = []
     for st in reversed(prog.stmts):
         if st.name in need:
             keep.append(st)
-            for attr in ("expr", "where", "of", "at"):
-                if isinstance(getattr(st, attr, None), str):
-                    need |= reads(getattr(st, attr))
+            need |= _names(st)
     keep.reverse()
     return Program(prog.task, prog.n, keep, prog.ret, prog.name)
 

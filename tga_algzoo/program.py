@@ -189,10 +189,27 @@ class _Vectorize(ast.NodeTransformer):
 _CODE: dict[str, object] = {}
 
 
+class _Hoist(ast.NodeTransformer):
+    """Replace large literal tables with names bound to their values, so compiling stays fast."""
+
+    def __init__(self):
+        self.consts = {}
+
+    def visit_Dict(self, node):
+        if len(node.keys) < 64:
+            return self.generic_visit(node)
+        name = f"_c{len(self.consts)}"
+        self.consts[name] = ast.literal_eval(node)
+        return ast.Name(name, ast.Load())
+
+
 def _compiled(expr: str):
+    """(code, constants) for an expression over sequences."""
     if expr not in _CODE:
-        tree = ast.fix_missing_locations(_Vectorize().visit(ast.parse(expr, mode="eval")))
-        _CODE[expr] = compile(tree, f"<{expr}>", "eval")
+        hoist = _Hoist()
+        tree = hoist.visit(ast.parse(expr, mode="eval"))
+        tree = ast.fix_missing_locations(_Vectorize().visit(tree))
+        _CODE[expr] = (compile(tree, "<expr>", "eval"), hoist.consts)
     return _CODE[expr]
 
 
@@ -280,7 +297,8 @@ class _Env:
         return ns
 
     def eval(self, expr: str, axes: str) -> torch.Tensor:
-        v = eval(_compiled(expr), {"__builtins__": {}}, self.ns(axes))
+        code, consts = _compiled(expr)
+        v = eval(code, {"__builtins__": {}}, {**self.ns(axes), **consts})
         return _t(v, self.seqs["x"]).expand([self.B] + [self.n] * len(axes))
 
 
