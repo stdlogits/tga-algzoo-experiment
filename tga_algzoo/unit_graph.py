@@ -1,4 +1,4 @@
-"""Unit-level circuit graphs for TGA, traced on L listings.
+"""Unit-level circuit graphs for TGA, traced on etaoin listings.
 
 Nodes are TGA's privileged units: per-channel QK score terms, gated OV units and SwiGLU MLP
 units, with the embeddings (token value or identity, and position) as sources and the answer as

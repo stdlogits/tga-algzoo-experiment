@@ -103,7 +103,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
-    p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an L listing (with --task).")
+    p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an etaoin listing (with --task).")
     p_circ.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
     p_circ.add_argument("--out", type=str, required=True, help="PNG path for the diagram.")
     p_circ.add_argument("--json", type=str, default=None, help="Optional JSON path for the graph.")
@@ -112,13 +112,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
 
-    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing in the canonical "
-                                          "frame, each slot commented with its writers and readers (docs/L.md).")
+    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an etaoin listing in the canonical "
+                                          "frame, each slot commented with its writers and readers (docs/etaoin.md).")
     p_dis.add_argument("checkpoint", type=str)
     p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the frame and slot comments run on.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
-    p_asm = sub.add_parser("asm", help="Assemble an L listing into a TGA checkpoint.")
+    p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a TGA checkpoint.")
     p_asm.add_argument("listing", type=str)
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
@@ -241,13 +241,10 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "disasm":
-        from .asm import disassemble, format_listing
-        from .frame import inputs, slot_comments
+        from .frame import disassembly
 
-        model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        x = inputs(cfg, args.n_samples)
-        lst = disassemble(model, x=x)
-        text = slot_comments(lst, x) + format_listing(lst)
+        model, _, _ = load_checkpoint(args.checkpoint, device="cpu")
+        text = disassembly(model, n_samples=args.n_samples)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(text)

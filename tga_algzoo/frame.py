@@ -1,4 +1,5 @@
-"""The canonical frame for L listings, and what each slot is for (docs/L.md, "The frame").
+"""The canonical frame for etaoin listings, and what each slot is for (docs/etaoin.md, "Gauges and
+the frame").
 
 The residual can be written in any orthonormal frame (every read and write rotated alike), so the
 disassembler picks one by structure. Every writer group (the constant, the token or value,
@@ -22,7 +23,7 @@ import numba
 import numpy as np
 import torch
 
-from .asm import EPS, Listing, Run, interpret
+from .asm import EPS, Listing, Run, disassemble, format_listing, interpret
 from .models import ModelConfig
 from .tasks import sample_batch, step_generator
 
@@ -201,3 +202,11 @@ def slot_comments(lst: Listing, x: torch.Tensor, *, floor: float | None = None, 
                for ks in ([k for k in best if k < n_w], [k for k in best if k >= n_w])]
         lines.append(f"; (d {i})  w: {say[0]}  r: {say[1]}")
     return "\n".join(lines) + "\n"
+
+
+def disassembly(model, *, n_samples: int = 4096) -> str:
+    """A TGA model's etaoin source, in the canonical frame with each slot commented (what
+    `tga-algzoo disasm` writes)."""
+    x = inputs(model.cfg, n_samples)
+    lst = disassemble(model, x=x)
+    return slot_comments(lst, x) + format_listing(lst)

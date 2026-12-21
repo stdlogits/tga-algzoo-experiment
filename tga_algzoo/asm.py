@@ -1,6 +1,6 @@
-"""L, a unit-by-unit assembly language for TGA (docs/L.md).
+"""etaoin, a unit-by-unit assembly language for TGA (docs/etaoin.md).
 
-The reader (s-expressions, shared with H), the listing (parsed and printed), the assembler
+The reader (s-expressions, shared with shrdlu), the listing (parsed and printed), the assembler
 (listing to model), the disassembler (model to listing, in the canonical frame of `frame.py` or a
 given rotation) and the interpreter (a listing run unit by unit, with mean ablation and read
 patching for `unit_graph.py`).
@@ -112,7 +112,7 @@ def _int(x, what: str) -> int:
 
 
 class _Vectors:
-    """Evaluates L's vector expressions: (d i), numbers, + - *, as in Scheme."""
+    """Evaluates etaoin's vector expressions: (d i), numbers, + - *, as in Scheme."""
 
     def __init__(self, d: int) -> None:
         self.d = d

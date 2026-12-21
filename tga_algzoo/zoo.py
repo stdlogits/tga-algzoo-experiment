@@ -161,6 +161,7 @@ def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seed
 
 
 ZOO_CIRCUITS = "data/summary/zoo_circuits"
+ETAOIN_DOC = "https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md"
 
 
 def circuit_one(job: tuple[str, str, int, str]) -> str:
@@ -198,10 +199,12 @@ def circuit_grid(select_path: str = "data/summary/zoo_select.json", *, workers: 
 # ---------------------------------------------------------------- export for the Hugging Face model repo
 def export(select_path: str = "data/summary/zoo_select.json", out: str = "export/tga-algzoo", runs_dir: str = "runs") -> list[dict]:
     """Write the model repo. Per cell, `cell.json` (ARC's numbers, every seed's score, the best seed) and one
-    folder per seed, `seed<k>/`, with weights (safetensors), config and unit circuit (JSON and diagram)."""
+    folder per seed, `seed<k>/`, with weights (safetensors), config, unit circuit (JSON and diagram)
+    and etaoin listing."""
     from safetensors.torch import save_file
 
     from .figures import circuit_title, draw_circuit, zoo_figures
+    from .frame import disassembly
 
     arc = json.loads(Path("data/summary/arc_zoo_reference.json").read_text())["cells"]
     rows = []
@@ -224,6 +227,7 @@ def export(select_path: str = "data/summary/zoo_select.json", out: str = "export
             g = json.loads((Path(ZOO_CIRCUITS) / f"{run}.json").read_text())
             (sd / "circuit.json").write_text(json.dumps(g) + "\n")
             draw_circuit(g, sd / "circuit.png", circuit_title(f"{cell}, seed {s}", g))
+            (sd / "model.etaoin").write_text(f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model))
             seeds.append({"seed": s, "metric_value": value, "circuit_units": len(g["nodes"]), "units": g["n_units"],
                           "circuit_agree": g["circuit_agree"], "path": f"{path}/seed{s}"})
         meta = {"cell": cell, "task": sel["task"], "arc_hidden_size": sel["hidden"], "seq_len": sel["seq_len"],
@@ -306,6 +310,16 @@ write replaced by its mean, and the edge's weight is how much agreement falls. E
 `circuit.png` plots what the unit does by token group (rank, or for `longest_cycle` the cycle a
 node's walk reaches) and by the network's answer.
 
+## Listings
+
+Every seed is also written out as `model.etaoin`, in
+[etaoin](https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md), an assembly
+language for TGA in s-expressions: one form per QK channel, OV unit and MLP unit, each of its reads
+and writes a sum of residual slots. The residual is written in a canonical frame, the rotation that
+makes every writer's write energy and every reader's read matrix as diagonal as possible at once,
+and a comment line per slot names the writers and readers that hold the most of theirs there. A
+listing is exact: assembled, it gives the seed's model back to float32 rounding.
+
 ## Cells
 
 | Cell | Task | ARC hidden | n | ARC params | Twin params | Twin (best seed) | Seeds | ARC | Circuit units (best seed) | Folder |
@@ -345,6 +359,7 @@ every seed's score and circuit size, and the best seed) and one folder per seed,
 - `circuit.json`, `circuit.png`: the seed's unit circuit, with each unit's profile by token group
   and by answer. `circuit.json` also records how sharply the readout points at the answer, and how
   many answers change when a token may not attend to itself in layer 0.
+- `model.etaoin`: the seed's etaoin listing, in the canonical frame with each slot commented.
 
 ## Use
 
@@ -359,12 +374,17 @@ from tga_algzoo.zoo import load_twin
 path = snapshot_download("stdlogits/tga-algzoo", allow_patterns="2nd_argmax/h16_n10/*")
 model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10")          # the best seed
 model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10", seed=2)  # any other
+
+from tga_algzoo.asm import assemble, parse
+
+text = open(f"{path}/2nd_argmax/h16_n10/seed2/model.etaoin").read()
+model = assemble(parse(text), "2nd_argmax")                    # the same seed, from its listing
 ```
 
 ## Credits
 
-Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer and cards by
-a9lim and treetowntree (Standard Logits), with Claude.
+Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer, etaoin and
+cards by a9lim and treetowntree (Standard Logits), with Claude.
 """
 
 

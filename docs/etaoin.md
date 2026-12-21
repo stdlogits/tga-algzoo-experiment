@@ -1,25 +1,31 @@
-# L: an assembly language for TGA
+# etaoin: an assembly language for TGA
 
-By a9lim and Claude. L, its assembler, disassembler and interpreter are built
+By a9lim and Claude. etaoin, its assembler, disassembler and interpreter are built
 (`tga_algzoo/asm.py`, with the disassembler's frame in `tga_algzoo/frame.py`); the simplifier,
-compiler and decompiler are not yet. [H.md](H.md) sketches the high-level language.
+compiler and decompiler are not yet. [shrdlu.md](shrdlu.md) sketches shrdlu, the high-level
+language.
 
-L writes a TGA model one unit per line, in s-expressions. Five programs connect it to H and to
-the weights:
+The two names are *etaoin shrdlu*, the first two columns of a Linotype keyboard, whose keys were
+laid out by how often English uses each letter. Terry Winograd named SHRDLU, his blocks-world
+program in Lisp that could say why it had done what it did, after the phrase. etaoin is the half
+next to the weights: it writes a TGA model one unit per line, in s-expressions, as a Linotype
+cast one line of type at a time. shrdlu is the half a person reads. Listings are `.etaoin` files
+and programs `.shrdlu` files. Five programs connect the two languages and the weights:
 
 ```
-H  --compiler-->   L  --assembler-->     weights
-H  <--decompiler-- L  <--simplifier-- L  <--disassembler-- weights
+shrdlu  --compiler-->   etaoin  --assembler-->        weights
+shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
 ```
 
 - The **assembler** and **disassembler** only change notation, so they are exact inverses.
 - The **simplifier** is the one place where agreement is traded for size: it prunes, rounds and
   merges, and reports what that cost.
 - The **compiler** and **decompiler** hold the idealizations, such as reading
-  `sigmoid(80 (x - 0.5))` as `x > 0.5`. L has none: every form is the unit's real computation.
+  `sigmoid(80 (x - 0.5))` as `x > 0.5`. etaoin has none: every form is the unit's real
+  computation.
 
-Work goes L, assembler and disassembler first, then the simplifier, then H. L covers the `tga`
-architecture only.
+Work goes etaoin, its assembler and disassembler first, then the simplifier, then shrdlu. etaoin
+covers the `tga` architecture only.
 
 ## A listing
 
@@ -90,7 +96,7 @@ units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a 
 input), `(out 7)` classes, and `(d 10)` the residual's width. In the body slot i is `(d i)`.
 
 Slots have no names. Choosing the frame is structure; saying what a direction holds is
-interpretation, and that belongs to the decompiler (H names its streams with `let*`), not to the
+interpretation, and that belongs to the decompiler (shrdlu names its streams with `let*`), not to the
 assembler or disassembler. A listing can carry names in comments, as the one above does, and the
 disassembler comments each slot with the units that write and read it (below). The reader drops
 comments, so they never change what assembles.
@@ -98,7 +104,7 @@ comments, so they never change what assembles.
 Unit names match `unit_graph.py`: `(qk 3 …)` in `(h 0 …)` of `(L 0 attn …)` is `L0 QK 0.3`, the
 `(ov 3 …)` beside it is `L0 OV 0.3`, and `(mlp 5 …)` in `(L 0 mlp …)` is `L0 MLP 5`.
 
-L is all s-expressions, like H, so one reader handles both: its whole grammar is numbers, symbols,
+etaoin is all s-expressions, like shrdlu, so one reader handles both: its whole grammar is numbers, symbols,
 parenthesized lists and `;` comments. A listing is a sequence of top-level forms.
 
 ## Gauges and the frame
@@ -185,8 +191,8 @@ to 10, at most 10 MLP units) lists in at most about 60 unit forms of at most 10 
 ## Using it
 
 ```bash
-tga-algzoo disasm runs/<run>/checkpoint.pt --out model.l
-tga-algzoo asm model.l --task hist --out runs/<run>/assembled.pt
+tga-algzoo disasm runs/<run>/checkpoint.pt --out model.etaoin
+tga-algzoo asm model.etaoin --task hist --out runs/<run>/assembled.pt
 ```
 
 In Python, `asm.parse` and `asm.format_listing` read and print listings, `asm.assemble(listing,

@@ -57,24 +57,26 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   and an address patch for position-answer tasks. On the twins the structure is
   basis-free more than coordinate-aligned: selection twins park position in a
   block that layer 0 neither writes nor reads much.
-- `unit_graph.py`: unit circuits, traced on L listings through `asm.interpret`
+- `unit_graph.py`: unit circuits, traced on etaoin listings through `asm.interpret`
   (a disassembled model or any other listing): greedy mean ablation finds the
   units the answers (every token's, with readout all) need, and path patching
   scores the edges between them. Each node also carries its profile by token
   group (rank, or the cycle a node's walk reaches for `longest_cycle`) and by
   answer.
-- `asm.py`: L, a unit-by-unit assembly language for TGA in s-expressions
-  (`docs/L.md`): the reader, the listing, the assembler and disassembler (exact
-  inverses up to float32 rounding, in any orthonormal frame), and an interpreter
-  that runs a listing unit by unit with mean ablation and read patching under
-  `unit_graph.py`'s unit names, computing units and writes only when read and
-  reusing an earlier run's unchanged sites. Slots are flat, `(d i)`. `frame.py`
-  gives the disassembler its canonical frame, the rotation that jointly
-  diagonalizes every writer's write energy and every reader's read matrix
-  (Jacobi sweeps compiled with numba), and comments each slot with the writers
-  and readers that hold the most of theirs there. `docs/H.md` sketches H, a
-  small Lisp a person reads; the simplifier, compiler and decompiler planned
-  around the two are not built.
+- `asm.py`: etaoin, a unit-by-unit assembly language for TGA in s-expressions
+  (`docs/etaoin.md`): the reader, the listing, the assembler and disassembler
+  (exact inverses up to float32 rounding, in any orthonormal frame), and an
+  interpreter that runs a listing unit by unit with mean ablation and read
+  patching under `unit_graph.py`'s unit names, computing units and writes only
+  when read and reusing an earlier run's unchanged sites. Slots are flat, `(d
+  i)`. `frame.py` gives the disassembler its canonical frame, the rotation that
+  jointly diagonalizes every writer's write energy and every reader's read
+  matrix (Jacobi sweeps compiled with numba), and comments each slot with the
+  writers and readers that hold the most of theirs there. `docs/shrdlu.md`
+  sketches shrdlu, a small Lisp a person reads; the simplifier, compiler and
+  decompiler planned around the two are not built. The names are etaoin shrdlu,
+  a Linotype keyboard's first two columns; listings are `.etaoin` files,
+  programs `.shrdlu`.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -93,7 +95,7 @@ traces every circuit in about a minute.
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
-and circuit search, the residual reads, L's round trips and interpreter, and
+and circuit search, the residual reads, etaoin's round trips and interpreter, and
 train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

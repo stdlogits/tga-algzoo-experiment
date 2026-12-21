@@ -95,8 +95,8 @@ def test_interpreter_ablation_and_patching(cfg):
 
 
 def test_the_doc_listing_counts():
-    """docs/L.md's hist listing, with its MLP letters filled in: layer 0's attention counts each value."""
-    doc = (Path(__file__).parent.parent / "docs" / "L.md").read_text()
+    """docs/etaoin.md's hist listing, with its MLP letters filled in: layer 0's attention counts each value."""
+    doc = (Path(__file__).parent.parent / "docs" / "etaoin.md").read_text()
     src = re.search(r"```scheme\n(.*?)```", doc, re.DOTALL).group(1)
     src = re.sub(r"\b[abc]\b", "1", src).replace("...", "")
     lst = asm.parse(src)

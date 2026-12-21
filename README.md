@@ -97,8 +97,8 @@ patching, and in each node the unit's profile by token group and by answer:
 tga-algzoo circuit runs/lc5_tga_d8/checkpoint.pt --out circuit.png --json circuit.json
 ```
 
-The tracer runs on L listings (below), so it also takes a listing: `tga-algzoo circuit lc5.l
---task longest_cycle --out circuit.png`.
+The tracer runs on etaoin listings (below), so it also takes a listing: `tga-algzoo circuit
+lc5.etaoin --task longest_cycle --out circuit.png`.
 
 Read the residual stream, with the questions Caleb Briggs asks of Gemma in
 [the residual stream is already clean](https://www.lesswrong.com/posts/JfCBrTKsNzH9Kj4iH/the-residual-stream-is-already-clean-an-exploration),
@@ -124,14 +124,16 @@ address from the answer slot's position embedding, copying only the held block
 gets about 90% of the full swap's effect, against about 30% for a random
 subspace of the same size.
 
-Disassemble a TGA model into L, an assembly language that writes the model one unit per line in
-s-expressions ([docs/L.md](docs/L.md)), and assemble a listing back into a checkpoint. The
-disassembler writes the residual in a canonical frame and comments each slot with the units that
-write and read it:
+Disassemble a TGA model into etaoin, an assembly language that writes the model one unit per
+line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
+checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
+the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) sketches shrdlu, the
+high-level language the decompiler will write; the two names are the first two columns of a
+Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
 ```bash
-tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.l
-tga-algzoo asm lc5.l --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
+tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.etaoin
+tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
 ```
 
 ## The AlgZoo twins
@@ -178,10 +180,10 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
   random rotations, norm gains against storage scale, held/written/free
   directions across block 0 with an initialization control, and the address
   patch).
-- `tga_algzoo/unit_graph.py`: unit circuits traced on L listings (greedy
+- `tga_algzoo/unit_graph.py`: unit circuits traced on etaoin listings (greedy
   circuit search by mean ablation, causal edges by path patching, node
   profiles, readout reads).
-- `tga_algzoo/asm.py`: L (reader, listing, assembler, disassembler, and an interpreter with
+- `tga_algzoo/asm.py`: etaoin (reader, listing, assembler, disassembler, and an interpreter with
   ablation and patching).
 - `tga_algzoo/frame.py`: the disassembler's canonical frame (every writer's and reader's
   matrix jointly diagonalized) and slot comments naming each slot's writers and readers.
