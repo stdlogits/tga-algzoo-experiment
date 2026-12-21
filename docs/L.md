@@ -25,7 +25,8 @@ architecture only.
 left as letters, so this shows the format rather than a working program.
 
 ```
-tga    n 6 d 10 heads 1 10 mlp 4 vocab 4 out 7 readout all
+tga    n 6 readout all
+d[10] h[1][10] mlp[4] tok[4] out[7]
 slots  one is[4] freq[4] cnt
 
 embed
@@ -36,10 +37,10 @@ embed
 
 L[0] attn
   h[0]                                      # no qk lines: every key weighs the same
-    ov[0]   is[0], 3 * one, 57 * freq[0]    # freq[0] ≈ count of 0s
-    ov[1]   is[1], 3 * one, 57 * freq[1]
-    ov[2]   is[2], 3 * one, 57 * freq[2]
-    ov[3]   is[3], 3 * one, 57 * freq[3]
+    ov[0]   3 * one, is[0], 57 * freq[0]    # freq[0] ≈ count of 0s
+    ov[1]   3 * one, is[1], 57 * freq[1]
+    ov[2]   3 * one, is[2], 57 * freq[2]
+    ov[3]   3 * one, is[3], 57 * freq[3]
 
 L[0] mlp
   mlp[0]   a * is[0] - b * one, c * freq[0], cnt
@@ -63,17 +64,21 @@ its MLP lines; their writes add.
 | `tok[v]`, `pos[t]` | a vector | written at tokens with value v, or at position t |
 | `val` | a vector | written times the token's value (continuous input) |
 | `qk[c]` | q read, k read, γ | q = silu(q read), k = silu(k read); each side divided by its RMS over the head's D channels, q then times γ; logit = Σ_c q·k / √D |
-| `ov[c]` | v read, gate read, write | sigmoid(gate read) × Σ_s attention · (v read at s), along write |
-| `mlp[u]` | gate read, up read, write | silu(gate read) × up read, along write |
+| `ov[c]` | gate read, v read, write | sigmoid(gate read) × Σ_s attention · (v read at s), along write |
+| `mlp[c]` | gate read, up read, write | silu(gate read) × up read, along write |
 | `out[c]` | a read | the logit of class c |
 
 A vector is a sum of `coefficient * slot` terms (a bare slot has coefficient 1). Zero terms,
 lines and rows are left out. Numbers print as the shortest decimal that reads back as the same
 float32, so a listing is exact; rounding for reading is the simplifier's job.
 
-The header gives `n`, `d`, `heads H D` (H heads of D channels), `mlp`, `vocab V` or `in float`,
-`out`, `readout last` or `readout all`, and `causal` when set. With `readout last` the last layer
-runs at the last position only.
+The header's first line gives `n`, `readout last` or `readout all`, and `causal` when set; with
+`readout last` the last layer runs at the last position only. Its second line declares the shapes
+the body indexes, the way `is[4]` does in `slots`: `d[10]` slots, `h[1][10]` one head of ten
+channels (each head has that many QK channels and OV units), `mlp[4]` units per layer, `tok[4]`
+token values (`val` instead, for a continuous input), and `out[7]` classes. All three unit kinds
+are indexed by `c`: a unit and a channel are the same thing here, and every unit line reads its
+gate first.
 
 `slots` lists the frame in order. There `is[4]` declares a block of four slots, and in the body
 `is[0]` to `is[3]` name them. Anything indexed (layers, heads, units, rows, slots in a block)
