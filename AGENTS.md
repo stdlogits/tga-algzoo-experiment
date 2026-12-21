@@ -63,8 +63,8 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   Each node also carries its profile by token group (rank, or the cycle a
   node's walk reaches for `longest_cycle`) and by answer.
 - `docs/L.md` and `docs/H.md` sketch two languages and the five programs planned around
-  them (compiler, assembler, disassembler, simplifier, decompiler); none is built yet. L is a
-  unit-by-unit assembly language for TGA, H a small Lisp a person reads.
+  them (compiler, assembler, disassembler, simplifier, decompiler); none is built yet. Both are
+  s-expressions: L is a unit-by-unit assembly language for TGA, H a small Lisp a person reads.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export

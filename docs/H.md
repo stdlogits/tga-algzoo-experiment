@@ -7,7 +7,8 @@ H is the language a person reads: what the compiler takes in and the decompiler 
 program says what every position computes, in terms of the other positions. It is written as a
 Lisp, in Scheme's style, because the programs that handle it work on trees: the compiler
 rewrites H patterns into L patterns, the decompiler searches for the smallest program that
-explains a listing, and size is a count of nodes. An s-expression makes the tree the text.
+explains a listing, and size is a count of nodes. An s-expression makes the tree the text. L is
+written in s-expressions too, so one reader handles both.
 
 ## Examples
 
