@@ -49,6 +49,14 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 - `inspect.py`: per-unit reads in the spirit of `neuron-lens`: how
   axis-aligned each unit family is (kurtosis against a random rotation), QK
   dot-product concentration, gate sparsity, and top-activating inputs.
+- `resid.py`: residual-stream reads, after Caleb Briggs' "the residual stream is
+  already clean": coordinate privilege against random rotations, RMSNorm gains
+  against per-coordinate storage scale, the embedding directions block 0 leaves
+  untouched (generalized eigenvectors of its write energy against the
+  embedding's; what each carries and who reads it, beside the untrained model),
+  and an address patch for position-answer tasks. On the twins the structure is
+  basis-free more than coordinate-aligned: selection twins park position in a
+  block that layer 0 neither writes nor reads much.
 - `unit_graph.py`: unit circuits for TGA models. A unit-level forward that can
   mean-ablate any unit or patch any single read; greedy ablation finds the
   units the answers need, and path patching scores the edges between them.
@@ -72,9 +80,8 @@ traces every circuit in a few minutes.
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`);
 models run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit
-forward and circuit search, and train/eval/inspect smoke runs (one answering
-at every token), in seconds
-on CPU.
+forward and circuit search, the residual reads, and train/eval/inspect smoke
+runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

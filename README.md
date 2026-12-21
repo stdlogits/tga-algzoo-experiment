@@ -97,6 +97,30 @@ patching, and in each node the unit's profile by token group and by answer:
 tga-algzoo circuit runs/lc5_tga_d8/checkpoint.pt --out circuit.png --json circuit.json
 ```
 
+Read the residual stream, with the questions Caleb Briggs asks of Gemma in
+[the residual stream is already clean](https://www.lesswrong.com/posts/JfCBrTKsNzH9Kj4iH/the-residual-stream-is-already-clean-an-exploration),
+each against a control: whether covariance eigenvectors align with coordinates
+(against random rotations), whether RMSNorm gains undo per-coordinate storage
+scale, which directions of the embedding block 0 leaves untouched (what each
+carries and who reads it, beside the same model at initialization), and, for
+tasks answered with a position, whether copying one slot's held block into the
+answer slot moves the answer:
+
+```bash
+tga-algzoo resid runs/2nd10_tga_d8/checkpoint.pt
+```
+
+On the twins, coordinates are only mildly privileged (about a quarter of seeds
+beat the rotation control at the embedding, 7% at the readout) and the gains
+grow with depth rather than tracking storage scale. The structure is
+basis-free: in 2nd_argmax and argmedian twins with `d ≥ 4`, block 0 leaves a
+pure-position block untouched (position η² 0.99, against 0.39 at
+initialization) and reads it about a third as strongly as the rest, while it
+rewrites the value direction into rank. Where layer 1 takes the answer's
+address from the answer slot's position embedding, copying only the held block
+gets about 90% of the full swap's effect, against about 30% for a random
+subspace of the same size.
+
 ## The AlgZoo twins
 
 `tga_algzoo/zoo.py` trains a parameter-matched TGA twin of each of ARC's 116
@@ -137,6 +161,10 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 - `tga_algzoo/inspect.py`: per-unit reads (kurtosis vs. orthogonal rotation,
   `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top-activating
   inputs, and matched Q↔K channel reads).
+- `tga_algzoo/resid.py`: residual-stream reads (coordinate privilege against
+  random rotations, norm gains against storage scale, held/written/free
+  directions across block 0 with an initialization control, and the address
+  patch).
 - `tga_algzoo/unit_graph.py`: unit circuits (a unit-level forward with
   ablation and path patching, greedy circuit search, causal edges, node
   profiles, readout reads).
@@ -145,7 +173,7 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
   Hugging Face export and card).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `circuit`, `zoo`).
+  `resid`, `circuit`, `zoo`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and
   every twin seed's circuit.
 - `tests/`: portable contract tests.
