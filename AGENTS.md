@@ -67,13 +67,12 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
   (`docs/L.md`): the reader, the listing, the assembler and disassembler (exact
   inverses up to float32 rounding, in any orthonormal frame), and an interpreter
   that runs a listing unit by unit with mean ablation and read patching under
-  `unit_graph.py`'s unit names. `frames.py` finds frames: a block per writer
-  (the constant, token or value, position, then each layer's attention and MLP),
-  one block of quartimax slots, or one block of slots that jointly diagonalize
-  every writer's and reader's matrix; and it comments each slot with its writers
-  and readers. The disassembler's default is the model's own coordinates as one
-  block. `docs/H.md` sketches H, a small Lisp a person reads; the simplifier,
-  compiler and decompiler planned around the two are not built.
+  `unit_graph.py`'s unit names. Slots are flat, `(d i)`. `frame.py` gives the
+  disassembler its canonical frame, the rotation that jointly diagonalizes every
+  writer's write energy and every reader's read matrix, and comments each slot
+  with the writers and readers that hold the most of theirs there. `docs/H.md`
+  sketches H, a small Lisp a person reads; the simplifier, compiler and
+  decompiler planned around the two are not built.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export

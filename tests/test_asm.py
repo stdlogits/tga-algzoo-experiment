@@ -37,22 +37,25 @@ def test_reader():
 def test_round_trips(cfg):
     model = build_model(cfg, seed=0).eval()
     x = _batch(cfg)
-    lst = asm.disassemble(model)
+    lst = asm.disassemble(model)                               # the canonical frame
     text = asm.format_listing(lst)
     back = asm.parse(text)
     assert asm.format_listing(back) == text
     assert all(np.array_equal(getattr(lst, k), getattr(back, k)) for k in ARRAYS)
     again = asm.assemble(back, cfg.task)
-    assert asm.format_listing(asm.disassemble(again)) == text  # disassemble(assemble(P)) is P
+    eye = np.eye(cfg.d_model)
+    assert asm.format_listing(asm.disassemble(again, eye)) == text   # disassemble(assemble(P)) is P
+    assert asm.format_listing(asm.disassemble(again)) == text        # and P is still canonical
     with torch.no_grad():
         y = model(x)
         assert torch.allclose(again(x), y, atol=1e-4)
         assert torch.allclose(asm.interpret(back, x).logits.float(), y, atol=1e-4)
-        # any orthonormal frame, in blocks, assembles to the same function
+        # any orthonormal frame, and the model's own coordinates, assemble to the same function
         Q, _ = np.linalg.qr(np.random.default_rng(1).normal(size=(cfg.d_model, cfg.d_model)))
-        rot = asm.disassemble(model, asm.Frame(Q, [1, cfg.d_model - 1]))
-        assert "(d 1 " + str(cfg.d_model - 1) + ")" in asm.format_listing(rot)
-        assert torch.allclose(asm.assemble(asm.parse(asm.format_listing(rot)), cfg.task)(x), y, atol=1e-4)
+        for R in (Q, eye):
+            rot = asm.parse(asm.format_listing(asm.disassemble(model, R)))
+            assert torch.allclose(asm.assemble(rot, cfg.task)(x), y, atol=1e-4)
+        assert np.allclose(asm.reframe(asm.disassemble(model, eye), Q).qk, asm.disassemble(model, Q).qk, atol=1e-6)
 
 
 @pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
@@ -97,21 +100,23 @@ def test_the_doc_listing_counts():
     src = re.search(r"```scheme\n(.*?)```", doc, re.DOTALL).group(1)
     src = re.sub(r"\b[abc]\b", "1", src).replace("...", "")
     lst = asm.parse(src)
-    assert lst.blocks == [1, 4, 4, 1] and lst.vocab == 4 and lst.n_layers == 1
+    assert lst.d == 10 and lst.vocab == 4 and lst.n_layers == 1
     cfg = ModelConfig(task="hist", seq_len=6)
     x = _batch(cfg, 512)
     run = asm.interpret(lst, x)
     r = run.writes["token"] + run.writes["pos"] + sum(run.writes[f"L0 OV 0.{c}"] for c in range(10))
     counts = torch.stack([(x == c).sum(-1) for c in range(4)], -1)[:, None, :].double()
-    assert (r[..., 5:9] - counts).abs().max() < 0.01           # (d 2 c) is the count of c
+    assert (r[..., 5:9] - counts).abs().max() < 0.01           # (d 5 + c) is the count of c
     with torch.no_grad():
         assert torch.allclose(asm.assemble(lst, "hist")(x), run.logits.float(), atol=1e-4)
 
 
 @pytest.mark.parametrize("bad", [
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 0 2)))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (+ 1 (d 0 0))))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (* a (d 0 0))))",
+    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 2)))",
+    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 0 1)))",
+    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 1 1))",
+    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (+ 1 (d 0))))",
+    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (* a (d 0))))",
     "(tga (n 2) (readout all) (h 1 3) (mlp 0) (tok 2) (out 3) (d 2))",
     "(tga (n 2) (readout all) (h 1 2) (mlp 0) (out 3) (d 2))",
 ])

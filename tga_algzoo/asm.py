@@ -1,13 +1,13 @@
 """L, a unit-by-unit assembly language for TGA (docs/L.md).
 
 The reader (s-expressions, shared with H), the listing (parsed and printed), the assembler
-(listing to model), the disassembler (model to listing, in a chosen frame; `frames.py` finds
-frames) and the interpreter (a listing run unit by unit, with mean ablation and read patching for
-`unit_graph.py`).
+(listing to model), the disassembler (model to listing, in the canonical frame of `frame.py` or a
+given rotation) and the interpreter (a listing run unit by unit, with mean ablation and read
+patching for `unit_graph.py`).
 
 A listing is held as dense float32 arrays in slot coordinates; omitted forms are their defaults
-(zero vectors, and γ = 1). The assembler places slot j of the frame at model coordinate j, so
-disassembling an assembled listing in the identity frame gives it back exactly.
+(zero vectors, and γ = 1). The assembler places slot j at model coordinate j, so disassembling an
+assembled listing in the model's own coordinates (Q = I) gives it back exactly.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ class Listing:
     causal: bool
     heads: int
     head_dim: int
-    blocks: list[int]           # the frame's block sizes; d is their sum
+    d: int                      # the residual's width: slots (d 0) to (d d-1)
     vocab: int | None           # token values, or None for a continuous input (`val`)
     out: int
     embed: np.ndarray           # [vocab, d] token rows, or [1, d] the val vector
@@ -90,10 +90,6 @@ class Listing:
     reads: np.ndarray           # [out, d]: the readout
 
     @property
-    def d(self) -> int:
-        return sum(self.blocks)
-
-    @property
     def n_layers(self) -> int:
         return self.qk.shape[0]
 
@@ -102,7 +98,7 @@ class Listing:
         return self.mlp.shape[1]
 
     def slot_names(self) -> list[str]:
-        return [f"(d {b} {i})" for b, size in enumerate(self.blocks) for i in range(size)]
+        return [f"(d {i})" for i in range(self.d)]
 
 
 def _int(x, what: str) -> int:
@@ -112,11 +108,10 @@ def _int(x, what: str) -> int:
 
 
 class _Vectors:
-    """Evaluates L's vector expressions: (d b i), numbers, + - *, as in Scheme."""
+    """Evaluates L's vector expressions: (d i), numbers, + - *, as in Scheme."""
 
-    def __init__(self, blocks: list[int]) -> None:
-        self.blocks, self.d = blocks, sum(blocks)
-        self.offset = np.concatenate([[0], np.cumsum(blocks)]).astype(int)
+    def __init__(self, d: int) -> None:
+        self.d = d
 
     def eval(self, e):
         if isinstance(e, float):
@@ -127,13 +122,13 @@ class _Vectors:
             raise SyntaxError("empty form")
         op, *args = e
         if op == "d":
-            if len(args) != 2:
-                raise SyntaxError(f"a slot is (d block index), got {e!r}")
-            b, i = _int(args[0], "block"), _int(args[1], "index")
-            if b >= len(self.blocks) or i >= self.blocks[b]:
-                raise SyntaxError(f"no slot {e!r} in blocks {self.blocks}")
+            if len(args) != 1:
+                raise SyntaxError(f"a slot is (d index), got {e!r}")
+            i = _int(args[0], "slot")
+            if i >= self.d:
+                raise SyntaxError(f"no slot {e!r} in d = {self.d}")
             v = np.zeros(self.d)
-            v[self.offset[b] + i] = 1.0
+            v[i] = 1.0
             return v
         vals = [self.eval(a) for a in args]
         if op in ("+", "-"):
@@ -179,9 +174,10 @@ def parse(text: str) -> Listing:
     M = _int(head["mlp"][1], "mlp")
     vocab = _int(head["tok"][1], "tok") if "tok" in head else None
     C = _int(head["out"][1], "out")
-    blocks = [_int(s, "block size") for s in head["d"][1:]]
-    vec = _Vectors(blocks)
-    d = vec.d
+    if len(head["d"]) != 2:
+        raise SyntaxError(f"the residual is declared as (d width), got {head['d']!r}")
+    d = _int(head["d"][1], "d")
+    vec = _Vectors(d)
     if H * D != d:
         raise SyntaxError(f"heads × width ({H} × {D}) must equal d ({d})")
 
@@ -253,7 +249,7 @@ def parse(text: str) -> Listing:
             raise SyntaxError(f"unexpected top-level form ({f[0]} ...)")
 
     f32 = lambda a: a.astype(np.float32)
-    return Listing(n=n, readout=readout, causal="causal" in head, heads=H, head_dim=D, blocks=blocks,
+    return Listing(n=n, readout=readout, causal="causal" in head, heads=H, head_dim=D, d=d,
                    vocab=vocab, out=C, embed=f32(embed), pos=f32(pos), qk=f32(qk), gamma=f32(gamma),
                    ov=f32(ov), mlp=f32(mlp), reads=f32(reads))
 
@@ -288,7 +284,7 @@ def format_listing(lst: Listing) -> str:
     flags = f"(tga (n {lst.n}) (readout {lst.readout})" + (" causal" if lst.causal else "")
     inp = f"(tok {lst.vocab})" if lst.vocab is not None else "val"
     lines = [flags, f"     (h {H} {D}) (mlp {lst.mlp_dim}) {inp} (out {lst.out})",
-             "     (d " + " ".join(map(str, lst.blocks)) + "))", ""]
+             f"     (d {lst.d}))", ""]
 
     rows = []
     if lst.vocab is not None:
@@ -375,21 +371,19 @@ def _rotate(a: np.ndarray, Q: np.ndarray) -> np.ndarray:
     return out
 
 
-@dataclass
-class Frame:
-    """An orthonormal frame for the residual: Q's columns are the slots, in model coordinates,
-    grouped into blocks of the given sizes."""
+def disassemble(model: TGATransformer, Q: np.ndarray | None = None, *, x: torch.Tensor | None = None) -> Listing:
+    """A TGA model as a listing. By default in the canonical frame (`frame.canonical_frame`, measured
+    on inputs x, or on `frame.inputs` of the model's task); Q (orthonormal, its columns the slots in
+    model coordinates) writes it in that frame instead, and Q = I in the model's own coordinates."""
+    if Q is not None:
+        return _listing(model, np.asarray(Q, dtype=np.float64))
+    from .frame import canonical_frame, inputs
 
-    Q: np.ndarray
-    blocks: list[int]
-
-    @classmethod
-    def identity(cls, d: int) -> Frame:
-        return cls(np.eye(d), [d])
+    own = _listing(model, np.eye(model.cfg.d_model))
+    return _listing(model, canonical_frame(own, inputs(model.cfg) if x is None else x))
 
 
-def disassemble(model: TGATransformer, frame: Frame | None = None) -> Listing:
-    """A TGA model as a listing in `frame` (default: the model's own coordinates, one block)."""
+def _listing(model: TGATransformer, Q: np.ndarray) -> Listing:
     cfg = model.cfg
     if cfg.arch != "tga":
         raise ValueError(f"L covers the tga architecture only, not {cfg.arch}")
@@ -398,10 +392,8 @@ def disassemble(model: TGATransformer, frame: Frame | None = None) -> Listing:
     if cfg.eps != EPS:
         raise ValueError(f"L assumes eps = {EPS}, the model has {cfg.eps}")
     d, H, D, L, M = cfg.d_model, cfg.n_heads, cfg.head_dim, cfg.n_layers, cfg.mlp_dim
-    frame = frame or Frame.identity(d)
-    Q = np.asarray(frame.Q, dtype=np.float64)
-    if Q.shape != (d, d) or not np.allclose(Q.T @ Q, np.eye(d), atol=1e-9) or sum(frame.blocks) != d:
-        raise ValueError("the frame must be an orthonormal d × d matrix with blocks summing to d")
+    if Q.shape != (d, d) or not np.allclose(Q.T @ Q, np.eye(d), atol=1e-9):
+        raise ValueError("the frame must be an orthonormal d × d matrix")
 
     def W(t) -> np.ndarray:
         return t.detach().double().cpu().numpy()
@@ -431,7 +423,7 @@ def disassemble(model: TGATransformer, frame: Frame | None = None) -> Listing:
     reads = rot(W(model.unembed.weight) * W(model.final_norm.weight))
     f32 = lambda a: a.astype(np.float32)
     return Listing(n=cfg.seq_len, readout=cfg.readout, causal=cfg.causal, heads=H, head_dim=D,
-                   blocks=list(frame.blocks), vocab=cfg.input_range if model.embed is not None else None,
+                   d=d, vocab=cfg.input_range if model.embed is not None else None,
                    out=cfg.output_size, embed=f32(rot(embed)), pos=f32(rot(pos)), qk=f32(qk),
                    gamma=f32(gamma), ov=f32(ov), mlp=f32(mlp), reads=f32(reads))
 
@@ -559,15 +551,15 @@ def unit_means(run: Run) -> dict[str, torch.Tensor]:
     return {name: a.mean(0) for name, a in run.units.items()}
 
 
-def reframe(lst: Listing, frame: Frame) -> Listing:
-    """The same listing in another frame: frame.Q's columns are the new slots, in lst's slots."""
-    Q = np.asarray(frame.Q, dtype=np.float64)
-    if Q.shape != (lst.d, lst.d) or not np.allclose(Q.T @ Q, np.eye(lst.d), atol=1e-9) or sum(frame.blocks) != lst.d:
-        raise ValueError("the frame must be an orthonormal d × d matrix with blocks summing to d")
+def reframe(lst: Listing, Q: np.ndarray) -> Listing:
+    """The same listing in another frame: Q's columns are the new slots, in lst's slots."""
+    Q = np.asarray(Q, dtype=np.float64)
+    if Q.shape != (lst.d, lst.d) or not np.allclose(Q.T @ Q, np.eye(lst.d), atol=1e-9):
+        raise ValueError("the frame must be an orthonormal d × d matrix")
 
     def rot(a: np.ndarray) -> np.ndarray:
         return _rotate(a, Q).astype(np.float32)
 
     return Listing(n=lst.n, readout=lst.readout, causal=lst.causal, heads=lst.heads, head_dim=lst.head_dim,
-                   blocks=list(frame.blocks), vocab=lst.vocab, out=lst.out, embed=rot(lst.embed), pos=rot(lst.pos),
+                   d=lst.d, vocab=lst.vocab, out=lst.out, embed=rot(lst.embed), pos=rot(lst.pos),
                    qk=rot(lst.qk), gamma=lst.gamma.copy(), ov=rot(lst.ov), mlp=rot(lst.mlp), reads=rot(lst.reads))

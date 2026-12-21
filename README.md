@@ -125,12 +125,12 @@ gets about 90% of the full swap's effect, against about 30% for a random
 subspace of the same size.
 
 Disassemble a TGA model into L, an assembly language that writes the model one unit per line in
-s-expressions ([docs/L.md](docs/L.md)), and assemble a listing back into a checkpoint:
+s-expressions ([docs/L.md](docs/L.md)), and assemble a listing back into a checkpoint. The
+disassembler writes the residual in a canonical frame and comments each slot with the units that
+write and read it:
 
 ```bash
 tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.l
-tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --frame writers   # a block per writer
-tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --frame joint --slots   # each slot's writers and readers
 tga-algzoo asm lc5.l --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
 ```
 
@@ -183,8 +183,8 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
   profiles, readout reads).
 - `tga_algzoo/asm.py`: L (reader, listing, assembler, disassembler, and an interpreter with
   ablation and patching).
-- `tga_algzoo/frames.py`: frames for listings (writer, quartimax and joint frames) and slot
-  comments naming each slot's writers and readers.
+- `tga_algzoo/frame.py`: the disassembler's canonical frame (every writer's and reader's
+  matrix jointly diagonalized) and slot comments naming each slot's writers and readers.
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).

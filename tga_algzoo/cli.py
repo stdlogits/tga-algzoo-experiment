@@ -6,6 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
+
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
@@ -110,13 +112,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
 
-    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing (docs/L.md).")
+    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an L listing in the canonical "
+                                          "frame, each slot commented with its writers and readers (docs/L.md).")
     p_dis.add_argument("checkpoint", type=str)
-    p_dis.add_argument("--frame", choices=["model", "writers", "quartimax", "joint"], default="model",
-                       help="The model's own coordinates, a block per writer, or one block of quartimax or "
-                            "jointly diagonal slots (docs/L.md).")
-    p_dis.add_argument("--slots", action="store_true", help="Comment each slot with its writers and readers.")
-    p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs that frames and slot comments run on.")
+    p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the frame and slot comments run on.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
     p_asm = sub.add_parser("asm", help="Assemble an L listing into a TGA checkpoint.")
@@ -227,7 +226,7 @@ def main(argv: list[str] | None = None) -> None:
 
         if args.checkpoint.endswith(".pt"):
             model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-            lst, title = disassemble(model), Path(args.checkpoint).parent.name
+            lst, title = disassemble(model, np.eye(cfg.d_model)), Path(args.checkpoint).parent.name   # circuits ignore the frame
         else:
             if args.task is None:
                 raise SystemExit("a listing needs --task")
@@ -242,26 +241,13 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "disasm":
-        from . import frames
         from .asm import disassemble, format_listing
-        from .tasks import sample_batch, step_generator
+        from .frame import inputs, slot_comments
 
         model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
-        lst, head = disassemble(model), ""
-        x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=step_generator(11, 0),
-                            input_range=cfg.input_range)
-        if args.frame == "writers":
-            frame, names = frames.writer_frame(lst, x)
-            head = frames.block_comment(names)
-        elif args.frame == "quartimax":
-            frame = frames.quartimax_frame(lst, x)
-        elif args.frame == "joint":
-            frame = frames.joint_frame(lst, x)
-        if args.frame != "model":
-            lst = disassemble(model, frame)
-        if args.slots:
-            head += frames.slot_comments(lst, x)
-        text = head + format_listing(lst)
+        x = inputs(cfg, args.n_samples)
+        lst = disassemble(model, x=x)
+        text = slot_comments(lst, x) + format_listing(lst)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(text)
