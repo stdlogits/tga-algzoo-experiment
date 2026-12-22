@@ -17,28 +17,32 @@ out. The aim is a decompiler that reads a model of about 300M parameters, so a t
 the less it depends on toy scale. The repository is public, so a push publishes. It is a sister to
 `pretrain-experiment`, whose architecture and optimizer it reuses at tiny scale.
 
-## The picture behind it
+## Decompiling mechanistically
 
-A grown model has a core and a lot of slack. Many heads and units are inefficient or vestigial and hardly
-change what the model does. The core is circuits of individual units: QK channels, OV units and MLP units.
-In TGA each of them sits in a privileged basis, because SiLU, the norms and the gates act on one channel at
-a time, so single units are fairly legible. Decompiling means finding the units that matter, showing
-causally that the rest don't, and saying what the core computes in terms of those units.
+A program here is meant to come out of the mechanism: which units there are, what each one reads and
+writes, how they join into circuits, and what those circuits compute, said as code. TGA helps, because SiLU,
+the norms and the gates act on one channel at a time. So each QK channel, OV unit and MLP unit sits in a
+privileged basis and can be read by itself. The compiler is the same thing backwards, from the parts of a
+program to the units that compute them. A program explains a model when it follows from the parts of the
+model that matter, and changing those parts changes the answers the way the program says.
 
-Three ways this has gone wrong, or nearly:
+Three ways this goes wrong:
 
-1. **Moving the confusion somewhere else.** An early decompiler gave every answer by printing lookup
-   tables, 1,171 of them, and explained nothing. Quieter versions of the same thing are a constant fitted
-   per case, an average over states so rare that each is one input, and a long expression that fits by
-   chance. That is why unread parts are printed as holes, `(? L1 H0)`, and why checks run beside a control
-   with wrong names and the same freedom.
-2. **Shallow rules.** A pile of heuristics can read the tasks it was made on and teach nothing. The first
-   decompiler searched for short programs that give the answers. It worked at 6 tokens, has no path to a
-   large model, and mostly solved the task without saying anything about the weights. A rule that holds
-   across tasks is worth having even if few models need it, and models built to break the current rules
-   are a good way to find one.
-3. **Treating a head as a primitive.** A head is up to d/H channels and as many gated values, and naming it
-   as a whole hides what they do. It also makes the first two mistakes easier to make.
+1. **Moving the confusion somewhere else.** Lookup tables are the plain case: they give every answer and
+   explain nothing. Quieter ones are a constant fitted per case, an average over states so rare that each is
+   one input, a long expression that fits by chance, and exact weights left beside the names, which can
+   decode whatever the names miss. This is why what can't be read is printed as a hole, `(? L1 H0)`, and why
+   checks run beside a control with the same freedom.
+2. **Shallow rules.** A pile of heuristics can read the tasks it was made on and teach nothing. A rule that
+   makes sense and holds across tasks is worth having even if few models need it, and models built to break
+   the current rules are a good way to find one.
+3. **Treating a head as a primitive.** A head is many channels and gated values, and naming it as a whole
+   hides what they do. It also makes the first two mistakes easier to make.
+
+**Searches** are good for checking and risky as the method. A search over programs, or over units, reaches
+something that works sooner or later whether or not anyone understands the mechanism, which is the first
+mistake. It is also fragile, and grows too fast to reach large models, which is the second. An answer found
+by search is a useful second opinion on one that was read or built.
 
 ## The languages and what connects them
 
@@ -52,11 +56,12 @@ Three ways this has gone wrong, or nearly:
 - `decompile.py`: goes through a listing one layer at a time, names what a token holds after it, and tests
   each layer by holding the residual to those names. `terms.py` has the short expressions it picks from,
   `heads.py` describes heads one by one, and `swap.py` asks whether the listing keeps its answers with the
-  attention the program implies. It reads discrete inputs only. It still names heads more than units, and
-  its layer test needs states that recur, which large models don't have; `docs/to-do.md` has the plan for
-  both.
+  attention the program implies. It reads discrete inputs only. It names heads more than units, its layer
+  test needs states that recur, which large models don't have, and its last step searches for an
+  expression that gives the answers.
 - `compile.py`: looks for the listing with the fewest units, using linear programs for a head's gains and
-  for the readout.
+  for the readout. It tries patterns until one works, so it is a search too, and slows down fast with the
+  size of the program and the number of values.
 - `unit_graph.py`: the units a model's answers need, by greedy mean ablation, and the edges between them by
   path patching.
 - `docs/catalog.md` pairs shrdlu forms with the etaoin patterns that compute them, with hand-built listings
