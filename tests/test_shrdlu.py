@@ -35,6 +35,11 @@ def test_programs_answer_their_tasks(name):
     assert np.array_equal(shrdlu.run(program(name), x, V, none=none), want)
 
 
+def test_true_adds_as_one():
+    p = shrdlu.parse("(define (f x) (+ (= (x 0) 1) (= (x 1) 1)))")
+    assert shrdlu.run(p, [[1, 1], [1, 0], [0, 0]]).tolist() == [2, 1, 0]
+
+
 def test_a_program_prints_as_it_reads():
     p = program("sort")
     q = shrdlu.parse(f"(define (sort x) {shrdlu.show(p.body)})")
