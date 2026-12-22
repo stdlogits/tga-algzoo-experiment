@@ -1,9 +1,10 @@
 # The compiler and the decompiler
 
-They are in `tga_algzoo/compile.py` and `tga_algzoo/decompile.py`. The compiler turns a
-[shrdlu](shrdlu.md) program into the [etaoin](etaoin.md) listing with the fewest units it can find. The
-decompiler turns a listing, compiled or trained, into the shortest shrdlu program it can find that
-explains it. The patterns both work from are in the [catalog](catalog.md).
+The compiler (`tga_algzoo/compile.py`) turns a [shrdlu](shrdlu.md) program into the [etaoin](etaoin.md)
+listing with the fewest units it can find. The decompiler turns a listing, compiled or trained, into a
+short shrdlu program that explains it. It reads the program out of the weights, one layer at a time
+(`tga_algzoo/reader.py`). Where that fails, it searches for a program that gives the listing's answers
+(`tga_algzoo/decompile.py`). The patterns they work from are in the [catalog](catalog.md).
 
 ```bash
 tga-algzoo compile programs/reverse.shrdlu --seq-len 6 --vocab 6 --classes 6 --out reverse.etaoin
@@ -128,9 +129,104 @@ It finds small listings, not provably the smallest: the patterns and the search 
 training beats it on some tasks ([below](#training-below-the-compilers-size)).
 `rank` on discrete values doesn't finish, because its linear programs are too large.
 
-## The decompiler
+## The reader
 
-It searches twice, and a test decides.
+This is the first half of the decompiler. A model trained on hop8 with three layers and d 32, read from
+its weights (less the heads that look evenly):
+
+```
+$ tga-algzoo decompile runs/census_hop8_n8_L3_l_s0/checkpoint.pt --name hop8
+; after layer 0 a token holds i, (x i), (x (x i))
+;   100.0% of the answers stay (31.5% with them dealt to other inputs), 456 states
+;   L0 H0 looks where (= j (x i)) (1.00)
+; after layer 1 a token holds i, (x i), (x (x (x (x i))))
+;   100.0% of the answers stay (32.7% with them dealt to other inputs), 456 states
+;   L1 H0 looks where (= j (x (x i))) (1.00)
+; after layer 2 a token holds (x (x (x (x (x (x (x (x i))))))))
+;   100.0% of the answers stay (12.6% with them dealt to other inputs), 8 states
+;   L2 H1 looks where (= j (x (x (x (x i))))) (1.00)
+; with each head looking where the program does, 100.0% of the answers stay (26.2% with even looks alone)
+(define (hop8 x) (each i (x (x (x (x (x (x (x (x i))))))))))
+```
+
+Each layer doubles the pointer, so three layers follow it eight times. Nothing here was guessed from the
+answers.
+
+**How it goes.** Before layer 0 a token holds its place and its value. Then, for each layer:
+
+1. **What each side reads.** One side of a head's QK channels depends only on what one token holds. The
+   reader finds the fewest held variables that settle it, up to three together.
+2. **Where the head looks.** It compares something about the key with something about the query, a little
+   arithmetic on it, or a number: `(= j (% (+ i (x 0)) n))`. It keeps the comparisons, alone or in pairs,
+   that best give the way the attention departs from an even look, along with `first` and `last` over
+   them. The number in brackets above is the share of that departure they give. So a head that looks
+   somewhere only half the time, or only for some tokens, still shows where. A head that adds up says its
+   condition in its gates and values, and is read from those.
+3. **What it brings.** Each look, with each thing the value units read at the keys, makes candidate
+   variables: a fetched value, a sum, a count, or a list of counts by value.
+4. **What a token holds next.** The reader picks the fewest and simplest variables, old and new, that settle
+   what the later units read. It is scored on inputs that weren't used for the averages.
+5. **The state test.** The residual after the layer is replaced by its average over all the tokens that hold
+   the same. The answers have to stay. The control deals the variables to other inputs.
+
+At the end it looks for a short expression over what the token holds, and checks it on inputs it
+hasn't seen. Then the program has to pass the swap test below.
+
+**What keeps tables out.** A look may have one number picked to fit. The last expression may cost at most
+half of the `cond` that would list its value for every state, and has to give at least 99.8% of the
+answers, new inputs included. What fails is a hole:
+
+```
+$ tga-algzoo decompile runs/census_hop5_n8_L3_s_s0/checkpoint.pt --name hop5
+; after layer 0 a token holds at best i, (x i), (the (j (& (= j (x i)) (<= (x j) j))) (x j)), (x (x i))
+;   98.9% of the answers stay (55.3% with them dealt to other inputs), 4412 states
+;   L0 H0 looks where (= j (x i)) (0.98)
+;   L0 H1 looks where (= j (x i)) (0.90)
+; not read: (? L0 H0 H1). What is named gives 50.1% of the answers by itself
+(define (hop5 x) (each i (? L0 H0 H1)))
+```
+
+This model gets 16% of its own task wrong, so there is no short program to find. Below a hole, the
+command also prints what the search finds.
+
+**What it reads.** "Right" is a program with no holes, and "explained" one that also passes the state test
+at every layer and the swap test.
+
+| | models | right | explained | on the models the search also read | the search there |
+|---|---|---|---|---|---|
+| d 8 | 102 | 77 | 34 | 61 right, 32 explained of 69 | 65, 32 |
+| d 32 | 102 | 93 | 57 | 21, 13 of 23 | 23, 13 |
+| compiled listings | 34 | 32 | 31 | 32, 31 of 34 | 32, 31 |
+| trained at the compiler's size | 39 | 33 | 31 | 33, 31 of 39 | 39, 34 |
+
+These are three seeds of 34 tasks at each width. We built the reader on seed 0, and the other two seeds
+only turned up a crash to fix. It reads 26, 27 and 24 of the 34 in seeds 0, 1 and 2 at d 8, and 30, 32 and
+31 at d 32. Every reading is in [data/summary/readings.json](../data/summary/readings.json).
+
+**Where it stops.** Of the 25 holes at d 8, 11 are hop5 to hop8 models that get 8 to 16% of their own task
+wrong. The rest, and all 9 at d 32, are mostly kth_one, dyck without a causal mask, prefix_parity and
+induction without one. kth_one shows the difference from the search. The search finds the task's program
+for all seven trained models it tried, because it gives every answer, and the swap test then rejects all
+seven. The reader doesn't find that program in the weights and prints a hole, and the small kth_one models
+really do [something else](how-models-work.md#small-kth_one-leans-and-never-picks).
+
+**Right but not explained.** That is 43 models at d 8 and 36 at d 32. In 45 of those 79 the program's
+looks do no better than even ones, so the heads that add up weigh their keys in a way the program doesn't
+say ([to-do.md](to-do.md#decompiler-what-the-reader-cant-read-yet)).
+
+**How long it takes** grows with the number of heads and not with the length of the program. At d 32, hop2
+and hop4 take 4 to 11 seconds with two layers, and hop5 to hop8 all take 19 to 30 with three.
+
+**What the state test can't say.** A variable can give the answer away. After the last layer it usually is
+the answer, and then any right program passes. So the last layer rests on where its heads look, which is
+what the swap test asks. For heads that add up, neither says much: sort's layer 0 is shown to hold the
+[histogram](how-models-work.md#what-a-token-holds-between-layers) and nothing else that matters, but not
+how layer 1 gets the answer from it.
+
+## The search
+
+This is the other half, a second opinion. It runs when the reading has a hole, or with `--search`. It
+searches twice, and a test decides.
 
 1. **From the answers alone.** It lists short reductions over positions and keeps the ones that say the
    most about the listing's answers. There is one round per layer, and each round can build on the ones
@@ -141,17 +237,8 @@ It searches twice, and a test decides.
    keys it picks hold the head's attention (or the head attends evenly, for one that adds up), and its
    value can be read off the OV units.
 
-If nothing passes after that, it prints the shortest program that gives the answers and says which
-heads do something else:
-
-```
-$ tga-algzoo decompile runs/census_rotate_n6_L2_s_s0/checkpoint.pt --name rotate
-; it gives every answer but doesn't explain the listing: with each head looking where the
-; program does, 90.3% of the answers stay (33.3% with even looks alone)
-; heads that do something else, and what is kept when each is swapped alone: L0 H0 72.9%, L0 H1 83.8%, L1 H0 97.9%, L1 H1 97.4%
-; L0 H0 leans, with weights token 1 ×0.72, token 2 ×0.71, token 3 ×0.51, token 4 ×0.62, token 5 ×0.68, place 1 ×0.18, place 2 ×0.24, place 3 ×0.16, place 4 ×0.18, place 5 ×0.22
-(define (rotate x) (each i (x (% (+ i (x 0)) n))))
-```
+If nothing passes after that, it prints the shortest program that gives the answers and says how many
+survive the swap.
 
 **What it reads.** "Right" is a program that gives every answer on up to 8,000 inputs, and "explained"
 is one that also passes the swap test. v0.1, which searched from the heads only, had no such test, so
@@ -159,12 +246,12 @@ its column counts the right ones.
 
 | | models | v0.1 right | right | explained |
 |---|---|---|---|---|
-| the d 8 models we tuned on | 72 | 47 | 68 | 31 |
-| the same tasks at d 32, held out | 24 | 15 | 24 | 12 |
+| the d 8 models we tuned on | 72 | 47 | 68 | 32 |
+| the same tasks at d 32, held out | 24 | 15 | 24 | 13 |
 | compiled listings | 35 | 33 | 33 | 32 |
 | models trained at the compiler's size | 39 | 29 | 39 | 34 |
 
-Of v0.1's 47 right programs at d 8, 28 pass. Every reading is in
+Of v0.1's 47 right programs at d 8, 28 pass. Everything it found is in
 [data/summary/decompiled.json](../data/summary/decompiled.json).
 
 The search reads modadd, position_of, prev_same, rotate and sort on nine values, which v0.1 never did.
@@ -184,6 +271,16 @@ or one of two looks that every program has: evenly at every key, or at its own t
 swapped at once. If that fails, each read may also lean, by one fixed weight per key token and one per
 key place, because a trained head that counts often favours some of them. The weights are printed.
 
+**A head only gets a look its layer could know.** `(x (x (x i)))` looks at `(x (x i))`, which has to be fetched
+first, so no head of layer 0 can have it. Each layer can double how deep the reads go, as hop8 does.
+
+**On duty or silent.** Heads also share a look: for some places and tokens one of them looks where the
+program does, and for the rest another. So if leaning fails too, each head is either on duty or silent. A
+case is a place and where the program looks from it. In each case a head has to look exactly where the
+program does, or give one constant. The control has every head silent in every case. When that keeps as
+many answers, the cases give the answers away, as in position_of, and the test doesn't count. With this
+rotate at d 32 keeps at least 99.9% of the answers in all three models, where one kept 98.1% before.
+
 **What it can tell apart.** We gave the 30 d 8 models whose own program passes the reads of 27 other
 tasks' programs. In 19 of them the heads select something, and there the wrong programs fail, except
 where one contains the right reads: hop4's program looks everywhere hop2's does. In the other 11 the
@@ -201,7 +298,8 @@ answers, and 36% of them survive the swap.
 
 ### What isn't explained
 
-37 of the d 8 models have a right program that fails the test. In 26 of them the program's own reads
+Of the search's programs, 36 are right for a d 8 model and fail the test. These numbers were taken
+before heads could share a look, which has passed one more since. In 26 of them the program's own reads
 hardly help: the same share is kept without them, so the heads lean in a way the program doesn't
 mention. We asked what the lean depends on, by letting each weight also depend on the query's place, its
 token, or both:
@@ -298,7 +396,7 @@ sort on four values are right on every input from all three starts, reverse from
 from one. rotate, hop4 and hop8 fail there, at 53 to 68%.
 
 **They read more easily.** Of the 39 models at the compiler's size that reach 99.9%, 34 are explained,
-against 31 of 72 at d 8. The exceptions are kth_one's three, at 60 to 76% under the swap, the
+against 32 of 72 at d 8. The exceptions are kth_one's three, at 60 to 76% under the swap, the
 prev_same below at 62%, and one hop2 model at 46%.
 
 One reading found a model's mistake. Both 11-unit count_distinct models read as
@@ -409,7 +507,7 @@ at 12, and kth_one at 12 stops with an error.
 
 ## Continuous inputs
 
-The compiler takes discrete inputs only, and the decompiler hasn't been tried on others. The
+The compiler and the decompiler take discrete inputs only. The
 [catalog](catalog.md) describes how the trained models compute a rank. When one is wrong it has almost
 always picked the neighbouring rank, so a program can only be held to its answers up to near-ties.
 Share of a model's mistakes where the two values are within a tolerance:

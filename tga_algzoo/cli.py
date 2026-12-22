@@ -148,6 +148,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("model", type=str, help="A checkpoint, or an etaoin listing.")
     p_dec.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
     p_dec.add_argument("--name", type=str, default="f")
+    p_dec.add_argument("--search", action="store_true",
+                       help="Search for a program from the answers too. This happens anyway when the reading has a hole.")
 
     return parser
 
@@ -309,13 +311,21 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "decompile":
         from .asm import disassemble, parse
         from .decompile import decompile
+        from .reader import read
 
         if args.model.endswith(".etaoin"):
             lst = parse(Path(args.model).read_text())
         else:
             model, cfg, _ = load_checkpoint(args.model, device="cpu")
             lst = disassemble(model, np.eye(cfg.d_model))              # heads and units read the same in any frame
-        print(decompile(lst, none=lst.n if args.none is None else args.none, name=args.name).report(), end="")
+        none = lst.n if args.none is None else args.none
+        if lst.vocab is None:
+            raise SystemExit("decompile reads models of discrete inputs only, so far")
+        found = read(lst, none=none, name=args.name)
+        print(found.report(), end="", flush=True)
+        if not found.right or args.search:
+            print("\n; a second opinion, searched from the answers and not read from the weights", flush=True)
+            print(decompile(lst, none=none, name=args.name).report(), end="")
         return
 
     if args.command == "census":

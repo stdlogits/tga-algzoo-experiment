@@ -4,13 +4,21 @@ A program says where each of its reads looks. Give every head of the listing the
 of the program's reads would have, all heads at once, and count the answers that stay the same. The
 program explains the listing when nearly all of them do.
 
-A head gets the read its own attention is closest to. Two more are always on offer, because every
+A head gets the read its own attention is closest to, among those its layer could know: the look
+`(x (x (x i)))` needs what `(x (x i))` fetched, so no head of layer 0 can be given it. Each layer can
+double how many reads deep a look goes, since a token can fetch what another one has fetched. Two more are always on offer, because every
 program has them: an even look at every key, and a look at the head's own token. Where a read picks
 nothing, the program doesn't say where to look, and one of those two fills in.
 
 A trained head often leans toward some tokens or places whatever the program says. So when the plain
 swap fails, each read may also carry one fixed weight per key token and one per key place, fitted to
 the head. Those are printed as a note.
+
+Heads also share a look. For some places and tokens one head looks where the program does, and for the
+rest another one. So when leaning fails too, a head is either on duty or silent. A case is a query's
+place and the place its read picks. In each case a head has to look exactly where the program does, or
+say the same thing for every token in the case. `silent` is the control: the answers kept with every
+head silent in every case. When it is as high as `kept`, the cases give the answers away.
 
 The test is about where heads look, so it says little when they only add things up. `bare` measures
 that: the answers kept with the two looks every program has and no others. When it is as high as
@@ -25,7 +33,7 @@ import numpy as np
 import torch
 
 from . import shrdlu
-from .asm import Listing, Run, interpret
+from .asm import Listing, Run, interpret, read
 from .shrdlu import NONE, Program
 
 BAR = 0.99        # the share of answers a program must keep to explain a listing
@@ -38,6 +46,7 @@ class Look:
     read: str                         # the program's read, "even" or "own token"
     off: float                        # how much of the head's attention lies elsewhere, 0 to 1
     lean: dict = field(default_factory=dict)      # "token 3" or "place 5" -> its weight, when fitted
+    duty: float | None = None         # the share of tokens it is on duty for, when heads share the looks
 
 
 @dataclass
@@ -49,10 +58,16 @@ class Swap:
     agree: float                      # the share the program itself gives
     heads: dict[str, Look]            # by head, "L0 H1"
     alone: dict[str, float]           # a head -> the share kept when only it is swapped, for the heads that lose answers
+    silent: float | None = None       # the share that stay with every head silent, when heads share the looks
+
+    @property
+    def holds(self) -> bool:
+        """The answers stay with each head looking where the program does, and not just because of the cases."""
+        return self.kept >= BAR and (self.silent is None or self.silent < self.kept - 0.1)
 
     @property
     def explains(self) -> bool:
-        return self.agree == 1 and self.kept >= BAR
+        return self.agree == 1 and self.holds
 
 
 def _even(w: np.ndarray) -> np.ndarray:
@@ -78,6 +93,18 @@ def looks(p: Program, x: np.ndarray, vocab: int | None, causal: bool) -> dict[st
     return out
 
 
+def _depth(e) -> int:
+    """How many reads deep an expression is: 0 for a token's own place and value, 1 for `(x (x i))`."""
+    if not isinstance(e, list) or not e:
+        return 0
+    if isinstance(e[0], str) and e[0] in shrdlu.REDUCTIONS and len(e) > 1:
+        _, values, cond = shrdlu.binder(e[1])
+        return max(map(_depth, [cond, *e[2:]]), default=0) + (not values)
+    inside = max(map(_depth, e), default=0)
+    stream = len(e) == 2 and isinstance(e[0], str) and e[0] not in shrdlu.OPS
+    return inside + 1 if stream and not isinstance(e[1], str) else inside     # its own token's value needs no read
+
+
 def _lean(A: np.ndarray, w: np.ndarray, x: np.ndarray, V: int, steps: int = 12) -> np.ndarray:
     """Weights exp(a[token] + b[place]) that bring the read `w` closest to the attention `A` in
     cross-entropy, by Newton's method: [V + n]."""
@@ -101,6 +128,50 @@ def _lean(A: np.ndarray, w: np.ndarray, x: np.ndarray, V: int, steps: int = 12) 
     return t
 
 
+def _share(lst: Listing, run: Run, reads: dict[str, np.ndarray], depth: dict[str, int], use: dict, found: dict[str, Look]) -> tuple[dict, dict, dict, dict]:
+    """Let heads share looks: (the attention, the OV units' outputs, those with every head silent, what each
+    head does). Heads that look evenly keep `use`, and so does a listing's read that picks no single place."""
+    x = run.setup[1]
+    n = x.shape[1]
+    attend, says, mute, does, now = {}, {}, {}, {}, run
+    picks = {r: w for r, w in reads.items() if r != "own token" and np.isin(w, (0.0, 1.0)).all()}
+    for l in range(lst.n_layers):
+        cases = {}
+        for h in range(lst.heads):
+            A = run.layers[l]["A"][:, h].numpy()
+            q = A.shape[1]
+            attend[l, h], does[l, h] = use[l, h], found[l, h]
+            if found[l, h].read == "even" and found[l, h].off < 0.1 or not picks:
+                continue
+            best = None
+            for r, w in picks.items():
+                if depth[r] > 2**l:
+                    continue
+                at = w[:, -q:].argmax(-1)
+                case = at + n * np.arange(q)
+                on = np.bincount(case.reshape(-1), np.take_along_axis(A, at[..., None], -1).reshape(-1), n * q) / np.maximum(np.bincount(case.reshape(-1), minlength=n * q), 1)
+                duty = on[case] > 0.6
+                if best is None or duty.mean() > best[0]:
+                    best = duty.mean(), r, duty, case
+            if best is None:
+                continue
+            share, r, duty, case = best
+            cases[h] = duty, case, n * q
+            if share:
+                attend[l, h] = torch.as_tensor(reads[r])
+            does[l, h] = Look(r if share else "silent", found[l, h].off, {}, float(share))
+        now = interpret(lst, x, attend=attend, ablate=says, base=now)
+        for h, (duty, case, m) in cases.items():
+            for c in range(lst.head_dim):
+                name = f"L{l} OV {h}.{c}"
+                for a, to, on in ((now.units[name], says, duty), (run.units[name], mute, np.zeros_like(duty))):
+                    a = a.numpy()
+                    off = case[~on]
+                    mean = np.bincount(off, run.units[name].numpy()[~on], m) / np.maximum(np.bincount(off, minlength=m), 1)
+                    to[name] = torch.as_tensor(np.where(on, a, mean[case]))
+    return attend, says, mute, does
+
+
 def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, run: Run | None = None) -> Swap:
     """Swap a program's attention into every head of a listing, on the inputs `x` [B, n]. `none` is the
     class that stands for no answer; `run` is an interpreted run of the listing on `x`, if there is one."""
@@ -110,6 +181,10 @@ def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, ru
     y = run.logits.argmax(-1).numpy().reshape(B, -1)
     agree = float((shrdlu.run(p, x, lst.vocab, none=NONE if none is None else none).reshape(B, -1) == y).mean())
     reads = looks(p, x, lst.vocab, lst.causal)
+    depth = {}
+    for r in reads:                                                           # a repeat's later rounds need the earlier ones
+        text, _, more = r.partition(", round ")
+        depth[r] = 0 if r in ("even", "own token") else _depth(read(text.split(", else ")[0])[0]) + int(more.split(",")[0] or 1 if more else 1) - 1
     heads = {(l, h): run.layers[l]["A"][:, h].numpy() for l in range(lst.n_layers) for h in range(lst.heads)}
     off = lambda A, w: float(np.abs(A - w[:, -A.shape[1]:]).sum(-1).mean() / 2)
     same = lambda attend: float((interpret(lst, run.setup[1], attend=attend, base=run).logits.argmax(-1).numpy().reshape(B, -1) == y).mean())
@@ -117,33 +192,43 @@ def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, ru
 
     few = slice(0, 300)                                                       # the leaning is fitted on a few inputs
 
-    def fit(names: list[str]) -> tuple[float, dict, dict[str, Look]]:
+    def fit(names: list[str], lean: bool = True) -> tuple[float, dict, dict[str, Look]]:
         """The best the test does with these reads: (kept, the attention used, what each head was taken to do)."""
         use, found = {}, {}
         for k, A in heads.items():
-            name = min(names, key=lambda r: off(A, reads[r]))
+            name = min((r for r in names if depth[r] <= 2 ** k[0]), key=lambda r: off(A, reads[r]))
             use[k], found[k] = tensor(reads[name]), Look(name, off(A, reads[name]))
         kept = same(use)
-        if kept >= BAR or not lst.vocab:
+        if kept >= BAR or not lst.vocab or not lean:
             return kept, use, found
         use2, found2 = {}, {}
         for k, A in heads.items():                                            # let the reads lean
             best = None
             for name in names:
+                if depth[name] > 2 ** k[0]:
+                    continue
                 w = reads[name]
                 t = _lean(A[few], w[few, -A.shape[1]:], x[few], lst.vocab)
                 a = _even(w * np.exp(t[x] + t[lst.vocab:] - t[:lst.vocab].max() - t[lst.vocab:].max())[:, None])
                 if best is None or off(A, a) < best[0]:
                     best = off(A, a), name, a, t
             o, name, a, t = best
-            lean = {f"token {v}": c for v, c in enumerate(np.exp(t[:lst.vocab] - t[:lst.vocab].max()))}
-            lean |= {f"place {j}": c for j, c in enumerate(np.exp(t[lst.vocab:] - t[lst.vocab:].max()))}
+            lead = {f"token {v}": c for v, c in enumerate(np.exp(t[:lst.vocab] - t[:lst.vocab].max()))}
+            lead |= {f"place {j}": c for j, c in enumerate(np.exp(t[lst.vocab:] - t[lst.vocab:].max()))}
             use2[k] = tensor(a)
-            found2[k] = Look(name, o, {u: float(c) for u, c in lean.items() if c < 0.8} if off(reads[name], a) > 0.05 else {})
+            found2[k] = Look(name, o, {u: float(c) for u, c in lead.items() if c < 0.8} if off(reads[name], a) > 0.05 else {})
         kept2 = same(use2)
         return (kept2, use2, found2) if kept2 > kept else (kept, use, found)
 
     bare = fit(["even", "own token"])[0]
     kept, use, found = fit(list(reads))
-    alone = {} if kept >= BAR else {f"L{l} H{h}": s for (l, h), a in use.items() if (s := same({(l, h): a})) < BAR}
-    return Swap(kept, bare, agree, {f"L{l} H{h}": v for (l, h), v in found.items()}, alone)
+    silent = None
+    if kept < BAR and agree == 1:
+        attend, says, mute, does = _share(lst, run, reads, depth, *fit(list(reads), lean=False)[1:])
+        told = lambda **k: float((interpret(lst, run.setup[1], base=run, **k).logits.argmax(-1).numpy().reshape(B, -1) == y).mean())
+        shared = told(attend=attend, ablate=says) if says else 0.0
+        if shared > kept:
+            silent = told(attend={k: a for k, a in attend.items() if does[k].duty is None}, ablate=mute)
+            kept, use, found = shared, attend, does
+    alone = {} if silent is not None or kept >= BAR else {f"L{l} H{h}": s for (l, h), a in use.items() if (s := same({(l, h): a})) < BAR}
+    return Swap(kept, bare, agree, {f"L{l} H{h}": v for (l, h), v in found.items()}, alone, silent)
