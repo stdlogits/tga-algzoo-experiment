@@ -222,8 +222,8 @@ the program should say it. We don't let the test fit those weights, because a ta
 tokens and places could hide any selection at all.
 
 **rotate**'s program is right for all four models, and 72 to 90% of the answers survive at d 8, 98% at
-d 32. In the example above, swapping either layer 0 head alone loses more answers than swapping both
-layers at once, so layer 0's two heads do something together that the program doesn't say.
+d 32. In the example above, swapping either layer 0 head alone loses more answers than swapping
+all four at once. That suggests the two split something between them that the program doesn't mention.
 
 **prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
 place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own
