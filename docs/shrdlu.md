@@ -116,6 +116,20 @@ Kinds are what tell the compiler where a line goes and how strong its gate must 
 `(< (up i) 0)` in `dyck` asks about a number that is often exactly 0, so its line belongs half a step lower. For
 `hist`, `dyck` and `longest-cycle`, the kinds worked out from the text match the numbers the programs make.
 
+### Numbers and marks
+
+A whole number can be held in two ways, and a program says which. `(f i)` is a **number**: one direction, written as far
+along as the value is large. `(f i v)` is **marks**: a spot of its own for each value, so that one linear read can ask
+about any of them. Adding, averaging and comparing are cheap on a number, and "is it v?" is free on marks. Marks turn
+into a number for nothing, and a number turns into marks only through MLP units.
+
+To tell which a model has, replace what a layer writes about the value with each claim: a straight line in the value,
+or the average write for each value. It is a number if the line keeps as many answers as the averages do, and a line
+through the values in shuffled order doesn't.
+
+Something between the two is a sum of both. Lines only add, so a program can write a number, and then marks for the
+values that stand apart from it.
+
 ### Real numbers
 
 A real-number token enters the residual as `x` times one direction, plus its place, and the norm divides that by its
@@ -206,6 +220,27 @@ These are the layer 0 units needed for 99% of the answers in the d 32 census (51
 - **Looks are only so strong.** From the token looked at least to the one looked at most, a score spans about 6 to 9
   in a typical whole-number model and 22 at most. Real-number models reach 51.
 
+**Attention brings counts as numbers and pointers as marks.** This is what the first layer's attention writes, with both
+heads together (medians, d 32):
+
+| about | models | straight-line share | a number keeps | shuffled | marks keep |
+|---|---|---|---|---|---|
+| how many tokens match mine, `hist` | 3 | 1.00 | 90% | 56% | 90% |
+| ones so far, `prefix_count` | 6 | 0.91 | 77% | 40% | 77% |
+| opens less closes, `dyck` | 6 | 0.66 | 90% | 69% | 99% |
+| the sorted value, `sort` | 9 | 0.49 | 64% | 56% | 92% |
+| where my token points, `hop2` to `hop8` | 23 | 0.15 | 30% | 28% | 100% |
+
+The share is how much of the spread between values a straight line explains. It is 1 for a number, and for full marks
+1 over one less than the number of values: 0.2 for 6 values and 0.14 for 8. Eight pointers don't use all of the seven
+directions they could, but about five.
+
+- **Layers turn numbers into marks.** In `hist` the share goes 1.00, 0.65, 0.32, 0.15 from the first attention to the
+  last MLP, and in `prefix_count` 0.91, 0.52, 0.27, 0.12. The answer is a choice between classes, which is a question
+  for marks. In `hist` seed 1 the last MLP adds a flag for the count 1, a flag for the count 3, and little else.
+- **Small models mix more.** At d 32, marks for a single variable keep 97% of the answers for 74% of the attention
+  layers and MLPs that matter. At d 8 they do for 43%.
+
 Sides can also be tested all at once. Every layer 0 side that is about one thing is swapped for a plain shape, the
 rest of the model stays, and we count the answers that don't change:
 
@@ -224,6 +259,10 @@ algebra.
   value sides only 11 do, and for whole-number models 106 of 114 do.
 - **A value side needs the whole point.** In `rank`, value sides that hear only `x` keep 45% of the answers, the sine
   alone 75%, and the sine and cosine 100%.
+- **Cuts aren't soft for lack of room.** On six real-number tasks at d 8, 32 and 128, the typical gate has a strength
+  of 5.3, 5.2 and 5.1, though training leaves it free to grow. What changes is how much one cut matters. Sides made on
+  or off keep 30%, 48% and 61% of the answers, as the gates that ask about the token go from 8 to 30 to 126. Only
+  `inversions` doesn't gain (26%, 28%, 20%).
 - **A look's cuts can collapse into one line.** In five of the nine `rank`, `argsort` and `greater_before` models,
   both first-layer looks can be swapped for `(* k (near (x i) (x j)))`, with one fitted number `k` a head, and 97 to
   99.7% of the answers stay. A look taken from another input keeps 37 to 66%. In the other four it keeps 54 to 80%. In the
@@ -326,14 +365,12 @@ can be read off a token's residual by a whole step changes its answer only 10 to
   cut is still a list. `near` says it in one number for about half of the looks tried. What to say when the heads
   split the line, and what the gates' cuts follow from, isn't known. Giving all cuts of a kind one strength keeps 91%
   of the answers, and rounding their places to 16 around the circle 95%.
-- **Whether cuts are soft for lack of room.** On the six hardest real-number tasks, on-or-off sides keep 30% of the
-  answers at d 8 and 48% at d 32, though the gates are no stronger. Wider models would tell.
 - **Naming a mixed group.** When a group brings several things, the units don't say which directions to name. In
   `mode` the gates at the last place mostly open together, and what they bring adds up to the whole histogram, so
   `(average j (= (x j) v))` for every `v` says it. Whether there is always such a plain choice isn't known.
-- **Numbers and marks.** `(low r i)` is a number and `(p r i v)` has a mark for each value. The writes should tell
-  which one a model uses: one shared direction for a number, as in `hist`, and one for each value for marks. This
-  hasn't been tried across the census.
+- **What isn't about one thing.** The test for numbers and marks needs to be told what a write is about, and picks from
+  a short list. In `rotate`, `count_distinct` and `induction` nothing on it explains the first attention. A decompiler
+  has to find the variable from the units' own gates.
 - **When a line passes.** Changing the units to do what the line says should keep the answers, and giving the same
   lines to the wrong units should lose them. Both are needed: in `mode` the wrong units keep every answer too, so
   passing there means nothing. How much has to be kept isn't settled, and 95% is a first guess.
