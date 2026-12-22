@@ -32,25 +32,48 @@ the answers first and has to pass the swap test ([compiler.md](compiler.md#the-d
 
 ## Compiler
 
-- **Listings that keep working as inputs grow.** Some patterns need gains or values that grow
-  exponentially with length, as flip_flop's doubling does. The compiler should pass those over when
-  another pattern fits, and look for the fewest units among the rest. flip_flop then takes 3 units, with
-  a head that selects, where it now takes 2. The range a listing needs is printed beside its units.
 - **`rank` on discrete values.** Its linear programs are too large, and the catalog already has a direct
   pattern for it.
 - **Soft `last` and `first`.** Average over the matches with a small tilt, and read the answer from where
   the average lands. It should bring prev_same within a trained model's range of logits, at the same
   8 units.
-- **An optional cap of 30 on a head's logits**, off by default, for sizes that are fair to set beside
-  grown models. A head's logits are `max |γ| · √D` at most. Trained d 32 models on discrete inputs stay
-  under 27, and 90% of the heads at d 8 under 28.
-- **Values carried on a circle**, with the cap. A chained lookup writes the value it fetched as a point on
-  a circle, in two OV units, where the compiler now writes one number in one unit. The next head can
-  then tell neighbouring values apart with far fewer logits. Under a cap the compiler tries one number,
-  then a circle, then three numbers; without one, a single number stays the smallest. Built by hand,
-  hop4 on 6 values takes 8 units (4 + 4 + 0) and is right on every input with heads of 15 logits, where
-  the compiler's 6 units need 938. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9
-  need 2,339.
-- **Saying when a program doesn't fit.** Under a cap some programs have no listing we can find (argmax
-  and position_of had none at 40), and the compiler should say so plainly. So can length: dyck has
-  none past 10 tokens, and kth_one at 12 stops with a `TypeError`.
+- **A price on precision.** The compiler counts units and nothing else, so it buys fewer of them with huge
+  logits and finely graded values. Add those to the cost, and it uses them only when nothing cheaper
+  works. The cost of a listing is its units, plus `log2(1 + L / 30)` for each head, where L is the most
+  logits it can produce (`max |γ| · √D`), plus the same for each value carried, where L is the number of
+  levels its readers have to tell apart. So each doubling past 30 costs about one more unit. 30 is about
+  where grown models stop: d 32 models on discrete inputs stay under 27, and 90% of the heads at d 8 under
+  28. Gains need no price of their own, since the logits are made of them.
+
+  The price is a log for the same reason a number in shrdlu costs its binary digits. Charged in full,
+  logits swamp the units: prev_same's 236,275 would add 7,876 to its 8 units, where the log adds 13. Among
+  listings we already have, this picks:
+
+  | task | fewest units | with the price |
+  |---|---|---|
+  | hop4 | 6 units, 982 logits | 8 units, 30 logits, values on a circle |
+  | position_of | 6, 3,200 | 7, 343 |
+  | argmax | 7, 9,604 | 9, 472 |
+  | prev_same | 8, 236,275 | 16, 72 |
+  | kth_one | 20, 27,809 | 20, 12,647; nothing better is known |
+
+  At half the rate prev_same goes back to its 8 units, and at a quarter hop4 and position_of go back to
+  their 6. A rate of 0 gives the fewest units, as now, so the rate is an option.
+
+  It should also favour listings that keep working as inputs grow. In flip_flop's 2 units a value doubles
+  at every token, from 122 levels at 4 tokens to 2,932 at 8 and 65,938 at 12, so the price rises by about a
+  unit per token. By our estimate, the 3-unit version with a head that selects is then cheaper at 6 tokens
+  already. But the price is worked out at one length, so the logits and levels are printed beside the
+  units.
+
+  The search can't stop at the first size that works any more. It goes on until the units alone cost more
+  than the best listing found.
+- **Values carried on a circle.** A chained lookup writes the value it fetched as a point on a circle, in
+  two OV units, where the compiler now writes one number in one unit. The next head can then tell
+  neighbouring values apart with far fewer logits, which the price above makes worth a unit. The compiler
+  tries one number, a circle and three numbers, and keeps the cheapest. Built by hand, hop4 on 6 values
+  takes 8 units (4 + 4 + 0) and is right on every input with heads of 15 logits, where the compiler's 6
+  units need 938 in one head. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9 need
+  2,339.
+- **Longer inputs.** The compiler finds no listing for dyck past 10 tokens, and kth_one at 12 stops with a
+  `TypeError`. When it finds nothing, it should say so plainly.
