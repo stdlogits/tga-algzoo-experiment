@@ -89,6 +89,16 @@ def _op(h: str, *a) -> tuple:
     return ("op", h, *a)
 
 
+class _List:
+    """A list with one entry per value, `(each (v values) e)`: from a value's tree to the entry's."""
+
+    def __init__(self, entry) -> None:
+        self.entry = entry
+
+    def __call__(self, v) -> tuple:
+        return self.entry(v)
+
+
 class _Resolver:
     def __init__(self, p: Program, n: int, vocab: int) -> None:
         self.n, self.V, self.fresh = n, vocab, itertools.count()
@@ -98,6 +108,8 @@ class _Resolver:
         """A stream, as a function from a variable to a tree."""
         if isinstance(t, str):
             return env[t]
+        if t[0] == "each" and binder(t[1])[1]:
+            return _List(lambda u: self.go(t[2], {**env, binder(t[1])[0]: u}))
         if t[0] == "each":
             v = next(self.fresh)
             body = self.go(t[2], {**env, t[1]: ("pos", v)})
@@ -138,8 +150,12 @@ class _Resolver:
         if isinstance(t, str):
             return _num(self.n) if t == "n" else _num(NONE) if t == "none" else env[t]
         h, *a = t
+        if h == "?":
+            raise CannotCompile(f"a hole: {shrdlu.show(t)}")
         if not isinstance(h, str) or h in env:                             # a gather
             s, i = self.stream(h, env), self.go(a[0], env)
+            if isinstance(s, _List):
+                return s(i)
             if i[0] == "pos":
                 return s(i[1])
             v = next(self.fresh)
@@ -187,7 +203,10 @@ def resolve(p: Program, n: int, vocab: int):
     """(tree seen from "i", whether it is a stream)."""
     r = _Resolver(p, n, vocab)
     if r.is_stream(p.body, r.env):
-        return r.stream(p.body, r.env)("i"), True
+        s = r.stream(p.body, r.env)
+        if isinstance(s, _List):
+            raise CannotCompile("a program answers at positions, not at values")
+        return s("i"), True
     return r.go(p.body, r.env), False
 
 

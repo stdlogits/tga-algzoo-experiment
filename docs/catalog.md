@@ -6,8 +6,9 @@ reductions over values ([catalog/](catalog/), run by `tests/test_catalog.py`). T
 decompiler built from it are in [compiler.md](compiler.md), and entries marked *compiled* are
 where the compiler found something cheaper.
 
-For each shrdlu form ([shrdlu.md](shrdlu.md)), the catalog gives the etaoin patterns
-([etaoin.md](etaoin.md)) that compute it. The compiler takes the pattern with the fewest units,
+[Part 1](#part-1-what-one-unit-can-say) says what a single unit can say, and [part
+2](#part-2-how-units-add-up-to-a-form) how units add up. For each shrdlu form ([shrdlu.md](shrdlu.md)),
+part 2 gives the etaoin patterns ([etaoin.md](etaoin.md)) that compute it. The compiler takes the pattern with the fewest units,
 while the decompiler has to recognize every pattern training uses, dearer ones included
 ([shrdlu.md](shrdlu.md)). An entry gives:
 
@@ -20,11 +21,88 @@ Each entry is marked *checked* (a hand-built listing computes the form exactly),
 census shows trained models doing it), *compiled* (the compiler emits it, exact on every input
 tried), or *proposed* (none of these yet).
 
-## What a head costs
+## Part 1: what one unit can say
+
+The compiler starts from a form and looks for units. The decompiler starts from units and looks for a
+form, so this part goes the other way round. Every unit is a product, and each side of it depends on what
+one token holds.
+
+| unit | says | nearest shrdlu |
+|---|---|---|
+| QK channel | something about the query × something about the key, added to the head's score | a piece of `=`, `<` or a score |
+| OV unit | if something is true of the query, bring the average of one thing | `(* (below a b) (average j e))` |
+| MLP unit | how far something is past a threshold, times a value | `(* (max 0 (- a b)) c)` |
+
+A side is a list of numbers, one for each state a token can be in. We call it a code. Two things to know
+about sides, from the census models:
+
+- **They often mix two variables.** Before its nonlinearity a side is a sum of one-variable parts about
+  half the time (R² over .9 for 51 to 58% of layer 1's sides, median .91). One variable alone settles 13 to
+  33% of them, and two settle 56 to 77%.
+- **The code is the listing's business.** Which channel stands for which value is arbitrary, and it
+  drops out of the program: `(= j (x i))` is true whichever way the values are shared out.
+
+### Codes
+
+A shrdlu stream sits in the residual in some encoding, and a pattern reads and writes
+particular encodings.
+
+| encoding | slots | made by | good for |
+|---|---|---|---|
+| scalar (a count, a position, a rank, a depth) | 1 | a linear read; a uniform head's mean | sums, kernels, the readout's `2c·s − c²` |
+| one-hot (token values; learned positions act alike) | V | the embedding | equality, pointers, any table; fixed key norms |
+| value-indexed (a scalar per value, as a histogram) | V | a uniform head over a one-hot, with V OV units | counts and existence by value |
+| thermometer, [x < c] for each c | V − 1 | a linear read of a one-hot, free | orders, on the key side |
+| Fourier, cos and sin of the value at a few frequencies | 2 per frequency | the embedding (modadd) | modular arithmetic |
+
+Conversions:
+
+- One-hot to scalar or thermometer is free: a read.
+- Scalar to a ramp is one MLP unit: silu(A(s − t + 1)) is about 0 for whole numbers s < t, then A,
+  2A, 3A, … from s = t. That is enough to rule something out. (The listings shift by ½ instead of
+  1, which leaves room for rounding.)
+- Scalar to an indicator `[s ≥ t]` is two units, the ramp from t less the ramp from t + 1. It is one
+  unit when s never goes past t (or, for `[s < t]`, never below t − 1), since the ramp is then a
+  flag. `last`'s default and `any` are both this case.
+- Scalar to one-hot is about one unit per value, since neighbouring values share their ramps.
+- A product of two streams is one SwiGLU unit, silu(a)·b, with a held in silu's linear range.
+
+RMSNorm divides every read by the residual's RMS. A large constant slot keeps that RMS nearly
+fixed, so a read can recover a slot's value. The hand-built listings set (d 0) to about 100·√d
+(400 in 16 slots), so `(* 100 (d s))` reads slot s and (d 0) itself reads as √d. This holds while the other slots
+stay small: a position of 50 would drift the reads enough to break the listings' MLP unit.
+
+The norm can also do work. With no constant slot, a token is divided by its own size, so the size of its
+place vector sets how much it counts in an even average. If the sizes fall by 3 from place to place, each
+token outweighs all the earlier ones, and the average is a hard `last` with no QK channel.
+[`flip_flop`](catalog/flip_flop.etaoin) is one unit this way, where the compiler spends an MLP unit on the
+growing value. *Checked* on 8 tokens, and small trained models find it with sizes that halve
+([compiler.md](compiler.md#training-below-the-compilers-size)). It costs range, 3ⁿ⁻¹ for n tokens, so it
+suits short inputs.
+
+## Part 2: how units add up to a form
+
+A head's score is the sum of its channels, so a condition is recognized by how the codes on the two
+sides go together:
+
+| the two sides | the head looks where |
+|---|---|
+| the same code, of a on the query's side and b on the key's | `(= a b)`, or the nearest b if the code is smooth |
+| the same code, but one side is moved or turned round | `(= (- a 1) b)`, `(= (- n 1 a) b)` |
+| a one-hot of a, and a "less than" code of b | `(< b a)` |
+| nothing on the query's side | b alone decides: `(maximum j b)`, or `(= b c)` |
+| two of these, added | both hold, `(& p q)`; a small one on j breaks ties, as `last` does |
+| nothing on either side | every key, evenly: `average`, `sum`, `count` |
+
+In the strongest layer 0 head of the hop models, the two sides' codes correlate at .93 at d 32 and .90 at
+d 8 (medians), and at .94 to .98 in reverse. An `|` has no such reading, because scores add and don't
+take the larger.
+
+### What a head costs
 
 This section is our synthesis. It accounts for much of what the census found.
 
-### The rank of its logit table
+#### The rank of its logit table
 
 A head's logit between query i and key j is Σ_c γ_c q̂_c(i) k̂_c(j) / √D. That is a sum of D
 products, each a feature of the query times a feature of the key. A condition or score a binder
@@ -70,7 +148,7 @@ is a few channels where an order is a step. The causal mask matters because it m
 where the unmasked step is rank n − 1. And argmax is one head where median is two layers: a
 key-only score is rank 1, but a rank has to be computed first.
 
-### Scale
+#### Scale
 
 A head is hard when its top logit beats the rest by enough. TGA normalizes q and k, so `|logit| ≤
 max_c |γ_c| · √D`, and a head's logit range is bought with its gains.
@@ -88,47 +166,9 @@ The span `last` needs still grows with n, about 2nδ for δ logits per recency s
 would bind on longer sequences. Either way a soft head is worth hardening (raising its γ) before
 deciding it computes something else.
 
-## Encodings
+### Entries
 
-A shrdlu stream sits in the residual in some encoding, and a pattern reads and writes
-particular encodings.
-
-| encoding | slots | made by | good for |
-|---|---|---|---|
-| scalar (a count, a position, a rank, a depth) | 1 | a linear read; a uniform head's mean | sums, kernels, the readout's `2c·s − c²` |
-| one-hot (token values; learned positions act alike) | V | the embedding | equality, pointers, any table; fixed key norms |
-| value-indexed (a scalar per value, as a histogram) | V | a uniform head over a one-hot, with V OV units | counts and existence by value |
-| thermometer, [x < c] for each c | V − 1 | a linear read of a one-hot, free | orders, on the key side |
-| Fourier, cos and sin of the value at a few frequencies | 2 per frequency | the embedding (modadd) | modular arithmetic |
-
-Conversions:
-
-- One-hot to scalar or thermometer is free: a read.
-- Scalar to a ramp is one MLP unit: silu(A(s − t + 1)) is about 0 for whole numbers s < t, then A,
-  2A, 3A, … from s = t. That is enough to rule something out. (The listings shift by ½ instead of
-  1, which leaves room for rounding.)
-- Scalar to an indicator `[s ≥ t]` is two units, the ramp from t less the ramp from t + 1. It is one
-  unit when s never goes past t (or, for `[s < t]`, never below t − 1), since the ramp is then a
-  flag. `last`'s default and `any` are both this case.
-- Scalar to one-hot is about one unit per value, since neighbouring values share their ramps.
-- A product of two streams is one SwiGLU unit, silu(a)·b, with a held in silu's linear range.
-
-RMSNorm divides every read by the residual's RMS. A large constant slot keeps that RMS nearly
-fixed, so a read can recover a slot's value. The hand-built listings set (d 0) to about 100·√d
-(400 in 16 slots), so `(* 100 (d s))` reads slot s and (d 0) itself reads as √d. This holds while the other slots
-stay small: a position of 50 would drift the reads enough to break the listings' MLP unit.
-
-The norm can also do work. With no constant slot, a token is divided by its own size, so the size of its
-place vector sets how much it counts in an even average. If the sizes fall by 3 from place to place, each
-token outweighs all the earlier ones, and the average is a hard `last` with no QK channel.
-[`flip_flop`](catalog/flip_flop.etaoin) is one unit this way, where the compiler spends an MLP unit on the
-growing value. *Checked* on 8 tokens, and small trained models find it with sizes that halve
-([compiler.md](compiler.md#training-below-the-compilers-size)). It costs range, 3ⁿ⁻¹ for n tokens, so it
-suits short inputs.
-
-## Entries
-
-### Per-position arithmetic
+#### Per-position arithmetic
 
 `+ - * / % abs = != < > & | ! max min avg if cond sq sqrt exp log near below above` at one position: the MLP of the layer whose attention
 produced the inputs.
@@ -151,7 +191,7 @@ produced the inputs.
   *Proposed.* modadd does it another way, on a Fourier embedding with nearly every unit (59 to 61
   of 64 at d 8). *Trained.*
 
-### Gathers, `(s e)`
+#### Gathers, `(s e)`
 
 - **A fixed offset or permutation**, `(s (- i 1))` or `(s (- n 1 i))`: one hard positional head.
   Its OV units carry s, one unit per slot of s's encoding. reverse does it in every model (0.97 to
@@ -164,7 +204,7 @@ produced the inputs.
   form the index (an MLP, or a QK channel per combination), then gather by address. rotate does
   this in two hard heads. *Trained.*
 
-### `repeat` over gathers
+#### `repeat` over gathers
 
 `(repeat k (p (each i i)) (each i (p (x i))))` is a chase of k steps. Each layer holds a register
 of powers x, x², … at every token. The next layer gathers at one held power x^a(i) and reads x^b
@@ -174,7 +214,7 @@ one layer. Width bounds it: a token must hold its powers, and at d 8 chases past
 *Trained* (hop2 to hop8). This covers pure pointer powers. A `repeat` whose step also combines
 values, as longest_cycle's `(min (m i) (m (x i)))`, is not read yet.
 
-### Reductions with no condition, `(average j e)`, `(count j p)`, `(sum j e)`
+#### Reductions with no condition, `(average j e)`, `(count j p)`, `(sum j e)`
 
 One uniform head, with no QK channels. Its OV writes the mean of e. Over a one-hot, V OV units
 write the whole histogram at every token. A count is n times a mean, and n is fixed, so the
@@ -189,7 +229,7 @@ log e, then take exp. On a one-hot stream the first function is free, a read. A 
 also needs the parity of the negatives, and one that can be 0 needs an `any`. *Proposed:* one-layer
 models learn all of these closely (census.md), but we haven't read how.
 
-### Reductions over a prefix, `(sum (j (<= j i)) e)`
+#### Reductions over a prefix, `(sum (j (<= j i)) e)`
 
 - **Under the mask:** one uniform head gives the prefix mean, and the sum is (i + 1) times it,
   one MLP product with the position. prefix_count and count_prev under the mask have uniform layer
@@ -197,7 +237,7 @@ models learn all of these closely (census.md), but we haven't read how.
 - **Without the mask:** j ≤ i is a step of rank n − 1 if hard. Trained models use soft positional
   heads instead (`j-i`, fit up to 0.95) and recover the count from the position. *Trained.*
 
-### Counts with a condition that reads the query, `(count j (< (x j) (x i)))`
+#### Counts with a condition that reads the query, `(count j (< (x j) (x i)))`
 
 - **Discrete:** a histogram, then an MLP. The count is Σ_v hist[v]·[v < x_i], a sum of products
   of the histogram with the thermometer of the token's own value: one uniform head, V OV units,
@@ -229,7 +269,7 @@ models learn all of these closely (census.md), but we haven't read how.
   neighbours, 61% of the push toward the new answer comes from layer 1 seeing the neighbour's own
   value.
 
-### Reductions over values, `(minimum (v values p) v)`, `(count (v values) p)`
+#### Reductions over values, `(minimum (v values p) v)`, `(count (v values) p)`
 
 A value binder adds no head. Its variable v becomes one slot per value.
 
@@ -276,7 +316,7 @@ and count_distinct spends a soft head per value. *Trained*, for the histogram.
 Only when v decides which position is attended, as in `(last (j (= (x j) v)) e d)`, does it cost a
 head per value.
 
-### Selection by a key-only score, `(maximum j e)`, `(find (j (= (x j) (maximum k (x k)))))`
+#### Selection by a key-only score, `(maximum j e)`, `(find (j (= (x j) (maximum k (x k)))))`
 
 One hard head whose key feature is the score, with a second channel for the norm. OV carries e
 or the position. argmax does this (salience 0.97). Selections that read out at the last token
@@ -284,7 +324,7 @@ or the position. argmax does this (salience 0.97). Selections that read out at t
 is key-only. Hardness needs the score's gaps times γ to be several logits, so continuous near-ties
 are where it fails. *Trained.*
 
-### Selection by a condition that reads the query, `(the (j p) e)`, `(find (j p))`
+#### Selection by a condition that reads the query, `(the (j p) e)`, `(find (j p))`
 
 One head whose table is p's. argsort's gather by rank, `(find (j (= (rank j) i)))` at every token,
 compares a scalar with a position: a peaked kernel on rank_j − i, or n channels once the rank is
@@ -295,7 +335,7 @@ With several matches the head splits evenly between them. With none it goes to t
 the condition is an equality of one-hots, spreads over every key. shrdlu's `the` and `find` mean
 the same ([shrdlu.md](shrdlu.md)).
 
-### `last` and `first`
+#### `last` and `first`
 
 `(last (j p) e d)`: one head scoring keys by a bonus B for p plus a recency ramp, with B larger
 than the ramp's whole range. Every key that meets p has to get the same bonus, so p's table must
@@ -353,7 +393,7 @@ Slots 1 to 4 hold the value one-hot and 8 to 15 the position one-hot. `(* 1000 (
     (ov 0 (* 5 (d 0)) (* 100 (d 5)) (d 6))))
 ```
 
-### A bounded stack
+#### A bounded stack
 
 shrdlu needs no stack form. Brackets match by depth, a prefix sum: the partner of a closing
 bracket is the latest earlier key one level up. That is `last` with p on `depth_j − depth_i`.
@@ -361,26 +401,26 @@ dyck2 under the mask does this in layer 1 of every seed, after uniform layer 0 h
 depth_j − depth_i 0.39 to 0.58; 0.47 to 0.65 of the attention on the partner at closes). This is
 the construction of Yao et al. (2021) for bounded-depth Dyck languages. *Trained.*
 
-### Existence, `(any j p)`, `(all j p)`
+#### Existence, `(any j p)`, `(all j p)`
 
 `any` is a count above 0. For p on a value, the census shows one soft salience head per value
 (count_distinct: each head puts half or more of its attention on its value). *Trained.* A
 histogram and one MLP unit per value do the same with one head. *Checked*, as above.
 
-### Soft attention, `(average-by j s e)`
+#### Soft attention, `(average-by j s e)`
 
 This is what a head computes, with s its logit table. A similarity kernel is a score of
 `(near (x j) (x i))` times a number, 2 or 3 features on the sphere. Most trained heads are soft, and the census
 fits their attention as a softmax of named features. A soft head puts weight on keys its hard
 limit would ignore, so it reads as `average-by` unless hardening it keeps agreement. *Trained.*
 
-### The readout
+#### The readout
 
 A scalar s becomes classes by logits 2c·s − c² + const, which peaks at c = s: one read per class,
 no units. A one-hot needs only the identity, and a flag or a ramp subtracts a large term.
 *Checked* in the listings.
 
-### Layers and width
+#### Layers and width
 
 - An attention step whose inputs are ready runs in the next attention sublayer. Arithmetic on
   its output runs in the same layer's MLP.

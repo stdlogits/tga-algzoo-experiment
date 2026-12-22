@@ -96,6 +96,14 @@ def show(t) -> str:
     return t if isinstance(t, str) else num(t)
 
 
+def holes(t) -> list[str]:
+    """The holes in a program, `(? L1 H0)`: each names units the decompiler could not read."""
+    t = t.body if isinstance(t, Program) else t
+    if not isinstance(t, list):
+        return []
+    return [show(t)] if t and t[0] == "?" else [h for u in t for h in holes(u)]
+
+
 def binder(b) -> tuple[str, bool, object]:
     """(variable, whether it ranges over values, condition or None)."""
     if isinstance(b, str):
@@ -118,6 +126,7 @@ def rounds(t) -> tuple[object, list, object]:
 @dataclass
 class _Stream:
     data: np.ndarray   # [B, one axis per variable bound where it was defined, n]
+    values: bool = False   # one entry per value instead, V of them
 
 
 class _Run:
@@ -163,9 +172,12 @@ class _Run:
         h, *a = t
         if not isinstance(h, str) or h in env:                        # (s e): a gather
             i = self.ev(a[0], env, k)
-            if self.looks is not None and not isinstance(a[0], str):
-                self.saw(t, np.eye(self.n)[self.place(i)])
-            return self.gather(self.ev(h, env, k), i)
+            s = self.ev(h, env, k)
+            if self.looks is not None and not isinstance(a[0], str) and not s.values:
+                self.saw(t, np.eye(self.n)[self.place(i, self.n)])
+            return self.gather(s, i)
+        if h == "?":
+            raise ValueError(f"a program with a hole can't run: {show(t)}")
         if h == "let*":
             env = dict(env)
             for name, e in a[0]:
@@ -174,7 +186,7 @@ class _Run:
         if h == "if":
             p, u, v = (self.ev(e, env, k) for e in a)
             if isinstance(u, _Stream):
-                return _Stream(np.where(p[..., None], u.data, v.data))
+                return _Stream(np.where(p[..., None], u.data, v.data), u.values)
             return np.where(p, u, v)
         if h == "cond":
             out = self.ev(a[-1][1], env, k)
@@ -188,8 +200,11 @@ class _Run:
                 now = {name: self.ev(step, {**env, **now}, k) for name, _, step in streams}
             return self.ev(last, {**env, **now}, k)
         if h == "each":
-            data = self.ev(a[1], self.bind(a[0], False, env, k), k + 1)
-            return _Stream(np.broadcast_to(data, data.shape[:-1] + (self.n,)))
+            name, values, p = binder(a[0])
+            if p is not None:
+                raise SyntaxError(f"each takes no condition: {show(t)}")
+            data = self.ev(a[1], self.bind(name, values, env, k), k + 1)
+            return _Stream(np.broadcast_to(data, data.shape[:-1] + (self.V if values else self.n,)), values)
         if h in REDUCTIONS:
             return self.reduce(h, a, env, k)
         with np.errstate(all="ignore"):
@@ -200,15 +215,15 @@ class _Run:
         self.over[k + 1] = values
         return {**env, name: np.arange(m, dtype=float).reshape((1,) * (k + 1) + (m,))}
 
-    def place(self, i: np.ndarray) -> np.ndarray:
-        return np.clip(np.nan_to_num(i), 0, self.n - 1).astype(np.int64)
+    def place(self, i: np.ndarray, m: int) -> np.ndarray:
+        return np.clip(np.nan_to_num(i), 0, m - 1).astype(np.int64)
 
     def gather(self, s: _Stream, i: np.ndarray) -> np.ndarray:
         d = s.data
         d = d.reshape(d.shape[:-1] + (1,) * (i.ndim + 1 - d.ndim) + d.shape[-1:])
         lead = np.broadcast_shapes(d.shape[:-1], i.shape)
         d, i = np.broadcast_to(d, lead + d.shape[-1:]), np.broadcast_to(i, lead)
-        return np.take_along_axis(d, self.place(i)[..., None], -1)[..., 0]
+        return np.take_along_axis(d, self.place(i, d.shape[-1])[..., None], -1)[..., 0]
 
     def reduce(self, h: str, a: list, env: dict, k: int) -> np.ndarray:
         t = [h, *a]
@@ -274,5 +289,7 @@ def run(p: Program, x, vocab: int | None = None, none: float = NONE) -> np.ndarr
     x = np.asarray(x, dtype=float)
     r = _Run(x, vocab)
     out = r.ev(p.body, {p.x: _Stream(x)}, 0)
+    if isinstance(out, _Stream) and out.values:
+        raise ValueError("a program answers at positions, not at values")
     out = np.broadcast_to(out.data, x.shape) if isinstance(out, _Stream) else np.broadcast_to(out, x.shape[:1])
     return np.where(out == NONE, none, out).astype(float)

@@ -72,6 +72,7 @@ argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
 | `(define (name x) body)` | a program over the input stream `x` |
 | `(let* ((a e) (b e)) body)` | names streams, each able to use the ones before it |
 | `(each i e)` | a stream: `e` at every position `i` |
+| `(each (v values) e)` | a list: `e` for every value `v`, read as `(s v)` |
 | `(s e)` | stream `s` at position `e`; a gather when `e` isn't `i` |
 | `(count j p)` | how many `j` satisfy `p` |
 | `(sum j e)`, `(prod j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
@@ -84,6 +85,7 @@ argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
 | `sq sqrt exp log` | square, square root, exponential, natural log |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `(below a b)`, `(above a b)` | a soft `<` and `>`: `below` is 1/(1 + exp(a − b)), and `(above a b)` is `(below b a)` |
+| `(? L1 H0)` | a hole: units the decompiler couldn't read. A program with one can't run |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
 The first thing in a reduction or a selection is its binder, which says what the variable
@@ -98,7 +100,7 @@ ranges over:
 
 So `(sum (j (<= j i)) (step j))` sums `step` over the positions up to `i`, and `(minimum (v values
 p) v)` is the smallest value satisfying `p`. In a selection the binder's condition is the one
-being selected on. A value binder needs a discrete input, and `each` binds positions only.
+being selected on. A value binder needs a discrete input. `each` takes a variable and no condition.
 
 Most reductions have a per-position partner that does the same to two values: `sum` and `+`,
 `prod` and `*`, `average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long

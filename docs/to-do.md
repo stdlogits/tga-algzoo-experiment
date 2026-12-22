@@ -5,26 +5,9 @@ item leaves this list when it lands, and what it does is then written up in [com
 [catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
 
 v0.1 was the first compiler and decompiler. With everything on this list they become v0.2. Some of it
-has landed: `repeat` over several streams ([shrdlu.md](shrdlu.md#forms)), and a decompiler that searches
-from the answers first and has to pass the swap test ([compiler.md](compiler.md#the-decompiler)).
-
-## First: the catalog and shrdlu
-
-- **The catalog in two parts.** [catalog.md](catalog.md) goes from a shrdlu form to the whole head that
-  computes it, which is the compiler's direction. The reader starts from a unit. So part 1 says what one
-  unit can say: a QK channel is something about the query times something about the key, an OV unit is
-  "if something is true of me, bring the average of one thing", and an MLP unit is how far something is
-  past a threshold, times a value. Part 2 says how units add up to a form. `=` is several channels with
-  the same code on both sides, whatever the code is, `<` is a one-hot code against a "less than" code,
-  and `&` is two scores added. Then a new code, such as values on a circle, works for every form that
-  matches things.
-- **`each` over values.** `(each (v values) e)` is a list with one entry per value, as in
-  `(let* ((counts (each (v values) (count j (= (x j) v))))) ...)`. sort, mode and count_distinct hold
-  this between layers, and shrdlu can't name it. It doesn't make programs shorter, so the last
-  shortening step may fold it back in.
-- **`(? L1 H0)`**, a hole that names the head that couldn't be read. A program with a hole can't run.
-
-shrdlu gets no words for channels, gates or codes. Those are how, and it says what.
+has landed: `repeat` over several streams, lists over values and holes ([shrdlu.md](shrdlu.md#forms)),
+the catalog in two parts ([catalog.md](catalog.md)), and a decompiler that searches from the answers
+first and has to pass the swap test ([compiler.md](compiler.md#the-decompiler)).
 
 ## Decompiler: read the model one layer at a time
 

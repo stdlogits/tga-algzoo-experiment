@@ -64,6 +64,32 @@ def test_a_repeat_over_several_streams_compiles():
     assert len(x) == 5040 and right(lst, p, x, None).all()
 
 
+COUNTS = "(define (f x) (let* ((counts (each (v values) (count j (= (x j) v))))) {}))"
+
+
+@pytest.mark.parametrize("name, body, classes", [
+    ("hist", "(each i (counts (x i)))", 7),
+    ("mode", "(first (v values (= (counts v) (maximum (u values) (counts u)))) v none)", 4),
+    ("count_distinct", "(count (v values) (> (counts v) 0))", 5)])
+def test_a_list_over_values_runs_and_compiles(name, body, classes):
+    p, x = shrdlu.parse(COUNTS.format(body)), inputs(6, 4)
+    assert (shrdlu.run(p, x, 4) == shrdlu.run(program(name), x, 4)).all()
+    lst = compile_program(p, 6, 4, classes)
+    assert right(lst, p, x).all()
+    assert sum(units(lst).values()) == sum(units(compile_program(program(name), 6, 4, classes)).values())
+    with pytest.raises(ValueError):
+        shrdlu.run(shrdlu.parse(COUNTS.format("counts")), x, 4)
+
+
+def test_a_hole_is_named_and_cannot_run():
+    p = shrdlu.parse("(define (f x) (each i (+ (x i) (? L1 H0))))")
+    assert shrdlu.holes(p) == ["(? L1 H0)"] and shrdlu.holes(program("hist")) == []
+    with pytest.raises(ValueError, match="hole"):
+        shrdlu.run(p, [[1, 2]], 3)
+    with pytest.raises(CannotCompile, match="hole"):
+        compile_program(p, 2, 3, 3)
+
+
 def test_a_program_prints_as_it_reads():
     p = program("sort")
     q = shrdlu.parse(f"(define (sort x) {shrdlu.show(p.body)})")
