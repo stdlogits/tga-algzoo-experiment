@@ -78,12 +78,13 @@ at `i`.
 | `(average (to i j) e)` | the mean of `e` over `j`, each weighted by how much `i` looks at it |
 | `(for v e)` | the sum of `e` over every value `v` (or every cut `t`), one term for each |
 | `=` `<` `>` | 1 if it holds and 0 if not, for something at one place against a number or a `for`'s letter |
-| `(> a t w)`, `(< a t w)` | a soft cut: it goes from 0 to 1 over a stretch about `w` wide |
+| `(past a t)` | how far a real number `a` is past `t`, from -1 to 1 (see [below](#real-numbers)) |
+| `(> a t k)`, `(< a t k)` | a gate on a real number: a sigmoid of `k` times how far it is past `t`, or short of it |
 | `+` `-` `*` | arithmetic; `*` only by a number |
 | `(? a b ...)` | a [hole](#holes): something made from `a`, `b`, ... that couldn't be read |
 
-**What gets in.** A piece is in the core only if a unit, or the softmax, does it directly. That keeps the core at
-ten words and symbols besides the hole, and makes each line something the compiler can lay down as it stands.
+**What gets in.** A piece is in the core only if a unit, the softmax or the norm does it directly. That keeps the
+core at eleven words and symbols besides the hole, and makes each line something the compiler can lay down as it stands.
 
 **Each side is about one place.** A unit's gate sees only its own token, and what it brings is only about the
 tokens looked at. Comparing two tokens therefore takes a `for`, with the shared variable once on each side.
@@ -92,12 +93,51 @@ tokens looked at. Comparing two tokens therefore takes a `for`, with the shared 
 marks such as `(= (x j) v)`, which an embedding gives for nothing. Asking whether a computed number is below
 zero takes a gate, and so a line of its own.
 
-**Sharp unless it says how soft.** On whole-number tokens a gate is as good as on or off. On real numbers it
-isn't, and the width is part of what a line claims. The [census](#what-the-census-shows) has the comparison.
-
 **A line stands for units that share a gate.** What a unit brings is linear, so units of one head whose gates open
 together can be rotated into each other without changing anything. The line is for the group, and says what the group
 brings between them.
+
+### Kinds
+
+Nothing in a program declares a type. Every name holds numbers, and the text already says two things about them: what
+they are indexed by (places, values, rounds), and what they can be.
+
+| kind | where it comes from | comparing it |
+|---|---|---|
+| mark | a comparison | it is 0 or 1 |
+| whole | a whole-number token, a place, a sum of these, `n` times a step | the line goes midway between two whole numbers |
+| step | the average over every token of marks or whole numbers, so a whole number over `n` | midway between two steps |
+| real | a real-number token, and most sums with one | there is no gap for a line, so `=` means nothing and `<` is only as sharp as its gate is strong |
+
+The average by a look has the kind of what it looks at, provided the look settles on one token or on several that
+agree. The text can't show that it does, so that is something to check by running.
+
+Kinds are what tell the compiler where a line goes and how strong its gate must be, with nothing left to choose.
+`(< (up i) 0)` in `dyck` asks about a number that is often exactly 0, so its line belongs half a step lower. For
+`hist`, `dyck` and `longest-cycle`, the kinds worked out from the text match the numbers the programs make.
+
+### Real numbers
+
+A real-number token enters the residual as `x` times one direction, plus its place, and the norm divides that by its
+length. So units don't hear `x`. They hear a point on a half circle, at the angle whose tangent is `x` over a scale
+that the model has one of (about 0.6 at d 32). `(past a t)` is the sine of the angle from `t` to `a`. It is steep near
+zero, where most tokens are, and flat far out.
+
+Every side is a linear read of that point, so it is `past` some cut, times a strength:
+
+- **A value side** brings `past` as it is.
+- **A gate** takes a sigmoid of it, which is `(> a t k)`.
+- **A query or key side** keeps the part above zero.
+
+A cut therefore has a place and a strength, both of them the unit's own weights, and no width to fit. It is soft
+because the point can only be so far past anything.
+
+**What a value side brings is the point itself.** `past` any cut is a mix of the same two numbers, the point's sine
+and its cosine, so two averages say how far the tokens looked at are past every cut there is. For real numbers this
+does the job that marks do for whole ones.
+
+A computed name goes through the norm too, and is on an arc of its own. Its scale is how large it is beside the rest
+of the residual, which a program sets by what it multiplies the name by.
 
 ## Macros
 
@@ -115,7 +155,7 @@ it back. **What gets in** is any word that makes programs easier to read, once i
 | `(any j p)` | a name for `p`, a look for it, and the average of it there |
 | `(f (p i))` | a look at the place `(p i)` names, and `f` brought from there |
 | `=`, `<` between two tokens | a `for`, with the variable once on each side |
-| `(near a b w)` | `(for t (+ (when (> a t w) (> b t w)) (when (< a t w) (< b t w))))`: how many cuts have both on one side |
+| `(near a b)` | in a look, `(for t (when (past a t) (past b t)))`, over cuts spaced evenly in both directions |
 | `(answer e)` | a score for each class `c`, `(- (* 2 c e) (* c c))`, highest at the class nearest `e` |
 | `(repeat r k ...)` | its lines, written out k times |
 
@@ -169,14 +209,25 @@ These are the layer 0 units needed for 99% of the answers in the d 32 census (51
 Sides can also be tested all at once. Every layer 0 side that is about one thing is swapped for a plain shape, the
 rest of the model stays, and we count the answers that don't change:
 
-| each side becomes | whole-number tokens (114 models) | real-number tokens (39) |
-|---|---|---|
-| on or off | 100% | 82% |
-| a stretch with soft ends | | 98.6% |
-| the same shapes, given to the wrong units | 55% | 47% |
+| each side becomes | numbers fitted | whole-number tokens (114 models) | real-number tokens (39) |
+|---|---|---|---|
+| on or off | two levels | 100% | 82% |
+| `past`, at the strength and place in the unit's weights | none | | 98.7% |
+| the same shapes, given to the wrong units | | 55% | 45% |
 
-These are medians. On or off keeps 95% of the answers in 104 of the 114 models, and soft ends do in 31 of the 39,
-with `inversions` the worst at 60%. The levels, cuts and widths were fitted to each side's own curve.
+These are medians. On or off keeps 95% of the answers in 104 of the 114 models, and `past` does in 32 of the 39. It
+uses one arc for all places, which isn't enough for `inversions` (39%); with an arc for each place it is exact by
+algebra.
+
+- **The norm matters where values are read.** Dividing by one size for all tokens, at one kind of side in one layer,
+  changes few answers for queries, keys and gates: at least 36 of the 39 real-number models keep 95%. For first-layer
+  value sides only 11 do, and for whole-number models 106 of 114 do.
+- **A value side needs the whole point.** In `rank`, value sides that hear only `x` keep 45% of the answers, the sine
+  alone 75%, and the sine and cosine 100%.
+- **A look's cuts can collapse into one line.** In five of the nine `rank`, `argsort` and `greater_before` models,
+  both first-layer looks can be swapped for `(* k (near (x i) (x j)))`, with one fitted number `k` a head, and 97 to
+  99.7% of the answers stay. A look taken from another input keeps 37 to 66%. In the other four it keeps 54 to 80%. In the
+  one of those that was looked at, `rank` seed 1, the heads split the number line, each sharp at its own end.
 
 ## Programs
 
@@ -235,8 +286,9 @@ many cuts: it is right for 71% of tokens with 8, 96% with 64 and 99.3% with 512.
 with at most 32 OV units a layer. They compare each token with the few nearest to it, twice, and all three seeds go
 about it the same way:
 
-1. **Look at the tokens near me** (L0, one sharp head, or in seed 1 one for low ranks and one for high). Its channels are cuts, with the query and the key on the same
-   side: `near`. What comes back moves a token's rough rank away from its neighbours'.
+1. **Look at the tokens near me** (L0, one sharp head, or in seed 1 one for low ranks and one for high). Its channels
+   are cuts, with the query and the key on the same side: `near`. What comes back moves a token's rough rank away
+   from its neighbours'.
 2. **Which side of my neighbour am I on?** (L0 MLP). Some units flip just as a token passes its neighbour, and don't
    when that neighbour is moved away.
 3. **Look at the tokens near me again** (L1, one sharp head), now finely enough that a token mostly looks at the other
@@ -251,29 +303,31 @@ stay right 99% of the time in two seeds and 97% in the third, against 37 to 62% 
 The idea works as a program too:
 
 ```scheme
-(define (rank x)                                                     ; 8 cuts t in each for
-  (add (y 0 i)    (* 0.625 (for t (> (x i) t 2.1))))                 ; a rough rank, 0 to 5
-  (add (to 0 i j) (* 5.2 (near (y 0 i) (y 0 j) 0.95)))               ; look at the tokens near me
-  (add (y 1 i)    (+ (y 0 i) (* 5.1 (- (y 0 i) (average (to 0 i j) (y 0 j))))))     ; step away from them
-  (add (to 1 i j) (* 1.17 (near (y 1 i) (y 1 j) 0.13)))              ; again, more finely
-  (add (y 2 i)    (+ (y 1 i) (* 3.7 (- (y 1 i) (average (to 1 i j) (y 1 j))))))
-  (answer (+ 0.15 (* 0.94 (y 2 i)))))
+(define (rank x)                                                  ; 8 cuts, each way
+  (add (near-x i j) (* 1.7 (near (* 0.4 (x i)) (* 0.4 (x j)))))     ; look at the tokens near me
+  (add (y i)        (* 5.5 (- (past (* 0.4 (x i)) 0)                ; how far am I past them?
+                              (average (near-x i j) (past (* 0.4 (x j)) 0)))))
+  (add (near-y i j) (* 4.7 (near (y i) (y j))))                     ; again, by that
+  (add (z i)        (- (* 10.1 (past (y i) 0))
+                       (* 7.5 (average (near-y i j) (past (y j) 0)))))
+  (answer (+ 2.5 (z i))))
 ```
 
-It is right for 94.5% of tokens with 8 cuts, and for 59% if the same cuts are made sharp. It isn't a reading of the
-models. Its nine constants were fitted to the task, and it carries one rough rank from round to round where the models
-carry the MLP's answers about neighbours: raising the rank that can be read off a token's residual by a whole step
-changes its answer only 10 to 20% of the time.
+It is right for 94.5% of tokens, and a third round takes it to 97%. Its constants say how much of each thing is added,
+and were fitted to the task. So it isn't a reading of the models, and it differs from them in what it carries from one
+round to the next: one rough rank, where the models carry the MLP's answers about neighbours. Raising the rank that
+can be read off a token's residual by a whole step changes its answer only 10 to 20% of the time.
 
 ## Open
 
 - **The rest of `rank`.** Its second-layer MLP and what its second look brings are a hole. The first round looks the
   same in `argsort` and `greater_before`, and what follows it doesn't.
-- **What a value side asks.** The norm bends a value side into a soft cut on the token's own number, so what a line
-  brings isn't always linear, and the core can't say so yet.
-- **Where a width comes from.** A soft cut has a place, a width and two levels, which is enough freedom to fit a
-  shape that wasn't understood. Widths that follow from something, such as the distance between cuts, would be better
-  than fitted ones.
+- **What cuts follow from.** `past` leaves nothing to fit, but a program that lists a place and a strength for every
+  cut is still a list. `near` says it in one number for about half of the looks tried. What to say when the heads
+  split the line, and what the gates' cuts follow from, isn't known. Giving all cuts of a kind one strength keeps 91%
+  of the answers, and rounding their places to 16 around the circle 95%.
+- **Whether cuts are soft for lack of room.** On the six hardest real-number tasks, on-or-off sides keep 30% of the
+  answers at d 8 and 48% at d 32, though the gates are no stronger. Wider models would tell.
 - **Naming a mixed group.** When a group brings several things, the units don't say which directions to name. In
   `mode` the gates at the last place mostly open together, and what they bring adds up to the whole histogram, so
   `(average j (= (x j) v))` for every `v` says it. Whether there is always such a plain choice isn't known.

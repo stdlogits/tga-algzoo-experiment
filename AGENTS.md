@@ -16,8 +16,9 @@ The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu 
 shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The
 toy models here (ARC's AlgZoo tasks and a census of small algorithmic ones) are for working the two out. The
 aim is a decompiler that reads a model of about 300M parameters, so a technique counts for more the less it
-depends on toy scale. The repository is public, so a push publishes. It is a sister to `pretrain-experiment`,
-whose architecture and optimizer it reuses at tiny scale.
+depends on toy scale. Failing the other way is fine: a technique that works on large models may fail on very
+small or constrained ones. The repository is public, so a push publishes. It is a sister to
+`pretrain-experiment`, whose architecture and optimizer it reuses at tiny scale.
 
 ## Decompiling mechanistically
 
