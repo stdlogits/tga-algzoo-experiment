@@ -259,14 +259,16 @@ algebra.
   value sides only 11 do, and for whole-number models 106 of 114 do.
 - **A value side needs the whole point.** In `rank`, value sides that hear only `x` keep 45% of the answers, the sine
   alone 75%, and the sine and cosine 100%.
-- **Cuts aren't soft for lack of room.** On six real-number tasks at d 8, 32 and 128, the typical gate has a strength
-  of 5.3, 5.2 and 5.1, though training leaves it free to grow. What changes is how much one cut matters. Sides made on
-  or off keep 30%, 48% and 61% of the answers, as the gates that ask about the token go from 8 to 30 to 126. Only
-  `inversions` doesn't gain (26%, 28%, 20%).
-- **A look's cuts can collapse into one line.** In five of the nine `rank`, `argsort` and `greater_before` models,
-  both first-layer looks can be swapped for `(* k (near (x i) (x j)))`, with one fitted number `k` a head, and 97 to
-  99.7% of the answers stay. A look taken from another input keeps 37 to 66%. In the other four it keeps 54 to 80%. In the
-  one of those that was looked at, `rank` seed 1, the heads split the number line, each sharp at its own end.
+- **Cuts aren't soft for lack of room.** On six real-number tasks at d 8, 32, 128 and 512, the typical gate has a
+  strength of 5.3, 5.2, 5.1 and 5.2, though training leaves it free to grow. What changes is how much one cut matters.
+  Sides made on or off keep 30%, 48%, 61% and 68% of the answers, as the gates that ask about the token go from 8 to
+  512. `inversions` goes the other way (26%, 28%, 20%, 15%). There is one seed at d 512, two at d 128 and three below.
+- **A look's cuts can collapse into one line, in smaller models.** At d 32, in five of the nine `rank`, `argsort` and
+  `greater_before` models, both first-layer looks can be swapped for `(* k (near (x i) (x j)))`, with one fitted
+  number `k` a head, and 97 to 99.7% of the answers stay. A look taken from another input keeps 37 to 66%. In the
+  other four it keeps 54 to 80%. In the one of those that was looked at, `rank` seed 1, the heads split the number
+  line, each sharp at its own end. Wider models collapse less: two of four at d 128 keep 99%, and the three at d 512
+  keep only 50 to 60%.
 
 ## Programs
 
@@ -362,9 +364,9 @@ can be read off a token's residual by a whole step changes its answer only 10 to
 - **The rest of `rank`.** Its second-layer MLP and what its second look brings are a hole. The first round looks the
   same in `argsort` and `greater_before`, and what follows it doesn't.
 - **What cuts follow from.** `past` leaves nothing to fit, but a program that lists a place and a strength for every
-  cut is still a list. `near` says it in one number for about half of the looks tried. What to say when the heads
-  split the line, and what the gates' cuts follow from, isn't known. Giving all cuts of a kind one strength keeps 91%
-  of the answers, and rounding their places to 16 around the circle 95%.
+  cut is still a list. `near` says it in one number for about half of the looks tried at d 32, and for none of the
+  three at d 512. What to say when the heads split the line, and what the gates' cuts follow from, isn't known. Giving
+  all cuts of a kind one strength keeps 91% of the answers, and rounding their places to 16 around the circle 95%.
 - **Naming a mixed group.** When a group brings several things, the units don't say which directions to name. In
   `mode` the gates at the last place mostly open together, and what they bring adds up to the whole histogram, so
   `(average j (= (x j) v))` for every `v` says it. Whether there is always such a plain choice isn't known.
