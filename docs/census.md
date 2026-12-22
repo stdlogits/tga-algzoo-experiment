@@ -394,7 +394,7 @@ attends by the key's depth (fit 0.54 to 0.77); our reading, not checked, is that
 depth it finds tells whether the prefix ever closed more than it opened. prefix_count's attends by the key's running count of ones (fit 0.65
 to 0.87). since_zero, prev_same and nearest_smaller read as less named under the mask, not more.
 
-## Two later checks
+## Later checks
 
 **What comparison heads score.** For the ten entries on continuous tokens that compare them (rank,
 argsort, 2nd_argmax, argmedian, median, inversions, and nearest_smaller and greater_before with and
@@ -430,6 +430,44 @@ or isn't unique.
 
 So a head averages over whichever keys match best. When values have an order, the best miss is the
 closest; when they are one-hots, every miss is as good as any other.
+
+**Nothing to reduce.** We trained models on six items, each with a value from 0 to 7, to reduce the
+values that meet a condition (a mark on the item, or a group named by a query token), always with at
+least one that does. Then we gave them inputs where none does. One and two layers, three seeds each:
+
+| reduction | answer when nothing matches |
+|---|---|
+| `maximum`, picking from the 8 values | 0 on every input, in all 12 models |
+| `minimum`, the same | 7 on every input, in all 12 models |
+| `maximum` as a number | 0.00 to 0.47 on average, in 12 models |
+| `minimum` as a number | 7.00 in 8 of 12 models, 5.66 to 6.90 in the rest |
+| `sum` | within 0.04 of 0 on average, in 12 models |
+| `average` | no agreement: 0.36 to 3.84 on average, by seed |
+
+Neither 0 nor 7 needs to be among the items. With real numbers there is no lowest value to give. Asked
+for the largest value below its own, the smallest token answers near its own value (rmse 0.29 to
+0.54), differently in each of six models.
+
+**Which operations come easily.** We trained one-layer models with d 8 and 0, 2 or 6 MLP units on 62
+operations over six real-valued tokens, beside eight random smooth functions. The share of the
+answer's variance left unexplained with no MLP units, two seeds:
+
+| operation | left |
+|---|---|
+| `a − b`, clamp, a sigmoid | under 0.0001 |
+| random smooth functions of two tokens | 0.0001 to 0.0004 |
+| √\|a\|, `near`, a / rms | 0.0001 to 0.0002 |
+| z-score, √(a² + b²), √\|ab\| | 0.0007 to 0.0013 |
+| random smooth functions of a token and the average | 0.0002 to 0.0046 |
+| `a < b`, rms, standard deviation | 0.0025 to 0.0050 |
+| rank, median, the nearest other value | 0.02 to 0.04 |
+| `a % 1`, inversions | 0.08 to 0.11 |
+| the product of all six | 0.92 |
+
+Smoothness decides most of this, and a random smooth function is as easy as a named one, so ease alone
+doesn't pick out primitives. What it does show is a gap: the root mean square, standard deviation,
+z-score, √(a² + b²) and √\|ab\| are all easy, and shrdlu had no short way to write any of them without a
+square root.
 
 ## For shrdlu and the catalog
 

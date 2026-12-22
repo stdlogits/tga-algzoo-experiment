@@ -123,13 +123,16 @@ stay small: a position of 50 would drift the reads enough to break the listings'
 
 ### Per-position arithmetic
 
-`+ - * / % abs = != < > & | ! max min avg if cond` at one position: the MLP of the layer whose attention
+`+ - * / % abs = != < > & | ! max min avg sqrt if cond` at one position: the MLP of the layer whose attention
 produced the inputs.
 
 - Any function of a one-hot stream, `%` and `abs` included, is free: a read.
 - A sum, an `avg`, and a product or division by a constant are free: reads. A product of two streams
   is one unit, and a comparison one or two, as above.
-- Dividing by a stream has no cheap pattern: the MLP has to make 1/b, about a unit per value of b,
+- A square root is cheap to approximate, like any smooth function of one or two streams: a one-layer
+  model with no MLP units leaves 0.01% of the variance of √|x| unexplained. *Trained*, as a probe; no
+  exact listing.
+- Dividing by a stream has no cheap exact pattern: the MLP has to make 1/b, about a unit per value of b,
   then multiply. A total over a count is better said as `average`, which is what a head computes.
   *Proposed.*
 - `(abs s)` is one unit and a read, 2·silu(As)/A − s, which is |s| for whole numbers. *Proposed.*

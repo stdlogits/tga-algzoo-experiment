@@ -79,7 +79,7 @@ argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 | `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
 | `(repeat k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
-| `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
+| `+ - * / % abs = != < > <= >= & \| ! max min avg sqrt if cond` | per-position arithmetic and logic |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
@@ -101,8 +101,8 @@ Most reductions have a per-position partner that does the same to two values: `s
 `average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
 word reads other positions or values, and the short one or the symbol doesn't.
 
-Every symbol is per-position work, and so are the seven words `abs`, `near`, `max`, `min`, `avg`,
-`if` and `cond`. The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
+Every symbol is per-position work, and so are the eight words `abs`, `near`, `max`, `min`, `avg`,
+`sqrt`, `if` and `cond`. The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
 as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
 (Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
 
@@ -122,6 +122,11 @@ as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
   instead of as a table, and whether to print the soft form or its limit comes down to agreement.
+- **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `any` is false
+  and `all` is true. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
+  what trained models answer ([census.md](census.md#later-checks)). An `average` of nothing, and a
+  `maximum` or `minimum` of nothing over real numbers, has no agreed answer, so a program that can
+  meet one says what it wants with an `if`.
 - **The best match.** `the` and `find` do what trained heads do, since a softmax always spends all of
   its attention. If several `j` match, `the` is the mean of `e` over them, and `find` is any one of
   them. If none does, they take the closest: for `(= (rank j) 1)`, the ranks nearest 1. Values with
@@ -196,9 +201,10 @@ function may read as a puzzle.
 
 ## Open
 
-- **An empty binder:** what `maximum`, `minimum` and `average` give when no `j` satisfies the condition.
 - **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
   causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
   and global binders can't be causal.
 - **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead.
-- **`floor`, and square roots.** No task so far has needed them.
+- **`floor`.** No task so far has needed it.
+- **A soft `<`,** as `near` is a soft `=`. A gate computes one easily, but no comparison head in the
+  census scores its keys that way.
