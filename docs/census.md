@@ -417,16 +417,21 @@ These are our synthesis from both batches, for discussion.
   Without it the same tasks spend positional heads, and `last` is soft. The catalog keys its
   patterns on the listing's mask, and shrdlu's prefix forms and `last` cost little in a causal
   listing and more in a non-causal one.
-- **`last` over a pair condition is not one head**, with a third layer or the mask: it is a soft
-  match plus recency (prev_same), or kernels and positional heads (nearest_smaller). shrdlu's
-  `last` should cost more when its condition reads the query.
+- **`last` over a pair condition is not one head in trained models**, with a third layer or the
+  mask: it is a soft match plus recency (prev_same), or kernels and positional heads
+  (nearest_smaller). On discrete values TGA can do it in one head, though: [catalog.md](catalog.md)
+  has hand-built listings for both tasks on four values, exact on every input, with no gain
+  larger than a trained head's. Trained prev_same heads keep their gains at 3.3 or less, so it is
+  not capacity that keeps them soft (continuous nearest_smaller also needs bins). The catalog
+  prices this `last` at one head, and the decompiler should expect it soft.
 - **Heads attend by variables earlier layers compute.** Depth (dyck's lowest point, dyck2's
   partner), the running count, x²(i) as an address. shrdlu's binders should take any defined
   variable, at the cost of the layer that computes it plus one head, and a bounded stack needs
   no primitive: `depth` as a prefix sum and a match on it suffice.
 - **Comparisons are rarely heads.** Counting smaller tokens is a similarity kernel and an MLP,
   like rank; a comparison head is a sometime alternative. `(count j (< (x j) (x i)))` should cost
-  about what a rank does.
+  about what a rank does. The catalog's reading: a smooth kernel's logit table has rank about 2,
+  while an order's is a step, V channels on discrete values and bins on continuous ones.
 - **Equality matches are one head** (`x_j = x_i`, `x_(j-1) = x_i` after a previous-token head).
 - **Existence by value is a head per value** (count_distinct), a pattern for
   `(count-distinct)` or `(any j (= (x j) v))`.
@@ -446,15 +451,14 @@ while its write is simple.
 
 ## Next
 
-Batch 3, for what batch 2 left open:
+The census pauses here while the catalog ([catalog.md](catalog.md)) is drafted from batches 1 and
+2. A later batch will fill gaps the catalog finds, rather than survey further. Ideas held for it:
 
-- Composition: tasks that chain two forms (sort then gather, a histogram then an argmax, a count
-  then a comparison), to see whether the patterns compose as shrdlu's forms do. This is what the
-  catalog needs most.
+- Composition: tasks that chain two forms. The compiler composes patterns by construction, so
+  this mostly tests what training picks, which the decompiler can test more sharply on the
+  compositions already here (mode, sort, 2nd_argmax, dyck2, longest_cycle).
 - The addition chain's limits: hop k with a spare fourth layer, and hop5 at widths between 8 and
   32, to find the width a register of powers needs.
-- `last` under a pair condition with three causal layers (prev_same, nearest_smaller): does any
-  setting give it one head?
 - A windowed argmax under the mask and with wider windows.
 
 The reader should read OV writes as well as attention, and the variables earlier layers write.

@@ -90,6 +90,10 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   variables such as bracket depth, the innermost open bracket and x^k(i)), and
   each circuit unit's variables. Entries ending in `_c` are trained under the
   causal mask. About a sixth of the heads circuits use still read as mixed.
+  `docs/catalog.md` drafts the catalog from it: each shrdlu form, the etaoin
+  patterns that compute it, and their cost, counted as the rank of a head's
+  logit table (QK channels) and the logit range its gains buy. Its hand-built
+  listings (`docs/catalog/*.etaoin`) are exact on every input.
 - `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
   `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
   per cell, training, best-seed selection, circuits, the Hugging Face export
@@ -112,7 +116,7 @@ Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
 and circuit search, the residual reads, etaoin's round trips and interpreter, the
-census's tasks and reader, and
+census's tasks and reader, the catalog's listings, and
 train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

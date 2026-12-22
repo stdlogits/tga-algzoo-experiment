@@ -101,4 +101,5 @@ compare two values, as in Haskell.
 - Which per-position functions beyond arithmetic belong (`abs`, `floor`, `mod`), given what MLP
   units can make cheaply.
 - The catalog that pairs each shrdlu form with its etaoin pattern, which the compiler applies forward and
-  the decompiler backward.
+  the decompiler backward: drafted in [catalog.md](catalog.md), with proposals for shrdlu at its
+  end (reductions over values, `abs` and `mod`, `the` as the average over matches).

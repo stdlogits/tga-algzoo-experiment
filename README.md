@@ -177,6 +177,10 @@ tga-algzoo census page --batches 2 --out census.md
 tga-algzoo census table --batches 2
 ```
 
+[docs/catalog.md](docs/catalog.md) drafts the catalog the census feeds: each
+shrdlu form beside the etaoin patterns that compute it and what they cost, with
+hand-built listings in `docs/catalog/` that the tests run on every input.
+
 ## Layout
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, the census's sequence tasks,
@@ -220,4 +224,5 @@ tga-algzoo census table --batches 2
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
 circuit tracer and twins by a9lim and treetowntree (Standard Logits), with
-Claude.
+Claude. Gemini gave the catalog draft a second read and corrected its account
+of channel counts, kernels and scale.
