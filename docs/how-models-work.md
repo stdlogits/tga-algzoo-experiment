@@ -1,8 +1,8 @@
 # How the hard models work
 
-By a9lim. The decompiler finds a right program for these models, but the [swap
-test](compiler.md#the-swap-test) says the heads don't look where the program does. Here is what they do
-instead. Each reading is tested on the model: we build it in, and count the answers that stay.
+The decompiler finds a right program for these models, but the [swap test](compiler.md#the-swap-test)
+says the heads don't look where the program does. Here is what they do instead. Each reading is tested
+on the model: we build it in, and count the answers that stay.
 
 | | what the model does | answers kept with that built in |
 |---|---|---|

@@ -1,8 +1,8 @@
 # To do
 
-By a9lim. What we've decided to build next. Questions we haven't settled yet are in
-[to-check.md](to-check.md). An item leaves this list when it lands, and what it does is then written up
-in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
+What we've decided to build next. Questions we haven't settled yet are in [to-check.md](to-check.md). An
+item leaves this list when it lands, and what it does is then written up in [compiler.md](compiler.md),
+[catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
 
 v0.1 was the first compiler and decompiler. With everything on this list they become v0.2. Its core has
 landed: `repeat` over several streams ([shrdlu.md](shrdlu.md#forms)), and a decompiler that searches
@@ -33,9 +33,8 @@ from the answers first and has to pass the swap test ([compiler.md](compiler.md#
   be worked out from that set. This is how grown prev_same and position_of models do it.
 - **Fourier codes**, for modadd. The program stays `(% (+ a b) 17)`; the decompiler has to recognize the
   pattern.
-- **A tolerance for ties**, on continuous inputs. We had settled on 1e-3 between the two values to start
-  with. The proposal now is to ask the model: a disagreement is forgiven when it thought the program's
-  answer at least 1/20 as likely as its own
+- **A tolerance for ties**, on continuous inputs. A disagreement is forgiven when the model thought the
+  program's answer at least 1/20 as likely as its own
   ([how-models-work.md](how-models-work.md#when-is-a-mistake-a-tie)). The share forgiven is printed next
   to the program.
 

@@ -1,8 +1,7 @@
 # The catalog: shrdlu forms and the etaoin patterns that compute them (draft)
 
-By a9lim, with a second read by Gemini that corrected the first draft's account of
-channel counts, kernels and scale. A first draft, from census batches 1 and 2
-([census.md](census.md)). Four hand-built listings check the entries for `last` and for
+A first draft, from census batches 1 and 2 ([census.md](census.md)). A second read by Gemini corrected its
+account of channel counts, kernels and scale. Four hand-built listings check the entries for `last` and for
 reductions over values ([catalog/](catalog/), run by `tests/test_catalog.py`). The compiler and
 decompiler built from it are in [compiler.md](compiler.md), and entries marked *compiled* are
 where the compiler found something cheaper.

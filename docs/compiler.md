@@ -1,10 +1,9 @@
 # The compiler and the decompiler
 
-By a9lim. They are in `tga_algzoo/compile.py` and `tga_algzoo/decompile.py`. The
-compiler turns a [shrdlu](shrdlu.md) program into the [etaoin](etaoin.md) listing with the fewest
-units it can find. The decompiler turns a listing, compiled or trained, into the shortest shrdlu
-program it can find that explains it. The patterns both work from are in the
-[catalog](catalog.md).
+They are in `tga_algzoo/compile.py` and `tga_algzoo/decompile.py`. The compiler turns a
+[shrdlu](shrdlu.md) program into the [etaoin](etaoin.md) listing with the fewest units it can find. The
+decompiler turns a listing, compiled or trained, into the shortest shrdlu program it can find that
+explains it. The patterns both work from are in the [catalog](catalog.md).
 
 ```bash
 tga-algzoo compile programs/reverse.shrdlu --seq-len 6 --vocab 6 --classes 6 --out reverse.etaoin

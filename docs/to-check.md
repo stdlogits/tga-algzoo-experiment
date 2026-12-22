@@ -1,8 +1,8 @@
 # To check
 
-By a9lim. Questions to test before deciding what to build. What we've decided to build is in
-[to-do.md](to-do.md). When a question is answered it leaves this list, and the answer goes in
-[compiler.md](compiler.md), [catalog.md](catalog.md) or [how-models-work.md](how-models-work.md).
+Questions to test before deciding what to build. What we've decided to build is in [to-do.md](to-do.md).
+When a question is answered it leaves this list, and the answer goes in [compiler.md](compiler.md),
+[catalog.md](catalog.md) or [how-models-work.md](how-models-work.md).
 
 - **What sort, mode and count_distinct hold between layers.** It isn't the variable their programs give
   ([how-models-work.md](how-models-work.md#what-a-token-holds-between-layers)). The same goes for

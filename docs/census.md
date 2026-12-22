@@ -1,8 +1,8 @@
 # The census: what trained TGA models compute
 
-By a9lim. A field guide to the computations small TGA models learn, gathered to
-design shrdlu ([shrdlu.md](shrdlu.md)) and the catalog that pairs each shrdlu form with the etaoin
-patterns ([etaoin.md](etaoin.md)) that implement it.
+A field guide to the computations small TGA models learn, gathered to design shrdlu
+([shrdlu.md](shrdlu.md)) and the catalog that pairs each shrdlu form with the etaoin patterns
+([etaoin.md](etaoin.md)) that implement it.
 
 ## Why
 

@@ -1,8 +1,8 @@
 # Linked lists
 
-By a9lim. Do small TGA models learn linked lists? On tasks that suit them, yes: singly linked, doubly
-linked and circular, and lists the model has to link up itself. This is a first look, on small models
-with 6 or 8 tokens.
+Do small TGA models learn linked lists? On tasks that suit them, yes: singly linked, doubly linked and
+circular, and lists the model has to link up itself. This is a first look, on small models with 6 or 8
+tokens.
 
 A token is a cell. Its place is its address, its state holds the value and the links, and following a
 link is one hard head whose query is the link and whose keys are places. So `(x (x i))` is two `cdr`s,
