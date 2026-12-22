@@ -533,7 +533,7 @@ class Run:
     #   and k [B, T, H, D] (a QK channel's term is q_c k_c); the OV and MLP units' activations "ov" [B, Tq, H·D]
     #   and "mlp" [B, Tq, M]; and the attention's and MLP's total writes "attn write", "mlp write" [B, Tq, d]
     resid: dict[str, torch.Tensor] = field(default_factory=dict)  # the residual each site reads [B, T, d]
-    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block, attend, hold), for `base`
+    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block), for `base`
 
 
 def _same(a, b) -> bool:
@@ -543,9 +543,9 @@ def _same(a, b) -> bool:
     return isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys() and all(a[k] is b[k] for k in a)
 
 
-def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, attend: dict, hold: dict, base: Run) -> int:
-    """The first site whose ablations, patches, blocks, attention or held residual differ from base's run."""
-    blst, bx, bdtype, bablate, bpatch, bblock, battend, bhold = base.setup
+def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, base: Run) -> int:
+    """The first site whose ablations, patches or blocks differ from base's run."""
+    blst, bx, bdtype, bablate, bpatch, bblock = base.setup
     if blst is not lst or bx is not x or bdtype != dtype:
         raise ValueError("base must be a run of the same listing on the same inputs")
     order = _site_order(lst.n_layers, lst.mlp_dim)
@@ -557,12 +557,6 @@ def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, blo
     for l in block.keys() | bblock.keys():
         if not _same(block.get(l), bblock.get(l)):
             first = min(first, order[f"L{l} attn"])
-    for l, h in attend.keys() | battend.keys():
-        if not _same(attend.get((l, h)), battend.get((l, h))):
-            first = min(first, order[f"L{l} attn"])
-    for site in hold.keys() | bhold.keys():
-        if hold.get(site) is not bhold.get(site):
-            first = min(first, order[site])
     return first
 
 
@@ -580,8 +574,7 @@ def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
 
 @torch.no_grad()
 def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
-              block: dict | None = None, attend: dict | None = None, hold: dict | None = None,
-              base: Run | None = None, dtype: torch.dtype = torch.float64) -> Run:
+              block: dict | None = None, base: Run | None = None, dtype: torch.dtype = torch.float64) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
     units: a QK channel's score term q_c k_c / √D [B, Tq, T] (query, key); an OV or MLP unit's
@@ -595,22 +588,17 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
     replaced (a write broadcasts against [B, T, d]). Sides are q, k (QK), gate, v (OV), gate, up
     (MLP), and ("output", "read").
     block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest).
-    attend: {(layer, head): attention [B, T, T]}, used in place of the head's own.
-    hold: {site: f}, for a site of `resid`: the residual there is replaced by f(residual), for that
-    site and all after it. `resid` keeps what it was before. Not with `patch`.
     base: a run of the same listing on the same x (the same objects). Every site before the first
-    whose ablations, patches, blocks, attention or holds differ from base's is taken from it, not
-    recomputed; the run is the same."""
-    ablate, patch, block, attend, hold = ablate or {}, patch or {}, block or {}, attend or {}, hold or {}
-    if patch and hold:
-        raise ValueError("a held residual has no writers to patch")
+    whose ablations, patches or blocks differ from base's is taken from it, not recomputed; the run
+    is the same."""
+    ablate, patch, block = ablate or {}, patch or {}, block or {}
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype)
     B, T = x.shape
     H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
     HD, last = H * D, lst.readout == "last"
     order = _site_order(L, M)
-    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, attend, hold, base)
-    run = Run(setup=(lst, x, dtype, ablate, patch, block, attend, hold))
+    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, base)
+    run = Run(setup=(lst, x, dtype, ablate, patch, block))
     inp = "token" if lst.vocab is not None else "x"
     if start:
         run.writes.take(base.writes, [inp, "pos"])
@@ -660,7 +648,6 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
         else:
             run.resid[f"L{l} attn"] = r
-            r = hold[f"L{l} attn"](r) if f"L{l} attn" in hold else r
             nr = norm(r)
             stack = lambda *ws: T_(np.stack(ws).reshape(len(ws) * HD, d))
             q_pre, g_pre = reads(r, nr, stack(lst.qk[l, :, :, 0], lst.ov[l, :, :, 0]),
@@ -683,9 +670,6 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             if l in block:
                 scores = scores.masked_fill(block[l][at], float("-inf"))
             A = scores.softmax(-1)
-            for h in range(H):
-                if (l, h) in attend:
-                    A[:, h] = attend[l, h][:, at]
             o = torch.einsum("bhij,bjhc->bihc", A, v.reshape(B, T, H, D)).reshape(B, Tq, HD)
             act = torch.sigmoid(g_pre) * o
             for u, name in enumerate(ov_names):
@@ -707,7 +691,6 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
         else:
             run.resid[f"L{l} mlp"] = r
-            r = hold[f"L{l} mlp"](r) if f"L{l} mlp" in hold else r
             W = T_(lst.mlp[l, :, :2].transpose(1, 0, 2).reshape(2 * M, d))
             gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M, -1)
             act = F.silu(gate) * up
@@ -722,7 +705,6 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             run.layers[l].update({"mlp": act, "mlp write": write})
             r = r + write
     run.resid["output"] = r
-    r = hold["output"](r) if "output" in hold else r
     swap = patch.get(("output", "read"))
     if swap:
         at = slice(-1, None) if last else every

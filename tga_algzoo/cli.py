@@ -102,16 +102,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
-    p_cen = sub.add_parser("census", help="Train and read the census: small models on tasks chosen to inform shrdlu "
-                                           "(docs/census.md).")
-    p_cen.add_argument("action", choices=["train", "read", "page", "table"])
+    p_cen = sub.add_parser("census", help="Train the census: small models on tasks chosen to cover what shrdlu can say.")
+    p_cen.add_argument("action", choices=["train"])
     p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
-    p_cen.add_argument("--mps", type=int, default=6, help="MPS training workers (train).")
-    p_cen.add_argument("--cpu", type=int, default=10, help="CPU training workers (train).")
-    p_cen.add_argument("--workers", type=int, default=14, help="Reading workers (read).")
+    p_cen.add_argument("--mps", type=int, default=6, help="MPS training workers.")
+    p_cen.add_argument("--cpu", type=int, default=10, help="CPU training workers.")
     p_cen.add_argument("--runs-dir", type=str, default="runs")
-    p_cen.add_argument("--out", type=str, default=None, help="Markdown path for the page or table.")
-    p_cen.add_argument("--redo", action="store_true", help="Read runs again, keeping their circuits (read).")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an etaoin listing (with --task).")
@@ -133,21 +129,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("listing", type=str)
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
-
-    p_com = sub.add_parser("compile", help="Compile a shrdlu program to the etaoin listing with the fewest units "
-                                           "(docs/compiler.md).")
-    p_com.add_argument("program", type=str)
-    p_com.add_argument("--seq-len", type=int, required=True)
-    p_com.add_argument("--vocab", type=int, required=True, help="How many token values there are.")
-    p_com.add_argument("--classes", type=int, required=True, help="How many answers there are.")
-    p_com.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
-    p_com.add_argument("--causal", action="store_true")
-    p_com.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
-
-    p_dec = sub.add_parser("decompile", help="Read a TGA model's program out of its weights (docs/compiler.md).")
-    p_dec.add_argument("model", type=str, help="A checkpoint, or an etaoin listing.")
-    p_dec.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
-    p_dec.add_argument("--name", type=str, default="f")
 
     return parser
 
@@ -291,50 +272,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"assembled {args.listing} ({model.cfg.task}) into {args.out}")
         return
 
-    if args.command == "compile":
-        from .asm import format_listing
-        from .compile import compile_program, units
-        from .shrdlu import load
-
-        lst = compile_program(load(args.program), args.seq_len, args.vocab, args.classes, args.none, causal=args.causal)
-        if args.out:
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(format_listing(lst))
-            u = units(lst)
-            print(f"{args.program}: {sum(u.values())} units ({u['qk']} QK, {u['ov']} OV, {u['mlp']} MLP) in {args.out}")
-        else:
-            print(format_listing(lst), end="")
-        return
-
-    if args.command == "decompile":
-        from .asm import disassemble, parse
-        from .decompile import decompile
-
-        if args.model.endswith(".etaoin"):
-            lst = parse(Path(args.model).read_text())
-        else:
-            model, cfg, _ = load_checkpoint(args.model, device="cpu")
-            lst = disassemble(model, np.eye(cfg.d_model))              # heads and units read the same in any frame
-        none = lst.n if args.none is None else args.none
-        if lst.vocab is None:
-            raise SystemExit("decompile reads models of discrete inputs only, so far")
-        found = decompile(lst, none=none, name=args.name)
-        print(found.report(), end="")
-        return
-
     if args.command == "census":
         from . import census
 
-        if args.action == "train":
-            census.train_batches(args.batches, mps=args.mps, cpu=args.cpu, runs_dir=args.runs_dir)
-        elif args.action == "read":
-            census.read_batches(args.batches, workers=args.workers, runs_dir=args.runs_dir, redo=args.redo)
-        else:
-            text = census.page(args.batches) if args.action == "page" else census.table(args.batches)
-            if args.out:
-                Path(args.out).write_text(text + "\n")
-            else:
-                print(text)
+        census.train_batches(args.batches, mps=args.mps, cpu=args.cpu, runs_dir=args.runs_dir)
         return
 
     if args.command == "zoo":

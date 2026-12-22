@@ -127,22 +127,14 @@ subspace of the same size.
 Disassemble a TGA model into etaoin, an assembly language that writes the model one unit per
 line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
 checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
-the units that write and read it:
+the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) describes shrdlu, a small Scheme
+for what every position computes, with 32 programs in `programs/`; nothing connects the two languages
+yet. `etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
+program, took its name from them:
 
 ```bash
 tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.etaoin
 tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
-```
-
-Read a model as a short program in shrdlu, a small Scheme for what every position computes
-([docs/shrdlu.md](docs/shrdlu.md)), or compile a program to the etaoin listing with the fewest
-units ([docs/compiler.md](docs/compiler.md)). `etaoin shrdlu` is the first two columns of a
-Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
-
-```bash
-tga-algzoo train --task mode --seq-len 6 --input-range 4 --run mode6
-tga-algzoo decompile runs/mode6/checkpoint.pt --name mode
-tga-algzoo compile programs/sort.shrdlu --seq-len 6 --vocab 4 --classes 4 --out sort.etaoin
 ```
 
 ## The AlgZoo twins
@@ -174,21 +166,11 @@ at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 `tga_algzoo/census.py` trains small models on AlgZoo tasks and on sequence tasks
 chosen to show how TGA computes each kind of thing shrdlu has to say
 (selection, aggregation, gathers, pointer chasing, `last`, comparisons, stacks,
-causal state), and reads each one: its circuit, each head's attention as
-relations between query and key and as a softmax of pair features fit to it,
-and each circuit unit's variables. [docs/census.md](docs/census.md) is the
-field guide to what its two batches, 330 models, do:
+causal state), at two widths and three seeds each, 330 models in all:
 
 ```bash
-tga-algzoo census train --batches 1 2
-tga-algzoo census read --batches 1 2
-tga-algzoo census page --batches 2 --out census.md
-tga-algzoo census table --batches 2
+tga-algzoo census train
 ```
-
-[docs/catalog.md](docs/catalog.md) drafts the catalog the census feeds: each
-shrdlu form beside the etaoin patterns that compute it and what they cost, with
-hand-built listings in `docs/catalog/` that the tests run on every input.
 
 ## Layout
 
@@ -220,17 +202,17 @@ hand-built listings in `docs/catalog/` that the tests run on every input.
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
-- `tga_algzoo/census.py`: the census (batches of small models, training, and
-  the circuit, head and unit reads, the page and the table).
+- `tga_algzoo/census.py`: the census (its tasks, widths and seeds, and training).
+- `tga_algzoo/shrdlu.py`: shrdlu's reader, interpreter and size; `programs/` holds
+  the programs.
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
   `resid`, `circuit`, `disasm`, `asm`, `zoo`, `census`).
-- `data/summary/`: ARC's reference numbers, the twin plan and selection,
-  every twin seed's circuit, and the census's reads (`census/`).
+- `data/summary/`: ARC's reference numbers, the twin plan and selection, and
+  every twin seed's circuit.
 - `tests/`: portable contract tests.
 
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
-circuit tracer and twins by a9lim and treetowntree (Standard Logits). Gemini gave the catalog draft a second read and corrected its account
-of channel counts, kernels and scale.
+circuit tracer and twins by a9lim and treetowntree (Standard Logits).

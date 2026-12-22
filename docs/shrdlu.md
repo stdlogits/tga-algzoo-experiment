@@ -1,15 +1,14 @@
 # shrdlu: a small Scheme for TGA programs
 
 The reader and interpreter are in `tga_algzoo/shrdlu.py`, and `programs/` has 32 programs, each tested
-against its task. [compiler.md](compiler.md) covers the compiler and the decompiler, and
-[etaoin.md](etaoin.md) describes etaoin, the assembly language shrdlu compiles to, the five programs
-around both, and where the two names come from. Programs are `.shrdlu` files.
+against its task. The compiler and the decompiler are not built. [etaoin.md](etaoin.md) describes etaoin,
+the assembly language on the other side of them, the five programs around both, and where the two names
+come from. Programs are `.shrdlu` files.
 
 shrdlu is the language a person reads: what the compiler takes in and the decompiler gives back. A
 program says what every position computes, in terms of the other positions. It is written as a
-Lisp, in Scheme's style, because the programs that handle it work on trees: the compiler
-rewrites shrdlu patterns into etaoin patterns, the decompiler names what the units of a listing compute
-and puts the names together, and size adds up over the nodes. An s-expression makes the tree the text.
+Lisp, in Scheme's style, because the programs that handle it work on trees, and an s-expression makes
+the tree the text.
 etaoin is written in s-expressions too, so one reader handles both.
 
 ## Examples
@@ -62,7 +61,7 @@ are few enough and on 1,000 random ones otherwise.
       (- (maximum (j (cyc j)) (count k (& (cyc k) (= (low k) (low j))))) 1))))
 ```
 
-Sizes (see [below](#two-golfers)): hist 9, count-distinct 9, rotate 10, sort 14, second-argmax 18,
+Sizes (see [below](#size)): hist 9, count-distinct 9, rotate 10, sort 14, second-argmax 18,
 argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
 
 ## Forms
@@ -85,7 +84,7 @@ argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
 | `sq sqrt exp log` | square, square root, exponential, natural log |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `(below a b)`, `(above a b)` | a soft `<` and `>`: `below` is 1/(1 + exp(a − b)), and `(above a b)` is `(below b a)` |
-| `(? L1 H0)` | a hole: units the decompiler couldn't read. A program with one can't run |
+| `(? L1 H0)` | a hole: units that couldn't be read. A program with one can't run |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
 The first thing in a reduction or a selection is its binder, which says what the variable
@@ -121,16 +120,14 @@ xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
   histogram), and the program that reads as two nested reductions is one layer.
 - **The query/key split.** A head's logit is Σ_c q_c(i) k_c(j), so a condition has to split into
   parts that mention only `i` (query features) and parts that mention only `j` (key features),
-  joined by comparisons. In `(> (x j) (x i))` the split is visible in the tree. The compiler
-  checks it there, and the decompiler builds conditions that way.
+  joined by comparisons. In `(> (x j) (x i))` the split is visible in the tree.
 - **Soft and hard.** `(average-by j s e)` is what a head literally computes, a softmax-weighted
   average. `maximum`, `the` and `last` are its hard limits: as the scale of `s` grows, the
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
-  [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
-  instead of as a table, and whether to print the soft form or its limit comes down to agreement.
+  [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself.
 - **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `prod` gives 1,
   `any` is false and `all` is true, by definition. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
-  what trained models answer ([census.md](census.md#later-checks)). An `average` of nothing, and a
+  what trained models answer. An `average` of nothing, and a
   `maximum` or `minimum` of nothing over real numbers, has no agreed answer, so a program that can
   meet one says what it wants with an `if`.
 - **The best match.** `the` and `find` do what trained heads do, since a softmax always spends all of
@@ -155,7 +152,7 @@ xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
 - **Comparing two tokens.** On continuous values, trained heads score how near two tokens are, not
   which is larger, so `(average-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
   usually says. The factor sets how sharp the head is, and scaling both values sets how wide `near`
-  is. [census.md](census.md) has the evidence for this and for the best match.
+  is.
 - **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
   position, and the input type comes from the task.
 - **Streams that repeat together.** Some loops only work if two streams grow at once. To count the steps
@@ -169,60 +166,14 @@ xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
       d))
   ```
 
-  With one stream at a time, both had to be packed into one number, at size 59. The compiler turns this
-  into 17 units in 4 layers, right on every list of 6 tokens. Trained list-length models seem to grow
-  the two [together as well](linked-lists.md#lists-with-an-end). longest-cycle went from size 59 to 51 the
-  same way, and from n rounds to 4.
+  With one stream at a time, both have to be packed into one number, at size 59.
 - **Bounded.** There is no recursion and no unbounded loop; `repeat` runs a fixed number of
   times and unrolls into that many rounds of layers. So shrdlu is not Turing complete, by design: the
   depth of a program sets how many layers it needs.
 
-## Two golfers
+## Size
 
-The compiler and the decompiler each make one thing small, and each in the language it writes:
-
-- The **compiler** looks for the listing with the fewest units: QK channels, OV units and MLP
-  units, counted alike, as the circuits count them. Fewer layers breaks a tie.
-- The **decompiler** reads a program out of a listing's weights, and says it as shortly as it can.
-
-**What explains means.** A program explains a listing if it gives the listing's answers and says where
-its heads look. Having the same answers isn't enough. Both of these are the most common value, the
-smallest of those tied:
-
-```scheme
-(define (mode x)                         ; size 21: the value that no other value outnumbers
-  (first (v values (all (u values) (<= (count j (= (x j) u)) (count j (= (x j) v))))) v none))
-
-(define (mode x)                         ; size 22: look for a token that holds it
-  (let* ((hist (each i (count j (= (x j) (x i))))))
-    (minimum (j (= (hist j) (maximum k (hist k)))) (x j))))
-```
-
-The first is shorter, but only the second has a head that looks for a token, as the census's mode
-models do in layer 1. If a listing's circuit needs that head, the first doesn't explain it. Length
-only chooses among programs that fit the mechanism.
-
-The decompiler checks this by swapping: every head gets the attention the program implies, all at
-once, and 99% of the answers have to stay the same. [compiler.md](compiler.md#the-swap-test) says what
-that test can tell apart and what it can't.
-
-One program has many listings, so the catalog holds patterns the compiler never picks, for the
-decompiler to recognize. A program also doesn't say how its streams are encoded (a rank as one
-number or as a one-hot), because that is how rather than what: the compiler takes whichever
-encoding needs the fewest units.
-
-**Round trips.** A program compiled and decompiled again computes the same thing but need not read
-the same, and neither need a listing. Each step can only shrink its own side, though: compiling a
-decompiled listing never takes more units than the listing had, and decompiling a compiled program
-never gives a longer one. So going back and forth settles on a pair that does round-trip. The
-units a trained listing loses on the way measure what training spent beyond the least it needed.
-(This is our synthesis, and it assumes both searches are exact and break ties the same way each
-time.)
-
-**When something can't be read.** The decompiler leaves a hole there, `(? L1 H0)`, and says how many of the
-answers the named part gives by itself.
-
-**Size.** Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
+Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
 costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parentheses and `else` are
 free. `n` is therefore always cheaper than the length written out.
 
@@ -230,15 +181,12 @@ free. `n` is therefore always cheaper than the length written out.
 a long program. A single constant can hold a whole table, though: `(% 33176 (+ (* 6 (x i)) 7))` is
 3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function). Paying for digits makes such constants dear, but
 not always dearer than the `cond`: with a division, some tables on six values cost 37 that way and 48
-honestly. Finding the constant takes about as many tries as there are tables, so the decompiler
-doesn't look. It uses only numbers the task or the listing suggests: up to `n` or the number of
-values, or a threshold or scale read off a unit. On three or four values small numbers are enough,
-since every table on four values has some arithmetic shorter than its `cond`, so there an arbitrary
-function may read as a puzzle.
+honestly. On three or four values small numbers are enough, since every table on four values has some
+arithmetic shorter than its `cond`, so there an arbitrary function may read as a puzzle.
 
 ## Open
 
-- **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
-  causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
-  and global binders can't be causal.
+- **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i can be a causal
+  model, where prefix reductions and key-only `last` are cheap. One that mixes prefix and global
+  binders can't be.
 - **`floor`.** No task so far has needed it.

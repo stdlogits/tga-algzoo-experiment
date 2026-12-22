@@ -3,7 +3,7 @@ the reference interpreter, which runs a program on a whole batch of inputs at on
 
 A program file holds one `(define (name x) body)`, after `;` comments. Its text shares etaoin's
 reader (`asm.read`). The interpreter works in numpy and knows nothing about TGA: it says what a
-program means, and the compiler (`compile.py`) is checked against it.
+program means.
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ def show(t) -> str:
 
 
 def holes(t) -> list[str]:
-    """The holes in a program, `(? L1 H0)`: each names units the decompiler could not read."""
+    """The holes in a program, `(? L1 H0)`: each names units that could not be read."""
     t = t.body if isinstance(t, Program) else t
     if not isinstance(t, list):
         return []

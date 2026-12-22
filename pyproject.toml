@@ -15,7 +15,6 @@ dependencies = [
     "numba",
     "numpy",
     "safetensors",
-    "scipy",
     "torch",
 ]
 
