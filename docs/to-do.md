@@ -29,15 +29,19 @@ up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu
 
 - **`rank` on discrete values.** Its linear programs are too large, and the catalog already has a direct
   pattern for it.
+- **Soft `last` and `first`.** Average over the matches with a small tilt, and read the answer from where
+  the average lands. It should bring prev_same within a trained model's range of logits, at the same
+  8 units.
+- **An optional cap of 30 on a head's logits**, off by default, for sizes that are fair to set beside
+  grown models. A head's logits are `max |γ| · √D` at most. Trained d 32 models on discrete inputs stay
+  under 27, and 90% of the heads at d 8 under 28.
 
 ## Candidates
 
-From the last round of checks, not decided yet.
+Not decided yet.
 
-- **Soft `last` and `first`** in the compiler: average over the matches with a small tilt, and read the
-  answer from where the average lands. It should bring prev_same within a trained model's range of
-  logits, at the same 8 units.
-- **A cap on a head's logits** as a compiler option, off by default. Capped sizes are the fair ones to
-  set beside grown models.
-- **Values carried on a circle.** A chained lookup such as hop4 can pass its value on as a point on a
-  circle, in two OV units, instead of as one number. That is what lets it compile under a cap.
+- **Values carried on a circle.** A chained lookup can write the value it fetched as a point on a circle,
+  in two OV units, where the compiler now writes one number in one unit. The next head can then tell
+  neighbouring values apart with far fewer logits. Built by hand, hop4 on 6 values takes 8 units
+  (4 + 4 + 0) and is right on every input with heads of 15 logits, where the compiler's 6 units need
+  938. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9 need 2,339.
