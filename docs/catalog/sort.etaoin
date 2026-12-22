@@ -1,0 +1,46 @@
+; sort: at token i, the smallest value with more than i tokens at or below it:
+;   (define (sort x) (each i (minimum (v values (< i (count j (<= (x j) v)))) v)))
+; One layer: one uniform head, with an OV unit and an MLP unit for each value but the largest,
+; which always qualifies.
+(tga (n 6) (readout all)
+     (h 1 18) (mlp 5) (tok 6) (out 6)
+     (d 18))   ; (d 0) one, (d 1)-(d 6) x = v, (d 7) t, (d 8)-(d 12) c_v, (d 13)-(d 17) late_v
+
+(embed
+  (tok 0 (+ (* 424 (d 0)) (d 1)))
+  (tok 1 (+ (* 424 (d 0)) (d 2)))
+  (tok 2 (+ (* 424 (d 0)) (d 3)))
+  (tok 3 (+ (* 424 (d 0)) (d 4)))
+  (tok 4 (+ (* 424 (d 0)) (d 5)))
+  (tok 5 (+ (* 424 (d 0)) (d 6)))
+  (pos 0 0)
+  (pos 1 (d 7))
+  (pos 2 (* 2 (d 7)))
+  (pos 3 (* 3 (d 7)))
+  (pos 4 (* 4 (d 7)))
+  (pos 5 (* 5 (d 7))))
+
+(L 0 attn
+  (h 0                                ; no QK channels: every token gets 1/6
+    ; c_v, how many tokens are at or below v: the mean of [x_j <= v], times n
+    (ov 0 (* 5 (d 0)) (* 100 (d 1)) (* 6 (d 8)))
+    (ov 1 (* 5 (d 0)) (+ (* 100 (d 1)) (* 100 (d 2))) (* 6 (d 9)))
+    (ov 2 (* 5 (d 0)) (+ (* 100 (d 1)) (* 100 (d 2)) (* 100 (d 3))) (* 6 (d 10)))
+    (ov 3 (* 5 (d 0)) (+ (* 100 (d 1)) (* 100 (d 2)) (* 100 (d 3)) (* 100 (d 4))) (* 6 (d 11)))
+    (ov 4 (* 5 (d 0)) (+ (* 100 (d 1)) (* 100 (d 2)) (* 100 (d 3)) (* 100 (d 4)) (* 100 (d 5))) (* 6 (d 12)))))
+
+(L 0 mlp
+  ; late_v: 0 if c_v > i, else at least 1. A ramp is enough, since it only has to rule v out
+  (mlp 0 (+ (* 2000 (d 7)) (* -2000 (d 8)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 13))
+  (mlp 1 (+ (* 2000 (d 7)) (* -2000 (d 9)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 14))
+  (mlp 2 (+ (* 2000 (d 7)) (* -2000 (d 10)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 15))
+  (mlp 3 (+ (* 2000 (d 7)) (* -2000 (d 11)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 16))
+  (mlp 4 (+ (* 2000 (d 7)) (* -2000 (d 12)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 17)))
+
+(readout                              ; the smallest v that isn't late
+  (out 0 (* -2000 (d 13)))
+  (out 1 (+ (* -0.236 (d 0)) (* -2000 (d 14))))
+  (out 2 (+ (* -0.472 (d 0)) (* -2000 (d 15))))
+  (out 3 (+ (* -0.708 (d 0)) (* -2000 (d 16))))
+  (out 4 (+ (* -0.943 (d 0)) (* -2000 (d 17))))
+  (out 5 (* -1.179 (d 0))))

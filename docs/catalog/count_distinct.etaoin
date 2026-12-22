@@ -1,0 +1,42 @@
+; count_distinct: how many values some token holds:
+;   (define (count-distinct x) (count (v values) (any j (= (x j) v))))
+; One layer: one uniform head, with an OV unit and an MLP unit for each value.
+(tga (n 6) (readout last)
+     (h 1 14) (mlp 6) (tok 6) (out 7)
+     (d 14))   ; (d 0) one, (d 1)-(d 6) x = v, (d 7)-(d 12) h_v, (d 13) absent
+
+(embed
+  (tok 0 (+ (* 374 (d 0)) (d 1)))
+  (tok 1 (+ (* 374 (d 0)) (d 2)))
+  (tok 2 (+ (* 374 (d 0)) (d 3)))
+  (tok 3 (+ (* 374 (d 0)) (d 4)))
+  (tok 4 (+ (* 374 (d 0)) (d 5)))
+  (tok 5 (+ (* 374 (d 0)) (d 6))))
+
+(L 0 attn
+  (h 0                                ; no QK channels: every token gets 1/6
+    ; h_v, how many tokens hold v: the mean of [x_j = v], times n
+    (ov 0 (* 5 (d 0)) (* 100 (d 1)) (* 6 (d 7)))
+    (ov 1 (* 5 (d 0)) (* 100 (d 2)) (* 6 (d 8)))
+    (ov 2 (* 5 (d 0)) (* 100 (d 3)) (* 6 (d 9)))
+    (ov 3 (* 5 (d 0)) (* 100 (d 4)) (* 6 (d 10)))
+    (ov 4 (* 5 (d 0)) (* 100 (d 5)) (* 6 (d 11)))
+    (ov 5 (* 5 (d 0)) (* 100 (d 6)) (* 6 (d 12)))))
+
+(L 0 mlp
+  ; each value no token holds adds 1 to absent. One unit is a flag here, since h_v is never below 0
+  (mlp 0 (+ (* -2000 (d 7)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13))
+  (mlp 1 (+ (* -2000 (d 8)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13))
+  (mlp 2 (+ (* -2000 (d 9)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13))
+  (mlp 3 (+ (* -2000 (d 10)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13))
+  (mlp 4 (+ (* -2000 (d 11)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13))
+  (mlp 5 (+ (* -2000 (d 12)) (* 2.674 (d 0))) (* 0.0267 (d 0)) (d 13)))
+
+(readout                              ; distinct = 6 - absent; 2c·distinct - c² peaks at c = distinct
+  (out 0 0)
+  (out 1 (+ (* -200 (d 13)) (* 2.9412 (d 0))))
+  (out 2 (+ (* -400 (d 13)) (* 5.3476 (d 0))))
+  (out 3 (+ (* -600 (d 13)) (* 7.2193 (d 0))))
+  (out 4 (+ (* -800 (d 13)) (* 8.5561 (d 0))))
+  (out 5 (+ (* -1000 (d 13)) (* 9.3583 (d 0))))
+  (out 6 (+ (* -1200 (d 13)) (* 9.6257 (d 0)))))

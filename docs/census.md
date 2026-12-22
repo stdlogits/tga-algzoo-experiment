@@ -6,9 +6,9 @@ patterns ([etaoin.md](etaoin.md)) that implement it.
 
 ## Why
 
-The decompiler will look for the shortest shrdlu program that explains a listing. That finds
-what a network does only if shrdlu's sizes match what TGA finds cheap: a natural computation
-should be short, and an unnatural one long. The census measures what is natural by training
+The decompiler will look for the cheapest shrdlu program that explains a listing. That finds
+what a network does only if its costs match what TGA finds cheap: a natural computation should
+cost little, and an unnatural one a lot. The census measures what is natural by training
 small models on many tasks and reading how each one computes. A pattern that recurs across tasks
 and seeds is a catalog entry, and a recurring pattern that shrdlu can't say briefly asks for a
 new form.
@@ -399,14 +399,13 @@ These are our synthesis from both batches, for discussion.
 
 - **Value-indexed vectors are basic.** The histogram, a uniform head over a one-hot value
   embedding, is the first step of every aggregation task, and the answer is a per-position
-  function of it. shrdlu needs a histogram, or counts by value, as something it can name and
-  pass to a function, and the catalog's cheapest pattern for `avg` over everything is one
-  uniform head.
+  function of it. shrdlu says it with a binder over values, `(count j (= (x j) v))` inside
+  `(v values)`, and the catalog's cheapest pattern for `avg` over everything is one uniform head.
 - **A key-only score makes a selection one head.** `(argmax j (x j))` is one hard salience head.
   Selection by anything that depends on the pair, such as rank, takes a per-position variable
   first (an MLP's rank), then a key-only or address head. A bounded range does too: the
-  windowed argmax is positional gathers and an MLP. shrdlu's sizes should say so: argmax short,
-  argsort and a windowed argmax longer.
+  windowed argmax is positional gathers and an MLP. The catalog's costs should say so: argmax
+  cheap, argsort and a windowed argmax dearer.
 - **`iterate` compiles to an addition chain.** Gathers are one hard head each, by position
   arithmetic, by pointer or by a computed index, and k steps of a gather take ⌈log₂ k⌉ layers
   for any k, with a chain the model chooses. shrdlu's `iterate` can say k and leave the chain to
@@ -433,8 +432,9 @@ These are our synthesis from both batches, for discussion.
   about what a rank does. The catalog's reading: a smooth kernel's logit table has rank about 2,
   while an order's is a step, V channels on discrete values and bins on continuous ones.
 - **Equality matches are one head** (`x_j = x_i`, `x_(j-1) = x_i` after a previous-token head).
-- **Existence by value is a head per value** (count_distinct), a pattern for
-  `(count-distinct)` or `(any j (= (x j) v))`.
+- **Existence by value is a head per value** (count_distinct), a trained pattern for
+  `(any j (= (x j) v))`. One uniform head and an MLP unit per value also do it
+  ([catalog.md](catalog.md)).
 - **A function of two values is an MLP over Fourier features** (modadd), with nearly every unit
   in use. shrdlu says `(mod (+ a b) 17)`, and the catalog's pattern is the Fourier one.
 

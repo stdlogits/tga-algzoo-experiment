@@ -2,13 +2,15 @@
 
 By a9lim, with a second read by Gemini that corrected the first draft's account of
 channel counts, kernels and scale. A first draft, from census batches 1 and 2
-([census.md](census.md)). Two entries are checked with hand-built listings
-([catalog/](catalog/), run by `tests/test_catalog.py`). Nothing here is code yet.
+([census.md](census.md)). Four hand-built listings check the entries for `last` and for
+reductions over values ([catalog/](catalog/), run by `tests/test_catalog.py`). Nothing here is
+code yet.
 
 For each shrdlu form ([shrdlu.md](shrdlu.md)), the catalog gives the etaoin patterns
 ([etaoin.md](etaoin.md)) that compute it. The compiler will emit one pattern per form, the
 simplifier will snap a trained listing's units onto patterns, and the decompiler will read
-patterns back as forms. An entry gives:
+patterns back as forms, ranking the programs it finds by the costs here
+([shrdlu.md](shrdlu.md) says how). An entry gives:
 
 - the pattern's units and what they read and write;
 - its free parameters;
@@ -102,23 +104,33 @@ particular encodings.
 Conversions:
 
 - One-hot to scalar or thermometer is free: a read.
-- Scalar to an indicator `[s > t]` on integer values is one MLP unit: silu(A(s − t + ½)) is about
-  A/2 or about 0.
-- Scalar to one-hot is two or three MLP units per value.
+- Scalar to a ramp is one MLP unit: silu(A(s − t + 1)) is about 0 for whole numbers s < t, then A,
+  2A, 3A, … from s = t. That is enough to rule something out. (The listings shift by ½ instead of
+  1, which leaves room for rounding.)
+- Scalar to an indicator `[s ≥ t]` is two units, the ramp from t less the ramp from t + 1. It is one
+  unit when s never goes past t (or, for `[s < t]`, never below t − 1), since the ramp is then a
+  flag. `last`'s default and `any` are both this case.
+- Scalar to one-hot is about one unit per value, since neighbouring values share their ramps.
 - A product of two streams is one SwiGLU unit, silu(a)·b, with a held in silu's linear range.
 
 RMSNorm divides every read by the residual's RMS. A large constant slot keeps that RMS nearly
-fixed, so a read can recover a slot's value. The hand-built listings use (d 0) = 400 in 16 slots,
-so `(* 100 (d s))` reads slot s and (d 0) itself reads as 4. This holds while the other slots
+fixed, so a read can recover a slot's value. The hand-built listings set (d 0) to about 100·√d
+(400 in 16 slots), so `(* 100 (d s))` reads slot s and (d 0) itself reads as √d. This holds while the other slots
 stay small: a position of 50 would drift the reads enough to break the listings' MLP unit.
 
 ## Entries
 
 ### Per-position arithmetic
 
-`+ - * = < > max min if cond` at one position: the MLP of the layer whose attention produced the
-inputs. Indicators and products are one unit each, as above. modadd uses nearly every unit (59 to
-61 of 64 at d 8) on a Fourier embedding. *Trained.*
+`+ - * mod abs = < > max min if cond` at one position: the MLP of the layer whose attention
+produced the inputs.
+
+- Any function of a one-hot stream, `mod` and `abs` included, is free: a read.
+- A product is one unit, and a comparison one or two, as above.
+- `(abs s)` is one unit and a read, 2·silu(As)/A − s, which is |s| for whole numbers. *Proposed.*
+- `(mod s p)` for a scalar s in 0 to 2p − 1 is s − p·[s ≥ p], an indicator, so two units.
+  *Proposed.* modadd does it another way, on a Fourier embedding with nearly every unit (59 to 61
+  of 64 at d 8). *Trained.*
 
 ### Gathers, `(s e)`
 
@@ -166,6 +178,50 @@ from the histogram. Every layer 0 head in hist, mode, majority and sort is near-
 - **Continuous:** similarity heads, then an MLP. rank, 2nd_argmax, argmedian and median all
   start with kernel heads, and layer 0's MLP units carry the rank (correlation ratio 0.6 to 0.92).
   How the kernel averages become a rank is not read. *Trained.*
+
+### Reductions over values, `(minimum (v values p) v)`, `(count (v values) p)`
+
+A value binder adds no head. Its variable v becomes one slot per value.
+
+- **The inner count.** A count over positions that mentions v but not i is one uniform head with an
+  OV unit per value: `(count j (= (x j) v))` is the histogram, and `(count j (<= (x j) v))` the
+  cumulative histogram, since a thermometer is a free read of a one-hot.
+- **The reduction over v** runs in the same layer's MLP and the readout. `minimum` needs only a ramp
+  per value, to rule out the values that fail p, and the readout takes the smallest one left.
+  `count` needs an indicator per value, and the readout reads their sum.
+
+*Checked* on 6 values and 6 positions, exact on all 46,656 inputs, in float64 and as assembled
+float32 models. Each is one layer with one uniform head:
+
+- [`sort`](catalog/sort.etaoin): `(each i (minimum (v values (< i (count j (<= (x j) v)))) v))`, in
+  5 OV units and 5 MLP units (the largest value always qualifies, so it needs neither);
+- [`count_distinct`](catalog/count_distinct.etaoin): `(count (v values) (any j (= (x j) v)))`, in 6
+  OV units and 6 MLP units.
+
+sort's head and MLP:
+
+```scheme
+(L 0 attn
+  (h 0                                ; no QK channels: every token gets 1/6
+    ; c_v, how many tokens are at or below v: the mean of [x_j <= v], times n
+    (ov 0 (* 5 (d 0)) (* 100 (d 1)) (* 6 (d 8)))
+    (ov 1 (* 5 (d 0)) (+ (* 100 (d 1)) (* 100 (d 2))) (* 6 (d 9)))
+    ...))
+
+(L 0 mlp
+  ; late_v: 0 if c_v > i, else at least 1. A ramp is enough, since it only has to rule v out
+  (mlp 0 (+ (* 2000 (d 7)) (* -2000 (d 8)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 13))
+  (mlp 1 (+ (* 2000 (d 7)) (* -2000 (d 9)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 14))
+  ...)
+```
+
+Trained models take the first step the same way: in sort, mode and majority every layer 0 head is
+near-uniform, and sort with four or six values reads its answer from the histogram and the
+position. The rest differs more. mode's layer 1 looks for a token holding the most common value,
+and count_distinct spends a soft head per value. *Trained*, for the histogram.
+
+Only when v decides which position is attended, as in `(last (j (= (x j) v)) e d)`, does it cost a
+head per value.
 
 ### Selection by a key-only score, `(maximum j e)`, `(find (j (= (x j) (maximum k (x k)))))`
 
@@ -247,8 +303,8 @@ the construction of Yao et al. (2021) for bounded-depth Dyck languages. *Trained
 ### Existence, `(any j p)`, `(all j p)`
 
 `any` is a count above 0. For p on a value, the census shows one soft salience head per value
-(count_distinct: each head puts half or more of its attention on its value). A histogram and an
-MLP threshold would do the same with one head. *Trained.*
+(count_distinct: each head puts half or more of its attention on its value). *Trained.* A
+histogram and one MLP unit per value do the same with one head. *Checked*, as above.
 
 ### Soft attention, `(avg-by j s e)`
 
@@ -259,8 +315,8 @@ limit would ignore, so it reads as `avg-by` unless hardening it keeps agreement.
 ### The readout
 
 A scalar s becomes classes by logits 2c·s − c² + const, which peaks at c = s: one read per class,
-no units. A one-hot needs only the identity, and a flag adds or subtracts a large term. *Checked*
-in both listings.
+no units. A one-hot needs only the identity, and a flag or a ramp subtracts a large term.
+*Checked* in the listings.
 
 ### Layers and width
 
@@ -287,47 +343,14 @@ The decompiler and the simplifier have to read these as well as the patterns abo
   - narrow hop8 models step once per layer instead of doubling.
 - **Duplicates and idle layers.**
 
-## For shrdlu
-
-Proposals, for discussion.
-
-- **Reductions over values.** The histogram is the first step of every aggregation, and a count
-  with a value condition is a histogram plus an MLP. shrdlu can say neither briefly, because its
-  binders range over positions. A binder over the input's values would let sort with few values be
-  what the trained models compute: the smallest value whose count of values at or below it
-  exceeds i.
-
-  ```scheme
-  (define (sort x)
-    (each i (minimum (v values (< i (count j (<= (x j) v)))) v)))
-  ```
-
-  That is 13 nodes, against 31 for the rank sort, and it matches the task on every input tried.
-  The inner count doesn't mention i, so it is computed once for every v, by one uniform head
-  writing the cumulative histogram; the `minimum` over values is MLP work, with no gather. That
-  makes it one layer, though it reads like two nested reductions. The binder `(v values p)` here
-  is one choice of syntax. Another is an explicit histogram form, which makes the one head
-  visible. Either way it needs a discrete, ordered alphabet.
-- **`mod` and `abs`.** modadd's answer is `(mod (+ a b) p)`, and argoutlier's distance from the
-  mean is an `abs`. Both are cheap per-position functions. `abs` does not describe a similarity
-  kernel, though: a head's kernel is smooth at its peak, where `abs` has a kink. How shrdlu should
-  write a kernel is open.
-- **The mask is inferred.** A program whose binders all keep j ≤ i compiles to a causal listing,
-  where prefix reductions and key-only `last` are cheap. A program that mixes prefix and global
-  binders can't be causal.
-- **Size against cost.** Node count prices `(< (x j) (x i))` and `(= (x j) (x i))` the same,
-  while on continuous values the order costs bins and a kernel a few channels. The decompiler's
-  search could rank programs by catalog cost, with node count breaking ties. That needs a cost
-  that adds up layers, channels, units and slots, and it depends on how intermediate streams are
-  encoded (a rank as a scalar or one-hot), which shrdlu's types don't say.
-- **Still open from shrdlu.md:** what `the`, `find` and `maximum` give when nothing matches, and
-  `iterate` over several streams.
-
 ## Open
 
 - Trace how kernel averages become a rank (continuous counts), and what count_distinct does with
   the values its heads don't cover.
-- Check the stack, the histogram count and the iterate chain with hand-built listings, as for `last`.
+- Check the stack, a count with an order (`rank` on discrete values) and the iterate chain with
+  hand-built listings, as for `last` and sort.
 - Whether a soft trained head hardens to its catalog pattern without losing agreement: the
   simplifier's second phase, tried on prev_same and flip_flop.
 - Continuous orders: bins against kernels, and what the compiler should emit.
+- What the forms still leave undecided, and how costs add up to one number, are in
+  [shrdlu.md](shrdlu.md)'s open list.
