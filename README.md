@@ -223,6 +223,5 @@ hand-built listings in `docs/catalog/` that the tests run on every input.
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Organisms,
-circuit tracer and twins by a9lim and treetowntree (Standard Logits), with
-Claude. Gemini gave the catalog draft a second read and corrected its account
+circuit tracer and twins by a9lim and treetowntree (Standard Logits). Gemini gave the catalog draft a second read and corrected its account
 of channel counts, kernels and scale.

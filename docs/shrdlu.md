@@ -1,6 +1,6 @@
 # shrdlu: a small Scheme for TGA programs (sketch)
 
-A design sketch by a9lim and Claude; nothing here is built yet. [etaoin.md](etaoin.md) describes
+A design sketch by a9lim; nothing here is built yet. [etaoin.md](etaoin.md) describes
 etaoin, the assembly language shrdlu compiles to, the five programs around both, and where the
 two names come from. Programs are `.shrdlu` files.
 

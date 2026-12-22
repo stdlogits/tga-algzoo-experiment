@@ -1,6 +1,6 @@
 # The catalog: shrdlu forms and the etaoin patterns that compute them (draft)
 
-By a9lim and Claude, with a second read by Gemini that corrected the first draft's account of
+By a9lim, with a second read by Gemini that corrected the first draft's account of
 channel counts, kernels and scale. A first draft, from census batches 1 and 2
 ([census.md](census.md)). Two entries are checked with hand-built listings
 ([catalog/](catalog/), run by `tests/test_catalog.py`). Nothing here is code yet.

@@ -384,7 +384,7 @@ model = assemble(parse(text), "2nd_argmax")                    # the same seed, 
 ## Credits
 
 Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer, etaoin and
-cards by a9lim and treetowntree (Standard Logits), with Claude.
+cards by a9lim and treetowntree (Standard Logits).
 """
 
 

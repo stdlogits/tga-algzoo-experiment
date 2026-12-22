@@ -1,6 +1,6 @@
 # etaoin: an assembly language for TGA
 
-By a9lim and Claude. etaoin, its assembler, disassembler and interpreter are built
+By a9lim. etaoin, its assembler, disassembler and interpreter are built
 (`tga_algzoo/asm.py`, with the disassembler's frame in `tga_algzoo/frame.py`); the simplifier,
 compiler and decompiler are not yet. [shrdlu.md](shrdlu.md) sketches shrdlu, the high-level
 language.
