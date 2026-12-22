@@ -9,8 +9,8 @@ into models. Two languages meet here:
 
 - **etaoin** (`docs/etaoin.md`) is an assembly language for Triply Gated Attention (TGA) models. A listing
   is a model's exact weights, one line per unit.
-- **shrdlu** (`docs/shrdlu.md`) says what is computed, in lines that each stand for a unit, a family of units,
-  or a form built from families. It is a draft.
+- **shrdlu** (`docs/shrdlu.md`) says what is computed. Its core has one line per group of units, and its macros
+  are words defined by the core lines they expand to. It is a draft.
 
 The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin works;
 shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The toy models here (ARC's AlgZoo tasks and a census
@@ -33,7 +33,7 @@ Three ways this goes wrong:
 1. **Moving the confusion somewhere else.** Lookup tables are the plain case: they give every answer and
    explain nothing. Quieter ones are a constant fitted per case, an average over states so rare that each is
    one input, a long expression that fits by chance, and exact weights left beside the names, which can
-   decode whatever the names miss. shrdlu has a hole, `(? L1 H0)`, for what can't be read, and a check says
+   decode whatever the names miss. shrdlu has a hole, `(?)`, for units that can't be read, and a check says
    more beside a control with the same freedom.
 2. **Shallow rules.** A pile of heuristics can read the tasks it was made on and teach nothing. A rule that
    makes sense and holds across tasks is worth having even if few models need it, and models built to break
