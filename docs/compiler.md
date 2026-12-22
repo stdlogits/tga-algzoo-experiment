@@ -2,8 +2,7 @@
 
 The compiler (`tga_algzoo/compile.py`) turns a [shrdlu](shrdlu.md) program into the [etaoin](etaoin.md)
 listing with the fewest units it can find. The decompiler turns a listing, compiled or trained, into a
-short shrdlu program that explains it. It reads the program out of the weights, one layer at a time
-(`tga_algzoo/reader.py`). Where that fails, it searches for a program that gives the listing's answers
+short shrdlu program that explains it, read out of the weights one layer at a time
 (`tga_algzoo/decompile.py`). The patterns they work from are in the [catalog](catalog.md).
 
 ```bash
@@ -129,21 +128,21 @@ It finds small listings, not provably the smallest: the patterns and the search 
 training beats it on some tasks ([below](#training-below-the-compilers-size)).
 `rank` on discrete values doesn't finish, because its linear programs are too large.
 
-## The reader
+## The decompiler
 
-This is the first half of the decompiler. A model trained on hop8 with three layers and d 32, read from
-its weights (less the heads that look evenly):
+A model trained on hop8 with three layers and d 32, read from its weights (less the heads that look
+evenly):
 
 ```
 $ tga-algzoo decompile runs/census_hop8_n8_L3_l_s0/checkpoint.pt --name hop8
 ; after layer 0 a token holds i, (x i), (x (x i))
-;   100.0% of the answers stay (31.5% with them dealt to other inputs), 456 states
+;   100.0% of the answers stay (30.8% with wrong names), 456 states
 ;   L0 H0 looks where (= j (x i)) (1.00)
 ; after layer 1 a token holds i, (x i), (x (x (x (x i))))
-;   100.0% of the answers stay (32.7% with them dealt to other inputs), 456 states
+;   100.0% of the answers stay (42.0% with wrong names), 456 states
 ;   L1 H0 looks where (= j (x (x i))) (1.00)
 ; after layer 2 a token holds (x (x (x (x (x (x (x (x i))))))))
-;   100.0% of the answers stay (12.6% with them dealt to other inputs), 8 states
+;   100.0% of the answers stay (36.6% with wrong names), 8 states
 ;   L2 H1 looks where (= j (x (x (x (x i))))) (1.00)
 ; with each head looking where the program does, 100.0% of the answers stay (26.2% with even looks alone)
 (define (hop8 x) (each i (x (x (x (x (x (x (x (x i))))))))))
@@ -155,7 +154,7 @@ answers.
 **How it goes.** Before layer 0 a token holds its place and its value. Then, for each layer:
 
 1. **What each side reads.** One side of a head's QK channels depends only on what one token holds. The
-   reader finds the fewest held variables that settle it, up to three together.
+   decompiler finds the fewest held variables that settle it, up to three together.
 2. **Where the head looks.** It compares something about the key with something about the query, a little
    arithmetic on it, or a number: `(= j (% (+ i (x 0)) n))`. It keeps the comparisons, alone or in pairs,
    that best give the way the attention departs from an even look, along with `first` and `last` over
@@ -164,14 +163,13 @@ answers.
    condition in its gates and values, and is read from those.
 3. **What it brings.** Each look, with each thing the value units read at the keys, makes candidate
    variables: a fetched value, a sum, a count, or a list of counts by value.
-4. **What a token holds next.** The reader picks the fewest and simplest variables, old and new, that settle
-   what the later units read. It is scored on inputs that weren't used for the averages.
-5. **The state test.** The residual after the layer is replaced by its average over all the tokens that hold
-   the same. The answers have to stay. The control deals the variables to other inputs.
+4. **What a token holds next.** It picks the fewest and simplest variables, old and new, that settle what
+   the later units read.
+5. **The state test** ([below](#the-state-test)), which holds the model to those names.
 
 At the end it looks for a short expression over what the token holds, and checks it on inputs it
-hasn't seen. Then the program has to pass the [swap test](#the-swap-test), or its heads have to weigh
-their keys by [short weights](#short-weights).
+hasn't seen. Then the program has to pass the [swap test](#the-swap-test), or its heads have to be
+[described one by one](#what-each-head-does).
 
 **What keeps tables out.** A look may have one number picked to fit. The last expression may cost at most
 half of the `cond` that would list its value for every state, and has to give at least 99.8% of the
@@ -180,97 +178,66 @@ answers, new inputs included. What fails is a hole:
 ```
 $ tga-algzoo decompile runs/census_hop5_n8_L3_s_s0/checkpoint.pt --name hop5
 ; after layer 0 a token holds at best i, (x i), (the (j (& (= j (x i)) (<= (x j) j))) (x j)), (x (x i))
-;   98.9% of the answers stay (55.3% with them dealt to other inputs), 4412 states
+;   98.7% of the answers stay (49.2% with wrong names), 4412 states, 23% of inputs with one of their own
 ;   L0 H0 looks where (= j (x i)) (0.98)
 ;   L0 H1 looks where (= j (x i)) (0.90)
 ; not read: (? L0 H0 H1). What is named gives 50.1% of the answers by itself
 (define (hop5 x) (each i (? L0 H0 H1)))
 ```
 
-This model gets 16% of its own task wrong, so there is no short program to find. Below a hole, the
-command also prints what the search finds.
+This model gets 16% of its own task wrong, so there is no short program to find.
 
 **What it reads.** "Right" is a program with no holes, and "explained" one that also passes the state test
-at every layer, and the swap test or its version with short weights.
+at every layer, and either the swap test or the one-by-one version of it.
 
-| | models | right | explained | on the models the search also read | the search there |
-|---|---|---|---|---|---|
-| d 8 | 102 | 77 | 39 (5 by short weights) | 61 right, 35 explained of 69 | 65, 32 |
-| d 32 | 102 | 93 | 69 (12) | 21, 15 of 23 | 23, 13 |
-| compiled listings | 34 | 32 | 31 | 32, 31 of 34 | 32, 31 |
-| trained at the compiler's size | 39 | 33 | 31 | 33, 31 of 39 | 39, 34 |
+| | models | right | explained | of those, head by head |
+|---|---|---|---|---|
+| d 8 | 102 | 78 | 45 | 11 |
+| d 32 | 102 | 93 | 68 | 11 |
+| compiled listings | 34 | 32 | 31 | 0 |
+| trained at the compiler's size | 39 | 33 | 31 | 0 |
 
-These are three seeds of 34 tasks at each width. We built the reader on seed 0, and the other two seeds
-only turned up a crash to fix. It reads 26, 27 and 24 of the 34 in seeds 0, 1 and 2 at d 8, and 30, 32 and
-31 at d 32. Every reading is in [data/summary/readings.json](../data/summary/readings.json).
+These are three seeds of 34 tasks at each width, and every reading is in
+[data/summary/readings.json](../data/summary/readings.json). Most of the holes are kth_one, dyck without a
+causal mask, prefix_parity, induction without one, and d 8 hops that get 8 to 16% of their own task wrong.
 
-**Where it stops.** Of the 25 holes at d 8, 11 are hop5 to hop8 models that get 8 to 16% of their own task
-wrong. The rest, and all 9 at d 32, are mostly kth_one, dyck without a causal mask, prefix_parity and
-induction without one. kth_one shows the difference from the search. The search finds the task's program
-for all seven trained models it tried, because it gives every answer, and the swap test then rejects all
-seven. The reader doesn't find that program in the weights and prints a hole, and the small kth_one models
-really do [something else](how-models-work.md#small-kth_one-leans-and-never-picks).
-
-**Right but not explained.** That is 38 models at d 8 and 24 at d 32. In 36 of those 62 the program's looks
-do no better than even ones, so their heads add up, with weights we can't name yet
-([what the weights look like](#short-weights)).
+**Where it falls short.** Two things here won't carry to larger models. It names heads, and only looks at
+their units to do so. And the state test needs states that come up more than once. The plan for both is in
+[to-do.md](to-do.md).
 
 **How long it takes** grows with the number of heads and not with the length of the program. At d 32, hop2
-and hop4 take 4 to 11 seconds with two layers, and hop5 to hop8 all take 19 to 30 with three.
+and hop4 take 4 to 11 seconds with two layers, and hop5 to hop8 all take 20 to 40 with three.
 
-**What the state test can't say.** A variable can give the answer away. After the last layer it usually is
-the answer, and then any right program passes. So the last layer rests on where its heads look, which is
-what the swap test asks. For heads that add up, neither says much: sort's layer 0 is shown to hold the
+### The state test
+
+The residual after a layer is replaced by a guess from what the token holds, and the answers have to stay.
+The guess for a token is what the *other* tokens in the same state say, on average. Where they are few, it
+leans on a simpler guess with one amount for each value of each variable, added up. So a state no other
+token shares gives nothing away. Inputs with such a state are left out, and count against the names if they are more than a
+third.
+
+Before, a token helped make its own average. In sort on nine values only 6% of the tokens' states come up
+in both halves of the sample, so that was close to a table of the tokens themselves, and any names would
+have passed.
+
+**Wrong names.** Each layer is tested again with the same variables about the wrong thing: the token's own
+place and value go through a shuffle, so `(x (x i))` says what is two steps from some other place. On
+average the best of three such names keeps half the answers. In 7 of the 414 layers of the census the wrong names
+do as well as the right ones. Those are layer 0 in hops and two easy tasks, where nothing the names say
+matters yet.
+
+**What it can't say.** A variable can give the answer away. After the last layer it usually is the answer,
+and then any right program passes. So the last layer rests on where its heads look, which is what the swap
+test asks. For heads that add up, neither says much: sort's layer 0 is shown to hold the
 [histogram](how-models-work.md#what-a-token-holds-between-layers) and nothing else that matters, but not
 how layer 1 gets the answer from it.
-
-## The search
-
-This is the other half, a second opinion. It runs when the reading has a hole, or with `--search`. It
-searches twice, and a test decides.
-
-1. **From the answers alone.** It lists short reductions over positions and keeps the ones that say the
-   most about the listing's answers. There is one round per layer, and each round can build on the ones
-   before. Then it looks for the shortest expressions over what it kept that give every answer.
-2. **The swap test.** That says little about the listing, so each program it finds has to pass: with the
-   attention the program implies in every head, 99% of the answers stay the same.
-3. **From the heads.** If none passes, it searches again. This time a reduction has to match a head: the
-   keys it picks hold the head's attention (or the head attends evenly, for one that adds up), and its
-   value can be read off the OV units.
-
-If nothing passes after that, it prints the shortest program that gives the answers and says how many
-survive the swap.
-
-**What it reads.** "Right" is a program that gives every answer on up to 8,000 inputs, and "explained"
-is one that also passes the swap test. v0.1, which searched from the heads only, had no such test, so
-its column counts the right ones.
-
-| | models | v0.1 right | right | explained |
-|---|---|---|---|---|
-| the d 8 models we tuned on | 72 | 47 | 68 | 32 |
-| the same tasks at d 32, held out | 24 | 15 | 24 | 13 |
-| compiled listings | 35 | 33 | 33 | 32 |
-| models trained at the compiler's size | 39 | 29 | 39 | 34 |
-
-Of v0.1's 47 right programs at d 8, 28 pass. Everything it found is in
-[data/summary/decompiled.json](../data/summary/decompiled.json).
-
-The search reads modadd, position_of, prev_same, rotate and sort on nine values, which v0.1 never did.
-The search from the heads still finds dyck, induction and hop8, which the first one misses. At d 8 four
-models are left without a right program. One is an induction model. Three are hop8, which get 8% of
-their own task wrong, so no short program gives their answers. The d 32 hop8 model makes no such
-mistakes. It reads as `x` applied eight times, and keeps every answer.
-
-A program is only as general as the inputs it was read on. With as many positions as values, one d 32
-sort model reads as `(each i (count j (<= (count k (<= (x k) j)) i)))`, where positions j stand in for
-values, which fails once there are more values than positions.
 
 ### The swap test
 
 It is in `tga_algzoo/swap.py`. Every head gets the read of the program its own attention is closest to,
 or one of two looks that every program has: evenly at every key, or at its own token. Then all heads are
 swapped at once. If that fails, each read may also lean, by one fixed weight per key token and one per
-key place, because a trained head that counts often favours some of them. The weights are printed.
+key place, because a trained head that counts often favours some of them.
 
 **A head only gets a look its layer could know.** `(x (x (x i)))` looks at `(x (x i))`, which has to be fetched
 first, so no head of layer 0 can have it. Each layer can double how deep the reads go, as hop8 does.
@@ -278,9 +245,8 @@ first, so no head of layer 0 can have it. Each layer can double how deep the rea
 **On duty or silent.** Heads also share a look: for some places and tokens one of them looks where the
 program does, and for the rest another. So if leaning fails too, each head is either on duty or silent. A
 case is a place and where the program looks from it. In each case a head has to look exactly where the
-program does, or give one constant. The control has every head silent in every case. When that keeps as
-many answers, the cases give the answers away, as in position_of, and the test doesn't count. With this
-rotate at d 32 keeps at least 99.9% of the answers in all three models, where one kept 98.1% before.
+program does, or say one constant for its place. The control has every head silent. With this rotate at
+d 32 keeps at least 99.9% of the answers in all three models, where one kept 98.1% before.
 
 **What it can tell apart.** We gave the 30 d 8 models whose own program passes the reads of 27 other
 tasks' programs. In 19 of them the heads select something, and there the wrong programs fail, except
@@ -290,56 +256,54 @@ wrong programs pass as well.
 
 So the test is about where heads look, not what they do with it. We print a second number beside it
 to show which case we're in: the answers kept with only the two looks every program has. When that
-is 99% too, the report says that any program giving the answers would do as well. For those models
-"explained" means only that the heads add evenly and the program gives the answers.
+is 99% too, "explained" means only that the heads add evenly and the program gives the answers.
 
 It does tell apart two programs with the same answers when one of them selects. The listing compiled
 from `mode_by_token` looks for a token that holds the mode. The program for `mode` gives all its
 answers, and 36% of them survive the swap.
 
-### Short weights
+### What each head does
 
-This is in `tga_algzoo/weights.py`. A head that adds up rarely weighs its keys evenly, and the swap test
-then fails for a right program. A head's attention is a softmax of a score, so the reader looks for a
-short score. For sort on four values at d 32 it finds one term for each head:
+This is in `tga_algzoo/heads.py`. Trained heads often do less than the program says, or do it unevenly. So
+when the swap test fails, each head gets the simplest description that keeps the answers: it says nothing,
+it looks where the program does, it does so with fixed weights per value and place, it takes turns, or it
+weighs its keys by a short score. A prev_same model at d 32:
 
 ```
-; with each head weighing its keys as below, 99.2% stay (96.4% with wrong names, 90.2% with a fixed weight per value and place)
-;   L0 H0 weighs by (* -1.8 (* (= i 0) (x j)))
-;   L0 H1 weighs by (* 1.4 (* (= i 5) (x j)))
-;   L1 H0 weighs by (* -0.31 (abs (- i j)))
-;   L1 H1 weighs by (* -0.13 (abs (- i j)))
-(define (sort x) (each i (count (v values) (<= (count j (<= (x j) v)) i))))
+; with each head looking where the program does, 97.9% of the answers stay (44.6% with even looks alone)
+; with each head as below, 100.0% stay (44.3% with every head silent)
+;   L0 H0 looks where (last (j (& (< j i) (= (x j) (x i)))) j none), else own token does for 43% of the tokens, and says nothing for the rest
+;   L0 H1 looks where (last (j (& (< j i) (= (x j) (x i)))) j none), else own token does
+;   L1 H0 says nothing
+;   L1 H1 says nothing
+(define (prev_same x) (each i (last (j (& (< j i) (= (x j) (x i)))) j none)))
 ```
 
-The first token of the answer is the smallest value, and in H0 it leans to small values. The last is the
-largest, and in H1 it leans to large ones. On six values, layer 0 weighs by `(- (abs (- i (x j))))` as well: the
-token at place i leans to values near i, which is about where the i-th smallest one is.
+One layer 0 head does nearly the whole job and layer 1's attention does none of it. And a count_distinct model
+at d 32:
 
-**What a term can be.** One number times a product of something the query holds and something the key
-holds, a comparison between the two, or one of the program's own looks. A QK channel multiplies two ramps,
-so ramps like `(max 0 (- j 3))` count as short. A head has at most three terms, on top of the fixed weight
-per value and place that the swap test allows. They are fitted on 300 inputs and checked on 4,000.
+```
+; with each head as below, 99.7% stay (38.1% with every head silent)
+;   L0 H0 looks for (= (x j) 4), and evenly where there is none; the last token looks for (= (x j) 3), and evenly where there is none
+;   L0 H1 looks for (= (x j) 0), and evenly where there is none; the last token looks for (= (x j) 1), and evenly where there is none
+;   L1 H0 looks for (= (x j) 5), and evenly where there is none
+;   L1 H1 looks evenly, with values weighed .16 .11 1 .16 .082 .048 and places weighed .82 .87 .96 1 .98 .18
+(define (count_distinct x) (count (v values) (< 0 (count j (= (x j) v)))))
+```
 
-**Wrong names.** With enough numbers any weights can be fitted. So we fit six more sets of terms with wrong
-names: each variable's values are shuffled among themselves, so that 3 may stand for 0. A table fits as
-well as before, and "less than" and "near" mean nothing. The names count if they keep 99% of the answers,
-no wrong set does, and the best wrong set loses at least twice as many answers. When we put wrong names in the
-place of the right ones, they passed once in 432 tries.
+Each head asks whether one value is there. Which head has which value is arbitrary, so the report lists them.
 
-**What it explains.** 17 models that failed the swap test: five of the 12 prev_same, whose heads
-look softly at every match (`(* 2.9 (= (x j) (x i)))`), seven sort, three prefix_count, a hist and a count_prev.
-Not all of them read easily. One prefix_count needs all three terms in each head.
+**Short scores.** One number times a product of something the query holds and something the key holds, a
+comparison between the two, or one of the program's own looks. A QK channel multiplies two ramps, so ramps
+like `(max 0 (- j 3))` count as short. A head has at most three, on top of its fixed weights. They are
+fitted on 300 inputs and checked on 4,000. In sort on four values, for example, the last token leans to large
+values: `(* 2.3 (* (= i 5) (x j)))`.
 
-**What is left.** 62 models are right and still not explained:
-
-- *In 32 the names help and aren't enough*, as in sort on nine values. In rotate and the d 8 hop3, heads
-  take turns at a look, and one score for all queries can't say that.
-- *In 17 wrong names do as well.* In the two count_distinct models we drew, a layer 0 head puts 5 to 7
-  logits on one value, so it says whether that value is there at all. Which value a head has is arbitrary,
-  and there is no short name for the choice.
-- *In 13 they pass and wrong names pass too.* Most of these tasks have two to four values or two places, where
-  a name says little more than a table.
+**Wrong names.** With enough numbers any weights can be fitted. So six more sets of scores are fitted with
+wrong names: each variable's values are shuffled among themselves, so that 3 may stand for 0. A table fits
+as well as before, and "less than" and "near" mean nothing. The names count if they keep 99% of the
+answers, no wrong set does, and the best wrong set loses at least three times as many. Wrong names put in
+the place of the right ones passed about once in 200 tries.
 
 **Do the weights matter, or are they only a code?** If a head only has to add up, any weights might do
 that the later units can read. We gave layer 0 random weights per value, and let one linear map, fitted on
@@ -351,29 +315,13 @@ why heads that add up still have to pass the test.
 
 ### What isn't explained
 
-Of the search's programs, 36 are right for a d 8 model and fail the test. These numbers were taken
-before heads could share a look, which has passed one more since. In 26 of them the program's own reads
-hardly help: the same share is kept without them, so the heads lean in a way the program doesn't
-mention. We asked what the lean depends on, by letting each weight also depend on the query's place, its
-token, or both:
+58 census models have a right program and no explanation. In 39 of them no short description of every head
+keeps 99% of the answers; eight are sort, six prefix_parity and four prev_same. In the other 19 the heads can
+be described, and mostly wrong names do as well. Many of those tasks have two to four values, where a name
+says little more than a table.
 
-| passes when the weights also depend on the query's | |
-|---|---|
-| place | position_of (2 of 2), sort (3 of 8) |
-| token | prev_same (2 of 3), majority, mode, one hist |
-| place and token | since_zero (3 of 3), count_distinct (2 of 3) |
-| nothing here | kth_one, prefix_parity, rotate, sort on nine values, and six others |
-
-(modadd passes too, but with two tokens such weights can depend on the whole input, so that says
-nothing.) One prefix_count passes with a weight for each pair of key token and
-place. So about half of them attend by something fixed about the query and the key, and nothing worked
-out from the other tokens. That is a selection, such as "smaller values, for earlier places", and
-the program should say it. We don't let the test fit those weights, because a table over pairs of
-tokens and places could hide any selection at all.
-
-**rotate, kth_one, argoutlier and inversions** are read one by one in
-[how-models-work.md](how-models-work.md). rotate follows its program, but its heads share the cases between
-them. The small kth_one models really do something else.
+modadd is one of them. It adds two numbers by a Fourier code, which the program `(% (sum j (x j)) 17)`
+doesn't mention.
 
 **prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
 place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own
@@ -398,23 +346,13 @@ about the split, and the swap test shows it: 61 to 84% of the answers survive.
 **Compiled listings.** It misses dyck, though it reads the grown ones, and window_argmax, whose
 condition is longer than it tries.
 
-### How far the answers go
-
-How much does the search find by itself? We gave it only a model's answers, on 1,600 inputs, for one d 8
-model of each of 22 tasks. It read 19 exactly, and 15 when the candidates were ranked by their size
-alone. Most are the short programs we know, such as `(% (sum j (x j)) 17)` for modadd. It read rotate too,
-once we ranked a condition that picks one place by what it costs in the program, `(x e)`, and not by the
-longer comparison it stands for.
-
-So a short program that gives a model's answers is mostly a solution to the task, and says little about
-the model. The swap test is what ties it to the heads.
-
 ## Is the simplifier worth building?
 
 Not now. The plan was for a simplifier to prune, round and merge a trained listing before the
 decompiler read it. Three results count against it:
 
-- **The decompiler reads most of these trained models without it**, as above.
+- **The decompiler reads most of these trained models without it**, as above. The three results are from the
+  first decompiler, which searched for programs that give a model's answers.
 - **Pruning rarely helps with the rest.** We took the 25 v0.1 didn't read, ablated every unit they could
   lose while keeping 99.9% of their answers, and decompiled what was left. One then read exactly, a
   kth_one model, as a program of size 56 where the other two read as 13. Of the 22 that finished both

@@ -4,13 +4,68 @@ Context for agents working here. [README.md](README.md) has the commands.
 
 ## What this is
 
-`stdlogits/tga-algzoo-experiment` trains small **Triply Gated Attention (TGA) +
-SwiGLU** model organisms on ARC's AlgZoo tasks and reads them unit by unit. Its
-main product is a grid of parameter-matched TGA twins of ARC's 116 AlgZoo
-models (5 seeds each), published with every seed's unit circuit at
-`stdlogits/tga-algzoo` on Hugging Face. It is a sister to `pretrain-experiment`,
-whose architecture and optimizer it reuses at tiny scale. The repository is
-public, so a push publishes.
+`stdlogits/tga-algzoo-experiment` turns trained models into programs a person can read, and programs into
+models. Two languages meet here:
+
+- **etaoin** (`docs/etaoin.md`) is an assembly language for Triply Gated Attention (TGA) models. A listing
+  is a model's exact weights, one line per unit.
+- **shrdlu** (`docs/shrdlu.md`) is a small Scheme that says what is computed and leaves out how.
+
+The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. The toy models
+here (ARC's AlgZoo tasks and a census of small algorithmic ones) are where the two are worked
+out. The aim is a decompiler that reads a model of about 300M parameters, so a technique counts for more
+the less it depends on toy scale. The repository is public, so a push publishes. It is a sister to
+`pretrain-experiment`, whose architecture and optimizer it reuses at tiny scale.
+
+## The picture behind it
+
+A grown model has a core and a lot of slack. Many heads and units are inefficient or vestigial and hardly
+change what the model does. The core is circuits of individual units: QK channels, OV units and MLP units.
+In TGA each of them sits in a privileged basis, because SiLU, the norms and the gates act on one channel at
+a time, so single units are fairly legible. Decompiling means finding the units that matter, showing
+causally that the rest don't, and saying what the core computes in terms of those units.
+
+Three ways this has gone wrong, or nearly:
+
+1. **Moving the confusion somewhere else.** An early decompiler gave every answer by printing lookup
+   tables, 1,171 of them, and explained nothing. Quieter versions of the same thing are a constant fitted
+   per case, an average over states so rare that each is one input, and a long expression that fits by
+   chance. That is why unread parts are printed as holes, `(? L1 H0)`, and why checks run beside a control
+   with wrong names and the same freedom.
+2. **Shallow rules.** A pile of heuristics can read the tasks it was made on and teach nothing. The first
+   decompiler searched for short programs that give the answers. It worked at 6 tokens, has no path to a
+   large model, and mostly solved the task without saying anything about the weights. A rule that holds
+   across tasks is worth having even if few models need it, and models built to break the current rules
+   are a good way to find one.
+3. **Treating a head as a primitive.** A head is up to d/H channels and as many gated values, and naming it
+   as a whole hides what they do. It also makes the first two mistakes easier to make.
+
+## The languages and what connects them
+
+- `asm.py`: etaoin's reader, listing, assembler and disassembler (exact inverses up to float32 rounding, in
+  any orthonormal frame), and `interpret`, which runs a listing unit by unit. It can ablate units, patch a
+  single read, replace attention, and hold a residual, and it reuses an earlier run's unchanged sites.
+  `frame.py` gives the disassembler its canonical frame, a joint diagonalization of what is written and
+  what is read.
+- `shrdlu.py`: shrdlu's reader, interpreter and size. `programs/` has 32 programs, each giving its task's
+  answers.
+- `decompile.py`: goes through a listing one layer at a time, names what a token holds after it, and tests
+  each layer by holding the residual to those names. `terms.py` has the short expressions it picks from,
+  `heads.py` describes heads one by one, and `swap.py` asks whether the listing keeps its answers with the
+  attention the program implies. It reads discrete inputs only. It still names heads more than units, and
+  its layer test needs states that recur, which large models don't have; `docs/to-do.md` has the plan for
+  both.
+- `compile.py`: looks for the listing with the fewest units, using linear programs for a head's gains and
+  for the readout.
+- `unit_graph.py`: the units a model's answers need, by greedy mean ablation, and the edges between them by
+  path patching.
+- `docs/catalog.md` pairs shrdlu forms with the etaoin patterns that compute them, with hand-built listings
+  in `docs/catalog/`. `docs/compiler.md` covers both directions and what they read so far,
+  `docs/how-models-work.md` and `docs/linked-lists.md` read particular models, and `docs/to-check.md` has
+  the open questions.
+
+The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings are `.etaoin` files, programs
+`.shrdlu`.
 
 ## Models
 
@@ -21,7 +76,7 @@ public, so a push publishes.
   values linear, and a sigmoid output gate multiplies the attention output
   before `W_o`. Non-causal, with learned absolute positions. Because SiLU and
   the norms are elementwise and the gate is per channel, every QK channel, OV
-  unit and SwiGLU unit sits in a privileged basis, which is what the analysis
+  unit and SwiGLU unit sits in a privileged basis, which is what the decompiler
   relies on.
 - `hybrid`: `pretrain-experiment`'s Gated DeltaNet (negative eigenvalues) on
   every layer but the last, then causal NoPE TGA.
@@ -49,91 +104,33 @@ sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 them answered at every token (`readout="all"`). A task can bring its own input
 sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 
-## Analysis
+## Other analysis
 
-- `inspect.py`: per-unit reads in the spirit of `neuron-lens`: how
-  axis-aligned each unit family is (kurtosis against a random rotation), QK
-  dot-product concentration, gate sparsity, and top-activating inputs.
-- `resid.py`: residual-stream reads, after Caleb Briggs' "the residual stream is
-  already clean": coordinate privilege against random rotations, RMSNorm gains
-  against per-coordinate storage scale, the embedding directions block 0 leaves
-  untouched (generalized eigenvectors of its write energy against the
-  embedding's; what each carries and who reads it, beside the untrained model),
-  and an address patch for position-answer tasks. On the twins the structure is
-  basis-free more than coordinate-aligned: selection twins park position in a
-  block that layer 0 neither writes nor reads much.
-- `unit_graph.py`: unit circuits, traced on etaoin listings through `asm.interpret`
-  (a disassembled model or any other listing): greedy mean ablation finds the
-  units the answers (every token's, with readout all) need, and path patching
-  scores the edges between them. Each node also carries its profile by token
-  group (rank, or the cycle a node's walk reaches for `longest_cycle`) and by
-  answer.
-- `asm.py`: etaoin, a unit-by-unit assembly language for TGA in s-expressions
-  (`docs/etaoin.md`): the reader, the listing, the assembler and disassembler
-  (exact inverses up to float32 rounding, in any orthonormal frame), and an
-  interpreter that runs a listing unit by unit with mean ablation and read
-  patching under `unit_graph.py`'s unit names, computing units and writes only
-  when read and reusing an earlier run's unchanged sites. Slots are flat, `(d
-  i)`. `frame.py` gives the disassembler its canonical frame, the rotation that
-  jointly diagonalizes every writer's write energy and every reader's read
-  matrix (Jacobi sweeps compiled with numba), and comments each slot with the
-  writers and readers that hold the most of theirs there. The names are etaoin
-  shrdlu, a Linotype keyboard's first two columns; listings are `.etaoin` files,
-  programs `.shrdlu`.
-- `shrdlu.py`: shrdlu, a small Scheme a person reads (`docs/shrdlu.md`): the
-  reader, the interpreter and a program's size. `programs/` has 32 programs,
-  each giving its task's answers.
-- `compile.py`, `reader.py` and `decompile.py` (`docs/compiler.md`), all on discrete inputs: the
-  compiler looks for the listing with the fewest units, using linear programs for a head's gains and
-  for the readout. The reader is the decompiler's main route. It goes through a listing one layer at
-  a time, names where each head looks and what a token then holds, and tests each layer by holding the
-  residual to those names; what it can't name is a hole in the program. `decompile.py` is the second
-  opinion, a search for the shortest program from the answers alone and then from the heads. `swap.py`
-  is the bar for both, the swap test: with the attention the program implies in every head, the
-  listing keeps its answers. Where that fails for the reader, `weights.py` names how each head weighs its
-  keys in at most three short terms, which have to beat terms with wrong names. The simplifier planned
-  between them is not built; pruning did not make models easier to read. `docs/to-do.md` lists
-  what is decided but not built, and `docs/to-check.md` the open questions.
-  `docs/linked-lists.md` reads the linked lists that pointer models keep in their states, and
-  `docs/how-models-work.md` the models whose heads don't look where their program does.
-- `census.py`: the census (`docs/census.md`), small models trained on tasks
-  chosen to show how TGA computes each kind of thing shrdlu has to say, read for
-  the catalog that will pair shrdlu forms with etaoin patterns. Each read has the
-  circuit, each head's attention as named relations between query and key and
-  as a softmax of pair features fit to it by cross-entropy (with derived
-  variables such as bracket depth, the innermost open bracket and x^k(i)), and
-  each circuit unit's variables. Entries ending in `_c` are trained under the
-  causal mask. About a sixth of the heads circuits use still read as mixed.
-  `docs/catalog.md` drafts the catalog from it: each shrdlu form, the etaoin
-  patterns that compute it, and their cost, counted as the rank of a head's
-  logit table (QK channels) and the logit range its gains buy. Its hand-built
-  listings (`docs/catalog/*.etaoin`) are exact on every input.
-- `figures.py` draws the circuit diagrams and the twins-beside-ARC grid;
-  `zoo.py` holds the twin grid (ARC's parameter counts, the closest TGA config
-  per cell, training, best-seed selection, circuits, the Hugging Face export
-  and card).
+- `census.py` (`docs/census.md`): small models trained on tasks chosen to show how TGA computes each kind of
+  thing shrdlu can say. They are what the decompiler is worked out on. Entries ending in `_c` are trained
+  under the causal mask.
+- `zoo.py`: parameter-matched TGA twins of ARC's 116 AlgZoo models, 5 seeds each, published with every
+  seed's circuit and listing at `stdlogits/tga-algzoo` on Hugging Face. `figures.py` draws the circuits and
+  the twins-beside-ARC grid.
+- `inspect.py` and `resid.py`: reads of single units and of the residual stream. On the twins the residual's
+  structure is basis-free more than aligned with coordinates, while the units are aligned with theirs.
 
 ## Data
 
-`runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
-reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
-selection, every twin seed's circuit (`zoo_circuits/`), the census's reads (`census/`), and
-what the reader (`readings.json`) and the search (`decompiled.json`) make of the census's models and
-of compiled listings.
-The grid trains in well under an hour on an M-series Mac with MPS and CPU workers together, and traces every circuit in about a minute; census
-batch 1 trains in under two hours and batch 2 in under one; a batch reads in
-under an hour, or in about twenty minutes with `--redo`, which keeps the
-circuits.
+`runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's reference numbers
+(`arc_zoo_reference.json`), the twin plan and best-seed selection, every twin seed's circuit
+(`zoo_circuits/`), the census's reads (`census/`), and what the decompiler makes of the census's models and
+of compiled listings (`readings.json`). The twin grid trains in well under an hour on an M-series Mac, and
+the census in under three.
 
 ## Working here
 
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
-equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
-and circuit search, the residual reads, etaoin's round trips and interpreter, the
-census's tasks and reader, the catalog's listings, shrdlu's programs, the compiler,
-the reader, short weights, the search and the swap test, and
-train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
+equivalence, the four architectures, the optimizer, circuits, the residual reads,
+etaoin's round trips and interpreter, the census, the catalog's listings, shrdlu's
+programs, the compiler, the decompiler and its checks, and train/eval/inspect smoke
+runs, in about a minute on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
 leaves out hosts, machines and local paths. a9 keeps capabilities work

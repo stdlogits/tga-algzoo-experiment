@@ -1,759 +1,672 @@
-"""The decompiler: an etaoin listing to a short shrdlu program that explains it (docs/compiler.md).
+"""The decompiler: an etaoin listing to a shrdlu program, one layer at a time (docs/compiler.md).
 
-It searches twice. First from the answers alone: it lists short reductions over positions, keeps those
-that say the most about the listing's answers, lets later rounds build on earlier ones (one round per
-layer), and looks for the shortest expressions over them that give every answer. That says little
-about the listing, so each program found then takes the swap test (`swap.py`): with the attention it
-implies in every head, the listing must keep its answers.
+Before layer 0 a token holds its place and its value. In each layer the decompiler looks at every head's
+units, which are functions of what the query and the key hold, and names two things from them: where
+the head looks, as a relation between something the query holds and something the key holds, and what
+it brings from there. Together they make a variable, such as `(x (x i))`. The few variables that
+settle what the later layers read are what a token holds next.
 
-If none passes, it searches again from the heads. For each head it keeps the reductions the head could
-be computing: the keys the reduction picks are where the head attends (or, for one that adds up, the
-head attends evenly), and the reduction's value can be read off the head's OV units.
-
-The search is bounded: conditions of up to two comparisons beside the mask, and answers of a few
-operations over the reductions. When nothing in reach explains the listing, the closest is returned,
-with what it gets wrong.
+Each step is checked by holding the model to the names: the residual after the layer is replaced by
+its average over the tokens that hold the same, and the answers have to stay. The answer is then the
+shortest expression over the variables left at the end. Inputs only say which states occur and serve
+for the checks; the program is never guessed from its answers.
 """
 
 from __future__ import annotations
 
-import hashlib
 import itertools
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 
 from . import shrdlu
-from .asm import Listing, Run, interpret
-from .compile import _start, inputs
-from .shrdlu import NONE, OPS, Program
+from .asm import EPS, Listing, interpret
+from .compile import inputs
+from .heads import Heads, describe
+from .shrdlu import OPS, Program
 from .swap import BAR, Swap, swap
+from .terms import CMP, Answers, Term, distinct, has, rename, sub
 
-CMP = ("=", "<", "<=", ">", ">=")
+FEW = 400           # inputs the looks are scored on
+ENOUGH = 0.995      # answers a layer's names have to keep if they can, since what one layer loses the next can't find
+FIRM = 0.998        # answers a program has to give, since a model can slip on a rare input
+LEAST = 0.95        # and has to keep for the layers after it to be read at all
+SOME = 800          # inputs the last expression is searched on
+FLAT = 0.1          # a head whose attention is this close to even adds up
 
 
 @dataclass
-class Term:
-    """An expression in the position "i" (and maybe the value "v"), with its values: [B, q], or
-    [B, q, V] with "v", at the positions asked about."""
+class Look:
+    """Where a head looks: keys `_j` for which `cond` holds (every key, if None)."""
 
-    expr: object
-    data: np.ndarray
-    uses: frozenset = frozenset()     # the reductions inside, as shown text
-    size: int = field(init=False)
+    cond: object
+    share: float                      # how much of the way the attention departs from even it gives, 0 to 1
+    kind: str = "the"                 # "the", "last", "first", or "all" for a head that adds up
+    at: object = None                 # the place itself, when the condition is (= _j at)
+    own: bool = False                 # whether a token always matches itself
 
-    def __post_init__(self) -> None:
-        self.size = shrdlu.size(self.expr)
+    @property
+    def text(self) -> str:
+        return "every key" if self.cond is None else shrdlu.show(rename(["count", "_j", self.cond])[2])
+
+
+@dataclass
+class Layer:
+    """What a token holds after a layer, and how well that settles the rest."""
+
+    held: list[Term]
+    looks: dict[str, list[Look]]      # by head, the best first
+    settled: float                    # the share of what later units read that `held` settles, on new inputs
+    kept: float                       # the share of answers kept when the residual is held to `held`
+    states: int = 0                   # how many different states occur
+    wrong: float = 0.0                # the most kept with wrong names for them
+    others: list[list[Term]] = field(default_factory=list)      # other variables that would do as well
+    tested: float = 1.0               # the share of inputs `kept` is judged on: those with no state of their own
 
 
 @dataclass
 class Reading:
     """What `decompile` found."""
 
-    program: Program
-    swap: Swap                        # the swap test: answers given and kept, and what each head was taken to do
-    source: str                       # "answers" or "heads": the search that found it
-    size: int = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.size = shrdlu.size(self.program)
+    program: Program | None
+    layers: list[Layer] = field(default_factory=list)
+    swap: Swap | None = None
+    heads: Heads | None = None        # what each head does, when they don't all look where the program does
+    alone: float | None = None        # with a hole: the share of answers the named part gives by itself
 
     @property
-    def agree(self) -> float:
-        """The share of the listing's answers the program gives."""
-        return self.swap.agree
+    def right(self) -> bool:
+        """Whether the program has no holes. One is only printed whole when it gives the answers, 99.8% of them
+        or more, since a model can slip on a rare input."""
+        return self.program is not None and not shrdlu.holes(self.program.body)
 
     @property
     def explains(self) -> bool:
-        return self.swap.explains
+        """The program is right, a token holds what it says after every layer, and each head looks where the
+        program does or has a short description of its own."""
+        return self.right and (self.swap.holds or self.heads is not None and self.heads.holds) and all(l.kept >= BAR and l.tested for l in self.layers)
 
     def report(self) -> str:
-        """The program, with what each head was allowed on the side, and a warning when it isn't the whole story."""
-        s, out = self.swap, []
-        if s.agree < 1:
-            out.append(f"; the closest program found: it gives {s.agree:.1%} of the listing's answers")
-        elif not s.explains:
-            out.append("; it gives every answer but doesn't explain the listing: with each head looking where the")
-            out.append(f"; program does, {s.kept:.1%} of the answers stay ({s.bare:.1%} with even looks alone)")
-            if s.alone:
-                out.append("; heads that do something else, and what is kept when each is swapped alone: "
-                           + ", ".join(f"{h} {v:.1%}" for h, v in s.alone.items()))
-        elif s.bare >= BAR:
-            out.append("; the listing's heads only add evenly, so any program that gives its answers explains it as well")
-        if s.agree == 1:
-            out += [f"; {h} leans, with weights " + ", ".join(f"{k} ×{v:.2g}" for k, v in look.lean.items())
-                    for h, look in s.heads.items() if look.lean]
-        p = self.program
-        return "\n".join([*out, f"(define ({p.name} {p.x}) {shrdlu.show(p.body)})"]) + "\n"
+        """What was read, layer by layer, as comments, and then the program."""
+        out, p = [], self.program
+        for l, layer in enumerate(self.layers):
+            missed = "" if layer.kept >= BAR else " at best"
+            out.append(f"; after layer {l} a token holds{missed} {', '.join(shrdlu.show(rename(t.expr)) for t in layer.held) or 'nothing'}")
+            out.append(f";   {layer.kept:.1%} of the answers stay ({layer.wrong:.1%} with wrong names), {layer.states} states"
+                       + ("" if layer.tested == 1 else f", {1 - layer.tested:.0%} of inputs with one of their own" if layer.tested else ", each seen only once, so this says nothing"))
+            for h, ls in layer.looks.items():
+                out.append(f";   {h} looks where {ls[0].text}" + (f", {ls[0].kind}" if ls[0].kind not in ("the", "all") else "") + f" ({ls[0].share:.2f})")
+        if self.swap:
+            s = self.swap
+            if s.agree < 1:
+                out.append(f"; the program gives {s.agree:.2%} of the listing's answers")
+            out.append(f"; with each head looking where the program does, {s.kept:.1%} of the answers stay "
+                       + (f"({s.silent:.1%} with every head silent)" if s.silent is not None else f"({s.bare:.1%} with even looks alone)"))
+        if w := self.heads:
+            controls = [f"{c:.1%} with {name}" for c, name in ((w.wrong, "wrong names"), (w.silent, "every head silent")) if c is not None]
+            how = f"{w.kept:.1%} stay" + (f" ({', '.join(controls)})" if controls else "")
+            out.append(f"; with each head as below, {how}" if w.holds else f"; no short description is found for every head: at best {how}")
+            out += [f";   {h} {does.text}" for h, does in w.does.items() if w.holds]
+        if not self.right:
+            out.append(f"; not read: {', '.join(shrdlu.holes(p))}. " + (
+                "Every layer is named, but no short program over what the token holds gives the answers" if self.alone is None
+                else f"What is named gives {self.alone:.1%} of the answers by itself"))
+        return "\n".join([*out, shrdlu.show(["define", [p.name, p.x], p.body])]) + "\n"
 
 
-# --- expressions ---------------------------------------------------------------------------------
+# --- states --------------------------------------------------------------------------------------
 
 
-def _sub(t, name: str, by):
-    if isinstance(t, list):
-        return [_sub(u, name, by) for u in t]
-    return by if t == name else t
+def _code(t: Term, like: np.ndarray) -> np.ndarray:
+    """A number for each value of a term, [B, q]."""
+    d = t.data[:, -like.shape[1]:]
+    if d.ndim == 2:
+        return np.unique(np.round(d, 6), return_inverse=True)[1].reshape(like.shape)
+    c = np.zeros(like.shape, dtype=np.int64)
+    for u in np.moveaxis(d, -1, 0):
+        c = _join(c, np.unique(np.round(u, 6), return_inverse=True)[1].reshape(like.shape))
+    return c
 
 
-def _has(t, name: str) -> bool:
-    return any(_has(u, name) for u in t) if isinstance(t, list) else t == name
+def _join(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """A number for each pair of two states."""
+    m = int(b.max()) + 1
+    c = a * m + b
+    top = (int(a.max()) + 1) * m
+    if top < 4 * c.size:                                                      # few enough to count without sorting
+        there = np.zeros(top, dtype=np.int64)
+        there[c.reshape(-1)] = 1
+        return (np.cumsum(there) - 1)[c]
+    return np.unique(c, return_inverse=True)[1].reshape(a.shape)
 
 
-def _rename(t, depth: int = 0):
-    """Binders named by how deep they are: j, then k, l, m."""
-    if not isinstance(t, list):
-        return t
-    if t[0] in shrdlu.REDUCTIONS:
-        b = t[1]
-        old = b[0] if isinstance(b, list) else b
-        if isinstance(old, str) and old.startswith("_"):
-            new = "jklm"[min(depth, 3)]
-            t = _sub(t, old, new)
-            return [t[0], *(_rename(u, depth + 1) for u in t[1:])]
-        return [t[0], *(_rename(u, depth) for u in t[1:])]
-    return [_rename(u, depth) for u in t]
+def codes(terms: list[Term], like: np.ndarray) -> np.ndarray:
+    """A number for each combination of the terms' values: the state of every token, [B, q]."""
+    c = np.zeros(like.shape, dtype=np.int64)
+    for t in terms:
+        c = _join(c, _code(t, like))
+    return c
 
 
-# --- the reductions worth considering ------------------------------------------------------------
+def average(c: np.ndarray, z: torch.Tensor) -> torch.Tensor:
+    """`z` [B, q, d] with every token's row replaced by the average over its state."""
+    g, flat = torch.as_tensor(c.reshape(-1)), z.reshape(-1, z.shape[-1])
+    s = torch.zeros(int(g.max()) + 1, z.shape[-1], dtype=z.dtype).index_add_(0, g, flat)
+    return (s / torch.bincount(g)[:, None])[g].reshape(z.shape)
 
 
-class _Search:
-    def __init__(self, lst: Listing, x: np.ndarray, none: int | None, run: Run | None = None) -> None:
-        self.lst, self.x, self.none = lst, x.astype(float), none
+def _others(g: np.ndarray, z: torch.Tensor, back: torch.Tensor, off) -> torch.Tensor:
+    """For each row of `z` [N, d], the average over the other rows of its group, with `back` counted as one more
+    if that is closer over all by `off`, and in place of it where there are none."""
+    s = torch.zeros(int(g.max()) + 1, z.shape[-1], dtype=z.dtype).index_add_(0, (g := torch.as_tensor(g)), z)
+    n, rest = torch.bincount(g)[g][:, None], s[g] - z
+    plain, mixed = torch.where(n > 1, rest / (n - 1).clamp_min(1), back), (rest + back) / n
+    return min((mixed, plain), key=off)
+
+
+def _added(g: np.ndarray, X: np.ndarray, z: torch.Tensor) -> torch.Tensor:
+    """For each row of `z` [N, d], what the others of its group say by least squares on the features `X` [N, f]."""
+    out, X = torch.zeros_like(z), torch.as_tensor(X)
+    for rows in np.split(np.argsort(g, kind="stable"), np.cumsum(np.bincount(g))[:-1]):
+        a = torch.cat([X[rows], torch.ones(len(rows), 1, dtype=z.dtype)], 1)
+        a = a[:, a.abs().amax(0) > 0]
+        fit = torch.linalg.solve(a.T @ a + 1e-2 * torch.eye(a.shape[1], dtype=z.dtype), a.T)
+        own = (a * fit.T).sum(1, keepdim=True).clamp(max=0.99)                # how much of a row's guess is the row itself
+        out[rows] = z[rows] - (z[rows] - a @ (fit @ z[rows])) / (1 - own)
+    return out
+
+
+def guess(terms: list[Term], z: torch.Tensor, see: torch.Tensor) -> torch.Tensor:
+    """`z` [B, q, d] with every token's row replaced by what the other tokens say of it, given the terms. That is
+    the average over those in the same state, and where there are few, more of what they say with less: for
+    tokens of the same place and value, one amount for each value of each term, added up. A list of counts
+    has one for each count of each value, or one for each value, times its count. `see` [d, r] is what the
+    later units read of a residual, and the closest of these guesses is the one that is closest there."""
+    like, flat = np.zeros(z.shape[:2]), z.reshape(-1, z.shape[-1])
+    own = [t for t in terms if t.expr in ("i", ["x", "i"])]
+    rest = [t.data[:, -like.shape[1]:].reshape(len(flat), -1) for t in terms if not any(t is u for u in own)]
+    g = codes(own, like).reshape(-1)
+    off = lambda new: float((((new - flat) @ see) ** 2).sum())
+    back = _others(g, flat, flat.mean(0).expand_as(flat), off)
+    levels = [(d[:, k], np.unique(d[:, k])) for d in rest for k in range(d.shape[1])]
+    kinds = [[d - d.mean(0) for d in rest if d.shape[1] > 1], [(d[:, None] == u[None, 1:]) * 1.0 for d, u in levels if 1 < len(u) <= 24]]
+    for X in kinds:
+        if X:
+            back = min((back, _added(g, np.concatenate(X, 1), flat)), key=off)
+    return _others(codes(terms, like).reshape(-1), flat, back, off).reshape(z.shape)
+
+
+def settles(c: np.ndarray, z: torch.Tensor) -> float:
+    """How much of `z` the state settles, on inputs whose states' averages come from the other half. States
+    the other half never shows count against it once they are over a third."""
+    h, m = len(z) // 2, int(c.max()) + 1
+    g = torch.as_tensor(c)
+    a, b, ga, gb = z[:h].reshape(-1, z.shape[-1]), z[h:].reshape(-1, z.shape[-1]), g[:h].reshape(-1), g[h:].reshape(-1)
+    n = torch.bincount(ga, minlength=m)
+    s = torch.zeros(m, z.shape[-1], dtype=z.dtype).index_add_(0, ga, a) / n.clamp_min(1)[:, None]
+    on = (n > 0)[gb]
+    if float(((b - a.mean(0)) ** 2).sum()) < 1e-12:
+        return 1.0
+    lost = max(0.0, 1 - float(on.double().mean()) - 0.33)
+    return float(1 - ((b - s[gb])[on] ** 2).sum() / ((b - a.mean(0))[on] ** 2).sum().clamp_min(1e-12)) - lost
+
+
+# --- keeping tables out --------------------------------------------------------------------------
+
+
+def _fitted(e) -> int:
+    """How many numbers in an expression were picked to fit. Offsets by one are not; they are ints here."""
+    return sum(map(_fitted, e)) if isinstance(e, list) else isinstance(e, float)
+
+
+def _shorter_than_table(e, leaves: list[Term], like: np.ndarray) -> bool:
+    """Whether an expression over `leaves` costs at most half of the `cond` that lists its value for each of
+    their states (about 10 for each state after the first). Up to three states nothing is much shorter."""
+    names = [t.expr for t in leaves]
+    bare = lambda u: "a" if u in names else [bare(w) for w in u] if isinstance(u, list) else u
+    states = int(codes(leaves, like).max()) + 1
+    return states <= 3 or shrdlu.size(bare(e)) <= 5 * (states - 1)
+
+
+# --- one layer at a time -------------------------------------------------------------------------
+
+
+class _Layers:
+    def __init__(self, lst: Listing, x: np.ndarray, none: int | None) -> None:
+        self.lst, self.x, self.none = lst, x, none
         self.B, self.n = x.shape
         self.V = lst.vocab
-        self.run = interpret(lst, torch.as_tensor(x)) if run is None else run
+        self.t = torch.as_tensor(x)
+        self.run = interpret(lst, self.t)
+        self.y = self.run.logits.argmax(-1).numpy().reshape(self.B, -1)
         self.fresh = itertools.count()
-        i = np.broadcast_to(np.arange(self.n, dtype=float), x.shape)
-        self.known = [Term("i", i), Term(["x", "i"], self.x)]
-        self.found: dict[str, list[Term]] = {}
-        self.adders: list[tuple[int, int]] = []
-        self.pickers: list[tuple[int, int]] = []
+        self.holds: dict = {}
+        self.memo: dict[str, np.ndarray] = {}
+        self.seen = np.tril(np.ones((self.n, self.n), bool)) if lst.causal else np.ones((self.n, self.n), bool)
 
-    # ---- terms a condition may compare
-    def terms(self) -> list[Term]:
-        """The known streams and a little arithmetic on them."""
-        n, out = self.n, list(self.known)
-        small = sorted(self.known, key=lambda t: t.size)[:8]
-        for t in small:
-            out += [Term(["-", "n", 1, t.expr], n - 1 - t.data, t.uses), Term(["+", t.expr, 1], t.data + 1, t.uses),
-                    Term(["-", t.expr, 1], t.data - 1, t.uses), Term(["-", 1, ["*", 2, t.expr]], 1 - 2 * t.data, t.uses)]
-        for a, b in itertools.combinations(small, 2):
-            both = a.uses | b.uses
-            out += [Term(["+", a.expr, b.expr], a.data + b.data, both), Term(["-", a.expr, b.expr], a.data - b.data, both),
-                    Term(["-", b.expr, a.expr], b.data - a.data, both),
-                    Term(["%", ["+", a.expr, b.expr], "n"], (a.data + b.data) % n, both)]
-        return _distinct(out)
+    def term(self, e) -> Term | None:
+        """An expression in the position "i" (and the value "v"), worked out by shrdlu itself."""
+        key = shrdlu.show(rename(e))
+        if key not in self.memo:
+            self.memo[key] = self.work_out(e, {"x": self.x})
+        d = self.memo[key]
+        return Term(e, d, frozenset([key])) if np.isfinite(d).all() else None
 
-    # ---- the test on values
-    def reader(self, out: np.ndarray, qs: list[int]):
-        """A test of whether some `r` [B, q] can be read off a head's outputs [B, q, units], given the
-        token and the position there: linearly, or from the nearest other input."""
-        groups = []                                                           # (query, rows, outputs, how to fit them)
-        for q in range(len(qs)):
-            tok = self.x[:, qs[q]]
-            rows = [np.flatnonzero(tok == v) for v in np.unique(tok)]
-            if min(len(g) for g in rows) < 8 * (out.shape[2] + 1):
-                rows = [np.arange(self.B)]
-            for g in rows:
-                F = out[g, q]
-                if np.ptp(F, axis=0).max() < 1e-9:
-                    groups.append((q, g, None, None))
-                    continue
-                F = (F - F.mean(0)) / (F.std(0) + 1e-9)
-                U, s, _ = np.linalg.svd(np.c_[F, np.ones(len(F))], full_matrices=False)
-                groups.append((q, g, F, U[:, s > s[0] * len(F) * np.finfo(float).eps]))
-        near: dict[int, np.ndarray] = {}
+    def work_out(self, e, streams: dict[str, np.ndarray]) -> np.ndarray:
+        r = shrdlu._Run(self.x.astype(float), self.V)
+        env, shape, k = r.bind("i", False, {s: shrdlu._Stream(d.astype(float)) for s, d in streams.items()}, 0), (self.B, self.n), 1
+        if has(e, "v"):
+            env, shape, k = r.bind("v", True, env, 1), (self.B, self.n, self.V), 2
+        with np.errstate(all="ignore"):
+            return np.array(np.broadcast_to(r.at(r.ev(e, env, k), k), shape), dtype=float)
 
-        def nearest(m: int) -> np.ndarray:
-            if m not in near:
-                F = groups[m][2]
-                d = ((F[:, None] - F[None]) ** 2).sum(-1)
-                np.fill_diagonal(d, np.inf)
-                near[m] = d.argmin(1)
-            return near[m]
+    def wrong(self, t: Term, rng: np.random.Generator) -> Term:
+        """A term with a wrong name: the same expression, but the token's own place and value go through a
+        shuffle that moves all of them, so (x (x i)) becomes (x p(x i)). One that says nothing of the
+        token itself is dealt to other inputs."""
+        if not has(t.expr, "i"):
+            return Term(t.expr, t.data[rng.permutation(self.B)])
 
-        def readable(r: np.ndarray) -> bool:
-            good, total = 0.0, r.size
-            for m, (q, g, F, U) in enumerate(groups):
-                y = r[g, q]
-                if np.ptp(y) < 1e-9:
-                    good += len(y)
-                elif F is None:
-                    good += (y == np.round(np.median(y))).sum()
-                else:
-                    hit = (np.abs(U @ (U.T @ y) - y) < 0.45 * np.diff(np.unique(y)).min()).mean()
-                    good += len(y) * (hit if hit >= 0.99 else max(hit, (y[nearest(m)] == y).mean()))
-            return good >= 0.97 * total
+        def moved(m: int) -> np.ndarray:
+            p = rng.permutation(m)
+            return np.roll(p, 1)[np.argsort(p)]                               # one cycle through all of them
 
-        return readable
+        def walk(u):
+            if u == "i" or u == ["x", "i"]:
+                return ["own-i" if u == "i" else "own-x", "i"]
+            return [walk(w) for w in u] if isinstance(u, list) else u
 
-    def odd(self, e) -> int:
-        """How many comparisons in an expression set a token against a position. Pointers do, but a head
-        that adds up seldom does, so such readings wait their turn."""
-        if not isinstance(e, list):
-            return 0
-        tok = lambda u: isinstance(u, list) and u[0] == "x"
-        pos = lambda u: u == "i" or isinstance(u, str) and u.startswith("_")
-        here = e[0] in CMP and len(e) == 3 and (tok(e[1]) and pos(e[2]) or pos(e[1]) and tok(e[2]))
-        return here + sum(self.odd(u) for u in e)
+        d = self.work_out(walk(t.expr), {"x": self.x, "own-x": moved(self.V)[self.x], "own-i": np.broadcast_to(moved(self.n), self.x.shape)})
+        return Term(t.expr, np.nan_to_num(d, nan=-1.0, posinf=-1.0, neginf=-1.0))
 
-    def says(self, r: np.ndarray, qs: list[int]) -> bytes:
-        """What is left of `r` once the token and position there are known, up to sign and scale: equal
-        for two reductions that tell the program the same thing."""
-        g = (self.x[:, qs] * self.n + np.arange(len(qs))).astype(int).reshape(-1)
-        n = np.maximum(np.bincount(g), 1)
-        flat = r.reshape(len(g), -1)
-        left = np.stack([c - (np.bincount(g, c) / n)[g] for c in flat.T], 1)
-        left = left / (np.abs(left).max() + 1e-12)
-        k = np.argmax(np.abs(left.reshape(-1)) > 1e-3)
-        return np.round(left * np.sign(left.reshape(-1)[k] or 1), 4).tobytes()
+    def key(self, e):
+        """What the query holds as `e`, held by the key `_j` instead. Binders inside `e` get new names."""
+        names = set()
 
-    def tells(self, terms: list[Term], out: np.ndarray, qs: list[int]) -> dict[int, float]:
-        """By a term's id, how much of `out` [B, q, columns] it accounts for, once the token and the
-        position there are known: a head may hold much that a short reduction doesn't mention."""
-        g = (self.x[:, qs] * self.n + np.arange(len(qs))).astype(int).reshape(-1)
-        order = np.argsort(g, kind="stable")                                  # rows of one group together
-        starts = np.flatnonzero(np.r_[True, np.diff(g[order]) > 0])
-        n = np.diff(np.r_[starts, len(g)])
-        inside = lambda c: c - np.repeat(np.add.reduceat(c, starts, axis=-1) / n, n, axis=-1)   # [.., rows]
-        o = inside(out.reshape(len(g), -1)[order].T.astype(float))
-        sd = o.std(-1, keepdims=True)
-        o = o / (sd + 1e-12) * (sd > 1e-9)
-        total = (o**2).sum()
-        if total == 0:
-            return {id(t): 0.0 for t in terms}
-        got = {}
-        flat = [t for t in terms if t.data.ndim == 2]
-        for at in range(0, len(flat), 128):
-            some = flat[at:at + 128]
-            c = inside(np.stack([np.where(t.data == NONE, -1, t.data).reshape(-1)[order] for t in some]))
-            top = sum(np.add.reduceat(c * u, starts, axis=-1) ** 2 for u in o)
-            r = (top / (np.add.reduceat(c * c, starts, axis=-1) + 1e-9)).sum(-1) / total
-            got |= {id(t): round(float(v), 9) for t, v in zip(some, r)}
-        for t in terms:
-            if t.data.ndim == 3:
-                R = inside(t.data.reshape(len(g), -1)[order].T).T
-                got[id(t)] = float(1 - ((o.T - R @ np.linalg.lstsq(R, o.T, rcond=None)[0]) ** 2).sum() / total)
-        return got
+        def walk(u):
+            if isinstance(u, list):
+                for w in u:
+                    walk(w)
+            elif isinstance(u, str) and u.startswith("_"):
+                names.add(u)
 
-    def plain(self, r: np.ndarray, qs: list[int]) -> bool:
-        """Whether `r` [B, q] is a function of the token and the position alone."""
-        g = (self.x[:, qs] * self.n + np.arange(len(qs))).astype(int).reshape(-1)
-        hi, lo = np.full(g.max() + 1, -np.inf), np.full(g.max() + 1, np.inf)
-        np.maximum.at(hi, g, r.reshape(-1)), np.minimum.at(lo, g, r.reshape(-1))
-        return bool((hi - lo)[np.isfinite(hi)].max() < 1e-9)
+        walk(e)
+        for old in names:
+            e = sub(e, old, f"_{next(self.fresh)}")
+        return sub(e, "i", "_j")
 
-    def outputs(self, l: int, h: int) -> np.ndarray | None:
-        """What a head's OV units put out [B, q, units], or None if it writes nothing that varies."""
-        D = self.lst.head_dim
-        out = self.run.layers[l]["ov"][..., h * D:(h + 1) * D].numpy()
-        write = np.abs(self.lst.ov[l, h, :, 2]).max(-1)
-        live = [c for c in range(D) if write[c] > 0 and np.ptp(out[..., c]) > 1e-9]
-        return out[..., live] if live else None
-
-    def head(self, l: int, h: int) -> list[Term]:
-        """Reductions a head could be computing, the likeliest first."""
-        out = self.outputs(l, h)
-        if out is None:
+    # ---- naming the two sides
+    def sides(self, held: list[Term], z: np.ndarray, most: int = 3) -> list[Term]:
+        """The fewest held variables that together settle one side of a head's units, `z` [B, q, channels].
+        They are tried together, since a sum such as (i + x_0) % n shows in neither part alone."""
+        z = torch.as_tensor(z)
+        if float(((z - z.mean((0, 1))) ** 2).mean()) <= 1e-9 * float((z**2).mean()):
             return []
-        A = self.run.layers[l]["A"][:, h].numpy()                             # [B, q, n]
-        qs, seen = self.queries(A.shape[1])
-        uneven = np.abs(A - seen / seen.sum(-1, keepdims=True)).sum(-1).mean()   # 0 for an even head, near 2 for a sharp one
-        picks = adds = []
-        if uneven > 0.1:
-            self.pickers.append((l, h))
-            layer = [o for o in (self.outputs(l, k) for k in range(self.lst.heads)) if o is not None]
-            picks = self.likely(self.picking(A[None], qs, seen), out, qs, np.concatenate(layer, -1))
-        if uneven < 1.2:                                                      # weights that lean still add up
-            adds = self.likely(self.adding(qs, seen), out, qs)
-            self.adders.append((l, h))
-        return [t for pair in itertools.zip_longest(picks, adds) for t in pair if t is not None]
-
-    def together(self, l: int) -> list[Term]:
-        """What the adding heads up to a layer hold between them, when one is too narrow for it."""
-        if len(self.adders) < 2 or self.adders[-1][0] != l:
-            return []
-        outs = [self.outputs(*a) for a in self.adders]
-        q = min(o.shape[1] for o in outs)
-        qs, seen = self.queries(q)
-        return self.likely(self.adding(qs, seen), np.concatenate([o[:, -q:] for o in outs], -1), qs)
-
-    def shared(self, l: int) -> list[Term]:
-        """What a layer's picking heads select between them."""
-        hs = [h for m, h in self.pickers if m == l]
-        if len(hs) < 2:
-            return []
-        A = self.run.layers[l]["A"][:, hs].numpy().swapaxes(0, 1)
-        qs, seen = self.queries(A.shape[2])
-        out = np.concatenate([self.outputs(l, h) for h in hs], -1)
-        return self.likely(self.picking(A, qs, seen), out, qs)
-
-    def queries(self, q: int) -> tuple[list[int], np.ndarray]:
-        """The positions a layer runs at, and the keys each may see."""
-        qs = list(range(self.n)) if q == self.n else [self.n - 1]
-        return qs, np.tril(np.ones((self.n, self.n), bool))[qs] if self.lst.causal else np.ones((len(qs), self.n), bool)
-
-    def likely(self, got: Iterable[Term], out: np.ndarray, qs: list[int], layer: np.ndarray | None = None) -> list[Term]:
-        """The candidates whose values can be read off these outputs, those that account for the most
-        of them first. What a head picks may be read off its whole `layer`: a narrow head can attend
-        to the right key while others carry part of the value."""
-        readable = self.reader(out if layer is None else layer, qs)
-        keep, same = [], {}
-        got = _distinct(got)
-        tells = self.tells(got, out, qs)
-        rank = {id(t): t.size + 6 * self.odd(t.expr) - 40 * tells[id(t)] for t in got}
-        for t in sorted(got, key=lambda t: (rank[id(t)], t.size)):
-            if tells[id(t)] < 0.05:                                           # nothing the head puts out
-                continue
-            says = self.says(t.data, qs) + (b"signed" if "(* 2" in shrdlu.show(t.expr) else b"")
-            if same.get(says, 0) >= 3:
-                continue
-            r = t.data if t.data.ndim == 2 else None
-            if r is not None and self.plain(r, qs):
-                continue
-            if r is not None and readable(np.where(r == NONE, -1, r)) or \
-                    r is None and all(readable(t.data[..., v]) for v in range(self.V)):
-                keep.append(t)
-                same[says] = same.get(says, 0) + 1
-            if len(keep) >= 50:
+        flat, best = [t for t in held if t.data.ndim == 2][:6], ([], 0.0)
+        for m in range(1, most + 1):
+            r, _, got = max(((settles(codes(list(ts), z[..., 0]), z), -k, list(ts)) for k, ts in enumerate(itertools.combinations(flat, m))),
+                            key=lambda u: u[:2], default=(0.0, 0, []))
+            if r > best[1] + 0.003:
+                best = got, r
+            if best[1] > 0.998:
                 break
-        return keep
+        return best[0]
 
-    def conditions(self, qs: list[int], some=slice(None), most: int | None = None) -> list[tuple]:
-        """Comparisons between a key's term and a query's, or a key's and a number, shortest first: (with
-        "_j" the key, where it holds [B, q, n], its two sides)."""
-        T = [t for t in self.terms() if t.data.ndim == 2]
-        numbers = range(max(self.V or 0, 2))
-        out, last = [], len(qs) == 1
-        for k in self.known:
-            if not _has(k.expr, "i"):
+    def things(self, side: list[Term]) -> list[Term]:
+        """What a token can compare with: what it holds, a little arithmetic on it, and constants."""
+        n, out = self.n, [Term(float(c), np.full(self.x.shape, float(c))) for c in range(max(self.n, self.V))]
+        for t in side:
+            out += [t, Term(["-", t.expr, 1], t.data - 1), Term(["+", t.expr, 1], t.data + 1), Term(["-", "n", 1, t.expr], n - 1 - t.data)]
+        for a, b in itertools.permutations(side, 2):
+            out += [Term(["-", a.expr, b.expr], a.data - b.data), Term(["%", ["-", a.expr, b.expr], "n"], (a.data - b.data) % n)]
+            if a.size <= b.size:
+                out += [Term(["+", a.expr, b.expr], a.data + b.data), Term(["%", ["+", a.expr, b.expr], "n"], (a.data + b.data) % n)]
+        return distinct(out)
+
+    def relations(self, asks: list[Term], keys: list[Term], Tq: int, score) -> list[tuple]:
+        """Conditions on a query and a key, as (condition, the matches [B, q, n]): one comparison, or two on
+        different things of the key. `score` rates the matches, and the pairs are made from the best."""
+        seen, out = self.seen[-Tq:], []
+        for key in keys:
+            kd, ke = key.data[:FEW, None, :], self.key(key.expr)
+            own = [Term(self.key(a.expr), a.data) for a in self.things([k for k in keys if k is not key])] if len(keys) > 1 else []
+            own += [Term(["-", ["*", 2, a.expr], 1], 2 * a.data - 1) for a in own if has(a.expr, "_j")]
+            for ask, inside in [(a, False) for a in asks] + [(a, True) for a in own if has(a.expr, "_j")]:
+                d = ask.data[:FEW, None, :] if inside else ask.data[:FEW, -Tq:, None]
+                for op in CMP:
+                    m = np.broadcast_to(OPS[op](kd, d), (len(kd), Tq, self.n)) & seen
+                    if m.any(-1).mean() >= 0.3 and (m.sum(-1) == seen.sum(-1)).mean() <= 0.9:
+                        out.append((score(m) - 0.004 * ask.size, [op, ke, ask.expr], shrdlu.show(ke), m))
+        out.sort(key=lambda s: -s[0])
+        by = [[s for s in out if s[2] == k][:6] for k in dict.fromkeys(s[2] for s in out)][:3]
+        both = [(["&", a[1], b[1]], a[3] & b[3]) for one, two in itertools.combinations(by, 2) for a in one for b in two
+                if _fitted(a[1]) + _fitted(b[1]) < 2]
+        return [(c, m) for _, c, _, m in out[:40]], [(c, m) for c, m in both if m.any(-1).mean() >= 0.3]
+
+    # ---- where a head looks
+    def looks(self, asks: list[Term], keys: list[Term], A: np.ndarray) -> list[Look]:
+        """Relations between the query and the key, by how much of the way `A` [B, q, n] departs from an even
+        look they give. A head that only half looks somewhere, or only for some queries, still shows where."""
+        A, Tq = A[:FEW], A.shape[1]
+        seen, idx = self.seen[-Tq:], np.arange(self.n)
+        even = seen / seen.sum(-1, keepdims=True)
+        level = Look(["<=", "_j", "i"] if self.lst.causal else None, float(1 - np.abs(A - even).sum(-1).mean() / 2), "all")
+        if level.share > 1 - FLAT or not keys:
+            return [level]
+        D = A - even
+        total = float((D**2).sum())
+
+        def fit(u):
+            u = np.where(u.any(-1, keepdims=True), u - even, 0.0)
+            c = float((u * D).sum())
+            return c * c / total / max(float((u**2).sum()), 1e-12) if c > 0 else 0.0
+
+        level_out = lambda m: m / np.maximum(m.sum(-1, keepdims=True), 1)
+        one, two = self.relations(asks, keys, Tq, lambda m: fit(level_out(m)))
+        found = []
+        for cond, m in one + two:
+            kinds = {"the" if "=" in (cond[0], *(c[0] for c in cond[1:] if isinstance(c, list))) else "all": level_out(m)}
+            if (m.sum(-1) > 1)[m.any(-1)].mean() > 0.1:
+                kinds["last"] = (idx == (m * (idx + 1)).argmax(-1)[..., None]) & m
+                kinds["first"] = (idx == np.where(m, idx, self.n).argmin(-1)[..., None]) & m
+            for kind, u in kinds.items():
+                share = fit(u.astype(float))
+                at = cond[2] if cond[0] == "=" and cond[1] == "_j" and not has(cond[2], "_j") else None
+                own = bool(m[:, np.arange(Tq), np.arange(self.n - Tq, self.n)].all())
+                found.append((share - 0.006 * shrdlu.size(cond) - 0.001 * (kind in ("last", "first")), cond[0] == "&", Look(cond, share, kind, at, own)))
+        found.sort(key=lambda f: -f[0])
+        found = [f for f in found if f[2].share > 0.1]
+        picked = [f for f in found if not f[1]][:5] + [f for f in found if f[1]][:3]
+        return [*(f[2] for f in sorted(picked, key=lambda f: -f[0])), level]
+
+    def counts(self, asks: list[Term], keys: list[Term], M: np.ndarray) -> list[tuple[float, object]]:
+        """For a head that adds up: conditions whose matches are what each key contributes, `M` [B, q, n],
+        by how much of it they settle once each query's own average is taken out."""
+        seen = self.seen[-M.shape[1]:]
+        mean = lambda a: (a * seen).sum(-1, keepdims=True) / seen.sum(-1, keepdims=True)
+        M = (M - mean(M)) * seen
+        total = (M**2).sum()
+        if total < 1e-12 or not keys:
+            return []
+
+        def r2(m):
+            c = (m - mean(m)) * seen
+            return float((c * M).sum() ** 2 / max((c**2).sum(), 1e-9) / total)
+
+        one, two = self.relations(asks, keys, M.shape[1], r2)
+        found = sorted(((r2(m) - 0.004 * shrdlu.size(c), c) for c, m in one + two), key=lambda f: -f[0])
+        return [f for f in found[:6] if f[0] > 0.2]
+
+    # ---- what it brings
+    def spots(self, held: list[Term], v: np.ndarray) -> list[tuple[Term, int]]:
+        """Places that alone say something of a held variable: at every other place the value units are still."""
+        loud = v.std(0).sum(-1)                                               # over inputs, by place
+        p = int(loud.argmax())
+        if np.delete(loud, p).max(initial=0) > 0.1 * loud[p]:
+            return []
+        return [(t, p) for t in held[1:] if t.data.ndim == 2]
+
+    def binder(self, cond):
+        """`_j`, or `(_j cond)`, with the causal mask said out loud."""
+        if self.lst.causal and cond is not None and not any(has(cond, "i") and c == ["<=", "_j", "i"] for c in (cond, *cond[1:])):
+            cond = ["&", ["<=", "_j", "i"], *(cond[1:] if cond[0] == "&" else [cond])]
+        return "_j" if cond is None else ["_j", cond]
+
+    def brings(self, look: Look, held: list[Term], read: list[Term]) -> list:
+        """The variables a look can make of what its value units read at the keys."""
+        on = self.binder(look.cond)
+        out = [] if look.cond is None or look.at is not None else [["count", *on]]
+        for u in read:
+            at = self.key(u.expr)
+            if look.at is not None:
+                out.append(sub(u.expr, "i", look.at) if u.expr != "i" else look.at)
                 continue
-            e = _sub(k.expr, "i", "_j")
-            for op in CMP:
-                out += [([op, e, q.expr], (k, q)) for q in T if not (last and _has(q.expr, "i"))]
-                if op in ("=", "<", ">") and (k.size <= 3 or k.uses):
-                    out += [([op, e, c], (k, c)) for c in numbers]
-        gather = lambda e: e[0] == "=" and e[1] == "_j"                       # it will read `(x e)`, 2 shorter
-        out.sort(key=lambda c: shrdlu.size(c[0]) - 2 * gather(c[0]) - 10 * (not isinstance(c[1][1], Term)))
-        shape = lambda p: np.broadcast_to(p, (p.shape[0], len(qs), self.n))
-        return [(e, shape(self.on(c, qs, e[0], some)), c) for e, c in out[:most]]
-
-    def on(self, c, qs, op, some=slice(None)) -> np.ndarray:
-        """Where a condition holds."""
-        k, q = c
-        return OPS[op](k.data[some][:, None, :], q.data[some][:, qs, None] if isinstance(q, Term) else q)
-
-    def picking(self, heads: np.ndarray, qs: list[int], seen: np.ndarray) -> list[Term]:
-        """Reductions whose picked keys hold the attention of `heads` [H, B, q, n]. Several heads may
-        share the work, each taking the queries that hold some of the tokens."""
-        some = slice(0, 160)                                                  # attention is tested on a few inputs
-        heads = heads[:, some]
-        A, B = heads.mean(0), heads.shape[1]
-        tok = self.x[some][:, qs].astype(int).reshape(-1)
-        each = np.eye(tok.max() + 1)[tok]
-
-        def held(w: np.ndarray) -> np.ndarray:
-            on = (heads * w).sum(-1).reshape(len(heads), -1)                  # [H, B q]
-            return on[(on @ each).argmax(0)[tok], np.arange(len(tok))].reshape(B, len(qs))
-
-        masks = [([], seen[None])]
-        i, j = np.array(qs)[:, None], np.arange(self.n)[None]
-        if len(qs) > 1:
-            masks = masks * (not self.lst.causal) + [([["<=", "_j", "i"]], (j <= i)[None]), ([["<", "_j", "i"]], (j < i)[None])]
-        order = np.arange(self.n)
-        got = []
-        conds = self.conditions(qs, some)
-        for mask, m in masks:
-            for e, p, c in conds:
-                p = np.broadcast_to(p & m, (B, len(qs), self.n))
-                has = p.any(-1)
-                if has.mean() < 0.02:
-                    continue
-                for kind in ("the", "last", "first"):
-                    w = p if kind == "the" else p & (np.where(p, order, -1).max(-1, keepdims=True) == order) if kind == "last" \
-                        else p & (np.where(p, order, self.n).min(-1, keepdims=True) == order)
-                    if kind == "the" and (p.sum(-1)[has] > 1).any() and np.ptp(A[p]) > 0.5:
-                        continue
-                    if kind == "the" and not has.all():
-                        continue
-                    on = held(w)
-                    if on[has].mean() > 0.85:
-                        size = shrdlu.size(e) + 3 * len(mask) - 50 * on.mean()
-                        got.append((size, kind, mask, e, c))
-                        break
-        out = []
-        got = sorted(got, key=lambda g: g[0])[:24]
-        for _, kind, mask, e, c in got:
-            m = next(m for a, m in masks if a == mask)
-            full = np.broadcast_to(self.on(c, qs, e[0]) & m, (self.B, len(qs), self.n))
-            if kind == "the" and not full.any(-1).all():
+            if not has(at, "_j"):                                            # the same at every key, so nothing to bring
                 continue
-            for body in self.known:
-                K = np.broadcast_to(body.data[:, None, :], full.shape)
-                uses = body.uses | c[0].uses | (c[1].uses if isinstance(c[1], Term) else frozenset())
-                be = _sub(body.expr, "i", "_j")
-                if kind == "the":
-                    v = np.where(full, K, 0).sum(-1) / full.sum(-1)
-                    expr = _sub(body.expr, "i", e[2]) if e[0] == "=" and e[1] == "_j" else ["the", ["_j", e], be]
-                    out.append(self.reduction(expr, v, uses))
-                    continue
-                for d in ("none", -1, "n", 0):
-                    dv = {"none": NONE, "n": float(self.n)}.get(d, d)
-                    v = shrdlu_reduce(kind, full, K, dv)
-                    out.append(self.reduction([kind, ["_j", ["&", *mask, e] if mask else e], be, d], v, uses))
-                    if full.any(-1).all():
-                        break
-        for body in self.known:                                               # the largest or smallest
-            K = np.broadcast_to(body.data[:, None, :], (self.B, len(qs), self.n))
-            for kind, sign in (("maximum", 1), ("minimum", -1)):
-                v = np.where(seen[None], sign * K, -np.inf)
-                top = v == v.max(-1, keepdims=True)
-                if held(top[some]).mean() > 0.95:
-                    b = ["_j", ["<=", "_j", "i"]] if self.lst.causal else "_j"
-                    out.append(self.reduction([kind, b, _sub(body.expr, "i", "_j")], sign * v.max(-1), body.uses))
+            if look.kind in ("last", "first", "the") and u.data.ndim == 2:
+                out += [[k, on, at, "none"] for k in ("last", "first") if look.kind in (k, "the")]
+                if look.own:                                                  # a token's own match says nothing: the one before it, or after
+                    out += [["last", ["_j", ["&", ["<", "_j", "i"], look.cond]], at, "none"]]
+                    out += [] if self.lst.causal else [["first", ["_j", ["&", [">", "_j", "i"], look.cond]], at, "none"]]
+            if look.kind in ("last", "first"):
+                continue
+            if look.kind == "the" and u.data.ndim == 2:
+                out.append(["the", on, at])
+            if look.cond and look.cond[0] == "=" and not has(look.cond[2], "i"):   # the nearest to one end: the largest, or the smallest
+                out += [["maximum", on[0], at], ["minimum", on[0], at]]
+            out.append(["sum", on, at])
+            levels = np.unique(u.data)
+            if len(levels) <= 10 and u.expr != "i" and u.data.ndim == 2:
+                out += [["count", on, ["=", at, float(c)]] for c in levels]
+                if self.V and levels.min() >= 0 and levels.max() < self.V:
+                    out.append(["count", on, ["=", at, "v"]])
         return out
 
-    def adding(self, qs: list[int], seen: np.ndarray) -> Iterator[Term]:
-        """Reductions that add up over the keys, for a head that attends evenly."""
-        i, j = np.array(qs)[:, None], np.arange(self.n)[None]
-        masks = [([], np.ones_like(seen)[None])] * (not self.lst.causal or len(qs) == 1)
-        if len(qs) > 1:
-            masks += [([["<=", "_j", "i"]], (j <= i)[None]), ([["<", "_j", "i"]], (j < i)[None])]
-        conds = self.conditions(qs, most=900)
-        binder = lambda mask: ["_j", mask[0]] if mask else "_j"
-        for mask, m in masks:
-            for e, p, c in conds:
-                p = np.broadcast_to(p & m, (self.B, len(qs), self.n))
-                uses = c[0].uses | (c[1].uses if isinstance(c[1], Term) else frozenset())
-                pe = ["&", *mask, e] if mask else e
-                r = p.sum(-1).astype(float)
-                if 0 < r.max() and np.ptp(r) > 0:
-                    yield self.reduction(["count", "_j", pe], r, uses)
-                    if r.max() > 1:
-                        yield self.reduction(["any", "_j", pe], (r > 0).astype(float), uses)
-                    if c[1] is not None and not isinstance(c[1], Term):       # which match came last, or first
-                        order = np.arange(self.n, dtype=float)
-                        for kind in ("last", "first"):
-                            for d in ("none", -1):
-                                v = shrdlu_reduce(kind, p, np.broadcast_to(order, p.shape), NONE if d == "none" else d)
-                                yield self.reduction([kind, ["_j", pe], "_j", d], v, uses)
-                            v = shrdlu_reduce(kind, p, np.broadcast_to(self.x[:, None], p.shape), NONE)
-                            yield self.reduction([kind, ["_j", pe], ["x", "_j"], "none"], v, uses)
-            signed = [Term(["-", 1, ["*", 2, t.expr]], 1 - 2 * t.data, t.uses) for t in self.known
-                      if t.expr != "i" and set(np.unique(t.data)) == {0.0, 1.0}]
-            for t in [*self.known, *signed]:
-                if t.expr != "i" and _has(t.expr, "i"):
-                    v = (t.data[:, None, :] * m).sum(-1)
-                    yield self.reduction(["sum", binder(mask), _sub(t.expr, "i", "_j")], np.broadcast_to(v, (self.B, len(qs))), t.uses)
-            if self.V:
-                vs = np.arange(self.V)
-                for t in self.known:
-                    if t.expr == "i":
-                        continue
-                    for op in ("=", "<", "<=", ">"):
-                        p = OPS[op](t.data[:, None, :, None], vs) & m[..., None]
-                        e = [op, _sub(t.expr, "i", "_j"), "v"]
-                        pe = ["&", *mask, e] if mask else e
-                        r = np.broadcast_to(p.sum(2).astype(float), (self.B, len(qs), self.V))
-                        yield self.reduction(["count", "_j", pe], r, t.uses)
-                        if op == "=":
-                            yield self.reduction(["any", "_j", pe], (r > 0).astype(float), t.uses)
+    # ---- a layer
+    def layer(self, l: int, held: list[Term]) -> Layer:
+        lst, last = self.lst, l == self.lst.n_layers - 1
+        site, after = f"L{l} attn", "output" if last else f"L{l + 1} attn"
+        run = interpret(lst, self.t, hold=self.holds, base=self.run)
+        r = run.resid[site]
+        r = self.holds[site](r) if site in self.holds else r
+        nr = r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)
+        T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64)
+        later = [lst.qk[l + 1:].reshape(-1, lst.d), lst.ov[l + 1:, :, :, :2].reshape(-1, lst.d), lst.mlp[l + 1:, :, :2].reshape(-1, lst.d),
+                 lst.reads - lst.reads.mean(0)]                               # what all classes share changes no answer
+        reads = np.concatenate([a for a in later if a.size])
+        _, s, W = np.linalg.svd(reads, full_matrices=False)
+        see = self.see = T((W * s[:, None]).T)                                # the residual as later units see it
+        looks, pool = {}, []
+        q, k, A = (run.layers[l][u].numpy() for u in "qkA")
+        Tq = q.shape[1]
+        crop = [Term(t.expr, t.data[:, -Tq:]) for t in held if t.data.ndim == 2]
+        whole = lambda side: [t for s in side for t in held if t.expr is s.expr]
+        lists = [t for t in held if t.data.ndim == 3]
+        for h in range(lst.heads):
+            write = T(lst.ov[l, h, :, 2]) @ see                                # each unit's write, as later units see it
+            size = write.norm(dim=-1)
+            v = (nr @ T(lst.ov[l, h, :, 1]).T).numpy()
+            g = torch.sigmoid(nr[:, -Tq:] @ T(lst.ov[l, h, :, 0]).T).numpy()
+            kq, kk = k[:, :, h].reshape(-1, lst.head_dim).std(0), np.sqrt((q[:, :, h] ** 2).mean((0, 1)))   # a term without a key is lost in the softmax
+            asks, keys = self.things(whole(self.sides(crop, q[:, :, h] * kq))), self.sides(held, k[:, :, h] * kk)
+            found = self.looks(asks, keys, A[:, h])
+            loud = (size.numpy() * np.sqrt((g**2).mean((0, 1))))
+            read = self.sides(held, v * loud)
+            made = [e for look in found for e in self.brings(look, held, read + lists)]
+            made += [sub(t.expr, "i", float(p)) for t, p in self.spots(held, v * loud)]
+            if found[0].kind == "all" or found[-1].share > 0.6:               # a head that adds up says its condition in its gates and values
+                M = np.einsum("bic,bjc,bij->bijc", g[:FEW], v[:FEW] - np.median(v, (0, 1)), A[:FEW, h])
+                X = torch.as_tensor(M.reshape(-1, lst.head_dim)) @ write
+                _, _, top = torch.linalg.svd(X.T @ X)
+                M = (X @ top[0]).reshape(M.shape[:3]).numpy()
+                gates = self.things(whole(self.sides(crop, g * size.numpy() * v.std((0, 1)))))
+                for r, cond in self.counts(gates, read, M):
+                    on = self.binder(cond)
+                    made += [["count", on[0], on[1]], ["any", on[0], on[1]]]
+                    found.append(Look(cond, r, "counts"))
+                W = np.abs(M) + 1e-12
+                weigh = self.looks(gates, read, W / W.sum(-1, keepdims=True))
+                made += [e for look in weigh[:3] if look.kind in ("last", "first") for e in self.brings(look, held, read)]
+                found += [Look(w.cond, w.share, w.kind + " by weight") for w in weigh[:1] if w.kind in ("last", "first")]
+            looks[f"L{l} H{h}"] = found
+            pool += [t for t in map(self.term, made) if t is not None]
+        pool = distinct(pool)
+        z = run.resid[after]
+        z = z / torch.sqrt(z.pow(2).mean(-1, keepdim=True) + EPS) @ see
+        like = np.zeros((self.B, z.shape[1]))
+        found = self.choose(held, pool, z, like, after)
+        held, r2, _ = found[0]
+        c, (kept, tested) = codes(held, like), self.stays(held, after, like)
+        own = lambda t: t.expr in ("i", ["x", "i"])
+        wrong = max(self.stays([t if own(t) else self.wrong(t, np.random.default_rng(d)) for t in held], after, like)[0] for d in range(3))
+        self.holds = {**self.holds, after: lambda r, c=c: average(c, r)}
+        return Layer(held, looks, r2, kept, int(c.max()) + 1, wrong, [f[0] for f in found[1:]], tested)
 
-    def reduction(self, expr, data, uses) -> Term:
-        fresh = f"_{next(self.fresh)}"
-        e = _sub(expr, "_j", fresh)
-        return Term(e, np.asarray(data, float), uses | {shrdlu.show(_rename(e))})
+    def kept(self, holds: dict) -> float:
+        return float((interpret(self.lst, self.t, hold=holds, base=self.run).logits.argmax(-1).numpy().reshape(self.B, -1) == self.y).mean())
 
-    def everything(self, qs: list[int], seen: np.ndarray) -> Iterator[Term]:
-        """Every selection within reach, wherever the heads look."""
-        i, j = np.array(qs)[:, None], np.arange(self.n)[None]
-        masks = [([], seen[None])]
-        if len(qs) > 1:
-            masks = masks * (not self.lst.causal) + [([["<=", "_j", "i"]], (j <= i)[None]), ([["<", "_j", "i"]], (j < i)[None])]
-        conds = self.conditions(qs, most=500)
-        for mask, m in masks:
-            for e, p, c in conds:
-                full = np.broadcast_to(p & m, (self.B, len(qs), self.n))
-                hits = full.sum(-1)
-                if (hits > 0).mean() < 0.02:
-                    continue
-                pe = ["_j", ["&", *mask, e] if mask else e]
-                uses = c[0].uses | (c[1].uses if isinstance(c[1], Term) else frozenset())
-                for body in self.known[:6]:
-                    K, be = np.broadcast_to(body.data[:, None, :], full.shape), _sub(body.expr, "i", "_j")
-                    if (hits == 1).all():
-                        expr = _sub(body.expr, "i", e[2]) if e[0] == "=" and e[1] == "_j" else ["the", pe, be]
-                        yield self.reduction(expr, np.where(full, K, 0).sum(-1), uses | body.uses)
-                        continue
-                    for kind in ("last", "first"):
-                        yield self.reduction([kind, pe, be, "none"], shrdlu_reduce(kind, full, K, NONE), uses | body.uses)
-        b = ["_j", ["<=", "_j", "i"]] if self.lst.causal else "_j"
-        for body in self.known:
-            K = np.broadcast_to(body.data[:, None, :], (self.B, len(qs), self.n))
-            for kind, sign in (("maximum", 1), ("minimum", -1)):
-                v = sign * np.where(seen[None], sign * K, -np.inf).max(-1)
-                yield self.reduction([kind, b, _sub(body.expr, "i", "_j")], v, body.uses)
+    def stays(self, ts: list[Term], after: str, like: np.ndarray) -> tuple[float, float]:
+        """The state test: (the share of answers kept when each token's residual is what the other tokens say
+        of its state, the share of inputs this is judged on). Inputs with a state that comes up only once are
+        set aside, and count against it once they are over a third."""
+        c = codes(ts, like)
+        there = np.ones(self.B, bool) if any(t.data.ndim == 3 for t in ts) else (np.bincount(c.reshape(-1))[c] > 1).all(1)
+        if not there.any():
+            return self.kept({**self.holds, after: lambda r: average(c, r)}) if len(ts) <= 3 else 0.0, 0.0
+        same = interpret(self.lst, self.t, hold={**self.holds, after: lambda r: guess(ts, r, self.see)}, base=self.run).logits.argmax(-1).numpy().reshape(self.B, -1) == self.y
+        return max(0.0, float(same[there].mean()) - max(0.0, 0.67 - float(there.mean()))), float(there.mean())
 
-    def telling(self, l: int, y: np.ndarray, most: int = 100) -> list[Term]:
-        """The reductions that say the most about the answers, at the positions layer `l` runs at."""
-        qs, seen = self.queries(self.run.layers[l]["A"].shape[2])
-        hot = np.eye(int(y.max()) + 1)[y.astype(int)]
-        hot = hot if hot.shape[1] == len(qs) else np.repeat(hot[:, -1:], len(qs), 1)
-        got = _distinct(itertools.chain(self.everything(qs, seen), self.adding(qs, seen)))
-        tells = self.tells(got, hot, qs)
-        rank = {id(t): t.size + 6 * self.odd(t.expr) - 40 * tells[id(t)] for t in got}
-        keep, same = [], {}
-        for t in sorted(got, key=lambda t: (rank[id(t)], t.size)):
-            if t.data.ndim == 2 and self.plain(t.data, qs):
-                continue
-            says = self.says(t.data, qs) + (b"signed" if "(* 2" in shrdlu.show(t.expr) else b"")
-            if same.get(says, 0) >= 3:
-                continue
-            keep.append(t)
-            same[says] = same.get(says, 0) + 1
-            if len(keep) >= most:
+    def choose(self, held: list[Term], pool: list[Term], z: torch.Tensor, like: np.ndarray, after: str):
+        """The fewest variables, old and new, that settle what the later units read, `z` [B, q, reads]."""
+        pool = distinct([*held, *pool])
+
+        tests: dict[frozenset, float] = {}
+
+        def test(ts: list[Term]) -> float:
+            k = frozenset(id(t) for t in ts)
+            if k not in tests:
+                tests[k] = self.stays(ts, after, like)[0]
+            return tests[k]
+
+        base = codes([t for t in pool if t.expr in ("i", ["x", "i"])], like) if any(t.expr == "i" for t in held) and after != "output" else np.zeros(like.shape, int)
+        z = z - average(base, z)
+        if float((z**2).mean()) < 1e-10:
+            z = z * 0
+        own = [t for t in pool if t.expr in ("i", ["x", "i"])]
+        each = {id(t): _code(t, like) for t in pool}
+
+        def state(ts: list[Term]) -> np.ndarray:
+            c = np.zeros(like.shape, dtype=np.int64)
+            for t in ts:
+                c = _join(c, each[id(t)] if id(t) in each else _code(t, like))
+            return c
+
+        simple = lambda ts: sum(t.size for t in ts) + np.log2(state(ts).max() + 1)
+        price = lambda ts: simple(ts) + 1000 * (1 - test(ts))                 # one answer in a thousand is worth one symbol
+        cost = {id(t): simple([t]) for t in pool}
+
+        def grow(start: list[Term], slack: float) -> tuple[float, list[Term], float]:
+            """Add what settles the most, and among nearly equal ones the simplest."""
+            got, r2 = start, settles(state(start), z)
+            for _ in range(5):
+                if r2 > 0.9995 or r2 > 0.9 and test(got) >= ENOUGH:
+                    break
+                c = state(got)
+                tried = [(settles(_join(c, each[id(t)]), z), cost[id(t)], t) for t in pool]
+                top = max((r for r, _, _ in tried), default=0.0)
+                if top < r2 + 0.001:
+                    break
+                r2, _, t = min((u for u in tried if u[0] >= top - slack * (top - r2) - 1e-9), key=lambda u: u[1])
+                got = [*got, t]
+            return test(got), got, r2
+
+        starts = [list(held), own] if after != "output" else [[], own]
+        options = [grow(s, slack) for s in starts for slack in (0.3, 0.1, 0.01, 0.0)]
+        if after == "output":                                                 # one variable may be the answer
+            options += [(test([t]), [t], settles(state([t]), z)) for t in pool]
+        if max(o[0] for o in options) < ENOUGH:                                  # try other first picks
+            first = sorted(pool, key=lambda t: -settles(state([*own, t]), z))[:10]
+            options += [grow([*(held if after != "output" else own), t], 0.01) for t in first]
+        best = max(o[0] for o in options)
+        out, had = [], set()
+        for _, got, r2 in sorted((o for o in options if o[0] >= min(best, ENOUGH)), key=lambda o: price(o[1])):
+            for t in sorted(got, key=lambda t: -t.size):                      # keep only what is read
+                rest = [u for u in got if u is not t]
+                if (after == "output" or t.expr not in ("i", ["x", "i"])) and test(rest) >= min(best, ENOUGH) and settles(state(rest), z) > min(r2 - 0.003, 0.9):
+                    got, r2 = rest, settles(state(rest), z)
+            names = frozenset(shrdlu.show(rename(t.expr)) for t in got)
+            if names not in had:
+                had.add(names)
+                out.append((got, r2, test(got)))
+            if len(out) == (6 if after == "output" else 1):
                 break
-        return keep
-
-    def build(self, found: dict[str, list[Term]]) -> None:
-        """Keep what a layer found, and let later layers build on the best of it."""
-        full = []
-        for name, terms in found.items():
-            if terms:
-                self.found[name] = terms
-                flat = [t for t in terms if t.data.ndim == 2 and t.data.shape[1] == self.n]
-                full += flat[:8] + [t for t in flat[8:] if "(* 2" in shrdlu.show(t.expr)][:1]
-        self.known += _distinct(full)
-
-    def from_answers(self, y: np.ndarray) -> None:
-        """One round per layer, each building on the ones before, with no look at the heads."""
-        for l in range(self.lst.n_layers):
-            self.build({f"round {l}": self.telling(l, y)})
-
-    def from_heads(self) -> None:
-        """Every head in turn, each layer building on the ones before."""
-        for l in range(self.lst.n_layers):
-            heads = {f"L{l} H{h}": self.head(l, h) for h in range(self.lst.heads)}
-            self.build({**heads, f"L{l} added": self.together(l), f"L{l} shared": self.shared(l)})
+        return out
 
 
-def shrdlu_reduce(kind: str, p: np.ndarray, e: np.ndarray, d: float) -> np.ndarray:
-    m = p.shape[-1]
-    i = p.argmax(-1) if kind == "first" else m - 1 - p[..., ::-1].argmax(-1)
-    return np.where(p.any(-1), np.take_along_axis(e, i[..., None], -1)[..., 0], d)
+def _inputs(n: int, vocab: int, most: int = 4000) -> np.ndarray:
+    """Every input if there are few, or some in groups of four shufflings, so that a state that counts values comes up again."""
+    rng = np.random.default_rng(0)
+    x = rng.permutation(inputs(n, vocab))
+    if len(x) > most:
+        x = np.concatenate([rng.permuted(x[:most // 4], axis=1) for _ in range(4)])
+    return rng.permutation(x)
 
 
-def _distinct(terms: Iterable[Term]) -> list[Term]:
-    """The shortest term for each set of values, shortest first."""
-    best: dict[tuple, Term] = {}
-    for t in terms:
-        key = (t.data.shape, hashlib.sha256(np.round(t.data, 6).tobytes()).digest())
-        if key not in best or t.size < best[key].size:
-            best.pop(key, None)                                               # so that ties keep their order
-            best[key] = t
-    return sorted(best.values(), key=lambda t: t.size)
-
-
-# --- the answer ----------------------------------------------------------------------------------
-
-
-def _number(c, like: np.ndarray) -> Term:
-    return Term(c, np.full(like.shape, NONE if c == "none" else float(c)))
-
-
-class _Answer:
-    """The shortest expressions over the streams a search found that give the listing's answers."""
-
-    def __init__(self, s: _Search, y: np.ndarray) -> None:
-        self.s, self.y = s, y                                                 # y: [B, q]
-        q = y.shape[1]
-        last = q == 1 and s.lst.readout == "last"
-        ranked = [t for row in itertools.zip_longest(*s.found.values()) for t in row if t is not None]   # each head's best first
-        leaves = ([] if last else s.known[:2]) + ranked
-        crop = lambda t: Term(t.expr, t.data[:, -q:], t.uses)
-        leaves = [crop(t) for t in leaves if not (last and _has(t.expr, "i"))]
-        self.flat = _distinct([t for t in leaves if t.data.ndim == 2][:120])
-        self.byval = _distinct([t for t in leaves if t.data.ndim == 3][:16])
-        like = np.zeros(y.shape)
-        V = [s.V] if s.V and s.V > 2 else []
-        self.numbers = [_number(c, like) for c in dict.fromkeys([0, 1, 2, "none", *V])] + [Term("n", like + s.n)]
-        if last:
-            self.numbers += [_number(c, like) for c in range(3, s.n)]
-
-    def values(self) -> list[Term]:
-        """Reductions over the values, of what the heads say of each value."""
-        s, out = self.s, []
-        if not self.byval:
-            return out
-        V = s.V
-        up = lambda a: a if a.ndim == 3 else a[..., None]
-        vs = Term("v", np.broadcast_to(np.arange(V, dtype=float), (*self.y.shape, V)))
-        sides = [vs, *self.byval, *self.flat[:12], *self.numbers]
-        for a in self.byval:
-            for kind, best in (("maximum", a.data.max(-1)), ("minimum", a.data.min(-1))):
-                pick = (a.data == best[..., None]).argmax(-1).astype(float)
-                other = _sub(a.expr, "v", "u")
-                out.append(Term(["find", ["v", "values", ["=", a.expr, [kind, ["u", "values"], other]]], "v"], pick, a.uses))
-                out.append(Term([kind, ["v", "values"], a.expr], best, a.uses))
-            for b in sides:
-                if b is a:
-                    continue
-                for op in CMP:
-                    p = np.broadcast_to(OPS[op](a.data, up(b.data)), (*self.y.shape, V))
-                    pe, uses = [op, a.expr, b.expr], a.uses | b.uses
-                    if op == ">":
-                        pe = ["<", b.expr, a.expr]
-                    out.append(Term(["count", ["v", "values"], pe], p.sum(-1).astype(float), uses))
-                    v = np.broadcast_to(vs.data, p.shape)
-                    if p.any(-1).all():
-                        out.append(Term(["minimum", ["v", "values", pe], "v"], np.where(p, v, np.inf).min(-1), uses))
-                        out.append(Term(["maximum", ["v", "values", pe], "v"], np.where(p, v, -np.inf).max(-1), uses))
-            if set(np.unique(a.data)) <= {0.0, 1.0}:
-                out.append(Term(["count", ["v", "values"], a.expr], a.data.sum(-1), a.uses))
-        return _distinct(out)
-
-    def search(self, most: int = 24) -> list[Term]:
-        """The expressions that give every answer, shortest first, or the closest one alone."""
-        y = self.y
-        rows = np.random.default_rng(0).permutation(y.size)
-        byval = self.values()
-        T0 = _distinct(self.numbers + self.flat + byval)
-        none = self.s.none
-        given = lambda t: np.where(t.data == NONE, NONE if none is None else none, t.data)
-        hits = [t for t in T0 if (given(t) == y).all()]
-        T0 = _distinct(self.numbers + self.flat + byval[:60])
-        for t in T0:
-            t.data = t.data.astype(float)
-        X = np.stack([t.data.reshape(-1) for t in T0])
-        probe = rows[:600]
-        want, near, pairs = y.reshape(-1)[probe], [], []
-        ops = ("+", "-", "*", "%", "max", "min", *CMP)
-        mix, sizes = np.random.default_rng(1).normal(size=len(probe)), np.array([t.size for t in T0])
-        up = np.triu(np.ones((len(T0), len(T0)), bool), 1)
-        for o, op in enumerate(ops):
-            with np.errstate(all="ignore"):
-                Z = OPS[op](X[:, None, probe], X[None, :, probe]).astype(float)
-            near += [(T0[a].size + T0[b].size + 1, op, a, b) for a, b in np.argwhere((Z == want).all(-1))]
-            a, b = np.nonzero(np.isfinite(Z).all(-1) & (up if op in ("+", "*", "max", "min", "=") else up | up.T))
-            pairs.append(np.stack([sizes[a] + sizes[b] + 1, np.full(len(a), o), a, b, (Z[a, b] @ mix)], 1))
-        pairs = np.concatenate(pairs)
-        pairs = pairs[np.argsort(pairs[:, 0], kind="stable")]
-        pairs = pairs[np.sort(np.unique(np.round(pairs[:, 4], 6), return_index=True)[1])[:6000]]
-        made = [([ops[int(o)], T0[int(a)].expr, T0[int(b)].expr], T0[int(a)].uses | T0[int(b)].uses, ops[int(o)], int(a), int(b))
-                for _, o, a, b, _ in pairs]
-        full = lambda op, a, b: OPS[op](T0[a].data, T0[b].data).astype(float)
-        T1 = [Term(e, full(op, a, b), u) for e, u, op, a, b in made]
-        near = [Term([op, T0[a].expr, T0[b].expr], full(op, a, b), T0[a].uses | T0[b].uses) for _, op, a, b in sorted(near)[:200]]
-        hits += [t for t in near if (t.data == y).all()]
-        if hits:
-            return sorted(hits, key=lambda t: t.size)[:most]
-        # one more operation, tested on a few places first
-        P = np.stack([t.data.reshape(-1)[probe] for t in T1])
-        best = None
-        for op in ("+", "-", "*", "%", *CMP):
-            for k, t in enumerate(T0):
-                for flip in (False, True):
-                    if flip and op in ("+", "*", "="):
-                        continue
-                    u = X[k, probe][None]
-                    with np.errstate(all="ignore"):
-                        Z = OPS[op](u, P) if flip else OPS[op](P, u)
-                    for m in np.flatnonzero((Z == want).all(1)):
-                        e = [op, t.expr, T1[m].expr] if flip else [op, T1[m].expr, t.expr]
-                        d = (OPS[op](t.data, T1[m].data) if flip else OPS[op](T1[m].data, t.data)).astype(float)
-                        c = Term(e, d, t.uses | T1[m].uses)
-                        if (d == y).all() and (best is None or c.size < best.size):
-                            best = c
-        cases = self.cases(T0, T1, given)
-        found = [t for t in (best, cases[0] if cases and cases[1] == 1 else None) if t is not None]
-        if found:
-            return sorted(found, key=lambda t: t.size)
-        close = max([*T0, *T1], key=lambda t: ((given(t) == y).mean(), -t.size))
-        score = float((given(close) == y).mean())
-        return [cases[0] if cases and cases[1] > score else close]
-
-    def cases(self, T0, T1, given, depth: int = 3):
-        """`(cond (p a) (q b) (else c))`: each test should leave a term that is right wherever it holds."""
-        y = self.y.reshape(-1)
-        plus = [Term(["+", 1, t.expr], t.data + 1, t.uses) for t in T1 if t.expr[0] in CMP][:1500]
-        results = sorted([*T0, *plus, *(t for t in T1 if t.size <= 40)], key=lambda t: t.size)[:3000]
-        ok = np.stack([given(t).reshape(-1) == y for t in results])
-        tests = [t for t in [*T0, *T1] if set(np.unique(t.data[:50])) <= {0.0, 1.0} and np.ptp(t.data) > 0][:3000]
-        if not tests:
-            return None
-        P = np.stack([t.data.reshape(-1) != 0 for t in tests])
-        rest, arms = np.ones(len(y), bool), []
-        for _ in range(depth):
-            done = [k for k in range(len(results)) if ok[k][rest].all()]
-            if done:
-                break
-            left = (P & rest).sum(1)
-            bad = (~ok[:, rest]).astype(np.float32) @ P[:, rest].T.astype(np.float32)      # wrong answers where the test holds
-            best = None
-            for m in np.argsort(-left)[:1500]:
-                if left[m] == 0 or left[m] == rest.sum():
-                    continue
-                k = np.flatnonzero(bad[:, m] == 0)
-                if len(k):
-                    gain = left[m] / (tests[m].size + results[k[0]].size) ** 0.5
-                    after = rest & ~P[m]
-                    if any(ok[r][after].all() for r in range(min(len(results), 400))):
-                        gain = 1e12 / (tests[m].size + results[k[0]].size)
-                    if best is None or gain > best[0]:
-                        best = (gain, m, k[0])
-            if best is None:
-                break
-            _, m, k = best
-            arms.append((tests[m], results[k]))
-            rest = rest & ~P[m]
-        done = [k for k in range(len(results)) if ok[k][rest].all()]
-        last = results[done[0]] if done else results[int(ok[:, rest].mean(1).argmax())]
-        if not arms:
-            return None
-        data, expr = last.data, last.expr
-        uses = last.uses
-        for p, a in reversed(arms):
-            data = np.where(p.data != 0, a.data, data)
-            expr = ["if", p.expr, a.expr, expr]
-            uses = uses | p.uses | a.uses
-        t = Term(expr, data, uses)
-        return t, float((given(t) == self.y).mean())
-
-
-# --- the whole thing -----------------------------------------------------------------------------
+def _equals(t: Term, V: int) -> list[Term]:
+    """Other ways to say what a term says: a list of counts can also run up the values."""
+    e = t.expr
+    if t.data.ndim < 3 or not (isinstance(e[2], list) and e[2][0] == "=" and e[2][2] == "v"):
+        return [t]
+    up = np.cumsum(t.data, -1)
+    return [t, Term([e[0], e[1], ["<=", e[2][1], "v"]], up, t.uses), Term([e[0], e[1], ["<", e[2][1], "v"]], up - t.data, t.uses)]
 
 
 def decompile(lst: Listing, x: np.ndarray | None = None, *, none: int | None = None, name: str = "f") -> Reading:
-    """The shortest program found that explains a listing. It is read on the inputs `x` [B, n] (by default
-    1600 or so, chosen to be telling) and tested on them, or by default on plain ones; `none` is the
-    class that stands for no answer. When none explains it: the closest, and the shortest of those."""
+    """Read a listing's program out of its weights, layer by layer, for discrete inputs. `x` [B, n] are the
+    inputs that say which states occur, by default 4000 of them."""
+    if lst.vocab is None:
+        raise ValueError("the decompiler needs discrete inputs")
     if x is None:
-        every = inputs(lst.n, lst.vocab)
-        x, plain = _start(every, lst.vocab, 1600), np.random.default_rng(0).permutation(every)[:1500]
+        x = _inputs(lst.n, lst.vocab)
+    r = _Layers(lst, np.asarray(x), none)
+    held, out = [r.term("i"), r.term(["x", "i"])], Reading(None)
+    had = [held]                                                              # what a token holds before each layer, and at the end
+    for l in range(lst.n_layers):
+        out.layers.append(r.layer(l, had[-1]))
+        if out.layers[-1].kept < LEAST:
+            break
+        had.append(out.layers[-1].held)
     else:
-        x = plain = np.asarray(x)
-    s = _Search(lst, x, none)
-    y = s.run.logits.argmax(-1).numpy().astype(float).reshape(len(x), -1)
-    test = s.run if plain is x else interpret(lst, torch.as_tensor(plain))
-    best, tried = None, set()
-    for source in ("answers", "heads"):
-        s = _Search(lst, x, none, s.run)
-        s.from_answers(y) if source == "answers" else s.from_heads()
-        for t in _Answer(s, y).search():
-            body = _rename(t.expr)
-            body = ["each", "i", body] if lst.readout == "all" else body
-            if shrdlu.show(body) in tried:
-                continue
-            tried.add(shrdlu.show(body))
-            p = Program(name, "x", body)
-            read = Reading(p, swap(lst, p, plain, none=none, run=test), source)
-            if read.explains:
-                return read
-            rank = lambda r: (r.agree, -r.size, r.swap.kept)
-            if best is None or rank(read) > rank(best):
-                best = read
-    return best
+        rng = np.random.default_rng(2)
+        new = rng.integers(0, lst.vocab, (2000, lst.n))                        # a program has to hold on inputs it wasn't found on
+        fresh = interpret(lst, torch.as_tensor(new)).logits.argmax(-1).numpy().reshape(len(new), -1)
+        before, done = [t for h in had[-2::-1] for t in h], set()
+        for held in [out.layers[-1].held, *out.layers[-1].others]:
+            some = lambda t: Term(t.expr, t.data[:SOME], t.uses)
+            terms = [some(u) for t in distinct([*held, *before]) for u in _equals(t, lst.vocab)]
+            known = [some(r.term(e)) for e in ("i", ["x", "i"])]
+            for t in Answers(terms, known, r.y[:SOME].astype(float), lst.vocab, lst.n, none, lst.readout == "last").search(4):
+                if not _shorter_than_table(t.expr, [u for u in [*known, *terms] if u.uses <= t.uses], r.y[:SOME]):
+                    continue
+                body = rename(t.expr)
+                p = Program(name, "x", ["each", "i", body] if lst.readout == "all" else body)
+                if shrdlu.show(p.body) in done:
+                    continue
+                done.add(shrdlu.show(p.body))
+                gives = lambda x, y: float((shrdlu.run(p, x, lst.vocab, none=shrdlu.NONE if none is None else none).reshape(y.shape) == y).mean())  # noqa: B023
+                if min(gives(r.x, r.y), gives(new, fresh)) < FIRM:
+                    continue
+                w = swap(lst, p, r.x, none=none, run=r.run)
+                better = out.swap is None or w.kept > out.swap.kept + 0.002
+                if better or w.kept > out.swap.kept - 0.002 and shrdlu.size(p.body) < shrdlu.size(out.program.body):
+                    out.program, out.swap = p, w
+                if w.holds:
+                    return out
+        if out.program is not None:
+            out.heads = describe(lst, out.program, r.x, r.run, had, r)
+            return out
+    poor = next((l for l, layer in enumerate(out.layers) if layer.kept < BAR), None)
+    if poor is not None:                                                      # what was held before is all that has a name
+        site = "output" if poor == lst.n_layers - 1 else f"L{poor + 1} attn"
+        c = codes(had[poor], np.zeros((r.B, r.y.shape[1]) if site == "output" else r.x.shape))
+        out.layers, had = out.layers[:poor + 1], had[:poor + 1]
+        out.alone = r.kept({**{s: h for s, h in r.holds.items() if s in [f"L{l} attn" for l in range(poor + 1)]}, site: lambda z: average(c, z)})
+    out.program = _hole(out, had[-1], name, lst)
+    return out
+
+
+def _hole(out: Reading, held: list[Term], name: str, lst: Listing) -> Program:
+    """The program as far as it was read: a line for each variable a token holds before the first layer that
+    couldn't be named, and a hole for that layer's heads, or for the readout if every layer was named."""
+    layer = out.layers[-1]
+    lost = [h.split() for h, ls in layer.looks.items() if ls[0].share < 0.5] or [h.split() for h in layer.looks]
+    hole = ["?", "readout"] if layer.kept >= BAR else ["?", *lost[0], *(h for _, h in lost[1:])]
+    lines = []
+    for t in held:
+        if shrdlu.size(t.expr) > 3:                                           # more than the token's own place and value
+            e = rename(t.expr)
+            e = ["each", ["v", "values"], e] if has(e, "v") else e
+            lines.append([f"held-{len(lines) + 1}", ["each", "i", e] if has(e, "i") else e])
+    body = ["each", "i", hole] if lst.readout == "all" else hole
+    return Program(name, "x", ["let*", lines, body] if lines else body)

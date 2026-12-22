@@ -8,8 +8,8 @@ around both, and where the two names come from. Programs are `.shrdlu` files.
 shrdlu is the language a person reads: what the compiler takes in and the decompiler gives back. A
 program says what every position computes, in terms of the other positions. It is written as a
 Lisp, in Scheme's style, because the programs that handle it work on trees: the compiler
-rewrites shrdlu patterns into etaoin patterns, the decompiler searches for the shortest program
-that explains a listing, and size adds up over the nodes. An s-expression makes the tree the text.
+rewrites shrdlu patterns into etaoin patterns, the decompiler names what the units of a listing compute
+and puts the names together, and size adds up over the nodes. An s-expression makes the tree the text.
 etaoin is written in s-expressions too, so one reader handles both.
 
 ## Examples
@@ -183,7 +183,7 @@ The compiler and the decompiler each make one thing small, and each in the langu
 
 - The **compiler** looks for the listing with the fewest units: QK channels, OV units and MLP
   units, counted alike, as the circuits count them. Fewer layers breaks a tie.
-- The **decompiler** looks for the shortest program that explains a listing.
+- The **decompiler** reads a program out of a listing's weights, and says it as shortly as it can.
 
 **What explains means.** A program explains a listing if it gives the listing's answers and says where
 its heads look. Having the same answers isn't enough. Both of these are the most common value, the
@@ -219,8 +219,8 @@ units a trained listing loses on the way measure what training spent beyond the 
 (This is our synthesis, and it assumes both searches are exact and break ties the same way each
 time.)
 
-**When nothing explains it.** The decompiler prints the closest program, with how many of the listing's
-answers it gives, or how many survive the swap and which heads lose them.
+**When something can't be read.** The decompiler leaves a hole there, `(? L1 H0)`, and says how many of the
+answers the named part gives by itself.
 
 **Size.** Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
 costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parentheses and `else` are

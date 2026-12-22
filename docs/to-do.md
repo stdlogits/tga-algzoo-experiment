@@ -4,58 +4,64 @@ What we've decided to build next. Questions we haven't settled yet are in [to-ch
 item leaves this list when it lands, and what it does is then written up in [compiler.md](compiler.md),
 [catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
 
-v0.1 was the first compiler and decompiler. With everything on this list they become v0.2. Some of it
-has landed: `repeat` over several streams, lists over values and holes ([shrdlu.md](shrdlu.md#forms)),
-the catalog in two parts ([catalog.md](catalog.md)), and a decompiler that reads a model's program out of its
-weights, one layer at a time ([compiler.md](compiler.md#the-reader)). The search from the answers is now its
-second opinion.
+v0.1 was the first compiler and decompiler. With everything on this list they become v0.2. The goal is a
+decompiler that carries over to a model of about 300M parameters, so each item says what it costs as models
+grow. [AGENTS.md](../AGENTS.md) has the three ways this can go wrong.
 
-## Decompiler: what the reader can't read yet
+## Decompiler: from heads to units
 
-In order.
+The [decompiler](compiler.md#the-decompiler) names where whole heads look and what a token holds between layers. It
+should name what single units do instead, and only for the units that matter.
 
-1. **More of the weights.** [Short weights](compiler.md#short-weights) explain 17 of the 79 models that were
-   right and failed the swap test. Of the other 62:
-   - *Heads that take turns* (rotate, hop3 at d 8) need a score that depends on the case, as in "on duty or
-     silent".
-   - *Heads that ask whether a value is there* (count_distinct) put nearly all their weight on one value,
-     for the tokens that have it. That is `(any j (= (x j) 3))`, and the reader should say so. Which
-     values a head has is arbitrary, and the report can list them.
-   - *Sums weighted by place* (prefix_parity) aren't read by any of this.
-2. **Names that hold on states left out.** Only the finished program is checked on new inputs so far. A
-   look should also be found on part of the states and checked on the rest. On two or three values nothing
-   is much shorter than a table, and the report should say that such a name could be a coincidence. Short
-   weights already have such a check: wrong names of equal freedom have to fail. Looks should get it too.
-3. **Sets of matches.** Grown prev_same models average over every match, and `last` is worked out from the
-   set. The reader finds the right program in all 12 of them, and short weights explain five, besides the
-   two that pass the swap test. The other five keep 93 to 98% of their answers.
-4. **Looks that are the answer.** In position_of and prev_same the place to look at is the answer. So when heads
-   share the look, "on duty or silent" can't judge it, and says so.
-5. **Answers the readout works out.**
-   - *The largest.* A program that ends in `find` the best needs no head on the winner if each place's
-     logit grows with its score, as in argoutlier. We accept that when the logits are in the order of
-     the scores.
-   - *Sums over pairs.* `(sum i (count j ...))` may count a pair at either end, as inversions does.
-6. **Longer last expressions.** The compiled dyck is named layer by layer, and then no expression is found
-   that puts the depth and the break together. The two halves are each short.
-7. **Shortening.** Local rewrites, such as `(last (j (<= j e)) (x j))` to `(x e)`.
-8. **A tolerance for ties**, on continuous inputs. A disagreement is forgiven when the model thought the
-   program's answer at least 1/20 as likely as its own
-   ([how-models-work.md](how-models-work.md#when-is-a-mistake-a-tie)). The share forgiven is printed
-   next to the program.
-9. **Continuous inputs.** Their states can't be listed, so what a side reads becomes a curve on a grid of
-   values. Until this lands, neither the reader nor the search takes the twins or the other continuous
-   models.
-10. **Fourier codes**, for modadd. The program is already `(% (sum j (x j)) 17)`, and the reader has to
-    recognize how it's computed.
+1. **The core.** Find the fewest QK channels, OV units and MLP units that keep the answers when every other
+   unit is held at one number, its mean. One number, not one per place, or a table over places could hide there.
+   The search ranks units by a gradient estimate, drops them in groups, and splits a group only when it
+   matters. That takes about (core size) × log(units) runs, where today's one-by-one pass takes one run per
+   unit and more. The report says how many units are left and what they keep. Controls: as many units picked
+   at random, and as many picked by the estimate alone.
+2. **Who a unit listens to.** Each side of a unit (query or key, gate or value, gate or up) is a linear read of
+   the residual, and the residual is a sum of writes. So the read splits exactly into one part for the
+   token, one for the place and one for each earlier unit. Keep the fewest parts that keep the answers, and
+   hold the rest at their means.
+3. **What a unit says.** With one or two parts left, a side is a function of one or two things that already have
+   names. It should be a short one: a step, a ramp, a bump, one value, a period. If none fits, the unit is a
+   hole. Naming it by listing its values is a table.
+4. **What units say together.** Rules about codes, not about tasks:
+   - *The same code on both sides.* If a head's channels turn the query's variable and the key's variable into
+     the same code, the head compares them, and it looks where they are equal. In hop models' strongest
+     layer 0 head the two sides correlate at .90 to .93.
+   - *Steps or ramps on both sides* compare by order: `<`, `<=`.
+   - *Periodic codes* add on a circle, as in modadd's Fourier code.
+   - *One value per unit, across units*, is a list over values, as in hist, sort and mode.
+   - *An even head over a gated value* counts or sums where the gate and value say.
+   - *A soft head that leans* gives an average, and what reads it cuts that into answers (soft `last`).
+5. **The described model.** Run the listing with every core unit replaced by its description, each computed from
+   the descriptions before it, and everything else at its mean. The answers have to stay. Nothing here needs a
+   state to come up twice, so it replaces the state test. The controls are descriptions with wrong names, and
+   the same number of units.
+6. **The program.** Descriptions put together, one expression for each thing the readout uses, shortened by
+   local rules such as `(last (j (<= j e)) (x j))` to `(x e)`. Holes name units, not heads.
 
-**Held out until the end:** since_zero, longest_cycle, and the ring and list-length models of
-[linked-lists.md](linked-lists.md). We haven't looked at how the reader does on them. Otherwise the names
-a head can have would quietly be fitted to our tasks.
+**Models built to break it.** Where a rule is right for the wrong reason, a model can be made that shows it:
+a head that looks where the answer is but whose values nobody reads, one unit doing two jobs, a comparison
+split over two heads, random answers that only a table can give (which should come out as holes), and the same
+task computed in two ways.
 
-**Larger models.** A token that holds several variables has a lot of states: sort on nine values already
-has more than half as many as there are tokens in the sample. For models much larger than these we would
-have to split a state into parts that are read apart.
+**Models large enough to matter.** Wider and deeper models on these tasks, then one model trained on many of them,
+then a small language model. Tokens there have no order, so "a step" and "a ramp" mean nothing for them, and
+what a unit says of a token has to be a set or a direction. We have no rule for that yet.
+
+**Still true from the first round:**
+
+- *Ties*, on continuous inputs. A disagreement is forgiven when the model thought the program's answer at
+  least 1/20 as likely as its own ([how-models-work.md](how-models-work.md#when-is-a-mistake-a-tie)), and
+  the share forgiven is printed next to the program.
+- *Continuous inputs.* What a side reads becomes a curve on a grid of values. Until this lands, the
+  decompiler takes neither the twins nor the other continuous models.
+
+**Held out until the end:** grown since_zero and longest_cycle models, and the ring and list-length models of
+[linked-lists.md](linked-lists.md). We haven't looked at how the decompiler does on them. Otherwise its
+rules would quietly be fitted to our tasks.
 
 ## Compiler
 

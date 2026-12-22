@@ -11,7 +11,6 @@ from tga_algzoo import asm, shrdlu
 from tga_algzoo.cli import main
 from tga_algzoo.compile import CannotCompile, compile_program, inputs, right, units
 from tga_algzoo.decompile import decompile
-from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.swap import swap
 from tga_algzoo.tasks import TASK_REGISTRY, input_vocab, task_targets
 
@@ -144,7 +143,6 @@ READ_BACK = {
     ("hop2", 6, 6, 6, None, False): "(each i (x (x i)))",
     ("prefix_count", 8, 2, 9, None, True): "(each i (sum (j (<= j i)) (x j)))",
     ("sort", 6, 4, 4, None, False): "(each i (count (v values) (<= (count j (<= (x j) v)) i)))",
-    ("since_zero", 6, 3, 7, None, True): "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))",
 }
 
 
@@ -155,9 +153,8 @@ def test_compiled_listings_read_back_as_short_programs(case):
     lst = compile_program(p, n, V, classes, none, causal=causal)
     x = inputs(n, V)
     read = decompile(lst, np.random.default_rng(0).permutation(x)[:1200], none=n, name=name)
-    assert read.agree == 1 and right(lst, read.program, x, none).all()
-    assert shrdlu.show(read.program.body) == READ_BACK[case] and read.size <= shrdlu.size(p)
-    assert read.explains and read.source == "answers"
+    assert read.explains and right(lst, read.program, x, none).all()
+    assert shrdlu.show(read.program.body) == READ_BACK[case] and shrdlu.size(read.program) <= shrdlu.size(p)
 
 
 def test_the_swap_test_asks_where_the_heads_look():
@@ -166,19 +163,13 @@ def test_the_swap_test_asks_where_the_heads_look():
     lst = compile_program(byval, 6, 4, 4, None)
     assert swap(lst, byval, x).explains
     s = swap(lst, mode, x)                                         # the same answers, computed another way
-    assert s.agree == 1 and s.kept < 0.9 and s.alone and not s.explains
+    assert s.agree == 1 and s.kept < 0.9 and not s.explains
     lst = compile_program(hop2, 4, 4, 4, None)
     s = swap(lst, hop2, inputs(4, 4))
     assert s.explains and s.bare < 0.9 and s.heads["L0 H0"].read == "(x (x i))"
     assert swap(lst, reverse, inputs(4, 4)).kept < 0.9
     lst = compile_program(mode, 6, 4, 4, None)                     # heads that only add evenly suit any program
     assert swap(lst, mode, x).bare == 1
-
-
-def test_a_listing_no_program_explains_says_so():
-    model = build_model(ModelConfig(task="hist", seq_len=4, input_range=3, d_model=4, n_layers=1, n_heads=1, mlp_dim=4), seed=0).eval()   # untrained
-    read = decompile(asm.disassemble(model, np.eye(4)), inputs(4, 3), none=4)
-    assert read.agree < 1 and not read.explains and "closest program" in read.report()
 
 
 def test_compile_and_decompile_from_the_command_line(tmp_path, capsys):

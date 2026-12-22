@@ -17,8 +17,8 @@ the head. Those are printed as a note.
 Heads also share a look. For some places and tokens one head looks where the program does, and for the
 rest another one. So when leaning fails too, a head is either on duty or silent. A case is a query's
 place and the place its read picks. In each case a head has to look exactly where the program does, or
-say the same thing for every token in the case. `silent` is the control: the answers kept with every
-head silent in every case. When it is as high as `kept`, the cases give the answers away.
+say one constant for the place. `silent` is the control: the answers kept with every head silent in every
+case. When it is as high as `kept`, the heads don't matter.
 
 The test is about where heads look, so it says little when they only add things up. `bare` measures
 that: the answers kept with the two looks every program has and no others. When it is as high as
@@ -57,7 +57,6 @@ class Swap:
     bare: float                       # the share that stay with only the looks every program has
     agree: float                      # the share the program itself gives
     heads: dict[str, Look]            # by head, "L0 H1"
-    alone: dict[str, float]           # a head -> the share kept when only it is swapped, for the heads that lose answers
     silent: float | None = None       # the share that stay with every head silent, when heads share the looks
 
     @property
@@ -128,47 +127,59 @@ def _lean(A: np.ndarray, w: np.ndarray, x: np.ndarray, V: int, steps: int = 12) 
     return t
 
 
+def picking(reads: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """The reads that pick one key for every token."""
+    return {r: w for r, w in reads.items() if r != "own token" and np.isin(w, (0.0, 1.0)).all()}
+
+
+def turns(A: np.ndarray, picks: dict[str, np.ndarray]) -> tuple[str, np.ndarray] | None:
+    """The read a head with attention `A` [B, q, n] is most often on duty for: (the read, whether each token has
+    it on duty). That is decided once for each place and place the read picks there."""
+    best, (_, q, n) = None, A.shape
+    for r, w in picks.items():
+        at = w[:, -q:].argmax(-1)
+        case = at + n * np.arange(q)
+        on = np.bincount(case.reshape(-1), np.take_along_axis(A, at[..., None], -1).reshape(-1), n * q) / np.maximum(np.bincount(case.reshape(-1), minlength=n * q), 1)
+        duty = on[case] > 0.6
+        if best is None or duty.mean() > best[1].mean():
+            best = r, duty
+    return best
+
+
+def silence(new: np.ndarray, old: np.ndarray, duty: np.ndarray) -> torch.Tensor:
+    """What a head's unit writes when it takes turns: `new` on duty, and off duty one constant for each place,
+    the mean of `old` there."""
+    mean = np.where(duty, 0.0, old).sum(0) / np.maximum((~duty).sum(0), 1)
+    return torch.as_tensor(np.where(duty, new, mean))
+
+
 def _share(lst: Listing, run: Run, reads: dict[str, np.ndarray], depth: dict[str, int], use: dict, found: dict[str, Look]) -> tuple[dict, dict, dict, dict]:
     """Let heads share looks: (the attention, the OV units' outputs, those with every head silent, what each
     head does). Heads that look evenly keep `use`, and so does a listing's read that picks no single place."""
     x = run.setup[1]
-    n = x.shape[1]
     attend, says, mute, does, now = {}, {}, {}, {}, run
-    picks = {r: w for r, w in reads.items() if r != "own token" and np.isin(w, (0.0, 1.0)).all()}
+    picks = picking(reads)
     for l in range(lst.n_layers):
-        cases = {}
+        taking = {}
         for h in range(lst.heads):
-            A = run.layers[l]["A"][:, h].numpy()
-            q = A.shape[1]
             attend[l, h], does[l, h] = use[l, h], found[l, h]
-            if found[l, h].read == "even" and found[l, h].off < 0.1 or not picks:
+            if found[l, h].read == "even" and found[l, h].off < 0.1:
                 continue
-            best = None
-            for r, w in picks.items():
-                if depth[r] > 2**l:
-                    continue
-                at = w[:, -q:].argmax(-1)
-                case = at + n * np.arange(q)
-                on = np.bincount(case.reshape(-1), np.take_along_axis(A, at[..., None], -1).reshape(-1), n * q) / np.maximum(np.bincount(case.reshape(-1), minlength=n * q), 1)
-                duty = on[case] > 0.6
-                if best is None or duty.mean() > best[0]:
-                    best = duty.mean(), r, duty, case
-            if best is None:
+            took = turns(run.layers[l]["A"][:, h].numpy(), {r: w for r, w in picks.items() if depth[r] <= 2**l})
+            if took is None:
                 continue
-            share, r, duty, case = best
-            cases[h] = duty, case, n * q
-            if share:
+            r, duty = took
+            taking[h] = duty
+            if duty.any():
                 attend[l, h] = torch.as_tensor(reads[r])
-            does[l, h] = Look(r if share else "silent", found[l, h].off, {}, float(share))
+            does[l, h] = Look(r if duty.any() else "silent", found[l, h].off, {}, float(duty.mean()))
         now = interpret(lst, x, attend=attend, ablate=says, base=now)
-        for h, (duty, case, m) in cases.items():
+        for h, duty in taking.items():
             for c in range(lst.head_dim):
                 name = f"L{l} OV {h}.{c}"
-                for a, to, on in ((now.units[name], says, duty), (run.units[name], mute, np.zeros_like(duty))):
-                    a = a.numpy()
-                    off = case[~on]
-                    mean = np.bincount(off, run.units[name].numpy()[~on], m) / np.maximum(np.bincount(off, minlength=m), 1)
-                    to[name] = torch.as_tensor(np.where(on, a, mean[case]))
+                old = run.units[name].numpy()
+                says[name] = silence(now.units[name].numpy(), old, duty)
+                mute[name] = silence(old, old, np.zeros_like(duty))
     return attend, says, mute, does
 
 
@@ -227,7 +238,7 @@ def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, ru
         return (kept2, use2, found2) if kept2 > kept else (kept, use, found)
 
     bare = fit(["even", "own token"])[0]
-    kept, use, found = fit(list(reads))
+    kept, _, found = fit(list(reads))
     silent = None
     if kept < BAR and agree == 1:
         attend, says, mute, does = _share(lst, run, reads, depth, *fit(list(reads), lean=False)[1:])
@@ -235,6 +246,5 @@ def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, ru
         shared = told(attend=attend, ablate=says) if says else 0.0
         if shared > kept:
             silent = told(attend={k: a for k, a in attend.items() if does[k].duty is None}, ablate=mute)
-            kept, use, found = shared, attend, does
-    alone = {} if silent is not None or kept >= BAR else {f"L{l} H{h}": s for (l, h), a in use.items() if (s := same({(l, h): a})) < BAR}
-    return Swap(kept, bare, agree, {f"L{l} H{h}": v for (l, h), v in found.items()}, alone, silent)
+            kept, found = shared, does
+    return Swap(kept, bare, agree, {f"L{l} H{h}": v for (l, h), v in found.items()}, silent)

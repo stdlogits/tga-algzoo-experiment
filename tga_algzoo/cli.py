@@ -144,12 +144,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_com.add_argument("--causal", action="store_true")
     p_com.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
-    p_dec = sub.add_parser("decompile", help="Read a TGA model as a short shrdlu program (docs/compiler.md).")
+    p_dec = sub.add_parser("decompile", help="Read a TGA model's program out of its weights (docs/compiler.md).")
     p_dec.add_argument("model", type=str, help="A checkpoint, or an etaoin listing.")
     p_dec.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
     p_dec.add_argument("--name", type=str, default="f")
-    p_dec.add_argument("--search", action="store_true",
-                       help="Search for a program from the answers too. This happens anyway when the reading has a hole.")
 
     return parser
 
@@ -311,7 +309,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "decompile":
         from .asm import disassemble, parse
         from .decompile import decompile
-        from .reader import read
 
         if args.model.endswith(".etaoin"):
             lst = parse(Path(args.model).read_text())
@@ -321,11 +318,8 @@ def main(argv: list[str] | None = None) -> None:
         none = lst.n if args.none is None else args.none
         if lst.vocab is None:
             raise SystemExit("decompile reads models of discrete inputs only, so far")
-        found = read(lst, none=none, name=args.name)
-        print(found.report(), end="", flush=True)
-        if not found.right or args.search:
-            print("\n; a second opinion, searched from the answers and not read from the weights", flush=True)
-            print(decompile(lst, none=none, name=args.name).report(), end="")
+        found = decompile(lst, none=none, name=args.name)
+        print(found.report(), end="")
         return
 
     if args.command == "census":
