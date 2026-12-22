@@ -123,7 +123,7 @@ as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
   instead of as a table, and whether to print the soft form or its limit comes down to agreement.
 - **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `any` is false
-  and `all` is true. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
+  and `all` is true, by definition. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
   what trained models answer ([census.md](census.md#later-checks)). An `average` of nothing, and a
   `maximum` or `minimum` of nothing over real numbers, has no agreed answer, so a program that can
   meet one says what it wants with an `if`.

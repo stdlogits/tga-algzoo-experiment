@@ -442,6 +442,7 @@ least one that does. Then we gave them inputs where none does. One and two layer
 | `maximum` as a number | 0.00 to 0.47 on average, in 12 models |
 | `minimum` as a number | 7.00 in 8 of 12 models, 5.66 to 6.90 in the rest |
 | `sum` | within 0.04 of 0 on average, in 12 models |
+| `count` | 0.04 to 1.00 on average, in 12 models that never saw a count below 1 |
 | `average` | no agreement: 0.36 to 3.84 on average, by seed |
 
 Neither 0 nor 7 needs to be among the items. With real numbers there is no lowest value to give. Asked
