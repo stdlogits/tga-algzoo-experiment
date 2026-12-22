@@ -221,9 +221,9 @@ out from the other tokens. That is a selection, such as "smaller values, for ear
 the program should say it. We don't let the test fit those weights, because a table over pairs of
 tokens and places could hide any selection at all.
 
-**rotate**'s program is right for all four models, and 72 to 90% of the answers survive at d 8, 98% at
-d 32. In the example above, swapping either layer 0 head alone loses more answers than swapping
-all four at once. That suggests the two split something between them that the program doesn't mention.
+**rotate, kth_one, argoutlier and inversions** are read one by one in
+[how-models-work.md](how-models-work.md). rotate follows its program, but its heads share the cases between
+them. The small kth_one models really do something else.
 
 **prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
 place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own

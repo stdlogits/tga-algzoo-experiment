@@ -91,7 +91,8 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   attention the program implies in every head, the listing keeps its answers. The simplifier planned
   between them is not built; pruning did not make models easier to read. `docs/to-do.md` lists
   what is decided but not built, and `docs/to-check.md` the open questions.
-  `docs/linked-lists.md` reads the linked lists that pointer models keep in their states.
+  `docs/linked-lists.md` reads the linked lists that pointer models keep in their states, and
+  `docs/how-models-work.md` the models whose heads don't look where their program does.
 - `census.py`: the census (`docs/census.md`), small models trained on tasks
   chosen to show how TGA computes each kind of thing shrdlu has to say, read for
   the catalog that will pair shrdlu forms with etaoin patterns. Each read has the
