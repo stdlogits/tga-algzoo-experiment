@@ -170,7 +170,8 @@ answers.
    the same. The answers have to stay. The control deals the variables to other inputs.
 
 At the end it looks for a short expression over what the token holds, and checks it on inputs it
-hasn't seen. Then the program has to pass the swap test below.
+hasn't seen. Then the program has to pass the [swap test](#the-swap-test), or its heads have to weigh
+their keys by [short weights](#short-weights).
 
 **What keeps tables out.** A look may have one number picked to fit. The last expression may cost at most
 half of the `cond` that would list its value for every state, and has to give at least 99.8% of the
@@ -190,12 +191,12 @@ This model gets 16% of its own task wrong, so there is no short program to find.
 command also prints what the search finds.
 
 **What it reads.** "Right" is a program with no holes, and "explained" one that also passes the state test
-at every layer and the swap test.
+at every layer, and the swap test or its version with short weights.
 
 | | models | right | explained | on the models the search also read | the search there |
 |---|---|---|---|---|---|
-| d 8 | 102 | 77 | 34 | 61 right, 32 explained of 69 | 65, 32 |
-| d 32 | 102 | 93 | 57 | 21, 13 of 23 | 23, 13 |
+| d 8 | 102 | 77 | 39 (5 by short weights) | 61 right, 35 explained of 69 | 65, 32 |
+| d 32 | 102 | 93 | 69 (12) | 21, 15 of 23 | 23, 13 |
 | compiled listings | 34 | 32 | 31 | 32, 31 of 34 | 32, 31 |
 | trained at the compiler's size | 39 | 33 | 31 | 33, 31 of 39 | 39, 34 |
 
@@ -210,9 +211,9 @@ for all seven trained models it tried, because it gives every answer, and the sw
 seven. The reader doesn't find that program in the weights and prints a hole, and the small kth_one models
 really do [something else](how-models-work.md#small-kth_one-leans-and-never-picks).
 
-**Right but not explained.** That is 43 models at d 8 and 36 at d 32. In 45 of those 79 the program's
-looks do no better than even ones, so the heads that add up weigh their keys in a way the program doesn't
-say ([to-do.md](to-do.md#decompiler-what-the-reader-cant-read-yet)).
+**Right but not explained.** That is 38 models at d 8 and 24 at d 32. In 36 of those 62 the program's looks
+do no better than even ones, so their heads add up, with weights we can't name yet
+([what the weights look like](#short-weights)).
 
 **How long it takes** grows with the number of heads and not with the length of the program. At d 32, hop2
 and hop4 take 4 to 11 seconds with two layers, and hop5 to hop8 all take 19 to 30 with three.
@@ -295,6 +296,58 @@ is 99% too, the report says that any program giving the answers would do as well
 It does tell apart two programs with the same answers when one of them selects. The listing compiled
 from `mode_by_token` looks for a token that holds the mode. The program for `mode` gives all its
 answers, and 36% of them survive the swap.
+
+### Short weights
+
+This is in `tga_algzoo/weights.py`. A head that adds up rarely weighs its keys evenly, and the swap test
+then fails for a right program. A head's attention is a softmax of a score, so the reader looks for a
+short score. For sort on four values at d 32 it finds one term for each head:
+
+```
+; with each head weighing its keys as below, 99.2% stay (96.4% with wrong names, 90.2% with a fixed weight per value and place)
+;   L0 H0 weighs by (* -1.8 (* (= i 0) (x j)))
+;   L0 H1 weighs by (* 1.4 (* (= i 5) (x j)))
+;   L1 H0 weighs by (* -0.31 (abs (- i j)))
+;   L1 H1 weighs by (* -0.13 (abs (- i j)))
+(define (sort x) (each i (count (v values) (<= (count j (<= (x j) v)) i))))
+```
+
+The first token of the answer is the smallest value, and in H0 it leans to small values. The last is the
+largest, and in H1 it leans to large ones. On six values, layer 0 weighs by `(- (abs (- i (x j))))` as well: the
+token at place i leans to values near i, which is about where the i-th smallest one is.
+
+**What a term can be.** One number times a product of something the query holds and something the key
+holds, a comparison between the two, or one of the program's own looks. A QK channel multiplies two ramps,
+so ramps like `(max 0 (- j 3))` count as short. A head has at most three terms, on top of the fixed weight
+per value and place that the swap test allows. They are fitted on 300 inputs and checked on 4,000.
+
+**Wrong names.** With enough numbers any weights can be fitted. So we fit six more sets of terms with wrong
+names: each variable's values are shuffled among themselves, so that 3 may stand for 0. A table fits as
+well as before, and "less than" and "near" mean nothing. The names count if they keep 99% of the answers,
+no wrong set does, and the best wrong set loses at least twice as many answers. When we put wrong names in the
+place of the right ones, they passed once in 432 tries.
+
+**What it explains.** 17 models that failed the swap test: five of the 12 prev_same, whose heads
+look softly at every match (`(* 2.9 (= (x j) (x i)))`), seven sort, three prefix_count, a hist and a count_prev.
+Not all of them read easily. One prefix_count needs all three terms in each head.
+
+**What is left.** 62 models are right and still not explained:
+
+- *In 32 the names help and aren't enough*, as in sort on nine values. In rotate and the d 8 hop3, heads
+  take turns at a look, and one score for all queries can't say that.
+- *In 17 wrong names do as well.* In the two count_distinct models we drew, a layer 0 head puts 5 to 7
+  logits on one value, so it says whether that value is there at all. Which value a head has is arbitrary,
+  and there is no short name for the choice.
+- *In 13 they pass and wrong names pass too.* Most of these tasks have two to four values or two places, where
+  a name says little more than a table.
+
+**Do the weights matter, or are they only a code?** If a head only has to add up, any weights might do
+that the later units can read. We gave layer 0 random weights per value, and let one linear map, fitted on
+half the inputs, translate the new sums into the old ones. sort then keeps 78 to 100% of its answers on
+the other half, hist 83 to 99% and majority 97 to 100%. With another input's sums, which leave the map
+nothing to translate, these three keep 36 to 71%. So much of their weighting is a code. count_distinct
+keeps 50 to 70%, against 42 to 49% with nothing to translate, so there the weights do the work. This is
+why heads that add up still have to pass the test.
 
 ### What isn't explained
 

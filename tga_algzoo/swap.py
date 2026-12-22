@@ -172,6 +172,15 @@ def _share(lst: Listing, run: Run, reads: dict[str, np.ndarray], depth: dict[str
     return attend, says, mute, does
 
 
+def depths(reads: dict[str, np.ndarray]) -> dict[str, int]:
+    """How many reads deep each look goes. A repeat's later rounds need the earlier ones."""
+    out = {}
+    for r in reads:
+        text, _, more = r.partition(", round ")
+        out[r] = 0 if r in ("even", "own token") else _depth(read(text.split(", else ")[0])[0]) + int(more.split(",")[0] or 1 if more else 1) - 1
+    return out
+
+
 def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, run: Run | None = None) -> Swap:
     """Swap a program's attention into every head of a listing, on the inputs `x` [B, n]. `none` is the
     class that stands for no answer; `run` is an interpreted run of the listing on `x`, if there is one."""
@@ -181,10 +190,7 @@ def swap(lst: Listing, p: Program, x: np.ndarray, *, none: int | None = None, ru
     y = run.logits.argmax(-1).numpy().reshape(B, -1)
     agree = float((shrdlu.run(p, x, lst.vocab, none=NONE if none is None else none).reshape(B, -1) == y).mean())
     reads = looks(p, x, lst.vocab, lst.causal)
-    depth = {}
-    for r in reads:                                                           # a repeat's later rounds need the earlier ones
-        text, _, more = r.partition(", round ")
-        depth[r] = 0 if r in ("even", "own token") else _depth(read(text.split(", else ")[0])[0]) + int(more.split(",")[0] or 1 if more else 1) - 1
+    depth = depths(reads)
     heads = {(l, h): run.layers[l]["A"][:, h].numpy() for l in range(lst.n_layers) for h in range(lst.heads)}
     off = lambda A, w: float(np.abs(A - w[:, -A.shape[1]:]).sum(-1).mean() / 2)
     same = lambda attend: float((interpret(lst, run.setup[1], attend=attend, base=run).logits.argmax(-1).numpy().reshape(B, -1) == y).mean())

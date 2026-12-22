@@ -12,20 +12,23 @@ second opinion.
 
 ## Decompiler: what the reader can't read yet
 
-In order. The first is behind most of the programs that are right but not explained.
+In order.
 
-1. **Short weights.** Most heads that add up in sort, hist, mode and count_distinct favour some keys over
-   others, for some queries. The reader names what they add up and not how they weigh it, so the swap
-   test fails. A head is exactly an `(average-by j score value)`, and its score is a sum over channels of
-   something about the query times something about the key. So the reader should find a short score,
-   such as `(* 2 (< (x j) i))`, under the same rules as other names. prefix_parity needs this too: its
-   layer 0 holds sums weighted by place.
+1. **More of the weights.** [Short weights](compiler.md#short-weights) explain 17 of the 79 models that were
+   right and failed the swap test. Of the other 62:
+   - *Heads that take turns* (rotate, hop3 at d 8) need a score that depends on the case, as in "on duty or
+     silent".
+   - *Heads that ask whether a value is there* (count_distinct) put nearly all their weight on one value,
+     for the tokens that have it. That is `(any j (= (x j) 3))`, and the reader should say so. Which
+     values a head has is arbitrary, and the report can list them.
+   - *Sums weighted by place* (prefix_parity) aren't read by any of this.
 2. **Names that hold on states left out.** Only the finished program is checked on new inputs so far. A
    look should also be found on part of the states and checked on the rest. On two or three values nothing
-   is much shorter than a table, and the report should say that such a name could be a coincidence.
+   is much shorter than a table, and the report should say that such a name could be a coincidence. Short
+   weights already have such a check: wrong names of equal freedom have to fail. Looks should get it too.
 3. **Sets of matches.** Grown prev_same models average over every match, and `last` is worked out from the
-   set. The reader finds the right program in all 12 of them. The swap test wants a head on the last match,
-   which keeps 92 to 97% of the answers at d 8.
+   set. The reader finds the right program in all 12 of them, and short weights explain five, besides the
+   two that pass the swap test. The other five keep 93 to 98% of their answers.
 4. **Looks that are the answer.** In position_of and prev_same the place to look at is the answer. So when heads
    share the look, "on duty or silent" can't judge it, and says so.
 5. **Answers the readout works out.**

@@ -90,7 +90,8 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   residual to those names; what it can't name is a hole in the program. `decompile.py` is the second
   opinion, a search for the shortest program from the answers alone and then from the heads. `swap.py`
   is the bar for both, the swap test: with the attention the program implies in every head, the
-  listing keeps its answers. The simplifier planned
+  listing keeps its answers. Where that fails for the reader, `weights.py` names how each head weighs its
+  keys in at most three short terms, which have to beat terms with wrong names. The simplifier planned
   between them is not built; pruning did not make models easier to read. `docs/to-do.md` lists
   what is decided but not built, and `docs/to-check.md` the open questions.
   `docs/linked-lists.md` reads the linked lists that pointer models keep in their states, and
@@ -131,7 +132,7 @@ run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
 and circuit search, the residual reads, etaoin's round trips and interpreter, the
 census's tasks and reader, the catalog's listings, shrdlu's programs, the compiler,
-the reader, the search and the swap test, and
+the reader, short weights, the search and the swap test, and
 train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

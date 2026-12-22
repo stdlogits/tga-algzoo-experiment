@@ -26,7 +26,9 @@ from .asm import EPS, Listing, interpret
 from .compile import inputs
 from .decompile import CMP, Term, _Answer, _distinct, _has, _rename, _sub
 from .shrdlu import OPS, Program
-from .swap import BAR, Swap, swap
+from .swap import BAR, Swap, depths, swap
+from .swap import looks as looks_of
+from .weights import Weights, weigh
 
 FEW = 400           # inputs the looks are scored on
 FIRM = 0.998        # answers a layer's names have to keep if they can, since what one layer loses the next can't find
@@ -69,6 +71,7 @@ class Read:
     program: Program | None
     layers: list[Layer] = field(default_factory=list)
     swap: Swap | None = None
+    weights: Weights | None = None    # how the heads weigh their keys, when they don't just look where the program does
     alone: float | None = None        # with a hole: the share of answers the named part gives by itself
 
     @property
@@ -79,8 +82,9 @@ class Read:
 
     @property
     def explains(self) -> bool:
-        """The program is right, a token holds what it says after every layer, and each head looks where it does."""
-        return self.right and self.swap.holds and all(l.kept >= BAR for l in self.layers)
+        """The program is right, a token holds what it says after every layer, and each head looks where the
+        program does, or by short weights on what a token holds."""
+        return self.right and (self.swap.holds or self.weights is not None and self.weights.holds) and all(l.kept >= BAR for l in self.layers)
 
     def report(self) -> str:
         """What was read, layer by layer, as comments, and then the program."""
@@ -97,6 +101,12 @@ class Read:
                 out.append(f"; the program gives {s.agree:.2%} of the listing's answers")
             out.append(f"; with each head looking where the program does, {s.kept:.1%} of the answers stay "
                        + (f"({s.silent:.1%} with every head silent)" if s.silent is not None else f"({s.bare:.1%} with even looks alone)"))
+        if (w := self.weights) and not any(w.heads.values()):
+            out.append(f"; with a fixed weight per value and place in each head, {w.kept:.1%} stay")
+        elif w:
+            how = f"{w.kept:.1%} stay ({w.wrong:.1%} with wrong names, {w.lean:.1%} with a fixed weight per value and place)"
+            out.append(f"; with each head weighing its keys as below, {how}" if w.holds else f"; no short weights are found for the heads: at best {how}")
+            out += [f";   {h} weighs by {w.text(h)}" for h, terms in w.heads.items() if terms and w.holds]
         if not self.right:
             out.append(f"; not read: {', '.join(shrdlu.holes(p))}. " + (
                 "Every layer is named, but no short program over what the token holds gives the answers" if self.alone is None
@@ -557,6 +567,8 @@ def read(lst: Listing, x: np.ndarray | None = None, *, none: int | None = None, 
                 if w.holds:
                     return out
         if out.program is not None:
+            reads = looks_of(out.program, r.x, lst.vocab, lst.causal)
+            out.weights = weigh(lst, r.x, r.run, [[r.term("i"), r.term(["x", "i"])], *(layer.held for layer in out.layers)], r.key, reads, depths(reads))
             return out
     out.program = _hole(out, held, name, lst)
     return out
