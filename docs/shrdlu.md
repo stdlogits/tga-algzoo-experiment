@@ -14,7 +14,7 @@ Here is a trained `hist` model (d 32, seed 1), which counts how many tokens shar
 
 ```scheme
 ; etaoin: one of the 41 units it needs, with 32 numbers in each vector
-(ov 6 (+ (* -1.93 (d 0)) (* -3.93 (d 1)) ...) (+ (* 0.23 (d 0)) ...) (+ (* -0.52 (d 0)) ...))
+(ov 6 (+ (* -2.24 (d 0)) (* -0.85 (d 1)) ...) (+ (* 1.77 (d 0)) ...) (+ (* 0.18 (d 0)) ...))
 
 ; shrdlu
 (define (hist x)
@@ -22,8 +22,8 @@ Here is a trained `hist` model (d 32, seed 1), which counts how many tokens shar
   (answer (same i)))                          ; L0 MLP (12 units), L1 QK (4), OV (7), MLP (13)
 ```
 
-A unit is too small to be a line and a head too mixed. One OV unit of the five says "if my token is 2, how common is
-2?", which is a fifth of an idea. A whole head or layer usually carries several things at once: over the census, the
+A unit is too small to be a line and a head too mixed. The OV unit above says "if my token is 3, how common is
+3?", which is a fifth of an idea. A whole head or layer usually carries several things at once: over the census, the
 best single variable explains 57% of what a first-layer head writes. The circuit is what lies between, and it doesn't
 follow the layers. The second line above runs through both MLPs and the attention between them, all of it about one count.
 
@@ -41,21 +41,25 @@ be [checked](#checking-a-line) by changing them.
 
 Between them, adding is free: anything writes into the residual by adding, and anything reads a sum of what is there.
 
-**Tally.** The look is even, over every place it can see, and OV units do the asking. The gate asks about my token
-and the value about theirs, so counting the tokens that match mine takes a unit for each value: "am I v?" with "is j v?".
-What arrives is an amount, held as a number.
+**Tally.** The look is even, over every place it can see or a stretch of them such as those before me, and OV units do the
+asking. The gate asks about my token and the value about theirs, so counting the tokens that match mine takes a unit for
+each value: "am I v?" with "is j v?". What arrives is an amount, held as a number.
 
 **Fetch.** The look settles on one place, and the values bring what is there. In pointer chasing each QK channel is an
 address: the query says "I hold v" and the key "I'm at place v". What arrives is held the way it was held there,
-mostly as a one-hot. When no place fits, the look falls on all of them alike.
+mostly as a one-hot. When no place fits, the look falls on all of them alike, so a fetch is also how a model asks whether
+there is one: in `count_distinct` a head looks for a single value, and brings whether it found it.
 
 **Compare.** An MLP unit or a gate hears one amount less another and changes as that crosses zero. In `sort` each
 first-layer MLP unit has a value v, and crosses zero just where the number of tokens at or below v passes my place.
-On whole numbers `<` is exactly two units of the shape "how far past", and `=` is three.
+On whole numbers `<` is exactly two units of the shape "how far past", and `=` is three. This is the least settled of the
+four. A comparison often has no units to itself, because the look or the answer that uses it can draw the line.
 
 **Decode.** MLP units turn an amount, or a packed code, into one unit per value: "is it 1?", "is it 3?". It changes how
 a thing is held and not what it is, so a program writes it only where the answer comes out. One seen elsewhere is
 written `(decode e)`.
+
+A program is mostly tallies and fetches, then, with a comparison between them and a decode at the end.
 
 ## Writing a program
 
@@ -92,7 +96,7 @@ counts values instead. That one is only adding, so it costs nothing past `p`.
 | written | means |
 |---|---|
 | `(f p)`, where `p` is a place | `(fetch (the j (= j p)) (f j))` |
-| `(any j p)` | `(> (tally j p) 0)` |
+| `(any j p)` | `(> (tally j p) 0)`, or a fetch of `p` itself from where it holds |
 | `(average j a)` | `(tally j a)` over how many places there are |
 | `(! p)`, `(& p q ...)`, `(\| p q ...)` | not, all of these, any of these: a sum and a `<` |
 | `(min a b)`, `(max a b)` | `a` less how far it is past `b`, and the other way round |
@@ -180,6 +184,67 @@ depends on what had to be fitted:
 The second is the weakest, since a vector per value is a small table. It says that a circuit is about the count, and not that
 it counts.
 
+The first can be fooled in two ways, so the look put in also has to go where the trained one goes:
+
+- **It can hand over the answer.** In `2nd_argmax`, sending a first-layer head straight to the second largest token keeps 97%
+  of the answers, though the trained head puts only 15% of its weight there.
+- **A name found by trying many can be nonsense that fits.** "The latest `j` where `(bad j)` equals my depth" keeps 94 to 100%
+  in three `dyck2` models.
+
+## What trained models do
+
+Every look in 153 trained models (d 32: 51 entries of the census, three seeds each) was swapped for an exact one, a head at a
+time with nothing fitted. A look has a name here if at least 97% of the answers stay, an even look would lose more, and
+at least 70% of the trained look goes to the same places. Below, "nearly" means 90% and 55%.
+
+| look | whole-number tokens | real-number tokens |
+|---|---|---|
+| goes to a place the program names | 118 | 14 |
+| nearly does | 22 | 9 |
+| even | 110 | 10 |
+| nearly even, or set by the place alone | 71 | 36 |
+| stays on its own token | | 16 |
+| not read | 59 | 57 |
+
+In 45 models every look is even or goes to a named place. With all of them swapped at once, each still keeps 97% or more of
+its answers. 40 of the 45 have a fetch, and with looks taken from another input those keep a median of 31%.
+
+**Fetches use few pickers** (counting the ones that nearly fit):
+
+| goes to | in |
+|---|---|
+| the place a name holds: `(x (x i))` | the seven pointer tasks |
+| a place worked out: `(- i 1)`, `(- (- n 1) i)`, `(% (+ i (x 0)) n)` | `induction`, `reverse`, `modadd`, `rotate` |
+| the latest where something holds | `flip_flop`, `induction`, `nearest_smaller`, `prefix_count`, `prefix_parity` |
+| the first where something holds | `dyck`, `dyck2`, `position_of` |
+| the highest | `argmax`, `window_argmax` |
+| the one with a certain rank | `argsort`, `argmedian`, `2nd_argmax` |
+
+**Attention makes the names.** A linear probe of the residual gets 227 of the programs' 267 names right 95% of the time
+somewhere in the model (counting each seed, and leaving out the pointer tasks' steps). 206 of them first appear right after an
+attention, 12 are there from the start, and 9 appear only after an MLP. Six of those nine are the answers of `prefix_parity`
+and `inversions`.
+
+**The last MLP decodes.** It matters in 137 of the models, and in 131 of those the answer could be read before it.
+
+**How many tokens are below me** is made the same way in `rank`, `argsort`, `argmedian` and `2nd_argmax`: by the first
+attention and its MLP together. That MLP can be swapped for its average for each rank, and in 11 of the 12 models 94 to 99%
+of the answers stay. The looks inside are the ones that aren't read. In most seeds one stays on the asking token and those
+near it, and the other is broad.
+
+**Seeds can write different programs.** The pointer tasks add up steps, and there is more than one way to:
+
+| task | the steps each layer reaches |
+|---|---|
+| `hop4`, `hop8` | 2, 4, 8, by doubling |
+| `hop3` | 2, then 3 as `(x (x2 i))` in two seeds and `(x2 (x i))` in one |
+| `hop5` | 2, 3, then 5 as 2 + 3 |
+| `hop6` | 2, 3, then 3 + 3 in two seeds; 2, 4, then 2 + 4 in one |
+| `hop7` | 2, then both 3 and 4, then 3 + 4 |
+
+**Tokens lean on each other's work.** In causal `prefix_count` and `prefix_parity`, some seeds have a 0 look back at the
+latest 1, whose answer is the same, rather than count again.
+
 ## Programs
 
 These are the readings so far, each with the units of one trained model (d 32).
@@ -192,7 +257,15 @@ These are the readings so far, each with the units of one trained model (d 32).
   (answer (tally v (<= (low v) i))))          ; L0 MLP 7 26 28 30, one v each; the rest decodes
 ```
 
-**hop3** follows the same pointer twice. It doesn't double:
+**argsort** has the same looks in the second layer of every seed, and an unread first layer:
+
+```scheme
+(define (argsort x)
+  (set (below i) (tally j (< (x j) (x i))))   ; L0 QK, OV, MLP
+  (answer (fetch (the j (= (below j) i)) j))) ; L1 QK, OV
+```
+
+**hop3** follows the same pointer twice in this seed. It doesn't double:
 
 ```scheme
 (define (hop3 x)
@@ -224,10 +297,17 @@ The last two are causal models, where `j` stops at `i`.
 
 ## Open
 
-- **Odd or even.** `(% (ones i) 2)` is in three programs, and how a model does it isn't read. It may be a fifth circuit.
-- **Whether decode is a circuit or a habit of these models.** Every model here has to give one score per class, so all of
-  them end in one. A larger model may have few.
+- **Odd or even.** `%` is in three programs. In `prefix_parity` it is the one thing an MLP clearly makes, and how
+  isn't read. It may be a fifth circuit.
+- **Comparing real numbers.** 40% of the looks in those tasks aren't read, against 16% with whole numbers, and wider models
+  aren't clearer: at d 512 the last look of `argsort` and `2nd_argmax` is still exactly the one above, and the first two still
+  have no name. How `rank` turns two looks at its neighbours into a rank is only partly read.
+- **Whether decode is a circuit or a habit of these models.** Every model here has to give one score per class, so nearly
+  all of them end in one. A larger model may have few.
+- **Without a mask.** The same task is read less well when the model isn't causal: it has to keep to earlier places by
+  itself, and mixes that into its looks.
 - **Choosing.** `cond` and `(* p a)` are shorthand here, but almost half of what MLP units write is a real product of two
   things. Picking between two amounts may deserve to be a circuit of its own.
 - **Where a circuit ends.** "One clear thing" is judged by whoever reads it. A decompiler needs a test for it.
-- **Comparing real numbers.** How `rank` turns two looks at its neighbours into a rank is only partly read.
+- **Where names come from.** The looks here were matched to names from a program that was already written. A decompiler has to
+  find the names in the units.
