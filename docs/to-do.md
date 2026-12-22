@@ -81,7 +81,7 @@ In layer 0 a head needs about 6 of its 16 channels at d 32, and 3 of its 4 at d 
 weaker:
 
 - We wrote the list of variables knowing the tasks. Steps 3 and 4 have to make them from the heads.
-- A unit is rarely about one thing. In layer 0 the place alone or the value alone gives 50 to 60% of the
+- A unit is often about two things at once. In layer 0 the place alone or the value alone gives 50 to 60% of the
   channel sides (R² over .9). In layer 1 one variable gives 13 to 33% of the sides of its units, and two
   give 56 to 77%.
 - Many d 8 heads put only .5 to .7 of their attention where the name says.
@@ -110,8 +110,9 @@ nothing to compare a name with, so it needs rules of its own:
 The checks have room for tables too. The state test keeps an average for each state, and with enough
 variables a state gives away the whole input. "On duty or silent" keeps a constant for each case, which
 is 36 in rotate. So each check also runs with wrong names that have as much freedom, and counts only if
-those fail. For rotate they do: with the constants alone, 20 to 30% of the answers stay. The report
-prints how many states there are for how many inputs.
+those fail. For rotate they do: the right look keeps 98 to 100% of the answers, and three wrong ones
+with the same 36 constants keep 18 to 54%. The report prints how many states there are for how many
+inputs.
 
 ### What to build, in order
 
