@@ -222,5 +222,8 @@ function may read as a puzzle.
 - **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
   causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
   and global binders can't be causal.
-- **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead.
+- **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead, which works
+  because each walks one step at a time. Doubling can't be split up that way: to count the steps to the
+  end of a list in log n rounds, the link and the count have to grow together, as they seem to in the
+  [list-length models](linked-lists.md#lists-with-an-end). Today that takes both packed in one number.
 - **`floor`.** No task so far has needed it.

@@ -20,8 +20,3 @@ By a9lim. Questions to test before deciding what to build. What we've decided to
   read more easily then?
 - **The tie tolerance.** 0.001 covers 63 to 82% of the d 32 models' mistakes, and 20 to 44% of the d 8
   models' and the twins'. Is a fixed number right, or should it follow the model's own blur?
-- **Searching from the answers.** The search finds 19 of 22 tasks from a model's answers alone. Should
-  the decompiler start there, use the swap test to decide, and turn to the heads only when that fails?
-- **What a small unit count costs.** The smallest dyck and kth_one models get worse on longer inputs, and
-  the smallest flip_flop needs a range that grows with length. Should the compiler prefer listings that
-  keep working as inputs grow, or report the range a listing needs next to its units?

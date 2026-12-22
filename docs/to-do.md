@@ -6,6 +6,10 @@ up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu
 
 ## Decompiler
 
+- **Answers first.** Search for short programs that give the listing's answers, and let the swap test
+  decide whether one explains it. Turn to the heads only when none does. The search finds 19 of 22 tasks
+  this way, and still needs the heads for dyck and induction
+  ([compiler.md](compiler.md#the-decompiler)).
 - **Explaining means passing the swap test.** Replace the listing's attention with the attention the
   program implies, for every head at once, and count the answers that stay the same. A program
   explains a listing when its answers survive the swap. Fixed weights per key token and per place are
@@ -27,6 +31,10 @@ up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu
 
 ## Compiler
 
+- **Listings that keep working as inputs grow.** Some patterns need gains or values that grow
+  exponentially with length, as flip_flop's doubling does. The compiler should pass those over when
+  another pattern fits, and look for the fewest units among the rest. flip_flop then takes 3 units, with
+  a head that selects, where it now takes 2. The range a listing needs is printed beside its units.
 - **`rank` on discrete values.** Its linear programs are too large, and the catalog already has a direct
   pattern for it.
 - **Soft `last` and `first`.** Average over the matches with a small tilt, and read the answer from where
