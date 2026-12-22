@@ -9,8 +9,9 @@ code yet.
 For each shrdlu form ([shrdlu.md](shrdlu.md)), the catalog gives the etaoin patterns
 ([etaoin.md](etaoin.md)) that compute it. The compiler will emit one pattern per form, the
 simplifier will snap a trained listing's units onto patterns, and the decompiler will read
-patterns back as forms, ranking the programs it finds by the costs here
-([shrdlu.md](shrdlu.md) says how). An entry gives:
+patterns back as forms. The compiler takes the pattern with the fewest units, while the
+decompiler has to recognize every pattern training uses, dearer ones included
+([shrdlu.md](shrdlu.md)). An entry gives:
 
 - the pattern's units and what they read and write;
 - its free parameters;
@@ -122,13 +123,13 @@ stay small: a position of 50 would drift the reads enough to break the listings'
 
 ### Per-position arithmetic
 
-`+ - * mod abs = < > max min if cond` at one position: the MLP of the layer whose attention
+`+ - * % abs = != < > & | ! max min if cond` at one position: the MLP of the layer whose attention
 produced the inputs.
 
-- Any function of a one-hot stream, `mod` and `abs` included, is free: a read.
+- Any function of a one-hot stream, `%` and `abs` included, is free: a read.
 - A product is one unit, and a comparison one or two, as above.
 - `(abs s)` is one unit and a read, 2·silu(As)/A − s, which is |s| for whole numbers. *Proposed.*
-- `(mod s p)` for a scalar s in 0 to 2p − 1 is s − p·[s ≥ p], an indicator, so two units.
+- `(% s p)` for a scalar s in 0 to 2p − 1 is s − p·[s ≥ p], an indicator, so two units.
   *Proposed.* modadd does it another way, on a Fourier embedding with nearly every unit (59 to 61
   of 64 at d 8). *Trained.*
 
@@ -139,7 +140,7 @@ produced the inputs.
   1.00), and induction's first layer has the previous-token head. *Trained.*
 - **A pointer**, `(s (x i))`: one hard address head, query x_i against key position. Every hop and
   longest_cycle model has these, with all their attention on one key. *Trained.*
-- **A computed index**, `(s (mod (+ i (x 0)) n))`: fetch what the index needs (a head on j = 0),
+- **A computed index**, `(s (% (+ i (x 0)) n))`: fetch what the index needs (a head on j = 0),
   form the index (an MLP, or a QK channel per combination), then gather by address. rotate does
   this in two hard heads. *Trained.*
 
@@ -269,7 +270,7 @@ be exact. `first` is the same with the ramp falling.
   continuous, so it is not.
 - **p reads the query, continuous values:** an order is a step in x_j − x_i, so it needs bins.
   Proposed: bin in an earlier layer's MLP, then the discrete pattern.
-- **Induction**, `(last (j (and (<= j i) (= (prev j) (x i)))) (x j) none)`: a previous-token head,
+- **Induction**, `(last (j (& (<= j i) (= (prev j) (x i)))) (x j) none)`: a previous-token head,
   then the pattern above on prev. Under the mask at d 32 it is the textbook pair in every seed.
   *Trained.*
 
@@ -352,5 +353,4 @@ The decompiler and the simplifier have to read these as well as the patterns abo
 - Whether a soft trained head hardens to its catalog pattern without losing agreement: the
   simplifier's second phase, tried on prev_same and flip_flop.
 - Continuous orders: bins against kernels, and what the compiler should emit.
-- What the forms still leave undecided, and how costs add up to one number, are in
-  [shrdlu.md](shrdlu.md)'s open list.
+- What the forms still leave undecided is in [shrdlu.md](shrdlu.md)'s open list.

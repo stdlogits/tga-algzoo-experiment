@@ -6,9 +6,10 @@ patterns ([etaoin.md](etaoin.md)) that implement it.
 
 ## Why
 
-The decompiler will look for the cheapest shrdlu program that explains a listing. That finds
-what a network does only if its costs match what TGA finds cheap: a natural computation should
-cost little, and an unnatural one a lot. The census measures what is natural by training
+The decompiler will look for the shortest shrdlu program that explains a listing, meaning one
+whose patterns in the catalog could give the listing's units. That finds what a network does only
+if the catalog holds the patterns networks use, and it reads well only if what is natural for TGA
+is short in shrdlu. The census measures what is natural by training
 small models on many tasks and reading how each one computes. A pattern that recurs across tasks
 and seeds is a catalog entry, and a recurring pattern that shrdlu can't say briefly asks for a
 new form.
@@ -436,7 +437,7 @@ These are our synthesis from both batches, for discussion.
   `(any j (= (x j) v))`. One uniform head and an MLP unit per value also do it
   ([catalog.md](catalog.md)).
 - **A function of two values is an MLP over Fourier features** (modadd), with nearly every unit
-  in use. shrdlu says `(mod (+ a b) 17)`, and the catalog's pattern is the Fourier one.
+  in use. shrdlu says `(% (+ a b) 17)`, and the catalog's pattern is the Fourier one.
 
 ## What the reader misses
 

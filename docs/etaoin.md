@@ -22,7 +22,8 @@ shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weight
   merges, and reports what that cost.
 - The **compiler** and **decompiler** hold the idealizations, such as reading
   `sigmoid(80 (x - 0.5))` as `x > 0.5`. etaoin has none: every form is the unit's real
-  computation.
+  computation. The compiler looks for the fewest units and the decompiler for the shortest program,
+  so the two need not round-trip ([shrdlu.md](shrdlu.md)).
 
 Work goes etaoin, its assembler and disassembler first, then the simplifier, then shrdlu. etaoin
 covers the `tga` architecture only.

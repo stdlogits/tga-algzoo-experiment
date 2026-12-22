@@ -7,8 +7,8 @@ two names come from. Programs are `.shrdlu` files.
 shrdlu is the language a person reads: what the compiler takes in and the decompiler gives back. A
 program says what every position computes, in terms of the other positions. It is written as a
 Lisp, in Scheme's style, because the programs that handle it work on trees: the compiler
-rewrites shrdlu patterns into etaoin patterns, the decompiler searches for the cheapest program
-that explains a listing, and size is a count of nodes. An s-expression makes the tree the text.
+rewrites shrdlu patterns into etaoin patterns, the decompiler searches for the shortest program
+that explains a listing, and size adds up over the nodes. An s-expression makes the tree the text.
 etaoin is written in s-expressions too, so one reader handles both.
 
 ## Examples
@@ -34,7 +34,7 @@ are few enough and on 1,000 random ones otherwise.
 
 (define (induction x)
   (let* ((prev (each i (if (> i 0) (x (- i 1)) none))))
-    (each i (last (j (and (<= j i) (= (prev j) (x i)))) (x j) none))))
+    (each i (last (j (& (<= j i) (= (prev j) (x i)))) (x j) none))))
 
 (define (sort x)                         ; the smallest value with more than i tokens at or below it
   (each i (minimum (v values (< i (count j (<= (x j) v)))) v)))
@@ -47,7 +47,7 @@ are few enough and on 1,000 random ones otherwise.
     (each i (find (j (= (rank j) i))))))
 
 (define (rotate x)
-  (each i (x (mod (+ i (x 0)) n))))
+  (each i (x (% (+ i (x 0)) n))))
 
 (define (argoutlier x)                   ; the token farthest from the mean
   (let* ((mean (avg j (x j)))
@@ -58,12 +58,12 @@ are few enough and on 1,000 random ones otherwise.
   (let* ((far  (iterate n (p (each i i)) (each i (p (x i)))))             ; n steps along x
          (low  (iterate n (m (each i i)) (each i (min (m i) (m (x i))))))  ; smallest node met
          (cyc  (each i (any j (= (far j) i))))                            ; i lies on a cycle
-         (size (each i (count j (and (cyc j) (= (low j) (low i)))))))
+         (size (each i (count j (& (cyc j) (= (low j) (low i)))))))
     (- (maximum (j (cyc j)) (size j)) 1)))
 ```
 
-Sizes, in nodes: hist 9, count-distinct 9, rotate 9, sort 14, second-argmax 17, argsort 19,
-argoutlier 23, induction 29, dyck 45, longest-cycle 58.
+Sizes, in bits (see [below](#two-golfers)): hist 45, count-distinct 45, rotate 46, sort 70,
+second-argmax 86, argsort 95, argoutlier 115, induction 147, dyck 235, longest-cycle 291.
 
 ## Forms
 
@@ -79,7 +79,7 @@ argoutlier 23, induction 29, dyck 45, longest-cycle 58.
 | `(the (j p) e)`, `(find (j p))` | `e` at the one `j` satisfying `p`, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
 | `(iterate k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
-| `+ - * mod abs = < > <= >= and or not max min if cond` | per-position arithmetic and logic |
+| `+ - * % abs = != < > <= >= & \| ! max min if cond` | per-position arithmetic and logic |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
 The first thing in a reduction or a selection is its binder, which says what the variable
@@ -96,7 +96,11 @@ So `(sum (j (<= j i)) (step j))` sums `step` over the positions up to `i`, and `
 p) v)` is the smallest value satisfying `p`. In a selection the binder's condition is the one
 being selected on. A value binder needs a discrete input, and `each` binds positions only.
 `maximum` and `minimum` reduce over a binder; `max` and `min` compare two values, as in Haskell.
-`(mod a b)` lies in 0 to b − 1, as Scheme's `modulo` does for a positive b.
+
+Every symbol is per-position work, and so are the five words `abs`, `max`, `min`, `if` and `cond`.
+The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
+as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1, and b is a number or `n`.
+(Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
 
 - **Streams and heads.** `each` binds the position doing the computing; a reduction or selection
   binds the positions it reads. Each one becomes roughly one attention head, and per-position
@@ -114,29 +118,66 @@ being selected on. A value binder needs a discrete input, and `each` binds posit
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
   instead of as a table, and whether to print the soft form or its limit comes down to agreement.
-- **No tables.** Per-position choices are `if` and `cond`, and every branch counts toward size, so
-  a table shows up as a huge program rather than a short one.
 - **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
   position, and the input type comes from the task.
 - **Bounded.** There is no recursion and no unbounded loop; `iterate` runs a fixed number of
   times and unrolls into that many rounds of layers. So shrdlu is not Turing complete, by design: the
   depth of a program sets how many layers it needs.
-- **Size** is the number of atoms in a program's body, not counting `else`.
-- **Cost ranks programs.** Among programs that explain a listing equally well, the decompiler
-  prefers the one that is cheapest for TGA to compute, by the [catalog](catalog.md)'s count of
-  layers, QK channels, OV units, MLP units and slots, and size breaks ties. Size alone would
-  call `(<= j i)` simpler than `(= (x j) 0)`, though without the causal mask the first is a step
-  that takes about n channels and the second takes two. A program doesn't say how its streams are
-  encoded (a rank as one number or as a one-hot), because that is how rather than what. So its
-  cost is that of the cheapest encodings the compiler could choose.
+
+## Two golfers
+
+The compiler and the decompiler each make one thing small, and each in the language it writes:
+
+- The **compiler** looks for the listing with the fewest units: QK channels, OV units and MLP
+  units, counted alike, as the circuits count them. Fewer layers breaks a tie.
+- The **decompiler** looks for the shortest program that explains a listing, in bits.
+
+**What explains means.** A program explains a listing if the [catalog](catalog.md)'s patterns for
+that program, under some choice of patterns and of their free parameters, give the listing's
+units. Having the same answers isn't enough. Both of these are the most common value, the smallest
+of those tied:
+
+```scheme
+(define (mode x)                         ; 105 bits: the value that no other value outnumbers
+  (first (v values (all (u values) (<= (count j (= (x j) u)) (count j (= (x j) v))))) v none))
+
+(define (mode x)                         ; 110 bits: look for a token that holds it
+  (let* ((hist (each i (count j (= (x j) (x i))))))
+    (minimum (j (= (hist j) (maximum k (hist k)))) (x j))))
+```
+
+The first is shorter, but only the second has a head that looks for a token, as the census's mode
+models do in layer 1. If a listing's circuit needs that head, the first doesn't explain it. Length
+only chooses among programs that fit the mechanism.
+
+One program has many listings, so the catalog holds patterns the compiler never picks, for the
+decompiler to recognize. A program also doesn't say how its streams are encoded (a rank as one
+number or as a one-hot), because that is how rather than what: the compiler takes whichever
+encoding needs the fewest units.
+
+**Round trips.** A program compiled and decompiled again computes the same thing but need not read
+the same, and neither need a listing. Each step can only shrink its own side, though: compiling a
+decompiled listing never takes more units than the listing had, and decompiling a compiled program
+never gives a longer one. So going back and forth settles on a pair that does round-trip. The
+units a trained listing loses on the way measure what training spent beyond the least it needed.
+(This is our synthesis, and it assumes both searches are exact and break ties the same way each
+time.)
+
+**Size is in bits.** Each atom in a program's body costs 5 bits, about what it takes to pick one of
+the language's 36 names or a variable. Parentheses and `else` are free. A number also pays for its
+own binary digits, so 17 costs 5 + 5; a fraction pays for both its parts, and a minus sign is one
+bit. `n` is therefore always cheaper than the length written out.
+
+**No tables.** Per-position choices are `if` and `cond`, and every branch is paid for, so a table
+shows up as a long program. The modulus of `%` has to be a number or `n` for the same reason: if it
+could depend on the token, one constant would hold a whole table. `(% 33176 (+ (* 6 (x i)) 7))` is
+3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function), and is shorter than the `cond` that says so.
 
 ## Open
 
-- **How cost adds up:** one number from layers, channels, units and slots.
-- **Cost doesn't rule out tables.** Any function of a one-hot stream is a free read in TGA, so
-  only size charges for a table of the token's value. If size only breaks ties, a table that
-  saves one unit beats a short program. Our leaning is to add size to cost, so that a program
-  pays for its nodes as well as its units.
+- **Units no pattern claims.** A trained listing will rarely be explained whole. The decompiler
+  could charge for what is left at its length in etaoin, also in bits, so that a longer program is
+  worth it when it explains enough more of the listing.
 - **How to write a similarity kernel.** `(avg-by j s e)` needs a score that peaks smoothly where
   two values are equal. `abs` has a kink there, so `(- (abs (- (x j) (x i))))` isn't it.
 - **Nothing matches, or several do:** what `the`, `find`, `maximum` and `minimum` give when no
