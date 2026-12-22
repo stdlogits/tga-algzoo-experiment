@@ -123,7 +123,7 @@ stay small: a position of 50 would drift the reads enough to break the listings'
 
 ### Per-position arithmetic
 
-`+ - * / % abs = != < > & | ! max min avg if cond square sqrt exp log near below above` at one position: the MLP of the layer whose attention
+`+ - * / % abs = != < > & | ! max min avg if cond sq sqrt exp log near below above` at one position: the MLP of the layer whose attention
 produced the inputs.
 
 - Any function of a one-hot stream, `%` and `abs` included, is free: a read.
@@ -132,7 +132,7 @@ produced the inputs.
 - A square root is cheap to approximate, like any smooth function of one or two streams: a one-layer
   model with no MLP units leaves 0.01% of the variance of √|x| unexplained. *Trained*, as a probe; no
   exact listing.
-- `(square s)` is a product, one unit.
+- `(sq s)` is a product, one unit.
 - `(below a b)` is what an OV unit's gate computes, the sigmoid of a read, so masking a head's output
   by one is free. It is exact while the residual's norm holds still. *Trained*, as a probe: with no
   MLP units a one-layer model leaves under 0.01% unexplained.

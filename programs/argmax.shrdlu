@@ -1,0 +1,3 @@
+; the position of the largest
+(define (argmax x)
+  (find (j (= (x j) (maximum k (x k))))))

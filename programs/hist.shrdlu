@@ -1,0 +1,3 @@
+; at every token, how many tokens share its value
+(define (hist x)
+  (each i (count j (= (x j) (x i)))))

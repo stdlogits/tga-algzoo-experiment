@@ -1,0 +1,3 @@
+; the sequence shifted by its first token
+(define (rotate x)
+  (each i (x (% (+ i (x 0)) n))))

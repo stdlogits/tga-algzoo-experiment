@@ -1,0 +1,3 @@
+; the sum of the tokens, modulo 17
+(define (modadd x)
+  (% (sum j (x j)) 17))

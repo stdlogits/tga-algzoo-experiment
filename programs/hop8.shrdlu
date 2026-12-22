@@ -1,0 +1,3 @@
+; x applied eight times
+(define (hop8 x)
+  (repeat 3 (p x) (each i (p (p i)))))

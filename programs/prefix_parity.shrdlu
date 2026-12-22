@@ -1,0 +1,3 @@
+; the parity of that count
+(define (prefix-parity x)
+  (each i (% (count j (& (<= j i) (= (x j) 1))) 2)))

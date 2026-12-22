@@ -55,16 +55,17 @@ SIDES = {"qk": ("q", "k"), "ov": ("v", "gate"), "mlp": ("gate", "up"), "out": ("
 
 @torch.no_grad()
 def unit_graph(lst: Listing, cfg: ModelConfig, *, n_samples: int = 8192, seed: int = 0, keep: float = 0.97,
-               min_edge: float = 0.01, x: torch.Tensor | None = None) -> dict:
+               min_edge: float = 0.01, x: torch.Tensor | None = None, flat: bool = False) -> dict:
     """The circuit (units kept by greedy mean ablation), each kept unit's importance inside it, and
-    its edges (path-patching drops >= min_edge)."""
+    its edges (path-patching drops >= min_edge). A unit's mean is taken at each position, so one that
+    depends on position alone is never kept; with `flat` it is one number, and such units count."""
     if x is None:
         x, _ = sample_batch(cfg.task, cfg.seq_len, n_samples, generator=step_generator(seed + 515_151, 0),
                             input_range=cfg.input_range)
     run = interpret(lst, x)
     scalar = cfg.task_type == "scalar"
     ref = run.logits[..., 0] if scalar else run.logits.argmax(-1)
-    means = unit_means(run)
+    means = {u: a.mean() for u, a in run.units.items()} if flat else unit_means(run)
     dh = lst.head_dim
 
     def judge(logits):

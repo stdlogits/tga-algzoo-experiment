@@ -1,0 +1,4 @@
+; mode again, by looking for a token that holds the most common value
+(define (mode-by-token x)
+  (let* ((hist (each i (count j (= (x j) (x i))))))
+    (minimum (j (= (hist j) (maximum k (hist k)))) (x j))))

@@ -1,0 +1,3 @@
+; how many pairs are out of order
+(define (inversions x)
+  (sum i (count j (& (< j i) (> (x j) (x i))))))

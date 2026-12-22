@@ -1,0 +1,4 @@
+; at token i, the i-th smallest value: the smallest with more than i tokens at or below it
+(define (sort x)
+  (each i
+    (minimum (v values (< i (count j (<= (x j) v)))) v)))

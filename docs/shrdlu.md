@@ -80,7 +80,7 @@ argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
 | `(repeat k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
 | `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
-| `square sqrt exp log` | the same functions as in Scheme |
+| `sq sqrt exp log` | square, square root, exponential, natural log |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `(below a b)`, `(above a b)` | a soft `<` and `>`: `below` is 1/(1 + exp(a − b)), and `(above a b)` is `(below b a)` |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
@@ -103,7 +103,7 @@ Most reductions have a per-position partner that does the same to two values: `s
 `prod` and `*`, `average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
 word reads other positions or values, and the short one or the symbol doesn't.
 
-Every symbol is per-position work, and so are the words `abs`, `square`, `sqrt`, `exp`, `log`,
+Every symbol is per-position work, and so are the words `abs`, `sq`, `sqrt`, `exp`, `log`,
 `near`, `below`, `above`, `max`, `min`, `avg`, `if` and `cond`. The other words bind positions or
 values, or name streams. On booleans `&` and `|` are and and or, as in torch, `!` is not, and `!=` is
 xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
@@ -140,12 +140,12 @@ xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
   inverse after, and are written that way:
 
   ```scheme
-  (sqrt (average j (square (x j))))      ; root mean square
+  (sqrt (average j (sq (x j))))      ; root mean square
   (exp (average j (log (x j))))          ; geometric mean
   (/ 1 (average j (/ 1 (x j))))          ; harmonic mean
   ```
 
-  Of two values, the first two are `(sqrt (avg (square a) (square b)))` and `(sqrt (* a b))`.
+  Of two values, the first two are `(sqrt (avg (sq a) (sq b)))` and `(sqrt (* a b))`.
 - **Soft comparisons.** `near`, `below` and `above` have a fixed width, and scaling both sides narrows
   it: `(near (* 9 a) (* 9 b))` approaches `(= a b)`, and `(below (* 9 a) (* 9 b))` approaches `(< a b)`,
   except that a tie gives 1/2.

@@ -1,0 +1,4 @@
+; at token i, the position of the i-th smallest
+(define (argsort x)
+  (let* ((rank (each i (count j (< (x j) (x i))))))
+    (each i (find (j (= (rank j) i))))))

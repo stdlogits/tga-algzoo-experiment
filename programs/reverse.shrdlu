@@ -1,0 +1,3 @@
+; the sequence backwards
+(define (reverse x)
+  (each i (x (- n 1 i))))

@@ -1,0 +1,3 @@
+; how many different values there are
+(define (count-distinct x)
+  (count (v values) (any j (= (x j) v))))

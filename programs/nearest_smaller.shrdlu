@@ -1,0 +1,3 @@
+; the latest earlier position with a smaller value, or none
+(define (nearest-smaller x)
+  (each i (last (j (& (< j i) (< (x j) (x i)))) j none)))

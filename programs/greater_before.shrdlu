@@ -1,0 +1,3 @@
+; how many earlier tokens are larger
+(define (greater-before x)
+  (each i (count j (& (< j i) (> (x j) (x i))))))

@@ -1,0 +1,3 @@
+; x applied twice: follow the token as a pointer
+(define (hop2 x)
+  (each i (x (x i))))
