@@ -62,8 +62,8 @@ are few enough and on 1,000 random ones otherwise.
     (- (maximum (j (cyc j)) (size j)) 1)))
 ```
 
-Sizes, in bits (see [below](#two-golfers)): hist 45, count-distinct 45, rotate 46, sort 70,
-second-argmax 86, argsort 95, argoutlier 115, induction 147, dyck 235, longest-cycle 291.
+Sizes (see [below](#two-golfers)): hist 9, count-distinct 9, rotate 10, sort 14, second-argmax 18,
+argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 
 ## Forms
 
@@ -76,10 +76,11 @@ second-argmax 86, argsort 95, argoutlier 115, induction 147, dyck 235, longest-c
 | `(count j p)` | how many `j` satisfy `p` |
 | `(sum j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
 | `(avg j e)`, `(avg-by j s e)` | the mean of `e`, or its average weighted by exp(`s`) |
-| `(the (j p) e)`, `(find (j p))` | `e` at the one `j` satisfying `p`, or that `j` itself |
+| `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
 | `(iterate k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
 | `+ - * % abs = != < > <= >= & \| ! max min if cond` | per-position arithmetic and logic |
+| `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
 The first thing in a reduction or a selection is its binder, which says what the variable
@@ -97,9 +98,10 @@ p) v)` is the smallest value satisfying `p`. In a selection the binder's conditi
 being selected on. A value binder needs a discrete input, and `each` binds positions only.
 `maximum` and `minimum` reduce over a binder; `max` and `min` compare two values, as in Haskell.
 
-Every symbol is per-position work, and so are the five words `abs`, `max`, `min`, `if` and `cond`.
+Every symbol is per-position work, and so are the six words `abs`, `near`, `max`, `min`, `if` and
+`cond`.
 The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
-as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1, and b is a number or `n`.
+as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1.
 (Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
 
 - **Streams and heads.** `each` binds the position doing the computing; a reduction or selection
@@ -118,6 +120,15 @@ as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1, and b 
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
   instead of as a table, and whether to print the soft form or its limit comes down to agreement.
+- **The best match.** `the` and `find` do what trained heads do, since a softmax always spends all of
+  its attention. If several `j` match, `the` is the mean of `e` over them, and `find` is any one of
+  them. If none does, they take the closest: for `(= (rank j) 1)`, the ranks nearest 1. Values with
+  no order, such as one-hot tokens, all miss equally, so the mean is then over every `j`. Put another
+  way, `(the (j (= a b)) e)` is the hard limit of `(avg-by j (near a b) e)` as its score is scaled up.
+- **Comparing two tokens.** On continuous values, trained heads score how near two tokens are, not
+  which is larger, so `(avg-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
+  usually says. The factor sets how sharp the head is, and scaling both values sets how wide `near`
+  is. [census.md](census.md) has the evidence for this and for the best match.
 - **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
   position, and the input type comes from the task.
 - **Bounded.** There is no recursion and no unbounded loop; `iterate` runs a fixed number of
@@ -130,7 +141,7 @@ The compiler and the decompiler each make one thing small, and each in the langu
 
 - The **compiler** looks for the listing with the fewest units: QK channels, OV units and MLP
   units, counted alike, as the circuits count them. Fewer layers breaks a tie.
-- The **decompiler** looks for the shortest program that explains a listing, in bits.
+- The **decompiler** looks for the shortest program that explains a listing.
 
 **What explains means.** A program explains a listing if the [catalog](catalog.md)'s patterns for
 that program, under some choice of patterns and of their free parameters, give the listing's
@@ -138,10 +149,10 @@ units. Having the same answers isn't enough. Both of these are the most common v
 of those tied:
 
 ```scheme
-(define (mode x)                         ; 105 bits: the value that no other value outnumbers
+(define (mode x)                         ; size 21: the value that no other value outnumbers
   (first (v values (all (u values) (<= (count j (= (x j) u)) (count j (= (x j) v))))) v none))
 
-(define (mode x)                         ; 110 bits: look for a token that holds it
+(define (mode x)                         ; size 22: look for a token that holds it
   (let* ((hist (each i (count j (= (x j) (x i))))))
     (minimum (j (= (hist j) (maximum k (hist k)))) (x j))))
 ```
@@ -163,26 +174,24 @@ units a trained listing loses on the way measure what training spent beyond the 
 (This is our synthesis, and it assumes both searches are exact and break ties the same way each
 time.)
 
-**Size is in bits.** Each atom in a program's body costs 5 bits, about what it takes to pick one of
-the language's 36 names or a variable. Parentheses and `else` are free. A number also pays for its
-own binary digits, so 17 costs 5 + 5; a fraction pays for both its parts, and a minus sign is one
-bit. `n` is therefore always cheaper than the length written out.
+**When nothing explains it all.** The aim is for every unit to be explained. If no program manages
+that, the decompiler warns and prints the closest one, with the units it leaves out and how often
+its answers agree with the listing's.
 
-**No tables.** Per-position choices are `if` and `cond`, and every branch is paid for, so a table
-shows up as a long program. The modulus of `%` has to be a number or `n` for the same reason: if it
-could depend on the token, one constant would hold a whole table. `(% 33176 (+ (* 6 (x i)) 7))` is
-3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function), and is shorter than the `cond` that says so.
+**Size.** Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
+costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parentheses and `else` are
+free. `n` is therefore always cheaper than the length written out.
+
+**No tables.** Per-position choices are `if` and `cond`, and every branch is paid for, so a table is
+a long program. Numbers pay for their digits because one constant can hold a whole table:
+`(% 33176 (+ (* 6 (x i)) 7))` is 3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function). Past about six
+values that constant costs more than the `cond` it hides. On three or four values nothing helps:
+every table on four values has some arithmetic that is shorter than its `cond`, so there an
+arbitrary function may read as a puzzle.
 
 ## Open
 
-- **Units no pattern claims.** A trained listing will rarely be explained whole. The decompiler
-  could charge for what is left at its length in etaoin, also in bits, so that a longer program is
-  worth it when it explains enough more of the listing.
-- **How to write a similarity kernel.** `(avg-by j s e)` needs a score that peaks smoothly where
-  two values are equal. `abs` has a kink there, so `(- (abs (- (x j) (x i))))` isn't it.
-- **Nothing matches, or several do:** what `the`, `find`, `maximum` and `minimum` give when no
-  `j` satisfies the condition, and whether `the` should check that exactly one does or take the
-  attention-weighted mix.
+- **An empty binder:** what `maximum`, `minimum` and `avg` give when no `j` satisfies the condition.
 - **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
   causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
   and global binders can't be causal.

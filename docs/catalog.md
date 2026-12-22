@@ -239,6 +239,10 @@ compares a scalar with a position: a peaked kernel on rank_j − i, or n channel
 one-hot. argsort ends in a hard head at `j = answer` (0.8 to 0.99). sort with nine values has a
 soft one at `x_j = answer` (0.66). *Trained.*
 
+With several matches the head splits evenly between them. With none it goes to the closest, or, if
+the condition is an equality of one-hots, spreads over every key. shrdlu's `the` and `find` mean
+the same ([shrdlu.md](shrdlu.md)).
+
 ### `last` and `first`
 
 `(last (j p) e d)`: one head scoring keys by a bonus B for p plus a recency ramp, with B larger
@@ -309,7 +313,8 @@ histogram and one MLP unit per value do the same with one head. *Checked*, as ab
 
 ### Soft attention, `(avg-by j s e)`
 
-This is what a head computes, with s its logit table. Most trained heads are soft, and the census
+This is what a head computes, with s its logit table. A similarity kernel is a score of
+`(near (x j) (x i))` times a number, 2 or 3 features on the sphere. Most trained heads are soft, and the census
 fits their attention as a softmax of named features. A soft head puts weight on keys its hard
 limit would ignore, so it reads as `avg-by` unless hardening it keeps agreement. *Trained.*
 

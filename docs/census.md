@@ -394,6 +394,43 @@ attends by the key's depth (fit 0.54 to 0.77); our reading, not checked, is that
 depth it finds tells whether the prefix ever closed more than it opened. prefix_count's attends by the key's running count of ones (fit 0.65
 to 0.87). since_zero, prev_same and nearest_smaller read as less named under the mask, not more.
 
+## Two later checks
+
+**What comparison heads score.** For the ten entries on continuous tokens that compare them (rank,
+argsort, 2nd_argmax, argmedian, median, inversions, and nearest_smaller and greater_before with and
+without the mask), we took each layer 0 head's logit as a function of the query's value and the
+key's, averaged over positions, and kept the part that depends on the pair. 100 of the 120 heads have
+a sizeable one, and in all 100 it peaks where the two values are equal. The share of it that one
+score explains, at the median head:
+
+| score | share |
+|---|---|
+| `x_j > x_i`, as a step or a smooth one | 0.01 or less |
+| `x_j = x_i` exactly | 0.04 |
+| −\|x_j − x_i\| | 0.81 |
+| a bump, exp(−(x_j − x_i)²/2) | 0.81 |
+| a bump with its width fit to the head | 0.87 |
+| a bump on a saturating function of the value | 0.92 |
+
+The last fits best because the ridge is narrow near 0 and wide in the tails: the residual's RMSNorm
+squashes large values together. This is layer 0 only; the occasional comparison head (nearest_smaller,
+fit 0.65) is in a later layer.
+
+**No match, or several.** We gave trained models inputs where the token they look for doesn't exist
+or isn't unique.
+
+- 2nd_argmax, all six models. With two tokens tied for second, each gets half of the answer (0.49 to
+  0.50) and half of the leading layer 1 head's attention. With two tied for first, no token is beaten by exactly one, and
+  the answer again splits between those two, the closest to it, not the third largest.
+- argsort, all six models. With ranks 2 and 3 tied, no token has the higher of the two ranks. Token 2
+  and token 3 both split their answers evenly between the pair.
+- position_of at d 32, all three seeds. The matching head puts 0.92 to 0.96 of its attention on a
+  single match. With none, it spreads almost evenly over every key (entropy 0.97 to 0.99 of the
+  most), and the model reads that as its trained answer for "none".
+
+So a head averages over whichever keys match best. When values have an order, the best miss is the
+closest; when they are one-hots, every miss is as good as any other.
+
 ## For shrdlu and the catalog
 
 These are our synthesis from both batches, for discussion.
