@@ -169,6 +169,11 @@ then d 8, with the token and its place always included:
 The first six rows hold exactly what the program says, and this works for heads that add, such as
 majority's, which the swap test can't judge. The last three don't: they work some other way.
 
+sort, mode and count_distinct hold more than their programs ask for: how many of *each* value there are,
+the whole histogram. Given a token, its place and the histogram, what layer 1 reads is settled to .998
+or better in sort (R², four to nine values), .99 in mode, and .92 to .999 in count_distinct. Layer 0
+collects a weighted average of everything, and layer 1 works the answer out from it.
+
 **The answer can't be one of the variables.** Averaging over tokens with the same answer keeps the
 answer, whatever the model holds. With the answer allowed, kth_one passes at .97 to 1.00. So a program
 with one step, like hist, has nothing to test this way.
