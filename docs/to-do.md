@@ -4,6 +4,21 @@ By a9lim. What we've decided to build next. Questions we haven't settled yet are
 [to-check.md](to-check.md). An item leaves this list when it lands, and what it does is then written
 up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
 
+The compiler and decompiler as they stand are v0.1. With everything on this list they become v0.2.
+
+## Language
+
+- **`repeat` over several streams at once.** Each stream is `(name start step)`, all of them update
+  together, and the last expression is the result. The one-stream form stays. List length by doubling
+  is then size 27, where today it takes two numbers packed into one, at size 59:
+
+  ```scheme
+  (define (length x)
+    (repeat 3 ((p x                      (each i (p (p i))))
+               (d (each i (!= (x i) i))  (each i (+ (d i) (d (p i))))))
+      d))
+  ```
+
 ## Decompiler
 
 - **Answers first.** Search for short programs that give the listing's answers, and let the swap test

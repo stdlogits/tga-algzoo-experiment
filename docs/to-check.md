@@ -20,3 +20,6 @@ By a9lim. Questions to test before deciding what to build. What we've decided to
   read more easily then?
 - **The tie tolerance.** 0.001 covers 63 to 82% of the d 32 models' mistakes, and 20 to 44% of the d 8
   models' and the twins'. Is a fixed number right, or should it follow the model's own blur?
+- **Does training pick the short program?** Train on inputs where two programs agree, then see which one
+  the model follows where they differ. Does it go by the program's size, by the compiler's units, or by
+  neither? This needs the answers-first search, to list the programs that fit the training inputs.

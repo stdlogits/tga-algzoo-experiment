@@ -225,5 +225,6 @@ function may read as a puzzle.
 - **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead, which works
   because each walks one step at a time. Doubling can't be split up that way: to count the steps to the
   end of a list in log n rounds, the link and the count have to grow together, as they seem to in the
-  [list-length models](linked-lists.md#lists-with-an-end). Today that takes both packed in one number.
+  [list-length models](linked-lists.md#lists-with-an-end). Today that takes both packed in one number. The
+  form we've settled on is in [to-do.md](to-do.md#language).
 - **`floor`.** No task so far has needed it.
