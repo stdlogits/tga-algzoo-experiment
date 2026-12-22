@@ -50,13 +50,13 @@ are few enough and on 1,000 random ones otherwise.
   (each i (x (% (+ i (x 0)) n))))
 
 (define (argoutlier x)                   ; the token farthest from the mean
-  (let* ((mean (avg j (x j)))
+  (let* ((mean (average j (x j)))
          (dist (each i (abs (- (x i) mean)))))
     (find (j (= (dist j) (maximum k (dist k)))))))
 
 (define (longest-cycle x)                ; answers length - 1, as the task does
-  (let* ((far  (iterate n (p (each i i)) (each i (p (x i)))))             ; n steps along x
-         (low  (iterate n (m (each i i)) (each i (min (m i) (m (x i))))))  ; smallest node met
+  (let* ((far  (repeat n (p (each i i)) (each i (p (x i)))))             ; n steps along x
+         (low  (repeat n (m (each i i)) (each i (min (m i) (m (x i))))))  ; smallest node met
          (cyc  (each i (any j (= (far j) i))))                            ; i lies on a cycle
          (size (each i (count j (& (cyc j) (= (low j) (low i)))))))
     (- (maximum (j (cyc j)) (size j)) 1)))
@@ -75,11 +75,11 @@ argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 | `(s e)` | stream `s` at position `e`; a gather when `e` isn't `i` |
 | `(count j p)` | how many `j` satisfy `p` |
 | `(sum j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
-| `(avg j e)`, `(avg-by j s e)` | the mean of `e`, or its average weighted by exp(`s`) |
+| `(average j e)`, `(average-by j s e)` | the mean of `e`, or its mean weighted by exp(`s`) |
 | `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
-| `(iterate k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
-| `+ - * % abs = != < > <= >= & \| ! max min if cond` | per-position arithmetic and logic |
+| `(repeat k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
+| `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
@@ -96,12 +96,14 @@ ranges over:
 So `(sum (j (<= j i)) (step j))` sums `step` over the positions up to `i`, and `(minimum (v values
 p) v)` is the smallest value satisfying `p`. In a selection the binder's condition is the one
 being selected on. A value binder needs a discrete input, and `each` binds positions only.
-`maximum` and `minimum` reduce over a binder; `max` and `min` compare two values, as in Haskell.
 
-Every symbol is per-position work, and so are the six words `abs`, `near`, `max`, `min`, `if` and
-`cond`.
-The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
-as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1.
+Most reductions have a per-position partner that does the same to two values: `sum` and `+`,
+`average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
+word reads other positions or values, and the short one or the symbol doesn't.
+
+Every symbol is per-position work, and so are the seven words `abs`, `near`, `max`, `min`, `avg`,
+`if` and `cond`. The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
+as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
 (Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
 
 - **Streams and heads.** `each` binds the position doing the computing; a reduction or selection
@@ -115,7 +117,7 @@ as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1.
   parts that mention only `i` (query features) and parts that mention only `j` (key features),
   joined by comparisons. In `(> (x j) (x i))` the split is visible in the tree. The compiler
   checks it there, and the decompiler builds conditions that way.
-- **Soft and hard.** `(avg-by j s e)` is what a head literally computes, a softmax-weighted
+- **Soft and hard.** `(average-by j s e)` is what a head literally computes, a softmax-weighted
   average. `maximum`, `the` and `last` are its hard limits: as the scale of `s` grows, the
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
@@ -124,14 +126,14 @@ as in torch, `!` is not, and `!=` is xor. `(% a b)` lies in 0 to b − 1.
   its attention. If several `j` match, `the` is the mean of `e` over them, and `find` is any one of
   them. If none does, they take the closest: for `(= (rank j) 1)`, the ranks nearest 1. Values with
   no order, such as one-hot tokens, all miss equally, so the mean is then over every `j`. Put another
-  way, `(the (j (= a b)) e)` is the hard limit of `(avg-by j (near a b) e)` as its score is scaled up.
+  way, `(the (j (= a b)) e)` is the hard limit of `(average-by j (near a b) e)` as its score is scaled up.
 - **Comparing two tokens.** On continuous values, trained heads score how near two tokens are, not
-  which is larger, so `(avg-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
+  which is larger, so `(average-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
   usually says. The factor sets how sharp the head is, and scaling both values sets how wide `near`
   is. [census.md](census.md) has the evidence for this and for the best match.
 - **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
   position, and the input type comes from the task.
-- **Bounded.** There is no recursion and no unbounded loop; `iterate` runs a fixed number of
+- **Bounded.** There is no recursion and no unbounded loop; `repeat` runs a fixed number of
   times and unrolls into that many rounds of layers. So shrdlu is not Turing complete, by design: the
   depth of a program sets how many layers it needs.
 
@@ -183,17 +185,20 @@ costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parenthes
 free. `n` is therefore always cheaper than the length written out.
 
 **No tables.** Per-position choices are `if` and `cond`, and every branch is paid for, so a table is
-a long program. Numbers pay for their digits because one constant can hold a whole table:
-`(% 33176 (+ (* 6 (x i)) 7))` is 3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function). Past about six
-values that constant costs more than the `cond` it hides. On three or four values nothing helps:
-every table on four values has some arithmetic that is shorter than its `cond`, so there an
-arbitrary function may read as a puzzle.
+a long program. A single constant can hold a whole table, though: `(% 33176 (+ (* 6 (x i)) 7))` is
+3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function). Paying for digits makes such constants dear, but
+not always dearer than the `cond`: with a division, some tables on six values cost 37 that way and 48
+honestly. Finding the constant takes about as many tries as there are tables, so the decompiler
+doesn't look. It uses only numbers the task or the listing suggests: up to `n` or the number of
+values, or a threshold or scale read off a unit. On three or four values small numbers are enough,
+since every table on four values has some arithmetic shorter than its `cond`, so there an arbitrary
+function may read as a puzzle.
 
 ## Open
 
-- **An empty binder:** what `maximum`, `minimum` and `avg` give when no `j` satisfies the condition.
+- **An empty binder:** what `maximum`, `minimum` and `average` give when no `j` satisfies the condition.
 - **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
   causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
   and global binders can't be causal.
-- **`iterate` over several streams at once.** longest-cycle uses two separate iterations instead.
-- **`floor`.** No task so far has needed it.
+- **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead.
+- **`floor`, and square roots.** No task so far has needed them.

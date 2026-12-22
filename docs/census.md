@@ -258,7 +258,7 @@ reaches 1.000 at both widths, with two layers as with three.
 
 ### Five readings
 
-**`iterate` is an addition chain.** In hop5, hop6 and hop7 at d 32, the first layer gathers at
+**`repeat` is an addition chain.** In hop5, hop6 and hop7 at d 32, the first layer gathers at
 x(i), so every token holds x and x² of itself. The second gathers at x(i) or x²(i), so every token
 holds the powers up to x³ or x⁴. The last gathers at some x^a(i) and reads the x^b held there,
 for a + b = k. The decomposition is the model's choice, and the two heads of one layer can make
@@ -344,7 +344,7 @@ global argmax is one salience head (batch 1); the windowed one is positional gat
 
 ### What each question found
 
-**`iterate`** (hop3, hop5, hop6, hop7). An addition chain, as above, in every d 32 seed. The
+**`repeat`** (hop3, hop5, hop6, hop7). An addition chain, as above, in every d 32 seed. The
 narrow models chase up to four steps and fail beyond: holding several powers takes width.
 
 **`last` and `first` under a pair condition** (prev_same, nearest_smaller with three layers,
@@ -438,15 +438,15 @@ These are our synthesis from both batches, for discussion.
 - **Value-indexed vectors are basic.** The histogram, a uniform head over a one-hot value
   embedding, is the first step of every aggregation task, and the answer is a per-position
   function of it. shrdlu says it with a binder over values, `(count j (= (x j) v))` inside
-  `(v values)`, and the catalog's cheapest pattern for `avg` over everything is one uniform head.
+  `(v values)`, and the catalog's cheapest pattern for `average` over everything is one uniform head.
 - **A key-only score makes a selection one head.** `(argmax j (x j))` is one hard salience head.
   Selection by anything that depends on the pair, such as rank, takes a per-position variable
   first (an MLP's rank), then a key-only or address head. A bounded range does too: the
   windowed argmax is positional gathers and an MLP. The catalog's costs should say so: argmax
   cheap, argsort and a windowed argmax dearer.
-- **`iterate` compiles to an addition chain.** Gathers are one hard head each, by position
+- **`repeat` compiles to an addition chain.** Gathers are one hard head each, by position
   arithmetic, by pointer or by a computed index, and k steps of a gather take ⌈log₂ k⌉ layers
-  for any k, with a chain the model chooses. shrdlu's `iterate` can say k and leave the chain to
+  for any k, with a chain the model chooses. shrdlu's `repeat` can say k and leave the chain to
   the compiler; the catalog's pattern is a chain with the width to hold its powers, not k's
   binary expansion.
 - **The causal mask is a resource.** With it, `j <= i` is free, a prefix mean is one uniform

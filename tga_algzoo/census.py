@@ -75,11 +75,11 @@ BATCHES: dict[int, list[Entry]] = {
         Entry("reverse", 6, "gather by position arithmetic"),
         Entry("rotate", 6, "gather by an index mixing position and value"),
         Entry("induction", 6, "gather after a match"),
-        Entry("hop2", 6, "`iterate`: one gather by value"),
-        Entry("hop4", 6, "`iterate`: doubling in two layers"),
-        Entry("hop4", 6, "`iterate`: doubling or one step per layer", layers=3),
-        Entry("hop8", 8, "`iterate`: doubling in three layers", layers=3),
-        Entry("longest_cycle", 5, "`iterate` over several streams"),
+        Entry("hop2", 6, "`repeat`: one gather by value"),
+        Entry("hop4", 6, "`repeat`: doubling in two layers"),
+        Entry("hop4", 6, "`repeat`: doubling or one step per layer", layers=3),
+        Entry("hop8", 8, "`repeat`: doubling in three layers", layers=3),
+        Entry("longest_cycle", 5, "`repeat` over several streams"),
         # causal state
         Entry("dyck", 8, "causal state: a running sum"),
         Entry("dyck2", 8, "causal state: a stack"),
@@ -87,11 +87,11 @@ BATCHES: dict[int, list[Entry]] = {
         Entry("since_zero", 8, "causal state: distance to the latest reset"),
     ],
     2: [
-        # iterate: does k steps follow k's binary expansion?
-        Entry("hop3", 8, "`iterate`: 3 = 2 + 1 in two layers"),
-        Entry("hop5", 8, "`iterate`: 5 = 4 + 1 in three layers", layers=3),
-        Entry("hop6", 8, "`iterate`: 6 = 4 + 2 in three layers", layers=3),
-        Entry("hop7", 8, "`iterate`: 7 = 4 + 2 + 1 in three layers", layers=3),
+        # repeat: does k steps follow k's binary expansion?
+        Entry("hop3", 8, "`repeat`: 3 = 2 + 1 in two layers"),
+        Entry("hop5", 8, "`repeat`: 5 = 4 + 1 in three layers", layers=3),
+        Entry("hop6", 8, "`repeat`: 6 = 4 + 2 in three layers", layers=3),
+        Entry("hop7", 8, "`repeat`: 7 = 4 + 2 + 1 in three layers", layers=3),
         # last, first and argmax under a condition
         Entry("prev_same", 8, "`last` under an equality between query and key"),
         Entry("nearest_smaller", 6, "`last` under a comparison, given a third layer", layers=3),

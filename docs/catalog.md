@@ -54,7 +54,7 @@ features are silu ramps of the value, so a table is approximate unless it is smo
 
 | condition or score | exact table | rank | in trained models |
 |---|---|---|---|
-| none: `(avg j e)` | constant | 0 | uniform heads: every histogram, mean and prefix mean |
+| none: `(average j e)` | constant | 0 | uniform heads: every histogram, mean and prefix mean |
 | the key alone: `(maximum j (s j))` | rank 1 | 1 | argmax's salience head; median's pick by rank |
 | a fixed position map, j = π(i) | a permutation | n | reverse; the previous-token head |
 | a pointer, j = x_i | [j = x_i] | n | every hop head, hard |
@@ -123,11 +123,15 @@ stay small: a position of 50 would drift the reads enough to break the listings'
 
 ### Per-position arithmetic
 
-`+ - * % abs = != < > & | ! max min if cond` at one position: the MLP of the layer whose attention
+`+ - * / % abs = != < > & | ! max min avg if cond` at one position: the MLP of the layer whose attention
 produced the inputs.
 
 - Any function of a one-hot stream, `%` and `abs` included, is free: a read.
-- A product is one unit, and a comparison one or two, as above.
+- A sum, an `avg`, and a product or division by a constant are free: reads. A product of two streams
+  is one unit, and a comparison one or two, as above.
+- Dividing by a stream has no cheap pattern: the MLP has to make 1/b, about a unit per value of b,
+  then multiply. A total over a count is better said as `average`, which is what a head computes.
+  *Proposed.*
 - `(abs s)` is one unit and a read, 2·silu(As)/A − s, which is |s| for whole numbers. *Proposed.*
 - `(% s p)` for a scalar s in 0 to 2p − 1 is s − p·[s ≥ p], an indicator, so two units.
   *Proposed.* modadd does it another way, on a Fourier embedding with nearly every unit (59 to 61
@@ -144,17 +148,17 @@ produced the inputs.
   form the index (an MLP, or a QK channel per combination), then gather by address. rotate does
   this in two hard heads. *Trained.*
 
-### `iterate` over gathers
+### `repeat` over gathers
 
-`(iterate k (p (each i i)) (each i (p (x i))))` is a chase of k steps. Each layer holds a register
+`(repeat k (p (each i i)) (each i (p (x i))))` is a chase of k steps. Each layer holds a register
 of powers x, x², … at every token. The next layer gathers at one held power x^a(i) and reads x^b
 there, giving x^(a+b). So k steps take ⌈log₂ k⌉ layers, with one address head per power the chain
 needs. Any addition chain for k works. Trained models choose one per seed, and sometimes two in
 one layer. Width bounds it: a token must hold its powers, and at d 8 chases past four steps fail.
-*Trained* (hop2 to hop8). This covers pure pointer powers. An `iterate` whose step also combines
+*Trained* (hop2 to hop8). This covers pure pointer powers. A `repeat` whose step also combines
 values, as longest_cycle's `(min (m i) (m (x i)))`, is not read yet.
 
-### Reductions with no condition, `(avg j e)`, `(count j p)`, `(sum j e)`
+### Reductions with no condition, `(average j e)`, `(count j p)`, `(sum j e)`
 
 One uniform head, with no QK channels. Its OV writes the mean of e. Over a one-hot, V OV units
 write the whole histogram at every token. A count is n times a mean, and n is fixed, so the
@@ -311,12 +315,12 @@ the construction of Yao et al. (2021) for bounded-depth Dyck languages. *Trained
 (count_distinct: each head puts half or more of its attention on its value). *Trained.* A
 histogram and one MLP unit per value do the same with one head. *Checked*, as above.
 
-### Soft attention, `(avg-by j s e)`
+### Soft attention, `(average-by j s e)`
 
 This is what a head computes, with s its logit table. A similarity kernel is a score of
 `(near (x j) (x i))` times a number, 2 or 3 features on the sphere. Most trained heads are soft, and the census
 fits their attention as a softmax of named features. A soft head puts weight on keys its hard
-limit would ignore, so it reads as `avg-by` unless hardening it keeps agreement. *Trained.*
+limit would ignore, so it reads as `average-by` unless hardening it keeps agreement. *Trained.*
 
 ### The readout
 
@@ -353,7 +357,7 @@ The decompiler and the simplifier have to read these as well as the patterns abo
 
 - Trace how kernel averages become a rank (continuous counts), and what count_distinct does with
   the values its heads don't cover.
-- Check the stack, a count with an order (`rank` on discrete values) and the iterate chain with
+- Check the stack, a count with an order (`rank` on discrete values) and the repeat chain with
   hand-built listings, as for `last` and sort.
 - Whether a soft trained head hardens to its catalog pattern without losing agreement: the
   simplifier's second phase, tried on prev_same and flip_flop.
