@@ -1,3 +1,0 @@
-; how many tokens are smaller
-(define (rank x)
-  (answer (tally j (< (x j) (x i)))))

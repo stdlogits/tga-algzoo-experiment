@@ -1,3 +1,0 @@
-; the position of the largest
-(define (argmax x)
-  (answer (fetch (most j (x j)) j)))

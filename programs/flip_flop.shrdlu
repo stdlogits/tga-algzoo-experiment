@@ -1,3 +1,0 @@
-; the latest token at or before i that is 0 or 1, or none
-(define (flip-flop x)
-  (answer (fetch (last j (& (<= j i) (< (x j) 2))) (x j) none)))

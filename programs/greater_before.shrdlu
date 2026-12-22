@@ -1,3 +1,0 @@
-; how many earlier tokens are larger
-(define (greater-before x)
-  (answer (tally j (& (< j i) (> (x j) (x i))))))

@@ -1,4 +1,0 @@
-; at token i, the i-th smallest value: how many values v have too few tokens at or below them to reach i
-(define (sort x)
-  (set (low v) (tally j (<= (x j) v)))
-  (answer (tally v (<= (low v) i))))

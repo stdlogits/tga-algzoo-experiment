@@ -1,3 +1,0 @@
-; the latest earlier position with this value, or none
-(define (prev-same x)
-  (answer (fetch (last j (& (< j i) (= (x j) (x i)))) j none)))

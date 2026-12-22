@@ -1,3 +1,0 @@
-; the position of the largest of the last three tokens
-(define (window-argmax x)
-  (answer (fetch (most j (x j) (& (<= j i) (> j (- i 3)))) j)))

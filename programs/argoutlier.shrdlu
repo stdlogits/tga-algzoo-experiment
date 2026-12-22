@@ -1,4 +1,0 @@
-; the token farthest from the mean
-(define (argoutlier x)
-  (set (off i) (- (x i) (average j (x j))))
-  (answer (fetch (most j (max (off j) (- 0 (off j)))) j)))

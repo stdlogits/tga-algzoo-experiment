@@ -1,4 +1,0 @@
-; the most common value, the smallest of those tied
-(define (mode x)
-  (set (many v) (tally j (= (x j) v)))
-  (answer (most v (many v))))

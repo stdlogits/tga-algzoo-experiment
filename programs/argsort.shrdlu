@@ -1,4 +1,0 @@
-; at token i, the position of the i-th smallest
-(define (argsort x)
-  (set (below i) (tally j (< (x j) (x i))))
-  (answer (fetch (the j (= (below j) i)) j)))

@@ -1,4 +1,0 @@
-; the token that followed the latest earlier copy of this one, or none
-(define (induction x)
-  (set (was i) (x (- i 1)))
-  (answer (fetch (last j (& (<= j i) (> j 0) (= (was j) (x i)))) (x j) none)))

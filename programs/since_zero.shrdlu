@@ -1,3 +1,0 @@
-; tokens since the latest 0, or since before the start
-(define (since-zero x)
-  (answer (- i (fetch (last j (& (<= j i) (= (x j) 0))) j -1))))

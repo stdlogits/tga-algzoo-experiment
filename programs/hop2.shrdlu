@@ -1,3 +1,0 @@
-; x applied twice: follow the token as a pointer
-(define (hop2 x)
-  (answer (x (x i))))

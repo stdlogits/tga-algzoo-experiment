@@ -1,4 +1,0 @@
-; how many different values there are
-(define (count-distinct x)
-  (set (seen v) (any j (= (x j) v)))
-  (answer (tally v (seen v))))

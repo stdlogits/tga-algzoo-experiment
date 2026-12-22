@@ -1,3 +1,0 @@
-; at every token, how many earlier tokens share its value
-(define (count-prev x)
-  (answer (tally j (& (< j i) (= (x j) (x i))))))
