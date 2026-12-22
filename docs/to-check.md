@@ -12,9 +12,6 @@ By a9lim. Questions to test before deciding what to build. What we've decided to
   on place x_i for some values. What is the other half for?
 - **rotate.** Its best head follows the answer except when the answer is on the token itself or at
   token 0. What happens there? The program is right, and 72 to 90% of the answers survive the swap at d 8.
-- **What the adding heads carry.** The swap test only asks where heads look, so it can't check a program
-  whose heads add evenly. A second test could swap what they add: give a head the output it has on
-  another input where the program's reductions are the same, and see whether the answer stays.
 - **inversions and argoutlier.** Swapping in heads that compare values, as the other continuous tasks
   have, keeps only 33 to 41% and 73 to 80% of their answers.
 - **Linked lists** ([linked-lists.md](linked-lists.md)). How do the list-length models keep their count?

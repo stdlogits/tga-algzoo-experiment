@@ -10,6 +10,10 @@ the answers first and has to pass the swap test ([compiler.md](compiler.md#the-d
 
 ## Decompiler
 
+- **A second swap test, for heads that add.** The first one only asks where heads look, so it can't check a
+  program whose heads add evenly, which is 12 of the 31 d 8 models it explains
+  ([compiler.md](compiler.md#the-swap-test)). This one swaps what they add: give a head the output it has on
+  another input where the program's reductions are the same, and count the answers that stay.
 - **Weighted averages.** Heads whose score is a weight per token or per place, read as `average-by`. This
   is most of what's left: about half the d 8 models with a right program but no explanation attend by
   something fixed about the query and the key ([compiler.md](compiler.md#what-isnt-explained)). The
