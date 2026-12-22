@@ -35,13 +35,12 @@ up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu
 - **An optional cap of 30 on a head's logits**, off by default, for sizes that are fair to set beside
   grown models. A head's logits are `max |γ| · √D` at most. Trained d 32 models on discrete inputs stay
   under 27, and 90% of the heads at d 8 under 28.
-
-## Candidates
-
-Not decided yet.
-
-- **Values carried on a circle.** A chained lookup can write the value it fetched as a point on a circle,
-  in two OV units, where the compiler now writes one number in one unit. The next head can then tell
-  neighbouring values apart with far fewer logits. Built by hand, hop4 on 6 values takes 8 units
-  (4 + 4 + 0) and is right on every input with heads of 15 logits, where the compiler's 6 units need
-  938. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9 need 2,339.
+- **Values carried on a circle**, with the cap. A chained lookup writes the value it fetched as a point on
+  a circle, in two OV units, where the compiler now writes one number in one unit. The next head can
+  then tell neighbouring values apart with far fewer logits. Under a cap the compiler tries one number,
+  then a circle, then three numbers; without one, a single number stays the smallest. Built by hand,
+  hop4 on 6 values takes 8 units (4 + 4 + 0) and is right on every input with heads of 15 logits, where
+  the compiler's 6 units need 938. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9
+  need 2,339.
+- **Saying when a program doesn't fit.** Under a cap some programs have no listing we can find (argmax
+  and position_of had none at 40), and the compiler should say so plainly.

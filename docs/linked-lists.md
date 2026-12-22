@@ -1,0 +1,101 @@
+# Linked lists
+
+By a9lim. Do small TGA models learn linked lists? On tasks that suit them, yes: singly linked,
+doubly linked and circular, and lists the model has to link up itself. This is a first look, on
+small models with 6 or 8 tokens.
+
+A token is a cell. Its place is its address, its state holds the value and the links, and following a
+link is one hard head whose query is the link and whose keys are places. So `(x (x i))` is two
+`cdr`s, and a chain of heads walks the list.
+
+To test that a model really walks a list, we **splice** a cell: replace one token's state, between two
+layers, with the state that token has on another input. If the states are a list, the model should
+now answer as if that one cell had been relinked.
+
+## Lists given in the input
+
+In hop4 and hop8 the token is the link. The census's d 32 models double it: after layer 0 each cell
+holds links 1 and 2 steps long, after layer 1 also one of 4. That is a skip list.
+
+Splicing a cell between any two layers, in all three hop4 models and all three hop8 models, gives the
+relinked list's answer at every token of 6,000 inputs.
+
+## Doubly linked rings
+
+Here x is one ring through all 8 tokens, in shuffled places: x_i is the next node. The task is the node
+5, 6 or 7 steps ahead, which is also 3, 2 or 1 steps back. The input only has forward links. A
+back link has to be found, by looking for the token that points here: `(the (j (= (x j) i)) j)`.
+We trained three models per task at d 32, and all are right on all 5,040 rings. Training saw every one
+of those, so the evidence for a method is in the heads and the splices, not in the accuracy.
+
+- **7 ahead:** all three models with two layers step back once. So do all three with three layers, which
+  is enough to walk forward the whole way.
+- **6 ahead:** two models write the back link into every cell, then follow it and read the next one.
+  Changing only the back link in one cell moves the next node's answer to the new link every time, and
+  leaves the tokens beyond those two alone. The third stores the link 2 ahead, and finds the token whose link points
+  at it.
+- **5 ahead:** in two of three models, layer 0 has one head on the next node and one on the previous,
+  so every cell holds both. That is a doubly linked ring. One input, as read from the cells after
+  layer 0:
+
+```
+x           5 7 3 6 0 1 4 2
+place       0          1          2          3          4          5          6          7
+prev, next  4, 5       5, 7       7, 3       2, 6       6, 0       0, 1       3, 4       1, 2
+```
+
+The third model stores only the forward link, and its last layer looks 2 back and 2 ahead.
+
+One of the two with both links finds the far side of the ring, it seems by elimination. After layer 0
+a cell knows four nodes: the one behind, itself and the two ahead. Only the cell 4 steps away shares
+none of them with the query, and a layer 1 head marks keys down by about 3 logits for each one shared:
+
+```
+steps ahead        0      1      2      3      4      5      6      7
+nodes shared       4      3      2      1      0      1      2      3
+score          -12.8   -8.9   -6.3   -3.8      0   -3.9   -6.4   -9.0
+```
+
+## Lists the model links up itself
+
+Nothing in this input is a link. The nearest smaller value to the left gives each token a parent, and
+the task is the parent's parent:
+
+```scheme
+(define (grandparent x)
+  (let* ((up (each i (last (j (& (< j i) (< (x j) (x i)))) j none))))
+    (each i (if (= (up i) none) none (up (up i))))))
+```
+
+A model could store the links and follow them, or search for the grandparent directly. We trained
+three causal models with three layers, and all are right on every input we tried. After layer 1 all
+three hold the parent's place in every cell (a linear read gets 0.98 to 1.00).
+
+We spliced in a cell with the same value and a different link, and looked at the tokens whose
+parent it is. The share that answer with the new link:
+
+| | spliced after layer 0 | after layer 1 |
+|---|---|---|
+| seed 0 | 0.49 | 0.56 |
+| seed 1 | 0.83 | 1.00 |
+| seed 2 | 0.98 | 0.89 |
+
+So seeds 1 and 2 mostly follow links they built, and seed 0 does about half of each. One of its
+layer 1 heads already looks at the grandparent.
+
+## Lists with an end
+
+The input is several lists in shuffled places, each ending in a node that points to itself, and the
+task is the number of steps to the end. Three models with three layers are right on every input we
+tried. Their cells hold what doubling needs: links 1 and 2 long after layer 0, with the steps to the end
+counted up to 2, then up to 4 after layer 1. But a spliced cell gives the relinked answer in only
+30 to 52% of the cases where it should change. The count is kept in more than one way, and we
+haven't read the rest.
+
+## What this doesn't show
+
+- The tasks were picked to suit lists. Whether models link things up when a task doesn't ask for it is
+  open.
+- With 8 tokens, no walk needs more than three layers.
+- The ring, grandparent and list-length models are from a scratch run. The tasks aren't in
+  `tasks.py` yet.

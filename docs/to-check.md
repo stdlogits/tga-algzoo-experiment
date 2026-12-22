@@ -14,6 +14,8 @@ By a9lim. Questions to test before deciding what to build. What we've decided to
   token 0. What happens there?
 - **inversions and argoutlier.** Swapping in heads that compare values, as the other continuous tasks
   have, keeps only 33 to 41% and 73 to 80% of their answers.
+- **Linked lists** ([linked-lists.md](linked-lists.md)). Do models link tokens up when the task doesn't
+  ask for it, as in dyck2 or prev_same? And how do the list-length models keep their count?
 - **How much the search finds by itself.** Give the decompiler a listing's answers without its heads.
   The programs it still finds say nothing about the model.
 - **Hardening.** Does a soft trained head keep its answers when its gains go up, and does the program
