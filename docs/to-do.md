@@ -43,4 +43,5 @@ up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu
   the compiler's 6 units need 938. hop8 on 8 values takes 12 units at 15 logits, where the compiler's 9
   need 2,339.
 - **Saying when a program doesn't fit.** Under a cap some programs have no listing we can find (argmax
-  and position_of had none at 40), and the compiler should say so plainly.
+  and position_of had none at 40), and the compiler should say so plainly. So can length: dyck has
+  none past 10 tokens, and kth_one at 12 stops with a `TypeError`.

@@ -125,7 +125,8 @@ ones where there are more, and any it gets wrong join the search. Of the 35 list
 to 32 units, 34 are right on every input we tried. The other is count_distinct on 9 values, which has
 too many inputs to check them all, and missed 5 in 100,000 of a fresh random sample.
 
-It finds small listings, not provably the smallest: the patterns and the search order are ours.
+It finds small listings, not provably the smallest: the patterns and the search order are ours, and
+training beats it on some tasks ([below](#training-below-the-compilers-size)).
 `rank` on discrete values doesn't finish, because its linear programs are too large.
 
 ## The decompiler
@@ -185,6 +186,34 @@ the same. It does tell mode from its neighbours. The listing compiled from `mode
 its answers with the program for `mode`. Of the 47 d 8 models that read exactly, 21 keep at least 99%.
 Most of the rest lean a little toward some tokens or places, which the programs don't mention.
 prefix_parity is the clearest case, at 65 to 84%.
+
+**Without the heads.** How much do the heads tell the search, and how much does it find by itself? We
+gave it only a model's answers, on 1,600 inputs, and took the heads' evidence away. For one d 8 model
+of each of 22 tasks:
+
+| candidates ranked by | tasks read exactly |
+|---|---|
+| how much they say about the answers | 19 |
+| their size alone | 15 |
+
+Most are the short programs we know: `(each i (x (x (x (x i)))))` for hop4, `(% (sum j (x j)) 17)` for
+modadd. Four of the 19 are tasks where the search with heads reads no model at all: modadd, position_of,
+prev_same and sort on nine values. It misses dyck and induction, which the heads do lead it to, and
+rotate, which neither reads.
+
+So a short program that gives a model's answers is mostly a solution to the task, and says little about
+the model. The swap test is what ties it to the heads. We ran it with these programs on the d 8
+models the search with heads can't read, beside the same model with every head's attention made even:
+
+| | the program's attention | even attention |
+|---|---|---|
+| hop4, three models | 1.00, 1.00, .99 | .35 to .37 |
+| position_of, three | .95, .88, .97 | .33 to .35 |
+| prev_same, three | .45, .45, .43 | .32 to .35 |
+| sort on nine values, modadd, count_distinct, kth_one | no better than even | |
+
+The three hop4 models were unread, and the plain program explains them. So searching from the answers
+and letting the swap test decide looks like a better order than starting from the heads.
 
 **prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
 place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own
@@ -285,6 +314,85 @@ This is a soft `last`. By our own check over every set of matches, a tilt of 1 t
 enough to tell all the latest matches apart by the average alone, for 7 to 14 logits in total at n = 8.
 The hard version needs far more. The smallest gap between two answers shrinks with length, on a 0 to
 1 scale from 0.063 at n = 8 to 0.030 at n = 12 with a tilt of 1.
+
+### Training below the compiler's size
+
+Can training find anything smaller? We took 18 tasks and trained shapes with fewer units than the
+compiled listing, one head a layer at d 16, from 473 random starts of up to 40 seconds each. Right
+means right on every input.
+
+| | compiled units | smallest | |
+|---|---|---|---|
+| kth_one, 8 tokens | 20 | 6 | trained: 1 OV and 2 MLP, then 2 QK and 1 OV |
+| dyck, 8 tokens | 3 | 2 | trained: 1 OV and 1 MLP, in one layer or two |
+| prefix_parity, 8 tokens | 6 | 5 | trained: 2 OV and 3 MLP, in 1 of 11 starts at that shape |
+| flip_flop, 8 tokens | 2 | 1 | built by hand from what training showed; trained ones reach .99998 |
+
+The other 14 had no exact model below the compiler's size. count_distinct (.9999 with 10 units, .9998
+with 9) and sort on nine values (.9998 with 7) come close. hop2, reverse and modadd don't: with one
+unit fewer they stay under 50%. A run that fails shows only that training didn't find it.
+
+**One unit for flip_flop.** Neither version needs a head that selects. An even average over the prefix is
+enough if a bit's value about doubles from place to place, because the latest bit then outweighs all the
+earlier ones together. The compiler spends an MLP unit on that growing value. The trained models get it
+with no unit at all:
+
+```
+place                    0      1      2      3      4      5      6      7
+size of token + place   13.8    7.9    4.1    2.1    1.1    .58    .31    3.8
+value of a 0             .30    .53   1.07   2.10   3.92   7.62   14.1   1.14
+value of a 1            -.32   -.57  -1.06  -2.09  -3.95  -7.71  -14.5  -1.12
+value of anything else   .01    .03    .00    .01    .01    .02    .01    .01
+```
+
+RMSNorm does it. Each token is divided by its own size, and the sizes halve. All five trained models
+that get past 99.9% do this. (The last place is only ever read by itself, so it needs no weight.) By
+hand, with the sizes falling by 3, it is right on every input:
+[catalog/flip_flop.etaoin](catalog/flip_flop.etaoin). The same trick gives since_zero in one unit too, but only
+in float64.
+
+**kth_one as an order statistic.** The compiler counts the ones up to each token and looks up the count
+that matches. The 6-unit model we read never counts a prefix. Layer 0 averages the whole input, which
+gives roughly the number of ones. Then each query leans toward the ones around where the one it wants
+should be, given how many there are. For query 2, which wants the third one:
+
+```
+ones in the input                         3      4      5      6      7
+where the third one is, on average       5.8    4.4    3.5    2.9    2.4
+where the head looks, on average         5.0    4.3    3.7    3.3    2.8
+```
+
+The head is soft, under 3 logits, and its one OV unit puts the answers in order along a line:
+
+```
+answer        2            3            4            5             6              7             none
+OV unit   1.72..2.97   .60..1.25   -.03..0.52   -.75..-.21   -1.79..-.83   -3.64..-2.00   -9.06..-4.96
+```
+
+That is the same idea as a [rank from averages](catalog.md), on discrete inputs.
+
+**They fit the length they were trained on.** With 8 binary tokens there are only 256 inputs. We
+trained on half of all inputs (at 16 tokens, of a sample of 60,000), 45 seconds a run, three starts
+each, and tested on the other half:
+
+| | units | 8 tokens | 12 tokens | 16 tokens |
+|---|---|---|---|---|
+| dyck, below the compiler | 2 | .983 to .995 | .985 to .988 | .976 to .980 |
+| dyck, the compiler's 3 units | 3 | | .9996 to 1 | 1 |
+| kth_one, below | 7 | .94 to .97 | .89 to .97 | |
+| kth_one, below | 9 | .90 to .98 | .94 to .996 | |
+| kth_one, the compiler's shape | 20, 28 | .98 to .99 | .9990 to .9997 | |
+
+The compiler's dyck counts the depth, marks each token where it falls below zero, and averages the marks.
+Nothing in that gets finer as the input grows. The 2-unit model has to fit the depth and any earlier
+break into one number, and slips. So does kth_one with one soft head. In these two, training trades
+units for precision, and the unit count alone doesn't show the price. The compiler makes the same trade
+in flip_flop, where the growing value spans a factor of about 2ⁿ. At 16 tokens it switches to a head
+that selects, with 3 units.
+
+The compiler has its own trouble with length. It finds no listing for dyck past 10 tokens, though
+training gets the same 3 units right at 16. Its prefix_parity grows from 5 MLP units at 8 tokens to 17
+at 12, and kth_one at 12 stops with an error.
 
 ## Continuous inputs
 

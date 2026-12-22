@@ -119,6 +119,14 @@ fixed, so a read can recover a slot's value. The hand-built listings set (d 0) t
 (400 in 16 slots), so `(* 100 (d s))` reads slot s and (d 0) itself reads as √d. This holds while the other slots
 stay small: a position of 50 would drift the reads enough to break the listings' MLP unit.
 
+The norm can also do work. With no constant slot, a token is divided by its own size, so the size of its
+place vector sets how much it counts in an even average. If the sizes fall by 3 from place to place, each
+token outweighs all the earlier ones, and the average is a hard `last` with no QK channel.
+[`flip_flop`](catalog/flip_flop.etaoin) is one unit this way, where the compiler spends an MLP unit on the
+growing value. *Checked* on 8 tokens, and small trained models find it with sizes that halve
+([compiler.md](compiler.md#training-below-the-compilers-size)). It costs range, 3ⁿ⁻¹ for n tokens, so it
+suits short inputs.
+
 ## Entries
 
 ### Per-position arithmetic

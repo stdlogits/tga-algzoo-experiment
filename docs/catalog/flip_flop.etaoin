@@ -1,0 +1,30 @@
+; flip_flop: the latest token that is 0 or 1, or 2 if there is none yet:
+;   (define (flip-flop x) (each i (last (j (& (<= j i) (< (x j) 2))) (x j) none)))
+; One unit: a uniform head and an even average. RMSNorm divides each token by its size, and each
+; place vector is a third the size of the one before, so each value counts three times as much
+; as the one before it and more than all the earlier ones together. Token 2 stands for every other token.
+(tga (n 8) (readout all) causal
+     (h 1 3) (mlp 0) (tok 3) (out 3)
+     (d 3))   ; (d 0) the bit, (d 1) the place's size, (d 2) the latest bit
+
+(embed
+  (tok 0 (* 0.1 (d 0)))
+  (tok 1 (* -0.1 (d 0)))
+  (pos 0 (* 2187 (d 1)))
+  (pos 1 (* 729 (d 1)))
+  (pos 2 (* 243 (d 1)))
+  (pos 3 (* 81 (d 1)))
+  (pos 4 (* 27 (d 1)))
+  (pos 5 (* 9 (d 1)))
+  (pos 6 (* 3 (d 1)))
+  (pos 7 (d 1)))
+
+(L 0 attn
+  (h 0
+    ; an open gate, the bit over the token's size, and a slot to hold the sum
+    (ov 0 (* 20 (d 1)) (d 0) (* 100000 (d 2)))))
+
+(readout
+  (out 0 (* 100000 (d 2)))
+  (out 1 (* -100000 (d 2)))
+  (out 2 (d 1)))

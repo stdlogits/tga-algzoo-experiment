@@ -92,10 +92,48 @@ counted up to 2, then up to 4 after layer 1. But a spliced cell gives the relink
 30 to 52% of the cases where it should change. The count is kept in more than one way, and we
 haven't read the rest.
 
+## Links nobody asked for
+
+Do models link tokens up when the task doesn't ask for it? We looked at the 240 census models with
+discrete inputs, at least 4 tokens and more than one layer, and at 21 links a token could store: the
+previous and next same token, the nearest smaller or greater one, the next in sorted order, a
+bracket's partner, and so on.
+
+The test swaps only the query. Give token i the state it has on another input with the same token, and
+leave the keys alone. A head that **searches** still finds the key that matches. A head that **follows** a
+stored link goes where the other input's link points.
+
+Outside the pointer tasks (the hops and longest_cycle), heads search. We counted each case of a head
+with over 0.4 of its attention on one of these links. In the pointer tasks 70 of 76 follow it, and in
+all the others 7 of 111. prev_same writes the place of the previous same token into every cell, since
+that is its answer, but its heads hardly use it as a link: in one of the 12 models a weak head, with a
+third of its attention there, mostly follows it.
+
+Two tasks do link up in part. We repeated the swap on fresh inputs, matching more of the context as
+well (the previous token, and for brackets the depth and the answer) and skipping links to the
+neighbour:
+
+| | the head looks for | share of its attention that moves to the other link |
+|---|---|---|
+| induction, d 8, no mask | the token after the previous same one | .9, .6, .4 (three models) |
+| dyck2, three layers, no mask | the closing bracket's partner | .5, .5, .3, .3, .2, .0 (six models) |
+
+- **induction.** The nine other models search in the usual way: layer 0 copies the previous token into
+  each key, and layer 1 looks for a key whose copy matches. Changing what else the query's state holds
+  makes no difference to them. The three d 8 models without the mask store a place in the query
+  instead and go to it, at least in part.
+- **dyck2.** The head on the partner is mostly the depth match the
+  [catalog](catalog.md#a-bounded-stack) describes. Without the mask, up to half of its attention goes to a place the bracket already holds. Under the
+  mask less than a fifth does, and with two layers no head puts over a third of its attention on far
+  partners.
+
+So a list is what these models build when one search can't find the target. When a key can be found by
+what it holds, they look for it.
+
 ## What this doesn't show
 
-- The tasks were picked to suit lists. Whether models link things up when a task doesn't ask for it is
-  open.
+- The search for unasked links covers discrete inputs and the links we thought to list. A link of another
+  kind, or one read by an MLP, would be missed.
 - With 8 tokens, no walk needs more than three layers.
 - The ring, grandparent and list-length models are from a scratch run. The tasks aren't in
   `tasks.py` yet.
