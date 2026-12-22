@@ -13,11 +13,11 @@ into models. Two languages meet here:
   are words defined by the core lines they expand to. It is a draft.
 
 The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin works;
-shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The toy models here (ARC's AlgZoo tasks and a census
-of small algorithmic ones) are for working the two out. The aim is a decompiler that reads a model of about
-300M parameters, so a technique counts for more the less it depends on toy scale. The repository is public,
-so a push publishes. It is a sister to `pretrain-experiment`, whose architecture and optimizer it reuses at
-tiny scale.
+shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The
+toy models here (ARC's AlgZoo tasks and a census of small algorithmic ones) are for working the two out. The
+aim is a decompiler that reads a model of about 300M parameters, so a technique counts for more the less it
+depends on toy scale. The repository is public, so a push publishes. It is a sister to `pretrain-experiment`,
+whose architecture and optimizer it reuses at tiny scale.
 
 ## Decompiling mechanistically
 

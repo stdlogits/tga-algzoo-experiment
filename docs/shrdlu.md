@@ -47,24 +47,42 @@ All three kinds of TGA unit do the same thing: *if A, then B, added into C*.
 | MLP | this token (the gate) | this token | a feature | `(add (f i) (when A B))` |
 
 A program is a list of such lines. Many can add to one name, as many units write to one feature, and nothing
-is ever overwritten. A name with two places, like `(to i j)`, is a look: its lines sum to one score, which a
-softmax turns into weights. A look is what is left of the head here. It is a thing lines add to, and several
+is ever overwritten.
+
+**Names.** A program makes up its own names. What follows a name says what it has one of:
+
+| written | is | for example |
+|---|---|---|
+| `(f i)` | a **feature**: a number at each place | `(up i)`, how many more opens than closes so far |
+| `(f i v)` | **marks**: a number at each place for each value, mostly 1 for one value and 0 for the rest | `(p i v)`, whether i points at v |
+| `(f i j)` | a **look**: a score for how much place i looks at place j | `(to i j)`, whose name is only a habit of this page |
+
+A look's lines sum to one score for each pair of places, and a softmax over j turns those into weights that sum
+to 1. `average` is what uses it. A look is what is left of the head here: it is a thing lines add to, and several
 heads can share one.
+
+A few names are given: `(x i)` is the token at place i, `i` is the place itself, `n` is the number of places, and
+the answer at i is the `c` with the highest `(out i c)`.
+
+**Letters.** `i` and `j` stand for places, `v` and `u` for values, `t` for cuts of the number line, `c` for
+classes. In a line, `i` is the place being worked out and `j` a place it looks at. Under the causal mask `j` stops
+at `i`.
+
+**Words.**
 
 | piece | means |
 |---|---|
-| `(add (name i ...) e)` | adds `e` into a name |
-| `(when a b)` | `b`, as far as `a` holds: a gate |
-| `(average j e)`, `(average (to i j) e)` | the mean of `e` over every token, or weighted by a look |
-| `(for v e)` | the sum of `e` over every value `v`, or every cut `t` of the number line |
-| `=` `<` `>` | compare something at one token with a number, or with a `for`'s variable |
-| `+` `-`, `*` by a number, numbers, `n` | as usual |
-| `(? a b ...)` | a [hole](#holes) |
-
-`i` and `j` are places, `v` and `u` values, `t` cuts. Under the causal mask `j` stops at `i`.
+| `(add name e)` | add `e` into a name, at every place |
+| `(when a b)` | `b`, as far as `a` holds: `a` times `b`, where `a` is a gate that runs from 0 to 1 |
+| `(average j e)` | the mean of `e` over every place `j` |
+| `(average (to i j) e)` | the mean of `e` over `j`, each weighted by how much `i` looks at it |
+| `(for v e)` | the sum of `e` over every value `v` (or every cut `t`), one term for each |
+| `=` `<` `>` | 1 if it holds and 0 if not, for something at one place against a number or a `for`'s letter |
+| `+` `-` `*` | arithmetic; `*` only by a number |
+| `(? a b ...)` | a [hole](#holes): something made from `a`, `b`, ... that couldn't be read |
 
 **What gets in.** A piece is in the core only if a unit, or the softmax, does it directly. That keeps the core at
-ten words and symbols, and makes each line something the compiler can lay down as it stands.
+ten words and symbols besides the hole, and makes each line something the compiler can lay down as it stands.
 
 **Each side is about one place.** A unit's gate sees only its own token, and what it brings is only about the
 tokens looked at. Comparing two tokens therefore takes a `for`, with the shared variable once on each side.
