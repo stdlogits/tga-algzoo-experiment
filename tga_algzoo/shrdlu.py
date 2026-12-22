@@ -39,7 +39,7 @@ def _fold(f):
 
 OPS = {
     "+": _fold(np.add), "*": _fold(np.multiply), "/": np.divide, "%": np.mod, "abs": np.abs,
-    "-": lambda a, *b: _fold(np.subtract)(a, *b) if b else -a,
+    "-": lambda a, *b: _fold(np.subtract)(np.multiply(a, 1.0), *b) if b else -np.multiply(a, 1.0),   # true is 1
     "=": np.equal, "!=": np.not_equal, "<": np.less, ">": np.greater, "<=": np.less_equal, ">=": np.greater_equal,
     "&": _fold(np.logical_and), "|": _fold(np.logical_or), "!": np.logical_not,
     "max": _fold(np.maximum), "min": _fold(np.minimum), "avg": lambda *a: sum(a) / len(a),

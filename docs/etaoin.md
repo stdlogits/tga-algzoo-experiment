@@ -1,9 +1,9 @@
 # etaoin: an assembly language for TGA
 
 By a9lim. etaoin, its assembler, disassembler and interpreter are built
-(`tga_algzoo/asm.py`, with the disassembler's frame in `tga_algzoo/frame.py`); the simplifier,
-compiler and decompiler are not yet. [shrdlu.md](shrdlu.md) sketches shrdlu, the high-level
-language.
+(`tga_algzoo/asm.py`, with the disassembler's frame in `tga_algzoo/frame.py`), and so are first
+versions of the compiler and decompiler ([compiler.md](compiler.md)); the simplifier is not.
+[shrdlu.md](shrdlu.md) describes shrdlu, the high-level language.
 
 The two names are *etaoin shrdlu*, the first two columns of a Linotype keyboard, whose keys were
 laid out by how often English uses each letter. Terry Winograd named SHRDLU, his blocks-world
@@ -25,8 +25,8 @@ shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weight
   computation. The compiler looks for the fewest units and the decompiler for the shortest program,
   so the two need not round-trip ([shrdlu.md](shrdlu.md)).
 
-Work goes etaoin, its assembler and disassembler first, then the simplifier, then shrdlu. etaoin
-covers the `tga` architecture only.
+etaoin covers the `tga` architecture only. Why the simplifier waits is in
+[compiler.md](compiler.md#is-the-simplifier-worth-building).
 
 ## A listing
 

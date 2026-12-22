@@ -127,13 +127,22 @@ subspace of the same size.
 Disassemble a TGA model into etaoin, an assembly language that writes the model one unit per
 line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
 checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
-the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) sketches shrdlu, the
-high-level language the decompiler will write; the two names are the first two columns of a
-Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
+the units that write and read it:
 
 ```bash
 tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.etaoin
 tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
+```
+
+Read a model as a short program in shrdlu, a small Scheme for what every position computes
+([docs/shrdlu.md](docs/shrdlu.md)), or compile a program to the etaoin listing with the fewest
+units ([docs/compiler.md](docs/compiler.md)). `etaoin shrdlu` is the first two columns of a
+Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
+
+```bash
+tga-algzoo train --task mode --seq-len 6 --input-range 4 --run mode6
+tga-algzoo decompile runs/mode6/checkpoint.pt --name mode
+tga-algzoo compile programs/sort.shrdlu --seq-len 6 --vocab 4 --classes 4 --out sort.etaoin
 ```
 
 ## The AlgZoo twins

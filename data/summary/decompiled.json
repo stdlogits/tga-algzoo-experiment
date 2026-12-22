@@ -1,0 +1,1094 @@
+{
+ "d8": [
+  {
+   "model": "count_distinct_n6_L2_s_s0",
+   "read": "closest",
+   "agree": 0.393,
+   "inputs_all_right": 0.4854,
+   "size": 13,
+   "units_explained": [
+    0,
+    48
+   ],
+   "program": "(+ 3 (any j (= (x j) 4)))"
+  },
+  {
+   "model": "count_distinct_n6_L2_s_s1",
+   "read": "closest",
+   "agree": 0.4455,
+   "inputs_all_right": 0.487,
+   "size": 114,
+   "units_explained": [
+    2,
+    48
+   ],
+   "program": "(if (- (any j (= (x j) 4)) (any j (= (x j) (- n 1 (any k (< (x k) 3)))))) (+ 1 (any j (= (x j) 3))) (if (< (any j (< (x j) 3)) (any j (= (x j) 4))) (+ 2 (any j (= (x j) 3))) (if (< (count (v values) (< v (any j (= (any k (<= (x k) (- j (x j)))) v)))) (any j (= (x j) 5))) 3 (+ 3 (any j (= (x j) 2))))))"
+  },
+  {
+   "model": "count_distinct_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    23,
+    48
+   ],
+   "program": "(count (v values) (any j (= (x j) v)))"
+  },
+  {
+   "model": "count_prev_n6_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    47,
+    48
+   ],
+   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
+  },
+  {
+   "model": "count_prev_n6_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    40,
+    48
+   ],
+   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
+  },
+  {
+   "model": "count_prev_n6_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
+  },
+  {
+   "model": "dyck_n8_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 51,
+   "units_explained": [
+    47,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0)))) (+ 1 (= 0 (sum (j (<= j i)) (- 1 (* 2 (x j)))))) 0))"
+  },
+  {
+   "model": "dyck_n8_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 51,
+   "units_explained": [
+    47,
+    48
+   ],
+   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
+  },
+  {
+   "model": "dyck_n8_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 51,
+   "units_explained": [
+    45,
+    48
+   ],
+   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
+  },
+  {
+   "model": "flip_flop_n8_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 17,
+   "units_explained": [
+    32,
+    48
+   ],
+   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
+  },
+  {
+   "model": "flip_flop_n8_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 17,
+   "units_explained": [
+    41,
+    48
+   ],
+   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
+  },
+  {
+   "model": "flip_flop_n8_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 17,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
+  },
+  {
+   "model": "hist_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    46,
+    48
+   ],
+   "program": "(each i (count j (= (x j) (x i))))"
+  },
+  {
+   "model": "hist_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count j (= (x j) (x i))))"
+  },
+  {
+   "model": "hist_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    45,
+    48
+   ],
+   "program": "(each i (count j (= (x j) (x i))))"
+  },
+  {
+   "model": "hop2_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 5,
+   "units_explained": [
+    45,
+    48
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "hop2_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 5,
+   "units_explained": [
+    42,
+    48
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "hop2_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 5,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "hop4_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 7,
+   "units_explained": [
+    46,
+    48
+   ],
+   "program": "(each i (x (x (x (x i)))))"
+  },
+  {
+   "model": "hop4_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 7,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (x (x (x (x i)))))"
+  },
+  {
+   "model": "hop4_n6_L2_s_s2",
+   "read": "closest",
+   "agree": 0.798,
+   "inputs_all_right": 0.4539,
+   "size": 24,
+   "units_explained": [
+    29,
+    48
+   ],
+   "program": "(each i (max (x (x i)) (last (j (< j (- 1 (* 2 (x (x i)))))) (x (x j)) none)))"
+  },
+  {
+   "model": "hop4_n6_L3_s_s0",
+   "read": "closest",
+   "agree": 0.4966,
+   "inputs_all_right": 0.1064,
+   "size": 4,
+   "units_explained": [
+    22,
+    72
+   ],
+   "program": "(each i (x i))"
+  },
+  {
+   "model": "hop4_n6_L3_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 7,
+   "units_explained": [
+    66,
+    72
+   ],
+   "program": "(each i (x (x (x (x i)))))"
+  },
+  {
+   "model": "hop4_n6_L3_s_s2",
+   "read": "closest",
+   "agree": 0.9163,
+   "inputs_all_right": 0.5845,
+   "size": 61,
+   "units_explained": [
+    50,
+    72
+   ],
+   "program": "(each i (if (<= (x (x i)) i) (last (j (& (<= j i) (= j (x (x i))))) (x (x j)) n) (if (= (x i) (x (x i))) (x i) (if (<= (x i) i) (last (j (= j (last (k (& (<= k i) (= k (x i)))) (x k) none))) (x (x j)) none) (x (x i))))))"
+  },
+  {
+   "model": "hop8_n8_L3_s_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "hop8_n8_L3_s_s1",
+   "read": "closest",
+   "agree": 0.8141,
+   "inputs_all_right": 0.3263,
+   "size": 5,
+   "units_explained": [
+    43,
+    72
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "hop8_n8_L3_s_s2",
+   "read": "closest",
+   "agree": 0.8176,
+   "inputs_all_right": 0.3256,
+   "size": 5,
+   "units_explained": [
+    38,
+    72
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "induction_n6_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 26,
+   "units_explained": [
+    46,
+    48
+   ],
+   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
+  },
+  {
+   "model": "induction_n6_L2_c_s_s1",
+   "read": "closest",
+   "agree": 0.9382,
+   "inputs_all_right": 0.6631,
+   "size": 70,
+   "units_explained": [
+    32,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= (x i) (last (j (& (<= j i) (< j i))) (x j) none)) (x i) (if (= (x i) (last (j (& (< j i) (> (x j) 0))) (x j) none)) 0 (last (j (& (< j i) (> (x j) 0))) (x j) none)))))"
+  },
+  {
+   "model": "induction_n6_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 26,
+   "units_explained": [
+    47,
+    48
+   ],
+   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
+  },
+  {
+   "model": "kth_one_n8_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    19,
+    48
+   ],
+   "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"
+  },
+  {
+   "model": "kth_one_n8_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    25,
+    48
+   ],
+   "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"
+  },
+  {
+   "model": "kth_one_n8_L2_s_s2",
+   "read": "closest",
+   "agree": 0.8506,
+   "inputs_all_right": 0.2266,
+   "size": 79,
+   "units_explained": [
+    15,
+    48
+   ],
+   "program": "(each i (if (- n (last (j (> (count k (& (<= k j) (= (x k) 0))) (- n 1 i))) j n)) none (if (< i (sum (j (<= j i)) (x j))) i (if (- n (last (j (>= (count k (& (< k j) (= (x k) 0))) (- n 1 i))) j n)) (- n 1) (+ i (count j (& (<= j i) (= (x j) 0))))))))"
+  },
+  {
+   "model": "majority_n7_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    27,
+    48
+   ],
+   "program": "(< 3 (sum j (x j)))"
+  },
+  {
+   "model": "majority_n7_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    47,
+    48
+   ],
+   "program": "(< 3 (sum j (x j)))"
+  },
+  {
+   "model": "majority_n7_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    25,
+    48
+   ],
+   "program": "(< 3 (sum j (x j)))"
+  },
+  {
+   "model": "modadd_n2_L2_s_s0",
+   "read": "closest",
+   "agree": 0.0623,
+   "inputs_all_right": 0.0623,
+   "size": 11,
+   "units_explained": [
+    0,
+    48
+   ],
+   "program": "(% (first (j (> (x j) 0)) j none) n)"
+  },
+  {
+   "model": "modadd_n2_L2_s_s1",
+   "read": "closest",
+   "agree": 0.0623,
+   "inputs_all_right": 0.0623,
+   "size": 24,
+   "units_explained": [
+    0,
+    48
+   ],
+   "program": "(- 1 (last (j (= (x j) 8)) (any k (= (x k) (+ j (x j)))) 0))"
+  },
+  {
+   "model": "modadd_n2_L2_s_s2",
+   "read": "closest",
+   "agree": 0.0692,
+   "inputs_all_right": 0.0692,
+   "size": 125,
+   "units_explained": [
+    0,
+    48
+   ],
+   "program": "(if (- (count (v values) (= (count j (< (count k (& (< k j) (= (x k) 10))) v)) (last (j (= (x j) 11)) j none))) (sum j (count k (& (< k j) (= (x k) 11))))) (- (count (v values) (< (count j (= (count k (& (< k j) (= (x k) 10))) v)) v)) (last (j (= (x j) 11)) (x j) none)) (% (last (j (= (x j) 11)) j none) (count (v values) (<= (count j (<= (count k (& (< k j) (= (x k) 10))) v)) v))))"
+  },
+  {
+   "model": "mode_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 20,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
+  },
+  {
+   "model": "mode_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 20,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
+  },
+  {
+   "model": "mode_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 20,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
+  },
+  {
+   "model": "position_of_n6_L2_s_s0",
+   "read": "closest",
+   "agree": 0.4666,
+   "inputs_all_right": 0.0001,
+   "size": 75,
+   "units_explained": [
+    16,
+    48
+   ],
+   "program": "(each i (if (- (any j (<= (x j) i)) (any j (>= (x j) (- i 1)))) none (if (- 1 (any j (< (x j) (+ i (x i))))) i (if (= 1 (count j (< (any k (>= (x k) (- j 1))) (- n 1 i)))) none (count j (> j (- (count k (< (x k) (- 1 (* 2 i)))) i)))))))"
+  },
+  {
+   "model": "position_of_n6_L2_s_s1",
+   "read": "closest",
+   "agree": 0.6886,
+   "inputs_all_right": 0.0271,
+   "size": 40,
+   "units_explained": [
+    4,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (= (x j) i))) none (if (- (any j (& (<= j i) (= (x j) i))) (any j (& (< j i) (= (x j) i)))) i (= i 0))))"
+  },
+  {
+   "model": "position_of_n6_L2_s_s2",
+   "read": "closest",
+   "agree": 0.7104,
+   "inputs_all_right": 0.0361,
+   "size": 116,
+   "units_explained": [
+    4,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (= (x j) i))) none (if (- (any j (& (<= j i) (= (x j) i))) (any j (& (< j i) (= (x j) i)))) i (if (< 1 (count j (& (<= j i) (= (any k (& (< k j) (< (x k) 5))) (% (+ i (any k (& (< k i) (< (x k) 5)))) n))))) 0 (min 2 (count j (= (any k (& (< k j) (< (x k) 5))) (% (+ i (any k (& (< k i) (< (x k) 5)))) n))))))))"
+  },
+  {
+   "model": "prefix_count_n8_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (sum (j (<= j i)) (x j)))"
+  },
+  {
+   "model": "prefix_count_n8_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (sum (j (<= j i)) (x j)))"
+  },
+  {
+   "model": "prefix_count_n8_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (sum (j (<= j i)) (x j)))"
+  },
+  {
+   "model": "prefix_parity_n8_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    37,
+    48
+   ],
+   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
+  },
+  {
+   "model": "prefix_parity_n8_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
+  },
+  {
+   "model": "prefix_parity_n8_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    9,
+    48
+   ],
+   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
+  },
+  {
+   "model": "prev_same_n8_L2_c_s_s0",
+   "read": "closest",
+   "agree": 0.6698,
+   "inputs_all_right": 0.0332,
+   "size": 22,
+   "units_explained": [
+    5,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (- i 1)))"
+  },
+  {
+   "model": "prev_same_n8_L2_c_s_s1",
+   "read": "closest",
+   "agree": 0.6698,
+   "inputs_all_right": 0.0332,
+   "size": 22,
+   "units_explained": [
+    12,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (- i 1)))"
+  },
+  {
+   "model": "prev_same_n8_L2_c_s_s2",
+   "read": "closest",
+   "agree": 0.7088,
+   "inputs_all_right": 0.0647,
+   "size": 67,
+   "units_explained": [
+    5,
+    48
+   ],
+   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= i 1) 0 (if (any j (& (< j i) (> j (last (k (& (<= k i) (> (x k) 0))) k none)))) (- i 1) (- (last (j (& (<= j i) (> (x j) 0))) j none) 1)))))"
+  },
+  {
+   "model": "reverse_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    37,
+    48
+   ],
+   "program": "(each i (x (- n 1 i)))"
+  },
+  {
+   "model": "reverse_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    44,
+    48
+   ],
+   "program": "(each i (x (- n 1 i)))"
+  },
+  {
+   "model": "reverse_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    40,
+    48
+   ],
+   "program": "(each i (x (- n 1 i)))"
+  },
+  {
+   "model": "rotate_n6_L2_s_s0",
+   "read": "closest",
+   "agree": 0.4317,
+   "inputs_all_right": 0.1672,
+   "size": 8,
+   "units_explained": [
+    30,
+    48
+   ],
+   "program": "(each i (max (x i) (x 0)))"
+  },
+  {
+   "model": "rotate_n6_L2_s_s1",
+   "read": "closest",
+   "agree": 0.4684,
+   "inputs_all_right": 0.1668,
+   "size": 46,
+   "units_explained": [
+    28,
+    48
+   ],
+   "program": "(each i (if (= 0 (first (j (< j i)) (x j) none)) (x i) (if (= 0 (first (j (<= j (- (x i) i))) (x j) none)) i (maximum j (first (k (<= k (- (x j) j))) (x k) 0)))))"
+  },
+  {
+   "model": "rotate_n6_L2_s_s2",
+   "read": "closest",
+   "agree": 0.4684,
+   "inputs_all_right": 0.1668,
+   "size": 37,
+   "units_explained": [
+    28,
+    48
+   ],
+   "program": "(each i (if (= 0 (x 0)) (x i) (if (% none (first (j (< (x j) 5)) (first (k (< k j)) (x k) none) n)) (x i) (x 0))))"
+  },
+  {
+   "model": "since_zero_n8_L2_c_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 19,
+   "units_explained": [
+    43,
+    48
+   ],
+   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
+  },
+  {
+   "model": "since_zero_n8_L2_c_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 19,
+   "units_explained": [
+    42,
+    48
+   ],
+   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
+  },
+  {
+   "model": "since_zero_n8_L2_c_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 19,
+   "units_explained": [
+    45,
+    48
+   ],
+   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
+  },
+  {
+   "model": "sort_n6_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_v4_L2_s_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_v4_L2_s_s1",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    46,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_v4_L2_s_s2",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    48,
+    48
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_v9_L2_s_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "sort_n6_v9_L2_s_s1",
+   "read": "timed out"
+  },
+  {
+   "model": "sort_n6_v9_L2_s_s2",
+   "read": "closest",
+   "agree": 0.8337,
+   "inputs_all_right": 0.3008,
+   "size": 27,
+   "units_explained": [
+    9,
+    48
+   ],
+   "program": "(each i (if (any j (> (count k (<= (x k) j)) i)) (count j (<= (count k (<= (x k) j)) i)) (max n (x i))))"
+  }
+ ],
+ "d32_held_out": [
+  {
+   "model": "count_distinct_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    96,
+    192
+   ],
+   "program": "(count (v values) (any j (= (x j) v)))"
+  },
+  {
+   "model": "count_prev_n6_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    185,
+    192
+   ],
+   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
+  },
+  {
+   "model": "dyck_n8_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 51,
+   "units_explained": [
+    170,
+    192
+   ],
+   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
+  },
+  {
+   "model": "flip_flop_n8_L2_c_l_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "hist_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    174,
+    192
+   ],
+   "program": "(each i (count j (= (x j) (x i))))"
+  },
+  {
+   "model": "hop2_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 5,
+   "units_explained": [
+    170,
+    192
+   ],
+   "program": "(each i (x (x i)))"
+  },
+  {
+   "model": "hop4_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 7,
+   "units_explained": [
+    190,
+    192
+   ],
+   "program": "(each i (x (x (x (x i)))))"
+  },
+  {
+   "model": "hop4_n6_L3_l_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "hop8_n8_L3_l_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "induction_n6_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 26,
+   "units_explained": [
+    191,
+    192
+   ],
+   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
+  },
+  {
+   "model": "kth_one_n8_L2_l_s0",
+   "read": "closest",
+   "agree": 0.8047,
+   "inputs_all_right": 0.1445,
+   "size": 63,
+   "units_explained": [
+    92,
+    192
+   ],
+   "program": "(each i (if (<= (sum j (x j)) i) none (if (< i (sum (j (<= j i)) (x j))) i (if (= (count j (= (x j) 0)) (count j (& (<= j i) (= (x j) 0)))) (+ i (count j (= (x j) 0))) (+ i (count j (& (<= j i) (= (x j) 0))))))))"
+  },
+  {
+   "model": "majority_n7_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    184,
+    192
+   ],
+   "program": "(< 3 (sum j (x j)))"
+  },
+  {
+   "model": "modadd_n2_L2_l_s0",
+   "read": "closest",
+   "agree": 0.0588,
+   "inputs_all_right": 0.0588,
+   "size": 1,
+   "units_explained": [
+    0,
+    192
+   ],
+   "program": "none"
+  },
+  {
+   "model": "mode_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 20,
+   "units_explained": [
+    191,
+    192
+   ],
+   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
+  },
+  {
+   "model": "position_of_n6_L2_l_s0",
+   "read": "timed out"
+  },
+  {
+   "model": "prefix_count_n8_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 9,
+   "units_explained": [
+    188,
+    192
+   ],
+   "program": "(each i (sum (j (<= j i)) (x j)))"
+  },
+  {
+   "model": "prefix_parity_n8_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    33,
+    192
+   ],
+   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
+  },
+  {
+   "model": "prev_same_n8_L2_c_l_s0",
+   "read": "closest",
+   "agree": 0.6698,
+   "inputs_all_right": 0.0332,
+   "size": 47,
+   "units_explained": [
+    21,
+    192
+   ],
+   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= i 1) 0 (if (= i (count j (& (< j i) (= (x j) (x i))))) (- i 1) (- i 1)))))"
+  },
+  {
+   "model": "reverse_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 8,
+   "units_explained": [
+    162,
+    192
+   ],
+   "program": "(each i (x (- n 1 i)))"
+  },
+  {
+   "model": "rotate_n6_L2_l_s0",
+   "read": "closest",
+   "agree": 0.4684,
+   "inputs_all_right": 0.1668,
+   "size": 62,
+   "units_explained": [
+    111,
+    192
+   ],
+   "program": "(each i (if (= 0 (x 0)) (x i) (if (< (first (j (& (<= j i) (< (x j) 5))) j none) (first (j (& (< j i) (> (x j) 0))) j none)) (x i) (if (= none (first (j (< (x j) 5)) j none)) (x i) (x 0)))))"
+  },
+  {
+   "model": "since_zero_n8_L2_c_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 19,
+   "units_explained": [
+    159,
+    192
+   ],
+   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
+  },
+  {
+   "model": "sort_n6_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 12,
+   "units_explained": [
+    51,
+    192
+   ],
+   "program": "(each i (count j (<= (count k (<= (x k) j)) i)))"
+  },
+  {
+   "model": "sort_n6_v4_L2_l_s0",
+   "read": "exact",
+   "agree": 1.0,
+   "inputs_all_right": 1.0,
+   "size": 13,
+   "units_explained": [
+    188,
+    192
+   ],
+   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
+  },
+  {
+   "model": "sort_n6_v9_L2_l_s0",
+   "read": "timed out"
+  }
+ ]
+}

@@ -1,8 +1,9 @@
-# shrdlu: a small Scheme for TGA programs (sketch)
+# shrdlu: a small Scheme for TGA programs
 
-A design sketch by a9lim; nothing here is built yet. [etaoin.md](etaoin.md) describes
-etaoin, the assembly language shrdlu compiles to, the five programs around both, and where the
-two names come from. Programs are `.shrdlu` files.
+By a9lim. The reader and interpreter are in `tga_algzoo/shrdlu.py`, and `programs/` has 31 programs,
+each tested against its task. [compiler.md](compiler.md) covers the compiler and the decompiler,
+and [etaoin.md](etaoin.md) describes etaoin, the assembly language shrdlu compiles to, the five
+programs around both, and where the two names come from. Programs are `.shrdlu` files.
 
 shrdlu is the language a person reads: what the compiler takes in and the decompiler gives back. A
 program says what every position computes, in terms of the other positions. It is written as a

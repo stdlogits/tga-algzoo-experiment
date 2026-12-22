@@ -3,14 +3,13 @@
 By a9lim, with a second read by Gemini that corrected the first draft's account of
 channel counts, kernels and scale. A first draft, from census batches 1 and 2
 ([census.md](census.md)). Four hand-built listings check the entries for `last` and for
-reductions over values ([catalog/](catalog/), run by `tests/test_catalog.py`). Nothing here is
-code yet.
+reductions over values ([catalog/](catalog/), run by `tests/test_catalog.py`). The compiler and
+decompiler built from it are in [compiler.md](compiler.md), and entries marked *compiled* are
+where the compiler found something cheaper.
 
 For each shrdlu form ([shrdlu.md](shrdlu.md)), the catalog gives the etaoin patterns
-([etaoin.md](etaoin.md)) that compute it. The compiler will emit one pattern per form, the
-simplifier will snap a trained listing's units onto patterns, and the decompiler will read
-patterns back as forms. The compiler takes the pattern with the fewest units, while the
-decompiler has to recognize every pattern training uses, dearer ones included
+([etaoin.md](etaoin.md)) that compute it. The compiler takes the pattern with the fewest units,
+while the decompiler has to recognize every pattern training uses, dearer ones included
 ([shrdlu.md](shrdlu.md)). An entry gives:
 
 - the pattern's units and what they read and write;
@@ -19,7 +18,8 @@ decompiler has to recognize every pattern training uses, dearer ones included
 - what trained models do, especially where they do something other than the pattern.
 
 Each entry is marked *checked* (a hand-built listing computes the form exactly), *trained* (the
-census shows trained models doing it), or *proposed* (neither yet).
+census shows trained models doing it), *compiled* (the compiler emits it, exact on every input
+tried), or *proposed* (none of these yet).
 
 ## What a head costs
 
@@ -86,8 +86,8 @@ Trained prev_same heads, which do the same task softly, have gains of at most 3.
 most 8. So TGA's cap is not what keeps them soft. Our reading, not checked: training has no
 reason to grow the gains, since a soft head decoded downstream already gets every answer right.
 The span `last` needs still grows with n, about 2nδ for δ logits per recency step, so the cap
-would bind on longer sequences. Either way the simplifier should try hardening a soft head
-(raising its γ) before deciding it computes something else.
+would bind on longer sequences. Either way a soft head is worth hardening (raising its γ) before
+deciding it computes something else.
 
 ## Encodings
 
@@ -150,7 +150,9 @@ produced the inputs.
   Its OV units carry s, one unit per slot of s's encoding. reverse does it in every model (0.97 to
   1.00), and induction's first layer has the previous-token head. *Trained.*
 - **A pointer**, `(s (x i))`: one hard address head, query x_i against key position. Every hop and
-  longest_cycle model has these, with all their attention on one key. *Trained.*
+  longest_cycle model has these, with all their attention on one key. *Trained.* Any equality of
+  two discrete values takes 2 channels when only the matching key has to win: put the values on a
+  quarter circle, and q̂·k̂ is largest where they agree. *Compiled*, up to 10 values.
 - **A computed index**, `(s (% (+ i (x 0)) n))`: fetch what the index needs (a head on j = 0),
   form the index (an MLP, or a QK channel per combination), then gather by address. rotate does
   this in two hard heads. *Trained.*
@@ -171,7 +173,9 @@ One uniform head, with no QK channels. Its OV writes the mean of e. Over a one-h
 write the whole histogram at every token. A count is n times a mean, and n is fixed, so the
 factor folds into the reader. `(each i (count j (= (x j) (x i))))` reads its own value's entry
 from the histogram. Every layer 0 head in hist, mode, majority and sort is near-uniform.
-*Trained.* (etaoin.md's hist listing is this pattern.)
+*Trained.* (etaoin.md's hist listing is this pattern.) The reading costs MLP units, and a gate can
+do it instead: one OV unit per value, open only where the query holds that value, all writing the
+same slot. So hist is V OV units and nothing else. *Compiled.*
 
 Other means, and `(prod j e)` for positive e, are the same head with a function on each side: average
 log e, then take exp. On a one-hot stream the first function is free, a read. A product of mixed signs
@@ -231,6 +235,9 @@ sort's head and MLP:
   (mlp 1 (+ (* 2000 (d 7)) (* -2000 (d 9)) (* 2.358 (d 0))) (* 0.0236 (d 0)) (d 14))
   ...)
 ```
+
+When the reduction is the answer itself, the readout can do the MLP's part: sort is V − 1 OV units
+and nothing else, up to 9 values. *Compiled.*
 
 Trained models take the first step the same way: in sort, mode and majority every layer 0 head is
 near-uniform, and sort with four or six values reads its answer from the histogram and the
@@ -359,6 +366,10 @@ The decompiler and the simplifier have to read these as well as the patterns abo
 - **Similarity kernels for comparisons**, then an MLP, where the pattern would be an order head.
 - **One head per value** for existence, where the pattern would be one histogram.
 - **Positional heads for j ≤ i** without the mask.
+- **A selection shared between heads.** In one hop2 model, one head follows the pointer for some
+  token values and its neighbour for the rest, so neither head computes `(x (x i))` and the layer does.
+- **A value shared between heads.** A head attends to the right key but is too narrow to carry all
+  of its value, and the layer's other heads carry the rest.
 - **Another decomposition:**
   - sort with few values reads the histogram and the position instead of gathering by rank;
   - window_argmax gathers by position and decides in an MLP;
@@ -369,9 +380,8 @@ The decompiler and the simplifier have to read these as well as the patterns abo
 
 - Trace how kernel averages become a rank (continuous counts), and what count_distinct does with
   the values its heads don't cover.
-- Check the stack, a count with an order (`rank` on discrete values) and the repeat chain with
-  hand-built listings, as for `last` and sort.
-- Whether a soft trained head hardens to its catalog pattern without losing agreement: the
-  simplifier's second phase, tried on prev_same and flip_flop.
+- The stack, and a count with an order (`rank` on discrete values, which the compiler doesn't
+  finish). The repeat chain compiles: hop8 on 8 values is 9 units in 3 layers.
+- Whether a soft trained head hardens to its catalog pattern without losing agreement.
 - Continuous orders: bins against kernels, and what the compiler should emit.
 - What the forms still leave undecided is in [shrdlu.md](shrdlu.md)'s open list.

@@ -134,6 +134,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
 
+    p_com = sub.add_parser("compile", help="Compile a shrdlu program to the etaoin listing with the fewest units "
+                                           "(docs/compiler.md).")
+    p_com.add_argument("program", type=str)
+    p_com.add_argument("--seq-len", type=int, required=True)
+    p_com.add_argument("--vocab", type=int, required=True, help="How many token values there are.")
+    p_com.add_argument("--classes", type=int, required=True, help="How many answers there are.")
+    p_com.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
+    p_com.add_argument("--causal", action="store_true")
+    p_com.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
+
+    p_dec = sub.add_parser("decompile", help="Read a TGA model as a short shrdlu program (docs/compiler.md).")
+    p_dec.add_argument("model", type=str, help="A checkpoint, or an etaoin listing.")
+    p_dec.add_argument("--none", type=int, default=None, help="The class that stands for no answer (default: the length).")
+    p_dec.add_argument("--name", type=str, default="f")
+
     return parser
 
 
@@ -274,6 +289,33 @@ def main(argv: list[str] | None = None) -> None:
                     "model_config": model.cfg.to_dict(),
                     "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, args.out)
         print(f"assembled {args.listing} ({model.cfg.task}) into {args.out}")
+        return
+
+    if args.command == "compile":
+        from .asm import format_listing
+        from .compile import compile_program, units
+        from .shrdlu import load
+
+        lst = compile_program(load(args.program), args.seq_len, args.vocab, args.classes, args.none, causal=args.causal)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(format_listing(lst))
+            u = units(lst)
+            print(f"{args.program}: {sum(u.values())} units ({u['qk']} QK, {u['ov']} OV, {u['mlp']} MLP) in {args.out}")
+        else:
+            print(format_listing(lst), end="")
+        return
+
+    if args.command == "decompile":
+        from .asm import disassemble, parse
+        from .decompile import decompile
+
+        if args.model.endswith(".etaoin"):
+            lst = parse(Path(args.model).read_text())
+        else:
+            model, cfg, _ = load_checkpoint(args.model, device="cpu")
+            lst = disassemble(model, np.eye(cfg.d_model))              # heads and units read the same in any frame
+        print(decompile(lst, none=lst.n if args.none is None else args.none, name=args.name).report(), end="")
         return
 
     if args.command == "census":

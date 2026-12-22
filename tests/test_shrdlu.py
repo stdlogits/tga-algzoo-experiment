@@ -7,7 +7,10 @@ import pytest
 import torch
 
 from tga_algzoo import asm, shrdlu
+from tga_algzoo.cli import main
 from tga_algzoo.compile import CannotCompile, compile_program, inputs, right, units
+from tga_algzoo.decompile import decompile
+from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.tasks import TASK_REGISTRY, input_vocab, task_targets
 
 PROGRAMS = Path(__file__).parent.parent / "programs"
@@ -77,3 +80,40 @@ def test_what_no_pattern_covers_is_an_error():
     p = shrdlu.parse("(define (f x) (each i (prod j (+ 1 (x j)))))")
     with pytest.raises(CannotCompile):
         compile_program(p, 3, 3, 28)
+
+
+# what the decompiler reads back from the compiler's listing, no longer than the program that went in
+READ_BACK = {
+    ("reverse", 6, 6, 6, None, False): "(each i (x (- n 1 i)))",
+    ("majority", 7, 2, 2, None, False): "(< 3 (sum j (x j)))",
+    ("hop2", 6, 6, 6, None, False): "(each i (x (x i)))",
+    ("prefix_count", 8, 2, 9, None, True): "(each i (sum (j (<= j i)) (x j)))",
+    ("sort", 6, 4, 4, None, False): "(each i (count (v values) (<= (count j (<= (x j) v)) i)))",
+    ("since_zero", 6, 3, 7, None, True): "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))",
+}
+
+
+@pytest.mark.parametrize("case", READ_BACK, ids=lambda c: c[0])
+def test_compiled_listings_read_back_as_short_programs(case):
+    name, n, V, classes, none, causal = case
+    p = program(name)
+    lst = compile_program(p, n, V, classes, none, causal=causal)
+    x = inputs(n, V)
+    read = decompile(lst, np.random.default_rng(0).permutation(x)[:1200], none=n, name=name)
+    assert read.agree == 1 and right(lst, read.program, x, none).all()
+    assert shrdlu.show(read.program.body) == READ_BACK[case] and read.size <= shrdlu.size(p)
+    assert not read.leftover()
+
+
+def test_a_listing_no_program_explains_says_so():
+    model = build_model(ModelConfig(task="hist", seq_len=4, input_range=3, d_model=4, n_layers=1, n_heads=1, mlp_dim=4), seed=0).eval()   # untrained
+    read = decompile(asm.disassemble(model, np.eye(4)), inputs(4, 3), none=4)
+    assert read.agree < 1 and read.leftover()
+    assert "closest program" in read.report() and "unexplained" in read.report()
+
+
+def test_compile_and_decompile_from_the_command_line(tmp_path, capsys):
+    out = str(tmp_path / "reverse.etaoin")
+    main(["compile", str(PROGRAMS / "reverse.shrdlu"), "--seq-len", "5", "--vocab", "5", "--classes", "5", "--out", out])
+    main(["decompile", out, "--name", "reverse"])
+    assert capsys.readouterr().out.endswith("(define (reverse x) (each i (x (- n 1 i))))\n")
