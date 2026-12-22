@@ -1,5 +1,6 @@
 """shrdlu's programs give their tasks' answers, and the compiler's listings give the programs'."""
 
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ from tga_algzoo.cli import main
 from tga_algzoo.compile import CannotCompile, compile_program, inputs, right, units
 from tga_algzoo.decompile import decompile
 from tga_algzoo.models import ModelConfig, build_model
+from tga_algzoo.swap import swap
 from tga_algzoo.tasks import TASK_REGISTRY, input_vocab, task_targets
 
 PROGRAMS = Path(__file__).parent.parent / "programs"
@@ -38,6 +40,28 @@ def test_programs_answer_their_tasks(name):
 def test_true_adds_as_one():
     p = shrdlu.parse("(define (f x) (+ (= (x 0) 1) (= (x 1) 1)))")
     assert shrdlu.run(p, [[1, 1], [1, 0], [0, 0]]).tolist() == [2, 1, 0]
+
+
+# steps to the end of each token's list: the link and the count double together
+LENGTH = """(define (length x)
+  (repeat 2 ((p x                      (each i (p (p i))))
+             (d (each i (!= (x i) i))  (each i (+ (d i) (d (p i))))))
+    d))"""
+
+
+def test_repeat_runs_several_streams_together():
+    x = np.array([[1, 2, 3, 3], [0, 0, 1, 1], [0, 1, 2, 3]])
+    assert shrdlu.run(shrdlu.parse(LENGTH), x, 4).tolist() == [[3, 2, 1, 0], [0, 1, 2, 2], [0, 0, 0, 0]]
+    one, short = (shrdlu.parse(f"(define (f x) {b})") for b in
+                  ("(repeat 2 ((p x (each i (p (p i))))) p)", "(repeat 2 (p x) (each i (p (p i))))"))
+    assert (shrdlu.run(one, x, 4) == shrdlu.run(short, x, 4)).all()
+
+
+def test_a_repeat_over_several_streams_compiles():
+    p = shrdlu.parse(LENGTH.replace("repeat 2", "repeat 3"))
+    x = np.array(list(itertools.product(*(range(i, 7) for i in range(7)))))   # links that never point back, so every list ends
+    lst = compile_program(p, 7, 7, 7, None, x=x)
+    assert len(x) == 5040 and right(lst, p, x, None).all()
 
 
 def test_a_program_prints_as_it_reads():
@@ -107,14 +131,28 @@ def test_compiled_listings_read_back_as_short_programs(case):
     read = decompile(lst, np.random.default_rng(0).permutation(x)[:1200], none=n, name=name)
     assert read.agree == 1 and right(lst, read.program, x, none).all()
     assert shrdlu.show(read.program.body) == READ_BACK[case] and read.size <= shrdlu.size(p)
-    assert not read.leftover()
+    assert read.explains and read.source == "answers"
+
+
+def test_the_swap_test_asks_where_the_heads_look():
+    x = np.random.default_rng(0).permutation(inputs(6, 4))[:800]
+    byval, mode, hop2, reverse = (program(k) for k in ("mode_by_token", "mode", "hop2", "reverse"))
+    lst = compile_program(byval, 6, 4, 4, None)
+    assert swap(lst, byval, x).explains
+    s = swap(lst, mode, x)                                         # the same answers, computed another way
+    assert s.agree == 1 and s.kept < 0.9 and s.alone and not s.explains
+    lst = compile_program(hop2, 4, 4, 4, None)
+    s = swap(lst, hop2, inputs(4, 4))
+    assert s.explains and s.bare < 0.9 and s.heads["L0 H0"].read == "(x (x i))"
+    assert swap(lst, reverse, inputs(4, 4)).kept < 0.9
+    lst = compile_program(mode, 6, 4, 4, None)                     # heads that only add evenly suit any program
+    assert swap(lst, mode, x).bare == 1
 
 
 def test_a_listing_no_program_explains_says_so():
     model = build_model(ModelConfig(task="hist", seq_len=4, input_range=3, d_model=4, n_layers=1, n_heads=1, mlp_dim=4), seed=0).eval()   # untrained
     read = decompile(asm.disassemble(model, np.eye(4)), inputs(4, 3), none=4)
-    assert read.agree < 1 and read.leftover()
-    assert "closest program" in read.report() and "unexplained" in read.report()
+    assert read.agree < 1 and not read.explains and "closest program" in read.report()
 
 
 def test_compile_and_decompile_from_the_command_line(tmp_path, capsys):

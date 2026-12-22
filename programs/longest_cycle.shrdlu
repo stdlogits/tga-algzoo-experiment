@@ -1,0 +1,6 @@
+; the length of the longest cycle, less 1, on up to 16 nodes
+(define (longest-cycle x)
+  (repeat 4 ((p   x           (each i (p (p i))))                   ; 1, 2, 4, 8, then 16 steps along x
+             (low (each i i)  (each i (min (low i) (low (p i))))))  ; the smallest node met on the way
+    (let* ((cyc (each i (any j (= (p j) i)))))                      ; i lies on a cycle
+      (- (maximum (j (cyc j)) (count k (& (cyc k) (= (low k) (low j))))) 1))))

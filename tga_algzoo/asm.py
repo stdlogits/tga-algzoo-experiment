@@ -533,7 +533,7 @@ class Run:
     #   and k [B, T, H, D] (a QK channel's term is q_c k_c); the OV and MLP units' activations "ov" [B, Tq, H·D]
     #   and "mlp" [B, Tq, M]; and the attention's and MLP's total writes "attn write", "mlp write" [B, Tq, d]
     resid: dict[str, torch.Tensor] = field(default_factory=dict)  # the residual each site reads [B, T, d]
-    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block), for `base`
+    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block, attend), for `base`
 
 
 def _same(a, b) -> bool:
@@ -543,9 +543,9 @@ def _same(a, b) -> bool:
     return isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys() and all(a[k] is b[k] for k in a)
 
 
-def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, base: Run) -> int:
-    """The first site whose ablations, patches or blocks differ from base's run."""
-    blst, bx, bdtype, bablate, bpatch, bblock = base.setup
+def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, attend: dict, base: Run) -> int:
+    """The first site whose ablations, patches, blocks or attention differ from base's run."""
+    blst, bx, bdtype, bablate, bpatch, bblock, battend = base.setup
     if blst is not lst or bx is not x or bdtype != dtype:
         raise ValueError("base must be a run of the same listing on the same inputs")
     order = _site_order(lst.n_layers, lst.mlp_dim)
@@ -556,6 +556,9 @@ def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, blo
                 first = min(first, order[_site(key[0] if isinstance(key, tuple) else key)])
     for l in block.keys() | bblock.keys():
         if not _same(block.get(l), bblock.get(l)):
+            first = min(first, order[f"L{l} attn"])
+    for l, h in attend.keys() | battend.keys():
+        if not _same(attend.get((l, h)), battend.get((l, h))):
             first = min(first, order[f"L{l} attn"])
     return first
 
@@ -574,7 +577,8 @@ def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
 
 @torch.no_grad()
 def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
-              block: dict | None = None, base: Run | None = None, dtype: torch.dtype = torch.float64) -> Run:
+              block: dict | None = None, attend: dict | None = None, base: Run | None = None,
+              dtype: torch.dtype = torch.float64) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
     units: a QK channel's score term q_c k_c / √D [B, Tq, T] (query, key); an OV or MLP unit's
@@ -588,17 +592,18 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
     replaced (a write broadcasts against [B, T, d]). Sides are q, k (QK), gate, v (OV), gate, up
     (MLP), and ("output", "read").
     block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest).
+    attend: {(layer, head): attention [B, T, T]}, used in place of the head's own.
     base: a run of the same listing on the same x (the same objects). Every site before the first
-    whose ablations, patches or blocks differ from base's is taken from it, not recomputed; the run
-    is the same."""
-    ablate, patch, block = ablate or {}, patch or {}, block or {}
+    whose ablations, patches, blocks or attention differ from base's is taken from it, not
+    recomputed; the run is the same."""
+    ablate, patch, block, attend = ablate or {}, patch or {}, block or {}, attend or {}
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype)
     B, T = x.shape
     H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
     HD, last = H * D, lst.readout == "last"
     order = _site_order(L, M)
-    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, base)
-    run = Run(setup=(lst, x, dtype, ablate, patch, block))
+    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, attend, base)
+    run = Run(setup=(lst, x, dtype, ablate, patch, block, attend))
     inp = "token" if lst.vocab is not None else "x"
     if start:
         run.writes.take(base.writes, [inp, "pos"])
@@ -670,6 +675,9 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             if l in block:
                 scores = scores.masked_fill(block[l][at], float("-inf"))
             A = scores.softmax(-1)
+            for h in range(H):
+                if (l, h) in attend:
+                    A[:, h] = attend[l, h][:, at]
             o = torch.einsum("bhij,bjhc->bihc", A, v.reshape(B, T, H, D)).reshape(B, Tq, HD)
             act = torch.sigmoid(g_pre) * o
             for u, name in enumerate(ov_names):

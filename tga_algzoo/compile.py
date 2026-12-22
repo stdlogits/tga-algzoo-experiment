@@ -106,12 +106,16 @@ class _Resolver:
             env = self.let(t[1], env)
             return self.stream(t[2], env)
         if t[0] == "repeat":
-            times, (name, init), step = int(self.go(t[1], env)[1]), t[2], t[3]
-            s = self.stream(init, env)
-            for _ in range(times):
-                s = self.stream(step, {**env, name: s})
-            return s
+            return self.stream(shrdlu.rounds(t)[2], self.loop(t, env))
         raise CannotCompile(f"not a stream: {shrdlu.show(t)}")
+
+    def loop(self, t, env):
+        """The names a repeat leaves behind, each bound to its stream after the last round."""
+        times, streams, _ = shrdlu.rounds(t)
+        now = {name: self.stream(start, env) for name, start, _ in streams}
+        for _ in range(int(self.go(times, env)[1])):
+            now = {name: self.stream(step, {**env, **now}) for name, _, step in streams}
+        return {**env, **now}
 
     def let(self, pairs, env):
         env = dict(env)
@@ -124,7 +128,9 @@ class _Resolver:
             return callable(env.get(t))
         if not isinstance(t, list):
             return False
-        return t[0] in ("each", "repeat") or (t[0] == "let*" and self.is_stream(t[2], self.let(t[1], env)))
+        if t[0] == "repeat":
+            return self.is_stream(shrdlu.rounds(t)[2], self.loop(t, env))
+        return t[0] == "each" or (t[0] == "let*" and self.is_stream(t[2], self.let(t[1], env)))
 
     def go(self, t, env):
         if isinstance(t, (int, float)):
@@ -140,6 +146,8 @@ class _Resolver:
             return self.reduction("the", v, _op("=", ("pos", v), i), s(v), None)
         if h == "let*":
             return self.go(a[1], self.let(a[0], env))
+        if h == "repeat":
+            return self.go(shrdlu.rounds(t)[2], self.loop(t, env))
         if h == "cond":
             out = self.go(a[-1][1], env)
             for p, e in reversed(a[:-1]):
@@ -1244,8 +1252,12 @@ def compile_program(p: Program, n: int, vocab: int, classes: int, none: int | No
     """The listing for a program over n tokens with `vocab` values, answering with `classes`
     classes; `none` is the class that stands for no answer. The search runs on a few inputs, the
     result on all of `x` (by default every input, or 70,000), and any it gets wrong join the search."""
-    x = inputs(n, vocab) if x is None else np.asarray(x)
-    some = _start(x, vocab)
+    if x is None:
+        x = inputs(n, vocab)
+        some = _start(x, vocab)
+    else:                                                          # the program may only make sense on these
+        x = np.asarray(x)
+        some = np.random.default_rng(1).permutation(x)[:3000]
     for _ in range(6):
         c = Compiler(p, n, vocab, classes, none, causal=causal, x=some)
         lst = emit(c, *c.compile())

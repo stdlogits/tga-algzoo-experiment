@@ -55,16 +55,15 @@ are few enough and on 1,000 random ones otherwise.
          (dist (each i (abs (- (x i) mean)))))
     (find (j (= (dist j) (maximum k (dist k)))))))
 
-(define (longest-cycle x)                ; answers length - 1, as the task does
-  (let* ((far  (repeat n (p (each i i)) (each i (p (x i)))))             ; n steps along x
-         (low  (repeat n (m (each i i)) (each i (min (m i) (m (x i))))))  ; smallest node met
-         (cyc  (each i (any j (= (far j) i))))                            ; i lies on a cycle
-         (size (each i (count j (& (cyc j) (= (low j) (low i)))))))
-    (- (maximum (j (cyc j)) (size j)) 1)))
+(define (longest-cycle x)                ; answers length - 1, as the task does; for up to 16 nodes
+  (repeat 4 ((p   x           (each i (p (p i))))                   ; 1, 2, 4, 8, then 16 steps along x
+             (low (each i i)  (each i (min (low i) (low (p i))))))  ; the smallest node met on the way
+    (let* ((cyc (each i (any j (= (p j) i)))))                      ; i lies on a cycle
+      (- (maximum (j (cyc j)) (count k (& (cyc k) (= (low k) (low j))))) 1))))
 ```
 
 Sizes (see [below](#two-golfers)): hist 9, count-distinct 9, rotate 10, sort 14, second-argmax 18,
-argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
+argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
 
 ## Forms
 
@@ -79,7 +78,8 @@ argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 | `(average j e)`, `(average-by j s e)` | the mean of `e`, or its mean weighted by exp(`s`) |
 | `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
-| `(repeat k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
+| `(repeat k ((s init step) ...) e)` | each `s` starts as its `init`; k times over, all of them are replaced by their `step` at once; then `e` |
+| `(repeat k (s init) step)` | the same for one stream, which is the result |
 | `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
 | `sq sqrt exp log` | square, square root, exponential, natural log |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
@@ -156,6 +156,21 @@ xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
   is. [census.md](census.md) has the evidence for this and for the best match.
 - **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
   position, and the input type comes from the task.
+- **Streams that repeat together.** Some loops only work if two streams grow at once. To count the steps
+  to the end of a list in log n rounds, each round doubles the link and adds up the count the link
+  skips over:
+
+  ```scheme
+  (define (length x)                     ; size 27, for lists of up to 8 steps
+    (repeat 3 ((p x                      (each i (p (p i))))
+               (d (each i (!= (x i) i))  (each i (+ (d i) (d (p i))))))
+      d))
+  ```
+
+  With one stream at a time, both had to be packed into one number, at size 59. The compiler turns this
+  into 17 units in 4 layers, right on every list of 6 tokens. Trained list-length models seem to grow
+  the two [together as well](linked-lists.md#lists-with-an-end). longest-cycle went from size 59 to 51 the
+  same way, and from n rounds to 4.
 - **Bounded.** There is no recursion and no unbounded loop; `repeat` runs a fixed number of
   times and unrolls into that many rounds of layers. So shrdlu is not Turing complete, by design: the
   depth of a program sets how many layers it needs.
@@ -168,10 +183,9 @@ The compiler and the decompiler each make one thing small, and each in the langu
   units, counted alike, as the circuits count them. Fewer layers breaks a tie.
 - The **decompiler** looks for the shortest program that explains a listing.
 
-**What explains means.** A program explains a listing if the [catalog](catalog.md)'s patterns for
-that program, under some choice of patterns and of their free parameters, give the listing's
-units. Having the same answers isn't enough. Both of these are the most common value, the smallest
-of those tied:
+**What explains means.** A program explains a listing if it gives the listing's answers and says where
+its heads look. Having the same answers isn't enough. Both of these are the most common value, the
+smallest of those tied:
 
 ```scheme
 (define (mode x)                         ; size 21: the value that no other value outnumbers
@@ -186,6 +200,10 @@ The first is shorter, but only the second has a head that looks for a token, as 
 models do in layer 1. If a listing's circuit needs that head, the first doesn't explain it. Length
 only chooses among programs that fit the mechanism.
 
+The decompiler checks this by swapping: every head gets the attention the program implies, all at
+once, and 99% of the answers have to stay the same. [compiler.md](compiler.md#the-swap-test) says what
+that test can tell apart and what it can't.
+
 One program has many listings, so the catalog holds patterns the compiler never picks, for the
 decompiler to recognize. A program also doesn't say how its streams are encoded (a rank as one
 number or as a one-hot), because that is how rather than what: the compiler takes whichever
@@ -199,9 +217,8 @@ units a trained listing loses on the way measure what training spent beyond the 
 (This is our synthesis, and it assumes both searches are exact and break ties the same way each
 time.)
 
-**When nothing explains it all.** The aim is for every unit to be explained. If no program manages
-that, the decompiler warns and prints the closest one, with the units it leaves out and how often
-its answers agree with the listing's.
+**When nothing explains it.** The decompiler prints the closest program, with how many of the listing's
+answers it gives, or how many survive the swap and which heads lose them.
 
 **Size.** Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
 costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parentheses and `else` are
@@ -222,9 +239,4 @@ function may read as a puzzle.
 - **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i compiles to a
   causal listing, where prefix reductions and key-only `last` are cheap. One that mixes prefix
   and global binders can't be causal.
-- **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead, which works
-  because each walks one step at a time. Doubling can't be split up that way: to count the steps to the
-  end of a list in log n rounds, the link and the count have to grow together, as they seem to in the
-  [list-length models](linked-lists.md#lists-with-an-end). Today that takes both packed in one number. The
-  form we've settled on is in [to-do.md](to-do.md#language).
 - **`floor`.** No task so far has needed it.

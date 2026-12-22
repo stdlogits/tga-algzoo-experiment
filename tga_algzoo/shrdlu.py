@@ -8,6 +8,7 @@ program means, and the compiler (`compile.py`) is checked against it.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -104,6 +105,13 @@ def binder(b) -> tuple[str, bool, object]:
     return b[0], False, b[1]
 
 
+def rounds(t) -> tuple[object, list, object]:
+    """A repeat's parts: (how many times, [(name, start, step)], result). `(repeat k (s start) step)` is
+    short for `(repeat k ((s start step)) s)`."""
+    _, times, streams, last = t
+    return (times, streams, last) if isinstance(streams[0], list) else (times, [[*streams, last]], streams[0])
+
+
 # --- the interpreter -----------------------------------------------------------------------------
 
 
@@ -115,8 +123,28 @@ class _Stream:
 class _Run:
     """Every value is an array [B, one axis per bound variable, outermost first], broadcastable."""
 
-    def __init__(self, x: np.ndarray, vocab: int | None) -> None:
+    def __init__(self, x: np.ndarray, vocab: int | None, watch: bool = False) -> None:
         self.B, self.n, self.V = *x.shape, vocab
+        self.over: dict[int, bool] = {}                     # axis -> whether its variable ranges over values
+        self.looks: dict[str, np.ndarray] | None = {} if watch else None
+
+    def saw(self, t, w: np.ndarray) -> None:
+        """Note where a read looks: its weights on the keys, [B, queries, n]. A read that hangs on a value,
+        or on two positions, isn't one head's attention, and is left out."""
+        if self.looks is None:
+            return
+        vary = [a for a in range(1, w.ndim - 1) if w.shape[a] > 1 and (w != w.take([0], a)).any()]
+        if len(vary) > 1 or vary and self.over[vary[0]]:
+            return
+        w = w[tuple(slice(None) if a in (0, *vary, w.ndim - 1) else 0 for a in range(w.ndim))]
+        w = w if vary else w[:, None]
+        w = np.broadcast_to(w, (self.B, self.n, self.n)).astype(float)
+        name = show(t)
+        for r in itertools.count(2):                                  # a repeat reads anew in each round
+            if name not in self.looks or np.array_equal(self.looks[name], w):
+                break
+            name = f"{show(t)}, round {r}"
+        self.looks[name] = w
 
     def at(self, a: np.ndarray, k: int) -> np.ndarray:
         """Pad an array made with fewer bound variables to k of them."""
@@ -134,7 +162,10 @@ class _Run:
             return v if isinstance(v, _Stream) else self.at(v, k)
         h, *a = t
         if not isinstance(h, str) or h in env:                        # (s e): a gather
-            return self.gather(self.ev(h, env, k), self.ev(a[0], env, k))
+            i = self.ev(a[0], env, k)
+            if self.looks is not None and not isinstance(a[0], str):
+                self.saw(t, np.eye(self.n)[self.place(i)])
+            return self.gather(self.ev(h, env, k), i)
         if h == "let*":
             env = dict(env)
             for name, e in a[0]:
@@ -151,60 +182,71 @@ class _Run:
                 out = np.where(self.ev(p, env, k), self.ev(e, env, k), out)
             return out
         if h == "repeat":
-            times = int(self.ev(a[0], env, k).flat[0])
-            name, init = a[1]
-            s = self.ev(init, env, k)
-            for _ in range(times):
-                s = self.ev(a[2], {**env, name: s}, k)
-            return s
+            times, streams, last = rounds(t)
+            now = {name: self.ev(start, env, k) for name, start, _ in streams}
+            for _ in range(int(self.ev(times, env, k).flat[0])):
+                now = {name: self.ev(step, {**env, **now}, k) for name, _, step in streams}
+            return self.ev(last, {**env, **now}, k)
         if h == "each":
-            data = self.ev(a[1], self.bind(a[0], self.n, env, k), k + 1)
+            data = self.ev(a[1], self.bind(a[0], False, env, k), k + 1)
             return _Stream(np.broadcast_to(data, data.shape[:-1] + (self.n,)))
         if h in REDUCTIONS:
             return self.reduce(h, a, env, k)
         with np.errstate(all="ignore"):
             return OPS[h](*(self.ev(e, env, k) for e in a))
 
-    def bind(self, name: str, m: int, env: dict, k: int) -> dict:
+    def bind(self, name: str, values: bool, env: dict, k: int) -> dict:
+        m = self.V if values else self.n
+        self.over[k + 1] = values
         return {**env, name: np.arange(m, dtype=float).reshape((1,) * (k + 1) + (m,))}
+
+    def place(self, i: np.ndarray) -> np.ndarray:
+        return np.clip(np.nan_to_num(i), 0, self.n - 1).astype(np.int64)
 
     def gather(self, s: _Stream, i: np.ndarray) -> np.ndarray:
         d = s.data
         d = d.reshape(d.shape[:-1] + (1,) * (i.ndim + 1 - d.ndim) + d.shape[-1:])
         lead = np.broadcast_shapes(d.shape[:-1], i.shape)
         d, i = np.broadcast_to(d, lead + d.shape[-1:]), np.broadcast_to(i, lead)
-        i = np.clip(np.nan_to_num(i), 0, self.n - 1).astype(np.int64)
-        return np.take_along_axis(d, i[..., None], -1)[..., 0]
+        return np.take_along_axis(d, self.place(i)[..., None], -1)[..., 0]
 
     def reduce(self, h: str, a: list, env: dict, k: int) -> np.ndarray:
+        t = [h, *a]
         name, values, p = binder(a[0])
         if h in ("count", "any", "all") and p is not None and len(a) == 1:
             p, a = None, [a[0], p]                                    # (count (j p)) is (count j p)
         m = self.V if values else self.n
-        env = self.bind(name, m, env, k)
+        env = self.bind(name, values, env, k)
         full = lambda t: np.broadcast_to(t, t.shape[:-1] + (m,))
         on = np.ones((1,) * (k + 1) + (m,), bool) if p is None else full(self.ev(p, env, k + 1)).astype(bool)
         if h == "find":
             a = [a[0], name]
-        e = [self.ev(t, env, k + 1) for t in a[1:]]
+        e = [self.ev(u, env, k + 1) for u in a[1:]]
+        saw = (lambda w: None) if values else (lambda w: self.saw(t, w))
         if h in ("the", "find"):
             on = self.best(p, on, env, k)
             if h == "find":                                           # any one of the best: take the first
                 on = on & (np.cumsum(on, -1) == 1)
+            saw(on)
             return (on * e[0]).sum(-1) / on.sum(-1)
         if h in ("first", "last"):
             pick = on.argmax(-1) if h == "first" else m - 1 - on[..., ::-1].argmax(-1)
+            saw(on & (np.arange(m) == pick[..., None]))
             v = np.broadcast_to(e[0], np.broadcast_shapes(e[0].shape, on.shape))
             pick = np.broadcast_to(pick, v.shape[:-1])
             return np.where(on.any(-1), np.take_along_axis(v, pick[..., None], -1)[..., 0], e[1][..., 0])
         if h == "average-by":
             w = np.where(on, np.exp(e[0] - full(e[0]).max(-1, keepdims=True)), 0.0)
+            saw(full(w))
             return (w * e[1]).sum(-1) / full(w).sum(-1)
         if h in ("maximum", "minimum"):                               # of nothing: the end of e's range
             worst = e[0].min() if h == "maximum" else e[0].max()
             v = np.where(on, e[0], worst)
-            return v.max(-1) if h == "maximum" else v.min(-1)
+            best = v.max(-1) if h == "maximum" else v.min(-1)
+            saw(on & (v == best[..., None]))
+            return best
         v = full(e[0].astype(float))
+        saw(on & (v != 0) if h in ("count", "any", "all") else on)
         if h == "any":
             return (on & (v != 0)).any(-1)
         if h == "all":

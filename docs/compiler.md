@@ -1,6 +1,6 @@
 # The compiler and the decompiler
 
-By a9lim. First versions of both are in `tga_algzoo/compile.py` and `tga_algzoo/decompile.py`. The
+By a9lim. They are in `tga_algzoo/compile.py` and `tga_algzoo/decompile.py`. The
 compiler turns a [shrdlu](shrdlu.md) program into the [etaoin](etaoin.md) listing with the fewest
 units it can find. The decompiler turns a listing, compiled or trained, into the shortest shrdlu
 program it can find that explains it. The patterns both work from are in the
@@ -34,31 +34,31 @@ The table sets the compiled size beside the units that three grown models (d 8, 
 [census](census.md)) need to keep 99.9% of their answers, found by greedy mean ablation. The last
 column is what the decompiler makes of those models, with no simplifying first.
 
-| task | n, values | compiled: units (QK + OV + MLP) | grown: units needed | grown models read exactly |
+| task | n, values | compiled: units (QK + OV + MLP) | grown: units needed | grown models: right program, explained |
 |---|---|---|---|---|
-| sort | 6, 4 | 3 (0 + 3 + 0) | 15 to 17 | 3 of 3 |
-| sort | 6, 6 | 5 (0 + 5 + 0) | 24 to 35 | 3 of 3 |
-| sort | 6, 9 | 8 (0 + 8 + 0) | 34 to 44 | 0 of 3 |
-| reverse | 6, 6 | 3 (2 + 1 + 0) | 13 to 20 | 3 of 3 |
-| mode | 6, 4 | 3 (0 + 3 + 0) | 16 to 26 | 3 of 3 |
-| hist | 6, 4 | 4 (0 + 4 + 0) | 17 to 22 | 3 of 3 |
-| count_prev, causal | 6, 4 | 4 (0 + 4 + 0) | 22 to 23 | 3 of 3 |
-| dyck, causal | 8, 2 | 3 (0 + 2 + 1) | 9 to 20 | 3 of 3 |
-| induction, causal | 6, 4 | 10 (5 + 4 + 1) | 29 to 34 | 2 of 3 |
-| position_of | 6, 6 | 6 (3 + 2 + 1) | 28 to 43 | 0 of 3 |
-| hop2 | 6, 6 | 3 (2 + 1 + 0) | 15 to 23 | 3 of 3 |
-| hop4 | 6, 6 | 6 (4 + 2 + 0) | 24 to 44 | 3 of 6 |
-| hop8 | 8, 8 | 9 (6 + 3 + 0) | 95 to 96 | 0 of 3 |
-| modadd | 2, 17 | 3 (0 + 1 + 2) | 62 to 64 | 0 of 3 |
-| prefix_count, causal | 8, 2 | 1 (0 + 1 + 0) | 25 to 31 | 3 of 3 |
-| prefix_parity, causal | 8, 2 | 6 (0 + 1 + 5) | 38 to 44 | 3 of 3 |
-| majority | 7, 2 | 1 (0 + 1 + 0) | 8 to 17 | 3 of 3 |
-| count_distinct | 6, 6 | 11 (0 + 5 + 6) | 24 to 34 | 1 of 3 |
-| flip_flop, causal | 8, 8 | 2 (0 + 1 + 1) | 5 to 10 | 3 of 3 |
-| since_zero, causal | 8, 4 | 2 (0 + 1 + 1) | 28 to 38 | 3 of 3 |
-| rotate | 6, 6 | 7 (3 + 2 + 2) | 49 to 52 | 0 of 3 |
-| prev_same, causal | 8, 4 | 8 (7 + 1 + 0) | 30 to 42 | 0 of 3 |
-| kth_one | 8, 2 | 20 (3 + 10 + 7) | 43 to 52 | 2 of 3 |
+| sort | 6, 4 | 3 (0 + 3 + 0) | 15 to 17 | 3, 1 of 3 |
+| sort | 6, 6 | 5 (0 + 5 + 0) | 24 to 35 | 3, 0 of 3 |
+| sort | 6, 9 | 8 (0 + 8 + 0) | 34 to 44 | 3, 0 of 3 |
+| reverse | 6, 6 | 3 (2 + 1 + 0) | 13 to 20 | 3, 3 of 3 |
+| mode | 6, 4 | 3 (0 + 3 + 0) | 16 to 26 | 3, 2 of 3 |
+| hist | 6, 4 | 4 (0 + 4 + 0) | 17 to 22 | 3, 1 of 3 |
+| count_prev, causal | 6, 4 | 4 (0 + 4 + 0) | 22 to 23 | 3, 3 of 3 |
+| dyck, causal | 8, 2 | 3 (0 + 2 + 1) | 9 to 20 | 3, 3 of 3 |
+| induction, causal | 6, 4 | 10 (5 + 4 + 1) | 29 to 34 | 2, 2 of 3 |
+| position_of | 6, 6 | 6 (3 + 2 + 1) | 28 to 43 | 3, 1 of 3 |
+| hop2 | 6, 6 | 3 (2 + 1 + 0) | 15 to 23 | 3, 3 of 3 |
+| hop4 | 6, 6 | 6 (4 + 2 + 0) | 24 to 44 | 6, 5 of 6 |
+| hop8 | 8, 8 | 9 (6 + 3 + 0) | 95 to 96 | 0, 0 of 3 |
+| modadd | 2, 17 | 3 (0 + 1 + 2) | 62 to 64 | 3, 0 of 3 |
+| prefix_count, causal | 8, 2 | 1 (0 + 1 + 0) | 25 to 31 | 3, 2 of 3 |
+| prefix_parity, causal | 8, 2 | 6 (0 + 1 + 5) | 38 to 44 | 3, 0 of 3 |
+| majority | 7, 2 | 1 (0 + 1 + 0) | 8 to 17 | 3, 2 of 3 |
+| count_distinct | 6, 6 | 11 (0 + 5 + 6) | 24 to 34 | 3, 0 of 3 |
+| flip_flop, causal | 8, 8 | 2 (0 + 1 + 1) | 5 to 10 | 3, 3 of 3 |
+| since_zero, causal | 8, 4 | 2 (0 + 1 + 1) | 28 to 38 | 3, 0 of 3 |
+| rotate | 6, 6 | 7 (3 + 2 + 2) | 49 to 52 | 3, 0 of 3 |
+| prev_same, causal | 8, 4 | 8 (7 + 1 + 0) | 30 to 42 | 3, 0 of 3 |
+| kth_one | 8, 2 | 20 (3 + 10 + 7) | 43 to 52 | 3, 0 of 3 |
 
 The grown models need about 2 to 30 times the units. Nothing asked them to be small, so this
 measures what training spends when units are free. The gap has three sources:
@@ -131,89 +131,99 @@ training beats it on some tasks ([below](#training-below-the-compilers-size)).
 
 ## The decompiler
 
-It works up from the heads. For each one it lists short reductions, and keeps those the head could be
-computing:
+It searches twice, and a test decides.
 
-- the keys the reduction picks hold the head's attention (or, for one that adds up, the attention
-  is close to even);
-- the reduction's value can be read off the OV units, linearly or from the nearest other input;
-- it accounts for some of what the head puts out, beyond the token and the position there.
+1. **From the answers alone.** It lists short reductions over positions and keeps the ones that say the
+   most about the listing's answers. There is one round per layer, and each round can build on the ones
+   before. Then it looks for the shortest expressions over what it kept that give every answer.
+2. **The swap test.** That says little about the listing, so each program it finds has to pass: with the
+   attention the program implies in every head, 99% of the answers stay the same.
+3. **From the heads.** If none passes, it searches again. This time a reduction has to match a head: the
+   keys it picks hold the head's attention (or the head attends evenly, for one that adds up), and its
+   value can be read off the OV units.
 
-Later layers can build on what earlier ones explain. Then it looks for the shortest expression over
-the kept reductions that gives the listing's answers: a reduction, one or two operations on them, or
-a few `if` cases.
+If nothing passes after that, it prints the shortest program that gives the answers and says which
+heads do something else:
 
-Two of the rules came from reading models it had missed. In one hop2 model, a head follows the
-pointer x_i when the token is 0, 2, 4 or 5, and its neighbour follows it for 0, 1, 3 and 4. Neither
-computes `(x (x i))`, but the layer does. So a layer's heads may share a selection, and a head's value
-may be read off the whole layer when the head is too narrow to carry it.
+```
+$ tga-algzoo decompile runs/census_rotate_n6_L2_s_s0/checkpoint.pt --name rotate
+; it gives every answer but doesn't explain the listing: with each head looking where the
+; program does, 90.3% of the answers stay (33.3% with even looks alone)
+; heads that do something else, and what is kept when each is swapped alone: L0 H0 72.9%, L0 H1 83.8%, L1 H0 97.9%, L1 H1 97.4%
+; L0 H0 leans, with weights token 1 ×0.72, token 2 ×0.71, token 3 ×0.51, token 4 ×0.62, token 5 ×0.68, place 1 ×0.18, place 2 ×0.24, place 3 ×0.16, place 4 ×0.18, place 5 ×0.22
+(define (rotate x) (each i (x (% (+ i (x 0)) n))))
+```
 
-**What it reads.** 33 of the 35 compiled listings come back as exact programs, often shorter than
-ours: `sort` is `(each i (count (v values) (<= (count j (<= (x j) v)) i)))`, 13 against 14, and
-`majority` is `(< 3 (sum j (x j)))`, 8 against 18. 47 of the 72 grown models do too, checked on up to
-8,000 inputs each; 22 do not, and 3 ran past two and a half minutes. The rules were tuned on those
-72, so we also tried 24 models of the same tasks at
-d 32, which it had not seen: 15 read exactly, 4 did not, and 5 ran past our limit of four minutes.
-Every reading is in [data/summary/decompiled.json](../data/summary/decompiled.json).
+**What it reads.** "Right" is a program that gives every answer on up to 8,000 inputs, and "explained"
+is one that also passes the swap test. v0.1, which searched from the heads only, had no such test, so
+its column counts the right ones.
+
+| | models | v0.1 right | right | explained |
+|---|---|---|---|---|
+| the d 8 models we tuned on | 72 | 47 | 68 | 31 |
+| the same tasks at d 32, held out | 24 | 15 | 24 | 12 |
+| compiled listings | 35 | 33 | 33 | 32 |
+| models trained at the compiler's size | 39 | 29 | 39 | 34 |
+
+Of v0.1's 47 right programs at d 8, 28 pass. Every reading is in
+[data/summary/decompiled.json](../data/summary/decompiled.json).
+
+The search reads modadd, position_of, prev_same, rotate and sort on nine values, which v0.1 never did.
+The search from the heads still finds dyck, induction and hop8, which the first one misses. At d 8 four
+models are left without a right program. One is an induction model. Three are hop8, which get 8% of
+their own task wrong, so no short program gives their answers. The d 32 hop8 model makes no such
+mistakes. It reads as `x` applied eight times, and keeps every answer.
 
 A program is only as general as the inputs it was read on. With as many positions as values, one d 32
-sort model read as `(each i (count j (<= (count k (<= (x k) j)) i)))`, where positions j stand in for
+sort model reads as `(each i (count j (<= (count k (<= (x k) j)) i)))`, where positions j stand in for
 values, which fails once there are more values than positions.
 
-**What explains means here.** The bar in [shrdlu.md](shrdlu.md#two-golfers) is that the catalog's
-patterns for the program could give the listing's units. The decompiler checks something weaker: how
-much of each OV and MLP unit's variance goes away once the token, the position and the program's
-reductions there are known. A unit counts as explained at 90%. Scoring a model with another task's
-program shows what this can tell apart:
+### The swap test
 
-| units explained, of 48 | token and position only | its own program | another task's |
-|---|---|---|---|
-| hop2 | 4 | 45 | reverse 4 |
-| reverse | 0 | 37 | hop2 0 |
-| hist | 2 | 46 | mode 48, sort 48 |
-| mode | 2 | 48 | hist 3, sort 48 |
-| sort, 4 values | 0 | 48 | hist 0, mode 48 |
-| count_prev | 3 | 47 | |
+It is in `tga_algzoo/swap.py`. Every head gets the read of the program its own attention is closest to,
+or one of two looks that every program has: evenly at every key, or at its own token. Then all heads are
+swapped at once. If that fails, each read may also lean, by one fixed weight per key token and one per
+key place, because a trained head that counts often favours some of them. The weights are printed.
 
-It tells pointers from fixed positions, and a count of one's own token from the full histogram. It
-can't tell mode from sort, because both programs know the full histogram. So it says what the units
-know, not which function of it they compute. Where an exact program leaves many units out
-(prefix_parity's third model, 39 of 48), the units carry something the program doesn't mention.
+**What it can tell apart.** We gave the 30 d 8 models whose own program passes the reads of 27 other
+tasks' programs. In 19 of them the heads select something, and there the wrong programs fail, except
+where one contains the right reads: hop4's program looks everywhere hop2's does. In the other 11 the
+heads only add evenly (count_prev, majority, mode, prefix_count, one dyck and one sort), and all 27
+wrong programs pass as well.
 
-**The swap test.** A stricter check, which the decompiler doesn't run yet: replace every head's
-attention with the attention its program implies, all at once, and count the answers that stay
-the same. It does tell mode from its neighbours. The listing compiled from `mode_by_token` keeps 29% of
-its answers with the program for `mode`. Of the 47 d 8 models that read exactly, 21 keep at least 99%.
-Most of the rest lean a little toward some tokens or places, which the programs don't mention.
-prefix_parity is the clearest case, at 65 to 84%.
+So the test is about where heads look, not what they do with it. We print a second number beside it
+to show which case we're in: the answers kept with only the two looks every program has. When that
+is 99% too, the report says that any program giving the answers would do as well. For those models
+"explained" means only that the heads add evenly and the program gives the answers.
 
-**Without the heads.** How much do the heads tell the search, and how much does it find by itself? We
-gave it only a model's answers, on 1,600 inputs, and took the heads' evidence away. For one d 8 model
-of each of 22 tasks:
+It does tell apart two programs with the same answers when one of them selects. The listing compiled
+from `mode_by_token` looks for a token that holds the mode. The program for `mode` gives all its
+answers, and 36% of them survive the swap.
 
-| candidates ranked by | tasks read exactly |
+### What isn't explained
+
+37 of the d 8 models have a right program that fails the test. In 26 of them the program's own reads
+hardly help: the same share is kept without them, so the heads lean in a way the program doesn't
+mention. We asked what the lean depends on, by letting each weight also depend on the query's place, its
+token, or both:
+
+| passes when the weights also depend on the query's | |
 |---|---|
-| how much they say about the answers | 19 |
-| their size alone | 15 |
+| place | position_of (2 of 2), sort (3 of 8) |
+| token | prev_same (2 of 3), majority, mode, one hist |
+| place and token | since_zero (3 of 3), count_distinct (2 of 3) |
+| nothing here | kth_one, prefix_parity, rotate, sort on nine values, and six others |
 
-Most are the short programs we know: `(each i (x (x (x (x i)))))` for hop4, `(% (sum j (x j)) 17)` for
-modadd. Four of the 19 are tasks where the search with heads reads no model at all: modadd, position_of,
-prev_same and sort on nine values. It misses dyck and induction, which the heads do lead it to, and
-rotate, which neither reads.
+(modadd passes too, but with two tokens such weights can depend on the whole input, so that says
+nothing.) One prefix_count passes with a weight for each pair of key token and
+place. So about half of them attend by something fixed about the query and the key, and nothing worked
+out from the other tokens. That is a selection, such as "smaller values, for earlier places", and
+the program should say it. We don't let the test fit those weights, because a table over pairs of
+tokens and places could hide any selection at all.
 
-So a short program that gives a model's answers is mostly a solution to the task, and says little about
-the model. The swap test is what ties it to the heads. We ran it with these programs on the d 8
-models the search with heads can't read, beside the same model with every head's attention made even:
-
-| | the program's attention | even attention |
-|---|---|---|
-| hop4, three models | 1.00, 1.00, .99 | .35 to .37 |
-| position_of, three | .95, .88, .97 | .33 to .35 |
-| prev_same, three | .45, .45, .43 | .32 to .35 |
-| sort on nine values, modadd, count_distinct, kth_one | no better than even | |
-
-The three hop4 models were unread, and the plain program explains them. So searching from the answers
-and letting the swap test decide looks like a better order than starting from the heads.
+**rotate**'s program is right for all four models, and 72 to 90% of the answers survive at d 8, 98% at
+d 32. In the example above, swapping either layer 0 head alone loses more answers than swapping both
+layers at once, so layer 0's two heads do something together that the program doesn't say.
 
 **prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
 place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own
@@ -231,18 +241,23 @@ through token 6  .00    .00    .84    .84    .81    .81
 ```
 
 Both are `(% (sum (j (<= j i)) (x j)) 2)`, so the program is right about what is computed and silent
-about the split.
+about the split, and the swap test shows it: 61 to 84% of the answers survive.
 
-When no program gives every answer, or units are left over, `decompile` prints the closest program
-with how often it agrees and which units it leaves out.
+**modadd** adds two numbers by a Fourier code, which the program `(% (sum j (x j)) 17)` doesn't mention.
 
-**What it can't read yet.** modadd's Fourier code isn't in its vocabulary. In prev_same, no head
-puts more than 0.4 of its attention on the key the short program names, and in rotate the best head
-puts 0.55 to 0.68 there, so both compute the answer at least partly some other way, which we haven't
-read. Nor have we read position_of, though its best heads do look at matching keys (0.67 to 0.98).
-sort on nine values, hop8 (which reaches only 0.92 accuracy) and some hop4, count_distinct,
-induction and kth_one models are unread too. Of the compiled listings it misses dyck, though it reads
-the grown ones, and window_argmax, whose condition is longer than it tries.
+**Compiled listings.** It misses dyck, though it reads the grown ones, and window_argmax, whose
+condition is longer than it tries.
+
+### How far the answers go
+
+How much does the search find by itself? We gave it only a model's answers, on 1,600 inputs, for one d 8
+model of each of 22 tasks. It read 19 exactly, and 15 when the candidates were ranked by their size
+alone. Most are the short programs we know, such as `(% (sum j (x j)) 17)` for modadd. It read rotate too,
+once we ranked a condition that picks one place by what it costs in the program, `(x e)`, and not by the
+longer comparison it stands for.
+
+So a short program that gives a model's answers is mostly a solution to the task, and says little about
+the model. The swap test is what ties it to the heads.
 
 ## Is the simplifier worth building?
 
@@ -250,7 +265,7 @@ Not now. The plan was for a simplifier to prune, round and merge a trained listi
 decompiler read it. Three results count against it:
 
 - **The decompiler reads most of these trained models without it**, as above.
-- **Pruning rarely helps with the rest.** We took the 25 it didn't read, ablated every unit they could
+- **Pruning rarely helps with the rest.** We took the 25 v0.1 didn't read, ablated every unit they could
   lose while keeping 99.9% of their answers, and decompiled what was left. One then read exactly, a
   kth_one model, as a program of size 56 where the other two read as 13. Of the 22 that finished both
   ways, 4 agreed better after pruning, 11 the same and 7 worse. What did recover models, at least
@@ -283,23 +298,22 @@ At the compiler's size, count_prev, dyck, hist, hop2, kth_one, majority, mode, p
 sort on four values are right on every input from all three starts, reverse from two and prev_same
 from one. rotate, hop4 and hop8 fail there, at 53 to 68%.
 
-**They read more easily.** Of the 39 models at the compiler's size that reach 99.9%, 36 read as
-programs that agree with them on at least 99.9% of inputs, 29 of those on every input we tried. 33 of
-the 36 also keep at least 99% of their answers under the swap test, against 21 of 47 at d 8. The
-exceptions are kth_one's three, at 52 to 74%.
+**They read more easily.** Of the 39 models at the compiler's size that reach 99.9%, 34 are explained,
+against 31 of 72 at d 8. The exceptions are kth_one's three, at 60 to 76% under the swap, the
+prev_same below at 62%, and one hop2 model at 46%.
 
 One reading found a model's mistake. Both 11-unit count_distinct models read as
 
 ```scheme
-(max 2 (count (v values) (< 0 (count j (= (x j) v)))))
+(max 2 (count (v values) (any j (= (x j) v))))
 ```
 
 and they are wrong on 6 of the 46,656 inputs: the six where every token is the same, which they call 2.
 
 **Some use the compiler's pattern, and some don't.** hop2 has the compiler's 2 + 1 units in all three
 models, but only one follows the pointer everywhere (0.95 of its attention on place x_i for every x_i).
-Another puts about half there for four of the six values and is still right on every input. The
-decompiler reads the first and misses the other two.
+Another puts about half there for four of the six values and is still right on every input. With the
+program's attention swapped in, two of the three keep every answer and one keeps 46%.
 
 prev_same's one exact model has the compiler's 7 + 1 units and does something else with them. Its
 head doesn't pick the latest match. It averages over the matches, leaning toward the later ones,

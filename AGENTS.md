@@ -81,13 +81,14 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   shrdlu, a Linotype keyboard's first two columns; listings are `.etaoin` files,
   programs `.shrdlu`.
 - `shrdlu.py`: shrdlu, a small Scheme a person reads (`docs/shrdlu.md`): the
-  reader, the interpreter and a program's size. `programs/` has 31 programs,
+  reader, the interpreter and a program's size. `programs/` has 32 programs,
   each giving its task's answers.
 - `compile.py` and `decompile.py` (`docs/compiler.md`): the compiler looks for
   the listing with the fewest units, using linear programs for a head's gains and
   for the readout, on discrete inputs only. The decompiler looks for the shortest
-  program that explains a listing, matching each head's attention and values to
-  short reductions, and reads many trained models directly. The simplifier planned
+  program that explains a listing: first from its answers alone, then by matching each
+  head's attention and values to short reductions. `swap.py` is its bar, the swap test: with the
+  attention the program implies in every head, the listing keeps its answers. The simplifier planned
   between them is not built; pruning did not make models easier to read. `docs/to-do.md` lists
   what is decided but not built, and `docs/to-check.md` the open questions.
   `docs/linked-lists.md` reads the linked lists that pointer models keep in their states.
@@ -113,7 +114,7 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 `runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's
 reference numbers (`arc_zoo_reference.json`), the twin plan and best-seed
 selection, every twin seed's circuit (`zoo_circuits/`), the census's reads (`census/`), and
-the programs the decompiler reads from the census's models (`decompiled.json`).
+the programs the decompiler reads from the census's models and from compiled listings (`decompiled.json`).
 The grid trains in well under an hour on an M-series Mac with MPS and CPU workers together, and traces every circuit in about a minute; census
 batch 1 trains in under two hours and batch 2 in under one; a batch reads in
 under an hour, or in about twenty minutes with `--redo`, which keeps the
@@ -125,8 +126,8 @@ Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the TGA, hybrid, GDN and RNN paths, the optimizer, the unit forward
 and circuit search, the residual reads, etaoin's round trips and interpreter, the
-census's tasks and reader, the catalog's listings, shrdlu's programs, the compiler
-and decompiler, and
+census's tasks and reader, the catalog's listings, shrdlu's programs, the compiler,
+the decompiler and the swap test, and
 train/eval/inspect smoke runs (one answering at every token), in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

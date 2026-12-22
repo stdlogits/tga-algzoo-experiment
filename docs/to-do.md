@@ -4,39 +4,21 @@ By a9lim. What we've decided to build next. Questions we haven't settled yet are
 [to-check.md](to-check.md). An item leaves this list when it lands, and what it does is then written
 up in [compiler.md](compiler.md), [catalog.md](catalog.md) or [shrdlu.md](shrdlu.md).
 
-The compiler and decompiler as they stand are v0.1. With everything on this list they become v0.2.
-
-## Language
-
-- **`repeat` over several streams at once.** Each stream is `(name start step)`, all of them update
-  together, and the last expression is the result. The one-stream form stays. List length by doubling
-  is then size 27, where today it takes two numbers packed into one, at size 59:
-
-  ```scheme
-  (define (length x)
-    (repeat 3 ((p x                      (each i (p (p i))))
-               (d (each i (!= (x i) i))  (each i (+ (d i) (d (p i))))))
-      d))
-  ```
+v0.1 was the first compiler and decompiler. With everything on this list they become v0.2. Its core has
+landed: `repeat` over several streams ([shrdlu.md](shrdlu.md#forms)), and a decompiler that searches from
+the answers first and has to pass the swap test ([compiler.md](compiler.md#the-decompiler)).
 
 ## Decompiler
 
-- **Answers first.** Search for short programs that give the listing's answers, and let the swap test
-  decide whether one explains it. Turn to the heads only when none does. The search finds 19 of 22 tasks
-  this way, and still needs the heads for dyck and induction
-  ([compiler.md](compiler.md#the-decompiler)).
-- **Explaining means passing the swap test.** Replace the listing's attention with the attention the
-  program implies, for every head at once, and count the answers that stay the same. A program
-  explains a listing when its answers survive the swap. Fixed weights per key token and per place are
-  allowed, and printed as a note, because a trained head that counts often leans a little toward some
-  of them. This replaces the share of units explained as the bar. That share can't tell `mode` from
-  `mode-by-token`, and the swap can: with the program for `mode` swapped in, the listing compiled from
-  `mode-by-token` keeps 29% of its answers.
-- **Weighted averages.** Heads whose score is a weight per token or per place, read as `average-by`.
+- **Weighted averages.** Heads whose score is a weight per token or per place, read as `average-by`. This
+  is most of what's left: about half the d 8 models with a right program but no explanation attend by
+  something fixed about the query and the key ([compiler.md](compiler.md#what-isnt-explained)). The
+  program should say what, as a short expression and not as a table of weights.
 - **A set of matches.** A head can average over every key that matches, and leave `first` or `last` to
   be worked out from that set. This is how grown prev_same and position_of models do it.
 - **Heads that share a selection by anything**, not only by the query's token. rotate's two heads split
-  the pairs of (x_0, place) between them.
+  the pairs of (x_0, place) between them. Its program is right for all four models, and 72 to 98% of the
+  answers survive the swap.
 - **Fourier codes**, for modadd. The program stays `(% (+ a b) 17)`; the decompiler has to recognize the
   pattern.
 - **A tolerance for ties**, on continuous inputs. A disagreement is forgiven when the program and the

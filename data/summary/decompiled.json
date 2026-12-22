@@ -1,1094 +1,180 @@
 {
  "d8": [
-  {
-   "model": "count_distinct_n6_L2_s_s0",
-   "read": "closest",
-   "agree": 0.393,
-   "inputs_all_right": 0.4854,
-   "size": 13,
-   "units_explained": [
-    0,
-    48
-   ],
-   "program": "(+ 3 (any j (= (x j) 4)))"
-  },
-  {
-   "model": "count_distinct_n6_L2_s_s1",
-   "read": "closest",
-   "agree": 0.4455,
-   "inputs_all_right": 0.487,
-   "size": 114,
-   "units_explained": [
-    2,
-    48
-   ],
-   "program": "(if (- (any j (= (x j) 4)) (any j (= (x j) (- n 1 (any k (< (x k) 3)))))) (+ 1 (any j (= (x j) 3))) (if (< (any j (< (x j) 3)) (any j (= (x j) 4))) (+ 2 (any j (= (x j) 3))) (if (< (count (v values) (< v (any j (= (any k (<= (x k) (- j (x j)))) v)))) (any j (= (x j) 5))) 3 (+ 3 (any j (= (x j) 2))))))"
-  },
-  {
-   "model": "count_distinct_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    23,
-    48
-   ],
-   "program": "(count (v values) (any j (= (x j) v)))"
-  },
-  {
-   "model": "count_prev_n6_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    47,
-    48
-   ],
-   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
-  },
-  {
-   "model": "count_prev_n6_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    40,
-    48
-   ],
-   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
-  },
-  {
-   "model": "count_prev_n6_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
-  },
-  {
-   "model": "dyck_n8_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 51,
-   "units_explained": [
-    47,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0)))) (+ 1 (= 0 (sum (j (<= j i)) (- 1 (* 2 (x j)))))) 0))"
-  },
-  {
-   "model": "dyck_n8_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 51,
-   "units_explained": [
-    47,
-    48
-   ],
-   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
-  },
-  {
-   "model": "dyck_n8_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 51,
-   "units_explained": [
-    45,
-    48
-   ],
-   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
-  },
-  {
-   "model": "flip_flop_n8_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 17,
-   "units_explained": [
-    32,
-    48
-   ],
-   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
-  },
-  {
-   "model": "flip_flop_n8_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 17,
-   "units_explained": [
-    41,
-    48
-   ],
-   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
-  },
-  {
-   "model": "flip_flop_n8_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 17,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"
-  },
-  {
-   "model": "hist_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    46,
-    48
-   ],
-   "program": "(each i (count j (= (x j) (x i))))"
-  },
-  {
-   "model": "hist_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count j (= (x j) (x i))))"
-  },
-  {
-   "model": "hist_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    45,
-    48
-   ],
-   "program": "(each i (count j (= (x j) (x i))))"
-  },
-  {
-   "model": "hop2_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 5,
-   "units_explained": [
-    45,
-    48
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "hop2_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 5,
-   "units_explained": [
-    42,
-    48
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "hop2_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 5,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "hop4_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 7,
-   "units_explained": [
-    46,
-    48
-   ],
-   "program": "(each i (x (x (x (x i)))))"
-  },
-  {
-   "model": "hop4_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 7,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (x (x (x (x i)))))"
-  },
-  {
-   "model": "hop4_n6_L2_s_s2",
-   "read": "closest",
-   "agree": 0.798,
-   "inputs_all_right": 0.4539,
-   "size": 24,
-   "units_explained": [
-    29,
-    48
-   ],
-   "program": "(each i (max (x (x i)) (last (j (< j (- 1 (* 2 (x (x i)))))) (x (x j)) none)))"
-  },
-  {
-   "model": "hop4_n6_L3_s_s0",
-   "read": "closest",
-   "agree": 0.4966,
-   "inputs_all_right": 0.1064,
-   "size": 4,
-   "units_explained": [
-    22,
-    72
-   ],
-   "program": "(each i (x i))"
-  },
-  {
-   "model": "hop4_n6_L3_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 7,
-   "units_explained": [
-    66,
-    72
-   ],
-   "program": "(each i (x (x (x (x i)))))"
-  },
-  {
-   "model": "hop4_n6_L3_s_s2",
-   "read": "closest",
-   "agree": 0.9163,
-   "inputs_all_right": 0.5845,
-   "size": 61,
-   "units_explained": [
-    50,
-    72
-   ],
-   "program": "(each i (if (<= (x (x i)) i) (last (j (& (<= j i) (= j (x (x i))))) (x (x j)) n) (if (= (x i) (x (x i))) (x i) (if (<= (x i) i) (last (j (= j (last (k (& (<= k i) (= k (x i)))) (x k) none))) (x (x j)) none) (x (x i))))))"
-  },
-  {
-   "model": "hop8_n8_L3_s_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "hop8_n8_L3_s_s1",
-   "read": "closest",
-   "agree": 0.8141,
-   "inputs_all_right": 0.3263,
-   "size": 5,
-   "units_explained": [
-    43,
-    72
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "hop8_n8_L3_s_s2",
-   "read": "closest",
-   "agree": 0.8176,
-   "inputs_all_right": 0.3256,
-   "size": 5,
-   "units_explained": [
-    38,
-    72
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "induction_n6_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 26,
-   "units_explained": [
-    46,
-    48
-   ],
-   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
-  },
-  {
-   "model": "induction_n6_L2_c_s_s1",
-   "read": "closest",
-   "agree": 0.9382,
-   "inputs_all_right": 0.6631,
-   "size": 70,
-   "units_explained": [
-    32,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= (x i) (last (j (& (<= j i) (< j i))) (x j) none)) (x i) (if (= (x i) (last (j (& (< j i) (> (x j) 0))) (x j) none)) 0 (last (j (& (< j i) (> (x j) 0))) (x j) none)))))"
-  },
-  {
-   "model": "induction_n6_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 26,
-   "units_explained": [
-    47,
-    48
-   ],
-   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
-  },
-  {
-   "model": "kth_one_n8_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    19,
-    48
-   ],
-   "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"
-  },
-  {
-   "model": "kth_one_n8_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    25,
-    48
-   ],
-   "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"
-  },
-  {
-   "model": "kth_one_n8_L2_s_s2",
-   "read": "closest",
-   "agree": 0.8506,
-   "inputs_all_right": 0.2266,
-   "size": 79,
-   "units_explained": [
-    15,
-    48
-   ],
-   "program": "(each i (if (- n (last (j (> (count k (& (<= k j) (= (x k) 0))) (- n 1 i))) j n)) none (if (< i (sum (j (<= j i)) (x j))) i (if (- n (last (j (>= (count k (& (< k j) (= (x k) 0))) (- n 1 i))) j n)) (- n 1) (+ i (count j (& (<= j i) (= (x j) 0))))))))"
-  },
-  {
-   "model": "majority_n7_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    27,
-    48
-   ],
-   "program": "(< 3 (sum j (x j)))"
-  },
-  {
-   "model": "majority_n7_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    47,
-    48
-   ],
-   "program": "(< 3 (sum j (x j)))"
-  },
-  {
-   "model": "majority_n7_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    25,
-    48
-   ],
-   "program": "(< 3 (sum j (x j)))"
-  },
-  {
-   "model": "modadd_n2_L2_s_s0",
-   "read": "closest",
-   "agree": 0.0623,
-   "inputs_all_right": 0.0623,
-   "size": 11,
-   "units_explained": [
-    0,
-    48
-   ],
-   "program": "(% (first (j (> (x j) 0)) j none) n)"
-  },
-  {
-   "model": "modadd_n2_L2_s_s1",
-   "read": "closest",
-   "agree": 0.0623,
-   "inputs_all_right": 0.0623,
-   "size": 24,
-   "units_explained": [
-    0,
-    48
-   ],
-   "program": "(- 1 (last (j (= (x j) 8)) (any k (= (x k) (+ j (x j)))) 0))"
-  },
-  {
-   "model": "modadd_n2_L2_s_s2",
-   "read": "closest",
-   "agree": 0.0692,
-   "inputs_all_right": 0.0692,
-   "size": 125,
-   "units_explained": [
-    0,
-    48
-   ],
-   "program": "(if (- (count (v values) (= (count j (< (count k (& (< k j) (= (x k) 10))) v)) (last (j (= (x j) 11)) j none))) (sum j (count k (& (< k j) (= (x k) 11))))) (- (count (v values) (< (count j (= (count k (& (< k j) (= (x k) 10))) v)) v)) (last (j (= (x j) 11)) (x j) none)) (% (last (j (= (x j) 11)) j none) (count (v values) (<= (count j (<= (count k (& (< k j) (= (x k) 10))) v)) v))))"
-  },
-  {
-   "model": "mode_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 20,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
-  },
-  {
-   "model": "mode_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 20,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
-  },
-  {
-   "model": "mode_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 20,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
-  },
-  {
-   "model": "position_of_n6_L2_s_s0",
-   "read": "closest",
-   "agree": 0.4666,
-   "inputs_all_right": 0.0001,
-   "size": 75,
-   "units_explained": [
-    16,
-    48
-   ],
-   "program": "(each i (if (- (any j (<= (x j) i)) (any j (>= (x j) (- i 1)))) none (if (- 1 (any j (< (x j) (+ i (x i))))) i (if (= 1 (count j (< (any k (>= (x k) (- j 1))) (- n 1 i)))) none (count j (> j (- (count k (< (x k) (- 1 (* 2 i)))) i)))))))"
-  },
-  {
-   "model": "position_of_n6_L2_s_s1",
-   "read": "closest",
-   "agree": 0.6886,
-   "inputs_all_right": 0.0271,
-   "size": 40,
-   "units_explained": [
-    4,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (= (x j) i))) none (if (- (any j (& (<= j i) (= (x j) i))) (any j (& (< j i) (= (x j) i)))) i (= i 0))))"
-  },
-  {
-   "model": "position_of_n6_L2_s_s2",
-   "read": "closest",
-   "agree": 0.7104,
-   "inputs_all_right": 0.0361,
-   "size": 116,
-   "units_explained": [
-    4,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (= (x j) i))) none (if (- (any j (& (<= j i) (= (x j) i))) (any j (& (< j i) (= (x j) i)))) i (if (< 1 (count j (& (<= j i) (= (any k (& (< k j) (< (x k) 5))) (% (+ i (any k (& (< k i) (< (x k) 5)))) n))))) 0 (min 2 (count j (= (any k (& (< k j) (< (x k) 5))) (% (+ i (any k (& (< k i) (< (x k) 5)))) n))))))))"
-  },
-  {
-   "model": "prefix_count_n8_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (sum (j (<= j i)) (x j)))"
-  },
-  {
-   "model": "prefix_count_n8_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (sum (j (<= j i)) (x j)))"
-  },
-  {
-   "model": "prefix_count_n8_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (sum (j (<= j i)) (x j)))"
-  },
-  {
-   "model": "prefix_parity_n8_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    37,
-    48
-   ],
-   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
-  },
-  {
-   "model": "prefix_parity_n8_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
-  },
-  {
-   "model": "prefix_parity_n8_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    9,
-    48
-   ],
-   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
-  },
-  {
-   "model": "prev_same_n8_L2_c_s_s0",
-   "read": "closest",
-   "agree": 0.6698,
-   "inputs_all_right": 0.0332,
-   "size": 22,
-   "units_explained": [
-    5,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (- i 1)))"
-  },
-  {
-   "model": "prev_same_n8_L2_c_s_s1",
-   "read": "closest",
-   "agree": 0.6698,
-   "inputs_all_right": 0.0332,
-   "size": 22,
-   "units_explained": [
-    12,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (- i 1)))"
-  },
-  {
-   "model": "prev_same_n8_L2_c_s_s2",
-   "read": "closest",
-   "agree": 0.7088,
-   "inputs_all_right": 0.0647,
-   "size": 67,
-   "units_explained": [
-    5,
-    48
-   ],
-   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= i 1) 0 (if (any j (& (< j i) (> j (last (k (& (<= k i) (> (x k) 0))) k none)))) (- i 1) (- (last (j (& (<= j i) (> (x j) 0))) j none) 1)))))"
-  },
-  {
-   "model": "reverse_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    37,
-    48
-   ],
-   "program": "(each i (x (- n 1 i)))"
-  },
-  {
-   "model": "reverse_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    44,
-    48
-   ],
-   "program": "(each i (x (- n 1 i)))"
-  },
-  {
-   "model": "reverse_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    40,
-    48
-   ],
-   "program": "(each i (x (- n 1 i)))"
-  },
-  {
-   "model": "rotate_n6_L2_s_s0",
-   "read": "closest",
-   "agree": 0.4317,
-   "inputs_all_right": 0.1672,
-   "size": 8,
-   "units_explained": [
-    30,
-    48
-   ],
-   "program": "(each i (max (x i) (x 0)))"
-  },
-  {
-   "model": "rotate_n6_L2_s_s1",
-   "read": "closest",
-   "agree": 0.4684,
-   "inputs_all_right": 0.1668,
-   "size": 46,
-   "units_explained": [
-    28,
-    48
-   ],
-   "program": "(each i (if (= 0 (first (j (< j i)) (x j) none)) (x i) (if (= 0 (first (j (<= j (- (x i) i))) (x j) none)) i (maximum j (first (k (<= k (- (x j) j))) (x k) 0)))))"
-  },
-  {
-   "model": "rotate_n6_L2_s_s2",
-   "read": "closest",
-   "agree": 0.4684,
-   "inputs_all_right": 0.1668,
-   "size": 37,
-   "units_explained": [
-    28,
-    48
-   ],
-   "program": "(each i (if (= 0 (x 0)) (x i) (if (% none (first (j (< (x j) 5)) (first (k (< k j)) (x k) none) n)) (x i) (x 0))))"
-  },
-  {
-   "model": "since_zero_n8_L2_c_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 19,
-   "units_explained": [
-    43,
-    48
-   ],
-   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
-  },
-  {
-   "model": "since_zero_n8_L2_c_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 19,
-   "units_explained": [
-    42,
-    48
-   ],
-   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
-  },
-  {
-   "model": "since_zero_n8_L2_c_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 19,
-   "units_explained": [
-    45,
-    48
-   ],
-   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
-  },
-  {
-   "model": "sort_n6_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_v4_L2_s_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_v4_L2_s_s1",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    46,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_v4_L2_s_s2",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    48,
-    48
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_v9_L2_s_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "sort_n6_v9_L2_s_s1",
-   "read": "timed out"
-  },
-  {
-   "model": "sort_n6_v9_L2_s_s2",
-   "read": "closest",
-   "agree": 0.8337,
-   "inputs_all_right": 0.3008,
-   "size": 27,
-   "units_explained": [
-    9,
-    48
-   ],
-   "program": "(each i (if (any j (> (count k (<= (x k) j)) i)) (count j (<= (count k (<= (x k) j)) i)) (max n (x i))))"
-  }
+  {"model": "count_distinct_n6_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.1467, "bare": 0.1467, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.044, "token 2": 0.122, "token 3": 0.187, "token 4": 0.169, "token 5": 0.032}, "L0 H1": {"token 0": 0.338, "token 1": 0.197, "token 3": 0.109, "token 4": 0.12, "token 5": 0.269, "place 0": 0.219, "place 1": 0.218, "place 2": 0.2, "place 3": 0.227, "place 4": 0.241}, "L1 H0": {"token 1": 0.089, "token 2": 0.065, "token 3": 0.001, "token 4": 0.001, "token 5": 0.009, "place 5": 0.019}, "L1 H1": {"token 0": 0.208, "token 1": 0.289, "token 2": 0.278, "token 4": 0.006, "token 5": 0.276, "place 5": 0.792}}, "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_distinct_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.25, "bare": 0.25, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.305, "token 1": 0.225, "token 2": 0.414, "token 3": 0.285, "token 5": 0.215, "place 0": 0.4}, "L0 H1": {"token 2": 0.681, "token 3": 0.334, "token 4": 0.554, "token 5": 0.373, "place 0": 0.378}, "L1 H0": {"token 0": 0.729, "token 5": 0.686, "place 1": 0.777, "place 2": 0.774, "place 3": 0.768, "place 4": 0.774, "place 5": 0.579}, "L1 H1": {"token 0": 0.035, "token 1": 0.032, "token 2": 0.026, "token 3": 0.026, "token 4": 0.024, "place 0": 0.326, "place 1": 0.494, "place 2": 0.469, "place 3": 0.512, "place 4": 0.485}}, "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_distinct_n6_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.3987, "bare": 0.3987, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 1": 0.208, "token 2": 0.539, "token 3": 0.072, "token 4": 0.14, "token 5": 0.14}, "L0 H1": {"token 0": 0.063, "token 1": 0.06, "token 2": 0.079, "token 3": 0.066, "token 5": 0.68}, "L1 H0": {"token 0": 0.227, "token 2": 0.007, "token 3": 0.011, "token 4": 0.19, "token 5": 0.01, "place 5": 0.024}, "L1 H1": {"token 0": 0.005, "token 1": 0.004, "token 2": 0.006, "token 4": 0.004, "token 5": 0.033, "place 3": 0.768}}, "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_prev_n6_L2_c_s_s0", "read": "explains", "agree": 1.0, "kept": 0.9976, "bare": 0.9967, "size": 13, "found from": "answers", "reads": {"L0 H0": "(count j (& (< j i) (= (x j) (x i)))), else own token", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "count_prev_n6_L2_c_s_s1", "read": "explains", "agree": 1.0, "kept": 0.9999, "bare": 0.9999, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "count_prev_n6_L2_c_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "dyck_n8_L2_c_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.9922, "size": 51, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even", "L1 H1": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even"}, "program": "(each i (if (- 1 (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0)))) (+ 1 (= 0 (sum (j (<= j i)) (- 1 (* 2 (x j)))))) 0))"},
+  {"model": "dyck_n8_L2_c_s_s1", "read": "explains", "agree": 1.0, "kept": 0.9912, "bare": 0.8491, "size": 51, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even", "L1 H1": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even"}, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (< 0 (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "dyck_n8_L2_c_s_s2", "read": "explains", "agree": 1.0, "kept": 0.9951, "bare": 0.9873, "size": 51, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even", "L1 H1": "even"}, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "flip_flop_n8_L2_c_s_s0", "read": "explains", "agree": 1.0, "kept": 0.9974, "bare": 0.9694, "size": 17, "found from": "answers", "reads": {"L0 H0": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 0": 0.042, "token 2": 0.065, "token 3": 0.062, "token 4": 0.072, "token 5": 0.077, "token 6": 0.068, "token 7": 0.064, "place 0": 0.715, "place 1": 0.669, "place 6": 0.658, "place 7": 0.649}, "L1 H0": {"token 1": 0.438, "token 2": 0.302, "token 3": 0.292, "token 4": 0.3, "token 5": 0.287, "token 6": 0.29, "token 7": 0.297, "place 0": 0.692, "place 1": 0.654, "place 2": 0.717, "place 3": 0.731}}, "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "flip_flop_n8_L2_c_s_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.9746, "size": 17, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even", "L1 H1": "even"}, "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "flip_flop_n8_L2_c_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.9631, "size": 17, "found from": "answers", "reads": {"L0 H0": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even", "L0 H1": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even", "L1 H0": "even", "L1 H1": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even"}, "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "hist_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 0.99, "bare": 0.99, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hist_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.9213, "bare": 0.9213, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hist_n6_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.8989, "bare": 0.8989, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hop2_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.288, "size": 5, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (x i)))"},
+  {"model": "hop2_n6_L2_s_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3491, "size": 5, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (x i)))"},
+  {"model": "hop2_n6_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3972, "size": 5, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(x (x i))", "L1 H1": "(x (x i))"}, "program": "(each i (x (x i)))"},
+  {"model": "hop4_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.24, "size": 7, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L2_s_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3044, "size": 7, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3462, "size": 7, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "(x (x (x i)))", "L1 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L3_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.4077, "size": 7, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "(x (x i))", "L2 H0": "(x (x (x i)))", "L2 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L3_s_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3049, "size": 7, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "even", "L2 H0": "even", "L2 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L3_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.9873, "bare": 0.3906, "size": 7, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(x (x i))", "L1 H1": "(x (x i))", "L2 H0": "(x (x (x i)))", "L2 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop8_n8_L3_s_s0", "read": "closest", "agree": 0.7993, "kept": 0.7156, "bare": 0.2516, "size": 21, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "even", "L1 H0": "even", "L1 H1": "(x (x i))", "L2 H0": "even", "L2 H1": "(x (x (x i)))"}, "leaning": {"L0 H1": {"token 0": 0.771, "token 1": 0.659, "token 5": 0.68, "token 7": 0.703, "place 0": 0.545, "place 2": 0.459, "place 6": 0.537, "place 7": 0.617}, "L1 H0": {"token 4": 0.768, "token 7": 0.712, "place 0": 0.163, "place 1": 0.431, "place 2": 0.444, "place 3": 0.1, "place 4": 0.422, "place 6": 0.726, "place 7": 0.336}, "L2 H0": {"token 2": 0.781, "token 5": 0.75, "token 7": 0.798, "place 1": 0.332, "place 2": 0.633, "place 5": 0.382, "place 6": 0.355, "place 7": 0.368}}, "program": "(each i (if (= (x (x i)) (x (x (x (x i))))) (x (x i)) (x (x (x (x (x i)))))))"},
+  {"model": "hop8_n8_L3_s_s1", "read": "closest", "agree": 0.9758, "kept": 0.9176, "bare": 0.2536, "size": 34, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "(x (x i))", "L1 H1": "(x (x i))", "L2 H0": "(x (x (x i)))", "L2 H1": "even"}, "program": "(each i (if (= (x (x i)) (x (x (x (x i))))) (x (x i)) (if (= (x (x i)) (x (x (x (x (x i)))))) (x (x i)) (x (x (x (x i)))))))"},
+  {"model": "hop8_n8_L3_s_s2", "read": "closest", "agree": 0.8009, "kept": 0.9253, "bare": 0.2843, "size": 21, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "(x (x i))", "L2 H0": "(x (x (x i)))", "L2 H1": "even"}, "program": "(each i (if (= (x (x i)) (x (x (x (x i))))) (x (x i)) (x (x (x (x (x i)))))))"},
+  {"model": "induction_n6_L2_c_s_s0", "read": "explains", "agree": 1.0, "kept": 0.9983, "bare": 0.5881, "size": 26, "found from": "heads", "reads": {"L0 H0": "(last (k (& (<= k j) (< k j))) (x k) none), else even", "L0 H1": "even", "L1 H0": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even", "L1 H1": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even"}, "leaning": {"L1 H0": {"token 0": 0.492, "token 2": 0.722, "place 1": 0.435, "place 2": 0.301, "place 3": 0.215, "place 4": 0.166, "place 5": 0.141}, "L1 H1": {"token 1": 0.733, "token 2": 0.766, "place 1": 0.454, "place 2": 0.317, "place 3": 0.226, "place 4": 0.165, "place 5": 0.17}}, "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"},
+  {"model": "induction_n6_L2_c_s_s1", "read": "closest", "agree": 0.9209, "kept": 0.6537, "bare": 0.6267, "size": 48, "found from": "heads", "reads": {"L0 H0": "(last (j (& (<= j i) (< j i))) (x j) none), else even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 0": 0.66, "token 1": 0.633, "token 2": 0.431, "place 0": 0.108, "place 1": 0.109, "place 2": 0.108, "place 3": 0.778, "place 4": 0.031}, "L1 H0": {"token 0": 0.696, "token 2": 0.666, "token 3": 0.747, "place 1": 0.683, "place 2": 0.746, "place 5": 0.783}, "L1 H1": {"token 0": 0.626, "token 1": 0.492, "place 1": 0.656, "place 2": 0.779}}, "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= (x i) (last (j (& (<= j i) (< j i))) (x j) none)) (x i) (last (j (& (<= j i) (< j i))) (x j) none))))"},
+  {"model": "induction_n6_L2_c_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.6077, "size": 26, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "(last (k (& (<= k j) (< k j))) (x k) none), else even", "L1 H0": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even", "L1 H1": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even"}, "leaning": {"L0 H0": {"token 2": 0.599, "place 0": 0.702, "place 1": 0.784, "place 4": 0.783}, "L1 H0": {"token 1": 0.578, "token 2": 0.476, "token 3": 0.546, "place 1": 0.771, "place 2": 0.555, "place 3": 0.485, "place 4": 0.486, "place 5": 0.397}, "L1 H1": {"token 0": 0.579, "token 2": 0.536, "token 3": 0.548, "place 1": 0.19, "place 2": 0.149, "place 3": 0.12, "place 4": 0.096, "place 5": 0.09}}, "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"},
+  {"model": "kth_one_n8_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.7163, "bare": 0.7163, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"place 1": 0.799, "place 2": 0.72, "place 3": 0.643, "place 4": 0.654, "place 5": 0.694, "place 6": 0.667}, "L1 H0": {"place 0": 0.468, "place 1": 0.54, "place 2": 0.519, "place 4": 0.681, "place 5": 0.715, "place 7": 0.646}, "L1 H1": {"place 0": 0.507, "place 1": 0.586, "place 3": 0.669, "place 4": 0.607, "place 5": 0.403, "place 6": 0.351}}, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "kth_one_n8_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.6431, "bare": 0.6431, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"place 0": 0.729, "place 1": 0.742, "place 2": 0.463, "place 7": 0.733}, "L1 H0": {"token 0": 0.436, "place 0": 0.407, "place 1": 0.544, "place 2": 0.692}, "L1 H1": {"token 0": 0.599, "place 0": 0.444, "place 1": 0.586, "place 2": 0.598, "place 3": 0.607, "place 4": 0.391, "place 5": 0.451, "place 7": 0.279}}, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "kth_one_n8_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.7109, "bare": 0.646, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(count j (<= (sum (k (<= k j)) (x k)) i)), else own token", "L1 H1": "(count j (<= (sum (k (<= k j)) (x k)) i)), else own token"}, "leaning": {"L0 H0": {"token 1": 0.514, "place 0": 0.729, "place 2": 0.698, "place 7": 0.708}, "L0 H1": {"place 7": 0.201}, "L1 H0": {"place 0": 0.042, "place 1": 0.04, "place 2": 0.041, "place 3": 0.02, "place 4": 0.02, "place 5": 0.014, "place 6": 0.015}, "L1 H1": {"place 0": 0.015, "place 1": 0.015, "place 2": 0.016, "place 3": 0.01, "place 4": 0.073, "place 5": 0.029, "place 6": 0.016}}, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "majority_n7_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "own token", "L1 H1": "even"}, "program": "(< 3 (sum j (x j)))"},
+  {"model": "majority_n7_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.8438, "bare": 0.8438, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(< 3 (sum j (x j)))"},
+  {"model": "majority_n7_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "own token", "L1 H1": "even"}, "program": "(< 3 (sum j (x j)))"},
+  {"model": "modadd_n2_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.3529, "bare": 0.3529, "size": 11, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.39, "token 1": 0.38, "token 3": 0.253, "token 4": 0.691, "token 5": 0.334, "token 6": 0.356, "token 7": 0.358, "token 8": 0.558, "token 9": 0.36, "token 10": 0.395, "token 11": 0.297, "token 12": 0.343, "token 13": 0.626, "token 14": 0.416, "token 16": 0.477}, "L0 H1": {"token 0": 0.646, "token 1": 0.321, "token 2": 0.522, "token 3": 0.428, "token 4": 0.429, "token 5": 0.48, "token 6": 0.242, "token 7": 0.237, "token 8": 0.606, "token 9": 0.223, "token 10": 0.503, "token 11": 0.411, "token 13": 0.574, "token 14": 0.77, "token 15": 0.175, "token 16": 0.407}, "L1 H0": {"token 0": 0.321, "token 1": 0.267, "token 2": 0.119, "token 3": 0.395, "token 4": 0.158, "token 5": 0.6, "token 7": 0.214, "token 8": 0.365, "token 9": 0.161, "token 10": 0.103, "token 11": 0.066, "token 12": 0.281, "token 13": 0.291, "token 14": 0.772, "token 15": 0.085, "token 16": 0.385, "place 1": 0.67}, "L1 H1": {"token 0": 0.331, "token 1": 0.519, "token 2": 0.622, "token 3": 0.54, "token 5": 0.352, "token 6": 0.183, "token 7": 0.243, "token 8": 0.597, "token 9": 0.214, "token 10": 0.162, "token 11": 0.176, "token 12": 0.108, "token 13": 0.281, "token 15": 0.568, "token 16": 0.297, "place 1": 0.757}}, "program": "(% (sum j (x j)) 17)"},
+  {"model": "modadd_n2_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.3114, "bare": 0.3114, "size": 11, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 1": 0.217, "token 2": 0.282, "token 3": 0.293, "token 4": 0.251, "token 5": 0.214, "token 6": 0.27, "token 8": 0.392, "token 9": 0.278, "token 10": 0.371, "token 12": 0.719, "token 13": 0.283, "token 14": 0.252, "token 15": 0.296, "token 16": 0.224}, "L0 H1": {"token 0": 0.72, "token 1": 0.29, "token 2": 0.362, "token 3": 0.378, "token 4": 0.33, "token 5": 0.451, "token 6": 0.639, "token 7": 0.496, "token 9": 0.503, "token 10": 0.472, "token 11": 0.727, "token 12": 0.747, "token 14": 0.706, "token 15": 0.595, "token 16": 0.395}, "L1 H0": {"token 0": 0.059, "token 1": 0.18, "token 2": 0.174, "token 3": 0.096, "token 4": 0.169, "token 5": 0.423, "token 6": 0.066, "token 7": 0.173, "token 8": 0.613, "token 9": 0.206, "token 10": 0.129, "token 11": 0.612, "token 14": 0.239, "token 15": 0.221, "token 16": 0.118, "place 1": 0.73}, "L1 H1": {"token 0": 0.61, "token 1": 0.462, "token 2": 0.111, "token 3": 0.135, "token 4": 0.206, "token 5": 0.189, "token 6": 0.211, "token 7": 0.383, "token 8": 0.269, "token 9": 0.411, "token 11": 0.215, "token 12": 0.187, "token 13": 0.206, "token 14": 0.278, "token 15": 0.175, "token 16": 0.174, "place 1": 0.391}}, "program": "(% (sum j (x j)) 17)"},
+  {"model": "modadd_n2_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.4533, "bare": 0.4533, "size": 11, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.419, "token 3": 0.523, "token 4": 0.72, "token 6": 0.5, "token 8": 0.469, "token 9": 0.436, "token 10": 0.507, "token 12": 0.742, "token 14": 0.516, "token 15": 0.558, "token 16": 0.388, "place 1": 0.603}, "L0 H1": {"token 0": 0.494, "token 1": 0.355, "token 2": 0.41, "token 3": 0.477, "token 5": 0.485, "token 6": 0.318, "token 7": 0.572, "token 8": 0.406, "token 9": 0.405, "token 10": 0.466, "token 11": 0.557, "token 12": 0.293, "token 13": 0.544, "token 14": 0.551, "token 15": 0.675, "token 16": 0.543, "place 1": 0.767}, "L1 H0": {"token 0": 0.114, "token 1": 0.412, "token 2": 0.72, "token 3": 0.338, "token 4": 0.29, "token 6": 0.11, "token 7": 0.472, "token 8": 0.404, "token 9": 0.162, "token 10": 0.519, "token 11": 0.235, "token 12": 0.202, "token 13": 0.522, "token 14": 0.47, "token 15": 0.173, "token 16": 0.489, "place 1": 0.46}, "L1 H1": {"token 0": 0.68, "token 2": 0.137, "token 3": 0.182, "token 4": 0.522, "token 5": 0.276, "token 7": 0.349, "token 8": 0.204, "token 9": 0.466, "token 10": 0.134, "token 11": 0.365, "token 13": 0.175, "token 14": 0.133, "token 16": 0.104}}, "program": "(% (sum j (x j)) 17)"},
+  {"model": "mode_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.9827, "bare": 0.9827, "size": 20, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "position_of_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 0.993, "bare": 0.3369, "size": 10, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(first (j (= (x j) i)) j none), else even", "L1 H1": "(first (j (= (x j) i)) j none), else even"}, "leaning": {"L0 H0": {"token 0": 0.164, "token 1": 0.09, "token 2": 0.306, "token 3": 0.114, "token 5": 0.278, "place 0": 0.31, "place 1": 0.629, "place 2": 0.611, "place 5": 0.735}, "L0 H1": {"token 1": 0.563, "token 3": 0.571, "token 4": 0.571, "token 5": 0.597, "place 0": 0.68, "place 1": 0.701, "place 4": 0.722, "place 5": 0.555}, "L1 H0": {"token 0": 0.316, "token 1": 0.767, "token 2": 0.783, "token 5": 0.76, "place 1": 0.246, "place 2": 0.294, "place 3": 0.22, "place 4": 0.303, "place 5": 0.239}, "L1 H1": {"token 1": 0.051, "token 2": 0.729, "token 3": 0.392, "token 4": 0.293, "token 5": 0.309, "place 0": 0.667, "place 1": 0.645, "place 2": 0.637, "place 3": 0.631}}, "program": "(each i (first (j (= (x j) i)) j none))"},
+  {"model": "position_of_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.8817, "bare": 0.3576, "size": 10, "found from": "answers", "reads": {"L0 H0": "(first (j (= (x j) i)) j none), else even", "L0 H1": "(first (j (= (x j) i)) j none), else even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.645, "token 1": 0.69, "token 2": 0.636, "token 3": 0.706, "token 4": 0.668, "place 0": 0.731, "place 1": 0.72, "place 2": 0.686, "place 3": 0.712, "place 4": 0.745}, "L1 H1": {"token 0": 0.613, "token 1": 0.779, "token 2": 0.628, "token 3": 0.596, "token 4": 0.593, "place 2": 0.761, "place 3": 0.711, "place 4": 0.673}}, "program": "(each i (first (j (= (x j) i)) j none))"},
+  {"model": "position_of_n6_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.9736, "bare": 0.3572, "size": 10, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(first (j (= (x j) i)) j none), else even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (first (j (= (x j) i)) j none))"},
+  {"model": "prefix_count_n8_L2_c_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 0": 0.69, "place 7": 0.768}, "L1 H0": {"place 0": 0.561, "place 1": 0.695, "place 2": 0.503, "place 3": 0.635, "place 4": 0.768}, "L1 H1": {"token 0": 0.642, "place 0": 0.155, "place 1": 0.124, "place 2": 0.127, "place 3": 0.174, "place 4": 0.237, "place 5": 0.367, "place 6": 0.603}}, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_count_n8_L2_c_s_s1", "read": "explains", "agree": 1.0, "kept": 0.998, "bare": 0.998, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"place 0": 0.252, "place 1": 0.248, "place 2": 0.387, "place 4": 0.442, "place 5": 0.339, "place 7": 0.649}, "L1 H0": {"token 0": 0.509, "place 0": 0.105, "place 1": 0.118, "place 2": 0.125, "place 3": 0.198, "place 4": 0.302, "place 5": 0.439, "place 6": 0.66}, "L1 H1": {"place 1": 0.728, "place 2": 0.747, "place 7": 0.768}}, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_count_n8_L2_c_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.9849, "bare": 0.9849, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.218, "place 0": 0.286, "place 1": 0.19, "place 2": 0.239, "place 3": 0.434, "place 4": 0.586}, "L1 H1": {"token 0": 0.799, "place 0": 0.073, "place 1": 0.085, "place 2": 0.503}}, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_parity_n8_L2_c_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.7617, "bare": 0.7617, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.705, "place 0": 0.738, "place 1": 0.687, "place 2": 0.679, "place 3": 0.713, "place 4": 0.742}, "L0 H1": {"token 1": 0.515, "place 0": 0.372, "place 1": 0.348, "place 2": 0.271, "place 3": 0.248, "place 4": 0.794, "place 6": 0.065, "place 7": 0.119}, "L1 H0": {"token 0": 0.68, "place 0": 0.019, "place 1": 0.038, "place 2": 0.039, "place 3": 0.092, "place 5": 0.543, "place 6": 0.023, "place 7": 0.026}, "L1 H1": {"place 0": 0.122, "place 1": 0.137, "place 2": 0.145, "place 3": 0.227, "place 6": 0.722}}, "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"},
+  {"model": "prefix_parity_n8_L2_c_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.8354, "bare": 0.8354, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"},
+  {"model": "prefix_parity_n8_L2_c_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.6978, "bare": 0.6978, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 0": 0.692, "place 0": 0.666, "place 1": 0.638, "place 2": 0.609, "place 4": 0.75, "place 5": 0.366, "place 6": 0.418, "place 7": 0.212}, "L1 H0": {"token 1": 0.597, "place 0": 0.053, "place 1": 0.043, "place 2": 0.063, "place 3": 0.114, "place 4": 0.071, "place 5": 0.04}, "L1 H1": {"token 0": 0.756, "place 0": 0.038, "place 1": 0.129, "place 2": 0.336, "place 3": 0.657, "place 4": 0.123, "place 5": 0.121}}, "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"},
+  {"model": "prev_same_n8_L2_c_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.4669, "bare": 0.4669, "size": 15, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "own token", "L1 H0": "even", "L1 H1": "own token"}, "leaning": {"L0 H0": {"token 3": 0.794, "place 0": 0.008, "place 1": 0.008, "place 2": 0.011, "place 3": 0.037, "place 4": 0.18, "place 5": 0.53}, "L1 H0": {"token 0": 0.595, "token 1": 0.533, "token 2": 0.68, "place 0": 0.16, "place 1": 0.664, "place 2": 0.478, "place 3": 0.327, "place 4": 0.494, "place 6": 0.655}}, "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "prev_same_n8_L2_c_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.4487, "bare": 0.4487, "size": 15, "found from": "answers", "reads": {"L0 H0": "own token", "L0 H1": "even", "L1 H0": "own token", "L1 H1": "own token"}, "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "prev_same_n8_L2_c_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.7207, "bare": 0.4785, "size": 15, "found from": "answers", "reads": {"L0 H0": "own token", "L0 H1": "own token", "L1 H0": "(last (j (& (< j i) (= (x j) (x i)))) j none), else own token", "L1 H1": "even"}, "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "reverse_n6_L2_s_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2934, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x (- n 1 i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (- n 1 i)))"},
+  {"model": "reverse_n6_L2_s_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2468, "size": 8, "found from": "answers", "reads": {"L0 H0": "(x (- n 1 i))", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (- n 1 i)))"},
+  {"model": "reverse_n6_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2479, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x (- n 1 i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (- n 1 i)))"},
+  {"model": "rotate_n6_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.9026, "bare": 0.3333, "size": 10, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x 0)", "L1 H0": "(x (% (+ i (x 0)) n))", "L1 H1": "(x (% (+ i (x 0)) n))"}, "leaning": {"L0 H0": {"token 1": 0.716, "token 2": 0.713, "token 3": 0.51, "token 4": 0.619, "token 5": 0.68, "place 1": 0.183, "place 2": 0.244, "place 3": 0.163, "place 4": 0.184, "place 5": 0.221}}, "program": "(each i (x (% (+ i (x 0)) n)))"},
+  {"model": "rotate_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.7523, "bare": 0.4176, "size": 10, "found from": "answers", "reads": {"L0 H0": "(x 0)", "L0 H1": "even", "L1 H0": "(x 0)", "L1 H1": "(x (% (+ i (x 0)) n))"}, "program": "(each i (x (% (+ i (x 0)) n)))"},
+  {"model": "rotate_n6_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.7224, "bare": 0.3287, "size": 10, "found from": "answers", "reads": {"L0 H0": "(x 0)", "L0 H1": "even", "L1 H0": "(x (% (+ i (x 0)) n))", "L1 H1": "(x (% (+ i (x 0)) n))"}, "program": "(each i (x (% (+ i (x 0)) n)))"},
+  {"model": "since_zero_n8_L2_c_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.8669, "bare": 0.7942, "size": 19, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(last (j (& (<= j i) (= (x j) 0))) j -1), else even", "L1 H0": "even", "L1 H1": "(last (j (& (<= j i) (= (x j) 0))) j -1), else even"}, "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"},
+  {"model": "since_zero_n8_L2_c_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.7288, "bare": 0.6641, "size": 19, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(last (j (& (<= j i) (= (x j) 0))) j -1), else even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.628, "place 0": 0.142, "place 1": 0.188, "place 2": 0.097, "place 3": 0.422, "place 4": 0.243, "place 5": 0.704, "place 7": 0.043}, "L1 H0": {"token 0": 0.559, "place 0": 0.306, "place 1": 0.216, "place 2": 0.122, "place 3": 0.177, "place 4": 0.366, "place 6": 0.291, "place 7": 0.226}, "L1 H1": {"token 0": 0.513, "place 0": 0.538, "place 1": 0.355, "place 2": 0.117, "place 3": 0.249, "place 5": 0.298, "place 6": 0.588, "place 7": 0.48}}, "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"},
+  {"model": "since_zero_n8_L2_c_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.9385, "bare": 0.8207, "size": 19, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "(last (j (& (<= j i) (= (x j) 0))) j -1), else even"}, "leaning": {"L0 H0": {"token 0": 0.708, "place 0": 0.106, "place 1": 0.074, "place 2": 0.157, "place 3": 0.383, "place 4": 0.742, "place 5": 0.413, "place 7": 0.11}, "L0 H1": {"place 0": 0.308, "place 1": 0.306, "place 2": 0.267, "place 3": 0.318, "place 5": 0.374, "place 6": 0.637, "place 7": 0.45}, "L1 H0": {"token 1": 0.505, "token 2": 0.523, "token 3": 0.523, "place 0": 0.175, "place 1": 0.209, "place 2": 0.19, "place 3": 0.152, "place 4": 0.187, "place 5": 0.097}, "L1 H1": {"place 0": 0.041, "place 1": 0.62, "place 2": 0.016, "place 4": 0.054, "place 5": 0.045, "place 6": 0.052, "place 7": 0.285}}, "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"},
+  {"model": "sort_n6_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.909, "bare": 0.909, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.7672, "bare": 0.7672, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"place 0": 0.619, "place 1": 0.615, "place 2": 0.623, "place 3": 0.631, "place 4": 0.645}, "L1 H1": {"place 0": 0.518, "place 1": 0.556, "place 2": 0.659, "place 3": 0.794, "place 5": 0.449}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.7839, "bare": 0.7839, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.734, "token 1": 0.73, "token 2": 0.592, "token 3": 0.691, "token 5": 0.715}, "L1 H1": {"token 0": 0.581, "token 1": 0.738, "token 5": 0.73}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v4_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.9444, "bare": 0.9444, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v4_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.9266, "bare": 0.9266, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H1": {"token 0": 0.769, "token 1": 0.641}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v4_L2_s_s2", "read": "explains", "agree": 1.0, "kept": 0.9987, "bare": 0.9987, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_L2_s_s0", "read": "answers only", "agree": 1.0, "kept": 0.5509, "bare": 0.5509, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.295, "token 5": 0.766, "token 8": 0.763}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_L2_s_s1", "read": "answers only", "agree": 1.0, "kept": 0.5301, "bare": 0.5301, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.732, "token 8": 0.594}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_L2_s_s2", "read": "answers only", "agree": 1.0, "kept": 0.6812, "bare": 0.6812, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"}
  ],
  "d32_held_out": [
-  {
-   "model": "count_distinct_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    96,
-    192
-   ],
-   "program": "(count (v values) (any j (= (x j) v)))"
-  },
-  {
-   "model": "count_prev_n6_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    185,
-    192
-   ],
-   "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"
-  },
-  {
-   "model": "dyck_n8_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 51,
-   "units_explained": [
-    170,
-    192
-   ],
-   "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"
-  },
-  {
-   "model": "flip_flop_n8_L2_c_l_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "hist_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    174,
-    192
-   ],
-   "program": "(each i (count j (= (x j) (x i))))"
-  },
-  {
-   "model": "hop2_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 5,
-   "units_explained": [
-    170,
-    192
-   ],
-   "program": "(each i (x (x i)))"
-  },
-  {
-   "model": "hop4_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 7,
-   "units_explained": [
-    190,
-    192
-   ],
-   "program": "(each i (x (x (x (x i)))))"
-  },
-  {
-   "model": "hop4_n6_L3_l_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "hop8_n8_L3_l_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "induction_n6_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 26,
-   "units_explained": [
-    191,
-    192
-   ],
-   "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"
-  },
-  {
-   "model": "kth_one_n8_L2_l_s0",
-   "read": "closest",
-   "agree": 0.8047,
-   "inputs_all_right": 0.1445,
-   "size": 63,
-   "units_explained": [
-    92,
-    192
-   ],
-   "program": "(each i (if (<= (sum j (x j)) i) none (if (< i (sum (j (<= j i)) (x j))) i (if (= (count j (= (x j) 0)) (count j (& (<= j i) (= (x j) 0)))) (+ i (count j (= (x j) 0))) (+ i (count j (& (<= j i) (= (x j) 0))))))))"
-  },
-  {
-   "model": "majority_n7_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    184,
-    192
-   ],
-   "program": "(< 3 (sum j (x j)))"
-  },
-  {
-   "model": "modadd_n2_L2_l_s0",
-   "read": "closest",
-   "agree": 0.0588,
-   "inputs_all_right": 0.0588,
-   "size": 1,
-   "units_explained": [
-    0,
-    192
-   ],
-   "program": "none"
-  },
-  {
-   "model": "mode_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 20,
-   "units_explained": [
-    191,
-    192
-   ],
-   "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"
-  },
-  {
-   "model": "position_of_n6_L2_l_s0",
-   "read": "timed out"
-  },
-  {
-   "model": "prefix_count_n8_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 9,
-   "units_explained": [
-    188,
-    192
-   ],
-   "program": "(each i (sum (j (<= j i)) (x j)))"
-  },
-  {
-   "model": "prefix_parity_n8_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    33,
-    192
-   ],
-   "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"
-  },
-  {
-   "model": "prev_same_n8_L2_c_l_s0",
-   "read": "closest",
-   "agree": 0.6698,
-   "inputs_all_right": 0.0332,
-   "size": 47,
-   "units_explained": [
-    21,
-    192
-   ],
-   "program": "(each i (if (- 1 (any j (& (< j i) (= (x j) (x i))))) none (if (= i 1) 0 (if (= i (count j (& (< j i) (= (x j) (x i))))) (- i 1) (- i 1)))))"
-  },
-  {
-   "model": "reverse_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 8,
-   "units_explained": [
-    162,
-    192
-   ],
-   "program": "(each i (x (- n 1 i)))"
-  },
-  {
-   "model": "rotate_n6_L2_l_s0",
-   "read": "closest",
-   "agree": 0.4684,
-   "inputs_all_right": 0.1668,
-   "size": 62,
-   "units_explained": [
-    111,
-    192
-   ],
-   "program": "(each i (if (= 0 (x 0)) (x i) (if (< (first (j (& (<= j i) (< (x j) 5))) j none) (first (j (& (< j i) (> (x j) 0))) j none)) (x i) (if (= none (first (j (< (x j) 5)) j none)) (x i) (x 0)))))"
-  },
-  {
-   "model": "since_zero_n8_L2_c_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 19,
-   "units_explained": [
-    159,
-    192
-   ],
-   "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"
-  },
-  {
-   "model": "sort_n6_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 12,
-   "units_explained": [
-    51,
-    192
-   ],
-   "program": "(each i (count j (<= (count k (<= (x k) j)) i)))"
-  },
-  {
-   "model": "sort_n6_v4_L2_l_s0",
-   "read": "exact",
-   "agree": 1.0,
-   "inputs_all_right": 1.0,
-   "size": 13,
-   "units_explained": [
-    188,
-    192
-   ],
-   "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"
-  },
-  {
-   "model": "sort_n6_v9_L2_l_s0",
-   "read": "timed out"
-  }
+  {"model": "count_distinct_n6_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.2193, "bare": 0.2193, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 1": 0.09, "token 2": 0.044, "token 3": 0.054, "token 4": 0.037, "token 5": 0.035, "place 0": 0.57, "place 1": 0.498, "place 2": 0.534, "place 3": 0.471, "place 4": 0.551}, "L0 H1": {"token 0": 0.057, "token 1": 0.065, "token 2": 0.094, "token 4": 0.082, "token 5": 0.088, "place 0": 0.329, "place 1": 0.375, "place 2": 0.378, "place 3": 0.348, "place 4": 0.365}, "L1 H0": {"token 0": 0.114, "token 1": 0.087, "token 2": 0.103, "token 3": 0.116, "token 5": 0.103, "place 0": 0.779, "place 1": 0.75, "place 5": 0.395}, "L1 H1": {"token 0": 0.043, "token 1": 0.016, "token 2": 0.028, "token 3": 0.171, "token 4": 0.001, "place 5": 0.047}}, "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_prev_n6_L2_c_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.9871, "bare": 0.9871, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"place 0": 0.114, "place 5": 0.795}, "L1 H1": {"place 1": 0.097, "place 2": 0.089, "place 3": 0.075, "place 4": 0.054, "place 5": 0.017}}, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "dyck_n8_L2_c_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.9746, "bare": 0.8413, "size": 51, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "(any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))), else even", "L1 H1": "even"}, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (< 0 (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "flip_flop_n8_L2_c_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.9787, "size": 17, "found from": "answers", "reads": {"L0 H0": "(last (j (& (<= j i) (< (x j) 2))) (x j) none), else even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 2": 0.657, "token 3": 0.666, "token 4": 0.737, "token 5": 0.589, "token 6": 0.613, "token 7": 0.624, "place 0": 0.11, "place 1": 0.254, "place 2": 0.483, "place 3": 0.583, "place 4": 0.758, "place 6": 0.703}, "L1 H0": {"token 0": 0.372, "token 2": 0.344, "token 3": 0.354, "token 4": 0.31, "token 5": 0.309, "token 6": 0.326, "token 7": 0.303, "place 0": 0.018, "place 1": 0.032, "place 2": 0.063, "place 3": 0.121, "place 4": 0.222, "place 5": 0.387, "place 6": 0.586}, "L1 H1": {"token 3": 0.733, "token 4": 0.776, "token 5": 0.753, "token 7": 0.701, "place 0": 0.009, "place 1": 0.015, "place 2": 0.023, "place 3": 0.056, "place 4": 0.14, "place 5": 0.262, "place 6": 0.485}}, "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "hist_n6_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.9308, "bare": 0.9308, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 1": 0.321, "token 2": 0.425}}, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hop2_n6_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2944, "size": 5, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (x i)))"},
+  {"model": "hop4_n6_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3541, "size": 7, "found from": "answers", "reads": {"L0 H0": "(x (x i))", "L0 H1": "(x (x i))", "L1 H0": "even", "L1 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop4_n6_L3_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.4009, "size": 7, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "(x (x i))", "L2 H0": "(x (x (x i)))", "L2 H1": "(x (x (x i)))"}, "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop8_n8_L3_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2615, "size": 11, "found from": "heads", "reads": {"L0 H0": "(x (x i))", "L0 H1": "even", "L1 H0": "(x (x (x i)))", "L1 H1": "even", "L2 H0": "even", "L2 H1": "(x (x (x (x (x i)))))"}, "program": "(each i (x (x (x (x (x (x (x (x i)))))))))"},
+  {"model": "induction_n6_L2_c_l_s0", "read": "explains", "agree": 1.0, "kept": 0.9938, "bare": 0.6216, "size": 26, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "(last (k (& (<= k j) (< k j))) (x k) none), else even", "L1 H0": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even", "L1 H1": "(last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none), else even"}, "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"},
+  {"model": "kth_one_n8_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.6377, "bare": 0.6377, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 0": 0.795, "place 4": 0.626, "place 5": 0.629, "place 6": 0.571, "place 7": 0.526}, "L0 H1": {"place 6": 0.661, "place 7": 0.633}, "L1 H0": {"place 2": 0.637, "place 3": 0.545, "place 4": 0.338, "place 5": 0.272, "place 6": 0.279, "place 7": 0.311}, "L1 H1": {"place 0": 0.638, "place 3": 0.689, "place 5": 0.763}}, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "majority_n7_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "own token", "L1 H1": "own token"}, "program": "(< 3 (sum j (x j)))"},
+  {"model": "modadd_n2_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.8408, "bare": 0.8408, "size": 11, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L1 H0": {"token 0": 0.57, "token 2": 0.753, "token 3": 0.505, "token 4": 0.384, "token 5": 0.516, "token 6": 0.354, "token 7": 0.66, "token 8": 0.587, "token 9": 0.488, "token 10": 0.641, "token 11": 0.582, "token 12": 0.584, "token 13": 0.497, "token 14": 0.3, "token 15": 0.324, "token 16": 0.64, "place 1": 0.323}, "L1 H1": {"token 0": 0.656, "token 1": 0.756, "token 2": 0.375, "token 3": 0.659, "token 4": 0.577, "token 6": 0.479, "token 7": 0.401, "token 8": 0.269, "token 9": 0.44, "token 12": 0.667, "token 13": 0.457, "token 14": 0.405, "token 15": 0.377, "place 1": 0.418}}, "program": "(% (sum j (x j)) 17)"},
+  {"model": "mode_n6_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 0.99, "bare": 0.99, "size": 20, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "position_of_n6_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3393, "size": 10, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "(first (j (= (x j) i)) j none), else even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (first (j (= (x j) i)) j none))"},
+  {"model": "prefix_count_n8_L2_c_l_s0", "read": "explains", "agree": 1.0, "kept": 0.9961, "bare": 0.9961, "size": 9, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "own token", "L1 H1": "even"}, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_parity_n8_L2_c_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.6094, "bare": 0.6094, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"place 0": 0.566, "place 1": 0.55, "place 4": 0.795, "place 5": 0.567, "place 6": 0.537, "place 7": 0.461}, "L0 H1": {"token 0": 0.431, "place 0": 0.424, "place 1": 0.398, "place 5": 0.622}, "L1 H0": {"token 0": 0.711, "place 0": 0.338, "place 2": 0.15, "place 3": 0.407, "place 4": 0.477, "place 5": 0.167, "place 6": 0.178, "place 7": 0.063}, "L1 H1": {"token 0": 0.682, "place 0": 0.037, "place 1": 0.07, "place 2": 0.14, "place 3": 0.224, "place 4": 0.074, "place 5": 0.248, "place 7": 0.113}}, "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"},
+  {"model": "prev_same_n8_L2_c_l_s0", "read": "explains", "agree": 1.0, "kept": 0.9908, "bare": 0.4679, "size": 15, "found from": "answers", "reads": {"L0 H0": "(last (j (& (< j i) (= (x j) (x i)))) j none), else own token", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "reverse_n6_L2_l_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3666, "size": 8, "found from": "answers", "reads": {"L0 H0": "(x (- n 1 i))", "L0 H1": "(x (- n 1 i))", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (x (- n 1 i)))"},
+  {"model": "rotate_n6_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.9809, "bare": 0.4724, "size": 10, "found from": "answers", "reads": {"L0 H0": "(x 0)", "L0 H1": "(x 0)", "L1 H0": "(x (% (+ i (x 0)) n))", "L1 H1": "(x (% (+ i (x 0)) n))"}, "program": "(each i (x (% (+ i (x 0)) n)))"},
+  {"model": "since_zero_n8_L2_c_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.8026, "bare": 0.6994, "size": 19, "found from": "answers", "reads": {"L0 H0": "(last (j (& (<= j i) (= (x j) 0))) j -1), else even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H1": {"token 1": 0.337, "token 2": 0.361, "token 3": 0.339, "place 0": 0.121, "place 1": 0.639, "place 2": 0.463, "place 3": 0.505, "place 4": 0.467, "place 6": 0.178, "place 7": 0.227}, "L1 H0": {"place 0": 0.647, "place 1": 0.294, "place 2": 0.466, "place 3": 0.704}, "L1 H1": {"token 1": 0.691, "token 2": 0.699, "token 3": 0.699, "place 0": 0.57, "place 1": 0.642, "place 2": 0.516, "place 3": 0.45, "place 5": 0.777}}, "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"},
+  {"model": "sort_n6_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.8664, "bare": 0.8664, "size": 12, "found from": "heads", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 1": 0.721, "token 2": 0.652, "token 3": 0.71, "token 5": 0.652}, "L0 H1": {"token 0": 0.655, "token 1": 0.625, "token 2": 0.621, "token 3": 0.61, "token 4": 0.652}, "L1 H0": {"place 5": 0.67}, "L1 H1": {"place 3": 0.782, "place 4": 0.473}}, "program": "(each i (count j (<= (count k (<= (x k) j)) i)))"},
+  {"model": "sort_n6_v4_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.9046, "bare": 0.9046, "size": 13, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "leaning": {"L0 H0": {"token 1": 0.721, "token 2": 0.696, "token 3": 0.589}, "L0 H1": {"token 0": 0.57, "token 1": 0.574, "token 2": 0.635}, "L1 H0": {"place 0": 0.751, "place 1": 0.661, "place 2": 0.665, "place 3": 0.797}, "L1 H1": {"place 0": 0.52, "place 1": 0.543, "place 2": 0.574, "place 3": 0.61, "place 4": 0.723}}, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_L2_l_s0", "read": "answers only", "agree": 1.0, "kept": 0.7228, "bare": 0.7228, "size": 40, "found from": "answers", "reads": {"L0 H0": "even", "L0 H1": "even", "L1 H0": "even", "L1 H1": "even"}, "program": "(each i (if (<= (minimum j (x j)) n) (count (v values) (<= (count j (<= (x j) v)) i)) (if (min i 1) (count (v values) (<= (count j (<= (x j) v)) i)) (+ n 1))))"}
+ ],
+ "compiled": [
+  {"model": "argmax_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.6473, "size": 11, "found from": "answers", "program": "(first (j (= (x j) (maximum k (x k)))) j none)"},
+  {"model": "count_distinct_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_distinct_n6_v9", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "program": "(count (v values) (any j (= (x j) v)))"},
+  {"model": "count_prev_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "dyck_n8_v2", "read": "closest", "agree": 0.9756, "kept": 1.0, "bare": 1.0, "size": 77, "found from": "answers", "program": "(each i (if (x 0) 0 (if (<= (sum (j (<= j i)) (x j)) 1) (+ 1 (= i (count j (& (<= j i) (>= (x j) (x i)))))) (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (+ 1 (= 2 (- i (sum (j (< j i)) (x j)))))))))"},
+  {"model": "flip_flop_n8_v8", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 17, "found from": "answers", "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "greater_before_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (count j (& (<= j i) (> (x j) (x i)))))"},
+  {"model": "hist_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hist_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hop2_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2049, "size": 5, "found from": "answers", "program": "(each i (x (x i)))"},
+  {"model": "hop2_n8_v8", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.1467, "size": 5, "found from": "answers", "program": "(each i (x (x i)))"},
+  {"model": "hop4_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2127, "size": 7, "found from": "answers", "program": "(each i (x (x (x (x i)))))"},
+  {"model": "hop8_n8_v8", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.1491, "size": 11, "found from": "heads", "program": "(each i (x (x (x (x (x (x (x (x i)))))))))"},
+  {"model": "induction_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.6058, "size": 26, "found from": "heads", "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"},
+  {"model": "induction_n8_v8", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.6524, "size": 26, "found from": "heads", "program": "(each i (last (j (& (<= j i) (= (last (k (& (<= k j) (< k j))) (x k) none) (x i)))) (x j) none))"},
+  {"model": "inversions_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "heads", "program": "(sum j (count k (& (<= k j) (> (x k) (x j)))))"},
+  {"model": "kth_one_n8_v2", "read": "explains", "agree": 1.0, "kept": 0.9995, "bare": 0.6772, "size": 15, "found from": "heads", "program": "(each i (first (j (> (sum (k (<= k j)) (x k)) i)) j none))"},
+  {"model": "majority_n7_v2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "found from": "answers", "program": "(< 3 (sum j (x j)))"},
+  {"model": "modadd_n2_v17", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 11, "found from": "answers", "program": "(% (sum j (x j)) 17)"},
+  {"model": "mode_by_token_n6_v4", "read": "answers only", "agree": 1.0, "kept": 0.3593, "bare": 0.3593, "size": 20, "found from": "answers", "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "found from": "answers", "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "found from": "answers", "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "nearest_smaller_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.6644, "size": 15, "found from": "answers", "program": "(each i (last (j (& (<= j i) (< (x j) (x i)))) j none))"},
+  {"model": "position_of_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.331, "size": 10, "found from": "answers", "program": "(each i (first (j (= (x j) i)) j none))"},
+  {"model": "prefix_count_n8_v2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "found from": "answers", "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_parity_n8_v2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (% (sum (j (<= j i)) (x j)) 2))"},
+  {"model": "prev_same_n8_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3758, "size": 15, "found from": "answers", "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "reverse_n10_v10", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.1103, "size": 8, "found from": "answers", "program": "(each i (x (- n 1 i)))"},
+  {"model": "reverse_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2108, "size": 8, "found from": "answers", "program": "(each i (x (- n 1 i)))"},
+  {"model": "rotate_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.3057, "size": 10, "found from": "answers", "program": "(each i (x (% (+ i (x 0)) n)))"},
+  {"model": "since_zero_n8_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 19, "found from": "answers", "program": "(each i (- i (last (j (& (<= j i) (= (x j) 0))) j -1)))"},
+  {"model": "sort_n6_v4", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v6", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "found from": "answers", "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "window_argmax_n6_v6", "read": "closest", "agree": 0.9244, "kept": 0.7441, "bare": 0.6373, "size": 85, "found from": "answers", "program": "(each i (if (<= i 1) (< (x 0) (x i)) (if (< (last (j (& (<= j i) (< j (- i 1)))) (x j) none) (x i)) (+ 1 (last (j (& (<= j i) (< (x j) (x i)))) j none)) (if (<= (last (j (& (<= j i) (< j i))) (x j) none) (x i)) (- i 2) (maximum (j (<= j i)) (count k (& (<= k j) (< (x k) (x j)))))))))"}
+ ],
+ "compiler_sized": [
+  {"model": "count_distinct_n6_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(max 2 (count (v values) (any j (= (x j) v))))"},
+  {"model": "count_distinct_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(max 2 (count (v values) (any j (= (x j) v))))"},
+  {"model": "count_prev_n6_c_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "count_prev_n6_c_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "count_prev_n6_c_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count j (& (< j i) (= (x j) (x i)))))"},
+  {"model": "dyck_n8_c_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 51, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (< 0 (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "dyck_n8_c_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 51, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (< 0 (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "dyck_n8_c_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 51, "program": "(each i (if (any j (& (<= j i) (< (sum (k (<= k j)) (- 1 (* 2 (x k)))) 0))) 0 (if (<= (x i) (sum (j (<= j i)) (- 1 (* 2 (x j))))) 1 2)))"},
+  {"model": "flip_flop_n8_c_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 17, "program": "(each i (last (j (& (<= j i) (< (x j) 2))) (x j) none))"},
+  {"model": "hist_n6_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hist_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hist_n6_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (count j (= (x j) (x i))))"},
+  {"model": "hop2_n6_s0", "read": "answers only", "agree": 1.0, "kept": 0.4561, "bare": 0.2316, "size": 5, "program": "(each i (x (x i)))"},
+  {"model": "hop2_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2237, "size": 5, "program": "(each i (x (x i)))"},
+  {"model": "hop2_n6_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2393, "size": 5, "program": "(each i (x (x i)))"},
+  {"model": "kth_one_n8_s0", "read": "answers only", "agree": 1.0, "kept": 0.7573, "bare": 0.7388, "size": 13, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "kth_one_n8_s1", "read": "answers only", "agree": 1.0, "kept": 0.7192, "bare": 0.7192, "size": 13, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "kth_one_n8_s2", "read": "answers only", "agree": 1.0, "kept": 0.5977, "bare": 0.5977, "size": 13, "program": "(each i (count j (<= (sum (k (<= k j)) (x k)) i)))"},
+  {"model": "majority_n7_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "program": "(< 3 (sum j (x j)))"},
+  {"model": "majority_n7_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "program": "(< 3 (sum j (x j)))"},
+  {"model": "majority_n7_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 8, "program": "(< 3 (sum j (x j)))"},
+  {"model": "mode_n6_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "mode_n6_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 20, "program": "(find (v values (= (count j (= (x j) v)) (maximum (u values) (count j (= (x j) u))))) v)"},
+  {"model": "prefix_count_n8_c_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_count_n8_c_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prefix_count_n8_c_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 9, "program": "(each i (sum (j (<= j i)) (x j)))"},
+  {"model": "prev_same_n8_c_s0", "read": "answers only", "agree": 1.0, "kept": 0.6146, "bare": 0.2907, "size": 15, "program": "(each i (last (j (& (< j i) (= (x j) (x i)))) j none))"},
+  {"model": "reverse_n6_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2184, "size": 8, "program": "(each i (x (- n 1 i)))"},
+  {"model": "reverse_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 0.2078, "size": 8, "program": "(each i (x (- n 1 i)))"},
+  {"model": "sort_n6_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 48, "program": "(each i (if (< (minimum j (x j)) (maximum j (x j))) (count (v values) (<= (count j (<= (x j) v)) i)) (if (min i (x 1)) (x i) (if (<= (x i) i) (= none (last (j (> j i)) (x j) none)) (x i)))))"},
+  {"model": "sort_n6_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 44, "program": "(each i (if (<= i (sum j (x j))) (count (v values) (<= (count j (<= (x j) v)) i)) (if (< i (count j (= (x j) 0))) (= none (last (j (> j i)) (x j) none)) (maximum j (x j)))))"},
+  {"model": "sort_n6_v4_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v4_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v4_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_s0", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_s1", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"},
+  {"model": "sort_n6_v9_s2", "read": "explains", "agree": 1.0, "kept": 1.0, "bare": 1.0, "size": 13, "program": "(each i (count (v values) (<= (count j (<= (x j) v)) i)))"}
  ]
 }
