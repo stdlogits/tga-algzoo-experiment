@@ -1,192 +1,176 @@
-# shrdlu: a small Scheme for TGA programs
+# shrdlu: a draft
 
-The reader and interpreter are in `tga_algzoo/shrdlu.py`, and `programs/` has 32 programs, each tested
-against its task. The compiler and the decompiler are not built. [etaoin.md](etaoin.md) describes etaoin,
-the assembly language on the other side of them, the five programs around both, and where the two names
-come from. Programs are `.shrdlu` files.
+shrdlu is the language a person reads: what the compiler will take in and the decompiler give back.
+[etaoin.md](etaoin.md) describes etaoin, the assembly language on the other side of them. This page is a
+design being worked out, and nothing in the repository runs it yet. `programs/` holds 32 programs in an
+earlier version of the language, kept as the list of things this one has to be able to say.
 
-shrdlu is the language a person reads: what the compiler takes in and the decompiler gives back. A
-program says what every position computes, in terms of the other positions. It is written as a
-Lisp, in Scheme's style, because the programs that handle it work on trees, and an s-expression makes
-the tree the text.
-etaoin is written in s-expressions too, so one reader handles both.
+## One kind of line
 
-## Examples
+All three kinds of TGA unit do the same thing: *if A, then B, added into C*.
 
-Each of these matches its task in `tasks.py` at four lengths up to 9, on every input where there
-are few enough and on 1,000 random ones otherwise.
+| unit | A | B | C |
+|---|---|---|---|
+| QK channel | something about the token asking | something about the token looked at | a look's score |
+| OV unit | something about the token asking (the gate) | something about the tokens looked at, averaged | a feature |
+| MLP unit | something about this token (the gate) | something about this token | a feature |
+
+So a program is a list of lines that add into names:
 
 ```scheme
-(define (hist x)
-  (each i (count j (= (x j) (x i)))))
-
-(define (second-argmax x)
-  (let* ((beaten (each i (count j (> (x j) (x i))))))
-    (find (j (= (beaten j) 1)))))
-
-(define (dyck x)                         ; 0 = "(", 1 = ")"
-  (let* ((step   (each i (if (= (x i) 0) 1 -1)))
-         (depth  (each i (sum (j (<= j i)) (step j))))
-         (broken (each i (any (j (<= j i)) (< (depth j) 0)))))
-    (each i (cond ((broken i)      0)    ; dipped below zero
-                  ((= (depth i) 0) 2)    ; balanced
-                  (else            1))))) ; open
-
-(define (induction x)
-  (let* ((prev (each i (if (> i 0) (x (- i 1)) none))))
-    (each i (last (j (& (<= j i) (= (prev j) (x i)))) (x j) none))))
-
-(define (sort x)                         ; the smallest value with more than i tokens at or below it
-  (each i (minimum (v values (< i (count j (<= (x j) v)))) v)))
-
-(define (count-distinct x)
-  (count (v values) (any j (= (x j) v))))
-
-(define (argsort x)                      ; continuous x, so no ties
-  (let* ((rank (each i (count j (< (x j) (x i))))))
-    (each i (find (j (= (rank j) i))))))
-
-(define (rotate x)
-  (each i (x (% (+ i (x 0)) n))))
-
-(define (argoutlier x)                   ; the token farthest from the mean
-  (let* ((mean (average j (x j)))
-         (dist (each i (abs (- (x i) mean)))))
-    (find (j (= (dist j) (maximum k (dist k)))))))
-
-(define (longest-cycle x)                ; answers length - 1, as the task does; for up to 16 nodes
-  (repeat 4 ((p   x           (each i (p (p i))))                   ; 1, 2, 4, 8, then 16 steps along x
-             (low (each i i)  (each i (min (low i) (low (p i))))))  ; the smallest node met on the way
-    (let* ((cyc (each i (any j (= (p j) i)))))                      ; i lies on a cycle
-      (- (maximum (j (cyc j)) (count k (& (cyc k) (= (low k) (low j))))) 1))))
+(add (to i j)  (when A B))                  ; QK: i looks at j more
+(add (f i)     (when A (average (to i j) B)))  ; OV: bring B from where i looks
+(add (f i)     (when A B))                  ; MLP
 ```
 
-Sizes (see [below](#size)): hist 9, count-distinct 9, rotate 10, sort 14, second-argmax 18,
-argsort 19, argoutlier 23, induction 31, longest-cycle 51, dyck 55.
+Many lines can add to one name, as many units write to one feature, and nothing is ever overwritten. A
+name with two places, like `(to i j)`, is a look: its lines sum to one score, which a softmax turns into
+weights. A look is what is left of the head here. It is a thing lines add to, and several heads can share
+one.
 
-## Forms
+## Three heights
 
-| form | meaning |
+The same program can be written with one line per unit, with one line per family of units, or as what the
+families do. This is the matching in a trained `hist` model (d 32, seed 0), whose heads look at every token
+alike:
+
+```scheme
+; one line per unit, or per few that say the same
+(add (same i) (when (= (x i) 0) (average j (= (x j) 0))))    ; L0 OV 1.11 1.13
+(add (same i) (when (= (x i) 1) (average j (= (x j) 1))))    ; L0 OV 0.9 0.11
+(add (same i) (when (= (x i) 2) (average j (= (x j) 2))))    ; L0 OV 0.2 1.0 1.12
+(add (same i) (when (= (x i) 3) (average j (= (x j) 3))))    ; L0 OV 0.5
+
+; one line per family
+(add (same i) (for v (when (= (x i) v) (average j (= (x j) v)))))
+
+; what it does
+(count j (= (x j) (x i)))
+```
+
+Going from units to a family is where a reading can be wrong, so that step is checked against the model,
+and what doesn't fit is a hole. The step from families to what they do is algebra. Mostly it is one law:
+
+```scheme
+(for v (when (= a v) (f v)))  =  (f a)
+```
+
+Forms like `count`, `any`, `find` and `last` are macros, defined by the lines they expand to. The compiler
+expands them and the decompiler folds them back, so a form needs a known circuit before it can join the
+language. The middle height has to be readable by itself, since a program may contain families no macro
+fits.
+
+## Pieces
+
+| piece | means |
 |---|---|
-| `(define (name x) body)` | a program over the input stream `x` |
-| `(let* ((a e) (b e)) body)` | names streams, each able to use the ones before it |
-| `(each i e)` | a stream: `e` at every position `i` |
-| `(each (v values) e)` | a list: `e` for every value `v`, read as `(s v)` |
-| `(s e)` | stream `s` at position `e`; a gather when `e` isn't `i` |
-| `(count j p)` | how many `j` satisfy `p` |
-| `(sum j e)`, `(prod j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
-| `(average j e)`, `(average-by j s e)` | the mean of `e`, or its mean weighted by exp(`s`) |
-| `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
-| `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
-| `(repeat k ((s init step) ...) e)` | each `s` starts as its `init`; k times over, all of them are replaced by their `step` at once; then `e` |
-| `(repeat k (s init) step)` | the same for one stream, which is the result |
-| `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
-| `sq sqrt exp log` | square, square root, exponential, natural log |
-| `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
-| `(below a b)`, `(above a b)` | a soft `<` and `>`: `below` is 1/(1 + exp(a − b)), and `(above a b)` is `(below b a)` |
-| `(? L1 H0)` | a hole: units that couldn't be read. A program with one can't run |
-| `n`, `none`, numbers | the length, the "no answer" value, constants |
+| `(add (name i ...) e)` | adds `e` into a name |
+| `(when a b)` | `b`, as far as `a` holds: a gate |
+| `(average j e)`, `(average (to i j) e)` | the mean of `e` over every token, or weighted by a look |
+| `(for v e)` | a family: the sum of `e` over every value `v`, or every cut `t` of the number line |
+| `=` `<` `>` | compare something at one token with a constant, or with a family's variable |
+| `&` `!` `+` `-` `*`, numbers, `n` | as usual |
+| `(? L0 MLP)` | a hole: units that couldn't be read |
 
-The first thing in a reduction or a selection is its binder, which says what the variable
-ranges over:
+The programs below also use four macros: `in` (between a cut and the next), `min`, `repeat` (its lines
+written out once per round) and `answer` (the class nearest a number).
 
-| binder | ranges over |
-|---|---|
-| `j` | every position |
-| `(j p)` | the positions satisfying `p` |
-| `(v values)` | every value an input token can take, in increasing order |
-| `(v values p)` | the values satisfying `p` |
+`i` and `j` are places, `v` and `u` values, `t` cuts. Under the causal mask `j` stops at `i`.
 
-So `(sum (j (<= j i)) (step j))` sums `step` over the positions up to `i`, and `(minimum (v values
-p) v)` is the smallest value satisfying `p`. In a selection the binder's condition is the one
-being selected on. A value binder needs a discrete input. `each` takes a variable and no condition.
+**Each side is about one place.** A unit's gate sees only its own token, and what it brings is only about
+the tokens looked at. Comparing two tokens therefore always takes a family, with the shared variable
+once on each side. `=`, `<` and nearness between two tokens are macros.
 
-Most reductions have a per-position partner that does the same to two values: `sum` and `+`,
-`prod` and `*`, `average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
-word reads other positions or values, and the short one or the symbol doesn't.
+## What the census shows
 
-Every symbol is per-position work, and so are the words `abs`, `sq`, `sqrt`, `exp`, `log`,
-`near`, `below`, `above`, `max`, `min`, `avg`, `if` and `cond`. The other words bind positions or
-values, or name streams. On booleans `&` and `|` are and and or, as in torch, `!` is not, and `!=` is
-xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
-(Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
+These are the layer 0 units needed for 99% of the answers in the d 32 census (51 entries, three seeds each).
 
-- **Streams and heads.** `each` binds the position doing the computing; a reduction or selection
-  binds the positions it reads. Each one becomes roughly one attention head, and per-position
-  arithmetic becomes MLP units.
-- **Values are slots, not heads.** A value binder reads no positions. Its variable becomes one
-  slot per value, and reducing over it is work for the MLP or the readout. In sort, the count
-  mentions `v` but not `i`, so one uniform head computes it for every `v` at once (a cumulative
-  histogram), and the program that reads as two nested reductions is one layer.
-- **The query/key split.** A head's logit is Σ_c q_c(i) k_c(j), so a condition has to split into
-  parts that mention only `i` (query features) and parts that mention only `j` (key features),
-  joined by comparisons. In `(> (x j) (x i))` the split is visible in the tree.
-- **Soft and hard.** `(average-by j s e)` is what a head literally computes, a softmax-weighted
-  average. `maximum`, `the` and `last` are its hard limits: as the scale of `s` grows, the
-  average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
-  [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself.
-- **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `prod` gives 1,
-  `any` is false and `all` is true, by definition. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
-  what trained models answer. An `average` of nothing, and a
-  `maximum` or `minimum` of nothing over real numbers, has no agreed answer, so a program that can
-  meet one says what it wants with an `if`.
-- **The best match.** `the` and `find` do what trained heads do, since a softmax always spends all of
-  its attention. If several `j` match, `the` is the mean of `e` over them, and `find` is any one of
-  them. If none does, they take the closest: for `(= (rank j) 1)`, the ranks nearest 1. Values with
-  no order, such as one-hot tokens, all miss equally, so the mean is then over every `j`. Put another
-  way, `(the (j (= a b)) e)` is the hard limit of `(average-by j (near a b) e)` as its score is scaled up.
-- **Other means.** A head computes an average, so `average` is a word of its own, though it could be
-  spelled as a sum over a count. The other means are an average with a function before it and the
-  inverse after, and are written that way:
+- **Sides are about one thing.** 61% of query and key sides respond to the token alone or the place alone,
+  and 57% of OV gates do. In untrained models it is 9% and 14%.
+- **What they ask is simple.** Usually it is one value, one place, or everything on one side of a cut.
+- **Gates matter.** Only 6% of OV gates are always open, so `when` belongs in the core.
+- **The shared variable is common, and not only in looks.** Of 125 QK channels that pair a token with a
+  place, as pointer chasing does, 124 ask about the same number on both sides. `hist` and `count_prev` do
+  their matching in OV units instead: the gate asks "am I v?" and the value brings "is j v?".
+- **Many looks don't choose.** 57 of the 259 first-layer heads in use look at every token about equally, and
+  70 settle on one or two.
 
-  ```scheme
-  (sqrt (average j (sq (x j))))      ; root mean square
-  (exp (average j (log (x j))))          ; geometric mean
-  (/ 1 (average j (/ 1 (x j))))          ; harmonic mean
-  ```
+## Programs
 
-  Of two values, the first two are `(sqrt (avg (sq a) (sq b)))` and `(sqrt (* a b))`.
-- **Soft comparisons.** `near`, `below` and `above` have a fixed width, and scaling both sides narrows
-  it: `(near (* 9 a) (* 9 b))` approaches `(= a b)`, and `(below (* 9 a) (* 9 b))` approaches `(< a b)`,
-  except that a tie gives 1/2.
-- **Comparing two tokens.** On continuous values, trained heads score how near two tokens are, not
-  which is larger, so `(average-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
-  usually says. The factor sets how sharp the head is, and scaling both values sets how wide `near`
-  is.
-- **Types are inferred**: `count` gives 0 to n, comparisons give booleans, `find` gives a
-  position, and the input type comes from the task.
-- **Streams that repeat together.** Some loops only work if two streams grow at once. To count the steps
-  to the end of a list in log n rounds, each round doubles the link and adds up the count the link
-  skips over:
+Each of these was run, at the family height, on random inputs of its task (three lengths; `rank` at 6).
 
-  ```scheme
-  (define (length x)                     ; size 27, for lists of up to 8 steps
-    (repeat 3 ((p x                      (each i (p (p i))))
-               (d (each i (!= (x i) i))  (each i (+ (d i) (d (p i))))))
-      d))
-  ```
+**dyck** has the shape of a trained causal model (seed 0: 11 units keep 99% of its answers, and it is right on
+every input of length 8). It is exact.
 
-  With one stream at a time, both have to be packed into one number, at size 59.
-- **Bounded.** There is no recursion and no unbounded loop; `repeat` runs a fixed number of
-  times and unrolls into that many rounds of layers. So shrdlu is not Turing complete, by design: the
-  depth of a program sets how many layers it needs.
+```scheme
+(define (dyck x)                                     ; 0 opens, 1 closes
+  (add (up i)     (average j (- 1 (* 2 (x j)))))     ; L0 OV    opens less closes so far
+  (add (below i)  (when (< (up i) 0) 1))             ; L0 MLP   more closes than opens here
+  (add (to i j)   (* 30 (below j)))                  ; L1 QK    look for such a place
+  (add (broken i) (average (to i j) (below j)))      ; L1 OV    was there one?
+  (add (out i 0)  (broken i))
+  (add (out i 1)  (when (& (< (broken i) 0.5) (> (up i) 0)) 1))
+  (add (out i 2)  (when (& (< (broken i) 0.5) (= (up i) 0)) 1)))
+```
 
-## Size
+In the model one first-layer MLP unit switches on only below zero, one second-layer head puts all its weight
+on such tokens when there are any, and one MLP unit fires only when the string is balanced and never broke. The
+third and fourth lines are what `any` expands to. The model differs in the first line: both of its units
+have a gate that opens only at a close, `(when (= (x i) 1) ...)`, the only place where a string can break or come
+into balance. The other two seeds also have MLP units for "below zero", and gate the balance in their own ways.
 
-Each name in a program's body costs 1, and a number costs 1 plus its binary digits, so 17
-costs 6. A fraction pays for both its parts, and a minus sign costs 1. Parentheses and `else` are
-free. `n` is therefore always cheaper than the length written out.
+**longest-cycle** is written from the task, not from a model. It is exact for up to 8 nodes.
 
-**No tables.** Per-position choices are `if` and `cond`, and every branch is paid for, so a table is
-a long program. A single constant can hold a whole table, though: `(% 33176 (+ (* 6 (x i)) 7))` is
-3, 0, 2, 1 for tokens 0 to 3 (Gödel's beta function). Paying for digits makes such constants dear, but
-not always dearer than the `cond`: with a division, some tables on six values cost 37 that way and 48
-honestly. On three or four values small numbers are enough, since every table on four values has some
-arithmetic shorter than its `cond`, so there an arbitrary function may read as a puzzle.
+```scheme
+(define (longest-cycle x)                            ; answers length - 1
+  (add (p 0 i v)  (= (x i) v))                       ; i points at v
+  (add (low 0 i)  i)                                 ; the smallest node met so far
+  (repeat r 3
+    (add (to r i j)       (* 30 (for v (when (p r i v) (= j v)))))      ; look where I point
+    (add (p (+ r 1) i v)  (average (to r i j) (p r j v)))               ; point where it points
+    (add (met r i)        (average (to r i j) (low r j)))
+    (add (low (+ r 1) i)  (min (low r i) (met r i))))
+  (add (hit i j)  (* 30 (for v (when (= i v) (p 3 j v)))))              ; look for who ends at me
+  (add (cyc i)    (for v (when (= i v) (average (hit i j) (p 3 j v)))))
+  (add (mark i v) (when (> (cyc i) 0.5) (= (low 3 i) v)))
+  (add (len i)    (for v (when (mark i v) (average j (mark j v)))))     ; hist, over cycles
+  (add (top i j)  (* 200 (len j)))                                      ; look for the longest
+  (add (best i)   (average (top i j) (len j)))
+  (answer (- (* n (best i)) 1)))
+```
+
+**hist** is the family line above and `(answer (* n (same i)))`. It is exact.
+
+**rank** has a version like `hist`, with stretches of the number line in place of values:
+
+```scheme
+(add (below i) (for t (when (in (x i) t) (average j (< (x j) t)))))
+(answer (* n (below i)))
+```
+
+It is right for 93% of tokens with 32 cuts, 96% with 64 and 99.3% with 512, while the trained models reach
+99.97% with at most 32 OV units a layer. So this is a program for the task, and not how the models do it.
+What can be read there is the first layer, in which tokens look at tokens near them and bring back which side
+of a cut those are on:
+
+```scheme
+(add (to i j)   (for t (when (> (x i) t) (> (x j) t))))      ; and the same with <
+(add (side i)   (for t (when (> (x i) t) (average (to i j) (> (x j) t)))))
+(? L0 MLP) (? L1)
+```
+
+Their answer sharpens step by step: a linear read of the residual gives the rank for 43% of tokens at the
+input, then about 77%, 95%, 99% and 99.9% after each attention and MLP.
 
 ## Open
 
-- **The causal mask.** It could be inferred: a program whose binders all keep j ≤ i can be a causal
-  model, where prefix reductions and key-only `last` are cheap. One that mixes prefix and global
-  binders can't be.
-- **`floor`.** No task so far has needed it.
+- **Comparing real numbers finely.** The models' sides are smooth and overlap, and they refine over layers.
+  Hard cuts lose that.
+- **Mixed codes.** The value sides of `mode` and `sort` hold the histogram as a mix spread over several
+  units. A value side is linear, so units whose gates open together can be rotated into each other, and a
+  line has to stand for the group.
+- **Numbers and marks.** `(low r i)` is a number and `(p r i v)` has a mark for each value. Asking "is it v?"
+  is free of a mark and takes MLP units on a number. The core shows which is which, and the top height
+  needn't.
+- **Rounds.** Since lines only add, `repeat` has to number its names, which is what layers do.
+- **How strong a look is.** The 30s and 200 above are written by hand.

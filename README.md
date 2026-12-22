@@ -127,8 +127,8 @@ subspace of the same size.
 Disassemble a TGA model into etaoin, an assembly language that writes the model one unit per
 line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
 checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
-the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) describes shrdlu, a small Scheme
-for what every position computes, with 32 programs in `programs/`; nothing connects the two languages
+the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the language for
+what a model computes, and `programs/` has 32 programs in an earlier version of it; nothing runs shrdlu
 yet. `etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
 program, took its name from them:
 
@@ -203,8 +203,6 @@ tga-algzoo census train
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
 - `tga_algzoo/census.py`: the census (its tasks, widths and seeds, and training).
-- `tga_algzoo/shrdlu.py`: shrdlu's reader, interpreter and size; `programs/` holds
-  the programs.
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
   `resid`, `circuit`, `disasm`, `asm`, `zoo`, `census`).

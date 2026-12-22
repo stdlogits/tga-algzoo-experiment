@@ -94,7 +94,7 @@ units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a 
 input), `(out 7)` classes, and `(d 10)` the residual's width. In the body slot i is `(d i)`.
 
 Slots have no names. Choosing the frame is structure; saying what a direction holds is
-interpretation, and that belongs to the decompiler (shrdlu names its streams with `let*`), not to the
+interpretation, and that belongs to the decompiler (shrdlu names what its lines add to), not to the
 assembler or disassembler. A listing can carry names in comments, as the one above does, and the
 disassembler comments each slot with the units that write and read it (below). The reader drops
 comments, so they never change what assembles.

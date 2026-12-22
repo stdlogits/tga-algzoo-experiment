@@ -9,10 +9,11 @@ into models. Two languages meet here:
 
 - **etaoin** (`docs/etaoin.md`) is an assembly language for Triply Gated Attention (TGA) models. A listing
   is a model's exact weights, one line per unit.
-- **shrdlu** (`docs/shrdlu.md`) is a small Scheme that says what is computed and leaves out how.
+- **shrdlu** (`docs/shrdlu.md`) says what is computed, in lines that each stand for a unit, a family of units,
+  or a form built from families. It is a draft.
 
-The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. Both languages
-work; neither the decompiler nor the compiler is built. The toy models here (ARC's AlgZoo tasks and a census
+The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin works;
+shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The toy models here (ARC's AlgZoo tasks and a census
 of small algorithmic ones) are for working the two out. The aim is a decompiler that reads a model of about
 300M parameters, so a technique counts for more the less it depends on toy scale. The repository is public,
 so a push publishes. It is a sister to `pretrain-experiment`, whose architecture and optimizer it reuses at
@@ -51,8 +52,8 @@ by search is a useful second opinion on one that was read or built.
   any orthonormal frame), and `interpret`, which runs a listing unit by unit. It can ablate units and patch a
   single read, and it reuses an earlier run's unchanged sites. `frame.py` gives the disassembler its canonical
   frame, a joint diagonalization of what is written and what is read.
-- `shrdlu.py`: shrdlu's reader, interpreter and size. `programs/` has 32 programs, each giving its task's
-  answers.
+- `programs/`: 32 programs in an earlier version of shrdlu, which nothing runs. They list what the new one has
+  to be able to say.
 - `unit_graph.py`: the units a model's answers need, by greedy mean ablation, and the edges between them by
   path patching.
 
@@ -118,7 +119,7 @@ three.
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
 equivalence, the four architectures, the optimizer, circuits, the residual reads,
-etaoin's round trips and interpreter, shrdlu's programs, and train/eval/inspect
+etaoin's round trips and interpreter, and train/eval/inspect
 smoke runs, in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and
