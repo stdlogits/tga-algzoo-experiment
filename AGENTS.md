@@ -88,7 +88,8 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   for the readout, on discrete inputs only. The decompiler looks for the shortest
   program that explains a listing, matching each head's attention and values to
   short reductions, and reads many trained models directly. The simplifier planned
-  between them is not built; pruning did not make models easier to read.
+  between them is not built; pruning did not make models easier to read. `docs/to-do.md` lists
+  what is decided but not built, and `docs/to-check.md` the open questions.
 - `census.py`: the census (`docs/census.md`), small models trained on tasks
   chosen to show how TGA computes each kind of thing shrdlu has to say, read for
   the catalog that will pair shrdlu forms with etaoin patterns. Each read has the

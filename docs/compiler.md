@@ -73,11 +73,31 @@ measures what training spends when units are free. The gap has three sources:
 
 **Small isn't cheap.** The compiler counts units and nothing else, so it buys fewer channels with
 precision. Of the 16 listings with hard heads, 12 use a QK gain above 600, and prev_same's reaches 89,000.
-The largest gain in the census's d 32 models is 18. On the same 4 values and 8 positions, the
-[catalog](catalog.md)'s hand-built prev_same keeps to that limit and takes 16 units, where the
-compiled one takes 8. The listings are still exact as float32 models where we tested that
-(12 of them), but a trained model couldn't be expected to look like them. A cap on the gain, or a
-price for it, would give sizes that are fairer to compare.
+The largest gain in the census's d 32 models is 18. The listings are still exact as float32 models
+where we tested that (12 of them), but a trained model couldn't be expected to look like them.
+
+**What a cap costs.** A gain means different things at different head widths, because the norm spreads
+over the channels. The most logits a head can produce, `max |γ| · √D`, doesn't depend on width. The
+census's trained models on discrete inputs stay under 41, with a median near 10. Capping the
+compiler there, with the right key 8 logits ahead instead of 22:
+
+| task | n, values | uncapped: units, logits | capped at 40 | capped at 400, 14 ahead |
+|---|---|---|---|---|
+| hop2 | 6, 6 | 3, 45 | 3 | 3 |
+| reverse | 6, 6 | 3, 45 | 3 | 3 |
+| reverse | 10, 10 | 3, 117 | 5 | 3 |
+| hop4 | 6, 6 | 6, 938 | 17 | 9 |
+| argmax | 6, 6 | 7, 6,446 | none found | 9 |
+| position_of | 6, 6 | 6, 3,200 | none found | 7 |
+
+rotate, hop8, induction, kth_one, mode_by_token and window_argmax found no hard head at any of the
+caps, and nearest_smaller and prev_same ran out of time. That is what our patterns and search
+could find, not a proof that nothing fits. A pointer is cheap, and an order or a `last` over
+a condition is not.
+
+The cost comes from insisting on hard heads, more than from the cap. Training finds prev_same in the
+compiler's own 7 + 1 units with 18 logits, and kth_one in its 20 with 3 to 5, by leaving the
+attention soft and reading the answer from the average (below).
 
 ## The compiler
 
@@ -159,6 +179,31 @@ can't tell mode from sort, because both programs know the full histogram. So it 
 know, not which function of it they compute. Where an exact program leaves many units out
 (prefix_parity's third model, 39 of 48), the units carry something the program doesn't mention.
 
+**The swap test.** A stricter check, which the decompiler doesn't run yet: replace every head's
+attention with the attention its program implies, all at once, and count the answers that stay
+the same. It does tell mode from its neighbours. The listing compiled from `mode_by_token` keeps 29% of
+its answers with the program for `mode`. Of the 47 d 8 models that read exactly, 21 keep at least 99%.
+Most of the rest lean a little toward some tokens or places, which the programs don't mention.
+prefix_parity is the clearest case, at 65 to 84%.
+
+**prefix_parity has two methods.** We flipped one token and let layer 1 see the change through one
+place at a time. In three of six models (one d 8, two d 32) the flip travels in the query's own
+stream: layer 0 averages the whole prefix, and later units fold that count into a parity. In one of
+the three, that alone flips only half the answers. Two more models split the prefix, and the
+sixth does both, depending on the place. In the clearest split, at d 32, an early token
+finishes the parity of tokens 0 and 1, layer 0 gives each later token the parity of tokens 2 to i, and
+layer 1 fetches the first and combines them:
+
+```
+share of answers at token 6 that flip when token t is flipped, but only one place passes it on
+t                0      1      2      3      4      5
+through token 1  .91    .91
+through token 6  .00    .00    .84    .84    .81    .81
+```
+
+Both are `(% (sum (j (<= j i)) (x j)) 2)`, so the program is right about what is computed and silent
+about the split.
+
 When no program gives every answer, or units are left over, `decompile` prints the closest program
 with how often it agrees and which units it leaves out.
 
@@ -187,20 +232,76 @@ decompiler read it. Three results count against it:
   do as well, reaching at least 99.9% on 13 of 14 tasks from all three starts. So a small refit is no
   evidence that the small program was in the grown model.
 
-That last result suggests another route. Models this small are easy to grow, and a model with three
-units has less to explain than one with 64.
+That last result suggests another route, growing models small to begin with. The next section tries
+it.
 
 What would change this: a grown model whose program the decompiler states correctly, but which
 matches only after its soft heads are hardened. We haven't seen one, and haven't looked for one
 directly.
 
+## Models grown small
+
+We trained 23 of the tasks from random starts in the compiler's own shape: the same layers, QK
+channels, OV and MLP units, at d 16, three starts each. We also tried two and three times the units.
+
+| units | tasks with a model right on every input | tasks reaching 99.9% |
+|---|---|---|
+| the compiler's | 11 of 23 | 15 |
+| twice | 16 | 21 |
+| three times | 17 | 21 |
+
+At the compiler's size, count_prev, dyck, hist, hop2, kth_one, majority, mode, prefix_count and
+sort on four values are right on every input from all three starts, reverse from two and prev_same
+from one. rotate, hop4 and hop8 fail there, at 53 to 68%.
+
+**They read more easily.** Of the 39 models at the compiler's size that reach 99.9%, 36 read as
+programs that agree with them on at least 99.9% of inputs, 29 of those on every input we tried. 33 of
+the 36 also keep at least 99% of their answers under the swap test, against 21 of 47 at d 8. The
+exceptions are kth_one's three, at 52 to 74%.
+
+One reading found a model's mistake. Both 11-unit count_distinct models read as
+
+```scheme
+(max 2 (count (v values) (< 0 (count j (= (x j) v)))))
+```
+
+and they are wrong on 6 of the 46,656 inputs: the six where every token is the same, which they call 2.
+
+**Some use the compiler's pattern, and some don't.** hop2 has the compiler's 2 + 1 units in all three
+models, but only one follows the pointer everywhere (0.95 of its attention on place x_i for every x_i).
+Another puts about half there for four of the six values and is still right on every input. The
+decompiler reads the first and misses the other two.
+
+prev_same's one exact model has the compiler's 7 + 1 units and does something else with them. Its
+head doesn't pick the latest match. It averages over the matches, leaning toward the later ones,
+and its one OV unit lands in a separate range for each answer. For queries holding token 1:
+
+```
+latest match at    0           1            2            3          4         5            6         none
+OV unit            2.53..2.71  -.59..-.41   -1.41..-1.00  .00..0.02  .38..0.50  -7.25..-2.97  .88..1.04  1.77..1.91
+```
+
+This is a soft `last`. By our own check over every set of matches, a tilt of 1 to 2 logits per step is
+enough to tell all the latest matches apart by the average alone, for 7 to 14 logits in total at n = 8.
+The hard version needs far more. The smallest gap between two answers shrinks with length, on a 0 to
+1 scale from 0.063 at n = 8 to 0.030 at n = 12 with a tilt of 1.
+
+## Continuous inputs
+
+The compiler takes discrete inputs only, and the decompiler hasn't been tried on others. The
+[catalog](catalog.md) describes how the trained models compute a rank. When one is wrong it has almost
+always picked the neighbouring rank, so a program can only be held to its answers up to near-ties.
+Share of a model's mistakes where the two values are within a tolerance:
+
+| models | right | 0.001 | 0.003 | 0.01 | 0.03 |
+|---|---|---|---|---|---|
+| argsort, argmedian, 2nd_argmax, d 32 | .9988 to .9995 | .63 to .82 | .74 to .89 | .84 to .94 | .90 to .97 |
+| the same, d 8 | .9919 to .9973 | .20 to .41 | .33 to .55 | .49 to .72 | .67 to .87 |
+| 2nd_argmax and argmedian twins | .9854 to .9913 | .30 to .44 | .39 to .55 | .49 to .66 | .66 to .79 |
+
+A tolerance of 0.001 covers most of what the d 32 models get wrong. The smaller ones are blurrier.
+
 ## Open
 
-- Soft selections, spread over heads and layers, as in prev_same, position_of and rotate.
-- Fourier codes, for modadd.
-- A check of "explains" that compares units with the catalog's patterns, rather than with what the
-  program's variables determine.
-- Whether small grown models (a few units from a random start) read more easily.
-- What a listing should pay for large gains.
-- Orders between two positions on discrete values, where `rank` doesn't compile.
-- Continuous inputs.
+What we've decided to build is in [to-do.md](to-do.md), and what we want to test first is in
+[to-check.md](to-check.md).

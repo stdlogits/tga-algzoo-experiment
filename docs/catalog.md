@@ -198,7 +198,29 @@ models learn all of these closely (census.md), but we haven't read how.
   position. *Trained*, as a pattern; the sum of products is not traced.
 - **Continuous:** similarity heads, then an MLP. rank, 2nd_argmax, argmedian and median all
   start with kernel heads, and layer 0's MLP units carry the rank (correlation ratio 0.6 to 0.92).
-  How the kernel averages become a rank is not read. *Trained.*
+  *Trained.* The rank is built in three steps, each sharper than the last. The shares are of the
+  rank's variance, by a linear read, in the rank models:
+  - **The token's own value** gives 0.71: a high value usually ranks high.
+  - **Averages of S-shaped curves.** Each OV unit's value is a smooth step in x_j, at its own
+    threshold, and its gate opens on one side of a threshold in x_i. Averaged evenly over the
+    tokens, that is a soft count of how many lie above a few fixed points, and it brings the share
+    to 0.91 or 0.92.
+  - **Attention near the query's own value** moves that count to where it matters, for 0.97. Five of
+    the six rank models split this between a narrow head (mean distance to the keys it weighs 0.19 to
+    0.28, where even attention gives 1.13) and a broad one (0.78 to 0.88). Most argsort and
+    argmedian models do too.
+
+  Moving a token's nearest neighbour to its other side should move its rank by 1. How far the rank held
+  after layer 0 moves through each head, averaged over the six rank models:
+
+  | gap to the neighbour | under .03 | .03 to .1 | .1 to .3 | .3 to .7 | over .7 |
+  |---|---|---|---|---|---|
+  | narrow head | .10 | .41 | .65 | .41 | .34 |
+  | broad head | .04 | .15 | .38 | .64 | .79 |
+
+  So layer 0 can't separate values closer than about 0.03. Layer 1 compares again: for those
+  neighbours, 61% of the push toward the new answer comes from layer 1 seeing the neighbour's own
+  value.
 
 ### Reductions over values, `(minimum (v values p) v)`, `(count (v values) p)`
 
@@ -280,6 +302,10 @@ be exact. `first` is the same with the ramp falling.
 - **p on the key alone, under the mask:** the flag, the ramp, and a channel for the norm.
   flip_flop under the mask has one hard head of this kind in every seed (fit 0.78 to 0.91).
   *Trained.*
+- **Soft.** Average over every match with a small tilt toward the later ones, and tell the answers apart
+  by where the average lands. A tilt of 1 to 2 logits a step separates every latest match at n = 8,
+  for 7 to 14 logits in total. An 8-unit prev_same model does this and is right on every input
+  ([compiler.md](compiler.md#models-grown-small)). *Trained*; the compiler doesn't emit it.
 - **p on the key alone, no mask:** j ≤ i adds a step. Trained models build it softly, a recency
   score plus a bonus for the flag, about half the attention on the latest. *Trained.*
 - **p reads the query, discrete values, under the mask:** p's channels, two for recency (a pair on
@@ -378,8 +404,7 @@ The decompiler and the simplifier have to read these as well as the patterns abo
 
 ## Open
 
-- Trace how kernel averages become a rank (continuous counts), and what count_distinct does with
-  the values its heads don't cover.
+- What count_distinct does with the values its heads don't cover.
 - The stack, and a count with an order (`rank` on discrete values, which the compiler doesn't
   finish). The repeat chain compiles: hop8 on 8 values is 9 units in 3 layers.
 - Whether a soft trained head hardens to its catalog pattern without losing agreement.
