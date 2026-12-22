@@ -8,6 +8,24 @@ v0.1 was the first compiler and decompiler. With everything on this list they be
 has landed: `repeat` over several streams ([shrdlu.md](shrdlu.md#forms)), and a decompiler that searches
 from the answers first and has to pass the swap test ([compiler.md](compiler.md#the-decompiler)).
 
+## First: the catalog and shrdlu
+
+- **The catalog in two parts.** [catalog.md](catalog.md) goes from a shrdlu form to the whole head that
+  computes it, which is the compiler's direction. The reader starts from a unit. So part 1 says what one
+  unit can say: a QK channel is something about the query times something about the key, an OV unit is
+  "if something is true of me, bring the average of one thing", and an MLP unit is how far something is
+  past a threshold, times a value. Part 2 says how units add up to a form. `=` is several channels with
+  the same code on both sides, whatever the code is, `<` is a one-hot code against a "less than" code,
+  and `&` is two scores added. Then a new code, such as values on a circle, works for every form that
+  matches things.
+- **`each` over values.** `(each (v values) e)` is a list with one entry per value, as in
+  `(let* ((counts (each (v values) (count j (= (x j) v))))) ...)`. sort, mode and count_distinct hold
+  this between layers, and shrdlu can't name it. It doesn't make programs shorter, so the last
+  shortening step may fold it back in.
+- **`(? L1 H0)`**, a hole that names the head that couldn't be read. A program with a hole can't run.
+
+shrdlu gets no words for channels, gates or codes. Those are how, and it says what.
+
 ## Decompiler: read the model one layer at a time
 
 Today's decompiler guesses whole programs and uses the weights only to check them. The number of
@@ -161,8 +179,9 @@ inputs.
 
 - **Compiled listings first.** We know the program each one came from, so a wrong name shows at once.
   Then the d 32 models, which are the clearest, and then d 8.
-- **Tasks it wasn't built on.** We pick a few task families before we start, and don't look at how they
-  read until the end. Otherwise the names a head can have would quietly be fitted to our tasks.
+- **Tasks it wasn't built on.** Held out from the start: since_zero, longest_cycle, and the ring and
+  list-length models of [linked-lists.md](linked-lists.md). We don't look at how the reader does on them until
+  the end. Otherwise the names a head can have would quietly be fitted to our tasks.
 - **Against today's numbers.** The search explains 31 of 72 models at d 8, 12 of 24 at d 32, 32 of 35
   compiled listings and 34 of 39 small ones. For each we'll print how many the reader names with no
   holes, and how often it agrees with the search.
