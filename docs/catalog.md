@@ -123,7 +123,7 @@ stay small: a position of 50 would drift the reads enough to break the listings'
 
 ### Per-position arithmetic
 
-`+ - * / % abs = != < > & | ! max min avg sqrt if cond` at one position: the MLP of the layer whose attention
+`+ - * / % abs = != < > & | ! max min avg if cond square sqrt exp log near below above` at one position: the MLP of the layer whose attention
 produced the inputs.
 
 - Any function of a one-hot stream, `%` and `abs` included, is free: a read.
@@ -132,6 +132,10 @@ produced the inputs.
 - A square root is cheap to approximate, like any smooth function of one or two streams: a one-layer
   model with no MLP units leaves 0.01% of the variance of √|x| unexplained. *Trained*, as a probe; no
   exact listing.
+- `(square s)` is a product, one unit.
+- `(below a b)` is what an OV unit's gate computes, the sigmoid of a read, so masking a head's output
+  by one is free. It is exact while the residual's norm holds still. *Trained*, as a probe: with no
+  MLP units a one-layer model leaves under 0.01% unexplained.
 - Dividing by a stream has no cheap exact pattern: the MLP has to make 1/b, about a unit per value of b,
   then multiply. A total over a count is better said as `average`, which is what a head computes.
   *Proposed.*
@@ -168,6 +172,11 @@ write the whole histogram at every token. A count is n times a mean, and n is fi
 factor folds into the reader. `(each i (count j (= (x j) (x i))))` reads its own value's entry
 from the histogram. Every layer 0 head in hist, mode, majority and sort is near-uniform.
 *Trained.* (etaoin.md's hist listing is this pattern.)
+
+Other means, and `(prod j e)` for positive e, are the same head with a function on each side: average
+log e, then take exp. On a one-hot stream the first function is free, a read. A product of mixed signs
+also needs the parity of the negatives, and one that can be 0 needs an `any`. *Proposed:* one-layer
+models learn all of these closely (census.md), but we haven't read how.
 
 ### Reductions over a prefix, `(sum (j (<= j i)) e)`
 

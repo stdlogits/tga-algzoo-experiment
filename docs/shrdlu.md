@@ -74,13 +74,15 @@ argsort 19, argoutlier 23, induction 31, dyck 55, longest-cycle 59.
 | `(each i e)` | a stream: `e` at every position `i` |
 | `(s e)` | stream `s` at position `e`; a gather when `e` isn't `i` |
 | `(count j p)` | how many `j` satisfy `p` |
-| `(sum j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
+| `(sum j e)`, `(prod j e)`, `(any j p)`, `(all j p)`, `(maximum j e)`, `(minimum j e)` | reductions over `j` |
 | `(average j e)`, `(average-by j s e)` | the mean of `e`, or its mean weighted by exp(`s`) |
 | `(the (j p) e)`, `(find (j p))` | `e` at the `j` that matches `p` best, or that `j` itself |
 | `(first (j p) e d)`, `(last (j p) e d)` | `e` at the first or last `j` satisfying `p`, else `d` |
 | `(repeat k (s init) step)` | `s` starts as `init` and is replaced by `step` k times |
-| `+ - * / % abs = != < > <= >= & \| ! max min avg sqrt if cond` | per-position arithmetic and logic |
+| `+ - * / % abs = != < > <= >= & \| ! max min avg if cond` | per-position arithmetic and logic |
+| `square sqrt exp log` | the same functions as in Scheme |
 | `(near a b)` | 1 where `a` equals `b`, falling smoothly to 0: exp(−(a − b)²/2) |
+| `(below a b)`, `(above a b)` | a soft `<` and `>`: `below` is 1/(1 + exp(a − b)), and `(above a b)` is `(below b a)` |
 | `n`, `none`, numbers | the length, the "no answer" value, constants |
 
 The first thing in a reduction or a selection is its binder, which says what the variable
@@ -98,12 +100,13 @@ p) v)` is the smallest value satisfying `p`. In a selection the binder's conditi
 being selected on. A value binder needs a discrete input, and `each` binds positions only.
 
 Most reductions have a per-position partner that does the same to two values: `sum` and `+`,
-`average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
+`prod` and `*`, `average` and `avg`, `maximum` and `max`, `minimum` and `min`, `any` and `|`, `all` and `&`. The long
 word reads other positions or values, and the short one or the symbol doesn't.
 
-Every symbol is per-position work, and so are the eight words `abs`, `near`, `max`, `min`, `avg`,
-`sqrt`, `if` and `cond`. The other words bind positions or values, or name streams. On booleans `&` and `|` are and and or,
-as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
+Every symbol is per-position work, and so are the words `abs`, `square`, `sqrt`, `exp`, `log`,
+`near`, `below`, `above`, `max`, `min`, `avg`, `if` and `cond`. The other words bind positions or
+values, or name streams. On booleans `&` and `|` are and and or, as in torch, `!` is not, and `!=` is
+xor. `/` is ordinary division, and `(% a b)` lies in 0 to b − 1.
 (Scheme quotes names between bars, so a Scheme highlighter may trip on `|`.)
 
 - **Streams and heads.** `each` binds the position doing the computing; a reduction or selection
@@ -122,8 +125,8 @@ as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)
   average moves onto the top-scoring position (with `s` = 1, 4 and 50 times x on
   [0.1, 0.5, 0.9, 0.3], it gives 0.54, 0.77 and 0.90). A soft head can be written as itself
   instead of as a table, and whether to print the soft form or its limit comes down to agreement.
-- **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `any` is false
-  and `all` is true, by definition. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
+- **Nothing to reduce.** When no `j` satisfies the condition, `sum` and `count` give 0, `prod` gives 1,
+  `any` is false and `all` is true, by definition. `maximum` gives the lowest value `e` can take and `minimum` the highest, which is
   what trained models answer ([census.md](census.md#later-checks)). An `average` of nothing, and a
   `maximum` or `minimum` of nothing over real numbers, has no agreed answer, so a program that can
   meet one says what it wants with an `if`.
@@ -132,6 +135,20 @@ as in torch, `!` is not, and `!=` is xor. `/` is ordinary division, and `(% a b)
   them. If none does, they take the closest: for `(= (rank j) 1)`, the ranks nearest 1. Values with
   no order, such as one-hot tokens, all miss equally, so the mean is then over every `j`. Put another
   way, `(the (j (= a b)) e)` is the hard limit of `(average-by j (near a b) e)` as its score is scaled up.
+- **Other means.** A head computes an average, so `average` is a word of its own, though it could be
+  spelled as a sum over a count. The other means are an average with a function before it and the
+  inverse after, and are written that way:
+
+  ```scheme
+  (sqrt (average j (square (x j))))      ; root mean square
+  (exp (average j (log (x j))))          ; geometric mean
+  (/ 1 (average j (/ 1 (x j))))          ; harmonic mean
+  ```
+
+  Of two values, the first two are `(sqrt (avg (square a) (square b)))` and `(sqrt (* a b))`.
+- **Soft comparisons.** `near`, `below` and `above` have a fixed width, and scaling both sides narrows
+  it: `(near (* 9 a) (* 9 b))` approaches `(= a b)`, and `(below (* 9 a) (* 9 b))` approaches `(< a b)`,
+  except that a tie gives 1/2.
 - **Comparing two tokens.** On continuous values, trained heads score how near two tokens are, not
   which is larger, so `(average-by j (* 8 (near (x j) (x i))) e)` is what a comparison task's first layer
   usually says. The factor sets how sharp the head is, and scaling both values sets how wide `near`
@@ -206,5 +223,3 @@ function may read as a puzzle.
   and global binders can't be causal.
 - **`repeat` over several streams at once.** longest-cycle uses two separate repeats instead.
 - **`floor`.** No task so far has needed it.
-- **A soft `<`,** as `near` is a soft `=`. A gate computes one easily, but no comparison head in the
-  census scores its keys that way.

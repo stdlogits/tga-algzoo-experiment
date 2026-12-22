@@ -470,6 +470,11 @@ doesn't pick out primitives. What it does show is a gap: the root mean square, s
 z-score, √(a² + b²) and √\|ab\| are all easy, and shrdlu had no short way to write any of them without a
 square root.
 
+The product fails for its signs and its long tail, not for being a product. Over six positive tokens
+(0.2 to 2) it leaves 0.0009, and over the digits 1 to 4 it leaves 0.0002. The root mean square and the
+geometric and harmonic means leave 0.0003 or less on both. The sign alone, the parity of six tokens of
+±1, is out of reach with no MLP units (0.83) and easy with six (0.0003).
+
 ## For shrdlu and the catalog
 
 These are our synthesis from both batches, for discussion.
