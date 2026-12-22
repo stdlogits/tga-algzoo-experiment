@@ -1,4 +1,4 @@
 ; the position of the second largest: beaten by exactly one
 (define (2nd-argmax x)
-  (let* ((above (each i (count j (> (x j) (x i))))))
-    (find (j (= (above j) 1)))))
+  (set (above i) (tally j (> (x j) (x i))))
+  (answer (fetch (the j (= (above j) 1)) j)))

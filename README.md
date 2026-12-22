@@ -128,7 +128,7 @@ Disassemble a TGA model into etaoin, an assembly language that writes the model 
 line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
 checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
 the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the language for
-what a model computes, and `programs/` has 32 programs in an earlier version of it; nothing runs shrdlu
+what a model computes, and `programs/` has 35 programs written in it; nothing runs shrdlu
 yet. `etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
 program, took its name from them:
 

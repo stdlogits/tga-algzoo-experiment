@@ -1,4 +1,4 @@
 ; at token i, the position of the (i+1)-th 1, or none
 (define (kth-one x)
-  (let* ((ones (each i (count j (& (<= j i) (= (x j) 1))))))
-    (each i (first (j (> (ones j) i)) j none))))
+  (set (ones i) (tally j (& (<= j i) (= (x j) 1))))
+  (answer (fetch (first j (> (ones j) i)) j none)))

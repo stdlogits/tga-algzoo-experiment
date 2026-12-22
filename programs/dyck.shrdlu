@@ -1,7 +1,8 @@
 ; 0 opens, 1 closes; 0 once a close comes too early, else 2 if balanced and 1 if still open
 (define (dyck x)
-  (let* ((depth (each i (sum (j (<= j i)) (- 1 (* 2 (x j)))))))
-    (each i
-      (cond ((any (j (<= j i)) (< (depth j) 0)) 0)
-            ((= (depth i) 0) 2)
-            (else 1)))))
+  (set (up i)     (tally j (* (<= j i) (- 1 (* 2 (x j))))))      ; opens less closes so far
+  (set (bad i)    (< (up i) 0))
+  (set (broken i) (any j (& (<= j i) (bad j))))
+  (answer (cond ((broken i)   0)
+                ((= (up i) 0) 2)
+                (else         1))))

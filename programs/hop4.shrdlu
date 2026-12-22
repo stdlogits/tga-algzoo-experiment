@@ -1,3 +1,5 @@
 ; x applied four times
 (define (hop4 x)
-  (repeat 2 (p x) (each i (p (p i)))))
+  (set (p i) (x i))
+  (repeat 2 (set (p i) (p (p i))))
+  (answer (p i)))

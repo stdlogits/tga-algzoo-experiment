@@ -1,3 +1,4 @@
 ; the sum of the tokens, modulo 17
 (define (modadd x)
-  (% (sum j (x j)) 17))
+  (set (sum i) (tally j (x j)))
+  (answer (% (sum i) 17)))

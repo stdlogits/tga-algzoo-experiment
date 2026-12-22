@@ -1,5 +1,4 @@
 ; the most common value, the smallest of those tied
 (define (mode x)
-  (first (v values (all (u values)
-                    (<= (count j (= (x j) u)) (count j (= (x j) v)))))
-         v none))
+  (set (many v) (tally j (= (x j) v)))
+  (answer (most v (many v))))

@@ -1,4 +1,5 @@
 ; mode again, by looking for a token that holds the most common value
 (define (mode-by-token x)
-  (let* ((hist (each i (count j (= (x j) (x i))))))
-    (minimum (j (= (hist j) (maximum k (hist k)))) (x j))))
+  (set (same i) (tally j (= (x j) (x i))))
+  (set (top i)  (fetch (most j (same j)) (same j)))
+  (answer (tally v (! (any j (& (= (same j) (top i)) (<= (x j) v)))))))    ; how many values lie below all of those

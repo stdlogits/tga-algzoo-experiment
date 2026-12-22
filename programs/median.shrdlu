@@ -1,0 +1,4 @@
+; the middle token, for odd n
+(define (median x)
+  (set (below i) (tally j (< (x j) (x i))))
+  (answer (fetch (the j (= (* 2 (below j)) (- n 1))) (x j))))

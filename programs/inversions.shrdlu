@@ -1,3 +1,4 @@
 ; how many pairs are out of order
 (define (inversions x)
-  (sum i (count j (& (< j i) (> (x j) (x i))))))
+  (set (over i) (tally j (& (< j i) (> (x j) (x i)))))
+  (answer (tally j (over j))))

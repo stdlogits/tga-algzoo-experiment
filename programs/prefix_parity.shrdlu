@@ -1,3 +1,4 @@
 ; the parity of that count
 (define (prefix-parity x)
-  (each i (% (count j (& (<= j i) (= (x j) 1))) 2)))
+  (set (ones i) (tally j (& (<= j i) (= (x j) 1))))
+  (answer (% (ones i) 2)))

@@ -1,3 +1,5 @@
 ; x applied eight times
 (define (hop8 x)
-  (repeat 3 (p x) (each i (p (p i)))))
+  (set (p i) (x i))
+  (repeat 3 (set (p i) (p (p i))))
+  (answer (p i)))

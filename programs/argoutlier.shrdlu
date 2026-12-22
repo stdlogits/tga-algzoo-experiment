@@ -1,5 +1,4 @@
 ; the token farthest from the mean
 (define (argoutlier x)
-  (let* ((mean (average j (x j)))
-         (dist (each i (abs (- (x i) mean)))))
-    (find (j (= (dist j) (maximum k (dist k)))))))
+  (set (off i) (- (x i) (average j (x j))))
+  (answer (fetch (most j (max (off j) (- 0 (off j)))) j)))

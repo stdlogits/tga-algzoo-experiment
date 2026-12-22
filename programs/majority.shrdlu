@@ -1,3 +1,4 @@
 ; 1 if more than half the tokens are 1
 (define (majority x)
-  (if (> (* 2 (count j (= (x j) 1))) n) 1 0))
+  (set (ones i) (tally j (= (x j) 1)))
+  (answer (> (* 2 (ones i)) n)))

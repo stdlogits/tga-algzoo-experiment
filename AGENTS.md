@@ -9,8 +9,8 @@ into models. Two languages meet here:
 
 - **etaoin** (`docs/etaoin.md`) is an assembly language for Triply Gated Attention (TGA) models. A listing
   is a model's exact weights, one line per unit.
-- **shrdlu** (`docs/shrdlu.md`) says what is computed. Its core has one line per group of units, and its macros
-  are words defined by the core lines they expand to. It is a draft.
+- **shrdlu** (`docs/shrdlu.md`) says what is computed, one line per circuit: a group of units, from any heads and
+  layers, whose inputs and output are each one clear thing. It is a draft.
 
 The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin works;
 shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The
@@ -53,8 +53,8 @@ by search is a useful second opinion on one that was read or built.
   any orthonormal frame), and `interpret`, which runs a listing unit by unit. It can ablate units and patch a
   single read, and it reuses an earlier run's unchanged sites. `frame.py` gives the disassembler its canonical
   frame, a joint diagonalization of what is written and what is read.
-- `programs/`: 32 programs in an earlier version of shrdlu, which nothing runs. They list what the new one has
-  to be able to say.
+- `programs/`: 35 programs in shrdlu, which nothing in the repository runs yet. They list what it has to be able
+  to say.
 - `unit_graph.py`: the units a model's answers need, by greedy mean ablation, and the edges between them by
   path patching.
 
