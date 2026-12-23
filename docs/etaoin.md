@@ -1,35 +1,23 @@
 # etaoin: an assembly language for TGA
 
-etaoin, its assembler, disassembler and interpreter are built (`tga_algzoo/asm.py`, with the
-disassembler's frame in `tga_algzoo/frame.py`); the simplifier, compiler and decompiler are not.
-[shrdlu.md](shrdlu.md) describes shrdlu, the high-level language.
+**etaoin** is an exact, unit-by-unit assembly language for Triply Gated Attention (TGA) models (`arch="tga"`), written as s-expressions in `.etaoin` files. Because TGA applies elementwise SiLU, per-channel sigmoid output gates, and headwise RMSNorm, every QK channel, OV unit, and SwiGLU unit sits in a privileged basis and can be written as a single line without approximation.
 
-The two names are *etaoin shrdlu*, the first two columns of a Linotype keyboard, whose keys were
-laid out by how often English uses each letter. Terry Winograd named SHRDLU, his blocks-world
-program in Lisp that could say why it had done what it did, after the phrase. etaoin is the half
-next to the weights: it writes a TGA model one unit per line, in s-expressions, as a Linotype
-cast one line of type at a time. shrdlu is the half a person reads. Listings are `.etaoin` files
-and programs `.shrdlu` files. Five programs connect the two languages and the weights:
+Its name comes from *etaoin shrdlu* — the first two columns of a Linotype keyboard (which cast one line of type at a time) and the namesake of Terry Winograd's Lisp program SHRDLU. Here, **etaoin** sits next to the weights and **shrdlu** is the high-level program language being designed above it:
 
-```
+```text
 shrdlu  --compiler-->   etaoin  --assembler-->        weights
 shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
 ```
 
-- The **assembler** and **disassembler** only change notation, so they are exact inverses.
-- The **simplifier** is the one place where agreement is traded for size: it prunes, rounds and
-  merges, and reports what that cost.
-- The **compiler** and **decompiler** hold the idealizations, such as reading
-  `sigmoid(80 (x - 0.5))` as `x > 0.5`. etaoin has none: every form is the unit's real
-  computation.
+- **Assembler & disassembler** (`tga_algzoo/asm.py`, `tga_algzoo/frame.py`, built): pure notation changes and exact inverses — no idealizations.
+- **Simplifier** (planned): the one stage that trades accuracy for size (pruning, rounding, merging).
+- **Compiler & decompiler** (planned): translate between etaoin's exact weights and [shrdlu](shrdlu.md), the high-level circuit language (e.g., reading `sigmoid(80 (x - 0.5))` as `x > 0.5`).
 
-etaoin covers the `tga` architecture only.
+---
 
-## A listing
+## A worked example
 
-`hist` (n = 6, vocab 4), compiled by hand. The attention numbers are worked out; the MLP's are
-left as letters, so this shows the format rather than a working program. (`tests/test_asm.py`
-fills the letters in, runs the listing, and checks that `(d 5)` to `(d 8)` hold the counts.)
+A hand-compiled listing for `hist` (`n = 6`, vocab `4`). The attention weights are exact; the MLP uses placeholder constants `a`, `b`, `c` to illustrate the structure (`tests/test_asm.py` fills them in and verifies the counts in `(d 5)`–`(d 8)`).
 
 ```scheme
 (tga (n 6) (readout all)
@@ -43,7 +31,7 @@ fills the letters in, runs the listing, and checks that `(d 5)` to `(d 8)` hold 
   (tok 3 (+ (* 30 (d 0)) (d 4))))
 
 (L 0 attn
-  (h 0                                       ; no qk forms: every key weighs the same
+  (h 0                                       ; no qk forms: uniform 1/6 attention
     (ov 0 (* 3 (d 0)) (d 1) (* 57 (d 5)))    ; (d 5) ≈ count of 0s
     (ov 1 (* 3 (d 0)) (d 2) (* 57 (d 6)))
     (ov 2 (* 3 (d 0)) (d 3) (* 57 (d 7)))
@@ -56,94 +44,87 @@ fills the letters in, runs the listing, and checks that `(d 5)` to `(d 8)` hold 
   (mlp 3 (- (* a (d 4)) (* b (d 0))) (* c (d 8)) (d 9)))
 
 (readout
-  (out 3 (- (* 6 (d 9)) (* 0.3 (d 0))))      ; 2c·(d 9) − c², largest at c = (d 9)
+  (out 3 (- (* 6 (d 9)) (* 0.3 (d 0))))      ; 2c·(d 9) − c², peaks at (d 9) = c
   ...)
 ```
 
-## What a form computes
+How this computes the histogram:
 
-Every read is taken of r/ρ, the residual divided by ρ = sqrt(mean(r²) + 1e-6); the RMSNorm gains
-are folded into the reads. The attention units of a layer all read the same residual, and so do
-its MLP units; their writes add.
+1. **Embedding:** Token `v` writes `30 (d 0) + (d (v+1))`, so every position has RMS $\rho = \sqrt{(30^2 + 1)/10} \approx 9.49$. After pre-attention RMSNorm (`r / ρ`), `(d 0)` reads `3.16` and `(d (v+1))` reads `1/9.49 ≈ 0.105` where token `v` occurs.
+2. **Attention:** Omitting all `qk` forms zeroes attention logits, giving uniform `1/6` attention. Each `ov` unit has gate `sigmoid(3 × 3.16) ≈ 1`, averages `1/9.49` over the 6 tokens (`count(v) / 56.95`), and writes along `57 (d (v+5))`, placing `count(v)` into `(d 5)`–`(d 8)` to within `< 0.01`.
+3. **MLP & readout:** Each `mlp` unit gates on one token indicator `(d (v+1))` to copy its count from `(d (v+5))` into `(d 9)`. The readout scores each class `c` quadratically via `2c·(d 9) − c²` (using `(d 0)` for the constant offset).
 
-| form | computes |
+---
+
+## Language reference
+
+### Syntax and vectors
+
+Listings are sequences of s-expressions (numbers, symbols, parenthesized lists, and `;` line comments, which the reader discards).
+
+Residual directions are **unnamed slots** `(d 0)` through `(d d-1)`. Choosing the basis is structural; naming what a direction represents is interpretation and belongs in the decompiler (or comments).
+
+A **vector expression** is a slot `(d i)`, a scalar product `(* s v)`, a sum/difference `(+ ...)`, `(- ...)`, or `0` for the zero vector. The disassembler prints every vector in one canonical shape: `0`, a single term, or `(+ t ...)` of signed terms with zero terms and unit coefficients (`1`) omitted. Numbers print as the shortest decimal that round-trips to the exact same `float32`. Unit forms stay on one line up to 100 columns, otherwise one operand per line.
+
+### Header and blocks
+
+A listing starts with a `(tga ...)` header declaring shapes and flags, followed by `(embed ...)`, layer blocks `(L l attn (h k ...))` and `(L l mlp ...)`, and `(readout ...)`:
+
+- `(n N)` — sequence length.
+- `(readout last)` or `(readout all)` — whether to predict at the final position only (in which case the last layer runs at the final position only) or at every position.
+- `causal` — optional flag enabling the causal attention mask.
+- `(h H D)` — `H` attention heads of width `D` each (`H × D = d`; each head has `D` QK channels and `D` OV units).
+- `(mlp M)` — `M` SwiGLU units per layer (`0` for attention-only models).
+- `(tok V)` or `val` — discrete vocabulary of size `V`, or a continuous scalar input.
+- `(out C)` — number of output classes.
+- `(d d)` — residual width.
+
+Any omitted form takes its default: zero vectors and `γ = 1`.
+
+### Execution semantics
+
+Before every sublayer (`L l attn`, `L l mlp`, and `readout`), the residual `r` is RMS-normalized to `r / ρ` where $\rho = \sqrt{\operatorname{mean}(r^2) + 10^{-6}}$. All learned RMSNorm gains are folded directly into the read vectors. Within a sublayer, every unit reads the same normalized residual in parallel, and all writes add back into `r`.
+
+| Form | Computes |
 |---|---|
-| `(tok v vec)`, `(pos t vec)` | `vec` is written at tokens with value v, or at position t |
-| `(val vec)` | `vec` is written times the token's value (continuous input) |
-| `(qk c q k γ)` | silu(q) and silu(k), each divided by its RMS over the head's D channels, q then times γ; the logit is Σ_c q·k / √D |
-| `(ov c gate v write)` | sigmoid(gate) × Σ_s attention · (v at s), along `write` |
-| `(mlp c gate up write)` | silu(gate) × up, along `write` |
-| `(out c read)` | the logit of class c |
+| `(tok v vec)` | Adds `vec` at positions with discrete token `v` |
+| `(val vec)` | Adds `x · vec` for continuous input `x` |
+| `(pos t vec)` | Adds `vec` at position `t` |
+| `(qk c q k γ)` | `q̃ = γ · RMSNorm(SiLU(q))`, `k̃ = RMSNorm(SiLU(k))` (RMS over the head's `D` channels); adds `q̃ · k̃ / √D` to the head's attention logits |
+| `(ov c gate v write)` | Adds `sigmoid(gate) · (Σ_s A_{t,s} · v_s) · write` to `r` |
+| `(mlp c gate up write)` | Adds `SiLU(gate) · up · write` to `r` |
+| `(out c read)` | Computes logit for class `c` |
 
-Every unit form reads its gate first, and all three unit kinds are indexed by `c`: a unit and a
-channel are the same thing here.
+In all unit forms (`ov`, `mlp`), the gate read comes first, and `c` indexes the unit/channel. Form locations map directly to `unit_graph.py` names: `(qk 3 ...)` and `(ov 3 ...)` inside `(L 0 attn (h 0 ...))` are `L0 QK 0.3` and `L0 OV 0.3`; `(mlp 5 ...)` inside `(L 0 mlp ...)` is `L0 MLP 5`.
 
-A vector is a slot (`(d 1)`), a scaled one (`(* 57 (d 5))`), or a sum of those
-(`(+ (* 30 (d 0)) (d 1))`); `+`, `-` and `*` mean what they do in Scheme, and a zero vector is
-`0`. The disassembler prints every vector as one `+` of signed terms, so it has one shape, with
-zero terms left out and a coefficient of 1 left off. A form that holds only defaults is left out
-too: one that isn't there has zero vectors and γ = 1. Numbers print as the shortest decimal that
-reads back as the same float32, so a listing is exact; rounding for reading is the simplifier's
-job. A unit form takes one line when it fits in 100 columns, and one line per operand when it
-doesn't.
+---
 
-The `tga` form gives `n`, `(readout last)` or `(readout all)`, and `causal` when set; with
-`(readout last)` the last layer runs at the last position only. Then it declares the shapes the
-body indexes: `(h 1 10)` one head of ten channels (each head has that many QK channels and OV
-units), `(mlp 4)` units per layer, `(tok 4)` token values (`val` instead, for a continuous
-input), `(out 7)` classes, and `(d 10)` the residual's width. In the body slot i is `(d i)`.
+## Gauges and the canonical frame
 
-Slots have no names. Choosing the frame is structure; saying what a direction holds is
-interpretation, and that belongs to the decompiler (shrdlu names what its lines add to), not to the
-assembler or disassembler. A listing can carry names in comments, as the one above does, and the
-disassembler comments each slot with the units that write and read it (below). The reader drops
-comments, so they never change what assembles.
+### Weight symmetries
 
-Unit names match `unit_graph.py`: `(qk 3 …)` in `(h 0 …)` of `(L 0 attn …)` is `L0 QK 0.3`, the
-`(ov 3 …)` beside it is `L0 OV 0.3`, and `(mlp 5 …)` in `(L 0 mlp …)` is `L0 MLP 5`.
+A TGA model's outputs are unchanged under four transformations:
 
-etaoin is all s-expressions, like shrdlu, so one reader handles both: its whole grammar is numbers, symbols,
-parenthesized lists and `;` comments. A listing is a sequence of top-level forms.
+1. **Residual rotation:** Rotating every read and write by the same orthogonal matrix `R` leaves `ρ` unchanged (exact once RMSNorm gains are folded in).
+2. **Global residual scale:** Scaling all embeddings and writes together (exact up to `ε = 1e-6`).
+3. **Per-unit rescaling:** Scaling an OV unit's `v` read by `α` and its `write` by `1/α` (or an MLP unit's `up` read by `α` and `write` by `1/α`). QK reads cannot be rescaled because SiLU is not homogeneous.
+4. **Permutations:** Reordering QK channels (with their `γ`) or OV units within a head, reordering heads, or reordering MLP units.
 
-## Gauges and the frame
+### Choosing the canonical frame (`frame.py`)
 
-These changes to the weights change no output, so a listing is written up to them:
+Because the residual basis is arbitrary up to rotation, the disassembler chooses an orthonormal frame purely from model structure:
 
-- **Rotation of the residual** (every write and every read by the same R), since ρ is unchanged
-  by rotation. Exact once the norm gains are folded.
-- **Global scale of the residual**, up to the 1e-6.
-- **Unit scale**: an OV unit's v read ×α with its write ×1/α; an MLP unit's up read ×α with its
-  write ×1/α.
-- **Permutations** of QK channels (with γ) or OV units within a head, of heads, of MLP units.
+1. **Measure on fixed inputs:** Run the listing on deterministic task inputs (`frame.inputs(cfg)`, `n = 4096`) so all weights are invariant to per-unit rescaling.
+2. **Build trace-1 channel matrices (`d × d`):**
+   - **Writers:** Constant embedding mean (`one`), centered `token`/`x` and `pos` embeddings, and each layer's total `attn` and `mlp` writes (second moments).
+   - **Readers:** Each layer's `q`, `k`, OV `gate`, `v`, MLP `gate`, `up`, and `out`, formed as $\sum \text{imp}^2 \, \hat{v}\hat{v}^\top$ over unit-norm read vectors weighted by unit importance (RMS score term for QK; RMS activation × write norm for OV/MLP; `1` for readout).
+3. **Jointly diagonalize:** Find the orthogonal rotation `Q` that makes all writer and reader matrices as diagonal as possible at once via cyclic Jacobi sweeps (Cardoso–Souloumiac, numba-compiled). A pair of slots is rotated only if it raises the objective by `> 1e-7`, well above float32 rounding. Already-canonical or interchangeable slots therefore stay fixed, making the frame **idempotent**: disassembling an assembled canonical listing reproduces it identically.
+4. **Order and orient:** Sort slots by their *first writer* (the earliest writer holding at least `10%` of the slot's writer shares), breaking ties by residual energy. Flip each slot's sign so its residual mean (or skew, if `|mean| ≤ 1e-3`) is positive.
+5. **Comment each slot:** Prepend `; (d i)  w: ...  r: ...` listing the top writers and readers whose share on slot `i` is at least `min(0.1, 4/d)`.
 
-QK reads can't be rescaled, since SiLU isn't homogeneous.
+### Reading slot comments
 
-So the disassembler can write the residual in any orthonormal frame, and choosing one is most of
-its job. It chooses by structure, never by what a direction holds (`tga_algzoo/frame.py`):
-
-- Every **writer** (the constant, which is the embedding's mean; the token or value; position;
-  each layer's attention and MLP) has a d × d write energy matrix, its second moment over
-  inputs.
-- Every **reader** (each layer's q, k, OV gate, v, MLP gate and up reads, and the readout) has a
-  read matrix: its unit-length read vectors, each weighted by its unit's importance (the RMS of a
-  QK channel's score term, or of an OV or MLP unit's output).
-- The **canonical frame** is the rotation that makes all of these, each normalized to trace 1,
-  as diagonal as possible at once (Jacobi joint diagonalization, after Cardoso and Souloumiac,
-  its sweeps compiled with numba).
-  Each slot is then, as far as one rotation allows, a line between a few writers and readers.
-- Slots are ordered by their first writer (the earliest writer holding a tenth of the slot's
-  writer shares), then by the residual's energy. Each is signed so the residual's mean, or if
-  that is about 0 its skew, along it is positive.
-- A **comment line per slot** names the writers (`w:`) and readers (`r:`) with the most of their
-  write energy or read there, as a share of their whole, down to min(0.1, 4/d).
-
-The matrices come from running the model on fixed inputs of its task, which makes them invariant
-to unit scale. A pair of slots is rotated only when that makes the matrices more diagonal by more
-than 1e-7, well above float32 rounding, so slots that are already jointly diagonal, or
-interchangeable with each other, stay put. That makes the frame canonical: a canonical listing,
-assembled and disassembled again, comes back identical.
-
-The d = 10 2nd_argmax twin opens:
+For example, the `d = 10` `2nd_argmax` twin opens with:
 
 ```scheme
 ; (d 0)  w: x 1.00 L0 attn 0.97 one 0.67  r: L0 v 0.81 L0 k 0.71 L1 k 0.70 L0 q 0.58
@@ -152,95 +133,56 @@ The d = 10 2nd_argmax twin opens:
 ; (d 3)  w: L1 attn 0.34 pos 0.21  r: L1 q 0.77 L1 k 0.13
 ```
 
-`(d 0)` is the value, into which layer 0's attention writes 97% of its energy. Layer 0's v, k
-and q read it, and so does layer 1's k: the readout attends by value. The value embedding is one
-term. `(d 1)` is the constant, read by layer 0's gate. `(d 3)` holds 77% of what layer 1's query
-reads. Position spreads thinly over `(d 3)` to `(d 8)`, read by the readout, and `(d 2)` is quiet:
-no writer or reader holds a tenth of itself there.
+Here `(d 0)` is the value channel (written by `x` and overwritten with 97% of `L0 attn`'s energy, then read by `L0` and `L1 k`), `(d 1)` carries the constant read by `L0 gate`, `(d 3)` carries `77%` of `L1 q`'s read, and `(d 2)` is unused above the threshold.
 
-In a 4-layer d = 64 2nd_argmax model the comments read as a wiring diagram:
+Joint diagonalization outperforms simpler frames: first-writer blocks hide cross-layer reuse (past layer 0, writers mostly write into earlier blocks), global quartimax groups slots less cleanly by communication paths, and orthogonal ICA mixes position codes. At wider `d ≥ 16`, every orthogonal frame still leaves roughly half the slots nonzero in each vector — making wide listings short is the simplifier's job, not the frame's.
 
-- One slot is a value bus, written by the value and then by layers 1 and 2's attention, and read
-  by layers 1 and 2's MLP gates.
-- One slot carries layer 0's attention to layer 1's q, and another layer 0's MLP to layer 1's k.
-- One slot is read only by layer 3's k, which puts 0.84 of its read there.
-- 45 of the 64 slots hold none of any writer's energy above 4/d: most of the residual carries
-  little of anyone.
+---
 
-Other frames read worse:
+## CLI, API, and interpreter
 
-- **Blocks by first writer** gave the small twins tidy blocks (constant, value, position). Past
-  layer 0, though, a writer puts most of its energy into blocks earlier writers opened (2 to 61%
-  stays in its own), so a block says where a direction was first written, not who uses it.
-- **Global quartimax**, every read and write vector in as few slots as possible, puts the most
-  of each vector in its largest slots. Its slot map shows bands of neighbouring slots with shared
-  writers and readers, but it says less about who talks to whom.
-- **Orthogonal ICA** on the residual the reads see makes dense listings. It finds directions
-  where the activations are far from Gaussian, which mix position codes. The structure that makes
-  a listing legible is in the weights.
-
-The listing has no blocks: the canonical frame is one rotation, and the slot comments carry the
-grouping, with shares rather than a hard split.
-
-At d = 16 and up every frame leaves about half the slots in each vector, so making a wide listing
-short is the simplifier's job, not the frame's. A trained grid twin (2 layers, 1 head, d from 2
-to 10, at most 10 MLP units) lists in at most about 60 unit forms of at most 10 terms per read.
-
-## Using it
+### Command line
 
 ```bash
 tga-algzoo disasm runs/<run>/checkpoint.pt --out model.etaoin
 tga-algzoo asm model.etaoin --task hist --out runs/<run>/assembled.pt
+tga-algzoo circuit model.etaoin --task hist --out circuit.png
 ```
 
-In Python, `asm.parse` and `asm.format_listing` read and print listings, `asm.assemble(listing,
-task)` builds the model (the task supplies what a listing doesn't say, and its input type and
-class count are checked against the header), and `asm.disassemble(model)` reads one in the
-canonical frame, measured on `frame.inputs(cfg)` unless given `x`. `asm.disassemble(model, Q)`
-writes it in another frame (Q orthonormal, its columns the slots in model coordinates), and
-`Q = I` gives the model's own coordinates. `asm.reframe(listing, Q)` moves a listing between
-frames, and `frame.slot_comments(listing, x)` writes its slot comments. The assembler puts slot j
-at model coordinate j with every norm gain 1.
+### Python API (`tga_algzoo.asm`, `tga_algzoo.frame`)
 
-`asm.interpret(listing, x)` runs a listing unit by unit in float64 and returns the logits, every
-unit's activation (a QK channel's score term q_c k_c / √D for each query and key, an OV or MLP
-unit's value at each position) and every writer's residual write, under the names
-`unit_graph.py` uses (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token` or `x`, `pos`). Activations
-and writes are computed when first read. With `(readout last)` the last layer runs at the last
-position only, as in the model. The interpreter can replace a unit's activation (`ablate`, with
-`asm.unit_means` for mean ablation), let one read see chosen writers' writes replaced (`patch`),
-or block chosen attention pairs (`block`). Given `base`, an earlier run on the same inputs, it
-takes every site before the first one whose ablations, patches or blocks differ from base's,
-which is how the circuit search avoids rerunning what it already ran.
+- `asm.parse(text)` / `asm.format_listing(lst)` — parse and pretty-print `Listing` objects.
+- `asm.assemble(lst, task)` — build a `TGATransformer` with slot `j` at coordinate `j` and all RMSNorm gains set to `1` (`task` supplies task metadata and is checked against the header).
+- `asm.disassemble(model, Q=None, *, x=None)` — convert a model to a `Listing` in the canonical frame (measured on `x` or `frame.inputs(cfg)`), or in a custom orthonormal frame `Q` (`Q = np.eye(d)` uses model coordinates).
+- `asm.reframe(lst, Q)` — rotate an existing `Listing` into another orthonormal frame `Q`.
+- `frame.slot_comments(lst, x)` / `frame.disassembly(model)` — generate slot comments or a full commented canonical listing.
 
-Circuits are traced on listings: `unit_graph.py` runs its search through the interpreter, and
-`tga-algzoo circuit` takes a checkpoint or a listing with `--task`. A circuit doesn't depend on
-the frame, so a checkpoint is traced in its own coordinates.
+### Interpreter (`asm.interpret`)
 
-## Checks
+`asm.interpret(lst, x, *, ablate=None, patch=None, block=None, base=None, dtype=torch.float64)` executes a listing unit by unit and returns a `Run` containing:
 
-`tests/test_asm.py` covers random models (2 and 3 heads, 3 layers, continuous input, causal), and
-a sweep ran every twin seed (116 cells, 5 seeds each) and the 16 new-task models, 596 models, on
-2,048 inputs each:
+- `logits`: `[B, T, out]` (`readout all`) or `[B, out]` (`readout last`).
+- `units` & `writes`: lazy mappings computed on first access, keyed by `unit_graph.py` names (`L0 QK 0.3`, `L0 OV 0.3`, `L0 MLP 5`, `token`/`x`, `pos`).
+- `resid` & `layers`: pre-norm residuals at each read site (`L0 attn`, `L0 mlp`, ..., `output`) and per-layer attention/unit caches.
 
-- The text round trip is exact: a printed listing parses back to the same float32 numbers, and
-  disassemble(assemble(P)) in the model's own coordinates prints P again.
-- The canonical frame is canonical: a canonical listing, assembled and disassembled again,
-  comes back identical, on all 596 and on four 4-layer models at d = 64 and 128. Disassembling
-  takes at most 1.1 s on any of them (0.2 s at d = 64, 0.7 s at d = 128).
-- assemble(disassemble(W)) and the interpreter both reproduce W's logits to float32 rounding, at
-  most 2e-4 of the logit scale. Answers agree except at ties: one input in 2,048, in a few
-  d = 2 2nd_argmax twins whose top two logits differ there by about 1e-7.
-- The same holds in the model's own coordinates and in a random orthonormal frame.
-- The interpreter's mean ablation and read patching matched the model-based unit forward that
-  `unit_graph.py` used before it ran on listings, to about 1e-6. The tracked twin circuits
-  (`data/summary/zoo_circuits`, and the published ones) are traced on listings; against the
-  earlier forward's, 375 of 395 kept the same nodes and edges, and in the other 20 (15
-  longest_cycle, 5 2nd_argmax at d = 8) the greedy search took another path at a near-tie, such
-  as a longest_cycle twin with 27 possible inputs and units whose solo ablation costs nothing. A
-  twin's circuit takes 1 to 9 s on one thread.
+Interventions for circuit tracing (`unit_graph.py` runs directly on the interpreter):
 
-## Open
+- `ablate={unit: value}` — replace a unit's activation (e.g., with `asm.unit_means(run)` for mean ablation).
+- `patch={(unit, side): {writer: write}}` — replace chosen writers' contributions for one specific read (`q`, `k`, `gate`, `v`, `up`, or `("output", "read")`).
+- `block={layer: mask}` — mask out chosen `(query, key)` attention pairs before softmax.
+- `base=prev_run` — reuse all sites prior to the first site whose `ablate`/`patch`/`block` differs from `prev_run`, avoiding redundant work during greedy circuit search.
 
-- Writer and reader groups are per layer; per head, or per unit, would be finer.
-- Grouped-query heads (`n_kv_heads < n_heads`); no grid model uses them.
+---
+
+## Verification and scope
+
+Checked by `tests/test_asm.py` (random multi-head/multi-layer/causal/continuous models) and a sweep across 596 trained models (all 116 × 5 AlgZoo twins + 16 sequence-task models, plus 4-layer `d = 64, 128` models):
+
+- **Exact round-trip:** Printed listings parse back to identical `float32` arrays, and `disassemble(assemble(P), I)` reproduces `P` byte for byte.
+- **Canonical idempotence:** Disassembling an assembled canonical listing reproduces it identically on all tested models (running in `≤ 1.1 s`, `0.2 s` at `d = 64`, `0.7 s` at `d = 128`).
+- **Numerical equivalence:** `assemble(disassemble(W))` and `interpret` match `W`'s logits to `float32` rounding (`≤ 2e-4` of logit scale) across canonical, identity, and random frames; ablation and read-patching match direct model hooks to `~1e-6`.
+
+**Current limitations:**
+
+- Covers `arch="tga"` with `eps = 1e-6` only; grouped-query attention (`n_kv_heads < n_heads`) is not yet supported.
+- Writer and reader matrices in `frame.py` are grouped per layer; per-head or per-unit grouping is an open refinement.
