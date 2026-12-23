@@ -7,7 +7,7 @@ shrdlu  --compiler-->   etaoin  --assembler-->        weights
 shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
 ```
 
-Programs open with their target architecture — `(tga ...)` here, leaving room for `(gdn ...)` or `(hybrid ...)` later, just as `etaoin` does. The simplifier (`tga_algzoo/simplify.py`) is built; the compiler and decompiler are not yet built. This v3 draft is grounded in an empirical survey of ~55 trained TGA models — from `d = 8` census organisms and 4-layer `d = 128` algorithmic models through adversarial probes (non-Abelian groups, continuous geometry, associative recall) and a 4-layer causal character-level language model — and aimed at scaling to ~300M-parameter models.
+Programs open with their target architecture — `(tga ...)` here, leaving room for `(gdn ...)` or `(hybrid ...)` later, just as `etaoin` does. The simplifier (`tga_algzoo/simplify.py`) is built; the compiler and decompiler are not yet built. This v3 draft is grounded in an empirical survey of ~55 trained TGA models (including 40 post-simplification audits) — from `d = 8` census organisms and 4-layer `d = 128` algorithmic models through adversarial probes (non-Abelian groups, continuous geometry, associative recall) and a 4-layer causal character-level language model — and aimed at scaling to ~300M-parameter models.
 
 ---
 
@@ -22,7 +22,7 @@ Earlier iterations exposed three failure modes that v3 is built to avoid:
 From these follow four rules:
 
 1. **Firmly at the circuit layer:** shrdlu expresses *what* each circuit computes over typed streams — above layers, heads, units, and residual slots. Hardware provenance (which `etaoin` units implement a circuit) belongs in tooling/sidecars for verification, not in shrdlu syntax.
-2. **Hard vs. soft marked in the symbol itself:** hard (sharp, exact) operations are unadorned (`select`, `=`, `<>`, `<`, `>`, `key`, `when`); soft operations carry a **`~` suffix** (`select~`, `=~`, `<>~`, `<~`, `>~`, `key~`, `when~`, `ema~`, `rank~`), and anti-pointer polarity carries a **`-` prefix** (`-select`, `-select~`). Hard is ideal; soft primitives are allowed where a mechanism genuinely depends on softness, but every `~` primitive is structured and low-DOF so it cannot devolve into an uninterpretable neural network.
+2. **Hard vs. soft marked in the symbol itself:** hard (sharp, exact) operations are unadorned (`select`, `=`, `<>`, `<`, `>`, `when`); soft operations carry a **`~` suffix** (`select~`, `=~`, `<>~`, `<~`, `>~`, `ema~`, `rank~`, `max~`, `prefix-or~`), and anti-pointer polarity carries a **`-` prefix** (`-select`, `-select~`). Hard is ideal; soft primitives are allowed where a mechanism genuinely depends on softness, but every `~` primitive is a named mathematical kernel/estimator with 0–1 scalar parameters — never a raw neuron activation (`silu`, `sigmoid`, `rmsnorm`), lookup table, or dense weight matrix — and every lifted circuit must strictly compress the degrees of freedom of the `etaoin` unit bank it replaces (anything that does not compress stays in `(?)`).
 3. **Few primitives, many macros — with an efficiency rule:** an interpretable circuit earns its own primitive if TGA can implement it **strictly more efficiently** (fewer layers or asymptotically fewer units) than naively stacking other primitives. Everything else is a Scheme macro.
 4. **Scheme-like syntax:** uniform s-expressions (`define`, `let`, `let*`, `lambda`, `if`, `cond`, `case`, word booleans `not`/`and`/`or`/`xor`, chained `<`/`<=`/`>`/`>=`, predicates ending in `?`, no keyword arguments), sharing `asm.py`'s s-expression reader with `etaoin`.
 
@@ -30,13 +30,29 @@ From these follow four rules:
 
 ## Worked examples
 
-Each example reflects the actual circuit discovered by trained TGA models in this repository, independent of width (`d = 8` through `d = 128`).
+Each example reflects the actual circuit discovered by simplified trained TGA models in this repository, independent of width (`d = 8` through `d = 128`).
 
 **Histogram (`hist`)** — zero QK channels; $V$ gated uniform-OV units fuse counting and selection, followed by a scalar bin bank:
 ```scheme
 (tga (n 6) (tok 4) (out 7) (readout all)
   (define freq (hist-of tok))
-  (bin (* freq n) (1 2 3 4 5 6)))
+  (quantize (* freq n) 6))             ; expands to (bin (* freq n) (0.5 1.5 2.5 3.5 4.5 5.5))
+```
+
+**Mode (`mode`)** — zero QK channels in L0; open uniform-OV units pool the full count vector (`vec`), then reduce by `argmax-vec` (`27` simplified units):
+```scheme
+(tga (n 6) (tok 4) (out 4) (readout last)
+  (argmax-vec (mean (one-hot tok))))
+```
+
+**Discrete sort (`sort`, 1-layer)** — uniform count vector → 0-unit linear `cumsum-vec` → 4 MLP threshold units comparing `cdf[v]` against `pos` (`30` simplified units, 1 layer):
+```scheme
+(tga (n 6) (tok 4) (out 4) (readout all)
+  (define cdf (cumsum-vec (mean (one-hot tok))))
+  (cond ((< pos (* (vec-ref cdf 0) n)) 0)
+        ((< pos (* (vec-ref cdf 1) n)) 1)
+        ((< pos (* (vec-ref cdf 2) n)) 2)
+        (else 3)))
 ```
 
 **Second argmax (`2nd_argmax`)** — soft proximity-based rank proxy, chained comparison (1-sublayer 2-unit band), sharp pointer readout (`d = 8`, `d = 32`, and `d = 64, L = 4` all learn this; MLP-free twins use `-select` for anti-pointer positions):
@@ -55,17 +71,24 @@ Each example reflects the actual circuit discovered by trained TGA models in thi
   (fetch (-select (key dev2)) pos))
 ```
 
-**Closest pair (`closest_pair`)** — coarse-to-fine `=~` proximity kernel with 0 positional QK channels; self is cancelled locally on the position simplex instead of burning $O(n)$ QK channels on `(<> pos pos)`:
+**Closest pair (`closest_pair`)** — coarse-to-fine `=~` proximity kernel with 0 positional QK channels; self is cancelled locally on the position `vec` instead of burning $O(n)$ QK channels on `(<> pos (key pos))`:
 ```scheme
 (tga (n 8) val (out 8) (readout all)
-  (exclude-self (fetch (select~ (=~ x x)) pos)))
+  (argmax-vec (exclude-self (fetch (select~ (=~ x (key x))) (one-hot pos)))))
 ```
 
-**Induction (`big_induction`, non-causal `L = 4, d = 128`)** — additive QK conjunction (token equality + causal recency), followed by shifted positional gather gated on `<> prev 'none`:
+**Sliding-window argmax (`window_argmax`)** — chained query/key range mask combined with a key-only score:
+```scheme
+(tga (n 8) val (out 8) (readout all)
+  (fetch (select (where (<= (- pos 2) (key pos) pos) (key x))) pos))
+```
+
+**Induction (`big_induction`, non-causal `L = 4, d = 128`)** — filtered equality + recency tie-break returning `'none` on empty match, followed by shifted positional gather gated on `<> prev 'none`:
 ```scheme
 (tga (n 12) (tok 8) (out 9) (readout all)
   (define prev
-    (fetch (select (where (> pos pos) (+ (* (= tok tok) M) (key pos))))
+    (fetch (select (where (and (< (key pos) pos) (= tok (key tok)))
+                          (key pos)))
            pos
            'none))
   (if (<> prev 'none)
@@ -73,11 +96,11 @@ Each example reflects the actual circuit discovered by trained TGA models in thi
       'none))
 ```
 
-**Balanced brackets (`dyck`, causal)** — uniform causal mean for `depth / (pos + 1)`, local underflow flag, 1-channel key-only prefix-OR:
+**Balanced brackets (`dyck`, causal)** — uniform causal mean for `depth / (pos + 1)`, local underflow flag, 1-channel soft key-only prefix-OR (`7` simplified units total):
 ```scheme
 (tga (n 8) (tok 2) (out 3) (readout all) causal
   (define bal (mean (if (= tok 0) 1 -1)))
-  (define brk (prefix-or (< bal 0)))
+  (define brk (prefix-or~ (< bal 0)))
   (cond (brk       'broken)
         ((= bal 0) 'balanced)
         (else      'open)))
@@ -108,7 +131,7 @@ Each example reflects the actual circuit discovered by trained TGA models in thi
   (define p4 (exists? (= tok 4)))
   (define p5 (exists? (= tok 5)))
   (define cnt (+ p1 p2 p4 p5 (fetch (select (key (< pos 5))) (+ p0 p3))))
-  (bin cnt (1 2 3 4 5 6)))
+  (quantize cnt 6))
 ```
 
 **Language-model circuit fragment (causal character LM)** — combines symbolic evidence rules (bigram suppression, indentation continuation, induction copy, EMA repetition penalty) with a null-space entropy/temperature neuron:
@@ -119,7 +142,7 @@ Each example reflects the actual circuit discovered by trained TGA models in thi
     (combine
       (suppress (and (= prev #\*) (= tok #\*)) #\*)        ; avoid '***' after '**'
       (boost    (and (= prev #\newline) (= tok #\space)) #\space)
-      (copy     (fetch (select (= prev tok)) tok))         ; induction copy
+      (copy     (fetch (select (= prev (key tok))) tok))   ; induction copy
       (suppress (fetch (ema~ 0.3) tok))                    ; local repetition penalty
       (? (in tok prev) (out logits))))                     ; remaining dense LM weights
   (scale-temp logits (if (= tok #\space) 1.8 1)))          ; null-space entropy neuron
@@ -152,20 +175,21 @@ Every value in shrdlu is a **stream** — one value per token position `0..n-1` 
 | `real` | Continuous scalar (`x`, `bal`, `rk`) | 1D direction |
 | `bool` | Binary flag (`#t` / `#f`; `1` / `0` in arithmetic) | 1D bimodal direction |
 | `enum` / `pos` | Discrete symbol or index in `0..C-1` | Simplex or low-D geometric code (`rank ≤ C - 1`) |
-| `vec` | Fixed map over a finite domain (`hist`, `cdf`) | $K$-D linear subspace |
+| `vec` | Fixed map over a finite domain (`one-hot`, `hist`, `cdf`) | $K$-D linear subspace |
 | `phase` | Angle on a circle (`(cos ωa, sin ωa)`) | 2D periodic plane per harmonic |
 | `logits` | Additive log-odds distribution over output classes | Unembedding readout projection |
 
 ### Operand conventions
 
-- **Stream first, constant second:** binary stream-by-constant arithmetic writes the stream first — `(* x c)`, `(/ x c)`, `(% x c)` (e.g., `(* freq n)`, `(* (= tok tok) M)`).
-- **Query first, key second:** at the top level of an attention score, every binary score form takes **`(op query-expr key-expr)`** — mirroring `etaoin`'s `(qk c q k γ)` order:
-  - `(= (+ prev 1) pos)` matches `prev_i + 1 == pos_j`.
-  - `(> pos pos)` means `pos_i > pos_j` (strictly earlier keys `j < i`); `(<> pos pos)` means `pos_i ≠ pos_j` (exclude self).
-  - `(>~ x x)` softly scores keys with `x_j < x_i` (as in `nearest_smaller`).
-  - `(=~ x x)` softly scores keys with `x_j ≈ x_i`.
-  - `(when close? open?)` scores keys when `close?` holds at query `i` and `open?` holds at key `j`.
-  - Key-only expressions always go inside `(key ...)` / `(key~ ...)` (e.g., `(key (= tok 0))` tests `tok_j == 0` locally at key `j`).
+- **Stream first, constant second:** binary stream-by-constant arithmetic writes the stream first — `(* x c)`, `(/ x c)`, `(% x c)` (e.g., `(* freq n)`).
+- **Explicit `(key expr)` inside attention scores:** inside `select`, `select~`, `-select`, or `-select~`, bare stream names *always* evaluate at query position `i`, while **`(key expr)`** evaluates `expr` at key position `j`. There is no implicit positional query-vs-key convention:
+  - `(< (key pos) pos)` means strictly earlier keys `j < i`.
+  - `(<= (- pos 2) (key pos) pos)` means keys in `[i - 2, i]` (chained comparisons work naturally).
+  - `(= tok (key pos))` (`hop`: `tok_i == j`) vs. `(= pos (key tok))` (`position_of`: `i == tok_j`).
+  - `(= (key tok) 0)` tests `tok_j == 0` at the key; `(= tok 0)` tests `tok_i == 0` at the query.
+  - `(=~ x (key x))` softly scores keys with `x_j ≈ x_i`; `(<~ (key x) x)` softly scores keys with `x_j < x_i`.
+  - `(when close? (key open?))` scores keys when `close?` holds at query `i` and `open?` holds at key `j`.
+  - `(select (key is2))` scores key `j` solely by `is2_j`.
 - **Naming modifiers:** `~` suffix = **soft** (finite-temperature / smooth kernel / continuous approximation); `-` prefix = **anti-pointer** (inverted attention score paired with negated write).
 
 ---
@@ -184,47 +208,50 @@ Kernels are first-class values passed to `fetch` or `gated-pool`:
 | `(select~ score [temp])` | **Soft** | Structured finite-temperature weighted distribution | Moderate-temperature QK head |
 | `(-select score)` | **Hard anti** | Anti-pointer: minimizes `score` instead of maximizing, paired with negated write (valid on zero-sum/simplex codes like `pos`, `tok`) | Inverted sharp QK + negated OV write |
 | `(-select~ score [temp])` | **Soft anti** | Soft anti-pointer: softly attends away from `score`, paired with negated write (also pairs with `select~` for antithetic continuous covariance `cov~`) | Inverted soft QK + negated OV write |
-| `(ema~ lam)` | **Soft decay** | Causal exponential moving average `∝ exp(-lam · (i - j))` over `j ≤ i` | 1 head: staggered `=~ pos pos` bands (avoids RMSNorm saturation on long contexts) |
+| `(ema~ lam)` | **Soft decay** | Causal exponential moving average `∝ exp(-lam · (i - j))` over `j ≤ i` | 1 head: staggered `=~ pos (key pos)` bands (avoids RMSNorm saturation on long contexts) |
 | `uniform` | **Exact mean** | Uniform weights (`1/n`, or `1/(pos+1)` when causal); equivalent to `(select 0)` | 0 QK channels |
 
-Inside `select`, `select~`, `-select`, or `-select~`, `score` is an additive combination (`+`, `-`, `(* s c)`) of **score factors**, optionally masked with `(where pred score)` (excluding keys where `pred` fails). Every score factor has an unadorned **hard** form and a `~`-suffixed **soft** form:
+Inside `select`, `select~`, `-select`, or `-select~`, `score` is composed from **score factors** using `+`, `-`, `(* s c)`, **`(where pred score)`** (excludes keys where `pred` fails; if no key passes `pred`, the kernel has an empty match and `fetch` returns its `default`), and **`(lex s1 s2 ...)`** (lexicographic priority: maximize `s1` first, break ties by `s2`, etc., without needing a magic margin constant):
 
-| Hard / Soft | Semantics | Why primitive (TGA efficiency) |
-|---|---|---|
-| `(key k)` / `(key~ k)` | Score key `j` by `k_j` (sharp priority/filter vs. soft ramp/tilt) | 1 QK channel (`q ≈ const`); gives `argmax`, `exists?`, recency, prefix-OR |
-| `(= q k)` / `(=~ q k [w])` | Hard equality `q_i == k_j` vs. soft proximity kernel `q_i ≈ k_j` (optional width `w`) | 1 sublayer: `|V|` 1-hot or rank-`D` bilinear QK (`=`, incl. 0-cost discrete `tok` maps); 3–7 staggered SiLU QK bands (`=~`) |
-| `(<> q k)` / `(<>~ q k)` | Hard inequality `q_i ≠ k_j` vs. soft dissimilarity (e.g., `(<> pos pos)` excludes self) | 1 sublayer: negated equality / self-suppression QK bank |
-| `(< q k)` / `(<~ q k)` | Hard vs. soft order relation `q_i < k_j` (likewise `>`, `<=`, `>=` and `>~`, `<=~`, `>=~`) | 1 head: staggered-threshold triangular SiLU QK bank |
-| `(when q? k?)` / `(when~ q? k?)` | Asymmetric conjunction `q?_i ∧ k?_j` vs. soft bilinear gate (e.g., `(when close? open?)` in `dyck2`, or positional block routing) | 1 QK channel (`SiLU(q?) · SiLU(k?)`); asymmetric query-key predicate without an equality table |
+| Form | Hard / Soft | Semantics | Why primitive (TGA efficiency) |
+|---|---|---|---|
+| `(key expr)` | Inherits kernel | Evaluates `expr` at key position `j` (sharp priority under `select`, soft ramp/tilt under `select~`) | 1 QK channel (`q ≈ const`); gives `argmax`, `max~`, `exists?`, recency, prefix-OR |
+| `(= a b)` / `(=~ a b [w])` | Hard / Soft | Exact equality `a == b` vs. smooth proximity kernel `a ≈ b` (optional width `w`) | 1 sublayer: `|V|` 1-hot or rank-`D` bilinear QK (`=`, incl. 0-cost discrete `tok` maps); 3–7 staggered SiLU QK bands (`=~`) |
+| `(<> a b)` | Hard | Exact inequality `a ≠ b` (soft `(<>~ a b [w])` is standard sugar for `(- (=~ a b [w]))`) | 1 sublayer: negated equality / self-suppression QK bank |
+| `(< a b ...)` / `(<~ a b)` | Hard / Soft | Exact (possibly chained) order relation (`<`, `<=`, `>`, `>=`) vs. smooth order ramp (`<~`, `>~`; no `<=~`/`>=~` since boundary equality has measure zero on a smooth ramp) | 1 head: staggered-threshold triangular SiLU QK bank |
+| `(when q? (key k?))` | Hard | Asymmetric conjunction `q?_i ∧ k?_j` (e.g., `(when close? (key open?))` in `dyck2`; for soft attention use `(select~ (when ...))`) | 1 QK channel (`SiLU(q?) · SiLU(k?)`); asymmetric query-key predicate without an equality table |
 
-Because QK channels sum linearly inside a head, `+` composes independent factors for free (e.g., `(+ (* (= tok tok) M) (key pos))` adds a recency tie-break to an equality match, with `M` denoting a large dominance margin).
+Because QK channels sum linearly inside a head, `+` and `lex` compose independent factors in one head for free.
 
 ### 2. Attention readout and TGA-native gated pooling
 
 | Form | Kind | Semantics | Why primitive (TGA efficiency) |
 |---|---|---|---|
-| `(fetch kernel val [default])` | Inherits kernel | Attention-weighted transport of `val` over `kernel`; returns `default` when no key matches (or when guarded off by an enclosing `if`). Supports destructive subtraction `(- s (fetch ...))` into an existing stream (temporal high-pass / self-subtraction). | Co-gated OV bundle(s) writing to one output subspace; unifies redundant twins and OV-gate-muxed heads |
-| `(gated-pool kernel by fn)` | Inherits kernel | For each value `c` of discrete stream `by`, when `by_i == c` pool `(fn c)` over `kernel` into one shared stream (works over `uniform` as in `hist`, or `select~` as in `twosum_mod11`) | **TGA-native:** fuses pooling and per-case selection into `|V|` gated OV units (0 QK channels under `uniform`) |
-| `(rank~ x)` | **Soft** | Continuous rank estimate of `x_i` among attended keys (respects `causal`) | **TGA-native:** 1 attention sublayer combining `(select~ (=~ x x))` with staggered `x_i`-gated OV calibration (`2nd_argmax`, `argmedian`, `median`, `rank`, `argsort`, `greater_before`) |
+| `(fetch kernel val [default])` | Inherits kernel | Attention-weighted transport of `val` over `kernel`; returns `default` when `where` matches no key (or when guarded off by an enclosing `if`). Supports destructive subtraction `(- s (fetch ...))` into an existing stream (temporal high-pass / self-subtraction). | Co-gated OV bundle(s) writing to one output subspace; unifies redundant twins and OV-gate-muxed heads |
+| `(gated-pool kernel by fn)` | Inherits kernel | For each value `c` of discrete stream `by` (evaluated at query `i`), when `by_i == c` pool `(fn c)` (evaluated at key `j`) over `kernel` into one shared stream (works over `uniform` as in `hist`, or `select~` as in `twosum_mod11`) | **TGA-native:** fuses pooling and per-case selection into `|V|` gated OV units (0 QK channels under `uniform`) |
+| `(rank~ x)` | **Soft** | Continuous rank estimate of `x_i` among attended keys (respects `causal`) | **TGA-native:** 1 attention sublayer combining `(select~ (=~ x (key x)))` with staggered `x_i`-gated OV calibration (`2nd_argmax`, `argmedian`, `median`, `rank`, `argsort`, `greater_before`) |
 
 *Fused gated-bilinear fetch (efficiency rule & guardrail):* When a local symbolic stream multiplies a remote fetch — `(* q-expr (fetch kernel k-expr))`, such as `(* x (fetch ... x))` in `paired_dot`, `(* (mean x) (+ pos 1))` in `cumsum`, or query-gated group actions in `s3_prefix` — TGA fuses the multiply directly into **1 attention sublayer (0 MLPs)** via continuous/positional OV sigmoid gates. To prevent Failure Mode 1, `shrdlu` only allows this when both `q-expr` and `k-expr` are themselves named symbolic streams; unnamed low-rank bilinear projections stay in `(?)`.
 
-### 3. Local circuits
+### 3. Local and vector (`vec`) circuits
 
-Local circuits act independently at each position and may be lowered to SwiGLU MLP units and/or constant-`v` OV units (which act as local sigmoid neurons in TGA):
+Local circuits act independently at each position and may be lowered to SwiGLU MLP units, 0-unit linear maps, and/or constant-`v` OV units (which act as local sigmoid neurons in TGA):
 
 | Form | Semantics | Why primitive (TGA efficiency) |
 |---|---|---|
-| `+`, `-`, `(* x c)`, `(/ x c)` | Affine combinations and constant scaling | **0 units** (folded into downstream read vectors); any pure function of `pos` (e.g., `(/ k (+ pos 1))`, `(% pos 2)`) is likewise **0 units** via `pos` embeddings |
+| `+`, `-`, `(* x c)`, `(/ x c)` | Affine combinations and constant scaling (works componentwise on `vec`) | **0 units** (folded into downstream read vectors); any pure function of `pos` (e.g., `(/ k (+ pos 1))`, `(% pos 2)`) is likewise **0 units** via `pos` embeddings |
+| `(one-hot s)` | Lifts discrete `enum`/`pos` stream `s` (domain `0..C-1`) to a `C`-dim `vec` | **0 units** (discrete embeddings already span a simplex/one-hot subspace; enables 0-QK `(mean (one-hot tok))` count vectors) |
+| `(cumsum-vec v)` | Cumulative prefix sum along a `vec`'s coordinates (`cdf[k] = Σ_{j ≤ k} v[j]`) | **0 units** (fixed triangular linear map folded into downstream read vectors; gives 1-layer discrete `sort`) |
+| `(vec-ref v i)` | Extracts coordinate `i` of a `vec` stream | **0 units** for constant `i` (linear coordinate projection); dynamic discrete `i` lowers to `|V|` gated units (or fuses via `gated-pool`) |
+| `(argmax-vec v)`, `(argmin-vec v)` | Index of the largest/smallest entry of a `vec` → `enum` | **1 sublayer:** pairwise/winner MLP bank or direct linear readout on the `vec` subspace (`mode`, `closest_pair`) |
 | `=`, `<>`, `<`, `<=`, `>`, `>=` | Equality, inequality, and order predicates → `bool`; order ops are **variadic / chained** (`(< lo x hi)` tests a band) | 2-arg takes **1 threshold unit** (including causal rational `(<= frac (/ k (+ pos 1)))` without multiplying by `pos + 1`); 3-arg band `(< lo x hi)` takes **1 sublayer** (2 opposite-sided threshold units summed into one residual direction — naive `and` of two steps takes 2 layers) |
 | `not`, `and`, `or`, `xor` | Boolean negation, $k$-ary conjunction/disjunction, and exclusive-or | `not` is **0 units** (sign flip); $k$-ary `and`/`or` take **1 threshold unit** (`Σ b > k - 0.5` or `> 0.5`); `xor` takes **1 sublayer** via 2–4 quadrant-signed SwiGLU units (`prefix_parity`, vs. 2 layers naively) |
 | `(abs x)`, `(min a b)`, `(max a b)` | Local magnitude and pairwise extrema | **1 sublayer:** 1–2 SwiGLU units (`max(a, b) = a + SiLU(b - a)`, `abs(x) = SiLU(x) + SiLU(-x)`) |
 | `(* a b)` | Dynamic bilinear product of two streams | **1 sublayer:** 2–4 quadrant-signed SwiGLU units `SiLU(±a) · (±b)` (or fused into 1 OV sublayer when one operand is a `fetch`) |
 | `(% expr p)` | Remainder modulo constant `p` (alias `modulo`) | **0 units** on `pos` (`(% pos 2)`); **1–2 sublayers, $O(K)$ units** for modular sums `(% (+ a b) p)` via Fourier clock quadrature (vs. $O(p^2)$ lookup); XOR tree / periodic bins for small-`p` counts |
-| `(bin x (c1 c2 ...))` | Discretizes scalar `x` into class logits / bins by cutpoints `c1, c2, ...` | **1 sublayer:** bank of overlapping threshold/bump MLP + constant-`v` OV units (naive binary tree takes $O(\log C)$ layers) |
-| `(decode (s1 ...) ((p1 ...) out1) ...)` | Maps a small tuple of discrete/low-D streams into output classes | **1 sublayer:** small MLP class-detector bank (e.g., `(pos, last) -> distance` in `since_zero`, or 3D code → class logits) |
+| `(bin x (c1 c2 ... ck))` | Discretizes scalar `x` into integer class `0..k`, returning the number of cutpoints with `x >= c_m` (cutpoints sit *between* discrete values, e.g., half-integers `(0.5 1.5 ...)`) | **1 sublayer:** bank of overlapping threshold/bump MLP + constant-`v` OV units (naive binary tree takes $O(\log C)$ layers) |
 
-*Note on dynamic division:* General `(/ a b)` between two arbitrary runtime continuous streams is **not** a primitive — TGA has no cheap exact dynamic divider outside constant/`pos` denominators (which fold into weights) or small finite domains (`decode`).
+*Note on dynamic division and lookup tables:* General `(/ a b)` between two arbitrary runtime continuous streams is **not** a primitive — TGA has no cheap exact dynamic divider outside constant/`pos` denominators (which fold into weights). Likewise, arbitrary multi-input lookup tables are deliberately excluded: small explicit finite branching uses `cond` / `case`, while opaque multi-input truth tables stay in `(?)`.
 
 ### 4. Distributions and temperature (probabilistic outputs)
 
@@ -259,6 +286,10 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
 (define-syntax sq
   (syntax-rules () ((_ x) (* x x))))
 
+(define-syntax quantize
+  (syntax-rules ()
+    ((_ x kmax) (bin x (0.5 1.5 ... (- kmax 0.5))))))        ; expands to kmax half-integer cuts
+
 ;; Pooling, counting, high-pass, and antithetic covariance
 (define-syntax mean
   (syntax-rules () ((_ val) (fetch uniform val))))
@@ -274,7 +305,7 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
   (syntax-rules ()
     ((_ pred kmax)
      (let ((f (frac pred)))
-       (bin f ((/ 1 (+ pos 1)) ... (/ kmax (+ pos 1))))))))  ; expands to kmax rational cuts
+       (bin f ((/ 0.5 (+ pos 1)) ... (/ (- kmax 0.5) (+ pos 1))))))))
 
 (define-syntax high-pass~
   (syntax-rules () ((_ lam val) (- val (fetch (ema~ lam) val)))))
@@ -285,17 +316,25 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
                 (fetch (-select~ (key s)) v)))))
 
 (define-syntax exclude-self
-  (syntax-rules () ((_ fetched) (- fetched (* pos M)))))     ; 0-QK simplex self-subtraction
+  (syntax-rules () ((_ vec-dist) (- vec-dist (one-hot pos))))) ; 0-QK self-subtraction on a position vec
 
-;; Hard selection, pointers, existence, and parallel prefix scan
+;; Selection, score sugar, extrema, pointers, existence, and parallel prefix scan
+(define-syntax <>~
+  (syntax-rules ()
+    ((_ a b)   (- (=~ a b)))
+    ((_ a b w) (- (=~ a b w)))))
+
 (define-syntax exists?
   (syntax-rules () ((_ pred) (fetch (select (key pred)) pred #f))))
 
 (define-syntax prefix-or
   (syntax-rules () ((_ flag) (exists? flag))))               ; under causal mask
 
+(define-syntax prefix-or~
+  (syntax-rules () ((_ flag) (> (fetch (select~ (key flag)) (if flag 1 0)) 0))))
+
 (define-syntax gather
-  (syntax-rules () ((_ addr val) (fetch (select (= addr pos)) val))))
+  (syntax-rules () ((_ addr val) (fetch (select (= addr (key pos))) val))))
 
 (define-syntax argmax-of
   (syntax-rules () ((_ score val) (fetch (select (key score)) val))))
@@ -303,15 +342,21 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
 (define-syntax argmin-of
   (syntax-rules () ((_ score val) (fetch (select (- (key score))) val))))
 
+(define-syntax max-of
+  (syntax-rules () ((_ x) (fetch (select (key x)) x))))
+
+(define-syntax max~
+  (syntax-rules () ((_ x) (fetch (select~ (key x)) x))))
+
 (define-syntax first-where
   (syntax-rules ()
     ((_ pred val default)
-     (fetch (select (+ (* (key pred) M) (- (key pos)))) val default))))
+     (fetch (select (where (key pred) (- (key pos)))) val default))))
 
 (define-syntax last-where
   (syntax-rules ()
     ((_ pred val default)
-     (fetch (select (+ (* (key pred) M) (key pos))) val default))))
+     (fetch (select (where (key pred) (key pos))) val default))))
 
 (define-syntax scan
   (syntax-rules ()
@@ -346,31 +391,31 @@ At 300M scale, the simplifier plays the exact same role as **sparse circuit extr
 
 ### 2. Compiler (`shrdlu → etaoin`)
 
-Compilation is deterministic, zero-search **macro expansion → register allocation → instruction selection**:
+Compilation is deterministic, zero-search **macro expansion → subspace allocation → naturalistic unit-bank lowering**, targeting the compact mechanisms that real simplified TGA models actually learn (avoiding synthetic scaffolding like giant constant anchor slots or bloated staircase approximations):
 
-1. **Macro expansion & scheduling:** Expand macros into the core DAG and schedule circuits into minimal attention/MLP rounds — fusing enclosing `if` guards, `at` position predicates, and symbolic `(* a (fetch kernel b))` products directly into OV sigmoid gates or MLP gates, and folding affine ops and pure functions of `pos` (including 0-cost discrete `tok` permutations inside `=`) into read vectors / embeddings.
-2. **Subspace allocation:** Allocate orthogonal residual slots per live typed stream (width 1 for `real`/`bool`, `C` or `C - 1` for `enum`/`pos`, `2K` for `phase`), plus a calibrated constant anchor slot `(d 0)` to keep RMSNorm's `ρ` nearly constant across inputs (and a dedicated `W_U`-null-space slot when `scale-temp` is used). Liveness analysis reuses dead subspaces when width is constrained.
-3. **Unit-bank lowering:** Emit exact `etaoin` forms from each core primitive's template:
-   - `uniform` → 0 QK; `key`/`key~` or `when`/`when~` → 1 QK; `=`/`<>` → `|V|` 1-hot QK (or rank-`D` bilinear); `=~` / `<>~` / `<~` / `>~` / `ema~` → staggered SiLU QK bank.
+1. **Macro expansion & scheduling:** Expand macros into the core DAG and schedule circuits into minimal attention/MLP rounds — fusing enclosing `if` guards, `at` position predicates, and symbolic `(* a (fetch kernel b))` products directly into OV sigmoid gates or MLP gates, and folding affine ops, `one-hot`/`cumsum-vec`/`vec-ref`, and pure functions of `pos` (including 0-cost discrete `tok` permutations inside `=`) into read vectors / embeddings.
+2. **Subspace allocation:** Allocate compact residual subspaces per live typed stream (width 1 for `real`/`bool`, simplex/low-D `≤ C - 1` for `enum`/`pos`, `C` or `C - 1` for `vec`, `2K` for `phase`, and a `W_U`-null-space slot when `scale-temp` is used), working with TGA's natural RMSNorm geometry and reusing dead subspaces when width is constrained.
+3. **Unit-bank lowering:** Emit exact `etaoin` forms mirroring how real simplified TGA models realize each primitive:
+   - `uniform` → 0 QK; `key` or `when` → 1 QK; `=`/`<>` → compact simplex/bilinear QK; `=~` / `<~` / `>~` / `ema~` → staggered SiLU QK bank.
    - `fetch` → `dim(val)` co-gated OV units (`-select`/`-select~` negates both score and write); `gated-pool` → `|V|` gated OV units writing to one slot; `(* a (fetch ... b))` → continuous/positional gated-OV bank (0 MLPs); `rank~` → `=~` QK bank + staggered `x`-gated OV bank.
-   - `and`/`or`/2-arg comparisons → 1 MLP (or constant-`v` OV); chained 3-arg comparisons (`< lo x hi`) and `abs`/`min`/`max` → 1–2 SwiGLU MLPs; `xor` and local `(* a b)` → 2–4 quadrant SwiGLU MLPs; `bin`/`decode` → $C$ threshold/bump MLPs; `(% (+ a b) p)` → Fourier clock embeddings + quadrature OV/MLP bank; `combine` → sparse readout writes; `scale-temp` → 1 `W_U`-null-space MLP unit.
+   - `and`/`or`/2-arg comparisons → 1 MLP (or constant-`v` OV); chained 3-arg comparisons (`< lo x hi`) and `abs`/`min`/`max` → 1–2 SwiGLU MLPs; `xor` and local `(* a b)` → 2–4 quadrant SwiGLU MLPs; `bin`/`argmax-vec`/`cond`/`case` → small threshold/winner MLP bank; `(% (+ a b) p)` → Fourier clock embeddings + quadrature OV/MLP bank; `combine` → sparse readout writes; `scale-temp` → 1 `W_U`-null-space MLP unit.
 
-Compiled listings assemble directly into exact `TGATransformer` checkpoints via `asm.assemble`, providing synthetic ground-truth models for testing both the simplifier and the decompiler.
+Compiled listings assemble directly into exact `TGATransformer` checkpoints via `asm.assemble`. Exact `etaoin → shrdlu → etaoin` identity round-tripping is not required: decompiling and recompiling a model can legitimately produce a smaller, cleaner implementation than local `etaoin → etaoin` simplification.
 
 ### 3. Decompiler (`clean.etaoin → shrdlu`)
 
-Operating on simplified listings makes mechanistic decompilation $O(N_{\text{units}})$ in its grouping stage — no program search and no $O(N^2)$ unit-to-unit patching:
+Decompilation is **derivation-first** (no candidate-menu sweeps or program search), reading circuits directly from simplified weights, unit poles, subspaces, and geometry:
 
 1. **Per-unit functional typing & pole-splitting:**
    - Classify each QK channel (`static-pos`, `key-only`, `bilinear`) and each OV unit (`transport`, `guarded`, `gated-bilinear`, `erasure`/negative-copy, `local-sigmoid` — treating `local-sigmoid` alongside MLP units).
-   - **Pole-split bipolar SwiGLU MLPs** (`+` and `-` poles of `up`, matching `neuron-lens`) *before* grouping: in real LMs (~31% of MLPs in our character-LM probe), opposite signs of `up` multiplex two unrelated circuits onto one unit.
+   - **Pole-split bipolar SwiGLU MLPs** (`+` and `-` poles of `up`, matching `neuron-lens`) *before* grouping: both in real LMs (~31% of MLPs in our character-LM probe) and in simplified algorithmic models (`big_hist`, `greater_before`, `prefix_parity`), opposite signs of `up` multiplex distinct behaviors onto one unit.
    - Detect **`W_U`-null-space temperature units** via norm-vs-direction causal decomposition (units whose write lies in `W_U`'s bottom singular vectors and whose effect runs through `ρ = RMS(r_final)`).
-2. **Subspace-first circuit grouping:**
-   - **Write-side grouping (OV + MLP poles):** Cluster unit poles writing into a tight shared output subspace (or feeding the same downstream read subspace) into candidate banks: disjointly gated cases (`hist`, OV-gate-muxed heads, chained-comparison bands, `bin`), co-gated multi-D transport bundles (`hop8`), destructive negative writers into an existing upstream subspace (`high-pass~`, `exclude-self`), and quadrature cancellation pairs (`modadd`).
-   - **QK score-factor grouping:** Inside each head, cluster QK channels by which upstream stream pair `(q_stream, k_stream)` their weights align with (via weight inner products, or Jacobian/lens reads at 300M scale), recognizing `=` and 0-cost discrete `tok` permutations from the **head-summed** score matrix `S(a, b)` even when `D < V` (`set_intersect`, `twosum_mod11`).
-3. **Group-level verification, lifting, and macro folding:**
-   - Match each grouped circuit against the core primitives (checking both `select`/`select~` and `-select`/`-select~` polarity, and compensating for `ρ`-dewarping on continuous scalar readouts), then **verify causally** in `asm.interpret` by replacing the unit group with the candidate circuit's idealized output and checking against a freedom-matched control.
-   - Lift verified circuits to core forms, fold standard macros for readability, and emit `(?)` for any unit group that fails verification or violates the sparsity guardrails.
+2. **Subspace-first circuit derivation:**
+   - **Write-side grouping (OV + MLP poles):** Cluster unit poles writing into a shared output subspace (or feeding the same downstream read subspace) into candidate banks: disjointly gated cases (`hist`, OV-gate-muxed heads, chained-comparison bands, `bin`), co-gated multi-D transport bundles (`hop8`, `mean (one-hot tok)`), destructive negative writers into an existing upstream subspace (`high-pass~`, `exclude-self`), and quadrature cancellation pairs (`modadd`).
+   - **QK score-factor derivation:** Inside each head, project `(w_q, w_k)` onto upstream writer subspaces and factor the actual bilinear score surface `S_h(u, v) = Σ_c γ_c q_c(u) k_c(v)` directly into static-pos, key-only, equality/permutation, order, or smooth proximity factors — recognizing `=` and 0-cost discrete `tok` permutations from the **head-summed** score matrix `S(a, b)` even when `D < V` (`set_intersect`, `twosum_mod11`).
+3. **Subspace-targeted verification, lifting, and macro folding:**
+   - **Verify causally** in `asm.interpret` by patching *only* the derived circuit's output subspace against a freedom-matched control.
+   - Lift verified circuits to core forms, fold standard macros for readability, and emit `(?)` for any unit group that fails derivation, fails verification, or violates the sparsity guardrails.
 
 ---
 
