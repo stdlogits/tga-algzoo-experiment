@@ -130,6 +130,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
 
+    p_simp = sub.add_parser("simplify", help="Mechanistically simplify a TGA checkpoint or etaoin listing "
+                                             "into a sparse, canonical listing (tga_algzoo/simplify.py).")
+    p_simp.add_argument("source", type=str, help="A checkpoint (.pt) or an etaoin listing (with --task).")
+    p_simp.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
+    p_simp.add_argument("--n-samples", type=int, default=2048, help="Calibration inputs for simplification.")
+    p_simp.add_argument("--keep", type=float, default=0.985, help="Agreement floor (<= 0 disables argmax floor, using KL only).")
+    p_simp.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL(p_ref || p_new) in nats (<= 0 disables).")
+    p_simp.add_argument("--max-tail-kl", type=float, default=0.25, help="Maximum worst-1%% mean KL (CVaR_99) in nats (<= 0 disables).")
+    p_simp.add_argument("--sigfigs", type=int, default=2, help="Decimal significant figures (0 disables rounding).")
+    p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
+    p_simp.add_argument("--json", type=str, default=None, help="Optional JSON path for the per-stage simplification report.")
+
     return parser
 
 
@@ -270,6 +282,43 @@ def main(argv: list[str] | None = None) -> None:
                     "model_config": model.cfg.to_dict(),
                     "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, args.out)
         print(f"assembled {args.listing} ({model.cfg.task}) into {args.out}")
+        return
+
+    if args.command == "simplify":
+        from .asm import config, disassemble, parse
+        from .frame import inputs
+        from .simplify import simplify
+
+        if args.source.endswith(".pt"):
+            model, cfg, _ = load_checkpoint(args.source, device="cpu")
+            lst = disassemble(model, np.eye(cfg.d_model))
+        else:
+            if args.task is None:
+                raise SystemExit("a listing needs --task")
+            lst = parse(Path(args.source).read_text())
+            cfg = config(lst, args.task)
+        x = inputs(cfg, args.n_samples)
+        sf = None if args.sigfigs <= 0 else args.sigfigs
+        keep = None if args.keep <= 0 else args.keep
+        max_kl = None if args.max_kl <= 0 else args.max_kl
+        max_tail_kl = None if args.max_tail_kl <= 0 else args.max_tail_kl
+        res = simplify(lst, x, keep=keep, max_kl=max_kl, max_tail_kl=max_tail_kl,
+                       scalar=(cfg.task_type == "scalar"), sigfigs=sf)
+        text = res.text(x)
+        if args.json:
+            Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json).write_text(json.dumps(res.report, indent=2) + "\n")
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+            r0, r1 = res.report["raw"], res.report["simplified"]
+            kl_s = f", kl {res.report['kl']:.4f}" if res.report["kl"] is not None else ""
+            print(f"simplified {args.source}: units {r0['units']} -> {r1['units']} "
+                  f"(qk {r1['qk']}, ov {r1['ov']}, mlp {r1['mlp']}), "
+                  f"nnz {r0['nnz']} -> {r1['nnz']}, slots {r1['slots']}/{lst.d}, "
+                  f"{res.report['metric']} {res.report['agree']:.4f}{kl_s}; wrote {args.out}")
+        else:
+            print(text, end="")
         return
 
     if args.command == "census":

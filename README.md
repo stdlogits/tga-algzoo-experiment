@@ -199,13 +199,18 @@ tga-algzoo census train
   ablation and patching).
 - `tga_algzoo/frame.py`: the disassembler's canonical frame (every writer's and reader's
   matrix jointly diagonalized) and slot comments naming each slot's writers and readers.
+- `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (exact gauge
+  normalization, `neuron-lens` RelP attribution with exact final-norm and `CVaR_99` tail scoring,
+  RelP-ordered coarse drops, kurtosis-guarded open-head realignment, TV twin-head merging,
+  per-sublayer unit pruning, activation-space OV/QK/MLP merging, constant/dead unit snapping,
+  active-subspace re-framing, weight sparsification, and rounding).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
 - `tga_algzoo/census.py`: the census (its tasks, widths and seeds, and training).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `resid`, `circuit`, `disasm`, `asm`, `zoo`, `census`).
+  `resid`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and
   every twin seed's circuit.
 - `tests/`: portable contract tests.

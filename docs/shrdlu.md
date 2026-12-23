@@ -7,7 +7,7 @@ shrdlu  --compiler-->   etaoin  --assembler-->        weights
 shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
 ```
 
-Programs open with their target architecture — `(tga ...)` here, leaving room for `(gdn ...)` or `(hybrid ...)` later, just as `etaoin` does. Neither the simplifier, compiler, nor decompiler is built yet; this v3 draft is grounded in an empirical survey of ~55 trained TGA models — from `d = 8` census organisms and 4-layer `d = 128` algorithmic models through adversarial probes (non-Abelian groups, continuous geometry, associative recall) and a 4-layer causal character-level language model — and aimed at scaling to ~300M-parameter models.
+Programs open with their target architecture — `(tga ...)` here, leaving room for `(gdn ...)` or `(hybrid ...)` later, just as `etaoin` does. The simplifier (`tga_algzoo/simplify.py`) is built; the compiler and decompiler are not yet built. This v3 draft is grounded in an empirical survey of ~55 trained TGA models — from `d = 8` census organisms and 4-layer `d = 128` algorithmic models through adversarial probes (non-Abelian groups, continuous geometry, associative recall) and a 4-layer causal character-level language model — and aimed at scaling to ~300M-parameter models.
 
 ---
 
@@ -328,12 +328,15 @@ The goal of the full pipeline is to produce **close mechanistic approximations o
 
 Raw trained models carry substantial structural slack that does not change the underlying algorithm: idle layers (`L1` in `big_induction`, `L2`–`L3` in `big_sort`, `L1`/`L3` in `big_hist`), 100%-redundant twin heads (`big_2nd_argmax` L3, `big_induction` L2), duplicate OV units (`big_hist`), small dense weight noise across unused slots, and arbitrary per-unit `α` vs. `1/α` gauges.
 
-The **simplifier** is an `etaoin → etaoin` canonicalization and sparsification pass that strips a raw listing down to a clean, decompilable sparse submodel while reporting exact fidelity cost via `asm.interpret`:
+The **simplifier** (`tga_algzoo/simplify.py`, CLI `tga-algzoo simplify`) is a deterministic, zero-search `etaoin → etaoin` pipeline that strips a raw listing down to a clean, decompilable sparse submodel while reporting exact fidelity (`agreement`, mean `KL`, and worst-1% `CVaR_99` tail `KL`) against the original logits via `asm.interpret`:
 
-1. **Gauge normalization & static-QK preservation:** Balance OV (`v`/`write`) and MLP (`up`/`write`) unit scales, and separate static positional QK channels (`pos_var`) from input-varying channels (`in_var`) so purely positional heads (`reverse`, `window_argmax`, `modadd`, `induction` L0, LM lag-1 shifts) are never wrongly dropped.
-2. **Redundancy collapsing (before pruning):** Cluster duplicate units and twin heads with matching attention/activation profiles and aligned write subspaces, merging or pruning redundant copies together — avoiding solo-ablation's failure mode where twin heads each show `solo_drop ≈ 0`.
-3. **Dead-unit & dead-layer pruning:** Remove units and sublayers whose ablation stays within the fidelity budget (preserving unembed-null-space temperature units whose causal impact runs through `ρ = RMS(r_final)` rather than direct `W_U` projection).
-4. **Weight sparsification, rounding, and active-subspace re-framing:** Zero small slot coefficients below threshold, snap saturated gates, and re-run `frame.canonical_frame` on the active subnetwork so unused slots drop out cleanly.
+- **Stage 0 (`canonicalize`):** Exact gauge normalization (unit-norm `v`/`up`, positive dominant write sign, centered classification readout).
+- **Repeat until converged:**
+  - **Stage 1 (`relp`):** Single forward + RelP backward pass (`neuron-lens` LN, SiLU identity `σ(g)`, and `β = 0.5` half rules, exact final-norm sensitivity for `W_U`-null-space temperature neurons, adaptive-temperature softmax for saturated pointer heads, key-centered QK scoring for static positional heads, and `CVaR_99` tail aggregation for rare branches).
+  - **Stages 2a–2c (`coarse_drop` → `realign_heads` → `merge_heads`):** RelP-ordered removal of unused `pos`, dead sublayers (including cancelling pairs), uniform QKs, and dead heads; kurtosis-guarded SVD realignment of unprivileged constant-open heads; TV-distance twin-head merging.
+  - **Stages 3a–3b (`unit_drop` → `merge_units`):** Per-sublayer RelP bisection (with RMS energy-ratio `γ` compensation on pruned QK channels) followed by activation-space functional merging of OV, QK, and MLP pairs ranked by exact output/score residual.
+  - **Stages 4a–4c (`snap_units` → `reframe_slots` → `sparsify_compact`):** Snap always-closed units and key-constant QK channels to `0`, snap constant-open OV/MLP gates and constant-Q queries to 1-term reads on the anchor slot, re-frame the active subspace and bisect dead slots, then relative-threshold weights and compact unit indices.
+- **Stage 5 (`round`):** Clean decimal rounding (`sigfigs`).
 
 This cleanly separates two distinct error budgets:
 - **Simplifier cost (`raw.etaoin → clean.etaoin`):** how much agreement was traded for sparsity and deduplication.

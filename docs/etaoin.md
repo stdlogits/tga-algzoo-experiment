@@ -10,7 +10,7 @@ shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weight
 ```
 
 - **Assembler & disassembler** (`tga_algzoo/asm.py`, `tga_algzoo/frame.py`, built): pure notation changes and exact inverses — no idealizations.
-- **Simplifier** (planned): the one stage that trades accuracy for size (pruning, rounding, merging).
+- **Simplifier** (`tga_algzoo/simplify.py`, built): the one stage that trades accuracy for size (pruning, merging, gate snapping, sparsification, rounding) while reporting exact fidelity cost.
 - **Compiler & decompiler** (planned): translate between etaoin's exact weights and [shrdlu](shrdlu.md), the high-level circuit language (e.g., reading `sigmoid(80 (x - 0.5))` as `x > 0.5`).
 
 ---
@@ -145,6 +145,7 @@ Joint diagonalization outperforms simpler frames: first-writer blocks hide cross
 
 ```bash
 tga-algzoo disasm runs/<run>/checkpoint.pt --out model.etaoin
+tga-algzoo simplify runs/<run>/checkpoint.pt --out clean.etaoin --keep 0.985 --json report.json
 tga-algzoo asm model.etaoin --task hist --out runs/<run>/assembled.pt
 tga-algzoo circuit model.etaoin --task hist --out circuit.png
 ```
