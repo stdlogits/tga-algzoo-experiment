@@ -379,3 +379,150 @@ def test_simplify_drops_cancelling_sublayer_pair():
     res = simp.simplify(lst, x, keep=0.99, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
     assert res.report["simplified"]["mlp"] == 0
     assert res.report["agree"] == 1.0
+
+
+def test_simplify_realigns_constant_open_ov_and_mlp_subsets_in_mixed_layers():
+    # Mixed head (1 conditionally gated OV unit + 3 constant-open unprivileged OV units storing a
+    # rank-1 map) AND mixed MLP layer (1 nonlinear gated MLP + 3 constant-open MLPs storing a
+    # rank-1 map). Stage 3b should compress each 3-unit constant-open sub-bundle to 1 unit without
+    # disturbing the conditionally gated units.
+    n, d, H, D, M = 4, 8, 1, 4, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    pos[:, 0] = 10.0  # strong constant anchor
+    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
+    gamma = np.ones((1, H, D), dtype=np.float32)
+
+    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+    # Unit 0: conditionally gated OV (fires iff x_last > 0) writing to slot 2
+    ov[0, 0, 0, 0, 1] = 12.0
+    ov[0, 0, 0, 1, 1] = 1.0
+    ov[0, 0, 0, 2, 2] = 6.0
+    # Units 1..3: 3 constant-open unprivileged OV units all implementing the same rank-1 map slot 1 -> slot 3
+    for u in (1, 2, 3):
+        ov[0, 0, u, 0, 0] = 6.0
+        ov[0, 0, u, 1, 1] = 1.0
+        ov[0, 0, u, 2, 3] = 2.0
+
+    mlp = np.zeros((1, M, 3, d), dtype=np.float32)
+    # Unit 0: nonlinear gated MLP firing on slot 2 -> slot 4
+    mlp[0, 0, 0, 2] = 8.0
+    mlp[0, 0, 1, 2] = 1.0
+    mlp[0, 0, 2, 4] = 6.0
+    # Units 1..3: 3 constant-open unprivileged MLPs all implementing rank-1 map slot 3 -> slot 5
+    for u in (1, 2, 3):
+        mlp[0, u, 0, 0] = 6.0
+        mlp[0, u, 1, 3] = 1.0
+        mlp[0, u, 2, 5] = 2.0
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 4.0, 3.0, 4.0, 3.0, 0.0, 0.0]
+    reads[1] = -reads[0]
+    lst = asm.Listing(
+        n=n, readout="last", causal=False, heads=H, head_dim=D, d=d, vocab=None, out=2,
+        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    )
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(256, n, generator=g)
+
+    # Call Stage 3b directly after Stage 3a to verify subset realignment itself (before Stage 3d unit merge)
+    ref_lg = asm.interpret(lst, x).logits
+    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
+    snapped = simp._stage_snap_units(lst, x, ok)
+    realigned = simp._stage_realign_subsets(snapped, x, ok, allow_same_rank=True)
+    st = simp.listing_stats(realigned)
+    assert st["ov"] == 2    # 1 gated + 1 realigned open (3 -> 1)
+    assert st["mlp"] == 2   # 1 gated + 1 realigned open (3 -> 1)
+    assert ok(realigned)
+
+
+def test_simplify_merges_partially_overlapping_heads():
+    # Two uniform heads with D=4, each carrying 3 live gated units (3 + 3 = 6 > D, so naive
+    # slot migration cannot merge them!): h1 = {A0, A1, B}, h2 = {A0, A1, C}.
+    # Folding overlap {A0, A1} across heads leaves 4 units total (<= D), collapsing into 1 head.
+    n, d, H, D, V = 4, 10, 2, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 8.0
+    for v in range(V):
+        embed[v, 1 + v] = 2.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
+    gamma = np.ones((1, H, D), dtype=np.float32)
+    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+    # Overlap A0, A1 (gated on tok 0 and tok 1) appear in BOTH heads
+    for h in (0, 1):
+        for u in (0, 1):
+            ov[0, h, u, 0, 1 + u] = 8.0   # distinct conditional gate (not constant-open)
+            ov[0, h, u, 1, 1 + u] = 1.0
+            ov[0, h, u, 2, 5 + u] = 6.0
+    # B (tok 2) only in h0; C (tok 3) only in h1
+    ov[0, 0, 2, 0, 3] = 8.0
+    ov[0, 0, 2, 1, 3] = 1.0
+    ov[0, 0, 2, 2, 7] = 10.0
+    ov[0, 1, 2, 0, 4] = 8.0
+    ov[0, 1, 2, 1, 4] = 1.0
+    ov[0, 1, 2, 2, 8] = 10.0
+    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+    reads = np.zeros((V, d), dtype=np.float32)
+    for v in range(V):
+        reads[v, 5 + v] = 8.0
+    lst = asm.Listing(
+        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    )
+    g = torch.Generator().manual_seed(6)
+    x = torch.randint(0, V, (256, n), generator=g)
+    ref_lg = asm.interpret(lst, x).logits
+    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
+    merged = simp._stage_merge_heads(lst, x, ok)
+    st = simp.listing_stats(merged)
+    assert st["heads"] == 1
+    assert st["ov"] == 4
+    assert ok(merged)
+
+
+def test_simplify_merges_behaviorally_equivalent_head_remainders():
+    # Two uniform heads with D=3:
+    # - h0 has 1 clean unit B (gated on slot 1 + slot 2 via tok 0/1)
+    # - h1 has 2 separate units C0, C1 (gated individually on tok 0 and tok 1) whose SUM equals
+    #   0.5 * Y_B! Neither C0 nor C1 matches B unit-by-unit, yet Y_C == 0.5 * Y_B.
+    # Stage 3c step 2 detects behavioral equivalence, scales B by 1.5, and drops h1.
+    n, d, H, D, V = 4, 8, 2, 3, 3
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 8.0
+    for v in range(V):
+        embed[v, 1 + v] = 2.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
+    gamma = np.ones((1, H, D), dtype=np.float32)
+    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+    # h0 unit B: fires on tok 0 OR tok 1 (gate = 12*(d1 + d2) - 4*d0/8), reads (d1 + d2), writes d4
+    ov[0, 0, 0, 0] = [-1.0, 12.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 0, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 0, 0, 2, 4] = 8.0
+    # h1 units C0 (fires ONLY on tok 0) and C1 (fires ONLY on tok 1): together sum to ~0.5 * Y_B
+    ov[0, 1, 0, 0] = [-1.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 1, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 1, 0, 2, 4] = 4.0
+    ov[0, 1, 1, 0] = [-1.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 1, 1, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ov[0, 1, 1, 2, 4] = 4.0
+    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 4] = 6.0
+    reads[1, 4] = -6.0
+    reads[2, 3] = 4.0
+    lst = asm.Listing(
+        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    )
+    g = torch.Generator().manual_seed(8)
+    x = torch.randint(0, V, (256, n), generator=g)
+    ref_lg = asm.interpret(lst, x).logits
+    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.05
+    merged = simp._stage_merge_heads(lst, x, ok)
+    st = simp.listing_stats(merged)
+    assert st["heads"] == 1
+    assert st["ov"] == 1
+    assert ok(merged)

@@ -14,19 +14,23 @@ cost of every pass via `asm.interpret`:
     tail aggregation (`RMS + 0.5 * top-1% mean`) for rare-branch circuits.
   - Stage 2a (`coarse_drop`): RelP-ordered removal of unused `pos`, dead sublayers (plus adjacent
     cancelling sublayer pairs), uniform QKs, and dead heads.
-  - Stage 2b (`realign_heads`): SVD rank compression of genuinely constant-open heads ONLY when
-    excess kurtosis vs. Haar random rotations confirms the OV basis is unprivileged.
-  - Stage 2c (`merge_heads`): TV-distance twin-head merging (OV slot migration, or bilinear SVD
-    only when both heads are genuinely constant-open and unprivileged).
-  - Stage 3a (`unit_drop`): per-sublayer RelP bisection (MLP, QK with RMS energy-ratio gamma
+  - Stage 2b (`unit_drop`): per-sublayer RelP bisection (MLP, QK with RMS energy-ratio gamma
     compensation, OV).
-  - Stage 3b (`merge_units`): activation-space functional merging of OV, MLP, and QK unit pairs
-    ranked by exact output/score approximation residual.
-  - Stage 4a (`snap_units`): snap always-closed OV/MLP/QK units to 0, key-constant QK channels to
+  - Stage 3a (`snap_units`): snap always-closed OV/MLP/QK units to 0, key-constant QK channels to
     0 (exact softmax invariance), and constant-open OV/MLP gates & constant-Q queries to 1-term
-    reads on the constant anchor slot.
-  - Stage 4b (`reframe_slots`): active-subspace canonical re-framing and dead-slot elimination.
-  - Stage 4c (`sparsify_compact`): relative weight sparsification and contiguous unit compaction.
+    reads on the constant anchor slot (`one_slot`).
+  - Stage 3b (`realign_subsets`): kurtosis-guarded SVD realignment of structurally constant-open
+    (`one_slot`-snapped) OV subsets inside any head and constant-open MLP subsets inside any
+    layer — zero extra open-gate thresholds, leaving gated units untouched.
+  - Stage 3c (`merge_heads`): generalized TV-distance twin-head merging for `h1 = A U B`,
+    `h2 = A U C`: (1) fold cross-head overlap `A` via activation-space matching, (2) collapse
+    behaviorally equivalent unmatched remainders (`Y_C ~= alpha * Y_B`, keeping the sparser
+    implementation scaled by `1 + alpha`), (3) SVD-merge constant-open unprivileged sub-bundles
+    `B_open + C_open`, and (4) migrate remaining `C` into free slots of `h1` if room allows.
+  - Stage 3d (`merge_units`): activation-space functional merging of within-head OV & QK pairs
+    (norm-preserving QK merge) and within-layer MLP pairs ranked by exact output/score residual.
+  - Stage 4a (`reframe_slots`): active-subspace canonical re-framing and dead-slot elimination.
+  - Stage 4b (`sparsify_compact`): relative weight sparsification and contiguous unit compaction.
 - Stage 5 (`round`): clean decimal rounding (`sigfigs`).
 """
 
@@ -296,7 +300,7 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
     return {"ov": ov_s, "mlp": mlp_s, "qk": qk_s}
 
 
-# --- Helpers: anchor slot, QK pruning, kurtosis privilege check ----------------------------------
+# --- Helpers: anchor slot, QK pruning, kurtosis privilege check, snapped-gate test ---------------
 
 def _constant_anchor_slot(run: Run, d: int) -> int | None:
     """Slot with the largest mean embedding magnitude (`one_slot`), if nonzero."""
@@ -310,6 +314,14 @@ def _constant_anchor_slot(run: Run, d: int) -> int | None:
 def _norm_resid(run: Run, site: str) -> torch.Tensor:
     r = run.resid[site]
     return r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)
+
+
+def _is_snapped_open_gate(gate_vec: np.ndarray, one_slot: int | None, nr_one: float) -> bool:
+    """Purely structural check (no extra threshold): True iff `snap_units` snapped this unit's
+    gate vector to a single positive-pre-activation entry along `one_slot`."""
+    if one_slot is None or abs(nr_one) < 0.05:
+        return False
+    return int(np.count_nonzero(gate_vec)) == 1 and float(gate_vec[one_slot]) * nr_one > 1.5
 
 
 def _qk_prune_head(lst: Listing, run: Run, l: int, h: int, keep_idx: list[int], *, compensate: bool = True) -> Listing:
@@ -345,32 +357,13 @@ def _qk_prune_head(lst: Listing, run: Run, l: int, h: int, keep_idx: list[int], 
     return out
 
 
-def _constant_open_ov_info(
-    lst: Listing, run: Run, l: int, h: int, act: list[int],
-) -> tuple[bool, np.ndarray, torch.Tensor]:
-    """Check whether all active OV units in head (l, h) have genuinely constant-open gates
-    (mean > 0.90, std < 0.03) and return `(is_const_open, g_means, o_act[N, k])`."""
-    nr = _norm_resid(run, f"L{l} attn")
-    at = slice(-1, None) if (lst.readout == "last" and l == lst.n_layers - 1) else slice(None)
-    A = run.layers[l]["A"][:, h]  # [B, Tq, T]
-    Wg = torch.as_tensor(lst.ov[l, h, act, 0], dtype=torch.float64)
-    Wv = torch.as_tensor(lst.ov[l, h, act, 1], dtype=torch.float64)
-    g = torch.sigmoid(nr[:, at] @ Wg.T).reshape(-1, len(act))
-    v = nr @ Wv.T  # [B, T, k]
-    o = torch.einsum("bij,bjk->bik", A, v).reshape(-1, len(act))
-    g_mean = g.mean(dim=0)
-    g_std = g.std(dim=0)
-    is_const = bool((g_mean.min().item() > 0.90) and (g_std.max().item() < 0.03))
-    return is_const, g_mean.numpy(), o
-
-
-def _ov_basis_is_unprivileged(o_act: torch.Tensor, *, n_rot: int = 4) -> bool:
-    """Return True iff the active OV activations show no excess-kurtosis basis privilege over
+def _basis_is_unprivileged(acts: torch.Tensor, *, n_rot: int = 4) -> bool:
+    """Return True iff activations `[N, k]` show no excess-kurtosis basis privilege over
     deterministic Haar orthogonal rotations (same metric as `inspect.py`)."""
-    k = o_act.shape[-1]
+    k = acts.shape[-1]
     if k <= 1:
         return True
-    raw_k = excess_kurtosis(o_act)
+    raw_k = excess_kurtosis(acts)
     raw_v = raw_k[~torch.isnan(raw_k)]
     if raw_v.numel() == 0:
         return True
@@ -382,7 +375,7 @@ def _ov_basis_is_unprivileged(o_act: torch.Tensor, *, n_rot: int = 4) -> bool:
     rot_meds, rot_p90s, rot_maxs = [], [], []
     for _ in range(n_rot):
         R = random_orthogonal(k, gen)
-        rk = excess_kurtosis(o_act @ R)
+        rk = excess_kurtosis(acts @ R)
         rv = rk[~torch.isnan(rk)]
         if rv.numel() == 0:
             continue
@@ -397,26 +390,77 @@ def _ov_basis_is_unprivileged(o_act: torch.Tensor, *, n_rot: int = 4) -> bool:
     return (raw_med <= r_med + 0.25) and (raw_p90 <= r_p90 + 0.50) and (raw_max <= max(3.0, r_max + 1.5))
 
 
-def _const_open_gate_vec(lst: Listing, run: Run, l: int, h: int, fallback_u: int) -> tuple[np.ndarray, float]:
-    """Return `(gate_vec, effective_sigmoid)` for a constant-open OV slot."""
-    d = lst.d
-    one_slot = _constant_anchor_slot(run, d)
-    if one_slot is not None:
-        nr = _norm_resid(run, f"L{l} attn")
-        at = slice(-1, None) if (lst.readout == "last" and l == lst.n_layers - 1) else slice(None)
-        nr_one = float(nr[:, at, one_slot].mean().item())
-        if abs(nr_one) >= 0.05:
-            gv = np.zeros(d, dtype=np.float32)
-            gv[one_slot] = np.float32(6.0 / nr_one)
-            return gv, float(1.0 / (1.0 + math.exp(-6.0)))
-    gv = lst.ov[l, h, fallback_u, 0].copy()
-    nr = _norm_resid(run, f"L{l} attn")
-    at = slice(-1, None) if (lst.readout == "last" and l == lst.n_layers - 1) else slice(None)
-    g_eff = float(torch.sigmoid(nr[:, at] @ torch.as_tensor(gv, dtype=torch.float64)).mean().item())
-    return gv, max(g_eff, 1e-4)
+_ov_basis_is_unprivileged = _basis_is_unprivileged  # backwards-compatible alias
 
 
-# --- Stage 2a / 2b / 2c: coarse drop, open-head realignment, twin-head merge ---------------------
+def _rank1_merge_err(
+    a_new: np.ndarray, w_new: np.ndarray,
+    a1: np.ndarray, w1: np.ndarray,
+    a2: np.ndarray, w2: np.ndarray,
+) -> float:
+    """Exact Frobenius relative error ||a_new w_new^T - (a1 w1^T + a2 w2^T)||_F / ||a1 w1^T + a2 w2^T||_F
+    in O(N + d) without materializing [N, d] matrices."""
+    s11, s22, s12 = float(np.dot(a1, a1)), float(np.dot(a2, a2)), float(np.dot(a1, a2))
+    t11, t22, t12 = float(np.dot(w1, w1)), float(np.dot(w2, w2)), float(np.dot(w1, w2))
+    snn, tnn = float(np.dot(a_new, a_new)), float(np.dot(w_new, w_new))
+    sn1, sn2 = float(np.dot(a_new, a1)), float(np.dot(a_new, a2))
+    tn1, tn2 = float(np.dot(w_new, w1)), float(np.dot(w_new, w2))
+    target_sq = max(0.0, s11 * t11 + s22 * t22 + 2.0 * s12 * t12)
+    if target_sq <= 1e-24:
+        return 0.0
+    diff_sq = max(0.0, snn * tnn + target_sq - 2.0 * (sn1 * tn1 + sn2 * tn2))
+    return math.sqrt(diff_sq / target_sq)
+
+
+def _best_bilinear_merge_vectors(
+    g1: np.ndarray, o1: np.ndarray, v1: np.ndarray, w1: np.ndarray,
+    g2: np.ndarray, o2: np.ndarray, v2: np.ndarray, w2: np.ndarray,
+) -> tuple[float, str, np.ndarray, np.ndarray] | None:
+    """Evaluate both exact rank-1 factorizations (shared read vs. shared write) for two bilinear
+    units in activation space; return `(rel_err, mode, new_v, new_w)` for the tighter fit."""
+    gg = float(np.dot(g1, g1))
+    g2_sq = float(np.dot(g2, g2))
+    if gg <= 1e-20 or g2_sq <= 1e-20:
+        return None
+    alpha = float(np.dot(g2, g1) / gg)
+    if alpha <= 0.0:
+        return None
+    g_res = math.sqrt(max(0.0, g2_sq - alpha * alpha * gg) / g2_sq)
+    if g_res > 0.30:
+        return None
+
+    a1, a2 = g1 * o1, g2 * o2
+    best: tuple[float, str, np.ndarray, np.ndarray] | None = None
+
+    o1_sq = float(np.dot(o1, o1))
+    if o1_sq > 1e-20:
+        beta_v = float(np.dot(o2, o1) / o1_sq)
+        w_new = w1 + (alpha * beta_v) * w2
+        err_a = _rank1_merge_err(g1 * o1, w_new, a1, w1, a2, w2)
+        best = (err_a, "w", v1, w_new)
+
+    w1_sq = float(np.dot(w1, w1))
+    if w1_sq > 1e-20:
+        beta_w = float(np.dot(w2, w1) / w1_sq)
+        v_new = v1 + (alpha * beta_w) * v2
+        o_new = o1 + (alpha * beta_w) * o2
+        err_b = _rank1_merge_err(g1 * o_new, w1, a1, w1, a2, w2)
+        if best is None or err_b < best[0]:
+            best = (err_b, "v", v_new, w1)
+
+    return best
+
+
+def _best_bilinear_pair_merge(
+    g_acts: np.ndarray, v_acts: np.ndarray, vs: np.ndarray, ws: np.ndarray, i: int, j: int,
+) -> tuple[float, str, np.ndarray, np.ndarray] | None:
+    return _best_bilinear_merge_vectors(
+        g_acts[:, i], v_acts[:, i], vs[i], ws[i],
+        g_acts[:, j], v_acts[:, j], vs[j], ws[j],
+    )
+
+
+# --- Stage 2a / 2b: coarse drop & RelP unit drop -------------------------------------------------
 
 def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Listing:
     """Stage 2a: RelP-ordered drop of unused `pos`, dead sublayers (including cancelling pairs),
@@ -424,14 +468,12 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     out = copy.deepcopy(lst)
     L, H, M = out.n_layers, out.heads, out.mlp_dim
 
-    # 1. Unused pos
     if out.pos.any():
         c = copy.deepcopy(out)
         c.pos[:] = 0.0
         if ok_fn(c):
             out = c
 
-    # 2. Dead sublayers, RelP-ordered weakest first
     sublayers: list[tuple[float, int, str]] = []
     for l in range(L):
         if out.ov[l].any():
@@ -479,7 +521,6 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
             if ok_fn(c):
                 out = c
 
-    # 3. Uniform heads (drop QK on heads whose attention does not need selectivity), weakest QK RelP first
     qk_heads = [
         (float(scores["qk"][l, h].sum()), l, h)
         for l in range(L) for h in range(H)
@@ -493,7 +534,6 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
         if ok_fn(c):
             out = c
 
-    # 4. Dead heads, RelP-ordered weakest first (before head merging!)
     live_heads = [
         (float(scores["ov"][l, h].sum()), l, h)
         for l in range(L) for h in range(H)
@@ -513,117 +553,8 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     return out
 
 
-def _stage_realign_heads(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_rank: bool = True) -> Listing:
-    """Stage 2b: SVD-realign genuinely constant-open heads whenever kurtosis vs. Haar rotations
-    confirms the OV basis is unprivileged (canonicalizing into singular-value order and optionally
-    truncating rank via bisection)."""
-    out = copy.deepcopy(lst)
-    run = interpret(out, x)
-    L, H, D = out.n_layers, out.heads, out.head_dim
-    for l in range(L):
-        for h in range(H):
-            act = [u for u in range(D) if out.ov[l, h, u].any()]
-            if len(act) <= 1:
-                continue
-            is_const, g_mean, o_act = _constant_open_ov_info(out, run, l, h, act)
-            if not is_const or not _ov_basis_is_unprivileged(o_act):
-                continue
-            W_eff = out.ov[l, h, act, 2].astype(np.float64) * g_mean[:, None]
-            V_act = out.ov[l, h, act, 1].astype(np.float64)
-            M_ov = W_eff.T @ V_act  # [d, d]
-            U, S, Vt = np.linalg.svd(M_ov, full_matrices=False)
-            nz_r = int((S > S[0] * 1e-6).sum()) if S[0] > 0 else 0
-            max_r = min(len(act) if allow_same_rank else len(act) - 1, nz_r)
-            if max_r <= 0:
-                continue
-            gv, g_eff = _const_open_gate_vec(out, run, l, h, act[0])
-            lo, hi, best_r = 1, max_r, None
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                c = copy.deepcopy(out)
-                c.ov[l, h] = 0.0
-                for r_i in range(mid):
-                    c.ov[l, h, r_i, 0] = gv
-                    c.ov[l, h, r_i, 1] = Vt[r_i].astype(np.float32)
-                    c.ov[l, h, r_i, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
-                if ok_fn(c):
-                    best_r = mid
-                    hi = mid - 1
-                else:
-                    lo = mid + 1
-            if best_r is not None:
-                out.ov[l, h] = 0.0
-                for r_i in range(best_r):
-                    out.ov[l, h, r_i, 0] = gv
-                    out.ov[l, h, r_i, 1] = Vt[r_i].astype(np.float32)
-                    out.ov[l, h, r_i, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
-    return canonicalize_gauge(out, center_reads=False)
-
-
-def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 0.06) -> Listing:
-    """Stage 2c: Collapse TV-matched twin heads by OV slot migration, or by exact constant-open
-    bilinear SVD when both heads are genuinely constant-open and unprivileged."""
-    out = copy.deepcopy(lst)
-    run = interpret(out, x)
-    L, H, D = out.n_layers, out.heads, out.head_dim
-    for l in range(L):
-        A = run.layers[l]["A"]
-        alive = [h for h in range(H) if out.ov[l, h].any()]
-        pairs = []
-        for idx, h1 in enumerate(alive):
-            for h2 in alive[idx + 1:]:
-                tv = float(0.5 * (A[:, h1] - A[:, h2]).abs().sum(-1).mean().item())
-                if tv < tv_tol:
-                    pairs.append((tv, h1, h2))
-        pairs.sort(key=lambda t: t[0])
-        merged: set[int] = set()
-        for _, h1, h2 in pairs:
-            if h1 in merged or h2 in merged:
-                continue
-            # 1. Try migrating h2's OV units into free slots of h1 (preserves every unit's gate & basis)
-            free = [u for u in range(D) if not out.ov[l, h1, u].any()]
-            src = [u for u in range(D) if out.ov[l, h2, u].any()]
-            if len(src) <= len(free):
-                c = copy.deepcopy(out)
-                for dc, sc in zip(free, src):
-                    c.ov[l, h1, dc] = c.ov[l, h2, sc]
-                c.ov[l, h2] = 0.0
-                c.qk[l, h2] = 0.0
-                c.gamma[l, h2] = 1.0
-                if ok_fn(c):
-                    out = c
-                    merged.add(h2)
-                    continue
-            # 2. If both heads are genuinely constant-open & unprivileged, sum their bilinear maps
-            a1 = [u for u in range(D) if out.ov[l, h1, u].any()]
-            is_c1, gm1, o1 = _constant_open_ov_info(out, run, l, h1, a1)
-            is_c2, gm2, o2 = _constant_open_ov_info(out, run, l, h2, src)
-            if is_c1 and is_c2 and _ov_basis_is_unprivileged(o1) and _ov_basis_is_unprivileged(o2):
-                M1 = (out.ov[l, h1, a1, 2].astype(np.float64) * gm1[:, None]).T @ out.ov[l, h1, a1, 1].astype(np.float64)
-                M2 = (out.ov[l, h2, src, 2].astype(np.float64) * gm2[:, None]).T @ out.ov[l, h2, src, 1].astype(np.float64)
-                U, S, Vt = np.linalg.svd(M1 + M2, full_matrices=False)
-                kr = min(D, int((S > S[0] * 0.01).sum())) if S[0] > 0 else 0
-                if kr > 0:
-                    gv, g_eff = _const_open_gate_vec(out, run, l, h1, a1[0])
-                    c = copy.deepcopy(out)
-                    c.ov[l, h1] = 0.0
-                    for r_i in range(kr):
-                        c.ov[l, h1, r_i, 0] = gv
-                        c.ov[l, h1, r_i, 1] = Vt[r_i].astype(np.float32)
-                        c.ov[l, h1, r_i, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
-                    c.ov[l, h2] = 0.0
-                    c.qk[l, h2] = 0.0
-                    c.gamma[l, h2] = 1.0
-                    if ok_fn(c):
-                        out = c
-                        merged.add(h2)
-    return canonicalize_gauge(out, center_reads=False)
-
-
-# --- Stage 3a / 3b: RelP unit drop & activation-space functional unit merge ----------------------
-
 def _stage_unit_drop(lst: Listing, x: torch.Tensor, scores: dict[str, np.ndarray], ok_fn) -> Listing:
-    """Stage 3a: Per-sublayer RelP bisection (top-down: MLP, QK with RMS gamma compensation, OV)."""
+    """Stage 2b: Per-sublayer RelP bisection (top-down: MLP, QK with RMS gamma compensation, OV)."""
     out = copy.deepcopy(lst)
     L, H, D, M = out.n_layers, out.heads, out.head_dim, out.mlp_dim
     for l in range(L - 1, -1, -1):
@@ -694,73 +625,512 @@ def _stage_unit_drop(lst: Listing, x: torch.Tensor, scores: dict[str, np.ndarray
     return out
 
 
-def _rank1_merge_err(
-    a_new: np.ndarray, w_new: np.ndarray,
-    a1: np.ndarray, w1: np.ndarray,
-    a2: np.ndarray, w2: np.ndarray,
-) -> float:
-    """Exact Frobenius relative error ||a_new w_new^T - (a1 w1^T + a2 w2^T)||_F / ||a1 w1^T + a2 w2^T||_F
-    in O(N + d) without materializing [N, d] matrices."""
-    s11, s22, s12 = float(np.dot(a1, a1)), float(np.dot(a2, a2)), float(np.dot(a1, a2))
-    t11, t22, t12 = float(np.dot(w1, w1)), float(np.dot(w2, w2)), float(np.dot(w1, w2))
-    snn, tnn = float(np.dot(a_new, a_new)), float(np.dot(w_new, w_new))
-    sn1, sn2 = float(np.dot(a_new, a1)), float(np.dot(a_new, a2))
-    tn1, tn2 = float(np.dot(w_new, w1)), float(np.dot(w_new, w2))
-    target_sq = max(0.0, s11 * t11 + s22 * t22 + 2.0 * s12 * t12)
-    if target_sq <= 1e-24:
-        return 0.0
-    diff_sq = max(0.0, snn * tnn + target_sq - 2.0 * (sn1 * tn1 + sn2 * tn2))
-    return math.sqrt(diff_sq / target_sq)
+# --- Stage 3a: snap units (single owner of constant-open / constant-Q / always-closed criteria) --
+
+def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
+    """Stage 3a: Snap always-closed OV/MLP/QK units to 0, key-constant QK channels to 0 (exact
+    softmax invariance), and constant-open OV/MLP gates & constant-Q queries to 1-term `one_slot`.
+
+    Running snapping BEFORE realignment and head merging eliminates duplicate open-gate thresholds:
+    downstream stages detect constant-open units purely structurally (`_is_snapped_open_gate`).
+    """
+    out = copy.deepcopy(lst)
+    run = interpret(out, x)
+    L, H, D, M, d = out.n_layers, out.heads, out.head_dim, out.mlp_dim, out.d
+    one_slot = _constant_anchor_slot(run, d)
+
+    # 1. Always-closed OV & MLP units -> 0
+    c = copy.deepcopy(out)
+    n_closed = 0
+    for l in range(L):
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        for h in range(H):
+            for u in range(D):
+                if not c.ov[l, h, u].any():
+                    continue
+                gp = nr_a[:, at] @ torch.as_tensor(c.ov[l, h, u, 0], dtype=torch.float64)
+                if float(torch.sigmoid(gp).max().item()) < 0.02:
+                    c.ov[l, h, u] = 0.0
+                    n_closed += 1
+            if not c.ov[l, h].any():
+                c.qk[l, h] = 0.0
+                c.gamma[l, h] = 1.0
+        if M > 0 and c.mlp[l].any():
+            nr_m = _norm_resid(run, f"L{l} mlp")
+            for u in range(M):
+                if not c.mlp[l, u].any():
+                    continue
+                gp = nr_m @ torch.as_tensor(c.mlp[l, u, 0], dtype=torch.float64)
+                if float(gp.max().item()) < -6.0:
+                    c.mlp[l, u] = 0.0
+                    n_closed += 1
+    if n_closed > 0 and ok_fn(c):
+        out = c
+        run = interpret(out, x)
+
+    # 2. Always-closed or key-constant QK channels -> 0 (exact softmax invariance for constant k_j)
+    for l in range(L):
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        for h in range(H):
+            alive = [u for u in range(D) if out.qk[l, h, u].any()]
+            if not alive:
+                continue
+            drop_q: set[int] = set()
+            for u in alive:
+                q_pre = nr_a[:, at] @ torch.as_tensor(out.qk[l, h, u, 0], dtype=torch.float64)
+                k_pre = nr_a @ torch.as_tensor(out.qk[l, h, u, 1], dtype=torch.float64)
+                if float(q_pre.max().item()) < -6.0 or float(k_pre.max().item()) < -6.0:
+                    drop_q.add(u)
+                    continue
+                ks = F.silu(k_pre)
+                k_rms = float(ks.pow(2).mean().sqrt().item())
+                k_seq_std = float(ks.std(dim=1).pow(2).mean().sqrt().item()) if ks.shape[1] > 1 else 0.0
+                if k_rms > 1e-8 and k_seq_std < 0.02 * k_rms:
+                    drop_q.add(u)
+            if drop_q:
+                keep_idx = [u for u in alive if u not in drop_q]
+                for comp in (True, False):
+                    cand = _qk_prune_head(out, run, l, h, keep_idx, compensate=comp)
+                    if ok_fn(cand):
+                        out = cand
+                        run = interpret(out, x)
+                        break
+
+    if one_slot is None:
+        return canonicalize_gauge(out, center_reads=False)
+
+    # 3. Constant-open OV gates -> 1-term one_slot (batch fast path, per-head fallback)
+    ov_snaps: dict[tuple[int, int], list[tuple[int, float]]] = {}
+    for l in range(L):
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        nr_one = float(nr_a[:, at, one_slot].mean().item())
+        if abs(nr_one) < 0.05:
+            continue
+        for h in range(H):
+            for u in range(D):
+                if not out.ov[l, h, u].any() or _is_snapped_open_gate(out.ov[l, h, u, 0], one_slot, nr_one):
+                    continue
+                gp = nr_a[:, at] @ torch.as_tensor(out.ov[l, h, u, 0], dtype=torch.float64)
+                g = torch.sigmoid(gp)
+                if float(g.mean().item()) > 0.90 and float(g.std().item()) < 0.03:
+                    ov_snaps.setdefault((l, h), []).append((u, float(gp.mean().item()) / nr_one))
+    if ov_snaps:
+        c = copy.deepcopy(out)
+        for (l, h), items in ov_snaps.items():
+            for u, val in items:
+                c.ov[l, h, u, 0] = 0.0
+                c.ov[l, h, u, 0, one_slot] = np.float32(val)
+        if ok_fn(c):
+            out = c
+        else:
+            for (l, h), items in ov_snaps.items():
+                c = copy.deepcopy(out)
+                for u, val in items:
+                    c.ov[l, h, u, 0] = 0.0
+                    c.ov[l, h, u, 0, one_slot] = np.float32(val)
+                if ok_fn(c):
+                    out = c
+
+    # 4. Constant-gate MLP units -> 1-term one_slot (batch fast path, per-layer fallback)
+    mlp_snaps: dict[int, list[tuple[int, float]]] = {}
+    for l in range(L):
+        if M == 0 or not out.mlp[l].any():
+            continue
+        nr_m = _norm_resid(run, f"L{l} mlp")
+        nr_one = float(nr_m[..., one_slot].mean().item())
+        if abs(nr_one) < 0.05:
+            continue
+        for u in range(M):
+            if not out.mlp[l, u].any() or _is_snapped_open_gate(out.mlp[l, u, 0], one_slot, nr_one):
+                continue
+            gp = nr_m @ torch.as_tensor(out.mlp[l, u, 0], dtype=torch.float64)
+            mu, sd = float(gp.mean().item()), float(gp.std().item())
+            if mu > 1.5 and sd < 0.03 * mu:
+                mlp_snaps.setdefault(l, []).append((u, mu / nr_one))
+    if mlp_snaps:
+        c = copy.deepcopy(out)
+        for l, items in mlp_snaps.items():
+            for u, val in items:
+                c.mlp[l, u, 0] = 0.0
+                c.mlp[l, u, 0, one_slot] = np.float32(val)
+        if ok_fn(c):
+            out = c
+        else:
+            for l, items in mlp_snaps.items():
+                c = copy.deepcopy(out)
+                for u, val in items:
+                    c.mlp[l, u, 0] = 0.0
+                    c.mlp[l, u, 0, one_slot] = np.float32(val)
+                if ok_fn(c):
+                    out = c
+
+    # 5. Constant-Q QK channels (`key`-only score factors) -> 1-term one_slot
+    c = copy.deepcopy(out)
+    n_qsnap = 0
+    for l in range(L):
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        nr_one = float(nr_a[:, at, one_slot].mean().item())
+        if abs(nr_one) < 0.05:
+            continue
+        for h in range(H):
+            for u in range(D):
+                if not c.qk[l, h, u].any() or _is_snapped_open_gate(c.qk[l, h, u, 0], one_slot, nr_one):
+                    continue
+                qp = nr_a[:, at] @ torch.as_tensor(c.qk[l, h, u, 0], dtype=torch.float64)
+                mu, sd = float(qp.mean().item()), float(qp.std().item())
+                if mu > 0.5 and sd < 0.03 * mu:
+                    c.qk[l, h, u, 0] = 0.0
+                    c.qk[l, h, u, 0, one_slot] = np.float32(mu / nr_one)
+                    n_qsnap += 1
+    if n_qsnap > 0 and ok_fn(c):
+        out = c
+
+    return canonicalize_gauge(out, center_reads=False)
 
 
-def _best_bilinear_pair_merge(
-    g_acts: np.ndarray, v_acts: np.ndarray, vs: np.ndarray, ws: np.ndarray,
-    i: int, j: int,
-) -> tuple[float, str, np.ndarray, np.ndarray] | None:
-    """Evaluate both exact rank-1 factorizations (shared read vs. shared write) for unit pair (i, j)
-    in activation space; return `(rel_err, mode, new_v, new_w)` for the tighter fit."""
-    g1, g2 = g_acts[:, i], g_acts[:, j]
-    gg = float(np.dot(g1, g1))
-    g2_sq = float(np.dot(g2, g2))
-    if gg <= 1e-20 or g2_sq <= 1e-20:
-        return None
-    alpha = float(np.dot(g2, g1) / gg)
-    if alpha <= 0.0:
-        return None
-    g_res = math.sqrt(max(0.0, g2_sq - alpha * alpha * gg) / g2_sq)
-    if g_res > 0.30:
-        return None
+# --- Stage 3b: kurtosis-guarded SVD realignment of constant-open OV & MLP subsets ----------------
 
-    o1, o2 = v_acts[:, i], v_acts[:, j]
-    v1, v2 = vs[i], vs[j]
-    w1, w2 = ws[i], ws[j]
-    a1, a2 = g1 * o1, g2 * o2
+def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_rank: bool = True) -> Listing:
+    """Stage 3b: SVD-realign structurally constant-open (`one_slot`-snapped) OV subsets inside any
+    head and constant-open MLP subsets inside any layer whenever kurtosis vs. Haar rotations
+    confirms the subset's basis is unprivileged. Gated units in the same head/layer stay untouched."""
+    out = copy.deepcopy(lst)
+    run = interpret(out, x)
+    L, H, D, M, d = out.n_layers, out.heads, out.head_dim, out.mlp_dim, out.d
+    one_slot = _constant_anchor_slot(run, d)
+    if one_slot is None:
+        return out
 
-    # Mode A: keep read v1, fold w2 into w1 using least-squares activation ratio o2 ≈ beta_v * o1
-    o1_sq = float(np.dot(o1, o1))
-    best: tuple[float, str, np.ndarray, np.ndarray] | None = None
-    if o1_sq > 1e-20:
-        beta_v = float(np.dot(o2, o1) / o1_sq)
-        w_new = w1 + (alpha * beta_v) * w2
-        err_a = _rank1_merge_err(g1 * o1, w_new, a1, w1, a2, w2)
-        best = (err_a, "w", v1, w_new)
+    # 1. Constant-open OV subsets within each head
+    for l in range(L):
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        nr_one = float(nr_a[:, at, one_slot].mean().item())
+        if abs(nr_one) < 0.05:
+            continue
+        A_l = run.layers[l]["A"]
+        for h in range(H):
+            open_ov = [u for u in range(D) if out.ov[l, h, u].any() and _is_snapped_open_gate(out.ov[l, h, u, 0], one_slot, nr_one)]
+            if len(open_ov) <= 1:
+                continue
+            Wg = torch.as_tensor(out.ov[l, h, open_ov, 0], dtype=torch.float64)
+            Wv = torch.as_tensor(out.ov[l, h, open_ov, 1], dtype=torch.float64)
+            g_mean = torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(open_ov)).mean(0).numpy()
+            o_open = torch.einsum("bij,bjk->bik", A_l[:, h], nr_a @ Wv.T).reshape(-1, len(open_ov))
+            if not _basis_is_unprivileged(o_open):
+                continue
+            M_ov = (out.ov[l, h, open_ov, 2].astype(np.float64) * g_mean[:, None]).T @ out.ov[l, h, open_ov, 1].astype(np.float64)
+            U, S, Vt = np.linalg.svd(M_ov, full_matrices=False)
+            nz_r = int((S > S[0] * 1e-6).sum()) if S[0] > 0 else 0
+            max_r = min(len(open_ov) if allow_same_rank else len(open_ov) - 1, nz_r)
+            if max_r <= 0:
+                continue
+            gv = np.zeros(d, dtype=np.float32)
+            gv[one_slot] = np.float32(6.0 / nr_one)
+            g_eff = float(1.0 / (1.0 + math.exp(-6.0)))
+            lo, hi, best_r = 1, max_r, None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                c = copy.deepcopy(out)
+                for u in open_ov:
+                    c.ov[l, h, u] = 0.0
+                for r_i in range(mid):
+                    dst = open_ov[r_i]
+                    c.ov[l, h, dst, 0] = gv
+                    c.ov[l, h, dst, 1] = Vt[r_i].astype(np.float32)
+                    c.ov[l, h, dst, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
+                if ok_fn(c):
+                    best_r = mid
+                    hi = mid - 1
+                else:
+                    lo = mid + 1
+            if best_r is not None:
+                for u in open_ov:
+                    out.ov[l, h, u] = 0.0
+                for r_i in range(best_r):
+                    dst = open_ov[r_i]
+                    out.ov[l, h, dst, 0] = gv
+                    out.ov[l, h, dst, 1] = Vt[r_i].astype(np.float32)
+                    out.ov[l, h, dst, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
 
-    # Mode B: keep write w1, fold v2 into v1 using least-squares write ratio w2 ≈ beta_w * w1
-    w1_sq = float(np.dot(w1, w1))
-    if w1_sq > 1e-20:
-        beta_w = float(np.dot(w2, w1) / w1_sq)
-        v_new = v1 + (alpha * beta_w) * v2
-        o_new = o1 + (alpha * beta_w) * o2
-        err_b = _rank1_merge_err(g1 * o_new, w1, a1, w1, a2, w2)
-        if best is None or err_b < best[0]:
-            best = (err_b, "v", v_new, w1)
+    # 2. Constant-open MLP subsets within each layer
+    if M > 1:
+        for l in range(L):
+            if not out.mlp[l].any():
+                continue
+            nr_m = _norm_resid(run, f"L{l} mlp")
+            nr_one = float(nr_m[..., one_slot].mean().item())
+            if abs(nr_one) < 0.05:
+                continue
+            open_mlp = [u for u in range(M) if out.mlp[l, u].any() and _is_snapped_open_gate(out.mlp[l, u, 0], one_slot, nr_one)]
+            if len(open_mlp) <= 1:
+                continue
+            Wg = torch.as_tensor(out.mlp[l, open_mlp, 0], dtype=torch.float64)
+            Wu = torch.as_tensor(out.mlp[l, open_mlp, 1], dtype=torch.float64)
+            a_mean = F.silu(nr_m @ Wg.T).reshape(-1, len(open_mlp)).mean(0).numpy()
+            u_open = (nr_m @ Wu.T).reshape(-1, len(open_mlp))
+            if not _basis_is_unprivileged(u_open):
+                continue
+            M_mlp = (out.mlp[l, open_mlp, 2].astype(np.float64) * a_mean[:, None]).T @ out.mlp[l, open_mlp, 1].astype(np.float64)
+            U, S, Vt = np.linalg.svd(M_mlp, full_matrices=False)
+            nz_r = int((S > S[0] * 1e-6).sum()) if S[0] > 0 else 0
+            max_r = min(len(open_mlp) if allow_same_rank else len(open_mlp) - 1, nz_r)
+            if max_r <= 0:
+                continue
+            gv = np.zeros(d, dtype=np.float32)
+            gv[one_slot] = np.float32(6.0 / nr_one)
+            a_eff = float(6.0 / (1.0 + math.exp(-6.0)))
+            lo, hi, best_r = 1, max_r, None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                c = copy.deepcopy(out)
+                for u in open_mlp:
+                    c.mlp[l, u] = 0.0
+                for r_i in range(mid):
+                    dst = open_mlp[r_i]
+                    c.mlp[l, dst, 0] = gv
+                    c.mlp[l, dst, 1] = Vt[r_i].astype(np.float32)
+                    c.mlp[l, dst, 2] = (U[:, r_i] * (S[r_i] / a_eff)).astype(np.float32)
+                if ok_fn(c):
+                    best_r = mid
+                    hi = mid - 1
+                else:
+                    lo = mid + 1
+            if best_r is not None:
+                for u in open_mlp:
+                    out.mlp[l, u] = 0.0
+                for r_i in range(best_r):
+                    dst = open_mlp[r_i]
+                    out.mlp[l, dst, 0] = gv
+                    out.mlp[l, dst, 1] = Vt[r_i].astype(np.float32)
+                    out.mlp[l, dst, 2] = (U[:, r_i] * (S[r_i] / a_eff)).astype(np.float32)
 
-    return best
+    return canonicalize_gauge(out, center_reads=False)
 
+
+# --- Stage 3c: generalized twin-head merging (A U B with A U C, behavioral B~=C, open subsets) ---
+
+def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 0.06) -> Listing:
+    """Stage 3c: Generalized merging of TV-matched twin heads `h1 = A U B`, `h2 = A U C`:
+    1. Cross-head activation-space folding of overlapping units `A` (shrinking `h2` even if `h2`
+       cannot yet collapse completely).
+    2. Behavioral-equivalence collapse of unmatched remainders `Y_C ~= alpha * Y_B` (different
+       implementations of the same function -> keep the sparser side scaled by `1 + alpha`).
+    3. SVD merging of snapped constant-open unprivileged sub-bundles `B_open + C_open` (leaving
+       gated units untouched).
+    4. Migration of remaining `C` units into free slots of `h1`, dropping `h2` when empty.
+    """
+    out = copy.deepcopy(lst)
+    run = interpret(out, x)
+    L, H, D, d = out.n_layers, out.heads, out.head_dim, out.d
+    one_slot = _constant_anchor_slot(run, d)
+
+    def _head_ov_acts(cur: Listing, cur_run: Run, l: int, h: int, units: list[int]):
+        nr_a = _norm_resid(cur_run, f"L{l} attn")
+        at = slice(-1, None) if (cur.readout == "last" and l == L - 1) else slice(None)
+        A_h = cur_run.layers[l]["A"][:, h]
+        Wg = torch.as_tensor(cur.ov[l, h, units, 0], dtype=torch.float64)
+        Wv = torch.as_tensor(cur.ov[l, h, units, 1], dtype=torch.float64)
+        g_acts = torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(units)).numpy()
+        o_acts = torch.einsum("bij,bjk->bik", A_h, nr_a @ Wv.T).reshape(-1, len(units)).numpy()
+        vs = cur.ov[l, h, units, 1].astype(np.float64)
+        ws = cur.ov[l, h, units, 2].astype(np.float64)
+        return g_acts, o_acts, vs, ws
+
+    for l in range(L):
+        A_l = run.layers[l]["A"]
+        nr_a = _norm_resid(run, f"L{l} attn")
+        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+        nr_one = float(nr_a[:, at, one_slot].mean().item()) if one_slot is not None else 0.0
+
+        alive = [h for h in range(H) if out.ov[l, h].any()]
+        pairs = []
+        for idx, h1 in enumerate(alive):
+            for h2 in alive[idx + 1:]:
+                tv = float(0.5 * (A_l[:, h1] - A_l[:, h2]).abs().sum(-1).mean().item())
+                if tv < tv_tol:
+                    pairs.append((tv, h1, h2))
+        pairs.sort(key=lambda t: t[0])
+
+        dead_h: set[int] = set()
+        for _, h1, h2 in pairs:
+            if h1 in dead_h or h2 in dead_h:
+                continue
+            a1 = [u for u in range(D) if out.ov[l, h1, u].any()]
+            a2 = [u for u in range(D) if out.ov[l, h2, u].any()]
+            if not a1 or not a2:
+                continue
+
+            # 1. Cross-head overlap folding (A): merge matching OV pairs from h2 into h1
+            g1, o1, v1, w1 = _head_ov_acts(out, run, l, h1, a1)
+            g2, o2, v2, w2 = _head_ov_acts(out, run, l, h2, a2)
+            ov_pairs = []
+            for i, u1 in enumerate(a1):
+                for j, u2 in enumerate(a2):
+                    res = _best_bilinear_merge_vectors(g1[:, i], o1[:, i], v1[i], w1[i],
+                                                       g2[:, j], o2[:, j], v2[j], w2[j])
+                    if res is not None and res[0] < 0.35:
+                        ov_pairs.append((res[0], u1, u2, res[2], res[3]))
+            ov_pairs.sort(key=lambda t: t[0])
+            matched1: set[int] = set()
+            matched2: set[int] = set()
+            for _, u1, u2, v_new, w_new in ov_pairs:
+                if u1 in matched1 or u2 in matched2:
+                    continue
+                c = copy.deepcopy(out)
+                c.ov[l, h1, u1, 1] = v_new.astype(np.float32)
+                c.ov[l, h1, u1, 2] = w_new.astype(np.float32)
+                c.ov[l, h2, u2] = 0.0
+                if not c.ov[l, h2].any():
+                    c.qk[l, h2] = 0.0
+                    c.gamma[l, h2] = 1.0
+                if ok_fn(c):
+                    out = c
+                    matched1.add(u1)
+                    matched2.add(u2)
+
+            if not out.ov[l, h2].any():
+                dead_h.add(h2)
+                run = interpret(out, x)
+                continue
+
+            # 2. Behavioral equivalence of unmatched remainders B (in h1) vs C (in h2)
+            B_u = [u for u in range(D) if out.ov[l, h1, u].any() and u not in matched1]
+            C_u = [u for u in range(D) if out.ov[l, h2, u].any()]
+            if B_u and C_u:
+                gb, ob, _, wb = _head_ov_acts(out, run, l, h1, B_u)
+                gc, oc, _, wc = _head_ov_acts(out, run, l, h2, C_u)
+                YB = (gb * ob) @ wb  # [N, d]
+                YC = (gc * oc) @ wc  # [N, d]
+                yb_sq = float(np.sum(YB * YB))
+                yc_sq = float(np.sum(YC * YC))
+                if yb_sq > 1e-20 and yc_sq > 1e-20:
+                    alpha = float(np.sum(YC * YB) / yb_sq)
+                    rel_err = math.sqrt(max(0.0, yc_sq - alpha * alpha * yb_sq) / yc_sq)
+                    if rel_err < 0.30 and abs(alpha) > 1e-3:
+                        if len(B_u) <= len(C_u):
+                            # Keep sparser B in h1 scaled by (1 + alpha), drop C in h2
+                            c = copy.deepcopy(out)
+                            for u in B_u:
+                                c.ov[l, h1, u, 2] = (c.ov[l, h1, u, 2].astype(np.float64) * (1.0 + alpha)).astype(np.float32)
+                            for u in C_u:
+                                c.ov[l, h2, u] = 0.0
+                            if not c.ov[l, h2].any():
+                                c.qk[l, h2] = 0.0
+                                c.gamma[l, h2] = 1.0
+                            if ok_fn(c):
+                                out = c
+                                if not out.ov[l, h2].any():
+                                    dead_h.add(h2)
+                                    run = interpret(out, x)
+                                    continue
+                        else:
+                            # C is sparser than B: replace B in h1 with C scaled by (1 + 1/alpha)
+                            free_plus_b = [u for u in range(D) if not out.ov[l, h1, u].any()] + B_u
+                            if len(C_u) <= len(free_plus_b):
+                                c = copy.deepcopy(out)
+                                for u in B_u:
+                                    c.ov[l, h1, u] = 0.0
+                                for dst, src in zip(free_plus_b, C_u):
+                                    c.ov[l, h1, dst] = c.ov[l, h2, src]
+                                    c.ov[l, h1, dst, 2] = (c.ov[l, h1, dst, 2].astype(np.float64) * (1.0 + 1.0 / alpha)).astype(np.float32)
+                                    c.ov[l, h2, src] = 0.0
+                                if not c.ov[l, h2].any():
+                                    c.qk[l, h2] = 0.0
+                                    c.gamma[l, h2] = 1.0
+                                if ok_fn(c):
+                                    out = c
+                                    if not out.ov[l, h2].any():
+                                        dead_h.add(h2)
+                                        run = interpret(out, x)
+                                        continue
+
+            # 3. SVD-merge structurally constant-open unprivileged sub-bundles B_open + C_open
+            if one_slot is not None and abs(nr_one) >= 0.05:
+                b_open = [u for u in range(D) if out.ov[l, h1, u].any() and _is_snapped_open_gate(out.ov[l, h1, u, 0], one_slot, nr_one)]
+                c_open = [u for u in range(D) if out.ov[l, h2, u].any() and _is_snapped_open_gate(out.ov[l, h2, u, 0], one_slot, nr_one)]
+                if c_open and len(b_open) + len(c_open) >= 2:
+                    gbo, obo, vbo, wbo = _head_ov_acts(out, run, l, h1, b_open) if b_open else (np.zeros((1, 0)), np.zeros((1, 0)), np.zeros((0, d)), np.zeros((0, d)))
+                    gco, oco, vco, wco = _head_ov_acts(out, run, l, h2, c_open)
+                    o_comb = torch.as_tensor(np.concatenate([obo, oco], axis=1) if b_open else oco, dtype=torch.float64)
+                    if _basis_is_unprivileged(o_comb):
+                        M_comb = (wco * gco.mean(0)[:, None]).T @ vco
+                        if b_open:
+                            M_comb = M_comb + (wbo * gbo.mean(0)[:, None]).T @ vbo
+                        U, S, Vt = np.linalg.svd(M_comb, full_matrices=False)
+                        free1 = [u for u in range(D) if not out.ov[l, h1, u].any()]
+                        avail = b_open + free1
+                        nz_r = int((S > S[0] * 1e-6).sum()) if S[0] > 0 else 0
+                        max_r = min(len(avail), nz_r)
+                        if max_r > 0:
+                            gv = np.zeros(d, dtype=np.float32)
+                            gv[one_slot] = np.float32(6.0 / nr_one)
+                            g_eff = float(1.0 / (1.0 + math.exp(-6.0)))
+                            lo, hi, best_r = 1, max_r, None
+                            while lo <= hi:
+                                mid = (lo + hi) // 2
+                                c = copy.deepcopy(out)
+                                for u in b_open:
+                                    c.ov[l, h1, u] = 0.0
+                                for u in c_open:
+                                    c.ov[l, h2, u] = 0.0
+                                for r_i in range(mid):
+                                    dst = avail[r_i]
+                                    c.ov[l, h1, dst, 0] = gv
+                                    c.ov[l, h1, dst, 1] = Vt[r_i].astype(np.float32)
+                                    c.ov[l, h1, dst, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
+                                if not c.ov[l, h2].any():
+                                    c.qk[l, h2] = 0.0
+                                    c.gamma[l, h2] = 1.0
+                                if ok_fn(c):
+                                    best_r = mid
+                                    hi = mid - 1
+                                else:
+                                    lo = mid + 1
+                            if best_r is not None:
+                                for u in b_open:
+                                    out.ov[l, h1, u] = 0.0
+                                for u in c_open:
+                                    out.ov[l, h2, u] = 0.0
+                                for r_i in range(best_r):
+                                    dst = avail[r_i]
+                                    out.ov[l, h1, dst, 0] = gv
+                                    out.ov[l, h1, dst, 1] = Vt[r_i].astype(np.float32)
+                                    out.ov[l, h1, dst, 2] = (U[:, r_i] * (S[r_i] / g_eff)).astype(np.float32)
+                                if not out.ov[l, h2].any():
+                                    out.qk[l, h2] = 0.0
+                                    out.gamma[l, h2] = 1.0
+                                    dead_h.add(h2)
+                                    run = interpret(out, x)
+                                    continue
+
+            # 4. Migrate any remaining units in h2 into free slots of h1
+            free1 = [u for u in range(D) if not out.ov[l, h1, u].any()]
+            rem2 = [u for u in range(D) if out.ov[l, h2, u].any()]
+            if rem2 and len(rem2) <= len(free1):
+                c = copy.deepcopy(out)
+                for dc, sc in zip(free1, rem2):
+                    c.ov[l, h1, dc] = c.ov[l, h2, sc]
+                c.ov[l, h2] = 0.0
+                c.qk[l, h2] = 0.0
+                c.gamma[l, h2] = 1.0
+                if ok_fn(c):
+                    out = c
+                    dead_h.add(h2)
+                    run = interpret(out, x)
+
+    return canonicalize_gauge(out, center_reads=False)
+
+
+# --- Stage 3d: activation-space functional unit merging (OV, QK, MLP) ----------------------------
 
 def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
-    """Stage 3b: Activation-space functional merging of OV, MLP, and QK unit pairs ranked by
-    exact output/score residual (no fixed cosine or gate-norm thresholds)."""
+    """Stage 3d: Activation-space functional merging of within-head OV & QK pairs (exact
+    head-RMSNorm-preserving QK merge) and within-layer MLP pairs ranked by output/score residual."""
     out = copy.deepcopy(lst)
     run = interpret(out, x)
     L, H, D, M = out.n_layers, out.heads, out.head_dim, out.mlp_dim
@@ -802,7 +1172,7 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                     touched.add(c1)
                     touched.add(c2)
 
-        # 2. QK channel merging within each head (proportional post-SiLU q and k -> fold into gamma)
+        # 2. QK channel merging within each head
         for h in range(H):
             act_q = [u for u in range(D) if out.qk[l, h, u].any()]
             if len(act_q) <= 1:
@@ -835,9 +1205,6 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
             for _, c1, c2, aq, bk, scale in qk_cands:
                 if c1 in touched_q or c2 in touched_q:
                     continue
-                # Try exact head-RMSNorm-preserving QK merge first: scale q_c1 by sqrt(1+a^2),
-                # k_c1 by sqrt(1+b^2), and gamma_c1 by (g1 + a*b*g2) / sqrt((1+a^2)(1+b^2)),
-                # preserving rms_q and rms_k token-by-token for all other channels.
                 accepted = False
                 c_norm = copy.deepcopy(out)
                 sq = math.sqrt(1.0 + aq * aq)
@@ -902,147 +1269,10 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     return canonicalize_gauge(out, center_reads=False)
 
 
-# --- Stage 4a / 4b / 4c: snap units, reframe & drop slots, sparsify & compact --------------------
-
-def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
-    """Stage 4a: Snap always-closed OV/MLP/QK units to 0, key-constant QK channels to 0 (exact
-    softmax invariance), and constant-open OV/MLP gates & constant-Q queries to 1-term `one_slot`."""
-    out = copy.deepcopy(lst)
-    run = interpret(out, x)
-    L, H, D, M, d = out.n_layers, out.heads, out.head_dim, out.mlp_dim, out.d
-    one_slot = _constant_anchor_slot(run, d)
-
-    # 1. Always-closed OV & MLP units -> 0
-    c = copy.deepcopy(out)
-    n_closed = 0
-    for l in range(L):
-        nr_a = _norm_resid(run, f"L{l} attn")
-        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-        for h in range(H):
-            for u in range(D):
-                if not c.ov[l, h, u].any():
-                    continue
-                gp = nr_a[:, at] @ torch.as_tensor(c.ov[l, h, u, 0], dtype=torch.float64)
-                if float(torch.sigmoid(gp).max().item()) < 0.02:
-                    c.ov[l, h, u] = 0.0
-                    n_closed += 1
-            if not c.ov[l, h].any():
-                c.qk[l, h] = 0.0
-                c.gamma[l, h] = 1.0
-        if M > 0 and c.mlp[l].any():
-            nr_m = _norm_resid(run, f"L{l} mlp")
-            for u in range(M):
-                if not c.mlp[l, u].any():
-                    continue
-                gp = nr_m @ torch.as_tensor(c.mlp[l, u, 0], dtype=torch.float64)
-                if float(gp.max().item()) < -6.0:
-                    c.mlp[l, u] = 0.0
-                    n_closed += 1
-    if n_closed > 0 and ok_fn(c):
-        out = c
-        run = interpret(out, x)
-
-    # 2. Always-closed or key-constant QK channels -> 0 (exact softmax invariance for constant k_j)
-    for l in range(L):
-        nr_a = _norm_resid(run, f"L{l} attn")
-        at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-        for h in range(H):
-            alive = [u for u in range(D) if out.qk[l, h, u].any()]
-            if not alive:
-                continue
-            drop_q: set[int] = set()
-            for u in alive:
-                q_pre = nr_a[:, at] @ torch.as_tensor(out.qk[l, h, u, 0], dtype=torch.float64)
-                k_pre = nr_a @ torch.as_tensor(out.qk[l, h, u, 1], dtype=torch.float64)
-                if float(q_pre.max().item()) < -6.0 or float(k_pre.max().item()) < -6.0:
-                    drop_q.add(u)
-                    continue
-                ks = F.silu(k_pre)  # [B, T]
-                k_rms = float(ks.pow(2).mean().sqrt().item())
-                k_seq_std = float(ks.std(dim=1).pow(2).mean().sqrt().item()) if ks.shape[1] > 1 else 0.0
-                if k_rms > 1e-8 and k_seq_std < 0.02 * k_rms:
-                    drop_q.add(u)
-            if drop_q:
-                keep_idx = [u for u in alive if u not in drop_q]
-                for comp in (True, False):
-                    cand = _qk_prune_head(out, run, l, h, keep_idx, compensate=comp)
-                    if ok_fn(cand):
-                        out = cand
-                        run = interpret(out, x)
-                        break
-
-    # 3. Constant-open OV gates -> 1-term one_slot
-    if one_slot is not None:
-        c = copy.deepcopy(out)
-        n_snap = 0
-        for l in range(L):
-            nr_a = _norm_resid(run, f"L{l} attn")
-            at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-            nr_one = float(nr_a[:, at, one_slot].mean().item())
-            if abs(nr_one) < 0.05:
-                continue
-            for h in range(H):
-                for u in range(D):
-                    if not c.ov[l, h, u].any():
-                        continue
-                    gp = nr_a[:, at] @ torch.as_tensor(c.ov[l, h, u, 0], dtype=torch.float64)
-                    g = torch.sigmoid(gp)
-                    if float(g.mean().item()) > 0.95 and float(g.std().item()) < 0.03:
-                        c.ov[l, h, u, 0] = 0.0
-                        c.ov[l, h, u, 0, one_slot] = np.float32(float(gp.mean().item()) / nr_one)
-                        n_snap += 1
-        if n_snap > 0 and ok_fn(c):
-            out = c
-
-        # 4. Constant-gate MLP units -> 1-term one_slot
-        c = copy.deepcopy(out)
-        n_msnap = 0
-        for l in range(L):
-            if M == 0 or not c.mlp[l].any():
-                continue
-            nr_m = _norm_resid(run, f"L{l} mlp")
-            nr_one = float(nr_m[..., one_slot].mean().item())
-            if abs(nr_one) < 0.05:
-                continue
-            for u in range(M):
-                if not c.mlp[l, u].any():
-                    continue
-                gp = nr_m @ torch.as_tensor(c.mlp[l, u, 0], dtype=torch.float64)
-                mu, sd = float(gp.mean().item()), float(gp.std().item())
-                if mu > 1.5 and sd < 0.03 * mu:
-                    c.mlp[l, u, 0] = 0.0
-                    c.mlp[l, u, 0, one_slot] = np.float32(mu / nr_one)
-                    n_msnap += 1
-        if n_msnap > 0 and ok_fn(c):
-            out = c
-
-        # 5. Constant-Q QK channels (`key`-only score factors) -> 1-term one_slot
-        c = copy.deepcopy(out)
-        n_qsnap = 0
-        for l in range(L):
-            nr_a = _norm_resid(run, f"L{l} attn")
-            at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-            nr_one = float(nr_a[:, at, one_slot].mean().item())
-            if abs(nr_one) < 0.05:
-                continue
-            for h in range(H):
-                for u in range(D):
-                    if not c.qk[l, h, u].any():
-                        continue
-                    qp = nr_a[:, at] @ torch.as_tensor(c.qk[l, h, u, 0], dtype=torch.float64)
-                    mu, sd = float(qp.mean().item()), float(qp.std().item())
-                    if mu > 0.5 and sd < 0.03 * mu:
-                        c.qk[l, h, u, 0] = 0.0
-                        c.qk[l, h, u, 0, one_slot] = np.float32(mu / nr_one)
-                        n_qsnap += 1
-        if n_qsnap > 0 and ok_fn(c):
-            out = c
-
-    return canonicalize_gauge(out, center_reads=False)
-
+# --- Stage 4a / 4b / 5: reframe & drop slots, sparsify & compact, round --------------------------
 
 def _stage_reframe_slots(lst: Listing, x: torch.Tensor, ok_fn, *, force_reframe: bool = True) -> Listing:
-    """Stage 4b: Canonical re-framing of the active circuit + dead-slot elimination."""
+    """Stage 4a: Canonical re-framing of the active circuit + dead-slot elimination."""
     out = copy.deepcopy(lst)
     d = out.d
     cur_slots = listing_stats(out)["slots"]
@@ -1115,7 +1345,7 @@ def _compact_units(lst: Listing) -> Listing:
 
 
 def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
-    """Stage 4c: Relative weight sparsification + contiguous unit/head compaction."""
+    """Stage 4b: Relative weight sparsification + contiguous unit/head compaction."""
     def _thresh(base: Listing, w_tol: float) -> Listing:
         c = copy.deepcopy(base)
         for a in ("embed", "pos", "qk", "ov", "mlp", "reads"):
@@ -1228,38 +1458,36 @@ def simplify(
         out = _stage_coarse_drop(out, scores, lambda c, f=f_coarse: ok(c, frac=f))
         record(f"{tag}_2a_coarse_drop", out)
 
-        # Stage 2b: Realign unprivileged constant-open heads (kurtosis-guarded SVD; always
-        # canonicalize into singular-value order on round 1, only truncate rank on later rounds)
-        u_pre2b = listing_stats(out)["units"]
-        out = _stage_realign_heads(out, x, lambda c, f=f_mid: ok(c, frac=f), allow_same_rank=(rnd == 0))
-        record(f"{tag}_2b_realign_heads", out)
-
-        # Stage 2c: Merge TV-matched twin heads
-        out = _stage_merge_heads(out, x, lambda c, f=f_mid: ok(c, frac=f), tv_tol=tv_tol)
-        record(f"{tag}_2c_merge_heads", out)
-
-        # Stage 3a: Per-sublayer RelP unit drop (refresh RelP if Stage 2 changed topology)
-        if listing_stats(out)["units"] != before["units"] or listing_stats(out)["units"] != u_pre2b:
+        # Stage 2b: Per-sublayer RelP unit drop (refresh RelP if Stage 2a changed topology)
+        if listing_stats(out)["units"] != before["units"]:
             scores = relp_attribution(out, x, scalar=scalar)
         out = _stage_unit_drop(out, x, scores, lambda c, f=f_mid: ok(c, frac=f))
-        record(f"{tag}_3a_unit_drop", out)
+        record(f"{tag}_2b_unit_drop", out)
 
-        # Stage 3b: Activation-space functional unit merge (OV, QK, MLP)
+        # Stage 3a: Snap units (always-closed, key-constant QK, constant-open OV/MLP, constant-Q)
+        out = _stage_snap_units(out, x, lambda c, f=f_mid: ok(c, frac=f))
+        record(f"{tag}_3a_snap_units", out)
+
+        # Stage 3b: Kurtosis-guarded SVD realignment of structurally constant-open OV & MLP subsets
+        out = _stage_realign_subsets(out, x, lambda c, f=f_mid: ok(c, frac=f), allow_same_rank=(rnd == 0))
+        record(f"{tag}_3b_realign_subsets", out)
+
+        # Stage 3c: Generalized twin-head merge (overlap A, equivalent B~=C, open subsets, migrate C)
+        out = _stage_merge_heads(out, x, lambda c, f=f_mid: ok(c, frac=f), tv_tol=tv_tol)
+        record(f"{tag}_3c_merge_heads", out)
+
+        # Stage 3d: Within-head OV/QK and within-layer MLP functional merges
         out = _stage_merge_units(out, x, lambda c, f=f_mid: ok(c, frac=f))
-        record(f"{tag}_3b_merge_units", out)
+        record(f"{tag}_3d_merge_units", out)
 
-        # Stage 4a: Snap units (always-closed, key-constant QK, constant-open OV/MLP, constant-Q)
-        out = _stage_snap_units(out, x, lambda c, f=f_late: ok(c, frac=f))
-        record(f"{tag}_4a_snap_units", out)
-
-        # Stage 4b: Reframe active subspace & drop dead slots (always canonicalize on round 1;
+        # Stage 4a: Reframe active subspace & drop dead slots (always canonicalize on round 1;
         # on later rounds only re-rotate if it actually eliminates at least one residual slot)
         out = _stage_reframe_slots(out, x, lambda c, f=f_late: ok(c, frac=f), force_reframe=(rnd == 0))
-        record(f"{tag}_4b_reframe_slots", out)
+        record(f"{tag}_4a_reframe_slots", out)
 
-        # Stage 4c: Weight sparsification & index compaction
+        # Stage 4b: Weight sparsification & index compaction
         out = _stage_sparsify_compact(out, lambda c, f=f_late: ok(c, frac=f))
-        record(f"{tag}_4c_sparsify_compact", out)
+        record(f"{tag}_4b_sparsify_compact", out)
 
         after = listing_stats(out)
         key_after = (after["units"], after["slots"], after["nnz"])

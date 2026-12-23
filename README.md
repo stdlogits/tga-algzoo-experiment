@@ -201,9 +201,9 @@ tga-algzoo census train
   matrix jointly diagonalized) and slot comments naming each slot's writers and readers.
 - `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (exact gauge
   normalization, `neuron-lens` RelP attribution with exact final-norm and `CVaR_99` tail scoring,
-  RelP-ordered coarse drops, kurtosis-guarded open-head realignment, TV twin-head merging,
-  per-sublayer unit pruning, activation-space OV/QK/MLP merging, constant/dead unit snapping,
-  active-subspace re-framing, weight sparsification, and rounding).
+  RelP-ordered coarse & unit pruning, constant/dead unit snapping, kurtosis-guarded constant-open
+  OV & MLP subset realignment, generalized TV twin-head merging, activation-space OV/QK/MLP
+  merging, active-subspace re-framing, weight sparsification, and rounding).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).
