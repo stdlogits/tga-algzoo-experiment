@@ -80,9 +80,10 @@ SIDES = {
 
 def active_units(lst: Listing) -> list[str]:
     """Surviving active units in a (simplified) listing, matching `simplify.listing_stats`."""
-    H, D, M = lst.heads, lst.head_dim, lst.mlp_dim
+    M = lst.mlp_dim
     out: list[str] = []
     for li, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
         ov_w = ly.ov[:, :, 2].any(axis=-1)       # [H, D]
         head_alive = ov_w.any(axis=-1)           # [H]
         k_any = ly.k.any(axis=-1)                # [H, D]
@@ -153,10 +154,14 @@ def _residual_block_scores_t(
     inv_rms: torch.Tensor,
     W_read: torch.Tensor,
     g_pre: torch.Tensor,
+    emb_rw: torch.Tensor | None = None,
+    unit_rw: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute exact RelP residual push scores on-device from upstream embeddings (`[E, U_tgt]`)
     and rank-1 unit writers (`[U_up, U_tgt]`) into a target read block `[B, T_r, U_tgt]`.
 
+    When `emb_rw` (`[B, T_r, 1]`) or `unit_rw` (`[B, T_r, U_up]`) are supplied (for `block-routing`
+    models), multiplies each upstream bank's push by its exact per-position router weight.
     Tiles along `U_tgt` (and `U_up` for very wide models) while keeping the full batch `B` intact
     so `_tail_agg_tensor` runs `topk` exactly once per `(source, target)` pair with bounded memory.
     """
@@ -172,6 +177,8 @@ def _residual_block_scores_t(
         )
 
     inv_r = _slice_t(inv_rms, T_r)  # [B, T_r, 1]
+    e_inv_r = inv_r if emb_rw is None else (inv_r * _slice_t(emb_rw, T_r))
+    u_rw_t = None if unit_rw is None else _slice_t(unit_rw, T_r)
     budget = _agg_budget_bytes(dev)
     elem_bytes = 8 if acc_dt == torch.float64 else 4
 
@@ -187,13 +194,13 @@ def _residual_block_scores_t(
         for ei, ew in enumerate(e_list):
             ew_t = _slice_t(ew, T_r)
             if e_chunk >= B:
-                push = (ew_t @ W_r.T) * inv_r
+                push = (ew_t @ W_r.T) * e_inv_r
                 e_scores[ei] = _tail_agg_tensor((push * g_p).abs().sum(dim=1))
             else:
                 agg_e = _StreamingTailAgg(B)
                 for s0 in range(0, B, e_chunk):
                     s1 = min(B, s0 + e_chunk)
-                    push = (ew_t[s0:s1] @ W_r.T) * inv_r[s0:s1]
+                    push = (ew_t[s0:s1] @ W_r.T) * e_inv_r[s0:s1]
                     agg_e.update((push * g_p[s0:s1]).abs().sum(dim=1))
                 e_scores[ei] = agg_e.finalize_tensor()
 
@@ -201,6 +208,8 @@ def _residual_block_scores_t(
         if U_up > 0 and u_acts is not None and unit_W is not None:
             W_dot = (unit_W @ W_r.T).abs()
             ua_t = _slice_t(u_acts, T_r)
+            if u_rw_t is not None:
+                ua_t = ua_t * u_rw_t
             A_abs = (ua_t * inv_r).abs()  # [B, T_r, U_up]
             G_abs = g_p.abs()             # [B, T_r, n_t]
             is_cpu = dev.type == "cpu"
@@ -602,38 +611,33 @@ def _bgdn_route_scores_layer(
     return q_sc, a_sc, b_sc, k_scs
 
 
-def unit_graph(
+def trace_listing(
     lst: Listing,
-    cfg: ModelConfig,
+    x: torch.Tensor,
     *,
-    n_samples: int = 8192,
-    seed: int = 0,
+    scalar: bool = False,
     min_edge: float = 0.01,
-    x: torch.Tensor | None = None,
+    unit_budget: dict[str, int] | None = None,
+    include_units: set[str] | None = None,
+    pos_mask: torch.Tensor | None = None,
     ref_logits: torch.Tensor | None = None,
     n_units_raw: int | None = None,
     simplify_report: dict | None = None,
+    task: str = "",
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
-    _return_trace: bool = False,
-) -> dict | tuple[dict, dict]:
-    """Trace every active unit and `neuron-lens`-style causal edge (share >= min_edge) of a
-    simplified listing: direct RelP residual pushes, bilinear `K -> Q` (`B_h`) wires, and
-    first-order intra-head `Q / ALPHA / BETA -> OV` routing edges."""
-    if x is None:
-        x, _ = sample_batch(
-            cfg.task,
-            cfg.seq_len,
-            n_samples,
-            generator=step_generator(seed + 515_151, 0),
-            input_range=cfg.input_range,
-        )
+    return_trace: bool = False,
+    return_scores: bool = False,
+):
+    """Trace RelP nodes and real causal edges (`k/q/a/b/v/gate/up/output`, bilinear `K -> Q`,
+    and intra-head `Q/ALPHA/BETA -> OV` routing) directly on any `Listing` — including
+    heterogeneous `(H_l, D_l)`, `block-routing` banked depth residuals, and budgeted LM-scale runs."""
     dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x.device, work_size=x.numel() * lst.d)
     x_dev = x.to(dev) if x.device != dev else x
+    pm_dev = None if pos_mask is None else pos_mask.to(dev)
 
-    scalar = cfg.task_type == "scalar"
     with torch.enable_grad():
-        scores, trace = relp_trace(lst, x_dev, scalar=scalar, dtype=dt, device=dev)
+        scores, trace = relp_trace(lst, x_dev, scalar=scalar, dtype=dt, device=dev, pos_mask=pm_dev)
 
     logits = trace["logits"]
     ref_src = logits if ref_logits is None else ref_logits.to(device=dev, dtype=dt)
@@ -644,15 +648,32 @@ def unit_graph(
     else:
         circuit = float((logits.argmax(-1) == ref).float().mean().item())
 
-    dh = lst.head_dim
     d = lst.d
-    L, H, M = lst.n_layers, lst.heads, lst.mlp_dim
+    L, M = lst.n_layers, lst.mlp_dim
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dt, device=dev)
 
-    kept = active_units(lst)
+    all_active = active_units(lst)
+    raw_relp_all = {u: _unit_relp_score(scores, u) for u in all_active}
+    if unit_budget is not None:
+        inc = include_units or set()
+        by_kind: dict[str, list[str]] = {}
+        for u in all_active:
+            by_kind.setdefault(unit_kind(u)[0], []).append(u)
+        sel: set[str] = set(inc) & set(all_active)
+        for kind, units in by_kind.items():
+            cap = unit_budget.get(kind)
+            if cap is None or len(units) <= cap:
+                sel.update(units)
+            else:
+                units_sorted = sorted(units, key=lambda u: -raw_relp_all[u])
+                sel.update(units_sorted[:cap])
+        kept = [u for u in all_active if u in sel]
+    else:
+        kept = all_active
     kept_set = set(kept)
-
-    raw_relp = {u: _unit_relp_score(scores, u) for u in kept}
+    raw_relp = {u: raw_relp_all[u] for u in kept}
 
     # Normalize `inside` per unit role (k, q, ctrl, ov, mlp) so sharp saturated pointer heads
     # (small softmax derivative p(1-p)) don't squash all K/Q badges to ~1% relative to OV/MLP.
@@ -670,7 +691,7 @@ def unit_graph(
         for u in kept
     }
 
-    # Build upstream embedding sources
+    # Build upstream embedding sources (bank 0 under block-routing)
     emb_names: list[str] = []
     emb_cent: list[torch.Tensor] = []
     emb_raw: list[torch.Tensor] = []
@@ -686,6 +707,7 @@ def unit_graph(
 
     # Accumulated upstream rank-1 unit writers (grows layer by layer)
     up_names: list[str] = []
+    up_banks: list[int] = []
     up_raw_list: list[torch.Tensor] = []
     up_cent_list: list[torch.Tensor] = []
     up_W_list: list[torch.Tensor] = []
@@ -698,6 +720,26 @@ def unit_graph(
             torch.cat([_slice_t(a, target_T) for a in up_raw_list], dim=-1),
             torch.cat(up_W_list, dim=0),
         )
+
+    def _bank_rw_for(
+        rw: torch.Tensor | None,
+        dst_bank: int | None,
+        n_up: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Map per-source router weights `[N_src, B, T]` to `(emb_rw [B, T, 1], unit_rw [B, T, n_up])`."""
+        if not use_br or rw is None:
+            return None, None
+        emb_rw = rw[0].unsqueeze(-1)
+        if n_up == 0:
+            return emb_rw, None
+        n_src = rw.shape[0]
+        slots = [
+            (n_src - 1) if (dst_bank is not None and b == dst_bank) else min(b, n_src - 1)
+            for b in up_banks[:n_up]
+        ]
+        idx_t = torch.tensor(slots, dtype=torch.long, device=rw.device)
+        unit_rw = rw.index_select(0, idx_t).permute(1, 2, 0).contiguous()
+        return emb_rw, unit_rw
 
     def _emit_normalized_residual(
         targets: list[tuple[str, str]],
@@ -787,8 +829,10 @@ def unit_graph(
 
     with torch.no_grad():
         for l, ly in enumerate(lst.layers):
+            dh_l = ly.head_dim
             lt = trace["layers"][l]
             lh: list[int] = lt["lh"]
+            l_bank = (1 + (l // K_br)) if use_br else 0
 
             # 1a. Mixer residual read edges (k, q, v, gate, plus a/b on bGDN)
             if lh:
@@ -796,6 +840,7 @@ def unit_graph(
                 T_full = inv_rms_a.shape[1]
                 T_q = lt["g_g_pre"].shape[1]
                 u_names_snap = list(up_names)
+                emb_rw_a, unit_rw_a = _bank_rw_for(lt.get("attn_rw"), l_bank, len(u_names_snap))
 
                 full_meta: list[tuple[str, str]] = []
                 full_W: list[np.ndarray] = []
@@ -825,8 +870,8 @@ def unit_graph(
                         b_name = f"L{l} BETA {h}"
                         if b_name in kept_set:
                             _add_read(b_name, "b", ly.b_read[h], lt["g_b_pre"][:, :, hl_pos])
-                    for c in range(dh):
-                        col = hl_pos * dh + c
+                    for c in range(dh_l):
+                        col = hl_pos * dh_l + c
                         k_name = f"L{l} K {h}.{c}"
                         if k_name in kept_set:
                             _add_read(k_name, "k", ly.k[h, c], lt["g_k_pre"][:, :, col])
@@ -855,6 +900,8 @@ def unit_graph(
                         inv_rms=inv_rms_a,
                         W_read=T_(np.stack(w_list, axis=0)),
                         g_pre=g_cat,
+                        emb_rw=emb_rw_a,
+                        unit_rw=unit_rw_a,
                     )
                     combined_meta.extend(meta)
                     e_parts.append(e_sc)
@@ -874,9 +921,9 @@ def unit_graph(
                 k_has_q_h: list[set[int]] = []
 
                 for hl_pos, h in enumerate(lh):
-                    k_kept = [c for c in range(dh) if f"L{l} K {h}.{c}" in kept_set]
-                    q_kept = [c for c in range(dh) if f"L{l} Q {h}.{c}" in kept_set]
-                    ov_kept = [c for c in range(dh) if f"L{l} OV {h}.{c}" in kept_set]
+                    k_kept = [c for c in range(dh_l) if f"L{l} K {h}.{c}" in kept_set]
+                    q_kept = [c for c in range(dh_l) if f"L{l} Q {h}.{c}" in kept_set]
+                    ov_kept = [c for c in range(dh_l) if f"L{l} OV {h}.{c}" in kept_set]
                     k_kept_h.append(k_kept)
                     q_kept_h.append(q_kept)
                     ov_kept_h.append(ov_kept)
@@ -1001,11 +1048,12 @@ def unit_graph(
                 ov_cols: list[int] = []
                 ov_W_rows: list[np.ndarray] = []
                 for hl_pos, h in enumerate(lh):
-                    for c in range(dh):
+                    for c in range(dh_l):
                         ov_name = f"L{l} OV {h}.{c}"
                         if ov_name in kept_set:
                             up_names.append(ov_name)
-                            ov_cols.append(hl_pos * dh + c)
+                            up_banks.append(l_bank)
+                            ov_cols.append(hl_pos * dh_l + c)
                             ov_W_rows.append(ly.ov[h, c, 2])
                 if ov_cols:
                     ov_blk = ov_act_l[:, :, ov_cols]
@@ -1017,6 +1065,7 @@ def unit_graph(
             if M > 0 and "mlp_act" in lt:
                 u_cent_m, u_raw_m, u_W_m = _up_tensors(lt["inv_rms_mlp"].shape[1])
                 u_names_m = list(up_names)
+                emb_rw_m, unit_rw_m = _bank_rw_for(lt.get("mlp_rw"), l_bank, len(u_names_m))
                 m_meta: list[tuple[str, str]] = []
                 m_W: list[np.ndarray] = []
                 m_g: list[torch.Tensor] = []
@@ -1044,6 +1093,8 @@ def unit_graph(
                         inv_rms=lt["inv_rms_mlp"],
                         W_read=T_(np.stack(m_W, axis=0)),
                         g_pre=torch.cat(m_g, dim=-1),
+                        emb_rw=emb_rw_m,
+                        unit_rw=unit_rw_m,
                     )
                     _emit_normalized_residual(m_meta, e_sc, u_sc, u_names_m)
 
@@ -1052,6 +1103,7 @@ def unit_graph(
                 if m_cols:
                     for u in m_cols:
                         up_names.append(f"L{l} MLP {u}")
+                        up_banks.append(l_bank)
                     m_blk = mlp_act_l[:, :, m_cols]
                     up_raw_list.append(m_blk)
                     up_cent_list.append(m_blk - m_blk.mean(dim=0, keepdim=True))
@@ -1064,19 +1116,24 @@ def unit_graph(
             T_out = g_nr_out.shape[1]
             B_n = g_nr_out.shape[0]
             u_cent_o, u_raw_o, u_W_o = _up_tensors(T_out)
+            emb_rw_o, unit_rw_o = _bank_rw_for(trace.get("readout_rw"), None, len(up_names))
             budget_o = _agg_budget_bytes(dev)
 
             def _readout_scores(e_src: list[torch.Tensor], u_src: torch.Tensor | None) -> list[tuple[str, float]]:
                 parts_o: list[torch.Tensor] = []
                 names_o: list[str] = []
                 inv_s = inv_rms_out.squeeze(-1)
+                e_inv_s = inv_s if emb_rw_o is None else (inv_s * _slice_t(emb_rw_o, T_out).squeeze(-1))
+                u_rw_ot = None if unit_rw_o is None else _slice_t(unit_rw_o, T_out)
                 for ei, sname in enumerate(emb_names):
                     ew_t = _slice_t(e_src[ei], T_out)
-                    pb = ((ew_t * g_nr_out).sum(dim=-1) * inv_s).abs().sum(dim=1)
+                    pb = ((ew_t * g_nr_out).sum(dim=-1) * e_inv_s).abs().sum(dim=1)
                     parts_o.append(_tail_agg_tensor(pb).reshape(1))
                     names_o.append(sname)
                 if up_names and u_src is not None and u_W_o is not None:
                     ua_t = _slice_t(u_src, T_out)
+                    if u_rw_ot is not None:
+                        ua_t = ua_t * u_rw_ot
                     U_o = len(up_names)
                     u_tile = max(1, min(U_o, budget_o // max(1, B_n * T_out * 4)))
                     for u0 in range(0, U_o, u_tile):
@@ -1111,20 +1168,26 @@ def unit_graph(
                         })
 
     total_units = n_units_raw if n_units_raw is not None else sum(
-        (3 * H * dh + (2 * H if ly.mixer == "bgdn" else 0) + M) for ly in lst.layers
+        (3 * ly.heads * ly.head_dim + (2 * ly.heads if ly.mixer == "bgdn" else 0) + M)
+        for ly in lst.layers
     )
     out = {
-        "task": cfg.task,
-        "arch": cfg.arch,
+        "task": task,
+        "arch": lst.arch,
         "mixers": [ly.mixer for ly in lst.layers],
-        "seq_len": cfg.seq_len,
+        "seq_len": int(x.shape[1]),
         "n_samples": len(x),
         "metric": "1 - RMSE/sd" if scalar else "agreement",
         "edge_metric": "relp_share",
         "n_units": total_units,
         "circuit_agree": circuit,
         "nodes": [
-            {"key": unit_key(u, dh), "name": u, "inside": inside[u], "relp": raw_relp[u]}
+            {
+                "key": unit_key(u, lst.layers[unit_kind(u)[1]].head_dim),
+                "name": u,
+                "inside": inside[u],
+                "relp": raw_relp[u],
+            }
             for u in kept
         ],
         "edges": edges,
@@ -1141,9 +1204,54 @@ def unit_graph(
             "rounds": simplify_report.get("rounds"),
             "stages": simplify_report.get("stages"),
         }
-    if _return_trace:
+    if return_trace and return_scores:
+        return out, trace, scores
+    if return_trace:
         return out, trace
+    if return_scores:
+        return out, scores
     return out
+
+
+def unit_graph(
+    lst: Listing,
+    cfg: ModelConfig,
+    *,
+    n_samples: int = 8192,
+    seed: int = 0,
+    min_edge: float = 0.01,
+    x: torch.Tensor | None = None,
+    ref_logits: torch.Tensor | None = None,
+    n_units_raw: int | None = None,
+    simplify_report: dict | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+    _return_trace: bool = False,
+) -> dict | tuple[dict, dict]:
+    """Trace every active unit and `neuron-lens`-style causal edge (share >= min_edge) of a
+    simplified listing: direct RelP residual pushes, bilinear `K -> Q` (`B_h`) wires, and
+    first-order intra-head `Q / ALPHA / BETA -> OV` routing edges."""
+    if x is None:
+        x, _ = sample_batch(
+            cfg.task,
+            cfg.seq_len,
+            n_samples,
+            generator=step_generator(seed + 515_151, 0),
+            input_range=cfg.input_range,
+        )
+    return trace_listing(
+        lst,
+        x,
+        scalar=(cfg.task_type == "scalar"),
+        min_edge=min_edge,
+        ref_logits=ref_logits,
+        n_units_raw=n_units_raw,
+        simplify_report=simplify_report,
+        task=cfg.task,
+        dtype=dtype,
+        device=device,
+        return_trace=_return_trace,
+    )
 
 
 def _last(t: torch.Tensor, lst: Listing) -> torch.Tensor:

@@ -71,50 +71,24 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
         assert np.allclose(rs_ref.r_write(l, "mlp", w_w, lst.reads), rs_rot.r_write(l, "mlp", w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
 
 
-def test_trace_unit_edges_recovers_compiled_circuit_wiring():
-    """Metric-weighted edges recover the actual OV -> MLP wiring in a compiled program."""
-    lst = compile_program("""
-        (hybrid (n 8) (tok 4) (out 2) (readout all) causal nope
-          (if (= (shift 1 tok) 2) 1 0))
-    """)
-    x = torch.randint(0, 4, (8, 8))
-    rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
-    srcs = [(0, "ov", u, 1) for u in range(lst.layers[0].heads * lst.layers[0].head_dim) if lst.layers[0].ov.reshape(-1, 3, lst.d)[u, 2].any()]
-    dsts = [(0, "mlp", m) for m in range(lst.mlp_dim) if lst.layers[0].mlp[m, 2].any()]
-    if srcs and dsts:
-        edges = lens.trace_unit_edges(lst, rs, srcs, dsts, min_abs_cos=0.1)
-        assert len(edges) > 0
+def test_unit_graph_trace_listing_heterogeneous_block_routed_and_budgeted():
+    """`unit_graph.trace_listing` traces real RelP edges across heterogeneous `(bgdn, btga)` + `block-routing`."""
+    from tga_algzoo import unit_graph
 
-
-def test_trace_unit_edges_negative_mlp_pole_and_zero_sum_conv():
-    """Gate 4 regressions: negative-pole MLP (`up = -gate`) and zero-sum differencing conv `[-1, +1]`."""
     lst = _make_heterogeneous_routed_listing(seed=11)
-    d = lst.d
-    # Plant a clean unit direction v in layer 0 OV 0.0 -> layer 0 MLP 0 with negative pole (up = -gate)!
-    v = np.zeros(d, dtype=np.float32)
-    v[0] = 1.0
-    ly0 = lst.layers[0]
-    ly0.ov[0, 0, 2] = v
-    ly0.mlp[0, 0] = v       # gate = +v
-    ly0.mlp[0, 1] = -v      # up = -v  -> negative pole active!
-    # Also plant a zero-sum differencing bGDN conv filter `[-1, +1]` on layer 2 (bgdn) ov_v (head 0, ch 0) reading `v`
-    ly2 = lst.layers[2]
-    assert ly2.mixer == "bgdn"
-    ly2.v_conv[0, 0] = np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
-    ly2.ov[0, 0, 1] = v
+    x = torch.randint(0, 32, (8, 10), generator=torch.Generator().manual_seed(0))
 
-    x = torch.randint(0, 32, (4, 10))
-    rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
+    g_full = unit_graph.trace_listing(lst, x, min_edge=0.02)
+    sides = {e["side"] for e in g_full["edges"]}
+    assert len(g_full["edges"]) > 0
+    assert {"B", "route", "output", "v", "gate"} <= sides
 
-    # 1. Negative-pole MLP edge with dst_sign=-1 AND unsigned fallback must both recover strong edge!
-    edges_neg = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(0, "mlp", 0, -1)], min_abs_cos=0.1)
-    assert len(edges_neg) == 1 and abs(edges_neg[0].score) > 0.1
-    edges_uns = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(0, "mlp", 0)], min_abs_cos=0.1)
-    assert len(edges_uns) == 1 and abs(edges_uns[0].score) > 0.1
+    # Budgeted RelP trace focuses on top RelP units per role while still tracing real edges!
+    budget = {"ov": 12, "mlp": 12, "q": 8, "k": 8, "alpha": 4, "beta": 4}
+    g_bud = unit_graph.trace_listing(lst, x, min_edge=0.02, unit_budget=budget)
+    assert len(g_bud["nodes"]) <= sum(budget.values())
+    assert len(g_bud["edges"]) > 0
 
-    # 2. Zero-sum differencing bGDN conv filter must NOT zero out the L0 OV -> L2 OV_v edge!
-    edges_conv = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(2, "ov_v", 0)], min_abs_cos=0.05)
-    assert len(edges_conv) == 1 and abs(edges_conv[0].score) > 0.05
 
 
 def test_btga_pair_credits_exact_variance_identity():

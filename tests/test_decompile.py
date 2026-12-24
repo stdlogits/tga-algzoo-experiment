@@ -208,25 +208,25 @@ def test_decompile_gate2_adversarial_regressions():
 
 
 def test_unified_decompile_auto_dispatch_and_superposed_compile():
-    """Unified `decompile()` works seamlessly across compact (exhaustive) and LM-scale (unit) models."""
+    """Unified S/R/Ledger `decompile()` handles compact and heterogeneous block-routed models with real RelP edges."""
     from test_lm_decompile import _make_heterogeneous_routed_listing
 
-    # 1. Compact superposed compiled `reverse` model decompiles cleanly under `mode="auto"` -> `"exhaustive"`!
+    # 1. Compact superposed compiled `reverse` model decompiles cleanly with real RelP edges!
     src_rev = "(btga (n 6) (tok 6) (out 6) (readout all) (gather (- (- n 1) pos) tok))"
     lst_sup = compile_program(src_rev)
     x_rev = torch.randint(0, 6, (256, 6), generator=torch.Generator().manual_seed(5))
     res_sup = decompile(lst_sup, x_rev)
-    assert res_sup.stats["mode"] == "exhaustive"
     assert res_sup.hole_fraction == 0.0
     assert res_sup.eval_agree is not None and res_sup.eval_agree >= 0.99
+    assert len(res_sup.edges) > 0 and all("share" in e and "side" in e for e in res_sup.edges)
 
-    # 2. Heterogeneous block-routed listing auto-dispatches to `"unit"` mode and returns unified `DecompileResult`!
+    # 2. Heterogeneous block-routed listing flows through the SAME unified `decompile()` with real RelP edges!
     lst_lm = _make_heterogeneous_routed_listing(seed=13)
     x_lm = torch.randint(0, 32, (16, 12), generator=torch.Generator().manual_seed(7))
     res_lm = decompile(lst_lm, x_lm)
-    assert res_lm.stats["mode"] == "unit"
     assert "program_dof" in res_lm.stats
     assert res_lm.stats["check_issues"] == []
+    assert len(res_lm.edges) > 0 and all("share" in e and "side" in e for e in res_lm.edges)
 
 
 def test_decompile_simplify_first_end_to_end():

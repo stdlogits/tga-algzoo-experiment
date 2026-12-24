@@ -544,7 +544,7 @@ def main(argv: list[str] | None = None) -> None:
         import torch
 
         from .asm import parse
-        from .lm_decompile import LMDecompileConfig, decompile_lm
+        from .decompile import DecompileConfig, decompile
 
         lst = parse(Path(args.listing).read_text())
         if lst.vocab is None:
@@ -563,47 +563,33 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(f"decompile-lm requires a 2D token batch [B, T] with B >= 2, got {tuple(x.shape)}")
         if lst.pos_embed and x.shape[1] > lst.n:
             raise SystemExit(f"sequence length {x.shape[1]} exceeds listing pos_embed length {lst.n}")
-        cfg = LMDecompileConfig(
-            top_k_heads=args.top_k_heads,
-            top_k_mlps=args.top_k_mlps,
+        cfg = DecompileConfig(
+            top_k_qk_heads=args.top_k_heads,
+            top_k_btga_heads=args.top_k_heads,
+            top_k_mlp_units=args.top_k_mlps,
             device=args.device,
             dtype=parse_eval_dtype(args.dtype) or torch.float32,
             seed=args.seed,
         )
-        res = decompile_lm(lst, x, config=cfg)
+        res = decompile(lst, x, config=cfg)
         if args.json:
             Path(args.json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.json).write_text(json.dumps({
                 "subcircuit_metrics": res.subcircuit_metrics,
                 "stats": res.stats,
-                "circuits": [
-                    {
-                        "name": c.name, "kind": c.kind, "units": c.units, "layers": c.layers,
-                        "layer": c.layer, "sublayer": c.sublayer, "head": c.head,
-                        "relp_score": c.relp_score, "bank_dof": c.bank_dof,
-                        "expr_dof": c.expr_dof, "causal_kl": c.causal_kl, "control_kl": c.control_kl,
-                        "ablate_kl": c.ablate_kl, "is_hole": c.is_hole, "gloss": c.gloss,
-                        "notes": c.notes, "metrics": c.metrics,
-                    }
-                    for c in res.circuits
-                ],
-                "edges": [
-                    {
-                        "src": f"L{e.src_layer} {e.src_kind}{e.src_unit}{'+' if e.src_sign > 0 else '-'}",
-                        "dst": f"L{e.dst_layer} {e.dst_kind}{e.dst_unit}",
-                        "score": e.score, "raw_dot": e.raw_dot,
-                    }
-                    for e in res.edges
-                ],
+                "circuits": res.provenance,
+                "edges": res.edges,
             }, indent=2) + "\n")
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(res.text)
+            n_lifted = res.stats.get("circuits_lifted", len(res.provenance))
+            n_units = res.stats.get("units_lifted", res.stats.get("active_units", 0))
             print(
                 f"decompiled LM {args.listing} -> {args.out}: "
-                f"lifted {res.stats['circuits_lifted']} circuits ({res.stats['units_lifted']} units, "
-                f"{res.stats['edges_traced']} edges), "
-                f"dof={res.stats['lifted_expr_dof']}/{res.stats['bank_dof']} ({res.stats['elapsed_s']:.2f}s)"
+                f"lifted {n_lifted} circuits ({n_units} units, "
+                f"{res.stats['edges_traced']} RelP edges), "
+                f"dof={res.stats['program_dof']}/{res.stats['bank_dof']} ({res.stats['elapsed_s']:.2f}s)"
             )
         else:
             print(res.text, end="")

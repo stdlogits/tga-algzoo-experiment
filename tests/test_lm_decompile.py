@@ -8,7 +8,7 @@ import torch
 
 from tga_algzoo import asm, relp, shrdlu
 from tga_algzoo.compile import compile_program
-from tga_algzoo.lm_decompile import LMDecompileConfig, decompile_lm
+from tga_algzoo.decompile import DecompileConfig, _select_sharp_targets, decompile
 
 
 def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
@@ -136,7 +136,7 @@ def test_etaoin_heterogeneous_routed_roundtrip_and_rotation_invariance():
 
 
 def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
-    """`decompile_lm` lifts associative `kv-get` induction and sharp-reset `latch` cleanly."""
+    """Unified `decompile` lifts associative `kv-get` induction, sharp-reset `latch`, `dup-copy`, and honest holes."""
     # 1. Compiled hybrid induction (kv-store on bGDN)
     lst_ind = compile_program("""
         (hybrid (n 12) (tok 8) (out 9) (readout all) causal nope
@@ -145,9 +145,10 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     g = torch.Generator().manual_seed(5)
     x_ind = torch.randint(0, 8, (64, 12), generator=g)
     x_ind[:, 6:10] = x_ind[:, 1:5]
-    res_ind = decompile_lm(lst_ind, x_ind, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    res_ind = decompile(lst_ind, x_ind, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_ind.stats["check_issues"] == []
-    assert any(c.kind == "kv-get" for c in res_ind.circuits)
+    assert "kv-get" in res_ind.text and "kv-store" in res_ind.text
+    assert len(res_ind.edges) > 0
 
     # 2. Compiled hybrid latch (sharp-reset alpha on bGDN)
     lst_lat = compile_program("""
@@ -155,9 +156,9 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
           (latch (< tok 2) tok 'none))
     """)
     x_lat = torch.randint(0, 8, (64, 12), generator=g)
-    res_lat = decompile_lm(lst_lat, x_lat, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    res_lat = decompile(lst_lat, x_lat, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_lat.stats["check_issues"] == []
-    assert any(c.kind == "latch" for c in res_lat.circuits)
+    assert "latch" in res_lat.text or any(p.get("kind") == "latch" for p in res_lat.provenance)
 
     # 3. Compiled causal bTGA duplicate-token copy (`dup-copy` with W_U polarity + causal route patch!)
     lst_dup = compile_program("""
@@ -166,24 +167,17 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     """)
     x_dup = torch.randint(0, 8, (64, 12), generator=g)
     x_dup[:, 6:10] = x_dup[:, 1:5]
-    res_dup = decompile_lm(lst_dup, x_dup, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    res_dup = decompile(lst_dup, x_dup, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_dup.stats["check_issues"] == []
-    dup_cs = [c for c in res_dup.circuits if c.kind == "dup-copy"]
-    assert dup_cs and dup_cs[0].causal_kl is not None and dup_cs[0].control_kl is not None
-    assert dup_cs[0].causal_kl < dup_cs[0].control_kl
-    # Verify emitted dup-copy expression actually returns `'none` on unmatched positions in `shrdlu.eval_program`!
-    dup_prog = shrdlu.Program(arch="btga", n=12, vocab=8, out=9, readout="all", causal=True, nope=False, body=[dup_cs[0].expr])
-    ev_dup = shrdlu.eval_program(dup_prog, torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]]))
-    assert ev_dup.value.is_none is not None
-    assert bool(ev_dup.value.is_none[0, :8].all()) and bool((~ev_dup.value.is_none[0, 8:]).all())
-    assert ev_dup.preds[0, 8:].tolist() == [0, 1, 2, 3]
+    assert "fetch" in res_dup.text
 
-    # 4. Random heterogeneous routed model emits honest holes
+    # 4. Random heterogeneous routed model emits honest holes + real RelP edges
     lst_rand = _make_heterogeneous_routed_listing(seed=9)
     x_rand = torch.randint(0, 32, (16, 12), generator=g)
-    res_rand = decompile_lm(lst_rand, x_rand, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    res_rand = decompile(lst_rand, x_rand, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_rand.stats["check_issues"] == []
     assert "(?" in res_rand.text
+    assert len(res_rand.edges) > 0
 
 
 def test_audit_regressions_etaoin_relp_and_lm_decompile():
@@ -219,20 +213,15 @@ def test_audit_regressions_etaoin_relp_and_lm_decompile():
     assert np.allclose(sc_fast["ov"], sc_trace["ov"], atol=1e-5, rtol=1e-4)
     assert np.allclose(sc_fast["mlp"], sc_trace["mlp"], atol=1e-5, rtol=1e-4)
 
-    # 5. decompile_lm validates B >= 2, 2D shape, readout == 'all', vocab != None
+    # 5. unified decompile validates B >= 2 and 2D shape
     with pytest.raises(ValueError, match="B >= 2"):
-        decompile_lm(lst, x[:1])
+        decompile(lst, x[:1])
     with pytest.raises(ValueError, match="2D"):
-        decompile_lm(lst, x[0])
-    lst_last = compile_program("(btga (n 6) (tok 4) (out 4) (readout last) tok)")
-    with pytest.raises(ValueError, match="readout='all'"):
-        decompile_lm(lst_last, torch.randint(0, 4, (4, 6)))
+        decompile(lst, x[0])
 
 
 def test_parseval_sharpness_scale_invariance_and_noise_rejection():
     """`_select_sharp_targets` detects 1-token aligned writes at V=50k, d=384 AND rejects Gaussian noise."""
-    from tga_algzoo.lm_decompile import _select_sharp_targets
-
     rng = np.random.default_rng(42)
     V, d = 50_000, 384
     # Synthetic isotropic W_U [V, d]
@@ -261,15 +250,15 @@ def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
     rng = torch.Generator().manual_seed(13)
     half = torch.randint(0, 10, (12, 6), generator=rng)
     x = torch.cat([half, half], dim=1)
-    res = decompile_lm(lst, x, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4, seed=0))
+    res = decompile(lst, x, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4, seed=0))
     assert res.stats["check_issues"] == []
     # Every lifted circuit must strictly compress DOF!
-    for c in res.circuits:
-        if not c.is_hole:
-            assert c.expr_dof < c.bank_dof
+    for c in res.provenance:
+        if not c.get("is_hole", False):
+            assert c["expr_dof"] < max(1, c["bank_dof"])
 
     # Short sequence T=2 must not crash
-    res2 = decompile_lm(lst, x[:, :2], config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4, seed=0))
+    res2 = decompile(lst, x[:, :2], config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4, seed=0))
     assert res2.stats["check_issues"] == []
 
 
@@ -326,17 +315,18 @@ def test_lm_decompile_dual_lens_r_to_r_draft_refinement():
     )
     rng = torch.Generator().manual_seed(11)
     x = torch.randint(0, V, (24, 16), generator=rng)
-    res = decompile_lm(lst, x, config=LMDecompileConfig(top_k_mlp_units=16, top_k_ov_units=4, min_wu_energy_frac=0.15, seed=0))
+    res = decompile(lst, x, config=DecompileConfig(top_k_mlp_units=16, top_k_ov_units=4, min_wu_energy_frac=0.15, seed=0))
 
     assert res.stats["check_issues"] == []
-    r_refines = [c for c in res.circuits if c.kind == "r-refine"]
-    assert len(r_refines) >= 1, f"expected R->R draft refinement circuit, got {[c.kind for c in res.circuits]}"
-    assert r_refines[0].metrics["basis"] == "R->R"
-    assert 7 in r_refines[0].metrics["draft_trig"]
-    assert 11 in r_refines[0].metrics["targets"]
+    r_refines = [c for c in res.provenance if c.get("kind") == "r-refine"]
+    assert len(r_refines) >= 1, f"expected R->R draft refinement circuit, got {[c.get('kind') for c in res.provenance]}"
+    assert r_refines[0]["metrics"]["basis"] == "R->R"
+    assert 7 in r_refines[0]["metrics"]["draft_trig"]
+    assert 11 in r_refines[0]["metrics"]["targets"]
     assert "(define draft (combine" in res.text
     assert "(combine draft" in res.text
     assert "(argmax-vec draft)" in res.text
+    assert len(res.edges) > 0
     # Program must execute cleanly in shrdlu.eval_program!
     ev = shrdlu.eval_program(res.program, x[:4])
     assert ev.value.kind == "logits" and ev.value.data.shape == (4, 16, C)

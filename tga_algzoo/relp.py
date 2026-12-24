@@ -137,8 +137,12 @@ class _StreamingTailAgg:
 
 
 def _relp_route_bank(
-    sources: list[torch.Tensor], query: torch.Tensor, bias: torch.Tensor
-) -> torch.Tensor:
+    sources: list[torch.Tensor],
+    query: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    return_weights: bool = False,
+):
     """Banked depth routing under RelP: detached key RMSNorm (LN rule), true softmax derivative."""
     values = torch.stack(sources, dim=0)
     acc_dt = torch.float32 if values.dtype in (torch.float16, torch.bfloat16) else values.dtype
@@ -146,7 +150,10 @@ def _relp_route_bank(
     dots = (v_acc * query.to(acc_dt)).sum(dim=-1)
     inv_rms = torch.rsqrt(v_acc.detach().square().mean(dim=-1) + EPS)
     weights = (dots * inv_rms + bias.to(acc_dt)[:, None, None]).softmax(dim=0)
-    return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
+    routed = (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
+    if return_weights:
+        return routed, weights.detach().to(values.dtype)
+    return routed
 
 
 def _relp_pass(
@@ -221,16 +228,27 @@ def _relp_pass(
 
         opens = use_br and (l % K_br == 0)
         rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        attn_rw_t: torch.Tensor | None = None
         if use_br:
             attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
             if ly.attn_router is not None:
-                r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev))
+                if collect_trace:
+                    r, attn_rw_t = _relp_route_bank(
+                        attn_srcs,
+                        T_(ly.attn_router[0]),
+                        torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev),
+                        return_weights=True,
+                    )
+                else:
+                    r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev))
             else:
                 r = sum(attn_srcs[1:], attn_srcs[0])
 
         lh = [h for h in range(H) if ly.ov[h, :, 2].any()]
         live_heads_per_layer.append(lh)
         lt: dict = {"mixer": ly.mixer, "lh": lh, "at": at} if collect_trace else {}
+        if collect_trace and attn_rw_t is not None:
+            lt["attn_rw"] = attn_rw_t
         attn_write_br: torch.Tensor | None = None
         if not lh:
             q_list.append(None)
@@ -406,7 +424,16 @@ def _relp_pass(
             cell_partial = aw if opens else cell_partial[:, at] + aw
             mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
             if ly.mlp_router is not None:
-                r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev))
+                if collect_trace:
+                    r, mlp_rw_t = _relp_route_bank(
+                        mlp_srcs,
+                        T_(ly.mlp_router[0]),
+                        torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev),
+                        return_weights=True,
+                    )
+                    lt["mlp_rw"] = mlp_rw_t
+                else:
+                    r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev))
             else:
                 r = sum(mlp_srcs[1:], mlp_srcs[0])
 
@@ -438,12 +465,21 @@ def _relp_pass(
         if collect_trace:
             layer_traces.append(lt)
 
+    readout_rw_t: torch.Tensor | None = None
     if use_br:
         at_f = slice(-1, None) if last else every
         final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
         if lst.readout_router is not None:
             rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-            r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev))
+            if collect_trace:
+                r, readout_rw_t = _relp_route_bank(
+                    final_srcs,
+                    T_(lst.readout_router[0]),
+                    torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev),
+                    return_weights=True,
+                )
+            else:
+                r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev))
         else:
             r = sum(final_srcs[1:], final_srcs[0])
 
@@ -636,6 +672,7 @@ def _relp_pass(
         "layers": layer_traces,
         "inv_rms_out": inv_rms_out,
         "g_nr_out": nr_out.grad.detach(),
+        "readout_rw": readout_rw_t,
     }
     return scores_out, trace
 
