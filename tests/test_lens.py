@@ -60,6 +60,15 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
         assert np.allclose(rs_rot.S_mlp[l], Q.T @ rs_ref.S_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
         assert np.allclose(rs_rot.R_attn[l], Q.T @ rs_ref.R_attn[l] @ Q, atol=1e-4, rtol=1e-3)
         assert np.allclose(rs_rot.R_mlp[l], Q.T @ rs_ref.R_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
+        # Dual S/R-lens projections (`s_read`, `s_write`, `r_read`, `r_write`) MUST be strictly Q-invariant!
+        w_r = lst.layers[l].mlp[0, 0]
+        w_w = lst.layers[l].mlp[0, 2]
+        w_r_rot = rot.layers[l].mlp[0, 0]
+        w_w_rot = rot.layers[l].mlp[0, 2]
+        assert np.allclose(rs_ref.s_read(l, "mlp", w_r, lst.embed), rs_rot.s_read(l, "mlp", w_r_rot, rot.embed), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.s_write(l, "mlp", w_w, lst.embed), rs_rot.s_write(l, "mlp", w_w_rot, rot.embed), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.r_read(l, "mlp", w_r, lst.reads), rs_rot.r_read(l, "mlp", w_r_rot, rot.reads), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.r_write(l, "mlp", w_w, lst.reads), rs_rot.r_write(l, "mlp", w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
 
 
 def test_trace_unit_edges_recovers_compiled_circuit_wiring():

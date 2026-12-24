@@ -2454,23 +2454,39 @@ def decompile(
     config: DecompileConfig | None = None,
     lm_config: Any | None = None,
     mode: str = "auto",
+    simplify_first: bool = False,
+    simplify_kwargs: dict[str, Any] | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> DecompileResult:
-    """Unified unit-circuit mechanistic decompiler (`etaoin -> shrdlu`) across all model scales.
+    """Unified dual-lens unit-circuit mechanistic decompiler (`etaoin -> shrdlu`) across all scales.
 
-    Supports both:
+    Optionally simplifies `lst` first on the train split `[:B//2]` (`simplify_first=True`) so the
+    decompiler traces simplified circuits directly, and separates input basis `(tok V)` (S-lens)
+    from output basis `(out C)` (R-lens) at every sublayer:
     - **`mode="exhaustive"`** (default for compact models: `d <= 64`, `L <= 6`, `V <= 256`, no
       block-routing): exhaustive layer-by-layer typed stream ledger + pair-credit `bTGA` factoring
-      + `lens.fit_rs_lenses` unit edges + subspace-targeted causal patching on `[vs:]`.
+      + dual S/R-lens basis tagging & `UnitEdge` graph + subspace-targeted causal patching on `[vs:]`.
     - **`mode="unit"`** (default for LM-scale, heterogeneous, or block-routed models): RelP unit
-      localization + exact linearized R/S-lens reading + Goodfire centered pair-credit attention
-      neurons + `UnitEdge`-guided hierarchical composition + constructive-sum superposition
-      unmixing + unit-level causal verification on `[vs:]`.
+      localization + dual S/R-lens (`S->S`, `S->R`, `R->R` draft refinement) + Goodfire centered
+      pair-credit attention neurons + `UnitEdge`-guided hierarchical composition + constructive-sum
+      superposition unmixing + unit-level causal verification on `[vs:]`.
     - **`mode="auto"`**: selects the matching path automatically, returning the same unified
       `DecompileResult` (executable `.shrdlu`, unit provenance, `UnitEdge` graph, and metrics).
     """
     if mode not in ("auto", "exhaustive", "unit"):
         raise ValueError(f"mode must be 'auto', 'exhaustive', or 'unit', got {mode!r}")
+
+    simp_stats: dict[str, Any] | None = None
+    if simplify_first:
+        from . import simplify as _simp
+
+        x_cal = x[: max(1, x.shape[0] // 2)]
+        skw = dict(simplify_kwargs or {})
+        skw.setdefault("dtype", dtype)
+        skw.setdefault("device", x.device)
+        s_res = _simp.simplify(lst, x_cal, **skw)
+        lst = s_res.listing
+        simp_stats = dict(s_res.report)
 
     is_lm_scale = (
         lst.d > 64
@@ -2488,6 +2504,7 @@ def decompile(
             {
                 "name": c.name,
                 "kind": c.kind,
+                "basis": c.metrics.get("basis"),
                 "units": c.units,
                 "layers": c.layers,
                 "bank_dof": c.bank_dof,
@@ -2510,13 +2527,17 @@ def decompile(
         n_sel = max(1, lres.stats.get("ov_units_selected", 0) + lres.stats.get("mlp_units_selected", 0))
         n_cl = lres.stats.get("ov_units_claimed", 0) + lres.stats.get("mlp_units_claimed", 0)
         hole_frac = max(0.0, min(1.0, 1.0 - n_cl / n_sel))
+        out_stats = {**lres.stats, "mode": "unit", "program_dof": shrdlu.program_dof(lres.program)}
+        if simp_stats is not None:
+            out_stats["simplified_first"] = True
+            out_stats["simplify_stats"] = simp_stats
         return DecompileResult(
             program=lres.program,
             text=lres.text,
             provenance=prov,
             eval_agree=ev_ag,
             hole_fraction=round(hole_frac, 4),
-            stats={**lres.stats, "mode": "unit", "program_dof": shrdlu.program_dof(lres.program)},
+            stats=out_stats,
             edges=lres.edges,
             subcircuit_metrics=lres.subcircuit_metrics,
         )
@@ -3095,8 +3116,9 @@ def decompile(
                 b_at_p = bl_va.gather(-1, p_sym.clamp(0, lst.out - 1).unsqueeze(-1)).squeeze(-1)
                 eval_agree = float(((p_sym == b_pred) | ((b_max - b_at_p) < 1e-3)).float().mean().item())
 
-    # Trace metric-weighted unit-to-unit `UnitEdge`s via `lens.fit_rs_lenses` on `[:vs]`!
+    # Trace metric-weighted unit-to-unit `UnitEdge`s + dual S/R-lens basis tags via `lens.fit_rs_lenses`!
     unit_edges: list[lens.UnitEdge] = []
+    basis_counts: dict[str, int] = {}
     if cfg.trace_edges and lst.n_layers >= 1:
         try:
             rs_lenses = lens.fit_rs_lenses(
@@ -3123,6 +3145,60 @@ def decompile(
                         e_dsts.append((l_i, "mlp", m_i))
             if e_srcs and e_dsts:
                 unit_edges = lens.trace_unit_edges(lst, rs_lenses, e_srcs, e_dsts, min_abs_cos=0.25, top_k_per_dst=3)
+
+            # Annotate each discrete-model provenance entry with dual S/R basis (`S->S`, `S->R`, `R->R`, etc.)
+            if lst.vocab is not None and lst.out >= 2:
+                W_E_np = lst.embed.astype(np.float64)
+                W_U_np_b = lst.reads.astype(np.float64)
+
+                def _peak_ratio(vec: np.ndarray) -> float:
+                    e2 = vec.astype(np.float64) ** 2
+                    tot = float(e2.sum())
+                    return float(e2.max() / tot) if tot > 1e-12 else 0.0
+
+                for pv in provenance:
+                    pl_i = int(pv.get("layer", -1))
+                    psub = str(pv.get("sublayer", ""))
+                    if pl_i < 0 or pl_i >= lst.n_layers or psub not in ("attn", "mlp"):
+                        continue
+                    ly_p = lst.layers[pl_i]
+                    rd_vecs: list[np.ndarray] = []
+                    wr_vecs: list[np.ndarray] = []
+                    for uid in pv.get("units", []):
+                        parts = str(uid).split()
+                        if len(parts) < 3:
+                            continue
+                        utype = parts[1]
+                        utok = parts[2].rstrip("+-")
+                        if utype == "OV" and "." in utok:
+                            hh, cc = (int(z) for z in utok.split(".", 1))
+                            rd_vecs.append(ly_p.ov[hh, cc, 1].astype(np.float64))
+                            wr_vecs.append(ly_p.ov[hh, cc, 2].astype(np.float64))
+                        elif utype == "MLP":
+                            mm = int(utok)
+                            rd_vecs.append(ly_p.mlp[mm, 0].astype(np.float64))
+                            wr_vecs.append(ly_p.mlp[mm, 2].astype(np.float64))
+                    if not wr_vecs:
+                        continue
+                    sr_sc = max(_peak_ratio(rs_lenses.s_read(pl_i, psub, rv, W_E_np)) for rv in rd_vecs)
+                    rr_sc = max(_peak_ratio(rs_lenses.r_read(pl_i, psub, rv, W_U_np_b)) for rv in rd_vecs)
+                    sw_sc = max(_peak_ratio(rs_lenses.s_write(pl_i, psub, wv, W_E_np)) for wv in wr_vecs)
+                    rw_sc = max(_peak_ratio(rs_lenses.r_write(pl_i, psub, wv, W_U_np_b)) for wv in wr_vecs)
+                    s_rd_th = max(0.25, 2.0 / max(2, lst.vocab))
+                    r_rd_th = max(0.25, 2.0 / max(2, lst.out))
+                    r_src = "R" if (rr_sc >= r_rd_th and rr_sc > 1.2 * sr_sc) else "S"
+                    has_sw, has_rw = sw_sc >= s_rd_th, rw_sc >= r_rd_th
+                    if has_sw and has_rw:
+                        btag = f"{r_src}->S+R"
+                    elif has_rw:
+                        btag = f"{r_src}->R"
+                    elif has_sw:
+                        btag = f"{r_src}->S"
+                    else:
+                        btag = f"{r_src}->latent"
+                    pv["basis"] = btag
+                    if not pv.get("is_hole", False):
+                        basis_counts[btag] = basis_counts.get(btag, 0) + 1
         except Exception:
             unit_edges = []
 
@@ -3132,6 +3208,23 @@ def decompile(
     hole_frac = float(hole_active / max(1, total_active))
     elapsed = time.perf_counter() - t_start
 
+    out_stats: dict[str, Any] = {
+        "mode": "exhaustive",
+        "active_units": total_active,
+        "hole_units": hole_active,
+        "edges_traced": len(unit_edges),
+        "circuits_by_basis": basis_counts,
+        "bank_dof": total_bank_dof,
+        "program_dof": p_dof,
+        "dof_ratio": round(p_dof / max(1, total_bank_dof), 4),
+        "readout_note": readout_note,
+        "check_issues": issues,
+        "elapsed_s": round(elapsed, 3),
+    }
+    if simp_stats is not None:
+        out_stats["simplified_first"] = True
+        out_stats["simplify_stats"] = simp_stats
+
     return DecompileResult(
         program=prog,
         text=text,
@@ -3139,16 +3232,5 @@ def decompile(
         eval_agree=eval_agree,
         hole_fraction=hole_frac,
         edges=unit_edges,
-        stats={
-            "mode": "exhaustive",
-            "active_units": total_active,
-            "hole_units": hole_active,
-            "edges_traced": len(unit_edges),
-            "bank_dof": total_bank_dof,
-            "program_dof": p_dof,
-            "dof_ratio": round(p_dof / max(1, total_bank_dof), 4),
-            "readout_note": readout_note,
-            "check_issues": issues,
-            "elapsed_s": round(elapsed, 3),
-        },
+        stats=out_stats,
     )

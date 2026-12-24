@@ -109,17 +109,18 @@ def channel_matrices(
     if use_relp:
         assert scores is not None
         for layer, ly_cfg in enumerate(lst.layers):
-            add_mat(W, f"L{layer} {ly_cfg.mixer}", ly_cfg.ov[:, :, 2], scores["ov"][layer])
+            lH, lD = ly_cfg.heads, ly_cfg.head_dim
+            add_mat(W, f"L{layer} {ly_cfg.mixer}", ly_cfg.ov[:, :, 2], scores["ov"][layer, :lH, :lD])
             if lst.mlp_dim:
                 add_mat(W, f"L{layer} mlp", ly_cfg.mlp[:, 2], scores["mlp"][layer])
 
-            add_mat(R, f"L{layer} q", ly_cfg.q, scores["q"][layer])
-            add_mat(R, f"L{layer} k", ly_cfg.k, scores["k"][layer])
+            add_mat(R, f"L{layer} q", ly_cfg.q, scores["q"][layer, :lH, :lD])
+            add_mat(R, f"L{layer} k", ly_cfg.k, scores["k"][layer, :lH, :lD])
             if ly_cfg.mixer == "bgdn":
-                add_mat(R, f"L{layer} alpha", ly_cfg.a_read, scores["alpha"][layer])
-                add_mat(R, f"L{layer} beta", ly_cfg.b_read, scores["beta"][layer])
-            add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], scores["ov"][layer])
-            add_mat(R, f"L{layer} v", ly_cfg.ov[:, :, 1], scores["ov"][layer])
+                add_mat(R, f"L{layer} alpha", ly_cfg.a_read, scores["alpha"][layer, :lH])
+                add_mat(R, f"L{layer} beta", ly_cfg.b_read, scores["beta"][layer, :lH])
+            add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], scores["ov"][layer, :lH, :lD])
+            add_mat(R, f"L{layer} v", ly_cfg.ov[:, :, 1], scores["ov"][layer, :lH, :lD])
             if lst.mlp_dim:
                 add_mat(R, f"L{layer} mlp gate", ly_cfg.mlp[:, 0], scores["mlp"][layer])
                 add_mat(R, f"L{layer} up", ly_cfg.mlp[:, 1], scores["mlp"][layer])
@@ -147,8 +148,8 @@ def channel_matrices(
             add_mat(R, f"L{layer} q", ly_cfg.q, qi)
             add_mat(R, f"L{layer} k", ly_cfg.k, ki)
             if ly_cfg.mixer == "bgdn":
-                ai = _np64(ly["alpha"].reshape(-1, lst.heads).std(0))
-                bi = _np64(ly["beta"].reshape(-1, lst.heads).std(0))
+                ai = _np64(ly["alpha"].reshape(-1, ly_cfg.heads).std(0))
+                bi = _np64(ly["beta"].reshape(-1, ly_cfg.heads).std(0))
                 add_mat(R, f"L{layer} alpha", ly_cfg.a_read, ai)
                 add_mat(R, f"L{layer} beta", ly_cfg.b_read, bi)
             add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], oi)

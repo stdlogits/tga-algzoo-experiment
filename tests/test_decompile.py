@@ -229,3 +229,17 @@ def test_unified_decompile_auto_dispatch_and_superposed_compile():
     assert res_lm.stats["check_issues"] == []
 
 
+def test_decompile_simplify_first_end_to_end():
+    """`decompile(..., simplify_first=True)` simplifies on train split `[:vs]` then lifts clean shrdlu."""
+    src = "(hybrid (n 8) (tok 4) (out 4) (readout all) causal nope (shift 1 tok))"
+    lst = compile_program(src)
+    x = torch.randint(0, 4, (32, 8), generator=torch.Generator().manual_seed(5))
+    res = decompile(lst, x, simplify_first=True, simplify_kwargs={"max_rounds": 1})
+    assert res.stats.get("simplified_first") is True
+    assert "simplify_stats" in res.stats
+    assert "circuits_by_basis" in res.stats
+    assert res.stats["check_issues"] == []
+    assert res.eval_agree is not None and res.eval_agree >= 0.99
+
+
+

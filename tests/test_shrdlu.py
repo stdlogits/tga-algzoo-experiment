@@ -389,6 +389,21 @@ def test_gate4_shrdlu_edge_cases():
     ev_att = shrdlu.eval_program(p_att, torch.tensor([[3, 1, 0, 2, 4]]))
     assert ev_att.preds[0, 3].item() == 1 and ev_att.preds[0, 2].item() == 6  # 'none
 
+    # 8. Output-space `(combine draft ...)` refinement reading `(argmax-vec draft)` and `(vec-ref draft c)`
+    src_ref = """
+    (hybrid (n 4) (tok 6) (out 6) (readout all) causal nope
+      (define draft (combine (boost (= tok 1) 3 4.0) (boost (= tok 1) 4 2.5)))
+      (combine draft
+        (suppress (= (argmax-vec draft) 3) 3 3.0)
+        (boost (> (vec-ref draft 4) 1.0) 4 1.0)))
+    """
+    p_ref = shrdlu.parse_program(src_ref)
+    assert shrdlu.check_program(p_ref) == []
+    ev_ref = shrdlu.eval_program(p_ref, torch.tensor([[0, 1, 2, 1]]))
+    # On tok==1: draft puts 4.0 on 3 and 2.5 on 4 -> refinement suppresses 3 (-3.0 -> 1.0) and boosts 4 (+1.0 -> 3.5) -> pred 4!
+    assert ev_ref.preds[0, 1].item() == 4 and abs(ev_ref.value.data[0, 1, 3].item() - 1.0) < 1e-5
+
+
 
 
 

@@ -458,33 +458,93 @@ def decompile_lm(
         bi = 1 + (l // lst.routing_block_size)
         return float(rs_lenses.mean_readout_rw[bi]) if bi < len(rs_lenses.mean_readout_rw) else 1.0
 
-    def _r_lens_project(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
-        """Project residual write `vec_d` `[d]` to vocabulary logits `[V]` via R-lens (or direct W_U)."""
-        v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
+    def _s_read_proj(l: int, site: str, cov_d: np.ndarray) -> np.ndarray:
+        """Project read covector `cov_d` `[d]` to input token space `(tok V)` via S-lens."""
         if rs_lenses is not None:
-            J = torch.as_tensor(
+            return rs_lenses.s_read(l, site, cov_d, W_E_dev)
+        c_t = torch.as_tensor(cov_d.astype(np.float32), device=dev)
+        return (W_E_dev @ c_t).detach().cpu().numpy()
+
+    def _s_write_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        """Project write vector `vec_d` `[d]` to input token space `(tok V)` via `Σ_l^{-1}` + S-lens."""
+        if rs_lenses is not None:
+            return rs_lenses.s_write(l, site, vec_d, W_E_dev)
+        v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
+        return (W_E_dev @ v_t).detach().cpu().numpy()
+
+    def _r_read_proj(l: int, site: str, cov_d: np.ndarray) -> np.ndarray:
+        """Project read covector `cov_d` `[d]` to draft output space `(out C)` via `Σ_l` + R-lens."""
+        if rs_lenses is not None:
+            return rs_lenses.r_read(l, site, cov_d, W_U_dev)
+        c_t = torch.as_tensor(cov_d.astype(np.float32), device=dev)
+        return (W_U_dev @ (c_t * _bank_readout_w(l))).detach().cpu().numpy()
+
+    def _r_write_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        """Project residual write `vec_d` `[d]` to output logit space `(out C)` via R-lens."""
+        if rs_lenses is not None:
+            return rs_lenses.r_write(l, site, vec_d, W_U_dev)
+        v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
+        return (W_U_dev @ (v_t * _bank_readout_w(l))).detach().cpu().numpy()
+
+    def _s_lens_top(l: int, site: str, cov_d: np.ndarray, k: int = 8) -> list[int]:
+        """Top-k input token IDs driving covector `cov_d` `[d]` via S-lens."""
+        sc = _s_read_proj(l, site, cov_d)
+        kk = min(k, len(sc))
+        idx = np.argpartition(-sc, kk - 1)[:kk]
+        idx = idx[np.argsort(-sc[idx])]
+        return [int(i) for i in idx.tolist()]
+
+    def _mlp_read_dir(l: int, m: int, sgn: int) -> np.ndarray:
+        """Covariance-normalized SwiGLU pole read covector `ĝ + sgn * û` in `R^d`."""
+        ly_m = lst.layers[l]
+        g = ly_m.mlp[m, 0].astype(np.float64)
+        up = ly_m.mlp[m, 1].astype(np.float64)
+        cov = None if (rs_lenses is None or rs_lenses.cov_mlp is None) else rs_lenses.cov_mlp[l]
+        if cov is not None:
+            ng = math.sqrt(max(0.0, float(g @ (cov @ g)))) + 1e-12
+            nu = math.sqrt(max(0.0, float(up @ (cov @ up)))) + 1e-12
+        else:
+            ng = float(np.linalg.norm(g)) + 1e-12
+            nu = float(np.linalg.norm(up)) + 1e-12
+        return (g / ng) + (1.0 if sgn > 0 else -1.0) * (up / nu)
+
+    draft_top1_cache: dict[tuple[int, str], np.ndarray] = {}
+
+    def _layer_draft_top1(l: int, site: str, chunk: int = 512) -> np.ndarray:
+        """Chunked R-lens draft top-1 output prediction `[B, T]` entering `(l, site)`."""
+        key = (l, site)
+        if key in draft_top1_cache:
+            return draft_top1_cache[key]
+        r_site = base_run.resid[f"L{l} {site}"].detach().float()  # [B, T, d]
+        if rs_lenses is not None:
+            R_m = torch.as_tensor(
                 (rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]).astype(np.float32),
                 device=dev,
             )
-            v_eff = J @ v_t
+            r_eff = r_site @ R_m.T
         else:
-            v_eff = v_t * _bank_readout_w(l)
-        return (W_U_dev @ v_eff).detach().cpu().numpy()
+            r_eff = r_site * _bank_readout_w(l)
+        r_flat = r_eff.reshape(-1, d)
+        n_tok = int(r_flat.shape[0])
+        out_ids = np.empty(n_tok, dtype=np.int64)
+        for s in range(0, n_tok, chunk):
+            lg_c = r_flat[s : s + chunk] @ W_U_dev.T
+            out_ids[s : s + chunk] = lg_c.argmax(dim=-1).detach().cpu().numpy()
+        res = out_ids.reshape(B, T)
+        draft_top1_cache[key] = res
+        return res
 
-    def _s_lens_top(l: int, site: str, cov_d: np.ndarray, k: int = 8) -> list[int]:
-        """Top-k input token IDs driving covector `cov_d` `[d]` via S-lens (or direct W_E)."""
-        c_t = torch.as_tensor(cov_d.astype(np.float32), device=dev)
-        if rs_lenses is not None:
-            K = torch.as_tensor(
-                (rs_lenses.S_attn[l] if site == "attn" else rs_lenses.S_mlp[l]).astype(np.float32),
-                device=dev,
-            )
-            e_dir = K.T @ c_t
-        else:
-            e_dir = c_t
-        sc = W_E_dev @ e_dir
-        kk = min(k, V)
-        return torch.topk(sc, kk).indices.detach().cpu().tolist()
+    def _classify_basis(reads_r: bool, pol_s: str, pol_r: str) -> str:
+        r_src = "R" if reads_r else "S"
+        has_s = pol_s != "none"
+        has_r = pol_r != "none"
+        if has_s and has_r:
+            return f"{r_src}->S+R"
+        if has_r:
+            return f"{r_src}->R"
+        if has_s:
+            return f"{r_src}->S"
+        return f"{r_src}->latent"
 
     # --- Rank INDIVIDUAL units (OV poles, MLP poles, bTGA Q/K/B pairs, bGDN QK heads) ---
     ov_rank: list[tuple[float, int, int, int, str]] = []  # (relp, l, h, c, mixer)
@@ -537,13 +597,20 @@ def decompile_lm(
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
         subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
 
-    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "uniform"}
+    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "draft", "uniform"}
     circuits: list[LMCircuitEntry] = []
     claimed_ov: set[tuple[int, int, int]] = set()
     claimed_mlp: set[tuple[int, int]] = set()
     lifted_unit_dof: dict[str, int] = {}
     stream_exprs: list[tuple[str, Any, str, str]] = []  # (name, expr, kind, gloss)
-    combine_rules: list[tuple[Any, str]] = []           # (rule_expr, gloss)
+    combine_rules: list[tuple[Any, str]] = []           # Stage 1 input-driven rules
+    refine_rules: list[tuple[Any, str]] = []            # Stage 2 R->R output-space draft refinement rules
+    lazy_streams: dict[str, tuple[Any, str, str]] = {}  # materialized into stream_exprs iff composed downstream
+
+    def _materialize_stream(s_nm: str) -> None:
+        if s_nm in lazy_streams:
+            ex_l, kd_l, gl_l = lazy_streams.pop(s_nm)
+            stream_exprs.append((s_nm, ex_l, kd_l, gl_l))
 
     # Track active writer poles for `trace_unit_edges` + hierarchical upstream circuit composition!
     edge_srcs: list[tuple[int, str, int, int]] = []
@@ -596,8 +663,11 @@ def decompile_lm(
             wv_eff = ly.ov[h, c, 1] * sgn * v_conv_sc
             wo_eff = ly.ov[h, c, 2] * sgn
             s_v_toks = _s_lens_top(l, "attn", wv_eff, k=6)
-            u_r = _r_lens_project(l, "attn", wo_eff)
+            u_s = _s_write_proj(l, "attn", wo_eff)
+            pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            u_r = _r_write_proj(l, "attn", wo_eff)
             pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            ov_basis = _classify_basis(False, pol_s, pol_r)
 
             trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
             x_tr_lag = _lag_arr(x_tr, v_lag) if (1 <= v_lag < T) else x_tr
@@ -612,7 +682,9 @@ def decompile_lm(
                     m_in_va = float(a_va_p[conj_va].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~conj_va])))
                     if m_in_va > 4.0 * (m_out_va + 1e-4):
-                        mu_u = base_run.layers[l]["ov"][:vs, :, u].mean(dim=0, keepdim=True)
+                        ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
+                        off_val = ov_tr_u[torch.as_tensor(~conj_tr, device=dev)].mean() if (~conj_tr).any() else ov_tr_u.mean()
+                        mu_u = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
                         lg_ab = interp.interpret(lst, x_val, ablate={f"L{l} OV {h}.{c}": mu_u}, logits_only=True, prepared=prep).logits
                         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(conj_va, device=dev))
                         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~conj_va, device=dev))
@@ -630,9 +702,13 @@ def decompile_lm(
                                     units=[f"L{l} OV {h}.{c}{'+' if sgn > 0 else '-'}"], layers=[l],
                                     relp_score=sc_u, bank_dof=b_dof, expr_dof=e_dof,
                                     ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
-                                    metrics={"v_lag": v_lag, "v_lag_frac": round(v_lf, 3), "s_v": s_v_toks[:4], "r_out": tgt_r[:4], "r_energy": round(ef_r, 3)},
+                                    metrics={
+                                        "basis": ov_basis, "v_lag": v_lag, "v_lag_frac": round(v_lf, 3),
+                                        "s_v": s_v_toks[:4], "s_out": tgt_s[:4], "s_energy": round(ef_s, 3),
+                                        "r_out": tgt_r[:4], "r_energy": round(ef_r, 3),
+                                    },
                                     is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
-                                    notes=f"conjunctive lag-{v_lag} OV bigram ({gl})",
+                                    notes=f"[{ov_basis}] conjunctive lag-{v_lag} OV bigram ({gl})",
                                 ))
                                 stream_exprs.append((cname, ex, "bigram", gl))
                                 claimed_ov.add((l, h, c))
@@ -696,23 +772,29 @@ def decompile_lm(
         va_in = np.isin(x_va, trig_merged)
         if not (va_in.any() and (~va_in).any()):
             continue
-        # Causal bank ablation on held-out [vs:]
+        # Causal bank ablation to inactive train baseline on held-out [vs:]
+        tr_in_ov = np.isin(x_tr, trig_merged)
         ab_grp = {}
         for g in grp:
-            mu_u = base_run.layers[g["l"]]["ov"][:vs, :, g["u"]].mean(dim=0, keepdim=True)
-            ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = mu_u
+            ov_tr_u = base_run.layers[g["l"]]["ov"][:vs, :, g["u"]]
+            off_val = ov_tr_u[torch.as_tensor(~tr_in_ov, device=dev)].mean() if (~tr_in_ov).any() else ov_tr_u.mean()
+            ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
         lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.25 * kl_off):
             continue
 
-        # Constructive R-lens write sum across the unified OV bank!
+        # Constructive dual S-lens & R-lens write sums across the unified OV bank!
+        u_s_sum = np.zeros(V, dtype=np.float64)
         u_sum = np.zeros(C, dtype=np.float64)
         for g in grp:
             a_sc = float(g["act_tr"][np.isin(x_tr, trig_merged)].mean())
-            u_sum += a_sc * _r_lens_project(g["l"], "attn", g["wo"])
+            u_s_sum += a_sc * _s_write_proj(g["l"], "attn", g["wo"])
+            u_sum += a_sc * _r_write_proj(g["l"], "attn", g["wo"])
+        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
         pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        grp_basis = _classify_basis(False, pol_sg, pol_g)
 
         a_med_g = float(np.median([g["a_med"] for g in grp]))
         if a_med_g >= 0.35:
@@ -738,9 +820,13 @@ def decompile_lm(
             name=cname, kind=ckind, expr=ex, units=u_ids, layers=lyrs,
             relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
             ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
-            metrics={"alpha_med": round(a_med_g, 4), "n_units": len(grp), "r_out": tgt_g[:5], "r_energy": round(ef_g, 3)},
+            metrics={
+                "basis": grp_basis, "alpha_med": round(a_med_g, 4), "n_units": len(grp),
+                "s_out": tgt_sg[:5], "s_energy": round(ef_sg, 3),
+                "r_out": tgt_g[:5], "r_energy": round(ef_g, 3),
+            },
             is_hole=False, gloss=gl, layer=lyrs[0], sublayer="bgdn", head=grp[0]["h"] if len(grp) == 1 else None,
-            notes=f"monosemantic {ckind} ({len(grp)} OV units, α={a_med_g:.3f}): {gl}",
+            notes=f"[{grp_basis}] monosemantic {ckind} ({len(grp)} OV units, α={a_med_g:.3f}): {gl}",
         ))
         stream_exprs.append((cname, ex, ckind, gl))
         grp_act_tr = np.mean([g["act_tr"] for g in grp], axis=0)
@@ -1342,10 +1428,15 @@ def decompile_lm(
         stream_exprs.append((cname, ex, "attn-neuron", gl))
 
     # =============================================================================================
-    # FAMILY 5: Monosemantic MLP-Pole Circuits Across ALL Layers (R-Lens + S-Lens + Grouping!)
+    # FAMILY 5: Dual S/R-Lens MLP-Pole Circuits Across ALL Layers
+    #   - Early/mid `S->S` input-space MLP features (feed downstream layers via `UnitEdge`!)
+    #   - Topological `S->R` / `S->S+R` rules with hierarchical `UnitEdge` (OV->MLP & MLP->MLP!)
+    #   - Late `R->R` output-space draft refinement rules `(combine draft (suppress/boost ...))`!
     # =============================================================================================
     null_temp_units: list[tuple[int, int, float]] = []
+    mlp_s_feat_cands: list[dict[str, Any]] = []
     mlp_mono_cands: list[dict[str, Any]] = []
+    mlp_r_refine_cands: list[dict[str, Any]] = []
     # Keep track of unlifted high-RelP MLP poles for Family 6 superposition resolution!
     superposed_mlp_pool: list[tuple[float, int, int, int]] = []  # (relp, l, m, sgn)
 
@@ -1358,8 +1449,6 @@ def decompile_lm(
         # Check final-layer W_U-null-space / low-logit-variance norm-modulation (entropy/temperature) neurons!
         if l == L - 1 and wu_rms_col > 1e-10:
             proj_norm = math.sqrt(max(0.0, float(wd @ (G_U @ wd))))
-            # When C > d, W_U spans R^d so true norm-modulation neurons have depressed W_U projection (<0.42)
-            # AND large activation norm on the residual stream; when C <= d, strict null space (<0.14).
             null_th = 0.42 if C > d else 0.14
             if proj_norm / (wu_rms_col * wd_norm) < null_th:
                 null_temp_units.append((l, m, sc))
@@ -1376,25 +1465,167 @@ def decompile_lm(
         any_mono = False
         for sgn in pole_signs:
             a_tr_p, a_va_p = act_tr * sgn, act_va * sgn
-            u_r = _r_lens_project(l, "mlp", wd * sgn)
+            u_s = _s_write_proj(l, "mlp", wd * sgn)
+            pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            u_r = _r_write_proj(l, "mlp", wd * sgn)
             pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
             trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
-            if pol_r != "none" and trig0:
+
+            sel_tok_tr = 0.0
+            if trig0:
+                tm_tr = np.isin(x_tr, trig0)
+                if tm_tr.any() and (~tm_tr).any():
+                    sel_tok_tr = float(a_tr_p[tm_tr].mean()) / (float(np.mean(np.abs(a_tr_p[~tm_tr]))) + 1e-4)
+
+            # --- 5a. Late `R->R` output-space draft refinement check (`l >= L // 2`) ---
+            # Tests whether a late MLP pole reads the residual's draft output class `(argmax-vec draft)`
+            # rather than the raw input token `tok` (strictly decided on `[:vs]`, verified on `[vs:]`!)
+            is_r_refine = False
+            if l >= max(1, L // 2) and pol_r != "none" and f"L{l} mlp" in base_run.resid:
+                draft_all = _layer_draft_top1(l, "mlp")
+                draft_tr, draft_va = draft_all[:vs], draft_all[vs:]
+                r_trig = _top_firing_tokens(a_tr_p, draft_tr, max_tokens=cfg.max_set_tokens)
+                if r_trig:
+                    dm_tr = np.isin(draft_tr, r_trig)
+                    if dm_tr.any() and (~dm_tr).any():
+                        sel_draft_tr = float(a_tr_p[dm_tr].mean()) / (float(np.mean(np.abs(a_tr_p[~dm_tr]))) + 1e-4)
+                        w_rd = _mlp_read_dir(l, m, sgn)
+                        rr_vec = _r_read_proj(l, "mlp", w_rd)
+                        sr_vec = _s_read_proj(l, "mlp", w_rd)
+                        kk_r = min(max(4, len(r_trig) + 2), len(rr_vec))
+                        rr_top = [int(i) for i in np.argpartition(-rr_vec, kk_r - 1)[:kk_r].tolist()]
+                        r_read_hit = bool(set(r_trig) & set(rr_top))
+                        rr_z = float((rr_vec.max() - rr_vec.mean()) / (rr_vec.std() + 1e-8))
+                        sr_z = float((sr_vec.max() - sr_vec.mean()) / (sr_vec.std() + 1e-8))
+                        # Classify as R->R if draft is strictly more selective than raw tok on `[:vs]`,
+                        # OR if draft explains the pole with strictly fewer classes AND the pole's weight
+                        # covector reads R-space (`r_read`) more sharply than S-space (`s_read`)!
+                        prefers_draft = (
+                            sel_draft_tr > max(2.5, 1.25 * sel_tok_tr)
+                            or (
+                                sel_draft_tr >= max(2.5, 0.90 * sel_tok_tr)
+                                and len(r_trig) < len(trig0)
+                                and r_read_hit
+                                and rr_z > 1.2 * sr_z
+                            )
+                        )
+                        if prefers_draft:
+                            dm_va = np.isin(draft_va, r_trig)
+                            if dm_va.any() and (~dm_va).any():
+                                m_in_dva = float(a_va_p[dm_va].mean())
+                                m_out_dva = float(np.mean(np.abs(a_va_p[~dm_va])))
+                                if m_in_dva > 2.5 * (m_out_dva + 1e-4):
+                                    mlp_r_refine_cands.append({
+                                        "l": l, "m": m, "sgn": sgn, "sc": sc,
+                                        "r_trig": r_trig, "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
+                                        "pol_s": pol_s, "tgt_s": tgt_s, "ef_s": ef_s,
+                                        "r_read_hit": r_read_hit,
+                                        "sel_draft_tr": sel_draft_tr, "sel_tok_tr": sel_tok_tr,
+                                        "act_tr": a_tr_p, "act_va": a_va_p, "wd": wd * sgn, "dof": _mlp_unit_dof(ly, m),
+                                    })
+                                    any_mono = True
+                                    is_r_refine = True
+
+            # --- 5b. Input-space / Feature MLP poles (`S->R`, `S->S+R`, and early `S->S`) ---
+            if not is_r_refine and trig0:
                 va_in = np.isin(x_va, trig0)
                 if va_in.any() and (~va_in).any():
                     m_in_va = float(a_va_p[va_in].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~va_in])))
                     if m_in_va > 2.8 * (m_out_va + 1e-4):
-                        mlp_mono_cands.append({
-                            "l": l, "m": m, "sgn": sgn, "sc": sc,
-                            "trig": trig0, "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
-                            "act_tr": a_tr_p, "act_va": a_va_p, "wd": wd * sgn, "dof": _mlp_unit_dof(ly, m),
-                        })
-                        any_mono = True
+                        if pol_r != "none":
+                            mlp_mono_cands.append({
+                                "l": l, "m": m, "sgn": sgn, "sc": sc,
+                                "trig": trig0, "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
+                                "pol_s": pol_s, "tgt_s": tgt_s, "ef_s": ef_s,
+                                "act_tr": a_tr_p, "act_va": a_va_p, "wd": wd * sgn, "dof": _mlp_unit_dof(ly, m),
+                            })
+                            any_mono = True
+                        elif pol_s != "none" and l < L - 1:
+                            mlp_s_feat_cands.append({
+                                "l": l, "m": m, "sgn": sgn, "sc": sc,
+                                "trig": trig0, "pol_s": pol_s, "tgt_s": tgt_s, "ef_s": ef_s,
+                                "act_tr": a_tr_p, "act_va": a_va_p, "wd": wd * sgn, "dof": _mlp_unit_dof(ly, m),
+                            })
+                            any_mono = True
         if not any_mono:
             superposed_mlp_pool.append((sc, l, m, pole_signs[0]))
 
-    # Group co-firing / aligned monosemantic MLP poles into unified circuits!
+    # --- 5c. Lift early/mid `S->S` input-space MLP features first (so later layers can compose on them!) ---
+    mlp_s_feat_cands.sort(key=lambda z: (z["l"], -z["sc"]))
+    used_sf: set[int] = set()
+    for i, s0 in enumerate(mlp_s_feat_cands):
+        if i in used_sf:
+            continue
+        grp = [s0]
+        used_sf.add(i)
+        v0 = s0["act_tr"].reshape(-1)
+        v0_n = np.linalg.norm(v0) + 1e-12
+        for j in range(i + 1, len(mlp_s_feat_cands)):
+            if j in used_sf:
+                continue
+            sj = mlp_s_feat_cands[j]
+            if abs(sj["l"] - s0["l"]) > 2:
+                continue
+            vj = sj["act_tr"].reshape(-1)
+            corr = float(np.dot(v0, vj) / (v0_n * (np.linalg.norm(vj) + 1e-12)))
+            if corr >= 0.55:
+                grp.append(sj)
+                used_sf.add(j)
+
+        trig_s: list[int] = []
+        for g in grp:
+            for t in g["trig"]:
+                if t not in trig_s:
+                    trig_s.append(t)
+        trig_s = trig_s[: cfg.max_set_tokens]
+        va_in = np.isin(x_va, trig_s)
+        if not (va_in.any() and (~va_in).any()):
+            continue
+        tr_in_s = np.isin(x_tr, trig_s)
+        ab_grp = {}
+        for g in grp:
+            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
+            ov_f = mt[torch.as_tensor(~tr_in_s, device=dev)].mean() if (~tr_in_s).any() else mt.mean()
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
+        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
+        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+        if kl_on <= max(1e-5, 1.3 * kl_off):
+            continue
+        ex = _in_set_expr("tok", trig_s)
+        b_dof = sum(g["dof"] for g in grp)
+        e_dof = shrdlu.expr_dof(ex)
+        if e_dof >= b_dof:
+            continue
+        cname = _slug_name("feat", trig_s, decode_token, used_names)
+        gl = f"{_gloss_tokens(trig_s[:4], decode_token)} -> S({_gloss_tokens(s0['tgt_s'][:3], decode_token)})"
+        u_ids = [f"L{g['l']} MLP {g['m']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
+        lyrs = sorted({g["l"] for g in grp})
+        circuits.append(LMCircuitEntry(
+            name=cname, kind="mlp-feature", expr=ex, units=u_ids, layers=lyrs,
+            relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+            metrics={"basis": "S->S", "n_units": len(grp), "s_out": s0["tgt_s"][:5], "s_energy": round(s0["ef_s"], 3), "trig": trig_s},
+            is_hole=False, gloss=gl, layer=lyrs[0], sublayer="mlp", head=None,
+            notes=f"[S->S] input-space MLP feature ({len(grp)} poles): {gl}",
+        ))
+        stream_exprs.append((cname, ex, "mlp-feature", gl))
+        grp_a_tr = np.mean([g["act_tr"] for g in grp], axis=0)
+        grp_a_va = np.mean([g["act_va"] for g in grp], axis=0)
+        stream_info[cname] = {
+            "kind": "bool", "act_tr": grp_a_tr, "act_va": grp_a_va,
+            "bool_tr": np.isin(x_tr, trig_s), "bool_va": va_in, "gloss": gl,
+        }
+        for g in grp:
+            claimed_mlp.add((g["l"], g["m"]))
+            lifted_unit_dof[f"L{g['l']} MLP {g['m']}"] = g["dof"]
+            edge_srcs.append((g["l"], "mlp", g["m"], g["sgn"]))
+            unit_to_stream[(g["l"], "mlp", g["m"], g["sgn"])] = cname
+            edge_dsts.append((g["l"], "mlp", g["m"], g["sgn"]))
+
+    # --- 5d. Group & lift `S->R` / `S->S+R` MLP rules in TOPOLOGICAL layer order (enabling MLP->MLP composition!) ---
+    mlp_mono_cands.sort(key=lambda z: (z["l"], -z["sc"]))
     used_mc: set[int] = set()
     for i, m0 in enumerate(mlp_mono_cands):
         if i in used_mc:
@@ -1410,7 +1641,7 @@ def decompile_lm(
             vj = mj["act_tr"].reshape(-1)
             corr = float(np.dot(v0, vj) / (v0_n * (np.linalg.norm(vj) + 1e-12)))
             tgt_ov = len(set(m0["tgt_r"]) & set(mj["tgt_r"])) / max(1, min(len(m0["tgt_r"]), len(mj["tgt_r"])))
-            if corr >= 0.55 or (tgt_ov >= 0.50 and len(set(m0["trig"]) & set(mj["trig"])) >= 1):
+            if corr >= 0.55 or (abs(m0["l"] - mj["l"]) <= 2 and tgt_ov >= 0.50 and len(set(m0["trig"]) & set(mj["trig"])) >= 1):
                 grp.append(mj)
                 used_mc.add(j)
 
@@ -1423,26 +1654,34 @@ def decompile_lm(
         va_in = np.isin(x_va, trig_m)
         if not (va_in.any() and (~va_in).any()):
             continue
-        ab_grp = {f"L{g['l']} MLP {g['m']}": base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]].mean(dim=0, keepdim=True) for g in grp}
+        tr_in_m = np.isin(x_tr, trig_m)
+        ab_grp = {}
+        for g in grp:
+            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
+            ov_f = mt[torch.as_tensor(~tr_in_m, device=dev)].mean() if (~tr_in_m).any() else mt.mean()
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
         lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.3 * kl_off):
             continue
 
+        u_s_sum = np.zeros(V, dtype=np.float64)
         u_sum = np.zeros(C, dtype=np.float64)
         for g in grp:
             a_sc = float(g["act_tr"][np.isin(x_tr, trig_m)].mean())
-            u_sum += a_sc * _r_lens_project(g["l"], "mlp", g["wd"])
+            u_s_sum += a_sc * _s_write_proj(g["l"], "mlp", g["wd"])
+            u_sum += a_sc * _r_write_proj(g["l"], "mlp", g["wd"])
+        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
         pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
         if pol_g == "none" or not tgt_g:
             continue
         w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
         if float(w_eff) <= 0.05:
             continue
+        m_basis = _classify_basis(False, pol_sg, pol_g)
 
-        # Hierarchical `UnitEdge`-guided circuit composition: check if an already-lifted upstream
-        # circuit feeds this MLP pole bank via a strong metric-weighted `UnitEdge` AND co-fires on `[:vs]`!
+        # Hierarchical `UnitEdge`-guided circuit composition (OV->MLP AND early-MLP->late-MLP!):
         composed_src: str | None = None
         composed_edge_sc: float = 0.0
         cond_ex: Any = _in_set_expr("tok", trig_m)
@@ -1462,19 +1701,15 @@ def decompile_lm(
                     sa_tr = si["act_tr"].reshape(-1)
                     corr_s = float(np.dot(grp_a_tr, sa_tr) / (gn_tr * (float(np.linalg.norm(sa_tr)) + 1e-12)))
                     if corr_s >= 0.45:
-                        # Verify held-out causal specificity on the upstream stream's active mask too!
                         sv_va = si["bool_va"]
                         if sv_va.any() and (~sv_va).any():
                             kl_s_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(sv_va, device=dev))
                             kl_s_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~sv_va, device=dev))
                             if kl_s_on > max(1e-5, 1.3 * kl_s_off):
+                                _materialize_stream(s_nm)
                                 composed_src = s_nm
                                 composed_edge_sc = esc
-                                if si["kind"] == "bool":
-                                    cond_ex = s_nm
-                                else:
-                                    # Continuous `accum~` state: threshold strictly calibrated on `[:vs]`!
-                                    cond_ex = [">", s_nm, 0.5]
+                                cond_ex = s_nm if si["kind"] == "bool" else [">", s_nm, 0.5]
                                 break
 
         rule = [pol_g, cond_ex, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
@@ -1489,7 +1724,11 @@ def decompile_lm(
             gl = f"{_gloss_tokens(trig_m[:4], decode_token)} => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
         u_ids = [f"L{g['l']} MLP {g['m']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
         lyrs = sorted({g["l"] for g in grp})
-        meta_m: dict[str, Any] = {"n_units": len(grp), "r_energy": round(ef_g, 3), "trig": trig_m, "targets": tgt_g}
+        meta_m: dict[str, Any] = {
+            "basis": m_basis, "n_units": len(grp),
+            "s_out": tgt_sg[:4], "s_energy": round(ef_sg, 3),
+            "r_energy": round(ef_g, 3), "trig": trig_m, "targets": tgt_g,
+        }
         if composed_src is not None:
             meta_m["composed_from"] = composed_src
             meta_m["edge_score"] = round(composed_edge_sc, 3)
@@ -1499,9 +1738,115 @@ def decompile_lm(
             ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
             metrics=meta_m,
             is_hole=False, gloss=gl, layer=lyrs[0], sublayer="mlp", head=None,
-            notes=f"{'composed ' if composed_src else 'monosemantic '}MLP {pol_g} circuit ({len(grp)} poles): {gl}",
+            notes=f"[{m_basis}] {'composed ' if composed_src else 'monosemantic '}MLP {pol_g} circuit ({len(grp)} poles): {gl}",
         ))
         combine_rules.append((rule, gl))
+        # Register earlier-layer MLP rules lazily so later-layer MLPs can compose on them via `UnitEdge`!
+        lazy_nm: str | None = None
+        if max(lyrs) < L - 1 and composed_src is None:
+            lazy_nm = _slug_name("feat", trig_m, decode_token, used_names)
+            lazy_streams[lazy_nm] = (_in_set_expr("tok", trig_m), "mlp-feature", _gloss_tokens(trig_m[:4], decode_token))
+            stream_info[lazy_nm] = {
+                "kind": "bool",
+                "act_tr": np.mean([g["act_tr"] for g in grp], axis=0),
+                "act_va": np.mean([g["act_va"] for g in grp], axis=0),
+                "bool_tr": np.isin(x_tr, trig_m), "bool_va": va_in,
+                "gloss": _gloss_tokens(trig_m[:4], decode_token),
+            }
+        for g in grp:
+            claimed_mlp.add((g["l"], g["m"]))
+            lifted_unit_dof[f"L{g['l']} MLP {g['m']}"] = g["dof"]
+            edge_srcs.append((g["l"], "mlp", g["m"], g["sgn"]))
+            if lazy_nm is not None:
+                unit_to_stream[(g["l"], "mlp", g["m"], g["sgn"])] = lazy_nm
+            edge_dsts.append((g["l"], "mlp", g["m"], g["sgn"]))
+
+    # --- 5e. Group & causally verify late `R->R` output-space draft refinement circuits! ---
+    mlp_r_refine_cands.sort(key=lambda z: (z["l"], -z["sc"]))
+    used_rr: set[int] = set()
+    for i, r0 in enumerate(mlp_r_refine_cands):
+        if i in used_rr:
+            continue
+        grp = [r0]
+        used_rr.add(i)
+        v0 = r0["act_tr"].reshape(-1)
+        v0_n = np.linalg.norm(v0) + 1e-12
+        for j in range(i + 1, len(mlp_r_refine_cands)):
+            if j in used_rr:
+                continue
+            rj = mlp_r_refine_cands[j]
+            vj = rj["act_tr"].reshape(-1)
+            corr = float(np.dot(v0, vj) / (v0_n * (np.linalg.norm(vj) + 1e-12)))
+            tgt_ov = len(set(r0["tgt_r"]) & set(rj["tgt_r"])) / max(1, min(len(r0["tgt_r"]), len(rj["tgt_r"])))
+            if corr >= 0.55 or (tgt_ov >= 0.50 and len(set(r0["r_trig"]) & set(rj["r_trig"])) >= 1):
+                grp.append(rj)
+                used_rr.add(j)
+
+        r_trig_m: list[int] = []
+        for g in grp:
+            for t in g["r_trig"]:
+                if t not in r_trig_m:
+                    r_trig_m.append(t)
+        r_trig_m = r_trig_m[: cfg.max_set_tokens]
+        # Verify on held-out draft prediction entering the group's earliest layer!
+        l_ref = min(g["l"] for g in grp)
+        draft_ref = _layer_draft_top1(l_ref, "mlp")
+        draft_ref_tr, draft_ref_va = draft_ref[:vs], draft_ref[vs:]
+        va_in = np.isin(draft_ref_va, r_trig_m)
+        if not (va_in.any() and (~va_in).any()):
+            continue
+        tr_in = np.isin(draft_ref_tr, r_trig_m)
+        if not tr_in.any():
+            continue
+        ab_grp = {}
+        for g in grp:
+            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
+            ov_f = mt[torch.as_tensor(~tr_in, device=dev)].mean() if (~tr_in).any() else mt.mean()
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
+        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
+        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+        if kl_on <= max(1e-5, 1.3 * kl_off):
+            continue
+        u_s_sum = np.zeros(V, dtype=np.float64)
+        u_sum = np.zeros(C, dtype=np.float64)
+        for g in grp:
+            a_sc = float(g["act_tr"][tr_in].mean())
+            u_s_sum += a_sc * _s_write_proj(g["l"], "mlp", g["wd"])
+            u_sum += a_sc * _r_write_proj(g["l"], "mlp", g["wd"])
+        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        if pol_g == "none" or not tgt_g:
+            continue
+        w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
+        if float(w_eff) <= 0.05:
+            continue
+        r_basis = _classify_basis(True, pol_sg, pol_g)
+        cond_r = _in_set_expr(["argmax-vec", "draft"], r_trig_m)
+        rule = [pol_g, cond_r, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
+        b_dof = sum(g["dof"] for g in grp)
+        e_dof = shrdlu.expr_dof(rule)
+        if e_dof >= b_dof:
+            continue
+        cname = _slug_name("refine", [r_trig_m[0], tgt_g[0]], decode_token, used_names)
+        gl = f"draft({_gloss_tokens(r_trig_m[:4], decode_token)}) => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
+        u_ids = [f"L{g['l']} MLP {g['m']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
+        lyrs = sorted({g["l"] for g in grp})
+        circuits.append(LMCircuitEntry(
+            name=cname, kind="r-refine", expr=rule, units=u_ids, layers=lyrs,
+            relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+            metrics={
+                "basis": r_basis, "n_units": len(grp),
+                "draft_trig": r_trig_m, "targets": tgt_g, "r_energy": round(ef_g, 3),
+                "r_read_hit": any(g["r_read_hit"] for g in grp),
+                "sel_draft_tr": round(float(np.mean([g["sel_draft_tr"] for g in grp])), 2),
+                "sel_tok_tr": round(float(np.mean([g["sel_tok_tr"] for g in grp])), 2),
+            },
+            is_hole=False, gloss=gl, layer=lyrs[0], sublayer="mlp", head=None,
+            notes=f"[{r_basis}] output-space draft refinement ({len(grp)} poles): {gl}",
+        ))
+        refine_rules.append((rule, gl))
         for g in grp:
             claimed_mlp.add((g["l"], g["m"]))
             lifted_unit_dof[f"L{g['l']} MLP {g['m']}"] = g["dof"]
@@ -1571,7 +1916,7 @@ def decompile_lm(
                 u_indiv_list: list[np.ndarray] = []
                 for _, pi, m_on in sel_idx:
                     kind_p, lp, hp, idxp, sgnp, _, _, wv_p, _ = pool_units[pi]
-                    u_i = _r_lens_project(lp, "mlp" if kind_p == "mlp" else "attn", wv_p).astype(np.float64)
+                    u_i = _r_write_proj(lp, "mlp" if kind_p == "mlp" else "attn", wv_p).astype(np.float64)
                     u_indiv_list.append(u_i)
                     u_sum += m_on * u_i
                 pol_c, tgt_c, ef_c, mean_c = _select_sharp_targets(u_sum, d_model=d, max_targets=4, min_energy_frac=max(0.18, cfg.min_wu_energy_frac))
@@ -1609,11 +1954,15 @@ def decompile_lm(
                     lyrs_c.add(lp)
                     b_dof_c += dof_p
                     if kind_p == "mlp":
-                        ab_bank[f"L{lp} MLP {idxp}"] = base_run.layers[lp]["mlp"][:vs, :, idxp].mean(dim=0, keepdim=True)
+                        mt = base_run.layers[lp]["mlp"][:vs, :, idxp]
+                        ov_f = mt[torch.as_tensor(~tr_m, device=dev)].mean() if (~tr_m).any() else mt.mean()
+                        ab_bank[f"L{lp} MLP {idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
                         u_ids_c.append(f"L{lp} MLP {idxp}{'+' if sgnp > 0 else '-'}")
                     else:
                         u_flat = hp * lst.layers[lp].head_dim + idxp
-                        ab_bank[f"L{lp} OV {hp}.{idxp}"] = base_run.layers[lp]["ov"][:vs, :, u_flat].mean(dim=0, keepdim=True)
+                        ot = base_run.layers[lp]["ov"][:vs, :, u_flat]
+                        ov_f = ot[torch.as_tensor(~tr_m, device=dev)].mean() if (~tr_m).any() else ot.mean()
+                        ab_bank[f"L{lp} OV {hp}.{idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
                         u_ids_c.append(f"L{lp} OV {hp}.{idxp}{'+' if sgnp > 0 else '-'}")
                 lg_ab = interp.interpret(lst, x_val, ablate=ab_bank, logits_only=True, prepared=prep).logits
                 kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_m, device=dev))
@@ -1635,7 +1984,7 @@ def decompile_lm(
                     relp_score=float(kl_on), bank_dof=b_dof_c, expr_dof=e_dof,
                     ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
                     metrics={
-                        "n_units": len(sel_idx), "sum_energy_frac": round(ef_c, 3),
+                        "basis": "S->R", "n_units": len(sel_idx), "sum_energy_frac": round(ef_c, 3),
                         "mean_indiv_energy_frac": round(mean_indiv, 3),
                         "sharpen_ratio": round(ef_c / max(mean_indiv, 1e-4), 2),
                         "trigger_tok": tid, "targets": tgt_c,
@@ -1729,7 +2078,15 @@ def decompile_lm(
         hole_ins = stream_names if stream_names else ["tok"]
         all_rules.append(["?", ["in", *hole_ins], ["out", lst.out]])
 
-    if scale_temp_entry is not None:
+    if refine_rules:
+        body.append(["define", "draft", ["combine", *all_rules]])
+        final_comb = ["combine", "draft", *[r for r, _ in refine_rules]]
+        if scale_temp_entry is not None:
+            body.append(["define", "lg", final_comb])
+            body.append(["scale-temp", "lg", scale_temp_entry.metrics["T_med"]])
+        else:
+            body.append(final_comb)
+    elif scale_temp_entry is not None:
         body.append(["define", "lg", ["combine", *all_rules]])
         body.append(["scale-temp", "lg", scale_temp_entry.metrics["T_med"]])
     else:
@@ -1762,7 +2119,7 @@ def decompile_lm(
 
     # Optionally execute the pure symbolic program on held-out `x_val` to check standalone symbolic lift!
     sym_eval_stats: dict[str, Any] = {}
-    if cfg.eval_symbolic and not issues and combine_rules:
+    if cfg.eval_symbolic and not issues and (combine_rules or refine_rules):
         try:
             n_ev = min(x_val.shape[0], 4)
             xv_small = x_val[:n_ev].detach().cpu()
@@ -1803,8 +2160,12 @@ def decompile_lm(
     total_lifted_units = len({u for c in lifted_circuits for u in c.units})
 
     kind_counts: dict[str, int] = {}
+    basis_counts: dict[str, int] = {}
     for c in lifted_circuits:
         kind_counts[c.kind] = kind_counts.get(c.kind, 0) + 1
+        b_tag = c.metrics.get("basis")
+        if b_tag:
+            basis_counts[b_tag] = basis_counts.get(b_tag, 0) + 1
 
     return LMDecompileResult(
         program=prog,
@@ -1815,6 +2176,7 @@ def decompile_lm(
         stats={
             "circuits_lifted": len(lifted_circuits),
             "circuits_by_kind": kind_counts,
+            "circuits_by_basis": basis_counts,
             "units_lifted": total_lifted_units,
             "edges_traced": len(unit_edges),
             "ov_units_claimed": len(claimed_ov),
@@ -1825,6 +2187,7 @@ def decompile_lm(
             "heads_inspected": len(sel_ov_units),
             "heads_lifted": len(lifted_circuits),
             "combine_rules": len(combine_rules),
+            "refine_rules": len(refine_rules),
             "has_scale_temp": scale_temp_entry is not None,
             "bank_dof": total_bank_dof,
             "lifted_expr_dof": lifted_dof,

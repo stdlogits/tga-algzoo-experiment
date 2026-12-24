@@ -670,3 +670,22 @@ def test_simplify_folds_constant_pos_into_discrete_embed():
     res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
     assert not res.listing.pos.any()
     assert res.report["agree"] >= 0.99
+
+
+def test_simplify_heterogeneous_block_routed_lm():
+    """`simplify.simplify` supports heterogeneous `(bgdn H1 D1) (btga H2 D2)` + `(block-routing K)` LMs."""
+    from test_lm_decompile import _make_heterogeneous_routed_listing
+
+    lst = _make_heterogeneous_routed_listing(seed=3)
+    x = torch.randint(0, 32, (8, 12), generator=torch.Generator().manual_seed(0))
+    s0 = simp.listing_stats(lst)
+    res = simp.simplify(lst, x, keep=0.95, max_kl=0.1, max_tail_kl=0.25, max_rounds=1)
+    s1 = simp.listing_stats(res.listing)
+    assert s1["nnz"] <= s0["nnz"]
+    assert res.report["agree"] >= 0.95
+    # Simplified listing must round-trip cleanly through new header-geometry etaoin text!
+    txt = asm.format_listing(res.listing)
+    assert "(bgdn 2 8) (btga 1 16)" in txt and "(block-routing 2)" in txt
+    back = asm.parse(txt)
+    assert torch.allclose(asm.interpret(res.listing, x).logits, asm.interpret(back, x).logits, atol=1e-4)
+

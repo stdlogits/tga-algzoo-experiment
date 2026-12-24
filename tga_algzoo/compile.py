@@ -847,7 +847,15 @@ class _Compiler:
             W = np.zeros((C, self.d), dtype=np.float64)
             deps: list[LinearStream] = []
             for rule in expr[1:]:
-                if not isinstance(rule, list) or not rule or rule[0] == "?":
+                if isinstance(rule, list) and rule and rule[0] == "?":
+                    continue
+                if not isinstance(rule, list) or not rule or rule[0] not in ("boost", "suppress", "copy"):
+                    src_b = self._compile_expr(rule, env)
+                    sm_b = self._mat_of(src_b)
+                    W = _pad_vec(W, self.d)
+                    Kb = min(C, sm_b.shape[0])
+                    W[:Kb] += sm_b[:Kb]
+                    deps.append(src_b)
                     continue
                 rk = rule[0]
                 if rk in ("boost", "suppress"):

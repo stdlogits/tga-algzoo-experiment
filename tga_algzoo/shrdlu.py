@@ -219,8 +219,9 @@ def format_expr(expr: Any, indent: int = 0, width: int = 88) -> str:
         rest = "\n".join(pad + format_expr(e, indent + 2, width) for e in expr[2:])
         return f"({head} ({binds})\n{rest})"
     if expr[0] in ("cond", "case", "combine"):
-        first_idx = 2 if expr[0] == "case" else 1
-        prefix = f"({head} {format_expr(expr[1], 0, width)}" if expr[0] == "case" else f"({head}"
+        has_head_arg = (expr[0] == "case") or (expr[0] == "combine" and len(expr) >= 2 and not isinstance(expr[1], list))
+        first_idx = 2 if has_head_arg else 1
+        prefix = f"({head} {format_expr(expr[1], 0, width)}" if has_head_arg else f"({head}"
         lines = [prefix]
         for clause in expr[first_idx:]:
             lines.append(pad + format_expr(clause, indent + 2, width))
@@ -1491,9 +1492,19 @@ def eval_program(
                 if isinstance(rule, list) and rule and rule[0] == "?":
                     has_holes = True
                     continue
-                if not isinstance(rule, list) or not rule:
+                if not isinstance(rule, list):
+                    sv_b = eval_expr(rule, loc)
+                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == core.out:
+                        logits = logits + sv_b.data
+                    continue
+                if not rule:
                     continue
                 rk = rule[0]
+                if rk not in ("boost", "suppress", "copy"):
+                    sv_b = eval_expr(rule, loc)
+                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == core.out:
+                        logits = logits + sv_b.data
+                    continue
                 if rk in ("boost", "suppress"):
                     sign = 1.0 if rk == "boost" else -1.0
                     if len(rule) == 2:

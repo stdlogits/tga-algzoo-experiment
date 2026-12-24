@@ -801,6 +801,8 @@ def interpret(
                             o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, Hl * Ol)
                     attn_write_br = act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        attn_write_br = attn_write_br * slot_mask
                     r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
@@ -832,6 +834,8 @@ def interpret(
                     o = F.rms_norm(out_raw, (D,), None, EPS).to(dtype)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HlD)
                     attn_write_br = act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        attn_write_br = attn_write_br * slot_mask
                     r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
@@ -1088,6 +1092,8 @@ def interpret(
                         Ml = len(pl_eff.live_mlp)
                         gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
                         mlp_write_br = (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
+                        if slot_mask is not None:
+                            mlp_write_br = mlp_write_br * slot_mask
                         r = r + mlp_write_br
                         if slot_mask is not None:
                             r = r * slot_mask

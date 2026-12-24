@@ -209,7 +209,15 @@ def btga_pair_credits(
 
 @dataclass
 class RSLenses:
-    """RelP-linearized S-lens (embed -> site) and R-lens (site -> output) transport matrices."""
+    """RelP-linearized dual S-lens (input space) and R-lens (output space) per sublayer.
+
+    Separates input basis `(tok V)` from output basis `(out C)` with exact `Q`-rotation-invariant
+    residual covariance metrics `cov_attn / cov_mlp` (`Σ_l = E[r_l r_l^T]`):
+    - `s_read(l, site, w_read, W_E)`:   `(W_E @ S_l^T) @ w_read`          (input tokens driving a read)
+    - `s_write(l, site, w_write, W_E)`: `(W_E @ S_l^T) @ (Σ_l^{-1} w)`    (input tokens written in S-space)
+    - `r_read(l, site, w_read, W_U)`:   `(W_U @ R_l) @ (Σ_l w_read)`      (draft outputs driving a read)
+    - `r_write(l, site, w_write, W_U)`: `(W_U @ R_l) @ w_write`           (output logits written in R-space)
+    """
 
     S_attn: np.ndarray     # [L, d, d] forward Jacobian `embed -> L attn input`
     S_mlp: np.ndarray      # [L, d, d] forward Jacobian `embed -> L mlp input`
@@ -218,9 +226,59 @@ class RSLenses:
     s2_attn: np.ndarray    # [L, d] RMS coordinate scale at `L attn input`
     s2_mlp: np.ndarray     # [L, d] RMS coordinate scale at `L mlp input`
     s2_out: np.ndarray     # [d] RMS coordinate scale at final pre-norm `output`
+    cov_attn: np.ndarray | None = None      # [L, d, d] exact residual covariance Σ at `L attn input`
+    cov_mlp: np.ndarray | None = None       # [L, d, d] exact residual covariance Σ at `L mlp input`
+    inv_cov_attn: np.ndarray | None = None  # [L, d, d] regularized Σ^{-1} at `L attn input`
+    inv_cov_mlp: np.ndarray | None = None   # [L, d, d] regularized Σ^{-1} at `L mlp input`
     mean_readout_rw: np.ndarray | None = None  # [n_banks] mean readout router weights (if block-routing)
     mean_attn_rw: list[np.ndarray | None] = field(default_factory=list)
     mean_mlp_rw: list[np.ndarray | None] = field(default_factory=list)
+
+    def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        if site == "attn":
+            return (
+                self.S_attn[l],
+                self.R_attn[l],
+                None if self.cov_attn is None else self.cov_attn[l],
+                None if self.inv_cov_attn is None else self.inv_cov_attn[l],
+            )
+        return (
+            self.S_mlp[l],
+            self.R_mlp[l],
+            None if self.cov_mlp is None else self.cov_mlp[l],
+            None if self.inv_cov_mlp is None else self.inv_cov_mlp[l],
+        )
+
+    @staticmethod
+    def _proj(W: np.ndarray | torch.Tensor, v: np.ndarray) -> np.ndarray:
+        if isinstance(W, torch.Tensor):
+            vt = torch.as_tensor(v.astype(np.float32), device=W.device, dtype=W.dtype)
+            return (W @ vt).detach().float().cpu().numpy()
+        return (W.astype(np.float64) @ v.astype(np.float64)).astype(np.float32)
+
+    def s_read(self, l: int, site: str, w_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
+        """Project unit read covector `w_read` `[d]` into input token space `(tok V)` via S-lens."""
+        S, _, _, _ = self._mat_pair(l, site)
+        return self._proj(W_E, S.T @ w_read.astype(np.float64))
+
+    def s_write(self, l: int, site: str, w_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
+        """Project unit write vector `w_write` `[d]` into input token space `(tok V)` via `Σ_l^{-1}` + S-lens."""
+        S, _, _, inv_cov = self._mat_pair(l, site)
+        w64 = w_write.astype(np.float64)
+        w_cov = (inv_cov @ w64) if inv_cov is not None else (w64 / np.maximum((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2, 1e-8))
+        return self._proj(W_E, S.T @ w_cov)
+
+    def r_read(self, l: int, site: str, w_read: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
+        """Project unit read covector `w_read` `[d]` into draft output space `(out C)` via `Σ_l` + R-lens."""
+        _, R, cov, _ = self._mat_pair(l, site)
+        w64 = w_read.astype(np.float64)
+        w_vec = (cov @ w64) if cov is not None else (w64 * ((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2))
+        return self._proj(W_U, R @ w_vec)
+
+    def r_write(self, l: int, site: str, w_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
+        """Project unit write vector `w_write` `[d]` into output logit space `(out C)` via R-lens."""
+        _, R, _, _ = self._mat_pair(l, site)
+        return self._proj(W_U, R @ w_write.astype(np.float64))
 
 
 def _silu_deriv(x: torch.Tensor) -> torch.Tensor:
@@ -295,8 +353,18 @@ def fit_rs_lenses(
     layer_lin: list[dict[str, Any]] = []
     s2_attn = np.zeros((L, d), dtype=np.float64)
     s2_mlp = np.zeros((L, d), dtype=np.float64)
+    cov_attn = np.zeros((L, d, d), dtype=np.float64)
+    cov_mlp = np.zeros((L, d, d), dtype=np.float64)
+    inv_cov_attn = np.zeros((L, d, d), dtype=np.float64)
+    inv_cov_mlp = np.zeros((L, d, d), dtype=np.float64)
     mean_attn_rw: list[np.ndarray | None] = []
     mean_mlp_rw: list[np.ndarray | None] = []
+
+    def _cov_and_inv(r_t: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+        rf = r_t.reshape(-1, d).to(torch.float64 if dev.type != "mps" else torch.float32)
+        C_m = ((rf.T @ rf) / max(1, rf.shape[0])).cpu().numpy().astype(np.float64)
+        ridge = max(1e-6, 1e-3 * float(np.trace(C_m)) / max(1, d))
+        return C_m, np.linalg.inv(C_m + ridge * np.eye(d, dtype=np.float64))
 
     def _route_with_weights(srcs: list[torch.Tensor], rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[torch.Tensor, torch.Tensor | None]:
         if rt is None:
@@ -322,6 +390,7 @@ def fit_rs_lenses(
             mean_attn_rw.append(None)
 
         s2_attn[l] = r.square().mean(dim=(0, 1)).sqrt().cpu().numpy()
+        cov_attn[l], inv_cov_attn[l] = _cov_and_inv(r)
         inv_rms_a = torch.rsqrt(r.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, 1]
         nr_a = r * inv_rms_a
         info: dict[str, Any] = {
@@ -380,6 +449,7 @@ def fit_rs_lenses(
             mean_mlp_rw.append(None)
 
         s2_mlp[l] = r.square().mean(dim=(0, 1)).sqrt().cpu().numpy()
+        cov_mlp[l], inv_cov_mlp[l] = _cov_and_inv(r)
         inv_rms_m = torch.rsqrt(r.square().mean(dim=-1, keepdim=True) + EPS)
         nr_m = r * inv_rms_m
         info["inv_rms_m"] = inv_rms_m
@@ -602,6 +672,8 @@ def fit_rs_lenses(
     return RSLenses(
         S_attn=S_attn, S_mlp=S_mlp, R_attn=R_attn, R_mlp=R_mlp,
         s2_attn=s2_attn, s2_mlp=s2_mlp, s2_out=s2_out,
+        cov_attn=cov_attn, cov_mlp=cov_mlp,
+        inv_cov_attn=inv_cov_attn, inv_cov_mlp=inv_cov_mlp,
         mean_readout_rw=mean_ro_rw, mean_attn_rw=mean_attn_rw, mean_mlp_rw=mean_mlp_rw,
     )
 
@@ -657,45 +729,52 @@ def trace_unit_edges(
         dom = float(taps[int(np.argmax(np.abs(taps)))])
         return nrm if dom >= 0.0 else -nrm
 
-    def _read_vec(l: int, kind: str, u: int, dst_sign: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    def _read_vec(l: int, kind: str, u: int, dst_sign: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
         ly = lst.layers[l]
         if kind == "mlp":
             g = ly.mlp[u, 0].astype(np.float64)
             up = ly.mlp[u, 1].astype(np.float64)
             s2 = lenses.s2_mlp[l]
-            gn = g / (np.linalg.norm(g * s2) + 1e-12)
-            un = up / (np.linalg.norm(up * s2) + 1e-12)
+            cov = None if lenses.cov_mlp is None else lenses.cov_mlp[l]
+            icov = None if lenses.inv_cov_mlp is None else lenses.inv_cov_mlp[l]
+            n_g = math.sqrt(max(0.0, float(g @ (cov @ g)))) if cov is not None else float(np.linalg.norm(g * s2))
+            n_u = math.sqrt(max(0.0, float(up @ (cov @ up)))) if cov is not None else float(np.linalg.norm(up * s2))
+            gn = g / (n_g + 1e-12)
+            un = up / (n_u + 1e-12)
             if dst_sign != 0:
-                return gn + (1.0 if dst_sign > 0 else -1.0) * un, s2
-            # Unsigned target: pick whichever sign avoids cancellation (`||gn + un||` vs `||gn - un||`)
+                return gn + (1.0 if dst_sign > 0 else -1.0) * un, s2, cov, icov
             v_pos, v_neg = gn + un, gn - un
-            return (v_pos if np.linalg.norm(v_pos * s2) >= np.linalg.norm(v_neg * s2) else v_neg), s2
+            np_ = float(v_pos @ (cov @ v_pos)) if cov is not None else float(np.sum((v_pos * s2) ** 2))
+            nn_ = float(v_neg @ (cov @ v_neg)) if cov is not None else float(np.sum((v_neg * s2) ** 2))
+            return (v_pos if np_ >= nn_ else v_neg), s2, cov, icov
         s2 = lenses.s2_attn[l]
+        cov = None if lenses.cov_attn is None else lenses.cov_attn[l]
+        icov = None if lenses.inv_cov_attn is None else lenses.inv_cov_attn[l]
         if kind == "ov_v":
             h, c = divmod(u, ly.head_dim)
             w = ly.ov[h, c, 1].astype(np.float64)
             if ly.mixer == "bgdn":
                 w = w * _conv_scale(ly.v_conv[h, c])
-            return w, s2
+            return w, s2, cov, icov
         if kind == "ov_g":
             h, c = divmod(u, ly.head_dim)
-            return ly.ov[h, c, 0].astype(np.float64), s2
+            return ly.ov[h, c, 0].astype(np.float64), s2, cov, icov
         if kind == "q":
             h, c = divmod(u, ly.head_dim)
             w = ly.q[h, c].astype(np.float64)
             if ly.mixer == "bgdn":
                 w = w * _conv_scale(ly.q_conv[h, c])
-            return w, s2
+            return w, s2, cov, icov
         if kind == "k":
             h, c = divmod(u, ly.head_dim)
             w = ly.k[h, c].astype(np.float64)
             if ly.mixer == "bgdn":
                 w = w * _conv_scale(ly.k_conv[h, c])
-            return w, s2
+            return w, s2, cov, icov
         if kind == "alpha":
-            return ly.a_read[u].astype(np.float64), s2
+            return ly.a_read[u].astype(np.float64), s2, cov, icov
         if kind == "beta":
-            return ly.b_read[u].astype(np.float64), s2
+            return ly.b_read[u].astype(np.float64), s2, cov, icov
         raise ValueError(f"unknown dst_kind {kind!r}")
 
     def _bank_weight(sl: int, sk: str, dl: int, dk: str) -> float:
@@ -716,8 +795,8 @@ def trace_unit_edges(
     for dst_item in dst_units:
         dl, dk, du = dst_item[0], dst_item[1], dst_item[2]
         dsgn = int(dst_item[3]) if len(dst_item) >= 4 else 0
-        rv, s2 = _read_vec(dl, dk, du, dsgn)
-        rv_norm = float(np.linalg.norm(rv * s2))
+        rv, s2, cov, icov = _read_vec(dl, dk, du, dsgn)
+        rv_norm = math.sqrt(max(0.0, float(rv @ (cov @ rv)))) if cov is not None else float(np.linalg.norm(rv * s2))
         if rv_norm < 1e-10:
             continue
         # Only strictly upstream writers can feed `(dl, dk)`!
@@ -729,9 +808,12 @@ def trace_unit_edges(
             continue
         Ws = W_src[valid_idx]  # [Nv, d]
         dots = Ws @ rv  # [Nv]
-        # Metric-normalized cosine: (w_s · r) / (||w_s / s2|| * ||r * s2||) -> scale-invariant pairing!
-        inv_s2 = 1.0 / np.maximum(s2, 1e-6)
-        ws_norm = np.linalg.norm(Ws * inv_s2[None, :], axis=-1) + 1e-12
+        # Exact Q-invariant covariance-metric cosine: (w_s · r) / (sqrt(w_s^T Σ^{-1} w_s) * sqrt(r^T Σ r))!
+        if icov is not None:
+            ws_norm = np.sqrt(np.maximum(0.0, np.sum((Ws @ icov) * Ws, axis=-1))) + 1e-12
+        else:
+            inv_s2 = 1.0 / np.maximum(s2, 1e-6)
+            ws_norm = np.linalg.norm(Ws * inv_s2[None, :], axis=-1) + 1e-12
         cos = dots / (ws_norm * rv_norm)
         cand: list[UnitEdge] = []
         d_floor = max(min_abs_cos, 3.0 / math.sqrt(lst.d)) if lst.d >= 64 else min_abs_cos

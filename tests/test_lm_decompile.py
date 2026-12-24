@@ -273,4 +273,74 @@ def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
     assert res2.stats["check_issues"] == []
 
 
+def test_lm_decompile_dual_lens_r_to_r_draft_refinement():
+    """Late MLP reading draft output class in R-space lifts as `R->R` `(combine draft ...)` and runs symbolically."""
+    from tga_algzoo import asm, shrdlu
+
+    # Construct a clean 2-layer btga model where S-space (dims 0..15) and R-space (dims 16..31) are orthogonal!
+    # Layer 0 MLP writes R-space draft class 7 when tok in {1, 2, 3, 4} (so draft=7 is distributed across 4 tokens).
+    # Layer 1 MLP reads R-space draft class 7 directly (1 direction, firing on all 4 tokens via draft=7!)
+    # and suppresses 7 / boosts 11 in R-space!
+    d, V, C, H, D, M = 32, 16, 16, 1, 4, 8
+    embed = np.zeros((V, d), dtype=np.float32)
+    reads = np.zeros((C, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0          # input basis S sits in dims 0..15
+        reads[t, 16 + t] = 2.0     # output basis R sits in dims 16..31
+
+    layers = []
+    for l in range(2):
+        ly = asm.Layer(
+            mixer="btga",
+            q=np.zeros((H, D, d), dtype=np.float32),
+            k=np.zeros((H, D, d), dtype=np.float32),
+            B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+            gamma=np.ones((H, D), dtype=np.float32),
+            ov=np.zeros((H, D, 3, d), dtype=np.float32),
+            mlp=np.zeros((M, 3, d), dtype=np.float32),
+        )
+        if l == 0:
+            # L0 MLP maps tokens 1..4 -> draft output class 7; other tokens -> their own class so draft varies!
+            for idx_m, tid in enumerate((1, 2, 3, 4)):
+                ly.mlp[idx_m, 0, tid] = 4.0
+                ly.mlp[idx_m, 1, tid] = 4.0
+                ly.mlp[idx_m, 2, 16 + 7] = 1.2
+            for idx_m, (tid, dst) in enumerate(((5, 5), (6, 6), (8, 8), (9, 9)), start=4):
+                ly.mlp[idx_m, 0, tid] = 4.0
+                ly.mlp[idx_m, 1, tid] = 4.0
+                ly.mlp[idx_m, 2, 16 + dst] = 1.2
+        else:
+            # L1 MLP 0 reads R-space draft class 7 ONLY (zero weights on dims 0..15!) and boosts output 11!
+            # Give it a dense read mask across R-space dims so bank_dof >> expr_dof cleanly.
+            ly.mlp[0, 0, 16 + 7] = 4.0
+            ly.mlp[0, 1, 16 + 7] = 4.0
+            ly.mlp[0, 0, 16:] += 0.02
+            ly.mlp[0, 1, 16:] += 0.02
+            ly.mlp[0, 2, 16 + 11] = 2.5
+        layers.append(ly)
+
+    lst = asm.Listing(
+        arch="btga", n=16, d=d, heads=H, head_dim=D, mlp_dim=M,
+        vocab=V, out=C, readout="all", causal=True, pos_embed=False,
+        embed=embed, val_bias=None, pos=None, reads=reads, layers=layers,
+    )
+    rng = torch.Generator().manual_seed(11)
+    x = torch.randint(0, V, (24, 16), generator=rng)
+    res = decompile_lm(lst, x, config=LMDecompileConfig(top_k_mlp_units=16, top_k_ov_units=4, min_wu_energy_frac=0.15, seed=0))
+
+    assert res.stats["check_issues"] == []
+    r_refines = [c for c in res.circuits if c.kind == "r-refine"]
+    assert len(r_refines) >= 1, f"expected R->R draft refinement circuit, got {[c.kind for c in res.circuits]}"
+    assert r_refines[0].metrics["basis"] == "R->R"
+    assert 7 in r_refines[0].metrics["draft_trig"]
+    assert 11 in r_refines[0].metrics["targets"]
+    assert "(define draft (combine" in res.text
+    assert "(combine draft" in res.text
+    assert "(argmax-vec draft)" in res.text
+    # Program must execute cleanly in shrdlu.eval_program!
+    ev = shrdlu.eval_program(res.program, x[:4])
+    assert ev.value.kind == "logits" and ev.value.data.shape == (4, 16, C)
+
+
+
 
