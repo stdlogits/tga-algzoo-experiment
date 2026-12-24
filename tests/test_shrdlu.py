@@ -1,0 +1,266 @@
+import re
+from pathlib import Path
+
+import pytest
+import torch
+
+from tga_algzoo import shrdlu
+from tga_algzoo.tasks import sample_batch, step_generator
+
+
+def test_parse_format_roundtrip_and_doc_examples():
+    """Every standalone program in docs/shrdlu.md parses, formats, and round-trips cleanly."""
+    doc = (Path(__file__).parent.parent / "docs" / "shrdlu.md").read_text()
+    blocks = re.findall(r"```scheme\n(.*?)```", doc, re.DOTALL)
+    parsed_count = 0
+    for blk in blocks:
+        first = blk.strip().split()[0].lstrip("(")
+        if first not in shrdlu.ARCHES or "body ..." in blk:
+            continue
+        prog = shrdlu.parse_program(blk)
+        assert shrdlu.check_program(prog) == []
+        again = shrdlu.parse_program(shrdlu.format_program(prog))
+        assert again.arch == prog.arch and again.n == prog.n and again.out == prog.out
+        assert shrdlu.program_dof(prog) >= 1
+        parsed_count += 1
+    assert parsed_count >= 16
+
+
+def test_nope_rejects_unbound_pos():
+    bad = """
+    (hybrid (n 8) val (out 8) (readout last) causal nope
+      (fetch (select (key x)) pos))
+    """
+    prog = shrdlu.parse_program(bad)
+    issues = shrdlu.check_program(prog)
+    assert any("nope" in s and "pos" in s for s in issues)
+    with pytest.raises(ValueError):
+        shrdlu.eval_program(prog, torch.randn(4, 8))
+
+
+@pytest.mark.parametrize(
+    ("task", "seq_len", "vocab", "src", "min_acc"),
+    [
+        (
+            "prefix_parity", 8, 2,
+            "(hybrid (n 8) (tok 2) (out 2) (readout all) causal nope (toggle (= tok 1) #f))",
+            1.0,
+        ),
+        (
+            "flip_flop", 8, 8,
+            "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))",
+            1.0,
+        ),
+        (
+            "since_zero", 8, 4,
+            "(hybrid (n 8) (tok 4) (out 9) (readout all) causal nope (reset-count (= tok 0)))",
+            1.0,
+        ),
+        (
+            "kv_overwrite", 13, 8,
+            """(hybrid (n 13) (tok 8) (out 4) (readout last) causal nope
+                 (define k (shift 2 tok))
+                 (define v (shift 1 tok))
+                 (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) tok))""",
+            1.0,
+        ),
+        (
+            "kv_overflow", 21, 20,
+            """(hybrid (n 21) (tok 20) (out 10) (readout last) causal nope
+                 (define prev-k (shift 1 tok))
+                 (- (fetch (select (= tok (key prev-k))) tok) 10))""",
+            1.0,
+        ),
+        (
+            "induction", 6, 4,
+            """(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope
+                 (kv-get (kv-store (shift 1 tok) tok) tok 'none))""",
+            1.0,
+        ),
+        (
+            "argmax", 8, None,
+            """(hybrid (n 8) val (out 8) (readout last) causal nope
+                 (define pos (step-index))
+                 (fetch (select (key x)) pos))""",
+            1.0,
+        ),
+        (
+            "s3_compose", 8, 6,
+            "(hybrid (n 8) (tok 6) (out 6) (readout all) causal nope (scan-group s3-mul tok))",
+            1.0,
+        ),
+        (
+            "hist", 6, 4,
+            """(btga (n 6) (tok 4) (out 7) (readout all)
+                 (define freq (hist-of tok))
+                 (quantize (* freq n) 6))""",
+            1.0,
+        ),
+        (
+            "mode", 6, 4,
+            """(hybrid (n 6) (tok 4) (out 4) (readout last) causal nope
+                 (argmax-vec (mean (one-hot tok))))""",
+            0.95,  # tie-breaking on equal counts
+        ),
+        (
+            "sort", 6, 4,
+            """(btga (n 6) (tok 4) (out 4) (readout all)
+                 (define cdf (cumsum-vec (mean (one-hot tok))))
+                 (cond ((< pos (* (vec-ref cdf 0) n)) 0)
+                       ((< pos (* (vec-ref cdf 1) n)) 1)
+                       ((< pos (* (vec-ref cdf 2) n)) 2)
+                       (else 3)))""",
+            1.0,
+        ),
+        (
+            "2nd_argmax", 8, None,
+            """(btga (n 8) val (out 8) (readout last)
+                 (define rk (rank~ x))
+                 (define is2 (< 0.5 rk 1.5))
+                 (fetch (select (key is2)) pos))""",
+            0.98,
+        ),
+        (
+            "argoutlier", 6, None,
+            """(btga (n 6) val (out 6) (readout last)
+                 (define mu (mean x))
+                 (define dev2 (sq (- x mu)))
+                 (fetch (-select (key dev2)) pos))""",
+            1.0,
+        ),
+        (
+            "window_argmax", 8, None,
+            """(btga (n 8) val (out 8) (readout all)
+                 (fetch (select (where (<= (- pos 2) (key pos) pos) (key x))) pos))""",
+            1.0,
+        ),
+        (
+            "dyck", 8, 2,
+            """(hybrid (n 8) (tok 2) (out 3) (readout all) causal nope
+                 (define bal (prefix-sum (if (= tok 0) 1 -1)))
+                 (define brk (prefix-or~ (< bal 0)))
+                 (cond (brk       'broken)
+                       ((= bal 0) 'balanced)
+                       (else      'open)))""",
+            1.0,
+        ),
+        (
+            "modadd", 2, 17,
+            """(btga (n 2) (tok 17) (out 17) (readout last)
+                 (define a (gather 0 tok))
+                 (% (+ a tok) 17))""",
+            1.0,
+        ),
+        (
+            "hop8", 8, 8,
+            """(btga (n 8) (tok 8) (out 8) (readout all)
+                 (define f2 (gather tok tok))
+                 (define f4 (gather f2 f2))
+                 (gather f4 f4))""",
+            1.0,
+        ),
+        (
+            "count_distinct", 6, 6,
+            """(btga (n 6) (tok 6) (out 7) (readout last)
+                 (define p0 (at (< pos 5) (exists? (= tok 0))))
+                 (define p3 (at (< pos 5) (exists? (= tok 3))))
+                 (define p1 (at (= pos 5) (exists? (= tok 1))))
+                 (define p2 (at (= pos 5) (exists? (= tok 2))))
+                 (define p4 (exists? (= tok 4)))
+                 (define p5 (exists? (= tok 5)))
+                 (define cnt (+ p1 p2 p4 p5 (fetch (select (key (< pos 5))) (+ p0 p3))))
+                 (quantize cnt 6))""",
+            1.0,
+        ),
+    ],
+)
+def test_shrdlu_programs_match_tasks(task, seq_len, vocab, src, min_acc):
+    prog = shrdlu.parse_program(src)
+    x, y = sample_batch(task, seq_len, 256, generator=step_generator(0, 0), input_range=vocab)
+    res = shrdlu.eval_program(prog, x)
+    acc = (res.preds == y).float().mean().item()
+    assert acc >= min_acc, f"{task}: acc={acc:.4f} < {min_acc}"
+
+
+def test_running_max_and_combine_and_scale_temp():
+    src = """
+    (hybrid (n 8) val (out 1) (readout all) causal nope
+      (fetch (select (key x)) x))
+    """
+    prog = shrdlu.parse_program(src)
+    x, y = sample_batch("running_max", 8, 128, generator=step_generator(1, 0))
+    res = shrdlu.eval_program(prog, x)
+    assert torch.allclose(res.preds, y, atol=1e-5)
+
+    # Test combine + scale-temp + (?) hole
+    lm = """
+    (hybrid (n 6) (tok 4) (out 4) (readout all) causal nope
+      (define prev (shift 1 tok))
+      (define lg (combine (boost (= tok 0) 1 2.0) (suppress (= prev 2) 2 1.5) (copy tok 0.5) (? (in tok) (out logits))))
+      (scale-temp lg (if (= tok 0) 2.0 1.0)))
+    """
+    p_lm = shrdlu.parse_program(lm)
+    x_lm = torch.tensor([[0, 2, 1, 3, 0, 1]])
+    r_lm = shrdlu.eval_program(p_lm, x_lm)
+    assert r_lm.has_holes
+    assert r_lm.value.data.shape == (1, 6, 4)
+    # At t=0 (tok=0), logit[1] = 2.0/2.0 = 1.0, logit[0] = 0.5/2.0 = 0.25 -> pred = 1
+    assert r_lm.preds[0, 0].item() == 1
+
+
+def test_gate1_regressions():
+    # 1. Batch-independent exact lex tie-narrowing
+    prog_lex = shrdlu.parse_program("""
+        (btga (n 4) (tok 4) (out 4) (readout last)
+          (fetch (select (lex (key tok) (key pos))) pos))
+    """)
+    x_one = torch.tensor([[2, 2, 0, 1]])
+    x_two = torch.tensor([[2, 2, 0, 1], [3, 0, 0, 0]])
+    r1 = shrdlu.eval_program(prog_lex, x_one)
+    r2 = shrdlu.eval_program(prog_lex, x_two)
+    assert r1.preds[0].item() == 1
+    assert r2.preds[0].item() == 1
+    assert r2.preds[1].item() == 0
+
+    # 2. kv-store decay on enum does not corrupt integer IDs; decay=0 clears entry
+    prog_kv = shrdlu.parse_program("""
+        (hybrid (n 4) (tok 4) (out 5) (readout all) causal nope
+          (kv-get (kv-store (shift 1 tok) tok 0.5) tok 'none))
+    """)
+    x_kv = torch.tensor([[1, 3, 2, 1]])
+    r_kv = shrdlu.eval_program(prog_kv, x_kv)
+    # At t=3 (tok=1), key=1 was stored at t=1 with val=3; decay 0.5^2 keeps discrete value 3!
+    assert r_kv.preds[0, 3].item() == 3
+
+    prog_kv0 = shrdlu.parse_program("""
+        (hybrid (n 4) (tok 4) (out 5) (readout all) causal nope
+          (kv-get (kv-store (shift 1 tok) tok 0.0) tok 'none))
+    """)
+    r_kv0 = shrdlu.eval_program(prog_kv0, x_kv)
+    assert r_kv0.preds[0, 3].item() == 4  # 'none
+
+    # 3. 1-arg suppress/boost in combine
+    prog_1arg = shrdlu.parse_program("""
+        (btga (n 3) (tok 3) (out 3) (readout all)
+          (combine (copy (one-hot tok) 1.0) (suppress 0 5.0)))
+    """)
+    r_1a = shrdlu.eval_program(prog_1arg, torch.tensor([[0, 1, 2]]))
+    assert r_1a.preds[0, 0].item() != 0 and r_1a.preds[0, 1].item() == 1
+
+    # 4. Hygienic macro expansion (nested quantize / sq with no capture)
+    prog_hyg = shrdlu.parse_program("""
+        (btga (n 4) val (out 4) (readout all)
+          (define _x 99)
+          (+ _x (sq x)))
+    """)
+    expanded = shrdlu.expand_macros(prog_hyg)
+    r_hyg = shrdlu.eval_program(expanded, torch.tensor([[2.0, -3.0, 0.0, 1.0]]))
+    assert torch.allclose(r_hyg.value.data, torch.tensor([[103.0, 108.0, 99.0, 100.0]], dtype=torch.float64))
+
+    # 5. DOF counts bin cutpoints & case multi-patterns
+    p_bin = shrdlu.parse_program("(btga (n 4) val (out 4) (readout last) (bin x (0.1 0.5 0.9)))")
+    assert shrdlu.program_dof(p_bin) >= 3
+    # 6. Unknown form caught by check_program
+    p_bad = shrdlu.parse_program("(btga (n 4) (tok 4) (out 4) (readout last) (made-up-op tok))")
+    assert any("unknown shrdlu form" in m for m in shrdlu.check_program(p_bad))
+

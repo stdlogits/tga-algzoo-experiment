@@ -1,0 +1,212 @@
+import pytest
+import torch
+
+from tga_algzoo import asm, shrdlu
+from tga_algzoo.compile import compile_program
+from tga_algzoo.simplify import listing_stats
+from tga_algzoo.tasks import sample_batch, step_generator
+
+
+@pytest.mark.parametrize(
+    ("task", "seq_len", "vocab", "src", "min_acc"),
+    [
+        (
+            "prefix_parity", 8, 2,
+            "(hybrid (n 8) (tok 2) (out 2) (readout all) causal nope (toggle (= tok 1) #f))",
+            1.0,
+        ),
+        (
+            "flip_flop", 8, 8,
+            "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))",
+            1.0,
+        ),
+        (
+            "since_zero", 8, 4,
+            "(hybrid (n 8) (tok 4) (out 9) (readout all) causal nope (reset-count (= tok 0)))",
+            0.99,
+        ),
+        (
+            "kv_overwrite", 13, 8,
+            """(hybrid (n 13) (tok 8) (out 4) (readout last) causal nope
+                 (define k (shift 2 tok))
+                 (define v (shift 1 tok))
+                 (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) tok))""",
+            1.0,
+        ),
+        (
+            "kv_overflow", 21, 20,
+            """(hybrid (n 21) (tok 20) (out 10) (readout last) causal nope
+                 (define prev-k (shift 1 tok))
+                 (- (fetch (select (= tok (key prev-k))) tok) 10))""",
+            0.99,
+        ),
+        (
+            "induction", 6, 4,
+            """(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope
+                 (kv-get (kv-store (shift 1 tok) tok) tok 'none))""",
+            1.0,
+        ),
+        (
+            "argmax", 8, None,
+            """(hybrid (n 8) val (out 8) (readout last) causal nope
+                 (define pos (step-index))
+                 (fetch (select (key x)) pos))""",
+            0.98,
+        ),
+        (
+            "hist", 6, 4,
+            """(btga (n 6) (tok 4) (out 7) (readout all)
+                 (define freq (hist-of tok))
+                 (quantize (* freq n) 6))""",
+            1.0,
+        ),
+        (
+            "mode", 6, 4,
+            """(hybrid (n 6) (tok 4) (out 4) (readout last) causal nope
+                 (argmax-vec (mean (one-hot tok))))""",
+            0.95,
+        ),
+        (
+            "sort", 6, 4,
+            """(btga (n 6) (tok 4) (out 4) (readout all)
+                 (define cdf (cumsum-vec (mean (one-hot tok))))
+                 (cond ((< pos (* (vec-ref cdf 0) n)) 0)
+                       ((< pos (* (vec-ref cdf 1) n)) 1)
+                       ((< pos (* (vec-ref cdf 2) n)) 2)
+                       (else 3)))""",
+            0.98,
+        ),
+        (
+            "2nd_argmax", 8, None,
+            """(btga (n 8) val (out 8) (readout last)
+                 (define rk (rank~ x))
+                 (define is2 (< 0.5 rk 1.5))
+                 (fetch (select (key is2)) pos))""",
+            0.85,
+        ),
+        (
+            "argoutlier", 6, None,
+            """(btga (n 6) val (out 6) (readout last)
+                 (define mu (mean x))
+                 (define dev2 (sq (- x mu)))
+                 (fetch (-select (key dev2)) pos))""",
+            0.95,
+        ),
+        (
+            "window_argmax", 8, None,
+            """(btga (n 8) val (out 8) (readout all)
+                 (fetch (select (where (<= (- pos 2) (key pos) pos) (key x))) pos))""",
+            0.98,
+        ),
+        (
+            "modadd", 2, 17,
+            """(btga (n 2) (tok 17) (out 17) (readout last)
+                 (define a (gather 0 tok))
+                 (% (+ a tok) 17))""",
+            1.0,
+        ),
+        (
+            "hop8", 8, 8,
+            """(btga (n 8) (tok 8) (out 8) (readout all)
+                 (define f2 (gather tok tok))
+                 (define f4 (gather f2 f2))
+                 (gather f4 f4))""",
+            1.0,
+        ),
+        (
+            "reverse", 6, 4,
+            """(btga (n 6) (tok 4) (out 4) (readout all)
+                 (gather (- (- n 1) pos) tok))""",
+            1.0,
+        ),
+    ],
+)
+def test_compile_and_run_in_etaoin_and_pytorch(task, seq_len, vocab, src, min_acc):
+    lst = compile_program(src)
+    # Round-trips through etaoin text -> parse -> assemble!
+    text = asm.format_listing(lst)
+    back = asm.parse(text)
+    model = asm.assemble(back, task).eval()
+
+    x, y = sample_batch(task, seq_len, 256, generator=step_generator(3, 0), input_range=vocab)
+    run = asm.interpret(back, x, dtype=torch.float32)
+    acc = (run.logits.argmax(-1) == y).float().mean().item()
+    with torch.no_grad():
+        y_m = model(x)
+    assert torch.allclose(y_m, run.logits, atol=1e-3)
+    st = listing_stats(back)
+    assert acc >= min_acc, f"{task}: acc={acc:.4f} < {min_acc} (stats={st})"
+
+
+def test_compile_gate1_regressions():
+    from tga_algzoo.compile import CompileError
+
+    # 1. Cross-arch ops raise CompileError cleanly (no infinite loop!)
+    with pytest.raises(CompileError):
+        compile_program("(bgdn (n 4) (tok 4) (out 4) (readout all) causal nope (fetch uniform tok))")
+    with pytest.raises(CompileError):
+        compile_program("(btga (n 4) (tok 4) (out 4) (readout all) (toggle (= tok 1) #f))")
+    with pytest.raises(CompileError):
+        compile_program("(btga (n 4) val (out 4) (readout all) nope x)")
+    with pytest.raises(CompileError):
+        compile_program("(btga (n 4) (tok 4) (out 4) (readout all) (accum 1.0 tok))")
+
+    # 2. Pure bgdn architecture compiles cleanly and keeps unused q units inactive
+    lst_bgdn = compile_program("(bgdn (n 8) (tok 2) (out 2) (readout all) causal nope (toggle (= tok 1) #f))")
+    st_bgdn = listing_stats(lst_bgdn)
+    assert st_bgdn["q"] == 1 and st_bgdn["k"] == 1
+    x_par, y_par = sample_batch("prefix_parity", 8, 128, generator=step_generator(7, 0), input_range=2)
+    run_par = asm.interpret(lst_bgdn, x_par, dtype=torch.float32)
+    assert (run_par.logits.argmax(-1) == y_par).float().mean().item() == 1.0
+
+    # 3. C=1 continuous scalar regression readout (`mean x`)
+    lst_reg = compile_program("(btga (n 6) val (out 1) (readout last) (mean x))")
+    x_reg = torch.randn(64, 6)
+    run_reg = asm.interpret(lst_reg, x_reg, dtype=torch.float32)
+    expected = x_reg.mean(dim=-1, keepdim=True)
+    assert torch.allclose(run_reg.logits, expected, atol=0.05)
+
+    # 4. (- pos 1) on btga computes scalar pos - 1 (does not slice pos basis!)
+    lst_pos = compile_program("""
+        (btga (n 6) (tok 4) (out 4) (readout all)
+          (if (> (- pos 1) 0) tok 0))
+    """)
+    x_p = torch.tensor([[1, 2, 3, 1, 2, 3]])
+    run_p = asm.interpret(lst_pos, x_p, dtype=torch.float32)
+    assert run_p.logits.argmax(-1)[0].tolist() == [0, 0, 3, 1, 2, 3]
+
+    # 5. Scalar shift and scalar latch on bgdn preserve signed magnitude
+    lst_sh = compile_program("(bgdn (n 6) val (out 1) (readout all) causal nope (shift 1 x))")
+    x_sh = torch.tensor([[1.5, -2.0, 0.5, 3.0, -1.0, 2.5]])
+    run_sh = asm.interpret(lst_sh, x_sh, dtype=torch.float32)
+    assert torch.allclose(run_sh.logits[0, 1:, 0], x_sh[0, :-1], atol=0.15)
+
+    lst_lat = compile_program("""
+        (bgdn (n 6) val (out 1) (readout all) causal nope
+          (latch (> x 0.0) x))
+    """)
+    x_lat = torch.tensor([[2.0, -1.0, -3.0, 1.5, -0.5, -2.0]])
+    run_lat = asm.interpret(lst_lat, x_lat, dtype=torch.float32)
+    assert torch.allclose(run_lat.logits[0, :, 0], torch.tensor([2.0, 2.0, 2.0, 1.5, 1.5, 1.5]), atol=0.2)
+
+    # 6. General write-guard in kv-store (e.g. only store when tok != 0, not a key-range `<` guard)
+    lst_kvg = compile_program("""
+        (bgdn (n 6) (tok 4) (out 4) (readout last) causal nope
+          (define k (shift 1 tok))
+          (kv-get (kv-store (if (<> tok 0) k 'none) tok) tok))
+    """)
+    # Pair (k=1, v=3) written at t=1; at t=3 (k=1, v=0) is skipped by `<> tok 0`; query tok=1 at t=5 -> 3!
+    x_kvg = torch.tensor([[1, 3, 1, 0, 2, 1]])
+    run_kvg = asm.interpret(lst_kvg, x_kvg, dtype=torch.float32)
+    assert run_kvg.logits.argmax(-1)[0].item() == 3
+
+    # 7. gated-pool with MLP body schedules after body layer and honors anti
+    lst_gp = compile_program("""
+        (btga (n 4) (tok 4) (out 1) (readout all)
+          (gated-pool uniform tok (lambda (c) (abs (- tok c)))))
+    """)
+    x_gp = torch.tensor([[0, 1, 2, 3]])
+    run_gp = asm.interpret(lst_gp, x_gp, dtype=torch.float32)
+    # At pos 0 (tok=0): mean_j |tok_j - 0| = 1.5; at pos 1 (tok=1): mean(|0-1|,0,1,2) = 1.0
+    assert torch.allclose(run_gp.logits[0, :, 0], torch.tensor([1.5, 1.0, 1.0, 1.5]), atol=0.2)
+
