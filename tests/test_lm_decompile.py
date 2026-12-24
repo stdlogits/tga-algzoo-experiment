@@ -241,3 +241,28 @@ def test_parseval_sharpness_scale_invariance_and_noise_rejection():
     assert pol_r == "none"
 
 
+def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
+    """Gate 4 regressions: `out < vocab` induction/dup models must not IndexError, and `T=2` must not crash."""
+    lst = compile_program("""
+    (btga (n 12) (tok 10) (out 2) (readout all) causal
+      (define prev (fetch (select (= (- pos 1) (key pos))) tok 'none))
+      (define ind (fetch (select (where (= tok (key prev)) (key pos))) tok 'none))
+      (if (= ind 1) 1 0))
+    """)
+    # Build repeated-context batch with tokens 0..9 (>= out=2!)
+    rng = torch.Generator().manual_seed(13)
+    half = torch.randint(0, 10, (12, 6), generator=rng)
+    x = torch.cat([half, half], dim=1)
+    res = decompile_lm(lst, x, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4, seed=0))
+    assert res.stats["check_issues"] == []
+    # Every lifted circuit must strictly compress DOF!
+    for c in res.circuits:
+        if not c.is_hole:
+            assert c.expr_dof < c.bank_dof
+
+    # Short sequence T=2 must not crash
+    res2 = decompile_lm(lst, x[:, :2], config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4, seed=0))
+    assert res2.stats["check_issues"] == []
+
+
+

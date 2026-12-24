@@ -75,3 +75,35 @@ def test_trace_unit_edges_recovers_compiled_circuit_wiring():
     if srcs and dsts:
         edges = lens.trace_unit_edges(lst, rs, srcs, dsts, min_abs_cos=0.1)
         assert len(edges) > 0
+
+
+def test_trace_unit_edges_negative_mlp_pole_and_zero_sum_conv():
+    """Gate 4 regressions: negative-pole MLP (`up = -gate`) and zero-sum differencing conv `[-1, +1]`."""
+    lst = _make_heterogeneous_routed_listing(seed=11)
+    d = lst.d
+    # Plant a clean unit direction v in layer 0 OV 0.0 -> layer 0 MLP 0 with negative pole (up = -gate)!
+    v = np.zeros(d, dtype=np.float32)
+    v[0] = 1.0
+    ly0 = lst.layers[0]
+    ly0.ov[0, 0, 2] = v
+    ly0.mlp[0, 0] = v       # gate = +v
+    ly0.mlp[0, 1] = -v      # up = -v  -> negative pole active!
+    # Also plant a zero-sum differencing bGDN conv filter `[-1, +1]` on layer 1 ov_v (head 0, ch 0) reading `v`
+    ly1 = lst.layers[1]
+    assert ly1.mixer == "bgdn"
+    ly1.v_conv[0, 0] = np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
+    ly1.ov[0, 0, 1] = v
+
+    x = torch.randint(0, 32, (4, 10))
+    rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
+
+    # 1. Negative-pole MLP edge with dst_sign=-1 AND unsigned fallback must both recover strong edge!
+    edges_neg = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(0, "mlp", 0, -1)], min_abs_cos=0.1)
+    assert len(edges_neg) == 1 and abs(edges_neg[0].score) > 0.1
+    edges_uns = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(0, "mlp", 0)], min_abs_cos=0.1)
+    assert len(edges_uns) == 1 and abs(edges_uns[0].score) > 0.1
+
+    # 2. Zero-sum differencing bGDN conv filter must NOT zero out the L0 OV -> L1 OV_v edge!
+    edges_conv = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(1, "ov_v", 0)], min_abs_cos=0.05)
+    assert len(edges_conv) == 1 and abs(edges_conv[0].score) > 0.05
+

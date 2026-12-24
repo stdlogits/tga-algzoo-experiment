@@ -217,10 +217,10 @@ def fit_rs_lenses(
     """Compute exact RelP-linearized S-lens (`K_l`) and R-lens (`J_l`) matrices `[L, d, d]`.
 
     - **S-lens (`K_l`)**: pushes `d` identity basis tangents forward from `embed` to each layer's
-      `attn` and `mlp` inputs, averaged over valid positions `[skip_first, T)`.
+      `attn` and `mlp` inputs, averaged over valid positions `[skip_first, T - 1)` (or all if `T == 1`).
     - **R-lens (`J_l`)**: pulls `d` identity basis cotangents backward from final pre-norm residual
-      (or penultimate layer output when `penultimate_r=True` and `L >= 2`, avoiding last-block
-      readout distortion per `neuron-lens` findings §30) to each layer's `mlp` and `attn` outputs.
+      (or penultimate layer output when `penultimate_r=True` and `L >= 2`, avoiding final-block
+      readout distortion) to each layer's `mlp` and `attn` outputs.
     - Supports `btga`, `hybrid`, `bgdn`, heterogeneous `(H_l, D_l)`, and banked depth routing!
     """
     dev = x.device if device is None else torch.device(device)
@@ -487,7 +487,7 @@ def fit_rs_lenses(
                     c_part = None
 
     # --- Step 3: Reverse R-lens sweep (final/penultimate pre-norm basis -> each layer's mlp & attn outputs) ---
-    # When `penultimate_r=True` and `L >= 2` (and standard residual), seed before the last block (findings §30);
+    # When `penultimate_r=True` and `L >= 2` (and standard residual), seed before the last block;
     # for `block-routing`, seed through `readout_router` across all banks so every block's readout weight is exact!
     r_stop_layer = (L - 1) if (penultimate_r and L >= 2 and not use_br) else L
     for c0 in range(0, d, dim_batch):
@@ -577,7 +577,7 @@ def trace_unit_edges(
     lst: asm.Listing,
     lenses: RSLenses,
     src_units: list[tuple[int, str, int, int]],
-    dst_units: list[tuple[int, str, int]],
+    dst_units: list[tuple[int, str, int] | tuple[int, str, int, int]],
     *,
     min_abs_cos: float = 0.20,
     top_k_per_dst: int = 6,
@@ -585,8 +585,9 @@ def trace_unit_edges(
     """Compute metric-weighted direct weight composition edges between selected writer & reader units.
 
     Respects `block-routing` bank routing weights when `lst.routing_block_size > 0`, and uses the
-    receiving site's residual RMS metric `s2` (`neuron-lens` findings §29) so coordinates are
-    scale-invariant.
+    receiving site's residual RMS metric `s2` so coordinates are scale-invariant. For `mlp` targets,
+    an optional 4th tuple element `dst_sign` (`+1`/`-1`) selects the pole read direction `ĝ ± û`
+    (avoiding cancellation on negative-pole SwiGLU neurons where `u ≈ -g`).
     """
     if not src_units or not dst_units:
         return []
@@ -600,22 +601,33 @@ def trace_unit_edges(
         h, c = divmod(u, ly.head_dim)
         return (ly.ov[h, c, 2] * sgn).astype(np.float64)
 
-    def _read_vec(l: int, kind: str, u: int) -> tuple[np.ndarray, np.ndarray]:
+    def _conv_scale(taps: np.ndarray) -> float:
+        # Use L2 norm signed by the dominant tap so zero-sum differencing convs `[-1, +1]` never vanish!
+        nrm = float(np.linalg.norm(taps.astype(np.float64)))
+        if nrm < 1e-8:
+            return 0.0
+        dom = float(taps[int(np.argmax(np.abs(taps)))])
+        return nrm if dom >= 0.0 else -nrm
+
+    def _read_vec(l: int, kind: str, u: int, dst_sign: int = 0) -> tuple[np.ndarray, np.ndarray]:
         ly = lst.layers[l]
         if kind == "mlp":
-            # Pole-averaged gate+up read direction in MLP input metric
             g = ly.mlp[u, 0].astype(np.float64)
             up = ly.mlp[u, 1].astype(np.float64)
             s2 = lenses.s2_mlp[l]
             gn = g / (np.linalg.norm(g * s2) + 1e-12)
             un = up / (np.linalg.norm(up * s2) + 1e-12)
-            return gn + un, s2
+            if dst_sign != 0:
+                return gn + (1.0 if dst_sign > 0 else -1.0) * un, s2
+            # Unsigned target: pick whichever sign avoids cancellation (`||gn + un||` vs `||gn - un||`)
+            v_pos, v_neg = gn + un, gn - un
+            return (v_pos if np.linalg.norm(v_pos * s2) >= np.linalg.norm(v_neg * s2) else v_neg), s2
         s2 = lenses.s2_attn[l]
         if kind == "ov_v":
             h, c = divmod(u, ly.head_dim)
             w = ly.ov[h, c, 1].astype(np.float64)
             if ly.mixer == "bgdn":
-                w = w * float(ly.v_conv[h, c].sum())
+                w = w * _conv_scale(ly.v_conv[h, c])
             return w, s2
         if kind == "ov_g":
             h, c = divmod(u, ly.head_dim)
@@ -624,13 +636,13 @@ def trace_unit_edges(
             h, c = divmod(u, ly.head_dim)
             w = ly.q[h, c].astype(np.float64)
             if ly.mixer == "bgdn":
-                w = w * float(ly.q_conv[h, c].sum())
+                w = w * _conv_scale(ly.q_conv[h, c])
             return w, s2
         if kind == "k":
             h, c = divmod(u, ly.head_dim)
             w = ly.k[h, c].astype(np.float64)
             if ly.mixer == "bgdn":
-                w = w * float(ly.k_conv[h, c].sum())
+                w = w * _conv_scale(ly.k_conv[h, c])
             return w, s2
         if kind == "alpha":
             return ly.a_read[u].astype(np.float64), s2
@@ -653,8 +665,10 @@ def trace_unit_edges(
     W_src = np.stack(src_vecs, axis=0)  # [Ns, d]
     edges: list[UnitEdge] = []
 
-    for dl, dk, du in dst_units:
-        rv, s2 = _read_vec(dl, dk, du)
+    for dst_item in dst_units:
+        dl, dk, du = dst_item[0], dst_item[1], dst_item[2]
+        dsgn = int(dst_item[3]) if len(dst_item) >= 4 else 0
+        rv, s2 = _read_vec(dl, dk, du, dsgn)
         rv_norm = float(np.linalg.norm(rv * s2))
         if rv_norm < 1e-10:
             continue
@@ -672,7 +686,7 @@ def trace_unit_edges(
         ws_norm = np.linalg.norm(Ws * inv_s2[None, :], axis=-1) + 1e-12
         cos = dots / (ws_norm * rv_norm)
         cand: list[UnitEdge] = []
-        d_floor = max(min_abs_cos, 4.0 / math.sqrt(max(1, lst.d)))
+        d_floor = max(min_abs_cos, 3.0 / math.sqrt(lst.d)) if lst.d >= 64 else min_abs_cos
         for k_i, si in enumerate(valid_idx):
             sl, sk, su, ss = src_units[si]
             bw = _bank_weight(sl, sk, dl, dk)

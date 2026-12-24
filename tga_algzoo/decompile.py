@@ -467,27 +467,29 @@ class _SubspacePatcher:
 
         # Superposition disentanglement when `pos` is already in the model (`pos_embed`) and a
         # batch-varying stream shares a tight subspace with a static per-position write `pos_mu`:
-        # subtract `pos_mu` from BOTH symbolic and freedom-matched control targets so the causal
-        # gate tests the dynamic stream without wiping out the already-known static `pos` carrier!
+        # decide strictly on train split `[:vs]` (zero val peeking!) and subtract `pos_mu` from
+        # BOTH symbolic and freedom-matched control targets so the causal gate tests the dynamic
+        # stream without wiping out the already-known static `pos` carrier.
         pos_mu = delta_bank[:vs].mean(axis=0, keepdims=True)
         use_pos_decomp = False
         if self.lst.pos_embed and Tq > 1:
             x_var_batch = float(np.var(Y_feats[:vs], axis=0).mean())
             x_var_tot = float(np.var(Y_feats[:vs].reshape(-1, F_dim), axis=0).mean()) + 1e-12
-            pos_var_frac = float(np.var(pos_mu) / (float(np.var(delta_bank[:vs])) + 1e-12))
+            pos_var_frac = float(
+                np.var(pos_mu, axis=1).sum() / (float(np.var(delta_bank[:vs], axis=(0, 1)).sum()) + 1e-12)
+            )
             if (x_var_batch / x_var_tot) >= 0.50 and pos_var_frac >= 0.12:
-                use_pos_decomp = True
                 Y_tr_dyn = (delta_bank[:vs] - pos_mu).reshape(-1, d).astype(np.float64)
-                Y_va_dyn = (delta_bank[vs:] - pos_mu).reshape(-1, d).astype(np.float64)
-                Yh_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_va)
-                r2_dyn = _r2_multi(Y_va_dyn, Yh_dyn)
-                if r2_dyn > r2_sub + 0.05:
-                    r2_sub = r2_dyn
+                Yh_tr_raw, _ = _fit_linear_proj(X_tr, Y_tr, X_tr)
+                Yh_tr_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_tr)
+                if _r2_multi(Y_tr_dyn, Yh_tr_dyn) > _r2_multi(Y_tr, Yh_tr_raw) + 0.05:
+                    use_pos_decomp = True
+                    Y_va_dyn = (delta_bank[vs:] - pos_mu).reshape(-1, d).astype(np.float64)
+                    Yh_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_va)
+                    r2_sub = _r2_multi(Y_va_dyn, Yh_dyn)
                     delta_hat_val = torch.as_tensor(
                         Yh_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
                     )
-                else:
-                    use_pos_decomp = False
 
         # 1. Symbolic patch in U_B
         r_sym = r_after - delta_true_val + delta_hat_val

@@ -306,5 +306,80 @@ def test_in_set_and_combine_target_set_macros():
     assert abs(lg4[2].item() - 2.0) < 1e-4 and abs(lg4[8].item() - 2.0) < 1e-4 and abs(lg4[5].item()) < 1e-6
 
 
+def test_gate4_shrdlu_edge_cases():
+    """Gate 4 regressions: in? in score, quoted target lists, sparse_dist is_none/default/if/f32/out<vocab."""
+    # 1. `in?` inside a score predicate (must NOT introduce `let` inside score!)
+    src_in_sc = """
+    (btga (n 4) (tok 6) (out 7) (readout all) causal
+      (fetch (select~ (where (in? (key tok) (1 3)) 1)) tok 'none))
+    """
+    p_is = shrdlu.parse_program(src_in_sc)
+    assert shrdlu.check_program(p_is) == []
+    ev_is = shrdlu.eval_program(p_is, torch.tensor([[2, 1, 4, 3]]))
+    assert ev_is.preds[0, 0].item() == 6  # 'none (no match yet)
+    assert ev_is.preds[0, 1].item() == 1
+
+    # 2. Quoted symbol target list & 3-arg list-target DOF
+    p_sym = shrdlu.parse_program("""
+    (btga (n 3) (tok 4) (out 5) (readout all) causal
+      (combine (boost (= tok 1) (2 3) 2.0) (suppress (= tok 0) (1 2))))
+    """)
+    assert shrdlu.check_program(p_sym) == []
+    # 3-arg `(suppress (= tok 0) (1 2))` must count both targets in DOF
+    assert shrdlu.expr_dof(["suppress", ["=", "tok", 0], [1, 2]]) >= 4
+    # Quoted symbol targets expand cleanly into individual combine rules
+    p_qsym = shrdlu.parse_program("""
+    (btga (n 3) (tok 4) (out 5) (readout all) causal
+      (combine (boost (= tok 1) ('none 1) 2.0)))
+    """)
+    assert shrdlu.check_program(p_qsym) == []
+    ex_q = shrdlu.expand_macros(p_qsym)
+    assert len(ex_q.body[-1]) == 3  # (combine (boost ... 'none 2.0) (boost ... 1 2.0))
+
+    # 3. `sparse_dist` masks `val.is_none` keys (e.g. `(shift 1 tok)` at pos 0)
+    src_none_v = """
+    (hybrid (n 4) (tok 6) (out 6) (readout all) causal nope
+      (define s (fetch (select~ (where (= tok (key tok)) 1)) (shift 1 tok) 'none))
+      (combine (copy s 4.0)))
+    """
+    ev_nv = shrdlu.eval_program(shrdlu.parse_program(src_none_v), torch.tensor([[2, 5, 2, 0]]))
+    # At pos 2, keys 0 and 2 both match tok=2; pos 0 has (shift 1 tok)='none, pos 2 has 5 -> ONLY token 5 gets mass!
+    lg2 = ev_nv.value.data[0, 2]
+    assert lg2[5].item() > 1.5 and abs(lg2[0].item()) < 1e-6
+
+    # 4. Non-'none default preserved in sparse_dist when no key matches, and preserved through `(if ...)`
+    src_def = """
+    (hybrid (n 4) (tok 6) (out 6) (readout all) causal nope
+      (define pos (step-index))
+      (define f (fetch (select~ (where (= tok (key (shift 1 tok))) 1)) tok 4))
+      (define g (if (> pos 0) f 'none))
+      (combine (copy g 3.0)))
+    """
+    ev_def = shrdlu.eval_program(shrdlu.parse_program(src_def), torch.tensor([[1, 2, 1, 3]]))
+    # At pos 1 (no match), default=4 must receive +3.0! At pos 0 (if false -> 'none), all 0.
+    assert abs(ev_def.value.data[0, 1, 4].item() - 3.0) < 1e-5
+    assert ev_def.value.data[0, 0].abs().max().item() < 1e-6
+
+    # 5. Latest-key tie-breaking on tied enum fetch works identically in float32
+    p_tie = shrdlu.parse_program("""
+    (btga (n 6) (tok 6) (out 7) (readout all) causal
+      (fetch (select (where (= (key tok) 1) 1)) (shift 1 tok) 'none))
+    """)
+    # Positions 1, 3, 5 have tok==1 with (shift 1 tok) == 2, 3, 4; latest tied winner at pos 5 must be 4!
+    ev_f32 = shrdlu.eval_program(p_tie, torch.tensor([[2, 1, 3, 1, 4, 1]]), dtype=torch.float32)
+    assert ev_f32.preds[0, 5].item() == 4
+
+    # 6. `copy` with out < vocab skips out-of-range tokens instead of clamping onto class out-1
+    src_oob = """
+    (hybrid (n 4) (tok 8) (out 3) (readout all) causal nope
+      (define ind (fetch (select~ (where (= tok (key (shift 1 tok))) 1)) tok 'none))
+      (combine (copy ind 4.0)))
+    """
+    ev_oob = shrdlu.eval_program(shrdlu.parse_program(src_oob), torch.tensor([[1, 7, 1, 7]]))
+    # Token 7 >= out=3 must NOT clamp onto class 2!
+    assert ev_oob.value.data[0, 2, 2].item() < 1e-6
+
+
+
 
 
