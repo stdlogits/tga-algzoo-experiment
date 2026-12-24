@@ -130,10 +130,9 @@ def test_peel_multi_session_incremental_and_bounded_search(tmp_path):
     )
     x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(11))
 
-    # Session 1: force bounded circuit-aware search to peel 1 circuit (`max_commits_per_step=1`, skip Round-0 full seed)
+    # Session 1: exercise Tier-2 bounded circuit-aware search directly (`use_mechanistic=False`, `max_commits_per_step=1`)
     ckpt = peel.DecompileCheckpoint(lst)
-    ckpt.round_idx = 1  # enter Tier-2 hotspot search directly
-    cfg1 = peel.PeelConfig(max_commits_per_step=1, max_cum_kl=0.05, min_cum_agree=0.98)
+    cfg1 = peel.PeelConfig(use_mechanistic=False, max_commits_per_step=1, max_cum_kl=0.05, min_cum_agree=0.98)
     r1 = peel.peel_step(ckpt, x, cfg=cfg1)
     assert len(r1["committed"]) == 1
     assert ckpt.remainder_units == 1
@@ -172,3 +171,51 @@ def test_peel_from_prompt_on_heterogeneous_routed_listing(tmp_path):
     sdir = ckpt.save(tmp_path / "routed_ckpt", write_etaoin=False)
     ckpt_re = peel.DecompileCheckpoint.load(sdir, orig=lst)
     assert ckpt_re.round_idx == ckpt.round_idx
+
+
+def test_peel_bans_dense_embed_bridges_on_large_vocab():
+    """Large-vocab Tier-2 candidate enumeration must never emit bare `tok` / dense `embed(d)` bridges."""
+    d, V, n = 16, 128, 6
+    rng = np.random.default_rng(7)
+    ly = asm.Layer(
+        mixer="btga",
+        q=np.zeros((1, 2, d), dtype=np.float32),
+        k=np.zeros((1, 2, d), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+        mlp=rng.normal(0, 0.2, (2, 3, d)).astype(np.float32),
+        gamma=np.ones((1, 2), dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=rng.normal(0, 0.5, (V, d)).astype(np.float32),
+        pos=np.zeros((n, d), dtype=np.float32),
+        layers=[ly], reads=rng.normal(0, 0.5, (V, d)).astype(np.float32),
+    )
+    ckpt = peel.DecompileCheckpoint(lst)
+    x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(3))
+    ev = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=n), x)
+    hs = peel.Hotspot(layer=0, sublayer="mlp", units=["L0 MLP 0"], relp_score=1.0, parents=["tok"], bank_dof=48)
+    delta_tr = rng.normal(0, 1.0, (8, n, d))
+    cands = peel._enumerate_bounded_candidates(ckpt, hs, ev.env, x[:8].numpy(), delta_tr, max_discrete_table=64)
+    # Bare `"tok"` must NOT be enumerated when V > max_discrete_table!
+    assert all(ex != "tok" for ex, _ in cands)
+
+
+def test_peel_load_without_orig_does_not_alias_remainder(tmp_path):
+    """Reloading a checkpoint without `orig=` must keep `orig` independent from `remainder`."""
+    prog = shrdlu.parse_program("""
+    (btga (n 4) (tok 4) (out 2) (readout last)
+      (if (= tok 0) 1 0))
+    """)
+    lst = compile_program(prog)
+    ckpt = peel.DecompileCheckpoint(lst)
+    sdir = ckpt.save(tmp_path / "ckpt_no_orig")
+    loaded = peel.DecompileCheckpoint.load(sdir)
+    assert loaded.orig is not loaded.remainder
+    peel._zero_units_inplace(loaded.remainder, ["L0 MLP 0"])
+    if lst.layers[0].mlp.shape[0] > 0:
+        assert not np.all(loaded.orig.layers[0].mlp[0, 2] == 0.0) or np.all(lst.layers[0].mlp[0, 2] == 0.0)
+
+

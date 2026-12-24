@@ -79,7 +79,9 @@ class PeelConfig:
     max_hotspots: int = 8               # top unexplained RelP hotspots inspected per peel_step
     max_commits_per_step: int = 8       # cap commits per peel_step call
     max_hotspot_units: int = 12         # cap units grouped into one hotspot bank
+    use_mechanistic: bool = True        # run Tier-1 mechanistic lifting on ckpt.remainder every round
     use_search: bool = True             # enable Tier-2 bounded circuit-aware search on hotspots
+    max_bridge_features: int = 16       # hard cap on search bridge feature width F (bans dense embed(d) overfitting!)
     max_discrete_table: int = 64
     min_relp_edge: float = 0.015
     top_k_ov_units: int = 96
@@ -106,26 +108,63 @@ class Hotspot:
 
 # --- Listing zeroing & serialization helpers -----------------------------------------------------
 
-def _zero_units_in_listing(lst: asm.Listing, units: list[str]) -> asm.Listing:
-    """Return a copy of `lst` with the specified OV/MLP write rows zeroed out."""
-    rem = copy.deepcopy(lst)
+def _zero_units_inplace(lst: asm.Listing, units: list[str]) -> set[int]:
+    """Zero the specified OV/MLP write rows in-place and return the modified layer indices."""
+    touched: set[int] = set()
     for uid in units:
         parts = str(uid).rstrip("+-").split()
         if len(parts) != 3 or not parts[0].startswith("L"):
             continue
         l = int(parts[0][1:])
-        if not (0 <= l < rem.n_layers):
+        if not (0 <= l < lst.n_layers):
             continue
-        ly = rem.layers[l]
+        ly = lst.layers[l]
         if parts[1] == "OV" and "." in parts[2]:
             h, c = (int(z) for z in parts[2].split(".", 1))
             if 0 <= h < ly.heads and 0 <= c < ly.head_dim:
                 ly.ov[h, c, 2, :] = 0.0
+                touched.add(l)
         elif parts[1] == "MLP":
             m = int(parts[2])
             if 0 <= m < ly.mlp.shape[0]:
                 ly.mlp[m, 2, :] = 0.0
+                touched.add(l)
+    return touched
+
+
+def _zero_units_in_listing(lst: asm.Listing, units: list[str]) -> asm.Listing:
+    """Return a copy of `lst` with the specified OV/MLP write rows zeroed out."""
+    rem = copy.deepcopy(lst)
+    _zero_units_inplace(rem, units)
     return rem
+
+
+def _eval_bindings_env(prog: shrdlu.Program, x_cpu: torch.Tensor) -> shrdlu.EvalResult:
+    """Evaluate ONLY top-level `define`/`define-rep` bindings without allocating `[B, T, V]` combine logits."""
+    bind_body = [
+        f for f in prog.body[:-1]
+        if isinstance(f, list) and len(f) == 3 and f[0] in ("define", "define-rep") and f[1] != "draft"
+    ]
+    bind_body.append(0)
+    p_bind = shrdlu.Program(
+        arch=prog.arch, n=int(x_cpu.shape[1]), vocab=prog.vocab, out=prog.out,
+        readout=prog.readout, causal=prog.causal, nope=prog.nope, body=bind_body,
+    )
+    return shrdlu.eval_program(p_bind, x_cpu)
+
+
+def _zero_ablate_map(lst: asm.Listing, units: list[str], T: int, dev: torch.device, dt: torch.dtype) -> dict[str, torch.Tensor]:
+    """Build zero-ablation dict `{unit_name: zeros}` for fast GPU-resident candidate checks (0 deepcopy!)."""
+    out: dict[str, torch.Tensor] = {}
+    for uid in units:
+        u = str(uid).rstrip("+-")
+        st = _unit_site(u)
+        if st is None:
+            continue
+        l, _ = st
+        Tq = 1 if (lst.readout == "last" and l == lst.n_layers - 1) else T
+        out[u] = torch.zeros((1, Tq), device=dev, dtype=dt)
+    return out
 
 
 def _unit_site(uid: str) -> tuple[int, str] | None:
@@ -365,7 +404,7 @@ class DecompileCheckpoint:
         rep_graph: dict[str, Any] | None = None,
     ) -> None:
         self.orig = orig
-        self.remainder = copy.deepcopy(orig) if remainder is None else remainder
+        self.remainder = copy.deepcopy(orig) if (remainder is None or remainder is orig) else remainder
         self.circuits: list[PeeledCircuit] = list(circuits or [])
         self.combine_rules: list[Any] = list(combine_rules or [])
         self.final_expr: Any | None = final_expr
@@ -455,6 +494,8 @@ class DecompileCheckpoint:
         dtype: torch.dtype | None = None,
         logits_only: bool = True,
         prepared_rem: interp.PreparedListing | None = None,
+        ablate: dict[str, torch.Tensor] | None = None,
+        extra_inject: dict[tuple[int, str], torch.Tensor] | None = None,
         max_one_hot: int = 64,
     ) -> interp.Run:
         """Execute `P_sym(x) + M_rem(x)` simultaneously in one forward pass via residual injection."""
@@ -464,7 +505,7 @@ class DecompileCheckpoint:
 
         if self.circuits:
             prog = self.build_program(simplify=False, seq_len=int(x.shape[1]))
-            ev = shrdlu.eval_program(prog, x.detach().cpu())
+            ev = _eval_bindings_env(prog, x.detach().cpu())
             for c in self.circuits:
                 sv = ev.env.get(c.name)
                 if sv is None or not c.bridges:
@@ -478,6 +519,11 @@ class DecompileCheckpoint:
                     key = (br.layer, br.sublayer)
                     inject_resid[key] = delta_t if key not in inject_resid else (inject_resid[key] + delta_t)
 
+        if extra_inject:
+            for key, delta_t in extra_inject.items():
+                dt_dev = delta_t if (delta_t.device == dev and delta_t.dtype == dt) else delta_t.to(device=dev, dtype=dt)
+                inject_resid[key] = dt_dev if key not in inject_resid else (inject_resid[key] + dt_dev)
+
         return interp.interpret(
             self.remainder,
             x_dev,
@@ -485,6 +531,7 @@ class DecompileCheckpoint:
             device=dev,
             logits_only=logits_only,
             prepared=prepared_rem,
+            ablate=ablate,
             inject_resid=inject_resid or None,
         )
 
@@ -602,11 +649,15 @@ class DecompileCheckpoint:
 
     @classmethod
     def load(cls, dir_path: str | Path, *, orig: asm.Listing | None = None) -> DecompileCheckpoint:
-        """Reload a persisted `DecompileCheckpoint` from disk."""
+        """Reload a persisted `DecompileCheckpoint` from disk.
+
+        Pass `orig` to measure subsequent sessions' cumulative fidelity against the original
+        unpeeled model; when omitted, `orig` defaults to an independent snapshot of `remainder`.
+        """
         in_dir = Path(dir_path)
         manifest = json.loads((in_dir / "checkpoint.json").read_text())
         rem = _load_listing_npz(in_dir / "remainder.npz")
-        orig_lst = rem if orig is None else orig
+        orig_lst = copy.deepcopy(rem) if orig is None else orig
 
         bridge_z = np.load(in_dir / "bridges.npz", allow_pickle=False) if (in_dir / "bridges.npz").exists() else None
         circuits: list[PeeledCircuit] = []
@@ -852,7 +903,10 @@ def find_hotspots(
 
         for chosen in sub_clusters:
             u_list = [u for _, u in chosen]
-            tot_sc = sum(s for s, _ in chosen)
+            # Weight clusters sublinearly (`max_sc * sqrt(k)`) so 12-unit diffuse clusters don't
+            # crowd out crisp 1–3 unit monosemantic circuits!
+            max_sc = chosen[0][0]
+            cluster_sc = max_sc * math.sqrt(len(chosen))
             # Also pull Q/K parent streams for bTGA attention hotspots via `route` & `B` edges
             q_ps: list[str] = []
             k_ps: list[str] = []
@@ -883,7 +937,7 @@ def find_hotspots(
                     layer=l,
                     sublayer=sub,
                     units=u_list,
-                    relp_score=tot_sc,
+                    relp_score=cluster_sc,
                     parents=list(top_p),
                     q_parents=q_ps,
                     k_parents=k_ps,
@@ -891,8 +945,74 @@ def find_hotspots(
                     note=f"L{l} {sub} ({len(u_list)} units, parents={','.join(top_p)})",
                 )
             )
+            # Also expose the top single unit when a cluster has >= 2 units so a single sharp
+            # monosemantic neuron isn't diluted by noisier co-firing neighbors!
+            if len(u_list) >= 2:
+                u0 = u_list[0]
+                hotspots.append(
+                    Hotspot(
+                        layer=l,
+                        sublayer=sub,
+                        units=[u0],
+                        relp_score=max_sc * 1.05,
+                        parents=list(top_p),
+                        q_parents=q_ps,
+                        k_parents=k_ps,
+                        bank_dof=_units_dof(ckpt.remainder, [u0]),
+                        note=f"L{l} {sub} (1 unit {u0}, parents={','.join(top_p)})",
+                    )
+                )
+
+    # Also surface high-sharpness (high excess-kurtosis) monosemantic units across ALL layers
+    # weighted by `relp * log1p(kurtosis)` so diffuse late-layer banks don't hide clean circuits!
+    sharp_hotspots: list[Hotspot] = []
+    if hyb_run_tr is not None and raw_units:
+        seen_single = {tuple(h.units) for h in hotspots if len(h.units) == 1}
+        for sc, l, sub, unm, top_p in raw_units:
+            if (unm,) in seen_single:
+                continue
+            vec = _unit_act_flat(l, sub, unm)
+            if vec is None or vec.size < 16:
+                continue
+            vc = vec - float(vec.mean())
+            v2 = float(np.mean(vc * vc))
+            if v2 < 1e-10:
+                continue
+            kurt = float(np.mean(vc ** 4) / (v2 * v2) - 3.0)
+            if kurt < 8.0:
+                continue
+            sharp_sc = sc * math.log1p(kurt)
+            sharp_hotspots.append(
+                Hotspot(
+                    layer=l,
+                    sublayer=sub,
+                    units=[unm],
+                    relp_score=sharp_sc,
+                    parents=list(top_p),
+                    q_parents=[],
+                    k_parents=[],
+                    bank_dof=_units_dof(ckpt.remainder, [unm]),
+                    note=f"L{l} {sub} sharp({unm}, kurt={kurt:.0f}, parents={','.join(top_p)})",
+                )
+            )
+            seen_single.add((unm,))
+        sharp_hotspots.sort(key=lambda h: -h.relp_score)
 
     hotspots.sort(key=lambda h: -h.relp_score)
+    if sharp_hotspots:
+        n_sharp = min(len(sharp_hotspots), max(1, pcfg.max_hotspots // 2))
+        n_relp = pcfg.max_hotspots - n_sharp
+        out_hs: list[Hotspot] = []
+        seen_u: set[tuple[str, ...]] = set()
+        for h in sharp_hotspots[:n_sharp] + hotspots:
+            ku = tuple(h.units)
+            if ku in seen_u:
+                continue
+            seen_u.add(ku)
+            out_hs.append(h)
+            if len(out_hs) >= pcfg.max_hotspots:
+                break
+        return out_hs, edges
     return hotspots[: pcfg.max_hotspots], edges
 
 
@@ -904,6 +1024,9 @@ def _enumerate_bounded_candidates(
     env: dict[str, Any],
     x_tr_np: np.ndarray,
     delta_tr: np.ndarray,
+    *,
+    hyb_run: interp.Run | None = None,
+    max_discrete_table: int = 64,
 ) -> list[tuple[Any, str]]:
     """Enumerate a tiny, non-combinatorial depth-1/2 `shrdlu` grammar over `hotspot`'s 1–3 RelP parents."""
     parents = [p for p in hotspot.parents if p in env]
@@ -933,23 +1056,48 @@ def _enumerate_bounded_candidates(
     ly = ckpt.orig.layers[hotspot.layer]
     is_bgdn_attn = hotspot.sublayer == "attn" and ly.mixer == "bgdn"
     is_btga_attn = hotspot.sublayer == "attn" and ly.mixer == "btga"
+    is_large_vocab = ckpt.orig.vocab is not None and ckpt.orig.vocab > max_discrete_table
+
+    # Read actual median bGDN decay `alpha` for this hotspot's head when available (mechanistic prior!)
+    bgdn_decays: list[float | int] = [0.7, 0.9, 1]
+    if is_bgdn_attn and hyb_run is not None and "alpha" in hyb_run.layers[hotspot.layer]:
+        heads_h = sorted({
+            int(u.split()[2].split(".")[0])
+            for u in hotspot.units
+            if len(u.split()) == 3 and u.split()[1] == "OV" and "." in u.split()[2]
+        })
+        if heads_h:
+            a_vals = hyb_run.layers[hotspot.layer]["alpha"][:B_tr, :, heads_h].detach().float().cpu().numpy()
+            a_med = float(np.median(a_vals))
+            if 0.15 <= a_med <= 0.999:
+                dec_m = 1 if a_med >= 0.985 else round(a_med, 3)
+                if dec_m not in bgdn_decays:
+                    bgdn_decays.insert(0, dec_m)
+
+    found_tok_preds: list[Any] = []
 
     # 1. Unary & 1D threshold/predicate forms over each RelP parent
     for p in parents[:3]:
         sv = env[p]
         if not isinstance(sv, shrdlu.StreamVal) or sv.data.ndim != 2:
             continue
-        _add(p, "define-rep" if sv.kind == "bool" else "define")
+        is_large_enum = sv.kind == "enum" and sv.domain is not None and sv.domain > max_discrete_table
+        # Never emit bare large-vocab `tok` (would require dense embed(d) bridge -> overfitting!)
+        if not is_large_enum:
+            _add(p, "define-rep" if sv.kind == "bool" else "define")
         if sv.kind == "bool":
             _add(["not", p], "define-rep")
         if is_bgdn_attn:
-            for lag in (1, 2):
-                if lag < int(x_tr_np.shape[1]):
-                    _add(["shift", lag, p], "define")
+            if not is_large_enum:
+                for lag in (1, 2):
+                    if lag < int(x_tr_np.shape[1]):
+                        _add(["shift", lag, p], "define")
             if sv.kind in ("bool", "real"):
-                _add(["prefix-sum", p], "define")
-                _add(["accum~", 0.9, p], "define-rep")
-                _add(["accum~", 0.7, p], "define-rep")
+                for dec_v in bgdn_decays[:3]:
+                    if dec_v == 1:
+                        _add(["prefix-sum", p], "define")
+                    else:
+                        _add(["accum~", dec_v, p], "define-rep")
         if sv.kind in ("enum", "pos") and Tq == x_tr_np.shape[1]:
             p_np = sv.data[:B_tr].detach().cpu().numpy()
             if sv.domain is not None and sv.domain <= 32:
@@ -966,17 +1114,83 @@ def _enumerate_bounded_candidates(
                         if 0 < cut < sv.domain:
                             _add(["<", p, cut], "define-rep")
             elif p == "tok":
-                top_pos = dec_mod._top_firing_tokens(pc1, x_tr_np.astype(np.int64), max_tokens=5)
-                top_neg = dec_mod._top_firing_tokens(-pc1, x_tr_np.astype(np.int64), max_tokens=5)
+                top_pos = dec_mod._top_firing_tokens(pc1, x_tr_np.astype(np.int64), max_tokens=6)
+                top_neg = dec_mod._top_firing_tokens(-pc1, x_tr_np.astype(np.int64), max_tokens=6)
+                # Sparse monosemantic neurons can fire on ~1–2% of tokens; check `q_hi=0.985` if `0.96` was empty!
+                if not top_pos:
+                    top_pos = dec_mod._top_firing_tokens(pc1, x_tr_np.astype(np.int64), max_tokens=6, q_hi=0.985)
+                if not top_neg:
+                    top_neg = dec_mod._top_firing_tokens(-pc1, x_tr_np.astype(np.int64), max_tokens=6, q_hi=0.985)
                 for ts in (top_pos, top_neg):
-                    if ts:
-                        _add(["=", "tok", ts[0]], "define-rep")
-                        if len(ts) >= 2:
-                            _add(["in?", "tok", ts[:5]], "define-rep")
+                    if not ts:
+                        continue
+                    p1_eq: Any = ["=", "tok", ts[0]]
+                    _add(p1_eq, "define-rep")
+                    found_tok_preds.append(p1_eq)
+                    if len(ts) >= 2:
+                        p_set: Any = ["in?", "tok", ts[:6]]
+                        _add(p_set, "define-rep")
+                        found_tok_preds.append(p_set)
+                    # LM-native bGDN decaying topic/state directly over token predicates!
+                    if is_bgdn_attn or ckpt.orig.arch in ("hybrid", "bgdn"):
+                        pred_b = ["in?", "tok", ts[:5]] if len(ts) >= 2 else p1_eq
+                        for dec_v in bgdn_decays[:3]:
+                            _add(["accum~", dec_v, ["if", pred_b, 1, 0]], "define-rep")
+                # Lag-1 / lag-2 shifted token predicates & conjunctive bigrams on causal/bGDN models!
+                if ckpt.orig.arch in ("hybrid", "bgdn") and Tq >= 3:
+                    for lag in (1, 2):
+                        x_lag = dec_mod._lag_arr(x_tr_np, lag)
+                        lag_pos = dec_mod._top_firing_tokens(pc1, x_lag, max_tokens=4)
+                        lag_neg = dec_mod._top_firing_tokens(-pc1, x_lag, max_tokens=4)
+                        if not lag_pos:
+                            lag_pos = dec_mod._top_firing_tokens(pc1, x_lag, max_tokens=4, q_hi=0.985)
+                        if not lag_neg:
+                            lag_neg = dec_mod._top_firing_tokens(-pc1, x_lag, max_tokens=4, q_hi=0.985)
+                        for lts, cts in ((lag_pos, top_pos), (lag_neg, top_neg)):
+                            if not lts:
+                                continue
+                            lp_ex: Any = ["=", ["shift", lag, "tok"], lts[0]] if len(lts) == 1 else ["in?", ["shift", lag, "tok"], lts[:4]]
+                            _add(lp_ex, "define-rep")
+                            if cts:
+                                cp_ex: Any = ["=", "tok", cts[0]] if len(cts) == 1 else ["in?", "tok", cts[:4]]
+                                _add(["and", lp_ex, cp_ex], "define")
         elif sv.kind == "real":
             _add(["abs", p], "define")
             _add(["sq", p], "define")
             _add([">", p, 0], "define-rep")
+
+    # 1b. Multi-hop compositional predicates over committed reps (including train-correlated reps!)
+    if ckpt.circuits:
+        rep_parents = [p for p in parents if p in env and p not in ("tok", "x", "pos")]
+        if not rep_parents:
+            pc1_flat = pc1.reshape(-1)
+            pc1_std = float(np.std(pc1_flat)) + 1e-12
+            corr_reps: list[tuple[float, str]] = []
+            for c_prev in ckpt.circuits:
+                rsv_p = env.get(c_prev.name)
+                if not isinstance(rsv_p, shrdlu.StreamVal) or rsv_p.data.ndim != 2 or rsv_p.kind not in ("bool", "real"):
+                    continue
+                rv = rsv_p.data[:B_tr].detach().float().cpu().numpy().reshape(-1).astype(np.float64)
+                if rv.size != pc1_flat.size:
+                    continue
+                rv_std = float(np.std(rv))
+                if rv_std < 1e-8:
+                    continue
+                cc = abs(float(np.mean((pc1_flat - pc1_flat.mean()) * (rv - rv.mean())) / (pc1_std * rv_std)))
+                if cc >= 0.25:
+                    corr_reps.append((cc, c_prev.name))
+            corr_reps.sort(key=lambda z: -z[0])
+            rep_parents = [nm_r for _, nm_r in corr_reps[:2]]
+        for rp in rep_parents[:2]:
+            rsv = env[rp]
+            rp_bool: Any = rp if rsv.kind == "bool" else [">", rp, 0.5]
+            _add(rp, "define-rep" if rsv.kind == "bool" else "define")
+            if is_bgdn_attn or ckpt.orig.arch in ("hybrid", "bgdn"):
+                for dec_v in bgdn_decays[:2]:
+                    _add(["accum~", dec_v, ["if", rp_bool, 1, 0]], "define-rep")
+            for tp in found_tok_preds[:2]:
+                _add(["and", rp_bool, tp], "define-rep")
+                _add(["and", ["not", rp_bool], tp], "define-rep")
 
     # 2. Binary depth-2 compositions over pairs of RelP parents
     if len(parents) >= 2:
@@ -1008,6 +1222,7 @@ def _enumerate_bounded_candidates(
         q_ps = [p for p in (hotspot.q_parents or parents[:1]) if p in env]
         k_ps = [p for p in (hotspot.k_parents or parents[:1]) if p in env]
         v_p = parents[0]
+        v_is_large = isinstance(env.get(v_p), shrdlu.StreamVal) and env[v_p].kind == "enum" and (env[v_p].domain or 0) > max_discrete_table
         for qp in q_ps[:2]:
             for kp in k_ps[:2]:
                 sq, sk = env[qp], env[kp]
@@ -1016,12 +1231,18 @@ def _enumerate_bounded_candidates(
                 if sq.data.ndim != 2 or sk.data.ndim != 2:
                     continue
                 if sq.kind == "bool" and sk.kind == "bool":
-                    _add(["fetch", ["select~", ["where", ["steer", qp, kp], 1]], v_p, "'none"], "define")
-                    _add(["fetch", ["select", ["where", ["steer", qp, kp], 1]], v_p, "'none"], "define")
-                elif sq.kind in ("enum", "pos") and sk.kind in ("enum", "pos"):
+                    v_tgt: Any = 1 if v_is_large else v_p
+                    _add(["fetch", ["select~", ["where", ["steer", qp, kp], 1]], v_tgt, 0 if v_is_large else "'none"], "define")
+                    _add(["fetch", ["select", ["where", ["steer", qp, kp], 1]], v_tgt, 0 if v_is_large else "'none"], "define")
+                elif sq.kind in ("enum", "pos") and sk.kind in ("enum", "pos") and not v_is_large:
                     _add(["fetch", ["select", ["where", ["=", qp, ["key", kp]], 1]], v_p, "'none"], "define")
                     _add(["fetch", ["select~", ["where", ["=", qp, ["key", kp]], 1]], v_p, "'none"], "define")
-        _add(["mean", v_p], "define")
+        if not v_is_large:
+            _add(["mean", v_p], "define")
+        elif is_large_vocab and len(found_tok_preds) >= 1:
+            # Binary split-Q/K presence fetch over discovered token predicate (1D scalar output -> 1x384 bridge!)
+            for tp in found_tok_preds[:2]:
+                _add(["fetch", ["select~", ["where", ["steer", tp, tp], 1]], 1, 0], "define-rep")
 
     return cands
 
@@ -1034,6 +1255,7 @@ def bounded_circuit_search(
     cfg: PeelConfig | None = None,
     hyb_run: interp.Run | None = None,
     base_ev: shrdlu.EvalResult | None = None,
+    prepared_rem: interp.PreparedListing | None = None,
     orig_logits_val: torch.Tensor | None = None,
     pos_mask: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
@@ -1070,15 +1292,22 @@ def bounded_circuit_search(
     # Evaluate (or reuse cached) existing committed symbolic program on `x` to obtain parent StreamVals
     if base_ev is None:
         base_prog = ckpt.build_program(simplify=False, seq_len=T)
-        base_ev = shrdlu.eval_program(base_prog, x.detach().cpu())
-    cands = _enumerate_bounded_candidates(ckpt, hotspot, base_ev.env, x[:vs].detach().cpu().numpy(), delta_tr)
+        base_ev = _eval_bindings_env(base_prog, x.detach().cpu())
+    cands = _enumerate_bounded_candidates(
+        ckpt, hotspot, base_ev.env, x[:vs].detach().cpu().numpy(), delta_tr,
+        hyb_run=hyb_run, max_discrete_table=pcfg.max_discrete_table,
+    )
     if not cands:
         return None
 
-    # Score candidates strictly on TRAIN split `[:vs]` by subspace R^2 against `Δ_B`!
+    # Score candidates strictly inside TRAIN split `[:vs]` using an internal train/dev split
+    # AND strictly banning dense `embed(d)` / high-`F` bridges so overfitting can never rank #1!
     Y_tr = delta_tr.reshape(-1, d)
     Y_va = delta_va.reshape(-1, d)
-    scored: list[tuple[float, int, Any, str, np.ndarray, np.ndarray, np.ndarray, str, int | None]] = []
+    N_tr = Y_tr.shape[0]
+    dev_cut = max(1, N_tr // 2)
+    f_cap = min(pcfg.max_bridge_features, max(2, N_tr // 16))
+    scored: list[tuple[float, int, Any, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int | None]] = []
     extra_binds = [(c.name, c.expr) for c in ckpt.circuits]
 
     for ex, def_head in cands:
@@ -1089,15 +1318,21 @@ def bounded_circuit_search(
         if sv is None:
             continue
         feats, f_kind, f_dom = _stream_to_features(sv, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
+        # Ban dense `embed(d)` bridges and overly wide bridges in Tier-2 search (Failure-Mode-1 guard!)
+        if f_kind == "embed" or feats.shape[-1] > f_cap:
+            continue
         if Tq == 1 and feats.shape[1] > 1:
             feats = feats[:, -1:]
         X_tr = feats[:vs].reshape(-1, feats.shape[-1])
         X_va = feats[vs:].reshape(-1, feats.shape[-1])
-        W_br, b_br = _fit_bridge(X_tr, Y_tr)
-        Y_tr_hat = X_tr @ W_br.astype(np.float64) + b_br.astype(np.float64)
-        r2_tr = dec_mod._r2_multi(Y_tr, Y_tr_hat)
-        if r2_tr >= pcfg.min_subspace_r2:
-            scored.append((r2_tr, -e_dof, ex, def_head, X_tr, X_va, W_br, b_br, f_kind, f_dom))
+        if float(np.var(X_tr)) < 1e-10:
+            continue
+        # Rank strictly by internal dev R^2 inside `[:vs]` (zero peeking at `[vs:]`!)
+        W_dev, b_dev = _fit_bridge(X_tr[:dev_cut], Y_tr[:dev_cut])
+        r2_dev = dec_mod._r2_multi(Y_tr[dev_cut:], X_tr[dev_cut:] @ W_dev.astype(np.float64) + b_dev.astype(np.float64))
+        if r2_dev >= pcfg.min_subspace_r2 * 0.75:
+            W_br, b_br = _fit_bridge(X_tr, Y_tr)
+            scored.append((r2_dev, -e_dof, ex, def_head, X_tr, X_va, W_br, b_br, f_kind, f_dom))
 
     if not scored:
         return None
@@ -1124,54 +1359,20 @@ def bounded_circuit_search(
         Wp, bp = _fit_bridge(X_tr[perm_tr], Y_tr)
         Yp_va = (X_va[perm_va] @ Wp.astype(np.float64) + bp.astype(np.float64)).reshape(B - vs, Tq, d)
 
-        # Build candidate checkpoint with `hotspot.units` zeroed and new circuit bridged in!
-        rem_cand = _zero_units_in_listing(ckpt.remainder, hotspot.units)
-        nm = dec_mod._slug_name("peel", [], decode_token, used_names)
-        br = SiteBridge(layer=hotspot.layer, sublayer=hotspot.sublayer, feat_kind=f_kind, domain=f_dom, W=W_br, b=b_br)
-        cand_circ = PeeledCircuit(
-            name=nm, kind="search-circuit", expr=ex, def_head=def_head,
-            units=list(hotspot.units), bridges=[br],
-            bank_dof=hotspot.bank_dof, expr_dof=e_dof,
-            round_added=ckpt.round_idx + 1, source="search",
-            subspace_r2=round(r2_va, 4),
-            gloss=f"circuit-search({hotspot.note}, R2={r2_va:.2f})",
-        )
-
-        # Evaluate candidate hybrid checkpoint vs. control hybrid checkpoint on `[vs:]`
-        ckpt_tmp = DecompileCheckpoint(
-            orig=ckpt.orig, remainder=rem_cand,
-            circuits=[*ckpt.circuits, cand_circ],
-            combine_rules=ckpt.combine_rules, final_expr=ckpt.final_expr,
-            glosses=ckpt.glosses, round_idx=ckpt.round_idx + 1,
-        )
-        lg_cand = ckpt_tmp.run_hybrid(x_val, device=dev, dtype=dt, logits_only=True).logits
-
-        # Control checkpoint: inject permuted bridge output `Yp_va` instead of symbolic `Y_va_hat`
-        ctrl_br = SiteBridge(layer=hotspot.layer, sublayer=hotspot.sublayer, feat_kind="scalar", domain=None, W=np.zeros((1, d), dtype=np.float32), b=np.zeros(d, dtype=np.float32))
-        ckpt_ctrl = DecompileCheckpoint(
-            orig=ckpt.orig, remainder=rem_cand,
-            circuits=list(ckpt.circuits),
-            combine_rules=ckpt.combine_rules, final_expr=ckpt.final_expr,
-            glosses=ckpt.glosses, round_idx=ckpt.round_idx + 1,
-        )
-        # Inject `Yp_va` directly on top of `ckpt_ctrl`'s existing bridges
-        inject_ctrl: dict[tuple[int, str], torch.Tensor] = {}
-        if ckpt.circuits:
-            ev_v = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=T), x_val.detach().cpu())
-            for ec in ckpt.circuits:
-                sv_e = ev_v.env.get(ec.name)
-                if sv_e is None:
-                    continue
-                fe_e, _, _ = _stream_to_features(sv_e, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
-                for b_e in ec.bridges:
-                    if fe_e.shape[-1] == b_e.W.shape[0]:
-                        dt_e = torch.as_tensor(fe_e @ b_e.W.astype(np.float64) + b_e.b.astype(np.float64), device=dev, dtype=dt)
-                        k_e = (b_e.layer, b_e.sublayer)
-                        inject_ctrl[k_e] = dt_e if k_e not in inject_ctrl else (inject_ctrl[k_e] + dt_e)
+        # Zero `hotspot.units` via fast GPU-resident `ablate` (zero deepcopy / zero weight re-upload!)
+        ab_zero = _zero_ablate_map(ckpt.remainder, hotspot.units, T, dev, dt)
         k_h = (hotspot.layer, hotspot.sublayer)
+        yh_t = torch.as_tensor(Y_va_hat.reshape(B - vs, Tq, d), device=dev, dtype=dt)
         yp_t = torch.as_tensor(Yp_va, device=dev, dtype=dt)
-        inject_ctrl[k_h] = yp_t if k_h not in inject_ctrl else (inject_ctrl[k_h] + yp_t)
-        lg_ctrl = interp.interpret(rem_cand, x_val, dtype=dt, device=dev, logits_only=True, inject_resid=inject_ctrl).logits
+
+        lg_cand = ckpt.run_hybrid(
+            x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
+            ablate=ab_zero, extra_inject={k_h: yh_t}, max_one_hot=pcfg.max_discrete_table,
+        ).logits
+        lg_ctrl = ckpt.run_hybrid(
+            x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
+            ablate=ab_zero, extra_inject={k_h: yp_t}, max_one_hot=pcfg.max_discrete_table,
+        ).logits
 
         local_kl, _, local_ag = _kl_tail_agree(hyb_logits_val, lg_cand, pm_val)
         ctrl_kl, _, ctrl_ag = _kl_tail_agree(hyb_logits_val, lg_ctrl, pm_val)
@@ -1184,9 +1385,17 @@ def bounded_circuit_search(
             and (cum_kl - cur_cum_kl) <= pcfg.max_step_kl_inc
         )
         if beats_ctrl and cum_ok:
-            cand_circ.local_kl = round(local_kl, 5)
-            cand_circ.ctrl_kl = round(ctrl_kl, 5)
-            return cand_circ
+            nm = dec_mod._slug_name("peel", [], decode_token, used_names)
+            br = SiteBridge(layer=hotspot.layer, sublayer=hotspot.sublayer, feat_kind=f_kind, domain=f_dom, W=W_br, b=b_br)
+            return PeeledCircuit(
+                name=nm, kind="search-circuit", expr=ex, def_head=def_head,
+                units=list(hotspot.units), bridges=[br],
+                bank_dof=hotspot.bank_dof, expr_dof=e_dof,
+                round_added=ckpt.round_idx + 1, source="search",
+                local_kl=round(local_kl, 5), ctrl_kl=round(ctrl_kl, 5),
+                subspace_r2=round(r2_va, 4),
+                gloss=f"circuit-search({hotspot.note}, R2={r2_va:.2f})",
+            )
 
     return None
 
@@ -1201,22 +1410,45 @@ def _commit_circuit_if_cum_ok(
     pcfg: PeelConfig,
     *,
     pos_mask_val: torch.Tensor | None = None,
+    prepared_rem: interp.PreparedListing | None = None,
+    cand_feats_val: np.ndarray | None = None,
     device: torch.device,
     dtype: torch.dtype,
     cur_cum_kl: float,
 ) -> tuple[bool, float, float]:
-    """Commit `cand` into `ckpt` iff cumulative fidelity against `orig` stays within budget."""
-    rem_next = _zero_units_in_listing(ckpt.remainder, cand.units)
-    tmp = DecompileCheckpoint(
-        orig=ckpt.orig, remainder=rem_next,
-        circuits=[*ckpt.circuits, cand],
-        combine_rules=ckpt.combine_rules, final_expr=ckpt.final_expr,
-        glosses=ckpt.glosses, round_idx=ckpt.round_idx,
-    )
-    lg = tmp.run_hybrid(x_val, device=device, dtype=dtype, logits_only=True).logits
+    """Commit `cand` into `ckpt` iff cumulative fidelity against `orig` stays within budget (0 deepcopy!)."""
+    T_v = int(x_val.shape[1])
+    ab_zero = _zero_ablate_map(ckpt.remainder, cand.units, T_v, device, dtype)
+    extra_inj: dict[tuple[int, str], torch.Tensor] = {}
+    if cand_feats_val is None and cand.bridges:
+        extra_b = [(c.name, c.expr) for c in ckpt.circuits]
+        sv_v = dec_mod._eval_expr_on_env(ckpt.orig, cand.expr, x_val.detach().cpu(), extra_b)
+        if sv_v is not None:
+            cand_feats_val, _, _ = _stream_to_features(sv_v, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
+    if cand_feats_val is not None:
+        for br in cand.bridges:
+            if cand_feats_val.shape[-1] != br.W.shape[0]:
+                continue
+            Tq_b = 1 if (ckpt.orig.readout == "last" and br.layer == ckpt.orig.n_layers - 1) else T_v
+            fv = cand_feats_val[:, -1:] if (Tq_b == 1 and cand_feats_val.shape[1] > 1) else cand_feats_val
+            dt_b = torch.as_tensor(fv @ br.W.astype(np.float64) + br.b.astype(np.float64), device=device, dtype=dtype)
+            kb = (br.layer, br.sublayer)
+            extra_inj[kb] = dt_b if kb not in extra_inj else (extra_inj[kb] + dt_b)
+
+    lg = ckpt.run_hybrid(
+        x_val, device=device, dtype=dtype, logits_only=True,
+        prepared_rem=prepared_rem, ablate=ab_zero, extra_inject=extra_inj or None,
+        max_one_hot=pcfg.max_discrete_table,
+    ).logits
     cum_kl, _, cum_ag = _kl_tail_agree(orig_logits_val, lg, pos_mask_val)
     if cum_kl <= pcfg.max_cum_kl and cum_ag >= pcfg.min_cum_agree and (cum_kl - cur_cum_kl) <= pcfg.max_step_kl_inc:
-        ckpt.remainder = rem_next
+        touched = _zero_units_inplace(ckpt.remainder, cand.units)
+        if prepared_rem is not None:
+            for tl in touched:
+                prepared_rem.layers[tl] = interp.prepare_layer(
+                    ckpt.remainder.layers[tl], ckpt.remainder.d, ckpt.remainder.conv_size,
+                    device, dtype, logits_only=False,
+                )
         ckpt.circuits.append(cand)
         if cand.gloss:
             ckpt.glosses[cand.name] = cand.gloss
@@ -1245,22 +1477,22 @@ def peel_step(
     x_val = x_dev[vs:]
     pm_val = None if pos_mask is None else pos_mask[vs:].to(dev)
     orig_logits_val = interp.interpret(ckpt.orig, x_val, dtype=dt, device=dev, logits_only=True).logits
+    prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
 
-    cur_fid = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt)
+    cur_fid = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt, prepared_rem=prep_rem)
     cur_kl = float(cur_fid["cum_kl"])
     committed: list[str] = []
 
-    # --- Tier 1 Seed: on Round 0 (empty checkpoint), lift initial mechanistic circuits via `decompile()` ---
-    if ckpt.round_idx == 0 and not ckpt.circuits:
+    # --- Tier 1: Mechanistic lifting on `ckpt.remainder` (runs in Session 1 AND Session 2+!) ---
+    if pcfg.use_mechanistic and ckpt.remainder_units > 0:
         dcfg = decompile_cfg or dec_mod.DecompileConfig(device=dev, dtype=dt)
-        dres = dec_mod.decompile(ckpt.orig, x, pos_mask=pos_mask, decode_token=decode_token, config=dcfg, device=dev, dtype=dt)
-        ckpt.rep_graph = dres.rep_graph
+        target_lst = ckpt.orig if (ckpt.round_idx == 0 and not ckpt.circuits) else ckpt.remainder
+        dres = dec_mod.decompile(target_lst, x, pos_mask=pos_mask, decode_token=decode_token, config=dcfg, device=dev, dtype=dt)
+        if not ckpt.rep_graph:
+            ckpt.rep_graph = dres.rep_graph
 
-        # If Ledger fully solved the model with 0 holes and high accuracy, commit directly!
-        if dres.hole_fraction == 0.0 and dres.eval_agree is not None and dres.eval_agree >= pcfg.min_cum_agree:
-            orig_run = interp.interpret(ckpt.orig, x_dev, dtype=dt, device=dev, logits_only=False)
-            ev_full = shrdlu.eval_program(dres.program, x.detach().cpu())
-            # Bind all top-level define/define-rep statements from `dres.program`
+        # If Round 0 Ledger fully solved the model with 0 holes and high accuracy, commit directly!
+        if ckpt.round_idx == 0 and not ckpt.circuits and dres.hole_fraction == 0.0 and dres.eval_agree is not None and dres.eval_agree >= pcfg.min_cum_agree:
             for form in dres.program.body[:-1]:
                 if isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
                     nm = str(form[1])
@@ -1280,7 +1512,6 @@ def peel_step(
             ckpt.remainder = _zero_units_in_listing(ckpt.remainder, unit_graph.active_units(ckpt.orig))
             ckpt.round_idx = 1
             rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt)
-            # For fully peeled standalone programs, evaluate exact symbolic accuracy directly!
             rec["cum_agree"] = round(float(dres.eval_agree), 4)
             rec["cum_kl"] = 0.0
             rec["committed"] = committed
@@ -1289,15 +1520,16 @@ def peel_step(
             ckpt.history.append(rec)
             return rec
 
-        # Partial mechanistic lift (e.g. LM or superposed model): bridge each lifted circuit with OV/MLP units!
-        orig_run = interp.interpret(ckpt.orig, x_dev, dtype=dt, device=dev, logits_only=False)
-        ev_seed = shrdlu.eval_program(dres.program, x.detach().cpu())
+        # Partial mechanistic lift on `ckpt.remainder` (Session 1 AND Session 2+!):
+        # Bridges named streams (`define`/`define-rep`) AND `mlp-rule`/`coop-rule` conditions!
+        hyb_t1 = ckpt.run_hybrid(x_dev, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem)
+        ev_seed = _eval_bindings_env(dres.program, x.detach().cpu())
         def_expr_by_name = {
             str(f[1]): (str(f[0]), f[2])
             for f in dres.program.body[:-1]
             if isinstance(f, list) and len(f) == 3 and f[0] in ("define", "define-rep")
         }
-        # Capture Stage-1 symbolic combine rules from either `(define draft (combine ...))` or final `(combine ...)`
+
         def _extract_combine_rules(form_c: Any) -> list[Any]:
             out_cr: list[Any] = []
             if isinstance(form_c, list) and form_c and form_c[0] == "combine":
@@ -1311,30 +1543,61 @@ def peel_step(
             seed_combine_cands.extend(_extract_combine_rules(def_expr_by_name["draft"][1]))
         else:
             seed_combine_cands.extend(_extract_combine_rules(dres.program.body[-1]))
+        existing_rule_keys = {shrdlu.format_expr(r, width=10_000) for r in ckpt.combine_rules}
         for r in seed_combine_cands:
             refs_r: set[str] = set()
             shrdlu_opt._collect_free_refs(r, refs_r)
-            if "draft" not in refs_r:
+            rk = shrdlu.format_expr(r, width=10_000)
+            if "draft" not in refs_r and rk not in existing_rule_keys:
                 ckpt.combine_rules.append(r)
+                existing_rule_keys.add(rk)
+
+        used_nms = {c.name for c in ckpt.circuits} | {"tok", "x", "pos", "n", "lg", "draft", "uniform"}
+        f_cap_t1 = min(pcfg.max_bridge_features, max(2, (vs * T) // 16))
+        extra_ckpt_binds = [(c.name, c.expr) for c in ckpt.circuits]
 
         for pv in dres.provenance:
             if len(committed) >= pcfg.max_commits_per_step:
                 break
             if pv.get("is_hole") or pv.get("kind") == "dead":
                 continue
-            nm = str(pv["name"])
-            if nm not in def_expr_by_name or nm not in ev_seed.env:
-                continue
             ov_mlp_u = [str(u).rstrip("+-") for u in pv.get("units", []) if _unit_site(str(u)) is not None]
+            ov_mlp_u = [u for u in ov_mlp_u if u not in ckpt.peeled_units]
             if not ov_mlp_u:
                 continue
-            # Skip if any unit is already peeled
-            if any(u in ckpt.peeled_units for u in ov_mlp_u):
+
+            nm_orig = str(pv["name"])
+            kind_pv = str(pv.get("kind", "circuit"))
+            def_h = "define-rep"
+            ex_c: Any = None
+            sv: shrdlu.StreamVal | None = None
+
+            if nm_orig in def_expr_by_name and nm_orig in ev_seed.env:
+                def_h, ex_c = def_expr_by_name[nm_orig]
+                # Ensure all free refs of `ex_c` exist in `ckpt` (skip if it depends on uncommitted local bindings)
+                refs_ex: set[str] = set()
+                shrdlu_opt._collect_free_refs(ex_c, refs_ex)
+                if not (refs_ex <= (used_nms | {"tok", "x", "pos", "n", "uniform"})):
+                    continue
+                sv_raw = ev_seed.env[nm_orig]
+                if isinstance(sv_raw, shrdlu.StreamVal):
+                    sv = sv_raw
+            elif kind_pv in ("mlp-rule", "coop-rule"):
+                # Lift `mlp-rule` / `coop-rule` trigger conditions as reusable `(define-rep ...)` circuits!
+                meta_pv = pv.get("metrics", {}) or {}
+                trig_ids = meta_pv.get("trig") or ([meta_pv["trigger_tok"]] if "trigger_tok" in meta_pv else None)
+                if trig_ids:
+                    ex_c = dec_mod._in_set_expr("tok", [int(t) for t in trig_ids])
+                    sv = dec_mod._eval_expr_on_env(ckpt.orig, ex_c, x.detach().cpu(), extra_ckpt_binds)
+
+            if ex_c is None or sv is None:
                 continue
-            sv = ev_seed.env[nm]
-            if not isinstance(sv, shrdlu.StreamVal):
-                continue
+
             feats, f_kind, f_dom = _stream_to_features(sv, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
+            # Ban dense `embed(d)` / high-`F` bridges here too!
+            if f_kind == "embed" or feats.shape[-1] > f_cap_t1:
+                continue
+
             by_site: dict[tuple[int, str], list[str]] = {}
             for u in ov_mlp_u:
                 st = _unit_site(u)
@@ -1342,33 +1605,49 @@ def peel_step(
                     by_site.setdefault(st, []).append(u)
             bridges: list[SiteBridge] = []
             for (sl, ssub), s_units in sorted(by_site.items()):
-                delta_s = _bank_delta_from_run(ckpt.orig, orig_run, s_units, sl, ssub)
+                delta_s = _bank_delta_from_run(ckpt.remainder, hyb_t1, s_units, sl, ssub)
                 Tq_s = delta_s.shape[1]
                 f_s = feats[:, -1:] if (Tq_s == 1 and feats.shape[1] > 1) else feats
                 W_b, b_b = _fit_bridge(f_s[:vs].reshape(-1, f_s.shape[-1]), delta_s[:vs].reshape(-1, ckpt.orig.d))
                 bridges.append(SiteBridge(layer=sl, sublayer=ssub, feat_kind=f_kind, domain=f_dom, W=W_b, b=b_b))
-            def_h, ex_c = def_expr_by_name[nm]
+
+            nm = nm_orig
+            if nm in used_nms:
+                idx_n = 2
+                while f"{nm_orig}-r{idx_n}" in used_nms:
+                    idx_n += 1
+                nm = f"{nm_orig}-r{idx_n}"
+            used_nms.add(nm)
+
             cand = PeeledCircuit(
-                name=nm, kind=str(pv.get("kind", "circuit")), expr=ex_c, def_head=def_h,
+                name=nm, kind=kind_pv, expr=ex_c, def_head=def_h,
                 units=ov_mlp_u, bridges=bridges,
-                bank_dof=int(pv.get("bank_dof", _units_dof(ckpt.orig, ov_mlp_u))),
+                bank_dof=int(pv.get("bank_dof", _units_dof(ckpt.remainder, ov_mlp_u))),
                 expr_dof=int(pv.get("expr_dof", shrdlu.expr_dof(ex_c))),
-                round_added=1, source="mechanistic",
+                round_added=ckpt.round_idx + 1, source="mechanistic",
                 local_kl=float(pv.get("causal_kl") or pv.get("ablate_kl") or 0.0),
                 ctrl_kl=float(pv.get("control_kl") or 0.0),
                 gloss=str(pv.get("gloss") or pv.get("notes", "")),
             )
             ok, cur_kl, _ = _commit_circuit_if_cum_ok(
                 ckpt, cand, x_val, orig_logits_val, pcfg,
-                pos_mask_val=pm_val, device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                pos_mask_val=pm_val, prepared_rem=prep_rem, cand_feats_val=feats[vs:],
+                device=dev, dtype=dt, cur_cum_kl=cur_kl,
             )
             if ok:
                 committed.append(nm)
+                extra_ckpt_binds.append((nm, ex_c))
+                # Rewrite matching literal condition in `combine_rules` to reference `nm` directly!
+                ex_key = shrdlu.format_expr(ex_c, width=10_000)
+                for cr in ckpt.combine_rules:
+                    if isinstance(cr, list) and len(cr) >= 3 and cr[0] in ("boost", "suppress"):
+                        if shrdlu.format_expr(cr[1], width=10_000) == ex_key:
+                            cr[1] = nm
 
     # --- Tier 2: Residual RelP Hotspot Discovery + Bounded Circuit-Aware Search ---
     if pcfg.use_search and ckpt.remainder_units > 0 and len(committed) < pcfg.max_commits_per_step:
-        hyb_cached = ckpt.run_hybrid(x_dev, device=dev, dtype=dt, logits_only=False)
-        ev_cached = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu())
+        hyb_cached = ckpt.run_hybrid(x_dev, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem)
+        ev_cached = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu())
         hotspots, _ = find_hotspots(
             ckpt, x_dev[:vs], cfg=pcfg, hyb_run_tr=hyb_cached,
             pos_mask=(None if pos_mask is None else pos_mask[:vs]), device=dev, dtype=dt,
@@ -1379,22 +1658,22 @@ def peel_step(
             if any(u in ckpt.peeled_units for u in hs.units):
                 continue
             cand = bounded_circuit_search(
-                ckpt, hs, x, cfg=pcfg, hyb_run=hyb_cached, base_ev=ev_cached,
+                ckpt, hs, x, cfg=pcfg, hyb_run=hyb_cached, base_ev=ev_cached, prepared_rem=prep_rem,
                 orig_logits_val=orig_logits_val, pos_mask=pos_mask,
                 decode_token=decode_token, device=dev, dtype=dt,
             )
             if cand is not None:
                 ok, cur_kl, _ = _commit_circuit_if_cum_ok(
                     ckpt, cand, x_val, orig_logits_val, pcfg,
-                    pos_mask_val=pm_val, device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                    pos_mask_val=pm_val, prepared_rem=prep_rem, device=dev, dtype=dt, cur_cum_kl=cur_kl,
                 )
                 if ok:
                     committed.append(cand.name)
-                    hyb_cached = ckpt.run_hybrid(x_dev, device=dev, dtype=dt, logits_only=False)
-                    ev_cached = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu())
+                    hyb_cached = ckpt.run_hybrid(x_dev, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem)
+                    ev_cached = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu())
 
     ckpt.round_idx += 1
-    rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt)
+    rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt, prepared_rem=prep_rem)
     rec["committed"] = committed
     rec["elapsed_s"] = round(time.perf_counter() - t0, 3)
     ckpt.history.append(rec)
@@ -1428,10 +1707,11 @@ def peel_from_prompt(
     x_dev_c = x_corpus.to(dev)
     x_val = x_dev_c[vs:]
     T_c = int(x_corpus.shape[1])
+    prep_rem = interp.prepare_listing(ckpt.remainder, device=dev, dtype=dt)
     orig_logits_val = interp.interpret(ckpt.orig, x_val, dtype=dt, device=dev, logits_only=True).logits
-    cur_kl = float(ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt)["cum_kl"])
-    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False)
-    ev_c = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu())
+    cur_kl = float(ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt, prepared_rem=prep_rem)["cum_kl"])
+    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem)
+    ev_c = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu())
 
     promoted: list[str] = []
     for pv in pres.provenance:
@@ -1456,7 +1736,7 @@ def peel_from_prompt(
                 note=f"prompt-zooid L{sl} {ssub}",
             )
             cand = bounded_circuit_search(
-                ckpt, hs, x_corpus, cfg=pcfg, hyb_run=hyb_c, base_ev=ev_c,
+                ckpt, hs, x_corpus, cfg=pcfg, hyb_run=hyb_c, base_ev=ev_c, prepared_rem=prep_rem,
                 orig_logits_val=orig_logits_val,
                 decode_token=decode_token, device=dev, dtype=dt,
             )
@@ -1464,15 +1744,15 @@ def peel_from_prompt(
                 cand.source = "prompt"
                 ok, cur_kl, _ = _commit_circuit_if_cum_ok(
                     ckpt, cand, x_val, orig_logits_val, pcfg,
-                    device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                    prepared_rem=prep_rem, device=dev, dtype=dt, cur_cum_kl=cur_kl,
                 )
                 if ok:
                     promoted.append(cand.name)
-                    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False)
-                    ev_c = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu())
+                    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem)
+                    ev_c = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu())
 
     ckpt.round_idx += 1
-    rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt)
+    rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt, prepared_rem=prep_rem)
     rec["promoted_from_prompt"] = promoted
     rec["prompt_zooids"] = pres.stats.get("zooids_traced", 0)
     rec["elapsed_s"] = round(time.perf_counter() - t0, 3)

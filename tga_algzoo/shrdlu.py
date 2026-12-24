@@ -1544,8 +1544,9 @@ def eval_program(
                         tgt = _to_stream(eval_expr(rule[2], loc), B, T, dev, dtype)
                         w = float(_to_stream(eval_expr(rule[3], loc), B, T, dev, dtype).data[0, 0].item())
                     if tgt.data.ndim == 2:
-                        oh = F.one_hot(tgt.data.long().clamp(0, core.out - 1), core.out).to(dtype)
-                        logits = logits + sign * w * cond.unsqueeze(-1) * oh
+                        # Scatter-add in-place (O(B*T) memory instead of O(B*T*V) one_hot allocation!)
+                        tgt_idx = tgt.data.long().clamp(0, core.out - 1).unsqueeze(-1)
+                        logits.scatter_add_(2, tgt_idx, (sign * w * cond).to(dtype).unsqueeze(-1))
                     else:
                         logits = logits + sign * w * cond.unsqueeze(-1) * tgt.data
                 elif rk == "copy":
@@ -1562,10 +1563,10 @@ def eval_program(
                     elif src.data.ndim == 2:
                         tok_l = src.data.long()
                         in_rng = (tok_l >= 0) & (tok_l < core.out)
-                        oh = F.one_hot(tok_l.clamp(0, core.out - 1), core.out).to(dtype) * in_rng.unsqueeze(-1).to(dtype)
+                        w_mask = in_rng.to(dtype) * w
                         if src.is_none is not None:
-                            oh = torch.where(src.is_none.unsqueeze(-1), torch.zeros_like(oh), oh)
-                        logits = logits + w * oh
+                            w_mask = torch.where(src.is_none, torch.zeros_like(w_mask), w_mask)
+                        logits.scatter_add_(2, tok_l.clamp(0, core.out - 1).unsqueeze(-1), w_mask.unsqueeze(-1))
                     else:
                         logits = logits + w * src.data
             return StreamVal(logits, kind="logits", domain=core.out)
