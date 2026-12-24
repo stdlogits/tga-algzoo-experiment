@@ -220,3 +220,24 @@ def test_audit_regressions_etaoin_relp_and_lm_decompile():
     with pytest.raises(ValueError, match="readout='all'"):
         decompile_lm(lst_last, torch.randint(0, 4, (4, 6)))
 
+
+def test_parseval_sharpness_scale_invariance_and_noise_rejection():
+    """`_select_sharp_targets` detects 1-token aligned writes at V=50k, d=384 AND rejects Gaussian noise."""
+    from tga_algzoo.lm_decompile import _select_sharp_targets
+
+    rng = np.random.default_rng(42)
+    V, d = 50_000, 384
+    # Synthetic isotropic W_U [V, d]
+    W_U = rng.standard_normal((V, d)).astype(np.float32) / np.sqrt(d)
+    # 1. Pure direction aligned with token 1234 MUST be detected as sharp boost!
+    u_pure = W_U @ W_U[1234]
+    pol, tgts, ef, _ = _select_sharp_targets(u_pure, d_model=d, max_targets=4, min_energy_frac=0.15)
+    assert pol == "boost" and 1234 in tgts and ef >= 0.50
+
+    # 2. Random Gaussian direction in R^d MUST be rejected!
+    w_rand = rng.standard_normal(d).astype(np.float32)
+    u_rand = W_U @ w_rand
+    pol_r, _, _, _ = _select_sharp_targets(u_rand, d_model=d, max_targets=4, min_energy_frac=0.15)
+    assert pol_r == "none"
+
+

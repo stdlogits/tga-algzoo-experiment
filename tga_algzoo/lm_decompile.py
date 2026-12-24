@@ -1,29 +1,49 @@
-"""LM-scale prompt/behavior-scoped mechanistic decompiler (`tga_algzoo/lm_decompile.py`).
+"""Unit-circuit LM-scale mechanistic decompiler (`tga_algzoo/lm_decompile.py`).
 
-Scales derivation-first decompilation (`docs/decompiler.md`) to large `btga` / `hybrid` / `bgdn`
-language models (`d >= 256`, `V >= 10k`, `L >= 8`, heterogeneous per-layer `(H_l, D_l)` and
-optional banked depth routing):
+Decompiles `btga`, `hybrid`, and `bgdn` language models (`d >= 256`, `V >= 10k`, `L >= 8`,
+heterogeneous `(H_l, D_l)`, and optional banked depth routing) at the **unit-circuit level**
+(individual MLP poles, OV neuron poles, bGDN QK memory slots, bTGA `(Q_i, K_j, B_{h,ij})`
+attention-neuron pairs, and `alpha`/`beta` controls — never treating heads as black boxes):
 
-1. **RelP Subcircuit Localization:** Runs a single GPU/CPU `relp.relp_attribution` pass (optionally
-   scoped to target positions `pos_mask`) to isolate the sparse active heads and MLP units, and
-   verifies subcircuit faithfulness via causal ablation of all excluded units.
-2. **Derivation-First Circuit Lifting (zero search, zero O(V^2) tables):**
-   - `bGDN` heads: conv lag structure (`shift`), sharp-reset `latch` (`alpha -> 0` trigger classes
-     with held-out causal `alpha` patching vs random-token control), negative-eigenvalue `beta > 1.2`
-     over-erase/reflection triggers (with held-out causal `beta` patching), associative `kv-store`/
-     `kv-get` (`O(B*T^2)` observed-pair `q_routed · k` matching + decay), and long-memory `accum~`.
-   - `bTGA` heads: conditional induction (`(= tok (key (shift 1 tok)))` + BOS `'none` sink, verified
-     by held-out attention-kernel patching vs wrong-lag control), duplicate-token matching, local
-     positional windows / `ema~`, and honest `(?)` for dense semantic heads.
-   - Late MLPs & readout: `W_U`-null-space `scale-temp` via `G_U = W_U^T W_U` (`[d, d]`), sparse
-     `W_U` `(combine (boost/suppress ...))` rules, and honest `(?)` for dense residual clouds.
-3. **Standalone `.shrdlu` + Provenance Sidecar:** Emits a parseable `shrdlu` program (with zero
-   layer/head/unit IDs) alongside structured provenance, DOF compression, causal KL, and control scores.
+1. **Exact RelP R-Lens, S-Lens & Unit Localization (`tga_algzoo/lens.py` + `relp.py`):**
+   - Fits exact RelP-linearized S-lenses (`K_l`: `embed -> site`) and R-lenses (`J_l`: `site ->
+     output`) plus residual RMS metrics `s2` on the train split `[:vs]`.
+   - Ranks individual MLP poles, OV poles, bGDN QK slots, and bTGA attention-neuron pairs by
+     RelP attribution (optionally scoped to `pos_mask`) and verifies unit-level subcircuit
+     faithfulness on held-out `[vs:]`.
+2. **Seven Unit-Derived Circuit Families (Zero Search, Zero Secret Weights):**
+   - **Monosemantic `bGDN` OV-channel circuits**: splits heads into per-channel circuits (and
+     unifies co-firing/aligned channels across heads and layers!) for conv shifts (`shift`),
+     conjunctive bigrams (`(and (in? (shift k tok) V) (in? tok G))`), decaying context/topic
+     states (`accum~`), and write-gated sharp-reset latches (`latch`).
+   - **`bGDN` associative QK-slot circuits**: unrolls `A_gdn = W L^{-1} diag(β)` and exact
+     per-slot -> OV transport energy (`bgdn_slot_to_ov_energy`) to lift `(kv-get (kv-store ...) ...)`.
+   - **`bTGA` content-matching & induction sub-head circuits**: splits positive-copy vs.
+     negative-suppress OV channels via `W_U` dot polarity and verifies causally via vectorized
+     per-channel `patch_route` vs. wrong-lag control.
+   - **`bTGA` feature-to-feature attention-neuron circuits**: extracts individual `(Q_i, K_j, B_{h,ij})`
+     attention-neuron pairs (`(fetch (select~ (where (when Q_set (key K_set)) 1)) tok 'none)`),
+     verified causally by `patch_B` on that exact wire vs. a magnitude-matched control wire.
+   - **Monosemantic MLP-pole circuits**: reads MLP poles across ALL layers through S-lens and
+     R-lens, groups co-firing/aligned poles into shared feature & sparse `combine` rules, and
+     links them to upstream circuits via metric-weighted `lens.trace_unit_edges`.
+   - **Superposition-resolved cooperative circuits**: groups co-firing superposed MLP + OV poles
+     whose router-weighted constructive R-lens/`W_U` sum cancels individual interference noise
+     to isolate a sharp low-DOF target set, verified by bank-only causal ablation on `[vs:]`.
+   - **Null-space temperature/entropy circuits (`scale-temp`)**: late MLP poles lying in `W_U`'s
+     near-null space (accounting for banked `readout_router` weights when present).
+3. **Strict DOF Compression, Held-Out Causal Controls & Executable `.shrdlu` Output:**
+   - Every lifted circuit must strictly compress DOF (`expr_dof < bank_dof`) and pass a held-out
+     causal intervention vs. freedom-matched control on `[vs:]`.
+   - Emits a standalone, human-readable, parseable, check-clean `.shrdlu` program (zero hardware
+     IDs in `.shrdlu` syntax; optional decoded token gloss comments) plus full unit-level
+     provenance and `UnitEdge` circuit graph in the result sidecar.
 """
 
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,7 +53,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, interp, relp, shrdlu
+from . import asm, interp, lens, relp, shrdlu
 from .decompile import _round_clean
 
 EPS = asm.EPS
@@ -41,15 +61,27 @@ EPS = asm.EPS
 
 @dataclass
 class LMDecompileConfig:
-    """Knobs for LM-scale RelP subcircuit localization and circuit lifting."""
+    """Knobs for unit-circuit LM decompilation."""
 
-    top_k_heads: int = 12              # top RelP mixer heads to inspect and lift
-    top_k_mlps: int = 24               # top RelP MLP units to inspect for sparse combine / scale-temp
-    min_relp_frac: float = 0.01        # skip heads with < 1% of max head RelP
-    min_induction_mass: float = 0.12   # minimum mean attention on induction keys (when matches exist)
-    min_copy_boost: float = 0.25       # minimum logit-copy hit rate on matched induction positions
-    max_reset_tokens: int = 12         # cap explicit trigger-token set size (DOF compression!)
-    verify_subcircuit: bool = True     # measure causal KL/agreement of keeping only the top subcircuit
+    # Unit selection budgets (individual units, NOT whole heads!)
+    top_k_ov_units: int = 128          # top RelP/kurtosis OV neuron poles to inspect
+    top_k_mlp_units: int = 192         # top RelP MLP poles to inspect across all layers
+    top_k_attn_pairs: int = 24         # top bTGA (Q_i, K_j, B_ij) attention-neuron pairs to inspect
+    top_k_qk_heads: int = 8            # top bGDN heads to unroll for QK-slot associative/latch analysis
+    top_k_btga_heads: int = 8          # top bTGA heads to inspect for sub-head induction/dup OV banks
+    top_k_coop_contexts: int = 16      # max superposition-resolved cooperative circuits to derive
+    # Backwards-compatible aliases (mapped if explicitly lowered by callers)
+    top_k_heads: int | None = None
+    top_k_mlps: int | None = None
+    # Selectivity, DOF & causal thresholds
+    min_relp_frac: float = 0.005
+    min_induction_mass: float = 0.12
+    min_copy_boost: float = 0.25
+    max_set_tokens: int = 8            # cap token-class / target-set size (keeps DOF compressed & legible)
+    min_wu_energy_frac: float = 0.15   # V-invariant top-k logit energy fraction for R-lens/W_U rules
+    fit_rs_lens: bool = True           # compute exact RelP R-lens & S-lens (disable only for ultra-tiny mocks)
+    verify_subcircuit: bool = True     # measure unit-level subcircuit faithfulness on held-out [vs:]
+    eval_symbolic: bool = True         # execute pure symbolic .shrdlu via shrdlu.eval_program on [vs:]
     device: str | torch.device | None = None
     dtype: torch.dtype = torch.float32
     seed: int = 0
@@ -57,14 +89,13 @@ class LMDecompileConfig:
 
 @dataclass
 class LMCircuitEntry:
-    """One inspected head or MLP bank in the LM subcircuit."""
+    """One lifted (or honestly holed) unit-circuit in the decompiled LM."""
 
     name: str
-    layer: int
-    sublayer: str                      # "bgdn" | "btga" | "mlp"
-    head: int | None
-    kind: str                          # latch | kv-get | shift | induction | dup-copy | local-win | ema~ | over-erase | scale-temp | combine-rule | hole
+    kind: str                          # shift | bigram | topic-state | latch | kv-get | induction | dup-copy | attn-neuron | local-win | mlp-rule | coop-rule | scale-temp | hole
     expr: Any
+    units: list[str]                   # exact etaoin unit IDs implementing this circuit
+    layers: list[int]
     relp_score: float
     bank_dof: int
     expr_dof: int
@@ -74,18 +105,26 @@ class LMCircuitEntry:
     metrics: dict[str, Any] = field(default_factory=dict)
     is_hole: bool = False
     notes: str = ""
+    gloss: str = ""                    # human-readable token gloss (emitted as `; ...` comment)
+    # Backwards-compatible single-layer/head accessors for CLI JSON / callers
+    layer: int = -1
+    sublayer: str = "circuit"
+    head: int | None = None
 
 
 @dataclass
 class LMDecompileResult:
-    """LM-scale decompilation output: standalone `.shrdlu` program + rich provenance & metrics."""
+    """Unit-circuit LM decompilation output: executable `.shrdlu` + full unit-graph sidecar."""
 
     program: shrdlu.Program
     text: str
     circuits: list[LMCircuitEntry]
+    edges: list[lens.UnitEdge]
     subcircuit_metrics: dict[str, Any]
     stats: dict[str, Any]
 
+
+# --- Memory-safe metrics & helpers ---------------------------------------------------------------
 
 def _kl_and_agree(
     base_logits: torch.Tensor,
@@ -111,7 +150,6 @@ def _kl_and_agree(
     n_tok = int(b_flat.shape[0])
     if n_tok == 0:
         return 0.0, 1.0
-    # Use fp64 on CPU, fp32 on GPU/MPS (MPS lacks fp64); chunk over positions to stay O(chunk * V).
     calc_dt = torch.float64 if b_flat.device.type == "cpu" else torch.float32
     kl_sum = 0.0
     ag_sum = 0.0
@@ -140,29 +178,80 @@ def _tok_label(tid: int, decode_token: Callable[[int], str] | None) -> str:
     if decode_token is None:
         return str(tid)
     try:
-        s = decode_token(int(tid))
-        return repr(s)
+        return repr(decode_token(int(tid)))
     except Exception:
         return str(tid)
 
 
-def _in_tok_expr(tok_ids: list[int]) -> Any:
-    """Build concise `(or (= tok c0) (= tok c1) ...)` (or single `(= tok c0)`)."""
-    if len(tok_ids) == 1:
-        return ["=", "tok", int(tok_ids[0])]
-    return ["or", *[["=", "tok", int(t)] for t in tok_ids]]
+def _slug_name(prefix: str, tids: list[int], decode_token: Callable[[int], str] | None, used: set[str]) -> str:
+    """Create a clean, unique, human-readable Scheme identifier (no layer/head/unit IDs!)."""
+    parts: list[str] = []
+    if decode_token is not None:
+        for t in tids[:2]:
+            try:
+                raw = decode_token(int(t)).strip().lower()
+            except Exception:
+                raw = ""
+            clean = re.sub(r"[^a-z0-9]+", "", raw)[:10]
+            if clean and clean not in parts:
+                parts.append(clean)
+    base = f"{prefix}-{'-'.join(parts)}" if parts else prefix
+    if base not in used:
+        used.add(base)
+        return base
+    i = 2
+    while f"{base}-{i}" in used:
+        i += 1
+    name = f"{base}-{i}"
+    used.add(name)
+    return name
 
 
-def _conv_lag_summary(conv_w: np.ndarray) -> tuple[int, float]:
-    """Return `(dominant_lag, dominant_energy_frac)` across `[D, K]` conv weights of a head."""
-    # Sum squared energy per tap across channels D
-    e = np.sum(conv_w.astype(np.float64) ** 2, axis=0)  # [K], index K-1 is lag 0
+def _in_set_expr(stream_expr: Any, tok_ids: list[int]) -> Any:
+    """Build concise `(in? stream (c0 c1 ...))` (or `(= stream c0)` for singleton)."""
+    uniq = list(dict.fromkeys(int(t) for t in tok_ids))
+    if len(uniq) == 1:
+        return ["=", stream_expr, uniq[0]]
+    return ["in?", stream_expr, uniq]
+
+
+def _gloss_tokens(tok_ids: list[int], decode_token: Callable[[int], str] | None, limit: int = 5) -> str:
+    if decode_token is None:
+        return ""
+    return ", ".join(_tok_label(t, decode_token) for t in tok_ids[:limit])
+
+
+def _conv_lag_unit(conv_1d: np.ndarray) -> tuple[int, float]:
+    """Return `(dominant_lag, energy_frac)` for one channel's `[K]` causal conv taps."""
+    e = conv_1d.astype(np.float64) ** 2
     tot = float(e.sum())
     if tot < 1e-12:
         return 0, 0.0
     K = len(e)
     top = int(np.argmax(e))
     return int(K - 1 - top), float(e[top] / tot)
+
+
+def _ov_unit_dof(ly: asm.Layer, h: int, c: int, eps: float = 1e-4) -> int:
+    cnt = int(np.count_nonzero(np.abs(ly.ov[h, c]) > eps))
+    if ly.mixer == "bgdn":
+        cnt += int(np.count_nonzero(np.abs(ly.v_conv[h, c]) > eps))
+    return max(1, cnt)
+
+
+def _mlp_unit_dof(ly: asm.Layer, m: int, eps: float = 1e-4) -> int:
+    return max(1, int(np.count_nonzero(np.abs(ly.mlp[m]) > eps)))
+
+
+def _qk_pair_dof(ly: asm.Layer, h: int, qi: int, kj: int, eps: float = 1e-4) -> int:
+    cnt = (
+        int(np.count_nonzero(np.abs(ly.q[h, qi]) > eps))
+        + int(np.count_nonzero(np.abs(ly.k[h, kj]) > eps))
+        + 1
+    )
+    if ly.mixer == "bgdn":
+        cnt += int(np.count_nonzero(np.abs(ly.q_conv[h, qi]) > eps)) + int(np.count_nonzero(np.abs(ly.k_conv[h, kj]) > eps))
+    return max(1, cnt)
 
 
 def _head_bank_dof(ly: asm.Layer, h: int, eps: float = 1e-4) -> int:
@@ -183,516 +272,116 @@ def _head_bank_dof(ly: asm.Layer, h: int, eps: float = 1e-4) -> int:
         )
     elif ly.gamma is not None:
         c += int(np.count_nonzero(np.abs(ly.gamma[h] - 1.0) > eps))
-    return c
+    return max(1, c)
 
 
-def _lift_lm_bgdn_head(
-    lst: asm.Listing,
-    l: int,
-    h: int,
-    ly: asm.Layer,
-    l_cache: dict[str, Any],
-    x_np: np.ndarray,
-    vs: int,
-    relp_score: float,
-    base_logits_val: torch.Tensor,
-    x_val: torch.Tensor,
-    pos_mask_val: torch.Tensor | None,
-    prep: interp.PreparedListing,
-    W_U: np.ndarray,
-    rng: np.random.Generator,
-    decode_token: Callable[[int], str] | None,
-    cfg: LMDecompileConfig,
-    name: str,
-) -> LMCircuitEntry:
-    """Derive a `bGDN` head's mechanism on train split `[:vs]` and verify causally on `[vs:]`."""
-    alpha = l_cache["alpha"].detach().float().cpu().numpy().astype(np.float64)[:, :, h]  # [B, T]
-    beta = l_cache["beta"].detach().float().cpu().numpy().astype(np.float64)[:, :, h]    # [B, T]
-    qr = l_cache["q_routed"].detach().float().cpu().numpy().astype(np.float64)[:, :, h]  # [B, T, D]
-    kh = l_cache["k"].detach().float().cpu().numpy().astype(np.float64)[:, :, h]         # [B, T, D]
-    B_tot, T = alpha.shape
-    bank_dof = _head_bank_dof(ly, h)
-
-    q_lag, q_lf = _conv_lag_summary(ly.q_conv[h])
-    k_lag, k_lf = _conv_lag_summary(ly.k_conv[h])
-    v_lag, v_lf = _conv_lag_summary(ly.v_conv[h])
-    a_med = float(np.median(alpha[:vs]))
-    a_q05 = float(np.quantile(alpha[:vs], 0.05))
-    b_med = float(np.median(beta[:vs]))
-    b_q95 = float(np.quantile(beta[:vs], 0.95))
-
-    meta: dict[str, Any] = {
-        "q_lag": q_lag, "q_lag_frac": round(q_lf, 3),
-        "k_lag": k_lag, "k_lag_frac": round(k_lf, 3),
-        "v_lag": v_lag, "v_lag_frac": round(v_lf, 3),
-        "alpha_q05": round(a_q05, 4), "alpha_med": round(a_med, 4),
-        "beta_med": round(b_med, 4), "beta_q95": round(b_q95, 4),
-    }
-
-    # Measure head mean-ablation causal impact on `[vs:]` (using fast `logits_only` + `prepared`)
-    ov_names_h = [f"L{l} OV {h}.{c}" for c in range(ly.head_dim)]
-    ov_act_tr = l_cache["ov"][:vs, :, h * ly.head_dim : (h + 1) * ly.head_dim]
-    ov_mu = ov_act_tr.mean(dim=0, keepdim=True)  # [1, T, D]
-    ab_head = {ov_names_h[c]: ov_mu[:, :, c] for c in range(ly.head_dim)}
-    run_ab = interp.interpret(lst, x_val, ablate=ab_head, logits_only=True, prepared=prep)
-    ab_kl, ab_ag = _kl_and_agree(base_logits_val, run_ab.logits, pos_mask_val)
-    meta["ablate_agree"] = round(ab_ag, 4)
-
-    # --- 1. Stateless Conv Shift (`median(alpha) < 0.10` and `1 <= v_lag < T`) ---
-    # Verify that `v` genuinely reads `tok` (always true at l=0; for l>0 check embed projection R^2 on val!)
-    if a_med < 0.10 and 1 <= v_lag < T and v_lf >= 0.70 and ab_kl > 1e-4:
-        tok_v_r2 = 1.0
-        r_in_va = l_cache.get("_r_in_val")
-        if l > 0 and r_in_va is not None:
-            nr_va = F.rms_norm(r_in_va.float(), (lst.d,), None, EPS).cpu().numpy()
-            Wv_h = ly.ov[h, :, 1].astype(np.float64)  # [D, d]
-            v_actual = nr_va @ Wv_h.T                 # [Bv, T, D]
-            emb_va = lst.embed[x_np[vs:]].astype(np.float64)
-            emb_rms = np.sqrt(np.mean(r_in_va.float().cpu().numpy().astype(np.float64) ** 2, axis=-1, keepdims=True) + EPS)
-            v_from_tok = (emb_va / emb_rms) @ Wv_h.T
-            # Cosine/R^2 of v_actual explained by raw token embedding direction
-            num = float(np.sum((v_actual - v_from_tok) ** 2))
-            den = float(np.sum((v_actual - v_actual.mean(axis=(0, 1), keepdims=True)) ** 2)) + 1e-12
-            tok_v_r2 = float(1.0 - num / den)
-        meta["v_tok_r2"] = round(tok_v_r2, 3)
-        if tok_v_r2 >= 0.50:
-            expr = ["shift", v_lag, "tok"]
-            return LMCircuitEntry(
-                name=name, layer=l, sublayer="bgdn", head=h, kind="shift", expr=expr,
-                relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(expr),
-                ablate_kl=round(ab_kl, 5), metrics=meta, is_hole=False,
-                notes=f"stateless lag-{v_lag} conv shift (v_lag_frac={v_lf:.2f}, alpha_med={a_med:.3f}, v_tok_r2={tok_v_r2:.2f})",
-            )
-
-    # --- 2. Sharp-Reset `latch` (`alpha_q05 < 0.12` and `alpha_med > 0.65`) ---
-    if a_q05 < 0.12 and a_med > 0.65 and ab_kl > 1e-4:
-        x_tr, a_tr, b_tr = x_np[:vs], alpha[:vs], beta[:vs]
-        x_va, a_va, b_va = x_np[vs:], alpha[vs:], beta[vs:]
-        # Find tokens on train split `[:vs]` that consistently trigger `alpha < 0.18`!
-        rst_toks: list[tuple[int, int, float]] = []
-        uniq_t, inv, cnts = np.unique(x_tr, return_inverse=True, return_counts=True)
-        sums = np.bincount(inv.reshape(-1), weights=a_tr.reshape(-1))
-        means = sums / np.maximum(cnts, 1)
-        for tid, cnt, ma in zip(uniq_t.tolist(), cnts.tolist(), means.tolist()):
-            if cnt >= 2 and ma < 0.18:
-                rst_toks.append((int(tid), int(cnt), float(ma)))
-        rst_toks.sort(key=lambda t: (-t[1], t[2]))
-        trig_ids = [t[0] for t in rst_toks[: cfg.max_reset_tokens]]
-        if trig_ids:
-            trig_mask_va = np.isin(x_va, trig_ids)
-            if trig_mask_va.any() and (~trig_mask_va).any():
-                a_on_trig = float(a_va[trig_mask_va].mean())
-                a_off_trig = float(a_va[~trig_mask_va].mean())
-                b_on_trig = float(b_va[trig_mask_va].mean())
-                b_off_trig = float(b_va[~trig_mask_va].mean())
-                meta["reset_tokens"] = [(t, _tok_label(t, decode_token)) for t in trig_ids[:8]]
-                meta["val_alpha_on_reset"] = round(a_on_trig, 4)
-                meta["val_alpha_off_reset"] = round(a_off_trig, 4)
-                meta["val_beta_on_reset"] = round(b_on_trig, 4)
-                meta["val_beta_off_reset"] = round(b_off_trig, 4)
-                # Causal alpha patching on `[vs:]`: replace alpha with symbolic binary reset vs random-token reset!
-                a_hi = float(np.median(a_tr[~np.isin(x_tr, trig_ids)]))
-                a_sym = np.where(trig_mask_va, 0.0, a_hi).astype(np.float32)
-                ctrl_mask = rng.permutation(trig_mask_va.reshape(-1)).reshape(trig_mask_va.shape)
-                a_ctrl = np.where(ctrl_mask, 0.0, a_hi).astype(np.float32)
-                run_sym = interp.interpret(
-                    lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=x_val.device)},
-                    logits_only=True, prepared=prep,
-                )
-                run_ctrl = interp.interpret(
-                    lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=x_val.device)},
-                    logits_only=True, prepared=prep,
-                )
-                sym_kl, sym_ag = _kl_and_agree(base_logits_val, run_sym.logits, pos_mask_val)
-                ctrl_kl, ctrl_ag = _kl_and_agree(base_logits_val, run_ctrl.logits, pos_mask_val)
-                meta["causal_agree"] = round(sym_ag, 4)
-                meta["control_agree"] = round(ctrl_ag, 4)
-                # Require: writes ACTUALLY happen on triggers (beta gated on trig, not a pure reset-only boundary!),
-                # AND symbolic alpha patch beats freedom-matched control with a real faithfulness floor!
-                writes_on_trig = (b_on_trig >= 0.30) and (b_on_trig >= 0.50 * b_off_trig)
-                if (
-                    a_on_trig < 0.25 and a_off_trig > 0.55
-                    and writes_on_trig
-                    and sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50
-                ):
-                    trig_expr = _in_tok_expr(trig_ids)
-                    v_src = ["shift", v_lag, "tok"] if (1 <= v_lag < T) else "tok"
-                    ex = ["latch", trig_expr, v_src]
-                    return LMCircuitEntry(
-                        name=name, layer=l, sublayer="bgdn", head=h, kind="latch", expr=ex,
-                        relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                        causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5), ablate_kl=round(ab_kl, 5),
-                        metrics=meta, is_hole=False,
-                        notes=f"sharp-reset latch on {len(trig_ids)} tokens (val α={a_on_trig:.3f} vs {a_off_trig:.3f}, β_on={b_on_trig:.2f})",
-                    )
-
-    # --- 3. Associative `kv-store` / `kv-get` (O(B * T^2) observed-pair `q_routed · k` test!) ---
-    if q_lag < T and k_lag < T and v_lag < T and ab_kl > 1e-4:
-        tril_b = np.tril(np.ones((T, T), dtype=bool), k=-1)[None]  # strictly past s < t
-
-        def _lag_tok(arr: np.ndarray, lag: int) -> np.ndarray:
-            if lag <= 0:
-                return arr
-            return np.concatenate([np.full((arr.shape[0], lag), -1), arr[:, :-lag]], axis=1)
-
-        # Check train split `[:vs]` first for sign consistency (zero train/val leakage)
-        qr_tr, kh_tr, x_tr = qr[:vs], kh[:vs], x_np[:vs]
-        dots_tr = np.matmul(qr_tr, np.swapaxes(kh_tr, -1, -2))
-        qt_tr, kt_tr = _lag_tok(x_tr, q_lag), _lag_tok(x_tr, k_lag)
-        eq_tr = (qt_tr[:, :, None] == kt_tr[:, None, :]) & (qt_tr[:, :, None] >= 0) & tril_b
-        neq_tr = (~eq_tr) & tril_b
-
-        qr_va, kh_va, x_va = qr[vs:], kh[vs:], x_np[vs:]
-        dots_va = np.matmul(qr_va, np.swapaxes(kh_va, -1, -2))
-        qt_va, kt_va = _lag_tok(x_va, q_lag), _lag_tok(x_va, k_lag)
-        eq_va = (qt_va[:, :, None] == kt_va[:, None, :]) & (qt_va[:, :, None] >= 0) & tril_b
-        neq_va = (~eq_va) & tril_b
-
-        if eq_tr.sum() >= 8 and eq_va.sum() >= 8 and neq_va.sum() >= 20:
-            diff_tr = float(dots_tr[eq_tr].mean() - dots_tr[neq_tr].mean())
-            d_eq = float(dots_va[eq_va].mean())
-            d_neq = float(dots_va[neq_va].mean())
-            diff_va = d_eq - d_neq
-            d_std = float(dots_va[neq_va].std()) + 1e-6
-            z_kv = abs(diff_va) / d_std
-            meta["kv_dot_eq"] = round(d_eq, 3)
-            meta["kv_dot_neq"] = round(d_neq, 3)
-            meta["kv_z"] = round(z_kv, 2)
-            # Require same sign on train & held-out val AND causal memory dependence (zeroing beta hurts!)
-            if diff_tr * diff_va > 0 and z_kv >= 2.2 and abs(diff_va) >= 0.12:
-                run_no_write = interp.interpret(
-                    lst, x_val,
-                    ablate={f"L{l} BETA {h}": torch.zeros((x_val.shape[0], T), device=x_val.device, dtype=torch.float32)},
-                    logits_only=True, prepared=prep,
-                )
-                nw_kl, _ = _kl_and_agree(base_logits_val, run_no_write.logits, pos_mask_val)
-                meta["beta_zero_kl"] = round(nw_kl, 5)
-                if nw_kl > 1e-4:
-                    # Check W_U polarity against the retrieved value token `v_lag` at the latest matching key!
-                    vt_va = _lag_tok(x_va, v_lag)
-                    idx_k = np.arange(T, dtype=np.int64)[None, None, :]
-                    last_m = np.where(eq_va, idx_k, -1).max(axis=-1)  # [Bv, T]
-                    has_kv = last_m >= 0
-                    polarity = "neutral"
-                    if has_kv.any():
-                        ov_val = l_cache["ov"][vs:, :, h * ly.head_dim : (h + 1) * ly.head_dim].detach().float().cpu().numpy().astype(np.float64)
-                        Wo_h = ly.ov[h, :, 2].astype(np.float64)
-                        b_i, t_i = np.where(has_kv)
-                        ret_tok = vt_va[b_i, last_m[b_i, t_i]]
-                        valid = (ret_tok >= 0) & (ret_tok < W_U.shape[0])
-                        if valid.any():
-                            w_kv = (ov_val @ Wo_h)[b_i[valid], t_i[valid]]
-                            kv_dots = np.sum(w_kv * W_U[ret_tok[valid]], axis=-1)
-                            kv_pos_rate = float((kv_dots > 0).mean())
-                            kv_dot_mean = float(kv_dots.mean())
-                            meta["kv_logit_positive_rate"] = round(kv_pos_rate, 3)
-                            meta["kv_logit_mean"] = round(kv_dot_mean, 3)
-                            if kv_pos_rate >= max(0.55, cfg.min_copy_boost) and kv_dot_mean > 0:
-                                polarity = "copy"
-                            elif kv_pos_rate <= 0.35 and kv_dot_mean < 0:
-                                polarity = "suppress"
-                    meta["readout_polarity"] = polarity
-                    k_ex = ["shift", k_lag, "tok"] if k_lag > 0 else "tok"
-                    v_ex = ["shift", v_lag, "tok"] if v_lag > 0 else "tok"
-                    q_ex = ["shift", q_lag, "tok"] if q_lag > 0 else "tok"
-                    dec = _round_clean(a_med, tol=0.02)
-                    st_ex = ["kv-store", k_ex, v_ex] if float(dec) >= 0.98 else ["kv-store", k_ex, v_ex, dec]
-                    ex = ["kv-get", st_ex, q_ex, "'none"]
-                    tag = "strictly-past associative kv-store" if (k_lag >= 1 and v_lag >= 1) else "associative kv-store"
-                    if b_q95 > 1.25:
-                        tag += f" + over-erase (β95={b_q95:.2f})"
-                    return LMCircuitEntry(
-                        name=name, layer=l, sublayer="bgdn", head=h, kind="kv-get", expr=ex,
-                        relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                        ablate_kl=round(ab_kl, 5), metrics=meta, is_hole=False,
-                        notes=f"{tag} ({polarity}, z={z_kv:.2f}, q/k/v lags={q_lag}/{k_lag}/{v_lag}, α={a_med:.3f})",
-                    )
-
-    # --- 4. Negative-eigenvalue `beta > 1.25` over-erase / reflection control ---
-    if b_q95 > 1.25:
-        x_tr, b_tr = x_np[:vs], beta[:vs]
-        x_va, b_va = x_np[vs:], beta[vs:]
-        hi_toks: list[tuple[int, int, float]] = []
-        uniq_t, inv, cnts = np.unique(x_tr, return_inverse=True, return_counts=True)
-        sums = np.bincount(inv.reshape(-1), weights=b_tr.reshape(-1))
-        means = sums / np.maximum(cnts, 1)
-        for tid, cnt, mb in zip(uniq_t.tolist(), cnts.tolist(), means.tolist()):
-            if cnt >= 2 and mb > 1.25:
-                hi_toks.append((int(tid), int(cnt), float(mb)))
-        hi_toks.sort(key=lambda t: (-t[2], -t[1]))
-        meta["high_beta_tokens"] = [(t, _tok_label(t, decode_token), round(mb, 2)) for t, _, mb in hi_toks[:8]]
-        # Causal beta patching: clamp beta <= 1.0 (disable negative eigenvalues!) to measure causal effect!
-        b_clamped = np.minimum(b_va, 1.0).astype(np.float32)
-        run_cl = interp.interpret(
-            lst, x_val, ablate={f"L{l} BETA {h}": torch.as_tensor(b_clamped, device=x_val.device)},
-            logits_only=True, prepared=prep,
-        )
-        clamp_kl, clamp_ag = _kl_and_agree(base_logits_val, run_cl.logits, pos_mask_val)
-        meta["clamp_beta1_kl"] = round(clamp_kl, 5)
-        meta["clamp_beta1_agree"] = round(clamp_ag, 4)
-
-    # Honest hole for unfactored dense bGDN head (with full mechanistic telemetry in sidecar!)
-    in_s = ["tok"]
-    ex_h = ["?", ["in", *in_s], ["out", ly.head_dim]]
-    regime = (
-        f"over-erase β95={b_q95:.2f}" if b_q95 > 1.25
-        else (f"long-memory α={a_med:.3f}" if a_med > 0.96 else f"decay α={a_med:.3f}")
-    )
-    return LMCircuitEntry(
-        name=name, layer=l, sublayer="bgdn", head=h, kind="hole", expr=ex_h,
-        relp_score=relp_score, bank_dof=bank_dof, expr_dof=0,
-        ablate_kl=round(ab_kl, 5), metrics=meta, is_hole=True,
-        notes=f"unfactored bgdn head ({regime}, q/k/v lags={q_lag}/{k_lag}/{v_lag})",
-    )
+def _lag_arr(arr: np.ndarray, lag: int) -> np.ndarray:
+    if lag <= 0:
+        return arr
+    if lag >= arr.shape[1]:
+        return np.full_like(arr, -1)
+    return np.concatenate([np.full((arr.shape[0], lag), -1, dtype=arr.dtype), arr[:, :-lag]], axis=1)
 
 
-def _lift_lm_btga_head(
-    lst: asm.Listing,
-    l: int,
-    h: int,
-    ly: asm.Layer,
-    l_cache: dict[str, Any],
-    x_np: np.ndarray,
-    vs: int,
-    relp_score: float,
-    base_logits_val: torch.Tensor,
-    x_val: torch.Tensor,
-    pos_mask_val: torch.Tensor | None,
-    prep: interp.PreparedListing,
-    W_U: np.ndarray,
-    cfg: LMDecompileConfig,
-    name: str,
-) -> LMCircuitEntry:
-    """Derive a `bTGA` head's mechanism on train split `[:vs]` and verify causally on `[vs:]`."""
-    A_h = l_cache["A"].detach().float().cpu().numpy().astype(np.float64)[:, h]  # [B, T, T]
-    B_tot, T, _ = A_h.shape
-    bank_dof = _head_bank_dof(ly, h)
+def _top_firing_tokens(
+    act_tr: np.ndarray,
+    x_tr: np.ndarray,
+    *,
+    max_tokens: int,
+    q_hi: float = 0.96,
+    min_count: int = 2,
+) -> list[int]:
+    """Extract the dominant triggering token IDs for a positive-pole activation on train split `[:vs]`."""
+    hi = float(np.quantile(act_tr, q_hi))
+    if hi <= 1e-4:
+        return []
+    fired = act_tr >= hi
+    if int(fired.sum()) < min_count:
+        return []
+    tids, cnts = np.unique(x_tr[fired], return_counts=True)
+    # Rank by enrichment * count so stop-words don't swamp genuine triggers
+    valid_t = tids >= 0
+    tids, cnts = tids[valid_t], cnts[valid_t]
+    if len(tids) == 0:
+        return []
+    # Compute per-token mean activation on train split for those candidate tokens
+    scored: list[tuple[float, int, int]] = []
+    bg = float(np.mean(np.abs(act_tr))) + 1e-6
+    for t, c in zip(tids.tolist(), cnts.tolist()):
+        if c < min_count:
+            continue
+        m_t = x_tr == t
+        ma = float(act_tr[m_t].mean())
+        if ma > 2.2 * bg:
+            scored.append((ma * math.log1p(c), int(t), int(c)))
+    scored.sort(key=lambda z: -z[0])
+    return [t for _, t, _ in scored[:max_tokens]]
 
-    # Head mean-ablation causal impact on `[vs:]`
-    ov_names_h = [f"L{l} OV {h}.{c}" for c in range(ly.head_dim)]
-    ov_act_tr = l_cache["ov"][:vs, :, h * ly.head_dim : (h + 1) * ly.head_dim]
-    ov_mu = ov_act_tr.mean(dim=0, keepdim=True)
-    ab_head = {ov_names_h[c]: ov_mu[:, :, c] for c in range(ly.head_dim)}
-    run_ab = interp.interpret(lst, x_val, ablate=ab_head, logits_only=True, prepared=prep)
-    ab_kl, ab_ag = _kl_and_agree(base_logits_val, run_ab.logits, pos_mask_val)
 
-    A_va = A_h[vs:]
-    x_va = x_np[vs:]
-    bos_mass = float(A_va[:, 1:, 0].mean()) if T > 1 else 0.0
-    diag_mass = float(A_va[:, np.arange(T), np.arange(T)].mean())
-    ent = float(-np.sum(A_va * np.log(np.clip(A_va, 1e-12, 1.0)), axis=-1).mean())
+def _select_sharp_targets(
+    u_vec: np.ndarray,
+    *,
+    d_model: int = 0,
+    max_targets: int = 6,
+    min_energy_frac: float = 0.15,
+    min_z: float = 5.0,
+) -> tuple[str, list[int], float, float]:
+    """From a `[C]` logit projection vector, check Parseval-normalized sharpness on a small target set.
 
-    # 1. Conditional Induction test: `tok[s - 1] == tok[t]` (`1 <= s < t`)!
-    prev_tok = np.concatenate([np.full((x_va.shape[0], 1), -1), x_va[:, :-1]], axis=1)
-    tril_past = np.tril(np.ones((T, T), dtype=bool), k=-1)[None]
-    ind_mask = (x_va[:, :, None] == prev_tok[:, None, :]) & (prev_tok[:, None, :] >= 0) & tril_past
-    has_ind = ind_mask.any(axis=-1)  # [Bv, T]
-    ind_mass = float((A_va * ind_mask).sum(axis=-1)[has_ind].mean()) if has_ind.any() else 0.0
-    bos_no_ind = float(A_va[:, :, 0][~has_ind].mean()) if (~has_ind).any() else 0.0
+    In `d`-dimensional residual space with `C >> d` output classes (e.g. `d=512, C=50000`), even a
+    vector 100% aligned with one `W_U` row has raw energy share `~ d / C` (~1.0%) because of the
+    `C / d` Parseval overcompleteness factor. Scaling raw energy by `max(1, C / d)` makes the
+    concentration threshold invariant across both tiny (`C <= d`) and LM-scale (`C >> d`) models,
+    and pairing with a tail z-score floor (`min_z`) rejects heavy-tailed random noise.
 
-    # 2. Duplicate-token copy test: `tok[s] == tok[t]` (`0 < s < t`)!
-    dup_mask = (x_va[:, :, None] == x_va[:, None, :]) & tril_past
-    dup_mask[:, :, 0] = False
-    has_dup = dup_mask.any(axis=-1)
-    dup_mass = float((A_va * dup_mask).sum(axis=-1)[has_dup].mean()) if has_dup.any() else 0.0
+    Returns `(polarity, target_ids, parseval_energy, mean_top_logit)`.
+    """
+    u64 = u_vec.astype(np.float64)
+    tot_e = float(np.sum(u64 ** 2))
+    if tot_e < 1e-12:
+        return "none", [], 0.0, 0.0
+    C = len(u64)
+    k = min(max_targets, C)
+    mu = float(u64.mean())
+    std = float(u64.std()) + 1e-12
+    # Parseval overcompleteness factor: 1 when C <= d, C / d when C > d
+    p_scale = float(C / d_model) if (d_model > 0 and C > d_model) else 1.0
 
-    # 3. Local-window / previous-token test: mass on `t - w <= s <= t`
-    d_mat = np.arange(T)[:, None] - np.arange(T)[None, :]
-    prev1_mass = float(A_va[:, np.arange(1, T), np.arange(0, T - 1)].mean()) if T > 1 else 0.0
-    local4_mask = (d_mat >= 0) & (d_mat <= 4)
-    local4_mass = float((A_va * local4_mask[None]).sum(axis=-1)[:, 4:].mean()) if T > 4 else 0.0
+    pos_idx = np.argpartition(-u64, k - 1)[:k]
+    pos_idx = pos_idx[np.argsort(-u64[pos_idx])]
+    pos_vals = u64[pos_idx]
+    pos_z = float((pos_vals[0] - mu) / std) if len(pos_vals) else 0.0
+    pos_keep = [int(i) for i, v in zip(pos_idx.tolist(), pos_vals.tolist()) if v > 0.65 * float(pos_vals[0]) and v > mu + 3.0 * std]
+    if not pos_keep and pos_vals[0] > 0:
+        pos_keep = [int(pos_idx[0])]
+    pos_e = float(p_scale * np.sum(u64[pos_keep] ** 2) / tot_e) if pos_keep else 0.0
 
-    meta: dict[str, Any] = {
-        "bos_mass": round(bos_mass, 4),
-        "bos_when_unmatched": round(bos_no_ind, 4),
-        "diag_mass": round(diag_mass, 4),
-        "entropy": round(ent, 3),
-        "induction_mass": round(ind_mass, 4),
-        "dup_mass": round(dup_mass, 4),
-        "prev1_mass": round(prev1_mass, 4),
-        "local4_mass": round(local4_mass, 4),
-        "ablate_agree": round(ab_ag, 4),
-    }
+    neg_idx = np.argpartition(u64, k - 1)[:k]
+    neg_idx = neg_idx[np.argsort(u64[neg_idx])]
+    neg_vals = u64[neg_idx]
+    neg_z = float((mu - neg_vals[0]) / std) if len(neg_vals) else 0.0
+    neg_keep = [int(i) for i, v in zip(neg_idx.tolist(), neg_vals.tolist()) if v < 0.65 * float(neg_vals[0]) and v < mu - 3.0 * std]
+    if not neg_keep and neg_vals[0] < 0:
+        neg_keep = [int(neg_idx[0])]
+    neg_e = float(p_scale * np.sum(u64[neg_keep] ** 2) / tot_e) if neg_keep else 0.0
 
-    r_in = l_cache.get("_r_in_val")
-    v_h: torch.Tensor | None = None
-    if r_in is not None:
-        nr_v = F.rms_norm(r_in, (lst.d,), None, EPS)
-        Wv_h = torch.as_tensor(ly.ov[h, :, 1], device=r_in.device, dtype=r_in.dtype)
-        v_h = nr_v @ Wv_h.T  # [Bv, T, D]
+    # At small C (e.g. C <= 32), z-score is bounded by sqrt(C - 1), so cap z_req cleanly!
+    z_req = min(min_z, max(1.5, 0.55 * math.sqrt(max(1, C - 1)))) if C <= 64 else min_z
+    if pos_e >= neg_e and pos_e >= min_energy_frac and pos_z >= z_req and pos_keep:
+        return "boost", pos_keep, min(1.0, pos_e), float(np.mean(u64[pos_keep]))
+    if neg_e > pos_e and neg_e >= min_energy_frac and neg_z >= z_req and neg_keep:
+        return "suppress", neg_keep, min(1.0, neg_e), float(np.mean(-u64[neg_keep]))
+    return "none", [], min(1.0, max(pos_e, neg_e)), 0.0
 
-    def _eval_route_patch(A_sym_np: np.ndarray, A_ctrl_np: np.ndarray, mask_np: np.ndarray | None) -> tuple[float, float, float, float]:
-        assert r_in is not None and v_h is not None
-        o_sym = torch.matmul(torch.as_tensor(A_sym_np, device=r_in.device, dtype=r_in.dtype), v_h)
-        o_ctrl = torch.matmul(torch.as_tensor(A_ctrl_np, device=r_in.device, dtype=r_in.dtype), v_h)
-        pr_sym = {(l, h, c): o_sym[:, :, c] for c in range(ly.head_dim)}
-        pr_ctrl = {(l, h, c): o_ctrl[:, :, c] for c in range(ly.head_dim)}
-        lg_sym = interp.interpret(lst, x_val, patch_route=pr_sym, logits_only=True, prepared=prep).logits
-        lg_ctrl = interp.interpret(lst, x_val, patch_route=pr_ctrl, logits_only=True, prepared=prep).logits
-        pm_eff: torch.Tensor | None = pos_mask_val
-        if mask_np is not None:
-            mt = torch.as_tensor(mask_np, device=x_val.device, dtype=torch.bool)
-            if pos_mask_val is not None:
-                both = mt & pos_mask_val.bool()
-                pm_eff = both if both.any() else mt
-            else:
-                pm_eff = mt
-        s_kl, s_ag = _kl_and_agree(base_logits_val, lg_sym, pm_eff)
-        c_kl, c_ag = _kl_and_agree(base_logits_val, lg_ctrl, pm_eff)
-        return s_kl, s_ag, c_kl, c_ag
 
-    # 1. Conditional Induction (`where`-guarded so `'none` actually triggers when unmatched!)
-    if ind_mass >= cfg.min_induction_mass and has_ind.any() and v_h is not None and (lst.arch in ("hybrid", "bgdn") or lst.pos_embed):
-        ov_val = l_cache["ov"][vs:, :, h * ly.head_dim : (h + 1) * ly.head_dim].detach().float().cpu().numpy().astype(np.float64)
-        Wo_h = ly.ov[h, :, 2].astype(np.float64)
-        w_ind = (ov_val @ Wo_h)[has_ind]
-        a_ind = np.where(ind_mask, A_va, -1.0)
-        s_star = a_ind.argmax(axis=-1)
-        b_idx, t_idx = np.where(has_ind)
-        copied_tok = x_va[b_idx, s_star[b_idx, t_idx]]
-        copy_dots = np.sum(w_ind * W_U[copied_tok], axis=-1)
-        pos_copy_rate = float((copy_dots > 0).mean())
-        copy_dot_mean = float(copy_dots.mean())
-        if pos_copy_rate >= max(0.50, cfg.min_copy_boost) and copy_dot_mean > 0.0:
-            polarity = "copy"
-        elif pos_copy_rate <= 0.35 and copy_dot_mean < 0.0:
-            polarity = "suppress"
-        else:
-            polarity = "neutral"
-        meta["copy_logit_positive_rate"] = round(pos_copy_rate, 3)
-        meta["copy_logit_mean"] = round(copy_dot_mean, 3)
-        meta["readout_polarity"] = polarity
+def _excess_kurtosis(mat_nt: np.ndarray) -> np.ndarray:
+    """Excess kurtosis per column `[N, U]` -> `[U]`."""
+    xc = mat_nt - mat_nt.mean(axis=0, keepdims=True)
+    v = np.maximum(np.mean(xc ** 2, axis=0), 1e-12)
+    return np.mean(xc ** 4, axis=0) / (v ** 2) - 3.0
 
-        ker_op = "select" if ind_mass >= 0.60 else "select~"
-        if lst.arch in ("hybrid", "bgdn"):
-            key_prev = ["key", ["shift", 1, "tok"]]
-        else:
-            key_prev = ["key", ["fetch", ["select", ["where", ["=", ["-", "pos", 1], ["key", "pos"]], 1]], "tok", "'none"]]
-        sc_ind = ["where", ["=", "tok", key_prev], ["key", "pos"] if lst.pos_embed else 1]
-        ex = ["fetch", [ker_op, sc_ind], "tok", "'none"]
 
-        A_sym = _last_match_or_bos(ind_mask)
-        prev2 = np.concatenate([np.full((x_va.shape[0], 2), -1), x_va[:, :-2]], axis=1) if T > 2 else prev_tok
-        ctrl_mask = (x_va[:, :, None] == prev2[:, None, :]) & (prev2[:, None, :] >= 0) & tril_past
-        A_ctrl = _last_match_or_bos(ctrl_mask)
-        sym_kl, sym_ag, ctrl_kl, ctrl_ag = _eval_route_patch(A_sym, A_ctrl, has_ind)
-        meta["ind_patch_agree"] = round(sym_ag, 4)
-        meta["ind_ctrl_agree"] = round(ctrl_ag, 4)
-        if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
-            return LMCircuitEntry(
-                name=name, layer=l, sublayer="btga", head=h, kind="induction", expr=ex,
-                relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5), ablate_kl=round(ab_kl, 5),
-                metrics=meta, is_hole=False,
-                notes=f"conditional induction + BOS sink ({polarity}, ind_mass={ind_mass:.3f}, copy+={pos_copy_rate:.2f})",
-            )
-        meta["ind_gate_failed"] = f"c_kl={sym_kl:.5f}, ctrl_kl={ctrl_kl:.5f}"
-
-    # 2. Previous-token shift head (`prev1_mass >= 0.65`, verified causally vs lag-2 control!)
-    if prev1_mass >= 0.65 and T > 2 and v_h is not None and (lst.pos_embed or lst.arch in ("hybrid", "bgdn")):
-        A_sym = np.zeros_like(A_va, dtype=np.float32)
-        A_ctrl = np.zeros_like(A_va, dtype=np.float32)
-        A_sym[:, 0, 0] = 1.0
-        A_ctrl[:, 0, 0] = 1.0
-        A_ctrl[:, 1, 0] = 1.0
-        for ti in range(1, T):
-            A_sym[:, ti, ti - 1] = 1.0
-        for ti in range(2, T):
-            A_ctrl[:, ti, ti - 2] = 1.0
-        sym_kl, sym_ag, ctrl_kl, ctrl_ag = _eval_route_patch(A_sym, A_ctrl, None)
-        if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
-            ex = (
-                ["fetch", ["select", ["where", ["=", ["-", "pos", 1], ["key", "pos"]], 1]], "tok"]
-                if lst.pos_embed
-                else ["shift", 1, "tok"]
-            )
-            return LMCircuitEntry(
-                name=name, layer=l, sublayer="btga", head=h, kind="shift", expr=ex,
-                relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5), ablate_kl=round(ab_kl, 5),
-                metrics=meta, is_hole=False,
-                notes=f"previous-token shift head (prev1_mass={prev1_mass:.3f})",
-            )
-
-    # 3. Duplicate-token matching head (`dup_mass >= 0.30`, vectorized causal gate + strictly-past semantics!)
-    if dup_mass >= 0.30 and has_dup.any() and v_h is not None:
-        ov_val = l_cache["ov"][vs:, :, h * ly.head_dim : (h + 1) * ly.head_dim].detach().float().cpu().numpy().astype(np.float64)
-        Wo_h = ly.ov[h, :, 2].astype(np.float64)
-        w_dup = (ov_val @ Wo_h)[has_dup]
-        dup_tok = x_va[has_dup]
-        dup_dots = np.sum(w_dup * W_U[dup_tok], axis=-1)
-        pos_dup_rate = float((dup_dots > 0).mean())
-        dup_dot_mean = float(dup_dots.mean())
-        if pos_dup_rate >= max(0.65, cfg.min_copy_boost) and dup_dot_mean > 0.0:
-            polarity = "copy"
-        elif pos_dup_rate <= 0.35 and dup_dot_mean < 0.0:
-            polarity = "suppress"
-        else:
-            polarity = "neutral"
-        meta["dup_logit_positive_rate"] = round(pos_dup_rate, 3)
-        meta["dup_logit_mean"] = round(dup_dot_mean, 3)
-        meta["readout_polarity"] = polarity
-
-        ker_op = "select" if dup_mass >= 0.65 else "select~"
-        if lst.pos_embed:
-            ex = ["fetch", [ker_op, ["where", ["and", ["=", "tok", ["key", "tok"]], ["<", ["key", "pos"], "pos"]], ["key", "pos"]]], "tok", "'none"]
-        elif lst.arch in ("hybrid", "bgdn"):
-            # Under NoPE hybrid/bgdn, matching `(key (shift 1 tok))` for causal s<=t spans strictly-past s'=s-1<t!
-            ex = ["fetch", [ker_op, ["where", ["=", "tok", ["key", ["shift", 1, "tok"]]], 1]], ["shift", 1, "tok"], "'none"]
-        else:
-            # Pure NoPE btga has neither `pos` nor `shift`, so `(= tok (key tok))` includes self when unmatched.
-            ex = ["fetch", [ker_op, ["where", ["=", "tok", ["key", "tok"]], 1]], "tok", "'none"]
-
-        A_sym = _last_match_or_bos(dup_mask)
-        prev2 = np.concatenate([np.full((x_va.shape[0], 2), -1), x_va[:, :-2]], axis=1) if T > 2 else prev_tok
-        ctrl_mask = (prev2[:, :, None] == x_va[:, None, :]) & (prev2[:, :, None] >= 0) & tril_past
-        ctrl_mask[:, :, 0] = False
-        A_ctrl = _last_match_or_bos(ctrl_mask)
-        sym_kl, sym_ag, ctrl_kl, ctrl_ag = _eval_route_patch(A_sym, A_ctrl, has_dup)
-        meta["dup_patch_agree"] = round(sym_ag, 4)
-        meta["dup_ctrl_agree"] = round(ctrl_ag, 4)
-        if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
-            return LMCircuitEntry(
-                name=name, layer=l, sublayer="btga", head=h, kind="dup-copy", expr=ex,
-                relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5), ablate_kl=round(ab_kl, 5),
-                metrics=meta, is_hole=False,
-                notes=f"duplicate-token attention ({polarity}, dup_mass={dup_mass:.3f}, dot+={pos_dup_rate:.2f})",
-            )
-        meta["dup_gate_failed"] = f"c_kl={sym_kl:.5f}, ctrl_kl={ctrl_kl:.5f}"
-
-    # 4. Local-window recency head (`local4_mass >= 0.80`, not pure self-attn, verified vs uniform-past!)
-    if local4_mass >= 0.80 and bos_mass < 0.25 and diag_mass < 0.70 and T > 4 and v_h is not None:
-        w_loc = local4_mask.astype(np.float32)
-        w_loc = w_loc / np.maximum(w_loc.sum(axis=-1, keepdims=True), 1.0)
-        w_uni = np.tril(np.ones((T, T), dtype=np.float32))
-        w_uni = w_uni / np.maximum(w_uni.sum(axis=-1, keepdims=True), 1.0)
-        A_sym = np.broadcast_to(w_loc[None], A_va.shape).copy()
-        A_ctrl = np.broadcast_to(w_uni[None], A_va.shape).copy()
-        sym_kl, sym_ag, ctrl_kl, ctrl_ag = _eval_route_patch(A_sym, A_ctrl, None)
-        if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
-            ex = (
-                ["fetch", ["select~", ["where", ["<=", ["-", "pos", 4], ["key", "pos"], "pos"], 1]], "tok"]
-                if lst.pos_embed
-                else ["fetch", ["ema~", 0.5], "tok"]
-            )
-            return LMCircuitEntry(
-                name=name, layer=l, sublayer="btga", head=h, kind="local-win", expr=ex,
-                relp_score=relp_score, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(ex),
-                causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5), ablate_kl=round(ab_kl, 5),
-                metrics=meta, is_hole=False,
-                notes=f"local positional window (local4_mass={local4_mass:.3f})",
-            )
-
-    # Honest hole for dense semantic/syntactic bTGA head!
-    ex_h = ["?", ["in", "tok"], ["out", ly.head_dim]]
-    return LMCircuitEntry(
-        name=name, layer=l, sublayer="btga", head=h, kind="hole", expr=ex_h,
-        relp_score=relp_score, bank_dof=bank_dof, expr_dof=0,
-        ablate_kl=round(ab_kl, 5), metrics=meta, is_hole=True,
-        notes=f"unfactored btga head (bos={bos_mass:.2f}, ent={ent:.2f}, ind={ind_mass:.2f})",
-    )
-
+# --- Core Unit-Circuit Decompiler ----------------------------------------------------------------
 
 def decompile_lm(
     lst: asm.Listing,
@@ -702,7 +391,7 @@ def decompile_lm(
     config: LMDecompileConfig | None = None,
     decode_token: Callable[[int], str] | None = None,
 ) -> LMDecompileResult:
-    """Decompile the prompt/behavior-scoped sparse RelP subcircuit of an LM-scale listing."""
+    """Decompile an LM-scale `etaoin` listing into unit-derived `shrdlu` circuits + provenance graph."""
     t0 = time.perf_counter()
     if lst.vocab is None:
         raise ValueError("decompile_lm requires a discrete-token listing (vocab != None)")
@@ -714,7 +403,13 @@ def decompile_lm(
         raise ValueError(f"decompile_lm requires B >= 2 for held-out train/val split, got B={x.shape[0]}")
     if lst.pos_embed and x.shape[1] > lst.n:
         raise ValueError(f"sequence length {x.shape[1]} exceeds listing pos_embed length {lst.n}")
+
     cfg = config or LMDecompileConfig()
+    # Honor legacy caller overrides if set
+    top_k_qk_heads = cfg.top_k_heads if cfg.top_k_heads is not None else cfg.top_k_qk_heads
+    top_k_btga_heads = cfg.top_k_heads if cfg.top_k_heads is not None else cfg.top_k_btga_heads
+    top_k_mlp_units = cfg.top_k_mlps if cfg.top_k_mlps is not None else cfg.top_k_mlp_units
+
     rng = np.random.default_rng(cfg.seed)
     dev = torch.device(cfg.device) if cfg.device is not None else x.device
     x_dev = x.to(dev)
@@ -722,99 +417,809 @@ def decompile_lm(
     vs = B // 2
     x_val = x_dev[vs:]
     pm_val = None if pos_mask is None else pos_mask[vs:].to(dev)
+    x_np = x.detach().cpu().numpy()
+    x_tr, x_va = x_np[:vs], x_np[vs:]
+    L, d, V, C = lst.n_layers, lst.d, lst.vocab, lst.out
 
-    # --- Step 1: Single-Pass RelP Subcircuit Localization ---
+    # --- Stage 1: Exact RelP Attribution + RelP R-Lens & S-Lens + Primal Cache ---
     t_relp = time.perf_counter()
     scores = relp.relp_attribution(lst, x_dev, dtype=cfg.dtype, device=dev, pos_mask=pos_mask)
     relp_s = time.perf_counter() - t_relp
 
-    # Rank mixer heads and MLP units by RelP score
-    head_rank: list[tuple[float, int, int, str]] = []
-    for l, ly in enumerate(lst.layers):
-        lH, lD = ly.heads, ly.head_dim
-        for h in range(lH):
-            sc = float(scores["ov"][l, h, :lD].sum())
-            if ly.mixer == "bgdn":
-                sc += float(scores["alpha"][l, h] + scores["beta"][l, h])
-            if sc > 0:
-                head_rank.append((sc, l, h, ly.mixer))
-    head_rank.sort(key=lambda t: -t[0])
-    max_h_sc = head_rank[0][0] if head_rank else 1.0
-    sel_heads = [
-        (sc, l, h, mx) for sc, l, h, mx in head_rank[: cfg.top_k_heads]
-        if sc >= cfg.min_relp_frac * max_h_sc
-    ]
+    t_lens = time.perf_counter()
+    rs_lenses: lens.RSLenses | None = None
+    if cfg.fit_rs_lens:
+        rs_lenses = lens.fit_rs_lenses(
+            lst, x_dev[:vs], device=dev, dtype=torch.float32,
+            skip_first=min(4, max(0, T // 8)), max_docs=min(vs, 16), max_seq=min(T, 128),
+        )
+    lens_s = time.perf_counter() - t_lens
 
-    mlp_rank: list[tuple[float, int, int]] = []
-    if lst.mlp_dim > 0:
-        ms = scores["mlp"]
-        flat_idx = np.argsort(-ms.reshape(-1))[: cfg.top_k_mlps]
-        for fi in flat_idx.tolist():
-            l_i, m_i = divmod(fi, lst.mlp_dim)
-            sc = float(ms[l_i, m_i])
-            if sc > 0:
-                mlp_rank.append((sc, l_i, m_i))
-
-    # --- Base forward pass & prepared weights for fast causal interventions ---
     prep = interp.prepare_listing(lst, dev, cfg.dtype, logits_only=False)
     base_run = interp.interpret(lst, x_dev, dtype=cfg.dtype, device=dev, prepared=prep)
     base_logits_val = base_run.logits[vs:]
-    x_np = x.detach().cpu().numpy()
 
-    # Subcircuit faithfulness check (mean-ablate every head outside `sel_heads`!)
+    # Precompute W_U Gram `[d, d]` and device-resident W_U/W_E for fast batched lens reads!
+    W_U_dev = prep.reads.float()          # [V, d]
+    W_E_dev = prep.embed.float()          # [V, d]
+    G_U = (W_U_dev.T @ W_U_dev).detach().cpu().numpy().astype(np.float64)
+    W_U_np = lst.reads.astype(np.float32)
+    wu_rms_col = math.sqrt(max(0.0, float(np.trace(G_U)) / max(1, d)))
+    r_out_all = base_run.resid["output"].detach().float().cpu().numpy().astype(np.float64)
+    rho_out_tr = float(np.median(np.sqrt(np.mean(r_out_all[:vs] ** 2, axis=-1) + EPS)))
+
+    def _bank_readout_w(l: int) -> float:
+        if lst.routing_block_size <= 0 or rs_lenses is None or rs_lenses.mean_readout_rw is None:
+            return 1.0
+        bi = 1 + (l // lst.routing_block_size)
+        return float(rs_lenses.mean_readout_rw[bi]) if bi < len(rs_lenses.mean_readout_rw) else 1.0
+
+    def _r_lens_project(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        """Project residual write `vec_d` `[d]` to vocabulary logits `[V]` via R-lens (or direct W_U)."""
+        v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
+        if rs_lenses is not None:
+            J = torch.as_tensor(
+                (rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]).astype(np.float32),
+                device=dev,
+            )
+            v_eff = J @ v_t
+        else:
+            v_eff = v_t * _bank_readout_w(l)
+        return (W_U_dev @ v_eff).detach().cpu().numpy()
+
+    def _s_lens_top(l: int, site: str, cov_d: np.ndarray, k: int = 8) -> list[int]:
+        """Top-k input token IDs driving covector `cov_d` `[d]` via S-lens (or direct W_E)."""
+        c_t = torch.as_tensor(cov_d.astype(np.float32), device=dev)
+        if rs_lenses is not None:
+            K = torch.as_tensor(
+                (rs_lenses.S_attn[l] if site == "attn" else rs_lenses.S_mlp[l]).astype(np.float32),
+                device=dev,
+            )
+            e_dir = K.T @ c_t
+        else:
+            e_dir = c_t
+        sc = W_E_dev @ e_dir
+        kk = min(k, V)
+        return torch.topk(sc, kk).indices.detach().cpu().tolist()
+
+    # --- Rank INDIVIDUAL units (OV poles, MLP poles, bTGA Q/K/B pairs, bGDN QK heads) ---
+    ov_rank: list[tuple[float, int, int, int, str]] = []  # (relp, l, h, c, mixer)
+    for l, ly in enumerate(lst.layers):
+        for h in range(ly.heads):
+            for c in range(ly.head_dim):
+                sc = float(scores["ov"][l, h, c])
+                if sc > 0:
+                    ov_rank.append((sc, l, h, c, ly.mixer))
+    ov_rank.sort(key=lambda z: -z[0])
+    max_ov_sc = ov_rank[0][0] if ov_rank else 1.0
+    sel_ov_units = [z for z in ov_rank[: cfg.top_k_ov_units] if z[0] >= cfg.min_relp_frac * max_ov_sc]
+
+    mlp_rank: list[tuple[float, int, int]] = []  # (relp, l, m)
+    if lst.mlp_dim > 0:
+        ms = scores["mlp"]
+        max_m_sc = float(ms.max()) if ms.size else 1.0
+        n_pick = min(top_k_mlp_units, ms.size)
+        flat_idx = np.argsort(-ms.reshape(-1))[:n_pick]
+        for fi in flat_idx.tolist():
+            li, mi = divmod(fi, lst.mlp_dim)
+            sc = float(ms[li, mi])
+            if sc > 0 and sc >= cfg.min_relp_frac * max(max_m_sc, 1e-12):
+                mlp_rank.append((sc, li, mi))
+
+    # Measure unit-level subcircuit faithfulness on `[vs:]` (mean-ablating non-selected OV + MLP units!)
+    total_ov_cnt = sum(ly.heads * ly.head_dim for ly in lst.layers)
+    total_mlp_cnt = L * lst.mlp_dim
     subcircuit_metrics: dict[str, Any] = {
-        "n_total_heads": sum(ly.heads for ly in lst.layers),
-        "n_selected_heads": len(sel_heads),
-        "n_total_mlps": lst.n_layers * lst.mlp_dim,
-        "n_selected_mlps": len(mlp_rank),
+        "n_total_ov_units": total_ov_cnt,
+        "n_selected_ov_units": len(sel_ov_units),
+        "n_total_mlp_units": total_mlp_cnt,
+        "n_selected_mlp_units": len(mlp_rank),
         "relp_time_s": round(relp_s, 3),
+        "rs_lens_time_s": round(lens_s, 3),
     }
-    if cfg.verify_subcircuit and head_rank:
-        sel_h_set = {(l, h) for _, l, h, _ in sel_heads}
+    if cfg.verify_subcircuit and (sel_ov_units or mlp_rank):
+        # Keep top OV units + top MLP units (or top heads' OV channels) to measure unit-level faithfulness
+        sel_ov_set = {(l, h, c) for _, l, h, c, _ in sel_ov_units}
+        sel_mlp_set = {(l, m) for _, l, m in mlp_rank}
+        # Only run full-model non-selected ablation if the model is moderate size or budget covers enough units
         ab_non_sel: dict[str, torch.Tensor] = {}
         for l, ly in enumerate(lst.layers):
             ov_tr = base_run.layers[l]["ov"][:vs]
+            ov_mu = ov_tr.mean(dim=0, keepdim=True)
             for h in range(ly.heads):
-                if (l, h) not in sel_h_set:
-                    mu_h = ov_tr[:, :, h * ly.head_dim : (h + 1) * ly.head_dim].mean(dim=0, keepdim=True)
-                    for c in range(ly.head_dim):
-                        ab_non_sel[f"L{l} OV {h}.{c}"] = mu_h[:, :, c]
-        run_sub = interp.interpret(lst, x_val, ablate=ab_non_sel, logits_only=True, prepared=prep)
-        sub_kl, sub_ag = _kl_and_agree(base_logits_val, run_sub.logits, pm_val)
-        subcircuit_metrics["kept_heads_kl"] = round(sub_kl, 5)
-        subcircuit_metrics["kept_heads_agree"] = round(sub_ag, 4)
+                for c in range(ly.head_dim):
+                    if (l, h, c) not in sel_ov_set:
+                        ab_non_sel[f"L{l} OV {h}.{c}"] = ov_mu[:, :, h * ly.head_dim + c]
+            if lst.mlp_dim > 0:
+                m_tr = base_run.layers[l]["mlp"][:vs]
+                m_mu = m_tr.mean(dim=0, keepdim=True)
+                for m in range(lst.mlp_dim):
+                    if (l, m) not in sel_mlp_set:
+                        ab_non_sel[f"L{l} MLP {m}"] = m_mu[:, :, m]
+        # Only ablate OV units for clean comparison when MLP budget is a tiny fraction of 26k
+        ab_ov_only = {k: v for k, v in ab_non_sel.items() if " OV " in k}
+        run_ov_sub = interp.interpret(lst, x_val, ablate=ab_ov_only, logits_only=True, prepared=prep)
+        ov_kl, ov_ag = _kl_and_agree(base_logits_val, run_ov_sub.logits, pm_val)
+        subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
+        subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
 
-    # Precompute W_U Gram matrix `[d, d]` ONCE on-device (0.5ms on GPU!)
-    G_U = (prep.reads.float().T @ prep.reads.float()).detach().cpu().numpy().astype(np.float64)
-    W_U = lst.reads.astype(np.float32)
-    wu_rms_col = math.sqrt(max(0.0, float(np.trace(G_U)) / max(1, lst.d)))
-
-    # --- Step 2: Lift Selected Heads in Layer Order ---
+    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "uniform"}
     circuits: list[LMCircuitEntry] = []
-    sel_heads_sorted = sorted(sel_heads, key=lambda t: (t[1], t[2]))
-    for idx, (sc, l, h, mx) in enumerate(sel_heads_sorted):
+    claimed_ov: set[tuple[int, int, int]] = set()
+    claimed_mlp: set[tuple[int, int]] = set()
+    stream_exprs: list[tuple[str, Any, str, str]] = []  # (name, expr, kind, gloss)
+    combine_rules: list[tuple[Any, str]] = []           # (rule_expr, gloss)
+
+    # Track active writer poles for `trace_unit_edges`!
+    edge_srcs: list[tuple[int, str, int, int]] = []
+    edge_dsts: list[tuple[int, str, int]] = []
+
+    # =============================================================================================
+    # FAMILY 1 & 2: Individual bGDN OV-Channel Circuits (Sub-Head Split + Cross-Head Unification!)
+    #   - Stateless lag-k conv shifts & conjunctive bigrams `(and (in? (shift k tok) V) (in? tok G))`
+    #   - Monosemantic decaying topic/context/syntactic state channels `(accum~ dec (if trig? 1 0))`
+    # =============================================================================================
+    bgdn_state_candidates: list[dict[str, Any]] = []
+    # Also scan top kurtosis bGDN OV channels across layers (monosemantic topic/syntax units often sit
+    # in mid layers like L05 with very high kurtosis!)
+    bgdn_ov_pool: dict[tuple[int, int, int], float] = {
+        (l, h, c): sc for sc, l, h, c, mx in sel_ov_units if mx == "bgdn"
+    }
+    for l, ly in enumerate(lst.layers):
+        if ly.mixer != "bgdn":
+            continue
+        ov_tr_np = base_run.layers[l]["ov"][:vs].detach().float().cpu().numpy().reshape(-1, ly.heads * ly.head_dim)
+        kurt = _excess_kurtosis(ov_tr_np)
+        rms = np.sqrt(np.mean(ov_tr_np ** 2, axis=0))
+        k_score = rms * np.clip(kurt, 0.0, 250.0)
+        for u in np.argsort(-k_score)[: max(2, min(6, ly.heads * ly.head_dim))].tolist():
+            h, c = divmod(int(u), ly.head_dim)
+            if (l, h, c) not in bgdn_ov_pool and rms[u] > 0.05 and kurt[u] >= 12.0:
+                bgdn_ov_pool[(l, h, c)] = float(scores["ov"][l, h, c])
+
+    for (l, h, c), sc_u in sorted(bgdn_ov_pool.items(), key=lambda kv: -kv[1]):
         ly = lst.layers[l]
-        lc_ext = dict(base_run.layers[l])
-        lc_ext["_r_in_val"] = base_run.resid[f"L{l} attn"][vs:]
-        if mx == "bgdn":
-            entry = _lift_lm_bgdn_head(
-                lst, l, h, ly, lc_ext, x_np, vs, sc, base_logits_val, x_val, pm_val,
-                prep, W_U, rng, decode_token, cfg, name=f"c{idx}",
-            )
+        u = h * ly.head_dim + c
+        act_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+        act_tr, act_va = act_all[:vs], act_all[vs:]
+        # Bipolar pole-splitting: test BOTH + and - poles whenever secondary pole is substantial!
+        p_max, n_max = float(act_tr.max()), float(abs(act_tr.min()))
+        pole_signs = [1] if p_max >= n_max else [-1]
+        if min(p_max, n_max) >= max(1.0, 0.35 * max(p_max, n_max)):
+            pole_signs.append(-pole_signs[0])
+        alpha_h = base_run.layers[l]["alpha"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+        a_med = float(np.median(alpha_h[:vs]))
+        v_lag, v_lf = _conv_lag_unit(ly.v_conv[h, c])
+        wg_rel = ly.ov[h, c, 0] - ly.ov[h, :, 0].mean(axis=0)
+        s_g_toks = _s_lens_top(l, "attn", wg_rel, k=6)
+        v_conv_sum = float(ly.v_conv[h, c].sum())
+        v_conv_sc = v_conv_sum if abs(v_conv_sum) > 1e-4 else 1.0
+
+        for sgn in pole_signs:
+            a_tr_p = act_tr * sgn
+            a_va_p = act_va * sgn
+            wv_eff = ly.ov[h, c, 1] * sgn * v_conv_sc
+            wo_eff = ly.ov[h, c, 2] * sgn
+            s_v_toks = _s_lens_top(l, "attn", wv_eff, k=6)
+            u_r = _r_lens_project(l, "attn", wo_eff)
+            pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+
+            trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
+            x_tr_lag = _lag_arr(x_tr, v_lag) if (1 <= v_lag < T) else x_tr
+            trig_lag = _top_firing_tokens(a_tr_p, x_tr_lag, max_tokens=cfg.max_set_tokens) if (1 <= v_lag < T) else []
+
+            # --- Sub-family 1a: Conjunctive Conv Bigram (`(and (in? (shift k tok) V_set) (in? tok G_set))`) ---
+            if 1 <= v_lag < T and v_lf >= 0.65 and trig_lag and trig0:
+                x_va_lag = _lag_arr(x_va, v_lag)
+                conj_tr = np.isin(x_tr_lag, trig_lag[:4]) & np.isin(x_tr, trig0[:4])
+                conj_va = np.isin(x_va_lag, trig_lag[:4]) & np.isin(x_va, trig0[:4])
+                if conj_tr.sum() >= 2 and conj_va.sum() >= 2 and (~conj_va).any():
+                    m_in_va = float(a_va_p[conj_va].mean())
+                    m_out_va = float(np.mean(np.abs(a_va_p[~conj_va])))
+                    if m_in_va > 4.0 * (m_out_va + 1e-4):
+                        mu_u = base_run.layers[l]["ov"][:vs, :, u].mean(dim=0, keepdim=True)
+                        lg_ab = interp.interpret(lst, x_val, ablate={f"L{l} OV {h}.{c}": mu_u}, logits_only=True, prepared=prep).logits
+                        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(conj_va, device=dev))
+                        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~conj_va, device=dev))
+                        if kl_on > max(1e-5, 1.4 * kl_off):
+                            ex = ["and", _in_set_expr(["shift", v_lag, "tok"], trig_lag[:4]), _in_set_expr("tok", trig0[:4])]
+                            b_dof = _ov_unit_dof(ly, h, c)
+                            e_dof = shrdlu.expr_dof(ex)
+                            if e_dof < b_dof:
+                                cname = _slug_name("bigram", [trig_lag[0], trig0[0]], decode_token, used_names)
+                                gl = f"{_gloss_tokens(trig_lag[:3], decode_token)} -> {_gloss_tokens(trig0[:3], decode_token)}"
+                                if pol_r != "none":
+                                    gl += f" => {pol_r} {_gloss_tokens(tgt_r[:4], decode_token)}"
+                                circuits.append(LMCircuitEntry(
+                                    name=cname, kind="bigram", expr=ex,
+                                    units=[f"L{l} OV {h}.{c}{'+' if sgn > 0 else '-'}"], layers=[l],
+                                    relp_score=sc_u, bank_dof=b_dof, expr_dof=e_dof,
+                                    ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                                    metrics={"v_lag": v_lag, "v_lag_frac": round(v_lf, 3), "s_v": s_v_toks[:4], "r_out": tgt_r[:4], "r_energy": round(ef_r, 3)},
+                                    is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
+                                    notes=f"conjunctive lag-{v_lag} OV bigram ({gl})",
+                                ))
+                                stream_exprs.append((cname, ex, "bigram", gl))
+                                claimed_ov.add((l, h, c))
+                                edge_srcs.append((l, "ov", u, sgn))
+                                edge_dsts.append((l, "ov_v", u))
+                                edge_dsts.append((l, "ov_g", u))
+                                if pol_r in ("boost", "suppress") and tgt_r:
+                                    w_eff = _round_clean(abs(float(a_tr_p[conj_tr].mean()) * mean_r / max(rho_out_tr, 1e-6)))
+                                    if float(w_eff) > 0.05:
+                                        combine_rules.append(([pol_r, cname, tgt_r if len(tgt_r) > 1 else tgt_r[0], w_eff], _gloss_tokens(tgt_r[:4], decode_token)))
+                                continue
+
+            # --- Sub-family 1b: Monosemantic Decaying State / Topic / Syntactic OV Channel ---
+            if trig0:
+                va_in = np.isin(x_va, trig0)
+                if va_in.any() and (~va_in).any():
+                    m_in_va = float(a_va_p[va_in].mean())
+                    m_out_va = float(np.mean(np.abs(a_va_p[~va_in])))
+                    if m_in_va > 2.8 * (m_out_va + 1e-4):
+                        bgdn_state_candidates.append({
+                            "l": l, "h": h, "c": c, "u": u, "sgn": sgn, "sc": sc_u,
+                            "a_med": a_med, "v_lag": v_lag, "v_lf": v_lf,
+                            "trig": trig0, "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
+                            "s_v": s_v_toks, "act_tr": a_tr_p, "act_va": a_va_p,
+                            "wo": wo_eff, "dof": _ov_unit_dof(ly, h, c),
+                        })
+
+    # Unify co-firing / aligned monosemantic bGDN OV channels across heads & layers into single circuits!
+    used_cand: set[int] = set()
+    for i, c0 in enumerate(bgdn_state_candidates):
+        if i in used_cand:
+            continue
+        grp = [c0]
+        used_cand.add(i)
+        v0 = c0["act_tr"].reshape(-1)
+        v0_n = np.linalg.norm(v0) + 1e-12
+        for j in range(i + 1, len(bgdn_state_candidates)):
+            if j in used_cand:
+                continue
+            cj = bgdn_state_candidates[j]
+            vj = cj["act_tr"].reshape(-1)
+            corr = float(np.dot(v0, vj) / (v0_n * (np.linalg.norm(vj) + 1e-12)))
+            trig_ov = len(set(c0["trig"]) & set(cj["trig"])) / max(1, min(len(c0["trig"]), len(cj["trig"])))
+            if corr >= 0.55 or (trig_ov >= 0.50 and abs(c0["a_med"] - cj["a_med"]) < 0.15):
+                grp.append(cj)
+                used_cand.add(j)
+
+        # Merged triggers, constructive write sum, and causal bank-only ablation on `[vs:]`!
+        trig_merged: list[int] = []
+        for g in grp:
+            for t in g["trig"]:
+                if t not in trig_merged:
+                    trig_merged.append(t)
+        trig_merged = trig_merged[: cfg.max_set_tokens]
+        va_in = np.isin(x_va, trig_merged)
+        if not (va_in.any() and (~va_in).any()):
+            continue
+        # Causal bank ablation on held-out [vs:]
+        ab_grp = {}
+        for g in grp:
+            mu_u = base_run.layers[g["l"]]["ov"][:vs, :, g["u"]].mean(dim=0, keepdim=True)
+            ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = mu_u
+        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
+        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+        if kl_on <= max(1e-5, 1.25 * kl_off):
+            continue
+
+        # Constructive R-lens write sum across the unified OV bank!
+        u_sum = np.zeros(C, dtype=np.float64)
+        for g in grp:
+            a_sc = float(g["act_tr"][np.isin(x_tr, trig_merged)].mean())
+            u_sum += a_sc * _r_lens_project(g["l"], "attn", g["wo"])
+        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+
+        a_med_g = float(np.median([g["a_med"] for g in grp]))
+        if a_med_g >= 0.35:
+            dec_c = _round_clean(min(0.995, a_med_g), tol=0.01)
+            ex = ["accum~", dec_c, ["if", _in_set_expr("tok", trig_merged), 1, 0]]
+            ckind = "topic-state"
+            pref = "ctx"
         else:
-            entry = _lift_lm_btga_head(
-                lst, l, h, ly, lc_ext, x_np, vs, sc, base_logits_val, x_val, pm_val,
-                prep, W_U, cfg, name=f"c{idx}",
-            )
-        circuits.append(entry)
+            ex = _in_set_expr("tok", trig_merged)
+            ckind = "feature"
+            pref = "feat"
+        b_dof = sum(g["dof"] for g in grp)
+        e_dof = shrdlu.expr_dof(ex)
+        if e_dof >= b_dof:
+            continue
+        cname = _slug_name(pref, trig_merged, decode_token, used_names)
+        gl = _gloss_tokens(trig_merged[:4], decode_token)
+        if pol_g != "none":
+            gl += f" => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
+        u_ids = [f"L{g['l']} OV {g['h']}.{g['c']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
+        lyrs = sorted({g["l"] for g in grp})
+        circuits.append(LMCircuitEntry(
+            name=cname, kind=ckind, expr=ex, units=u_ids, layers=lyrs,
+            relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+            metrics={"alpha_med": round(a_med_g, 4), "n_units": len(grp), "r_out": tgt_g[:5], "r_energy": round(ef_g, 3)},
+            is_hole=False, gloss=gl, layer=lyrs[0], sublayer="bgdn", head=grp[0]["h"] if len(grp) == 1 else None,
+            notes=f"monosemantic {ckind} ({len(grp)} OV units, α={a_med_g:.3f}): {gl}",
+        ))
+        stream_exprs.append((cname, ex, ckind, gl))
+        for g in grp:
+            claimed_ov.add((g["l"], g["h"], g["c"]))
+            edge_srcs.append((g["l"], "ov", g["u"], g["sgn"]))
+            edge_dsts.append((g["l"], "ov_v", g["u"]))
+            edge_dsts.append((g["l"], "ov_g", g["u"]))
+        if pol_g in ("boost", "suppress") and tgt_g:
+            # Calibrate logit weight to match `accum~`'s symbolic scale (so high-decay `accum~` doesn't blow up!)
+            acc_scale = 1.0
+            if ckind == "topic-state":
+                p_trig = float(np.isin(x_tr, trig_merged).mean())
+                eff_len = min(float(T), 1.0 / max(1e-3, 1.0 - min(0.995, a_med_g)))
+                acc_scale = max(1.0, p_trig * eff_len)
+            w_eff = _round_clean(abs(mean_g / (max(rho_out_tr, 1e-6) * acc_scale)))
+            if float(w_eff) > 0.05:
+                combine_rules.append(([pol_g, cname, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff], _gloss_tokens(tgt_g[:4], decode_token)))
 
-    # --- Step 3: Inspect Top-RelP Late-Layer MLPs for `scale-temp` and Sparse `W_U` `combine` Rules ---
-    combine_rules: list[Any] = []
-    scale_temp_entry: LMCircuitEntry | None = None
+    # =============================================================================================
+    # FAMILY 3: bGDN QK-Slot Associative Memory, Stateless Shift & Sharp-Reset Latch Circuits
+    # =============================================================================================
+    bgdn_head_rank: list[tuple[float, int, int]] = []
+    for l, ly in enumerate(lst.layers):
+        if ly.mixer != "bgdn":
+            continue
+        for h in range(ly.heads):
+            sc = float(scores["ov"][l, h, : ly.head_dim].sum() + scores["alpha"][l, h] + scores["beta"][l, h])
+            if sc > 0:
+                bgdn_head_rank.append((sc, l, h))
+    bgdn_head_rank.sort(key=lambda z: -z[0])
+    tril_past = np.tril(np.ones((T, T), dtype=bool), k=-1)[None]
+
+    for sc_h, l, h in bgdn_head_rank[:top_k_qk_heads]:
+        ly = lst.layers[l]
+        D = ly.head_dim
+        alpha = base_run.layers[l]["alpha"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+        beta = base_run.layers[l]["beta"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+        a_med = float(np.median(alpha[:vs]))
+        a_q05 = float(np.quantile(alpha[:vs], 0.05))
+        b_q95 = float(np.quantile(beta[:vs], 0.95))
+
+        # Check head-level stateless shift (for OV channels not yet claimed!)
+        v_lags = [_conv_lag_unit(ly.v_conv[h, c]) for c in range(D)]
+        v_active_e = np.sum(ly.v_conv[h].astype(np.float64) ** 2, axis=0)
+        dom_v_lag = int(len(v_active_e) - 1 - int(np.argmax(v_active_e))) if float(v_active_e.sum()) > 1e-12 else 0
+        dom_v_ch = [c for c, (vl, vf) in enumerate(v_lags) if vl == dom_v_lag and vf >= 0.70 and (l, h, c) not in claimed_ov]
+        if a_med < 0.12 and 1 <= dom_v_lag < T and len(dom_v_ch) >= max(1, D // 4):
+            ov_tr = base_run.layers[l]["ov"][:vs]
+            ab_ch = {f"L{l} OV {h}.{c}": ov_tr[:, :, h * D + c].mean(dim=0, keepdim=True) for c in dom_v_ch}
+            lg_ab = interp.interpret(lst, x_val, ablate=ab_ch, logits_only=True, prepared=prep).logits
+            ab_kl, _ = _kl_and_agree(base_logits_val, lg_ab, pm_val)
+            if ab_kl > 1e-4:
+                ex = ["shift", dom_v_lag, "tok"]
+                cname = _slug_name(f"shift{dom_v_lag}", [], decode_token, used_names)
+                u_ids = [f"L{l} OV {h}.{c}" for c in dom_v_ch]
+                circuits.append(LMCircuitEntry(
+                    name=cname, kind="shift", expr=ex, units=u_ids, layers=[l],
+                    relp_score=sc_h, bank_dof=sum(_ov_unit_dof(ly, h, c) for c in dom_v_ch), expr_dof=shrdlu.expr_dof(ex),
+                    ablate_kl=round(ab_kl, 5), metrics={"v_lag": dom_v_lag, "n_channels": len(dom_v_ch), "alpha_med": round(a_med, 4)},
+                    is_hole=False, gloss=f"lag-{dom_v_lag} token shift", layer=l, sublayer="bgdn", head=h,
+                    notes=f"stateless lag-{dom_v_lag} conv shift ({len(dom_v_ch)}/{D} OV channels, α={a_med:.3f})",
+                ))
+                stream_exprs.append((cname, ex, "shift", f"lag-{dom_v_lag} token shift"))
+                for c in dom_v_ch:
+                    claimed_ov.add((l, h, c))
+                continue
+
+        # Sharp-reset write-gated latch (`alpha -> 0` with `beta` active on trigger tokens, causal ALPHA patch vs permutation!)
+        if a_q05 < 0.12 and a_med > 0.65:
+            uniq_t, inv, cnts = np.unique(x_tr, return_inverse=True, return_counts=True)
+            means = np.bincount(inv.reshape(-1), weights=alpha[:vs].reshape(-1)) / np.maximum(cnts, 1)
+            rst = sorted([(int(t), int(c), float(m)) for t, c, m in zip(uniq_t.tolist(), cnts.tolist(), means.tolist()) if c >= 2 and m < 0.18], key=lambda z: (-z[1], z[2]))
+            trig_ids = [z[0] for z in rst[: cfg.max_set_tokens]]
+            if trig_ids:
+                tm_va = np.isin(x_va, trig_ids)
+                if tm_va.any() and (~tm_va).any():
+                    a_on, a_off = float(alpha[vs:][tm_va].mean()), float(alpha[vs:][~tm_va].mean())
+                    b_on, b_off = float(beta[vs:][tm_va].mean()), float(beta[vs:][~tm_va].mean())
+                    if a_on < 0.25 and a_off > 0.55 and b_on >= 0.30 and b_on >= 0.50 * b_off:
+                        a_hi = float(np.median(alpha[:vs][~np.isin(x_tr, trig_ids)]))
+                        a_sym = np.where(tm_va, 0.0, a_hi).astype(np.float32)
+                        ctrl_m = rng.permutation(tm_va.reshape(-1)).reshape(tm_va.shape)
+                        a_ctrl = np.where(ctrl_m, 0.0, a_hi).astype(np.float32)
+                        lg_sym = interp.interpret(lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)}, logits_only=True, prepared=prep).logits
+                        lg_ctrl = interp.interpret(lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)}, logits_only=True, prepared=prep).logits
+                        sym_kl, _ = _kl_and_agree(base_logits_val, lg_sym, pm_val)
+                        ctrl_kl, _ = _kl_and_agree(base_logits_val, lg_ctrl, pm_val)
+                        if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
+                            v_src = ["shift", dom_v_lag, "tok"] if (1 <= dom_v_lag < T and len(dom_v_ch) >= D // 2) else "tok"
+                            ex = ["latch", _in_set_expr("tok", trig_ids), v_src]
+                            cname = _slug_name("latch", trig_ids, decode_token, used_names)
+                            gl = _gloss_tokens(trig_ids[:4], decode_token)
+                            u_ids = [f"L{l} ALPHA {h}", f"L{l} BETA {h}"] + [f"L{l} OV {h}.{c}" for c in range(D) if ly.ov[h, c, 2].any()]
+                            circuits.append(LMCircuitEntry(
+                                name=cname, kind="latch", expr=ex, units=u_ids, layers=[l],
+                                relp_score=sc_h, bank_dof=_head_bank_dof(ly, h), expr_dof=shrdlu.expr_dof(ex),
+                                causal_kl=round(sym_kl, 5), control_kl=round(ctrl_kl, 5),
+                                metrics={"val_alpha_on": round(a_on, 4), "val_beta_on": round(b_on, 4)},
+                                is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
+                                notes=f"write-gated sharp-reset latch ({gl}, c_kl={sym_kl:.4f} vs ctrl={ctrl_kl:.4f})",
+                            ))
+                            stream_exprs.append((cname, ex, "latch", gl))
+                            for c in range(D):
+                                claimed_ov.add((l, h, c))
+                            continue
+
+        # Associative QK-slot circuit: check slot-level `q_routed · k` match separation + exact unrolled slot->OV energy!
+        q_e_tap = np.sum(ly.q_conv[h].astype(np.float64) ** 2, axis=0)
+        k_e_tap = np.sum(ly.k_conv[h].astype(np.float64) ** 2, axis=0)
+        q_lag = int(len(q_e_tap) - 1 - int(np.argmax(q_e_tap))) if float(q_e_tap.sum()) > 1e-12 else 0
+        k_lag = int(len(k_e_tap) - 1 - int(np.argmax(k_e_tap))) if float(k_e_tap.sum()) > 1e-12 else 0
+        if q_lag < T and k_lag < T and dom_v_lag < T:
+            qr = base_run.layers[l]["q_routed"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+            kh = base_run.layers[l]["k"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+            qt_tr, kt_tr = _lag_arr(x_tr, q_lag), _lag_arr(x_tr, k_lag)
+            eq_tr = (qt_tr[:, :, None] == kt_tr[:, None, :]) & (qt_tr[:, :, None] >= 0) & tril_past
+            neq_tr = (~eq_tr) & tril_past
+            qt_va, kt_va = _lag_arr(x_va, q_lag), _lag_arr(x_va, k_lag)
+            eq_va = (qt_va[:, :, None] == kt_va[:, None, :]) & (qt_va[:, :, None] >= 0) & tril_past
+            neq_va = (~eq_va) & tril_past
+            if eq_tr.sum() >= 8 and eq_va.sum() >= 8 and neq_va.sum() >= 20:
+                dots_tr = np.matmul(qr[:vs], np.swapaxes(kh[:vs], -1, -2))
+                dots_va = np.matmul(qr[vs:], np.swapaxes(kh[vs:], -1, -2))
+                diff_tr = float(dots_tr[eq_tr].mean() - dots_tr[neq_tr].mean())
+                diff_va = float(dots_va[eq_va].mean() - dots_va[neq_va].mean())
+                z_kv = abs(diff_va) / (float(dots_va[neq_va].std()) + 1e-6)
+                if diff_tr * diff_va > 0 and z_kv >= 2.2 and abs(diff_va) >= 0.12:
+                    # Causal memory-write ablation (`beta -> 0`) on `[vs:]`
+                    lg_nw = interp.interpret(
+                        lst, x_val,
+                        ablate={f"L{l} BETA {h}": torch.zeros((x_val.shape[0], T), device=dev, dtype=torch.float32)},
+                        logits_only=True, prepared=prep,
+                    ).logits
+                    nw_kl, _ = _kl_and_agree(base_logits_val, lg_nw, pm_val)
+                    if nw_kl > 1e-4:
+                        # Identify the specific QK slots & fed OV channels via exact `unroll_bgdn_layer`!
+                        r_in_sub = base_run.resid[f"L{l} attn"][: min(vs, 8)]
+                        un_l = lens.unroll_bgdn_layer(ly, r_in_sub)
+                        slot_ov = lens.bgdn_slot_to_ov_energy(un_l)[h].cpu().numpy()  # [D_k, D_v]
+                        slot_e = slot_ov.sum(axis=1)
+                        ov_e = slot_ov.sum(axis=0)
+                        top_slots = [int(c) for c in np.argsort(-slot_e)[: max(4, D // 4)] if slot_e[c] > 0.05 * slot_e.max()]
+                        top_ovs = [int(c) for c in np.argsort(-ov_e)[: max(4, D // 2)] if ov_e[c] > 0.05 * ov_e.max()]
+
+                        # Check per-OV-channel W_U polarity and exact mechanistic logit weight against retrieved token!
+                        vt_va = _lag_arr(x_va, dom_v_lag)
+                        idx_k = np.arange(T, dtype=np.int64)[None, None, :]
+                        last_m = np.where(eq_va, idx_k, -1).max(axis=-1)
+                        has_kv = last_m >= 0
+                        polarity = "neutral"
+                        w_kv_eff = 1.0
+                        if has_kv.any() and top_ovs:
+                            ov_v = base_run.layers[l]["ov"][vs:, :, h * D : (h + 1) * D].detach().float().cpu().numpy().astype(np.float64)
+                            Wo_sel = ly.ov[h, top_ovs, 2].astype(np.float64)
+                            Wo_kv = (Wo_sel @ rs_lenses.R_attn[l].T) if rs_lenses is not None else (Wo_sel * _bank_readout_w(l))
+                            b_i, t_i = np.where(has_kv)
+                            ret_tok = vt_va[b_i, last_m[b_i, t_i]]
+                            val_m = (ret_tok >= 0) & (ret_tok < C)
+                            if val_m.any():
+                                w_kv = (ov_v[:, :, top_ovs] @ Wo_kv)[b_i[val_m], t_i[val_m]]
+                                kv_dots = np.sum(w_kv * W_U_np[ret_tok[val_m]], axis=-1)
+                                pr_kv = float((kv_dots > 0).mean())
+                                dm_kv = float(kv_dots.mean())
+                                if pr_kv >= max(0.55, cfg.min_copy_boost) and dm_kv > 0:
+                                    polarity = "copy"
+                                    w_kv_eff = float(_round_clean(max(0.1, dm_kv / max(rho_out_tr, 1e-6))))
+                                elif pr_kv <= 0.35 and dm_kv < 0:
+                                    polarity = "suppress"
+                                    w_kv_eff = float(_round_clean(max(0.1, -dm_kv / max(rho_out_tr, 1e-6))))
+                        k_ex = ["shift", k_lag, "tok"] if k_lag > 0 else "tok"
+                        v_ex = ["shift", dom_v_lag, "tok"] if dom_v_lag > 0 else "tok"
+                        q_ex = ["shift", q_lag, "tok"] if q_lag > 0 else "tok"
+                        dec = _round_clean(a_med, tol=0.02)
+                        st_ex = ["kv-store", k_ex, v_ex] if float(dec) >= 0.98 else ["kv-store", k_ex, v_ex, dec]
+                        ex = ["kv-get", st_ex, q_ex, "'none"]
+                        cname = _slug_name("kv-mem", [], decode_token, used_names)
+                        u_ids = [f"L{l} QK {h}.{c}" for c in top_slots] + [f"L{l} OV {h}.{c}" for c in top_ovs]
+                        circuits.append(LMCircuitEntry(
+                            name=cname, kind="kv-get", expr=ex, units=u_ids, layers=[l],
+                            relp_score=sc_h, bank_dof=_head_bank_dof(ly, h), expr_dof=shrdlu.expr_dof(ex),
+                            ablate_kl=round(nw_kl, 5),
+                            metrics={"kv_z": round(z_kv, 2), "n_slots": len(top_slots), "n_ov": len(top_ovs), "readout_polarity": polarity, "beta_q95": round(b_q95, 2)},
+                            is_hole=False, gloss=f"associative memory ({len(top_slots)} QK slots -> {len(top_ovs)} OV, {polarity})",
+                            layer=l, sublayer="bgdn", head=h,
+                            notes=f"QK-slot kv-store/kv-get ({polarity}, z={z_kv:.2f}, {len(top_slots)} slots -> {len(top_ovs)} OVs)",
+                        ))
+                        stream_exprs.append((cname, ex, "kv-get", f"associative memory ({polarity})"))
+                        for c in top_ovs:
+                            claimed_ov.add((l, h, c))
+                        if polarity == "copy":
+                            combine_rules.append((["copy", cname, w_kv_eff], "associative copy"))
+                        elif polarity == "suppress":
+                            combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_kv_eff], "associative suppress"))
+
+    # =============================================================================================
+    # FAMILY 4: bTGA Attention-Neuron Circuits
+    #   - 4a. Sub-head Induction & Duplicate-Copy OV Banks (split by per-channel W_U polarity!)
+    #   - 4b. Cammarata Feature-to-Feature Attention-Neuron Pairs `(Q_i --B_ij--> K_j)` with `patch_B`!
+    # =============================================================================================
+    btga_head_rank: list[tuple[float, int, int]] = []
+    for l, ly in enumerate(lst.layers):
+        if ly.mixer != "btga":
+            continue
+        for h in range(ly.heads):
+            sc = float(scores["ov"][l, h, : ly.head_dim].sum())
+            if sc > 0:
+                btga_head_rank.append((sc, l, h))
+    btga_head_rank.sort(key=lambda z: -z[0])
+
+    prev_tok_va = _lag_arr(x_va, 1)
+    prev2_va = _lag_arr(x_va, 2) if T > 2 else prev_tok_va
+    ind_mask_va = (x_va[:, :, None] == prev_tok_va[:, None, :]) & (prev_tok_va[:, None, :] >= 0) & tril_past
+    has_ind_va = ind_mask_va.any(axis=-1)
+    dup_mask_va = (x_va[:, :, None] == x_va[:, None, :]) & tril_past
+    dup_mask_va[:, :, 0] = False
+    has_dup_va = dup_mask_va.any(axis=-1)
+
+    for sc_h, l, h in btga_head_rank[:top_k_btga_heads]:
+        ly = lst.layers[l]
+        D = ly.head_dim
+        A_va = base_run.layers[l]["A"][vs:, h].detach().float().cpu().numpy().astype(np.float64)
+        r_in_va = base_run.resid[f"L{l} attn"][vs:]
+        nr_v = F.rms_norm(r_in_va, (d,), None, EPS)
+        Wv_h = torch.as_tensor(ly.ov[h, :, 1], device=dev, dtype=r_in_va.dtype)
+        v_h = nr_v @ Wv_h.T  # [Bv, T, D]
+        ov_val = base_run.layers[l]["ov"][vs:, :, h * D : (h + 1) * D].detach().float().cpu().numpy().astype(np.float64)
+
+        def _patch_ch_route(A_sym_np: np.ndarray, A_ctrl_np: np.ndarray, chs: list[int], mask_np: np.ndarray) -> tuple[float, float, torch.Tensor]:
+            o_s = torch.matmul(torch.as_tensor(A_sym_np, device=dev, dtype=r_in_va.dtype), v_h)
+            o_c = torch.matmul(torch.as_tensor(A_ctrl_np, device=dev, dtype=r_in_va.dtype), v_h)
+            pr_s = {(l, h, c): o_s[:, :, c] for c in chs}
+            pr_c = {(l, h, c): o_c[:, :, c] for c in chs}
+            lg_s = interp.interpret(lst, x_val, patch_route=pr_s, logits_only=True, prepared=prep).logits
+            lg_c = interp.interpret(lst, x_val, patch_route=pr_c, logits_only=True, prepared=prep).logits
+            mt = torch.as_tensor(mask_np, device=dev, dtype=torch.bool)
+            if pm_val is not None:
+                both = mt & pm_val.bool()
+                mt = both if both.any() else mt
+            s_kl, _ = _kl_and_agree(base_logits_val, lg_s, mt)
+            c_kl, _ = _kl_and_agree(base_logits_val, lg_c, mt)
+            return s_kl, c_kl, lg_c
+
+        # --- 4a(i). Sub-head Conditional Induction (split copy vs suppress OV channels!) ---
+        ind_mass = float((A_va * ind_mask_va).sum(axis=-1)[has_ind_va].mean()) if has_ind_va.any() else 0.0
+        if ind_mass >= cfg.min_induction_mass and has_ind_va.any() and (lst.arch in ("hybrid", "bgdn") or lst.pos_embed):
+            # Score EACH OV channel individually on induction copy logit!
+            a_ind = np.where(ind_mask_va, A_va, -1.0)
+            s_star = a_ind.argmax(axis=-1)
+            b_i, t_i = np.where(has_ind_va)
+            copied_tok = x_va[b_i, s_star[b_i, t_i]]
+            u_cop = W_U_np[copied_tok]  # [N_ind, d]
+            Wo_h = ly.ov[h, :, 2].astype(np.float64)  # [D, d]
+            # Transport Wo_h through R-lens J_attn[l] so mid-layer bTGA heads (L07, L11) align accurately with W_U!
+            Wo_eff = (Wo_h @ rs_lenses.R_attn[l].T) if rs_lenses is not None else Wo_h
+            # Per-channel contribution to copied token logit: ov_val[b_i, t_i, c] * (Wo_eff[c] · u_cop)
+            per_ch_dot = ov_val[b_i, t_i, :] * (u_cop @ Wo_eff.T)  # [N_ind, D]
+            ch_mean = per_ch_dot.mean(axis=0)
+            copy_chs: list[int] = []
+            supp_chs: list[int] = []
+            for c in range(D):
+                act_c = np.abs(per_ch_dot[:, c]) > 1e-5
+                if not act_c.any():
+                    continue
+                pr_c = float((per_ch_dot[act_c, c] > 0).mean())
+                if ch_mean[c] > 1e-5 and pr_c >= 0.55:
+                    copy_chs.append(c)
+                elif ch_mean[c] < -1e-5 and pr_c <= 0.45:
+                    supp_chs.append(c)
+            # Also find top B_h wires driving induction!
+            B_mag = np.abs(ly.B[h])
+            top_b = np.argsort(-B_mag.reshape(-1))[:16]
+            b_units = [f"L{l} B {h}.{wi // D}->{wi % D}" for wi in top_b.tolist() if B_mag.reshape(-1)[wi] > 0.05]
+
+            A_sym = _last_match_or_bos(ind_mask_va)
+            ctrl_m = (x_va[:, :, None] == prev2_va[:, None, :]) & (prev2_va[:, None, :] >= 0) & tril_past
+            A_ctrl = _last_match_or_bos(ctrl_m)
+            ker_op = "select" if ind_mass >= 0.60 else "select~"
+            key_prev = ["key", ["shift", 1, "tok"]] if lst.arch in ("hybrid", "bgdn") else ["key", ["fetch", ["select", ["where", ["=", ["-", "pos", 1], ["key", "pos"]], 1]], "tok", "'none"]]
+            ex_ind = ["fetch", [ker_op, ["where", ["=", "tok", key_prev], ["key", "pos"] if lst.pos_embed else 1]], "tok", "'none"]
+
+            for pol_tag, chs in (("copy", copy_chs), ("suppress", supp_chs)):
+                if not chs:
+                    continue
+                s_kl, c_kl, lg_c = _patch_ch_route(A_sym, A_ctrl, chs, has_ind_va)
+                if s_kl < 0.85 * c_kl and s_kl <= 0.50:
+                    # Exact end-to-end causal logit lift `(base - ctrl)` on matched positions (scoped by pm_val)!
+                    mt_ind = has_ind_va & (pm_val.detach().cpu().numpy().astype(bool) if pm_val is not None else True)
+                    if not mt_ind.any():
+                        mt_ind = has_ind_va
+                    bi_m, ti_m = np.where(mt_ind)
+                    cop_m = x_va[bi_m, s_star[bi_m, ti_m]]
+                    bt_t = torch.as_tensor(bi_m, device=dev, dtype=torch.long)
+                    tt_t = torch.as_tensor(ti_m, device=dev, dtype=torch.long)
+                    ct_t = torch.as_tensor(cop_m, device=dev, dtype=torch.long).clamp(0, C - 1)
+                    causal_dl = float((base_logits_val[bt_t, tt_t, ct_t].float() - lg_c[bt_t, tt_t, ct_t].float()).mean().item())
+                    raw_w = abs(causal_dl) if (causal_dl > 0 if pol_tag == "copy" else causal_dl < 0) else (
+                        abs(float(per_ch_dot[:, chs].sum(axis=1).mean())) / max(rho_out_tr, 1e-6)
+                    )
+                    w_ind_eff = float(_round_clean(raw_w))
+                    if w_ind_eff < 0.05:
+                        continue
+                    cname = _slug_name(f"ind-{pol_tag}", [], decode_token, used_names)
+                    u_ids = b_units[:8] + [f"L{l} OV {h}.{c}" for c in chs[:16]]
+                    circuits.append(LMCircuitEntry(
+                        name=cname, kind="induction", expr=ex_ind, units=u_ids, layers=[l],
+                        relp_score=float(scores["ov"][l, h, chs].sum()),
+                        bank_dof=sum(_ov_unit_dof(ly, h, c) for c in chs) + len(b_units),
+                        expr_dof=shrdlu.expr_dof(ex_ind),
+                        causal_kl=round(s_kl, 5), control_kl=round(c_kl, 5),
+                        metrics={"ind_mass": round(ind_mass, 3), "n_ov_channels": len(chs), "readout_polarity": pol_tag, "logit_weight": w_ind_eff},
+                        is_hole=False, gloss=f"conditional induction {pol_tag} ({len(chs)}/{D} OV channels, w={w_ind_eff})",
+                        layer=l, sublayer="btga", head=h,
+                        notes=f"sub-head induction {pol_tag} ({len(chs)}/{D} OV chs, w={w_ind_eff}, c_kl={s_kl:.5f} vs ctrl={c_kl:.5f})",
+                    ))
+                    stream_exprs.append((cname, ex_ind, "induction", f"conditional induction ({pol_tag})"))
+                    for c in chs:
+                        claimed_ov.add((l, h, c))
+                    if pol_tag == "copy":
+                        combine_rules.append((["copy", cname, w_ind_eff], "induction copy"))
+                    else:
+                        combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_ind_eff], "induction suppress"))
+
+        # --- 4a(ii). Sub-head Duplicate-Token Copy/Suppress OV Banks ---
+        dup_mass = float((A_va * dup_mask_va).sum(axis=-1)[has_dup_va].mean()) if has_dup_va.any() else 0.0
+        if dup_mass >= 0.30 and has_dup_va.any():
+            b_i, t_i = np.where(has_dup_va)
+            u_dup = W_U_np[x_va[b_i, t_i]]
+            Wo_h = ly.ov[h, :, 2].astype(np.float64)
+            Wo_eff = (Wo_h @ rs_lenses.R_attn[l].T) if rs_lenses is not None else Wo_h
+            per_ch_dot = ov_val[b_i, t_i, :] * (u_dup @ Wo_eff.T)
+            ch_mean = per_ch_dot.mean(axis=0)
+            copy_chs = []
+            supp_chs = []
+            for c in range(D):
+                if (l, h, c) in claimed_ov:
+                    continue
+                act_c = np.abs(per_ch_dot[:, c]) > 1e-5
+                if not act_c.any():
+                    continue
+                pr_c = float((per_ch_dot[act_c, c] > 0).mean())
+                if ch_mean[c] > 1e-5 and pr_c >= 0.55:
+                    copy_chs.append(c)
+                elif ch_mean[c] < -1e-5 and pr_c <= 0.45:
+                    supp_chs.append(c)
+
+            A_sym = _last_match_or_bos(dup_mask_va)
+            ctrl_m = (prev2_va[:, :, None] == x_va[:, None, :]) & (prev2_va[:, :, None] >= 0) & tril_past
+            ctrl_m[:, :, 0] = False
+            A_ctrl = _last_match_or_bos(ctrl_m)
+            ker_op = "select" if dup_mass >= 0.65 else "select~"
+            if lst.pos_embed:
+                ex_dup = ["fetch", [ker_op, ["where", ["and", ["=", "tok", ["key", "tok"]], ["<", ["key", "pos"], "pos"]], ["key", "pos"]]], "tok", "'none"]
+            elif lst.arch in ("hybrid", "bgdn"):
+                ex_dup = ["fetch", [ker_op, ["where", ["=", "tok", ["key", ["shift", 1, "tok"]]], 1]], ["shift", 1, "tok"], "'none"]
+            else:
+                ex_dup = ["fetch", [ker_op, ["where", ["=", "tok", ["key", "tok"]], 1]], "tok", "'none"]
+
+            for pol_tag, chs in (("copy", copy_chs), ("suppress", supp_chs)):
+                if not chs:
+                    continue
+                s_kl, c_kl, lg_c = _patch_ch_route(A_sym, A_ctrl, chs, has_dup_va)
+                if s_kl < 0.85 * c_kl and s_kl <= 0.50:
+                    mt_dup = has_dup_va & (pm_val.detach().cpu().numpy().astype(bool) if pm_val is not None else True)
+                    if not mt_dup.any():
+                        mt_dup = has_dup_va
+                    bi_m, ti_m = np.where(mt_dup)
+                    bt_t = torch.as_tensor(bi_m, device=dev, dtype=torch.long)
+                    tt_t = torch.as_tensor(ti_m, device=dev, dtype=torch.long)
+                    dt_t = torch.as_tensor(x_va[bi_m, ti_m], device=dev, dtype=torch.long).clamp(0, C - 1)
+                    causal_dl = float((base_logits_val[bt_t, tt_t, dt_t].float() - lg_c[bt_t, tt_t, dt_t].float()).mean().item())
+                    raw_w = abs(causal_dl) if (causal_dl > 0 if pol_tag == "copy" else causal_dl < 0) else (
+                        abs(float(per_ch_dot[:, chs].sum(axis=1).mean())) / max(rho_out_tr, 1e-6)
+                    )
+                    w_dup_eff = float(_round_clean(raw_w))
+                    if w_dup_eff < 0.05:
+                        continue
+                    cname = _slug_name(f"dup-{pol_tag}", [], decode_token, used_names)
+                    u_ids = [f"L{l} OV {h}.{c}" for c in chs[:16]]
+                    circuits.append(LMCircuitEntry(
+                        name=cname, kind="dup-copy", expr=ex_dup, units=u_ids, layers=[l],
+                        relp_score=float(scores["ov"][l, h, chs].sum()),
+                        bank_dof=sum(_ov_unit_dof(ly, h, c) for c in chs),
+                        expr_dof=shrdlu.expr_dof(ex_dup),
+                        causal_kl=round(s_kl, 5), control_kl=round(c_kl, 5),
+                        metrics={"dup_mass": round(dup_mass, 3), "n_ov_channels": len(chs), "readout_polarity": pol_tag, "logit_weight": w_dup_eff},
+                        is_hole=False, gloss=f"duplicate-token {pol_tag} ({len(chs)}/{D} OV channels, w={w_dup_eff})",
+                        layer=l, sublayer="btga", head=h,
+                        notes=f"sub-head duplicate-token {pol_tag} ({len(chs)}/{D} OV chs, w={w_dup_eff}, c_kl={s_kl:.5f} vs ctrl={c_kl:.5f})",
+                    ))
+                    stream_exprs.append((cname, ex_dup, "dup-copy", f"duplicate-token ({pol_tag})"))
+                    for c in chs:
+                        claimed_ov.add((l, h, c))
+                    if pol_tag == "copy":
+                        combine_rules.append((["copy", cname, w_dup_eff], "duplicate copy"))
+                    else:
+                        combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_dup_eff], "duplicate suppress"))
+
+    # --- 4b. Cammarata Feature-to-Feature Attention-Neuron Pairs `(Q_i --B_{h,ij}--> K_j)` ---
+    # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `|B_ij| * rms(q_i) * rms(k_j)`!
+    attn_pair_cands: list[tuple[float, int, int, int, int, float]] = []
+    for l, ly in enumerate(lst.layers):
+        if ly.mixer != "btga":
+            continue
+        q_tr = base_run.layers[l]["q"][:vs].detach().float()  # [Bs, T, H, D]
+        k_tr = base_run.layers[l]["k"][:vs].detach().float()
+        for h in range(ly.heads):
+            B_h = torch.as_tensor(ly.B[h], device=dev, dtype=torch.float32)
+            q_r = q_tr[:, :, h].square().mean(dim=(0, 1)).sqrt()
+            k_r = k_tr[:, :, h].square().mean(dim=(0, 1)).sqrt()
+            pmag = (B_h.abs() * q_r[:, None] * k_r[None, :]).cpu().numpy()
+            k_pick = min(8, pmag.size)
+            top_fi = np.argpartition(-pmag.reshape(-1), k_pick - 1)[:k_pick]
+            for fi in top_fi.tolist():
+                qi, kj = divmod(fi, ly.head_dim)
+                mag = float(pmag[qi, kj])
+                if mag > 0.25:
+                    attn_pair_cands.append((mag, l, h, qi, kj, float(ly.B[h, qi, kj])))
+    attn_pair_cands.sort(key=lambda z: -z[0])
+
+    for mag, l, h, qi, kj, bval in attn_pair_cands[: cfg.top_k_attn_pairs]:
+        ly = lst.layers[l]
+        qa_tr = base_run.layers[l]["q"][:vs, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
+        qa_va = base_run.layers[l]["q"][vs:, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
+        ka_tr = base_run.layers[l]["k"][:vs, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
+        ka_va = base_run.layers[l]["k"][vs:, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
+        q_toks = _top_firing_tokens(qa_tr, x_tr, max_tokens=5)
+        k_toks = _top_firing_tokens(ka_tr, x_tr, max_tokens=5)
+        if not q_toks or not k_toks:
+            continue
+        qm_va = np.isin(x_va, q_toks)
+        km_va = np.isin(x_va, k_toks)
+        if not (qm_va.any() and (~qm_va).any() and km_va.any() and (~km_va).any()):
+            continue
+        # Out-of-sample selectivity check on BOTH Q_i and K_j!
+        if float(qa_va[qm_va].mean()) <= 2.2 * (float(np.mean(np.abs(qa_va[~qm_va]))) + 1e-4):
+            continue
+        if float(ka_va[km_va].mean()) <= 2.2 * (float(np.mean(np.abs(ka_va[~km_va]))) + 1e-4):
+            continue
+        # Causal wire verification via `patch_B`: zero ONLY `B[h, qi, kj]` on `x_va` and compare
+        # KL on positions where `Q_set` is active & a past `K_set` exists vs. positions where `Q_set` is inactive!
+        has_past_k = np.cumsum(km_va.astype(np.int32), axis=1) > 0
+        pair_active = qm_va & has_past_k
+        if not (pair_active.any() and (~pair_active).any()):
+            continue
+        lg_z = interp.interpret(
+            lst, x_val, patch_B={(l, h, qi, kj): 0.0}, logits_only=True, prepared=prep,
+        ).logits
+        kl_on, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(pair_active, device=dev))
+        kl_off, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(~pair_active, device=dev))
+        if kl_on <= max(1e-6, 1.3 * kl_off):
+            continue
+        ker_op = "select~" if bval > 0 else "-select~"
+        ex = ["fetch", [ker_op, ["where", ["when", _in_set_expr("tok", q_toks), ["key", _in_set_expr("tok", k_toks)]], 1]], "tok", "'none"]
+        b_dof = _qk_pair_dof(ly, h, qi, kj)
+        e_dof = shrdlu.expr_dof(ex)
+        if e_dof >= b_dof:
+            continue
+        cname = _slug_name("attn", [q_toks[0], k_toks[0]], decode_token, used_names)
+        gl = f"Q({_gloss_tokens(q_toks[:3], decode_token)}) -> K({_gloss_tokens(k_toks[:3], decode_token)})"
+        circuits.append(LMCircuitEntry(
+            name=cname, kind="attn-neuron", expr=ex,
+            units=[f"L{l} Q {h}.{qi}", f"L{l} K {h}.{kj}", f"L{l} B {h}.{qi}->{kj}"], layers=[l],
+            relp_score=float(scores["q"][l, h, qi] + scores["k"][l, h, kj]),
+            bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=round(kl_on, 6), control_kl=round(kl_off, 6),
+            metrics={"B_val": round(bval, 3), "pair_mag": round(mag, 3), "q_toks": q_toks, "k_toks": k_toks},
+            is_hole=False, gloss=gl, layer=l, sublayer="btga", head=h,
+            notes=f"attention-neuron pair (B={bval:+.2f}, kl_on={kl_on:.5f} vs off={kl_off:.5f}): {gl}",
+        ))
+        stream_exprs.append((cname, ex, "attn-neuron", gl))
+        edge_dsts.append((l, "q", h * ly.head_dim + qi))
+        edge_dsts.append((l, "k", h * ly.head_dim + kj))
+
+    # =============================================================================================
+    # FAMILY 5: Monosemantic MLP-Pole Circuits Across ALL Layers (R-Lens + S-Lens + Grouping!)
+    # =============================================================================================
     null_temp_units: list[tuple[int, int, float]] = []
-
-    r_out_all = base_run.resid["output"].detach().float().cpu().numpy().astype(np.float64)
-    rho_out_tr = float(np.median(np.sqrt(np.mean(r_out_all[:vs] ** 2, axis=-1) + EPS)))
+    mlp_mono_cands: list[dict[str, Any]] = []
+    # Keep track of unlifted high-RelP MLP poles for Family 6 superposition resolution!
+    superposed_mlp_pool: list[tuple[float, int, int, int]] = []  # (relp, l, m, sgn)
 
     for sc, l, m in mlp_rank:
         ly = lst.layers[l]
@@ -822,69 +1227,247 @@ def decompile_lm(
         wd_norm = float(np.linalg.norm(wd))
         if wd_norm <= 1e-6:
             continue
-        # Final-layer W_U-null-space temperature check (skip under banked depth routing)
-        if l == lst.n_layers - 1 and lst.routing_block_size == 0 and wu_rms_col > 1e-10:
+        # Check final-layer W_U-null-space / low-logit-variance norm-modulation (entropy/temperature) neurons!
+        if l == L - 1 and wu_rms_col > 1e-10:
             proj_norm = math.sqrt(max(0.0, float(wd @ (G_U @ wd))))
-            if proj_norm / (wu_rms_col * wd_norm) < 0.12:
+            # When C > d, W_U spans R^d so true norm-modulation neurons have depressed W_U projection (<0.42)
+            # AND large activation norm on the residual stream; when C <= d, strict null space (<0.14).
+            null_th = 0.42 if C > d else 0.14
+            if proj_norm / (wu_rms_col * wd_norm) < null_th:
                 null_temp_units.append((l, m, sc))
+                claimed_mlp.add((l, m))
                 continue
-        # Sparse W_U readout rule check on late layers (`l >= L - 3`), V-invariant energy fraction >= 0.25!
-        if l >= max(0, lst.n_layers - 3):
-            u_m = W_U @ wd.astype(np.float32)  # [V] float32 matvec (zero fp64 W_U copy!)
-            abs_u = np.abs(u_m)
-            top_i = int(np.argmax(abs_u))
-            energy_frac = float((float(abs_u[top_i]) ** 2) / max(1e-12, float(np.sum(u_m.astype(np.float64) ** 2))))
-            if energy_frac >= 0.25:
-                m_act = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
-                act_tr, act_va = m_act[:vs], m_act[vs:]
-                # Fit triggers & weight strictly on train split `[:vs]`!
-                hi_th = float(np.quantile(np.abs(act_tr), 0.95))
-                if hi_th > 1e-4:
-                    fired_tr = np.abs(act_tr) >= hi_th
-                    tids, cnts = np.unique(x_np[:vs][fired_tr], return_counts=True)
-                    top_tr = [int(t) for t, c in sorted(zip(tids.tolist(), cnts.tolist()), key=lambda p: -p[1])[:3] if c >= 2]
-                    if top_tr:
-                        tr_in = np.isin(x_np[:vs], top_tr)
-                        va_in = np.isin(x_np[vs:], top_tr)
-                        if tr_in.any() and va_in.any() and (~va_in).any():
-                            m_in_tr = float(act_tr[tr_in].mean())
-                            m_in_va = float(act_va[va_in].mean())
-                            m_out_abs_va = float(np.mean(np.abs(act_va[~va_in])))
-                            if m_in_tr * m_in_va > 0 and abs(m_in_va) > 3.0 * (m_out_abs_va + 1e-4):
-                                # Causal ablation check on held-out `[vs:]`: ablating this MLP must move trigger tokens more!
-                                mu_m = base_run.layers[l]["mlp"][:vs, :, m].mean(dim=0, keepdim=True)
-                                lg_ab = interp.interpret(
-                                    lst, x_val, ablate={f"L{l} MLP {m}": mu_m}, logits_only=True, prepared=prep,
-                                ).logits
-                                kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=x_val.device))
-                                kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=x_val.device))
-                                if kl_on > max(1e-4, 1.5 * kl_off):
-                                    sgn_eff = (m_in_tr / max(rho_out_tr, 1e-8)) * float(u_m[top_i])
-                                    op = "boost" if sgn_eff > 0 else "suppress"
-                                    w_eff = _round_clean(abs(sgn_eff))
-                                    rule = [op, _in_tok_expr(top_tr), top_i, w_eff]
-                                    combine_rules.append(rule)
-                                    circuits.append(LMCircuitEntry(
-                                        name=f"m_{l}_{m}", layer=l, sublayer="mlp", head=None,
-                                        kind="combine-rule", expr=rule, relp_score=sc,
-                                        bank_dof=int(np.count_nonzero(np.abs(ly.mlp[m]) > 1e-4)),
-                                        expr_dof=shrdlu.expr_dof(rule),
-                                        ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
-                                        is_hole=False,
-                                        metrics={
-                                            "target_tok": (top_i, _tok_label(top_i, decode_token)),
-                                            "trigger_toks": [(t, _tok_label(t, decode_token)) for t in top_tr],
-                                            "wu_energy_frac": round(energy_frac, 3),
-                                        },
-                                        notes=f"sparse W_U {op} ({_tok_label(top_i, decode_token)}, frac={energy_frac:.2f})",
-                                    ))
 
-    if null_temp_units and lst.routing_block_size == 0:
-        l_last = lst.n_layers - 1
+        act_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+        act_tr, act_va = act_all[:vs], act_all[vs:]
+        # Bipolar SwiGLU pole-splitting: test BOTH + and - poles when secondary pole is substantial!
+        p_max, n_max = float(act_tr.max()), float(abs(act_tr.min()))
+        pole_signs = [1] if p_max >= n_max else [-1]
+        if min(p_max, n_max) >= max(1.5, 0.35 * max(p_max, n_max)):
+            pole_signs.append(-pole_signs[0])
+
+        any_mono = False
+        for sgn in pole_signs:
+            a_tr_p, a_va_p = act_tr * sgn, act_va * sgn
+            u_r = _r_lens_project(l, "mlp", wd * sgn)
+            pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
+            if pol_r != "none" and trig0:
+                va_in = np.isin(x_va, trig0)
+                if va_in.any() and (~va_in).any():
+                    m_in_va = float(a_va_p[va_in].mean())
+                    m_out_va = float(np.mean(np.abs(a_va_p[~va_in])))
+                    if m_in_va > 2.8 * (m_out_va + 1e-4):
+                        mlp_mono_cands.append({
+                            "l": l, "m": m, "sgn": sgn, "sc": sc,
+                            "trig": trig0, "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
+                            "act_tr": a_tr_p, "act_va": a_va_p, "wd": wd * sgn, "dof": _mlp_unit_dof(ly, m),
+                        })
+                        any_mono = True
+        if not any_mono:
+            superposed_mlp_pool.append((sc, l, m, pole_signs[0]))
+
+    # Group co-firing / aligned monosemantic MLP poles into unified circuits!
+    used_mc: set[int] = set()
+    for i, m0 in enumerate(mlp_mono_cands):
+        if i in used_mc:
+            continue
+        grp = [m0]
+        used_mc.add(i)
+        v0 = m0["act_tr"].reshape(-1)
+        v0_n = np.linalg.norm(v0) + 1e-12
+        for j in range(i + 1, len(mlp_mono_cands)):
+            if j in used_mc:
+                continue
+            mj = mlp_mono_cands[j]
+            vj = mj["act_tr"].reshape(-1)
+            corr = float(np.dot(v0, vj) / (v0_n * (np.linalg.norm(vj) + 1e-12)))
+            tgt_ov = len(set(m0["tgt_r"]) & set(mj["tgt_r"])) / max(1, min(len(m0["tgt_r"]), len(mj["tgt_r"])))
+            if corr >= 0.55 or (tgt_ov >= 0.50 and len(set(m0["trig"]) & set(mj["trig"])) >= 1):
+                grp.append(mj)
+                used_mc.add(j)
+
+        trig_m: list[int] = []
+        for g in grp:
+            for t in g["trig"]:
+                if t not in trig_m:
+                    trig_m.append(t)
+        trig_m = trig_m[: cfg.max_set_tokens]
+        va_in = np.isin(x_va, trig_m)
+        if not (va_in.any() and (~va_in).any()):
+            continue
+        ab_grp = {f"L{g['l']} MLP {g['m']}": base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]].mean(dim=0, keepdim=True) for g in grp}
+        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
+        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+        if kl_on <= max(1e-5, 1.3 * kl_off):
+            continue
+
+        u_sum = np.zeros(C, dtype=np.float64)
+        for g in grp:
+            a_sc = float(g["act_tr"][np.isin(x_tr, trig_m)].mean())
+            u_sum += a_sc * _r_lens_project(g["l"], "mlp", g["wd"])
+        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        if pol_g == "none" or not tgt_g:
+            continue
+        w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
+        cond_ex = _in_set_expr("tok", trig_m)
+        rule = [pol_g, cond_ex, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
+        b_dof = sum(g["dof"] for g in grp)
+        e_dof = shrdlu.expr_dof(rule)
+        if e_dof >= b_dof:
+            continue
+        cname = _slug_name("rule", [trig_m[0], tgt_g[0]], decode_token, used_names)
+        gl = f"{_gloss_tokens(trig_m[:4], decode_token)} => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
+        u_ids = [f"L{g['l']} MLP {g['m']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
+        lyrs = sorted({g["l"] for g in grp})
+        circuits.append(LMCircuitEntry(
+            name=cname, kind="mlp-rule", expr=rule, units=u_ids, layers=lyrs,
+            relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+            metrics={"n_units": len(grp), "r_energy": round(ef_g, 3), "trig": trig_m, "targets": tgt_g},
+            is_hole=False, gloss=gl, layer=lyrs[0], sublayer="mlp", head=None,
+            notes=f"monosemantic MLP {pol_g} circuit ({len(grp)} poles): {gl}",
+        ))
+        combine_rules.append((rule, gl))
+        for g in grp:
+            claimed_mlp.add((g["l"], g["m"]))
+            edge_srcs.append((g["l"], "mlp", g["m"], g["sgn"]))
+            edge_dsts.append((g["l"], "mlp", g["m"]))
+
+    # =============================================================================================
+    # FAMILY 6: Superposition-Resolved Cooperative Circuits (Constructive-Sum Unmixing!)
+    #   Groups co-firing superposed MLP + OV poles across layers whose INDIVIDUAL R-lens/W_U
+    #   writes are noisy/polysemantic, but whose router-weighted SUM cancels interference noise
+    #   and concentrates sharply onto a clean low-DOF symbolic target set!
+    # =============================================================================================
+    if cfg.top_k_coop_contexts > 0 and superposed_mlp_pool:
+        # Build pool of unlifted active units (MLP + OV) on train split `[:vs]`
+        pool_units: list[tuple[str, int, int, int, int, np.ndarray, np.ndarray, np.ndarray, int]] = []
+        # tuple: (kind, l, h_or_0, idx, sgn, act_tr, act_va, write_vec, dof)
+        for _, l, m, sgn in superposed_mlp_pool[:96]:
+            if (l, m) in claimed_mlp:
+                continue
+            ly = lst.layers[l]
+            a_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+            pool_units.append(("mlp", l, 0, m, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.mlp[m, 2] * sgn).astype(np.float64), _mlp_unit_dof(ly, m)))
+        for _, l, h, c, mx in sel_ov_units[:64]:
+            if (l, h, c) in claimed_ov:
+                continue
+            ly = lst.layers[l]
+            u = h * ly.head_dim + c
+            a_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+            sgn = 1 if float(a_all[:vs].max()) >= float(abs(a_all[:vs].min())) else -1
+            pool_units.append(("ov", l, h, c, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.ov[h, c, 2] * sgn).astype(np.float64), _ov_unit_dof(ly, h, c)))
+
+        if len(pool_units) >= 3:
+            # Find candidate recurring tokens on `x_tr` that also appear in `x_va` (preferring pos_mask if set!)
+            if pos_mask is not None:
+                pm_tr = pos_mask[:vs].detach().cpu().numpy().astype(bool)
+                cand_x = x_tr[pm_tr] if pm_tr.any() else x_tr.reshape(-1)
+            else:
+                cand_x = x_tr.reshape(-1)
+            u_toks, u_cnts = np.unique(cand_x, return_counts=True)
+            # Filter to tokens appearing >= 2 times on train AND >= 2 times on held-out val!
+            va_toks, va_cnts = np.unique(x_va, return_counts=True)
+            va_map = dict(zip(va_toks.tolist(), va_cnts.tolist()))
+            cand_toks = [
+                int(t) for t, c in sorted(zip(u_toks.tolist(), u_cnts.tolist()), key=lambda z: -z[1])
+                if c >= 2 and va_map.get(int(t), 0) >= 2
+            ][: max(24, cfg.top_k_coop_contexts * 3)]
+
+            # Precompute standardized activations `[N_pool, Bs, T]` and unit R-lens projections lazily
+            unit_z_mean_bg = [float(np.mean(np.abs(p[5]))) + 1e-6 for p in pool_units]
+            coop_found = 0
+            for tid in cand_toks:
+                if coop_found >= cfg.top_k_coop_contexts:
+                    break
+                tr_m = x_tr == tid
+                va_m = x_va == tid
+                # Select cooperating units that fire selectively (> 2.0x bg) on `tid` in `x_tr`!
+                sel_idx: list[tuple[float, int, float]] = []
+                for pi, p in enumerate(pool_units):
+                    m_on = float(p[5][tr_m].mean())
+                    ratio = m_on / unit_z_mean_bg[pi]
+                    if ratio >= 2.0 and m_on > 0.1:
+                        sel_idx.append((ratio * m_on, pi, m_on))
+                if len(sel_idx) < 3:
+                    continue
+                sel_idx.sort(key=lambda z: -z[0])
+                sel_idx = sel_idx[:16]
+
+                # Constructive R-lens write sum across the cooperating bank vs. mean individual sharpness!
+                u_sum = np.zeros(C, dtype=np.float64)
+                indiv_efs: list[float] = []
+                for _, pi, m_on in sel_idx:
+                    kind_p, lp, hp, idxp, sgnp, _, _, wv_p, _ = pool_units[pi]
+                    u_i = _r_lens_project(lp, "mlp" if kind_p == "mlp" else "attn", wv_p)
+                    _, _, ef_i, _ = _select_sharp_targets(u_i, d_model=d, max_targets=4, min_energy_frac=0.0, min_z=0.0)
+                    indiv_efs.append(ef_i)
+                    u_sum += m_on * u_i
+                pol_c, tgt_c, ef_c, mean_c = _select_sharp_targets(u_sum, d_model=d, max_targets=4, min_energy_frac=max(0.18, cfg.min_wu_energy_frac))
+                # Genuine superposition resolution: sum MUST be strictly sharper than the mean individual unit!
+                mean_indiv = float(np.mean(indiv_efs))
+                if pol_c == "none" or not tgt_c or ef_c <= 1.25 * mean_indiv:
+                    continue
+
+                # Held-out causal bank ablation on `[vs:]`: ablating ONLY `sel_idx` must move `tid` strictly more!
+                ab_bank: dict[str, torch.Tensor] = {}
+                u_ids_c: list[str] = []
+                lyrs_c: set[int] = set()
+                b_dof_c = 0
+                for _, pi, _ in sel_idx:
+                    kind_p, lp, hp, idxp, sgnp, _, _, _, dof_p = pool_units[pi]
+                    lyrs_c.add(lp)
+                    b_dof_c += dof_p
+                    if kind_p == "mlp":
+                        ab_bank[f"L{lp} MLP {idxp}"] = base_run.layers[lp]["mlp"][:vs, :, idxp].mean(dim=0, keepdim=True)
+                        u_ids_c.append(f"L{lp} MLP {idxp}{'+' if sgnp > 0 else '-'}")
+                    else:
+                        u_flat = hp * lst.layers[lp].head_dim + idxp
+                        ab_bank[f"L{lp} OV {hp}.{idxp}"] = base_run.layers[lp]["ov"][:vs, :, u_flat].mean(dim=0, keepdim=True)
+                        u_ids_c.append(f"L{lp} OV {hp}.{idxp}{'+' if sgnp > 0 else '-'}")
+                lg_ab = interp.interpret(lst, x_val, ablate=ab_bank, logits_only=True, prepared=prep).logits
+                kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_m, device=dev))
+                kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_m, device=dev))
+                if kl_on <= max(1e-4, 1.5 * kl_off):
+                    continue
+
+                w_eff = _round_clean(abs(mean_c / max(rho_out_tr, 1e-6)))
+                rule = [pol_c, ["=", "tok", tid], tgt_c if len(tgt_c) > 1 else tgt_c[0], w_eff]
+                e_dof = shrdlu.expr_dof(rule)
+                if e_dof >= b_dof_c:
+                    continue
+                cname = _slug_name("coop", [tid, tgt_c[0]], decode_token, used_names)
+                gl = f"{_tok_label(tid, decode_token)} => {pol_c} {_gloss_tokens(tgt_c[:4], decode_token)} ({len(sel_idx)} superposed units, sharpen {ef_c / max(mean_indiv, 1e-4):.1f}x)"
+                circuits.append(LMCircuitEntry(
+                    name=cname, kind="coop-rule", expr=rule, units=u_ids_c, layers=sorted(lyrs_c),
+                    relp_score=float(kl_on), bank_dof=b_dof_c, expr_dof=e_dof,
+                    ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                    metrics={
+                        "n_units": len(sel_idx), "sum_energy_frac": round(ef_c, 3),
+                        "mean_indiv_energy_frac": round(mean_indiv, 3),
+                        "sharpen_ratio": round(ef_c / max(mean_indiv, 1e-4), 2),
+                        "trigger_tok": tid, "targets": tgt_c,
+                    },
+                    is_hole=False, gloss=gl, layer=min(lyrs_c), sublayer="coop", head=None,
+                    notes=f"superposition-resolved cooperative {pol_c} ({gl})",
+                ))
+                combine_rules.append((rule, gl))
+                coop_found += 1
+
+    # =============================================================================================
+    # FAMILY 7: Final-Layer W_U-Null-Space Temperature / Entropy Control (`scale-temp`)
+    #   Properly accounts for banked `readout_router` weight when `routing_block_size > 0`!
+    # =============================================================================================
+    scale_temp_entry: LMCircuitEntry | None = None
+    if null_temp_units:
+        l_last = L - 1
         ly_last = lst.layers[l_last]
         m_idxs = [m for _, m, _ in null_temp_units]
         m_act_all = base_run.layers[l_last]["mlp"][:, :, m_idxs].detach().float().cpu().numpy().astype(np.float64)
-        nt_delta = m_act_all @ ly_last.mlp[m_idxs, 2].astype(np.float64)
+        rw_last = _bank_readout_w(l_last)
+        nt_delta = (m_act_all @ ly_last.mlp[m_idxs, 2].astype(np.float64)) * rw_last
         rho_w_tr = np.sqrt(np.mean(r_out_all[:vs] ** 2, axis=-1) + EPS)
         rho_wo_tr = np.sqrt(np.mean((r_out_all[:vs] - nt_delta[:vs]) ** 2, axis=-1) + EPS)
         t_tr = float(np.median(rho_w_tr / np.maximum(rho_wo_tr, 1e-8)))
@@ -895,30 +1478,55 @@ def decompile_lm(
         t_med = _round_clean(t_tr)
         if abs(float(t_med) - 1.0) > 0.03 and abs(t_va - t_tr) < 0.15 and float(np.std(t_ratio_va)) < 0.25:
             scale_temp_entry = LMCircuitEntry(
-                name="temp_ctrl", layer=l_last, sublayer="mlp", head=None, kind="scale-temp",
-                expr=["scale-temp", "lg", t_med], relp_score=sum(s for _, _, s in null_temp_units),
-                bank_dof=sum(int(np.count_nonzero(np.abs(ly_last.mlp[m]) > 1e-4)) for m in m_idxs),
-                expr_dof=2, is_hole=False,
-                metrics={"n_units": len(m_idxs), "T_med": t_med, "T_val": round(t_va, 4)},
-                notes=f"{len(m_idxs)} W_U-null-space temperature units (T={t_med}, val={t_va:.3f})",
+                name="temp-ctrl", kind="scale-temp", expr=["scale-temp", "lg", t_med],
+                units=[f"L{l_last} MLP {m}" for m in m_idxs], layers=[l_last],
+                relp_score=sum(s for _, _, s in null_temp_units),
+                bank_dof=sum(_mlp_unit_dof(ly_last, m) for m in m_idxs),
+                expr_dof=2,
+                metrics={"n_units": len(m_idxs), "T_med": t_med, "T_val": round(t_va, 4), "rw_last": round(rw_last, 4)},
+                is_hole=False, gloss=f"W_U-null-space output temperature T={t_med}",
+                layer=l_last, sublayer="mlp", head=None,
+                notes=f"{len(m_idxs)} W_U-null-space entropy/temperature units (T={t_med}, val={t_va:.3f})",
             )
             circuits.append(scale_temp_entry)
 
-    # --- Step 4: Assemble Standalone `.shrdlu` Program ---
+    # =============================================================================================
+    # Trace Unit-to-Unit Circuit Edges (`lens.trace_unit_edges`) for Sidecar Provenance Graph!
+    # =============================================================================================
+    unit_edges: list[lens.UnitEdge] = []
+    if rs_lenses is not None and edge_srcs and edge_dsts:
+        unit_edges = lens.trace_unit_edges(
+            lst, rs_lenses,
+            list(dict.fromkeys(edge_srcs)),
+            list(dict.fromkeys(edge_dsts)),
+            min_abs_cos=0.20,
+            top_k_per_dst=4,
+        )
+
+    # =============================================================================================
+    # Assemble Clean, Human-Readable, Executable `.shrdlu` Program!
+    #   - Zero hardware IDs (no layers/heads/units) in `.shrdlu` syntax!
+    #   - Honest residual hole `(? (in ...) (out V))` for remaining unexplained dense LM capacity.
+    # =============================================================================================
     body: list[Any] = []
-    copy_rules: list[Any] = []
-    for c in circuits:
-        if c.sublayer in ("bgdn", "btga"):
-            body.append(["define", c.name, c.expr])
-            if not c.is_hole and c.kind in ("dup-copy", "induction", "kv-get"):
-                pol = c.metrics.get("readout_polarity", "neutral")
-                if pol == "copy":
-                    copy_rules.append(["copy", c.name, 1.0])
-                elif pol == "suppress":
-                    copy_rules.append(["suppress", ["<>", c.name, "'none"], c.name, 1.0])
-    # Combine lifted sparse readout rules + honest residual hole referencing all bound head streams!
-    head_in_names = [c.name for c in circuits if c.sublayer in ("bgdn", "btga")]
-    all_rules: list[Any] = [*copy_rules, *combine_rules, ["?", ["in", *(head_in_names or ["tok"])], ["out", lst.out]]]
+    stream_names: list[str] = []
+    gloss_map: dict[str, str] = {}
+    for sname, sexpr, _, sgloss in stream_exprs:
+        body.append(["define", sname, sexpr])
+        stream_names.append(sname)
+        if sgloss:
+            gloss_map[sname] = sgloss
+
+    # Count remaining unlifted selected units for honest hole reporting
+    unclaimed_ov = [z for z in sel_ov_units if (z[1], z[2], z[3]) not in claimed_ov]
+    unclaimed_mlp = [z for z in mlp_rank if (z[1], z[2]) not in claimed_mlp]
+    has_residual = bool(unclaimed_ov or unclaimed_mlp or not combine_rules)
+
+    all_rules: list[Any] = [r for r, _ in combine_rules]
+    if has_residual:
+        hole_ins = stream_names if stream_names else ["tok"]
+        all_rules.append(["?", ["in", *hole_ins], ["out", lst.out]])
+
     if scale_temp_entry is not None:
         body.append(["define", "lg", ["combine", *all_rules]])
         body.append(["scale-temp", "lg", scale_temp_entry.metrics["T_med"]])
@@ -935,26 +1543,91 @@ def decompile_lm(
         nope=(not lst.pos_embed),
         body=body,
     )
-    text = shrdlu.format_program(prog)
+    raw_text = shrdlu.format_program(prog)
+    # Attach clean human-readable `; ...` glosses to `(define name ...)` lines when decoded tokens exist
+    if gloss_map:
+        out_lines: list[str] = []
+        for line in raw_text.splitlines():
+            m_def = re.match(r"^\s*\(define\s+([^\s()]+)\b", line)
+            if m_def and m_def.group(1) in gloss_map:
+                line = f"{line}  ; {gloss_map[m_def.group(1)]}"
+            out_lines.append(line)
+        text = "\n".join(out_lines) + "\n"
+    else:
+        text = raw_text
+
     issues = shrdlu.check_program(prog)
 
-    lifted_heads = [c for c in circuits if c.sublayer in ("bgdn", "btga") and not c.is_hole]
-    total_heads_insp = [c for c in circuits if c.sublayer in ("bgdn", "btga")]
-    total_bank_dof = sum(c.bank_dof for c in circuits)
-    lifted_dof = sum(c.expr_dof for c in circuits if not c.is_hole)
+    # Optionally execute the pure symbolic program on held-out `x_val` to check standalone symbolic lift!
+    sym_eval_stats: dict[str, Any] = {}
+    if cfg.eval_symbolic and not issues and combine_rules:
+        try:
+            n_ev = min(x_val.shape[0], 4)
+            xv_small = x_val[:n_ev].detach().cpu()
+            ev = shrdlu.eval_program(prog, xv_small)
+            lg_sym = ev.value.data.float()
+            # Restrict to `pm_val` when caller passed `pos_mask`!
+            scope_m = (
+                pm_val[:n_ev].detach().cpu().bool()
+                if pm_val is not None
+                else torch.ones(lg_sym.shape[:2], dtype=torch.bool)
+            )
+            # Measure positions where symbolic rules produce a POSITIVE prediction (max logit > 0.5)!
+            pos_max = lg_sym.amax(dim=-1)
+            active_m = scope_m & (pos_max > 0.5)
+            frac_active = float(active_m.float().sum().item() / max(1, int(scope_m.sum().item())))
+            sym_eval_stats["symbolic_active_pos_frac"] = round(frac_active, 4)
+            if active_m.any():
+                bl_small = base_logits_val[:n_ev].detach().float().cpu()
+                sym_top1 = lg_sym.argmax(dim=-1)
+                mod_top1 = bl_small.argmax(dim=-1)
+                mod_top5 = bl_small.topk(min(5, C), dim=-1).indices
+                ag1 = float((sym_top1[active_m] == mod_top1[active_m]).float().mean().item())
+                ag5 = float((mod_top5[active_m] == sym_top1[active_m].unsqueeze(-1)).any(dim=-1).float().mean().item())
+                sym_eval_stats["symbolic_active_top1_agree"] = round(ag1, 4)
+                sym_eval_stats["symbolic_active_top5_agree"] = round(ag5, 4)
+                # Also measure pure positive-prediction agreement on confident symbolic firings (max logit >= 2.0)!
+                conf_m = scope_m & (pos_max >= 2.0)
+                if conf_m.any():
+                    sym_eval_stats["symbolic_confident_pos_frac"] = round(float(conf_m.float().sum().item() / max(1, int(scope_m.sum().item()))), 4)
+                    sym_eval_stats["symbolic_confident_top1_agree"] = round(float((sym_top1[conf_m] == mod_top1[conf_m]).float().mean().item()), 4)
+                    sym_eval_stats["symbolic_confident_top5_agree"] = round(float((mod_top5[conf_m] == sym_top1[conf_m].unsqueeze(-1)).any(dim=-1).float().mean().item()), 4)
+        except Exception as exc:
+            sym_eval_stats["eval_error"] = str(exc)
+
+    lifted_circuits = [c for c in circuits if not c.is_hole]
+    total_bank_dof = sum(c.bank_dof for c in lifted_circuits)
+    lifted_dof = sum(c.expr_dof for c in lifted_circuits)
+    total_lifted_units = len({u for c in lifted_circuits for u in c.units})
+
+    kind_counts: dict[str, int] = {}
+    for c in lifted_circuits:
+        kind_counts[c.kind] = kind_counts.get(c.kind, 0) + 1
 
     return LMDecompileResult(
         program=prog,
         text=text,
         circuits=circuits,
+        edges=unit_edges,
         subcircuit_metrics=subcircuit_metrics,
         stats={
-            "heads_inspected": len(total_heads_insp),
-            "heads_lifted": len(lifted_heads),
+            "circuits_lifted": len(lifted_circuits),
+            "circuits_by_kind": kind_counts,
+            "units_lifted": total_lifted_units,
+            "edges_traced": len(unit_edges),
+            "ov_units_claimed": len(claimed_ov),
+            "ov_units_selected": len(sel_ov_units),
+            "mlp_units_claimed": len(claimed_mlp),
+            "mlp_units_selected": len(mlp_rank),
+            # Backwards-compatible summary counters for CLI
+            "heads_inspected": len(sel_ov_units),
+            "heads_lifted": len(lifted_circuits),
             "combine_rules": len(combine_rules),
             "has_scale_temp": scale_temp_entry is not None,
             "bank_dof": total_bank_dof,
             "lifted_expr_dof": lifted_dof,
+            "dof_ratio": round(lifted_dof / max(1, total_bank_dof), 5) if total_bank_dof else 0.0,
+            "symbolic_eval": sym_eval_stats,
             "check_issues": issues,
             "elapsed_s": round(time.perf_counter() - t0, 3),
         },

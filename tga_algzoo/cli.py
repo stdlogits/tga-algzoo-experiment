@@ -578,13 +578,22 @@ def main(argv: list[str] | None = None) -> None:
                 "stats": res.stats,
                 "circuits": [
                     {
-                        "name": c.name, "layer": c.layer, "sublayer": c.sublayer, "head": c.head,
-                        "kind": c.kind, "relp_score": c.relp_score, "bank_dof": c.bank_dof,
+                        "name": c.name, "kind": c.kind, "units": c.units, "layers": c.layers,
+                        "layer": c.layer, "sublayer": c.sublayer, "head": c.head,
+                        "relp_score": c.relp_score, "bank_dof": c.bank_dof,
                         "expr_dof": c.expr_dof, "causal_kl": c.causal_kl, "control_kl": c.control_kl,
-                        "ablate_kl": c.ablate_kl, "is_hole": c.is_hole, "notes": c.notes,
-                        "metrics": c.metrics,
+                        "ablate_kl": c.ablate_kl, "is_hole": c.is_hole, "gloss": c.gloss,
+                        "notes": c.notes, "metrics": c.metrics,
                     }
                     for c in res.circuits
+                ],
+                "edges": [
+                    {
+                        "src": f"L{e.src_layer} {e.src_kind}{e.src_unit}{'+' if e.src_sign > 0 else '-'}",
+                        "dst": f"L{e.dst_layer} {e.dst_kind}{e.dst_unit}",
+                        "score": e.score, "raw_dot": e.raw_dot,
+                    }
+                    for e in res.edges
                 ],
             }, indent=2) + "\n")
         if args.out:
@@ -592,7 +601,8 @@ def main(argv: list[str] | None = None) -> None:
             Path(args.out).write_text(res.text)
             print(
                 f"decompiled LM {args.listing} -> {args.out}: "
-                f"lifted {res.stats['heads_lifted']}/{res.stats['heads_inspected']} heads, "
+                f"lifted {res.stats['circuits_lifted']} circuits ({res.stats['units_lifted']} units, "
+                f"{res.stats['edges_traced']} edges), "
                 f"dof={res.stats['lifted_expr_dof']}/{res.stats['bank_dof']} ({res.stats['elapsed_s']:.2f}s)"
             )
         else:

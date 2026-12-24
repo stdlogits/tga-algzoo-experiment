@@ -1,0 +1,689 @@
+"""Exact RelP R-lens, S-lens, bGDN delta-rule unrolling, and unit-to-unit circuit edges (`tga_algzoo/lens.py`).
+
+Brings `neuron-lens`-style unit-level mechanistic reading natively onto `etaoin` `Listing`s across
+`btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and banked depth routing):
+
+- **`unroll_bgdn_layer`**: Exact closed-form triangular solve (`A_gdn = W L^{-1} diag(β)`) matching
+  `gdn_recurrence` to machine precision, yielding exact per-position transport weights `A_gdn` and
+  pseudo-values `u = L^{-1} diag(β) v` for per-QK-slot -> OV neuron attribution.
+- **`fit_rs_lenses`**: Vectorized RelP-linearized forward (**S-lens** `K_l`: `embed -> site`) and
+  reverse (**R-lens** `J_l`: `site -> final pre-norm residual`) Jacobian transport matrices (`[d, d]`
+  per site), plus per-site RMS residual metrics `s2` and mean banked-routing weights.
+- **`trace_unit_edges`**: Metric-weighted direct composition edges between upstream writer poles
+  (MLP `±`, OV `±`) and downstream reader poles (MLP `±`, OV `v`/`g`, Q/K attention neurons),
+  accounting for banked depth routing when `routing_block_size > 0`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import asm, interp
+from .gdn_ops import causal_depthwise_conv, gdn_decay
+
+EPS = asm.EPS
+
+
+@dataclass
+class UnrolledBGDN:
+    """Exact unrolled `bGDN` layer state (`out_raw = A @ v_act` to machine precision)."""
+
+    A: torch.Tensor          # [B, H, T, T] effective causal mixing matrix
+    u: torch.Tensor          # [B, H, T, D] pseudo-values `L^{-1} diag(beta) v_act`
+    q_routed: torch.Tensor   # [B, H, T, D] L2-normalized routed queries `q @ B_h`
+    k: torch.Tensor          # [B, H, T, D] L2-normalized keys
+    v_act: torch.Tensor      # [B, H, T, D] SiLU(v_conv)
+    alpha: torch.Tensor      # [B, H, T] decay in (0, 1]
+    beta: torch.Tensor       # [B, H, T] step size in (0, 2)
+    gc: torch.Tensor         # [B, H, T] cumulative log decay
+    gam: torch.Tensor        # [B, H, T, T] exp(gc_t - gc_s) for s <= t, 0 for s > t
+    o_raw: torch.Tensor      # [B, T, H, D] pre-RMSNorm recurrence output
+    inv_rms_o: torch.Tensor  # [B, T, H, 1] output RMSNorm scale
+    g_pre: torch.Tensor      # [B, T, H*D] pre-sigmoid gate logits
+    v_pre: torch.Tensor      # [B, T, H*D] pre-SiLU v_conv outputs
+
+
+@torch.no_grad()
+def unroll_bgdn_layer(
+    ly: asm.Layer,
+    r_in: torch.Tensor,
+    *,
+    eps: float = EPS,
+) -> UnrolledBGDN:
+    """Unroll one `bGDN` layer via exact triangular solve (`A = W L^{-1} diag(beta)`)."""
+    assert ly.mixer == "bgdn"
+    dev = r_in.device
+    calc_dt = torch.float64 if r_in.dtype == torch.float64 else torch.float32
+    B, T, d = r_in.shape
+    H, D = ly.heads, ly.head_dim
+    HD = H * D
+
+    T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=calc_dt, device=dev)
+    nr = F.rms_norm(r_in.to(calc_dt), (d,), None, eps)
+
+    W_qkv = torch.cat([
+        T_(ly.q.reshape(HD, d)),
+        T_(ly.k.reshape(HD, d)),
+        T_(ly.ov[:, :, 1].reshape(HD, d)),
+    ], dim=0)
+    qkv_lin = nr @ W_qkv.T
+    qkv_conv = torch.cat([
+        T_(ly.q_conv.reshape(HD, -1)),
+        T_(ly.k_conv.reshape(HD, -1)),
+        T_(ly.v_conv.reshape(HD, -1)),
+    ], dim=0)
+    qkv_pre = causal_depthwise_conv(qkv_lin, qkv_conv)
+    q_pre, k_pre, v_pre = qkv_pre.split(HD, dim=-1)
+    q_act = F.silu(q_pre).reshape(B, T, H, D)
+    k_act = F.silu(k_pre).reshape(B, T, H, D)
+    v_act = F.silu(v_pre).reshape(B, T, H, D)
+
+    q_u = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + eps)
+    k_u = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + eps)
+    B_mat = T_(ly.B)  # [H, D, D]
+    q_routed = torch.matmul(q_u.transpose(1, 2), B_mat)  # [B, H, T, D]
+    k_h = k_u.transpose(1, 2)                             # [B, H, T, D]
+    v_h = v_act.transpose(1, 2)                           # [B, H, T, D]
+
+    raw_a = nr @ T_(ly.a_read).T  # [B, T, H]
+    raw_b = nr @ T_(ly.b_read).T  # [B, T, H]
+    decay = gdn_decay(raw_a, T_(ly.A_log), T_(ly.dt_bias)).transpose(1, 2)  # [B, H, T]
+    alpha = decay.exp()
+    beta = 2.0 * torch.sigmoid(raw_b).transpose(1, 2)  # [B, H, T]
+    gc = decay.cumsum(dim=-1)
+
+    idx = torch.arange(T, device=dev)
+    causal = idx[:, None] >= idx[None, :]
+    strict = idx[:, None] > idx[None, :]
+    gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(~causal, float("-inf")).exp()
+
+    kk = torch.matmul(k_h, k_h.transpose(-1, -2))
+    qk = torch.matmul(q_routed * (D ** -0.5), k_h.transpose(-1, -2))
+    eye = torch.eye(T, dtype=calc_dt, device=dev)
+    L_mat = eye + beta[..., None] * (kk * gam * strict.to(calc_dt))
+    # Solve L @ X = I -> X = L^{-1}, then M = L^{-1} diag(beta)
+    eye_b = eye.expand_as(L_mat)
+    L_inv = torch.linalg.solve_triangular(L_mat, eye_b, upper=False, unitriangular=True)
+    M_mat = L_inv * beta[..., None, :]
+    W_mat = qk * gam
+    A_gdn = torch.matmul(W_mat, M_mat)  # [B, H, T, T]
+    u_pseudo = torch.matmul(M_mat, v_h)  # [B, H, T, D]
+
+    o_raw = torch.matmul(A_gdn, v_h).transpose(1, 2)  # [B, T, H, D]
+    inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + eps)
+    g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+
+    return UnrolledBGDN(
+        A=A_gdn, u=u_pseudo, q_routed=q_routed, k=k_h, v_act=v_h,
+        alpha=alpha, beta=beta, gc=gc, gam=gam,
+        o_raw=o_raw, inv_rms_o=inv_rms_o, g_pre=g_pre, v_pre=v_pre,
+    )
+
+
+@torch.no_grad()
+def bgdn_slot_to_ov_energy(un: UnrolledBGDN) -> torch.Tensor:
+    """Exact per-QK-slot -> OV-channel transport RMS matrix `[H, D_k, D_v]`.
+
+    For each head `h`, QK slot `c` adds `coef_c @ u_pseudo[:, h, :, j]` to OV channel `j`,
+    where `coef_c[t, r] = q_routed[t, c] * D^{-1/2} * gam[t, r] * k[r, c]`. Summing over `c`
+    reproduces `o_raw` identically.
+    """
+    # Compute mean-square energy of each (h, c, j) contribution across (B, T)
+    B, H, T, D = un.u.shape
+    scale = D ** -0.5
+    # S_c[b, h, t, c, j] is too large if materialized whole; compute per-head cleanly!
+    # Notice: (q_routed[t, c] * scale) * sum_{r <= t} gam[t, r] * k[r, c] * u[r, j]
+    # Let M_ku[b, h, t, c, j] = sum_{r <= t} gam[t, r] * k[r, c] * u[r, j]
+    # Even cleaner & O(B * H * T^2 * D) with tiny memory: chunk over c!
+    out = torch.zeros((H, D, D), dtype=torch.float32, device=un.u.device)
+    gam = un.gam.float()           # [B, H, T, T]
+    qr = (un.q_routed.float() * scale)  # [B, H, T, D]
+    kh = un.k.float()              # [B, H, T, D]
+    uh = un.u.float()              # [B, H, T, D]
+    g_sc = (torch.sigmoid(un.g_pre.float()).reshape(B, T, H, D) * un.inv_rms_o.float()).permute(0, 2, 1, 3)  # [B, H, T, D]
+    chunk = 16
+    for c0 in range(0, D, chunk):
+        c1 = min(D, c0 + chunk)
+        # ku: [B, H, T, C, D] = kh[:, :, :, c0:c1, None] * uh[:, :, :, None, :]
+        # Contract over r via gam: [B, H, T_t, T_r] @ [B, H, T_r, C*D] -> [B, H, T_t, C, D]
+        ku = (kh[:, :, :, c0:c1, None] * uh[:, :, :, None, :]).reshape(B, H, T, (c1 - c0) * D)
+        acc = torch.matmul(gam, ku).reshape(B, H, T, c1 - c0, D)
+        contrib = qr[:, :, :, c0:c1, None] * acc * g_sc[:, :, :, None, :]
+        out[:, c0:c1, :] = contrib.square().mean(dim=(0, 2)).sqrt()
+    return out
+
+
+@dataclass
+class RSLenses:
+    """RelP-linearized S-lens (embed -> site) and R-lens (site -> output) transport matrices."""
+
+    S_attn: np.ndarray     # [L, d, d] forward Jacobian `embed -> L attn input`
+    S_mlp: np.ndarray      # [L, d, d] forward Jacobian `embed -> L mlp input`
+    R_attn: np.ndarray     # [L, d, d] reverse Jacobian `L attn output -> final pre-norm`
+    R_mlp: np.ndarray      # [L, d, d] reverse Jacobian `L mlp output -> final pre-norm`
+    s2_attn: np.ndarray    # [L, d] RMS coordinate scale at `L attn input`
+    s2_mlp: np.ndarray     # [L, d] RMS coordinate scale at `L mlp input`
+    s2_out: np.ndarray     # [d] RMS coordinate scale at final pre-norm `output`
+    mean_readout_rw: np.ndarray | None = None  # [n_banks] mean readout router weights (if block-routing)
+    mean_attn_rw: list[np.ndarray | None] = field(default_factory=list)
+    mean_mlp_rw: list[np.ndarray | None] = field(default_factory=list)
+
+
+def _silu_deriv(x: torch.Tensor) -> torch.Tensor:
+    s = torch.sigmoid(x)
+    return s * (1.0 + x * (1.0 - s))
+
+
+def _apply_conv_linear(x: torch.Tensor, conv_w: torch.Tensor) -> torch.Tensor:
+    """Linear depthwise causal conv on `[N, T, C]` with `conv_w` `[C, K]` (identical to `causal_depthwise_conv`)."""
+    N, T, C = x.shape
+    K = conv_w.shape[-1]
+    xt = x.transpose(1, 2)  # [N, C, T]
+    if K > 1:
+        xt = F.pad(xt, (K - 1, 0))
+    return F.conv1d(xt, conv_w[:, None, :], groups=C).transpose(1, 2)
+
+
+def _apply_conv_transpose(y: torch.Tensor, conv_w: torch.Tensor) -> torch.Tensor:
+    """Exact transpose (anti-causal) of depthwise causal conv on `[N, T, C]` with `conv_w` `[C, K]`."""
+    N, T, C = y.shape
+    K = conv_w.shape[-1]
+    yt = y.transpose(1, 2)  # [N, C, T]
+    if K > 1:
+        yt = F.pad(yt, (0, K - 1))
+    # Reverse kernel along tap axis for transpose of causal conv
+    w_rev = torch.flip(conv_w, dims=[-1])[:, None, :]
+    return F.conv1d(yt, w_rev, groups=C).transpose(1, 2)
+
+
+@torch.no_grad()
+def fit_rs_lenses(
+    lst: asm.Listing,
+    x: torch.Tensor,
+    *,
+    device: str | torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+    skip_first: int = 0,
+    max_docs: int = 16,
+    max_seq: int = 128,
+    penultimate_r: bool = True,
+) -> RSLenses:
+    """Compute exact RelP-linearized S-lens (`K_l`) and R-lens (`J_l`) matrices `[L, d, d]`.
+
+    - **S-lens (`K_l`)**: pushes `d` identity basis tangents forward from `embed` to each layer's
+      `attn` and `mlp` inputs, averaged over valid positions `[skip_first, T)`.
+    - **R-lens (`J_l`)**: pulls `d` identity basis cotangents backward from final pre-norm residual
+      (or penultimate layer output when `penultimate_r=True` and `L >= 2`, avoiding last-block
+      readout distortion per `neuron-lens` findings §30) to each layer's `mlp` and `attn` outputs.
+    - Supports `btga`, `hybrid`, `bgdn`, heterogeneous `(H_l, D_l)`, and banked depth routing!
+    """
+    dev = x.device if device is None else torch.device(device)
+    calc_dt = torch.float64 if (dtype == torch.float64 and dev.type != "mps") else torch.float32
+    x_sub = x[:max_docs, :max_seq].to(dev)
+    B, T = x_sub.shape
+    L, d, M = lst.n_layers, lst.d, lst.mlp_dim
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
+    T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=calc_dt, device=dev)
+
+    # --- Step 1: Primal forward pass caching exact per-layer RelP linearization constants ---
+    if lst.vocab is not None:
+        r = T_(lst.embed)[x_sub]
+    else:
+        r = x_sub.to(calc_dt).unsqueeze(-1) * T_(lst.embed[0])
+        if lst.val_bias is not None:
+            r = r + T_(lst.val_bias)
+    if lst.pos_embed:
+        r = r + T_(lst.pos)[:T].unsqueeze(0)
+
+    bank_sources: list[torch.Tensor] = [r] if use_br else []
+    cell_partial: torch.Tensor | None = None
+    layer_lin: list[dict[str, Any]] = []
+    s2_attn = np.zeros((L, d), dtype=np.float64)
+    s2_mlp = np.zeros((L, d), dtype=np.float64)
+    mean_attn_rw: list[np.ndarray | None] = []
+    mean_mlp_rw: list[np.ndarray | None] = []
+
+    def _route_with_weights(srcs: list[torch.Tensor], rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if rt is None:
+            return sum(srcs[1:], srcs[0]), None
+        vals = torch.stack(srcs, dim=0)  # [N, B, T, d]
+        rq = T_(rt[0])
+        rb = T_(rt[1])
+        dots = (vals * rq).sum(dim=-1)
+        inv_r = torch.rsqrt(vals.square().mean(dim=-1) + EPS)
+        w = (dots * inv_r + rb[:, None, None]).softmax(dim=0)  # [N, B, T]
+        return (w.unsqueeze(-1) * vals).sum(dim=0), w
+
+    for l, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
+        HD = H * D
+        opens = use_br and (l % K_br == 0)
+        rw_a: torch.Tensor | None = None
+        if use_br:
+            attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
+            r, rw_a = _route_with_weights(attn_srcs, ly.attn_router)
+            mean_attn_rw.append(None if rw_a is None else rw_a.mean(dim=(1, 2)).cpu().numpy())
+        else:
+            mean_attn_rw.append(None)
+
+        s2_attn[l] = r.square().mean(dim=(0, 1)).sqrt().cpu().numpy()
+        inv_rms_a = torch.rsqrt(r.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, 1]
+        nr_a = r * inv_rms_a
+        info: dict[str, Any] = {
+            "mixer": ly.mixer, "H": H, "D": D, "opens": opens,
+            "inv_rms_a": inv_rms_a, "rw_a": rw_a,
+        }
+
+        W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
+        W_v = T_(ly.ov[:, :, 1].reshape(HD, d))
+        W_o = T_(ly.ov[:, :, 2].reshape(HD, d))
+        if ly.mixer == "btga":
+            q_pre = nr_a @ T_(ly.q.reshape(HD, d)).T
+            k_pre = nr_a @ T_(ly.k.reshape(HD, d)).T
+            q_a = F.silu(q_pre).reshape(B, T, H, D)
+            k_a = F.silu(k_pre).reshape(B, T, H, D)
+            q_n = F.rms_norm(q_a, (D,), None, EPS) * T_(ly.gamma)
+            k_n = F.rms_norm(k_a, (D,), None, EPS)
+            qr = torch.matmul(q_n.transpose(1, 2), T_(ly.B))
+            sc = torch.matmul(qr, k_n.transpose(1, 2).transpose(-1, -2)) * (D ** -0.5)
+            if lst.causal:
+                cm = torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), diagonal=1)
+                sc = sc.masked_fill(cm, float("-inf"))
+            A_m = F.softmax(sc, dim=-1)  # [B, H, T, T]
+            v_h = (nr_a @ W_v.T).reshape(B, T, H, D)
+            o_h = torch.matmul(A_m, v_h.transpose(1, 2)).transpose(1, 2).reshape(B, T, HD)
+            g_pre = nr_a @ W_g.T
+            g_sig = torch.sigmoid(g_pre)
+            act_ov = g_sig * o_h
+            attn_write = act_ov @ W_o
+            info.update({
+                "A": A_m, "W_g": W_g, "W_v": W_v, "W_o": W_o,
+                "g_sig": g_sig, "g_deriv": g_sig * (1.0 - g_sig), "o_h": o_h,
+            })
+        else:
+            un = unroll_bgdn_layer(ly, r, eps=EPS)
+            o_n = (un.o_raw * un.inv_rms_o).reshape(B, T, HD)
+            g_sig = torch.sigmoid(un.g_pre)
+            act_ov = g_sig * o_n
+            attn_write = act_ov @ W_o
+            info.update({
+                "A": un.A, "W_g": W_g, "W_v": W_v, "W_o": W_o,
+                "v_conv": T_(ly.v_conv.reshape(HD, -1)),
+                "v_silu_d": _silu_deriv(un.v_pre),
+                "inv_rms_o": un.inv_rms_o,  # [B, T, H, 1]
+                "g_sig": g_sig, "g_deriv": g_sig * (1.0 - g_sig), "o_h": o_n,
+            })
+
+        r = r + attn_write
+        rw_m: torch.Tensor | None = None
+        if use_br:
+            cell_partial = attn_write if opens else (cell_partial + attn_write)
+            mlp_srcs = [*bank_sources, cell_partial]
+            r, rw_m = _route_with_weights(mlp_srcs, ly.mlp_router)
+            mean_mlp_rw.append(None if rw_m is None else rw_m.mean(dim=(1, 2)).cpu().numpy())
+        else:
+            mean_mlp_rw.append(None)
+
+        s2_mlp[l] = r.square().mean(dim=(0, 1)).sqrt().cpu().numpy()
+        inv_rms_m = torch.rsqrt(r.square().mean(dim=-1, keepdim=True) + EPS)
+        nr_m = r * inv_rms_m
+        info["inv_rms_m"] = inv_rms_m
+        info["rw_m"] = rw_m
+
+        if M > 0 and ly.mlp[:, 2].any():
+            W_mg = T_(ly.mlp[:, 0])
+            W_mu = T_(ly.mlp[:, 1])
+            W_md = T_(ly.mlp[:, 2])
+            gm = nr_m @ W_mg.T
+            um = nr_m @ W_mu.T
+            sg = F.silu(gm)
+            sd_g = _silu_deriv(gm)
+            act_m = sg * um
+            mlp_write = act_m @ W_md
+            r = r + mlp_write
+            info.update({
+                "has_mlp": True, "W_mg": W_mg, "W_mu": W_mu, "W_md": W_md,
+                "sg": sg, "sd_g_u": sd_g * um,
+            })
+        else:
+            mlp_write = None
+            info["has_mlp"] = False
+
+        if use_br:
+            if mlp_write is not None:
+                cell_partial = cell_partial + mlp_write
+            if (l + 1) % K_br == 0 or l == L - 1:
+                bank_sources.append(cell_partial)
+                cell_partial = None
+
+        layer_lin.append(info)
+
+    rw_ro: torch.Tensor | None = None
+    if use_br:
+        r_out, rw_ro = _route_with_weights(bank_sources, lst.readout_router)
+        mean_ro_rw = None if rw_ro is None else rw_ro.mean(dim=(1, 2)).cpu().numpy()
+    else:
+        r_out = r
+        mean_ro_rw = None
+    s2_out = r_out.square().mean(dim=(0, 1)).sqrt().cpu().numpy()
+
+    # Valid position mask `[skip_first, T - 1)` (or all positions if T <= skip_first + 1)
+    t_lo = min(skip_first, max(0, T - 1))
+    t_hi = max(t_lo + 1, T - 1) if T > 1 else T
+    pos_sl = slice(t_lo, t_hi)
+
+    # --- Helpers for RelP JVP (forward) & VJP (reverse) on `[B, T, d, K_dir]` ---
+    # Represent batched tangent/cotangent tensor as `[B, T, K_dir, d]` -> linear maps apply on last dim `d`!
+    def _jvp_attn(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
+        # dx: [B, T, K, d] -> returns d_write [B, T, K, d]
+        K_dir = dx.shape[2]
+        H, D = info["H"], info["D"]
+        HD = H * D
+        dnr = dx * info["inv_rms_a"].unsqueeze(2)  # [B, T, K, d]
+        # Gate path: 0.5 * (o_h * g' * (dnr @ W_g.T)) @ W_o
+        dg = (dnr @ info["W_g"].T) * (0.5 * info["o_h"] * info["g_deriv"]).unsqueeze(2)
+        # Value path:
+        dv = dnr @ info["W_v"].T  # [B, T, K, HD]
+        if info["mixer"] == "bgdn":
+            # Causal depthwise conv on [B*K, T, HD]
+            dv_c = _apply_conv_linear(dv.permute(0, 2, 1, 3).reshape(B * K_dir, T, HD), info["v_conv"])
+            dv_c = dv_c.reshape(B, K_dir, T, HD).permute(0, 2, 1, 3)
+            dv = dv_c * info["v_silu_d"].unsqueeze(2)
+        # Apply A [B, H, T, T] to dv [B, T, K, H, D] -> [B, H, T, K*D]
+        dv_h = dv.reshape(B, T, K_dir, H, D).permute(0, 3, 1, 2, 4).reshape(B, H, T, K_dir * D)
+        do_h = torch.matmul(info["A"], dv_h).reshape(B, H, T, K_dir, D).permute(0, 2, 3, 1, 4)
+        if info["mixer"] == "bgdn":
+            do_h = do_h * info["inv_rms_o"].unsqueeze(2)  # [B, T, 1, H, 1]
+        do_flat = do_h.reshape(B, T, K_dir, HD) * (0.5 * info["g_sig"]).unsqueeze(2)
+        return (dg + do_flat) @ info["W_o"]
+
+    def _vjp_attn(info: dict[str, Any], dy: torch.Tensor) -> torch.Tensor:
+        # dy: [B, T, K, d] -> returns dx [B, T, K, d]
+        K_dir = dy.shape[2]
+        H, D = info["H"], info["D"]
+        HD = H * D
+        d_act = dy @ info["W_o"].T  # [B, T, K, HD]
+        # Gate path transpose
+        dg_pre = d_act * (0.5 * info["o_h"] * info["g_deriv"]).unsqueeze(2)
+        dx_g = dg_pre @ info["W_g"]
+        # Value path transpose
+        do_flat = d_act * (0.5 * info["g_sig"]).unsqueeze(2)
+        do_h = do_flat.reshape(B, T, K_dir, H, D)
+        if info["mixer"] == "bgdn":
+            do_h = do_h * info["inv_rms_o"].unsqueeze(2)
+        do_bht = do_h.permute(0, 3, 1, 2, 4).reshape(B, H, T, K_dir * D)
+        dv_h = torch.matmul(info["A"].transpose(-1, -2), do_bht).reshape(B, H, T, K_dir, D).permute(0, 2, 3, 1, 4).reshape(B, T, K_dir, HD)
+        if info["mixer"] == "bgdn":
+            dv_h = dv_h * info["v_silu_d"].unsqueeze(2)
+            dv_c = _apply_conv_transpose(dv_h.permute(0, 2, 1, 3).reshape(B * K_dir, T, HD), info["v_conv"])
+            dv_h = dv_c.reshape(B, K_dir, T, HD).permute(0, 2, 1, 3)
+        dx_v = dv_h @ info["W_v"]
+        return (dx_g + dx_v) * info["inv_rms_a"].unsqueeze(2)
+
+    def _jvp_mlp(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
+        if not info["has_mlp"]:
+            return torch.zeros_like(dx)
+        dnr = dx * info["inv_rms_m"].unsqueeze(2)
+        # 0.5 * (sd_g * u * (dnr @ W_mg.T) + sg * (dnr @ W_mu.T)) @ W_md
+        d_act = 0.5 * ((dnr @ info["W_mg"].T) * info["sd_g_u"].unsqueeze(2) + (dnr @ info["W_mu"].T) * info["sg"].unsqueeze(2))
+        return d_act @ info["W_md"]
+
+    def _vjp_mlp(info: dict[str, Any], dy: torch.Tensor) -> torch.Tensor:
+        if not info["has_mlp"]:
+            return torch.zeros_like(dy)
+        d_act = dy @ info["W_md"].T
+        dx = (d_act * (0.5 * info["sd_g_u"]).unsqueeze(2)) @ info["W_mg"] + (d_act * (0.5 * info["sg"]).unsqueeze(2)) @ info["W_mu"]
+        return dx * info["inv_rms_m"].unsqueeze(2)
+
+    # Chunk basis directions `K_dir` so peak memory stays modest even at large `d`!
+    dim_batch = min(d, max(16, int(65536 // max(1, B * T))))
+    S_attn = np.zeros((L, d, d), dtype=np.float64)
+    S_mlp = np.zeros((L, d, d), dtype=np.float64)
+    R_attn = np.zeros((L, d, d), dtype=np.float64)
+    R_mlp = np.zeros((L, d, d), dtype=np.float64)
+
+    # --- Step 2: Forward S-lens sweep (`embed` basis -> each layer's attn & mlp inputs) ---
+    for c0 in range(0, d, dim_batch):
+        c1 = min(d, c0 + dim_batch)
+        K_dir = c1 - c0
+        dx = torch.zeros((B, T, K_dir, d), dtype=calc_dt, device=dev)
+        # Seed unit basis vectors `e_{c0..c1-1}` at every valid position `[t_lo, t_hi)`!
+        ar = torch.arange(K_dir, device=dev)
+        dx[:, pos_sl, ar, c0 + ar] = 1.0
+        b_srcs: list[torch.Tensor] = [dx] if use_br else []
+        c_part: torch.Tensor | None = None
+        for l, info in enumerate(layer_lin):
+            if use_br:
+                srcs = b_srcs if info["opens"] else [*b_srcs, c_part]
+                if info["rw_a"] is not None:
+                    dx = sum(info["rw_a"][i, :, :, None, None] * srcs[i] for i in range(len(srcs)))
+                else:
+                    dx = sum(srcs[1:], srcs[0])
+            # S_attn[l, :, c0:c1] = mean_{b, t in pos_sl} dx[b, t, :, :].T
+            S_attn[l, :, c0:c1] = dx[:, pos_sl].mean(dim=(0, 1)).T.cpu().numpy()
+            dw_a = _jvp_attn(info, dx)
+            dx = dx + dw_a
+            if use_br:
+                c_part = dw_a if info["opens"] else (c_part + dw_a)
+                srcs_m = [*b_srcs, c_part]
+                if info["rw_m"] is not None:
+                    dx = sum(info["rw_m"][i, :, :, None, None] * srcs_m[i] for i in range(len(srcs_m)))
+                else:
+                    dx = sum(srcs_m[1:], srcs_m[0])
+            S_mlp[l, :, c0:c1] = dx[:, pos_sl].mean(dim=(0, 1)).T.cpu().numpy()
+            dw_m = _jvp_mlp(info, dx)
+            dx = dx + dw_m
+            if use_br:
+                c_part = c_part + dw_m
+                if (l + 1) % K_br == 0 or l == L - 1:
+                    b_srcs.append(c_part)
+                    c_part = None
+
+    # --- Step 3: Reverse R-lens sweep (final/penultimate pre-norm basis -> each layer's mlp & attn outputs) ---
+    # When `penultimate_r=True` and `L >= 2` (and standard residual), seed before the last block (findings §30);
+    # for `block-routing`, seed through `readout_router` across all banks so every block's readout weight is exact!
+    r_stop_layer = (L - 1) if (penultimate_r and L >= 2 and not use_br) else L
+    for c0 in range(0, d, dim_batch):
+        c1 = min(d, c0 + dim_batch)
+        K_dir = c1 - c0
+        dy = torch.zeros((B, T, K_dir, d), dtype=calc_dt, device=dev)
+        ar = torch.arange(K_dir, device=dev)
+        dy[:, pos_sl, ar, c0 + ar] = 1.0
+
+        if use_br:
+            n_banks = len(bank_sources)
+            if rw_ro is not None:
+                d_banks = [rw_ro[i, :, :, None, None] * dy for i in range(n_banks)]
+            else:
+                d_banks = [dy.clone() for _ in range(n_banks)]
+            d_cell: torch.Tensor | None = None
+            bank_ptr = n_banks - 1
+            for l in range(L - 1, -1, -1):
+                info = layer_lin[l]
+                if (l + 1) % K_br == 0 or l == L - 1:
+                    d_cell = d_banks[bank_ptr]
+                    bank_ptr -= 1
+                assert d_cell is not None
+                # Cotangent entering `mlp_write` is `d_cell`!
+                R_mlp[l, c0:c1, :] = d_cell[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
+                dy_m_in = _vjp_mlp(info, d_cell)
+                # Backprop through mlp_router to bank_sources[0..bank_ptr] and cell_partial
+                n_s = bank_ptr + 1
+                if info["rw_m"] is not None:
+                    for i in range(n_s):
+                        d_banks[i] = d_banks[i] + info["rw_m"][i, :, :, None, None] * dy_m_in
+                    d_cell = d_cell + info["rw_m"][n_s, :, :, None, None] * dy_m_in
+                else:
+                    for i in range(n_s):
+                        d_banks[i] = d_banks[i] + dy_m_in
+                    d_cell = d_cell + dy_m_in
+                # Cotangent entering `attn_write` is `d_cell`!
+                R_attn[l, c0:c1, :] = d_cell[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
+                dy_a_in = _vjp_attn(info, d_cell)
+                n_sa = n_s if info["opens"] else (n_s + 1)
+                if info["rw_a"] is not None:
+                    for i in range(n_s):
+                        d_banks[i] = d_banks[i] + info["rw_a"][i, :, :, None, None] * dy_a_in
+                    if not info["opens"]:
+                        d_cell = d_cell + info["rw_a"][n_s, :, :, None, None] * dy_a_in
+                else:
+                    for i in range(n_s):
+                        d_banks[i] = d_banks[i] + dy_a_in
+                    if not info["opens"]:
+                        d_cell = d_cell + dy_a_in
+        else:
+            # Identity R-lens for layers >= r_stop_layer (logit lens on last block)
+            eye_blk = np.eye(d, dtype=np.float64)[c0:c1, :]
+            for l in range(r_stop_layer, L):
+                R_mlp[l, c0:c1, :] = eye_blk
+                R_attn[l, c0:c1, :] = eye_blk
+            for l in range(r_stop_layer - 1, -1, -1):
+                info = layer_lin[l]
+                R_mlp[l, c0:c1, :] = dy[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
+                dy = dy + _vjp_mlp(info, dy)
+                R_attn[l, c0:c1, :] = dy[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
+                dy = dy + _vjp_attn(info, dy)
+
+    return RSLenses(
+        S_attn=S_attn, S_mlp=S_mlp, R_attn=R_attn, R_mlp=R_mlp,
+        s2_attn=s2_attn, s2_mlp=s2_mlp, s2_out=s2_out,
+        mean_readout_rw=mean_ro_rw, mean_attn_rw=mean_attn_rw, mean_mlp_rw=mean_mlp_rw,
+    )
+
+
+@dataclass
+class UnitEdge:
+    """Directed metric-weighted residual edge from an upstream writer pole to a downstream reader."""
+
+    src_layer: int
+    src_kind: str        # "mlp" | "ov"
+    src_unit: int        # flat unit index (h*D + c for ov, m for mlp)
+    src_sign: int        # +1 or -1
+    dst_layer: int
+    dst_kind: str        # "mlp" | "ov_v" | "ov_g" | "q" | "k" | "alpha" | "beta"
+    dst_unit: int
+    score: float         # signed metric-weighted cosine * bank_weight
+    raw_dot: float       # raw inner product w_read · w_write
+
+
+def trace_unit_edges(
+    lst: asm.Listing,
+    lenses: RSLenses,
+    src_units: list[tuple[int, str, int, int]],
+    dst_units: list[tuple[int, str, int]],
+    *,
+    min_abs_cos: float = 0.20,
+    top_k_per_dst: int = 6,
+) -> list[UnitEdge]:
+    """Compute metric-weighted direct weight composition edges between selected writer & reader units.
+
+    Respects `block-routing` bank routing weights when `lst.routing_block_size > 0`, and uses the
+    receiving site's residual RMS metric `s2` (`neuron-lens` findings §29) so coordinates are
+    scale-invariant.
+    """
+    if not src_units or not dst_units:
+        return []
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
+
+    def _write_vec(l: int, kind: str, u: int, sgn: int) -> np.ndarray:
+        ly = lst.layers[l]
+        if kind == "mlp":
+            return (ly.mlp[u, 2] * sgn).astype(np.float64)
+        h, c = divmod(u, ly.head_dim)
+        return (ly.ov[h, c, 2] * sgn).astype(np.float64)
+
+    def _read_vec(l: int, kind: str, u: int) -> tuple[np.ndarray, np.ndarray]:
+        ly = lst.layers[l]
+        if kind == "mlp":
+            # Pole-averaged gate+up read direction in MLP input metric
+            g = ly.mlp[u, 0].astype(np.float64)
+            up = ly.mlp[u, 1].astype(np.float64)
+            s2 = lenses.s2_mlp[l]
+            gn = g / (np.linalg.norm(g * s2) + 1e-12)
+            un = up / (np.linalg.norm(up * s2) + 1e-12)
+            return gn + un, s2
+        s2 = lenses.s2_attn[l]
+        if kind == "ov_v":
+            h, c = divmod(u, ly.head_dim)
+            w = ly.ov[h, c, 1].astype(np.float64)
+            if ly.mixer == "bgdn":
+                w = w * float(ly.v_conv[h, c].sum())
+            return w, s2
+        if kind == "ov_g":
+            h, c = divmod(u, ly.head_dim)
+            return ly.ov[h, c, 0].astype(np.float64), s2
+        if kind == "q":
+            h, c = divmod(u, ly.head_dim)
+            w = ly.q[h, c].astype(np.float64)
+            if ly.mixer == "bgdn":
+                w = w * float(ly.q_conv[h, c].sum())
+            return w, s2
+        if kind == "k":
+            h, c = divmod(u, ly.head_dim)
+            w = ly.k[h, c].astype(np.float64)
+            if ly.mixer == "bgdn":
+                w = w * float(ly.k_conv[h, c].sum())
+            return w, s2
+        if kind == "alpha":
+            return ly.a_read[u].astype(np.float64), s2
+        if kind == "beta":
+            return ly.b_read[u].astype(np.float64), s2
+        raise ValueError(f"unknown dst_kind {kind!r}")
+
+    def _bank_weight(sl: int, sk: str, dl: int, dk: str) -> float:
+        if not use_br:
+            return 1.0
+        src_bank = 1 + (sl // K_br)
+        rw = lenses.mean_mlp_rw[dl] if dk == "mlp" else lenses.mean_attn_rw[dl]
+        if rw is None:
+            return 1.0
+        dst_bank = 1 + (dl // K_br)
+        idx = (len(rw) - 1) if (src_bank == dst_bank) else src_bank
+        return float(rw[idx]) if 0 <= idx < len(rw) else 0.0
+
+    src_vecs = [_write_vec(l, k, u, s) for l, k, u, s in src_units]
+    W_src = np.stack(src_vecs, axis=0)  # [Ns, d]
+    edges: list[UnitEdge] = []
+
+    for dl, dk, du in dst_units:
+        rv, s2 = _read_vec(dl, dk, du)
+        rv_norm = float(np.linalg.norm(rv * s2))
+        if rv_norm < 1e-10:
+            continue
+        # Only strictly upstream writers can feed `(dl, dk)`!
+        valid_idx = [
+            i for i, (sl, sk, _, _) in enumerate(src_units)
+            if (sl < dl) or (sl == dl and sk == "ov" and dk == "mlp")
+        ]
+        if not valid_idx:
+            continue
+        Ws = W_src[valid_idx]  # [Nv, d]
+        dots = Ws @ rv  # [Nv]
+        # Metric-normalized cosine: (w_s · r) / (||w_s / s2|| * ||r * s2||) -> scale-invariant pairing!
+        inv_s2 = 1.0 / np.maximum(s2, 1e-6)
+        ws_norm = np.linalg.norm(Ws * inv_s2[None, :], axis=-1) + 1e-12
+        cos = dots / (ws_norm * rv_norm)
+        cand: list[UnitEdge] = []
+        d_floor = max(min_abs_cos, 4.0 / math.sqrt(max(1, lst.d)))
+        for k_i, si in enumerate(valid_idx):
+            sl, sk, su, ss = src_units[si]
+            bw = _bank_weight(sl, sk, dl, dk)
+            c_val = float(cos[k_i])
+            if abs(c_val) >= d_floor and bw > 1e-3:
+                sc = c_val * bw
+                cand.append(UnitEdge(
+                    src_layer=sl, src_kind=sk, src_unit=su, src_sign=ss,
+                    dst_layer=dl, dst_kind=dk, dst_unit=du,
+                    score=round(sc, 4), raw_dot=round(float(dots[k_i]), 4),
+                ))
+        cand.sort(key=lambda e: -abs(e.score))
+        edges.extend(cand[:top_k_per_dst])
+    return edges

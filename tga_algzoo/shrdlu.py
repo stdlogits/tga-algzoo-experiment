@@ -415,6 +415,37 @@ class _MacroExpander:
             return ["fetch", ["select", ["where", ["key", self.expand(expr[1])], ["-", ["key", "pos"]]]], self.expand(expr[2]), self.expand(expr[3])]
         if head == "last-where" and len(expr) == 4:
             return ["fetch", ["select", ["where", ["key", self.expand(expr[1])], ["key", "pos"]]], self.expand(expr[2]), self.expand(expr[3])]
+        if head == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+            x = self.expand(expr[1], in_score=in_score)
+            vals = [self.expand(v, in_score=in_score) for v in expr[2]]
+            if not vals:
+                return "#f"
+            if len(vals) == 1:
+                return ["=", x, vals[0]]
+            return self._bind_once(x, "in", lambda xb: ["or", *[["=", xb, v] for v in vals]])
+        if head == "combine":
+            out_rules: list[Any] = []
+            for rule in expr[1:]:
+                if (
+                    isinstance(rule, list)
+                    and len(rule) >= 3
+                    and rule[0] in ("boost", "suppress")
+                ):
+                    rk = rule[0]
+                    # Expand list-of-targets sugar: `(boost cond (c1 c2 ...) [w])` or `(boost (c1 c2 ...) [w])`
+                    if len(rule) == 4 and isinstance(rule[2], list) and (not rule[2] or not isinstance(rule[2][0], str)):
+                        cond_e = self.expand(rule[1])
+                        w_e = self.expand(rule[3])
+                        for tgt in rule[2]:
+                            out_rules.append([rk, cond_e, self.expand(tgt), w_e])
+                        continue
+                    if len(rule) == 3 and isinstance(rule[2], list) and (not rule[2] or not isinstance(rule[2][0], str)):
+                        cond_e = self.expand(rule[1])
+                        for tgt in rule[2]:
+                            out_rules.append([rk, cond_e, self.expand(tgt), 1.0])
+                        continue
+                out_rules.append(self.expand(rule))
+            return ["combine", *out_rules]
         if head == "scan" and len(expr) == 3:
             op = expr[1]
             cur = self.expand(expr[2])
@@ -588,6 +619,10 @@ def expr_dof(expr: Any) -> int:
     if h == "case":
         pat_dof = sum((1 if cl[0] == "else" else (len(cl[0]) if isinstance(cl[0], list) else 1)) + expr_dof(cl[1]) for cl in expr[2:])
         return 1 + expr_dof(expr[1]) + pat_dof
+    if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+        return 1 + expr_dof(expr[1]) + sum(expr_dof(v) for v in expr[2])
+    if h in ("boost", "suppress") and len(expr) == 4 and isinstance(expr[2], list) and (not expr[2] or not isinstance(expr[2][0], str)):
+        return 1 + expr_dof(expr[1]) + sum(expr_dof(v) for v in expr[2]) + expr_dof(expr[3])
     return 1 + sum(expr_dof(a) for a in expr[1:])
 
 
@@ -606,6 +641,8 @@ class StreamVal:
     kind: str = "real"               # real | bool | enum | pos | vec | logits
     is_none: torch.Tensor | None = None  # [B, T] bool mask for `'none` sentinel
     domain: int | None = None        # cardinality for enum/pos/vec/logits
+    # Optional sparse attention transport `(weights [B, T, T], key_ids [B, T])` for soft/multi-key enum fetch
+    sparse_dist: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass
@@ -798,6 +835,8 @@ def eval_program(
             for a in expr[2:]:
                 m = m ^ eval_score_pred(a, loc)
             return m
+        if h == "when":
+            return eval_score_pred(expr[1], loc) & eval_score_pred(expr[2], loc)
         if h in _CMP_OPS:
             vals = [eval_score_val(a, loc, side="query") for a in expr[1:]]
             m = torch.ones(B, T, T, dtype=torch.bool, device=dev)
@@ -1018,6 +1057,7 @@ def eval_program(
             val = _to_stream(eval_expr(expr[2], loc), B, T, dev, dtype)
             default = _to_stream(eval_expr(expr[3], loc), B, T, dev, dtype) if len(expr) >= 4 else None
 
+            sparse_dist = None
             if ker.anti:
                 if val.kind in ("enum", "pos") and val.domain is not None and val.data.ndim == 2:
                     # Anti-pointer over discrete codes: attend away and negate simplex -> argmax = winner
@@ -1032,11 +1072,20 @@ def eval_program(
                         res_data = -torch.matmul(ker.weights, val.data)
                     res_kind, res_dom = val.kind, val.domain
             else:
-                if val.data.ndim == 2:
+                if val.data.ndim == 2 and val.kind == "enum":
+                    # Never average discrete integer token IDs! Pick the highest-weight (latest on tie)
+                    # key token for scalar `res_data`, and keep exact sparse `(weights, key_ids)` for `copy`!
+                    w_tie = ker.weights + torch.arange(T, device=dev, dtype=dtype)[None, None, :] * 1e-12
+                    best_k = w_tie.argmax(dim=-1)  # [B, T]
+                    res_data = val.data.gather(1, best_k)
+                    sparse_dist = (ker.weights, val.data.long())
+                    res_kind, res_dom = val.kind, val.domain
+                elif val.data.ndim == 2:
                     res_data = torch.matmul(ker.weights, val.data.unsqueeze(-1)).squeeze(-1)
+                    res_kind, res_dom = val.kind, val.domain
                 else:
                     res_data = torch.matmul(ker.weights, val.data)
-                res_kind, res_dom = val.kind, val.domain
+                    res_kind, res_dom = val.kind, val.domain
 
             is_none = None
             if default is not None:
@@ -1047,13 +1096,16 @@ def eval_program(
                     res_data = torch.where(hm_e, res_data, d_data)
                 else:
                     res_data = torch.where(hm, res_data, default.data)
+                if sparse_dist is not None:
+                    sw, sk = sparse_dist
+                    sparse_dist = (torch.where(hm.unsqueeze(-1), sw, torch.zeros_like(sw)), sk)
                 if default.is_none is not None:
                     is_none = (~hm) & default.is_none
                 elif val.is_none is not None:
                     is_none = hm & (torch.matmul(ker.weights, val.is_none.to(dtype).unsqueeze(-1)).squeeze(-1) > 0.5)
             elif val.is_none is not None:
                 is_none = torch.matmul(ker.weights, val.is_none.to(dtype).unsqueeze(-1)).squeeze(-1) > 0.5
-            return StreamVal(res_data, kind=res_kind, is_none=is_none, domain=res_dom)
+            return StreamVal(res_data, kind=res_kind, is_none=is_none, domain=res_dom, sparse_dist=sparse_dist)
 
         # Gated-pool
         if h == "gated-pool":
@@ -1429,7 +1481,11 @@ def eval_program(
                 elif rk == "copy":
                     src = _to_stream(eval_expr(rule[1], loc), B, T, dev, dtype)
                     w = float(_to_stream(eval_expr(rule[2], loc), B, T, dev, dtype).data[0, 0].item()) if len(rule) >= 3 else 1.0
-                    if src.data.ndim == 2:
+                    if src.sparse_dist is not None:
+                        sw, sk = src.sparse_dist  # sw: [B, T, T], sk: [B, T]
+                        sk_idx = sk.clamp(0, core.out - 1).unsqueeze(1).expand(B, T, T)
+                        logits.scatter_add_(2, sk_idx, w * sw.to(dtype))
+                    elif src.data.ndim == 2:
                         oh = F.one_hot(src.data.long().clamp(0, core.out - 1), core.out).to(dtype)
                         if src.is_none is not None:
                             oh = torch.where(src.is_none.unsqueeze(-1), torch.zeros_like(oh), oh)

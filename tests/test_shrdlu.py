@@ -264,3 +264,47 @@ def test_gate1_regressions():
     p_bad = shrdlu.parse_program("(btga (n 4) (tok 4) (out 4) (readout last) (made-up-op tok))")
     assert any("unknown shrdlu form" in m for m in shrdlu.check_program(p_bad))
 
+
+def test_in_set_and_combine_target_set_macros():
+    """`(in? tok (c1 c2 ...))` and `(boost cond (t1 t2 ...) w)` expand cleanly and count DOF honestly."""
+    src = """
+    (hybrid (n 4) (tok 8) (out 8) (readout all) causal nope
+      (define trig? (in? tok (1 3 5)))
+      (combine
+        (boost trig? (2 6) 2.5)
+        (suppress (not trig?) (2 6) 1.0)))
+    """
+    prog = shrdlu.parse_program(src)
+    assert shrdlu.check_program(prog) == []
+    assert shrdlu.program_dof(prog) >= 12
+    x = torch.tensor([[1, 2, 3, 4]])
+    ev = shrdlu.eval_program(prog, x)
+    assert ev.value.data[0, 0, 2].item() > 2.0
+    assert ev.value.data[0, 0, 6].item() > 2.0
+    assert ev.value.data[0, 1, 2].item() < -0.5
+
+    # Also verify `(where (when ...) 1)` evaluates cleanly in eval_program!
+    src_w = """
+    (btga (n 4) (tok 6) (out 7) (readout all) causal
+      (fetch (select~ (where (when (= tok 2) (key (= tok 1))) 1)) tok 'none))
+    """
+    pw = shrdlu.parse_program(src_w)
+    assert shrdlu.check_program(pw) == []
+    ev_w = shrdlu.eval_program(pw, torch.tensor([[1, 3, 2, 0]]))
+    assert ev_w.preds[0, 2].item() == 1 and ev_w.preds[0, 3].item() == 6  # 'none
+
+    # Multi-key enum fetch inside `(copy ...)` must scatter exact token distribution (never average IDs!)
+    src_sc = """
+    (hybrid (n 5) (tok 10) (out 10) (readout all) causal nope
+      (define ind (fetch (select~ (where (= tok (key (shift 1 tok))) 1)) tok 'none))
+      (combine (copy ind 4.0)))
+    """
+    psc = shrdlu.parse_program(src_sc)
+    # Token 1 followed by 2 at pos 1 and by 8 at pos 3; querying 1 at pos 4 must put +2.0 on 2 AND +2.0 on 8 (NOT +4.0 on 5!)
+    ev_sc = shrdlu.eval_program(psc, torch.tensor([[1, 2, 1, 8, 1]]))
+    lg4 = ev_sc.value.data[0, 4]
+    assert abs(lg4[2].item() - 2.0) < 1e-4 and abs(lg4[8].item() - 2.0) < 1e-4 and abs(lg4[5].item()) < 1e-6
+
+
+
+

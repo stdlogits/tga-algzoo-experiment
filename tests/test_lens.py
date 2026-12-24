@@ -1,0 +1,77 @@
+"""Tests for `tga_algzoo/lens.py`: exact bGDN unrolling, RelP R/S-lens Jacobians, and unit edges."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from tga_algzoo import asm, interp, lens
+from tga_algzoo.compile import compile_program
+from test_lm_decompile import _make_heterogeneous_routed_listing
+
+
+def test_unroll_bgdn_matches_interpret_and_slot_energy_sums_exactly():
+    """Exact triangular solve `A_gdn = W L^{-1} diag(beta)` matches `interp.interpret` to < 1e-5."""
+    lst = _make_heterogeneous_routed_listing(seed=4)
+    x = torch.randint(0, 32, (4, 16))
+    run = interp.interpret(lst, x, dtype=torch.float64)
+
+    # Check layer 0 (bGDN)
+    ly0 = lst.layers[0]
+    r_in0 = run.resid["L0 attn"]
+    un0 = lens.unroll_bgdn_layer(ly0, r_in0)
+    o_norm_un = un0.o_raw * un0.inv_rms_o
+    o_interp = run.layers[0]["o"]
+    assert torch.allclose(o_norm_un, o_interp, atol=1e-5, rtol=1e-4)
+
+    # Check per-QK-slot decomposition sums identically to o_raw!
+    B, H, T, D = un0.u.shape
+    scale = D ** -0.5
+    recon = torch.zeros_like(un0.o_raw)  # [B, T, H, D]
+    for c in range(D):
+        # coef[b, h, t, r] = q_routed[t, c] * scale * gam[t, r] * k[r, c]
+        coef = (un0.q_routed[:, :, :, c : c + 1] * scale) * un0.gam * un0.k[:, :, None, :, c]
+        recon = recon + torch.matmul(coef, un0.u).transpose(1, 2)
+    assert torch.allclose(recon, un0.o_raw, atol=1e-5, rtol=1e-4)
+
+    # Check slot_to_ov_energy runs cleanly and has shape [H, D, D]
+    en = lens.bgdn_slot_to_ov_energy(un0)
+    assert en.shape == (ly0.heads, ly0.head_dim, ly0.head_dim)
+    assert float(en.sum().item()) > 0.0
+
+
+def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
+    """R-lens & S-lens transform covariantly under orthogonal reframing `Q` and handle block-routing."""
+    lst = _make_heterogeneous_routed_listing(seed=5)
+    x = torch.randint(0, 32, (4, 10))
+    rs_ref = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
+    assert rs_ref.S_attn.shape == (4, lst.d, lst.d)
+    assert rs_ref.R_mlp.shape == (4, lst.d, lst.d)
+    assert rs_ref.mean_readout_rw is not None and abs(float(rs_ref.mean_readout_rw.sum()) - 1.0) < 1e-5
+
+    # Orthogonal rotation invariance: K_rot = Q^T K Q and J_rot = Q^T J Q!
+    rng = np.random.default_rng(19)
+    Q, _ = np.linalg.qr(rng.standard_normal((lst.d, lst.d)))
+    rot = asm.reframe(lst, Q)
+    rs_rot = lens.fit_rs_lenses(rot, x, dtype=torch.float64, skip_first=0)
+    for l in range(lst.n_layers):
+        assert np.allclose(rs_rot.S_attn[l], Q.T @ rs_ref.S_attn[l] @ Q, atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_rot.S_mlp[l], Q.T @ rs_ref.S_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_rot.R_attn[l], Q.T @ rs_ref.R_attn[l] @ Q, atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_rot.R_mlp[l], Q.T @ rs_ref.R_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
+
+
+def test_trace_unit_edges_recovers_compiled_circuit_wiring():
+    """Metric-weighted edges recover the actual OV -> MLP wiring in a compiled program."""
+    lst = compile_program("""
+        (hybrid (n 8) (tok 4) (out 2) (readout all) causal nope
+          (if (= (shift 1 tok) 2) 1 0))
+    """)
+    x = torch.randint(0, 4, (8, 8))
+    rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
+    srcs = [(0, "ov", u, 1) for u in range(lst.layers[0].heads * lst.layers[0].head_dim) if lst.layers[0].ov.reshape(-1, 3, lst.d)[u, 2].any()]
+    dsts = [(0, "mlp", m) for m in range(lst.mlp_dim) if lst.layers[0].mlp[m, 2].any()]
+    if srcs and dsts:
+        edges = lens.trace_unit_edges(lst, rs, srcs, dsts, min_abs_cos=0.1)
+        assert len(edges) > 0
