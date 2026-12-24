@@ -18,26 +18,26 @@ from tga_algzoo.tasks import sample_batch, step_generator
 @pytest.mark.parametrize(
     ("task", "seq_len", "vocab", "src"),
     [
-        ("prefix_parity", 8, 2, "(hybrid (n 8) (tok 2) (out 2) (readout all) causal nope (toggle (= tok 1) #f))"),
-        ("flip_flop", 8, 8, "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))"),
-        ("since_zero", 8, 4, "(hybrid (n 8) (tok 4) (out 9) (readout all) causal nope (reset-count (= tok 0)))"),
+        ("prefix_parity", 8, 2, "(hybrid (n 8) (in 2) (out 2) (readout all) causal nope (toggle (= in 1) #f))"),
+        ("flip_flop", 8, 8, "(hybrid (n 8) (in 8) (out 3) (readout all) causal nope (latch (< in 2) in 'none))"),
+        ("since_zero", 8, 4, "(hybrid (n 8) (in 4) (out 9) (readout all) causal nope (reset-count (= in 0)))"),
         (
             "kv_overwrite", 13, 8,
-            """(hybrid (n 13) (tok 8) (out 4) (readout last) causal nope
-                 (define k (shift 2 tok))
-                 (define v (shift 1 tok))
-                 (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) tok))""",
+            """(hybrid (n 13) (in 8) (out 4) (readout last) causal nope
+                 (define k (shift 2 in))
+                 (define v (shift 1 in))
+                 (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) in))""",
         ),
         (
             "kv_overflow", 21, 20,
-            """(hybrid (n 21) (tok 20) (out 10) (readout last) causal nope
-                 (define prev-k (shift 1 tok))
-                 (- (fetch (select (= tok (key prev-k))) tok) 10))""",
+            """(hybrid (n 21) (in 20) (out 10) (readout last) causal nope
+                 (define prev-k (shift 1 in))
+                 (- (fetch (select (= in (key prev-k))) in) 10))""",
         ),
         (
             "induction", 6, 4,
-            """(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope
-                 (kv-get (kv-store (shift 1 tok) tok) tok 'none))""",
+            """(hybrid (n 6) (in 4) (out 5) (readout all) causal nope
+                 (kv-get (kv-store (shift 1 in) in) in 'none))""",
         ),
         (
             "argmax", 8, None,
@@ -47,14 +47,14 @@ from tga_algzoo.tasks import sample_batch, step_generator
         ),
         (
             "hist", 6, 4,
-            """(btga (n 6) (tok 4) (out 7) (readout all)
-                 (define freq (hist-of tok))
+            """(btga (n 6) (in 4) (out 7) (readout all)
+                 (define freq (hist-of in))
                  (quantize (* freq n) 6))""",
         ),
         (
             "mode", 6, 4,
-            """(hybrid (n 6) (tok 4) (out 4) (readout last) causal nope
-                 (argmax-vec (mean (one-hot tok))))""",
+            """(hybrid (n 6) (in 4) (out 4) (readout last) causal nope
+                 (argmax-vec (mean (one-hot in))))""",
         ),
         (
             "argoutlier", 6, None,
@@ -70,19 +70,19 @@ from tga_algzoo.tasks import sample_batch, step_generator
         ),
         (
             "modadd", 2, 17,
-            """(btga (n 2) (tok 17) (out 17) (readout last)
-                 (define a (gather 0 tok))
-                 (% (+ a tok) 17))""",
+            """(btga (n 2) (in 17) (out 17) (readout last)
+                 (define a (gather 0 in))
+                 (% (+ a in) 17))""",
         ),
         (
             "reverse", 6, 4,
-            """(btga (n 6) (tok 4) (out 4) (readout all)
-                 (gather (- (- n 1) pos) tok))""",
+            """(btga (n 6) (in 4) (out 4) (readout all)
+                 (gather (- (- n 1) pos) in))""",
         ),
         (
             "hop8", 8, 8,
-            """(btga (n 8) (tok 8) (out 8) (readout all)
-                 (define f2 (gather tok tok))
+            """(btga (n 8) (in 8) (out 8) (readout all)
+                 (define f2 (gather in in))
                  (define f4 (gather f2 f2))
                  (gather f4 f4))""",
         ),
@@ -194,9 +194,9 @@ def test_decompile_gate2_adversarial_regressions():
 
     # 5. Large-vocab (V=100 > max_discrete_table=64) causal induction via observed-pair equality (0 V^2 table!)
     lst_big = compile_program("""
-        (btga (n 8) (tok 100) (out 100) (readout all) causal
-          (define prev (fetch (select (= (- pos 1) (key pos))) tok))
-          (fetch (select (= tok (key prev))) tok))
+        (btga (n 8) (in 100) (out 100) (readout all) causal
+          (define prev (fetch (select (= (- pos 1) (key pos))) in))
+          (fetch (select (= in (key prev))) in))
     """)
     # Generate sequences with guaranteed repeated bigrams
     g = torch.Generator().manual_seed(11)
@@ -212,7 +212,7 @@ def test_unified_decompile_auto_dispatch_and_superposed_compile():
     from test_lm_decompile import _make_heterogeneous_routed_listing
 
     # 1. Compact superposed compiled `reverse` model decompiles cleanly with real RelP edges!
-    src_rev = "(btga (n 6) (tok 6) (out 6) (readout all) (gather (- (- n 1) pos) tok))"
+    src_rev = "(btga (n 6) (in 6) (out 6) (readout all) (gather (- (- n 1) pos) in))"
     lst_sup = compile_program(src_rev)
     x_rev = torch.randint(0, 6, (256, 6), generator=torch.Generator().manual_seed(5))
     res_sup = decompile(lst_sup, x_rev)
@@ -231,7 +231,7 @@ def test_unified_decompile_auto_dispatch_and_superposed_compile():
 
 def test_decompile_simplify_first_end_to_end():
     """`decompile(..., simplify_first=True)` simplifies on train split `[:vs]` then lifts clean shrdlu."""
-    src = "(hybrid (n 8) (tok 4) (out 4) (readout all) causal nope (shift 1 tok))"
+    src = "(hybrid (n 8) (in 4) (out 4) (readout all) causal nope (shift 1 in))"
     lst = compile_program(src)
     x = torch.randint(0, 4, (32, 8), generator=torch.Generator().manual_seed(5))
     res = decompile(lst, x, simplify_first=True, simplify_kwargs={"max_rounds": 1})
@@ -248,7 +248,7 @@ def test_fused_rep_graph_and_prompt_zooid_decompile():
     from tga_algzoo.decompile import decompile_prompt
 
     # 1. Corpus-level fused decompile produces a valid `rep_graph` with carry/steer edge breakdown!
-    src_ind = "(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope (kv-get (kv-store (shift 1 tok) tok) tok 'none))"
+    src_ind = "(hybrid (n 6) (in 4) (out 5) (readout all) causal nope (kv-get (kv-store (shift 1 in) in) in 'none))"
     lst_ind = compile_program(src_ind)
     x_ind = torch.randint(0, 4, (64, 6), generator=torch.Generator().manual_seed(17))
     res_ind = decompile(lst_ind, x_ind)

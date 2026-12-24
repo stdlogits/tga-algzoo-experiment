@@ -36,41 +36,41 @@ Each example reflects the actual circuit discovered by simplified trained `btga`
 
 **Prefix parity (`prefix_parity`, `hybrid` `d = 8`, 6 simplified units, L1 dead)** — 1-layer negative-eigenvalue Householder reflection (`α = 1`, `β = 2` on `tok = 1`) with head `RMSNorm_D` normalizing the single OV channel to exact `±2`:
 ```scheme
-(hybrid (n 8) (tok 2) (out 2) (readout all) causal nope
-  (toggle (= tok 1) #f))
+(hybrid (n 8) (in 2) (out 2) (readout all) causal nope
+  (toggle (= in 1) #f))
 ```
 
 **Flip-flop latch (`flip_flop`, `hybrid` `d = 8`, 6 simplified units)** — L0 `bGDN` hard-resets (`α = 0, β = 2`) on write tokens `{0, 1}` and holds (`α = 1, β = 0`) on ignore tokens `{2..7}`:
 ```scheme
-(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope
-  (latch (< tok 2) tok 'none))
+(hybrid (n 8) (in 8) (out 3) (readout all) causal nope
+  (latch (< in 2) in 'none))
 ```
 
 **Steps since zero (`since_zero`, `hybrid` `d = 8`, 26 simplified units)** — resetting causal accumulator (`α = 0` on `tok = 0`, `α = 1` otherwise):
 ```scheme
-(hybrid (n 8) (tok 4) (out 9) (readout all) causal nope
-  (reset-count (= tok 0)))             ; expands to (accum (if (= tok 0) 0 1) (if (= tok 0) 0 1))
+(hybrid (n 8) (in 4) (out 9) (readout all) causal nope
+  (reset-count (= in 0)))             ; expands to (accum (if (= in 0) 0 1) (if (= in 0) 0 1))
 ```
 
 **Associative KV overwrite (`kv_overwrite`, `hybrid` `d = 32`, 16 simplified units, L1 dead)** — solved in **1 layer of `bGDN`**: causal conv aligns `(key, val)` via `k_conv` at lag 2 and `v_conv` at lag 1, delta-rule `β ≈ 1` overwrites old entries, and a 4-wire `B_h` bijection reads out at lag 0:
 ```scheme
-(hybrid (n 13) (tok 8) (out 4) (readout last) causal nope
-  (define k (shift 2 tok))
-  (define v (shift 1 tok))
-  (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) tok))
+(hybrid (n 13) (in 8) (out 4) (readout last) causal nope
+  (define k (shift 2 in))
+  (define v (shift 1 in))
+  (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) in))
 ```
 
 **Associative KV overflow (`kv_overflow`, `hybrid` `d = 8`, 40 simplified units, L0 + L1)** — when 10 pairs overflow `bGDN`'s `D = 4` state capacity, L0 `bGDN` collapses its recurrence (`α ≈ 0`) into a pure lag-1 `v_conv` shift and hands off exact content-addressed retrieval to L1 `bTGA`:
 ```scheme
-(hybrid (n 21) (tok 20) (out 10) (readout last) causal nope
-  (define prev-k (shift 1 tok))
-  (- (fetch (select (= tok (key prev-k))) tok) 10))
+(hybrid (n 21) (in 20) (out 10) (readout last) causal nope
+  (define prev-k (shift 1 in))
+  (- (fetch (select (= in (key prev-k))) in) 10))
 ```
 
-**1-layer induction (`induction`, `hybrid` `d = 32`, L1 dead)** — causal conv replaces the previous-token head, writing `(shift 1 tok) -> tok` directly into `bGDN`'s associative state and querying with `tok` in 1 layer:
+**1-layer induction (`induction`, `hybrid` `d = 32`, L1 dead)** — causal conv replaces the previous-token head, writing `(shift 1 in) -> tok` directly into `bGDN`'s associative state and querying with `in` in 1 layer:
 ```scheme
-(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope
-  (kv-get (kv-store (shift 1 tok) tok) tok 'none))
+(hybrid (n 6) (in 4) (out 5) (readout all) causal nope
+  (kv-get (kv-store (shift 1 in) in) in 'none))
 ```
 
 **NoPE argmax (`argmax`, `hybrid` `d = 8`, 45 simplified units)** — without positional embeddings, L0 `bGDN` synthesizes `pos` from scratch (`step-index`), and L1 `bTGA` attends sharply to `argmax(x)` (`0.99` weight) to fetch it:
@@ -89,29 +89,29 @@ Each example reflects the actual circuit discovered by simplified trained `btga`
 
 **Non-Abelian group composition (`s3_compose`, `hybrid` `d = 32`)** — L0 `bGDN` composes $S_3$ permutations via near-Householder reflections (`β ∈ [1.70, 2.00]` across all 6 group elements):
 ```scheme
-(hybrid (n 8) (tok 6) (out 6) (readout all) causal nope
-  (scan-group s3-mul tok))
+(hybrid (n 8) (in 6) (out 6) (readout all) causal nope
+  (scan-group s3-mul in))
 ```
 
 ### `bTGA` circuits (non-causal & causal, learned `pos`)
 
 **Histogram (`hist`, `btga` `d = 8`, 23 simplified units)** — `V` gated uniform-OV units fuse counting and selection, followed by a scalar bin bank:
 ```scheme
-(btga (n 6) (tok 4) (out 7) (readout all)
-  (define freq (hist-of tok))
+(btga (n 6) (in 4) (out 7) (readout all)
+  (define freq (hist-of in))
   (quantize (* freq n) 6))             ; expands to (bin (* freq n) (0.5 1.5 2.5 3.5 4.5 5.5))
 ```
 
 **Mode (`mode`, `hybrid` `d = 32`, 10 simplified units, L0 dead)** — open uniform-OV units pool the full count vector (`vec`), then reduce by `argmax-vec`:
 ```scheme
-(hybrid (n 6) (tok 4) (out 4) (readout last) causal nope
-  (argmax-vec (mean (one-hot tok))))
+(hybrid (n 6) (in 4) (out 4) (readout last) causal nope
+  (argmax-vec (mean (one-hot in))))
 ```
 
 **Discrete sort (`sort`, `btga` `d = 32`, 58 simplified units)** — count vector → 0-unit linear `cumsum-vec` → threshold comparison against `pos` (with `B_h` wiring `14` Q neurons to just `2` K neurons in L0):
 ```scheme
-(btga (n 6) (tok 4) (out 4) (readout all)
-  (define cdf (cumsum-vec (mean (one-hot tok))))
+(btga (n 6) (in 4) (out 4) (readout all)
+  (define cdf (cumsum-vec (mean (one-hot in))))
   (cond ((< pos (* (vec-ref cdf 0) n)) 0)
         ((< pos (* (vec-ref cdf 1) n)) 1)
         ((< pos (* (vec-ref cdf 2) n)) 2)
@@ -142,8 +142,8 @@ Each example reflects the actual circuit discovered by simplified trained `btga`
 
 **Balanced brackets (`dyck`, `hybrid` `d = 8`, 28 simplified units)** — causal running depth + prefix-OR of underflow:
 ```scheme
-(hybrid (n 8) (tok 2) (out 3) (readout all) causal nope
-  (define bal (prefix-sum (if (= tok 0) 1 -1)))
+(hybrid (n 8) (in 2) (out 3) (readout all) causal nope
+  (define bal (prefix-sum (if (= in 0) 1 -1)))
   (define brk (prefix-or~ (< bal 0)))
   (cond (brk       'broken)
         ((= bal 0) 'balanced)
@@ -152,46 +152,47 @@ Each example reflects the actual circuit discovered by simplified trained `btga`
 
 **Modular addition (`modadd`, `btga` `d = 32`)** — static positional copy + Fourier clock quadrature:
 ```scheme
-(btga (n 2) (tok 17) (out 17) (readout last)
-  (define a (gather 0 tok))
-  (% (+ a tok) 17))
+(btga (n 2) (in 17) (out 17) (readout last)
+  (define a (gather 0 in))
+  (% (+ a in) 17))
 ```
 
 **Pointer doubling (`hop8`, `btga` `d = 32`)** — 3 sequential address gathers (`f -> f^2 -> f^4 -> f^8`) using non-diagonal `B_h` routing:
 ```scheme
-(btga (n 8) (tok 8) (out 8) (readout all)
-  (define f2 (gather tok tok))
+(btga (n 8) (in 8) (out 8) (readout all)
+  (define f2 (gather in in))
   (define f4 (gather f2 f2))
   (gather f4 f4))
 ```
 
 **Distinct token count (`count_distinct`, `btga` `readout last`)** — position-scoped `(at ...)` scratchpad registers at non-readout positions `0..4`:
 ```scheme
-(btga (n 6) (tok 6) (out 7) (readout last)
-  (define p0 (at (< pos 5) (exists? (= tok 0))))
-  (define p3 (at (< pos 5) (exists? (= tok 3))))
-  (define p1 (at (= pos 5) (exists? (= tok 1))))
-  (define p2 (at (= pos 5) (exists? (= tok 2))))
-  (define p4 (exists? (= tok 4)))
-  (define p5 (exists? (= tok 5)))
+(btga (n 6) (in 6) (out 7) (readout last)
+  (define p0 (at (< pos 5) (exists? (= in 0))))
+  (define p3 (at (< pos 5) (exists? (= in 3))))
+  (define p1 (at (= pos 5) (exists? (= in 1))))
+  (define p2 (at (= pos 5) (exists? (= in 2))))
+  (define p4 (exists? (= in 4)))
+  (define p5 (exists? (= in 5)))
   (define cnt (+ p1 p2 p4 p5 (fetch (select (key (< pos 5))) (+ p0 p3))))
   (quantize cnt 6))
 ```
 
 **Language-model circuit fragment (`hybrid` causal LM)** — combines `bGDN` sentence-reset state, strictly-past associative lookup (`shift 1` on `k` and `v`), `bTGA` conditional induction with `'none` sink, sparse evidence rules, and a null-space entropy/temperature neuron:
 ```scheme
-(hybrid (n 256) (tok 32000) (out 32000) (readout all) causal nope
-  (define prev (shift 1 tok))
-  (define sent-ctx (latch (= tok #\.) tok))
-  (define past-mem (kv-store (shift 1 prev) (shift 1 tok) 0.99))
+(hybrid (n 256) (tokenizer "example/tokenizer") (readout all) causal nope
+  (define prev (shift 1 in))
+  (define sent-ctx (latch (= in ".") in))
+  (define past-mem (kv-store (shift 1 prev) (shift 1 in) 0.99))
   (define logits
     (combine
-      (copy     (kv-get past-mem tok))                             ; strictly-past bGDN lookup
-      (copy     (fetch (select (where (= prev (key tok)) (key (step-index))))
-                       tok 'none))                                 ; bTGA conditional induction
-      (suppress (fetch (ema~ 0.3) tok))                            ; local repetition penalty
-      (? (in tok prev sent-ctx) (out logits))))                    ; remaining dense LM weights
-  (scale-temp logits (if (= tok #\space) 1.8 1)))                  ; null-space entropy neuron
+      (copy     (kv-get past-mem in))                             ; strictly-past bGDN lookup
+      (copy     (fetch (select (where (= prev (key in)) (key (step-index))))
+                       in 'none))                                 ; bTGA conditional induction
+      (suppress (fetch (ema~ 0.3) in))                            ; local repetition penalty
+      (boost    (in? in (" of" " for")) (out (" course" "course")) 0.2)
+      (? (in in prev sent-ctx) (out logits))))                    ; remaining dense LM weights
+  (scale-temp logits (if (= in " ") 1.8 1)))                  ; null-space entropy neuron
 ```
 
 ---
@@ -208,7 +209,7 @@ A `.shrdlu` file contains one top-level architecture form (plus optional `define
 (bgdn   (n N) <input> (out C) (readout last|all) causal nope     body ...)
 ```
 
-- `<input>` is `(tok V)` for discrete tokens in `0..V-1` (binding input stream `tok`), or `val` for continuous scalars (binding `x`).
+- `<input>` is `(in V)` for discrete tokens in `0..V-1` (binding input stream `in`), `(tokenizer "ID")` when input and output share a named tokenizer (replacing both `(in V)` and `(out C)` and enabling lossless double-quoted string token literals like `" of"`), or `val` for continuous scalars (binding `x`).
 - `n` is always bound to the sequence length.
 - **`pos` binding depends on `nope`:** when positional embeddings are present (`btga` without `nope`), `pos` is a free Layer-0 input stream bound to `0..n-1`. Under `nope` (`hybrid`, `bgdn`, or NoPE `btga`), `pos` is **not** pre-bound — a program that uses positions must explicitly synthesize them (e.g., `(define pos (step-index))` via a `bGDN` accumulator/decay clock), making the unit cost of position synthesis visible.
 - When `causal` is present, all attention kernels restrict keys to `j ≤ i` and all `bGDN` shifts/recurrences are strictly causal.
@@ -234,8 +235,8 @@ Every value in shrdlu is a **stream** — one value per token position `0..n-1` 
 - **Explicit `(key expr)` inside attention scores:** inside `select`, `select~`, `-select`, or `-select~`, bare stream names *always* evaluate at query position `i`, while **`(key expr)`** evaluates `expr` at key position `j`. There is no implicit positional query-vs-key convention:
   - `(< (key pos) pos)` means strictly earlier keys `j < i`.
   - `(<= (- pos 2) (key pos) pos)` means keys in `[i - 2, i]` (chained comparisons work naturally).
-  - `(= tok (key pos))` (`hop`: `tok_i == j`) vs. `(= pos (key tok))` (`position_of`: `i == tok_j`).
-  - `(= (key tok) 0)` tests `tok_j == 0` at the key; `(= tok 0)` tests `tok_i == 0` at the query.
+  - `(= in (key pos))` (`hop`: `in_i == j`) vs. `(= pos (key in))` (`position_of`: `i == in_j`).
+  - `(= (key in) 0)` tests `in_j == 0` at the key; `(= in 0)` tests `in_i == 0` at the query.
   - `(=~ x (key x))` softly scores keys with `x_j ≈ x_i`; `(<~ (key x) x)` softly scores keys with `x_j < x_i`.
   - `(when close? (key open?))` scores keys when `close?` holds at query `i` and `open?` holds at key `j`.
   - `(select (key is2))` scores key `j` solely by `is2_j`.
@@ -255,7 +256,7 @@ Because `bTGA` wires separate Q and K neurons through per-head bilinear matrices
 |---|---|---|---|
 | `(select score)` | **Hard** | Winner-take-all softmax (high temperature); ties split uniformly | Sharp `bTGA` head |
 | `(select~ score [temp])` | **Soft** | Structured finite-temperature weighted distribution | Moderate-temperature `bTGA` head |
-| `(-select score)` | **Hard anti** | Anti-pointer: minimizes `score` instead of maximizing, paired with negated write (valid on zero-sum/simplex codes like `pos`, `tok`) | Inverted sharp Q/K/`B_h` + negated OV write |
+| `(-select score)` | **Hard anti** | Anti-pointer: minimizes `score` instead of maximizing, paired with negated write (valid on zero-sum/simplex codes like `pos`, `in`) | Inverted sharp Q/K/`B_h` + negated OV write |
 | `(-select~ score [temp])` | **Soft anti** | Soft anti-pointer: softly attends away from `score`, paired with negated write (pairs with `select~` for antithetic covariance `cov~`) | Inverted soft Q/K/`B_h` + negated OV write |
 | `(ema~ lam)` | **Soft decay** | Causal exponential moving average `∝ exp(-lam · (i - j))` over `j ≤ i` | 1 `bTGA` head with staggered `=~ pos (key pos)` bands (or 1 `bGDN` head via `accum~`) |
 | `uniform` | **Exact mean** | Uniform weights (`1/n`, or `1/(pos+1)` when causal); equivalent to `(select 0)` | 0 Q/K channels |
@@ -304,7 +305,7 @@ Local circuits act independently at each position and lower to SwiGLU MLP units,
 | Form | Semantics | Why primitive (efficiency) |
 |---|---|---|
 | `+`, `-`, `(* x c)`, `(/ x c)` | Affine combinations and constant scaling (componentwise on `vec`) | **0 units** (folded into downstream read vectors); when `pos_embed` is present, pure functions of `pos` (`(/ k (+ pos 1))`, `(% pos 2)`) are likewise **0 units** |
-| `(one-hot s)` | Lifts discrete `enum`/`pos` stream `s` (domain `0..C-1`) to a `C`-dim `vec` | **0 units** (discrete embeddings already span a simplex/one-hot subspace; enables 0-QK `(mean (one-hot tok))` count vectors) |
+| `(one-hot s)` | Lifts discrete `enum`/`pos` stream `s` (domain `0..C-1`) to a `C`-dim `vec` | **0 units** (discrete embeddings already span a simplex/one-hot subspace; enables 0-QK `(mean (one-hot in))` count vectors) |
 | `(cumsum-vec v)` | Cumulative prefix sum along a `vec`'s coordinates (`cdf[k] = Σ_{j ≤ k} v[j]`) | **0 units** (fixed triangular linear map folded into downstream read vectors; gives 1-layer discrete `sort`) |
 | `(vec-ref v i)` | Extracts coordinate `i` of a `vec` stream | **0 units** for constant `i`; dynamic discrete `i` lowers to `|V|` gated units (or fuses via `gated-pool`) |
 | `(argmax-vec v)`, `(argmin-vec v)` | Index of the largest/smallest entry of a `vec` → `enum` | **1 sublayer:** pairwise/winner MLP bank or direct linear readout on the `vec` subspace (`mode`) |
@@ -323,7 +324,7 @@ Language models construct calibrated probability distributions rather than singl
 
 | Form | Semantics | Realization & Failure-Mode-1 guardrail |
 |---|---|---|
-| `(combine [base] rule ...)` | Sums symbolic evidence into a `logits` stream, optionally starting from a base `logits` stream `base` (e.g., a draft distribution refined by late output-space `R→R` rules reading `(argmax-vec draft)` or `(vec-ref draft c)`). Rules are `(boost cond target [w])`, `(suppress cond target [w])`, and `(copy stream [w])`. | Additive MLP/OV writes into the readout subspace. **Guardrail:** every `cond` must be an interpretable circuit/predicate, and every `target` must be a **sparse named symbol, named token class, or copied stream** (at most one scalar weight `w`) — dense $V$-dimensional fitted logit vectors are forbidden and must stay in `(?)`. |
+| `(combine [base] rule ...)` | Sums symbolic evidence into a `logits` stream, optionally starting from a base `logits` stream `base` (e.g., a draft distribution refined by late output-space `R→R` rules reading `(argmax-vec draft)` or `(vec-ref draft c)`). Rules are `(boost cond (out target) [w])`, `(suppress cond (out target) [w])`, and `(copy stream [w])`; inside a refinement `(combine draft ...)` block, `out` is bound to the current output-space prediction (`(argmax-vec draft)`), so early/mid rules map `in -> out` and late refinement rules map `out -> out`. | Additive MLP/OV writes into the readout subspace. **Guardrail:** every `cond` must be an interpretable circuit/predicate, and every `target` must be a **sparse named symbol, named token class, or copied stream** (at most one scalar weight `w`) — dense $V$-dimensional fitted logit vectors are forbidden and must stay in `(?)`. |
 | `(scale-temp logits T)` | Divides readout `logits` by positive scalar stream `T` (entropy / confidence calibration). | **1 null-space MLP unit** inflating `ρ = RMS(r_final)` orthogonal to `W_U` (scales all $V$ logits simultaneously). **Guardrail:** restricted strictly to readout `logits`; intermediate continuous `ρ`-dewarping is a low-level numerical artifact handled in the simplifier/decompiler, never in `shrdlu`. |
 
 ### 6. Named representations, position scoping, and honest holes
@@ -528,4 +529,4 @@ Empirical inspection surfaced several edge cases deliberately left outside the v
 - **Tight-width superposition & dense LM feature clouds:** When `d` is smaller than a task's natural geometry (`modadd` at `d = 8`, `kth_one` at `d = 8`, `s3_compose` at `d = 8`), or when an LM mixes dense polysemantic directions, units do not separate into sparse symbolic circuits. Honest `(?)` is preferred over a weight dump.
 - **Bounded stack hacks & cancellation tricks:** On `dyck2` (`n = 8`) and `bracket_match` (`n = 8`), 2-layer `hybrid` models solve depth-4 LIFO order with 100% accuracy in ~40 units without a general stack: L0 `bGDN` uses `conv` + `β > 1` erase-on-pop for depths 1–3 and writes popped payloads to the stream, while L1 **uniform** `bTGA` recovers the bottom stack element by **conservation-of-mass cancellation** (`sum(pushed) - sum(popped)`). The cancellation step is already expressible via `mean`/`prefix-sum`, while the shallow erase-on-pop state stays in `(?)` unless a clean general stack primitive emerges at larger depth/scale.
 - **BOS attention sinks in deep causal `bTGA`:** While tiny models absorb no-op attention into per-channel sigmoid output gates, deeper causal `bTGA` layers also use `pos = 0` (BOS) as a default sink for conditional induction. Both mechanisms lower to and lift from the same `default` branch of `(fetch (select (where ...)) val 'none)`.
-- **300M stream discovery & depth routing:** On toy models, input streams (`tok`/`x`, `pos`) are small and complete; on a 300M language model, the residual carries sparse concepts and syntactic roles (and architectures with routed depth residuals reference earlier layer banks directly — which at `shrdlu`'s circuit layer is simply lexical scoping via `define`/`let`). Bridging v3's Layer-0 ledger to `neuron-lens`-style sparse feature streams is the main open question for scaling the decompiler.
+- **300M stream discovery & depth routing:** On toy models, input streams (`in`/`x`, `pos`) are small and complete; on a 300M language model, the residual carries sparse concepts and syntactic roles (and architectures with routed depth residuals reference earlier layer banks directly — which at `shrdlu`'s circuit layer is simply lexical scoping via `define`/`let`). Bridging v3's Layer-0 ledger to `neuron-lens`-style sparse feature streams is the main open question for scaling the decompiler.

@@ -139,8 +139,8 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     """Unified `decompile` lifts associative `kv-get` induction, sharp-reset `latch`, `dup-copy`, and honest holes."""
     # 1. Compiled hybrid induction (kv-store on bGDN)
     lst_ind = compile_program("""
-        (hybrid (n 12) (tok 8) (out 9) (readout all) causal nope
-          (kv-get (kv-store (shift 1 tok) tok) tok 'none))
+        (hybrid (n 12) (in 8) (out 9) (readout all) causal nope
+          (kv-get (kv-store (shift 1 in) in) in 'none))
     """)
     g = torch.Generator().manual_seed(5)
     x_ind = torch.randint(0, 8, (64, 12), generator=g)
@@ -152,8 +152,8 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
 
     # 2. Compiled hybrid latch (sharp-reset alpha on bGDN)
     lst_lat = compile_program("""
-        (hybrid (n 12) (tok 8) (out 3) (readout all) causal nope
-          (latch (< tok 2) tok 'none))
+        (hybrid (n 12) (in 8) (out 3) (readout all) causal nope
+          (latch (< in 2) in 'none))
     """)
     x_lat = torch.randint(0, 8, (64, 12), generator=g)
     res_lat = decompile(lst_lat, x_lat, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
@@ -162,8 +162,8 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
 
     # 3. Compiled causal bTGA duplicate-token copy (`dup-copy` with W_U polarity + causal route patch!)
     lst_dup = compile_program("""
-        (btga (n 12) (tok 8) (out 9) (readout all) causal
-          (fetch (select (where (and (= tok (key tok)) (< (key pos) pos)) (key pos))) tok 'none))
+        (btga (n 12) (in 8) (out 9) (readout all) causal
+          (fetch (select (where (and (= in (key in)) (< (key pos) pos)) (key pos))) in 'none))
     """)
     x_dup = torch.randint(0, 8, (64, 12), generator=g)
     x_dup[:, 6:10] = x_dup[:, 1:5]
@@ -241,9 +241,9 @@ def test_parseval_sharpness_scale_invariance_and_noise_rejection():
 def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
     """Gate 4 regressions: `out < vocab` induction/dup models must not IndexError, and `T=2` must not crash."""
     lst = compile_program("""
-    (btga (n 12) (tok 10) (out 2) (readout all) causal
-      (define prev (fetch (select (= (- pos 1) (key pos))) tok 'none))
-      (define ind (fetch (select (where (= tok (key prev)) (key pos))) tok 'none))
+    (btga (n 12) (in 10) (out 2) (readout all) causal
+      (define prev (fetch (select (= (- pos 1) (key pos))) in 'none))
+      (define ind (fetch (select (where (= in (key prev)) (key pos))) in 'none))
       (if (= ind 1) 1 0))
     """)
     # Build repeated-context batch with tokens 0..9 (>= out=2!)
@@ -325,7 +325,8 @@ def test_lm_decompile_dual_lens_r_to_r_draft_refinement():
     assert 11 in r_refines[0]["metrics"]["targets"]
     assert "(define draft (combine" in res.text
     assert "(combine draft" in res.text
-    assert "(argmax-vec draft)" in res.text
+    assert "(= out 7)" in res.text or "(in? out" in res.text
+    assert "(out 11)" in res.text
     assert len(res.edges) > 0
     # Program must execute cleanly in shrdlu.eval_program!
     ev = shrdlu.eval_program(res.program, x[:4])

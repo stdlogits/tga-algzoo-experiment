@@ -14,10 +14,10 @@ from tga_algzoo.tasks import sample_batch, step_generator
 def test_shrdlu_opt_simplify_lint_prettify_exact():
     """`simplify_shrdlu` preserves semantics bit-for-bit while folding identities, duplicates, and combine weights."""
     raw_src = """
-    (hybrid (n 6) (tok 6) (out 6) (readout all) causal nope
-      (define-rep r1 (or (= tok 3) (= tok 1) (= tok 3)))
-      (define-rep r2 (in? tok (1 3)))
-      (define-rep unused (= tok 5))
+    (hybrid (n 6) (in 6) (out 6) (readout all) causal nope
+      (define-rep r1 (or (= in 3) (= in 1) (= in 3)))
+      (define-rep r2 (in? in (1 3)))
+      (define-rep unused (= in 5))
       (define sqx (* (+ (if #t 1 0) 0) (+ (if (not (not r1)) 1 0) 0)))
       (define lg
         (combine
@@ -55,7 +55,7 @@ def test_shrdlu_opt_simplify_lint_prettify_exact():
 
 def test_peel_full_mechanistic_and_checkpoint_roundtrip(tmp_path):
     """Full mechanistic peel zeroes `remainder.etaoin`, saves pure `.shrdlu` + sidecar, and reloads cleanly."""
-    src = "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))"
+    src = "(hybrid (n 8) (in 8) (out 3) (readout all) causal nope (latch (< in 2) in 'none))"
     lst = compile_program(src)
     x, _ = sample_batch("flip_flop", 8, 128, generator=step_generator(3, 0), input_range=8)
 
@@ -196,18 +196,18 @@ def test_peel_bans_dense_embed_bridges_on_large_vocab():
     ckpt = peel.DecompileCheckpoint(lst)
     x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(3))
     ev = shrdlu.eval_program(ckpt.build_program(simplify=False, seq_len=n), x)
-    hs = peel.Hotspot(layer=0, sublayer="mlp", units=["L0 MLP 0"], relp_score=1.0, parents=["tok"], bank_dof=48)
+    hs = peel.Hotspot(layer=0, sublayer="mlp", units=["L0 MLP 0"], relp_score=1.0, parents=["in"], bank_dof=48)
     delta_tr = rng.normal(0, 1.0, (8, n, d))
     cands = peel._enumerate_bounded_candidates(ckpt, hs, ev.env, x[:8].numpy(), delta_tr, max_discrete_table=64)
     # Bare `"tok"` must NOT be enumerated when V > max_discrete_table!
-    assert all(ex != "tok" for ex, _ in cands)
+    assert all(ex != "in" for ex, _ in cands)
 
 
 def test_peel_load_without_orig_does_not_alias_remainder(tmp_path):
     """Reloading a checkpoint without `orig=` must keep `orig` independent from `remainder`."""
     prog = shrdlu.parse_program("""
-    (btga (n 4) (tok 4) (out 2) (readout last)
-      (if (= tok 0) 1 0))
+    (btga (n 4) (in 4) (out 2) (readout last)
+      (if (= in 0) 1 0))
     """)
     lst = compile_program(prog)
     ckpt = peel.DecompileCheckpoint(lst)
@@ -217,5 +217,41 @@ def test_peel_load_without_orig_does_not_alias_remainder(tmp_path):
     peel._zero_units_inplace(loaded.remainder, ["L0 MLP 0"])
     if lst.layers[0].mlp.shape[0] > 0:
         assert not np.all(loaded.orig.layers[0].mlp[0, 2] == 0.0) or np.all(lst.layers[0].mlp[0, 2] == 0.0)
+
+
+def test_shrdlu_opt_inlines_single_use_trivial_combine_rules_only():
+    """Single-use trivial `(in? in ...)` rules inline into `(combine ...)`, while stateful `accum~`,
+    reused reps, and readout-null `blind-rep` stay named `(define-rep ...)` bindings."""
+    vocab_map = {" you": 0, " people": 1, " was": 2, " is": 3, ".": 4, " of": 5, " course": 6}
+    enc = lambda s: [vocab_map[s]] if s in vocab_map else []
+    src = """
+    (hybrid (n 4) (tokenizer "mock/demo") (readout all) causal nope
+      (define-rep ctx-dot (accum~ 0.5 (if (= in ".") 1 0)))
+      (define-rep shared-rep (in? in (" of" " you")))
+      (define-rep blind-dot (= in "."))
+      (define-rep rule-once (in? in (" you" " people")))
+      (combine
+        (suppress rule-once (out (" was" " is")) 0.8)
+        (boost shared-rep (out " course") 0.5)
+        (suppress shared-rep (out " was") 0.2)
+        (boost (> ctx-dot 0.5) (out " of") 0.3)
+        (? (in blind-dot rule-once) (out 7))))
+    """
+    prog = shrdlu.parse_program(src)
+    simp = shrdlu_opt.simplify_shrdlu(prog, prune_dead=False, dedup_bindings=False, inline_single_use_rules=True)
+    txt = shrdlu_opt.prettify_shrdlu(simp)
+    # Single-use trivial `rule-once` was inlined directly into `(suppress (in? in (...)) (out (...)) 0.8)`
+    assert "rule-once" not in txt
+    assert '(suppress (in? in (" you" " people")) (out (" was" " is")) 0.8)' in txt
+    # Stateful `ctx-dot`, reused `shared-rep`, and readout-null `blind-dot` remain named!
+    assert "(define-rep ctx-dot" in txt
+    assert "(define-rep shared-rep" in txt
+    assert "(define-rep blind-dot" in txt
+    # Semantics are bit-for-bit identical!
+    x = torch.tensor([[0, 1, 4, 5]])
+    ev_raw = shrdlu.eval_program(prog, x, encode_token=enc, vocab_size=7)
+    ev_simp = shrdlu.eval_program(simp, x, encode_token=enc, vocab_size=7)
+    assert torch.allclose(ev_raw.value.data, ev_simp.value.data, atol=1e-12)
+
 
 

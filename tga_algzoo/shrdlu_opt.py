@@ -26,8 +26,36 @@ def _num_val(x: Any) -> float | None:
 
 def _is_target_list(obj: Any) -> bool:
     return isinstance(obj, list) and (
-        not obj or not isinstance(obj[0], str) or shrdlu._is_sym(obj[0]) or shrdlu._is_char(obj[0])
+        not obj
+        or not isinstance(obj[0], str)
+        or shrdlu._is_sym(obj[0])
+        or shrdlu._is_char(obj[0])
+        or asm.is_str_lit(obj[0])
     )
+
+
+def _is_const_tok(x: Any) -> bool:
+    return _is_num(x) or shrdlu._is_sym(x) or shrdlu._is_char(x) or asm.is_str_lit(x)
+
+
+def _unwrap_out(tgt: Any) -> tuple[bool, Any]:
+    if isinstance(tgt, list) and len(tgt) == 2 and tgt[0] == "out":
+        return True, tgt[1]
+    return False, tgt
+
+
+def _is_simple_tok_pred(expr: Any) -> bool:
+    """True for trivial single-stream token membership/equality predicates suitable for inlining."""
+    if not isinstance(expr, list) or len(expr) != 3:
+        return False
+    h, lhs, rhs = expr[0], expr[1], expr[2]
+    if lhs not in ("in", "out"):
+        return False
+    if h == "in?" and isinstance(rhs, list) and all(_is_const_tok(v) for v in rhs):
+        return True
+    if h == "=" and _is_const_tok(rhs):
+        return True
+    return False
 
 
 def _canonical_key(expr: Any) -> str:
@@ -92,20 +120,28 @@ def _rename_expr(expr: Any, mapping: dict[str, str], shadowed: set[str] | None =
     if h == "combine":
         out_r = ["combine"]
         for r in expr[1:]:
-            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress") and _is_target_list(r[2]):
-                w_part = [_rename_expr(r[3], mapping, sh)] if len(r) == 4 else []
-                out_r.append([r[0], _rename_expr(r[1], mapping, sh), copy.deepcopy(r[2]), *w_part])
-            else:
-                out_r.append(_rename_expr(r, mapping, sh))
+            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
+                wrapped, inner = _unwrap_out(r[2])
+                if _is_target_list(inner):
+                    w_part = [_rename_expr(r[3], mapping, sh)] if len(r) == 4 else []
+                    out_r.append([r[0], _rename_expr(r[1], mapping, sh), copy.deepcopy(r[2]), *w_part])
+                    continue
+            out_r.append(_rename_expr(r, mapping, sh))
         return out_r
     return [h, *(_rename_expr(a, mapping, sh) for a in expr[1:])]
 
 
-def _collect_free_refs(expr: Any, out: set[str], shadowed: set[str] | None = None) -> None:
-    """Collect all free variable references in `expr` (including inside `(? (in ...))`)."""
+def _collect_free_refs(expr: Any, out: set[str], shadowed: set[str] | None = None, *, include_holes: bool = True) -> None:
+    """Collect all free variable references in `expr` (optionally including `(? (in ...))`)."""
     sh = shadowed or set()
     if isinstance(expr, str):
-        if expr not in sh and not shrdlu._is_sym(expr) and not shrdlu._is_char(expr) and expr not in ("#t", "#f", "else"):
+        if (
+            expr not in sh
+            and not shrdlu._is_sym(expr)
+            and not shrdlu._is_char(expr)
+            and not asm.is_str_lit(expr)
+            and expr not in ("#t", "#f", "else")
+        ):
             out.add(expr)
         return
     if not isinstance(expr, list) or not expr:
@@ -114,60 +150,67 @@ def _collect_free_refs(expr: Any, out: set[str], shadowed: set[str] | None = Non
     if h == "quote":
         return
     if h == "?":
-        for cl in expr[1:]:
-            if isinstance(cl, list) and cl and cl[0] == "in":
-                for s in cl[1:]:
-                    if isinstance(s, str) and s not in sh:
-                        out.add(s)
+        if include_holes:
+            for cl in expr[1:]:
+                if isinstance(cl, list) and cl and cl[0] == "in":
+                    for s in cl[1:]:
+                        if isinstance(s, str) and s not in sh:
+                            out.add(s)
         return
     if h in ("define", "define-rep") and len(expr) == 3:
-        _collect_free_refs(expr[2], out, sh)
+        _collect_free_refs(expr[2], out, sh, include_holes=include_holes)
         return
     if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
         for b in expr[1]:
-            _collect_free_refs(b[1], out, sh)
+            _collect_free_refs(b[1], out, sh, include_holes=include_holes)
         sub_sh = sh | {b[0] for b in expr[1]}
         for e in expr[2:]:
-            _collect_free_refs(e, out, sub_sh)
+            _collect_free_refs(e, out, sub_sh, include_holes=include_holes)
         return
     if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
         sub_sh = set(sh)
         for b in expr[1]:
-            _collect_free_refs(b[1], out, sub_sh)
+            _collect_free_refs(b[1], out, sub_sh, include_holes=include_holes)
             sub_sh.add(b[0])
         for e in expr[2:]:
-            _collect_free_refs(e, out, sub_sh)
+            _collect_free_refs(e, out, sub_sh, include_holes=include_holes)
         return
     if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list):
         sub_sh = sh | set(expr[1])
         for e in expr[2:]:
-            _collect_free_refs(e, out, sub_sh)
+            _collect_free_refs(e, out, sub_sh, include_holes=include_holes)
         return
     if h == "cond":
         for cl in expr[1:]:
             if cl[0] != "else":
-                _collect_free_refs(cl[0], out, sh)
-            _collect_free_refs(cl[1], out, sh)
+                _collect_free_refs(cl[0], out, sh, include_holes=include_holes)
+            _collect_free_refs(cl[1], out, sh, include_holes=include_holes)
         return
     if h == "case" and len(expr) >= 3:
-        _collect_free_refs(expr[1], out, sh)
+        _collect_free_refs(expr[1], out, sh, include_holes=include_holes)
         for cl in expr[2:]:
-            _collect_free_refs(cl[1], out, sh)
+            _collect_free_refs(cl[1], out, sh, include_holes=include_holes)
         return
     if h == "in?" and len(expr) == 3:
-        _collect_free_refs(expr[1], out, sh)
+        _collect_free_refs(expr[1], out, sh, include_holes=include_holes)
+        return
+    if h == "out" and len(expr) == 2:
+        if not _is_target_list(expr[1]):
+            _collect_free_refs(expr[1], out, sh, include_holes=include_holes)
         return
     if h == "combine":
         for r in expr[1:]:
-            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress") and _is_target_list(r[2]):
-                _collect_free_refs(r[1], out, sh)
-                if len(r) == 4:
-                    _collect_free_refs(r[3], out, sh)
-            else:
-                _collect_free_refs(r, out, sh)
+            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
+                _, inner = _unwrap_out(r[2])
+                if _is_target_list(inner):
+                    _collect_free_refs(r[1], out, sh, include_holes=include_holes)
+                    if len(r) == 4:
+                        _collect_free_refs(r[3], out, sh, include_holes=include_holes)
+                    continue
+            _collect_free_refs(r, out, sh, include_holes=include_holes)
         return
     for a in expr[1:]:
-        _collect_free_refs(a, out, sh)
+        _collect_free_refs(a, out, sh, include_holes=include_holes)
 
 
 def _clean_num(val: float) -> int | float:
@@ -271,10 +314,12 @@ def _simplify_expr(expr: Any, *, fold_macros: bool = True) -> Any:
         if len(args) == 1:
             return args[0]
         # Fold `(or (= x c1) (= x c2) ...)` -> `(in? x (c1 c2 ...))` when constants match
-        if fold_macros and all(isinstance(a, list) and len(a) == 3 and a[0] == "=" and _is_num(a[2]) for a in args):
+        if fold_macros and all(isinstance(a, list) and len(a) == 3 and a[0] == "=" and _is_const_tok(a[2]) for a in args):
             xs = {_canonical_key(a[1]) for a in args}
             if len(xs) == 1:
-                vals = sorted({_clean_num(float(a[2])) for a in args})
+                vals = list(dict.fromkeys(_clean_num(float(a[2])) if _is_num(a[2]) else a[2] for a in args))
+                if all(_is_num(v) for v in vals):
+                    vals = sorted(vals)
                 return ["in?", args[0][1], vals]
         return ["or", *args]
 
@@ -430,10 +475,14 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
             if cond_e == "#f":
                 continue
             tgt_raw = rule[2]
-            if _is_target_list(tgt_raw):
-                tgt_e: Any = list(dict.fromkeys(tgt_raw))
-                if len(tgt_e) == 1:
-                    tgt_e = tgt_e[0]
+            wrapped_out, tgt_inner = _unwrap_out(tgt_raw)
+            if _is_target_list(tgt_inner):
+                tgt_clean: Any = list(dict.fromkeys(_clean_num(float(v)) if _is_num(v) else v for v in tgt_inner))
+                if len(tgt_clean) == 1:
+                    tgt_clean = tgt_clean[0]
+                tgt_e: Any = ["out", tgt_clean] if wrapped_out else tgt_clean
+            elif wrapped_out:
+                tgt_e = ["out", _simplify_expr(tgt_inner, fold_macros=fold_macros)]
             else:
                 tgt_e = _simplify_expr(tgt_raw, fold_macros=fold_macros)
             w_raw = _simplify_expr(rule[3], fold_macros=fold_macros) if len(rule) == 4 else 1.0
@@ -473,8 +522,94 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
         out_rules.append([op, cond_e, tgt_e, w_c])
     out_rules.extend(holes)
     if not out_rules:
-        return ["combine", ["?", ["in", "tok"], ["out", 1]]]
+        return ["combine", ["?", ["in", "in"], ["out", 1]]]
     return ["combine", *out_rules]
+
+
+def _inline_expr(expr: Any, inlines: dict[str, Any], shadowed: set[str] | None = None) -> Any:
+    """Substitute inlined single-use bindings in `expr` (removing inlined names from `(? (in ...))`)."""
+    if not inlines:
+        return expr
+    sh = shadowed or set()
+    if isinstance(expr, str):
+        if expr not in sh and expr in inlines:
+            return copy.deepcopy(inlines[expr])
+        return expr
+    if not isinstance(expr, list) or not expr:
+        return expr
+    h = expr[0]
+    if h == "quote":
+        return copy.deepcopy(expr)
+    if h == "?":
+        out = ["?"]
+        for cl in expr[1:]:
+            if isinstance(cl, list) and cl and cl[0] == "in":
+                kept = [s for s in cl[1:] if not (isinstance(s, str) and s in inlines)]
+                if not kept:
+                    kept = ["in"]
+                out.append(["in", *list(dict.fromkeys(kept))])
+            else:
+                out.append(copy.deepcopy(cl))
+        return out
+    if h in ("define", "define-rep") and len(expr) == 3:
+        return [h, expr[1], _inline_expr(expr[2], inlines, sh)]
+    if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+        return ["in?", _inline_expr(expr[1], inlines, sh), copy.deepcopy(expr[2])]
+    if h == "out" and len(expr) == 2 and _is_target_list(expr[1]):
+        return copy.deepcopy(expr)
+    if h == "combine":
+        out_r = ["combine"]
+        for r in expr[1:]:
+            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
+                _, inner = _unwrap_out(r[2])
+                if _is_target_list(inner):
+                    w_part = [_inline_expr(r[3], inlines, sh)] if len(r) == 4 else []
+                    out_r.append([r[0], _inline_expr(r[1], inlines, sh), copy.deepcopy(r[2]), *w_part])
+                    continue
+            out_r.append(_inline_expr(r, inlines, sh))
+        return out_r
+    return [h, *(_inline_expr(a, inlines, sh) for a in expr[1:])]
+
+
+def _count_refs_in_expr(expr: Any, counts: dict[str, int], shadowed: set[str] | None = None) -> None:
+    """Count exact non-hole occurrences of free identifiers in `expr`."""
+    sh = shadowed or set()
+    if isinstance(expr, str):
+        if (
+            expr not in sh
+            and not shrdlu._is_sym(expr)
+            and not shrdlu._is_char(expr)
+            and not asm.is_str_lit(expr)
+            and expr not in ("#t", "#f", "else")
+        ):
+            counts[expr] = counts.get(expr, 0) + 1
+        return
+    if not isinstance(expr, list) or not expr:
+        return
+    h = expr[0]
+    if h in ("quote", "?"):
+        return
+    if h in ("define", "define-rep") and len(expr) == 3:
+        _count_refs_in_expr(expr[2], counts, sh)
+        return
+    if h == "in?" and len(expr) == 3:
+        _count_refs_in_expr(expr[1], counts, sh)
+        return
+    if h == "out" and len(expr) == 2 and _is_target_list(expr[1]):
+        return
+    if h == "combine":
+        for r in expr[1:]:
+            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
+                _, inner = _unwrap_out(r[2])
+                if _is_target_list(inner):
+                    _count_refs_in_expr(r[1], counts, sh)
+                    if len(r) == 4:
+                        _count_refs_in_expr(r[3], counts, sh)
+                    continue
+            _count_refs_in_expr(r, counts, sh)
+        return
+    for a in expr[1:]:
+        _count_refs_in_expr(a, counts, sh)
 
 
 def simplify_shrdlu(
@@ -483,11 +618,13 @@ def simplify_shrdlu(
     fold_macros: bool = True,
     dedup_bindings: bool = True,
     prune_dead: bool = True,
+    inline_single_use_rules: bool = True,
 ) -> shrdlu.Program:
     """Exact, semantics-preserving `shrdlu -> shrdlu` simplifier.
 
     Performs fixed-point algebraic simplification, exact duplicate-binding merging (CSE),
-    exact combine-rule merging, dead-binding elimination, and canonical macro folding.
+    single-use trivial `(in? in ...)` rule inlining into `(combine ...)`, exact combine-rule
+    merging, dead-binding elimination, and canonical macro folding.
     """
     out = prog.copy()
     body = [_simplify_expr(e, fold_macros=fold_macros) for e in out.body]
@@ -511,6 +648,34 @@ def simplify_shrdlu(
             else:
                 new_body.append(_simplify_expr(form_r, fold_macros=fold_macros))
         body = new_body
+
+    # Inline single-use trivial `(define-rep nm (in? in ...))` directly into `(combine ...)`
+    # while keeping stateful (`accum~`, `fetch`, `select`, `steer`), reused (>=2x), and
+    # readout-null (0x in combine) representations named!
+    if inline_single_use_rules and len(body) >= 2:
+        counts_all: dict[str, int] = {}
+        counts_combine: dict[str, int] = {}
+        for idx, form in enumerate(body):
+            if idx < len(body) - 1 and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
+                _count_refs_in_expr(form[2], counts_all)
+                if isinstance(form[2], list) and form[2] and form[2][0] == "combine":
+                    _count_refs_in_expr(form[2], counts_combine)
+            else:
+                _count_refs_in_expr(form, counts_all)
+                if isinstance(form, list) and form and form[0] == "combine":
+                    _count_refs_in_expr(form, counts_combine)
+        inlines: dict[str, Any] = {}
+        for form in body[:-1]:
+            if isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
+                nm, rhs = str(form[1]), form[2]
+                if _is_simple_tok_pred(rhs) and counts_all.get(nm, 0) == 1 and counts_combine.get(nm, 0) == 1:
+                    inlines[nm] = rhs
+        if inlines:
+            body = [
+                _simplify_expr(_inline_expr(form, inlines), fold_macros=fold_macros)
+                for idx, form in enumerate(body)
+                if not (idx < len(body) - 1 and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep") and str(form[1]) in inlines)
+            ]
 
     # Exact dead-binding pruning (walk backwards from the final expression)
     if prune_dead and len(body) >= 2:
@@ -596,14 +761,18 @@ def prettify_shrdlu(
     width: int = 88,
 ) -> str:
     """Format a `shrdlu` program cleanly with optional logical section comments and aligned `; ...` glosses."""
-    inp = f"(tok {prog.vocab})" if prog.vocab is not None else "val"
+    if prog.tokenizer:
+        io_part = f"(tokenizer {asm.quote_str(prog.tokenizer)})"
+    else:
+        inp = f"(in {prog.vocab})" if prog.vocab is not None else "val"
+        io_part = f"{inp} (out {prog.out})"
     flags = []
     if prog.causal:
         flags.append("causal")
     if prog.nope:
         flags.append("nope")
     flag_s = (" " + " ".join(flags)) if flags else ""
-    header = f"({prog.arch} (n {prog.n}) {inp} (out {prog.out}) (readout {prog.readout}){flag_s}"
+    header = f"({prog.arch} (n {prog.n}) {io_part} (readout {prog.readout}){flag_s}"
 
     lines = [header]
     gl = glosses or {}

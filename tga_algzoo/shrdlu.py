@@ -15,7 +15,8 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from functools import lru_cache
+from typing import Any, Callable
 
 import torch
 import torch.nn.functional as F
@@ -60,6 +61,7 @@ class Program:
     nope: bool
     body: list[Any]
     macros: dict[str, Any] = field(default_factory=dict)
+    tokenizer: str | None = None
 
     def copy(self) -> Program:
         return Program(
@@ -72,7 +74,57 @@ class Program:
             nope=self.nope,
             body=copy.deepcopy(self.body),
             macros=copy.deepcopy(self.macros),
+            tokenizer=self.tokenizer,
         )
+
+
+@lru_cache(maxsize=8)
+def _load_hf_tokenizer(tokenizer_id: str) -> Any | None:
+    """Try loading a cached HuggingFace tokenizer locally without network access."""
+    try:
+        from transformers import AutoTokenizer  # type: ignore
+
+        return AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=True)
+    except Exception:
+        return None
+
+
+def token_literal(
+    tid: int,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> str | int:
+    """Render token ID `tid` as a lossless double-quoted string literal when possible, else int."""
+    if decode_token is None:
+        return int(tid)
+    try:
+        s = decode_token(int(tid))
+    except Exception:
+        return int(tid)
+    if not isinstance(s, str) or not s or "\ufffd" in s:
+        return int(tid)
+    if encode_token is not None:
+        try:
+            ids = encode_token(s)
+            if list(ids) != [int(tid)]:
+                return int(tid)
+        except Exception:
+            return int(tid)
+    return asm.quote_str(s)
+
+
+def _is_tok_lit(x: Any) -> bool:
+    return asm.is_str_lit(x)
+
+
+def _is_target_list(obj: Any) -> bool:
+    return isinstance(obj, list) and (
+        not obj
+        or not isinstance(obj[0], str)
+        or _is_sym(obj[0])
+        or _is_char(obj[0])
+        or _is_tok_lit(obj[0])
+    )
 
 
 def _as_int(v: Any, what: str) -> int:
@@ -101,7 +153,7 @@ def _is_num(x: Any) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool)
 
 
-def parse_program(text: str) -> Program:
+def parse_program(text: str, *, vocab: int | None = None) -> Program:
     """Parse a `.shrdlu` program string into a `Program`."""
     forms = asm.read(text)
     if not forms:
@@ -125,7 +177,7 @@ def parse_program(text: str) -> Program:
         raise SyntaxError(f"missing top-level architecture form ({', '.join(ARCHES)})")
 
     arch = prog_form[0]
-    header_arity = {"n": 2, "tok": 2, "out": 2, "readout": 2}
+    header_arity = {"n": (2,), "in": (2,), "out": (2,), "readout": (2,), "tokenizer": (2, 3)}
     header_flags = {"val", "causal", "nope"}
     head: dict[str, Any] = {}
     body_start = 1
@@ -135,7 +187,7 @@ def parse_program(text: str) -> Program:
             head[item] = item
             body_start = idx + 1
         elif isinstance(item, list) and item and isinstance(item[0], str) and item[0] in header_arity:
-            if len(item) != header_arity[item[0]]:
+            if len(item) not in header_arity[item[0]]:
                 raise SyntaxError(f"malformed header item {item!r}")
             head[item[0]] = item
             body_start = idx + 1
@@ -145,21 +197,41 @@ def parse_program(text: str) -> Program:
     else:
         body_start = len(prog_form)
 
-    for req in ("n", "out", "readout"):
+    for req in ("n", "readout"):
         if req not in head:
             raise SyntaxError(f"({arch} ...) requires ({req} ...)")
-    if ("tok" in head) == ("val" in head):
-        raise SyntaxError(f"({arch} ...) requires exactly one of (tok V) or val")
+
+    tokenizer_id: str | None = None
+    if "tokenizer" in head:
+        if "in" in head or "val" in head:
+            raise SyntaxError(f"({arch} ...) cannot combine (tokenizer ...) with (in ...) or val")
+        raw_tid = head["tokenizer"][1]
+        if not isinstance(raw_tid, str):
+            raise SyntaxError(f"tokenizer ID must be a string, got {raw_tid!r}")
+        tokenizer_id = asm.unquote_str(raw_tid) if asm.is_str_lit(raw_tid) else raw_tid
+        if len(head["tokenizer"]) == 3:
+            vocab_v: int | None = _as_int(head["tokenizer"][2], "tokenizer vocab")
+        elif vocab is not None:
+            vocab_v = int(vocab)
+        else:
+            hf_tok = _load_hf_tokenizer(tokenizer_id)
+            vocab_v = int(len(hf_tok)) if hf_tok is not None else 0
+        out_v = _as_int(head["out"][1], "out") if "out" in head else int(vocab_v)
+    else:
+        if "out" not in head:
+            raise SyntaxError(f"({arch} ...) requires (out ...) or (tokenizer ...)")
+        if ("in" in head) == ("val" in head):
+            raise SyntaxError(f"({arch} ...) requires exactly one of (in V), (tokenizer \"ID\"), or val")
+        vocab_v = _as_int(head["in"][1], "in") if "in" in head else None
+        if vocab_v is not None and vocab_v < 1:
+            raise SyntaxError(f"in vocab must be >= 1, got {vocab_v}")
+        out_v = _as_int(head["out"][1], "out")
+        if out_v < 1:
+            raise SyntaxError(f"out must be >= 1, got {out_v}")
 
     n = _as_int(head["n"][1], "n")
     if n < 1:
         raise SyntaxError(f"n must be >= 1, got {n}")
-    vocab = _as_int(head["tok"][1], "tok") if "tok" in head else None
-    if vocab is not None and vocab < 1:
-        raise SyntaxError(f"tok vocab must be >= 1, got {vocab}")
-    out = _as_int(head["out"][1], "out")
-    if out < 1:
-        raise SyntaxError(f"out must be >= 1, got {out}")
     readout = head["readout"][1]
     if readout not in ("last", "all"):
         raise SyntaxError(f"readout must be 'last' or 'all', got {readout!r}")
@@ -176,13 +248,14 @@ def parse_program(text: str) -> Program:
     return Program(
         arch=arch,
         n=n,
-        vocab=vocab,
-        out=out,
+        vocab=vocab_v,
+        out=out_v,
         readout=readout,
         causal=causal,
         nope=nope,
         body=body,
         macros=macros,
+        tokenizer=tokenizer_id,
     )
 
 
@@ -234,14 +307,18 @@ def format_expr(expr: Any, indent: int = 0, width: int = 88) -> str:
 
 def format_program(prog: Program) -> str:
     """Format a `Program` as canonical `.shrdlu` source text."""
-    inp = f"(tok {prog.vocab})" if prog.vocab is not None else "val"
+    if prog.tokenizer:
+        io_part = f"(tokenizer {asm.quote_str(prog.tokenizer)})"
+    else:
+        inp = f"(in {prog.vocab})" if prog.vocab is not None else "val"
+        io_part = f"{inp} (out {prog.out})"
     flags = []
     if prog.causal:
         flags.append("causal")
     if prog.nope:
         flags.append("nope")
     flag_s = (" " + " ".join(flags)) if flags else ""
-    header = f"({prog.arch} (n {prog.n}) {inp} (out {prog.out}) (readout {prog.readout}){flag_s}"
+    header = f"({prog.arch} (n {prog.n}) {io_part} (readout {prog.readout}){flag_s}"
     lines = [header]
     for item in prog.body:
         lines.append("  " + format_expr(item, indent=2))
@@ -434,26 +511,21 @@ class _MacroExpander:
                 return ["or", *[["=", copy.deepcopy(x), v] for v in vals]]
             return self._bind_once(x, "in", lambda xb: ["or", *[["=", xb, v] for v in vals]])
         if head == "combine":
-            def _is_target_list(obj: Any) -> bool:
-                return isinstance(obj, list) and (
-                    not obj or not isinstance(obj[0], str) or _is_sym(obj[0]) or _is_char(obj[0])
-                )
-
             out_rules: list[Any] = []
             for rule in expr[1:]:
                 if isinstance(rule, list) and len(rule) >= 3 and rule[0] in ("boost", "suppress"):
                     rk = rule[0]
-                    # Expand list-of-targets sugar: `(boost cond (c1 c2 ...) [w])`
-                    if len(rule) == 4 and _is_target_list(rule[2]):
+                    tgt_arg = rule[2]
+                    # Unwrap explicit `(out target)` wrapper (Option B)
+                    wrapped_out = isinstance(tgt_arg, list) and len(tgt_arg) == 2 and tgt_arg[0] == "out"
+                    tgt_inner = tgt_arg[1] if wrapped_out else tgt_arg
+                    # Expand list-of-targets sugar: `(boost cond (out (c1 c2 ...)) [w])` or `(boost cond (c1 c2 ...) [w])`
+                    if len(rule) in (3, 4) and _is_target_list(tgt_inner):
                         cond_e = self.expand(rule[1])
-                        w_e = self.expand(rule[3])
-                        for tgt in rule[2]:
-                            out_rules.append([rk, cond_e, self.expand(tgt), w_e])
-                        continue
-                    if len(rule) == 3 and _is_target_list(rule[2]):
-                        cond_e = self.expand(rule[1])
-                        for tgt in rule[2]:
-                            out_rules.append([rk, cond_e, self.expand(tgt), 1.0])
+                        w_e = self.expand(rule[3]) if len(rule) == 4 else 1.0
+                        for tgt in tgt_inner:
+                            t_exp = self.expand(tgt)
+                            out_rules.append([rk, cond_e, ["out", t_exp] if wrapped_out else t_exp, w_e])
                         continue
                 out_rules.append(self.expand(rule))
             return ["combine", *out_rules]
@@ -494,7 +566,7 @@ _CORE_HEADS = (
         "key", "where", "lex", "when", "steer", "fetch", "gated-pool", "rank~",
         "shift", "accum", "accum~", "kv-store", "kv-get", "toggle", "scan-group",
         "one-hot", "cumsum-vec", "vec-ref", "argmax-vec", "argmin-vec",
-        "abs", "bin", "combine", "scale-temp",
+        "abs", "bin", "combine", "out", "scale-temp",
     }
 )
 
@@ -510,15 +582,15 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
     issues: list[str] = []
     core = prog if _already_expanded else expand_macros(prog)
     bound: set[str] = {"n", "uniform"}
-    if core.vocab is not None:
-        bound.add("tok")
+    if core.vocab is not None or core.tokenizer is not None:
+        bound.add("in")
     else:
         bound.add("x")
     if not core.nope:
         bound.add("pos")
 
     def walk(e: Any, env: set[str], in_score: bool = False) -> None:
-        if _is_num(e) or isinstance(e, bool) or _is_sym(e) or _is_char(e) or e in ("#t", "#f"):
+        if _is_num(e) or isinstance(e, bool) or _is_sym(e) or _is_char(e) or _is_tok_lit(e) or e in ("#t", "#f"):
             return
         if isinstance(e, str):
             if e not in env and not _is_group_op(e) and e != "else":
@@ -597,12 +669,14 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
                 walk(c, env)
             return
         if h == "combine":
+            has_base = len(e) >= 2 and not (isinstance(e[1], list) and e[1] and e[1][0] in ("boost", "suppress", "copy", "?"))
+            sub_env = (env | {"out"}) if has_base else env
             for rule in e[1:]:
                 if isinstance(rule, list) and rule and rule[0] in ("boost", "suppress", "copy"):
                     for a in rule[1:]:
-                        walk(a, env)
+                        walk(a, sub_env)
                 else:
-                    walk(rule, env)
+                    walk(rule, sub_env)
             return
         sub_score = in_score or (h in _KERNEL_HEADS)
         for a in e[1:]:
@@ -616,7 +690,7 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
 
 def expr_dof(expr: Any) -> int:
     """Count scalar degrees of freedom of a shrdlu expression (strict compression gate for Stage 4)."""
-    if isinstance(expr, bool) or _is_num(expr) or _is_sym(expr) or _is_char(expr) or expr in ("#t", "#f"):
+    if isinstance(expr, bool) or _is_num(expr) or _is_sym(expr) or _is_char(expr) or _is_tok_lit(expr) or expr in ("#t", "#f"):
         return 1
     if isinstance(expr, str):
         return 0
@@ -625,6 +699,10 @@ def expr_dof(expr: Any) -> int:
     h = expr[0]
     if h == "?":
         return 0
+    if h == "out" and len(expr) == 2:
+        if _is_target_list(expr[1]):
+            return sum(expr_dof(v) for v in expr[1])
+        return expr_dof(expr[1])
     if h in ("define", "define-rep"):
         return expr_dof(expr[2])
     if h in ("let", "let*"):
@@ -640,14 +718,13 @@ def expr_dof(expr: Any) -> int:
         return 1 + expr_dof(expr[1]) + pat_dof
     if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
         return 1 + expr_dof(expr[1]) + sum(expr_dof(v) for v in expr[2])
-    if (
-        h in ("boost", "suppress")
-        and len(expr) in (3, 4)
-        and isinstance(expr[2], list)
-        and (not expr[2] or not isinstance(expr[2][0], str) or _is_sym(expr[2][0]) or _is_char(expr[2][0]))
-    ):
-        w_d = expr_dof(expr[3]) if len(expr) == 4 else 0
-        return 1 + expr_dof(expr[1]) + sum(expr_dof(v) for v in expr[2]) + w_d
+    if h in ("boost", "suppress") and len(expr) in (3, 4):
+        tgt = expr[2]
+        if isinstance(tgt, list) and len(tgt) == 2 and tgt[0] == "out":
+            tgt = tgt[1]
+        if _is_target_list(tgt):
+            w_d = expr_dof(expr[3]) if len(expr) == 4 else 0
+            return 1 + expr_dof(expr[1]) + sum(expr_dof(v) for v in tgt) + w_d
     return 1 + sum(expr_dof(a) for a in expr[1:])
 
 
@@ -752,6 +829,9 @@ def eval_program(
     x: torch.Tensor,
     *,
     symbol_map: dict[str, int] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+    vocab_size: int | None = None,
     soft_temp: float = 1.0,
     rank_tau: float = 0.01,
     dtype: torch.dtype = torch.float64,
@@ -764,10 +844,42 @@ def eval_program(
 
     B, T = x.shape
     dev = x.device
+    tok_obj = tokenizer
+    if tok_obj is None and encode_token is None and core.tokenizer:
+        tok_obj = _load_hf_tokenizer(core.tokenizer)
+
+    enc_fn: Callable[[str], list[int]] | None = encode_token
+    if enc_fn is None and tok_obj is not None:
+        enc_fn = lambda s: list(tok_obj.encode(s, add_special_tokens=False))
+
+    out_dim = int(vocab_size) if vocab_size is not None else int(core.out)
+    if out_dim <= 0 and tok_obj is not None:
+        out_dim = int(len(tok_obj))
+    if out_dim <= 0:
+        out_dim = max(1, int(x.max().item()) + 1 if x.numel() else 1)
+    vocab_dim = core.vocab
+    if vocab_dim is not None and vocab_dim <= 0:
+        vocab_dim = out_dim
+
     sym_table = dict(_DEFAULT_SYMBOLS)
-    sym_table["'none"] = core.out - 1
+    sym_table["'none"] = out_dim - 1
     if symbol_map:
         sym_table.update(symbol_map)
+
+    tok_lit_cache: dict[str, int] = {}
+
+    def _resolve_tok_lit(lit: str) -> int:
+        if lit in tok_lit_cache:
+            return tok_lit_cache[lit]
+        if enc_fn is None:
+            raise ValueError(f"string token literal {lit} requires a tokenizer or encode_token")
+        s = asm.unquote_str(lit)
+        ids = enc_fn(s)
+        if len(ids) != 1:
+            raise ValueError(f"string token literal {lit} encoded to {ids} (expected 1 token ID)")
+        tid = int(ids[0])
+        tok_lit_cache[lit] = tid
+        return tid
 
     cmask = _make_causal_mask(T, dev) if core.causal else None
     has_holes = False
@@ -785,8 +897,8 @@ def eval_program(
             anti=False,
         ),
     }
-    if core.vocab is not None:
-        env["tok"] = StreamVal(x.to(dtype), kind="enum", domain=core.vocab)
+    if core.vocab is not None or core.tokenizer is not None:
+        env["in"] = StreamVal(x.to(dtype), kind="enum", domain=vocab_dim)
     else:
         env["x"] = StreamVal(x.to(dtype), kind="real")
     if not core.nope:
@@ -1042,8 +1154,10 @@ def eval_program(
             return StreamVal(torch.full((B, T), float(expr), dtype=dtype, device=dev), kind="real")
         if _is_char(expr):
             return StreamVal(torch.full((B, T), float(_char_code(expr)), dtype=dtype, device=dev), kind="enum")
+        if _is_tok_lit(expr):
+            return StreamVal(torch.full((B, T), float(_resolve_tok_lit(expr)), dtype=dtype, device=dev), kind="enum", domain=vocab_dim)
         if _is_sym(expr):
-            code = sym_table.get(expr, core.out - 1)
+            code = sym_table.get(expr, out_dim - 1)
             is_n = torch.ones(B, T, dtype=torch.bool, device=dev) if expr == "'none" else None
             return StreamVal(torch.full((B, T), float(code), dtype=dtype, device=dev), kind="enum", is_none=is_n)
         if isinstance(expr, str):
@@ -1503,36 +1617,45 @@ def eval_program(
                 out_sd = (torch.where(pos_p.unsqueeze(-1), sw, torch.zeros_like(sw)), sk)
             return StreamVal(torch.where(pe, val.data, torch.zeros_like(val.data)), kind=val.kind, domain=val.domain, sparse_dist=out_sd)
 
+        if h == "out" and len(expr) == 2:
+            sv_o = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype)
+            return StreamVal(sv_o.data, kind=sv_o.kind, domain=out_dim, is_none=sv_o.is_none, sparse_dist=sv_o.sparse_dist)
+
         # --- Distributions & temperature ---
         if h == "combine":
-            logits = torch.zeros(B, T, core.out, dtype=dtype, device=dev)
+            logits = torch.zeros(B, T, out_dim, dtype=dtype, device=dev)
+            comb_loc = loc
             for rule in expr[1:]:
                 if isinstance(rule, list) and rule and rule[0] == "?":
                     has_holes = True
                     continue
                 if not isinstance(rule, list):
-                    sv_b = eval_expr(rule, loc)
-                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == core.out:
+                    sv_b = eval_expr(rule, comb_loc)
+                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == out_dim:
                         logits = logits + sv_b.data
+                        comb_loc = dict(comb_loc)
+                        comb_loc["out"] = StreamVal(logits.argmax(dim=-1).to(dtype), kind="enum", domain=out_dim)
                     continue
                 if not rule:
                     continue
                 rk = rule[0]
                 if rk not in ("boost", "suppress", "copy"):
-                    sv_b = eval_expr(rule, loc)
-                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == core.out:
+                    sv_b = eval_expr(rule, comb_loc)
+                    if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == out_dim:
                         logits = logits + sv_b.data
+                        comb_loc = dict(comb_loc)
+                        comb_loc["out"] = StreamVal(logits.argmax(dim=-1).to(dtype), kind="enum", domain=out_dim)
                     continue
                 if rk in ("boost", "suppress"):
                     sign = 1.0 if rk == "boost" else -1.0
                     if len(rule) == 2:
                         # Unconditional 1-arg `(suppress target)` / `(boost target)` (weight 1.0)
                         cond = torch.ones(B, T, dtype=dtype, device=dev)
-                        tgt = _to_stream(eval_expr(rule[1], loc), B, T, dev, dtype)
+                        tgt = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
                         w = 1.0
                     elif len(rule) == 3:
-                        r1 = _to_stream(eval_expr(rule[1], loc), B, T, dev, dtype)
-                        r2 = _to_stream(eval_expr(rule[2], loc), B, T, dev, dtype)
+                        r1 = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
+                        r2 = _to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype)
                         if r1.kind == "bool":
                             cond, tgt, w = r1.data, r2, 1.0
                         else:
@@ -1540,36 +1663,36 @@ def eval_program(
                             tgt = r1
                             w = float(r2.data[0, 0].item())
                     else:
-                        cond = _to_stream(eval_expr(rule[1], loc), B, T, dev, dtype).data
-                        tgt = _to_stream(eval_expr(rule[2], loc), B, T, dev, dtype)
-                        w = float(_to_stream(eval_expr(rule[3], loc), B, T, dev, dtype).data[0, 0].item())
+                        cond = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype).data
+                        tgt = _to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype)
+                        w = float(_to_stream(eval_expr(rule[3], comb_loc), B, T, dev, dtype).data[0, 0].item())
                     if tgt.data.ndim == 2:
                         # Scatter-add in-place (O(B*T) memory instead of O(B*T*V) one_hot allocation!)
-                        tgt_idx = tgt.data.long().clamp(0, core.out - 1).unsqueeze(-1)
+                        tgt_idx = tgt.data.long().clamp(0, out_dim - 1).unsqueeze(-1)
                         logits.scatter_add_(2, tgt_idx, (sign * w * cond).to(dtype).unsqueeze(-1))
                     else:
                         logits = logits + sign * w * cond.unsqueeze(-1) * tgt.data
                 elif rk == "copy":
-                    src = _to_stream(eval_expr(rule[1], loc), B, T, dev, dtype)
-                    w = float(_to_stream(eval_expr(rule[2], loc), B, T, dev, dtype).data[0, 0].item()) if len(rule) >= 3 else 1.0
+                    src = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
+                    w = float(_to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype).data[0, 0].item()) if len(rule) >= 3 else 1.0
                     if src.sparse_dist is not None:
                         sw, sk = src.sparse_dist  # sw: [B, T, T], sk: [B, T]
-                        in_rng = (sk >= 0) & (sk < core.out)
+                        in_rng = (sk >= 0) & (sk < out_dim)
                         sw_eff = sw.to(dtype) * in_rng.unsqueeze(1).to(dtype)
                         if src.is_none is not None:
                             sw_eff = torch.where(src.is_none.unsqueeze(-1), torch.zeros_like(sw_eff), sw_eff)
-                        sk_idx = sk.clamp(0, core.out - 1).unsqueeze(1).expand(B, T, T)
+                        sk_idx = sk.clamp(0, out_dim - 1).unsqueeze(1).expand(B, T, T)
                         logits.scatter_add_(2, sk_idx, w * sw_eff)
                     elif src.data.ndim == 2:
                         tok_l = src.data.long()
-                        in_rng = (tok_l >= 0) & (tok_l < core.out)
+                        in_rng = (tok_l >= 0) & (tok_l < out_dim)
                         w_mask = in_rng.to(dtype) * w
                         if src.is_none is not None:
                             w_mask = torch.where(src.is_none, torch.zeros_like(w_mask), w_mask)
-                        logits.scatter_add_(2, tok_l.clamp(0, core.out - 1).unsqueeze(-1), w_mask.unsqueeze(-1))
+                        logits.scatter_add_(2, tok_l.clamp(0, out_dim - 1).unsqueeze(-1), w_mask.unsqueeze(-1))
                     else:
                         logits = logits + w * src.data
-            return StreamVal(logits, kind="logits", domain=core.out)
+            return StreamVal(logits, kind="logits", domain=out_dim)
 
         if h == "scale-temp":
             lg = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype)
@@ -1590,7 +1713,7 @@ def eval_program(
     else:
         out_data = final_sv.data
 
-    if core.out == 1 and out_data.ndim <= 2:
+    if out_dim == 1 and out_data.ndim <= 2:
         preds = out_data.float()
     elif out_data.ndim == (2 if core.readout == "last" else 3):
         preds = out_data.argmax(dim=-1)
@@ -1598,6 +1721,6 @@ def eval_program(
         preds = out_data.round().long()
         if final_sv.is_none is not None:
             none_m = final_sv.is_none[:, -1] if core.readout == "last" else final_sv.is_none
-            preds = torch.where(none_m, torch.full_like(preds, core.out - 1), preds)
+            preds = torch.where(none_m, torch.full_like(preds, out_dim - 1), preds)
 
     return EvalResult(value=final_sv, preds=preds, env=env, has_holes=has_holes)

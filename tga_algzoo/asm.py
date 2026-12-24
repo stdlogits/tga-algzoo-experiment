@@ -13,6 +13,7 @@ gives it back identically.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from functools import reduce
@@ -36,14 +37,29 @@ ARCHES = ("btga", "hybrid", "bgdn")
 
 # --- s-expressions -------------------------------------------------------------------------------
 
-_TOKEN = re.compile(r"[()]|[^\s()]+")
+_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|;[^\n]*|[()]|[^\s()";]+')
 _NUM_CHARS = frozenset("0123456789+-.")
 
 
+def is_str_lit(x: object) -> bool:
+    """True when `x` is a double-quoted string literal atom (e.g. `'" of"'`)."""
+    return isinstance(x, str) and len(x) >= 2 and x[0] == '"' and x[-1] == '"'
+
+
+def quote_str(s: str) -> str:
+    """Encode Python string `s` as an s-expression double-quoted string literal."""
+    return json.dumps(s, ensure_ascii=False)
+
+
+def unquote_str(lit: str) -> str:
+    """Decode an s-expression double-quoted string literal back to a Python string."""
+    if not is_str_lit(lit):
+        raise ValueError(f"expected double-quoted string literal, got {lit!r}")
+    return str(json.loads(lit))
+
+
 def read(text: str) -> list:
-    """Every form in `text`. Numbers become floats, other atoms stay strings; `;` starts a comment."""
-    if ";" in text:
-        text = re.sub(r";[^\n]*", "", text)
+    """Every form in `text`. Numbers become floats, quoted strings stay quoted, `;` starts a comment."""
     atoms: dict[str, float | str] = {}
     atoms_get = atoms.get
     num_chars = _NUM_CHARS
@@ -51,6 +67,8 @@ def read(text: str) -> list:
     stack: list[list] = [[]]
     cur = stack[0]
     for tok in _TOKEN.findall(text):
+        if tok[0] == ";":
+            continue
         if tok == "(":
             nxt: list = []
             stack.append(nxt)
@@ -61,6 +79,8 @@ def read(text: str) -> list:
             done = stack.pop()
             cur = stack[-1]
             cur.append(done)
+        elif tok[0] == '"':
+            cur.append(tok)
         else:
             atom = atoms_get(tok)
             if atom is None:
@@ -373,7 +393,7 @@ def parse(text: str) -> Listing:
     arch = forms[0][0]
     _HEADER_ARITY = {
         "n": 2, "readout": 2, "h": 3, "bgdn": 3, "btga": 3,
-        "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2, "block-routing": 2,
+        "mlp": 2, "out": 2, "d": 2, "in": 2, "conv": 2, "block-routing": 2,
     }
     _HEADER_FLAGS = {"val", "causal", "nope"}
     head = {}
@@ -396,8 +416,8 @@ def parse(text: str) -> Listing:
             raise SyntaxError(f"the {arch} form needs ({key} ...)")
     if not any(k in head for k in ("h", "bgdn", "btga")):
         raise SyntaxError(f"the {arch} form needs (h H D) or per-mixer (bgdn H D) / (btga H D)")
-    if ("tok" in head) == ("val" in head):
-        raise SyntaxError(f"the {arch} form needs one of (tok V) or val")
+    if ("in" in head) == ("val" in head):
+        raise SyntaxError(f"the {arch} form needs one of (in V) or val")
     n = _int(head["n"][1], "n")
     if n < 1:
         raise SyntaxError(f"n must be >= 1, got {n}")
@@ -420,9 +440,9 @@ def parse(text: str) -> Listing:
             mixer_hd[mk] = default_hd
     H, D = default_hd if default_hd is not None else next(iter(mixer_hd.values()))
     M = _int(head["mlp"][1], "mlp")
-    vocab = _int(head["tok"][1], "tok") if "tok" in head else None
+    vocab = _int(head["in"][1], "in") if "in" in head else None
     if vocab is not None and vocab < 1:
-        raise SyntaxError(f"tok vocab must be >= 1, got {vocab}")
+        raise SyntaxError(f"in vocab must be >= 1, got {vocab}")
     C = _int(head["out"][1], "out")
     if C < 1:
         raise SyntaxError(f"out must be >= 1, got {C}")
@@ -516,8 +536,8 @@ def parse(text: str) -> Listing:
             raise SyntaxError(f"unexpected top-level {f!r}")
         if f[0] == "embed":
             for g in f[1:]:
-                if g[:1] == ["tok"] and vocab is not None:
-                    v, (e,) = unit(g, "tok", vocab, 1)
+                if g[:1] == ["in"] and vocab is not None:
+                    v, (e,) = unit(g, "in", vocab, 1)
                     embed[v] = vec.vector(e)
                 elif g[:1] == ["val"] and vocab is None:
                     if len(g) != 2:
@@ -719,7 +739,7 @@ def format_listing(lst: Listing) -> str:
         flags += " causal"
     if not lst.pos_embed:
         flags += " nope"
-    inp = f"(tok {lst.vocab})" if lst.vocab is not None else "val"
+    inp = f"(in {lst.vocab})" if lst.vocab is not None else "val"
     conv_part = f" (conv {lst.conv_size})" if lst.conv_size else ""
     indent_hdr = " " * (len(lst.arch) + 2)
     def _router_str(rt: tuple[np.ndarray, np.ndarray]) -> str:
@@ -767,7 +787,7 @@ def format_listing(lst: Listing) -> str:
 
     rows = []
     if lst.vocab is not None:
-        rows += [_form(f"tok {v}", [V(e)], 2) for v, e in enumerate(lst.embed) if e.any()]
+        rows += [_form(f"in {v}", [V(e)], 2) for v, e in enumerate(lst.embed) if e.any()]
     else:
         if lst.embed[0].any():
             rows.append(_form("val", [V(lst.embed[0])], 2))

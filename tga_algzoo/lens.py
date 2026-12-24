@@ -277,7 +277,7 @@ def read_metric_matrix(
 class RSLenses:
     """RelP-linearized dual S-lens (input space) and R-lens (output space) per sublayer.
 
-    Separates input basis `(tok V)` from output basis `(out C)` using `neuron-lens`'s polar and
+    Separates input basis `(in V)` from output basis `(out C)` using `neuron-lens`'s polar and
     readout-Gram metrics, generalized to full residual covariance `Σ_l` for strict orthogonal-frame
     invariance:
     - `s_read(l, site, w_read, W_E)`:   `(W_E @ S_l^T) @ w_read`                    (input tokens driving a read)
@@ -327,12 +327,12 @@ class RSLenses:
         return (W.astype(np.float64) @ v.astype(np.float64)).astype(np.float32)
 
     def s_read(self, l: int, site: str, w_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        """Project unit read covector `w_read` `[d]` into input token space `(tok V)` via S-lens."""
+        """Project unit read covector `w_read` `[d]` into input token space `(in V)` via S-lens."""
         S, _, _, _ = self._mat_pair(l, site)
         return self._proj(W_E, S.T @ w_read.astype(np.float64))
 
     def s_write(self, l: int, site: str, w_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        """Project unit write vector `w_write` `[d]` into input token space `(tok V)` via `polar(S_l)`."""
+        """Project unit write vector `w_write` `[d]` into input token space `(in V)` via `polar(S_l)`."""
         S, _, _, _ = self._mat_pair(l, site)
         key = (l, site)
         P = self._polar_cache.get(key)

@@ -11,8 +11,8 @@ from tga_algzoo.cli import main
 def test_cli_compile_eval_decompile_and_lm(tmp_path: Path, capsys):
     src = tmp_path / "parity.shrdlu"
     src.write_text(
-        "(hybrid (n 8) (tok 2) (out 2) (readout all) causal nope\n"
-        "  (if (= (toggle (= tok 1)) 1) 1 0))\n"
+        "(hybrid (n 8) (in 2) (out 2) (readout all) causal nope\n"
+        "  (if (= (toggle (= in 1)) 1) 1 0))\n"
     )
     eta = tmp_path / "parity.etaoin"
     dec = tmp_path / "parity_dec.shrdlu"

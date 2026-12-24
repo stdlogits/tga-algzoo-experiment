@@ -18,7 +18,7 @@ Its core design constraint is **derivation-first, zero search**: it does not enu
 2. **Circuit-centric, neither head-centric nor unit-assembly.** Cooperating unit banks are formed from weight/gate/subspace structure across heads and inside heads *before* lifting. Two independent OV jobs inside one head split into two circuits; a logical operation split across heads unifies into one.
 3. **Strict DOF compression.** A lifted `shrdlu` expression is valid only if it has strictly fewer degrees of freedom than the `etaoin` unit bank it explains. A 1:1 re-encoding of MLP units as `max(0, w·x + b)` lines, raw `bGDN` matrix recurrences, or opaque truth tables is rejected and emitted as `(?)`.
 4. **Label-free.** Task targets are never read during decompilation. Readout geometry comes solely from `W_U` (`reads`) and forward traces on unlabeled inputs.
-5. **Pre-gate vs. post-gate separation.** Both `bTGA` and `bGDN` use per-channel sigmoid output gates that routinely mix a query-side gate `g(r̂_i)` with a clean transported or recurrent quantity `o` (e.g., in `dyck`, pre-gate `o` matches prefix balance cleanly while post-gate `g · o` mixes query conditions; in `modadd`, pre-gate `o` carries `tok[0]` while post-gate `g · o` computes Fourier quadrature). OV units must factor `w_g` and pre-gate `o` separately before combining (and on `bGDN`, account for per-head `output_norm` `RMSNorm_D` normalizing sparse head outputs).
+5. **Pre-gate vs. post-gate separation.** Both `bTGA` and `bGDN` use per-channel sigmoid output gates that routinely mix a query-side gate `g(r̂_i)` with a clean transported or recurrent quantity `o` (e.g., in `dyck`, pre-gate `o` matches prefix balance cleanly while post-gate `g · o` mixes query conditions; in `modadd`, pre-gate `o` carries `in[0]` while post-gate `g · o` computes Fourier quadrature). OV units must factor `w_g` and pre-gate `o` separately before combining (and on `bGDN`, account for per-head `output_norm` `RMSNorm_D` normalizing sparse head outputs).
 
 ---
 
@@ -46,7 +46,7 @@ At Layer 0:
 - When `pos_embed` is present (`btga` without `nope`), the ledger starts with `{tok (or x), pos, one}` read directly from `embed` and `pos`.
 - Under `nope` (`hybrid`, `bgdn`, or NoPE `btga`), the ledger starts with `{tok (or x), one}` only — `pos` is **not** assumed; it enters the ledger only if a `bGDN` layer synthesizes a position clock (`step-index`) that passes Stage 4.
 
-After each sublayer, every verified circuit appends its `Δ_new(x)` to the ledger. Tracking per-writer contributions `Δ_s(x)` rather than assuming orthogonal static residual slots handles slot reuse cleanly (e.g., when L0 writes a running count or state back into a slot shared with `tok`).
+After each sublayer, every verified circuit appends its `Δ_new(x)` to the ledger. Tracking per-writer contributions `Δ_s(x)` rather than assuming orthogonal static residual slots handles slot reuse cleanly (e.g., when L0 writes a running count or state back into a slot shared with `in`).
 
 *Scaling to ~300M models:* Nothing in Stages 2–5 assumes a small discrete vocabulary. At LM scale, Layer 0's ledger swaps in `neuron-lens` / sparse feature streams without changing the rest of the pipeline.
 
@@ -106,7 +106,7 @@ Inside a `bGDN` head `h`, the state update is $S_t = \alpha_t S_{t-1}(I - \beta_
    - Continuous/constant `α ∈ (0, 1)` → `(accum~ decay val)` or salience-gated `(latch~ gate val)` (`running_max`).
 3. **Associative key-value store (`α` near `1` or gentle decay, `β ≈ 1`, multi-channel distinct keys `k(u)` wired via `B_h` to `q(u')`):**
    - Project `k` and `B_h^T q` onto Stage 2's conv-attributed streams `(k_stream, q_stream)` and verify diagonal/bijective matching `q_routed(u) · k(u') ≈ δ_{u, u'}`.
-   - Lift as `(kv-get (kv-store k_stream v_stream [decay]) q_stream [default])`, preserving any conv lag on `k_stream`, `v_stream`, and `q_stream` (e.g., `(shift 2 tok)` / `(shift 1 tok)` in `kv_overwrite`, `(shift 1 tok)` / `tok` in 1-layer `induction`, or `(shift 1 ...)` on both `k` and `v` for strictly-past-only lookup).
+   - Lift as `(kv-get (kv-store k_stream v_stream [decay]) q_stream [default])`, preserving any conv lag on `k_stream`, `v_stream`, and `q_stream` (e.g., `(shift 2 in)` / `(shift 1 in)` in `kv_overwrite`, `(shift 1 in)` / `in` in 1-layer `induction`, or `(shift 1 ...)` on both `k` and `v` for strictly-past-only lookup).
    - If `β ≈ 0` on a subset of tokens/positions (e.g. non-key steps), emit the write guard `(if write? k_stream 'none)`.
 4. **Negative-eigenvalue reflections & finite-group actions (`β` crossing `1`, approaching `2` so `α(1 - β) < 0`):**
    - **1D sign-flipping state:** `α ≈ 1`, `β ≈ 2` on trigger predicate `flip?`, 1 active OV channel normalized by head `RMSNorm_D` to `±√D` → `(toggle flip?)` (`prefix_parity`).
@@ -121,7 +121,7 @@ Type each active `bTGA` OV unit by factoring `w_g` and pre-gate `o_c = A_h @ (w_
 1. **Constant-`v` local sigmoids** (`Var(o_c) ≈ 0`): eject from attention and merge into the Stage 3d local-circuit pool.
 2. **Destructive writers** (`w_o` strongly negatively aligned with an existing upstream stream `s` while `w_v` reads `s`): lift as `(- s (fetch K s))` (`high-pass~`, `exclude-self`).
 3. **Group remaining OV units across all heads in layer `l`** sharing a functionally equivalent kernel `K`:
-   - **Co-gated multi-D bundle** (open or shared gate, writing into a shared subspace `U_B`): lifts to `(fetch K val)` — including `vec` fetches such as `(mean (one-hot tok))` and rank-compressed simplex codes (`reverse`, `hop4`), verified via `E_s → O_bank` and downstream readability rather than requiring full-rank `O_bank → one_hot`. A shared `pos`-only gate wraps the circuit in `(at pos-pred ...)`; a predicate gate wraps it in `(if pred ...)`.
+   - **Co-gated multi-D bundle** (open or shared gate, writing into a shared subspace `U_B`): lifts to `(fetch K val)` — including `vec` fetches such as `(mean (one-hot in))` and rank-compressed simplex codes (`reverse`, `hop4`), verified via `E_s → O_bank` and downstream readability rather than requiring full-rank `O_bank → one_hot`. A shared `pos`-only gate wraps the circuit in `(at pos-pred ...)`; a predicate gate wraps it in `(if pred ...)`.
    - **Disjoint binary-gated bank** (`Σ_c g_c ≈ 1` partitioning discrete stream `by`, writing to one shared output subspace): lifts to `(gated-pool K by fn)` (`hist`, `count_prev`).
    - **Continuously gated bilinear bank:**
      - Staggered `x`-gated OV over `(=~ x (key x))` writing a 1D rank-correlated scalar → `(rank~ x)`.
@@ -176,7 +176,7 @@ Walk backwards from `readout` to drop lifted streams unused by the final output,
 
 ## Unified S/R/Ledger, Representations & Prompt-Level Zooids
 
-To scale from tiny algorithmic models to full language models without maintaining separate decompilers, `tga_algzoo/decompile.py` fuses three mechanisms onto one Stage 1 **signed RelP unit circuit graph** (`unit_graph.trace_listing(..., signed=True)`) and **dual RelP-linearized S/R lenses** (`lens.fit_rs_lenses`: `polar(S)` for input space `(tok V)`, `read_metric(R, Σ, W̄_Uᵀ W̄_U)` for output space `(out C)`):
+To scale from tiny algorithmic models to full language models without maintaining separate decompilers, `tga_algzoo/decompile.py` fuses three mechanisms onto one Stage 1 **signed RelP unit circuit graph** (`unit_graph.trace_listing(..., signed=True)`) and **dual RelP-linearized S/R lenses** (`lens.fit_rs_lenses`: `polar(S)` for input space `(in V)`, `read_metric(R, Σ, W̄_Uᵀ W̄_U)` for output space `(out C)`):
 
 1. **RelP-guided Ledger → S/R handoff:** Stage 2A's Typed Stream Ledger fuses Stage 1's real incoming RelP shares with residual variance attribution (`_attribute_unit_read`), and hands all verified Ledger streams directly into Stage 2B's Dual S/R-Lens & Representation lifter whenever closed-form algebraic rules leave residual capacity unexplained.
 2. **Representations, blind subspaces & iterative peeling:** Units cluster into reusable symbolic `(define-rep ...)` representations (`S→S`, `S→R`, `R→R` draft refinement, and readout-null `S→blind(steer)` representations that steer downstream `Q`/`K`/`ALPHA`/`BETA` controls), while 2-round iterative peeling unmixes superposed cooperative banks and split-Q/K `bTGA` pairs lift directly into `(select~ (steer q-rep k-rep))`. The returned `rep_graph` aggregates real signed RelP traffic into **`carry`** (`v`/`gate`/`up`/`output`) vs. **`steer`** (`q`/`k`/`B`/`route`/`a`/`b`, bridged across 2-hop steering paths) edges and **`inherent` (BOS) vs. `dependent`** roots.

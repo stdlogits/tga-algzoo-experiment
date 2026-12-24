@@ -252,10 +252,15 @@ def _eval_expr_on_env(
     expr: Any,
     x: torch.Tensor,
     extra_bindings: list[tuple[str, Any]],
+    *,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
 ) -> shrdlu.StreamVal | None:
     """Evaluate a candidate shrdlu expression on batch `x` with current ledger bindings."""
     body: list[Any] = [["define", nm, ex] for nm, ex in extra_bindings]
     body.append(expr)
+    tok_id = tokenizer if isinstance(tokenizer, str) else getattr(tokenizer, "name_or_path", None)
+    tok_obj = None if isinstance(tokenizer, str) else tokenizer
     prog = shrdlu.Program(
         arch=lst.arch,
         n=int(x.shape[1]),
@@ -265,9 +270,10 @@ def _eval_expr_on_env(
         causal=lst.causal,
         nope=(not lst.pos_embed),
         body=body,
+        tokenizer=tok_id,
     )
     try:
-        res = shrdlu.eval_program(prog, x)
+        res = shrdlu.eval_program(prog, x, tokenizer=tok_obj, encode_token=encode_token, vocab_size=lst.out)
         return res.value
     except (KeyError, ValueError, TypeError, IndexError, ZeroDivisionError):
         return None
@@ -610,7 +616,7 @@ def _attribute_unit_read(
             continue
         src = str(e.get("source", ""))
         if src == "token":
-            sname = "tok"
+            sname = "in"
         elif src in ("x", "pos"):
             sname = src
         else:
@@ -643,7 +649,7 @@ def _build_rep_graph(
     carry_sides = {"v", "gate", "up", "output"}
 
     nodes: list[dict[str, Any]] = []
-    unit_to_rep: dict[str, str] = {"token": "tok", "x": "x", "pos": "pos"}
+    unit_to_rep: dict[str, str] = {"token": "in", "x": "x", "pos": "pos"}
     for pv in provenance:
         if pv.get("is_hole") or pv.get("kind") == "dead":
             continue
@@ -1612,7 +1618,7 @@ def _try_lift_bgdn_head(
                 flat_o = o_act.reshape(-1, len(active_ov))
                 _, _, Vt = np.linalg.svd(flat_o - flat_o.mean(0), full_matrices=False)
                 pc1 = (flat_o @ Vt[0]).reshape(B_tr, Tq)
-                bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("tok", "x", "pos", "one") and not v.is_hole]
+                bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
                 sv_tog = _eval_expr_on_env(lst, ["toggle", trig_expr, "#f"], x_tr, bindings)
                 if sv_tog is not None:
                     tog_v = sv_tog.data.cpu().numpy()
@@ -1644,7 +1650,7 @@ def _try_lift_bgdn_head(
                     for i in range(G) for j in range(i + 1, G)
                 )
                 g_op = ("s3-mul" if (G == 6 and max_comm > 0.15) else ("d4-mul" if (G == 8 and max_comm > 0.15) else f"z{G}-add"))
-                bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("tok", "x", "pos", "one") and not v.is_hole]
+                bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
                 sv_g = _eval_expr_on_env(lst, ["scan-group", g_op, bs_name], x_tr, bindings)
                 if sv_g is not None:
                     gv = sv_g.data.cpu().numpy()
@@ -1819,7 +1825,7 @@ def _try_lift_bgdn_head(
                             return [(["if", ["not", rst_expr], ex, 0], vs_s.kind, vs_s.domain, active_ov, "bgdn gated hard latch")]
                     return [(ex, vs_s.kind, vs_s.domain, active_ov, "bgdn hard latch")]
                 else:
-                    bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("tok", "x", "pos", "one") and not v.is_hole]
+                    bindings = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
                     rc_expr = ["accum", ["if", rst_expr, 0, 1], ["if", rst_expr, 0, 1]]
                     sv_rc = _eval_expr_on_env(lst, rc_expr, x_tr, bindings)
                     if sv_rc is not None:
@@ -2617,7 +2623,7 @@ def _extract_final_readout(
             # Gated-off residual sum: `(if (not rst?) inner 0)` combined with `tok` at readout
             if isinstance(st.expr, list) and len(st.expr) == 4 and st.expr[0] == "if" and st.expr[3] == 0:
                 inner_ex = st.expr[2]
-                b_list = [(k, v.expr) for k, v in ledger.items() if k not in ("tok", "x", "pos", "one") and not v.is_hole]
+                b_list = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
                 sv_in = _eval_expr_on_env(lst, inner_ex, x[va_sl], b_list)
                 if sv_in is not None:
                     in_p = np.rint(sv_in.data.cpu().numpy()).astype(np.int64)
@@ -2818,12 +2824,68 @@ def _slug_name(prefix: str, tids: list[int], decode_token: Callable[[int], str] 
     return name
 
 
-def _in_set_expr(stream_expr: Any, tok_ids: list[int]) -> Any:
+def _resolve_tokenizer_io(
+    tokenizer: Any | None = None,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> tuple[str | None, Callable[[int], str] | None, Callable[[str], list[int]] | None]:
+    """Normalize `(tokenizer, decode_token, encode_token)` into `(tokenizer_id, decode_fn, encode_fn)`."""
+    tok_id: str | None = None
+    tok_obj: Any = None
+    if isinstance(tokenizer, str):
+        tok_id = tokenizer
+        tok_obj = shrdlu._load_hf_tokenizer(tokenizer)
+    elif tokenizer is not None:
+        tok_obj = tokenizer
+        tok_id = getattr(tokenizer, "name_or_path", None)
+    dec_fn = decode_token
+    enc_fn = encode_token
+    if dec_fn is None and tok_obj is not None:
+        dec_fn = lambda tid: tok_obj.decode([int(tid)])
+    if enc_fn is None and tok_obj is not None:
+        enc_fn = lambda s: list(tok_obj.encode(s, add_special_tokens=False))
+    return tok_id, dec_fn, enc_fn
+
+
+def _tok_lit(
+    tid: int,
+    *,
+    use_str: bool = False,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> str | int:
+    if not use_str:
+        return int(tid)
+    return shrdlu.token_literal(int(tid), decode_token, encode_token)
+
+
+def _in_set_expr(
+    stream_expr: Any,
+    tok_ids: list[int],
+    *,
+    use_str: bool = False,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> Any:
     """Build concise `(in? stream (c0 c1 ...))` (or `(= stream c0)` for singleton)."""
-    uniq = list(dict.fromkeys(int(t) for t in tok_ids))
+    uniq = [_tok_lit(t, use_str=use_str, decode_token=decode_token, encode_token=encode_token) for t in dict.fromkeys(int(t) for t in tok_ids)]
     if len(uniq) == 1:
         return ["=", stream_expr, uniq[0]]
     return ["in?", stream_expr, uniq]
+
+
+def _out_target_expr(
+    tok_ids: list[int],
+    *,
+    use_str: bool = False,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> list[Any]:
+    """Build explicit Option-B output-space target `(out c0)` or `(out (c0 c1 ...))`."""
+    uniq = [_tok_lit(t, use_str=use_str, decode_token=decode_token, encode_token=encode_token) for t in dict.fromkeys(int(t) for t in tok_ids)]
+    if len(uniq) == 1:
+        return ["out", uniq[0]]
+    return ["out", uniq]
 
 
 def _gloss_tokens(tok_ids: list[int], decode_token: Callable[[int], str] | None, limit: int = 5) -> str:
@@ -3009,11 +3071,18 @@ def _lift_dual_lens_pass(
     lens_s: float,
     pos_mask: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
     t_start: float = 0.0,
     simp_stats: dict[str, Any] | None = None,
     seed_streams: dict[str, LedgerStream] | None = None,
 ) -> DecompileResult:
     """Fused RelP-driven Dual S/R-Lens & Representation unit-circuit lifter (Unified Stage 2B)."""
+    tok_id, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
+    use_str_lits = bool(tok_id and decode_token is not None)
+    _in_set = lambda s_ex, tids: _in_set_expr(s_ex, tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token)
+    _out_tgt = lambda tids: _out_target_expr(tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token)
+    _tlit = lambda tid: _tok_lit(tid, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token)
     top_k_qk_heads = cfg.top_k_qk_heads
     top_k_btga_heads = cfg.top_k_btga_heads
     top_k_mlp_units = cfg.top_k_mlp_units
@@ -3197,7 +3266,7 @@ def _lift_dual_lens_pass(
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
         subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
 
-    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "draft", "uniform"}
+    used_names: set[str] = {"in", "out", "pos", "x", "n", "lg", "draft", "uniform"}
     circuits: list[_CircuitEntry] = []
     claimed_ov: set[tuple[int, int, int]] = set()
     claimed_mlp: set[tuple[int, int]] = set()
@@ -3336,7 +3405,7 @@ def _lift_dual_lens_pass(
                         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(conj_va, device=dev))
                         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~conj_va, device=dev))
                         if kl_on > max(1e-5, 1.4 * kl_off):
-                            ex = ["and", _in_set_expr(["shift", v_lag, "tok"], trig_lag[:4]), _in_set_expr("tok", trig0[:4])]
+                            ex = ["and", _in_set(["shift", v_lag, "in"], trig_lag[:4]), _in_set("in", trig0[:4])]
                             b_dof = _ov_unit_dof(ly, h, c)
                             e_dof = shrdlu.expr_dof(ex)
                             if e_dof < b_dof:
@@ -3369,7 +3438,7 @@ def _lift_dual_lens_pass(
                                 if pol_r in ("boost", "suppress") and tgt_r:
                                     w_eff = _round_clean(abs(float(a_tr_p[conj_tr].mean()) * mean_r / max(rho_out_tr, 1e-6)))
                                     if float(w_eff) > 0.05:
-                                        combine_rules.append(([pol_r, cname, tgt_r if len(tgt_r) > 1 else tgt_r[0], w_eff], _gloss_tokens(tgt_r[:4], decode_token)))
+                                        combine_rules.append(([pol_r, cname, _out_tgt(tgt_r), w_eff], _gloss_tokens(tgt_r[:4], decode_token)))
                                 continue
 
             # --- Sub-family 1b: Monosemantic Decaying State / Topic / Syntactic OV Channel ---
@@ -3444,11 +3513,11 @@ def _lift_dual_lens_pass(
         a_med_g = float(np.median([g["a_med"] for g in grp]))
         if a_med_g >= 0.35:
             dec_c = _round_clean(min(0.995, a_med_g), tol=0.01)
-            ex = ["accum~", dec_c, ["if", _in_set_expr("tok", trig_merged), 1, 0]]
+            ex = ["accum~", dec_c, ["if", _in_set("in", trig_merged), 1, 0]]
             ckind = "topic-state"
             pref = "ctx"
         else:
-            ex = _in_set_expr("tok", trig_merged)
+            ex = _in_set("in", trig_merged)
             ckind = "feature"
             pref = "feat"
         b_dof = sum(g["dof"] for g in grp)
@@ -3496,7 +3565,7 @@ def _lift_dual_lens_pass(
                 acc_scale = max(1.0, p_trig * eff_len)
             w_eff = _round_clean(abs(mean_g / (max(rho_out_tr, 1e-6) * acc_scale)))
             if float(w_eff) > 0.05:
-                combine_rules.append(([pol_g, cname, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff], _gloss_tokens(tgt_g[:4], decode_token)))
+                combine_rules.append(([pol_g, cname, _out_tgt(tgt_g), w_eff], _gloss_tokens(tgt_g[:4], decode_token)))
 
     # =============================================================================================
     # FAMILY 3: bGDN QK-Slot Associative Memory, Stateless Shift & Sharp-Reset Latch Circuits
@@ -3532,7 +3601,7 @@ def _lift_dual_lens_pass(
             lg_ab = interp.interpret(lst, x_val, ablate=ab_ch, logits_only=True, prepared=prep).logits
             ab_kl, _ = _kl_and_agree(base_logits_val, lg_ab, pm_val)
             if ab_kl > 1e-4:
-                ex = ["shift", dom_v_lag, "tok"]
+                ex = ["shift", dom_v_lag, "in"]
                 b_dof_s = sum(_ov_unit_dof(ly, h, c) for c in dom_v_ch)
                 e_dof_s = shrdlu.expr_dof(ex)
                 if e_dof_s < b_dof_s:
@@ -3572,8 +3641,8 @@ def _lift_dual_lens_pass(
                         sym_kl, _ = _kl_and_agree(base_logits_val, lg_sym, pm_val)
                         ctrl_kl, _ = _kl_and_agree(base_logits_val, lg_ctrl, pm_val)
                         if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
-                            v_src = ["shift", dom_v_lag, "tok"] if (1 <= dom_v_lag < T and len(dom_v_ch) >= D // 2) else "tok"
-                            ex = ["latch", _in_set_expr("tok", trig_ids), v_src]
+                            v_src = ["shift", dom_v_lag, "in"] if (1 <= dom_v_lag < T and len(dom_v_ch) >= D // 2) else "in"
+                            ex = ["latch", _in_set("in", trig_ids), v_src]
                             b_dof_l = _head_bank_dof(ly, h)
                             e_dof_l = shrdlu.expr_dof(ex)
                             if e_dof_l < b_dof_l:
@@ -3657,9 +3726,9 @@ def _lift_dual_lens_pass(
                                 elif pr_kv <= 0.35 and dm_kv < 0:
                                     polarity = "suppress"
                                     w_kv_eff = float(_round_clean(max(0.1, -dm_kv / max(rho_out_tr, 1e-6))))
-                        k_ex = ["shift", k_lag, "tok"] if k_lag > 0 else "tok"
-                        v_ex = ["shift", dom_v_lag, "tok"] if dom_v_lag > 0 else "tok"
-                        q_ex = ["shift", q_lag, "tok"] if q_lag > 0 else "tok"
+                        k_ex = ["shift", k_lag, "in"] if k_lag > 0 else "in"
+                        v_ex = ["shift", dom_v_lag, "in"] if dom_v_lag > 0 else "in"
+                        q_ex = ["shift", q_lag, "in"] if q_lag > 0 else "in"
                         dec = _round_clean(a_med, tol=0.02)
                         st_ex = ["kv-store", k_ex, v_ex] if float(dec) >= 0.98 else ["kv-store", k_ex, v_ex, dec]
                         ex = ["kv-get", st_ex, q_ex, "'none"]
@@ -3684,7 +3753,7 @@ def _lift_dual_lens_pass(
                             if C >= V and polarity == "copy":
                                 combine_rules.append((["copy", cname, w_kv_eff], "associative copy"))
                             elif C >= V and polarity == "suppress":
-                                combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_kv_eff], "associative suppress"))
+                                combine_rules.append((["suppress", ["<>", cname, "'none"], ["out", cname], w_kv_eff], "associative suppress"))
 
     # =============================================================================================
     # FAMILY 4: bTGA Attention-Neuron Circuits
@@ -3804,8 +3873,8 @@ def _lift_dual_lens_pass(
             ctrl_m_tr = (x_tr[:, :, None] == prev2_tr[:, None, :]) & (prev2_tr[:, None, :] >= 0) & tril_past
             A_ctrl_tr = _last_match_or_bos(ctrl_m_tr)
             ker_op = "select" if ind_mass_tr >= 0.60 else "select~"
-            key_prev = ["key", ["shift", 1, "tok"]] if lst.arch in ("hybrid", "bgdn") else ["key", ["fetch", ["select", ["where", ["=", ["-", "pos", 1], ["key", "pos"]], 1]], "tok", "'none"]]
-            ex_ind = ["fetch", [ker_op, ["where", ["=", "tok", key_prev], ["key", "pos"] if lst.pos_embed else 1]], "tok", "'none"]
+            key_prev = ["key", ["shift", 1, "in"]] if lst.arch in ("hybrid", "bgdn") else ["key", ["fetch", ["select", ["where", ["=", ["-", "pos", 1], ["key", "pos"]], 1]], "in", "'none"]]
+            ex_ind = ["fetch", [ker_op, ["where", ["=", "in", key_prev], ["key", "pos"] if lst.pos_embed else 1]], "in", "'none"]
             e_dof_ind = shrdlu.expr_dof(ex_ind)
 
             for pol_tag, chs in (("copy", copy_chs), ("suppress", supp_chs)):
@@ -3860,7 +3929,7 @@ def _lift_dual_lens_pass(
                         if pol_tag == "copy":
                             combine_rules.append((["copy", cname, w_ind_eff], "induction copy"))
                         else:
-                            combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_ind_eff], "induction suppress"))
+                            combine_rules.append((["suppress", ["<>", cname, "'none"], ["out", cname], w_ind_eff], "induction suppress"))
 
         # --- 4a(ii). Sub-head Duplicate-Token Copy/Suppress OV Banks (fit strictly on [:vs], verify on [vs:]) ---
         dup_mass_tr = float((A_tr * dup_mask_tr).sum(axis=-1)[has_dup_tr].mean()) if (T >= 3 and has_dup_tr.any()) else 0.0
@@ -3899,11 +3968,11 @@ def _lift_dual_lens_pass(
             A_ctrl_tr = _last_match_or_bos(ctrl_m_tr)
             ker_op = "select" if dup_mass_tr >= 0.65 else "select~"
             if lst.pos_embed:
-                ex_dup = ["fetch", [ker_op, ["where", ["and", ["=", "tok", ["key", "tok"]], ["<", ["key", "pos"], "pos"]], ["key", "pos"]]], "tok", "'none"]
+                ex_dup = ["fetch", [ker_op, ["where", ["and", ["=", "in", ["key", "in"]], ["<", ["key", "pos"], "pos"]], ["key", "pos"]]], "in", "'none"]
             elif lst.arch in ("hybrid", "bgdn"):
-                ex_dup = ["fetch", [ker_op, ["where", ["=", "tok", ["key", ["shift", 1, "tok"]]], 1]], ["shift", 1, "tok"], "'none"]
+                ex_dup = ["fetch", [ker_op, ["where", ["=", "in", ["key", ["shift", 1, "in"]]], 1]], ["shift", 1, "in"], "'none"]
             else:
-                ex_dup = ["fetch", [ker_op, ["where", ["=", "tok", ["key", "tok"]], 1]], "tok", "'none"]
+                ex_dup = ["fetch", [ker_op, ["where", ["=", "in", ["key", "in"]], 1]], "in", "'none"]
             e_dof_dup = shrdlu.expr_dof(ex_dup)
 
             for pol_tag, chs in (("copy", copy_chs), ("suppress", supp_chs)):
@@ -3955,7 +4024,7 @@ def _lift_dual_lens_pass(
                         if pol_tag == "copy":
                             combine_rules.append((["copy", cname, w_dup_eff], "duplicate copy"))
                         else:
-                            combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_dup_eff], "duplicate suppress"))
+                            combine_rules.append((["suppress", ["<>", cname, "'none"], ["out", cname], w_dup_eff], "duplicate suppress"))
 
     # --- 4b. Split-Q/K Steering Circuits `(Q_i --B_{h,ij}--> K_j -> OV)` via Centered Pair Credit + RelP Edges ---
     # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `lens.btga_pair_credits`,
@@ -4008,7 +4077,7 @@ def _lift_dual_lens_pass(
             return None
         if float(a_va[mv].mean()) <= 2.2 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
             return None
-        return {"rep": None, "expr": _in_set_expr("tok", toks), "toks": toks, "mask_va": mv, "gloss": _gloss_tokens(toks[:3], decode_token), "edge_share": 0.0}
+        return {"rep": None, "expr": _in_set("in", toks), "toks": toks, "mask_va": mv, "gloss": _gloss_tokens(toks[:3], decode_token), "edge_share": 0.0}
 
     raw_pairs: list[dict[str, Any]] = []
     for cred, l, h, qi, kj, bval, sgn_cred in attn_pair_cands[: cfg.top_k_attn_pairs]:
@@ -4065,7 +4134,7 @@ def _lift_dual_lens_pass(
             q_gl = p0["q_drv"]["gloss"]
         else:
             q_merged = list(dict.fromkeys(t for p in pgrp for t in p["q_drv"]["toks"]))[:5]
-            q_ex = _in_set_expr("tok", q_merged)
+            q_ex = _in_set("in", q_merged)
             qm_va = np.isin(x_va, q_merged)
             q_gl = _gloss_tokens(q_merged[:3], decode_token)
 
@@ -4077,7 +4146,7 @@ def _lift_dual_lens_pass(
             k_gl = p0["k_drv"]["gloss"]
         else:
             k_merged = list(dict.fromkeys(t for p in pgrp for t in p["k_drv"]["toks"]))[:5]
-            k_ex = _in_set_expr("tok", k_merged)
+            k_ex = _in_set("in", k_merged)
             km_va = np.isin(x_va, k_merged)
             k_gl = _gloss_tokens(k_merged[:3], decode_token)
 
@@ -4092,7 +4161,7 @@ def _lift_dual_lens_pass(
         if kl_on <= max(1e-6, 1.3 * kl_off):
             continue
         # Native split-Q/K `select~` with `(steer q-expr k-expr)`!
-        ex = ["fetch", [p0["ker_op"], ["where", ["steer", q_ex, k_ex], 1]], "tok", "'none"]
+        ex = ["fetch", [p0["ker_op"], ["where", ["steer", q_ex, k_ex], 1]], "in", "'none"]
         b_dof = sum(p["dof"] for p in pgrp)
         e_dof = shrdlu.expr_dof(ex)
         if e_dof >= b_dof:
@@ -4293,7 +4362,7 @@ def _lift_dual_lens_pass(
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.3 * kl_off):
             continue
-        ex = _in_set_expr("tok", trig_s)
+        ex = _in_set("in", trig_s)
         b_dof = sum(g["dof"] for g in grp)
         e_dof = shrdlu.expr_dof(ex)
         if e_dof >= b_dof:
@@ -4382,7 +4451,7 @@ def _lift_dual_lens_pass(
         # Hierarchical real RelP-edge circuit composition (`unit_graph.trace_listing`: OV->MLP & early-MLP->late-MLP)!
         composed_src: str | None = None
         composed_edge_sc: float = 0.0
-        cond_ex: Any = _in_set_expr("tok", trig_m)
+        cond_ex: Any = _in_set("in", trig_m)
         if in_edges_by_target and stream_info:
             best_src_sc: dict[str, float] = {}
             for g in grp:
@@ -4410,7 +4479,7 @@ def _lift_dual_lens_pass(
                                 cond_ex = s_nm if si["kind"] == "bool" else [">", s_nm, 0.5]
                                 break
 
-        rule = [pol_g, cond_ex, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
+        rule = [pol_g, cond_ex, _out_tgt(tgt_g), w_eff]
         b_dof = sum(g["dof"] for g in grp)
         e_dof = shrdlu.expr_dof(rule)
         if e_dof >= b_dof:
@@ -4443,7 +4512,7 @@ def _lift_dual_lens_pass(
         lazy_nm: str | None = None
         if max(lyrs) < L - 1 and composed_src is None:
             lazy_nm = _slug_name("feat", trig_m, decode_token, used_names)
-            lazy_streams[lazy_nm] = (_in_set_expr("tok", trig_m), "mlp-feature", _gloss_tokens(trig_m[:4], decode_token))
+            lazy_streams[lazy_nm] = (_in_set("in", trig_m), "mlp-feature", _gloss_tokens(trig_m[:4], decode_token))
             stream_info[lazy_nm] = {
                 "kind": "bool",
                 "act_tr": np.mean([g["act_tr"] for g in grp], axis=0),
@@ -4518,8 +4587,8 @@ def _lift_dual_lens_pass(
         if float(w_eff) <= 0.05:
             continue
         r_basis = _classify_basis(True, pol_sg, pol_g)
-        cond_r = _in_set_expr(["argmax-vec", "draft"], r_trig_m)
-        rule = [pol_g, cond_r, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
+        cond_r = _in_set("out", r_trig_m)
+        rule = [pol_g, cond_r, _out_tgt(tgt_g), w_eff]
         b_dof = sum(g["dof"] for g in grp)
         e_dof = shrdlu.expr_dof(rule)
         if e_dof >= b_dof:
@@ -4651,7 +4720,7 @@ def _lift_dual_lens_pass(
             kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in_b, device=dev))
             if kl_on <= max(1e-5, 1.3 * kl_off):
                 continue
-            ex_bl = _in_set_expr("tok", trig_m)
+            ex_bl = _in_set("in", trig_m)
             b_dof_bl = sum(g["dof"] for g in grp)
             e_dof_bl = shrdlu.expr_dof(ex_bl)
             if e_dof_bl >= b_dof_bl:
@@ -4736,7 +4805,7 @@ def _lift_dual_lens_pass(
                     if c >= 2
                 ][: max(32, cfg.top_k_coop_contexts * 4)]
                 for tid in cand_toks:
-                    coop_conds.append((f"tok:{tid}", ["=", "tok", tid], x_tr == tid, x_va == tid, [tid], _tok_label(tid, decode_token)))
+                    coop_conds.append((f"tok:{tid}", ["=", "in", _tlit(tid)], x_tr == tid, x_va == tid, [tid], _tok_label(tid, decode_token)))
             else:
                 for sn, si in stream_info.items():
                     bm_tr, bm_va = si["bool_tr"], si["bool_va"]
@@ -4818,7 +4887,7 @@ def _lift_dual_lens_pass(
                     continue
                 if ckey.startswith("rep:"):
                     _materialize_stream(ckey[4:])
-                rule = [pol_c, cond_ex, tgt_c if len(tgt_c) > 1 else tgt_c[0], w_eff]
+                rule = [pol_c, cond_ex, _out_tgt(tgt_c), w_eff]
                 e_dof = shrdlu.expr_dof(rule)
                 if e_dof >= b_dof_c:
                     continue
@@ -4919,7 +4988,7 @@ def _lift_dual_lens_pass(
 
     all_rules: list[Any] = [r for r, _ in combine_rules]
     if has_residual:
-        hole_ins = stream_names if stream_names else ["tok"]
+        hole_ins = stream_names if stream_names else ["in"]
         all_rules.append(["?", ["in", *hole_ins], ["out", lst.out]])
 
     if refine_rules:
@@ -4945,6 +5014,7 @@ def _lift_dual_lens_pass(
         causal=lst.causal,
         nope=(not lst.pos_embed),
         body=body,
+        tokenizer=tok_id,
     )
     raw_text = shrdlu.format_program(prog)
     # Attach clean human-readable `; ...` glosses to `(define name ...)` lines when decoded tokens exist
@@ -4967,7 +5037,7 @@ def _lift_dual_lens_pass(
         try:
             n_ev = min(x_val.shape[0], 4)
             xv_small = x_val[:n_ev].detach().cpu()
-            ev = shrdlu.eval_program(prog, xv_small)
+            ev = shrdlu.eval_program(prog, xv_small, encode_token=encode_token, vocab_size=C)
             lg_sym = ev.value.data.float()
             # Restrict to `pm_val` when caller passed `pos_mask`!
             scope_m = (
@@ -5084,7 +5154,7 @@ def _lift_ledger_pass(
     in_edges_by_target: dict[str, list[dict[str, Any]]] = {}
     for e in ug_edges:
         in_edges_by_target.setdefault(str(e["target"]), []).append(e)
-    unit_to_ledger: dict[str, str] = {"token": "tok", "x": "x", "pos": "pos"}
+    unit_to_ledger: dict[str, str] = {"token": "in", "x": "x", "pos": "pos"}
 
     # Precompute W_U Gram matrix `G_U = W_U.T @ W_U` ([d, d]) ONCE (LM-safe: O(C * d^2), 0 [B,T,C]!)
     W_U = lst.reads.astype(np.float64)
@@ -5098,8 +5168,8 @@ def _lift_ledger_pass(
 
     if lst.vocab is not None:
         w_tok = base_run.writes["token"].detach().cpu().numpy().astype(np.float32)
-        ledger["tok"] = LedgerStream(
-            name="tok", kind="enum", expr="tok", delta=w_tok,
+        ledger["in"] = LedgerStream(
+            name="in", kind="enum", expr="in", delta=w_tok,
             sym=x.detach().cpu().numpy().astype(np.float64), domain=lst.vocab,
         )
     else:
@@ -5748,7 +5818,7 @@ def _lift_ledger_pass(
     out_stats["rep_graph_summary"] = rep_graph["summary"]
     verified_streams = {
         nm: st for nm, st in ledger.items()
-        if nm not in ("tok", "x", "pos", "one") and not st.is_hole and st.units
+        if nm not in ("in", "x", "pos", "one") and not st.is_hole and st.units
     }
 
     return DecompileResult(
@@ -5771,6 +5841,8 @@ def decompile(
     *,
     pos_mask: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
     config: DecompileConfig | None = None,
     simplify_first: bool = False,
     simplify_kwargs: dict[str, Any] | None = None,
@@ -5790,6 +5862,11 @@ def decompile(
        gating every circuit strictly on held-out `[vs:]` with `expr_dof < bank_dof` and honest `(?)`.
     """
     t_start = time.perf_counter()
+    tok_id_p, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
+    use_str_p = bool(tok_id_p and decode_token is not None)
+    _in_set_p = lambda s_ex, tids: _in_set_expr(s_ex, tids, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
+    _out_tgt_p = lambda tids: _out_target_expr(tids, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
+    _tlit_p = lambda tid: _tok_lit(tid, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
     if x.ndim != 2:
         raise ValueError(f"decompile requires a 2D input batch [B, T], got shape {tuple(x.shape)}")
     if x.shape[0] < 2:
@@ -5916,6 +5993,8 @@ def decompile(
             lens_s=lens_s,
             pos_mask=pos_mask,
             decode_token=decode_token,
+            encode_token=encode_token,
+            tokenizer=tokenizer,
             t_start=t_start,
             simp_stats=simp_stats,
             seed_streams=verified_ledger_streams or None,
@@ -5942,6 +6021,8 @@ def decompile_prompt(
     target_tokens: tuple[int, int] | int | None = None,
     x_bg: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
     config: DecompileConfig | None = None,
     max_zooids: int = 4,
     max_reps: int = 12,
@@ -5963,6 +6044,11 @@ def decompile_prompt(
        random subset of non-circuit active units and compares margin drop & KL.
     """
     t_start = time.perf_counter()
+    tok_id_p, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
+    use_str_p = bool(tok_id_p and decode_token is not None)
+    _in_set_p = lambda s_ex, tids: _in_set_expr(s_ex, tids, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
+    _out_tgt_p = lambda tids: _out_target_expr(tids, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
+    _tlit_p = lambda tid: _tok_lit(tid, use_str=use_str_p, decode_token=decode_token, encode_token=encode_token)
     if x_prompt.ndim == 1:
         x_1 = x_prompt.unsqueeze(0)
     elif x_prompt.ndim == 2 and x_prompt.shape[0] == 1:
@@ -6252,7 +6338,7 @@ def decompile_prompt(
         clusters.append(grp)
 
     # Emit top `max_reps` representations + split-Q/K steering streams + combine rules!
-    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "uniform"}
+    used_names: set[str] = {"in", "out", "pos", "x", "n", "lg", "uniform"}
     circuits: list[_CircuitEntry] = []
     body: list[Any] = []
     gloss_map: dict[str, str] = {}
@@ -6273,13 +6359,13 @@ def decompile_prompt(
         is_zooid = any(u["in_zooid"] for u in grp)
 
         if is_inh:
-            rep_ex: Any = ["=", "tok", int(x_np[0])]
+            rep_ex: Any = ["=", "in", _tlit_p(int(x_np[0]))]
             pref = "inh"
         elif peak_toks:
-            rep_ex = _in_set_expr("tok", peak_toks)
+            rep_ex = _in_set_p("in", peak_toks)
             pref = "blind" if is_blind else ("zooid" if is_zooid else "rep")
         else:
-            rep_ex = ["?", ["in", "tok"], ["out", 1]]
+            rep_ex = ["?", ["in", "in"], ["out", 1]]
             pref = "rep"
 
         slug_t = tgt_r[:1] if tgt_r else peak_toks[:1]
@@ -6325,11 +6411,11 @@ def decompile_prompt(
         # Emit boost/suppress rule for writers & late suppressors targeting the prompt's readout!
         if pol_r in ("boost", "suppress") and tgt_r:
             w_p = _round_clean(max(0.1, abs(mean_r / max(rho_out, 1e-6))))
-            combine_rules.append([pol_r, cname, tgt_r if len(tgt_r) > 1 else tgt_r[0], w_p])
+            combine_rules.append([pol_r, cname, _out_tgt_p(tgt_r), w_p])
         elif abs(tot_mpush) > 0.15 * max(abs(base_margin), 0.5):
             rk_m = "boost" if tot_mpush > 0 else "suppress"
             w_p = _round_clean(max(0.1, abs(tot_mpush / max(rho_out, 1e-6))))
-            combine_rules.append([rk_m, cname, ans_id, w_p])
+            combine_rules.append([rk_m, cname, _out_tgt_p([ans_id]), w_p])
 
     # --- Step 5: Lift Prompt Split-Q/K `bTGA` Steering Pathways (`(fetch (select~ (steer q k)) tok 'none)`) ---
     # Filter to `bTGA` layers BEFORE taking top-K so bGDN `B` edges don't crowd out bTGA attention steering!
@@ -6362,7 +6448,7 @@ def decompile_prompt(
             continue
         seen_steer_pairs.add((q_tok, k_tok))
         ker_p = "select~" if float(be.get("weight", 1.0)) >= 0 else "-select~"
-        ex_st = ["fetch", [ker_p, ["where", ["steer", ["=", "tok", q_tok], ["=", "tok", k_tok]], 1]], "tok", "'none"]
+        ex_st = ["fetch", [ker_p, ["where", ["steer", ["=", "in", _tlit_p(q_tok)], ["=", "in", _tlit_p(k_tok)]], 1]], "in", "'none"]
         sname = _slug_name("steer", [q_tok, k_tok], decode_token, used_names)
         gl_st = f"Q({_tok_label(q_tok, decode_token)}) --B--> K({_tok_label(k_tok, decode_token)}@{k_pk})"
         body.append(["define", sname, ex_st])
@@ -6430,7 +6516,7 @@ def decompile_prompt(
             prompt_causal["random_ablate_kl"] = round(r_kl, 5)
 
     # Assemble standalone `.shrdlu` prompt circuit program
-    hole_ins = [c.name for c in circuits[:8]] or ["tok"]
+    hole_ins = [c.name for c in circuits[:8]] or ["in"]
     combine_rules.append(["?", ["in", *hole_ins], ["out", C]])
     body.append(["combine", *combine_rules])
 
@@ -6443,6 +6529,7 @@ def decompile_prompt(
         causal=lst.causal,
         nope=(not lst.pos_embed),
         body=body,
+        tokenizer=tok_id_p,
     )
     raw_text = shrdlu.format_program(prog)
     if gloss_map:

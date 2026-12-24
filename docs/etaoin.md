@@ -67,7 +67,7 @@ An illustrative 2-layer `hybrid` listing (`L 0 bgdn` + `L 1 btga`, `n = 6`, `d =
 
 Reading it top to bottom:
 
-1. **Header & `embed`:** Declares a causal NoPE `hybrid` model (`conv` width `4`, continuous `val` input). Each position initializes to `x · (d 1) + 2 · (d 0)`, where `(bias ...)` keeps `|x|` visible after Layer 0 RMSNorm. Discrete / positional `btga` models instead use `(tok v vec)` and `(pos t vec)` inside `(embed ...)`.
+1. **Header & `embed`:** Declares a causal NoPE `hybrid` model (`conv` width `4`, continuous `val` input). Each position initializes to `x · (d 1) + 2 · (d 0)`, where `(bias ...)` keeps `|x|` visible after Layer 0 RMSNorm. Discrete / positional `btga` models instead use `(in v vec)` and `(pos t vec)` inside `(embed ...)`.
 2. **`L 0 bgdn`:** Head `0` declares its scalar recurrence controls (`alpha` with `A_log = 1.2`, `dt_bias = -3.5`, and `beta`), two `k` neurons and two `q` neurons with 4-tap causal conv kernels (oldest tap to lag `0`), and two gated `ov` units with `v_conv`. `q 0` explicitly routes across both keys via `B_0[0, :] = 0.9 (k 0) − 0.4 (k 1)`, while `q 1` omits its route and defaults to identity `(k 1)`. Empty `(h 1)` defaults to zero reads/writes and `B_1 = I`.
 3. **`L 1 btga`:** Head `0` uses separate `k` and `q` neurons without convolutions: `q 0` carries query gain `γ = 2.5` and bilinear routing `1.2 (k 0) − 0.3 (k 1)`, while `q 1` carries `γ = 0.8` and default identity routing `(k 1)`.
 4. **MLPs & `readout`:** SwiGLU `(mlp c gate up write)` units act identically after either mixer; omitted units (like `mlp 1` in `L 1` and `out 2`–`out 5`) default to zero.
@@ -97,7 +97,7 @@ A listing opens with `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)`, followed by 
 - `(mlp M)` — `M` SwiGLU units per layer (`0` for MLP-free models).
 - `(conv K)` — causal depthwise conv width (required for `hybrid` and `bgdn`).
 - `(block-routing K)` — optional banked depth-routed residual stream every `K` layers (each sublayer and `readout` may carry `(router query (bias b0 ...))`). On `hybrid` listings whose layers follow the standard period (`K-1` `bgdn` layers then `1` `btga` layer per block), layer blocks print concisely as `(L l attn ...)`.
-- `(tok V)` or `val` — discrete vocabulary of size `V`, or a continuous scalar input.
+- `(in V)` or `val` — discrete vocabulary of size `V`, or a continuous scalar input.
 - `(out C)` — number of output classes.
 - `(d d)` — residual width.
 
@@ -111,7 +111,7 @@ Before every sublayer (`L l btga|bgdn`, `L l mlp`, and `readout`), the residual 
 
 | Form | Computes |
 |---|---|
-| `(tok v vec)` | Adds `vec` at positions with discrete token `v` |
+| `(in v vec)` | Adds `vec` at positions with discrete input token `v` |
 | `(val vec)` | Adds `x · vec` for continuous input `x` |
 | `(bias vec)` | Adds constant `vec` at every position (continuous `hybrid`/`bgdn` NoPE models) |
 | `(pos t vec)` | Adds `vec` at position `t` (when `nope` is absent) |

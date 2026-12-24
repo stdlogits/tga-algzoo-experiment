@@ -152,7 +152,7 @@ def _scan_input_usage(body: list[Any]) -> dict[str, bool]:
             return
         if h in LINEAR_TOK_OPS:
             def _mark_tok(sub: Any) -> None:
-                if sub == "tok":
+                if sub == "in":
                     u["tok_exact_linear"] = True
                 elif isinstance(sub, list):
                     for z in sub:
@@ -165,14 +165,14 @@ def _scan_input_usage(body: list[Any]) -> dict[str, bool]:
             for sub in e[1:]:
                 if sub == "pos":
                     u["pos_scalar"] = True
-                elif sub == "tok":
+                elif sub == "in":
                     u["tok_scalar"] = True
                 else:
                     walk(sub, in_kernel=False)
             return
         if h in ("=", "<>"):
             for sub in e[1:]:
-                if sub == "tok":
+                if sub == "in":
                     u["tok_exact_linear"] = True
                 else:
                     walk(sub, in_kernel=False)
@@ -343,7 +343,7 @@ class _Compiler:
                     sw_tok[0, ts_slot] = 1.0 / scale_t
                     W_tok = _pad_vec(W_tok, self.d)
                     sig_sq += 0.45 ** 2
-                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok, superposed=True)
+                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok, superposed=True)
                 sig_sq += 0.45 ** 2
             elif V >= 2:
                 S_tok = _simplex_frame(V)
@@ -355,7 +355,7 @@ class _Compiler:
                 W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
                 W_tok[:, 0] = (1.0 / V) / self._bias_amp
                 sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
-                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
+                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
                 sig_sq += 0.45 ** 2
             else:
                 self.embed_vecs = np.zeros((1, self.d), dtype=np.float64)
@@ -363,7 +363,7 @@ class _Compiler:
                 W_tok = np.zeros((1, self.d), dtype=np.float64)
                 W_tok[0, 0] = 1.0 / self._bias_amp
                 sw_tok = np.zeros((1, self.d), dtype=np.float64)
-                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
+                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
                 sig_sq += 0.45 ** 2
         else:
             if self.prog.arch == "btga" and self.prog.nope:
@@ -529,7 +529,7 @@ class _Compiler:
             return None
         common_lag = next(iter(lags)) if lags else 0
         vecs = [self._vec_of(a) for a in args]
-        for bname in ("tok", "pos"):
+        for bname in ("in", "pos"):
             bs = self.env.get(bname)
             if bs is None or bs.superposed or bs.W.shape[0] < 2:
                 continue
@@ -712,6 +712,14 @@ class _Compiler:
             return self._const_stream(num, kind="real")
         if shrdlu._is_char(expr):
             return self._const_stream(float(shrdlu._char_code(expr)), kind="enum")
+        if asm.is_str_lit(expr):
+            tok_obj = shrdlu._load_hf_tokenizer(self.prog.tokenizer) if self.prog.tokenizer else None
+            if tok_obj is None:
+                raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
+            ids = list(tok_obj.encode(asm.unquote_str(expr), add_special_tokens=False))
+            if len(ids) != 1:
+                raise CompileError(f"string token literal {expr} encoded to {ids} (expected 1 token ID)")
+            return self._const_stream(float(ids[0]), kind="enum")
         if shrdlu._is_sym(expr):
             code = float(self.sym_table.get(expr, self.prog.out - 1))
             return self._const_stream(code, kind="enum", is_none=(expr == "'none"))
@@ -1161,7 +1169,19 @@ class _Compiler:
                 if rk in ("boost", "suppress"):
                     sign = 1.0 if rk == "boost" else -1.0
                     cond = self._compile_expr(rule[1], env)
-                    tgt_c = int(_as_num(rule[2])) if _as_num(rule[2]) is not None else shrdlu._char_code(rule[2])
+                    tgt_expr = rule[2][1] if (isinstance(rule[2], list) and len(rule[2]) == 2 and rule[2][0] == "out") else rule[2]
+                    if _as_num(tgt_expr) is not None:
+                        tgt_c = int(_as_num(tgt_expr))
+                    elif asm.is_str_lit(tgt_expr):
+                        tok_obj = shrdlu._load_hf_tokenizer(self.prog.tokenizer) if self.prog.tokenizer else None
+                        if tok_obj is None:
+                            raise CompileError(f"string token literal {tgt_expr} requires a loadable (tokenizer ...)")
+                        ids = list(tok_obj.encode(asm.unquote_str(tgt_expr), add_special_tokens=False))
+                        if len(ids) != 1:
+                            raise CompileError(f"string token literal {tgt_expr} encoded to {ids}")
+                        tgt_c = int(ids[0])
+                    else:
+                        tgt_c = shrdlu._char_code(tgt_expr)
                     wt = float(_as_num(rule[3])) if len(rule) >= 4 else 1.0
                     W = _pad_vec(W, self.d)
                     W[tgt_c] += sign * wt * self._vec_of(cond)
