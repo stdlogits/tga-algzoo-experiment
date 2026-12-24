@@ -11,7 +11,7 @@ into models. Two languages meet here:
   Hybrid (`hybrid`), and Bilinear Gated DeltaNet (`bgdn`) models. A listing is a model's exact weights,
   one line per unit.
 - **shrdlu** (`docs/shrdlu.md`) says what is computed, one line per circuit: a group of units, from any heads and
-  layers, whose inputs and output are each one clear thing. It is a draft (not yet updated for `btga`/`bgdn`).
+  layers, whose inputs and output are each one clear thing. It is a v3 draft covering `btga`, `hybrid`, and `bgdn`.
 
 The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin, the
 simplifier, and the unit circuit tracer work across `btga`, `hybrid`, and `bgdn`; shrdlu is being designed
