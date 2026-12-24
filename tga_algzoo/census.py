@@ -51,37 +51,37 @@ class Entry:
 
 BATCHES: dict[int, list[Entry]] = {
     1: [
-        # bTGA arm: non-causal / attention-native tasks (zero overlap with the hybrid arm)
-        # selection
-        Entry("argmax", 8, "selection"),
-        Entry("2nd_argmax", 8, "selection"),
-        Entry("argmedian", 7, "selection"),
+        # bTGA arm: strictly non-causal / bidirectional tasks where hybrid is not applicable
+        # non-causal readout='all' selection, aggregation, comparison
         Entry("argsort", 6, "selection"),
         Entry("sort", 6, "selection: counting sort when n = vocab"),
         Entry("position_of", 6, "`first` with duplicates and absences"),
         Entry("kth_one", 8, "`first` by a running count: the (i+1)-th 1"),
-        # aggregation and comparison
         Entry("hist", 6, "aggregation"),
-        Entry("mode", 6, "aggregation then selection"),
-        Entry("count_distinct", 6, "two-level aggregation"),
-        Entry("median", 5, "soft against hard: a value, not a position"),
         Entry("rank", 6, "comparison: count the smaller tokens"),
-        Entry("inversions", 6, "comparison over every pair, summed"),
-        # per-position functions
-        Entry("modadd", 2, "per-position functions: (a + b) mod 17"),
-        Entry("argoutlier", 6, "per-position functions: abs"),
-        # gathers and pointer chasing
+        # non-causal gathers and pointer chasing
         Entry("reverse", 6, "gather by position arithmetic"),
         Entry("rotate", 6, "gather by an index mixing position and value"),
         Entry("hop2", 6, "`repeat`: one gather by value"),
         Entry("hop4", 6, "`repeat`: doubling in two layers"),
         Entry("hop4", 6, "`repeat`: doubling or one step per layer", layers=3),
         Entry("hop8", 8, "`repeat`: doubling in three layers", layers=3),
-        Entry("longest_cycle", 5, "`repeat` over several streams"),
+        Entry("longest_cycle", 5, "`repeat` over several streams (AlgZoo transformer)"),
+        # 2-token per-position arithmetic
+        Entry("modadd", 2, "per-position functions: (a + b) mod 17"),
     ],
     2: [
-        # hybrid (bGDN + bTGA NoPE) arm: causal, stateful, and associative-memory tasks
-        # prefix and causal aggregation
+        # hybrid (bGDN + bTGA NoPE) arm: every task where causal hybrid is applicable
+        # continuous selection & order statistics (includes AlgZoo RNN tasks)
+        Entry("argmax", 8, "hybrid: selection", arch="hybrid"),
+        Entry("2nd_argmax", 8, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
+        Entry("argmedian", 7, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
+        Entry("median", 5, "hybrid: soft against hard (AlgZoo RNN)", arch="hybrid"),
+        Entry("argoutlier", 6, "hybrid: per-position abs outlier", arch="hybrid"),
+        # causal and last-token aggregation & comparison
+        Entry("mode", 6, "hybrid: aggregation then selection", arch="hybrid"),
+        Entry("count_distinct", 6, "hybrid: two-level aggregation", arch="hybrid"),
+        Entry("inversions", 6, "hybrid: pair comparisons summed", arch="hybrid"),
         Entry("prefix_count", 8, "hybrid: aggregation under j <= i", arch="hybrid"),
         Entry("prefix_parity", 8, "hybrid: mod 2 of a count (negative eigenvalues)", arch="hybrid"),
         Entry("count_prev", 6, "hybrid: aggregation under j < i", arch="hybrid"),

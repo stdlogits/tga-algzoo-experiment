@@ -24,10 +24,10 @@ from .models import ModelConfig, build_model, count_parameters
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
 FAMILIES: dict[str, dict] = {
-    "2nd_argmax": {"hidden": (2, 3, 4, 5, 6, 8, 16, 32), "seq": (2, 3, 4, 5, 6, 8, 10), "arc_arch": "ReLU RNN"},
-    "argmedian": {"hidden": (2, 4, 8, 16, 32), "seq": (3, 5, 7, 11), "arc_arch": "ReLU RNN"},
-    "median": {"hidden": (2, 4, 8, 16, 32), "seq": (2, 3, 5, 10), "arc_arch": "ReLU RNN"},
-    "longest_cycle": {"hidden": (2, 3, 4, 6, 8), "seq": (3, 4, 5, 6), "arc_arch": "attention-only transformer"},
+    "2nd_argmax": {"hidden": (2, 3, 4, 5, 6, 8, 16, 32), "seq": (2, 3, 4, 5, 6, 8, 10), "arc_arch": "ReLU RNN", "arch": "hybrid"},
+    "argmedian": {"hidden": (2, 4, 8, 16, 32), "seq": (3, 5, 7, 11), "arc_arch": "ReLU RNN", "arch": "hybrid"},
+    "median": {"hidden": (2, 4, 8, 16, 32), "seq": (2, 3, 5, 10), "arc_arch": "ReLU RNN", "arch": "hybrid"},
+    "longest_cycle": {"hidden": (2, 3, 4, 6, 8), "seq": (3, 4, 5, 6), "arc_arch": "attention-only transformer", "arch": "btga"},
 }
 HYBRID_FAMILIES: tuple[str, ...] = ("2nd_argmax", "argmedian", "median")
 SEEDS = 5
@@ -75,40 +75,51 @@ class Cell:
     task: str
     hidden: int
     seq_len: int
-    arch: str = "btga"
+    arch: str | None = None
+
+    @property
+    def resolved_arch(self) -> str:
+        return FAMILIES[self.task]["arch"] if self.arch in (None, "auto") else self.arch
 
     @property
     def name(self) -> str:
-        prefix = "" if self.arch == "btga" else f"{self.arch}_"
-        return f"zoo_{prefix}{self.task}_h{self.hidden}_n{self.seq_len}"
+        return f"zoo_{self.task}_h{self.hidden}_n{self.seq_len}"
 
     @property
     def config(self) -> ModelConfig:
         """The twin's config."""
-        return twin_config(self.task, self.hidden, self.seq_len, arch=self.arch)
+        return twin_config(self.task, self.hidden, self.seq_len, arch=self.resolved_arch)
 
     def run(self, seed: int, steps: int | None = None) -> str:
         """Run name, keyed by the twin's config: cells that share a config share its runs. A training
         length other than the grid's adds `_t<steps>`."""
         c = self.config
-        prefix = "" if self.arch == "btga" else f"{self.arch}_"
+        prefix = "" if self.resolved_arch == "btga" else f"{self.resolved_arch}_"
         t = "" if steps in (None, ZOO_TRAIN["steps"]) else f"_t{steps}"
         return f"zoo_{prefix}{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}_s{seed}"
 
 
-def cells(tasks=None, names=None, *, arch: str = "btga") -> list[Cell]:
+def cells(tasks=None, names=None, *, arch: str = "auto") -> list[Cell]:
     default_tasks = HYBRID_FAMILIES if (tasks is None and arch == "hybrid") else tuple(FAMILIES)
     selected = default_tasks if tasks is None else tasks
-    return [c for c in (Cell(t, h, n, arch=arch) for t, f in FAMILIES.items() if t in selected
-                        for h in f["hidden"] for n in f["seq"])
-            if names is None or c.name in names]
+    return [
+        c
+        for c in (
+            Cell(t, h, n, arch=(f["arch"] if arch == "auto" else arch))
+            for t, f in FAMILIES.items()
+            if t in selected
+            for h in f["hidden"]
+            for n in f["seq"]
+        )
+        if names is None or c.name in names
+    ]
 
 
-def plan(tasks=None, *, arch: str = "btga") -> list[dict]:
+def plan(tasks=None, *, arch: str = "auto") -> list[dict]:
     rows = []
     for c in cells(tasks, arch=arch):
         cfg = c.config
-        rows.append({"cell": c.name, "arch": arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
+        rows.append({"cell": c.name, "arch": c.resolved_arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
                      "run": c.run(0)[:-3], "arc_params": arc_params(c.task, c.hidden, c.seq_len), "tga_params": tga_params(cfg),
                      "d_model": cfg.d_model, "n_heads": cfg.n_heads, "mlp_dim": cfg.mlp_dim})
     return rows
@@ -138,7 +149,7 @@ def train_one(job: tuple[str, int, int, int, str, str | None, int, int, str]) ->
     return f"{run_dir} [{dev}]"
 
 
-def train_grid(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
+def train_grid(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
                workers: int = 8, threads: int = 2, mps: int = 0, runs_dir: str = "runs", device: str = "cpu") -> None:
     jobs, seen = [], set()
     dev_arg = None if mps > 0 else device
@@ -146,7 +157,7 @@ def train_grid(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_T
         for s in range(seeds):
             if c.run(s, steps) not in seen:
                 seen.add(c.run(s, steps))
-                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, dev_arg, threads, steps, arch))
+                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, dev_arg, threads, steps, c.resolved_arch))
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
     ctx = torch.multiprocessing.get_context("spawn")
     if mps > 0:
@@ -164,7 +175,7 @@ def train_grid(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_T
 
 
 @torch.no_grad()
-def select_best(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
+def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
                 runs_dir: str = "runs", n_eval: int = 200_000) -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
     rows = []
@@ -182,7 +193,7 @@ def select_best(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_
         scalar = "rmse" in evals[0][1]
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)
-        rows.append({"cell": c.name, "arch": arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
+        rows.append({"cell": c.name, "arch": c.resolved_arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
                      "best_seed": best[0], "run": c.run(best[0], steps), "steps": steps,
                      "metric": "rmse" if scalar else "accuracy",
                      "by_seed": {s: (e["rmse"] if scalar else e["accuracy"]) for s, e in evals}})

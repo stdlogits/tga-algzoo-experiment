@@ -92,7 +92,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched twins of ARC's AlgZoo models.")
     p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "export"])
-    p_zoo.add_argument("--arch", choices=["btga", "hybrid"], default="btga")
+    p_zoo.add_argument("--arch", choices=["auto", "btga", "hybrid"], default="auto",
+                       help="Twin architecture (auto: hybrid for RNN families, btga for longest_cycle).")
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
     p_zoo.add_argument("--steps", type=int, default=None, help="Training length (train, select); default the grid's.")

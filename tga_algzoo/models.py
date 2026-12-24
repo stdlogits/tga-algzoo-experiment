@@ -25,20 +25,18 @@ MixerType = Literal["btga", "bgdn"]
 DECAY_STEP_RANGE = (1e-3, 1e-1)
 GDN_WY_CHUNK_SIZE = 64
 
-_GDN_MASK_CACHE: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_GDN_MASK_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 
 
-def _gdn_masks(size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Cached (tril, strict_tril, eye) masks for WY GDN chunks."""
+def _gdn_tril_mask(size: int, device: torch.device) -> torch.Tensor:
+    """Cached float32 lower-triangular mask for WY GDN chunks."""
     key = (size, device)
     cached = _GDN_MASK_CACHE.get(key)
     if cached is not None:
         return cached
-    tril = torch.tril(torch.ones((size, size), dtype=torch.bool, device=device), diagonal=0)
-    strict_tril = torch.tril(torch.ones((size, size), dtype=torch.bool, device=device), diagonal=-1)
-    eye = torch.eye(size, dtype=torch.float32, device=device)
-    _GDN_MASK_CACHE[key] = (tril, strict_tril, eye)
-    return tril, strict_tril, eye
+    tril_f = torch.tril(torch.ones((size, size), dtype=torch.float32, device=device), diagonal=0)
+    _GDN_MASK_CACHE[key] = tril_f
+    return tril_f
 
 
 @dataclass
@@ -229,20 +227,18 @@ class BTGAAttention(nn.Module):
             q_pre, g_pre = qg.split((self.d_model, self.d_model), dim=-1)
             q_pre = q_pre.view(B, 1, H, D_h)
 
-            q = (
-                F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float()
-            ).to(x.dtype)
-            q_routed = self._route_q(q)
-            k = F.rms_norm(F.silu(k_pre.float()), (D_h,), None, self.eps).to(x.dtype)
+            q = F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float()
+            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float() * (1.0 / math.sqrt(D_h))
+            q_h = torch.matmul(q.transpose(1, 2), b_mat)  # [B, H, 1, D_h]
+            k = F.rms_norm(F.silu(k_pre.float()), (D_h,), None, self.eps)
 
             if self.kv_repeat > 1:
                 k = k.repeat_interleave(self.kv_repeat, dim=2)
                 v = v.repeat_interleave(self.kv_repeat, dim=2)
 
-            q_h = q_routed.transpose(1, 2).float()  # [B, H, 1, D_h]
-            k_h = k.transpose(1, 2).float()         # [B, H, T, D_h]
-            v_h = v.transpose(1, 2).float()         # [B, H, T, D_h]
-            scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(D_h))
+            k_h = k.transpose(1, 2)               # [B, H, T, D_h]
+            v_h = v.transpose(1, 2).float()       # [B, H, T, D_h]
+            scores = torch.matmul(q_h, k_h.transpose(-2, -1))
             attn_out = (
                 torch.matmul(F.softmax(scores, dim=-1), v_h)
                 .transpose(1, 2)
@@ -259,22 +255,28 @@ class BTGAAttention(nn.Module):
                 dim=0,
             ),
         )
-        q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
-        q_pre = q_pre.view(B, T, H, D_h)
-        k_pre = k_pre.view(B, T, H_kv, D_h)
-        v = v.view(B, T, H_kv, D_h)
-
-        q_act = F.silu(q_pre.float())
-        q = (F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.float()).to(x.dtype)
-        q_routed = self._route_q(q)
-        k_act = F.silu(k_pre.float())
-        k = F.rms_norm(k_act, (D_h,), None, self.eps).to(x.dtype)
-        attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
 
         if not return_cache:
-            q_h = q_routed.transpose(1, 2).float()
-            k_h = k.transpose(1, 2).float()
-            v_h = v.transpose(1, 2).float()
+            if H_kv == H:
+                qk_pre, v, g_pre = qkvg.split((2 * self.d_model, kv_dim, self.d_model), dim=-1)
+                qk_norm = F.rms_norm(
+                    F.silu(qk_pre.float()).view(B, T, 2 * H, D_h), (D_h,), None, self.eps
+                )
+                q_base, k = qk_norm.split((H, H), dim=2)
+                q = q_base * self.q_norm.float()
+            else:
+                q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
+                q = (
+                    F.rms_norm(F.silu(q_pre.float()).view(B, T, H, D_h), (D_h,), None, self.eps)
+                    * self.q_norm.float()
+                )
+                k = F.rms_norm(F.silu(k_pre.float()).view(B, T, H_kv, D_h), (D_h,), None, self.eps)
+
+            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
+            q_h = torch.matmul(q.transpose(1, 2), b_mat)
+            k_h = k.transpose(1, 2)
+            v_h = v.view(B, T, H_kv, D_h).transpose(1, 2).float()
+            attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
             attn_out = (
                 F.scaled_dot_product_attention(
                     q_h,
@@ -288,6 +290,18 @@ class BTGAAttention(nn.Module):
                 .to(x.dtype)
             )
             return self.o_proj(attn_gate * attn_out)
+
+        q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
+        q_pre = q_pre.view(B, T, H, D_h)
+        k_pre = k_pre.view(B, T, H_kv, D_h)
+        v = v.view(B, T, H_kv, D_h)
+
+        q_act = F.silu(q_pre.float())
+        q = (F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.float()).to(x.dtype)
+        q_routed = self._route_q(q)
+        k_act = F.silu(k_pre.float())
+        k = F.rms_norm(k_act, (D_h,), None, self.eps).to(x.dtype)
+        attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
 
         if self.kv_repeat > 1:
             k_attn = k.repeat_interleave(self.kv_repeat, dim=2)
@@ -381,14 +395,17 @@ class GatedDeltaNet(nn.Module):
         self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
     def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
-        """Fused shift-add causal depthwise conv on [B, T, 3*d_model] (no NCHW transpose)."""
-        wf = torch.cat(
-            (self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0
-        ).squeeze(1).transpose(0, 1)  # [K, 3*d_model]
+        """Fused causal depthwise conv on [B, T, 3*d_model]: native conv1d on GPU, shift-add on CPU."""
         K = self.conv_size
+        w_cat = torch.cat((self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0)
         if K == 1:
-            return qkv * wf[0]
+            return qkv * w_cat.reshape(1, 1, -1)
         T = qkv.shape[1]
+        if qkv.device.type in ("mps", "cuda"):
+            return F.conv1d(
+                qkv.transpose(1, 2), w_cat, padding=K - 1, groups=3 * self.d_model
+            )[:, :, :T].transpose(1, 2)
+        wf = w_cat.squeeze(1).transpose(0, 1)  # [K, 3*d_model]
         xp = F.pad(qkv, (0, 0, K - 1, 0))
         out = xp[:, K - 1 :] * wf[K - 1]
         for lag in range(1, K):
@@ -397,33 +414,33 @@ class GatedDeltaNet(nn.Module):
 
     def _recurrence_cpu(
         self,
-        q_f: torch.Tensor,
-        k_f: torch.Tensor,
-        v_f: torch.Tensor,
-        alpha: torch.Tensor,
-        beta: torch.Tensor,
+        q_h: torch.Tensor,
+        k_h: torch.Tensor,
+        v_h: torch.Tensor,
+        alpha_h: torch.Tensor,
+        beta_h: torch.Tensor,
         *,
         last_only: bool = False,
         need_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        B, T, H, D_h = q_f.shape
+        B, H, T, D_h = k_h.shape
         BH = B * H
-        ks = k_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
-        bks = (beta.unsqueeze(-1) * k_f).transpose(1, 2).reshape(BH, T, D_h).unbind(1)
-        vs = v_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
-        alphas = alpha.transpose(1, 2).reshape(BH, T, 1, 1).unbind(1)
+        ks = k_h.reshape(BH, T, D_h).unbind(1)
+        bks = (beta_h.unsqueeze(-1) * k_h).reshape(BH, T, D_h).unbind(1)
+        vs = v_h.reshape(BH, T, D_h).unbind(1)
+        alphas = alpha_h.reshape(BH, T, 1, 1).unbind(1)
 
-        state = q_f.new_zeros(BH, D_h, D_h)
+        state = k_h.new_zeros(BH, D_h, D_h)
         if last_only:
             for t in range(T):
                 state = state * alphas[t]
                 res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
                 state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            q_last = q_f[:, -1].reshape(BH, 1, D_h)
-            out = torch.bmm(q_last, state).view(B, 1, H, D_h)
+            q_last = q_h[:, :, -1:].reshape(BH, 1, D_h)
+            out = torch.bmm(q_last, state).view(B, H, 1, D_h).transpose(1, 2)
             return out, (state.view(B, H, D_h, D_h) if need_state else None)
 
-        qs = q_f.transpose(1, 2).reshape(BH, T, D_h).unbind(1)
+        qs = q_h.reshape(BH, T, D_h).unbind(1)
         outputs = []
         for t in range(T):
             state = state * alphas[t]
@@ -435,22 +452,17 @@ class GatedDeltaNet(nn.Module):
 
     def _recurrence_wy(
         self,
-        q_f: torch.Tensor,
-        k_f: torch.Tensor,
-        v_f: torch.Tensor,
-        decay: torch.Tensor,
-        beta: torch.Tensor,
+        q_h: torch.Tensor,
+        k_h: torch.Tensor,
+        v_h: torch.Tensor,
+        g_h: torch.Tensor,
+        b_h: torch.Tensor,
         *,
         last_only: bool = False,
         need_state: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Exact parallel chunked WY formulation for MPS and CUDA (zero Python loop for T <= 64)."""
-        _B, T, _H, _D_h = q_f.shape
-        q_h = q_f.transpose(1, 2)  # [B, H, T, D_h]
-        k_h = k_f.transpose(1, 2)
-        v_h = v_f.transpose(1, 2)
-        g_h = decay.transpose(1, 2)  # [B, H, T]
-        b_h = beta.transpose(1, 2)   # [B, H, T]
+        """Exact parallel chunked WY formulation (zero Python loop for T <= 64)."""
+        _B, _H, T, _D_h = k_h.shape
 
         state: torch.Tensor | None = None
         chunks_out: list[torch.Tensor] = []
@@ -458,7 +470,7 @@ class GatedDeltaNet(nn.Module):
             end = min(start + GDN_WY_CHUNK_SIZE, T)
             C = end - start
             is_last_chunk = end == T
-            tril, strict_tril, eye = _gdn_masks(C, q_f.device)
+            tril_f = _gdn_tril_mask(C, k_h.device)
 
             kc = k_h[:, :, start:end]
             vc = v_h[:, :, start:end]
@@ -467,22 +479,22 @@ class GatedDeltaNet(nn.Module):
 
             G = gc.cumsum(dim=-1)  # [B, H, C], <= 0
             diff = G.unsqueeze(-1) - G.unsqueeze(-2)
-            decay_causal = diff.masked_fill(~tril, 0.0).exp().masked_fill(~tril, 0.0)
-            decay_strict = decay_causal.masked_fill(~strict_tril, 0.0)
+            decay_causal = (diff * tril_f).exp() * tril_f
 
             kk = torch.matmul(kc, kc.transpose(-2, -1))
-            M = (bc.unsqueeze(-1) * decay_strict) * kk
+            # solve_triangular(..., upper=False, unitriangular=True) ignores the diagonal and upper triangle.
+            M = (bc.unsqueeze(-1) * decay_causal) * kk
             if state is None:
                 rhs = bc.unsqueeze(-1) * vc
             else:
                 e_c = G.exp().unsqueeze(-1)
                 rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_c * kc, state))
 
-            U = torch.linalg.solve_triangular(eye + M, rhs, upper=False, unitriangular=True)
+            U = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
 
             if not last_only or is_last_chunk:
                 if last_only:
-                    qc_last = q_h[:, :, end - 1 : end]
+                    qc_last = q_h[:, :, -1:]
                     a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
                     oc = torch.matmul(a_last, U)
                     if state is not None:
@@ -515,63 +527,89 @@ class GatedDeltaNet(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         B, T, _ = x.shape
         H, D_h = self.n_heads, self.head_dim
+        fast_last = last_only and not return_cache
 
-        qkv = F.linear(
-            x, torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0)
-        )
-        qkv_pre = self._fused_causal_conv(qkv)
-        q_pre, k_pre, v_pre = qkv_pre.split((self.d_model, self.d_model, self.d_model), dim=-1)
-        q_pre = q_pre.view(B, T, H, D_h)
-        k_pre = k_pre.view(B, T, H, D_h)
-        v_pre = v_pre.view(B, T, H, D_h)
-
-        qkv_act = F.silu(qkv_pre.float())
-        q_act, k_act, v_act = qkv_act.split((self.d_model, self.d_model, self.d_model), dim=-1)
-        q_f_unit = _l2norm(q_act.view(B, T, H, D_h), self.eps)
-        k_f = _l2norm(k_act.view(B, T, H, D_h), self.eps)
-        v_f = v_act.view(B, T, H, D_h)
-
-        if last_only and not return_cache:
-            ab = F.linear(x, torch.cat((self.a_proj.weight, self.b_proj.weight), dim=0))
-            raw_decay, b_logits = ab.split((H, H), dim=-1)
+        if fast_last:
+            qkvab = F.linear(
+                x,
+                torch.cat(
+                    (
+                        self.q_proj.weight,
+                        self.k_proj.weight,
+                        self.v_proj.weight,
+                        self.a_proj.weight,
+                        self.b_proj.weight,
+                    ),
+                    dim=0,
+                ),
+            )
+            qkv, raw_decay, b_logits = qkvab.split((3 * self.d_model, H, H), dim=-1)
             gate_logits = self.g_proj(x[:, -1:])
         else:
-            ctrl = F.linear(
+            qkvabg = F.linear(
                 x,
-                torch.cat((self.a_proj.weight, self.b_proj.weight, self.g_proj.weight), dim=0),
+                torch.cat(
+                    (
+                        self.q_proj.weight,
+                        self.k_proj.weight,
+                        self.v_proj.weight,
+                        self.a_proj.weight,
+                        self.b_proj.weight,
+                        self.g_proj.weight,
+                    ),
+                    dim=0,
+                ),
             )
-            raw_decay, b_logits, gate_logits = ctrl.split((H, H, self.d_model), dim=-1)
+            qkv, raw_decay, b_logits, gate_logits = qkvabg.split(
+                (3 * self.d_model, H, H, self.d_model), dim=-1
+            )
 
-        decay = -self.A_log.float().exp()[None, None, :] * F.softplus(
-            raw_decay.float() + self.dt_bias.float()[None, None, :]
-        )
-        beta = 2.0 * torch.sigmoid(b_logits.float())
+        qkv_pre = self._fused_causal_conv(qkv)
+        qkv_act = F.silu(qkv_pre.float())
+        qk_act, v_act = qkv_act.split((2 * self.d_model, self.d_model), dim=-1)
+        qk_norm = _l2norm(qk_act.view(B, T, 2 * H, D_h), self.eps)
+        q_f_unit, k_f = qk_norm.split((H, H), dim=2)
+
+        decay_h = (
+            -self.A_log.float().exp()[None, None, :]
+            * F.softplus(raw_decay.float() + self.dt_bias.float()[None, None, :])
+        ).transpose(1, 2)
+        beta_h = (2.0 * torch.sigmoid(b_logits.float())).transpose(1, 2)
         b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
-        q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
-        q_f = q_routed_f * (D_h**-0.5)
 
-        if x.device.type in ("mps", "cuda"):
+        k_h = k_f.transpose(1, 2)
+        v_h = v_act.view(B, T, H, D_h).transpose(1, 2)
+        if fast_last:
+            q_h = torch.matmul(q_f_unit[:, -1:].transpose(1, 2), b_mat * (D_h**-0.5))
+        elif not return_cache:
+            q_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat * (D_h**-0.5))
+        else:
+            q_routed_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat)
+            q_h = q_routed_h * (D_h**-0.5)
+
+        use_wy = x.device.type in ("mps", "cuda") or D_h > 8
+        if use_wy:
             output, state = self._recurrence_wy(
-                q_f,
-                k_f,
-                v_f,
-                decay,
-                beta,
-                last_only=(last_only and not return_cache),
+                q_h,
+                k_h,
+                v_h,
+                decay_h,
+                beta_h,
+                last_only=fast_last,
                 need_state=return_cache,
             )
         else:
             output, state = self._recurrence_cpu(
-                q_f,
-                k_f,
-                v_f,
-                decay.exp(),
-                beta,
-                last_only=(last_only and not return_cache),
+                q_h,
+                k_h,
+                v_h,
+                decay_h.exp(),
+                beta_h,
+                last_only=fast_last,
                 need_state=return_cache,
             )
 
-        out_t = 1 if (last_only and not return_cache) else T
+        out_t = 1 if fast_last else T
         gate_logits = gate_logits.view(B, out_t, H, D_h)
         normalized = F.rms_norm(output, (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
@@ -580,18 +618,19 @@ class GatedDeltaNet(nn.Module):
 
         if not return_cache:
             return out
+        q_pre, k_pre, v_pre = qkv_pre.split((self.d_model, self.d_model, self.d_model), dim=-1)
         return out, {
-            "q_pre": q_pre,
+            "q_pre": q_pre.view(B, T, H, D_h),
             "q": q_f_unit.to(x.dtype),
-            "q_routed": q_routed_f.to(x.dtype),
-            "k_pre": k_pre,
+            "q_routed": q_routed_h.transpose(1, 2).to(x.dtype),
+            "k_pre": k_pre.view(B, T, H, D_h),
             "k": k_f.to(x.dtype),
-            "v": v_f.to(x.dtype),
+            "v": v_act.view(B, T, H, D_h).to(x.dtype),
             "attn_weights": None,
             "attn_gate": attn_gate.reshape(B, T, self.d_model),
             "ov_units": ov_units,
-            "gdn_alpha": decay.exp().to(x.dtype),
-            "gdn_beta": beta.to(x.dtype),
+            "gdn_alpha": decay_h.transpose(1, 2).exp().to(x.dtype),
+            "gdn_beta": beta_h.transpose(1, 2).to(x.dtype),
             "gdn_final_state": state,
         }
 
