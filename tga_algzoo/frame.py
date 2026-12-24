@@ -96,10 +96,15 @@ def channel_matrices(
         V = np.asarray(vecs, dtype=np.float64).reshape(-1, d)
         imp = np.asarray(imps, dtype=np.float64).reshape(-1)
         n = np.linalg.norm(V, axis=1)
-        ok = (n > 0) & (imp > 0)
-        V = V[ok] / n[ok, None] * imp[ok, None]
-        if len(V):
-            dst[name] = V.T @ V
+        ok = (n > 0) & (imp > 0) & np.isfinite(imp) & np.isfinite(n)
+        if not ok.any():
+            return
+        imp_ok = imp[ok]
+        imp_max = float(imp_ok.max())
+        if imp_max <= 0.0:
+            return
+        V = V[ok] / n[ok, None] * (imp_ok / imp_max)[:, None]
+        dst[name] = V.T @ V
 
     if use_relp:
         assert scores is not None
@@ -156,7 +161,12 @@ def channel_matrices(
     add_mat(R, "out", lst.reads, np.ones(len(lst.reads)))
 
     def norm(ms: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        return {k: v / np.trace(v) for k, v in ms.items() if np.trace(v) > 0}
+        out: dict[str, np.ndarray] = {}
+        for k, v in ms.items():
+            tr = float(np.trace(v))
+            if np.isfinite(tr) and tr > 0.0 and np.isfinite(v).all():
+                out[k] = v / tr
+        return out
 
     return norm(W), norm(R)
 

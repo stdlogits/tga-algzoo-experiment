@@ -63,14 +63,14 @@ def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
     """Aggregate per-example attribution `[B, ...]` combining RMS and top-1% mean (`CVaR_99`) so
     units firing strongly on rare (`<= 1%`) branches are not drowned out by common-case noise."""
-    pb = per_batch.float() if per_batch.dtype == torch.bfloat16 else per_batch
+    pb = per_batch.detach().cpu().double()
     rms = pb.pow(2).mean(dim=0).sqrt()
     B = pb.shape[0]
     if B > 4:
         k = max(1, math.ceil(0.01 * B))
         top1 = pb.topk(k, dim=0).values.mean(dim=0)
-        return (rms + 0.5 * top1).detach().cpu().to(torch.float64).numpy()
-    return rms.detach().cpu().to(torch.float64).numpy()
+        return (rms + 0.5 * top1).numpy()
+    return rms.numpy()
 
 
 def relp_attribution(
@@ -323,8 +323,10 @@ def relp_attribution(
                 if a_t.grad is not None:
                     g_a = a_t.grad.detach()
                 elif d_t.grad is not None:
-                    # WY recurrence differentiates directly through decay = log(alpha)
-                    g_a = d_t.grad.detach() / a_d.clamp_min(1e-30)
+                    # WY/FLA differentiates through decay = log(alpha); mask alpha <= 1e-4 where
+                    # dL/d(decay) = alpha * dL/d(alpha) is dominated by cumsum cancellation noise.
+                    dg = d_t.grad.detach()
+                    g_a = torch.where(a_d > 1e-4, dg / a_d.clamp_min(1e-4), torch.zeros_like(dg))
                 else:
                     g_a = torch.zeros_like(a_d)
                 a_cent = a_d - a_d.mean(dim=(0, 1), keepdim=True)
@@ -335,9 +337,10 @@ def relp_attribution(
                 if b_t.grad is not None:
                     g_b = b_t.grad.detach()
                 elif rb_t.grad is not None:
-                    # FLA differentiates directly through pre-sigmoid beta logits
-                    dbeta_drb = (b_d * (1.0 - 0.5 * b_d)).clamp_min(1e-30)
-                    g_b = rb_t.grad.detach() / dbeta_drb
+                    # FLA differentiates through pre-sigmoid beta logits; mask saturated sigmoid tails.
+                    rbg = rb_t.grad.detach()
+                    dbeta_drb = b_d * (1.0 - 0.5 * b_d)
+                    g_b = torch.where(dbeta_drb > 1e-4, rbg / dbeta_drb.clamp_min(1e-4), torch.zeros_like(rbg))
                 else:
                     g_b = torch.zeros_like(b_d)
                 b_cent = b_d - b_d.mean(dim=(0, 1), keepdim=True)
