@@ -3735,13 +3735,13 @@ def simplify(
         before = listing_stats(out)
         key_before = (before["units"], before["b_nnz"], before["slots"], before["nnz"])
 
-        f_coarse = 0.15 if rnd == 0 else 0.95
+        f_coarse = 0.02 if rnd == 0 else 0.95
         f_mid = 0.8 if rnd == 0 else 0.95
         f_late = 0.95
         tag = f"r{rnd + 1}"
 
-        step_kl_cap = (0.05 * max_kl) if (rnd == 0 and max_kl is not None and not scalar) else None
-        coarse_min_agree = (ev.current_metrics(out)[0] - 0.05) if not scalar else None
+        step_kl_cap = (0.01 * max_kl) if (rnd == 0 and max_kl is not None and not scalar) else None
+        coarse_min_agree = (ev.current_metrics(out)[0] - 0.005) if (rnd == 0 and not scalar) else ((ev.current_metrics(out)[0] - 0.05) if not scalar else None)
         ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap, min_agree=coarse_min_agree)
         ok_mid = ev.bind(f_mid)
         ok_late = ev.bind(f_late)

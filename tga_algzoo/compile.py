@@ -446,11 +446,15 @@ class _Compiler:
         self._r_sq_embed = self._bias_amp ** 2 + sig_sq
         self._n_embed_slots = self.d
         self._null_temp_slots: set[int] = set()
+        self._slot_groups: list[list[int]] = []
+        self._soft_margin_slots: set[int] = set()
 
     # --- Slot & layer management ---
     def _alloc(self, k: int) -> list[int]:
         slots = list(range(self.d, self.d + k))
         self.d += k
+        if hasattr(self, "_slot_groups") and slots:
+            self._slot_groups.append(slots)
         return slots
 
     def _anchor(self, scale: float = 1.0) -> np.ndarray:
@@ -513,6 +517,38 @@ class _Compiler:
             return None
         subset = [c for c in range(W_v.shape[0]) if alpha[c] > 0.5]
         return subset if 0 < len(subset) < W_v.shape[0] else None
+
+    def _try_linear_bool_combine(self, op: str, args: list[LinearStream]) -> LinearStream | None:
+        """Pure linear algebra: if all boolean `args` are exact `0/1` subset indicators of the same
+        non-superposed discrete input basis (`tok` or `pos`) at a shared `lag`, combine them with 0 MLPs!
+        (`or` -> union indicator `max_i α_i`, `and` -> intersection indicator `min_i α_i`, preserving `lag`)."""
+        if len(args) < 2:
+            return None
+        lags = {a.lag for a in args if self._is_const_scalar(a) is None}
+        if len(lags) > 1:
+            return None
+        common_lag = next(iter(lags)) if lags else 0
+        vecs = [self._vec_of(a) for a in args]
+        for bname in ("tok", "pos"):
+            bs = self.env.get(bname)
+            if bs is None or bs.superposed or bs.W.shape[0] < 2:
+                continue
+            Wb = self._mat_of(bs)
+            alphas: list[np.ndarray] = []
+            ok = True
+            for v in vecs:
+                al, *_ = np.linalg.lstsq(Wb.T, v, rcond=None)
+                if not np.allclose(al @ Wb, v, atol=1e-4) or not np.all((np.abs(al) < 1e-4) | (np.abs(al - 1.0) < 1e-4)):
+                    ok = False
+                    break
+                alphas.append((al > 0.5).astype(np.float64))
+            if not ok:
+                continue
+            comb = np.clip(np.sum(alphas, axis=0), 0.0, 1.0) if op == "or" else np.prod(alphas, axis=0)
+            w_out = comb @ Wb
+            lr, sr = self._join_ready(args)
+            return LinearStream(kind="bool", W=w_out[None, :], domain=2, layer_ready=lr, sublayer_ready=sr, lag=common_lag)
+        return None
 
     def _ready_attn_layer(self, deps: list[LinearStream], want_mixer: str) -> int:
         """Earliest layer `l` whose mixer can read all `deps` and matches `want_mixer`."""
@@ -935,7 +971,11 @@ class _Compiler:
             )
 
         if h in ("and", "or"):
-            args = [self._materialize_lag(self._compile_expr(a, env)) for a in expr[1:]]
+            raw_args = [self._compile_expr(a, env) for a in expr[1:]]
+            lin_b = self._try_linear_bool_combine(h, raw_args)
+            if lin_b is not None:
+                return lin_b
+            args = [self._materialize_lag(a) for a in raw_args]
             l = self._ready_mlp_layer(args)
             slot = self._alloc(1)[0]
             s_vec = sum(self._vec_of(a) for a in args)
@@ -1008,7 +1048,10 @@ class _Compiler:
                 w_s = self._compile_expr(expr[2][1][1], env)
                 v_s = self._compile_expr(expr[2][2][2], env)
                 latched = self._compile_hard_latch(w_s, v_s)
-                if latched.W.shape[0] >= 2 and self.prog.out <= max(latched.W.shape[0], max(latched.active_indices) + 1 if latched.active_indices else 0) + 1:
+                if latched.W.shape[0] >= 2 and (
+                    latched.active_indices is None
+                    or max(latched.active_indices) < self.prog.out - 1
+                ):
                     W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
                     Wl = self._mat_of(latched)
                     if latched.active_indices is not None:
@@ -2006,6 +2049,9 @@ class _Compiler:
                 return self._compile_if(m_s, fetched, default)
 
         self.layers[l].heads.append(hd)
+        if ker.kind == "uniform" or ker.soft or ker.anti:
+            out_s_list = out_slots if use_etf_out else slots
+            self._soft_margin_slots.update(out_s_list)
         sw = None
         if not use_etf_out and val.scalar_w is not None and K == val.W.shape[0]:
             # Reconstruct scalar view if val was enum/pos
@@ -2326,6 +2372,297 @@ class _Compiler:
         W_out[0, rk_slot] = 1.0
         return LinearStream(kind="real", W=W_out, layer_ready=l_a, sublayer_ready="mlp")
 
+    def _fuse_head_qk(self) -> None:
+        """Exact within-head Q/K channel fusion: deduplicate identical `k_reads` and `q_reads`
+        (matching conv taps on bGDN, and absorbing `gamma` ratios into `B_entries` on bTGA)."""
+        for lb in self.layers:
+            is_bgdn = lb.mixer == "bgdn"
+            for hd in lb.heads:
+                if not hd.q_reads and not hd.k_reads:
+                    continue
+                # 1. Fuse identical K channels
+                new_k: list[np.ndarray] = []
+                new_kc: list[np.ndarray] = []
+                k_map: dict[int, int] = {}
+                for ki, kr in enumerate(hd.k_reads):
+                    kr_p = _pad_vec(kr, self.d)
+                    kc = hd.k_convs[ki] if is_bgdn else None
+                    found = -1
+                    for nk_i, nkr in enumerate(new_k):
+                        if np.allclose(kr_p, nkr, atol=1e-6) and (
+                            (not is_bgdn) or np.allclose(kc, new_kc[nk_i], atol=1e-6)
+                        ):
+                            found = nk_i
+                            break
+                    if found >= 0:
+                        k_map[ki] = found
+                    else:
+                        k_map[ki] = len(new_k)
+                        new_k.append(kr_p)
+                        if is_bgdn and kc is not None:
+                            new_kc.append(kc)
+
+                # 2. Fuse identical Q channels (on bTGA, absorb `gamma_old / gamma_new` into `B_entries`!)
+                new_q: list[np.ndarray] = []
+                new_qc: list[np.ndarray] = []
+                new_gm: list[float] = []
+                q_map: dict[int, tuple[int, float]] = {}
+                for qi, qr in enumerate(hd.q_reads):
+                    qr_p = _pad_vec(qr, self.d)
+                    qc = hd.q_convs[qi] if is_bgdn else None
+                    gm = hd.gammas[qi] if (not is_bgdn and qi < len(hd.gammas)) else 1.0
+                    found = -1
+                    q_sc = 1.0
+                    for nq_i, nqr in enumerate(new_q):
+                        if np.allclose(qr_p, nqr, atol=1e-6):
+                            if is_bgdn:
+                                if np.allclose(qc, new_qc[nq_i], atol=1e-6):
+                                    found = nq_i
+                                    break
+                            else:
+                                ngm = new_gm[nq_i]
+                                if abs(ngm) > 1e-8:
+                                    found = nq_i
+                                    q_sc = gm / ngm
+                                    break
+                                if abs(gm) <= 1e-8:
+                                    found = nq_i
+                                    break
+                    if found >= 0:
+                        q_map[qi] = (found, q_sc)
+                    else:
+                        q_map[qi] = (len(new_q), 1.0)
+                        new_q.append(qr_p)
+                        if is_bgdn and qc is not None:
+                            new_qc.append(qc)
+                        elif not is_bgdn:
+                            new_gm.append(gm)
+
+                # 3. Remap and sum B_entries
+                b_acc: dict[tuple[int, int], float] = {}
+                for qi, ki, bv in hd.B_entries:
+                    if qi not in q_map or ki not in k_map:
+                        continue
+                    nqi, qsc = q_map[qi]
+                    nki = k_map[ki]
+                    b_acc[(nqi, nki)] = b_acc.get((nqi, nki), 0.0) + bv * qsc
+                hd.k_reads = new_k
+                hd.q_reads = new_q
+                if is_bgdn:
+                    hd.k_convs = new_kc
+                    hd.q_convs = new_qc
+                else:
+                    hd.gammas = new_gm
+                hd.B_entries = [(qi, ki, bv) for (qi, ki), bv in b_acc.items() if abs(bv) > 1e-12]
+
+    def _pack_residual_slots(self, reads: np.ndarray) -> tuple[np.ndarray, int]:
+        """Exact post-lowering liveness analysis, dead-slot elimination, and interference-bounded
+        superposed slot coalescing (register allocation in residual space).
+
+        Applies every virtual slot's `(w_scale, 1 / w_scale)` directly to its writer and readers,
+        returning `(packed_reads, packed_d)` so `_finalize` needs no separate `ws_w`/`ws_r` table.
+        """
+        d_v = self.d
+        L = len(self.layers)
+        t_ro = 2 * L + 1
+        reads_v = _pad_vec(reads, d_v).copy()
+
+        # 1. Exact def_t & use_sites for every virtual slot s in 0..d_v-1
+        def_t: list[int | None] = [0 if s < self._n_embed_slots else None for s in range(d_v)]
+        use_sites: list[set[int]] = [set() for _ in range(d_v)]
+
+        def _mark_read(vec: np.ndarray | None, ts: int) -> None:
+            if vec is None:
+                return
+            nz = np.flatnonzero(np.abs(vec) > 1e-12)
+            for s in nz.tolist():
+                use_sites[s].add(ts)
+
+        def _mark_write(vec: np.ndarray | None, ts: int) -> None:
+            if vec is None:
+                return
+            nz = np.flatnonzero(np.abs(vec) > 1e-12)
+            for s in nz.tolist():
+                if def_t[s] is None or ts < def_t[s]:
+                    def_t[s] = ts
+
+        for l, lb in enumerate(self.layers):
+            ta, tm = 2 * l + 1, 2 * l + 2
+            for hd in lb.heads:
+                for qr in hd.q_reads:
+                    _mark_read(qr, ta)
+                for kr in hd.k_reads:
+                    _mark_read(kr, ta)
+                _mark_read(hd.a_read, ta)
+                _mark_read(hd.b_read, ta)
+                for g_v, v_v, w_v in hd.ov_units:
+                    _mark_read(g_v, ta)
+                    _mark_read(v_v, ta)
+                    _mark_write(w_v, ta)
+            for g_v, u_v, d_v_w in lb.mlps:
+                _mark_read(g_v, tm)
+                _mark_read(u_v, tm)
+                _mark_write(d_v_w, tm)
+        for c in range(reads_v.shape[0]):
+            _mark_read(reads_v[c], t_ro)
+
+        # 2. Drop dead intermediate slots (never read anywhere)
+        live: list[bool] = [True] * d_v
+        for s in range(self._n_embed_slots, d_v):
+            if not use_sites[s] and s not in self._null_temp_slots:
+                live[s] = False
+
+        # Base physical slots: all embedding slots (0.._n_embed_slots-1) start on their own physical slots
+        phys_of: dict[int, int] = {}
+        w_scale_of: dict[int, float] = {}
+        phys_last_use: list[int] = []
+        phys_bg_amp: list[float] = []
+        phys_locked: list[bool] = []
+
+        for s in range(self._n_embed_slots):
+            p = len(phys_last_use)
+            phys_of[s] = p
+            w_scale_of[s] = 1.0
+            phys_last_use.append(max(use_sites[s]) if use_sites[s] else 0)
+            phys_bg_amp.append(0.50 if s in self.val_embed_slots else 0.45)
+            phys_locked.append(s == 0 or (s in self._null_temp_slots))
+
+        # 3. Coalesce WHOLE logical slot groups over dead physical slots under exact worst-case margin check!
+        # Keeping each co-allocated group at a single uniform write scale preserves clean SVD geometry
+        # and avoids intra-bank scale distortion.
+        is_cls_readout = (not getattr(self, "_scalar_readout", False)) and (self.prog.out >= 2)
+        ro_coalesced: list[tuple[int, float, float]] = []  # (virt_slot, amp_bg, w_b)
+
+        def _ro_worst_pert(cand_list: list[tuple[int, float, float]]) -> float:
+            """Exact worst-case class-pair logit perturbation Σ_b |R[c1,b] - R[c2,b]| * (amp_bg / w_b)."""
+            if not cand_list:
+                return 0.0
+            cols = [b for b, _, _ in cand_list]
+            eps_v = np.array([bg / wb for _, bg, wb in cand_list], dtype=np.float64)
+            R_sub = reads_v[:, cols]
+            diff = np.abs(R_sub[:, None, :] - R_sub[None, :, :])
+            return float((diff @ eps_v).max())
+
+        # Group live intermediate slots by their allocation group (fallback: singleton)
+        in_grp: set[int] = set()
+        groups: list[list[int]] = []
+        for g in self._slot_groups:
+            gl = [s for s in g if s >= self._n_embed_slots and live[s]]
+            if gl:
+                groups.append(gl)
+                in_grp.update(gl)
+        for s in range(self._n_embed_slots, d_v):
+            if live[s] and s not in in_grp:
+                groups.append([s])
+        groups.sort(key=lambda gl: (min(def_t[s] if def_t[s] is not None else 0 for s in gl), gl[0]))
+
+        for gl in groups:
+            if any(s in self._null_temp_slots for s in gl):
+                for s in gl:
+                    p = len(phys_last_use)
+                    phys_of[s] = p
+                    w_scale_of[s] = 1.0 if s in self._null_temp_slots else WRITE_SCALE
+                    phys_last_use.append(max(use_sites[s]) if use_sites[s] else t_ro)
+                    phys_bg_amp.append(w_scale_of[s])
+                    phys_locked.append(s in self._null_temp_slots)
+                continue
+
+            dt_g = min(def_t[s] if def_t[s] is not None else 1 for s in gl)
+            is_ro_grp = (
+                is_cls_readout
+                and all(use_sites[s] == {t_ro} for s in gl)
+                and not any(s in self._soft_margin_slots for s in gl)
+            )
+
+            placed_grp = False
+            if is_ro_grp:
+                cands_p = [
+                    p for p in range(1, len(phys_last_use))
+                    if (not phys_locked[p]) and phys_last_use[p] <= dt_g
+                ]
+                cands_p.sort(key=lambda p: (phys_bg_amp[p], p))
+                if len(cands_p) >= len(gl):
+                    chosen_p = cands_p[: len(gl)]
+                    max_bg = max(phys_bg_amp[p] for p in chosen_p)
+                    max_sens = max(float(reads_v[:, s].max() - reads_v[:, s].min()) for s in gl)
+                    w_g = min(5.0, max(1.5, max_bg * max_sens / 0.25))
+                    trial = [(s, phys_bg_amp[p], w_g) for s, p in zip(gl, chosen_p)]
+                    # Exact Cauchy-Schwarz / L1 worst-case class-pair logit perturbation!
+                    if _ro_worst_pert(ro_coalesced + trial) <= 2.4 and (max_bg * max_sens / w_g) <= 1.4:
+                        for s, p in zip(gl, chosen_p):
+                            phys_of[s] = p
+                            w_scale_of[s] = w_g
+                            phys_last_use[p] = t_ro
+                            phys_bg_amp[p] += w_g
+                            phys_locked[p] = True
+                        ro_coalesced.extend(trial)
+                        placed_grp = True
+
+            if not placed_grp:
+                for s in gl:
+                    lu_s = max(use_sites[s]) if use_sites[s] else t_ro
+                    p = len(phys_last_use)
+                    phys_of[s] = p
+                    w_scale_of[s] = WRITE_SCALE
+                    phys_last_use.append(lu_s)
+                    phys_bg_amp.append(WRITE_SCALE)
+                    phys_locked.append(False)
+
+        d_new = len(phys_last_use)
+
+        # 4. Remap EVERY read & write vector from virtual slots -> physical slots with exact per-slot scaling!
+        def _remap_read(vec: np.ndarray | None) -> np.ndarray | None:
+            if vec is None:
+                return None
+            out = np.zeros(d_new, dtype=np.float64)
+            vp = _pad_vec(vec, d_v)
+            for s in np.flatnonzero(np.abs(vp) > 1e-12).tolist():
+                if s not in phys_of:
+                    continue
+                out[phys_of[s]] += vp[s] / w_scale_of[s]
+            return out
+
+        def _remap_write(vec: np.ndarray | None) -> np.ndarray | None:
+            if vec is None:
+                return None
+            out = np.zeros(d_new, dtype=np.float64)
+            vp = _pad_vec(vec, d_v)
+            for s in np.flatnonzero(np.abs(vp) > 1e-12).tolist():
+                if s not in phys_of:
+                    continue
+                out[phys_of[s]] += vp[s] * w_scale_of[s]
+            return out
+
+        if self.embed_vecs is not None:
+            e_new = np.zeros((self.embed_vecs.shape[0], d_new), dtype=np.float64)
+            for s in range(min(self.embed_vecs.shape[1], self._n_embed_slots)):
+                e_new[:, phys_of[s]] = self.embed_vecs[:, s]
+            self.embed_vecs = e_new
+        if self.pos_vecs is not None:
+            p_new = np.zeros((self.pos_vecs.shape[0], d_new), dtype=np.float64)
+            for s in range(min(self.pos_vecs.shape[1], self._n_embed_slots)):
+                p_new[:, phys_of[s]] = self.pos_vecs[:, s]
+            self.pos_vecs = p_new
+        self.val_embed_slots = {phys_of[s]: v for s, v in self.val_embed_slots.items() if s in phys_of}
+        self.val_bias_slots = {phys_of[s]: v for s, v in self.val_bias_slots.items() if s in phys_of}
+        self._null_temp_slots = {phys_of[s] for s in self._null_temp_slots if s in phys_of}
+
+        for lb in self.layers:
+            for hd in lb.heads:
+                hd.q_reads = [_remap_read(qr) for qr in hd.q_reads]
+                hd.k_reads = [_remap_read(kr) for kr in hd.k_reads]
+                hd.a_read = _remap_read(hd.a_read)
+                hd.b_read = _remap_read(hd.b_read)
+                hd.ov_units = [(_remap_read(g_v), _remap_read(v_v), _remap_write(w_v)) for g_v, v_v, w_v in hd.ov_units]
+            lb.mlps = [(_remap_read(g_v), _remap_read(u_v), _remap_write(d_v_w)) for g_v, u_v, d_v_w in lb.mlps]
+
+        reads_new = np.zeros((reads_v.shape[0], d_new), dtype=np.float64)
+        for c in range(reads_v.shape[0]):
+            reads_new[c] = _remap_read(reads_v[c])
+
+        self.d = d_new
+        return reads_new, d_new
+
     # --- Finalization into exact asm.Listing ---
     def _finalize(self, reads: np.ndarray) -> asm.Listing:
         # Ensure at least 1 layer exists
@@ -2342,28 +2679,26 @@ class _Compiler:
                 if self.layers[i].mixer != "bgdn":
                     raise CompileError("hybrid requires all bGDN layers before the final bTGA layer")
 
-        # Determine head count H, head dim D, MLP dim M, and padded d = H * D >= self.d
+        # 1. Exact within-head Q/K channel fusion + liveness-guided superposed slot packing!
+        self._fuse_head_qk()
+        reads, packed_d = self._pack_residual_slots(reads)
+
+        # Determine head count H, head dim D, MLP dim M, and padded d = H * D >= packed_d
         H = max(1, max((len(lb.heads) for lb in self.layers), default=1))
         need_D = 1
         for lb in self.layers:
             for hd in lb.heads:
                 need_D = max(need_D, len(hd.q_reads), len(hd.k_reads), len(hd.ov_units))
-        # Round d = H * D >= self.d
-        D = max(need_D, math.ceil(self.d / H))
+        # Round d = H * D >= packed_d
+        D = max(need_D, math.ceil(packed_d / H))
         d = H * D
         M = max((len(lb.mlps) for lb in self.layers), default=0)
 
-        # Natural per-layer RMS calibration (no fake 12x anchor spike!):
-        # Intermediate slots s >= _n_embed_slots are stored at natural WRITE_SCALE (0.12) and read at 1/WRITE_SCALE,
-        # matching real trained transformers where ||Δr_l|| << ||r|| while embed stays O(1)!
+        # Per-slot scales were already applied by `_pack_residual_slots`; track per-layer residual RMS `r_sq`.
         r_sq = float(self._r_sq_embed)
         sqrt_D = math.sqrt(D)
         ws_w = np.ones(d, dtype=np.float64)
         ws_r = np.ones(d, dtype=np.float64)
-        for s_i in range(self._n_embed_slots, d):
-            if s_i not in self._null_temp_slots:
-                ws_w[s_i] = WRITE_SCALE
-                ws_r[s_i] = 1.0 / WRITE_SCALE
 
         # Build embeddings & pos padded to d
         if self.prog.vocab is not None:

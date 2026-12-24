@@ -276,6 +276,20 @@ def test_compile_natural_embeddings_and_superposition():
     st_kvo = simplify.listing_stats(lst_kvo)
     assert st_kvo["layers"] == 1 and st_kvo["heads"] == 1 and st_kvo["k"] == 4 and st_kvo["ov"] == 3 and st_kvo["mlp"] == 0
 
+    # 5. Pure-linear-algebra disjoint boolean sums (`in?` / `or`), within-head Q/K fusion, and dead-slot reuse!
+    assert lst_ff.d == 8 and lst_sort.d == 8
+    src_in = "(hybrid (n 8) (tok 8) (out 9) (readout all) causal nope (latch (in? tok (2 5)) tok 'none))"
+    lst_in = compile_program(src_in)
+    st_in = simplify.listing_stats(lst_in)
+    assert st_in["layers"] == 1 and st_in["ov"] == 2 and st_in["mlp"] == 0 and lst_in.d == 8
+    assert (asm.interpret(lst_in, xff).logits.argmax(-1) == shrdlu.eval_program(shrdlu.parse_program(src_in), xff).preds).float().mean().item() == 1.0
+
+    src_dup_qk = "(btga (n 6) (tok 4) (out 4) (readout all) (fetch (select (and (= (- (- n 1) pos) (key pos)) (= (- (- n 1) pos) (key pos)))) tok))"
+    lst_dqk = compile_program(src_dup_qk)
+    st_dqk = simplify.listing_stats(lst_dqk)
+    assert st_dqk["q"] == 6 and st_dqk["k"] == 6  # duplicate Q/K channels fused exactly!
+
+
 
 
 
