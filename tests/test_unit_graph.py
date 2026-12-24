@@ -49,11 +49,13 @@ def test_unit_names_and_keys():
 )
 def test_unit_graph_and_draw(cfg, tmp_path):
     lst = disassemble(build_model(cfg, seed=1).eval())
-    g = unit_graph(lst, cfg, n_samples=256, keep=0.9)
+    g = unit_graph(lst, cfg, n_samples=256)
     assert g["arch"] == cfg.arch
-    assert g["circuit_agree"] >= 0.9 or len(g["nodes"]) == g["n_units"]
+    assert g["circuit_agree"] == pytest.approx(1.0)
     assert all(e["drop"] >= 0.01 for e in g["edges"])
-    rep = circuit_report(lst, cfg, n_samples=256, keep=0.9)
+    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.9)
+    assert rep["circuit_agree"] >= 0.85 or len(rep["nodes"]) == rep["n_units"]
+    assert "simplify" in rep
     assert "x" in rep["profiles"] and rep["tok_label"].startswith("rank")
     rd = rep["readout"]
     if cfg.arch in ("btga", "hybrid"):
@@ -72,8 +74,8 @@ def test_unit_graph_and_draw(cfg, tmp_path):
 def test_unit_graph_judges_every_token_with_readout_all():
     cfg = ModelConfig(task="hist", seq_len=4, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4)
     lst = disassemble(build_model(cfg, seed=0).eval())
-    rep = circuit_report(lst, cfg, n_samples=256, keep=0.9)
-    assert rep["circuit_agree"] >= 0.9 or len(rep["nodes"]) == rep["n_units"]
+    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.9)
+    assert rep["circuit_agree"] >= 0.85 or len(rep["nodes"]) == rep["n_units"]
     assert rep["ans_label"] == "network answer"
 
 

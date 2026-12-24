@@ -457,4 +457,6 @@ def circuit_title(name: str, g: dict) -> str:
     metric = "agreement" if g["metric"] == "agreement" else "1 − RMSE/sd"
     arch = g.get("arch", "")
     tag = f" [{arch}]" if arch else ""
-    return f"{name}{tag}: {len(g['nodes'])} of {g['n_units']} units, {metric} {g['circuit_agree']:.3f} with every other unit mean-ablated"
+    kl = g.get("kl")
+    kl_s = f", KL {kl:.2g}" if kl is not None else ""
+    return f"{name}{tag}: {len(g['nodes'])} of {g['n_units']} units, {metric} {g['circuit_agree']:.3f}{kl_s}"

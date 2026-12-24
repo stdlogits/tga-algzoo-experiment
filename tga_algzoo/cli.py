@@ -114,12 +114,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
-    p_cen = sub.add_parser("census", help="Train the census: small models on tasks chosen to cover what shrdlu can say.")
-    p_cen.add_argument("action", choices=["train"])
+    p_cen = sub.add_parser("census", help="Train or export the census: small models on tasks chosen to cover what shrdlu can say.")
+    p_cen.add_argument("action", choices=["train", "export"])
     p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
     p_cen.add_argument("--mps", type=int, default=3, help="MPS training workers (each batches all seeds).")
     p_cen.add_argument("--cpu", type=int, default=8, help="CPU training workers.")
     p_cen.add_argument("--cuda", type=int, default=0, help="CUDA training workers (each batches all seeds).")
+    p_cen.add_argument("--workers", type=int, default=5, help="Parallel CPU workers for `census export`.")
+    p_cen.add_argument("--threads", type=int, default=1, help="Torch threads per worker for `census export`.")
+    p_cen.add_argument("--out", type=str, default="export/tga-algzoo/census", help="Output folder for `census export`.")
     p_cen.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
     p_cen.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
     p_cen.add_argument("--runs-dir", type=str, default="runs")
@@ -340,6 +343,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "census":
         from . import census
 
+        if args.action == "export":
+            rows = census.export(
+                args.batches,
+                out=args.out,
+                runs_dir=args.runs_dir,
+                workers=args.workers,
+                threads=args.threads,
+            )
+            print(f"exported {len(rows)} census groups to {args.out}")
+            return
         census.train_batches(
             args.batches,
             mps=args.mps,

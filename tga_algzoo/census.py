@@ -191,3 +191,203 @@ def train_batches(
         with ctx.Pool(n_workers, initializer=_init_worker, initargs=(devices, threads)) as pool:
             for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
                 print(f"[{i}/{len(jobs)}] {r}", flush=True)
+
+
+# ------------------------------------------------------------------------------------- export
+ETAOIN_DOC = "https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md"
+
+
+def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
+    """Export one census seed straight into `<out>/<slug>/<width>/seed<k>/` (resumable)."""
+    import json
+    import numpy as np
+    from safetensors.torch import save_file
+
+    from . import asm, figures, frame, simplify, unit_graph
+    from .models import count_parameters
+    from .train import load_checkpoint
+
+    entry_name, width, seed, runs_dir, out_dir, threads = job
+    torch.set_num_threads(threads)
+    e = find_entry(f"{entry_name}_{width}_s0")
+    slug = entry_name.removeprefix("census_")
+    run = e.run(width, seed)
+    sd = Path(out_dir) / slug / width / f"seed{seed}"
+    required = (
+        "model.safetensors",
+        "config.json",
+        "model.etaoin",
+        "simplified.etaoin",
+        "simplify.json",
+        "circuit.json",
+        "circuit.png",
+    )
+    if all((sd / f).exists() for f in required):
+        meta = json.loads((sd / "config.json").read_text())
+        g = json.loads((sd / "circuit.json").read_text())
+        sr = json.loads((sd / "simplify.json").read_text())
+        metric = "rmse" if "rmse" in meta else "accuracy"
+        return {
+            "entry": entry_name,
+            "slug": slug,
+            "width": width,
+            "seed": seed,
+            "run": run,
+            "metric": metric,
+            "metric_value": meta[metric],
+            "params": meta["params"],
+            "raw_units": sr["raw"]["units"],
+            "simplified_units": sr["simplified"]["units"],
+            "circuit_units": len(g["nodes"]),
+            "circuit_agree": g["circuit_agree"],
+            "kl": sr.get("kl"),
+            "tail_kl": sr.get("tail_kl"),
+            "path": f"census/{slug}/{width}/seed{seed}",
+            "cached": True,
+        }
+
+    ck_path = Path(runs_dir) / run / "checkpoint.pt"
+    model, cfg, payload = load_checkpoint(str(ck_path), device="cpu")
+    eval_m = payload.get("eval_metrics", {})
+    metric = "rmse" if "rmse" in eval_m else "accuracy"
+    metric_val = float(eval_m[metric])
+    n_params = count_parameters(model)
+
+    sd.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
+
+    raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x_cal = frame.inputs(cfg, 2048)
+    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"))
+    g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst)
+    g["run"] = run
+
+    (sd / "model.etaoin").write_text(
+        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n" + frame.disassembly(model)
+    )
+    (sd / "simplified.etaoin").write_text(
+        f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n" + simp.text(x_cal)
+    )
+    (sd / "simplify.json").write_text(json.dumps(simp.report, indent=2) + "\n")
+    (sd / "circuit.json").write_text(json.dumps(g) + "\n")
+    figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{slug} ({width}), seed {seed}", g))
+    (sd / "config.json").write_text(
+        json.dumps(
+            {
+                "entry": entry_name,
+                "slug": slug,
+                "task": e.task,
+                "arch": e.arch,
+                "width": width,
+                "seed": seed,
+                "params": n_params,
+                "model_config": cfg.to_dict(),
+                "train": payload.get("train_config", {**TRAIN, "seed": seed, "data_seed": seed}),
+                metric: metric_val,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return {
+        "entry": entry_name,
+        "slug": slug,
+        "width": width,
+        "seed": seed,
+        "run": run,
+        "metric": metric,
+        "metric_value": metric_val,
+        "params": n_params,
+        "raw_units": simp.report["raw"]["units"],
+        "simplified_units": simp.report["simplified"]["units"],
+        "circuit_units": len(g["nodes"]),
+        "circuit_agree": g["circuit_agree"],
+        "kl": simp.report.get("kl"),
+        "tail_kl": simp.report.get("tail_kl"),
+        "path": f"census/{slug}/{width}/seed{seed}",
+        "cached": False,
+    }
+
+
+def export(
+    batches=None,
+    *,
+    out: str = "export/tga-algzoo/census",
+    runs_dir: str = "runs",
+    workers: int = 5,
+    threads: int = 1,
+) -> list[dict]:
+    """Export all trained census models (weights, raw & simplified etaoin, simplify report,
+    circuit JSON & PNG) directly into the HF upload folder `out` in parallel."""
+    import json
+
+    es = entries(batches)
+    jobs = [
+        (e.name, w, s, runs_dir, out, threads)
+        for e in es
+        for w in WIDTHS
+        for s in range(SEEDS)
+        if (Path(runs_dir) / e.run(w, s) / "checkpoint.pt").exists()
+    ]
+    # Run heaviest (d=32, L=3) first so parallel workers balance cleanly.
+    jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
+
+    seed_rows: list[dict] = []
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(workers) as pool:
+        for i, row in enumerate(pool.imap_unordered(_export_seed_one, jobs), 1):
+            seed_rows.append(row)
+            tag = "cached" if row["cached"] else f"{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}"
+            print(f"[{i}/{len(jobs)}] {row['slug']}/{row['width']}/seed{row['seed']} ({tag})", flush=True)
+
+    by_group: dict[tuple[str, str], list[dict]] = {}
+    for r in seed_rows:
+        by_group.setdefault((r["entry"], r["width"]), []).append(r)
+
+    summary_rows: list[dict] = []
+    for e in es:
+        slug = e.name.removeprefix("census_")
+        for w in WIDTHS:
+            rows = sorted(by_group.get((e.name, w), []), key=lambda r: r["seed"])
+            if not rows:
+                continue
+            metric = rows[0]["metric"]
+            best = min(rows, key=(lambda r: r["metric_value"]) if metric == "rmse" else (lambda r: -r["metric_value"]))
+            # Mark best=True/False in each seed's config.json
+            for r in rows:
+                cfg_p = Path(out) / slug / w / f"seed{r['seed']}" / "config.json"
+                doc = json.loads(cfg_p.read_text())
+                doc["best"] = r["seed"] == best["seed"]
+                cfg_p.write_text(json.dumps(doc, indent=2) + "\n")
+            meta = {
+                "entry": e.name,
+                "slug": slug,
+                "task": e.task,
+                "arch": e.arch,
+                "seq_len": e.n,
+                "layers": e.layers,
+                "vocab": e.vocab,
+                "question": e.question,
+                "width": w,
+                "params": best["params"],
+                "model_config": e.config(w).to_dict(),
+                "metric": metric,
+                "best_seed": best["seed"],
+                "metric_value": best["metric_value"],
+                "raw_units": best["raw_units"],
+                "simplified_units": best["simplified_units"],
+                "circuit_units": best["circuit_units"],
+                "path": f"census/{slug}/{w}",
+                "seeds": [
+                    {k: v for k, v in r.items() if k not in ("entry", "slug", "width", "cached")}
+                    for r in rows
+                ],
+            }
+            group_dir = Path(out) / slug / w
+            group_dir.mkdir(parents=True, exist_ok=True)
+            (group_dir / "entry.json").write_text(json.dumps(meta, indent=2) + "\n")
+            summary_rows.append(meta)
+
+    Path(out).mkdir(parents=True, exist_ok=True)
+    (Path(out) / "index.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
+    return summary_rows

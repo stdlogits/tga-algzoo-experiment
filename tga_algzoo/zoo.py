@@ -238,26 +238,37 @@ def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_
 
 
 ZOO_CIRCUITS = "data/summary/zoo_circuits"
+ZOO_SIMPLIFIED = "data/summary/zoo_simplified"
 ETAOIN_DOC = "https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md"
 
 
 def circuit_one(job: tuple[str, str, int, str]) -> str:
-    """Trace one twin's unit circuit into <out_dir>/<run>.json (skipped if present)."""
+    """Simplify one twin and trace its unit circuit into `<out_dir>/<run>.json` + simplified listing."""
     run, runs_dir, threads, out_dir = job
     torch.set_num_threads(threads)
     out = Path(out_dir) / f"{run}.json"
-    if out.exists():
+    simp_dir = Path(ZOO_SIMPLIFIED)
+    simp_etaoin = simp_dir / f"{run}.etaoin"
+    simp_json = simp_dir / f"{run}.json"
+    if out.exists() and simp_etaoin.exists() and simp_json.exists():
         return str(out)
     import numpy as np
 
+    from . import frame, simplify
     from .asm import disassemble
     from .unit_graph import circuit_report
 
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
-    g = circuit_report(disassemble(model, np.eye(cfg.d_model)), cfg)   # circuits ignore the frame
+    raw_lst = disassemble(model, np.eye(cfg.d_model))
+    x_cal = frame.inputs(cfg, 2048)
+    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"))
+    g = circuit_report(simp, cfg, raw_listing=raw_lst)
     g["run"] = run
     out.parent.mkdir(parents=True, exist_ok=True)
+    simp_dir.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(g) + "\n")
+    simp_etaoin.write_text(simp.text(x_cal))
+    simp_json.write_text(json.dumps(simp.report, indent=2) + "\n")
     return str(out)
 
 
@@ -305,6 +316,14 @@ def export(select_path: str = "data/summary/zoo_select.json", out: str = "export
             (sd / "circuit.json").write_text(json.dumps(g) + "\n")
             draw_circuit(g, sd / "circuit.png", circuit_title(f"{cell}, seed {s}", g))
             (sd / "model.etaoin").write_text(f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model))
+            simp_src = Path(ZOO_SIMPLIFIED) / f"{run}.etaoin"
+            simp_rep = Path(ZOO_SIMPLIFIED) / f"{run}.json"
+            if simp_src.exists():
+                (sd / "simplified.etaoin").write_text(
+                    f"; {cell}, seed {s}, simplified etaoin ({ETAOIN_DOC})\n" + simp_src.read_text()
+                )
+            if simp_rep.exists():
+                (sd / "simplify.json").write_text(simp_rep.read_text())
             seeds.append({"seed": s, "metric_value": value, "circuit_units": len(g["nodes"]), "units": g["n_units"],
                           "circuit_agree": g["circuit_agree"], "path": f"{path}/seed{s}"})
         meta = {"cell": cell, "task": sel["task"], "arc_hidden_size": sel["hidden"], "seq_len": sel["seq_len"],
