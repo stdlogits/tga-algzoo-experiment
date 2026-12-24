@@ -218,14 +218,13 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
         "config.json",
         "model.etaoin",
         "simplified.etaoin",
-        "simplify.json",
         "circuit.json",
         "circuit.png",
     )
     if all((sd / f).exists() for f in required):
         meta = json.loads((sd / "config.json").read_text())
         g = json.loads((sd / "circuit.json").read_text())
-        sr = json.loads((sd / "simplify.json").read_text())
+        sr = g.get("simplify") or {}
         metric = "rmse" if "rmse" in meta else "accuracy"
         return {
             "entry": entry_name,
@@ -236,12 +235,12 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
             "metric": metric,
             "metric_value": meta[metric],
             "params": meta["params"],
-            "raw_units": sr["raw"]["units"],
-            "simplified_units": sr["simplified"]["units"],
+            "raw_units": sr.get("raw", {}).get("units", g["n_units"]),
+            "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
             "circuit_units": len(g["nodes"]),
             "circuit_agree": g["circuit_agree"],
-            "kl": sr.get("kl"),
-            "tail_kl": sr.get("tail_kl"),
+            "kl": sr.get("kl", g.get("kl")),
+            "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
             "path": f"census/{slug}/{width}/seed{seed}",
             "cached": True,
         }
@@ -268,7 +267,6 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
     (sd / "simplified.etaoin").write_text(
         f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n" + simp.text(x_cal)
     )
-    (sd / "simplify.json").write_text(json.dumps(simp.report, indent=2) + "\n")
     (sd / "circuit.json").write_text(json.dumps(g) + "\n")
     figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{slug} ({width}), seed {seed}", g))
     (sd / "config.json").write_text(

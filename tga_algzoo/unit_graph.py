@@ -279,6 +279,7 @@ def unit_graph(
             "kl": simplify_report.get("kl"),
             "tail_kl": simplify_report.get("tail_kl"),
             "rounds": simplify_report.get("rounds"),
+            "stages": simplify_report.get("stages"),
         }
     return out
 

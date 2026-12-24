@@ -249,8 +249,7 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     out = Path(out_dir) / f"{run}.json"
     simp_dir = Path(ZOO_SIMPLIFIED)
     simp_etaoin = simp_dir / f"{run}.etaoin"
-    simp_json = simp_dir / f"{run}.json"
-    if out.exists() and simp_etaoin.exists() and simp_json.exists():
+    if out.exists() and simp_etaoin.exists():
         return str(out)
     import numpy as np
 
@@ -268,7 +267,6 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     simp_dir.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(g) + "\n")
     simp_etaoin.write_text(simp.text(x_cal))
-    simp_json.write_text(json.dumps(simp.report, indent=2) + "\n")
     return str(out)
 
 
@@ -317,13 +315,10 @@ def export(select_path: str = "data/summary/zoo_select.json", out: str = "export
             draw_circuit(g, sd / "circuit.png", circuit_title(f"{cell}, seed {s}", g))
             (sd / "model.etaoin").write_text(f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model))
             simp_src = Path(ZOO_SIMPLIFIED) / f"{run}.etaoin"
-            simp_rep = Path(ZOO_SIMPLIFIED) / f"{run}.json"
             if simp_src.exists():
                 (sd / "simplified.etaoin").write_text(
                     f"; {cell}, seed {s}, simplified etaoin ({ETAOIN_DOC})\n" + simp_src.read_text()
                 )
-            if simp_rep.exists():
-                (sd / "simplify.json").write_text(simp_rep.read_text())
             seeds.append({"seed": s, "metric_value": value, "circuit_units": len(g["nodes"]), "units": g["n_units"],
                           "circuit_agree": g["circuit_agree"], "path": f"{path}/seed{s}"})
         meta = {"cell": cell, "task": sel["task"], "arc_hidden_size": sel["hidden"], "seq_len": sel["seq_len"],
