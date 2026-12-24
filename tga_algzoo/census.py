@@ -51,100 +51,59 @@ class Entry:
 
 BATCHES: dict[int, list[Entry]] = {
     1: [
-        # selection: which idioms pick a position, and does `the` see duplicates
+        # bTGA arm: non-causal / attention-native tasks (zero overlap with the hybrid arm)
+        # selection
         Entry("argmax", 8, "selection"),
         Entry("2nd_argmax", 8, "selection"),
         Entry("argmedian", 7, "selection"),
         Entry("argsort", 6, "selection"),
         Entry("sort", 6, "selection: counting sort when n = vocab"),
-        Entry("sort", 6, "selection: counting sort when n > vocab", vocab=4),
-        Entry("sort", 6, "selection: counting sort when n < vocab", vocab=9),
         Entry("position_of", 6, "`first` with duplicates and absences"),
-        Entry("nearest_smaller", 6, "`last` under a condition mixing position and value"),
-        # aggregation: counts, means, soft against hard
+        Entry("kth_one", 8, "`first` by a running count: the (i+1)-th 1"),
+        # aggregation and comparison
         Entry("hist", 6, "aggregation"),
-        Entry("count_prev", 6, "aggregation under a causal condition"),
         Entry("mode", 6, "aggregation then selection"),
-        Entry("majority", 7, "soft against hard: a threshold on a mean"),
         Entry("count_distinct", 6, "two-level aggregation"),
-        Entry("prefix_count", 8, "aggregation under a causal condition"),
         Entry("median", 5, "soft against hard: a value, not a position"),
+        Entry("rank", 6, "comparison: count the smaller tokens"),
+        Entry("inversions", 6, "comparison over every pair, summed"),
         # per-position functions
-        Entry("prefix_parity", 8, "per-position functions: mod 2 of a count"),
         Entry("modadd", 2, "per-position functions: (a + b) mod 17"),
         Entry("argoutlier", 6, "per-position functions: abs"),
-        # gathers and iteration
+        # gathers and pointer chasing
         Entry("reverse", 6, "gather by position arithmetic"),
         Entry("rotate", 6, "gather by an index mixing position and value"),
-        Entry("induction", 6, "gather after a match"),
         Entry("hop2", 6, "`repeat`: one gather by value"),
         Entry("hop4", 6, "`repeat`: doubling in two layers"),
         Entry("hop4", 6, "`repeat`: doubling or one step per layer", layers=3),
         Entry("hop8", 8, "`repeat`: doubling in three layers", layers=3),
         Entry("longest_cycle", 5, "`repeat` over several streams"),
-        # causal state
-        Entry("dyck", 8, "causal state: a running sum"),
-        Entry("dyck2", 8, "causal state: a stack"),
-        Entry("flip_flop", 8, "causal state: the latest write"),
-        Entry("since_zero", 8, "causal state: distance to the latest reset"),
     ],
     2: [
-        # repeat: does k steps follow k's binary expansion?
-        Entry("hop3", 8, "`repeat`: 3 = 2 + 1 in two layers"),
-        Entry("hop5", 8, "`repeat`: 5 = 4 + 1 in three layers", layers=3),
-        Entry("hop6", 8, "`repeat`: 6 = 4 + 2 in three layers", layers=3),
-        Entry("hop7", 8, "`repeat`: 7 = 4 + 2 + 1 in three layers", layers=3),
-        # last, first and argmax under a condition
-        Entry("prev_same", 8, "`last` under an equality between query and key"),
-        Entry("nearest_smaller", 6, "`last` under a comparison, given a third layer", layers=3),
-        Entry("kth_one", 8, "`first` by a running count: the (i+1)-th 1"),
-        Entry("window_argmax", 8, "`argmax` over a bounded range"),
-        # comparisons
-        Entry("rank", 6, "comparison: count the smaller tokens"),
-        Entry("greater_before", 6, "comparison under a causal condition"),
-        Entry("inversions", 6, "comparison over every pair, summed"),
-        # a stack
-        Entry("dyck2", 8, "causal state: a stack, given a third layer", layers=3),
-        # the causal arm: the tasks that read a prefix, under TGA's causal mask
-        Entry("prefix_count", 8, "causal arm: aggregation under j <= i", causal=True),
-        Entry("prefix_parity", 8, "causal arm: mod 2 of a count", causal=True),
-        Entry("count_prev", 6, "causal arm: aggregation under j < i", causal=True),
-        Entry("flip_flop", 8, "causal arm: the latest write", causal=True),
-        Entry("since_zero", 8, "causal arm: distance to the latest reset", causal=True),
-        Entry("dyck", 8, "causal arm: a running sum", causal=True),
-        Entry("dyck2", 8, "causal arm: a stack", causal=True),
-        Entry("dyck2", 8, "causal arm: a stack, given a third layer", layers=3, causal=True),
-        Entry("induction", 6, "causal arm: gather after a match", causal=True),
-        Entry("nearest_smaller", 6, "causal arm: `last` under a comparison", causal=True),
-        Entry("prev_same", 8, "causal arm: `last` under an equality", causal=True),
-        Entry("greater_before", 6, "causal arm: comparison under j < i", causal=True),
-    ],
-    3: [
-        # hybrid (bGDN + bTGA NoPE) arm: causal prefix/state tasks (1:1 with batch 2's causal arm)
-        Entry("prefix_count", 8, "hybrid causal arm: aggregation under j <= i", arch="hybrid"),
-        Entry("prefix_parity", 8, "hybrid causal arm: mod 2 of a count", arch="hybrid"),
-        Entry("count_prev", 6, "hybrid causal arm: aggregation under j < i", arch="hybrid"),
-        Entry("flip_flop", 8, "hybrid causal arm: the latest write", arch="hybrid"),
-        Entry("since_zero", 8, "hybrid causal arm: distance to the latest reset", arch="hybrid"),
-        Entry("dyck", 8, "hybrid causal arm: a running sum", arch="hybrid"),
-        Entry("dyck2", 8, "hybrid causal arm: a stack", arch="hybrid"),
-        Entry("dyck2", 8, "hybrid causal arm: a stack, given a third layer", layers=3, arch="hybrid"),
-        Entry("induction", 6, "hybrid causal arm: gather after a match", arch="hybrid"),
-        Entry("nearest_smaller", 6, "hybrid causal arm: `last` under a comparison", arch="hybrid"),
-        Entry("prev_same", 8, "hybrid causal arm: `last` under an equality", arch="hybrid"),
-        Entry("greater_before", 6, "hybrid causal arm: comparison under j < i", arch="hybrid"),
-        # hybrid readout='last' tasks (causal-compatible at the last token)
-        Entry("argmax", 8, "hybrid last-readout: selection", arch="hybrid"),
-        Entry("2nd_argmax", 8, "hybrid last-readout: selection (AlgZoo RNN)", arch="hybrid"),
-        Entry("argmedian", 7, "hybrid last-readout: selection (AlgZoo RNN)", arch="hybrid"),
-        Entry("median", 5, "hybrid last-readout: soft against hard (AlgZoo RNN)", arch="hybrid"),
-        Entry("mode", 6, "hybrid last-readout: aggregation then selection", arch="hybrid"),
-        Entry("majority", 7, "hybrid last-readout: threshold on a mean", arch="hybrid"),
-        Entry("count_distinct", 6, "hybrid last-readout: two-level aggregation", arch="hybrid"),
-        Entry("modadd", 2, "hybrid last-readout: (a + b) mod 17", arch="hybrid"),
-        Entry("argoutlier", 6, "hybrid last-readout: abs", arch="hybrid"),
-        Entry("longest_cycle", 5, "hybrid last-readout: pointer chase", arch="hybrid"),
-        Entry("inversions", 6, "hybrid last-readout: pair comparisons summed", arch="hybrid"),
+        # hybrid (bGDN + bTGA NoPE) arm: causal, stateful, and associative-memory tasks
+        # prefix and causal aggregation
+        Entry("prefix_count", 8, "hybrid: aggregation under j <= i", arch="hybrid"),
+        Entry("prefix_parity", 8, "hybrid: mod 2 of a count (negative eigenvalues)", arch="hybrid"),
+        Entry("count_prev", 6, "hybrid: aggregation under j < i", arch="hybrid"),
+        Entry("greater_before", 6, "hybrid: comparison under j < i", arch="hybrid"),
+        # causal state, automata, and stacks
+        Entry("flip_flop", 8, "hybrid: latest write to a register", arch="hybrid"),
+        Entry("since_zero", 8, "hybrid: distance to the latest reset", arch="hybrid"),
+        Entry("dyck", 8, "hybrid: running depth counter", arch="hybrid"),
+        Entry("dyck2", 8, "hybrid: two-bracket stack", arch="hybrid"),
+        Entry("dyck2", 8, "hybrid: two-bracket stack, given a third layer", layers=3, arch="hybrid"),
+        Entry("s3_compose", 8, "hybrid: non-Abelian S_3 group state tracking", arch="hybrid"),
+        # causal lookup and associative memory
+        Entry("induction", 6, "hybrid: gather after a match", arch="hybrid"),
+        Entry("prev_same", 8, "hybrid: `last` under an equality", arch="hybrid"),
+        Entry("nearest_smaller", 6, "hybrid: `last` under a comparison", arch="hybrid"),
+        Entry("nearest_smaller", 6, "hybrid: `last` under a comparison, given a third layer", layers=3, arch="hybrid"),
+        Entry("window_argmax", 8, "hybrid: `argmax` over a causal window", arch="hybrid"),
+        Entry("kv_overwrite", 13, "hybrid: multi-key associative store with overwrites (K <= d_h)", arch="hybrid"),
+        Entry("kv_overflow", 21, "hybrid: capacity-overflow recall (K > d_h at d=8, bTGA handoff)", arch="hybrid"),
+        Entry("bracket_match", 8, "hybrid: asymmetric labeled bracket payload retrieval", arch="hybrid"),
+        # continuous causal state
+        Entry("running_max", 8, "hybrid: continuous causal running maximum", arch="hybrid"),
     ],
 }
 

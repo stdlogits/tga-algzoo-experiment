@@ -305,6 +305,148 @@ def task_window_argmax(x: torch.Tensor) -> torch.Tensor:
     return x[:, None, :].masked_fill(~inside, float("-inf")).argmax(-1)
 
 
+def task_kv_lookup(x: torch.Tensor, vocab: int | None = None) -> torch.Tensor:
+    """Alternating (key, value) pairs followed by a final query key (odd length n >= 3).
+    Keys are 0..K-1, values are K..2K-1 (K = vocab // 2). Output is the latest value ID (0..K-1)
+    written for the query key."""
+    V = int(x.max()) + 1 if vocab is None else vocab
+    K = V // 2
+    m = (x.shape[1] - 1) // 2
+    keys = x[:, 0 : 2 * m : 2]
+    vals = x[:, 1 : 2 * m : 2] - K
+    q = x[:, -1:]
+    ar = torch.arange(m, device=x.device)
+    last = torch.where(keys == q, ar, -1).amax(-1)
+    return vals.gather(1, last.clamp(min=0)[:, None])[:, 0].clamp(min=0, max=K - 1)
+
+
+def _make_kv_overwrite_sampler(K: int) -> Callable[[int, int, torch.Generator | None], torch.Tensor]:
+    def sample(batch: int, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        m = (n - 1) // 2
+        keys = torch.randint(0, K, (batch, m), generator=generator)
+        vals = torch.randint(0, K, (batch, m), generator=generator)
+        rows = torch.arange(batch)
+        if m >= 2:
+            i = torch.randint(0, m - 1, (batch,), generator=generator)
+            span = (m - 1 - i).clamp(min=1)
+            j = i + 1 + (torch.rand(batch, generator=generator) * span).long()
+            force = torch.rand(batch, generator=generator) < 0.75
+            keys[rows, j] = torch.where(force, keys[rows, i], keys[rows, j])
+            new_v = (vals[rows, i] + torch.randint(1, K, (batch,), generator=generator)) % K
+            vals[rows, j] = torch.where(force, new_v, vals[rows, j])
+            rand_idx = torch.randint(0, m, (batch,), generator=generator)
+            q = torch.where(force, keys[rows, j], keys[rows, rand_idx])
+        else:
+            q = keys[:, 0]
+        x = torch.empty((batch, n), dtype=torch.long)
+        x[:, 0 : 2 * m : 2] = keys
+        x[:, 1 : 2 * m : 2] = vals + K
+        x[:, -1] = q
+        return x
+
+    return sample
+
+
+def _make_kv_overflow_sampler(K: int) -> Callable[[int, int, torch.Generator | None], torch.Tensor]:
+    def sample(batch: int, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
+        m = (n - 1) // 2
+        chunks = []
+        rem = m
+        while rem > 0:
+            take = min(rem, K)
+            perm = torch.rand((batch, K), generator=generator).argsort(-1)[:, :take]
+            chunks.append(perm)
+            rem -= take
+        keys = torch.cat(chunks, dim=1)
+        vals = torch.randint(0, K, (batch, m), generator=generator)
+        rows = torch.arange(batch)
+        q = keys[rows, torch.randint(0, m, (batch,), generator=generator)]
+        x = torch.empty((batch, n), dtype=torch.long)
+        x[:, 0 : 2 * m : 2] = keys
+        x[:, 1 : 2 * m : 2] = vals + K
+        x[:, -1] = q
+        return x
+
+    return sample
+
+
+_S3_PERMS = ((0, 1, 2), (1, 2, 0), (2, 0, 1), (1, 0, 2), (2, 1, 0), (0, 2, 1))
+_S3_TABLE = torch.tensor(
+    [[_S3_PERMS.index(tuple(a[b[i]] for i in range(3))) for b in _S3_PERMS] for a in _S3_PERMS],
+    dtype=torch.long,
+)
+
+
+def task_s3_compose(x: torch.Tensor) -> torch.Tensor:
+    """Non-Abelian S_3 word problem: at token t, the running group product x_0 * x_1 * ... * x_t."""
+    B, n = x.shape
+    table = _S3_TABLE.to(x.device)
+    state = torch.zeros(B, dtype=torch.long, device=x.device)
+    out = torch.empty_like(x)
+    for t in range(n):
+        state = table[state, x[:, t]]
+        out[:, t] = state
+    return out
+
+
+def task_bracket_match(x: torch.Tensor) -> torch.Tensor:
+    """Labeled Dyck-2: tokens 0..3 are open brackets (_A, (_B, [_A, [_B (kind = tok // 2,
+    payload = tok % 2); tokens 4, 5 are close brackets ) and ] (kind = tok - 4). At each valid
+    close, output its matching open bracket's payload (0 or 1); otherwise 2 (open or broken)."""
+    B, n = x.shape
+    stack_kind = torch.zeros(B, n + 1, dtype=torch.long, device=x.device)
+    stack_pay = torch.zeros(B, n + 1, dtype=torch.long, device=x.device)
+    depth = torch.zeros(B, dtype=torch.long, device=x.device)
+    broken = torch.zeros(B, dtype=torch.bool, device=x.device)
+    rows = torch.arange(B, device=x.device)
+    out = torch.full_like(x, 2)
+    for t in range(n):
+        tok = x[:, t]
+        opens = tok < 4
+        kind = torch.where(opens, tok // 2, tok - 4)
+        pay = tok % 2
+        top_idx = (depth - 1).clamp(min=0)
+        top_kind = stack_kind[rows, top_idx]
+        top_pay = stack_pay[rows, top_idx]
+        ok_close = (~opens) & (~broken) & (depth > 0) & (top_kind == kind)
+        bad_close = (~opens) & (~ok_close)
+        broken |= bad_close
+        stack_kind[rows, depth] = torch.where(opens & (~broken), kind, stack_kind[rows, depth])
+        stack_pay[rows, depth] = torch.where(opens & (~broken), pay, stack_pay[rows, depth])
+        depth = torch.where(opens & (~broken), depth + 1, torch.where(ok_close, depth - 1, depth))
+        out[:, t] = torch.where(ok_close, top_pay, 2)
+    return out
+
+
+def sample_bracket_match(batch: int, n: int, generator: torch.Generator | None = None) -> torch.Tensor:
+    """Balanced labeled Dyck-2 sequences (20% with a single random token flip for unmatched closes)."""
+    stack_kind = torch.zeros(batch, n + 1, dtype=torch.long)
+    depth = torch.zeros(batch, dtype=torch.long)
+    rows = torch.arange(batch)
+    x = torch.empty(batch, n, dtype=torch.long)
+    for t in range(n):
+        rem = n - t
+        must_close = depth >= rem
+        must_open = depth == 0
+        opens = (~must_close) & (must_open | (torch.rand(batch, generator=generator) < 0.5))
+        kind = torch.randint(0, 2, (batch,), generator=generator)
+        pay = torch.randint(0, 2, (batch,), generator=generator)
+        top_kind = stack_kind[rows, (depth - 1).clamp(min=0)]
+        x[:, t] = torch.where(opens, 2 * kind + pay, 4 + top_kind)
+        stack_kind[rows, depth] = torch.where(opens, kind, stack_kind[rows, depth])
+        depth = torch.where(opens, depth + 1, (depth - 1).clamp(min=0))
+    hit = torch.rand(batch, generator=generator) < 0.2
+    pos = torch.randint(0, n, (batch,), generator=generator)
+    new = (x[rows, pos] + torch.randint(1, 6, (batch,), generator=generator)) % 6
+    x[rows[hit], pos[hit]] = new[hit]
+    return x
+
+
+def task_running_max(x: torch.Tensor) -> torch.Tensor:
+    """At token t: the running maximum max(x_0..x_t)."""
+    return x.cummax(dim=-1).values
+
+
 TASK_REGISTRY: dict[str, TaskSpec] = {
     "2nd_argmax": TaskSpec("2nd_argmax", task_2nd_argmax, "continuous", "dist"),
     "argmax": TaskSpec("argmax", task_argmax, "continuous", "dist"),
@@ -343,6 +485,14 @@ TASK_REGISTRY: dict[str, TaskSpec] = {
     "prev_same": TaskSpec("prev_same", task_prev_same, "discrete", "dist", "all", 4, lambda n, V: n + 1),
     "kth_one": TaskSpec("kth_one", task_kth_one, "discrete", "dist", "all", 2, lambda n, V: n + 1),
     "window_argmax": TaskSpec("window_argmax", task_window_argmax, "continuous", "dist", "all"),
+    "kv_overwrite": TaskSpec("kv_overwrite", task_kv_lookup, "discrete", "dist", "last", 8, lambda n, V: V // 2,
+                             uses_vocab=True, sampler=_make_kv_overwrite_sampler(4)),
+    "kv_overflow": TaskSpec("kv_overflow", task_kv_lookup, "discrete", "dist", "last", 20, lambda n, V: V // 2,
+                            uses_vocab=True, sampler=_make_kv_overflow_sampler(10)),
+    "s3_compose": TaskSpec("s3_compose", task_s3_compose, "discrete", "dist", "all", 6, lambda n, V: 6),
+    "bracket_match": TaskSpec("bracket_match", task_bracket_match, "discrete", "dist", "all", 6, lambda n, V: 3,
+                              sampler=sample_bracket_match),
+    "running_max": TaskSpec("running_max", task_running_max, "continuous", "scalar", "all"),
 }
 
 

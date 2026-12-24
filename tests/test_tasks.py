@@ -105,6 +105,37 @@ def test_census_tasks_known_cases():
     assert t("prev_same", [2, 0, 2, 2, 1, 0]) == [[6, 6, 0, 2, 6, 1]]           # n (6) when none
     assert t("kth_one", [0, 1, 1, 0, 1, 0]) == [[1, 2, 4, 6, 6, 6]]
     assert t("window_argmax", [0.1, 0.5, 0.2, 0.0, -1.0, 0.3]) == [[0, 1, 1, 1, 2, 5]]
+    # kv_overwrite / kv_overflow: keys 0..K-1, values K..2K-1, query at end -> latest value ID
+    assert get_task("kv_overwrite").fn(torch.tensor([[1, 5, 2, 7, 1, 6, 1]]), 8).tolist() == [2]  # key 1 overwritten 1->2
+    assert get_task("kv_overwrite").fn(torch.tensor([[1, 5, 2, 7, 1, 6, 2]]), 8).tolist() == [3]  # key 2 still 3
+    # s3_compose: non-Abelian (1*3 = 4 != 3*1 = 5; 3*3 = 0)
+    assert t("s3_compose", [1, 3, 3, 1, 1]) == [[1, 4, 1, 2, 0]]
+    assert t("s3_compose", [3, 1]) == [[3, 5]]
+    # bracket_match: 0=(_A, 1=(_B, 2=[_A, 3=[_B, 4=), 5=] -> payload 0/1 at valid close, else 2
+    assert t("bracket_match", [1, 2, 5, 0, 4, 4]) == [[2, 2, 0, 2, 0, 1]]
+    assert t("bracket_match", [0, 5, 4]) == [[2, 2, 2]]  # mismatched ] breaks prefix
+    # running_max
+    assert torch.allclose(
+        get_task("running_max").fn(torch.tensor([[0.1, -0.5, 0.8, 0.3, 1.2]])),
+        torch.tensor([[0.1, 0.1, 0.8, 0.8, 1.2]]),
+    )
+
+
+def test_new_samplers_in_range():
+    for name, n in (("kv_overwrite", 13), ("kv_overflow", 21), ("s3_compose", 8), ("bracket_match", 8), ("running_max", 8)):
+        spec = get_task(name)
+        x, y = sample_batch(name, n, 256, generator=step_generator(0, 0))
+        assert x.shape == (256, n)
+        assert y.shape == ((256, n) if spec.readout == "all" else (256,))
+        if spec.task_type == "dist":
+            assert int(y.min()) >= 0 and int(y.max()) < spec.n_classes(n, spec.vocab)
+    # kv_overflow samples distinct keys (10 distinct keys in 10 writes)
+    x_ov, _ = sample_batch("kv_overflow", 21, 64, generator=step_generator(0, 0))
+    keys = x_ov[:, 0:20:2]
+    assert all(len(torch.unique(row)) == 10 for row in keys)
+    # bracket_match produces plenty of valid payload retrievals (classes 0 and 1)
+    _, y_bm = sample_batch("bracket_match", 8, 512, generator=step_generator(0, 0))
+    assert (y_bm == 0).float().mean() > 0.15 and (y_bm == 1).float().mean() > 0.15
 
 
 def test_dyck2_samples_mostly_balance():
