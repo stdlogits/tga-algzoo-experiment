@@ -1,13 +1,14 @@
-"""etaoin, a unit-by-unit assembly language for TGA (docs/etaoin.md).
+"""etaoin, a unit-by-unit assembly language for bTGA, Hybrid (bGDN + bTGA), and bGDN (docs/etaoin.md).
 
 The reader (s-expressions, shared with shrdlu), the listing (parsed and printed), the assembler
 (listing to model), the disassembler (model to listing, in the canonical frame of `frame.py` or a
-given rotation) and the interpreter (a listing run unit by unit, with mean ablation and read
-patching for `unit_graph.py`).
+given rotation) and the interpreter (a listing run unit by unit, with mean ablation, residual read
+patching, bilinear B_h edge cutting, and per-OV routing patching for `unit_graph.py`).
 
-A listing is held as dense float32 arrays in slot coordinates; omitted forms are their defaults
-(zero vectors, and γ = 1). The assembler places slot j at model coordinate j, so disassembling an
-assembled listing in the model's own coordinates (Q = I) gives it back exactly.
+A listing is held as dense float32 arrays in slot coordinates; omitted forms take their defaults
+(zero vectors, γ = 1, B_h = I). The assembler places slot j at model coordinate j and every folded
+RMSNorm gain at 1, so disassembling an assembled listing in the model's own coordinates (Q = I)
+gives it back identically.
 """
 
 from __future__ import annotations
@@ -22,10 +23,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .models import ModelConfig, TGATransformer
+from .models import (
+    BGDNTransformer,
+    BTGATransformer,
+    HybridTransformer,
+    MixerType,
+    ModelConfig,
+    build_model,
+)
 
 EPS = 1e-6
 WIDTH = 100
+ARCHES = ("btga", "hybrid", "bgdn")
 
 
 # --- s-expressions -------------------------------------------------------------------------------
@@ -74,32 +83,70 @@ def num(x) -> str:
 # --- the listing ---------------------------------------------------------------------------------
 
 @dataclass
-class Listing:
-    """A TGA model in slot coordinates. Reads are taken of r/ρ with the RMSNorm gains folded in."""
+class Layer:
+    """One layer's exact parameters in slot coordinates (mixer + optional SwiGLU MLP).
 
+    Shared fields (both `btga` and `bgdn`):
+      q:   [H, D, d]     Q neuron reads (r/ρ -> q_pre)
+      k:   [H, D, d]     K neuron reads (r/ρ -> k_pre)
+      B:   [H, D, D]     per-head bilinear routing matrices (q_h @ B_h), identity default
+      ov:  [H, D, 3, d]  OV units: gate read, v read, residual write (with output_norm folded in for bGDN)
+      mlp: [M, 3, d]     SwiGLU MLP units: gate read, up read, residual write
+
+    `btga`-only:
+      gamma: [H, D]      per-channel query norm gain (default 1)
+
+    `bgdn`-only:
+      q_conv, k_conv, v_conv: [H, D, K]  depthwise causal conv weights (oldest tap to lag 0)
+      a_read, b_read:         [H, d]     decay and write-rate control reads
+      A_log, dt_bias:         [H]        scalar decay parameters
+    """
+
+    mixer: MixerType
+    q: np.ndarray
+    k: np.ndarray
+    B: np.ndarray
+    ov: np.ndarray
+    mlp: np.ndarray
+    gamma: np.ndarray | None = None
+    q_conv: np.ndarray | None = None
+    k_conv: np.ndarray | None = None
+    v_conv: np.ndarray | None = None
+    a_read: np.ndarray | None = None
+    b_read: np.ndarray | None = None
+    A_log: np.ndarray | None = None
+    dt_bias: np.ndarray | None = None
+
+
+@dataclass
+class Listing:
+    """A bTGA, Hybrid (bGDN + bTGA), or bGDN model in slot coordinates.
+
+    Reads are taken of r/ρ with pre-sublayer RMSNorm gains folded in; for bGDN layers, output_norm
+    is folded into OV writes.
+    """
+
+    arch: str                   # "btga", "hybrid", or "bgdn"
     n: int
     readout: str                # "last" or "all"
     causal: bool
+    pos_embed: bool
     heads: int
     head_dim: int
-    d: int                      # the residual's width: slots (d 0) to (d d-1)
+    mlp_dim: int
+    d: int                      # residual width: slots (d 0) to (d d-1)
     vocab: int | None           # token values, or None for a continuous input (`val`)
     out: int
     embed: np.ndarray           # [vocab, d] token rows, or [1, d] the val vector
-    pos: np.ndarray             # [n, d]
-    qk: np.ndarray              # [L, H, D, 2, d]: q read, k read
-    gamma: np.ndarray           # [L, H, D]
-    ov: np.ndarray              # [L, H, D, 3, d]: gate read, v read, write
-    mlp: np.ndarray             # [L, M, 3, d]: gate read, up read, write
+    pos: np.ndarray             # [n, d] (zeros when pos_embed is False)
+    layers: list[Layer]
     reads: np.ndarray           # [out, d]: the readout
+    conv_size: int = 0          # bGDN conv width (> 0 for hybrid/bgdn, 0 for btga)
+    val_bias: np.ndarray | None = None  # [d] learned constant token vector for continuous NoPE models
 
     @property
     def n_layers(self) -> int:
-        return self.qk.shape[0]
-
-    @property
-    def mlp_dim(self) -> int:
-        return self.mlp.shape[1]
+        return len(self.layers)
 
     def slot_names(self) -> list[str]:
         return [f"(d {i})" for i in range(self.d)]
@@ -111,17 +158,22 @@ def _int(x, what: str) -> int:
     return int(x)
 
 
-class _Vectors:
-    """Evaluates etaoin's vector expressions: (d i), numbers, + - *, as in Scheme."""
+def _float(x, what: str) -> float:
+    if not isinstance(x, float):
+        raise SyntaxError(f"{what} must be a number, got {x!r}")
+    return x
 
-    def __init__(self, d: int) -> None:
-        self.d = d
+
+class _Vectors:
+    """Evaluates etaoin's vector expressions over named basis symbols `(sym i)`: e.g. `(d i)` or `(k i)`."""
+
+    def __init__(self, dim: int, sym: str = "d") -> None:
+        self.dim = dim
+        self.sym = sym
 
     def _terms(self, e) -> np.ndarray | None:
-        """A vector in the shape the disassembler prints, (+ t ...) or one t, each t a slot (d i)
-        or (* c (d i)): the same numbers eval gives, without building a vector per term. None for
-        anything else, which eval then reads (and reports)."""
-        v = np.zeros(self.d)
+        v = np.zeros(self.dim)
+        sym = self.sym
         for t in (e[1:] if isinstance(e, list) and e[:1] == ["+"] else [e]):
             if not isinstance(t, list):
                 return None
@@ -129,7 +181,13 @@ class _Vectors:
                 c, t = t[1], t[2]
             else:
                 c = 1.0
-            if len(t) != 2 or t[0] != "d" or not isinstance(t[1], float) or not t[1].is_integer() or not 0 <= t[1] < self.d:
+            if (
+                len(t) != 2
+                or t[0] != sym
+                or not isinstance(t[1], float)
+                or not t[1].is_integer()
+                or not 0 <= t[1] < self.dim
+            ):
                 return None
             v[int(t[1])] += c
         return v
@@ -138,17 +196,17 @@ class _Vectors:
         if isinstance(e, float):
             return e
         if isinstance(e, str):
-            raise SyntaxError(f"unknown symbol {e!r}")  # noqa: TRY004 (a listing error, not a type error)
+            raise SyntaxError(f"unknown symbol {e!r}")
         if not e:
             raise SyntaxError("empty form")
         op, *args = e
-        if op == "d":
+        if op == self.sym:
             if len(args) != 1:
-                raise SyntaxError(f"a slot is (d index), got {e!r}")
-            i = _int(args[0], "slot")
-            if i >= self.d:
-                raise SyntaxError(f"no slot {e!r} in d = {self.d}")
-            v = np.zeros(self.d)
+                raise SyntaxError(f"expected ({self.sym} index), got {e!r}")
+            i = _int(args[0], self.sym)
+            if i >= self.dim:
+                raise SyntaxError(f"no {e!r} in dim = {self.dim}")
+            v = np.zeros(self.dim)
             v[i] = 1.0
             return v
         vals = [self.eval(a) for a in args]
@@ -165,31 +223,81 @@ class _Vectors:
         raise SyntaxError(f"unknown operator {op!r}")
 
     def vector(self, e) -> np.ndarray:
-        v = self._terms(e)                 # the printed shape, filled in directly
+        v = self._terms(e)
         if v is not None:
             return v
         v = self.eval(e)
         if isinstance(v, float):
             if v != 0:
                 raise SyntaxError(f"expected a vector, got the number {v}")
-            return np.zeros(self.d)
+            return np.zeros(self.dim)
         return v
 
 
+def _parse_conv(form, K: int) -> np.ndarray:
+    if not isinstance(form, list) or form[:1] != ["conv"] or len(form) != 1 + K:
+        raise SyntaxError(f"expected (conv w0 ... w{K - 1}), got {form!r}")
+    return np.array([_float(v, "conv weight") for v in form[1:]], dtype=np.float64)
+
+
+def _expected_mixers(arch: str, L: int) -> list[MixerType]:
+    if L < 1:
+        raise SyntaxError(f"{arch} listing needs at least 1 layer")
+    if arch == "btga":
+        return ["btga"] * L
+    if arch == "bgdn":
+        return ["bgdn"] * L
+    if arch == "hybrid":
+        if L < 2:
+            raise SyntaxError(f"hybrid requires at least 2 layers, got {L}")
+        return ["bgdn"] * (L - 1) + ["btga"]
+    raise SyntaxError(f"unknown architecture {arch!r}")
+
+
+def _empty_layer(mixer: MixerType, H: int, D: int, M: int, d: int, K: int) -> Layer:
+    eye_B = np.broadcast_to(np.eye(D, dtype=np.float64), (H, D, D)).copy()
+    if mixer == "btga":
+        return Layer(
+            mixer="btga",
+            q=np.zeros((H, D, d)),
+            k=np.zeros((H, D, d)),
+            B=eye_B,
+            ov=np.zeros((H, D, 3, d)),
+            mlp=np.zeros((M, 3, d)),
+            gamma=np.ones((H, D)),
+        )
+    return Layer(
+        mixer="bgdn",
+        q=np.zeros((H, D, d)),
+        k=np.zeros((H, D, d)),
+        B=eye_B,
+        ov=np.zeros((H, D, 3, d)),
+        mlp=np.zeros((M, 3, d)),
+        q_conv=np.zeros((H, D, K)),
+        k_conv=np.zeros((H, D, K)),
+        v_conv=np.zeros((H, D, K)),
+        a_read=np.zeros((H, d)),
+        b_read=np.zeros((H, d)),
+        A_log=np.zeros((H,)),
+        dt_bias=np.zeros((H,)),
+    )
+
+
 def parse(text: str) -> Listing:
-    """A listing from L source."""
+    """Parse etaoin source into a Listing (supports btga, hybrid, and bgdn)."""
     forms = read(text)
-    if not forms or not isinstance(forms[0], list) or forms[0][:1] != ["tga"]:
-        raise SyntaxError("a listing starts with a (tga ...) form")
+    if not forms or not isinstance(forms[0], list) or not forms[0] or forms[0][0] not in ARCHES:
+        raise SyntaxError(f"a listing starts with one of {ARCHES}, got {forms[0][:1] if forms else None!r}")
+    arch = forms[0][0]
     head = {}
     for f in forms[0][1:]:
         key = f if isinstance(f, str) else f[0]
         head[key] = f
     for key in ("n", "readout", "h", "mlp", "out", "d"):
         if key not in head:
-            raise SyntaxError(f"the tga form needs ({key} ...)")
+            raise SyntaxError(f"the {arch} form needs ({key} ...)")
     if ("tok" in head) == ("val" in head):
-        raise SyntaxError("the tga form needs one of (tok V) or val")
+        raise SyntaxError(f"the {arch} form needs one of (tok V) or val")
     n = _int(head["n"][1], "n")
     readout = head["readout"][1]
     if readout not in ("last", "all"):
@@ -201,18 +309,34 @@ def parse(text: str) -> Listing:
     if len(head["d"]) != 2:
         raise SyntaxError(f"the residual is declared as (d width), got {head['d']!r}")
     d = _int(head["d"][1], "d")
-    vec = _Vectors(d)
     if H * D != d:
         raise SyntaxError(f"heads × width ({H} × {D}) must equal d ({d})")
 
+    has_bgdn = arch in ("hybrid", "bgdn")
+    if has_bgdn:
+        if "conv" not in head or len(head["conv"]) != 2:
+            raise SyntaxError(f"the {arch} form needs (conv K)")
+        K = _int(head["conv"][1], "conv")
+        if K < 1:
+            raise SyntaxError(f"conv width must be >= 1, got {K}")
+        causal = True
+        pos_embed = False
+    else:
+        K = 0
+        causal = "causal" in head
+        pos_embed = "nope" not in head
+
+    vec = _Vectors(d, "d")
+    kvec = _Vectors(D, "k")
+
     layer_forms = [f for f in forms[1:] if isinstance(f, list) and f[:1] == ["L"]]
     L = 1 + max((_int(f[1], "layer") for f in layer_forms), default=-1)
+    mixers = _expected_mixers(arch, L)
+    layers = [_empty_layer(mx, H, D, M, d, K) for mx in mixers]
+
     embed = np.zeros((vocab or 1, d))
     pos = np.zeros((n, d))
-    qk = np.zeros((L, H, D, 2, d))
-    gamma = np.ones((L, H, D))
-    ov = np.zeros((L, H, D, 3, d))
-    mlp = np.zeros((L, M, 3, d))
+    val_bias = np.zeros((d,)) if (has_bgdn and vocab is None) else None
     reads = np.zeros((C, d))
 
     def unit(f, name: str, size: int, arity: int):
@@ -235,16 +359,27 @@ def parse(text: str) -> Listing:
                     if len(g) != 2:
                         raise SyntaxError(f"expected (val vector), got {g!r}")
                     embed[0] = vec.vector(g[1])
-                elif g[:1] == ["pos"]:
+                elif g[:1] == ["bias"] and vocab is None and val_bias is not None:
+                    if len(g) != 2:
+                        raise SyntaxError(f"expected (bias vector), got {g!r}")
+                    val_bias = vec.vector(g[1])
+                elif g[:1] == ["pos"] and pos_embed:
                     t, (e,) = unit(g, "pos", n, 1)
                     pos[t] = vec.vector(e)
                 else:
                     raise SyntaxError(f"unexpected {g!r} in embed")
         elif f[0] == "L":
-            if len(f) < 3 or f[2] not in ("attn", "mlp"):
-                raise SyntaxError(f"a layer form is (L l attn ...) or (L l mlp ...), got {f[:3]!r}")
+            if len(f) < 3 or f[2] not in ("btga", "bgdn", "mlp"):
+                raise SyntaxError(f"a layer form is (L l btga|bgdn|mlp ...), got {f[:3]!r}")
             l = _int(f[1], "layer")
-            if f[2] == "attn":
+            ly = layers[l]
+            if f[2] == "mlp":
+                for g in f[3:]:
+                    c, ops = unit(g, "mlp", M, 3)
+                    ly.mlp[c] = [vec.vector(e) for e in ops]
+            else:
+                if f[2] != ly.mixer:
+                    raise SyntaxError(f"layer {l} of {arch} expects {ly.mixer}, got {f[2]}")
                 for hf in f[3:]:
                     if not isinstance(hf, list) or hf[:1] != ["h"] or len(hf) < 2:
                         raise SyntaxError(f"expected (h k ...), got {hf!r}")
@@ -252,38 +387,120 @@ def parse(text: str) -> Listing:
                     if h >= H:
                         raise SyntaxError(f"head {h} is out of range ({H} heads)")
                     for g in hf[2:]:
-                        if g[:1] == ["qk"]:
-                            c, (q, k, gm) = unit(g, "qk", D, 3)
-                            qk[l, h, c] = vec.vector(q), vec.vector(k)
-                            if not isinstance(gm, float):
-                                raise SyntaxError(f"γ is a number, got {gm!r}")
-                            gamma[l, h, c] = gm
-                        else:
-                            c, ops = unit(g, "ov", D, 3)
-                            ov[l, h, c] = [vec.vector(e) for e in ops]
-            else:
-                for g in f[3:]:
-                    c, ops = unit(g, "mlp", M, 3)
-                    mlp[l, c] = [vec.vector(e) for e in ops]
+                        if not isinstance(g, list) or not g:
+                            raise SyntaxError(f"unexpected {g!r} in head {h}")
+                        tag = g[0]
+                        if ly.mixer == "btga":
+                            if tag == "k":
+                                c, (kr,) = unit(g, "k", D, 1)
+                                ly.k[h, c] = vec.vector(kr)
+                            elif tag == "q":
+                                if len(g) not in (3, 4, 5):
+                                    raise SyntaxError(f"expected (q c read [γ] [route]), got {g!r}")
+                                c = _int(g[1], "q")
+                                if c >= D:
+                                    raise SyntaxError(f"q {c} is out of range (size {D})")
+                                ly.q[h, c] = vec.vector(g[2])
+                                if len(g) >= 4:
+                                    ly.gamma[h, c] = _float(g[3], "γ")
+                                if len(g) == 5:
+                                    ly.B[h, c] = kvec.vector(g[4])
+                            elif tag == "ov":
+                                c, ops = unit(g, "ov", D, 3)
+                                ly.ov[h, c] = [vec.vector(e) for e in ops]
+                            else:
+                                raise SyntaxError(f"unexpected {g!r} in btga head {h}")
+                        else:  # bgdn
+                            if tag == "alpha":
+                                if len(g) != 4:
+                                    raise SyntaxError(f"expected (alpha read A_log dt_bias), got {g!r}")
+                                ly.a_read[h] = vec.vector(g[1])
+                                ly.A_log[h] = _float(g[2], "A_log")
+                                ly.dt_bias[h] = _float(g[3], "dt_bias")
+                            elif tag == "beta":
+                                if len(g) != 2:
+                                    raise SyntaxError(f"expected (beta read), got {g!r}")
+                                ly.b_read[h] = vec.vector(g[1])
+                            elif tag == "k":
+                                c, (kr, cv) = unit(g, "k", D, 2)
+                                ly.k[h, c] = vec.vector(kr)
+                                ly.k_conv[h, c] = _parse_conv(cv, K)
+                            elif tag == "q":
+                                if len(g) not in (4, 5):
+                                    raise SyntaxError(f"expected (q c read (conv ...) [route]), got {g!r}")
+                                c = _int(g[1], "q")
+                                if c >= D:
+                                    raise SyntaxError(f"q {c} is out of range (size {D})")
+                                ly.q[h, c] = vec.vector(g[2])
+                                ly.q_conv[h, c] = _parse_conv(g[3], K)
+                                if len(g) == 5:
+                                    ly.B[h, c] = kvec.vector(g[4])
+                            elif tag == "ov":
+                                c, (gr, vr, cv, wr) = unit(g, "ov", D, 4)
+                                ly.ov[h, c] = [vec.vector(gr), vec.vector(vr), vec.vector(wr)]
+                                ly.v_conv[h, c] = _parse_conv(cv, K)
+                            else:
+                                raise SyntaxError(f"unexpected {g!r} in bgdn head {h}")
         elif f[0] == "readout":
             for g in f[1:]:
                 c, (e,) = unit(g, "out", C, 1)
                 reads[c] = vec.vector(e)
-        elif f[0] != "tga":
+        elif f[0] not in ARCHES:
             raise SyntaxError(f"unexpected top-level form ({f[0]} ...)")
 
-    f32 = lambda a: a.astype(np.float32)
-    return Listing(n=n, readout=readout, causal="causal" in head, heads=H, head_dim=D, d=d,
-                   vocab=vocab, out=C, embed=f32(embed), pos=f32(pos), qk=f32(qk), gamma=f32(gamma),
-                   ov=f32(ov), mlp=f32(mlp), reads=f32(reads))
+    def f32(a: np.ndarray | None) -> np.ndarray | None:
+        return None if a is None else a.astype(np.float32)
+
+    f32_layers = [
+        Layer(
+            mixer=ly.mixer,
+            q=f32(ly.q),
+            k=f32(ly.k),
+            B=f32(ly.B),
+            ov=f32(ly.ov),
+            mlp=f32(ly.mlp),
+            gamma=f32(ly.gamma),
+            q_conv=f32(ly.q_conv),
+            k_conv=f32(ly.k_conv),
+            v_conv=f32(ly.v_conv),
+            a_read=f32(ly.a_read),
+            b_read=f32(ly.b_read),
+            A_log=f32(ly.A_log),
+            dt_bias=f32(ly.dt_bias),
+        )
+        for ly in layers
+    ]
+    return Listing(
+        arch=arch,
+        n=n,
+        readout=readout,
+        causal=causal,
+        pos_embed=pos_embed,
+        heads=H,
+        head_dim=D,
+        mlp_dim=M,
+        d=d,
+        vocab=vocab,
+        out=C,
+        embed=f32(embed),
+        pos=f32(pos),
+        layers=f32_layers,
+        reads=f32(reads),
+        conv_size=K,
+        val_bias=f32(val_bias),
+    )
 
 
-def _vec_str(v: np.ndarray, slots: list[str]) -> str:
+def _vec_str(v: np.ndarray, names: list[str]) -> str:
     nz = np.flatnonzero(v)
-    terms = [slots[i] if c == 1 else f"(* {num(c)} {slots[i]})" for i, c in zip(nz.tolist(), v[nz].tolist())]
+    terms = [names[i] if c == 1 else f"(* {num(c)} {names[i]})" for i, c in zip(nz.tolist(), v[nz].tolist())]
     if not terms:
         return "0"
     return terms[0] if len(terms) == 1 else "(+ " + " ".join(terms) + ")"
+
+
+def _conv_str(w: np.ndarray) -> str:
+    return "(conv " + " ".join(num(c) for c in w.tolist()) + ")"
 
 
 def _form(head: str, ops: list[str], indent: int) -> str:
@@ -301,40 +518,97 @@ def _nest(opening: str, children: list[str]) -> list[str]:
     return [opening, *children[:-1], children[-1] + ")"]
 
 
+def _is_eye_row(row: np.ndarray, c: int) -> bool:
+    e = np.zeros_like(row)
+    e[c] = 1.0
+    return bool(np.array_equal(row, e))
+
+
 def format_listing(lst: Listing) -> str:
-    """L source for a listing: defaults left out, numbers as the shortest float32 decimals."""
+    """etaoin source for a listing: defaults left out, numbers as shortest float32 decimals."""
     slots = lst.slot_names()
+    knames = [f"(k {c})" for c in range(lst.head_dim)]
     V = lambda v: _vec_str(v, slots)
+    K_ = lambda v: _vec_str(v, knames)
     H, D = lst.heads, lst.head_dim
-    flags = f"(tga (n {lst.n}) (readout {lst.readout})" + (" causal" if lst.causal else "")
+
+    flags = f"({lst.arch} (n {lst.n}) (readout {lst.readout})"
+    if lst.causal:
+        flags += " causal"
+    if not lst.pos_embed:
+        flags += " nope"
     inp = f"(tok {lst.vocab})" if lst.vocab is not None else "val"
-    lines = [flags, f"     (h {H} {D}) (mlp {lst.mlp_dim}) {inp} (out {lst.out})",
-             f"     (d {lst.d}))", ""]
+    conv_part = f" (conv {lst.conv_size})" if lst.conv_size else ""
+    indent_hdr = " " * (len(lst.arch) + 2)
+    lines = [
+        flags,
+        f"{indent_hdr}(h {H} {D}) (mlp {lst.mlp_dim}){conv_part} {inp} (out {lst.out})",
+        f"{indent_hdr}(d {lst.d}))",
+        "",
+    ]
 
     rows = []
     if lst.vocab is not None:
         rows += [_form(f"tok {v}", [V(e)], 2) for v, e in enumerate(lst.embed) if e.any()]
-    elif lst.embed[0].any():
-        rows.append(_form("val", [V(lst.embed[0])], 2))
-    rows += [_form(f"pos {t}", [V(e)], 2) for t, e in enumerate(lst.pos) if e.any()]
+    else:
+        if lst.embed[0].any():
+            rows.append(_form("val", [V(lst.embed[0])], 2))
+        if lst.val_bias is not None and lst.val_bias.any():
+            rows.append(_form("bias", [V(lst.val_bias)], 2))
+    if lst.pos_embed:
+        rows += [_form(f"pos {t}", [V(e)], 2) for t, e in enumerate(lst.pos) if e.any()]
     lines += _nest("(embed", rows) + [""]
 
-    for l in range(lst.n_layers):
+    for l, ly in enumerate(lst.layers):
         heads = []
         for h in range(H):
             units = []
-            for c in range(D):
-                q, k = lst.qk[l, h, c]
-                if q.any() or k.any() or lst.gamma[l, h, c] != 1:
-                    units.append(_form(f"qk {c}", [V(q), V(k), num(lst.gamma[l, h, c])], 4))
-            for c in range(D):
-                if lst.ov[l, h, c].any():
-                    units.append(_form(f"ov {c}", [V(e) for e in lst.ov[l, h, c]], 4))
+            if ly.mixer == "btga":
+                for c in range(D):
+                    if ly.k[h, c].any():
+                        units.append(_form(f"k {c}", [V(ly.k[h, c])], 4))
+                for c in range(D):
+                    row_is_eye = _is_eye_row(ly.B[h, c], c)
+                    g_is_one = float(ly.gamma[h, c]) == 1.0
+                    if ly.q[h, c].any() or not g_is_one or not row_is_eye:
+                        ops = [V(ly.q[h, c])]
+                        if not g_is_one or not row_is_eye:
+                            ops.append(num(ly.gamma[h, c]))
+                        if not row_is_eye:
+                            ops.append(K_(ly.B[h, c]))
+                        units.append(_form(f"q {c}", ops, 4))
+                for c in range(D):
+                    if ly.ov[h, c].any():
+                        units.append(_form(f"ov {c}", [V(e) for e in ly.ov[h, c]], 4))
+            else:  # bgdn
+                if ly.a_read[h].any() or float(ly.A_log[h]) != 0.0 or float(ly.dt_bias[h]) != 0.0:
+                    units.append(_form("alpha", [V(ly.a_read[h]), num(ly.A_log[h]), num(ly.dt_bias[h])], 4))
+                if ly.b_read[h].any():
+                    units.append(_form("beta", [V(ly.b_read[h])], 4))
+                for c in range(D):
+                    if ly.k[h, c].any() or ly.k_conv[h, c].any():
+                        units.append(_form(f"k {c}", [V(ly.k[h, c]), _conv_str(ly.k_conv[h, c])], 4))
+                for c in range(D):
+                    row_is_eye = _is_eye_row(ly.B[h, c], c)
+                    if ly.q[h, c].any() or ly.q_conv[h, c].any() or not row_is_eye:
+                        ops = [V(ly.q[h, c]), _conv_str(ly.q_conv[h, c])]
+                        if not row_is_eye:
+                            ops.append(K_(ly.B[h, c]))
+                        units.append(_form(f"q {c}", ops, 4))
+                for c in range(D):
+                    if ly.ov[h, c].any() or ly.v_conv[h, c].any():
+                        units.append(
+                            _form(
+                                f"ov {c}",
+                                [V(ly.ov[h, c, 0]), V(ly.ov[h, c, 1]), _conv_str(ly.v_conv[h, c]), V(ly.ov[h, c, 2])],
+                                4,
+                            )
+                        )
             heads += _nest(f"  (h {h}", units)
-        lines += _nest(f"(L {l} attn", heads) + [""]
+        lines += _nest(f"(L {l} {ly.mixer}", heads) + [""]
         if lst.mlp_dim:
-            units = [_form(f"mlp {c}", [V(e) for e in lst.mlp[l, c]], 2)
-                     for c in range(lst.mlp_dim) if lst.mlp[l, c].any()]
+            units = [_form(f"mlp {c}", [V(e) for e in ly.mlp[c]], 2)
+                     for c in range(lst.mlp_dim) if ly.mlp[c].any()]
             lines += _nest(f"(L {l} mlp", units) + [""]
 
     rows = [_form(f"out {c}", [V(e)], 2) for c, e in enumerate(lst.reads) if e.any()]
@@ -345,11 +619,22 @@ def format_listing(lst: Listing) -> str:
 # --- assembler and disassembler ------------------------------------------------------------------
 
 def config(lst: Listing, task: str) -> ModelConfig:
-    """The model config a listing describes. The task supplies what the listing doesn't say; its
-    input type and class count are checked against the header."""
-    cfg = ModelConfig(task=task, seq_len=lst.n, arch="tga", d_model=lst.d, n_layers=lst.n_layers,
-                      n_heads=lst.heads, mlp_dim=lst.mlp_dim, causal=lst.causal, readout=lst.readout,
-                      input_range=lst.vocab, eps=EPS)
+    """The ModelConfig a listing describes, checked against `task`."""
+    cfg = ModelConfig(
+        task=task,
+        seq_len=lst.n,
+        arch=lst.arch,
+        d_model=lst.d,
+        n_layers=lst.n_layers,
+        n_heads=lst.heads,
+        mlp_dim=lst.mlp_dim,
+        gdn_conv_size=lst.conv_size if lst.conv_size else 4,
+        causal=lst.causal,
+        pos_embed=lst.pos_embed,
+        readout=lst.readout,
+        input_range=lst.vocab,
+        eps=EPS,
+    )
     if (cfg.input_type == "discrete") != (lst.vocab is not None):
         raise ValueError(f"task {task} has {cfg.input_type} input")
     if cfg.output_size != lst.out:
@@ -357,9 +642,9 @@ def config(lst: Listing, task: str) -> ModelConfig:
     return cfg
 
 
-def assemble(lst: Listing, task: str) -> TGATransformer:
-    """The TGA model a listing describes, slot j at model coordinate j and every norm gain 1."""
-    model = TGATransformer(config(lst, task))
+def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | BGDNTransformer:
+    """Build the exact model a listing describes, slot j at coordinate j and folded norm gains = 1."""
+    model = build_model(config(lst, task))
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32)
     H, D, d = lst.heads, lst.head_dim, lst.d
     with torch.no_grad():
@@ -367,21 +652,38 @@ def assemble(lst: Listing, task: str) -> TGATransformer:
             model.embed.weight.copy_(T(lst.embed))
         else:
             model.val_embed.weight.copy_(T(lst.embed[0])[:, None])
-        model.pos_embed.weight.copy_(T(lst.pos))
-        for l, blk in enumerate(model.blocks):
+            if model.val_embed.bias is not None:
+                bias = lst.val_bias if lst.val_bias is not None else np.zeros(d, dtype=np.float32)
+                model.val_embed.bias.copy_(T(bias))
+        if model.pos_embed is not None:
+            model.pos_embed.weight.copy_(T(lst.pos))
+        for ly, blk in zip(lst.layers, model.blocks):
             a = blk.attn
             blk.pre_attn_norm.weight.fill_(1.0)
-            a.q_proj.weight.copy_(T(lst.qk[l, :, :, 0].reshape(H * D, d)))
-            a.k_proj.weight.copy_(T(lst.qk[l, :, :, 1].reshape(H * D, d)))
-            a.q_norm.copy_(T(lst.gamma[l]))
-            a.gate_proj.weight.copy_(T(lst.ov[l, :, :, 0].reshape(H * D, d)))
-            a.v_proj.weight.copy_(T(lst.ov[l, :, :, 1].reshape(H * D, d)))
-            a.o_proj.weight.copy_(T(lst.ov[l, :, :, 2].reshape(H * D, d)).T)
+            a.q_proj.weight.copy_(T(ly.q.reshape(H * D, d)))
+            a.k_proj.weight.copy_(T(ly.k.reshape(H * D, d)))
+            a.v_proj.weight.copy_(T(ly.ov[:, :, 1].reshape(H * D, d)))
+            a.o_proj.weight.copy_(T(ly.ov[:, :, 2].reshape(H * D, d)).T)
+            for h in range(H):
+                a.qk_bilinear[h].copy_(T(ly.B[h]))
+            if ly.mixer == "btga":
+                a.q_norm.copy_(T(ly.gamma))
+                a.gate_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(H * D, d)))
+            else:
+                a.g_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(H * D, d)))
+                a.q_conv.weight.copy_(T(ly.q_conv.reshape(H * D, 1, lst.conv_size)))
+                a.k_conv.weight.copy_(T(ly.k_conv.reshape(H * D, 1, lst.conv_size)))
+                a.v_conv.weight.copy_(T(ly.v_conv.reshape(H * D, 1, lst.conv_size)))
+                a.a_proj.weight.copy_(T(ly.a_read))
+                a.b_proj.weight.copy_(T(ly.b_read))
+                a.A_log.copy_(T(ly.A_log))
+                a.dt_bias.copy_(T(ly.dt_bias))
+                a.output_norm.fill_(1.0)
             if blk.mlp is not None:
                 blk.pre_mlp_norm.weight.fill_(1.0)
-                blk.mlp.gate_proj.weight.copy_(T(lst.mlp[l, :, 0]))
-                blk.mlp.up_proj.weight.copy_(T(lst.mlp[l, :, 1]))
-                blk.mlp.down_proj.weight.copy_(T(lst.mlp[l, :, 2]).T)
+                blk.mlp.gate_proj.weight.copy_(T(ly.mlp[:, 0]))
+                blk.mlp.up_proj.weight.copy_(T(ly.mlp[:, 1]))
+                blk.mlp.down_proj.weight.copy_(T(ly.mlp[:, 2]).T)
         model.final_norm.weight.fill_(1.0)
         model.unembed.weight.copy_(T(lst.reads))
     return model.eval()
@@ -396,10 +698,17 @@ def _rotate(a: np.ndarray, Q: np.ndarray) -> np.ndarray:
     return out
 
 
-def disassemble(model: TGATransformer, Q: np.ndarray | None = None, *, x: torch.Tensor | None = None) -> Listing:
-    """A TGA model as a listing. By default in the canonical frame (`frame.canonical_frame`, measured
-    on inputs x, or on `frame.inputs` of the model's task); Q (orthonormal, its columns the slots in
-    model coordinates) writes it in that frame instead, and Q = I in the model's own coordinates."""
+def disassemble(
+    model: BTGATransformer | HybridTransformer | BGDNTransformer,
+    Q: np.ndarray | None = None,
+    *,
+    x: torch.Tensor | None = None,
+) -> Listing:
+    """Disassemble a bTGA, Hybrid, or bGDN model into a Listing.
+
+    By default uses the canonical frame (`frame.canonical_frame`, measured on x or `frame.inputs`);
+    Q (orthonormal d × d) writes in that frame instead, and Q = I uses the model's own coordinates.
+    """
     if Q is not None:
         return _listing(model, np.asarray(Q, dtype=np.float64))
     from .frame import canonical_frame, inputs
@@ -408,64 +717,139 @@ def disassemble(model: TGATransformer, Q: np.ndarray | None = None, *, x: torch.
     return _listing(model, canonical_frame(own, inputs(model.cfg) if x is None else x))
 
 
-def _listing(model: TGATransformer, Q: np.ndarray) -> Listing:
+def _listing(model, Q: np.ndarray) -> Listing:
     cfg = model.cfg
-    if cfg.arch != "tga":
-        raise ValueError(f"L covers the tga architecture only, not {cfg.arch}")
+    if cfg.arch not in ARCHES:
+        raise ValueError(f"etaoin covers {ARCHES} only, not {cfg.arch!r}")
     if cfg.n_kv_heads != cfg.n_heads:
-        raise ValueError("L has no grouped-query heads")
+        raise ValueError("etaoin does not yet support grouped-query heads (n_kv_heads < n_heads)")
     if cfg.eps != EPS:
-        raise ValueError(f"L assumes eps = {EPS}, the model has {cfg.eps}")
-    d, H, D, L, M = cfg.d_model, cfg.n_heads, cfg.head_dim, cfg.n_layers, cfg.mlp_dim
+        raise ValueError(f"etaoin assumes eps = {EPS}, the model has {cfg.eps}")
+    d, H, D, M = cfg.d_model, cfg.n_heads, cfg.head_dim, cfg.mlp_dim
     if Q.shape != (d, d) or not np.allclose(Q.T @ Q, np.eye(d), atol=1e-9):
         raise ValueError("the frame must be an orthonormal d × d matrix")
 
     def W(t) -> np.ndarray:
         return t.detach().double().cpu().numpy()
 
-    def rot(rows: np.ndarray) -> np.ndarray:   # rows of model-space vectors, into slot coordinates
+    def rot(rows: np.ndarray) -> np.ndarray:
         return _rotate(rows, Q)
 
+    f32 = lambda a: a.astype(np.float32)
     embed = W(model.embed.weight) if model.embed is not None else W(model.val_embed.weight).T
+    val_bias = None
+    if model.embed is None and model.val_embed.bias is not None:
+        val_bias = f32(rot(W(model.val_embed.bias)[None, :])[0])
     pos = W(model.pos_embed.weight) if model.pos_embed is not None else np.zeros((cfg.seq_len, d))
-    qk = np.zeros((L, H, D, 2, d))
-    gamma = np.ones((L, H, D))
-    ov = np.zeros((L, H, D, 3, d))
-    mlp = np.zeros((L, M, 3, d))
-    for l, blk in enumerate(model.blocks):
+    has_bgdn = cfg.arch in ("hybrid", "bgdn")
+    K = cfg.gdn_conv_size if has_bgdn else 0
+
+    layers: list[Layer] = []
+    for blk in model.blocks:
         a, g = blk.attn, W(blk.pre_attn_norm.weight)
-        qk[l, :, :, 0] = rot(W(a.q_proj.weight) * g).reshape(H, D, d)
-        qk[l, :, :, 1] = rot(W(a.k_proj.weight) * g).reshape(H, D, d)
-        gamma[l] = W(a.q_norm)
-        ov[l, :, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(H, D, d)
-        ov[l, :, :, 1] = rot(W(a.v_proj.weight) * g).reshape(H, D, d)
-        ov[l, :, :, 2] = rot(W(a.o_proj.weight).T).reshape(H, D, d)
+        q_w = rot(W(a.q_proj.weight) * g).reshape(H, D, d)
+        k_w = rot(W(a.k_proj.weight) * g).reshape(H, D, d)
+        B_w = np.stack([W(p) for p in a.qk_bilinear], axis=0)
+        ov = np.zeros((H, D, 3, d))
+        if blk.mixer == "btga":
+            ov[:, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(H, D, d)
+            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(H, D, d)
+            ov[:, :, 2] = rot(W(a.o_proj.weight).T).reshape(H, D, d)
+        else:
+            ov[:, :, 0] = rot(W(a.g_proj.weight) * g).reshape(H, D, d)
+            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(H, D, d)
+            # Fold bGDN's per-channel output_norm [D] directly into OV writes.
+            o_rows = W(a.o_proj.weight).T.reshape(H, D, d) * W(a.output_norm)[None, :, None]
+            ov[:, :, 2] = rot(o_rows.reshape(H * D, d)).reshape(H, D, d)
+
+        mlp = np.zeros((M, 3, d))
         if blk.mlp is not None:
             gm = W(blk.pre_mlp_norm.weight)
-            mlp[l, :, 0] = rot(W(blk.mlp.gate_proj.weight) * gm)
-            mlp[l, :, 1] = rot(W(blk.mlp.up_proj.weight) * gm)
-            mlp[l, :, 2] = rot(W(blk.mlp.down_proj.weight).T)
+            mlp[:, 0] = rot(W(blk.mlp.gate_proj.weight) * gm)
+            mlp[:, 1] = rot(W(blk.mlp.up_proj.weight) * gm)
+            mlp[:, 2] = rot(W(blk.mlp.down_proj.weight).T)
+
+        if blk.mixer == "btga":
+            layers.append(
+                Layer(
+                    mixer="btga",
+                    q=f32(q_w),
+                    k=f32(k_w),
+                    B=f32(B_w),
+                    ov=f32(ov),
+                    mlp=f32(mlp),
+                    gamma=f32(W(a.q_norm)),
+                )
+            )
+        else:
+            layers.append(
+                Layer(
+                    mixer="bgdn",
+                    q=f32(q_w),
+                    k=f32(k_w),
+                    B=f32(B_w),
+                    ov=f32(ov),
+                    mlp=f32(mlp),
+                    q_conv=f32(W(a.q_conv.weight).reshape(H, D, K)),
+                    k_conv=f32(W(a.k_conv.weight).reshape(H, D, K)),
+                    v_conv=f32(W(a.v_conv.weight).reshape(H, D, K)),
+                    a_read=f32(rot(W(a.a_proj.weight) * g)),
+                    b_read=f32(rot(W(a.b_proj.weight) * g)),
+                    A_log=f32(W(a.A_log)),
+                    dt_bias=f32(W(a.dt_bias)),
+                )
+            )
+
     reads = rot(W(model.unembed.weight) * W(model.final_norm.weight))
-    f32 = lambda a: a.astype(np.float32)
-    return Listing(n=cfg.seq_len, readout=cfg.readout, causal=cfg.causal, heads=H, head_dim=D,
-                   d=d, vocab=cfg.input_range if model.embed is not None else None,
-                   out=cfg.output_size, embed=f32(rot(embed)), pos=f32(rot(pos)), qk=f32(qk),
-                   gamma=f32(gamma), ov=f32(ov), mlp=f32(mlp), reads=f32(reads))
+    return Listing(
+        arch=cfg.arch,
+        n=cfg.seq_len,
+        readout=cfg.readout,
+        causal=cfg.causal,
+        pos_embed=model.pos_embed is not None,
+        heads=H,
+        head_dim=D,
+        mlp_dim=M,
+        d=d,
+        vocab=cfg.input_range if model.embed is not None else None,
+        out=cfg.output_size,
+        embed=f32(rot(embed)),
+        pos=f32(rot(pos)),
+        layers=layers,
+        reads=f32(reads),
+        conv_size=K,
+        val_bias=val_bias,
+    )
 
 
 # --- interpreter ---------------------------------------------------------------------------------
 
 @cache
-def _layer_names(l: int, H: int, D: int, M: int) -> tuple[list[str], list[str], list[str]]:
-    return ([f"L{l} QK {h}.{c}" for h in range(H) for c in range(D)],
-            [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)],
-            [f"L{l} MLP {c}" for c in range(M)])
+def _layer_names(
+    l: int, mixer: MixerType, H: int, D: int, M: int
+) -> tuple[list[str], list[str], list[str], list[str], list[str], list[str]]:
+    """Unit names for layer l: (k_names, q_names, alpha_names, beta_names, ov_names, mlp_names)."""
+    k_names = [f"L{l} K {h}.{c}" for h in range(H) for c in range(D)]
+    q_names = [f"L{l} Q {h}.{c}" for h in range(H) for c in range(D)]
+    a_names = [f"L{l} ALPHA {h}" for h in range(H)] if mixer == "bgdn" else []
+    b_names = [f"L{l} BETA {h}" for h in range(H)] if mixer == "bgdn" else []
+    ov_names = [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)]
+    mlp_names = [f"L{l} MLP {c}" for c in range(M)]
+    return k_names, q_names, a_names, b_names, ov_names, mlp_names
 
 
 def unit_names(lst: Listing) -> list[str]:
-    """Every unit, named as in `unit_graph.py`: "L0 QK 0.3", "L0 OV 0.3", "L0 MLP 5"."""
-    return [u for l in range(lst.n_layers) for names in _layer_names(l, lst.heads, lst.head_dim, lst.mlp_dim)
-            for u in names]
+    """Every privileged unit in layer order: K, ALPHA/BETA (bGDN), Q, OV, MLP."""
+    out: list[str] = []
+    for l, ly in enumerate(lst.layers):
+        k_n, q_n, a_n, b_n, ov_n, m_n = _layer_names(l, ly.mixer, lst.heads, lst.head_dim, lst.mlp_dim)
+        out.extend(k_n)
+        out.extend(a_n)
+        out.extend(b_n)
+        out.extend(q_n)
+        out.extend(ov_n)
+        out.extend(m_n)
+    return out
 
 
 @cache
@@ -484,8 +868,7 @@ def _site(name: str) -> str:
 
 
 class Lazy(Mapping):
-    """A mapping whose values are made on first use: the interpreter names every unit's activation
-    and write, and computes one only when it is read."""
+    """A mapping whose values are made on first use."""
 
     def __init__(self) -> None:
         self._make: dict = {}
@@ -499,7 +882,6 @@ class Lazy(Mapping):
         self._make[key] = (make, args)
 
     def take(self, other: Lazy, keys) -> None:
-        """Share other's entries for keys, made or not."""
         for key in keys:
             self._make[key] = other._make[key]
             if key in other._made:
@@ -523,29 +905,38 @@ class Lazy(Mapping):
 
 @dataclass
 class Run:
-    """An interpreted run. With (readout last) the last layer runs at the last position only, as in
-    the model, so its units, writes and residuals have one position."""
+    """An interpreted run. With (readout last) the last layer's query/OV/MLP run at the last
+    position only, as in the model."""
 
-    logits: torch.Tensor | None = None                    # [B, T, out] (readout all) or [B, out]
+    logits: torch.Tensor | None = None
     units: Lazy = field(default_factory=Lazy)
     writes: Lazy = field(default_factory=Lazy)
-    layers: list[dict] = field(default_factory=list)      # per layer: attention A [B, H, Tq, T]; q [B, Tq, H, D]
-    #   and k [B, T, H, D] (a QK channel's term is q_c k_c); the OV and MLP units' activations "ov" [B, Tq, H·D]
-    #   and "mlp" [B, Tq, M]; and the attention's and MLP's total writes "attn write", "mlp write" [B, Tq, d]
-    resid: dict[str, torch.Tensor] = field(default_factory=dict)  # the residual each site reads [B, T, d]
-    setup: tuple = ()                                     # (listing, x, dtype, ablate, patch, block), for `base`
+    layers: list[dict] = field(default_factory=list)
+    resid: dict[str, torch.Tensor] = field(default_factory=dict)
+    setup: tuple = ()
 
 
 def _same(a, b) -> bool:
-    """The same ablation value, block or patch: the same objects."""
     if a is b:
         return True
-    return isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys() and all(a[k] is b[k] for k in a)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return a == b if isinstance(a, (int, float, str, bool)) and type(a) is type(b) else False
 
 
-def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, block: dict, base: Run) -> int:
-    """The first site whose ablations, patches or blocks differ from base's run."""
-    blst, bx, bdtype, bablate, bpatch, bblock = base.setup
+def _resume(
+    lst: Listing,
+    x: torch.Tensor,
+    dtype,
+    ablate: dict,
+    patch: dict,
+    block: dict,
+    patch_B: dict,
+    patch_route: dict,
+    base: Run,
+) -> int:
+    """The first site whose interventions differ from base's run."""
+    blst, bx, bdtype, bablate, bpatch, bblock, bpatch_B, bpatch_route = base.setup
     if blst is not lst or bx is not x or bdtype != dtype:
         raise ValueError("base must be a run of the same listing on the same inputs")
     order = _site_order(lst.n_layers, lst.mlp_dim)
@@ -557,11 +948,19 @@ def _resume(lst: Listing, x: torch.Tensor, dtype, ablate: dict, patch: dict, blo
     for l in block.keys() | bblock.keys():
         if not _same(block.get(l), bblock.get(l)):
             first = min(first, order[f"L{l} attn"])
+    for new, old in ((patch_B, bpatch_B), (patch_route, bpatch_route)):
+        for key in new.keys() | old.keys():
+            if not _same(new.get(key), old.get(key)):
+                first = min(first, order[f"L{key[0]} attn"])
     return first
 
 
-def _term(q: torch.Tensor, k: torch.Tensor, h: int, c: int) -> torch.Tensor:
-    return q[:, :, None, h, c] * k[:, None, :, h, c]
+def _head_ch(t: torch.Tensor, h: int, c: int) -> torch.Tensor:
+    return t[:, :, h, c]
+
+
+def _head_scalar(t: torch.Tensor, h: int) -> torch.Tensor:
+    return t[:, :, h]
 
 
 def _column(t: torch.Tensor, u: int) -> torch.Tensor:
@@ -572,49 +971,148 @@ def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
     return act[..., u, None] * W[u]
 
 
+def _causal_depthwise_conv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Exact causal depthwise conv1d on x [B, T, C] with weights w [C, K] (oldest tap to lag 0)."""
+    T = x.shape[1]
+    K = w.shape[1]
+    if K == 1:
+        return x * w[:, 0]
+    xp = F.pad(x, (0, 0, K - 1, 0))
+    out = xp[:, K - 1 :] * w[:, K - 1]
+    for lag in range(1, K):
+        out = out + xp[:, K - 1 - lag : T + K - 1 - lag] * w[:, K - 1 - lag]
+    return out
+
+
+def _gdn_recurrence_exact(
+    q_h: torch.Tensor,
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    alpha_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    last_only: bool = False,
+) -> torch.Tensor:
+    """Exact sequential delta-rule recurrence in the active dtype (float64 by default).
+
+    q_h:     [B, H, Tq, D] (already routed by B_h and scaled by 1/sqrt(D))
+    k_h:     [B, H, T, D]
+    v_h:     [B, H, T, D]
+    alpha_h: [B, H, T]
+    beta_h:  [B, H, T]
+    Returns: [B, Tq, H, D]
+    """
+    B, H, T, D = k_h.shape
+    BH = B * H
+    ks = k_h.reshape(BH, T, D).unbind(1)
+    bks = (beta_h.unsqueeze(-1) * k_h).reshape(BH, T, D).unbind(1)
+    vs = v_h.reshape(BH, T, D).unbind(1)
+    alphas = alpha_h.reshape(BH, T, 1, 1).unbind(1)
+
+    state = k_h.new_zeros(BH, D, D)
+    if last_only:
+        for t in range(T):
+            state = state * alphas[t]
+            res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+            state = state + torch.bmm(bks[t].unsqueeze(2), res)
+        q_last = q_h[:, :, -1:].reshape(BH, 1, D)
+        return torch.bmm(q_last, state).view(B, H, 1, D).transpose(1, 2)
+
+    qs = q_h.reshape(BH, T, D).unbind(1)
+    outputs = []
+    for t in range(T):
+        state = state * alphas[t]
+        res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
+        state = state + torch.bmm(bks[t].unsqueeze(2), res)
+        outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
+    return torch.stack(outputs, dim=1).view(B, H, T, D).transpose(1, 2)
+
+
 @torch.no_grad()
-def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patch: dict | None = None,
-              block: dict | None = None, base: Run | None = None, dtype: torch.dtype = torch.float64) -> Run:
+def interpret(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    ablate: dict | None = None,
+    patch: dict | None = None,
+    block: dict | None = None,
+    patch_B: dict | None = None,
+    patch_route: dict | None = None,
+    base: Run | None = None,
+    dtype: torch.dtype = torch.float64,
+) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
-    units: a QK channel's score term q_c k_c / √D [B, Tq, T] (query, key); an OV or MLP unit's
-    activation [B, Tq]. writes: the residual write of each source ("token" or "x", "pos") [B, T, d]
-    and of each OV and MLP unit [B, Tq, d]. Tq is T, or 1 in the last layer with (readout last).
-    Units and writes are computed when first read. resid: the residual each site reads ("L0 attn",
-    "L0 mlp", ..., "output"), before its norm.
-    ablate: {unit name: value}; the unit's activation is replaced by the value (broadcast over
-    the batch, e.g. its mean from `unit_means`).
-    patch: {(unit name, side): {writer name: write}}; that one read sees those writers' writes
-    replaced (a write broadcasts against [B, T, d]). Sides are q, k (QK), gate, v (OV), gate, up
-    (MLP), and ("output", "read").
-    block: {layer: bool [T, T]}; those (query, key) pairs get no attention (softmax over the rest).
-    base: a run of the same listing on the same x (the same objects). Every site before the first
-    whose ablations, patches or blocks differ from base's is taken from it, not recomputed; the run
-    is the same."""
-    ablate, patch, block = ablate or {}, patch or {}, block or {}
+    units:
+      - `L{l} K {h}.{c}`:     [B, T]  key activation (post-SiLU, post-RMSNorm/L2Norm)
+      - `L{l} Q {h}.{c}`:     [B, Tq] query activation (post-SiLU, post-norm, post-γ for bTGA; pre-B_h)
+      - `L{l} ALPHA {h}`:     [B, T]  bGDN decay α ∈ (0, 1)
+      - `L{l} BETA {h}`:      [B, T]  bGDN write rate β ∈ (0, 2)
+      - `L{l} OV {h}.{c}`:    [B, Tq] post-gate OV unit activation
+      - `L{l} MLP {c}`:       [B, Tq] SwiGLU MLP activation
+    writes:
+      - source writes: `"token"` (or `"x"`), optional `"bias"`, optional `"pos"` ([B, T, d])
+      - unit writes:   every OV and MLP unit ([B, Tq, d])
+    Interventions:
+      - `ablate={unit: value}`: replace that unit's activation (broadcast over batch).
+      - `patch={(unit, side): {writer: write}}`: patch residual writers seen by one read side
+        (`k`, `q`, `a`, `b`, `gate`, `v`, `up`, or `("output", "read")`).
+      - `block={layer: bool [T, T]}`: mask chosen (query, key) attention pairs on bTGA layers.
+      - `patch_B={(l, h, i, j): value}`: override entry `B_h[i, j]` of layer `l`, head `h`.
+      - `patch_route={(l, h, c): tensor [B, Tq]}`: override pre-gate routed value `o` for one OV unit.
+      - `base=prev_run`: reuse all sites before the first site whose interventions differ.
+    """
+    ablate = ablate or {}
+    patch = patch or {}
+    block = block or {}
+    patch_B = patch_B or {}
+    patch_route = patch_route or {}
+
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype)
     B, T = x.shape
     H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
     HD, last = H * D, lst.readout == "last"
     order = _site_order(L, M)
-    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, base)
-    run = Run(setup=(lst, x, dtype, ablate, patch, block))
+    start = 0 if base is None else _resume(lst, x, dtype, ablate, patch, block, patch_B, patch_route, base)
+    run = Run(setup=(lst, x, dtype, ablate, patch, block, patch_B, patch_route))
+
     inp = "token" if lst.vocab is not None else "x"
+    src_keys = [inp]
+    if lst.val_bias is not None:
+        src_keys.append("bias")
+    if lst.pos_embed:
+        src_keys.append("pos")
+
     if start:
-        run.writes.take(base.writes, [inp, "pos"])
+        run.writes.take(base.writes, src_keys)
         r = base.resid[list(order)[start]]
     else:
-        run.writes.put(inp, T_(lst.embed)[x] if lst.vocab is not None else x.to(dtype)[..., None] * T_(lst.embed[0]))
-        run.writes.put("pos", T_(lst.pos)[:T].expand(B, T, d))
-        r = run.writes[inp] + run.writes["pos"]
+        w_inp = T_(lst.embed)[x] if lst.vocab is not None else x.to(dtype)[..., None] * T_(lst.embed[0])
+        run.writes.put(inp, w_inp)
+        r = w_inp
+        if lst.val_bias is not None:
+            w_bias = T_(lst.val_bias).expand(B, T, d)
+            run.writes.put("bias", w_bias)
+            r = r + w_bias
+        if lst.pos_embed:
+            w_pos = T_(lst.pos)[:T].expand(B, T, d)
+            run.writes.put("pos", w_pos)
+            r = r + w_pos
 
     def norm(r_: torch.Tensor) -> torch.Tensor:
         return r_ / torch.sqrt(r_.pow(2).mean(-1, keepdim=True) + EPS)
 
-    def reads(r_: torch.Tensor, nr: torch.Tensor, W: torch.Tensor, sides: list[tuple[list[str], str]],
-              at: slice) -> torch.Tensor:
-        """The reads W [U, d] of norm(r_) = nr at positions `at`, W's rows the units of each
-        (names, side) in turn, with any patched read recomputed on its patched residual."""
+    def _at(w, at: slice) -> torch.Tensor:
+        w = torch.as_tensor(w, dtype=dtype)
+        return w[..., at, :] if w.dim() > 1 else w
+
+    def reads(
+        r_: torch.Tensor,
+        nr: torch.Tensor,
+        W: torch.Tensor,
+        sides: list[tuple[list[str], str]],
+        at: slice,
+    ) -> torch.Tensor:
         out = nr[:, at] @ W.T
         if patch:
             col = 0
@@ -627,61 +1125,192 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
                 col += len(names)
         return out
 
-    def _at(w, at: slice) -> torch.Tensor:
-        """A patched write at positions `at`: [.., T, d] is sliced, a [d] vector broadcasts."""
-        w = torch.as_tensor(w, dtype=dtype)
-        return w[..., at, :] if w.dim() > 1 else w
-
     def ablated(name: str, shape: tuple) -> torch.Tensor:
         return torch.as_tensor(ablate[name], dtype=dtype).expand(shape).clone()
 
-    causal = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+    causal_mask = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
     every = slice(None)
-    for l in range(L):
-        qk_names, ov_names, mlp_names = _layer_names(l, H, D, M)
-        at = slice(-1, None) if last and l == L - 1 else every   # the query positions this layer runs at
+
+    for l, ly in enumerate(lst.layers):
+        k_names, q_names, a_names, b_names, ov_names, mlp_names = _layer_names(l, ly.mixer, H, D, M)
+        at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
+        is_last_only = last and l == L - 1
+
         if order[f"L{l} attn"] < start:
             run.resid[f"L{l} attn"] = base.resid[f"L{l} attn"]
-            run.units.take(base.units, qk_names + ov_names)
+            run.units.take(base.units, k_names + a_names + b_names + q_names + ov_names)
             run.writes.take(base.writes, ov_names)
             run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
         else:
             run.resid[f"L{l} attn"] = r
             nr = norm(r)
-            stack = lambda *ws: T_(np.stack(ws).reshape(len(ws) * HD, d))
-            q_pre, g_pre = reads(r, nr, stack(lst.qk[l, :, :, 0], lst.ov[l, :, :, 0]),
-                                 [(qk_names, "q"), (ov_names, "gate")], at).split(HD, -1)
-            k_pre, v = reads(r, nr, stack(lst.qk[l, :, :, 1], lst.ov[l, :, :, 1]),
-                             [(qk_names, "k"), (ov_names, "v")], every).split(HD, -1)
-            q = F.rms_norm(F.silu(q_pre.reshape(B, Tq, H, D)), (D,), None, EPS) * (T_(lst.gamma[l]) / math.sqrt(D))
-            k = F.rms_norm(F.silu(k_pre.reshape(B, T, H, D)), (D,), None, EPS)
-            scores = torch.einsum("bihc,bjhc->bhij", q, k)    # the sum of every channel's term
-            for u, name in enumerate(qk_names):
-                h, c = divmod(u, D)
-                if name in ablate:
-                    a = ablated(name, (B, Tq, T))
-                    scores[:, h] += a - _term(q, k, h, c)
-                    run.units.put(name, a)
-                else:
-                    run.units.defer(name, _term, q, k, h, c)
-            if lst.causal:
-                scores = scores.masked_fill(causal[at], float("-inf"))
-            if l in block:
-                scores = scores.masked_fill(block[l][at], float("-inf"))
-            A = scores.softmax(-1)
-            o = torch.einsum("bhij,bjhc->bihc", A, v.reshape(B, T, H, D)).reshape(B, Tq, HD)
-            act = torch.sigmoid(g_pre) * o
-            for u, name in enumerate(ov_names):
-                if name in ablate:
-                    act[..., u] = ablated(name, (B, Tq))
-            Wo = T_(lst.ov[l, :, :, 2].reshape(HD, d))
-            for u, name in enumerate(ov_names):
-                run.units.defer(name, _column, act, u)
-                run.writes.defer(name, _write, act, Wo, u)
-            write = act @ Wo
-            run.layers.append({"A": A, "q": q, "k": k, "ov": act, "attn write": write})
-            r = r[:, at] + write
+            B_mat = T_(ly.B).clone()
+            if patch_B:
+                for (pl, ph, pi, pj), val in patch_B.items():
+                    if pl == l:
+                        B_mat[ph, pi, pj] = float(val)
+
+            if ly.mixer == "btga":
+                W_qg = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
+                W_kv = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
+                q_pre, g_pre = reads(r, nr, W_qg, [(q_names, "q"), (ov_names, "gate")], at).split(HD, -1)
+                k_pre, v = reads(r, nr, W_kv, [(k_names, "k"), (ov_names, "v")], every).split(HD, -1)
+
+                q_act = F.silu(q_pre.reshape(B, Tq, H, D))
+                q = (q_act / torch.sqrt(q_act.pow(2).mean(-1, keepdim=True) + EPS)) * T_(ly.gamma)
+                k_act = F.silu(k_pre.reshape(B, T, H, D))
+                k = k_act / torch.sqrt(k_act.pow(2).mean(-1, keepdim=True) + EPS)
+
+                for u, name in enumerate(k_names):
+                    h, c = divmod(u, D)
+                    if name in ablate:
+                        k[:, :, h, c] = ablated(name, (B, T))
+                for u, name in enumerate(q_names):
+                    h, c = divmod(u, D)
+                    if name in ablate:
+                        q[:, :, h, c] = ablated(name, (B, Tq))
+
+                q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
+                scores = torch.einsum("bihc,bjhc->bhij", q_routed, k) * (1.0 / math.sqrt(D))
+                if lst.causal:
+                    scores = scores.masked_fill(causal_mask[at], float("-inf"))
+                if l in block:
+                    scores = scores.masked_fill(block[l][at], float("-inf"))
+                A = scores.softmax(-1)
+                o = torch.einsum("bhij,bjhc->bihc", A, v.reshape(B, T, H, D))
+                if patch_route:
+                    o = o.clone()
+                    for (pl, ph, pc), val in patch_route.items():
+                        if pl == l:
+                            o[:, :, ph, pc] = torch.as_tensor(val, dtype=dtype)
+                act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HD)
+                for u, name in enumerate(ov_names):
+                    if name in ablate:
+                        act[..., u] = ablated(name, (B, Tq))
+
+                for u, name in enumerate(k_names):
+                    h, c = divmod(u, D)
+                    run.units.defer(name, _head_ch, k, h, c)
+                for u, name in enumerate(q_names):
+                    h, c = divmod(u, D)
+                    run.units.defer(name, _head_ch, q, h, c)
+                Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+                for u, name in enumerate(ov_names):
+                    run.units.defer(name, _column, act, u)
+                    run.writes.defer(name, _write, act, Wo, u)
+                write = act @ Wo
+                run.layers.append({
+                    "mixer": "btga",
+                    "A": A,
+                    "q": q,
+                    "q_routed": q_routed,
+                    "k": k,
+                    "o": o,
+                    "ov": act,
+                    "attn write": write,
+                })
+                r = r[:, at] + write
+            else:  # bgdn
+                W_all = T_(
+                    np.concatenate(
+                        [
+                            ly.q.reshape(HD, d),
+                            ly.k.reshape(HD, d),
+                            ly.ov[:, :, 1].reshape(HD, d),
+                            ly.a_read,
+                            ly.b_read,
+                        ],
+                        axis=0,
+                    )
+                )
+                q_lin, k_lin, v_lin, raw_a, raw_b = reads(
+                    r,
+                    nr,
+                    W_all,
+                    [(q_names, "q"), (k_names, "k"), (ov_names, "v"), (a_names, "a"), (b_names, "b")],
+                    every,
+                ).split((HD, HD, HD, H, H), dim=-1)
+                g_pre = reads(r, nr, T_(ly.ov[:, :, 0].reshape(HD, d)), [(ov_names, "gate")], at)
+
+                q_pre = _causal_depthwise_conv(q_lin, T_(ly.q_conv.reshape(HD, lst.conv_size)))
+                k_pre = _causal_depthwise_conv(k_lin, T_(ly.k_conv.reshape(HD, lst.conv_size)))
+                v_pre = _causal_depthwise_conv(v_lin, T_(ly.v_conv.reshape(HD, lst.conv_size)))
+
+                q_act = F.silu(q_pre).reshape(B, T, H, D)
+                k_act = F.silu(k_pre).reshape(B, T, H, D)
+                v_act = F.silu(v_pre).reshape(B, T, H, D)
+
+                q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)
+                k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)
+                q = q_full[:, at].clone()
+
+                decay = -torch.exp(T_(ly.A_log))[None, None, :] * F.softplus(raw_a + T_(ly.dt_bias)[None, None, :])
+                alpha = decay.exp()
+                beta = 2.0 * torch.sigmoid(raw_b)
+
+                for u, name in enumerate(k_names):
+                    h, c = divmod(u, D)
+                    if name in ablate:
+                        k[:, :, h, c] = ablated(name, (B, T))
+                for u, name in enumerate(q_names):
+                    h, c = divmod(u, D)
+                    if name in ablate:
+                        q[:, :, h, c] = ablated(name, (B, Tq))
+                for h, name in enumerate(a_names):
+                    if name in ablate:
+                        alpha[:, :, h] = ablated(name, (B, T))
+                for h, name in enumerate(b_names):
+                    if name in ablate:
+                        beta[:, :, h] = ablated(name, (B, T))
+
+                q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
+                q_h = q_routed.transpose(1, 2) * (D**-0.5)
+                k_h = k.transpose(1, 2)
+                v_h = v_act.transpose(1, 2)
+                out_raw = _gdn_recurrence_exact(
+                    q_h, k_h, v_h, alpha.transpose(1, 2), beta.transpose(1, 2), last_only=is_last_only
+                )
+                o = out_raw / torch.sqrt(out_raw.pow(2).mean(-1, keepdim=True) + EPS)
+                if patch_route:
+                    o = o.clone()
+                    for (pl, ph, pc), val in patch_route.items():
+                        if pl == l:
+                            o[:, :, ph, pc] = torch.as_tensor(val, dtype=dtype)
+                act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HD)
+                for u, name in enumerate(ov_names):
+                    if name in ablate:
+                        act[..., u] = ablated(name, (B, Tq))
+
+                for u, name in enumerate(k_names):
+                    h, c = divmod(u, D)
+                    run.units.defer(name, _head_ch, k, h, c)
+                for u, name in enumerate(q_names):
+                    h, c = divmod(u, D)
+                    run.units.defer(name, _head_ch, q, h, c)
+                for h, name in enumerate(a_names):
+                    run.units.defer(name, _head_scalar, alpha, h)
+                for h, name in enumerate(b_names):
+                    run.units.defer(name, _head_scalar, beta, h)
+                Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+                for u, name in enumerate(ov_names):
+                    run.units.defer(name, _column, act, u)
+                    run.writes.defer(name, _write, act, Wo, u)
+                write = act @ Wo
+                run.layers.append({
+                    "mixer": "bgdn",
+                    "A": None,
+                    "q": q,
+                    "q_routed": q_routed,
+                    "k": k,
+                    "alpha": alpha,
+                    "beta": beta,
+                    "o": o,
+                    "ov": act,
+                    "attn write": write,
+                })
+                r = r[:, at] + write
+
         if not M:
             continue
         if order[f"L{l} mlp"] < start:
@@ -691,19 +1320,20 @@ def interpret(lst: Listing, x: torch.Tensor, *, ablate: dict | None = None, patc
             run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
         else:
             run.resid[f"L{l} mlp"] = r
-            W = T_(lst.mlp[l, :, :2].transpose(1, 0, 2).reshape(2 * M, d))
+            W = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
             gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M, -1)
             act = F.silu(gate) * up
             for u, name in enumerate(mlp_names):
                 if name in ablate:
                     act[..., u] = ablated(name, (B, Tq))
-            Wd = T_(lst.mlp[l, :, 2])
+            Wd = T_(ly.mlp[:, 2])
             for u, name in enumerate(mlp_names):
                 run.units.defer(name, _column, act, u)
                 run.writes.defer(name, _write, act, Wd, u)
             write = act @ Wd
             run.layers[l].update({"mlp": act, "mlp write": write})
             r = r + write
+
     run.resid["output"] = r
     swap = patch.get(("output", "read"))
     if swap:
@@ -720,14 +1350,49 @@ def unit_means(run: Run) -> dict[str, torch.Tensor]:
 
 
 def reframe(lst: Listing, Q: np.ndarray) -> Listing:
-    """The same listing in another frame: Q's columns are the new slots, in lst's slots."""
+    """The same listing in another orthonormal frame: Q's columns are the new slots in lst's slots."""
     Q = np.asarray(Q, dtype=np.float64)
     if Q.shape != (lst.d, lst.d) or not np.allclose(Q.T @ Q, np.eye(lst.d), atol=1e-9):
         raise ValueError("the frame must be an orthonormal d × d matrix")
 
-    def rot(a: np.ndarray) -> np.ndarray:
-        return _rotate(a, Q).astype(np.float32)
+    def rot(a: np.ndarray | None) -> np.ndarray | None:
+        return None if a is None else _rotate(a, Q).astype(np.float32)
 
-    return Listing(n=lst.n, readout=lst.readout, causal=lst.causal, heads=lst.heads, head_dim=lst.head_dim,
-                   d=lst.d, vocab=lst.vocab, out=lst.out, embed=rot(lst.embed), pos=rot(lst.pos),
-                   qk=rot(lst.qk), gamma=lst.gamma.copy(), ov=rot(lst.ov), mlp=rot(lst.mlp), reads=rot(lst.reads))
+    new_layers = [
+        Layer(
+            mixer=ly.mixer,
+            q=rot(ly.q),
+            k=rot(ly.k),
+            B=ly.B.copy(),
+            ov=rot(ly.ov),
+            mlp=rot(ly.mlp),
+            gamma=None if ly.gamma is None else ly.gamma.copy(),
+            q_conv=None if ly.q_conv is None else ly.q_conv.copy(),
+            k_conv=None if ly.k_conv is None else ly.k_conv.copy(),
+            v_conv=None if ly.v_conv is None else ly.v_conv.copy(),
+            a_read=rot(ly.a_read),
+            b_read=rot(ly.b_read),
+            A_log=None if ly.A_log is None else ly.A_log.copy(),
+            dt_bias=None if ly.dt_bias is None else ly.dt_bias.copy(),
+        )
+        for ly in lst.layers
+    ]
+    return Listing(
+        arch=lst.arch,
+        n=lst.n,
+        readout=lst.readout,
+        causal=lst.causal,
+        pos_embed=lst.pos_embed,
+        heads=lst.heads,
+        head_dim=lst.head_dim,
+        mlp_dim=lst.mlp_dim,
+        d=lst.d,
+        vocab=lst.vocab,
+        out=lst.out,
+        embed=rot(lst.embed),
+        pos=rot(lst.pos),
+        layers=new_layers,
+        reads=rot(lst.reads),
+        conv_size=lst.conv_size,
+        val_bias=None if lst.val_bias is None else rot(lst.val_bias[None, :])[0],
+    )

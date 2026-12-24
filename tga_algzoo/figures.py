@@ -1,11 +1,10 @@
-"""Figures (needs matplotlib: `uv pip install -e .[figures]`): unit circuit diagrams and the AlgZoo
-twins beside ARC's models. Colors follow one fixed categorical order and a blue-gray-red diverging
-map for signed scores.
+"""Figures (needs matplotlib: `uv pip install -e .[figures]`): unit circuit diagrams in a
+`k -> q -> ov -> mlp` layout (for bTGA, Hybrid, and bGDN) and the AlgZoo twins beside ARC's models.
+Colors follow one fixed categorical order and a blue-gray-red diverging map for signed scores.
 """
 
 from __future__ import annotations
 
-import itertools
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +69,7 @@ def zoo_figures(rows: list[dict], out: Path) -> None:
     widths = [len(FAMILIES[t]["seq"]) + 1.2 for t in FAMILIES]
     div = LinearSegmentedColormap.from_list("div", ["#8f1d1e", "#ec4647", "#f9c4c4", "#efefef", "#cce3fd", "#338ced", "#0e3d7e"])
 
-    def gain(r):  # positive: the twin does better than ARC's model
+    def gain(r):
         if r["arc_metric"] is None:
             return 0.0
         if r["metric"] == "rmse":
@@ -96,121 +95,330 @@ def zoo_figures(rows: list[dict], out: Path) -> None:
 
 
 # ---------------------------------------------------------------- unit circuit diagrams
-TINT = {"qk": "#e8f1fc", "ov": "#fbeee6", "mlp": "#e3f6f1", "emb": "#f2f2f2", "out": "#e6e6e6"}
-SIDE_COLOR = {"k": CAT[0], "v": CAT[0], "q": CAT[1], "gate_attn": CAT[1], "mlp": "#8a8a8a", "output": "#8a8a8a"}
+TINT = {
+    "k": "#e8f1fc",
+    "alpha": "#efeafd",
+    "beta": "#efeafd",
+    "q": "#fdf0e2",
+    "ov": "#fbe7e5",
+    "mlp": "#e3f6f1",
+    "emb": "#f2f2f2",
+    "out": "#e6e6e6",
+}
+SIDE_COLOR = {
+    "kv": CAT[0],        # residual -> k, v, alpha, beta
+    "qg": CAT[1],        # residual -> q, OV gate
+    "B": "#7c4dff",      # intra-head bilinear K -> Q (B_h)
+    "route": CAT[2],     # intra-head routing Q/α/β -> OV
+    "mlp": "#8a8a8a",    # residual -> MLP or answer
+}
 
 
 def _side_class(edge: dict) -> str:
-    if edge["target"] == "output":
-        return "output"
-    if " MLP " in edge["target"]:
+    side = edge["side"]
+    if side == "B":
+        return "B"
+    if side == "route":
+        return "route"
+    if edge["target"] == "output" or " MLP " in edge["target"]:
         return "mlp"
-    return "gate_attn" if edge["side"] == "gate" else edge["side"]
+    if side in ("q", "gate"):
+        return "qg"
+    return "kv"
 
 
 EMB_LABEL = {"x": "x (value)", "pos": "pos", "token": "token"}
 
 
-def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, max_edges: int = 50) -> None:
-    """Draw a `circuit_report`: units in columns by layer and kind, heads boxed, causal edges."""
+def _node_head(nd: dict) -> int | None:
+    k = nd["key"][0]
+    if k in ("k", "q", "alpha", "beta"):
+        return int(nd["key"][2])
+    if k == "ov":
+        return int(nd["name"].split()[-1].split(".")[0])
+    return None
+
+
+def _node_channel(nd: dict) -> int:
+    k = nd["key"][0]
+    if k in ("k", "q"):
+        return int(nd["key"][3])
+    if k == "alpha":
+        return 10_000
+    if k == "beta":
+        return 10_001
+    if k == "ov":
+        return int(nd["name"].split()[-1].split(".")[1])
+    if k == "mlp":
+        return int(nd["key"][2])
+    return 0
+
+
+def _short_label(name: str, task: str) -> str:
+    if not name.startswith("L"):
+        if task == "longest_cycle":
+            return {"token": "token = f(i)", "pos": "pos = i"}.get(name, name)
+        return EMB_LABEL.get(name, name)
+    parts = name.split()
+    kind, idx = parts[1], parts[2]
+    if kind == "ALPHA":
+        return f"α {idx}"
+    if kind == "BETA":
+        return f"β {idx}"
+    return f"{kind} {idx}"
+
+
+def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, max_edges: int = 80) -> None:
+    """Draw a `circuit_report` in a left-to-right `k -> q -> ov -> mlp` layout per layer.
+
+    Inside each layer's mixer (`btga` or `bgdn`), active heads are horizontally aligned in dashed
+    swimlanes spanning the layer's `K`, `Q`, and `OV` columns so bilinear `K -> Q` (`B_h`) wires
+    and `Q -> OV` routing edges stay short and legible.
+    """
     plt = _plt()
-    prof, tok_label, ans_label = graph["profiles"], graph["tok_label"], graph["ans_label"]
+    from matplotlib.lines import Line2D
     from matplotlib.patches import FancyBboxPatch, PathPatch
     from matplotlib.path import Path as MPath
 
+    prof, tok_label, ans_label = graph["profiles"], graph["tok_label"], graph["ans_label"]
     nodes = {nd["name"]: nd for nd in graph["nodes"]}
     layers = sorted({nd["key"][1] for nd in graph["nodes"]})
     n_layers = max(layers) + 1 if layers else 0
-    W, Hn, gap = 1.9, 0.78, 0.22
-    cols: list[tuple[str, list]] = []  # (title, [(name, kind, group)])
+    mixers = graph.get("mixers") or ["btga"] * n_layers
+    show_mixer_tag = any(m == "bgdn" for m in mixers)
+
+    W, Hn, gap = 1.85, 0.76, 0.22
+    head_gap = 0.56
+    intra_gap = 0.95    # spacing between K -> Q -> OV inside one layer
+    inter_gap = 1.55    # spacing between embeddings, layers, MLP, answer
+
+    # Build ordered column specs: (col_id, header, layer_idx, role, items_by_head_or_list)
+    # role in ("emb", "k", "q", "ov", "mlp", "out")
+    cols: list[dict] = []
     emb = [s for s in ("x", "token", "pos") if any(e["source"] == s for e in graph["edges"])]
-    cols.append(("embeddings", [(s, "emb", None) for s in emb]))
+    cols.append({"title": "embeddings", "layer": -1, "role": "emb", "items": [(s, "emb", None) for s in emb]})
+
+    layer_heads: dict[int, list[int]] = {}
+    layer_head_rows: dict[tuple[int, int], int] = {}
+
     for li in range(n_layers):
-        att = []
-        heads = sorted({nd["key"][2] if nd["key"][0] == "qk" else None for nd in graph["nodes"] if nd["key"][1] == li and nd["key"][0] == "qk"} |
-                       {int(nd["name"].split()[-1].split(".")[0]) for nd in graph["nodes"] if nd["key"][1] == li and nd["key"][0] == "ov"})
-        for h in heads:
-            for kind in ("qk", "ov"):
-                for nd in sorted(graph["nodes"], key=lambda d: d["name"]):
-                    if nd["key"][1] == li and nd["key"][0] == kind and nd["name"].split()[-1].startswith(f"{h}."):
-                        att.append((nd["name"], kind, h))
-        cols.append((f"layer {li} attention", att))
-        mlp = [(nd["name"], "mlp", None) for nd in sorted(graph["nodes"], key=lambda d: int(d["name"].split()[-1]) if d["key"][0] == "mlp" else 0)
-               if nd["key"][1] == li and nd["key"][0] == "mlp"]
-        if mlp:
-            cols.append((f"layer {li} MLP", mlp))
-    cols.append(("answer", [("output", "out", None)]))
+        mx = mixers[li] if li < len(mixers) else "btga"
+        mx_lbl = "bGDN" if mx == "bgdn" else "bTGA"
+        prefix = f"L{li} {mx_lbl}" if show_mixer_tag else f"L{li}"
 
+        l_nodes = [nd for nd in graph["nodes"] if nd["key"][1] == li]
+        k_nodes = [nd for nd in l_nodes if nd["key"][0] in ("k", "alpha", "beta")]
+        q_nodes = [nd for nd in l_nodes if nd["key"][0] == "q"]
+        ov_nodes = [nd for nd in l_nodes if nd["key"][0] == "ov"]
+        mlp_nodes = sorted((nd for nd in l_nodes if nd["key"][0] == "mlp"), key=_node_channel)
+
+        active_heads = sorted({_node_head(nd) for nd in (k_nodes + q_nodes + ov_nodes) if _node_head(nd) is not None})
+        layer_heads[li] = active_heads
+
+        by_h_k = {h: sorted((nd for nd in k_nodes if _node_head(nd) == h), key=_node_channel) for h in active_heads}
+        by_h_q = {h: sorted((nd for nd in q_nodes if _node_head(nd) == h), key=_node_channel) for h in active_heads}
+        by_h_ov = {h: sorted((nd for nd in ov_nodes if _node_head(nd) == h), key=_node_channel) for h in active_heads}
+        for h in active_heads:
+            layer_head_rows[(li, h)] = max(len(by_h_k[h]), len(by_h_q[h]), len(by_h_ov[h]), 1)
+
+        if k_nodes:
+            has_ctrl = any(nd["key"][0] in ("alpha", "beta") for nd in k_nodes)
+            cols.append({
+                "title": f"{prefix} K / αβ" if has_ctrl else f"{prefix} K",
+                "layer": li,
+                "role": "k",
+                "by_head": {h: [(nd["name"], nd["key"][0], h) for nd in by_h_k[h]] for h in active_heads},
+            })
+        if q_nodes:
+            cols.append({
+                "title": f"{prefix} Q",
+                "layer": li,
+                "role": "q",
+                "by_head": {h: [(nd["name"], "q", h) for nd in by_h_q[h]] for h in active_heads},
+            })
+        if ov_nodes:
+            cols.append({
+                "title": f"{prefix} OV",
+                "layer": li,
+                "role": "ov",
+                "by_head": {h: [(nd["name"], "ov", h) for nd in by_h_ov[h]] for h in active_heads},
+            })
+        if mlp_nodes:
+            cols.append({
+                "title": f"L{li} MLP",
+                "layer": li,
+                "role": "mlp",
+                "items": [(nd["name"], "mlp", None) for nd in mlp_nodes],
+            })
+
+    cols.append({"title": "answer", "layer": n_layers, "role": "out", "items": [("output", "out", None)]})
+
+    # Compute x coordinate of each column (tight spacing inside a layer's K->Q->OV group).
+    col_x: list[float] = [0.0]
+    for ci in range(1, len(cols)):
+        prev, cur = cols[ci - 1], cols[ci]
+        same_mixer = prev["layer"] == cur["layer"] and prev["role"] in ("k", "q") and cur["role"] in ("q", "ov")
+        col_x.append(col_x[-1] + W + (intra_gap if same_mixer else inter_gap))
+
+    # Compute total canvas height from tallest layer swimlane stack or tallest standalone column.
+    def _col_height(col: dict) -> float:
+        if "by_head" in col:
+            hs = layer_heads[col["layer"]]
+            if not hs:
+                return Hn
+            return sum(layer_head_rows[(col["layer"], h)] * (Hn + gap) - gap for h in hs) + head_gap * max(0, len(hs) - 1)
+        items = col["items"]
+        return max(1, len(items)) * (Hn + gap) - gap
+
+    height = max((_col_height(c) for c in cols), default=Hn) + 0.55
+
+    # Position every node; track horizontal head swimlane boxes per (layer, head).
     pos: dict[str, tuple[float, float]] = {}
-    height = max(len(c[1]) for c in cols) * (Hn + gap) + 0.6 * max(1, n_layers)
-    for ci, (_, items) in enumerate(cols):
-        x0 = ci * (W + 1.5)
-        extra = sum(1 for a, b in itertools.pairwise(items) if a[2] != b[2] or a[1] != b[1]) * 0.25
-        total = len(items) * (Hn + gap) + extra
-        y = (height + total) / 2
-        prev = None
-        for name, kind, grp in items:
-            if prev is not None and (prev[2] != grp or prev[1] != kind):
-                y -= 0.25
-            y -= Hn + gap
-            pos[name] = (x0, y)
-            prev = (name, kind, grp)
+    node_col: dict[str, int] = {}
+    head_bands: dict[tuple[int, int], tuple[float, float]] = {}  # (li, h) -> (bot_y, top_y)
 
-    fig_w = len(cols) * 2.55 + 1.0
-    fig, ax = plt.subplots(figsize=(fig_w, max(4.5, height * 0.62 + 1.6)))
-    ax.set_xlim(-0.4, (len(cols) - 1) * (W + 1.5) + W + 0.4)
-    ax.set_ylim(-0.3, height + 0.9)
+    for li, hs in layer_heads.items():
+        if not hs:
+            continue
+        band_heights = [layer_head_rows[(li, h)] * (Hn + gap) - gap for h in hs]
+        total_h = sum(band_heights) + head_gap * max(0, len(hs) - 1)
+        y_top = (height + total_h) / 2
+        for h, bh in zip(hs, band_heights):
+            head_bands[(li, h)] = (y_top - bh, y_top)
+            y_top -= bh + head_gap
+
+    for ci, col in enumerate(cols):
+        x0 = col_x[ci]
+        if "by_head" in col:
+            li = col["layer"]
+            for h, items in col["by_head"].items():
+                if not items:
+                    continue
+                bot_y, top_y = head_bands[(li, h)]
+                sub_h = len(items) * (Hn + gap) - gap
+                y = (bot_y + top_y + sub_h) / 2
+                for name, _kind, _grp in items:
+                    y -= Hn
+                    pos[name] = (x0, y)
+                    node_col[name] = ci
+                    y -= gap
+        else:
+            items = col["items"]
+            total_h = len(items) * (Hn + gap) - gap if items else 0.0
+            y = (height + total_h) / 2
+            for name, _kind, _grp in items:
+                y -= Hn
+                pos[name] = (x0, y)
+                node_col[name] = ci
+                y -= gap
+
+    x_max = col_x[-1] + W
+    fig_w = max(7.0, x_max * 0.72 + 1.2)
+    fig_h = max(4.6, height * 0.64 + 1.8)
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h))
+    ax.set_xlim(-0.45, x_max + 0.45)
+    ax.set_ylim(-0.35, height + 0.95)
     ax.axis("off")
 
-    # head boxes and routing arrows
-    for ci, (ctitle, items) in enumerate(cols):
-        x0 = ci * (W + 1.5)
-        ax.text(x0 + W / 2, height + 0.55, ctitle, ha="center", va="bottom", fontsize=9.5, color=INK, weight="bold")
-        if "attention" not in ctitle:
-            continue
-        for h in sorted({g for _, _, g in items}):
-            names = [nm for nm, _, g in items if g == h]
-            ys = [pos[nm][1] for nm in names]
-            top, bot = max(ys) + Hn + 0.12, min(ys) - 0.12
-            ax.add_patch(FancyBboxPatch((x0 - 0.12, bot), W + 0.24, top - bot, boxstyle="round,pad=0,rounding_size=0.1",
-                                        fc="none", ec="#cfcfcf", lw=0.8, ls=(0, (3, 2)), zorder=0))
-            ax.text(x0 - 0.06, top + 0.02, f"head {h}", fontsize=7.5, color=INK2, va="bottom")
-            qk = [pos[nm][1] for nm, k, g in items if g == h and k == "qk"]
-            ov = [pos[nm][1] for nm, k, g in items if g == h and k == "ov"]
-            if qk and ov:
-                ax.annotate("", (x0 + W + 0.05, max(ov) + Hn * 0.5), (x0 + W + 0.05, min(qk) + Hn * 0.5),
-                            arrowprops={"arrowstyle": "-|>", "color": "#b0b0b0", "lw": 1.0, "connectionstyle": "arc3,rad=-0.4"})
-                ax.text(x0 + W + 0.28, (min(qk) + max(ov) + Hn) / 2, "routes", fontsize=6.5, color="#9a9a9a", rotation=90, va="center")
+    # Column headers
+    for ci, col in enumerate(cols):
+        ax.text(col_x[ci] + W / 2, height + 0.52, col["title"], ha="center", va="bottom",
+                fontsize=9.2, color=INK, weight="bold")
 
-    # edges, merged by (source, target, side class)
-    merged: dict = {}
+    # Horizontal dashed swimlane boxes grouping each head across the columns where that head has nodes
+    for li, hs in layer_heads.items():
+        if not hs:
+            continue
+        mx = mixers[li] if li < len(mixers) else "btga"
+        mx_tag = "bGDN " if mx == "bgdn" else "bTGA "
+        for h in hs:
+            h_cols = [
+                ci
+                for ci, c in enumerate(cols)
+                if c["layer"] == li and c["role"] in ("k", "q", "ov") and c["by_head"].get(h)
+            ]
+            if not h_cols:
+                continue
+            x_left = col_x[min(h_cols)] - 0.14
+            x_right = col_x[max(h_cols)] + W + 0.14
+            bot_y, top_y = head_bands[(li, h)]
+            pad_y = 0.12
+            ax.add_patch(
+                FancyBboxPatch(
+                    (x_left, bot_y - pad_y),
+                    x_right - x_left,
+                    (top_y - bot_y) + 2 * pad_y,
+                    boxstyle="round,pad=0,rounding_size=0.11",
+                    fc="#fafafa" if mx == "bgdn" else "none",
+                    ec="#cfcfcf",
+                    lw=0.85,
+                    ls=(0, (3, 2)),
+                    zorder=0,
+                )
+            )
+            hlbl = f"{mx_tag if show_mixer_tag else ''}head {h}"
+            ax.text(x_left + 0.08, top_y + pad_y + 0.03, hlbl, fontsize=7.3, color=INK2, va="bottom")
+
+    # Edges, merged by (source, target, side class)
+    merged: dict[tuple[str, str, str], float] = {}
     for e in graph["edges"]:
         if e["source"] not in pos or e["target"] not in pos:
             continue
         k = (e["source"], e["target"], _side_class(e))
         merged[k] = max(merged.get(k, 0.0), e["drop"])
     shown = sorted(merged.items(), key=lambda kv: -kv[1])[:max_edges]
+
     for (s, t, sc), dval in sorted(shown, key=lambda kv: kv[1]):
         if dval < min_edge:
             continue
         (xs, ys), (xt, yt) = pos[s], pos[t]
         p0, p3 = (xs + W, ys + Hn / 2), (xt, yt + Hn / 2)
-        dx = max(0.8, (p3[0] - p0[0]) * 0.45)
-        verts = [p0, (p0[0] + dx, p0[1]), (p3[0] - dx, p3[1]), p3]
-        ax.add_patch(PathPatch(MPath(verts, [MPath.MOVETO, MPath.CURVE4, MPath.CURVE4, MPath.CURVE4]), fc="none",
-                               ec=SIDE_COLOR[sc], lw=0.5 + 6.0 * dval, alpha=0.55, zorder=1, capstyle="round"))
+        span_cols = node_col[t] - node_col[s]
+        dx = max(0.45, (p3[0] - p0[0]) * (0.45 if span_cols == 1 else 0.38))
+        # Give long same-row skip edges a subtle arc so they remain visible around intervening nodes.
+        dy_arc = 0.0
+        if span_cols >= 2 and abs(p3[1] - p0[1]) < Hn * 0.45:
+            dy_arc = 0.42 if p0[1] >= height / 2 else -0.42
+        verts = [p0, (p0[0] + dx, p0[1] + dy_arc), (p3[0] - dx, p3[1] + dy_arc), p3]
+        ls = (0, (3, 1.5)) if sc == "route" else "-"
+        alpha = 0.72 if sc in ("B", "route") else (0.42 if span_cols >= 2 else 0.56)
+        ax.add_patch(
+            PathPatch(
+                MPath(verts, [MPath.MOVETO, MPath.CURVE4, MPath.CURVE4, MPath.CURVE4]),
+                fc="none",
+                ec=SIDE_COLOR[sc],
+                lw=0.6 + 5.5 * min(1.0, dval),
+                ls=ls,
+                alpha=alpha,
+                zorder=1.2 if sc in ("B", "route") else 1.0,
+                capstyle="round",
+            )
+        )
 
-    # nodes with their profiles
+    # Nodes with embedded activation profiles
     for name, (x0, y0) in pos.items():
-        kind = "emb" if name in ("x", "token", "pos") else "out" if name == "output" else name.split()[1].lower()
-        ax.add_patch(FancyBboxPatch((x0, y0), W, Hn, boxstyle="round,pad=0,rounding_size=0.08", fc=TINT[kind], ec="none", zorder=2))
-        lc = graph["task"] == "longest_cycle"
-        label = name.split(" ", 1)[-1] if name.startswith("L") else \
-            {"token": "token = f(i)", "pos": "pos = i"}.get(name, name) if lc else EMB_LABEL.get(name, name)
-        ax.text(x0 + 0.08, y0 + Hn - 0.1, label, fontsize=7.5, color=INK, va="top", zorder=4, weight="bold")
+        if name in ("x", "token", "pos"):
+            kind = "emb"
+        elif name == "output":
+            kind = "out"
+        else:
+            kind = name.split()[1].lower()
+        ax.add_patch(
+            FancyBboxPatch(
+                (x0, y0), W, Hn,
+                boxstyle="round,pad=0,rounding_size=0.08",
+                fc=TINT.get(kind, FILL),
+                ec="#d8d8d8" if kind in ("emb", "out") else "none",
+                lw=0.6,
+                zorder=2,
+            )
+        )
+        label = _short_label(name, graph["task"])
+        ax.text(x0 + 0.08, y0 + Hn - 0.09, label, fontsize=7.5, color=INK, va="top", zorder=4, weight="bold")
         nd = nodes.get(name)
         if nd is not None:
-            ax.text(x0 + W - 0.08, y0 + Hn - 0.1, f"{100 * nd['inside']:.0f}%", fontsize=6.5, color=INK2, va="top", ha="right", zorder=4)
+            ax.text(x0 + W - 0.08, y0 + Hn - 0.09, f"{100 * nd['inside']:.0f}%",
+                    fontsize=6.5, color=INK2, va="top", ha="right", zorder=4)
         pr = prof.get(name)
         if pr is not None and pr[1] is not None:
             vals = np.array(pr[1], dtype=float)
@@ -219,30 +427,34 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
                 lo, hi = np.nanmin(vals), np.nanmax(vals)
                 span = hi - lo if hi - lo > 1e-9 else 1.0
                 xs_ = x0 + 0.1 + (W - 0.2) * np.arange(len(vals)) / max(1, len(vals) - 1)
-                ys_ = y0 + 0.08 + (Hn * 0.5) * (vals - lo) / span
+                ys_ = y0 + 0.08 + (Hn * 0.48) * (vals - lo) / span
                 col = CAT[0] if pr[0] == "tok" else CAT[2]
                 ax.plot(xs_[ok], ys_[ok], color=col, lw=1.2, zorder=3)
                 ax.scatter(xs_[ok], ys_[ok], s=4, color=col, zorder=3, lw=0)
                 if lo < 0 < hi:
-                    yz = y0 + 0.08 + (Hn * 0.5) * (0 - lo) / span
+                    yz = y0 + 0.08 + (Hn * 0.48) * (0 - lo) / span
                     ax.plot([x0 + 0.1, x0 + W - 0.1], [yz, yz], color="#c8c8c8", lw=0.5, zorder=2.5)
 
-    from matplotlib.lines import Line2D
-
     what = "RMSE added, as a share of the output's sd," if graph["metric"] != "agreement" else "answers changed"
-    hand = [Line2D([], [], color=CAT[0], lw=3, alpha=0.6, label="read at the key / value side (k, v)"),
-            Line2D([], [], color=CAT[1], lw=3, alpha=0.6, label="read at the query side (q, OV gate)"),
-            Line2D([], [], color="#8a8a8a", lw=3, alpha=0.6, label="read by an MLP unit or the answer"),
-            Line2D([], [], color=CAT[0], lw=1.2, marker="o", ms=2, label=f"node plot: mean activation by {tok_label}"),
-            Line2D([], [], color=CAT[2], lw=1.2, marker="o", ms=2, label=f"node plot (readout units): by {ans_label}"),
-            Line2D([], [], color="none", label=f"edge width: {what} when that one read is patched"),
-            Line2D([], [], color="none", label=f"node %: {what} when the unit is ablated in the circuit")]
-    ax.legend(handles=hand, loc="upper center", bbox_to_anchor=(0.5, 0.0), ncol=3, fontsize=7.5, frameon=False)
+    hand = [
+        Line2D([], [], color=SIDE_COLOR["kv"], lw=2.8, alpha=0.65, label="residual → key / value / α / β"),
+        Line2D([], [], color=SIDE_COLOR["qg"], lw=2.8, alpha=0.65, label="residual → query / OV gate"),
+        Line2D([], [], color=SIDE_COLOR["B"], lw=2.8, alpha=0.75, label="bilinear B_h wire (K → Q)"),
+        Line2D([], [], color=SIDE_COLOR["route"], lw=2.8, ls=(0, (3, 1.5)), alpha=0.75, label="intra-head routing (Q / α / β → OV)"),
+        Line2D([], [], color=SIDE_COLOR["mlp"], lw=2.8, alpha=0.65, label="residual → MLP or answer"),
+        Line2D([], [], color=CAT[0], lw=1.2, marker="o", ms=2, label=f"node plot: mean by {tok_label}"),
+        Line2D([], [], color=CAT[2], lw=1.2, marker="o", ms=2, label=f"node plot (readout): mean by {ans_label}"),
+        Line2D([], [], color="none", label=f"edge width / node %: {what}"),
+    ]
+    ax.legend(handles=hand, loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=3, fontsize=7.4, frameon=False)
     ax.set_title(title, loc="left", fontsize=9.5, color=INK)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
 
 
 def circuit_title(name: str, g: dict) -> str:
     metric = "agreement" if g["metric"] == "agreement" else "1 − RMSE/sd"
-    return f"{name}: {len(g['nodes'])} of {g['n_units']} units, {metric} {g['circuit_agree']:.3f} with every other unit mean-ablated"
+    arch = g.get("arch", "")
+    tag = f" [{arch}]" if arch else ""
+    return f"{name}{tag}: {len(g['nodes'])} of {g['n_units']} units, {metric} {g['circuit_agree']:.3f} with every other unit mean-ablated"

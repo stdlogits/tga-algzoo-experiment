@@ -124,7 +124,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cen.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
     p_cen.add_argument("--runs-dir", type=str, default="runs")
 
-    p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
+    p_circ = sub.add_parser("circuit", help="Trace a unit circuit (K, Q, OV, MLP, and bGDN α/β units and causal edges) and draw it.")
     p_circ.add_argument("checkpoint", type=str, help="A checkpoint, or an etaoin listing (with --task).")
     p_circ.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
     p_circ.add_argument("--out", type=str, required=True, help="PNG path for the diagram.")
@@ -134,13 +134,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
 
-    p_dis = sub.add_parser("disasm", help="Disassemble a TGA checkpoint into an etaoin listing in the canonical "
+    p_dis = sub.add_parser("disasm", help="Disassemble a bTGA/Hybrid/bGDN checkpoint into an etaoin listing in the canonical "
                                           "frame, each slot commented with its writers and readers (docs/etaoin.md).")
     p_dis.add_argument("checkpoint", type=str)
     p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the frame and slot comments run on.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
-    p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a TGA checkpoint.")
+    p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a bTGA/Hybrid/bGDN checkpoint.")
     p_asm.add_argument("listing", type=str)
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")

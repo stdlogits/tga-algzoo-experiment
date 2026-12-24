@@ -1,3 +1,4 @@
+import copy
 import re
 from pathlib import Path
 
@@ -9,19 +10,56 @@ from tga_algzoo import asm
 from tga_algzoo.models import ModelConfig, build_model
 from tga_algzoo.tasks import sample_batch, step_generator
 
-ARRAYS = ("embed", "pos", "qk", "gamma", "ov", "mlp", "reads")
 CONFIGS = [
-    ModelConfig(task="hist", seq_len=6, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6),
-    ModelConfig(task="2nd_argmax", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=0),
-    ModelConfig(task="longest_cycle", seq_len=4, arch="tga", d_model=6, n_layers=3, n_heads=3, mlp_dim=4,
-                input_range=4),
-    ModelConfig(task="count_prev", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=2, mlp_dim=3, causal=True),
+    ModelConfig(task="hist", seq_len=6, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=0),
+    ModelConfig(task="longest_cycle", seq_len=4, arch="btga", d_model=6, n_layers=3, n_heads=3, mlp_dim=4, input_range=4),
+    ModelConfig(task="count_prev", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=2, mlp_dim=3, causal=True),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=1, mlp_dim=0),
+    ModelConfig(task="dyck", seq_len=6, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="count_prev", seq_len=5, arch="bgdn", d_model=6, n_layers=2, n_heads=2, mlp_dim=0),
 ]
 
 
 def _batch(cfg, n=128):
     x, _ = sample_batch(cfg.task, cfg.seq_len, n, generator=step_generator(0, 0), input_range=cfg.input_range)
     return x
+
+
+def _listings_equal(a: asm.Listing, b: asm.Listing) -> bool:
+    for attr in ("arch", "n", "readout", "causal", "pos_embed", "heads", "head_dim", "mlp_dim", "d", "vocab", "out", "conv_size"):
+        if getattr(a, attr) != getattr(b, attr):
+            return False
+    for arr in ("embed", "pos", "reads"):
+        if not np.array_equal(getattr(a, arr), getattr(b, arr)):
+            return False
+    if (a.val_bias is None) != (b.val_bias is None):
+        return False
+    if a.val_bias is not None and not np.array_equal(a.val_bias, b.val_bias):
+        return False
+    if len(a.layers) != len(b.layers):
+        return False
+    for la, lb in zip(a.layers, b.layers):
+        if la.mixer != lb.mixer:
+            return False
+        for arr in ("q", "k", "B", "ov", "mlp", "gamma", "q_conv", "k_conv", "v_conv", "a_read", "b_read", "A_log", "dt_bias"):
+            va, vb = getattr(la, arr), getattr(lb, arr)
+            if (va is None) != (vb is None):
+                return False
+            if va is not None and not np.array_equal(va, vb):
+                return False
+    return True
+
+
+def _perturb_B(model, seed: int = 7):
+    """Give qk_bilinear non-identity entries so routing formatting/parsing/interpretation are exercised."""
+    rng = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for blk in model.blocks:
+            for p in blk.attn.qk_bilinear:
+                p.add_(0.25 * torch.randn(p.shape, generator=rng))
+    return model
 
 
 def test_reader():
@@ -33,112 +71,158 @@ def test_reader():
     assert [asm.num(v) for v in (0.0, 30.0, 0.1, 1 / 3, 1e-8)] == ["0", "30", "0.1", "0.33333334", "1e-08"]
 
 
-@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: f"{c.arch}_{c.task}")
 def test_round_trips(cfg):
-    model = build_model(cfg, seed=0).eval()
+    model = _perturb_B(build_model(cfg, seed=0).eval())
     x = _batch(cfg)
-    lst = asm.disassemble(model)                               # the canonical frame
+    lst = asm.disassemble(model)
     text = asm.format_listing(lst)
     back = asm.parse(text)
     assert asm.format_listing(back) == text
-    assert all(np.array_equal(getattr(lst, k), getattr(back, k)) for k in ARRAYS)
+    assert _listings_equal(lst, back)
     again = asm.assemble(back, cfg.task)
     eye = np.eye(cfg.d_model)
-    assert asm.format_listing(asm.disassemble(again, eye)) == text   # disassemble(assemble(P)) is P
-    assert asm.format_listing(asm.disassemble(again)) == text        # and P is still canonical
+    assert asm.format_listing(asm.disassemble(again, eye)) == text
+    assert asm.format_listing(asm.disassemble(again)) == text
     with torch.no_grad():
         y = model(x)
         assert torch.allclose(again(x), y, atol=1e-4)
         assert torch.allclose(asm.interpret(back, x).logits.float(), y, atol=1e-4)
-        # any orthonormal frame, and the model's own coordinates, assemble to the same function
         Q, _ = np.linalg.qr(np.random.default_rng(1).normal(size=(cfg.d_model, cfg.d_model)))
         for R in (Q, eye):
             rot = asm.parse(asm.format_listing(asm.disassemble(model, R)))
             assert torch.allclose(asm.assemble(rot, cfg.task)(x), y, atol=1e-4)
-        assert np.allclose(asm.reframe(asm.disassemble(model, eye), Q).qk, asm.disassemble(model, Q).qk, atol=1e-6)
+        ref = asm.reframe(asm.disassemble(model, eye), Q)
+        dis = asm.disassemble(model, Q)
+        assert np.allclose(ref.layers[0].q, dis.layers[0].q, atol=1e-6)
+        assert np.allclose(ref.layers[0].B, dis.layers[0].B, atol=1e-6)
 
 
-@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: f"{c.arch}_{c.task}")
 def test_interpreter_ablation_and_patching(cfg):
-    """Each intervention against an edit of the listing that should do the same thing."""
-    import copy
-
-    model = build_model(cfg, seed=0).eval()
-    x = _batch(cfg, 256)
+    """Every intervention checked against an exact edit of the listing."""
+    model = _perturb_B(build_model(cfg, seed=0).eval())
+    x = _batch(cfg, 64)
     lst = asm.disassemble(model)
     run = asm.interpret(lst, x)
     close = lambda a, b: torch.allclose(a, b, atol=1e-9)
     D = cfg.head_dim
-    # zeroing an OV or MLP unit is zeroing its write
+
+    # Zeroing an OV or MLP unit matches zeroing its write.
     edited = copy.deepcopy(lst)
-    edited.ov[1, 0, 1, 2] = 0
+    edited.layers[1].ov[0, 1, 2] = 0
     if cfg.mlp_dim:
-        edited.mlp[0, 1, 2] = 0
+        edited.layers[0].mlp[1, 2] = 0
     zero = {"L1 OV 0.1": 0.0, **({"L0 MLP 1": 0.0} if cfg.mlp_dim else {})}
     assert close(asm.interpret(lst, x, ablate=zero).logits, asm.interpret(edited, x).logits)
-    # ablating a unit with its own activation changes nothing
-    own = {n: run.units[n] for n in ("L0 QK 0.1", "L1 OV 0.0")}
+
+    # Ablating any unit with its own activation is a no-op.
+    own_units = ["L0 K 0.1", "L0 Q 0.0", "L1 OV 0.0"]
+    if lst.layers[0].mixer == "bgdn":
+        own_units += ["L0 ALPHA 0", "L0 BETA 0"]
+    own = {n: run.units[n] for n in own_units}
     assert close(asm.interpret(lst, x, ablate=own).logits, run.logits)
-    # a read that sees every writer replaced by zero reads nothing: the same as zeroing that read
-    writers = [w for w in run.writes if not w.startswith(("L1", "L2"))]  # everything written before layer 1
+
+    # Patching every upstream writer to zero on a read side equals zeroing that read vector.
+    writers = [w for w in run.writes if not w.startswith(("L1", "L2"))]
     blank = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in writers}
     edited = copy.deepcopy(lst)
-    edited.ov[1, 0, 1, 0] = 0      # L1 OV 0.1's gate read
-    edited.qk[1, 0, 0, 0] = 0      # L1 QK 0.0's q read
-    patched = asm.interpret(lst, x, patch={("L1 OV 0.1", "gate"): blank, ("L1 QK 0.0", "q"): blank})
+    edited.layers[1].ov[0, 1, 0] = 0
+    edited.layers[1].q[0, 0] = 0
+    patched = asm.interpret(lst, x, patch={("L1 OV 0.1", "gate"): blank, ("L1 Q 0.0", "q"): blank})
     assert close(patched.logits, asm.interpret(edited, x).logits)
-    # patching a writer with its own write changes nothing
+
+    # Also test patching through bGDN causal conv on layer 0 k/v and a/b controls.
+    if lst.layers[0].mixer == "bgdn":
+        src_writers = [w for w in ("token", "x", "bias", "pos") if w in run.writes]
+        blank0 = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in src_writers}
+        ed0 = copy.deepcopy(lst)
+        ed0.layers[0].k[0, 0] = 0
+        ed0.layers[0].a_read[0] = 0
+        p0 = asm.interpret(lst, x, patch={("L0 K 0.0", "k"): blank0, ("L0 ALPHA 0", "a"): blank0})
+        assert close(p0.logits, asm.interpret(ed0, x).logits)
+
+    # Patching a writer with its own write is a no-op.
     target = f"L1 OV {1 // D}.{1 % D}"
-    same = asm.interpret(lst, x, patch={(target, "v"): {"L0 OV 0.0": run.writes["L0 OV 0.0"]},
-                                       ("output", "read"): {"pos": run.writes["pos"]}})
+    src0 = "pos" if "pos" in run.writes else ("token" if "token" in run.writes else "x")
+    same = asm.interpret(
+        lst,
+        x,
+        patch={(target, "v"): {"L0 OV 0.0": run.writes["L0 OV 0.0"]}, ("output", "read"): {src0: run.writes[src0]}},
+    )
     assert close(same.logits, run.logits)
+
+    # patch_B matches editing B_h[i, j] directly.
+    ed_b = copy.deepcopy(lst)
+    ed_b.layers[0].B[0, 0, 1] = 0.0
+    pb = asm.interpret(lst, x, patch_B={(0, 0, 0, 1): 0.0})
+    assert close(pb.logits, asm.interpret(ed_b, x).logits)
+
+    # patch_route with base's own o is a no-op; with zeros matches zeroing that OV unit.
+    o_own = run.layers[1]["o"][:, :, 0, 1]
+    assert close(asm.interpret(lst, x, patch_route={(1, 0, 1): o_own}).logits, run.logits)
+    assert close(
+        asm.interpret(lst, x, patch_route={(1, 0, 1): torch.zeros_like(o_own)}).logits,
+        asm.interpret(lst, x, ablate={"L1 OV 0.1": 0.0}).logits,
+    )
 
 
 def test_the_doc_listing_counts():
-    """docs/etaoin.md's hist listing, with its MLP letters filled in: layer 0's attention counts each value."""
+    """docs/etaoin.md's hist listing, with its MLP letters filled in: layer 0 counts each value."""
     doc = (Path(__file__).parent.parent / "docs" / "etaoin.md").read_text()
     src = re.search(r"```scheme\n(.*?)```", doc, re.DOTALL).group(1)
     src = re.sub(r"\b[abc]\b", "1", src).replace("...", "")
     lst = asm.parse(src)
-    assert lst.d == 10 and lst.vocab == 4 and lst.n_layers == 1
-    cfg = ModelConfig(task="hist", seq_len=6)
+    assert lst.arch == "btga" and lst.d == 10 and lst.vocab == 4 and lst.n_layers == 1
+    cfg = ModelConfig(task="hist", seq_len=6, arch="btga")
     x = _batch(cfg, 512)
     run = asm.interpret(lst, x)
     r = run.writes["token"] + run.writes["pos"] + sum(run.writes[f"L0 OV 0.{c}"] for c in range(10))
     counts = torch.stack([(x == c).sum(-1) for c in range(4)], -1)[:, None, :].double()
-    assert (r[..., 5:9] - counts).abs().max() < 0.01           # (d 5 + c) is the count of c
+    assert (r[..., 5:9] - counts).abs().max() < 0.01
     with torch.no_grad():
         assert torch.allclose(asm.assemble(lst, "hist")(x), run.logits.float(), atol=1e-4)
 
 
 @pytest.mark.parametrize("bad", [
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 2)))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 0 1)))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 1 1))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (+ 1 (d 0))))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (* a (d 0))))",
-    "(tga (n 2) (readout all) (h 1 3) (mlp 0) (tok 2) (out 3) (d 2))",
-    "(tga (n 2) (readout all) (h 1 2) (mlp 0) (out 3) (d 2))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 2)))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (d 0 1)))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 1 1))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (+ 1 (d 0))))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(embed (tok 0 (* a (d 0))))",
+    "(btga (n 2) (readout all) (h 1 3) (mlp 0) (tok 2) (out 3) (d 2))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))",
+    "(hybrid (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))",  # missing (conv K)
+    "(bgdn (n 2) (readout all) (h 1 2) (mlp 0) (conv 4) (tok 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # wrong mixer
 ])
 def test_bad_listings(bad):
     with pytest.raises(SyntaxError):
         asm.parse(bad)
 
 
-@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: c.task)
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: f"{c.arch}_{c.task}")
 def test_a_run_from_a_base_is_the_same_run(cfg):
-    lst = asm.disassemble(build_model(cfg, seed=0).eval(), np.eye(cfg.d_model))
-    x = _batch(cfg)
+    lst = asm.disassemble(_perturb_B(build_model(cfg, seed=0).eval()), np.eye(cfg.d_model))
+    x = _batch(cfg, 64)
     base = asm.interpret(lst, x)
     means = asm.unit_means(base)
     last = lst.n_layers - 1
     last_ov = f"L{last} OV 0.0"
     writer = next(u for u in means if "OV" in u)
-    cases = [{"ablate": {f"L{last} QK 0.0": means[f"L{last} QK 0.0"]}},
-             {"ablate": {last_ov: means[last_ov]}},
-             {"ablate": {"L0 OV 0.0": means["L0 OV 0.0"]}},
-             {"patch": {("output", "read"): {writer: base.writes[writer].mean(0)}}},
-             {"patch": {(f"L{last} QK 0.0", "q"): {"pos": base.writes["pos"].mean(0)}}}]
+    src0 = "pos" if "pos" in base.writes else ("token" if "token" in base.writes else "x")
+    cases = [
+        {"ablate": {f"L{last} K 0.0": means[f"L{last} K 0.0"]}},
+        {"ablate": {f"L{last} Q 0.0": means[f"L{last} Q 0.0"]}},
+        {"ablate": {last_ov: means[last_ov]}},
+        {"ablate": {"L0 OV 0.0": means["L0 OV 0.0"]}},
+        {"patch": {("output", "read"): {writer: base.writes[writer].mean(0)}}},
+        {"patch": {(f"L{last} Q 0.0", "q"): {src0: base.writes[src0].mean(0)}}},
+        {"patch_B": {(last, 0, 0, 1): 0.0}},
+        {"patch_route": {(last, 0, 0): torch.zeros_like(base.layers[last]["o"][:, :, 0, 0])}},
+    ]
+    if lst.layers[0].mixer == "bgdn":
+        cases.append({"ablate": {"L0 ALPHA 0": means["L0 ALPHA 0"]}})
+        cases.append({"ablate": {"L0 BETA 0": means["L0 BETA 0"]}})
     if lst.mlp_dim:
         mlp = f"L{last} MLP 0"
         cases.append({"ablate": {mlp: means[mlp]}})
@@ -148,7 +232,7 @@ def test_a_run_from_a_base_is_the_same_run(cfg):
         assert torch.equal(fresh.logits, again.logits)
         assert all(torch.equal(fresh.resid[s], again.resid[s]) for s in fresh.resid)
         assert all(torch.equal(fresh.units[u], again.units[u]) for u in fresh.units)
-        chained = asm.interpret(lst, x, base=again, **kw)   # nothing differs: only the readout reruns
+        chained = asm.interpret(lst, x, base=again, **kw)
         assert torch.equal(chained.logits, fresh.logits)
     with pytest.raises(ValueError):
         asm.interpret(lst, x.clone(), base=base)
