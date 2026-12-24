@@ -104,12 +104,21 @@ def test_cycle_reached():
     [
         ModelConfig(task="hist", seq_len=4, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
         ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+        ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+        ModelConfig(task="count_prev", seq_len=5, arch="bgdn", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
     ],
-    ids=lambda c: c.arch,
+    ids=lambda c: f"{c.arch}_{c.task}",
 )
 def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
     """Rank-1 and single-head delta patching in unit_graph matches exact interpret patch/ablate."""
-    lst = disassemble(build_model(cfg, seed=2).eval())
+    model = build_model(cfg, seed=2).eval()
+    # Perturb B_h off-identity so off-diagonal patch_B edges are active too.
+    rng = torch.Generator().manual_seed(11)
+    with torch.no_grad():
+        for blk in model.blocks:
+            for p in blk.attn.qk_bilinear:
+                p.add_(0.25 * torch.randn(p.shape, generator=rng))
+    lst = disassemble(model)
     x, _ = sample_batch(cfg.task, cfg.seq_len, 128, generator=step_generator(7, 0), input_range=cfg.input_range)
     g = unit_graph(lst, cfg, x=x, min_edge=0.0, dtype=torch.float64)
     run = interpret(lst, x, dtype=torch.float64)
@@ -123,12 +132,18 @@ def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
     def judge(lg):
         return (lg.argmax(-1) == ref).float().mean().item()
 
-    for node in g["nodes"][:8]:
+    # Check every node kind (K, Q, OV, MLP, ALPHA, BETA) across layers
+    for node in g["nodes"]:
         u = node["name"]
         exp = 1.0 - judge(interpret(lst, x, ablate={u: means[u]}, base=run).logits)
-        assert node["inside"] == pytest.approx(exp, abs=1e-6)
+        assert node["inside"] == pytest.approx(exp, abs=1e-6), f"node mismatch: {u}"
 
-    for e in g["edges"][:20]:
+    # Sample up to 6 edges per edge side so B, route, k, q, v, gate, a, b, up, read are all verified
+    by_side: dict[str, list[dict]] = {}
+    for e in g["edges"]:
+        by_side.setdefault(e["side"], []).append(e)
+    checked = [e for es in by_side.values() for e in es[:6]]
+    for e in checked:
         src, tgt, side = e["source"], e["target"], e["side"]
         if side == "B":
             l = int(src.split()[0][1:])
@@ -143,7 +158,7 @@ def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
         else:
             read = ("output", "read") if tgt == "output" else (tgt, side)
             lg = interpret(lst, x, base=run, patch={read: {src: wmeans[src]}}).logits
-        assert e["drop"] == pytest.approx(1.0 - judge(lg), abs=1e-6)
+        assert e["drop"] == pytest.approx(1.0 - judge(lg), abs=1e-6), f"edge mismatch: {src} -> {tgt} ({side})"
 
 
 def test_unit_graph_attributes_constant_query_key_only_head():

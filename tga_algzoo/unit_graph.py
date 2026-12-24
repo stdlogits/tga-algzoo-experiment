@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from . import frame
 from .asm import EPS, Listing, PreparedListing, Run, interpret, prepare_listing, unit_means, write_means
+from .gdn_ops import GDN_WY_CHUNK_SIZE, causal_depthwise_conv, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence, gdn_tril_mask
 from .models import ModelConfig
 from .runtime import resolve_eval_device_dtype
 from .simplify import Simplified, default_cal_samples, listing_stats, simplify
@@ -217,11 +218,134 @@ def unit_graph(
     def _next_site_mlp(l: int) -> str:
         return f"L{l + 1} attn" if l + 1 < L else "output"
 
+    causal_mask = torch.triu(torch.ones(T, T, device=dev, dtype=torch.bool), 1) if lst.causal else None
+    inv_sqrt_d = 1.0 / math.sqrt(dh)
+    reads_T = prep.reads.T
+    last_mlp_site = f"L{L - 1} mlp" if M > 0 else None
+    last_pl = prep.layers[L - 1]
+    last_mlp_alive = M > 0 and last_pl.mlp_alive
+    last_W_gu_T = last_pl.W_mlp_gu_sub.T.contiguous() if last_mlp_alive else None
+    last_W_d = last_pl.W_mlp_d_sub if last_mlp_alive else None
+    last_Ml = len(last_pl.live_mlp) if last_mlp_alive else 0
+    causal_denom = torch.arange(1, T + 1, device=dev, dtype=dt).view(1, T, 1, 1) if lst.causal else None
+
+    # Pre-fuse and pre-transpose live sublayer weight matrices for zero-overhead suffix evaluation
+    fast_layers: list[dict] = []
+    for pl in prep.layers:
+        fl: dict = {
+            "mlp_gu_T": pl.W_mlp_gu_sub.T.contiguous() if pl.mlp_alive else None,
+            "Ml": len(pl.live_mlp) if pl.mlp_alive else 0,
+        }
+        if pl.mixer_alive and pl.mixer == "btga":
+            if pl.all_uniform:
+                fl["W_g_T"] = pl.W_g_sub.T.contiguous()
+                fl["W_v_T"] = pl.W_v_sub.T.contiguous()
+            else:
+                fl["W_qg_T"] = torch.cat((pl.W_q_sub, pl.W_g_sub), dim=0).T.contiguous()
+                fl["W_kv_T"] = torch.cat((pl.W_k_sub, pl.W_v_sub), dim=0).T.contiguous()
+        elif pl.mixer_alive:
+            fl["W_all_T"] = pl.W_all_sub.T.contiguous()
+            fl["W_g_T"] = pl.W_g_sub.T.contiguous()
+        fast_layers.append(fl)
+
+    def _run_layer_mixer_fast(l: int, r: torch.Tensor) -> torch.Tensor:
+        pl = prep.layers[l]
+        fl = fast_layers[l]
+        at_l = slice(-1, None) if (last and l == L - 1) else every
+        if not pl.mixer_alive:
+            return r[:, at_l]
+        nr = F.rms_norm(r, (d,), None, EPS)
+        Hl = len(pl.live_heads)
+        Tq_l = 1 if at_l != every else T
+        if pl.mixer == "btga":
+            Ol = len(pl.live_ov_cols)
+            if pl.all_uniform:
+                g_pre = nr[:, at_l] @ fl["W_g_T"]
+                v = (nr @ fl["W_v_T"]).reshape(B, T, Hl, Ol)
+                if not lst.causal or (last and l == L - 1):
+                    o = v.mean(dim=1, keepdim=True).expand(B, Tq_l, Hl, Ol)
+                else:
+                    o = v.cumsum(dim=1) / causal_denom
+            else:
+                Ql, Kl = len(pl.live_q_cols), len(pl.live_k_cols)
+                q_pre_f, g_pre = (nr[:, at_l] @ fl["W_qg_T"]).split((Hl * Ql, Hl * Ol), dim=-1)
+                k_pre_f, v_f = (nr @ fl["W_kv_T"]).split((Hl * Kl, Hl * Ol), dim=-1)
+                q_act = F.silu(q_pre_f.reshape(B, Tq_l, Hl, Ql))
+                if Ql == dh:
+                    q = F.rms_norm(q_act, (dh,), None, EPS) * pl.gamma_sub
+                else:
+                    q = q_act * torch.rsqrt(q_act.pow(2).sum(-1, keepdim=True) * (1.0 / dh) + EPS) * pl.gamma_sub
+                k_act = F.silu(k_pre_f.reshape(B, T, Hl, Kl))
+                if Kl == dh:
+                    k = F.rms_norm(k_act, (dh,), None, EPS)
+                else:
+                    k = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / dh) + EPS)
+                q_h = torch.matmul(q.transpose(1, 2), pl.B_sub)
+                scores = torch.matmul(q_h, k.permute(0, 2, 3, 1)) * inv_sqrt_d
+                if lst.causal:
+                    scores = scores.masked_fill(causal_mask[at_l], float("-inf"))
+                A = scores.softmax(-1)
+                o = torch.matmul(A, v_f.reshape(B, T, Hl, Ol).transpose(1, 2)).transpose(1, 2)
+            act = torch.sigmoid(g_pre) * o.reshape(B, Tq_l, Hl * Ol)
+            return r[:, at_l] + act @ pl.Wo_sub
+
+        HlD = Hl * dh
+        qkv_lin, raw_a, raw_b = (nr @ fl["W_all_T"]).split((3 * HlD, Hl, Hl), dim=-1)
+        g_pre = nr[:, at_l] @ fl["W_g_T"]
+        q_full, k, v_act = fused_qkv_conv_silu_l2norm(
+            qkv_lin, pl.qkv_conv_sub, n_heads=Hl, head_dim=dh, eps=EPS
+        )
+        q = q_full[:, at_l]
+        decay = gdn_decay(raw_a, pl.A_log_sub, pl.dt_bias_sub)
+        beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
+        q_h = torch.matmul(q.transpose(1, 2), pl.B_sub.to(q.dtype)) * inv_sqrt_d
+        out_raw, _ = gdn_recurrence(
+            q_h,
+            k.transpose(1, 2),
+            v_act.transpose(1, 2),
+            None,
+            beta.transpose(1, 2),
+            decay_h=decay.transpose(1, 2),
+            b_logits=raw_b,
+            raw_decay=raw_a,
+            A_log=pl.A_log_sub,
+            dt_bias=pl.dt_bias_sub,
+            last_only=(last and l == L - 1),
+        )
+        o = F.rms_norm(out_raw, (dh,), None, EPS).to(dt)
+        act = torch.sigmoid(g_pre) * o.reshape(B, Tq_l, HlD)
+        return r[:, at_l] + act @ pl.Wo_sub
+
     def _suffix_logits(r_next: torch.Tensor, site: str) -> torch.Tensor:
         if site == "output":
-            lg = F.rms_norm(r_next, (d,), None, EPS) @ prep.reads.T
+            lg = F.rms_norm(r_next, (d,), None, EPS) @ reads_T
             return lg if lst.readout == "all" else lg[:, -1]
-        return interpret(lst, x_dev, r_init=r_next, start_site=site, logits_only=True, prepared=prep).logits
+        if site == last_mlp_site:
+            r = r_next
+            if last_mlp_alive:
+                g_m, u_m = (F.rms_norm(r, (d,), None, EPS) @ last_W_gu_T).split(last_Ml, -1)
+                r = r + (F.silu(g_m) * u_m) @ last_W_d
+            lg = F.rms_norm(r, (d,), None, EPS) @ reads_T
+            return lg if lst.readout == "all" else lg[:, -1]
+        parts = site.split()
+        l0 = int(parts[0][1:])
+        r = r_next
+        if parts[1] == "mlp":
+            pl = prep.layers[l0]
+            if pl.mlp_alive:
+                fl = fast_layers[l0]
+                g_m, u_m = (F.rms_norm(r, (d,), None, EPS) @ fl["mlp_gu_T"]).split(fl["Ml"], -1)
+                r = r + (F.silu(g_m) * u_m) @ pl.W_mlp_d_sub
+            l0 += 1
+        for l_i in range(l0, L):
+            r = _run_layer_mixer_fast(l_i, r)
+            pl = prep.layers[l_i]
+            if M > 0 and pl.mlp_alive:
+                fl = fast_layers[l_i]
+                g_m, u_m = (F.rms_norm(r, (d,), None, EPS) @ fl["mlp_gu_T"]).split(fl["Ml"], -1)
+                r = r + (F.silu(g_m) * u_m) @ pl.W_mlp_d_sub
+        lg = F.rms_norm(r, (d,), None, EPS) @ reads_T
+        return lg if lst.readout == "all" else lg[:, -1]
 
     # Precompute rank-1 unit writer info (da, W_write, ||W_write||^2) and source write deltas
     unit_writer_info: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -249,9 +373,6 @@ def unit_graph(
             src_deltas[s] = run.writes[s] - wmeans[s]
 
     # Per-layer cached base tensors for fast exact single-unit / single-head delta patching
-    causal_mask = torch.triu(torch.ones(T, T, device=dev, dtype=torch.bool), 1) if lst.causal else None
-    inv_sqrt_d = 1.0 / math.sqrt(dh)
-
     layer_cache: list[dict] = []
     for l, ly in enumerate(lst.layers):
         pl = prep.layers[l]
@@ -296,6 +417,49 @@ def unit_graph(
                     for h in range(H)
                 ],
             })
+        elif pl.mixer_alive:  # bgdn: cache per-head pre/post-conv tensors for exact 1-head recurrence
+            HD = H * dh
+            all_lin = nr_a @ pl.W_all.T
+            q_lin, k_lin, v_lin, raw_a, raw_b = all_lin.split((HD, HD, HD, H, H), dim=-1)
+            q_pre = causal_depthwise_conv(q_lin, pl.q_conv)
+            k_pre = causal_depthwise_conv(k_lin, pl.k_conv)
+            v_pre = causal_depthwise_conv(v_lin, pl.v_conv)
+            q_act_f = (F.silu(q_pre.float()) if q_pre.dtype in (torch.float16, torch.bfloat16) else F.silu(q_pre)).reshape(B, T, H, dh)
+            k_act_f = (F.silu(k_pre.float()) if k_pre.dtype in (torch.float16, torch.bfloat16) else F.silu(k_pre)).reshape(B, T, H, dh)
+            v_act = (F.silu(v_pre.float()) if v_pre.dtype in (torch.float16, torch.bfloat16) else F.silu(v_pre)).to(dt).reshape(B, T, H, dh)
+            decay = gdn_decay(raw_a, pl.A_log, pl.dt_bias_1d)
+            wy_cache = None
+            if T <= GDN_WY_CHUNK_SIZE:
+                # Precompute WY factor (U, decay_causal, k_T) once so q-only edits (patch_B,
+                # ablate Q, patch Q) skip solve_triangular completely.
+                w_dt = torch.float32 if dt in (torch.float16, torch.bfloat16) else dt
+                tril = gdn_tril_mask(T, dev, w_dt)
+                kc = run.layers[l]["k"].transpose(1, 2).to(w_dt)
+                vc = v_act.transpose(1, 2).to(w_dt)
+                gc = decay.transpose(1, 2).to(w_dt)
+                bc = run.layers[l]["beta"].transpose(1, 2).to(w_dt)
+                G_cs = gc.cumsum(dim=-1)
+                dc_mat = ((G_cs.unsqueeze(-1) - G_cs.unsqueeze(-2)) * tril).exp() * tril
+                M_wy = (bc.unsqueeze(-1) * dc_mat) * torch.matmul(kc, kc.transpose(-2, -1))
+                U_wy = torch.linalg.solve_triangular(M_wy, bc.unsqueeze(-1) * vc, upper=False, unitriangular=True)
+                wy_cache = (dc_mat, kc.transpose(-2, -1).contiguous(), U_wy, w_dt)
+            d_l.update({
+                "q_act_f": q_act_f,
+                "q_sq_sum": q_act_f.square().sum(-1),
+                "k_act_f": k_act_f,
+                "k_sq_sum": k_act_f.square().sum(-1),
+                "v_act": v_act,
+                "raw_a": raw_a,
+                "raw_b": raw_b,
+                "decay": decay,
+                "alpha": run.layers[l]["alpha"],
+                "beta": run.layers[l]["beta"],
+                "wy_cache": wy_cache,
+                "live_ov_h": [
+                    [c for c in range(dh) if ly.ov[h, c, 2].any()]
+                    for h in range(H)
+                ],
+            })
         if M > 0 and pl.mlp_alive:
             r_m = run.resid[f"L{l} mlp"]
             nr_m = F.rms_norm(r_m, (d,), None, EPS)
@@ -306,6 +470,97 @@ def unit_graph(
                 "mlp_u": u_m,
             })
         layer_cache.append(d_l)
+
+    def _bgdn_head_o(
+        l: int,
+        h: int,
+        *,
+        q_routed_h: torch.Tensor | None = None,
+        k_h: torch.Tensor | None = None,
+        v_h: torch.Tensor | None = None,
+        alpha_h: torch.Tensor | None = None,
+        beta_h: torch.Tensor | None = None,
+        decay_h: torch.Tensor | None = None,
+        b_logits_h: torch.Tensor | None = None,
+        raw_decay_h: torch.Tensor | None = None,
+        alpha_ablated: bool = False,
+        beta_ablated: bool = False,
+    ) -> torch.Tensor:
+        """Exact single-head bGDN routed output `o_h` `[B, Tq, dh]`."""
+        dc = layer_cache[l]
+        pl = prep.layers[l]
+        q_only = (
+            q_routed_h is not None
+            and k_h is None
+            and v_h is None
+            and alpha_h is None
+            and beta_h is None
+            and decay_h is None
+            and not alpha_ablated
+            and not beta_ablated
+            and dc.get("wy_cache") is not None
+        )
+        if q_only:
+            dc_mat, kc_T, U_wy, w_dt = dc["wy_cache"]
+            q_w = q_routed_h.transpose(1, 2).to(w_dt) * inv_sqrt_d  # [B, 1, Tq, dh]
+            dc_h = dc_mat[:, h : h + 1, -1:, :] if (last and l == L - 1) else dc_mat[:, h : h + 1]
+            a_q = dc_h * torch.matmul(q_w, kc_T[:, h : h + 1])
+            out_raw = torch.matmul(a_q, U_wy[:, h : h + 1]).transpose(1, 2)  # [B, Tq, 1, dh]
+            return F.rms_norm(out_raw, (dh,), None, EPS).to(dt)[:, :, 0, :]
+        qr = run.layers[l]["q_routed"][:, :, h : h + 1, :] if q_routed_h is None else q_routed_h
+        kh = run.layers[l]["k"][:, :, h : h + 1, :] if k_h is None else k_h
+        vh = dc["v_act"][:, :, h : h + 1, :] if v_h is None else v_h
+        ah = dc["alpha"][:, :, h : h + 1] if alpha_h is None else alpha_h
+        bh = dc["beta"][:, :, h : h + 1] if beta_h is None else beta_h
+        dh_t = (None if alpha_ablated else (dc["decay"][:, :, h : h + 1] if decay_h is None else decay_h))
+        bl_t = (None if beta_ablated else (dc["raw_b"][:, :, h : h + 1] if b_logits_h is None else b_logits_h))
+        rd_t = (None if alpha_ablated else (dc["raw_a"][:, :, h : h + 1] if raw_decay_h is None else raw_decay_h))
+        out_raw, _ = gdn_recurrence(
+            qr.transpose(1, 2) * inv_sqrt_d,
+            kh.transpose(1, 2),
+            vh.transpose(1, 2),
+            ah.transpose(1, 2),
+            bh.transpose(1, 2),
+            decay_h=None if dh_t is None else dh_t.transpose(1, 2),
+            b_logits=bl_t,
+            raw_decay=rd_t,
+            A_log=None if alpha_ablated else pl.A_log[h : h + 1],
+            dt_bias=None if alpha_ablated else pl.dt_bias_1d[h : h + 1],
+            last_only=(last and l == L - 1),
+        )
+        return F.rms_norm(out_raw, (dh,), None, EPS).to(dt)[:, :, 0, :]
+
+    def _bgdn_head_delta_logits(l: int, h: int, o_h_new: torch.Tensor) -> torch.Tensor:
+        dc = layer_cache[l]
+        lo = dc["live_ov_h"][h]
+        if not lo:
+            return run.logits
+        o_old = run.layers[l]["o"][:, :, h, lo]
+        sig_g_h = dc["sig_g"][:, :, h, lo]
+        Wo_h = prep.layers[l].Wo[h * dh : (h + 1) * dh][lo]
+        delta = (sig_g_h * (o_h_new[:, :, lo] - o_old)) @ Wo_h
+        ns = _next_site_attn(l)
+        return _suffix_logits(run.resid[ns] + delta, ns)
+
+    def _bgdn_ablate_o(l: int, h: int, kind: str, c: int | None, mean_val: torch.Tensor) -> torch.Tensor:
+        """Exact single-head `o_h` `[B, Tq, dh]` when one bGDN K/Q/ALPHA/BETA unit is ablated."""
+        if kind == "k":
+            assert c is not None
+            k_h = run.layers[l]["k"][:, :, h : h + 1, :].clone()
+            k_h[:, :, 0, c] = mean_val.unsqueeze(0)
+            return _bgdn_head_o(l, h, k_h=k_h)
+        if kind == "q":
+            assert c is not None
+            q_h = run.layers[l]["q"][:, :, h, :].clone()
+            q_h[:, :, c] = mean_val.unsqueeze(0)
+            qr = (q_h @ prep.layers[l].B[h].to(q_h.dtype)).unsqueeze(2)
+            return _bgdn_head_o(l, h, q_routed_h=qr)
+        if kind == "alpha":
+            a_h = mean_val.unsqueeze(0).expand(B, T).unsqueeze(2)
+            return _bgdn_head_o(l, h, alpha_h=a_h, alpha_ablated=True)
+        # beta
+        b_h = mean_val.unsqueeze(0).expand(B, T).unsqueeze(2)
+        return _bgdn_head_o(l, h, beta_h=b_h, beta_ablated=True)
 
     def _btga_head_delta_logits(l: int, h: int, A_h_new: torch.Tensor) -> torch.Tensor:
         dc = layer_cache[l]
@@ -355,6 +610,14 @@ def unit_graph(
         elif uk in ("k", "q") and lst.layers[ul].mixer == "btga":
             h_u, c_u = map(int, u.split()[2].split("."))
             lg = _btga_head_delta_logits(ul, h_u, _btga_ablate_qk_A(ul, h_u, uk, c_u, means[u]))
+        elif lst.layers[ul].mixer == "bgdn" and prep.layers[ul].mixer_alive:
+            if uk in ("k", "q"):
+                h_u, c_u = map(int, u.split()[2].split("."))
+                o_abl = _bgdn_ablate_o(ul, h_u, uk, c_u, means[u])
+            else:
+                h_u = int(u.split()[2])
+                o_abl = _bgdn_ablate_o(ul, h_u, uk, None, means[u])
+            lg = _bgdn_head_delta_logits(ul, h_u, o_abl)
         else:
             lg = interpret(lst, x_dev, ablate={u: means[u]}, base=run, prepared=prep, logits_only=True).logits
         inside[u] = circuit - judge(lg)
@@ -543,7 +806,70 @@ def unit_graph(
                         edges.append({"source": s, "target": target, "side": side, "drop": drop})
                 continue
 
-            # bGDN k / q / v / a / b: exact interpret with prepared tensors & compact downstream layers
+            # bGDN k / q / v / a / b: exact single-head recurrence (1 channel conv + 1 head GDN)
+            if ly.mixer == "bgdn" and prep.layers[tl].mixer_alive:
+                site = f"L{tl} attn"
+                pl = prep.layers[tl]
+                r_sq = dc["r_a_sq"]
+                if tk in ("alpha", "beta"):
+                    h = int(target.split()[2])
+                    w_read = torch.as_tensor(np.ascontiguousarray(ly.a_read[h] if tk == "alpha" else ly.b_read[h]), dtype=dt, device=dev)
+                    r_dot_w = run.resid[site] @ w_read
+                    for s in ups:
+                        pre = _patched_pre(site, every, s, w_read, r_dot_w, r_sq).unsqueeze(2)
+                        if tk == "alpha":
+                            dec_new = gdn_decay(pre, pl.A_log[h : h + 1], pl.dt_bias_1d[h : h + 1])
+                            o_new = _bgdn_head_o(tl, h, alpha_h=dec_new.exp(), decay_h=dec_new, raw_decay_h=pre)
+                        else:
+                            b_f = pre.float() if pre.dtype in (torch.float16, torch.bfloat16) else pre
+                            o_new = _bgdn_head_o(tl, h, beta_h=2.0 * torch.sigmoid(b_f), b_logits_h=pre)
+                        drop = circuit - judge(_bgdn_head_delta_logits(tl, h, o_new))
+                        if drop >= min_edge:
+                            edges.append({"source": s, "target": target, "side": side, "drop": drop})
+                    continue
+
+                h, c = map(int, target.split()[2].split("."))
+                u_idx = h * dh + c
+                if tk == "ov":  # side == "v"
+                    w_read = torch.as_tensor(np.ascontiguousarray(ly.ov[h, c, 1]), dtype=dt, device=dev)
+                    w_conv = pl.v_conv[u_idx : u_idx + 1]
+                    v_h_base = dc["v_act"][:, :, h : h + 1, :]
+                elif tk == "k":
+                    w_read = torch.as_tensor(np.ascontiguousarray(ly.k[h, c]), dtype=dt, device=dev)
+                    w_conv = pl.k_conv[u_idx : u_idx + 1]
+                    k_act_h = dc["k_act_f"][:, :, h, :]
+                    k_sq_other = dc["k_sq_sum"][:, :, h] - k_act_h[..., c].square()
+                else:  # tk == "q"
+                    w_read = torch.as_tensor(np.ascontiguousarray(ly.q[h, c]), dtype=dt, device=dev)
+                    w_conv = pl.q_conv[u_idx : u_idx + 1]
+                    q_act_h = dc["q_act_f"][:, :, h, :]
+                    q_sq_other = dc["q_sq_sum"][:, :, h] - q_act_h[..., c].square()
+                    B_h_dt = pl.B[h].to(dt)
+                r_dot_w = run.resid[site] @ w_read
+                for s in ups:
+                    lin_c = _patched_pre(site, every, s, w_read, r_dot_w, r_sq).unsqueeze(-1)
+                    pre_c = causal_depthwise_conv(lin_c, w_conv).squeeze(-1)
+                    act_c = F.silu(pre_c.float()) if pre_c.dtype in (torch.float16, torch.bfloat16) else F.silu(pre_c)
+                    if tk == "ov":
+                        v_new = v_h_base.clone()
+                        v_new[:, :, 0, c] = act_c.to(dt)
+                        o_new = _bgdn_head_o(tl, h, v_h=v_new)
+                    elif tk == "k":
+                        k_act_new = k_act_h.clone()
+                        k_act_new[..., c] = act_c
+                        k_new = (k_act_new * torch.rsqrt((k_sq_other + act_c.square()).unsqueeze(-1) + EPS)).to(dt).unsqueeze(2)
+                        o_new = _bgdn_head_o(tl, h, k_h=k_new)
+                    else:  # q
+                        q_act_new = q_act_h.clone()
+                        q_act_new[..., c] = act_c
+                        q_new = (q_act_new * torch.rsqrt((q_sq_other + act_c.square()).unsqueeze(-1) + EPS)).to(dt)[:, at_l]
+                        qr_new = (q_new @ B_h_dt).unsqueeze(2)
+                        o_new = _bgdn_head_o(tl, h, q_routed_h=qr_new)
+                    drop = circuit - judge(_bgdn_head_delta_logits(tl, h, o_new))
+                    if drop >= min_edge:
+                        edges.append({"source": s, "target": target, "side": side, "drop": drop})
+                continue
+
             read = (target, side)
             for s in ups:
                 lg = interpret(lst, x_dev, base=run, prepared=prep, logits_only=True, patch={read: {s: wmeans[s]}}).logits
@@ -575,6 +901,10 @@ def unit_graph(
                     if ly.mixer == "btga":
                         delta_sc = (q_h[..., i:i+1] * (b_val * inv_sqrt_d)) @ k_h[..., j:j+1].transpose(1, 2)
                         lg = _btga_head_delta_logits(l, h, (scores_h - delta_sc).softmax(-1))
+                    elif prep.layers[l].mixer_alive:
+                        qr_new = run.layers[l]["q_routed"][:, :, h : h + 1, :].clone()
+                        qr_new[:, :, 0, j] = qr_new[:, :, 0, j] - run.layers[l]["q"][:, :, h, i] * b_val
+                        lg = _bgdn_head_delta_logits(l, h, _bgdn_head_o(l, h, q_routed_h=qr_new))
                     else:
                         lg = interpret(lst, x_dev, base=run, prepared=prep, logits_only=True, patch_B={(l, h, i, j): 0.0}).logits
                     drop = circuit - judge(lg)
@@ -622,8 +952,12 @@ def unit_graph(
                                 "drop": drop,
                             })
                 else:
-                    src_run = interpret(lst, x_dev, ablate={src: means[src]}, base=run, prepared=prep)
-                    o_abl = src_run.layers[l]["o"][:, :, h, :]
+                    if ly.mixer == "bgdn" and prep.layers[l].mixer_alive:
+                        sc_idx = int(src.split()[2].split(".")[1]) if sk in ("q", "k") else None
+                        o_abl = _bgdn_ablate_o(l, h, sk, sc_idx, means[src])
+                    else:
+                        src_run = interpret(lst, x_dev, ablate={src: means[src]}, base=run, prepared=prep)
+                        o_abl = src_run.layers[l]["o"][:, :, h, :]
                     for c in ov_kept:
                         delta = (sig_g_h[..., c] * (o_abl[:, :, c] - o_base_h[:, :, c]))[..., None] * Wo_h[c]
                         lg = _suffix_logits(run.resid[ns] + delta, ns)

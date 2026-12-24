@@ -699,9 +699,12 @@ def _prune_bgdn_ov_layer(
 
     for h in range(H):
         dropped_any = False
+        was_live_h: list[int] = []
         kept_h: list[int] = []
         for u in range(D):
             was_live = bool(ly.ov[h, u].any() or (ly.mixer == "bgdn" and ly.v_conv[h, u].any()))
+            if was_live:
+                was_live_h.append(u)
             if (h, u) not in keep_ov:
                 if was_live:
                     _zero_ov_unit(ly, h, u)
@@ -712,7 +715,7 @@ def _prune_bgdn_ov_layer(
             _zero_head(ly, h)
         elif compensate and ly.mixer == "bgdn" and dropped_any and kept_h and o_l is not None:
             o_h = o_l[:, :, h]
-            tot = o_h.pow(2).mean()
+            tot = o_h[..., was_live_h].pow(2).sum(dim=-1).mean() * (1.0 / D)
             kept_e = o_h[..., kept_h].pow(2).sum(dim=-1).mean() * (1.0 / D)
             ratio = float(torch.sqrt((kept_e + EPS) / (tot + EPS)).item())
             if ratio != 1.0:
@@ -2416,6 +2419,8 @@ def _stage_reframe_slots(
     out = lst
     d = out.d
     cur_slots = listing_stats(out)["slots"]
+    if not force_reframe and cur_slots <= 1:
+        return out
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
     run = _get_run(ok_fn, out, x)
     dev = ev.device if ev is not None else x.device

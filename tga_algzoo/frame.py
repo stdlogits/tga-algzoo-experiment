@@ -53,12 +53,6 @@ def _np64(t: torch.Tensor) -> np.ndarray:
     return t.detach().cpu().to(torch.float64).numpy()
 
 
-def _sites(lst: Listing, run: Run) -> np.ndarray:
-    """What the reads see, r/ρ at every read site and position, pooled: [N, d]."""
-    d = lst.d
-    return _np64(torch.cat([F.rms_norm(r, (d,), None, EPS).reshape(-1, d) for r in run.resid.values()]))
-
-
 def channel_matrices(
     lst: Listing,
     run: Run,
@@ -261,10 +255,12 @@ def _jacobi(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:   #
 
 def _shares(Q: np.ndarray, mats: dict[str, np.ndarray]) -> np.ndarray:
     """[d, K]: each (trace-1) matrix's share on each slot of Q, q_iᵀ A q_i."""
+    if not mats:
+        return np.zeros((Q.shape[1], 0), dtype=np.float64)
     return (Q * (np.array(list(mats.values())) @ Q)).sum(1).T
 
 
-def _order(Q: np.ndarray, Z: np.ndarray, W: dict[str, np.ndarray]) -> np.ndarray:
+def _order(Q: np.ndarray, run: Run, W: dict[str, np.ndarray], d: int) -> np.ndarray:
     """Slots ordered by their first writer (the earliest writer group holding at least a tenth of
     the slot's writer shares), then by the residual's energy along them, and each signed so the
     residual's mean (or, if that is ~0, its skew) along it is positive."""
@@ -274,10 +270,35 @@ def _order(Q: np.ndarray, Z: np.ndarray, W: dict[str, np.ndarray]) -> np.ndarray
         first = np.array([np.flatnonzero(row >= 0.1)[0] if (row >= 0.1).any() else row.argmax() for row in S])
     else:
         first = np.zeros(Q.shape[1], dtype=int)
-    Y = Z @ Q
-    perm = np.lexsort((-(Y ** 2).mean(0), first))
-    Y = Y[:, perm]
-    m, sk = Y.mean(0), ((Y - Y.mean(0)) ** 3).mean(0)
+
+    # Stream column moments (mean, second moment, centered third moment) per site in PyTorch
+    # without materializing a pooled [N_total, d] float64 NumPy copy.
+    first_r = next(iter(run.resid.values()))
+    dev = first_r.device
+    dt = torch.float32 if dev.type == "mps" else torch.float64
+    Q_t = torch.as_tensor(np.ascontiguousarray(Q), dtype=dt, device=dev)
+    s1 = torch.zeros(d, dtype=dt, device=dev)
+    s2 = torch.zeros(d, dtype=dt, device=dev)
+    s3 = torch.zeros(d, dtype=dt, device=dev)
+    n_tot = 0
+    for r in run.resid.values():
+        nr = F.rms_norm(r, (d,), None, EPS).reshape(-1, d).to(dt)
+        y = nr @ Q_t
+        y2 = y * y
+        s1 += y.sum(0)
+        s2 += y2.sum(0)
+        s3 += (y2 * y).sum(0)
+        n_tot += y.shape[0]
+    inv_n = 1.0 / max(1, n_tot)
+    m_t = s1 * inv_n
+    e_t = s2 * inv_n
+    sk_t = s3 * inv_n - 3.0 * m_t * e_t + 2.0 * m_t * m_t * m_t
+    m = m_t.detach().cpu().to(torch.float64).numpy()
+    energy = e_t.detach().cpu().to(torch.float64).numpy()
+    sk = sk_t.detach().cpu().to(torch.float64).numpy()
+
+    perm = np.lexsort((-energy, first))
+    m, sk = m[perm], sk[perm]
     sign = np.where(np.abs(m) > 1e-3, np.sign(m), np.sign(sk))
     return Q[:, perm] * np.where(sign == 0, 1.0, sign)
 
@@ -297,7 +318,7 @@ def canonical_frame_with_mats(
     W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device)
     As = [*W.values(), *R.values()]
     Q = joint_diagonalize(As) if As else np.eye(lst.d)
-    Q = _order(Q, _sites(lst, run), W)
+    Q = _order(Q, run, W, lst.d)
     W_rot = {k: Q.T @ v @ Q for k, v in W.items()}
     R_rot = {k: Q.T @ v @ Q for k, v in R.items()}
     return Q, W_rot, R_rot
@@ -320,7 +341,7 @@ def canonical_frame(
     W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device)
     As = [*W.values(), *R.values()]
     Q = joint_diagonalize(As) if As else np.eye(lst.d)
-    return _order(Q, _sites(lst, run), W)
+    return _order(Q, run, W, lst.d)
 
 
 def slot_map(

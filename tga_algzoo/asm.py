@@ -349,25 +349,44 @@ def parse(text: str) -> Listing:
     if not forms or not isinstance(forms[0], list) or not forms[0] or forms[0][0] not in ARCHES:
         raise SyntaxError(f"a listing starts with one of {ARCHES}, got {forms[0][:1] if forms else None!r}")
     arch = forms[0][0]
+    _HEADER_ARITY = {"n": 2, "readout": 2, "h": 3, "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2}
+    _HEADER_FLAGS = {"val", "causal", "nope"}
     head = {}
     for f in forms[0][1:]:
-        key = f if isinstance(f, str) else f[0]
-        head[key] = f
+        if isinstance(f, str):
+            if f not in _HEADER_FLAGS:
+                raise SyntaxError(f"unknown {arch} header flag {f!r}")
+            head[f] = f
+        elif isinstance(f, list) and f and isinstance(f[0], str):
+            key = f[0]
+            if key not in _HEADER_ARITY:
+                raise SyntaxError(f"unexpected {arch} header form {f!r}")
+            if len(f) != _HEADER_ARITY[key]:
+                raise SyntaxError(f"malformed {arch} header form {f!r}")
+            head[key] = f
+        else:
+            raise SyntaxError(f"unexpected {arch} header item {f!r}")
     for key in ("n", "readout", "h", "mlp", "out", "d"):
         if key not in head:
             raise SyntaxError(f"the {arch} form needs ({key} ...)")
     if ("tok" in head) == ("val" in head):
         raise SyntaxError(f"the {arch} form needs one of (tok V) or val")
     n = _int(head["n"][1], "n")
+    if n < 1:
+        raise SyntaxError(f"n must be >= 1, got {n}")
     readout = head["readout"][1]
     if readout not in ("last", "all"):
         raise SyntaxError(f"readout is last or all, got {readout!r}")
     H, D = _int(head["h"][1], "heads"), _int(head["h"][2], "head width")
+    if H < 1 or D < 1:
+        raise SyntaxError(f"heads and head width must be >= 1, got {H} and {D}")
     M = _int(head["mlp"][1], "mlp")
     vocab = _int(head["tok"][1], "tok") if "tok" in head else None
+    if vocab is not None and vocab < 1:
+        raise SyntaxError(f"tok vocab must be >= 1, got {vocab}")
     C = _int(head["out"][1], "out")
-    if len(head["d"]) != 2:
-        raise SyntaxError(f"the residual is declared as (d width), got {head['d']!r}")
+    if C < 1:
+        raise SyntaxError(f"out must be >= 1, got {C}")
     d = _int(head["d"][1], "d")
     if H * D != d:
         raise SyntaxError(f"heads × width ({H} × {D}) must equal d ({d})")
@@ -505,7 +524,7 @@ def parse(text: str) -> Listing:
             for g in f[1:]:
                 c, (e,) = unit(g, "out", C, 1)
                 reads[c] = vec.vector(e)
-        elif f[0] not in ARCHES:
+        else:
             raise SyntaxError(f"unexpected top-level form ({f[0]} ...)")
 
     def f32(a: np.ndarray | None) -> np.ndarray | None:

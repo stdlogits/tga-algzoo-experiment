@@ -194,6 +194,13 @@ def test_the_doc_listing_round_trips():
     "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))",
     "(hybrid (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))",  # missing (conv K)
     "(bgdn (n 2) (readout all) (h 1 2) (mlp 0) (conv 4) (tok 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # wrong mixer
+    "(btga (n 0) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # n < 1
+    "(btga (n 2) (readout all) (h 0 2) (mlp 0) (tok 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # H < 1
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 0) (out 3) (d 2))\n(L 0 btga (h 0))",  # vocab < 1
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 0) (d 2))\n(L 0 btga (h 0))",  # out < 1
+    "(btga (n 2) (readout all) causl (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # unknown flag
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (val 3) (out 3) (d 2))\n(L 0 btga (h 0))",  # flag with arg
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (tok 2) (out 3) (d 2))\n(btga (n 2))\n(L 0 btga (h 0))",  # duplicate arch
 ])
 def test_bad_listings(bad):
     with pytest.raises(SyntaxError):

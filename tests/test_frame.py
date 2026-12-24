@@ -117,3 +117,30 @@ def test_canonical_frame_relp_ignores_dead_nullspace_unit():
     # Dead unit's tilted slots 2 & 3 contribute zero energy to L0 mlp gate/up read matrices
     assert np.allclose(R["L0 mlp gate"][2:, 2:], 0.0)
     assert np.allclose(R["L0 up"][2:, 2:], 0.0)
+
+
+def test_frame_handles_all_zero_listing():
+    n, d, H, D = 4, 4, 1, 2
+    ly = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.zeros((H, D, D), dtype=np.float32),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((0, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="last", causal=False, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=n,
+        embed=np.zeros((1, d), dtype=np.float32),
+        pos=np.zeros((n, d), dtype=np.float32),
+        layers=[ly],
+        reads=np.zeros((n, d), dtype=np.float32),
+    )
+    x = torch.zeros(16, n)
+    Q = frame.canonical_frame(lst, x)
+    assert Q.shape == (d, d) and np.allclose(Q.T @ Q, np.eye(d), atol=1e-9)
+    names, n_w, M = frame.slot_map(lst, x)
+    assert M.shape == (d, len(names)) and n_w == 0
+    assert frame.slot_comments(lst, x).count("\n") == d

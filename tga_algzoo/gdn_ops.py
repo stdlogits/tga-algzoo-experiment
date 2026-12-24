@@ -473,7 +473,7 @@ def gdn_recurrence(
         )
         return out.to(q_h.dtype), st
 
-    if decay_h is not None and (k_h.device.type != "cpu" or D > 8 or T >= 16):
+    if decay_h is not None and (k_h.device.type != "cpu" or D > 8 or T >= 4):
         return gdn_recurrence_wy(
             q_h, k_h, v_h, decay_h, beta_h, last_only=last_only, need_state=need_state
         )
