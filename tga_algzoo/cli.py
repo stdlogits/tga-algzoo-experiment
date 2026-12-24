@@ -97,14 +97,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--json", action="store_true")
     p_insp.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
-    p_res = sub.add_parser("resid", help="Read the residual stream: coordinate privilege, norm gains, held directions, address patch.")
-    p_res.add_argument("checkpoint", type=str)
-    p_res.add_argument("--n-samples", type=int, default=8192)
-    p_res.add_argument("--seed", type=int, default=0)
-    p_res.add_argument("--no-init", action="store_true", help="Skip the untrained-initialization control.")
-    p_res.add_argument("--json", action="store_true")
-    p_res.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
-
     p_zoo = sub.add_parser("zoo", help="Parameter-matched twins of ARC's AlgZoo models.")
     p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "export"])
     p_zoo.add_argument("--arch", choices=["auto", "btga", "hybrid"], default="auto",
@@ -268,18 +260,6 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(report, indent=2))
         else:
             print(format_report(report))
-        return
-
-    if args.command == "resid":
-        from .resid import format_residual_report, residual_report
-
-        model, cfg, payload = load_checkpoint(args.checkpoint, device="cpu")
-        init_seed = None if args.no_init else payload.get("train_config", {}).get("seed")
-        report = residual_report(model, cfg, n_samples=args.n_samples, seed=args.seed, init_seed=init_seed)
-        if args.out:
-            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps(report, indent=2) if args.json else format_residual_report(report))
         return
 
     if args.command == "circuit":

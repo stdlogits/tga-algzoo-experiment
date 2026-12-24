@@ -82,7 +82,7 @@ tga-algzoo train --task 2nd_argmax --seq-len 10 --arch rnn --d-model 16 --steps 
 Evaluate accuracy / RMSE and weight-noise sensitivity:
 
 ```bash
-tga-algzoo eval runs/lc5_tga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
+tga-algzoo eval runs/lc5_btga_d8/checkpoint.pt --noise-stds 0.01 0.03 0.05
 ```
 
 Read every unit: cleanliness (kurtosis against a random orthogonal rotation,
@@ -90,55 +90,35 @@ positive-half drift, QK dot-product concentration, gate sparsity) and each
 unit's top-activating inputs:
 
 ```bash
-tga-algzoo inspect runs/lc5_tga_d8/checkpoint.pt --top-examples 5
+tga-algzoo inspect runs/lc5_btga_d8/checkpoint.pt --top-examples 5
 ```
 
-Trace a TGA model's unit circuit and draw it: the QK channels, OV units and MLP
-units that greedy mean ablation keeps, with causal edges between them from path
-patching, and in each node the unit's profile by token group and by answer:
+Trace a model's unit circuit and draw it: the K, Q, OV, MLP, and bGDN α/β
+units that greedy mean ablation keeps on the simplified listing, with causal
+residual read edges, bilinear `K -> Q` (`B_h`) wires, and intra-head routing
+edges from path patching, and in each node the unit's profile by token group
+and by answer:
 
 ```bash
-tga-algzoo circuit runs/lc5_tga_d8/checkpoint.pt --out circuit.png --json circuit.json
+tga-algzoo circuit runs/lc5_btga_d8/checkpoint.pt --out circuit.png --json circuit.json
 ```
 
 The tracer runs on etaoin listings (below), so it also takes a listing: `tga-algzoo circuit
 lc5.etaoin --task longest_cycle --out circuit.png`.
 
-Read the residual stream, with the questions Caleb Briggs asks of Gemma in
-[the residual stream is already clean](https://www.lesswrong.com/posts/JfCBrTKsNzH9Kj4iH/the-residual-stream-is-already-clean-an-exploration),
-each against a control: whether covariance eigenvectors align with coordinates
-(against random rotations), whether RMSNorm gains undo per-coordinate storage
-scale, which directions of the embedding block 0 leaves untouched (what each
-carries and who reads it, beside the same model at initialization), and, for
-tasks answered with a position, whether copying one slot's held block into the
-answer slot moves the answer:
-
-```bash
-tga-algzoo resid runs/2nd10_tga_d8/checkpoint.pt
-```
-
-On the twins, coordinates are only mildly privileged (about a quarter of seeds
-beat the rotation control at the embedding, 7% at the readout) and the gains
-grow with depth rather than tracking storage scale. The structure is
-basis-free: in 2nd_argmax and argmedian twins with `d ≥ 4`, block 0 leaves a
-pure-position block untouched (position η² 0.99, against 0.39 at
-initialization) and reads it about a third as strongly as the rest, while it
-rewrites the value direction into rank. Where layer 1 takes the answer's
-address from the answer slot's position embedding, copying only the held block
-gets about 90% of the full swap's effect, against about 30% for a random
-subspace of the same size.
-
-Disassemble a TGA model into etaoin, an assembly language that writes the model one unit per
-line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), and assemble a listing back into a
-checkpoint. The disassembler writes the residual in a canonical frame and comments each slot with
-the units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the language for
-what a model computes, and `programs/` has 35 programs written in it; nothing runs shrdlu
-yet. `etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
+Disassemble a `btga`, `hybrid`, or `bgdn` model into etaoin, an assembly language that writes the
+model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it, and
+assemble a listing back into a checkpoint. The disassembler writes the residual in a RelP-weighted
+canonical frame and comments each slot with the units that write and read it.
+[docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the circuit language above etaoin, and
+[docs/decompiler.md](docs/decompiler.md) sketches the decompiler (neither is built yet).
+`etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
 program, took its name from them:
 
 ```bash
-tga-algzoo disasm runs/lc5_tga_d8/checkpoint.pt --out lc5.etaoin
-tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_tga_d8/assembled.pt
+tga-algzoo disasm runs/lc5_btga_d8/checkpoint.pt --out lc5.etaoin
+tga-algzoo simplify lc5.etaoin --task longest_cycle --out lc5_clean.etaoin
+tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_btga_d8/assembled.pt
 ```
 
 ## The AlgZoo twins
@@ -195,10 +175,6 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 - `tga_algzoo/inspect.py`: per-unit reads (kurtosis vs. orthogonal rotation,
   `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top-activating
   inputs, and matched Q↔K channel reads).
-- `tga_algzoo/resid.py`: residual-stream reads (coordinate privilege against
-  random rotations, norm gains against storage scale, held/written/free
-  directions across block 0 with an initialization control, and the address
-  patch).
 - `tga_algzoo/gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused
   QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential
   reference recurrence, cached masks, and optional CUDA FLA dispatch).
@@ -231,7 +207,7 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 - `tga_algzoo/census.py`: the census (its tasks, widths and seeds, and training).
 - `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
 - `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `resid`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`).
+  `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and
   every twin seed's circuit.
 - `tests/`: portable contract tests.

@@ -7,13 +7,15 @@ Context for agents working here. [README.md](README.md) has the commands.
 `stdlogits/tga-algzoo-experiment` is for turning trained models into programs a person can read, and programs
 into models. Two languages meet here:
 
-- **etaoin** (`docs/etaoin.md`) is an assembly language for Triply Gated Attention (TGA) models. A listing
-  is a model's exact weights, one line per unit.
+- **etaoin** (`docs/etaoin.md`) is an assembly language for Bilinear Triply Gated Attention (`btga`),
+  Hybrid (`hybrid`), and Bilinear Gated DeltaNet (`bgdn`) models. A listing is a model's exact weights,
+  one line per unit.
 - **shrdlu** (`docs/shrdlu.md`) says what is computed, one line per circuit: a group of units, from any heads and
-  layers, whose inputs and output are each one clear thing. It is a draft.
+  layers, whose inputs and output are each one clear thing. It is a draft (not yet updated for `btga`/`bgdn`).
 
-The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin works;
-shrdlu is being designed together with the decompiler and the compiler, and none of the three is built. The
+The **decompiler** goes from etaoin to shrdlu, and the **compiler** from shrdlu to etaoin. etaoin, the
+simplifier, and the unit circuit tracer work across `btga`, `hybrid`, and `bgdn`; shrdlu is being designed
+together with the decompiler (`docs/decompiler.md`) and the compiler, and neither is built yet. The
 toy models here (ARC's AlgZoo tasks and a census of small algorithmic ones) are for working the two out. The
 aim is a decompiler that reads a model of about 300M parameters, so a technique counts for more the less it
 depends on toy scale. Failing the other way is fine: a technique that works on large models may fail on very
@@ -23,9 +25,10 @@ small or constrained ones. The repository is public, so a push publishes. It is 
 ## Decompiling mechanistically
 
 A program here is meant to come out of the mechanism: which units there are, what each one reads and
-writes, how they join into circuits, and what those circuits compute, said as code. TGA helps, because SiLU,
-the norms and the gates act on one channel at a time. So each QK channel, OV unit and MLP unit sits in a
-privileged basis and can be read by itself. The compiler is the same thing backwards, from the parts of a
+writes, how they join into circuits, and what those circuits compute, said as code. bTGA and bGDN help,
+because SiLU, the norms, the causal convs, and the gates act on one channel at a time. So each K neuron,
+Q neuron (wired to K via `B_h`), OV unit, MLP unit, and bGDN `alpha`/`beta` control sits in a privileged
+basis and can be read by itself. The compiler is the same thing backwards, from the parts of a
 program to the units that compute them. A program explains a model when it follows from the parts of the
 model that matter, and changing those parts changes the answers the way the program says.
 
@@ -49,14 +52,14 @@ by search is a useful second opinion on one that was read or built.
 
 ## The languages
 
-- `asm.py`: etaoin's reader, listing, assembler and disassembler (exact inverses up to float32 rounding, in
-  any orthonormal frame), and `interpret`, which runs a listing unit by unit. It can ablate units and patch a
-  single read, and it reuses an earlier run's unchanged sites. `frame.py` gives the disassembler its canonical
-  frame, a joint diagonalization of what is written and what is read.
-- `programs/`: 35 programs in shrdlu, which nothing in the repository runs yet. They list what it has to be able
-  to say.
-- `unit_graph.py`: the units a model's answers need, by greedy mean ablation, and the edges between them by
-  path patching.
+- `asm.py` & `interp.py`: etaoin's reader, listing, assembler, disassembler (exact inverses up to float32
+  rounding, in any orthonormal frame), and unit-by-unit interpreter (`interpret`, `PreparedListing`),
+  which can ablate units, patch reads / `B_h` wires / routing, and reuse an earlier run's unchanged sites.
+- `relp.py` & `frame.py`: shared RelP attribution (aligned to `neuron-lens` rules) and the disassembler's
+  canonical frame, a RelP-weighted joint diagonalization of what is written and what is read.
+- `simplify.py`: mechanistic `etaoin -> etaoin` simplifier across `btga`, `hybrid`, and `bgdn`.
+- `unit_graph.py`: the units a model's answers need, by greedy mean ablation on the simplified listing, and
+  the causal edges between them by path patching (`k -> q -> ov -> mlp`, plus `alpha`/`beta` on `bgdn`).
 
 The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings are `.etaoin` files, programs
 `.shrdlu`.
@@ -84,10 +87,6 @@ The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings a
   0's RMSNorm would otherwise see only `sign(x)`.
 - `rnn`: ARC's one-layer bias-free ReLU RNN, as a reference.
 
-Note: `asm.py`, `frame.py`, `unit_graph.py`, and `simplify.py` (and their tests)
-still target the old non-bilinear TGA format and are being kept as-is until
-ported to `btga` / `hybrid`.
-
 Every model reads out at its last input token, as ARC's do; there is no
 separate readout token. `forward_with_cache` exposes Q/K before and after their
 nonlinearities, attention weights, gates, OV units and MLP units, and returns
@@ -109,13 +108,14 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 
 ## Training and other analysis
 
-- `census.py`: trains small models on tasks chosen to show how TGA computes each kind of thing shrdlu can say,
-  at d 8 and d 32 with three seeds each. Entries ending in `_c` are trained under the causal mask.
-- `zoo.py`: parameter-matched TGA twins of ARC's 116 AlgZoo models, 5 seeds each, published with every
-  seed's circuit and listing at `stdlogits/tga-algzoo` on Hugging Face. `figures.py` draws the circuits and
-  the twins-beside-ARC grid.
-- `inspect.py` and `resid.py`: reads of single units and of the residual stream. On the twins the residual's
-  structure is basis-free more than aligned with coordinates, while the units are aligned with theirs.
+- `census.py`: trains small `btga` and `hybrid` models on tasks chosen to show how they compute each kind of
+  thing shrdlu can say, at d 8 and d 32 with three seeds each. Entries ending in `_c` are trained under the
+  causal mask.
+- `zoo.py`: parameter-matched `hybrid` / `btga` twins of ARC's 116 AlgZoo models, 5 seeds each, published
+  with every seed's simplified listing and circuit at `stdlogits/tga-algzoo` on Hugging Face. `figures.py`
+  draws the circuits and the twins-beside-ARC grid.
+- `inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot concentration, gate
+  sparsity, and top-activating inputs).
 
 ## Data
 
@@ -127,8 +127,8 @@ on an M-series Mac, and the census in under three.
 
 Python 3.13 from the shared `~/.venv` (`uv pip install -e ".[figures]"`); models
 run on CPU, MPS or CUDA. `pytest` covers task exactness, seeding, cache
-equivalence, the four architectures, the optimizer, circuits, the residual reads,
-etaoin's round trips and interpreter, and train/eval/inspect
+equivalence, the four architectures, the optimizer, circuits,
+etaoin's round trips, canonical framing, simplifier, and train/eval/inspect
 smoke runs, in seconds on CPU.
 
 Public text names people by their credit handles (a9lim, treetowntree) and

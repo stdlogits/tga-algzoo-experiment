@@ -11,7 +11,7 @@ shrdlu  --compiler-->   etaoin  --assembler-->        weights
 shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
 ```
 
-- **Assembler, disassembler & interpreter** (`tga_algzoo/asm.py`, `tga_algzoo/frame.py`): pure notation changes and exact inverses — no idealizations.
+- **Assembler, disassembler & interpreter** (`tga_algzoo/asm.py`, `tga_algzoo/interp.py`, `tga_algzoo/frame.py`): pure notation changes and exact inverses — no idealizations.
 - **Unit circuit graphs** (`tga_algzoo/unit_graph.py`, `tga_algzoo/figures.py`): greedy mean ablation and causal path patching laid out left-to-right as `k -> q -> ov -> mlp`.
 - **Simplifier** (`tga_algzoo/simplify.py`, sharing `tga_algzoo/relp.py` with `frame.py`): trades accuracy for sparsity while reporting exact fidelity cost across `btga`, `hybrid`, and `bgdn`.
 - **Compiler & decompiler** (planned; see [decompiler.md](decompiler.md)): translate between `etaoin` and `shrdlu`.
