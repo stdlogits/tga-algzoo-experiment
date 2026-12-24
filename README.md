@@ -25,22 +25,18 @@ pre-RMSNorm blocks:
   - `q_routed_h = q_h B_h` (per-head identity-initialized Hyperball routing matrix `B_h ∈ ℝ^{d_h × d_h}`)
   - `v = W_v x`
   - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q_routed kᵀ / √d_head + mask) v))`
-- **Hybrid (`--arch hybrid`):** `HybridTransformer` uses
-  `pretrain-experiment`'s plain Gated DeltaNet (GDN) with negative eigenvalues
-  (`β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` + `SiLU`, per-head
-  L2-normalized Q/K, full-rank bias-free output gate + shared head `RMSNorm`) on layers
-  `0..L−2`, followed by causal NoPE **bTGA** on the final layer `L−1` (no
-  positional embeddings). Continuous inputs enter as `x w + c`, with `c` a
-  learned constant: with no position vector beside it, layer 0's `RMSNorm`
-  would reduce `x w` to `sign(x)`.
-- **bHybrid (`--arch bhybrid`):** `BHybridTransformer` matches
-  `pretrain-experiment` condition `DBC`: bilinear GDN (**bGDN**, adding a
-  per-head identity-initialized Hyperball routing matrix `B_h` on L2-normalized
-  GDN queries before the recurrence) on layers `0..L−2`, followed by causal
-  NoPE **bTGA** on layer `L−1`.
-- **Pure GDN (`--arch gdn`) / Pure bGDN (`--arch bgdn`):** `GDNTransformer` and
-  `BGDNTransformer` use `pretrain-experiment`'s causal NoPE GDN (or bilinear
-  bGDN) with negative eigenvalues on every layer `0..L−1`.
+- **Hybrid (`--arch hybrid`):** `HybridTransformer` matches
+  `pretrain-experiment` condition `DBC`: bilinear Gated DeltaNet (**bGDN**,
+  with negative eigenvalues `β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` +
+  `SiLU`, per-head L2-normalized Q/K, a per-head identity-initialized Hyperball
+  routing matrix `B_h` on queries before the recurrence, and a full-rank
+  bias-free output gate + shared head `RMSNorm`) on layers `0..L−2`, followed
+  by causal NoPE **bTGA** on the final layer `L−1` (no positional embeddings).
+  Continuous inputs enter as `x w + c`, with `c` a learned constant: with no
+  position vector beside it, layer 0's `RMSNorm` would reduce `x w` to
+  `sign(x)`.
+- **Pure bGDN (`--arch bgdn`):** `BGDNTransformer` uses causal NoPE **bGDN**
+  with negative eigenvalues on every layer `0..L−1`.
 - **MLP:** Bias-free SwiGLU (`W_down(SiLU(W_gate h) ⊙ W_up h)`), or omitted
   with `--mlp-dim 0` for mixer-only ablations.
 - **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
@@ -185,11 +181,10 @@ tga-algzoo census train
 - `tga_algzoo/tasks.py`: AlgZoo task registry, the census's sequence tasks,
   online batch sampling, and exact enumeration for small discrete tasks.
 - `tga_algzoo/models.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU,
-  condition `DB`), `HybridTransformer` (GDN with negative eigenvalues +
-  final-layer NoPE bTGA), `BHybridTransformer` (bilinear GDN + final-layer NoPE
-  bTGA, condition `DBC`), `GDNTransformer` / `BGDNTransformer` (pure GDN /
-  bilinear bGDN with negative eigenvalues), `forward_with_cache`, `pretrain-experiment` scaling init, and reference
-  `AlgZooRNN`.
+  condition `DB`), `HybridTransformer` (bilinear GDN with negative eigenvalues
+  + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer` (pure bilinear
+  bGDN with negative eigenvalues), `forward_with_cache`, `pretrain-experiment`
+  scaling init, and reference `AlgZooRNN`.
 - `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),
   constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u`
   cooldown).

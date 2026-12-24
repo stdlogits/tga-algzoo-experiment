@@ -3,11 +3,9 @@ import torch
 
 from tga_algzoo.models import (
     BGDNTransformer,
-    BHybridTransformer,
     BTGAAttention,
     BTGATransformer,
     GatedDeltaNet,
-    GDNTransformer,
     HybridTransformer,
     ModelConfig,
     build_model,
@@ -153,8 +151,8 @@ def test_hybrid_structure_nope_and_cache_equivalence(n_layers, mlp_dim):
     for idx, block in enumerate(model.blocks):
         if idx < n_layers - 1:
             assert isinstance(block.attn, GatedDeltaNet)
-            assert block.mixer == "gdn"
-            assert block.attn.qk_bilinear is None
+            assert block.mixer == "bgdn"
+            assert len(block.attn.qk_bilinear) == 2
         else:
             assert isinstance(block.attn, BTGAAttention)
             assert block.mixer == "btga"
@@ -168,9 +166,9 @@ def test_hybrid_structure_nope_and_cache_equivalence(n_layers, mlp_dim):
     assert len(cache.layers) == n_layers
     for idx, lc in enumerate(cache.layers):
         if idx < n_layers - 1:
-            assert lc.mixer == "gdn"
+            assert lc.mixer == "bgdn"
             assert lc.attn_weights is None
-            assert lc.q_routed is None
+            assert lc.q_routed is not None
             assert lc.gdn_alpha is not None and lc.gdn_beta is not None
         else:
             assert lc.mixer == "btga"
@@ -242,18 +240,18 @@ def test_default_arch_is_btga_and_removed_arches_rejected():
     assert cfg.pos_embed is True
     assert cfg.causal is False
     assert isinstance(build_model(cfg, seed=0), BTGATransformer)
-    for old_arch in ("tga", "stga", "shybrid"):
+    for old_arch in ("tga", "gdn", "bhybrid", "stga", "shybrid"):
         with pytest.raises(ValueError):
             ModelConfig(task="2nd_argmax", seq_len=5, arch=old_arch)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("n_layers", [1, 2])
 @pytest.mark.parametrize("mlp_dim", [0, 12])
-def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
+def test_bgdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
     cfg = ModelConfig(
         task="2nd_argmax",
         seq_len=5,
-        arch="gdn",
+        arch="bgdn",
         d_model=8,
         n_layers=n_layers,
         n_heads=2,
@@ -263,11 +261,12 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
     assert cfg.causal is True
 
     model = build_model(cfg, seed=13).eval()
-    assert isinstance(model, GDNTransformer)
+    assert isinstance(model, BGDNTransformer)
     assert model.pos_embed is None
     for block in model.blocks:
         assert isinstance(block.attn, GatedDeltaNet)
-        assert block.mixer == "gdn"
+        assert block.mixer == "bgdn"
+        assert len(block.attn.qk_bilinear) == 2
 
     x1, _ = sample_batch("2nd_argmax", 5, 16, generator=step_generator(5, 0))
     out = model(x1)
@@ -276,8 +275,9 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
     assert torch.allclose(out, out_c, atol=1e-6)
     assert len(cache.layers) == n_layers
     for lc in cache.layers:
-        assert lc.mixer == "gdn"
+        assert lc.mixer == "bgdn"
         assert lc.attn_weights is None
+        assert lc.q_routed is not None
         assert lc.gdn_alpha is not None and lc.gdn_beta is not None
         _assert_l2_unit(lc.q, lc.q_pre)
         _assert_l2_unit(lc.k, lc.k_pre)
@@ -291,7 +291,7 @@ def test_gdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
         assert not torch.allclose(lc1.resid_out[:, 4], lc2.resid_out[:, 4])
 
     with pytest.raises(ValueError):
-        ModelConfig(task="2nd_argmax", seq_len=5, arch="gdn", n_layers=0)
+        ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", n_layers=0)
 
 
 @pytest.mark.parametrize("seq_len", [10, 70])
@@ -370,98 +370,46 @@ def test_btga_bilinear_routing_and_cache_parity(readout):
             assert torch.allclose(lc.q_routed, expected_qr, atol=1e-6)
 
 
+@pytest.mark.parametrize("arch", ["hybrid", "bgdn"])
 @pytest.mark.parametrize("n_layers", [2, 3])
 @pytest.mark.parametrize("readout", ["last", "all"])
-def test_bhybrid_paired_init_step0_and_gdn_bilinear(n_layers, readout):
+def test_hybrid_and_bgdn_bilinear_routing_and_cache_parity(arch, n_layers, readout):
     task = "hist" if readout == "all" else "2nd_argmax"
-    cfg_h = ModelConfig(
+    cfg = ModelConfig(
         task=task,
         seq_len=5,
-        arch="hybrid",
+        arch=arch,
         d_model=8,
         n_layers=n_layers,
         n_heads=2,
         mlp_dim=12,
     )
-    cfg_bh = ModelConfig(
-        task=task,
-        seq_len=5,
-        arch="bhybrid",
-        d_model=8,
-        n_layers=n_layers,
-        n_heads=2,
-        mlp_dim=12,
-    )
-    m_h = build_model(cfg_h, seed=19).eval()
-    m_bh = build_model(cfg_bh, seed=19).eval()
-    assert isinstance(m_bh, BHybridTransformer)
+    model = build_model(cfg, seed=19).eval()
+    assert isinstance(model, HybridTransformer if arch == "hybrid" else BGDNTransformer)
 
-    # Every shared parameter must match byte-for-byte (identity GDN B_h draws zero RNG).
-    sd_h = m_h.state_dict()
-    sd_bh = m_bh.state_dict()
-    for k, v in sd_h.items():
-        assert torch.equal(sd_bh[k], v), f"Paired init mismatch on {k}"
-
-    for li, blk in enumerate(m_bh.blocks):
-        if li < n_layers - 1:
-            assert blk.mixer == "bgdn"
-            assert isinstance(blk.attn, GatedDeltaNet)
-            assert blk.attn.qk_bilinear is not None and len(blk.attn.qk_bilinear) == 2
+    for li, blk in enumerate(model.blocks):
+        if arch == "hybrid" and li == n_layers - 1:
+            assert blk.mixer == "btga" and isinstance(blk.attn, BTGAAttention)
         else:
-            assert blk.mixer == "btga"
-            assert isinstance(blk.attn, BTGAAttention)
-            assert len(blk.attn.qk_bilinear) == 2
+            assert blk.mixer == "bgdn" and isinstance(blk.attn, GatedDeltaNet)
+        assert len(blk.attn.qk_bilinear) == 2
         for p in blk.attn.qk_bilinear:
             assert torch.equal(p, torch.eye(4))
 
     x, _ = sample_batch(task, 5, 16, generator=step_generator(11, 0))
-    # Step 0 (GDN B_h = I): bhybrid matches hybrid identically.
     with torch.no_grad():
-        assert torch.allclose(m_bh(x), m_h(x), atol=1e-6)
-
-        # Perturb GDN B_h off identity and verify forward vs forward_with_cache and q_routed.
+        out_id = model(x)
         gen = torch.Generator().manual_seed(31)
-        for blk in m_bh.blocks:
+        for blk in model.blocks:
             for p in blk.attn.qk_bilinear:
                 pert = torch.randn(4, 4, generator=gen)
                 p.copy_(pert * (2.0 / pert.norm()))
-        out = m_bh(x)
-        out_c, cache = m_bh.forward_with_cache(x)
+        out = model(x)
+        out_c, cache = model.forward_with_cache(x)
         assert torch.allclose(out, out_c, atol=1e-6)
-        assert not torch.allclose(out, m_h(x), atol=1e-4)
-        for li, (blk, lc) in enumerate(zip(m_bh.blocks, cache.layers)):
-            assert lc.mixer == ("bgdn" if li < n_layers - 1 else "btga")
+        assert not torch.allclose(out, out_id, atol=1e-4)
+        for blk, lc in zip(model.blocks, cache.layers):
             assert lc.q_routed is not None
             b_mat = torch.stack(tuple(blk.attn.qk_bilinear), dim=0)
             expected_qr = torch.matmul(lc.q.transpose(1, 2), b_mat).transpose(1, 2)
             assert torch.allclose(lc.q_routed, expected_qr, atol=1e-6)
-
-    with pytest.raises(ValueError):
-        ModelConfig(task="2nd_argmax", seq_len=5, arch="bhybrid", n_layers=1)
-
-
-def test_bgdn_paired_init_step0_and_cache():
-    cfg_g = ModelConfig(task="2nd_argmax", seq_len=5, arch="gdn", d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
-    cfg_bg = ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
-    assert cfg_bg.pos_embed is False and cfg_bg.causal is True
-    m_g = build_model(cfg_g, seed=5).eval()
-    m_bg = build_model(cfg_bg, seed=5).eval()
-    assert isinstance(m_bg, BGDNTransformer)
-    for k, v in m_g.state_dict().items():
-        assert torch.equal(m_bg.state_dict()[k], v), f"Paired init mismatch on {k}"
-    x, _ = sample_batch("2nd_argmax", 5, 12, generator=step_generator(6, 0))
-    with torch.no_grad():
-        assert torch.allclose(m_bg(x), m_g(x), atol=1e-6)
-        gen = torch.Generator().manual_seed(7)
-        for blk in m_bg.blocks:
-            assert blk.mixer == "bgdn" and blk.attn.qk_bilinear is not None
-            for p in blk.attn.qk_bilinear:
-                pert = torch.randn(4, 4, generator=gen)
-                p.copy_(pert * (2.0 / pert.norm()))
-        out = m_bg(x)
-        out_c, cache = m_bg.forward_with_cache(x)
-        assert torch.allclose(out, out_c, atol=1e-6)
-        assert not torch.allclose(out, m_g(x), atol=1e-4)
-        assert all(lc.mixer == "bgdn" and lc.q_routed is not None for lc in cache.layers)
-    with pytest.raises(ValueError):
-        ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", n_layers=0)

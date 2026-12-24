@@ -328,16 +328,15 @@ def train(
                 f"btga (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
             )
-        elif model_cfg.arch in ("hybrid", "bhybrid"):
-            gdn_kind = "bGDN" if model_cfg.arch == "bhybrid" else "GDN"
+        elif model_cfg.arch == "hybrid":
             arch_desc = (
-                f"{model_cfg.arch} (d={model_cfg.d_model}, L={model_cfg.n_layers} "
-                f"[{model_cfg.n_layers - 1} {gdn_kind} + 1 bTGA NoPE], "
+                f"hybrid (d={model_cfg.d_model}, L={model_cfg.n_layers} "
+                f"[{model_cfg.n_layers - 1} bGDN + 1 bTGA NoPE], "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
             )
-        elif model_cfg.arch in ("gdn", "bgdn"):
+        elif model_cfg.arch == "bgdn":
             arch_desc = (
-                f"{model_cfg.arch} (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"bgdn (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
             )
         else:

@@ -25,7 +25,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="Train a small model organism.")
     p_train.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_train.add_argument("--seq-len", type=int, required=True)
-    p_train.add_argument("--arch", choices=("btga", "hybrid", "bhybrid", "gdn", "bgdn", "rnn"), default="btga")
+    p_train.add_argument("--arch", choices=("btga", "hybrid", "bgdn", "rnn"), default="btga")
     p_train.add_argument("--d-model", type=int, default=8)
     p_train.add_argument("--n-layers", type=int, default=2)
     p_train.add_argument("--n-heads", type=int, default=2)
@@ -35,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--gdn-conv-size",
         type=int,
         default=4,
-        help="Depthwise causal conv width for GDN layers (--arch hybrid, bhybrid, gdn, or bgdn).",
+        help="Depthwise causal conv width for bGDN layers (--arch hybrid or bgdn).",
     )
     p_train.add_argument("--causal", action="store_true")
     p_train.add_argument("--input-range", type=int, default=None,

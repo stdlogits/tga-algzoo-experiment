@@ -1,4 +1,4 @@
-"""Small bTGA + SwiGLU, Hybrid (GDN + bTGA), bHybrid (bGDN + bTGA), and reference organisms."""
+"""Small bTGA + SwiGLU, Hybrid (bGDN + bTGA), bGDN, and reference organisms."""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ from .optim import (
 )
 from .tasks import InputType, TaskType, get_task
 
-ArchType = Literal["btga", "hybrid", "bhybrid", "gdn", "bgdn", "rnn"]
-MixerType = Literal["btga", "gdn", "bgdn"]
+ArchType = Literal["btga", "hybrid", "bgdn", "rnn"]
+MixerType = Literal["btga", "bgdn"]
 
 DECAY_STEP_RANGE = (1e-3, 1e-1)
 GDN_WY_CHUNK_SIZE = 64
@@ -66,7 +66,7 @@ class ModelConfig:
             self.readout = spec.readout
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
-        if self.arch in ("btga", "hybrid", "bhybrid", "gdn", "bgdn"):
+        if self.arch in ("btga", "hybrid", "bgdn"):
             if self.d_model % self.n_heads != 0:
                 raise ValueError(
                     f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
@@ -77,11 +77,11 @@ class ModelConfig:
                 )
             if self.mlp_dim < 0:
                 raise ValueError(f"mlp_dim must be >= 0, got {self.mlp_dim}")
-            if self.arch in ("hybrid", "bhybrid", "gdn", "bgdn"):
-                if self.arch in ("hybrid", "bhybrid") and self.n_layers < 2:
-                    raise ValueError(f"{self.arch} requires n_layers >= 2, got {self.n_layers}")
-                if self.arch in ("gdn", "bgdn") and self.n_layers < 1:
-                    raise ValueError(f"{self.arch} requires n_layers >= 1, got {self.n_layers}")
+            if self.arch in ("hybrid", "bgdn"):
+                if self.arch == "hybrid" and self.n_layers < 2:
+                    raise ValueError(f"hybrid requires n_layers >= 2, got {self.n_layers}")
+                if self.arch == "bgdn" and self.n_layers < 1:
+                    raise ValueError(f"bgdn requires n_layers >= 1, got {self.n_layers}")
                 if self.gdn_conv_size < 1:
                     raise ValueError(f"gdn_conv_size must be >= 1, got {self.gdn_conv_size}")
                 self.pos_embed = False
@@ -325,13 +325,14 @@ class BTGAAttention(nn.Module):
 
 
 class GatedDeltaNet(nn.Module):
-    """Plain Gated DeltaNet with negative eigenvalues matching pretrain-experiment.
+    """Bilinear Gated DeltaNet (bGDN) with negative eigenvalues matching pretrain-experiment condition C.
 
-    Scalar per-head decay alpha = exp(-exp(A_log) * softplus(a_proj(x) + dt_bias))
-    and update step beta = 2 * sigmoid(b_proj(x)) in (0, 2) give transition
-    eigenvalues 1 - beta spanning (-1, 1):
+    Scalar per-head decay alpha = exp(-exp(A_log) * softplus(a_proj(x) + dt_bias)),
+    update step beta = 2 * sigmoid(b_proj(x)) in (0, 2) (transition eigenvalues
+    1 - beta in (-1, 1)), and per-head identity-initialized Hyperball routing
+    matrix B_h right-multiplying L2-normalized queries before the recurrence:
         S_t = alpha_t S_{t-1} + beta_t k_t (v_t - (alpha_t S_{t-1})^T k_t)^T
-        o_t = S_t^T (q_t / sqrt(head_dim))
+        o_t = S_t^T ((q_t B_h) / sqrt(head_dim))
     """
 
     def __init__(
@@ -340,7 +341,6 @@ class GatedDeltaNet(nn.Module):
         n_heads: int,
         *,
         conv_size: int = 4,
-        qk_bilinear: bool = False,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -366,10 +366,8 @@ class GatedDeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(torch.empty(n_heads, dtype=torch.float32))
 
         self.output_norm = nn.Parameter(torch.ones(self.head_dim))
-        self.qk_bilinear: nn.ParameterList | None = (
-            nn.ParameterList([nn.Parameter(torch.eye(self.head_dim)) for _ in range(n_heads)])
-            if qk_bilinear
-            else None
+        self.qk_bilinear = nn.ParameterList(
+            [nn.Parameter(torch.eye(self.head_dim)) for _ in range(n_heads)]
         )
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
 
@@ -548,13 +546,9 @@ class GatedDeltaNet(nn.Module):
             raw_decay.float() + self.dt_bias.float()[None, None, :]
         )
         beta = 2.0 * torch.sigmoid(b_logits.float())
-        if self.qk_bilinear is not None:
-            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
-            q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
-            q_f = q_routed_f * (D_h**-0.5)
-        else:
-            q_routed_f = None
-            q_f = q_f_unit * (D_h**-0.5)
+        b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
+        q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
+        q_f = q_routed_f * (D_h**-0.5)
 
         if x.device.type in ("mps", "cuda"):
             output, state = self._recurrence_wy(
@@ -589,7 +583,7 @@ class GatedDeltaNet(nn.Module):
         return out, {
             "q_pre": q_pre,
             "q": q_f_unit.to(x.dtype),
-            "q_routed": q_routed_f.to(x.dtype) if q_routed_f is not None else None,
+            "q_routed": q_routed_f.to(x.dtype),
             "k_pre": k_pre,
             "k": k_f.to(x.dtype),
             "v": v_f.to(x.dtype),
@@ -627,12 +621,11 @@ class TGABlock(nn.Module):
         super().__init__()
         self.mixer: MixerType = mixer
         self.pre_attn_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
-        if mixer in ("gdn", "bgdn"):
+        if mixer == "bgdn":
             self.attn: nn.Module = GatedDeltaNet(
                 d_model=cfg.d_model,
                 n_heads=cfg.n_heads,
                 conv_size=cfg.gdn_conv_size,
-                qk_bilinear=(mixer == "bgdn"),
                 eps=cfg.eps,
             )
         else:
@@ -860,31 +853,15 @@ class _NoPETransformer(nn.Module):
 
 
 class HybridTransformer(_NoPETransformer):
-    """Pre-RMSNorm hybrid organism: GDN (negative eigenvalues) for layers 0..L-2, NoPE bTGA for layer L-1 (condition DB)."""
-
-    def __init__(self, cfg: ModelConfig) -> None:
-        mixers: list[MixerType] = ["gdn" if i < cfg.n_layers - 1 else "btga" for i in range(cfg.n_layers)]
-        super().__init__(cfg, mixers)
-
-
-class BHybridTransformer(_NoPETransformer):
-    """Pre-RMSNorm bhybrid organism: bGDN (GDN + bilinear QK) for layers 0..L-2, NoPE bTGA for layer L-1 (condition DBC)."""
+    """Pre-RMSNorm hybrid organism: bGDN for layers 0..L-2, NoPE bTGA for layer L-1 (condition DBC)."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         mixers: list[MixerType] = ["bgdn" if i < cfg.n_layers - 1 else "btga" for i in range(cfg.n_layers)]
         super().__init__(cfg, mixers)
 
 
-class GDNTransformer(_NoPETransformer):
-    """Pre-RMSNorm pure GDN organism: GDN (negative eigenvalues) on every layer, NoPE."""
-
-    def __init__(self, cfg: ModelConfig) -> None:
-        mixers: list[MixerType] = ["gdn" for _ in range(cfg.n_layers)]
-        super().__init__(cfg, mixers)
-
-
 class BGDNTransformer(_NoPETransformer):
-    """Pre-RMSNorm pure bGDN organism: bilinear GDN (GDN + qk_bilinear) on every layer, NoPE."""
+    """Pre-RMSNorm pure bGDN organism: bilinear GDN (negative eigenvalues + qk_bilinear) on every layer, NoPE."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         mixers: list[MixerType] = ["bgdn" for _ in range(cfg.n_layers)]
@@ -925,10 +902,6 @@ def build_model(cfg: ModelConfig, *, seed: int | None = None) -> nn.Module:
         return BTGATransformer(cfg)
     if cfg.arch == "hybrid":
         return HybridTransformer(cfg)
-    if cfg.arch == "bhybrid":
-        return BHybridTransformer(cfg)
-    if cfg.arch == "gdn":
-        return GDNTransformer(cfg)
     if cfg.arch == "bgdn":
         return BGDNTransformer(cfg)
     if cfg.arch == "rnn":

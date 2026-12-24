@@ -18,9 +18,7 @@ from torch import nn
 from .models import (
     AlgZooRNN,
     BGDNTransformer,
-    BHybridTransformer,
     BTGATransformer,
-    GDNTransformer,
     HybridTransformer,
     ModelConfig,
     count_parameters,
@@ -329,9 +327,7 @@ def inspect_model(
         }
         return report
 
-    assert isinstance(
-        model, (BTGATransformer, HybridTransformer, BHybridTransformer, GDNTransformer, BGDNTransformer)
-    )
+    assert isinstance(model, (BTGATransformer, HybridTransformer, BGDNTransformer))
     for layer_idx, lc in enumerate(cache.layers):
         b, t, h, d_h = lc.q.shape
         h_kv = lc.k.shape[2]
@@ -495,15 +491,14 @@ def format_report(report: dict) -> str:
     ev_str = ", ".join(f"{k}={v:.4f}" for k, v in ev.items())
     if cfg["arch"] == "btga":
         arch_desc = f"btga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
-    elif cfg["arch"] in ("hybrid", "bhybrid"):
-        gdn_kind = "bGDN" if cfg["arch"] == "bhybrid" else "GDN"
+    elif cfg["arch"] == "hybrid":
         arch_desc = (
-            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} {gdn_kind} + 1 bTGA NoPE], "
+            f"hybrid (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} bGDN + 1 bTGA NoPE], "
             f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
         )
-    elif cfg["arch"] in ("gdn", "bgdn"):
+    elif cfg["arch"] == "bgdn":
         arch_desc = (
-            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']}, "
+            f"bgdn (d={cfg['d_model']}, L={cfg['n_layers']}, "
             f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
         )
     else:
@@ -538,11 +533,7 @@ def format_report(report: dict) -> str:
             if "mlp" in ly
             else "-"
         )
-        layer_lbl = (
-            f"L{ly['layer']}({ly['mixer']})"
-            if cfg["arch"] in ("hybrid", "bhybrid")
-            else f"L{ly['layer']}"
-        )
+        layer_lbl = f"L{ly['layer']}({ly['mixer']})" if cfg["arch"] == "hybrid" else f"L{ly['layer']}"
         lines.append(
             f"| {layer_lbl} "
             f"| {q['kurt_med']:.2f} ({q['rot_kurt_med']:.2f}) "

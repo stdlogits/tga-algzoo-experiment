@@ -63,7 +63,7 @@ The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings a
 
 ## Models
 
-`tga_algzoo/models.py` has six paths, chosen by `ModelConfig.arch`:
+`tga_algzoo/models.py` has four paths, chosen by `ModelConfig.arch`:
 
 - `btga` (default): Bilinear Triply Gated Attention (`pretrain-experiment`
   condition `DB`). Queries are SiLU then a per-head RMSNorm with gain, keys SiLU
@@ -74,17 +74,14 @@ The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings a
   the norms are elementwise and the gate is per channel, Q units, K units, OV
   units and SwiGLU units each sit in a privileged basis, with `B_h` wiring Q to
   K inside each head.
-- `hybrid`: `pretrain-experiment`'s Gated DeltaNet (negative eigenvalues) on
-  every layer but the last, then causal NoPE bTGA (`pretrain-experiment`
-  condition `DB`).
-- `bhybrid`: bilinear GDN (**bGDN**, adding a per-head identity-initialized
-  Hyperball routing matrix `B_h` on L2-normalized GDN queries before the
-  recurrence) on layers `0..L-2`, then causal NoPE bTGA on layer `L-1`
-  (`pretrain-experiment` condition `DBC`).
-- `gdn` / `bgdn`: plain GDN or bilinear bGDN on every layer. The NoPE paths
-  (`hybrid`, `bhybrid`, `gdn`, `bgdn`) give the continuous value embedding a
-  learned bias; without a position vector, layer 0's RMSNorm would otherwise see
-  only `sign(x)`.
+- `hybrid`: bilinear GDN (**bGDN**, `pretrain-experiment`'s Gated DeltaNet with
+  negative eigenvalues plus a per-head identity-initialized Hyperball routing
+  matrix `B_h` on L2-normalized queries before the recurrence) on layers
+  `0..L-2`, then causal NoPE bTGA on layer `L-1` (`pretrain-experiment`
+  condition `DBC`).
+- `bgdn`: pure bGDN on every layer. The NoPE paths (`hybrid`, `bgdn`) give the
+  continuous value embedding a learned bias; without a position vector, layer
+  0's RMSNorm would otherwise see only `sign(x)`.
 - `rnn`: ARC's one-layer bias-free ReLU RNN, as a reference.
 
 Note: `asm.py`, `frame.py`, `unit_graph.py`, and `simplify.py` (and their tests)

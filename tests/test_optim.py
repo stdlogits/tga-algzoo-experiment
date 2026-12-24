@@ -205,8 +205,8 @@ def test_normuonh_state_dict_roundtrip_preserves_trajectory():
         assert torch.allclose(p1, p2, atol=1e-6)
 
 
-@pytest.mark.parametrize("arch", ["hybrid", "bhybrid", "gdn", "bgdn"])
-def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
+@pytest.mark.parametrize("arch", ["hybrid", "bgdn"])
+def test_hybrid_and_bgdn_parameter_partitioning_rates_and_hyperball(arch):
     cfg = ModelConfig(
         task="2nd_argmax",
         seq_len=5,
@@ -279,7 +279,7 @@ def test_hybrid_and_gdn_parameter_partitioning_rates_and_hyperball(arch):
     assert any(not math.isclose(p.detach().norm().item(), r0, rel_tol=1e-4) for p, r0 in zip(groups[FREE_CONTROL_GROUP], init_ctrl))
 
 
-@pytest.mark.parametrize("arch,expected_b", [("btga", 4), ("hybrid", 2), ("bhybrid", 4), ("bgdn", 4)])
+@pytest.mark.parametrize("arch,expected_b", [("btga", 4), ("hybrid", 4), ("bgdn", 4)])
 def test_bilinear_matrices_are_hyperball_and_move_off_identity(arch, expected_b):
     cfg = ModelConfig(
         task="2nd_argmax",
