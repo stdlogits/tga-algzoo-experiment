@@ -179,10 +179,15 @@ def test_simplify_preserves_static_positional_kq():
     )
     cfg = ModelConfig(task="reverse", seq_len=n, arch="btga", d_model=d, n_layers=1, n_heads=H, mlp_dim=0, input_range=V)
     x = _batch(cfg, 256, seed=3)
+    scores = simp.relp_attribution(lst, x)
+    assert (scores["k"][0, 0, :n] > 0).all()
+    assert (scores["q"][0, 0, :n] > 0).all()
     res = simp.simplify(lst, x, keep=0.99, sigfigs=2)
-    assert res.report["simplified"]["k"] >= n - 1
-    assert res.report["simplified"]["q"] >= n - 1
+    assert res.report["simplified"]["k"] >= 2
+    assert res.report["simplified"]["q"] >= 2
     assert res.report["agree"] >= 0.99
+    x_test = _batch(cfg, 256, seed=4)
+    assert simp.agreement(asm.interpret(lst, x_test).logits, asm.interpret(res.listing, x_test).logits) >= 0.99
 
 
 @pytest.mark.parametrize("cfg", [

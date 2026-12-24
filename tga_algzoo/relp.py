@@ -3,18 +3,24 @@
 Used by both `frame.py` (RelP-weighted canonical frame discovery) and `simplify.py` (RelP-ordered
 coarse and unit pruning).
 
-Implements `neuron-lens` RelP rules in float64:
-- Pre-sublayer RMSNorm / per-head RMSNorm & L2Norm: LN rule (detached denominator).
-- SiLU: identity rule `z * sigmoid(z).detach()` (exact forward, derivative `sigma(z)`).
-- Gated / bilinear products: half rule (`beta = 0.5`).
-- bTGA softmax: adaptive-temperature softmax backward (true derivative when `std(scores) <= 1.5`,
-  softened on saturated pointer heads so relevance still flows to Q, K, B_h, and earlier layers).
-- bGDN delta-rule recurrence: linear state-transition transport `alpha_t (I - beta_t k_t k_t^T)`
-  with `<= 1` spectral norm (preventing `0.5^T` temporal vanishing) and half-rule attribution to
-  `alpha`, `beta`, `k`, and `q`, with full value transport on `v`.
-- Final RMSNorm: exact gradient + `0.15 * logit_spread` objective for classification so
-  `W_U`-null-space temperature/entropy units receive accurate attribution.
-- Aggregation: `RMS + 0.5 * CVaR_99` (top-1% mean) so rare-branch circuits are not drowned out.
+Follows `neuron-lens`'s exact RelP derivative rules (`neuron_lens/rules.py`, arXiv:2508.21258) in
+float64:
+- **LN rule:** pre-sublayer residual RMSNorms and bGDN's per-head output RMSNorm hold their
+  `rsqrt` constant (detached denominator).
+- **Identity rule:** every SiLU (MLP gate, bTGA Q/K, and bGDN post-conv Q/K/V) linearizes as
+  `z * sigmoid(z).detach()`.
+- **Half rule (`beta = 0.5`):** elementwise vector gates (`o * sigmoid(g)` and `SiLU(gate) * up`)
+  pass half of each factor's change, with true `sigmoid(g)`.
+- **True derivative** on scalar/mixing weights and Q/K norms: bTGA Q/K RMSNorms, bilinear scores
+  `q @ B_h @ k^T / sqrt(D)`, softmax attention weights, bGDN L2 norms, and the entire bGDN
+  delta-rule recurrence (`q`, `k`, `v`, `alpha`, `beta`). Keeping the true derivative on Q/K norms
+  and L2 norms cancels the spurious radial component introduced by the pre-sublayer LN rule.
+
+Two pruning-specific choices sit on top of `neuron-lens`'s rules:
+- The final RMSNorm before `W_U` keeps its exact derivative (+ `0.15 * logit_spread` for
+  classification) so `W_U`-null-space temperature/entropy neurons receive nonzero attribution.
+- Per-example attributions are aggregated with `RMS + 0.5 * CVaR_99` (top-1% mean) so rare-branch
+  circuits are not drowned out by common-case noise.
 """
 
 from __future__ import annotations
@@ -25,131 +31,31 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .asm import EPS, Listing, _causal_depthwise_conv
+from .asm import EPS, Listing, _causal_depthwise_conv, _gdn_recurrence_exact
 
 HALF_RULE_BETA = 0.5
 
 
 def _relp_norm(r: torch.Tensor) -> torch.Tensor:
-    return r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
+    """RMSNorm under the LN rule: exact forward, detached rsqrt denominator."""
+    return r * torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
 
 
 def _exact_norm(r: torch.Tensor) -> torch.Tensor:
-    return r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)
+    """Exact RMSNorm (used at the final readout so W_U-null-space temperature units get grad)."""
+    return r * torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS)
 
 
 def _relp_silu(z: torch.Tensor) -> torch.Tensor:
-    """SiLU under neuron-lens's RelP identity rule: exact forward, derivative sigma(z)."""
+    """SiLU under the identity rule: exact forward, derivative `sigmoid(z)`."""
     lin = z * torch.sigmoid(z).detach()
     return F.silu(z).detach() + (lin - lin.detach())
 
 
 def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Elementwise product under neuron-lens's RelP half rule (beta = 0.5)."""
+    """Elementwise gate product under the half rule (`beta = 0.5`)."""
     da, db = a - a.detach(), b - b.detach()
     return (a * b).detach() + HALF_RULE_BETA * (da * b.detach() + a.detach() * db)
-
-
-def _relp_sigmoid(z: torch.Tensor) -> torch.Tensor:
-    y = torch.sigmoid(z)
-    ys = torch.sigmoid(z / 3.0)
-    return y.detach() + (ys - ys.detach())
-
-
-def _relp_softmax(scores: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-    """Exact softmax forward; adaptive-temperature softmax backward (equals true derivative when
-    `std(scores) <= 1.5`, softens saturated pointer heads so relevance flows to Q/K/B and early
-    layers)."""
-    s_fwd = scores.masked_fill(mask, float("-inf")) if mask is not None else scores
-    A = s_fwd.softmax(-1)
-    with torch.no_grad():
-        if mask is not None:
-            valid = ~mask
-            s_v = scores.masked_fill(mask, 0.0)
-            cnt = valid.sum(-1, keepdim=True).clamp(min=1)
-            mu = s_v.sum(-1, keepdim=True) / cnt
-            sd = (((s_v - mu).pow(2) * valid).sum(-1, keepdim=True) / cnt).sqrt().mean(dim=(0, 2), keepdim=True)
-        else:
-            sd = scores.std(dim=-1, keepdim=True).mean(dim=(0, 2), keepdim=True)
-        temp = (sd / 1.5).clamp(min=1.0)
-    s_soft = (scores / temp).masked_fill(mask, float("-inf")) if mask is not None else (scores / temp)
-    A_soft = s_soft.softmax(-1)
-    return A.detach() + (A_soft - A_soft.detach())
-
-
-def _relp_gdn_recurrence(
-    q_h: torch.Tensor,
-    k_h: torch.Tensor,
-    v_h: torch.Tensor,
-    alpha_h: torch.Tensor,
-    beta_h: torch.Tensor,
-    *,
-    last_only: bool = False,
-) -> torch.Tensor:
-    """Exact-forward delta-rule recurrence with RelP backward rules.
-
-    State persistence uses the exact linear transition `alpha_t (I - beta_t k_t k_t^T)` (spectral
-    norm <= 1, avoiding `0.5^T` exponential decay across time), values flow with weight 1.0
-    (matching `A @ v` in bTGA), and `alpha`, `beta`, `k`, `q` receive half-rule (`0.5`) attribution.
-    """
-    B, H, T, D = k_h.shape
-    BH = B * H
-    ks = k_h.reshape(BH, T, D).unbind(1)
-    vs = v_h.reshape(BH, T, D).unbind(1)
-    alphas = alpha_h.reshape(BH, T, 1, 1).unbind(1)
-    betas = beta_h.reshape(BH, T, 1).unbind(1)
-
-    state = k_h.new_zeros(BH, D, D)
-    outputs = []
-    qs = None if last_only else q_h.reshape(BH, T, D).unbind(1)
-
-    for t in range(T):
-        a_t = alphas[t]          # [BH, 1, 1]
-        b_t = betas[t]           # [BH, 1]
-        k_t = ks[t]              # [BH, D]
-        v_t = vs[t]              # [BH, D]
-
-        a_d, b_d, k_d, s_d = a_t.detach(), b_t.detach(), k_t.detach(), state.detach()
-
-        # 1. Decay step: linear transport on state, half-rule on alpha_t
-        s_dec = state * a_d + HALF_RULE_BETA * (a_t - a_d) * s_d
-        s_dec_d = s_dec.detach()
-
-        # 2. Erase prediction: pred = k_t^T @ s_dec (linear transport on s_dec, half-rule on k_t)
-        pred_s = torch.bmm(k_d.unsqueeze(1), s_dec).squeeze(1)
-        pred_k = torch.bmm(k_t.unsqueeze(1), s_dec_d).squeeze(1)
-        pred = pred_s + HALF_RULE_BETA * (pred_k - pred_k.detach())
-
-        # 3. Delta write: (b_t * k_t) (v_t - pred)^T
-        diff = v_t - pred
-        diff_d = diff.detach()
-        w_fwd = torch.bmm((b_t * k_t).unsqueeze(2), diff.unsqueeze(1))
-        w_diff = torch.bmm((b_d * k_d).unsqueeze(2), diff.unsqueeze(1))
-        w_k = torch.bmm((b_d * k_t).unsqueeze(2), diff_d.unsqueeze(1))
-        w_b = torch.bmm((b_t * k_d).unsqueeze(2), diff_d.unsqueeze(1))
-        state = (
-            s_dec
-            + w_fwd.detach()
-            + (w_diff - w_diff.detach())
-            + HALF_RULE_BETA * ((w_k - w_k.detach()) + (w_b - w_b.detach()))
-        )
-
-        if not last_only:
-            q_t = qs[t]
-            o_fwd = torch.bmm(q_t.unsqueeze(1), state).squeeze(1)
-            o_s = torch.bmm(q_t.detach().unsqueeze(1), state).squeeze(1)
-            o_q = torch.bmm(q_t.unsqueeze(1), state.detach()).squeeze(1)
-            outputs.append(o_fwd.detach() + (o_s - o_s.detach()) + HALF_RULE_BETA * (o_q - o_q.detach()))
-
-    if last_only:
-        q_last = q_h[:, :, -1:].reshape(BH, 1, D)
-        o_fwd = torch.bmm(q_last, state)
-        o_s = torch.bmm(q_last.detach(), state)
-        o_q = torch.bmm(q_last, state.detach())
-        out = o_fwd.detach() + (o_s - o_s.detach()) + HALF_RULE_BETA * (o_q - o_q.detach())
-        return out.view(B, H, 1, D).transpose(1, 2)
-
-    return torch.stack(outputs, dim=1).view(B, H, T, D).transpose(1, 2)
 
 
 def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
@@ -211,22 +117,22 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
             q_pre = (nr[:, at] @ T_(ly.q.reshape(HD, d)).T).reshape(B, Tq, H, D)
             k_pre = (nr @ T_(ly.k.reshape(HD, d)).T).reshape(B, T, H, D)
             qs, ks = _relp_silu(q_pre), _relp_silu(k_pre)
-            q = (qs / torch.sqrt(qs.pow(2).mean(-1, keepdim=True) + EPS).detach()) * T_(ly.gamma)
-            k = ks / torch.sqrt(ks.pow(2).mean(-1, keepdim=True) + EPS).detach()
+            # Q/K norms keep their true derivative (neuron-lens: include_qk_norms=False)
+            q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * T_(ly.gamma)
+            k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + EPS)
             q.retain_grad()
             k.retain_grad()
 
+            # Bilinear scores and softmax keep their true derivative
             q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
             q_routed.retain_grad()
-            q_scaled = q_routed * (1.0 / math.sqrt(D))
-            s_fwd = torch.einsum("bihd,bjhd->bhij", q_scaled, k)
-            s_q = torch.einsum("bihd,bjhd->bhij", q_scaled, k.detach())
-            s_k = torch.einsum("bihd,bjhd->bhij", q_scaled.detach(), k)
-            scores = s_fwd.detach() + HALF_RULE_BETA * ((s_q - s_q.detach()) + (s_k - s_k.detach()))
-            A = _relp_softmax(scores, causal[at] if lst.causal else None)
+            scores = torch.einsum("bihd,bjhd->bhij", q_routed, k) * (1.0 / math.sqrt(D))
+            if lst.causal:
+                scores = scores.masked_fill(causal[at], float("-inf"))
+            A = scores.softmax(-1)
 
             v = (nr @ T_(ly.ov[:, :, 1].reshape(HD, d)).T).reshape(B, T, H, D)
-            g = _relp_sigmoid(nr[:, at] @ T_(ly.ov[:, :, 0].reshape(HD, d)).T)
+            g = torch.sigmoid(nr[:, at] @ T_(ly.ov[:, :, 0].reshape(HD, d)).T)
             o = torch.einsum("bhij,bjhc->bihc", A, v).reshape(B, Tq, HD)
             act_ov = _relp_half(o, g)
             act_ov.retain_grad()
@@ -254,28 +160,30 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
             k_act = _relp_silu(k_pre).reshape(B, T, H, D)
             v_act = _relp_silu(v_pre).reshape(B, T, H, D)
 
-            q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS).detach()
-            k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS).detach()
+            # L2 norms, alpha/beta, and the delta-rule recurrence keep their true derivative
+            q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)
+            k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)
             q = q_full[:, at]
             q.retain_grad()
             k.retain_grad()
 
             decay = -torch.exp(T_(ly.A_log))[None, None, :] * F.softplus(raw_a + T_(ly.dt_bias)[None, None, :])
             alpha = decay.exp()
-            beta = 2.0 * _relp_sigmoid(raw_b)
+            beta = 2.0 * torch.sigmoid(raw_b)
             alpha.retain_grad()
             beta.retain_grad()
 
             q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
             q_routed.retain_grad()
             q_h = q_routed.transpose(1, 2) * (D ** -0.5)
-            out_raw = _relp_gdn_recurrence(
+            out_raw = _gdn_recurrence_exact(
                 q_h, k.transpose(1, 2), v_act.transpose(1, 2),
                 alpha.transpose(1, 2), beta.transpose(1, 2),
                 last_only=is_last_only,
             )
-            o = out_raw / torch.sqrt(out_raw.pow(2).mean(-1, keepdim=True) + EPS).detach()
-            g = _relp_sigmoid(g_pre)
+            # Output RMSNorm takes the LN rule; output gate takes the half rule with true sigmoid
+            o = _relp_norm(out_raw)
+            g = torch.sigmoid(g_pre)
             act_ov = _relp_half(o.reshape(B, Tq, HD), g)
             act_ov.retain_grad()
 
