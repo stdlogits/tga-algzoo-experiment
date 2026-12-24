@@ -213,7 +213,7 @@ def test_unified_decompile_auto_dispatch_and_superposed_compile():
 
     # 1. Compact superposed compiled `reverse` model decompiles cleanly under `mode="auto"` -> `"exhaustive"`!
     src_rev = "(btga (n 6) (tok 6) (out 6) (readout all) (gather (- (- n 1) pos) tok))"
-    lst_sup = compile_program(src_rev, superpose=True)
+    lst_sup = compile_program(src_rev)
     x_rev = torch.randint(0, 6, (256, 6), generator=torch.Generator().manual_seed(5))
     res_sup = decompile(lst_sup, x_rev)
     assert res_sup.stats["mode"] == "exhaustive"

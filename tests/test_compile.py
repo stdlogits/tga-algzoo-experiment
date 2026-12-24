@@ -213,18 +213,49 @@ def test_compile_gate1_regressions():
 
 
 def test_compile_natural_embeddings_and_superposition():
-    """Compiled models use natural O(1) embeddings (no giant 12x anchor) and support Welch-bound ETF superposition."""
+    """Compiled models use natural O(1) embeddings, always-on ETF superposition, 0-MLP concave readouts, and simplex KV."""
+    from tga_algzoo import simplify
+
     src = "(btga (n 12) (tok 12) (out 12) (readout all) (gather (- (- n 1) pos) tok))"
-    lst_std = compile_program(src, superpose=False)
-    lst_sup = compile_program(src, superpose=True)
-    # 1. Natural O(1) embedding norm (no 12x anchor spike!)
-    assert float(np.linalg.norm(lst_std.embed, axis=-1).max()) < 3.0
+    lst_sup = compile_program(src)
+    # 1. Natural O(1) embedding norm (no 12x anchor spike!) and strict ETF compression below naive 1 + 11 + 11 + 12 = 35
     assert float(np.linalg.norm(lst_sup.embed, axis=-1).max()) < 3.0
-    # 2. Superposition compresses residual width `d` strictly while staying 100% exact!
-    assert lst_sup.d < lst_std.d
+    assert lst_sup.d < 30
     x = torch.randint(0, 12, (128, 12), generator=torch.Generator().manual_seed(3))
     y = shrdlu.eval_program(shrdlu.parse_program(src), x).preds
-    assert (asm.interpret(lst_std, x).logits.argmax(-1) == y).float().mean().item() == 1.0
     assert (asm.interpret(lst_sup, x).logits.argmax(-1) == y).float().mean().item() == 1.0
+
+    # 2. Always-on superposition with scalar `pos` (sort) works cleanly with 100% accuracy!
+    src_sort = """
+    (btga (n 6) (tok 4) (out 4) (readout all)
+      (define cdf (cumsum-vec (mean (one-hot tok))))
+      (cond ((< pos (* (vec-ref cdf 0) n)) 0)
+            ((< pos (* (vec-ref cdf 1) n)) 1)
+            ((< pos (* (vec-ref cdf 2) n)) 2)
+            (else 3)))
+    """
+    lst_sort = compile_program(src_sort)
+    xs = torch.randint(0, 4, (128, 6), generator=torch.Generator().manual_seed(11))
+    ys = shrdlu.eval_program(shrdlu.parse_program(src_sort), xs).preds
+    assert (asm.interpret(lst_sort, xs).logits.argmax(-1) == ys).float().mean().item() == 1.0
+
+    # 3. 0-MLP concave piecewise-linear `hist` and `since_zero` + simplex-packed `kv_overwrite`!
+    lst_hist = compile_program("(btga (n 6) (tok 4) (out 7) (readout all) (quantize (* (hist-of tok) n) 6))")
+    st_hist = simplify.listing_stats(lst_hist)
+    assert st_hist["mlp"] == 0 and st_hist["layers"] == 1
+    assert (asm.interpret(lst_hist, xs).logits.argmax(-1) == shrdlu.eval_program(shrdlu.parse_program("(btga (n 6) (tok 4) (out 7) (readout all) (quantize (* (hist-of tok) n) 6))"), xs).preds).float().mean().item() == 1.0
+
+    src_sz = "(hybrid (n 8) (tok 3) (out 9) (readout all) causal nope (reset-count (= tok 0)))"
+    lst_sz = compile_program(src_sz)
+    st_sz = simplify.listing_stats(lst_sz)
+    assert st_sz["mlp"] == 0 and st_sz["layers"] == 1
+    xsz = torch.randint(0, 3, (128, 8), generator=torch.Generator().manual_seed(19))
+    assert (asm.interpret(lst_sz, xsz).logits.argmax(-1) == shrdlu.eval_program(shrdlu.parse_program(src_sz), xsz).preds).float().mean().item() == 1.0
+
+    src_kv = "(hybrid (n 13) (tok 6) (out 6) (readout all) causal nope (define st (kv-store (shift 1 tok) tok)) (kv-get st tok 'none))"
+    lst_kv = compile_program(src_kv)
+    st_kv = simplify.listing_stats(lst_kv)
+    assert st_kv["ov"] == 5  # V_out - 1 simplex-packed OV channels!
+
 
 

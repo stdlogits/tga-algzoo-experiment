@@ -282,12 +282,16 @@ class _FastEval:
         start_site: str | None,
         edit_layer: int | None,
         prep_c: PreparedListing | None,
+        max_step_kl: float | None = None,
     ) -> bool:
+        cur_kl = self.cur_metrics[1]
         if self._chunked_kl:
             ag, mkl, tkl = self._chunked_ag_kl(lg)
             if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
                 return False
             if self.max_kl is not None and mkl > self.max_kl * frac:
+                return False
+            if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
                 return False
             if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
                 return False
@@ -319,6 +323,8 @@ class _FastEval:
                 return False
             if self.max_kl is not None and mkl > self.max_kl * frac:
                 return False
+            if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
+                return False
             if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
                 return False
             if cand is not None:
@@ -332,6 +338,8 @@ class _FastEval:
         per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
         mkl = float(per_pred.mean().item())
         if self.max_kl is not None and mkl > self.max_kl * frac:
+            return False
+        if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
             return False
         tkl = float(per_pred.topk(self.k_tail, sorted=False).values.mean().item())
         if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
@@ -348,6 +356,7 @@ class _FastEval:
         frac: float = 1.0,
         start_site: str | None = None,
         edit_layer: int | None = None,
+        max_step_kl: float | None = None,
     ) -> bool:
         prep_c: PreparedListing | None = None
         part = (
@@ -377,7 +386,8 @@ class _FastEval:
                 lg = interpret(cand, self.x, dtype=self.dtype, device=self.device, logits_only=True).logits
 
         return self._eval_logits(
-            lg, cand, frac=frac, start_site=start_site, edit_layer=edit_layer, prep_c=prep_c
+            lg, cand, frac=frac, start_site=start_site, edit_layer=edit_layer, prep_c=prep_c,
+            max_step_kl=max_step_kl,
         )
 
     def check_from_resid(
@@ -423,22 +433,23 @@ class _FastEval:
             lg, None, frac=frac, start_site=None, edit_layer=None, prep_c=None
         )
 
-    def bind(self, frac: float) -> _BoundOk:
-        return _BoundOk(self, frac)
+    def bind(self, frac: float, *, max_step_kl: float | None = None) -> _BoundOk:
+        return _BoundOk(self, frac, max_step_kl=max_step_kl)
 
 
 class _BoundOk:
     """Callable `ok_fn(cand)` bound to a `_FastEval` + budget fraction, also exposing suffix checks."""
 
-    def __init__(self, ev: _FastEval, frac: float) -> None:
+    def __init__(self, ev: _FastEval, frac: float, *, max_step_kl: float | None = None) -> None:
         self.ev = ev
         self.frac = frac
+        self.max_step_kl = max_step_kl
 
     def __call__(self, cand: Listing) -> bool:
-        return self.ev.check(cand, frac=self.frac)
+        return self.ev.check(cand, frac=self.frac, max_step_kl=self.max_step_kl)
 
     def at(self, cand: Listing, start_site: str | None = None, edit_layer: int | None = None) -> bool:
-        return self.ev.check(cand, frac=self.frac, start_site=start_site, edit_layer=edit_layer)
+        return self.ev.check(cand, frac=self.frac, start_site=start_site, edit_layer=edit_layer, max_step_kl=self.max_step_kl)
 
     def accept(self, lst: Listing, *, start_site: str | None = None, edit_layer: int | None = None) -> None:
         self.ev.set_current(lst, start_site=start_site, edit_layer=edit_layer)
@@ -3699,12 +3710,13 @@ def simplify(
         before = listing_stats(out)
         key_before = (before["units"], before["b_nnz"], before["slots"], before["nnz"])
 
-        f_coarse = 0.6 if rnd == 0 else 0.95
+        f_coarse = 0.25 if rnd == 0 else 0.95
         f_mid = 0.8 if rnd == 0 else 0.95
         f_late = 0.95
         tag = f"r{rnd + 1}"
 
-        ok_coarse = ev.bind(f_coarse)
+        step_kl_cap = (0.08 * max_kl) if (rnd == 0 and max_kl is not None and not scalar) else None
+        ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap)
         ok_mid = ev.bind(f_mid)
         ok_late = ev.bind(f_late)
 

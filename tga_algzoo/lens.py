@@ -207,16 +207,86 @@ def btga_pair_credits(
 
 
 
+LENS_FLOOR = 0.1  # eigenvalue floor share for polar(S) and read_metric(R) (matches neuron-lens)
+
+
+def polar_matrix(K: np.ndarray, *, floor_frac: float = LENS_FLOOR) -> np.ndarray:
+    """`[d, d]` float64 polar whitener `(K Kᵀ + floor·I)^(-1/2)` at unit mean diagonal.
+
+    Removes S-lens stretch (p = 1/2 midpoint between transpose and inverse) while keeping the
+    null space bounded and preserving strict orthogonal-frame invariance (`K -> Q K Qᵀ`).
+    """
+    Kd = K.astype(np.float64)
+    A = Kd @ Kd.T
+    kap, U = np.linalg.eigh(0.5 * (A + A.T))
+    kap = np.maximum(kap, 0.0)
+    fl = max(1e-12, floor_frac * float(kap.mean()))
+    M = (U * ((kap + fl) ** -0.5)[None, :]) @ U.T
+    md = float(np.mean(np.diag(M)))
+    return M / md if md > 1e-12 else M
+
+
+def readout_gram(W_U: np.ndarray | torch.Tensor, *, chunk: int = 16384) -> np.ndarray:
+    """`[d, d]` float64 centered unembedding Gram `W̄_Uᵀ W̄_U` (chunked for large vocabularies)."""
+    if isinstance(W_U, torch.Tensor):
+        C, d = W_U.shape
+        gram = torch.zeros((d, d), dtype=torch.float64, device="cpu")
+        total = torch.zeros(d, dtype=torch.float64, device="cpu")
+        for s in range(0, C, chunk):
+            u = W_U[s : s + chunk].detach().float()
+            gram += (u.T @ u).cpu().double()
+            total += u.sum(dim=0).cpu().double()
+        mean = total / max(1, C)
+        return (gram - C * torch.outer(mean, mean)).numpy()
+    U = W_U.astype(np.float64)
+    C = U.shape[0]
+    Uc = U - U.mean(axis=0, keepdims=True)
+    return Uc.T @ Uc
+
+
+def read_metric_matrix(
+    J: np.ndarray,
+    S_cov: np.ndarray,
+    gram: np.ndarray,
+    *,
+    floor_frac: float = LENS_FLOOR,
+) -> np.ndarray:
+    """`[d, d]` float64 R-lens read metric `G = S # Q⁻¹ = S^(1/2) (S^(1/2) Q S^(1/2) + floor·I)^(-1/2) S^(1/2)`.
+
+    Here `Q = Jᵀ (W̄_Uᵀ W̄_U) J` is the centered readout Gram pulled back through R-lens `J`, and
+    `S_cov` is the site's residual covariance `Σ` (which reduces identically to `diag(s²)` in a
+    canonical diagonal basis while staying strictly invariant to any orthogonal rotation `Q`).
+    Floors eigenvalues at `floor_frac` of the mean excluding the loudest (offset) mode.
+    """
+    Jd = J.astype(np.float64)
+    Sd = 0.5 * (S_cov.astype(np.float64) + S_cov.astype(np.float64).T)
+    s_eig, Us = np.linalg.eigh(Sd)
+    s_eig = np.maximum(s_eig, 0.0)
+    s_floor = max(1e-12, 1e-4 * float(s_eig.mean()))
+    S_half = (Us * np.sqrt(s_eig + s_floor)[None, :]) @ Us.T
+
+    Q_g = Jd.T @ gram.astype(np.float64) @ Jd
+    Qs = S_half @ Q_g @ S_half
+    kap, U = np.linalg.eigh(0.5 * (Qs + Qs.T))
+    kap = np.maximum(kap, 0.0)
+    base_mean = float(kap[:-1].mean()) if len(kap) > 1 and float(kap[:-1].mean()) > 1e-12 else float(kap.mean())
+    fl = max(1e-12, floor_frac * base_mean)
+    G = S_half @ ((U * ((kap + fl) ** -0.5)[None, :]) @ U.T) @ S_half
+    md = float(np.mean(np.diag(G)))
+    return G / md if md > 1e-12 else G
+
+
 @dataclass
 class RSLenses:
     """RelP-linearized dual S-lens (input space) and R-lens (output space) per sublayer.
 
-    Separates input basis `(tok V)` from output basis `(out C)` with exact `Q`-rotation-invariant
-    residual covariance metrics `cov_attn / cov_mlp` (`Σ_l = E[r_l r_l^T]`):
-    - `s_read(l, site, w_read, W_E)`:   `(W_E @ S_l^T) @ w_read`          (input tokens driving a read)
-    - `s_write(l, site, w_write, W_E)`: `(W_E @ S_l^T) @ (Σ_l^{-1} w)`    (input tokens written in S-space)
-    - `r_read(l, site, w_read, W_U)`:   `(W_U @ R_l) @ (Σ_l w_read)`      (draft outputs driving a read)
-    - `r_write(l, site, w_write, W_U)`: `(W_U @ R_l) @ w_write`           (output logits written in R-space)
+    Separates input basis `(tok V)` from output basis `(out C)` using `neuron-lens`'s polar and
+    readout-Gram metrics, generalized to full residual covariance `Σ_l` for strict orthogonal-frame
+    invariance:
+    - `s_read(l, site, w_read, W_E)`:   `(W_E @ S_l^T) @ w_read`                    (input tokens driving a read)
+    - `s_write(l, site, w_write, W_E)`: `(W_E @ S_l^T) @ (polar(S_l) @ w_write)`    (input tokens written in S-space)
+    - `r_read(l, site, w_read, W_U)`:   `(W_U @ R_l) @ (G_l @ w_read)`              (draft outputs driving a read, `G_l = Σ_l # Q_l^{-1}`)
+    - `r_write(l, site, w_write, W_U)`: `(W_U @ R_l) @ w_write`                     (output logits written in R-space)
     """
 
     S_attn: np.ndarray     # [L, d, d] forward Jacobian `embed -> L attn input`
@@ -228,11 +298,14 @@ class RSLenses:
     s2_out: np.ndarray     # [d] RMS coordinate scale at final pre-norm `output`
     cov_attn: np.ndarray | None = None      # [L, d, d] exact residual covariance Σ at `L attn input`
     cov_mlp: np.ndarray | None = None       # [L, d, d] exact residual covariance Σ at `L mlp input`
-    inv_cov_attn: np.ndarray | None = None  # [L, d, d] regularized Σ^{-1} at `L attn input`
-    inv_cov_mlp: np.ndarray | None = None   # [L, d, d] regularized Σ^{-1} at `L mlp input`
+    inv_cov_attn: np.ndarray | None = None  # [L, d, d] eigenvalue-floored Σ^{-1} at `L attn input`
+    inv_cov_mlp: np.ndarray | None = None   # [L, d, d] eigenvalue-floored Σ^{-1} at `L mlp input`
     mean_readout_rw: np.ndarray | None = None  # [n_banks] mean readout router weights (if block-routing)
     mean_attn_rw: list[np.ndarray | None] = field(default_factory=list)
     mean_mlp_rw: list[np.ndarray | None] = field(default_factory=list)
+    _polar_cache: dict[tuple[int, str], np.ndarray] = field(default_factory=dict, repr=False)
+    _gram_cache: dict[int, np.ndarray] = field(default_factory=dict, repr=False)
+    _read_metric_cache: dict[tuple[int, str, int], np.ndarray] = field(default_factory=dict, repr=False)
 
     def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
         if site == "attn":
@@ -262,18 +335,30 @@ class RSLenses:
         return self._proj(W_E, S.T @ w_read.astype(np.float64))
 
     def s_write(self, l: int, site: str, w_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        """Project unit write vector `w_write` `[d]` into input token space `(tok V)` via `Σ_l^{-1}` + S-lens."""
-        S, _, _, inv_cov = self._mat_pair(l, site)
-        w64 = w_write.astype(np.float64)
-        w_cov = (inv_cov @ w64) if inv_cov is not None else (w64 / np.maximum((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2, 1e-8))
-        return self._proj(W_E, S.T @ w_cov)
+        """Project unit write vector `w_write` `[d]` into input token space `(tok V)` via `polar(S_l)`."""
+        S, _, _, _ = self._mat_pair(l, site)
+        key = (l, site)
+        P = self._polar_cache.get(key)
+        if P is None:
+            P = polar_matrix(S)
+            self._polar_cache[key] = P
+        return self._proj(W_E, S.T @ (P @ w_write.astype(np.float64)))
 
     def r_read(self, l: int, site: str, w_read: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
-        """Project unit read covector `w_read` `[d]` into draft output space `(out C)` via `Σ_l` + R-lens."""
+        """Project unit read covector `w_read` `[d]` into draft output space `(out C)` via `read_metric` (`Σ # Q⁻¹`)."""
         _, R, cov, _ = self._mat_pair(l, site)
-        w64 = w_read.astype(np.float64)
-        w_vec = (cov @ w64) if cov is not None else (w64 * ((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2))
-        return self._proj(W_U, R @ w_vec)
+        w_key = id(W_U)
+        gram = self._gram_cache.get(w_key)
+        if gram is None:
+            gram = readout_gram(W_U)
+            self._gram_cache[w_key] = gram
+        m_key = (l, site, w_key)
+        G = self._read_metric_cache.get(m_key)
+        if G is None:
+            S_cov = cov if cov is not None else np.diag((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2)
+            G = read_metric_matrix(R, S_cov, gram)
+            self._read_metric_cache[m_key] = G
+        return self._proj(W_U, R @ (G @ w_read.astype(np.float64)))
 
     def r_write(self, l: int, site: str, w_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit write vector `w_write` `[d]` into output logit space `(out C)` via R-lens."""
@@ -363,29 +448,78 @@ def fit_rs_lenses(
     def _cov_and_inv(r_t: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
         rf = r_t.reshape(-1, d).to(torch.float64 if dev.type != "mps" else torch.float32)
         C_m = ((rf.T @ rf) / max(1, rf.shape[0])).cpu().numpy().astype(np.float64)
-        ridge = max(1e-6, 1e-3 * float(np.trace(C_m)) / max(1, d))
-        return C_m, np.linalg.inv(C_m + ridge * np.eye(d, dtype=np.float64))
+        C_s = 0.5 * (C_m + C_m.T)
+        eig, U = np.linalg.eigh(C_s)
+        eig = np.maximum(eig, 0.0)
+        fl = max(1e-6, LENS_FLOOR * float(eig.mean()))
+        inv_C = (U * (1.0 / (eig + fl))[None, :]) @ U.T
+        return C_s, inv_C
 
-    def _route_with_weights(srcs: list[torch.Tensor], rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _route_with_map(
+        srcs: list[torch.Tensor], rt: tuple[np.ndarray, np.ndarray] | None
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        """Primal Block AttnRes router + exact linearization map `(w, vals, u)` with true softmax & key-norm derivative."""
         if rt is None:
             return sum(srcs[1:], srcs[0]), None
         vals = torch.stack(srcs, dim=0)  # [N, B, T, d]
-        rq = T_(rt[0])
-        rb = T_(rt[1])
-        dots = (vals * rq).sum(dim=-1)
-        inv_r = torch.rsqrt(vals.square().mean(dim=-1) + EPS)
+        rq = T_(rt[0])                   # [d]
+        rb = T_(rt[1])                   # [N]
+        dots = (vals * rq).sum(dim=-1)   # [N, B, T]
+        inv_r = torch.rsqrt(vals.square().mean(dim=-1) + EPS)  # [N, B, T]
         w = (dots * inv_r + rb[:, None, None]).softmax(dim=0)  # [N, B, T]
-        return (w.unsqueeze(-1) * vals).sum(dim=0), w
+        x_out = (w.unsqueeze(-1) * vals).sum(dim=0)
+        # Exact key-side logit derivative ∂ℓ_i / ∂v_i = ρ_i q - (ρ_i^3 (q · v_i) / d) v_i
+        u = inv_r.unsqueeze(-1) * rq - ((inv_r ** 3) * dots / d).unsqueeze(-1) * vals
+        return x_out, (w, vals, u)
+
+    def _router_jvp(
+        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        dv_list: list[torch.Tensor],
+    ) -> torch.Tensor:
+        """Exact forward derivative through Block AttnRes router: dx = Σ_i (w_i dv_i + w_i (dℓ_i - Σ_k w_k dℓ_k) v_i)."""
+        if rmap is None:
+            return sum(dv_list[1:], dv_list[0])
+        w, vals, u = rmap  # w: [N, B, T], vals/u: [N, B, T, d]
+        out_t = torch.zeros_like(dv_list[0])
+        dls: list[torch.Tensor] = []
+        dl_mean = torch.zeros(dv_list[0].shape[:-1], dtype=dv_list[0].dtype, device=dv_list[0].device)
+        for i, dvi in enumerate(dv_list):
+            wi = w[i].unsqueeze(-1)  # [B, T, 1]
+            out_t = out_t + wi.unsqueeze(-1) * dvi
+            dli = (dvi * u[i].unsqueeze(2)).sum(dim=-1)  # [B, T, K]
+            dls.append(dli)
+            dl_mean = dl_mean + wi * dli
+        for i, dli in enumerate(dls):
+            dw_i = w[i].unsqueeze(-1) * (dli - dl_mean)  # [B, T, K]
+            out_t = out_t + dw_i.unsqueeze(-1) * vals[i].unsqueeze(2)
+        return out_t
+
+    def _router_vjp(
+        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        g: torch.Tensor,
+    ) -> list[torch.Tensor]:
+        """Exact reverse derivative through Block AttnRes router: dv_i = w_i g + w_i (gw_i - Σ_k w_k gw_k) u_i."""
+        if rmap is None:
+            return [g.clone()]
+        w, vals, u = rmap
+        N = w.shape[0]
+        gws = [(g * vals[i].unsqueeze(2)).sum(dim=-1) for i in range(N)]  # each [B, T, K]
+        gw_mean = sum(w[i].unsqueeze(-1) * gws[i] for i in range(N))
+        return [
+            w[i].unsqueeze(-1).unsqueeze(-1) * g
+            + (w[i].unsqueeze(-1) * (gws[i] - gw_mean)).unsqueeze(-1) * u[i].unsqueeze(2)
+            for i in range(N)
+        ]
 
     for l, ly in enumerate(lst.layers):
         H, D = ly.heads, ly.head_dim
         HD = H * D
         opens = use_br and (l % K_br == 0)
-        rw_a: torch.Tensor | None = None
+        rmap_a: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if use_br:
             attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
-            r, rw_a = _route_with_weights(attn_srcs, ly.attn_router)
-            mean_attn_rw.append(None if rw_a is None else rw_a.mean(dim=(1, 2)).cpu().numpy())
+            r, rmap_a = _route_with_map(attn_srcs, ly.attn_router)
+            mean_attn_rw.append(None if rmap_a is None else rmap_a[0].mean(dim=(1, 2)).cpu().numpy())
         else:
             mean_attn_rw.append(None)
 
@@ -395,7 +529,7 @@ def fit_rs_lenses(
         nr_a = r * inv_rms_a
         info: dict[str, Any] = {
             "mixer": ly.mixer, "H": H, "D": D, "opens": opens,
-            "inv_rms_a": inv_rms_a, "rw_a": rw_a,
+            "inv_rms_a": inv_rms_a, "rmap_a": rmap_a,
         }
 
         W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
@@ -439,12 +573,12 @@ def fit_rs_lenses(
             })
 
         r = r + attn_write
-        rw_m: torch.Tensor | None = None
+        rmap_m: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if use_br:
             cell_partial = attn_write if opens else (cell_partial + attn_write)
             mlp_srcs = [*bank_sources, cell_partial]
-            r, rw_m = _route_with_weights(mlp_srcs, ly.mlp_router)
-            mean_mlp_rw.append(None if rw_m is None else rw_m.mean(dim=(1, 2)).cpu().numpy())
+            r, rmap_m = _route_with_map(mlp_srcs, ly.mlp_router)
+            mean_mlp_rw.append(None if rmap_m is None else rmap_m[0].mean(dim=(1, 2)).cpu().numpy())
         else:
             mean_mlp_rw.append(None)
 
@@ -453,7 +587,7 @@ def fit_rs_lenses(
         inv_rms_m = torch.rsqrt(r.square().mean(dim=-1, keepdim=True) + EPS)
         nr_m = r * inv_rms_m
         info["inv_rms_m"] = inv_rms_m
-        info["rw_m"] = rw_m
+        info["rmap_m"] = rmap_m
 
         if M > 0 and ly.mlp[:, 2].any():
             W_mg = T_(ly.mlp[:, 0])
@@ -483,10 +617,10 @@ def fit_rs_lenses(
 
         layer_lin.append(info)
 
-    rw_ro: torch.Tensor | None = None
+    rmap_ro: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     if use_br:
-        r_out, rw_ro = _route_with_weights(bank_sources, lst.readout_router)
-        mean_ro_rw = None if rw_ro is None else rw_ro.mean(dim=(1, 2)).cpu().numpy()
+        r_out, rmap_ro = _route_with_map(bank_sources, lst.readout_router)
+        mean_ro_rw = None if rmap_ro is None else rmap_ro[0].mean(dim=(1, 2)).cpu().numpy()
     else:
         r_out = r
         mean_ro_rw = None
@@ -580,10 +714,7 @@ def fit_rs_lenses(
         for l, info in enumerate(layer_lin):
             if use_br:
                 srcs = b_srcs if info["opens"] else [*b_srcs, c_part]
-                if info["rw_a"] is not None:
-                    dx = sum(info["rw_a"][i, :, :, None, None] * srcs[i] for i in range(len(srcs)))
-                else:
-                    dx = sum(srcs[1:], srcs[0])
+                dx = _router_jvp(info["rmap_a"], srcs)
             # S_attn[l, :, c0:c1] = mean_{b, t in pos_sl} dx[b, t, :, :].T
             S_attn[l, :, c0:c1] = dx[:, pos_sl].mean(dim=(0, 1)).T.cpu().numpy()
             dw_a = _jvp_attn(info, dx)
@@ -591,10 +722,7 @@ def fit_rs_lenses(
             if use_br:
                 c_part = dw_a if info["opens"] else (c_part + dw_a)
                 srcs_m = [*b_srcs, c_part]
-                if info["rw_m"] is not None:
-                    dx = sum(info["rw_m"][i, :, :, None, None] * srcs_m[i] for i in range(len(srcs_m)))
-                else:
-                    dx = sum(srcs_m[1:], srcs_m[0])
+                dx = _router_jvp(info["rmap_m"], srcs_m)
             S_mlp[l, :, c0:c1] = dx[:, pos_sl].mean(dim=(0, 1)).T.cpu().numpy()
             dw_m = _jvp_mlp(info, dx)
             dx = dx + dw_m
@@ -617,8 +745,8 @@ def fit_rs_lenses(
 
         if use_br:
             n_banks = len(bank_sources)
-            if rw_ro is not None:
-                d_banks = [rw_ro[i, :, :, None, None] * dy for i in range(n_banks)]
+            if rmap_ro is not None:
+                d_banks = _router_vjp(rmap_ro, dy)
             else:
                 d_banks = [dy.clone() for _ in range(n_banks)]
             d_cell: torch.Tensor | None = None
@@ -632,12 +760,13 @@ def fit_rs_lenses(
                 # Cotangent entering `mlp_write` is `d_cell`!
                 R_mlp[l, c0:c1, :] = d_cell[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
                 dy_m_in = _vjp_mlp(info, d_cell)
-                # Backprop through mlp_router to bank_sources[0..bank_ptr] and cell_partial
+                # Backprop through mlp_router (true derivative!) to bank_sources[0..bank_ptr] and cell_partial
                 n_s = bank_ptr + 1
-                if info["rw_m"] is not None:
+                if info["rmap_m"] is not None:
+                    parts_m = _router_vjp(info["rmap_m"], dy_m_in)
                     for i in range(n_s):
-                        d_banks[i] = d_banks[i] + info["rw_m"][i, :, :, None, None] * dy_m_in
-                    d_cell = d_cell + info["rw_m"][n_s, :, :, None, None] * dy_m_in
+                        d_banks[i] = d_banks[i] + parts_m[i]
+                    d_cell = d_cell + parts_m[n_s]
                 else:
                     for i in range(n_s):
                         d_banks[i] = d_banks[i] + dy_m_in
@@ -645,12 +774,12 @@ def fit_rs_lenses(
                 # Cotangent entering `attn_write` is `d_cell`!
                 R_attn[l, c0:c1, :] = d_cell[:, pos_sl].mean(dim=(0, 1)).cpu().numpy()
                 dy_a_in = _vjp_attn(info, d_cell)
-                n_sa = n_s if info["opens"] else (n_s + 1)
-                if info["rw_a"] is not None:
+                if info["rmap_a"] is not None:
+                    parts_a = _router_vjp(info["rmap_a"], dy_a_in)
                     for i in range(n_s):
-                        d_banks[i] = d_banks[i] + info["rw_a"][i, :, :, None, None] * dy_a_in
+                        d_banks[i] = d_banks[i] + parts_a[i]
                     if not info["opens"]:
-                        d_cell = d_cell + info["rw_a"][n_s, :, :, None, None] * dy_a_in
+                        d_cell = d_cell + parts_a[n_s]
                 else:
                     for i in range(n_s):
                         d_banks[i] = d_banks[i] + dy_a_in

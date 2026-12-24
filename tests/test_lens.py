@@ -144,3 +144,91 @@ def test_btga_pair_credits_exact_variance_identity():
     assert signed_c.shape == (H, D, D)
 
 
+def test_block_routing_router_derivative_matches_finite_diff():
+    """Verify `fit_rs_lenses` differentiates Block AttnRes routers (softmax + key norm) exactly."""
+    from test_lm_decompile import _make_heterogeneous_routed_listing
+
+    lst = _make_heterogeneous_routed_listing(seed=7)
+    # Zero out mixers/MLPs on layer 1 so layer 1's attn input depends ONLY on L0 writes + L1 attn_router!
+    # Even simpler: keep layer 0 & layer 1 linear (no mixer/mlp nonlinearity) by zeroing mixers/MLPs
+    # and placing nontrivial routing queries/biases, then test exact S_attn[1] and R_mlp[L-1] vs autograd!
+    c = lst.copy()
+    for ly in c.layers:
+        ly.ov[:] = 0.0
+        ly.mlp[:] = 0.0
+    # Give layer 0 a tiny linear identity-like write? Even better: test full autograd on the router itself
+    # via the exact residual at L0 mlp (when L0 attn is zero, bank=[tok], partial=0 -> router mixes [tok, 0])!
+    # Put a constant linear write on L0 attn (ov gate=0 -> sig=0.5, uniform v, nonzero o) so partial != 0
+    # and check R_mlp[L-1] (which is ∂top / ∂cell_last through readout_router!) against torch.autograd!
+    c = lst.copy()
+    x = torch.randint(0, c.vocab, (2, 6), generator=torch.Generator().manual_seed(9))
+    rs = lens.fit_rs_lenses(c, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+
+    # Compute exact autograd ∂top / ∂bank_last through readout_router on the primal banks!
+    run = interp.interpret(c, x, dtype=torch.float64)
+    # Reconstruct final bank sources cleanly from primal run
+    d = c.d
+    K_br = c.routing_block_size
+    banks = [run.writes["token"].double()]
+    for cell in range((c.n_layers + K_br - 1) // K_br):
+        l0, l1 = cell * K_br, min(c.n_layers, (cell + 1) * K_br)
+        part = torch.zeros_like(banks[0])
+        for l_i in range(l0, l1):
+            ly = c.layers[l_i]
+            part = part + (run.layers[l_i]["ov"].double() @ torch.as_tensor(ly.ov[:, :, 2].reshape(-1, d), dtype=torch.float64))
+            if c.mlp_dim > 0:
+                part = part + (run.layers[l_i]["mlp"].double() @ torch.as_tensor(ly.mlp[:, 2], dtype=torch.float64))
+        banks.append(part)
+
+    # Differentiate readout_router(banks) w.r.t. banks[-1] (which equals R_mlp[L-1]!)
+    b_last = banks[-1].detach().clone().requires_grad_(True)
+    vals = torch.stack([*banks[:-1], b_last], dim=0)
+    rq = torch.as_tensor(c.readout_router[0], dtype=torch.float64)
+    rb = torch.as_tensor(c.readout_router[1], dtype=torch.float64)
+    dots = (vals * rq).sum(dim=-1)
+    inv_r = torch.rsqrt(vals.square().mean(dim=-1) + asm.EPS)
+    w = (dots * inv_r + rb[:, None, None]).softmax(dim=0)
+    top = (w.unsqueeze(-1) * vals).sum(dim=0)  # [B, T, d]
+
+    pos_sl = slice(0, x.shape[1] - 1)
+    J_auto = np.zeros((d, d), dtype=np.float64)
+    for j in range(d):
+        g = torch.autograd.grad(top[:, pos_sl, j].mean(), b_last, retain_graph=True)[0]
+        J_auto[j] = g[:, pos_sl].sum(dim=(0, 1)).detach().numpy()
+
+    assert np.allclose(rs.R_mlp[-1], J_auto, atol=1e-5, rtol=1e-4)
+    # Also confirm it genuinely differs from the frozen-weight approximation (mean(w[-1]) * I)!
+    frozen_approx = float(w[-1, :, pos_sl].mean().item()) * np.eye(d)
+    assert float(np.linalg.norm(J_auto - frozen_approx)) > 1e-3
+
+
+def test_polar_and_read_metric_properties():
+    """Verify `polar_matrix` and `read_metric_matrix` match exact neuron-lens formulas & Q-invariance."""
+    rng = np.random.default_rng(17)
+    d, C = 10, 24
+    K = rng.standard_normal((d, d))
+    J = rng.standard_normal((d, d))
+    W_U = rng.standard_normal((C, d))
+    A = rng.standard_normal((d, d))
+    S_cov = A @ A.T + 0.1 * np.eye(d)
+
+    P = lens.polar_matrix(K)
+    assert abs(float(np.mean(np.diag(P))) - 1.0) < 1e-10
+    assert np.allclose(P, P.T, atol=1e-10)
+
+    gram = lens.readout_gram(W_U)
+    G = lens.read_metric_matrix(J, S_cov, gram)
+    assert abs(float(np.mean(np.diag(G))) - 1.0) < 1e-10
+    assert np.allclose(G, G.T, atol=1e-10)
+
+    # Exact Q-rotation equivariance: P(Q K Q^T) == Q P(K) Q^T and G(Q J Q^T, Q S Q^T, Q gram Q^T) == Q G Q^T
+    Q, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    assert np.allclose(lens.polar_matrix(Q @ K @ Q.T), Q @ P @ Q.T, atol=1e-8)
+    assert np.allclose(
+        lens.read_metric_matrix(Q @ J @ Q.T, Q @ S_cov @ Q.T, Q @ gram @ Q.T),
+        Q @ G @ Q.T,
+        atol=1e-8,
+    )
+
+
+

@@ -80,6 +80,111 @@ def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
     return E
 
 
+def _silu_inv(y: float) -> float:
+    """Exact inverse of `SiLU(z) = z * sigmoid(z)` on `y > 0` (12 Newton steps, exact to 1e-13)."""
+    z = max(float(y) + 0.5, 1.0)
+    for _ in range(12):
+        s = 1.0 / (1.0 + math.exp(-z))
+        f = z * s - y
+        df = s * (1.0 + z * (1.0 - s))
+        z -= f / max(df, 1e-12)
+    return z
+
+
+def _scan_input_usage(body: list[Any]) -> dict[str, bool]:
+    """Scan expanded shrdlu AST to determine which input views (`pos`/`tok` categorical, scalar, linear) are needed."""
+    u = {
+        "pos_cat": False,
+        "pos_scalar": False,
+        "tok_exact_linear": False,
+        "tok_scalar": False,
+        "uses_mod": False,
+    }
+    SCALAR_OPS = {"+", "-", "*", "/", "%", "abs", "min", "max", "bin", "<", "<=", ">", ">="}
+    LINEAR_TOK_OPS = {"one-hot", "gated-pool", "kv-store", "kv-get", "%", "modulo"}
+    KERNEL_OPS = {"select", "select~", "-select", "-select~"}
+
+    def walk(e: Any, in_kernel: bool = False) -> None:
+        if isinstance(e, str):
+            if e == "pos":
+                u["pos_cat"] = True
+            return
+        if not isinstance(e, list) or not e:
+            return
+        h = e[0]
+        if not isinstance(h, str):
+            for sub in e:
+                walk(sub, in_kernel)
+            return
+        if h in ("%", "modulo"):
+            u["uses_mod"] = True
+        if h == "define" and len(e) >= 3:
+            walk(e[2], in_kernel)
+            return
+        if h in ("let", "let*") and len(e) >= 3:
+            for b in e[1]:
+                if isinstance(b, list) and len(b) >= 2:
+                    walk(b[1], in_kernel)
+            for sub in e[2:]:
+                walk(sub, in_kernel)
+            return
+        if h == "ema~":
+            u["pos_cat"] = True
+            return
+        if h in KERNEL_OPS:
+            for sub in e[1:]:
+                walk(sub, in_kernel=True)
+            return
+        if in_kernel:
+            # Bare `(key pos)` as a scalar score factor needs `pos_scalar`!
+            if h == "key" and len(e) == 2 and e[1] == "pos":
+                u["pos_scalar"] = True
+                return
+            if h in ("=", "<>", "<", "<=", ">", ">="):
+                for sub in e[1:]:
+                    if sub == "pos" or (isinstance(sub, list) and len(sub) == 2 and sub[0] == "key" and sub[1] == "pos"):
+                        u["pos_cat"] = True
+                    else:
+                        walk(sub, in_kernel=True)
+                return
+            for sub in e[1:]:
+                walk(sub, in_kernel=True)
+            return
+        if h in LINEAR_TOK_OPS:
+            def _mark_tok(sub: Any) -> None:
+                if sub == "tok":
+                    u["tok_exact_linear"] = True
+                elif isinstance(sub, list):
+                    for z in sub:
+                        _mark_tok(z)
+            for sub in e[1:]:
+                _mark_tok(sub)
+                walk(sub, in_kernel=False)
+            return
+        if h in SCALAR_OPS:
+            for sub in e[1:]:
+                if sub == "pos":
+                    u["pos_scalar"] = True
+                elif sub == "tok":
+                    u["tok_scalar"] = True
+                else:
+                    walk(sub, in_kernel=False)
+            return
+        if h in ("=", "<>"):
+            for sub in e[1:]:
+                if sub == "tok":
+                    u["tok_exact_linear"] = True
+                else:
+                    walk(sub, in_kernel=False)
+            return
+        for sub in e[1:]:
+            walk(sub, in_kernel=in_kernel)
+
+    for form in body:
+        walk(form, in_kernel=False)
+    return u
+
+
 class CompileError(ValueError):
     """Raised when a shrdlu construct cannot be lowered to the requested architecture."""
 
@@ -108,6 +213,9 @@ class LinearStream:
     is_step_index_accum: bool = False
     # True when discrete basis rows live in a superposed ETF frame (use SiLU-thresholded Q/K reads)
     superposed: bool = False
+    # Optional lazy scalar materializer for 0-MLP concave readout streams (`bin`, `reset-count`)
+    lazy_scalar_fn: Any = None
+    _lazy_scalar_cached: LinearStream | None = None
 
 
 @dataclass
@@ -173,15 +281,15 @@ def _as_num(x: Any) -> float | None:
 
 
 class _Compiler:
-    def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4, superpose: bool = False) -> None:
+    def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4) -> None:
         self.prog = shrdlu.expand_macros(prog)
         issues = shrdlu.check_program(self.prog)
         if issues:
             raise CompileError("invalid shrdlu program: " + "; ".join(issues))
         self.conv_size = conv_size
-        self.superpose = superpose
+        self._usage = _scan_input_usage(self.prog.body)
         self._bias_amp = BIAS_AMP
-        self.d = 1  # slot 0 = natural O(1) shared bias direction (omitted at finalize if unused)
+        self.d = 1  # slot 0 = natural O(1) shared bias direction
         self.layers: list[_LayerBuilder] = []
         self.embed_vecs: np.ndarray | None = None
         self.pos_vecs: np.ndarray | None = None
@@ -190,78 +298,111 @@ class _Compiler:
         self.sym_table = dict(shrdlu._DEFAULT_SYMBOLS)
         self.sym_table["'none"] = self.prog.out - 1
 
-        # Allocate natural O(1) input embeddings (zero-mean regular simplex, or Welch-bound ETF when superpose=True!)
+        # Allocate natural O(1) input embeddings with always-on superposition & dead-input omission!
         self.env: dict[str, Any] = {}
         self.env["n"] = self._const_stream(float(self.prog.n))
         self.env["uniform"] = CompiledKernel(kind="uniform")
 
-        use_etf = (
-            superpose
-            and self.prog.vocab is not None
-            and ((self.prog.vocab + (0 if self.prog.nope else self.prog.n)) >= 8)
-        )
+        has_tok = self.prog.vocab is not None
+        V = self.prog.vocab if has_tok else 0
+        has_pos = not self.prog.nope
+        n = self.prog.n if has_pos else 0
+        pos_cat = has_pos and self._usage["pos_cat"]
+        pos_scalar = has_pos and self._usage["pos_scalar"]
+        tok_exact = has_tok and self._usage["tok_exact_linear"]
+        tok_scalar = has_tok and self._usage["tok_scalar"]
 
-        if use_etf:
-            V = self.prog.vocab
-            has_p = not self.prog.nope
-            n = self.prog.n if has_p else 0
-            M_tot = V + n
-            m_pack = max(4, min(M_tot - 3, math.ceil(0.67 * M_tot)))
-            pack_slots = self._alloc(m_pack)
-            E = _etf_frame(M_tot, m_pack)  # [V + n, m_pack]
-            E_tok = E[:V]
-            self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
-            self.embed_vecs[:, 0] = self._bias_amp
-            self.embed_vecs[:, pack_slots] = E_tok
-            W_tok = np.zeros((V, self.d), dtype=np.float64)
-            W_tok[:, pack_slots] = E_tok
-            self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, superposed=True)
-            if has_p:
-                E_pos = E[V:]
-                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
-                self.pos_vecs[:, pack_slots] = E_pos
-                W_pos = np.zeros((n, self.d), dtype=np.float64)
-                W_pos[:, pack_slots] = E_pos
-                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, superposed=True)
-            self._r_sq_embed = self._bias_amp ** 2 + (2.0 if has_p else 1.0)
-        else:
-            if self.prog.vocab is not None:
-                V = self.prog.vocab
-                if V >= 2:
-                    S_tok = _simplex_frame(V)  # [V, V-1], exact unit norm & zero mean!
-                    tok_slots = self._alloc(V - 1)
-                    self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
-                    self.embed_vecs[:, 0] = self._bias_amp
-                    self.embed_vecs[:, tok_slots] = S_tok * 0.45
-                    W_tok = np.zeros((V, self.d), dtype=np.float64)
-                    W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
-                    W_tok[:, 0] = (1.0 / V) / self._bias_amp
-                    sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
-                else:
-                    self.embed_vecs = np.zeros((1, self.d), dtype=np.float64)
-                    self.embed_vecs[0, 0] = self._bias_amp
-                    W_tok = np.zeros((1, self.d), dtype=np.float64)
-                    W_tok[0, 0] = 1.0 / self._bias_amp
+        # Always-on Welch-bound ETF superposition per categorical input stream (keeping `tok` and `pos`
+        # in clean disjoint subspaces so `fetch` transports pure `tok` / pure `pos` with 0 crosstalk!).
+        use_tok_etf = has_tok and (not tok_exact) and (V >= 7)
+        use_pos_etf = pos_cat and (n >= 7)
+
+        sig_sq = 0.0
+        if has_tok:
+            if use_tok_etf:
+                m_tok = max(4, min(V - 2, math.ceil(0.67 * V)))
+                tok_slots = self._alloc(m_tok)
+                E_tok = _etf_frame(V, m_tok)
+                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                self.embed_vecs[:, 0] = self._bias_amp
+                self.embed_vecs[:, tok_slots] = E_tok * 0.45
+                W_tok = np.zeros((V, self.d), dtype=np.float64)
+                W_tok[:, tok_slots] = E_tok / 0.45
+                sw_tok = None
+                if tok_scalar:
+                    ts_slot = self._alloc(1)[0]
+                    self.embed_vecs = _pad_vec(self.embed_vecs, self.d)
+                    scale_t = 0.45 / max(1, V - 1)
+                    self.embed_vecs[:, ts_slot] = np.arange(V, dtype=np.float64) * scale_t
                     sw_tok = np.zeros((1, self.d), dtype=np.float64)
+                    sw_tok[0, ts_slot] = 1.0 / scale_t
+                    W_tok = _pad_vec(W_tok, self.d)
+                    sig_sq += 0.45 ** 2
+                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok, superposed=True)
+                sig_sq += 0.45 ** 2
+            elif V >= 2:
+                S_tok = _simplex_frame(V)
+                tok_slots = self._alloc(V - 1)
+                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                self.embed_vecs[:, 0] = self._bias_amp
+                self.embed_vecs[:, tok_slots] = S_tok * 0.45
+                W_tok = np.zeros((V, self.d), dtype=np.float64)
+                W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
+                W_tok[:, 0] = (1.0 / V) / self._bias_amp
+                sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
                 self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
+                sig_sq += 0.45 ** 2
             else:
-                if self.prog.arch == "btga" and self.prog.nope:
-                    raise CompileError("btga with continuous (val) requires learned pos (remove (nope))")
-                x_slot = self._alloc(1)[0]
-                self.val_embed_slots[x_slot] = VAL_EMBED_AMP
-                if self.prog.nope:
-                    self.val_bias_slots[0] = self._bias_amp
-                W_x = np.zeros((1, self.d), dtype=np.float64)
-                W_x[0, x_slot] = 1.0 / VAL_EMBED_AMP
-                self.env["x"] = LinearStream(kind="real", W=W_x)
+                self.embed_vecs = np.zeros((1, self.d), dtype=np.float64)
+                self.embed_vecs[0, 0] = self._bias_amp
+                W_tok = np.zeros((1, self.d), dtype=np.float64)
+                W_tok[0, 0] = 1.0 / self._bias_amp
+                sw_tok = np.zeros((1, self.d), dtype=np.float64)
+                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
+                sig_sq += 0.45 ** 2
+        else:
+            if self.prog.arch == "btga" and self.prog.nope:
+                raise CompileError("btga with continuous (val) requires learned pos (remove (nope))")
+            x_slot = self._alloc(1)[0]
+            self.val_embed_slots[x_slot] = VAL_EMBED_AMP
+            if self.prog.nope:
+                self.val_bias_slots[0] = self._bias_amp
+            W_x = np.zeros((1, self.d), dtype=np.float64)
+            W_x[0, x_slot] = 1.0 / VAL_EMBED_AMP
+            self.env["x"] = LinearStream(kind="real", W=W_x)
+            sig_sq += VAL_EMBED_AMP ** 2
 
-            if not self.prog.nope:
-                n = self.prog.n
+        if has_pos:
+            if use_pos_etf:
+                m_pos = max(4, min(n - 2, math.ceil(0.67 * n)))
+                pos_slots = self._alloc(m_pos)
+                E_pos = _etf_frame(n, m_pos)
+                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                if not has_tok:
+                    self.pos_vecs[:, 0] = self._bias_amp
+                self.pos_vecs[:, pos_slots] = E_pos * 0.45
+                W_pos = np.zeros((n, self.d), dtype=np.float64)
+                W_pos[:, pos_slots] = E_pos / 0.45
+                sw_pos = None
+                if pos_scalar:
+                    ps_slot = self._alloc(1)[0]
+                    self.pos_vecs = _pad_vec(self.pos_vecs, self.d)
+                    mid_p = 0.5 * (n - 1)
+                    scale_p = 0.45 / max(1.0, mid_p)
+                    self.pos_vecs[:, ps_slot] = (np.arange(n, dtype=np.float64) - mid_p) * scale_p
+                    sw_pos = np.zeros((1, self.d), dtype=np.float64)
+                    sw_pos[0, ps_slot] = 1.0 / scale_p
+                    sw_pos[0, 0] = mid_p / self._bias_amp
+                    W_pos = _pad_vec(W_pos, self.d)
+                    sig_sq += 0.25 * (0.45 ** 2)
+                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos, superposed=True)
+                sig_sq += 0.45 ** 2
+            elif pos_cat:
                 if n >= 2:
-                    S_pos = _simplex_frame(n)  # [n, n-1], exact unit norm & zero mean!
+                    S_pos = _simplex_frame(n)
                     pos_slots = self._alloc(n - 1)
                     self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
-                    if self.prog.vocab is None:
+                    if not has_tok:
                         self.pos_vecs[:, 0] = self._bias_amp
                     self.pos_vecs[:, pos_slots] = S_pos * 0.45
                     W_pos = np.zeros((n, self.d), dtype=np.float64)
@@ -270,15 +411,34 @@ class _Compiler:
                     sw_pos = np.sum(W_pos * np.arange(n, dtype=np.float64)[:, None], axis=0, keepdims=True)
                 else:
                     self.pos_vecs = np.zeros((1, self.d), dtype=np.float64)
-                    if self.prog.vocab is None:
+                    if not has_tok:
                         self.pos_vecs[0, 0] = self._bias_amp
                     W_pos = np.zeros((1, self.d), dtype=np.float64)
                     W_pos[0, 0] = 1.0 / self._bias_amp
                     sw_pos = np.zeros((1, self.d), dtype=np.float64)
                 self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos)
+                sig_sq += 0.45 ** 2
+            elif pos_scalar:
+                ps_slot = self._alloc(1)[0]
+                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                if not has_tok:
+                    self.pos_vecs[:, 0] = self._bias_amp
+                mid_p = 0.5 * (n - 1)
+                scale_p = 0.45 / max(1.0, mid_p)
+                self.pos_vecs[:, ps_slot] = (np.arange(n, dtype=np.float64) - mid_p) * scale_p
+                W_pos = np.zeros((1, self.d), dtype=np.float64)
+                W_pos[0, ps_slot] = 1.0 / scale_p
+                W_pos[0, 0] = mid_p / self._bias_amp
+                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=W_pos.copy())
+                sig_sq += 0.25 * (0.45 ** 2)
+            else:
+                # `pos` is unused in the program -> 0 slots (just bias if continuous `val`)!
+                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                if not has_tok:
+                    self.pos_vecs[:, 0] = self._bias_amp
+                self.env["pos"] = self._const_stream(0.0, kind="pos")
 
-            sig_sq = (0.45 ** 2 if self.prog.vocab is not None else VAL_EMBED_AMP ** 2) + (0.0 if self.prog.nope else 0.45 ** 2)
-            self._r_sq_embed = self._bias_amp ** 2 + sig_sq
+        self._r_sq_embed = self._bias_amp ** 2 + sig_sq
         self._n_embed_slots = self.d
         self._null_temp_slots: set[int] = set()
 
@@ -303,11 +463,15 @@ class _Compiler:
         return LinearStream(kind=kind, W=W, is_none_w=in_w)
 
     def _vec_of(self, s: LinearStream) -> np.ndarray:
-        """Return scalar read vector `[d]` in current `self.d`."""
+        """Return scalar read vector `[d]` in current `self.d` (materializing lazy scalar streams if needed)."""
         if s.scalar_w is not None:
             return _pad_vec(s.scalar_w[0], self.d)
         if s.W.shape[0] == 1:
             return _pad_vec(s.W[0], self.d)
+        if s.lazy_scalar_fn is not None:
+            if s._lazy_scalar_cached is None:
+                s._lazy_scalar_cached = s.lazy_scalar_fn()
+            return self._vec_of(s._lazy_scalar_cached)
         raise CompileError(f"expected scalar stream, got {s.kind} of width {s.W.shape[0]}")
 
     def _mat_of(self, s: LinearStream) -> np.ndarray:
@@ -623,8 +787,10 @@ class _Compiler:
                     for ci in range(Wp.shape[0]):
                         sw_sub[0] += float(ci) * Wp[ci]
                     return LinearStream(
-                        kind="pos", W=Wp.copy(), domain=Wp.shape[0], scalar_w=sw_sub,
+                        kind="pos", W=Wp.copy(), domain=Wp.shape[0],
+                        scalar_w=None if args[0].superposed else sw_sub,
                         layer_ready=args[0].layer_ready, sublayer_ready=args[0].sublayer_ready,
+                        superposed=args[0].superposed,
                     )
                 if (
                     self.prog.out >= 2 and args[0].kind == "enum"
@@ -749,15 +915,38 @@ class _Compiler:
         if h == "bin":
             s = self._compile_expr(expr[1], env)
             cuts = [self._compile_expr(c, env) for c in expr[2]]
-            l = self._ready_mlp_layer([s, *cuts])
-            slot = self._alloc(1)[0]
+            c_vals = [self._is_const_scalar(c) for c in cuts]
             vs = self._vec_of(s)
-            for c in cuts:
-                vc = self._vec_of(c)
-                self._emit_step_mlp_cal(l, vs - vc, slot, scale=1.0, delta=0.15)
-            W = np.zeros((1, self.d), dtype=np.float64)
-            W[0, slot] = 1.0
-            return LinearStream(kind="enum", W=W, domain=len(cuts) + 1, layer_ready=l + 1, sublayer_ready="attn")
+
+            def _materialize_bin() -> LinearStream:
+                l_b = self._ready_mlp_layer([s, *cuts])
+                slot_b = self._alloc(1)[0]
+                vs_b = self._vec_of(s)
+                for c_s in cuts:
+                    vc = self._vec_of(c_s)
+                    self._emit_step_mlp_cal(l_b, vs_b - vc, slot_b, scale=1.0, delta=0.15)
+                W_b = np.zeros((1, self.d), dtype=np.float64)
+                W_b[0, slot_b] = 1.0
+                return LinearStream(kind="enum", W=W_b, domain=len(cuts) + 1, layer_ready=l_b + 1, sublayer_ready="attn")
+
+            # Exact 0-MLP concave piecewise-linear readout for strictly increasing constant cutpoints:
+            # L_k(s) = k*s - sum_{m=1..k} c_m has L_k - L_{k-1} = s - c_k, so argmax_k L_k(s) == bin(s, cuts)!
+            if cuts and all(cv is not None for cv in c_vals):
+                cf = [float(cv) for cv in c_vals]
+                if all(cf[i] < cf[i + 1] for i in range(len(cf) - 1)):
+                    K_b = len(cf) + 1
+                    W_lg = np.zeros((K_b, self.d), dtype=np.float64)
+                    pref = 0.0
+                    for k_i in range(K_b):
+                        if k_i > 0:
+                            pref += cf[k_i - 1]
+                        W_lg[k_i] = float(k_i) * vs - pref * self._anchor(1.0)
+                    return LinearStream(
+                        kind="logits", W=W_lg, domain=K_b,
+                        layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                        lazy_scalar_fn=_materialize_bin,
+                    )
+            return _materialize_bin()
 
         if h == "if":
             # Detect 3-arg latch `(if (prefix-or w) (accum (if w 0 1) (if w val 0)) 'none)` in hybrid/bgdn:
@@ -1000,6 +1189,18 @@ class _Compiler:
                     ci = int(c)
                     if 0 <= ci < s.W.shape[0]:
                         w = _pad_vec(s.W[ci], self.d)
+                        if s.superposed:
+                            l_c = self._ready_mlp_layer([s])
+                            slot_c = self._alloc(1)[0]
+                            w = _pad_vec(s.W[ci], self.d)
+                            self._emit_step_mlp_cal(l_c, w - self._anchor(0.60), slot_c, scale=1.0, delta=0.15)
+                            W_c = np.zeros((1, self.d), dtype=np.float64)
+                            if op == "<>":
+                                W_c[0] = self._anchor(1.0)
+                                W_c[0, slot_c] = -1.0
+                            else:
+                                W_c[0, slot_c] = 1.0
+                            return LinearStream(kind="bool", W=W_c, domain=2, layer_ready=l_c + 1, sublayer_ready="attn")
                         if op == "<>":
                             w = self._anchor(1.0) - w
                         return LinearStream(kind="bool", W=w[None, :], domain=2, layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready)
@@ -1007,7 +1208,7 @@ class _Compiler:
         if op in ("<", "<=", ">", ">=") and len(args) == 2:
             a, b = args
             cb = self._is_const_scalar(b)
-            if cb is not None and a.W.shape[0] >= 2:
+            if cb is not None and a.W.shape[0] >= 2 and not a.superposed:
                 w = np.zeros(self.d, dtype=np.float64)
                 Am = self._mat_of(a)
                 for c in range(a.W.shape[0]):
@@ -1313,19 +1514,37 @@ class _Compiler:
             (beta_nr * ((1.0 - beta_nr) ** (k - 1))) / (1.0 - (1.0 - beta_nr) ** k)
             for k in range(1, self.prog.n + 1)
         ]
-        cnt_slot = self._alloc(1)[0]
+
+        def _materialize_rc_scalar() -> LinearStream:
+            cnt_slot = self._alloc(1)[0]
+            v0_m = np.zeros(self.d, dtype=np.float64); v0_m[s0_slot] = 1.0
+            v1_m = np.zeros(self.d, dtype=np.float64); v1_m[s1_slot] = 1.0
+            self._emit_step_mlp_cal(l, v0_m - self._anchor(0.3), cnt_slot, scale=1.0, delta=0.1)
+            for idx in range(len(ratios) - 1):
+                mid = 0.5 * (ratios[idx] + ratios[idx + 1])
+                gap = max(0.005, 0.25 * (ratios[idx] - ratios[idx + 1]))
+                self._emit_step_mlp_cal(l, mid * v0_m - v1_m - self._anchor(0.005), cnt_slot, scale=1.0, delta=min(gap, 0.005))
+            W_s = np.zeros((1, self.d), dtype=np.float64)
+            W_s[0, cnt_slot] = 1.0
+            return LinearStream(kind="enum", W=W_s, domain=self.prog.n + 1, layer_ready=l + 1, sublayer_ready="attn")
+
+        # Exact 0-MLP concave piecewise-linear readout on `(s0, s1)`:
+        # L_0 = 0.2, L_k = -k*v1 + ((r_1 + 1) + sum_{m=1..k-1} mid_m)*v0  (L_{k+1} - L_k = mid_k*v0 - v1)!
         v0 = np.zeros(self.d, dtype=np.float64); v0[s0_slot] = 1.0
         v1 = np.zeros(self.d, dtype=np.float64); v1[s1_slot] = 1.0
-        # +1 whenever k >= 1 (i.e. o_0 > 0.3), plus +1 for each threshold o_1 < mid * o_0 (k >= 2..n)
-        self._emit_step_mlp_cal(l, v0 - self._anchor(0.3), cnt_slot, scale=1.0, delta=0.1)
-        for idx in range(len(ratios) - 1):
-            mid = 0.5 * (ratios[idx] + ratios[idx + 1])
-            gap = max(0.005, 0.25 * (ratios[idx] - ratios[idx + 1]))
-            # At k=0: v0=0, v1≈0 -> -0.005 keeps step strictly 0; at k>=idx+2: mid*v0 - v1 >= gap >> 0.005!
-            self._emit_step_mlp_cal(l, mid * v0 - v1 - self._anchor(0.005), cnt_slot, scale=1.0, delta=min(gap, 0.005))
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, cnt_slot] = 1.0
-        return LinearStream(kind="enum", W=W_out, domain=self.prog.n + 1, layer_ready=l + 1, sublayer_ready="attn")
+        K_rc = self.prog.n + 1
+        W_lg = np.zeros((K_rc, self.d), dtype=np.float64)
+        W_lg[0] = 4.0 * self._anchor(0.2)
+        pref = ratios[0] + 1.0
+        for k_i in range(1, K_rc):
+            if k_i >= 2:
+                pref += 0.5 * (ratios[k_i - 2] + ratios[k_i - 1])
+            W_lg[k_i] = 4.0 * (-float(k_i) * v1 + pref * v0)
+        return LinearStream(
+            kind="logits", W=W_lg, domain=K_rc,
+            layer_ready=l, sublayer_ready="mlp",
+            lazy_scalar_fn=_materialize_rc_scalar,
+        )
 
     def _compile_bgdn_accum(self, decay: float, val_s: LinearStream) -> LinearStream:
         """1-layer bGDN accumulator (used for NoPE `step-index` and `prefix-sum`)."""
@@ -1357,38 +1576,56 @@ class _Compiler:
             self.layers[l].heads.append(hd)
 
             # Exact theoretical ratio o_1(t) / o_0(t) = (β * (1-β)^t) / (1 - (1-β)^{t+1}), strictly decreasing in t!
+            # Telescoping ETF/simplex encoding: E[t] = E[0] + Σ_{k=0}^{n-2} 1[t > k] * (E[k+1] - E[k])!
+            # Uses ONLY `n - 1` boundary steps (HALF the MLPs!) AND packs into `m_pos` ETF slots
+            # while remaining 100% soft-attention tie-safe!
             n = self.prog.n
             ratios = []
             for t in range(n):
                 s0 = 1.0 - (1.0 - beta_nr) ** (t + 1)
                 s1 = beta_nr * ((1.0 - beta_nr) ** t)
                 ratios.append(s1 / s0)
-            pos_slots = self._alloc(n)
+
+            use_etf_p = n >= 6
+            if use_etf_p:
+                m_pos = max(4, min(n - 1, math.ceil(0.67 * n)))
+                E_pos = _etf_frame(n, m_pos)  # [n, m_pos]
+            else:
+                m_pos = max(1, n - 1)
+                E_pos = _simplex_frame(n) if n >= 2 else np.ones((1, 1), dtype=np.float64)
+
+            pos_slots = self._alloc(m_pos)
             v0 = np.zeros(self.d, dtype=np.float64); v0[s0_slot] = 1.0
             v1 = np.zeros(self.d, dtype=np.float64); v1[s1_slot] = 1.0
+            for t in range(n - 1):
+                mid = 0.5 * (ratios[t] + ratios[t + 1])
+                gap = max(0.005, 0.25 * (ratios[t] - ratios[t + 1]))
+                diff_v = E_pos[t + 1] - E_pos[t]  # [m_pos]
+                # Emit ONE step pair writing vector `diff_v` directly into `pos_slots`!
+                G = max(STEP_GAIN, 12.0 / max(1e-4, gap))
+                g1 = G * (mid * v0 - v1 + (0.5 * gap) * self._anchor(1.0))
+                g2 = G * (mid * v0 - v1 - (0.5 * gap) * self._anchor(1.0))
+                u_a = self._anchor(1.0)
+                d_pos = np.zeros(self.d, dtype=np.float64)
+                d_pos[pos_slots] = diff_v / (G * gap)
+                self._emit_mlp_tagged(l, g1, u_a, d_pos, rho_pow=2)
+                self._emit_mlp_tagged(l, g2, u_a, -d_pos, rho_pow=2)
+
+            # Readout: shifted by `E_pos[0]` via bias slot 0, so `r[pos_slots] + E_pos[0] == E_pos[t]`!
             W_pos = np.zeros((n, self.d), dtype=np.float64)
-            sw_pos = np.zeros((1, self.d), dtype=np.float64)
-            for t in range(n):
-                # ratios[0] > ratios[1] > ... > ratios[n-1]
-                if t == 0:
-                    mid = 0.5 * (ratios[0] + ratios[1]) if n > 1 else 0.5 * ratios[0]
-                    gap = max(0.005, 0.25 * (ratios[0] - ratios[1])) if n > 1 else 0.05
-                    self._emit_step_mlp_cal(l, v1 - mid * v0, pos_slots[t], scale=1.0, delta=gap)
-                elif t == n - 1:
-                    mid = 0.5 * (ratios[t - 1] + ratios[t])
-                    gap = max(0.005, 0.25 * (ratios[t - 1] - ratios[t]))
-                    self._emit_step_mlp_cal(l, mid * v0 - v1, pos_slots[t], scale=1.0, delta=gap)
-                else:
-                    mid_hi = 0.5 * (ratios[t - 1] + ratios[t])
-                    mid_lo = 0.5 * (ratios[t] + ratios[t + 1])
-                    gap = max(0.005, 0.25 * min(ratios[t - 1] - ratios[t], ratios[t] - ratios[t + 1]))
-                    self._emit_step_mlp_cal(l, v1 - mid_lo * v0, pos_slots[t], scale=1.0, delta=gap)
-                    self._emit_step_mlp_cal(l, v1 - mid_hi * v0, pos_slots[t], scale=-1.0, delta=gap)
-                W_pos[t, pos_slots[t]] = 1.0
-                sw_pos[0, pos_slots[t]] = float(t + 1)
+            if use_etf_p:
+                for t in range(n):
+                    W_pos[t, pos_slots] = E_pos[t]
+                    W_pos[t, 0] = float(np.dot(E_pos[t], E_pos[0])) / self._bias_amp
+                sw_pos = None
+            else:
+                for t in range(n):
+                    W_pos[t, pos_slots] = ((n - 1.0) / n) * E_pos[t]
+                    W_pos[t, 0] = (((n - 1.0) / n) * float(np.dot(E_pos[t], E_pos[0])) + (1.0 / n)) / self._bias_amp
+                sw_pos = np.sum(W_pos * np.arange(1, n + 1, dtype=np.float64)[:, None], axis=0, keepdims=True)
             return LinearStream(
                 kind="pos", W=W_pos, domain=n, scalar_w=sw_pos,
-                layer_ready=l + 1, sublayer_ready="attn", is_step_index_accum=True,
+                layer_ready=l + 1, sublayer_ready="attn", is_step_index_accum=True, superposed=use_etf_p,
             )
 
         # General signed scalar accumulator / EMA (e.g. `dyck` balance or `accum~` decay < 1)
@@ -1494,9 +1731,43 @@ class _Compiler:
             hd.q_convs.append(cq.copy())
             hd.B_entries.append((c, c, 1.0))
 
-        # Values: one-hot over output value domain (shifted by v_offset if applicable!)
+        # Values: simplex-packed `V_out - 1` OV channels & slots (matching real trained `kv_overwrite`!),
+        # using exact `SiLU^{-1}(S_c + 1.5)` so post-SiLU vertices live on a shifted regular simplex and
+        # invert `RMSNorm_D` cleanly to exact 0/1 indicators (or cosine-margin logits with `'none`).
         Wv = self._mat_of(v_base)
         V_out = Wv.shape[0] - v_offset
+        has_none_out = default is not None and default.is_none_w is not None and self.prog.out == V_out + 1
+        if V_out >= 3:
+            S_v = _simplex_frame(V_out)  # [V_out, V_out - 1]
+            Y_v = S_v + 1.5              # strictly positive in [0.5, 2.5]
+            Z_v = np.vectorize(_silu_inv)(Y_v)
+            Y_hat = Y_v / np.maximum(np.linalg.norm(Y_v, axis=1, keepdims=True), 1e-12)
+            m_v = V_out - 1
+            slots = self._alloc(m_v)
+            Wv_pad = _pad_vec(Wv, self.d)
+            for j in range(m_v):
+                v_read = np.zeros(self.d, dtype=np.float64)
+                for c in range(V_out):
+                    v_read += Z_v[c, j] * Wv_pad[c + v_offset]
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[slots[j]] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_read, w_wr, rho_pow=100)
+                hd.v_convs.append(cv.copy())
+            self.layers[l].heads.append(hd)
+            if has_none_out:
+                W_full = np.zeros((V_out + 1, self.d), dtype=np.float64)
+                for c in range(V_out):
+                    W_full[c, slots] = Y_hat[c]
+                W_full[V_out] = self._anchor(0.5)
+                return LinearStream(kind="logits", W=W_full, domain=V_out + 1, layer_ready=l, sublayer_ready="mlp")
+            # Invert `[Y_hat, 1]` -> exact 0/1 one-hot indicators over the `V_out - 1` simplex slots + bias!
+            M_sys = np.concatenate([Y_hat, np.ones((V_out, 1), dtype=np.float64)], axis=1)
+            A_inv = np.linalg.inv(M_sys).T  # [V_out, V_out]: row c dots [Y_hat[c'], 1] -> δ_{c, c'}
+            W_out = np.zeros((V_out, self.d), dtype=np.float64)
+            W_out[:, slots] = A_inv[:, :m_v]
+            W_out[:, 0] = A_inv[:, m_v] / self._bias_amp
+            return LinearStream(kind="enum", W=W_out, domain=V_out, layer_ready=l, sublayer_ready="mlp")
+
         slots = self._alloc(V_out)
         W_out = np.zeros((V_out, self.d), dtype=np.float64)
         for c in range(V_out):
@@ -1507,9 +1778,7 @@ class _Compiler:
             W_out[c, slots[c]] = 1.0
         self.layers[l].heads.append(hd)
 
-        # If default `'none` is provided (e.g. `induction` with `out = V + 1`), class `V` wins whenever
-        # no value channel fired (`sum(W_out) == 0`, so logit[none] = +0.5 beats 0 and loses to +1.0)!
-        if default is not None and default.is_none_w is not None and self.prog.out == V_out + 1:
+        if has_none_out:
             W_full = np.zeros((V_out + 1, self.d), dtype=np.float64)
             W_full[:V_out] = W_out
             W_full[V_out] = self._anchor(0.5)
@@ -1549,8 +1818,9 @@ class _Compiler:
             Wp = self._mat_of(pos_s)
             n = self.prog.n
             for t in range(n):
-                hd.q_reads.append(4.0 * Wp[t])
-                hd.k_reads.append(4.0 * Wp[t])
+                rv = 24.0 * (Wp[t] - self._anchor(0.65)) if pos_s.superposed else 4.0 * Wp[t]
+                hd.q_reads.append(rv)
+                hd.k_reads.append(rv.copy())
                 hd.gammas.append(1.0)
             for i in range(n):
                 for j in range(i + 1):
@@ -1561,21 +1831,48 @@ class _Compiler:
         deps = [val, *score_deps] + ([default] if default is not None else [])
         l = self._ready_attn_layer(deps, "btga")
 
-        # Lower OV bundle (use compact ETF output subspace when `superpose=True` on wide discrete streams!)
+        # Lower OV bundle with always-on ETF superposition (factored into `m_out` OV channels instead of `K`!)
+        # Note: anti-pointers (`-select`) require exact zero-sum simplex, and already-superposed ETF streams
+        # transport their existing `m_in` coordinates directly (avoiding coherence squaring!).
         sign = -1.0 if ker.anti else 1.0
         K = val.W.shape[0]
         W_val = self._mat_of(val)
-        use_etf_out = self.superpose and K >= 4 and (not has_where or default is None) and val.kind in ("enum", "pos")
-        if use_etf_out:
+        use_etf_out = (
+            K >= 4
+            and (not ker.anti)
+            and (not self._usage["uses_mod"])
+            and (not has_where or default is None)
+            and val.kind in ("enum", "pos")
+        )
+        if use_etf_out and val.superposed:
+            # Already lives in an ETF subspace! Transport its active basis slots directly (0 coherence squaring!)
+            nz_cols = [j for j in range(1, self.d) if np.abs(W_val[:, j]).max() > 1e-10]
+            m_out = len(nz_cols)
+            out_slots = self._alloc(m_out)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            for idx_j, src_j in enumerate(nz_cols):
+                v_j = np.zeros(self.d, dtype=np.float64)
+                v_j[src_j] = 1.0
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[out_slots[idx_j]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
+                W_out[:, out_slots[idx_j]] = W_val[:, src_j]
+            # Preserve any bias offset (e.g. telescoping `E_pos[0]` from `step-index`!)
+            W_out[:, 0] = W_val[:, 0]
+        elif use_etf_out:
             m_out = max(3, min(K - 1, math.ceil(0.67 * K)))
             out_slots = self._alloc(m_out)
             E_out = _etf_frame(K, m_out)  # [K, m_out]
             W_out = np.zeros((K, self.d), dtype=np.float64)
             W_out[:, out_slots] = E_out
-            for c in range(K):
+            W_val_pad = _pad_vec(W_val, self.d)
+            for j in range(m_out):
+                v_j = np.zeros(self.d, dtype=np.float64)
+                for c in range(K):
+                    v_j += E_out[c, j] * W_val_pad[c]
                 w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[out_slots] = sign * E_out[c]
-                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), W_val[c], w_wr, rho_pow=1)
+                w_wr[out_slots[j]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
         else:
             slots = self._alloc(K)
             W_out = np.zeros((K, self.d), dtype=np.float64)
@@ -1640,8 +1937,10 @@ class _Compiler:
 
         # Unwrap `(where pred score)`
         if isinstance(sc_expr, list) and len(sc_expr) == 3 and sc_expr[0] == "where":
-            self._add_score_factor(hd, sc_expr[1], env, scale=2.5 * ATTN_SHARP, deps_out=deps_out)
-            self._add_score_factor(hd, sc_expr[2], env, scale=sgn * (0.4 * gain), deps_out=deps_out)
+            self._add_score_factor(hd, sc_expr[1], env, scale=5.0 * ATTN_SHARP, deps_out=deps_out)
+            self._add_score_factor(
+                hd, sc_expr[2], env, scale=sgn * (2.5 * gain if not soft else gain), deps_out=deps_out,
+            )
             return True
 
         # Unwrap `(lex f1 f2 ...)` with geometrically decaying gains
@@ -1710,7 +2009,7 @@ class _Compiler:
             # monotone and steep across v ∈ [-10, +10] without RMSNorm saturation!
             qi = len(hd.q_reads)
             ki = len(hd.k_reads)
-            hd.q_reads.append(self._anchor(4.0))
+            hd.q_reads.append(self._anchor(8.0))
             hd.gammas.append(abs(scale))
             hd.k_reads.append(0.4 * v + self._anchor(3.0))
             hd.k_reads.append(-0.4 * v + self._anchor(3.0))
@@ -1741,7 +2040,7 @@ class _Compiler:
                     s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
                     sup_p = env["pos"].superposed
                     for t in range(n):
-                        rv = 6.0 * (Wp[t] - self._anchor(0.55)) if sup_p else 4.0 * Wp[t]
+                        rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
                         hd.q_reads.append(rv)
                         hd.gammas.append(abs(scale))
                         hd.k_reads.append(rv.copy())
@@ -1759,8 +2058,8 @@ class _Compiler:
                 q0, k0 = len(hd.q_reads), len(hd.k_reads)
                 s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
                 for c in range(C):
-                    qv = 6.0 * (Wq[c] - self._anchor(0.55)) if q_s.superposed else 4.0 * Wq[c]
-                    kv = 6.0 * (Wk[c] - self._anchor(0.55)) if k_s.superposed else 4.0 * Wk[c]
+                    qv = 24.0 * (Wq[c] - self._anchor(0.65)) if q_s.superposed else 4.0 * Wq[c]
+                    kv = 24.0 * (Wk[c] - self._anchor(0.65)) if k_s.superposed else 4.0 * Wk[c]
                     hd.q_reads.append(qv)
                     hd.gammas.append(abs(scale))
                     hd.k_reads.append(kv)
@@ -1771,7 +2070,7 @@ class _Compiler:
             if ca is not None and k_s.W.shape[0] >= 2 and 0 <= int(ca) < k_s.W.shape[0]:
                 qi, ki = len(hd.q_reads), len(hd.k_reads)
                 Wk = self._mat_of(k_s)
-                hd.q_reads.append(self._anchor(4.0))
+                hd.q_reads.append(self._anchor(8.0))
                 hd.gammas.append(abs(scale))
                 hd.k_reads.append(4.0 * Wk[int(ca)])
                 hd.k_reads.append(self._anchor(0.5))
@@ -1791,10 +2090,12 @@ class _Compiler:
                 Wp = self._mat_of(env["pos"])
                 n = self.prog.n
                 q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                sup_p = env["pos"].superposed
                 for t in range(n):
-                    hd.q_reads.append(4.0 * Wp[t])
+                    rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
+                    hd.q_reads.append(rv)
                     hd.gammas.append(abs(scale))
-                    hd.k_reads.append(4.0 * Wp[t])
+                    hd.k_reads.append(rv.copy())
                 s_sign = 1.0 if scale >= 0 else -1.0
                 for i in range(n):
                     for j in range(n):
@@ -1818,10 +2119,12 @@ class _Compiler:
                 Wp = self._mat_of(env["pos"])
                 n = self.prog.n
                 q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                sup_p = env["pos"].superposed
                 for t in range(n):
-                    hd.q_reads.append(4.0 * Wp[t])
+                    rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
+                    hd.q_reads.append(rv)
                     hd.gammas.append(abs(scale))
-                    hd.k_reads.append(4.0 * Wp[t])
+                    hd.k_reads.append(rv.copy())
                 s_sign = 1.0 if scale >= 0 else -1.0
                 for i in range(n):
                     lo_i = (i - w_off) if is_rel else int(lo_c)
@@ -2085,12 +2388,11 @@ def compile_program(
     prog: shrdlu.Program | str,
     *,
     conv_size: int = 4,
-    superpose: bool = False,
 ) -> asm.Listing:
     """Deterministically compile a `shrdlu` program (or source string) into an exact `etaoin` `Listing`.
 
-    When `superpose=True`, discrete token/position embeddings are packed into a compact deterministic
-    Welch-bound ETF subspace (`m < V + n`) with SiLU-thresholded Q/K reads to compress `d`.
+    Automatically uses Welch-bound ETF residual superposition, zero-mean simplex `kv-store` packing,
+    0-MLP concave piecewise-linear readouts (`bin`/`reset-count`), and minimal input/clock views.
     """
     p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
-    return _Compiler(p, conv_size=conv_size, superpose=superpose).compile_program()
+    return _Compiler(p, conv_size=conv_size).compile_program()
