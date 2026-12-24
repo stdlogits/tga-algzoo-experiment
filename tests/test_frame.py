@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, frame
+from tga_algzoo import asm, frame, relp
 from tga_algzoo.models import ModelConfig, build_model
 
 CONFIGS = [
@@ -53,3 +53,67 @@ def test_slot_map_and_comments(cfg):
     text = frame.slot_comments(lst, x)
     assert text.count("\n") == cfg.d_model and text.startswith("; (d 0)  w: ")
     assert asm.parse(text + asm.format_listing(lst)).d == cfg.d_model
+
+
+@pytest.mark.parametrize("cfg", [CONFIGS[0], CONFIGS[4], CONFIGS[6]], ids=lambda c: f"{c.arch}_{c.task}")
+def test_relp_rotation_invariance_and_coverage(cfg):
+    model = build_model(cfg, seed=0).eval()
+    x = frame.inputs(cfg, 128)
+    own = asm.disassemble(model, np.eye(cfg.d_model))
+    rng = np.random.default_rng(42)
+    Q = np.linalg.qr(rng.normal(size=(cfg.d_model, cfg.d_model)))[0]
+    rot = asm.reframe(own, Q)
+    s1 = relp.relp_attribution(own, x, scalar=(cfg.task_type == "scalar"))
+    s2 = relp.relp_attribution(rot, x, scalar=(cfg.task_type == "scalar"))
+    for key in ("q", "k", "B", "ov", "mlp", "alpha", "beta"):
+        assert np.allclose(s1[key], s2[key], rtol=1e-4, atol=1e-5), f"mismatch in {key}"
+    assert s1["ov"].sum() > 0 and s1["q"].sum() > 0 and s1["k"].sum() > 0 and s1["B"].sum() > 0
+    if cfg.arch in ("hybrid", "bgdn"):
+        assert s1["alpha"][0].sum() > 0 and s1["beta"][0].sum() > 0
+
+
+def test_canonical_frame_relp_ignores_dead_nullspace_unit():
+    # Scalar 1-layer listing in d=4:
+    # - Active signal: x lives on slot 1, read directly by readout (slot 1).
+    # - Huge dead MLP unit writes 50x amplitude into a tilted combination of slots 2 & 3,
+    #   orthogonal to readout; because its RelP is 0, it must not claim a writer matrix in W.
+    n, d, H, D, M = 4, 4, 1, 2, 1
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    pos[:, 0] = 5.0
+    ly = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((M, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+    )
+    # Active MLP writes along slot 1? No, keep MLP purely in the dead orthogonal subspace (slots 2 & 3)
+    # Wait: writing into slots 2 & 3 changes final RMSNorm rho! So put the dead unit with zero write
+    # on a second layer vs reading dead slots: instead, give a live L0 MLP writing to slot 1 and a
+    # second dead MLP with zero write (0 RelP) reading a tilted vector in slots 1+2+3.
+    ly.mlp = np.zeros((2, 3, d), dtype=np.float32)
+    ly.mlp[0, 0, 0] = 6.0
+    ly.mlp[0, 1, 1] = 1.0
+    ly.mlp[0, 2, 1] = 2.0
+    # Unit 1 has huge gate/up reads on tilted slots (2 + 3) but tiny-zero write -> 0 RelP
+    ly.mlp[1, 0] = [0.0, 0.0, 10.0, 10.0]
+    ly.mlp[1, 1] = [0.0, 0.0, 10.0, 10.0]
+    ly.mlp[1, 2] = 0.0
+    reads = np.zeros((1, d), dtype=np.float32)
+    reads[0, 1] = 4.0
+    lst = asm.Listing(
+        arch="btga", n=n, readout="last", causal=False, pos_embed=True,
+        heads=H, head_dim=D, mlp_dim=2, d=d, vocab=None, out=1,
+        embed=embed, pos=pos, layers=[ly], reads=reads,
+    )
+    x = torch.randn(128, n, generator=torch.Generator().manual_seed(0))
+    sc = relp.relp_attribution(lst, x, scalar=True)
+    assert sc["mlp"][0, 0] > 0.0 and sc["mlp"][0, 1] == 0.0
+    W, R = frame.channel_matrices(lst, asm.interpret(lst, x), x=x, scores=sc)
+    # Dead unit's tilted slots 2 & 3 contribute zero energy to L0 mlp gate/up read matrices
+    assert np.allclose(R["L0 mlp gate"][2:, 2:], 0.0)
+    assert np.allclose(R["L0 up"][2:, 2:], 0.0)

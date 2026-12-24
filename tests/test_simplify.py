@@ -16,36 +16,89 @@ def _batch(cfg: ModelConfig, n: int = 128, seed: int = 0) -> torch.Tensor:
     return x
 
 
-def test_canonicalize_gauge_exact():
-    for cfg in (
-        ModelConfig(task="hist", seq_len=6, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6),
-        ModelConfig(task="median", seq_len=5, arch="tga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4),
-    ):
-        model = build_model(cfg, seed=1).eval()
-        lst = asm.disassemble(model, np.eye(cfg.d_model))
-        x = _batch(cfg, 128)
-        ref = asm.interpret(lst, x).logits
-        canon = simp.canonicalize_gauge(lst)
-        new = asm.interpret(canon, x).logits
-        if cfg.task_type == "scalar":
-            assert torch.allclose(ref, new, atol=1e-5)
-        else:
-            # Classification readout centering preserves exact softmax probabilities and margins
-            assert torch.allclose(ref.softmax(-1), new.softmax(-1), atol=1e-5)
-        # Active OV v vectors and MLP up vectors have unit L2 norm
-        for l in range(canon.n_layers):
-            for h in range(canon.heads):
-                for c in range(canon.head_dim):
-                    if canon.ov[l, h, c].any():
-                        assert np.isclose(np.linalg.norm(canon.ov[l, h, c, 1]), 1.0, atol=1e-5)
-            for c in range(canon.mlp_dim):
-                if canon.mlp[l, c].any():
-                    assert np.isclose(np.linalg.norm(canon.mlp[l, c, 1]), 1.0, atol=1e-5)
+def _btga_layer(H: int, D: int, M: int, d: int) -> asm.Layer:
+    return asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((M, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+    )
+
+
+def _bgdn_layer(H: int, D: int, M: int, d: int, K: int = 4) -> asm.Layer:
+    return asm.Layer(
+        mixer="bgdn",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((M, 3, d), dtype=np.float32),
+        q_conv=np.zeros((H, D, K), dtype=np.float32),
+        k_conv=np.zeros((H, D, K), dtype=np.float32),
+        v_conv=np.zeros((H, D, K), dtype=np.float32),
+        a_read=np.zeros((H, d), dtype=np.float32),
+        b_read=np.zeros((H, d), dtype=np.float32),
+        A_log=np.zeros((H,), dtype=np.float32),
+        dt_bias=np.zeros((H,), dtype=np.float32),
+    )
+
+
+def _btga_listing(
+    *, n: int, d: int, H: int, D: int, M: int, layers: list[asm.Layer],
+    embed: np.ndarray, pos: np.ndarray, reads: np.ndarray,
+    vocab: int | None, out: int, readout: str = "all", causal: bool = False, pos_embed: bool = True,
+) -> asm.Listing:
+    return asm.Listing(
+        arch="btga", n=n, readout=readout, causal=causal, pos_embed=pos_embed,
+        heads=H, head_dim=D, mlp_dim=M, d=d, vocab=vocab, out=out,
+        embed=embed, pos=pos, layers=layers, reads=reads,
+    )
+
+
+@pytest.mark.parametrize("cfg", [
+    ModelConfig(task="hist", seq_len=6, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6),
+    ModelConfig(task="median", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="median", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=1, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+], ids=lambda c: f"{c.arch}_{c.task}")
+def test_canonicalize_gauge_exact(cfg):
+    model = build_model(cfg, seed=1).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 128)
+    ref = asm.interpret(lst, x).logits
+    canon = simp.canonicalize_gauge(lst)
+    new = asm.interpret(canon, x).logits
+    if cfg.task_type == "scalar":
+        assert torch.allclose(ref, new, atol=1e-5)
+    else:
+        assert torch.allclose(ref.softmax(-1), new.softmax(-1), atol=1e-5)
+    for ly in canon.layers:
+        for h in range(canon.heads):
+            for c in range(canon.head_dim):
+                if ly.mixer == "btga":
+                    if ly.q[h, c].any():
+                        assert np.isclose(np.linalg.norm(ly.B[h, c]), 1.0, atol=1e-5)
+                    if ly.ov[h, c].any():
+                        assert np.isclose(np.linalg.norm(ly.ov[h, c, 1]), 1.0, atol=1e-5)
+                else:
+                    if ly.q[h, c].any():
+                        assert np.isclose(np.linalg.norm(ly.q[h, c]), 1.0, atol=1e-5)
+                    if ly.k[h, c].any():
+                        assert np.isclose(np.linalg.norm(ly.k[h, c]), 1.0, atol=1e-5)
+                    if ly.ov[h, c, 1].any():
+                        assert np.isclose(np.linalg.norm(ly.ov[h, c, 1]), 1.0, atol=1e-5)
+        for c in range(canon.mlp_dim):
+            if ly.mlp[c].any():
+                assert np.isclose(np.linalg.norm(ly.mlp[c, 1]), 1.0, atol=1e-5)
 
 
 def test_simplify_strips_dead_layer_twins_and_unused_slots():
-    # Hand-built exact uniform-OV classifier with deliberate redundancy:
-    # - 2 layers (L1 completely tiny noise), 2 heads (h1 exact twin of h0), 2 duplicate OVs,
+    # Hand-built exact uniform-OV bTGA classifier with deliberate redundancy:
+    # - 2 layers (L1 completely tiny noise), 2 heads (h1 exact twin of h0),
     # - tiny unused pos noise, 4 extra dead slots in d=12.
     rng = np.random.default_rng(7)
     d, H, D, M, L, n, V, C = 12, 2, 6, 4, 2, 6, 4, 4
@@ -53,34 +106,37 @@ def test_simplify_strips_dead_layer_twins_and_unused_slots():
     for v in range(V):
         embed[v, 0] = 20.0
         embed[v, 1 + v] = 1.0
-    pos = (rng.normal(scale=1e-3, size=(n, d))).astype(np.float32)
-    qk = (rng.normal(scale=1e-3, size=(L, H, D, 2, d))).astype(np.float32)
-    gamma = np.ones((L, H, D), dtype=np.float32)
-    ov = np.zeros((L, H, D, 3, d), dtype=np.float32)
+    pos = rng.normal(scale=1e-3, size=(n, d)).astype(np.float32)
+
+    ly0 = _btga_layer(H, D, M, d)
+    ly1 = _btga_layer(H, D, M, d)
+    for ly in (ly0, ly1):
+        ly.q[:] = rng.normal(scale=1e-3, size=(H, D, d)).astype(np.float32)
+        ly.k[:] = rng.normal(scale=1e-3, size=(H, D, d)).astype(np.float32)
+        ly.mlp[:] = rng.normal(scale=1e-3, size=(M, 3, d)).astype(np.float32)
     for h in range(2):  # twin heads
         for v in range(V):
-            ov[0, h, v, 0, 0] = 4.0  # saturated open gate
-            ov[0, h, v, 1, 1 + v] = 1.0
-            ov[0, h, v, 2, 5 + v] = 15.0
-    # Add tiny noise in dead L1
-    ov[1] = rng.normal(scale=1e-3, size=(H, D, 3, d)).astype(np.float32)
-    mlp = rng.normal(scale=1e-3, size=(L, M, 3, d)).astype(np.float32)
+            ly0.ov[h, v, 0, 0] = 4.0  # saturated open gate
+            ly0.ov[h, v, 1, 1 + v] = 1.0
+            ly0.ov[h, v, 2, 5 + v] = 15.0
+    ly1.ov[:] = rng.normal(scale=1e-3, size=(H, D, 3, d)).astype(np.float32)
+
     reads = np.zeros((C, d), dtype=np.float32)
     for v in range(V):
         reads[v, 5 + v] = 10.0
-        reads[v, 0] = 0.05 * v  # deterministic tie-break so tiny QK noise does not decide ties
+        reads[v, 0] = 0.05 * v
 
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=C,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly0, ly1],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=C,
     )
-    cfg = ModelConfig(task="reverse", seq_len=n, arch="tga", d_model=d, n_layers=L, n_heads=H, mlp_dim=M, input_range=V)
+    cfg = ModelConfig(task="reverse", seq_len=n, arch="btga", d_model=d, n_layers=L, n_heads=H, mlp_dim=M, input_range=V)
     x_cal = _batch(cfg, 256, seed=10)
     x_test = _batch(cfg, 256, seed=11)
 
     res = simp.simplify(lst, x_cal, keep=0.99, sigfigs=2)
     st = res.report["simplified"]
-    assert st["qk"] == 0                  # uniform heads snapped to 0 QK
+    assert st["k"] == 0 and st["q"] == 0  # uniform heads snapped to 0 K/Q
     assert st["mlp"] == 0                 # dead MLPs removed
     assert st["layers"] == 1              # dead L1 removed
     assert st["heads"] == 1               # twin head merged into 1 head
@@ -88,7 +144,6 @@ def test_simplify_strips_dead_layer_twins_and_unused_slots():
     assert not res.listing.pos.any()      # unused pos removed
     assert res.report["agree"] >= 0.99
 
-    # Held-out agreement matches (within finite-sample variance on 256 sequences) and round-trips
     ref_test = asm.interpret(lst, x_test).logits
     new_test = asm.interpret(res.listing, x_test).logits
     assert simp.agreement(ref_test, new_test) >= 0.98
@@ -97,8 +152,8 @@ def test_simplify_strips_dead_layer_twins_and_unused_slots():
     assert simp.agreement(ref_test, asm.interpret(parsed, x_test).logits) >= 0.98
 
 
-def test_simplify_preserves_static_positional_qk():
-    # Pure static positional reverse head: QK depends ONLY on pos (0 input variance).
+def test_simplify_preserves_static_positional_kq():
+    # Pure static positional reverse head: K and Q depend ONLY on pos (0 input variance).
     n, d, H, D, V = 4, 8, 1, 8, 4
     embed = np.zeros((V, d), dtype=np.float32)
     pos = np.zeros((n, d), dtype=np.float32)
@@ -106,36 +161,37 @@ def test_simplify_preserves_static_positional_qk():
         embed[v, v] = 2.0
     for t in range(n):
         pos[t, 4 + t] = 2.0
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
     for t in range(n):
-        qk[0, 0, t, 0, 4 + t] = 6.0
-        qk[0, 0, t, 1, 4 + (n - 1 - t)] = 6.0
-        gamma[0, 0, t] = 8.0
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+        ly.q[0, t, 4 + t] = 6.0
+        ly.k[0, t, 4 + (n - 1 - t)] = 6.0
+        ly.gamma[0, t] = 8.0
     for v in range(V):
-        ov[0, 0, v, 0, 4:] = 5.0  # open at every position
-        ov[0, 0, v, 1, v] = 1.0
-        ov[0, 0, v, 2, v] = 8.0
-    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+        ly.ov[0, v, 0, 4:] = 5.0
+        ly.ov[0, v, 1, v] = 1.0
+        ly.ov[0, v, 2, v] = 8.0
     reads = np.zeros((V, d), dtype=np.float32)
     for v in range(V):
         reads[v, v] = 5.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
-    cfg = ModelConfig(task="reverse", seq_len=n, arch="tga", d_model=d, n_layers=1, n_heads=H, mlp_dim=0, input_range=V)
+    cfg = ModelConfig(task="reverse", seq_len=n, arch="btga", d_model=d, n_layers=1, n_heads=H, mlp_dim=0, input_range=V)
     x = _batch(cfg, 256, seed=3)
     res = simp.simplify(lst, x, keep=0.99, sigfigs=2)
-    assert res.report["simplified"]["qk"] >= n - 1
+    assert res.report["simplified"]["k"] >= n - 1
+    assert res.report["simplified"]["q"] >= n - 1
     assert res.report["agree"] >= 0.99
 
 
 @pytest.mark.parametrize("cfg", [
-    ModelConfig(task="count_prev", seq_len=5, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6, causal=True),
-    ModelConfig(task="median", seq_len=5, arch="tga", d_model=6, n_layers=2, n_heads=2, mlp_dim=4),
-], ids=lambda c: c.task)
+    ModelConfig(task="count_prev", seq_len=5, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6, causal=True),
+    ModelConfig(task="median", seq_len=5, arch="btga", d_model=6, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="median", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=1, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+], ids=lambda c: f"{c.arch}_{c.task}")
 def test_simplify_deterministic_and_roundtrips(cfg):
     model = build_model(cfg, seed=2).eval()
     x = _batch(cfg, 128, seed=5)
@@ -145,23 +201,25 @@ def test_simplify_deterministic_and_roundtrips(cfg):
     assert r1.text(x) == r2.text(x)  # completely deterministic
     back = asm.parse(r1.text(x))
     assert torch.allclose(asm.interpret(back, x).logits, asm.interpret(r1.listing, x).logits, atol=1e-5)
-    # Assembles back to a working TGATransformer matching interpreter logits
     rebuilt = asm.assemble(back, cfg.task)
     with torch.no_grad():
         assert torch.allclose(rebuilt(x), asm.interpret(back, x).logits.float(), atol=1e-4)
 
 
-def test_cli_simplify_listing(tmp_path):
-    cfg = ModelConfig(task="hist", seq_len=5, arch="tga", d_model=8, n_layers=2, n_heads=2, mlp_dim=4)
+@pytest.mark.parametrize("cfg", [
+    ModelConfig(task="hist", seq_len=5, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+], ids=lambda c: c.arch)
+def test_cli_simplify_listing(tmp_path, cfg):
     model = build_model(cfg, seed=0).eval()
-    src_path = tmp_path / "raw.etaoin"
-    out_path = tmp_path / "clean.etaoin"
-    rep_path = tmp_path / "report.json"
+    src_path = tmp_path / f"raw_{cfg.arch}.etaoin"
+    out_path = tmp_path / f"clean_{cfg.arch}.etaoin"
+    rep_path = tmp_path / f"report_{cfg.arch}.json"
     src_path.write_text(asm.format_listing(asm.disassemble(model, np.eye(cfg.d_model))))
 
     proc = subprocess.run(
         [sys.executable, "-m", "tga_algzoo.cli", "simplify", str(src_path),
-         "--task", "hist", "--n-samples", "128", "--keep", "0.97",
+         "--task", cfg.task, "--n-samples", "128", "--keep", "0.97",
          "--out", str(out_path), "--json", str(rep_path)],
         capture_output=True, text=True, check=True,
     )
@@ -173,36 +231,27 @@ def test_cli_simplify_listing(tmp_path):
 
 def test_simplify_preserves_null_space_temperature_unit():
     # Slot 0: constant anchor, Slot 1: signal read by W_U, Slot 2: W_U-null-space temperature slot.
-    # MLP unit 0 writes strongly into slot 2 only for token 1 (inflating final RMSNorm rho and
-    # flattening the output distribution without ever changing argmax).
     n, d, H, D, M, V, C = 4, 4, 1, 2, 2, 2, 2
     embed = np.zeros((V, d), dtype=np.float32)
     embed[0] = [1.0, 1.0, 0.0, 0.0]
-    embed[1] = [1.0, 1.0, 0.0, 1.0]  # slot 3 marks token 1
+    embed[1] = [1.0, 1.0, 0.0, 1.0]
     pos = np.zeros((n, d), dtype=np.float32)
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
-    mlp = np.zeros((1, M, 3, d), dtype=np.float32)
-    # Unit 0 fires on token 1 (slot 3 > 0) and writes 12.0 into W_U-null slot 2
-    mlp[0, 0, 0, 3] = 8.0
-    mlp[0, 0, 1, 0] = 1.0
-    mlp[0, 0, 2, 2] = 12.0
+    ly = _btga_layer(H, D, M, d)
+    ly.mlp[0, 0, 3] = 8.0
+    ly.mlp[0, 1, 0] = 1.0
+    ly.mlp[0, 2, 2] = 12.0
     reads = np.zeros((C, d), dtype=np.float32)
     reads[0, 1] = 6.0
     reads[1, 1] = -6.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=C,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=C,
     )
-    g = torch.Generator().manual_seed(0)
-    x = torch.randint(0, V, (128, n), generator=g)
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(0))
 
-    # Exact final-norm RelP gives the null-space temperature unit a nonzero attribution
     scores = simp.relp_attribution(lst, x)
     assert scores["mlp"][0, 0] > 0.1
 
-    # Argmax-only drops it (rho scaling never changes argmax), while KL-only preserves it
     res_argmax = simp.simplify(lst, x, keep=0.99, max_kl=None, max_tail_kl=None, sigfigs=2)
     assert res_argmax.report["simplified"]["mlp"] == 0
 
@@ -212,75 +261,59 @@ def test_simplify_preserves_null_space_temperature_unit():
 
 
 def test_simplify_preserves_rare_branch_unit():
-    # Continuous 1-layer classifier: default class 0, but MLP unit 0 flips to class 1 on the
-    # ~1.2% rare tail where x_t > 2.25. Argmax-only (keep=0.985) drops the rare branch; default
-    # CVaR_99 tail-KL guard preserves it.
     n, d, H, D, M, C = 4, 4, 1, 2, 2, 2
     embed = np.zeros((1, d), dtype=np.float32)
-    embed[0, 1] = 1.0  # slot 1 carries x
+    embed[0, 1] = 1.0
     pos = np.zeros((n, d), dtype=np.float32)
-    pos[:, 0] = 2.0    # slot 0 carries constant anchor 2.0
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
-    mlp = np.zeros((1, M, 3, d), dtype=np.float32)
-    # Gate fires iff x > 2.45 (~0.7% of standard normal, inside keep=0.985 argmax slack)
-    mlp[0, 0, 0] = [-24.5, 20.0, 0.0, 0.0]
-    mlp[0, 0, 1] = [1.0, 0.0, 0.0, 0.0]
-    mlp[0, 0, 2] = [0.0, 0.0, 40.0, 0.0]
+    pos[:, 0] = 2.0
+    ly = _btga_layer(H, D, M, d)
+    ly.mlp[0, 0] = [-24.5, 20.0, 0.0, 0.0]
+    ly.mlp[0, 1] = [1.0, 0.0, 0.0, 0.0]
+    ly.mlp[0, 2] = [0.0, 0.0, 40.0, 0.0]
     reads = np.zeros((C, d), dtype=np.float32)
     reads[0, 0] = 4.0
     reads[1, 2] = 20.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=None, out=C,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=None, out=C,
     )
-    g = torch.Generator().manual_seed(1)
-    x_cal = torch.randn(512, n, generator=g)
+    x_cal = torch.randn(512, n, generator=torch.Generator().manual_seed(1))
     x_rare = torch.full((64, n), 3.2)
-    ref_rare = asm.interpret(lst, x_rare).logits.argmax(-1)
-    assert (ref_rare == 1).all()
+    assert (asm.interpret(lst, x_rare).logits.argmax(-1) == 1).all()
 
     res_v1 = simp.simplify(lst, x_cal, keep=0.985, max_kl=None, max_tail_kl=None, sigfigs=2)
     assert res_v1.report["simplified"]["mlp"] == 0
 
     res_v2 = simp.simplify(lst, x_cal, sigfigs=2)
     assert res_v2.report["simplified"]["mlp"] == 1
-    new_rare = asm.interpret(res_v2.listing, x_rare).logits.argmax(-1)
-    assert (new_rare == 1).all()
+    assert (asm.interpret(res_v2.listing, x_rare).logits.argmax(-1) == 1).all()
 
 
 def test_simplify_kurtosis_guards_realign_heads():
-    # Low-kurtosis Gaussian OV activations -> unprivileged (True)
     g = torch.Generator().manual_seed(0)
     gauss = torch.randn(512, 6, dtype=torch.float64, generator=g)
     assert simp._ov_basis_is_unprivileged(gauss)
 
-    # Sparse high-kurtosis 1-hot OV activations -> privileged (False), protected from SVD rotation
     idx = torch.randint(0, 6, (512,), generator=g)
     onehot = torch.nn.functional.one_hot(idx, 6).double()
     assert not simp._ov_basis_is_unprivileged(onehot)
 
-    # Constant-open unprivileged head storing a rank-1 map across 4 redundant OV units -> compressed to 1
     n, d, H, D = 4, 6, 1, 4
     embed = np.zeros((1, d), dtype=np.float32)
     embed[0, 1] = 1.0
     pos = np.zeros((n, d), dtype=np.float32)
-    pos[:, 0] = 10.0  # strong constant anchor so RMSNorm rho stays ~constant across keys
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+    pos[:, 0] = 10.0
+    ly = _btga_layer(H, D, 0, d)
     for c in range(4):
-        ov[0, 0, c, 0, 0] = 6.0  # constant open
-        ov[0, 0, c, 1, 1] = 1.0
-        ov[0, 0, c, 2, 2] = 2.0
-    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+        ly.ov[0, c, 0, 0] = 6.0
+        ly.ov[0, c, 1, 1] = 1.0
+        ly.ov[0, c, 2, 2] = 2.0
     reads = np.zeros((2, d), dtype=np.float32)
     reads[0, 2] = 4.0
     reads[1, 2] = -4.0
-    lst = asm.Listing(
-        n=n, readout="last", causal=False, heads=H, head_dim=D, d=d, vocab=None, out=2,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=None, out=2, readout="last",
     )
     x = torch.randn(256, n, generator=g)
     res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
@@ -288,91 +321,88 @@ def test_simplify_kurtosis_guards_realign_heads():
     assert res.report["agree"] >= 0.99
 
 
-def test_simplify_merges_qk_and_snaps_constant_q_and_k():
-    # Discrete matching head with 4 QK channels:
-    # - c0 & c1: identical duplicate QK channels (match tok 0)
-    # - c2: distinct QK channel (match tok 1)
-    # - c3: key-constant QK channel (k reads constant anchor slot 0 -> exact softmax invariance)
+def test_simplify_merges_separate_k_and_q_and_prunes_B_wires():
+    # Discrete matching head with D=4:
+    # - k0 & k1: duplicate keys matching tok 0
+    # - k2: distinct key matching tok 1
+    # - k3: key-constant channel (k reads anchor slot 0 only -> cancels in softmax)
+    # - q0 & q1: duplicate queries matching tok 0, wired via B_h to k0/k1 + tiny dead wire to k2
+    # - q2: distinct query matching tok 1, wired to k2
     n, d, H, D, V = 4, 6, 1, 4, 3
     embed = np.zeros((V, d), dtype=np.float32)
-    embed[:, 0] = 6.0  # constant anchor slot 0
+    embed[:, 0] = 6.0
     for v in range(V):
         embed[v, 1 + v] = 2.0
     pos = np.zeros((n, d), dtype=np.float32)
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    # c0 and c1: identical duplicate channels matching tok 0
-    for c in (0, 1):
-        qk[0, 0, c, 0, 1] = 8.0
-        qk[0, 0, c, 1, 1] = 8.0
-        gamma[0, 0, c] = 5.0
-    # c2: distinct channel matching tok 1
-    qk[0, 0, 2, 0, 2] = 8.0
-    qk[0, 0, 2, 1, 2] = 8.0
-    gamma[0, 0, 2] = 5.0
-    # c3: key-constant channel (k reads anchor slot 0 only -> cancels in softmax)
-    qk[0, 0, 3, 0, 3] = 4.0
-    qk[0, 0, 3, 1, 0] = 0.3
-    gamma[0, 0, 3] = 2.0
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
+    ly.k[0, 0, 1] = 8.0
+    ly.k[0, 1, 1] = 8.0   # duplicate of k0
+    ly.k[0, 2, 2] = 8.0   # distinct key (tok 1)
+    ly.k[0, 3, 0] = 0.3   # key-constant (cancels in softmax)
+
+    ly.q[0, 0, 1] = 8.0
+    ly.q[0, 1, 1] = 8.0   # duplicate of q0
+    ly.q[0, 2, 2] = 8.0   # distinct query (tok 1)
+    ly.q[0, 3, 3] = 4.0   # wired only to key-constant k3
+    ly.gamma[0] = [5.0, 5.0, 5.0, 2.0]
+    ly.B[0] = np.array([
+        [0.6, 0.4, 1e-3, 0.0],
+        [0.4, 0.6, 0.0,  0.0],
+        [1e-3, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0,  1.0],
+    ], dtype=np.float32)
+
     for v in range(V):
-        ov[0, 0, v, 0, 0] = 6.0
-        ov[0, 0, v, 1, 1 + v] = 1.0
-        ov[0, 0, v, 2, 1 + v] = 10.0
-    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+        ly.ov[0, v, 0, 0] = 6.0
+        ly.ov[0, v, 1, 1 + v] = 1.0
+        ly.ov[0, v, 2, 1 + v] = 10.0
     reads = np.zeros((V, d), dtype=np.float32)
     for v in range(V):
         reads[v, 1 + v] = 8.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
-    g = torch.Generator().manual_seed(4)
-    x = torch.randint(0, V, (256, n), generator=g)
+    x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(4))
     res = simp.simplify(lst, x, keep=0.99, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
-    # Duplicate c1 merges into c0 and key-constant c3 drops, leaving <= 2 QK channels
-    assert res.report["simplified"]["qk"] <= 2
+    st = res.report["simplified"]
+    assert st["k"] <= 2
+    assert st["q"] <= 2
+    assert st["b_nnz"] <= 2  # tiny cross-wires pruned, leaving clean 1-to-1 tok0/tok1 wires
     assert res.report["agree"] >= 0.99
 
 
 def test_simplify_drops_cancelling_sublayer_pair():
-    # L0 MLP writes +15 into slot 2; L1 MLP writes -15 into slot 2 (exact cancellation when both
-    # are present; solo-dropping either ruins classification). Stage 2a pair check drops both.
     n, d, H, D, M, V, C = 4, 4, 1, 2, 1, 2, 2
     embed = np.zeros((V, d), dtype=np.float32)
     embed[0] = [2.0, 1.0, 0.0, 0.0]
     embed[1] = [2.0, -1.0, 0.0, 0.0]
     pos = np.zeros((n, d), dtype=np.float32)
-    qk = np.zeros((2, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((2, H, D), dtype=np.float32)
-    ov = np.zeros((2, H, D, 3, d), dtype=np.float32)
-    mlp = np.zeros((2, M, 3, d), dtype=np.float32)
-    # L0 MLP writes +8 into slot 2; L1 MLP independently reads slot 0 and writes -8 into slot 2
-    mlp[0, 0, 0, 0] = 6.0
-    mlp[0, 0, 1, 0] = 1.0
-    mlp[0, 0, 2, 2] = 8.0
-    mlp[1, 0, 0, 0] = 6.0
-    mlp[1, 0, 1, 0] = 1.0
+    ly0 = _btga_layer(H, D, M, d)
+    ly1 = _btga_layer(H, D, M, d)
+    ly0.mlp[0, 0, 0] = 6.0
+    ly0.mlp[0, 1, 0] = 1.0
+    ly0.mlp[0, 2, 2] = 8.0
+    ly1.mlp[0, 0, 0] = 6.0
+    ly1.mlp[0, 1, 0] = 1.0
     reads = np.zeros((C, d), dtype=np.float32)
     reads[0] = [0.0, 4.0, 6.0, 0.0]
     reads[1] = [0.0, -4.0, -6.0, 0.0]
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=C,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly0, ly1],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=C,
     )
-    g = torch.Generator().manual_seed(2)
-    x = torch.randint(0, V, (128, n), generator=g)
-    # Solve exact cancellation weight for L1 MLP on x so L0+L1 cancel to 0 while solo-drop fails
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(2))
     run0 = asm.interpret(lst, x)
     r_l1 = run0.resid["L1 mlp"]
     nr_l1 = r_l1 / torch.sqrt(r_l1.pow(2).mean(-1, keepdim=True) + asm.EPS)
     act_l1 = (torch.nn.functional.silu(6.0 * nr_l1[..., 0]) * nr_l1[..., 0]).mean().item()
     r2_l0 = r_l1[..., 2].mean().item()
-    lst.mlp[1, 0, 2, 2] = np.float32(-r2_l0 / act_l1)
+    lst.layers[1].mlp[0, 2, 2] = np.float32(-r2_l0 / act_l1)
 
-    # Confirm solo-dropping L0 MLP alone breaks agreement, while dropping both is exact
     c_solo = simp.canonicalize_gauge(lst)
-    c_solo.mlp[0] = 0.0
+    c_solo.layers[0].mlp[:] = 0.0
     ref_lg = asm.interpret(lst, x).logits
     assert simp.agreement(ref_lg, asm.interpret(c_solo, x).logits) < 0.7
 
@@ -382,97 +412,74 @@ def test_simplify_drops_cancelling_sublayer_pair():
 
 
 def test_simplify_realigns_constant_open_ov_and_mlp_subsets_in_mixed_layers():
-    # Mixed head (1 conditionally gated OV unit + 3 constant-open unprivileged OV units storing a
-    # rank-1 map) AND mixed MLP layer (1 nonlinear gated MLP + 3 constant-open MLPs storing a
-    # rank-1 map). Stage 3b should compress each 3-unit constant-open sub-bundle to 1 unit without
-    # disturbing the conditionally gated units.
     n, d, H, D, M = 4, 8, 1, 4, 4
     embed = np.zeros((1, d), dtype=np.float32)
     embed[0, 1] = 1.0
     pos = np.zeros((n, d), dtype=np.float32)
-    pos[:, 0] = 10.0  # strong constant anchor
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
-    # Unit 0: conditionally gated OV (fires iff x_last > 0) writing to slot 2
-    ov[0, 0, 0, 0, 1] = 12.0
-    ov[0, 0, 0, 1, 1] = 1.0
-    ov[0, 0, 0, 2, 2] = 6.0
-    # Units 1..3: 3 constant-open unprivileged OV units all implementing the same rank-1 map slot 1 -> slot 3
+    pos[:, 0] = 10.0
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0, 0, 1] = 12.0
+    ly.ov[0, 0, 1, 1] = 1.0
+    ly.ov[0, 0, 2, 2] = 6.0
     for u in (1, 2, 3):
-        ov[0, 0, u, 0, 0] = 6.0
-        ov[0, 0, u, 1, 1] = 1.0
-        ov[0, 0, u, 2, 3] = 2.0
+        ly.ov[0, u, 0, 0] = 6.0
+        ly.ov[0, u, 1, 1] = 1.0
+        ly.ov[0, u, 2, 3] = 2.0
 
-    mlp = np.zeros((1, M, 3, d), dtype=np.float32)
-    # Unit 0: nonlinear gated MLP firing on slot 2 -> slot 4
-    mlp[0, 0, 0, 2] = 8.0
-    mlp[0, 0, 1, 2] = 1.0
-    mlp[0, 0, 2, 4] = 6.0
-    # Units 1..3: 3 constant-open unprivileged MLPs all implementing rank-1 map slot 3 -> slot 5
+    ly.mlp[0, 0, 2] = 8.0
+    ly.mlp[0, 1, 2] = 1.0
+    ly.mlp[0, 2, 4] = 6.0
     for u in (1, 2, 3):
-        mlp[0, u, 0, 0] = 6.0
-        mlp[0, u, 1, 3] = 1.0
-        mlp[0, u, 2, 5] = 2.0
+        ly.mlp[u, 0, 0] = 6.0
+        ly.mlp[u, 1, 3] = 1.0
+        ly.mlp[u, 2, 5] = 2.0
 
     reads = np.zeros((2, d), dtype=np.float32)
     reads[0] = [0.0, 0.0, 4.0, 3.0, 4.0, 3.0, 0.0, 0.0]
     reads[1] = -reads[0]
-    lst = asm.Listing(
-        n=n, readout="last", causal=False, heads=H, head_dim=D, d=d, vocab=None, out=2,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=None, out=2, readout="last",
     )
-    g = torch.Generator().manual_seed(5)
-    x = torch.randn(256, n, generator=g)
+    x = torch.randn(256, n, generator=torch.Generator().manual_seed(5))
 
-    # Call Stage 3b directly after Stage 3a to verify subset realignment itself (before Stage 3d unit merge)
     ref_lg = asm.interpret(lst, x).logits
     ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
     snapped = simp._stage_snap_units(lst, x, ok)
     realigned = simp._stage_realign_subsets(snapped, x, ok, allow_same_rank=True)
     st = simp.listing_stats(realigned)
-    assert st["ov"] == 2    # 1 gated + 1 realigned open (3 -> 1)
-    assert st["mlp"] == 2   # 1 gated + 1 realigned open (3 -> 1)
+    assert st["ov"] == 2
+    assert st["mlp"] == 2
     assert ok(realigned)
 
 
 def test_simplify_merges_partially_overlapping_heads():
-    # Two uniform heads with D=4, each carrying 3 live gated units (3 + 3 = 6 > D, so naive
-    # slot migration cannot merge them!): h1 = {A0, A1, B}, h2 = {A0, A1, C}.
-    # Folding overlap {A0, A1} across heads leaves 4 units total (<= D), collapsing into 1 head.
     n, d, H, D, V = 4, 10, 2, 4, 4
     embed = np.zeros((V, d), dtype=np.float32)
     embed[:, 0] = 8.0
     for v in range(V):
         embed[v, 1 + v] = 2.0
     pos = np.zeros((n, d), dtype=np.float32)
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
-    # Overlap A0, A1 (gated on tok 0 and tok 1) appear in BOTH heads
+    ly = _btga_layer(H, D, 0, d)
     for h in (0, 1):
         for u in (0, 1):
-            ov[0, h, u, 0, 1 + u] = 8.0   # distinct conditional gate (not constant-open)
-            ov[0, h, u, 1, 1 + u] = 1.0
-            ov[0, h, u, 2, 5 + u] = 6.0
-    # B (tok 2) only in h0; C (tok 3) only in h1
-    ov[0, 0, 2, 0, 3] = 8.0
-    ov[0, 0, 2, 1, 3] = 1.0
-    ov[0, 0, 2, 2, 7] = 10.0
-    ov[0, 1, 2, 0, 4] = 8.0
-    ov[0, 1, 2, 1, 4] = 1.0
-    ov[0, 1, 2, 2, 8] = 10.0
-    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+            ly.ov[h, u, 0, 1 + u] = 8.0
+            ly.ov[h, u, 1, 1 + u] = 1.0
+            ly.ov[h, u, 2, 5 + u] = 6.0
+    ly.ov[0, 2, 0, 3] = 8.0
+    ly.ov[0, 2, 1, 3] = 1.0
+    ly.ov[0, 2, 2, 7] = 10.0
+    ly.ov[1, 2, 0, 4] = 8.0
+    ly.ov[1, 2, 1, 4] = 1.0
+    ly.ov[1, 2, 2, 8] = 10.0
     reads = np.zeros((V, d), dtype=np.float32)
     for v in range(V):
         reads[v, 5 + v] = 8.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
-    g = torch.Generator().manual_seed(6)
-    x = torch.randint(0, V, (256, n), generator=g)
+    x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(6))
     ref_lg = asm.interpret(lst, x).logits
     ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
     merged = simp._stage_merge_heads(lst, x, ok)
@@ -483,42 +490,33 @@ def test_simplify_merges_partially_overlapping_heads():
 
 
 def test_simplify_merges_behaviorally_equivalent_head_remainders():
-    # Two uniform heads with D=3:
-    # - h0 has 1 clean unit B (gated on slot 1 + slot 2 via tok 0/1)
-    # - h1 has 2 separate units C0, C1 (gated individually on tok 0 and tok 1) whose SUM equals
-    #   0.5 * Y_B! Neither C0 nor C1 matches B unit-by-unit, yet Y_C == 0.5 * Y_B.
-    # Stage 3c step 2 detects behavioral equivalence, scales B by 1.5, and drops h1.
     n, d, H, D, V = 4, 8, 2, 3, 3
     embed = np.zeros((V, d), dtype=np.float32)
     embed[:, 0] = 8.0
     for v in range(V):
         embed[v, 1 + v] = 2.0
     pos = np.zeros((n, d), dtype=np.float32)
-    qk = np.zeros((1, H, D, 2, d), dtype=np.float32)
-    gamma = np.ones((1, H, D), dtype=np.float32)
-    ov = np.zeros((1, H, D, 3, d), dtype=np.float32)
-    # h0 unit B: fires on tok 0 OR tok 1 (gate = 12*(d1 + d2) - 4*d0/8), reads (d1 + d2), writes d4
-    ov[0, 0, 0, 0] = [-1.0, 12.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 0, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 0, 0, 2, 4] = 8.0
-    # h1 units C0 (fires ONLY on tok 0) and C1 (fires ONLY on tok 1): together sum to ~0.5 * Y_B
-    ov[0, 1, 0, 0] = [-1.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 1, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 1, 0, 2, 4] = 4.0
-    ov[0, 1, 1, 0] = [-1.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 1, 1, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    ov[0, 1, 1, 2, 4] = 4.0
-    mlp = np.zeros((1, 0, 3, d), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
+    ly.ov[0, 0, 0] = [-1.0, 12.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[0, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[0, 0, 2, 4] = 8.0
+
+    ly.ov[1, 0, 0] = [-1.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[1, 0, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[1, 0, 2, 4] = 4.0
+    ly.ov[1, 1, 0] = [-1.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[1, 1, 1] = [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly.ov[1, 1, 2, 4] = 4.0
+
     reads = np.zeros((V, d), dtype=np.float32)
     reads[0, 4] = 6.0
     reads[1, 4] = -6.0
     reads[2, 3] = 4.0
-    lst = asm.Listing(
-        n=n, readout="all", causal=False, heads=H, head_dim=D, d=d, vocab=V, out=V,
-        embed=embed, pos=pos, qk=qk, gamma=gamma, ov=ov, mlp=mlp, reads=reads,
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
-    g = torch.Generator().manual_seed(8)
-    x = torch.randint(0, V, (256, n), generator=g)
+    x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(8))
     ref_lg = asm.interpret(lst, x).logits
     ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.05
     merged = simp._stage_merge_heads(lst, x, ok)
@@ -526,3 +524,67 @@ def test_simplify_merges_behaviorally_equivalent_head_remainders():
     assert st["heads"] == 1
     assert st["ov"] == 1
     assert ok(merged)
+
+
+def test_simplify_bgdn_snaps_controls_convs_and_drops_dead_head():
+    # 1-layer 2-head bGDN continuous NoPE model:
+    # - Head 0 accumulates x (slot 1) with near-constant alpha (~0.95, tiny a_read noise),
+    #   near-constant beta (~1.0, tiny b_read noise), lag-0-dominant convs (tiny older-tap noise),
+    #   and writes to slot 2.
+    # - Head 1 is pure tiny noise (should be completely dropped).
+    rng = np.random.default_rng(12)
+    n, d, H, D, K = 5, 6, 2, 3, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.zeros(d, dtype=np.float32)
+    val_bias[0] = 6.0
+
+    ly = _bgdn_layer(H, D, 0, d, K)
+    # Head 0: clean accumulator on k0, q0, ov0 with tiny noise on controls, older conv taps, and unused channels
+    ly.a_read[0] = rng.normal(scale=1e-3, size=d).astype(np.float32)
+    ly.A_log[0] = -2.0
+    ly.dt_bias[0] = -1.0
+    ly.b_read[0] = rng.normal(scale=1e-3, size=d).astype(np.float32)
+    ly.k[0, 0, 0] = 2.0
+    ly.k_conv[0, 0] = [1e-3, -1e-3, 1e-3, 1.0]
+    ly.q[0, 0, 0] = 2.0
+    ly.q_conv[0, 0] = [1e-3, 1e-3, -1e-3, 1.0]
+    ly.ov[0, 0, 0, 0] = 6.0
+    ly.ov[0, 0, 1, 1] = 2.0
+    ly.ov[0, 0, 2, 2] = 8.0
+    ly.v_conv[0, 0] = [1e-3, -1e-3, 1e-3, 1.0]
+    # Unused noisy channel in head 0
+    ly.k[0, 1] = rng.normal(scale=1e-3, size=d).astype(np.float32)
+    ly.k_conv[0, 1] = rng.normal(scale=1e-3, size=K).astype(np.float32)
+    ly.q[0, 1] = rng.normal(scale=1e-3, size=d).astype(np.float32)
+    ly.q_conv[0, 1] = rng.normal(scale=1e-3, size=K).astype(np.float32)
+    # Head 1: dead noise
+    ly.k[1] = rng.normal(scale=1e-3, size=(D, d)).astype(np.float32)
+    ly.k_conv[1] = rng.normal(scale=1e-3, size=(D, K)).astype(np.float32)
+    ly.q[1] = rng.normal(scale=1e-3, size=(D, d)).astype(np.float32)
+    ly.q_conv[1] = rng.normal(scale=1e-3, size=(D, K)).astype(np.float32)
+    ly.ov[1] = rng.normal(scale=1e-3, size=(D, 3, d)).astype(np.float32)
+    ly.v_conv[1] = rng.normal(scale=1e-3, size=(D, K)).astype(np.float32)
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0, 2] = 6.0
+    reads[1, 2] = -6.0
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="last", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=2,
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32),
+        layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
+    )
+    x = torch.randn(256, n, generator=torch.Generator().manual_seed(9))
+    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    st = res.report["simplified"]
+    ly_s = res.listing.layers[0]
+    assert st["heads"] == 1
+    assert st["k"] == 1 and st["q"] == 1 and st["ov"] == 1
+    assert not ly_s.a_read[0].any()          # constant alpha snapped to a_read = 0
+    assert not ly_s.b_read[0].any()          # constant beta ~ 1 snapped to b_read = 0
+    assert not ly_s.v_conv[0, 0, :-1].any()  # older conv taps snapped to 0
+    assert res.report["agree"] >= 0.99
+    # Round-trips cleanly through text -> parse -> interpret
+    back = asm.parse(res.text(x))
+    assert torch.allclose(asm.interpret(back, x).logits, asm.interpret(res.listing, x).logits, atol=1e-5)

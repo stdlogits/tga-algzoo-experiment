@@ -3,15 +3,18 @@ the canonical frame").
 
 The residual can be written in any orthonormal frame (every read and write rotated alike), so the
 disassembler picks one by structure. Every writer group (the constant, the token or value,
-position, each layer's mixer and MLP) has a write energy matrix, and every reader group (each
-layer's q, k, bGDN alpha/beta controls, OV gate and v, MLP gate and up reads, and the readout) a
-read matrix. The canonical frame is the rotation that makes all of them as diagonal as possible at
-once (Jacobi joint diagonalization, after Cardoso and Souloumiac), so each slot is, as far as one
+position, each layer's mixer and MLP) has a write matrix, and every reader group (each layer's q,
+k, bGDN alpha/beta controls, OV gate and v, MLP gate and up reads, and the readout) a read matrix.
+By default, unit weights come from the shared RelP attribution engine (`relp.py`), so dead or
+readout-orthogonal units do not twist the canonical frame (falling back to forward activation RMS
+when the readout is zero or scores are unavailable).
+
+The canonical frame is the rotation that makes all channel matrices as diagonal as possible at once
+(Jacobi joint diagonalization, after Cardoso and Souloumiac), so each slot is, as far as one
 rotation allows, a line between a few writers and readers. `slot_comments` says, for each slot,
 which writers and readers hold the most of their energy or read there.
 
-Energies and read weights come from running the listing on inputs x, which makes them invariant
-to unit scale. A frame Q is in the listing's own slot coordinates: pass it to `asm.reframe`, or to
+A frame Q is in the listing's own slot coordinates: pass it to `asm.reframe`, or to
 `asm.disassemble` of the model the listing was disassembled from in the model's own coordinates.
 """
 
@@ -25,6 +28,7 @@ import torch
 
 from .asm import EPS, Listing, Run, disassemble, format_listing, interpret
 from .models import ModelConfig
+from .relp import relp_attribution
 from .tasks import sample_batch, step_generator
 
 
@@ -41,15 +45,32 @@ def _sites(lst: Listing, run: Run) -> np.ndarray:
                       for r in run.resid.values()]).numpy()
 
 
-def channel_matrices(lst: Listing, run: Run) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+def channel_matrices(
+    lst: Listing,
+    run: Run,
+    *,
+    x: torch.Tensor | None = None,
+    scores: dict[str, np.ndarray] | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Writers' and readers' d × d matrices, each normalized to trace 1.
 
     Writers: the constant (the embedding's mean, rank 1), the token or value and position
-    (centered), each layer's mixer (`btga`/`bgdn`) and MLP (second moment of its total write).
-    Readers: each layer's q, k, (bGDN a/b), OV gate and v, MLP gate and up reads, and the readout,
-    as Σ imp² v̂ v̂ᵀ over unit-length read vectors weighted by unit importance.
+    (centered), and each layer's mixer (`btga`/`bgdn`) and MLP.
+    Readers: each layer's q, k, (bGDN alpha/beta), OV gate and v, MLP gate and up reads, and the
+    readout, as Σ imp² v̂ v̂ᵀ over unit-length vectors weighted by unit importance.
+
+    When `scores` (or `x`, with a nonzero readout) is given, unit importances come from
+    `relp.relp_attribution` (strictly rotation-invariant and scale-invariant), so dead or
+    null-space junk units do not distort the canonical frame. Otherwise falls back to forward
+    activation RMS weighting.
     """
     d = lst.d
+    if scores is None and x is not None and lst.reads.any():
+        scores = relp_attribution(lst, x, scalar=(lst.out == 1))
+    use_relp = scores is not None and any(
+        float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
+    )
+
     W: dict[str, np.ndarray] = {}
     R: dict[str, np.ndarray] = {}
     emb = sum(run.writes[s] for s in ("token", "x", "bias", "pos") if s in run.writes).reshape(-1, d)
@@ -60,52 +81,69 @@ def channel_matrices(lst: Listing, run: Run) -> tuple[dict[str, np.ndarray], dic
             w = run.writes[s][0] if s == "pos" else run.writes[s].reshape(-1, d)
             w = (w - w.mean(0)).numpy()
             W[s] = w.T @ w / len(w)
-    for layer, (ly_cfg, ly) in enumerate(zip(lst.layers, run.layers)):
-        if "attn write" in ly:
-            w = ly["attn write"].reshape(-1, d).numpy()
-            W[f"L{layer} {ly_cfg.mixer}"] = w.T @ w / len(w)
-        if "mlp write" in ly:
-            w = ly["mlp write"].reshape(-1, d).numpy()
-            W[f"L{layer} mlp"] = w.T @ w / len(w)
 
-    def rms(act: torch.Tensor) -> np.ndarray:   # [B, T, ...] -> flat RMS per channel
-        return act.pow(2).reshape(-1, act.shape[-1]).mean(0).sqrt().numpy()
-
-    def rms_hd(act: torch.Tensor) -> np.ndarray:  # [B, T, H, D] -> [H * D]
-        return act.pow(2).reshape(-1, act.shape[-2] * act.shape[-1]).mean(0).sqrt().numpy()
-
-    def add(name: str, vecs: np.ndarray, imps: np.ndarray) -> None:
+    def add_mat(dst: dict[str, np.ndarray], name: str, vecs: np.ndarray, imps: np.ndarray) -> None:
         V = np.asarray(vecs, dtype=np.float64).reshape(-1, d)
+        imp = np.asarray(imps, dtype=np.float64).reshape(-1)
         n = np.linalg.norm(V, axis=1)
-        ok = (n > 0) & (np.asarray(imps, dtype=np.float64).reshape(-1) > 0)
-        V = V[ok] / n[ok, None] * np.asarray(imps, dtype=np.float64).reshape(-1)[ok, None]
+        ok = (n > 0) & (imp > 0)
+        V = V[ok] / n[ok, None] * imp[ok, None]
         if len(V):
-            R[name] = V.T @ V
+            dst[name] = V.T @ V
 
-    for layer, (ly_cfg, ly) in enumerate(zip(lst.layers, run.layers)):
-        q, k = ly["q"], ly["k"]
-        B_row_norm = np.linalg.norm(ly_cfg.B.astype(np.float64), axis=2).reshape(-1)   # [H * D]
-        B_col_norm = np.linalg.norm(ly_cfg.B.astype(np.float64), axis=1).reshape(-1)   # [H * D]
-        qi = rms_hd(q) * B_row_norm
-        if ly_cfg.mixer == "bgdn":
-            ki = rms_hd(k) * np.maximum(B_col_norm, 1.0)
-        else:
-            ki = rms_hd(k) * B_col_norm
-        oi = rms(ly["ov"]) * np.linalg.norm(ly_cfg.ov[:, :, 2].reshape(-1, d), axis=1)
-        add(f"L{layer} q", ly_cfg.q, qi)
-        add(f"L{layer} k", ly_cfg.k, ki)
-        if ly_cfg.mixer == "bgdn":
-            ai = ly["alpha"].reshape(-1, lst.heads).std(0).numpy()
-            bi = ly["beta"].reshape(-1, lst.heads).std(0).numpy()
-            add(f"L{layer} alpha", ly_cfg.a_read, ai)
-            add(f"L{layer} beta", ly_cfg.b_read, bi)
-        add(f"L{layer} gate", ly_cfg.ov[:, :, 0], oi)
-        add(f"L{layer} v", ly_cfg.ov[:, :, 1], oi)
-        if lst.mlp_dim:
-            mi = rms(ly["mlp"]) * np.linalg.norm(ly_cfg.mlp[:, 2], axis=1)
-            add(f"L{layer} mlp gate", ly_cfg.mlp[:, 0], mi)
-            add(f"L{layer} up", ly_cfg.mlp[:, 1], mi)
-    add("out", lst.reads, np.ones(len(lst.reads)))
+    if use_relp:
+        assert scores is not None
+        for layer, ly_cfg in enumerate(lst.layers):
+            add_mat(W, f"L{layer} {ly_cfg.mixer}", ly_cfg.ov[:, :, 2], scores["ov"][layer])
+            if lst.mlp_dim:
+                add_mat(W, f"L{layer} mlp", ly_cfg.mlp[:, 2], scores["mlp"][layer])
+
+            add_mat(R, f"L{layer} q", ly_cfg.q, scores["q"][layer])
+            add_mat(R, f"L{layer} k", ly_cfg.k, scores["k"][layer])
+            if ly_cfg.mixer == "bgdn":
+                add_mat(R, f"L{layer} alpha", ly_cfg.a_read, scores["alpha"][layer])
+                add_mat(R, f"L{layer} beta", ly_cfg.b_read, scores["beta"][layer])
+            add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], scores["ov"][layer])
+            add_mat(R, f"L{layer} v", ly_cfg.ov[:, :, 1], scores["ov"][layer])
+            if lst.mlp_dim:
+                add_mat(R, f"L{layer} mlp gate", ly_cfg.mlp[:, 0], scores["mlp"][layer])
+                add_mat(R, f"L{layer} up", ly_cfg.mlp[:, 1], scores["mlp"][layer])
+    else:
+        def rms(act: torch.Tensor) -> np.ndarray:   # [B, T, ...] -> flat RMS per channel
+            return act.pow(2).reshape(-1, act.shape[-1]).mean(0).sqrt().numpy()
+
+        def rms_hd(act: torch.Tensor) -> np.ndarray:  # [B, T, H, D] -> [H * D]
+            return act.pow(2).reshape(-1, act.shape[-2] * act.shape[-1]).mean(0).sqrt().numpy()
+
+        for layer, (ly_cfg, ly) in enumerate(zip(lst.layers, run.layers)):
+            if "attn write" in ly:
+                w = ly["attn write"].reshape(-1, d).numpy()
+                W[f"L{layer} {ly_cfg.mixer}"] = w.T @ w / len(w)
+            if "mlp write" in ly:
+                w = ly["mlp write"].reshape(-1, d).numpy()
+                W[f"L{layer} mlp"] = w.T @ w / len(w)
+
+            q, k = ly["q"], ly["k"]
+            B_row_norm = np.linalg.norm(ly_cfg.B.astype(np.float64), axis=2).reshape(-1)
+            B_col_norm = np.linalg.norm(ly_cfg.B.astype(np.float64), axis=1).reshape(-1)
+            qi = rms_hd(q) * B_row_norm
+            ki = rms_hd(k) * (np.maximum(B_col_norm, 1.0) if ly_cfg.mixer == "bgdn" else B_col_norm)
+            oi = rms(ly["ov"]) * np.linalg.norm(ly_cfg.ov[:, :, 2].reshape(-1, d), axis=1)
+            add_mat(R, f"L{layer} q", ly_cfg.q, qi)
+            add_mat(R, f"L{layer} k", ly_cfg.k, ki)
+            if ly_cfg.mixer == "bgdn":
+                ai = ly["alpha"].reshape(-1, lst.heads).std(0).numpy()
+                bi = ly["beta"].reshape(-1, lst.heads).std(0).numpy()
+                add_mat(R, f"L{layer} alpha", ly_cfg.a_read, ai)
+                add_mat(R, f"L{layer} beta", ly_cfg.b_read, bi)
+            add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], oi)
+            add_mat(R, f"L{layer} v", ly_cfg.ov[:, :, 1], oi)
+            if lst.mlp_dim:
+                mi = rms(ly["mlp"]) * np.linalg.norm(ly_cfg.mlp[:, 2], axis=1)
+                add_mat(R, f"L{layer} mlp gate", ly_cfg.mlp[:, 0], mi)
+                add_mat(R, f"L{layer} up", ly_cfg.mlp[:, 1], mi)
+
+    add_mat(R, "out", lst.reads, np.ones(len(lst.reads)))
 
     def norm(ms: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         return {k: v / np.trace(v) for k, v in ms.items() if np.trace(v) > 0}
@@ -175,9 +213,12 @@ def _order(Q: np.ndarray, Z: np.ndarray, W: dict[str, np.ndarray]) -> np.ndarray
     """Slots ordered by their first writer (the earliest writer group holding at least a tenth of
     the slot's writer shares), then by the residual's energy along them, and each signed so the
     residual's mean (or, if that is ~0, its skew) along it is positive."""
-    S = _shares(Q, W)
-    S = S / np.maximum(S.sum(1, keepdims=True), 1e-300)
-    first = np.array([np.flatnonzero(row >= 0.1)[0] if (row >= 0.1).any() else row.argmax() for row in S])
+    if W:
+        S = _shares(Q, W)
+        S = S / np.maximum(S.sum(1, keepdims=True), 1e-300)
+        first = np.array([np.flatnonzero(row >= 0.1)[0] if (row >= 0.1).any() else row.argmax() for row in S])
+    else:
+        first = np.zeros(Q.shape[1], dtype=int)
     Y = Z @ Q
     perm = np.lexsort((-(Y ** 2).mean(0), first))
     Y = Y[:, perm]
@@ -186,26 +227,45 @@ def _order(Q: np.ndarray, Z: np.ndarray, W: dict[str, np.ndarray]) -> np.ndarray
     return Q[:, perm] * np.where(sign == 0, 1.0, sign)
 
 
-def canonical_frame(lst: Listing, x: torch.Tensor) -> np.ndarray:
-    """The rotation whose slots make every writer's write energy and every reader's read matrix as
+def canonical_frame(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    scores: dict[str, np.ndarray] | None = None,
+) -> np.ndarray:
+    """The rotation whose slots make every writer's write matrix and every reader's read matrix as
     diagonal as possible at once, ordered by first writer, then by the residual's energy, and
     signed so the residual's mean (or skew) along each is positive."""
     run = interpret(lst, x)
-    W, R = channel_matrices(lst, run)
-    return _order(joint_diagonalize([*W.values(), *R.values()]), _sites(lst, run), W)
+    W, R = channel_matrices(lst, run, x=x, scores=scores)
+    As = [*W.values(), *R.values()]
+    Q = joint_diagonalize(As) if As else np.eye(lst.d)
+    return _order(Q, _sites(lst, run), W)
 
 
-def slot_map(lst: Listing, x: torch.Tensor) -> tuple[list[str], int, np.ndarray]:
+def slot_map(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    scores: dict[str, np.ndarray] | None = None,
+) -> tuple[list[str], int, np.ndarray]:
     """For each of the listing's own slots, each writer's and reader's share there: (names,
     number of writers, shares [d, K]); each column sums to 1 over the slots."""
-    W, R = channel_matrices(lst, interpret(lst, x))
+    W, R = channel_matrices(lst, interpret(lst, x), x=x, scores=scores)
     return [*W, *R], len(W), _shares(np.eye(lst.d), {**W, **R})
 
 
-def slot_comments(lst: Listing, x: torch.Tensor, *, floor: float | None = None, top: int = 4) -> str:
+def slot_comments(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    floor: float | None = None,
+    top: int = 4,
+    scores: dict[str, np.ndarray] | None = None,
+) -> str:
     """A comment line per slot naming the writers (w) and readers (r) with the most of their energy
     or read there, each at least `floor` (default min(0.1, 4/d)) of its whole."""
-    names, n_w, M = slot_map(lst, x)
+    names, n_w, M = slot_map(lst, x, scores=scores)
     floor = min(0.1, 4 / lst.d) if floor is None else floor
     lines = []
     for i, row in enumerate(M):

@@ -330,7 +330,7 @@ def main(argv: list[str] | None = None) -> None:
             r0, r1 = res.report["raw"], res.report["simplified"]
             kl_s = f", kl {res.report['kl']:.4f}" if res.report["kl"] is not None else ""
             print(f"simplified {args.source}: units {r0['units']} -> {r1['units']} "
-                  f"(qk {r1['qk']}, ov {r1['ov']}, mlp {r1['mlp']}), "
+                  f"(k {r1['k']}, q {r1['q']}, B {r1['b_nnz']}, ov {r1['ov']}, mlp {r1['mlp']}), "
                   f"nnz {r0['nnz']} -> {r1['nnz']}, slots {r1['slots']}/{lst.d}, "
                   f"{res.report['metric']} {res.report['agree']:.4f}{kl_s}; wrote {args.out}")
         else:

@@ -13,7 +13,7 @@ shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weight
 
 - **Assembler, disassembler & interpreter** (`tga_algzoo/asm.py`, `tga_algzoo/frame.py`): pure notation changes and exact inverses — no idealizations.
 - **Unit circuit graphs** (`tga_algzoo/unit_graph.py`, `tga_algzoo/figures.py`): greedy mean ablation and causal path patching laid out left-to-right as `k -> q -> ov -> mlp`.
-- **Simplifier** (`tga_algzoo/simplify.py`): trades accuracy for sparsity while reporting exact fidelity cost (being ported to `btga`/`hybrid`/`bgdn`).
+- **Simplifier** (`tga_algzoo/simplify.py`, sharing `tga_algzoo/relp.py` with `frame.py`): trades accuracy for sparsity while reporting exact fidelity cost across `btga`, `hybrid`, and `bgdn`.
 - **Compiler & decompiler** (planned; see [decompiler.md](decompiler.md)): translate between `etaoin` and `shrdlu`.
 
 ---
@@ -160,9 +160,9 @@ Outputs are unchanged under:
 The disassembler chooses an orthonormal frame purely from model structure:
 
 1. **Measure on fixed inputs** (`frame.inputs(cfg)`, `n = 4096`) for unit-scale invariance.
-2. **Build trace-1 channel matrices (`d × d`):**
-   - **Writers:** Constant embedding mean (`one`), centered `token`/`x` and `pos`, and each layer's mixer (`L{l} btga` / `L{l} bgdn`) and MLP (`L{l} mlp`) second moments.
-   - **Readers:** Each layer's `q` (weighted by `rms(q) · ‖B_h[i,:]‖`), `k` (weighted by `rms(k) · ‖B_h[:,j]‖`, floored at `1` for `bgdn` state updates), `bgdn` `alpha`/`beta` (weighted by `std(α)`, `std(β)`), OV `gate` and `v`, MLP `gate` and `up`, and `out`.
+2. **Build trace-1 channel matrices (`d × d`), weighted by RelP (`relp.py`):**
+   - **Writers:** Constant embedding mean (`one`), centered `token`/`x` and `pos`, and each layer's mixer (`L{l} btga` / `L{l} bgdn`) and MLP (`L{l} mlp`) unit writes weighted by RelP attribution (falling back to forward activation RMS when the readout is zero).
+   - **Readers:** Each layer's `q`, `k`, `bgdn` `alpha`/`beta`, OV `gate` and `v`, MLP `gate` and `up` weighted by RelP attribution, plus `out`. Because RelP is strictly invariant under orthogonal residual rotations, dead or readout-orthogonal junk units drop out without twisting the frame.
 3. **Jointly diagonalize** via cyclic Jacobi sweeps (Cardoso–Souloumiac, numba-compiled), rotating a pair only when it raises the objective by `> 1e-7` so canonical listings are **idempotent**.
 4. **Order and orient** slots by first writer (≥ 10% writer share), breaking ties by residual energy, and flip signs so mean (or skew) is positive.
 5. **Comment each slot** with `; (d i)  w: ...  r: ...`.
@@ -175,6 +175,7 @@ The disassembler chooses an orthonormal frame purely from model structure:
 
 ```bash
 tga-algzoo disasm runs/<run>/checkpoint.pt --out model.etaoin
+tga-algzoo simplify runs/<run>/checkpoint.pt --out clean.etaoin
 tga-algzoo asm model.etaoin --task hist --out runs/<run>/assembled.pt
 tga-algzoo circuit model.etaoin --task hist --out circuit.png
 ```
