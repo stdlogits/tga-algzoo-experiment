@@ -167,21 +167,21 @@ def test_interpreter_ablation_and_patching(cfg):
     )
 
 
-def test_the_doc_listing_counts():
-    """docs/etaoin.md's hist listing, with its MLP letters filled in: layer 0 counts each value."""
+def test_the_doc_listing_round_trips():
+    """docs/etaoin.md's hybrid example parses, round-trips through assemble/disassemble, and runs identically."""
     doc = (Path(__file__).parent.parent / "docs" / "etaoin.md").read_text()
     src = re.search(r"```scheme\n(.*?)```", doc, re.DOTALL).group(1)
-    src = re.sub(r"\b[abc]\b", "1", src).replace("...", "")
     lst = asm.parse(src)
-    assert lst.arch == "btga" and lst.d == 10 and lst.vocab == 4 and lst.n_layers == 1
-    cfg = ModelConfig(task="hist", seq_len=6, arch="btga")
-    x = _batch(cfg, 512)
-    run = asm.interpret(lst, x)
-    r = run.writes["token"] + run.writes["pos"] + sum(run.writes[f"L0 OV 0.{c}"] for c in range(10))
-    counts = torch.stack([(x == c).sum(-1) for c in range(4)], -1)[:, None, :].double()
-    assert (r[..., 5:9] - counts).abs().max() < 0.01
+    assert lst.arch == "hybrid" and lst.d == 4 and lst.n_layers == 2 and lst.conv_size == 4
+    assert lst.layers[0].mixer == "bgdn" and lst.layers[1].mixer == "btga"
+    # Re-formatted canonical text round-trips identically through assemble -> disassemble(Q=I).
+    fmt = asm.format_listing(lst)
+    model = asm.assemble(lst, "2nd_argmax")
+    assert asm.format_listing(asm.disassemble(model, np.eye(lst.d))) == fmt
+    cfg = asm.config(lst, "2nd_argmax")
+    x = _batch(cfg, 128)
     with torch.no_grad():
-        assert torch.allclose(asm.assemble(lst, "hist")(x), run.logits.float(), atol=1e-4)
+        assert torch.allclose(model(x), asm.interpret(lst, x).logits.float(), atol=1e-4)
 
 
 @pytest.mark.parametrize("bad", [

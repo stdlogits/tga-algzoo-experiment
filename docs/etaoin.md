@@ -20,42 +20,57 @@ shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weight
 
 ## A worked example
 
-A hand-compiled `btga` listing for `hist` (`n = 6`, vocab `4`). The attention weights are exact; the MLP uses placeholder constants `a`, `b`, `c` (`tests/test_asm.py` fills them in and verifies the counts in `(d 5)`–`(d 8)`).
+An illustrative 2-layer `hybrid` listing (`L 0 bgdn` + `L 1 btga`, `n = 6`, `d = 4`, `2` heads of width `2`) exercising every `etaoin` form (`tests/test_asm.py` parses, assembles, and checks round-trip equivalence on this exact listing):
 
 ```scheme
-(btga (n 6) (readout all)
-      (h 1 10) (mlp 4) (tok 4) (out 7)
-      (d 10))                   ; (d 0) one, (d 1)–(d 4) is v, (d 5)–(d 8) freq v, (d 9) cnt
+(hybrid (n 6) (readout last) causal nope
+        (h 2 2) (mlp 2) (conv 4) val (out 6)
+        (d 4))                   ; (d 0) one/bias, (d 1) x, (d 2) state, (d 3) score
 
 (embed
-  (tok 0 (+ (* 30 (d 0)) (d 1)))
-  (tok 1 (+ (* 30 (d 0)) (d 2)))
-  (tok 2 (+ (* 30 (d 0)) (d 3)))
-  (tok 3 (+ (* 30 (d 0)) (d 4))))
+  (val (d 1))
+  (bias (* 2 (d 0))))
 
-(L 0 btga
-  (h 0                                       ; no k/q forms: uniform 1/6 attention
-    (ov 0 (* 3 (d 0)) (d 1) (* 57 (d 5)))    ; (d 5) ≈ count of 0s
-    (ov 1 (* 3 (d 0)) (d 2) (* 57 (d 6)))
-    (ov 2 (* 3 (d 0)) (d 3) (* 57 (d 7)))
-    (ov 3 (* 3 (d 0)) (d 4) (* 57 (d 8)))))
+(L 0 bgdn
+  (h 0
+    (alpha (+ (* 0.5 (d 0)) (* -0.2 (d 1))) 1.2 -3.5)
+    (beta (+ (* -1.5 (d 0)) (* 2 (d 1))))
+    (k 0 (d 1) (conv 0 0 -0.5 1))
+    (k 1 (+ (d 0) (* -0.5 (d 1))) (conv 0.25 0.5 0.75 1))
+    (q 0 (d 0) (conv 0 0 0 1) (+ (* 0.9 (k 0)) (* -0.4 (k 1))))
+    (q 1 (d 1) (conv 0 0 0.5 1))
+    (ov 0 (* 2 (d 0)) (d 1) (conv 0 0 0 1) (d 2))
+    (ov 1 (+ (d 0) (d 1)) (d 1) (conv 0 0 -1 1) (* 0.5 (d 3))))
+  (h 1))
 
 (L 0 mlp
-  (mlp 0 (- (* a (d 1)) (* b (d 0))) (* c (d 5)) (d 9))
-  (mlp 1 (- (* a (d 2)) (* b (d 0))) (* c (d 6)) (d 9))
-  (mlp 2 (- (* a (d 3)) (* b (d 0))) (* c (d 7)) (d 9))
-  (mlp 3 (- (* a (d 4)) (* b (d 0))) (* c (d 8)) (d 9)))
+  (mlp 0 (+ (* -1 (d 0)) (* 2 (d 2))) (d 1) (d 3))
+  (mlp 1 (* -1 (d 2)) (d 0) (* 0.5 (d 3))))
+
+(L 1 btga
+  (h 0
+    (k 0 (d 3))
+    (k 1 (+ (d 1) (* -0.5 (d 2))))
+    (q 0 (d 0) 2.5 (+ (* 1.2 (k 0)) (* -0.3 (k 1))))
+    (q 1 (d 2) 0.8)
+    (ov 0 (* 3 (d 0)) (d 1) (d 2))
+    (ov 1 (+ (* 2 (d 0)) (d 3)) (d 2) (d 3)))
+  (h 1))
+
+(L 1 mlp
+  (mlp 0 (d 3) (d 2) (d 3)))
 
 (readout
-  (out 3 (- (* 6 (d 9)) (* 0.3 (d 0))))      ; 2c·(d 9) − c², peaks at (d 9) = c
-  ...)
+  (out 0 (+ (* 2 (d 2)) (* -1 (d 3))))
+  (out 1 (* 1.5 (d 3))))
 ```
 
-How this computes the histogram:
+Reading it top to bottom:
 
-1. **Embedding:** Token `v` writes `30 (d 0) + (d (v+1))`, so every position has RMS $\rho = \sqrt{(30^2 + 1)/10} \approx 9.49$. After pre-attention RMSNorm (`r / ρ`), `(d 0)` reads `3.16` and `(d (v+1))` reads `1/9.49 ≈ 0.105` where token `v` occurs.
-2. **Attention:** Omitting all `k` and `q` forms zeroes attention logits, giving uniform `1/6` attention. Each `ov` unit has gate `sigmoid(3 × 3.16) ≈ 1`, averages `1/9.49` over the 6 tokens (`count(v) / 56.95`), and writes along `57 (d (v+5))`, placing `count(v)` into `(d 5)`–`(d 8)` to within `< 0.01`.
-3. **MLP & readout:** Each `mlp` unit gates on one token indicator `(d (v+1))` to copy its count from `(d (v+5))` into `(d 9)`. The readout scores each class `c` quadratically via `2c·(d 9) − c²`.
+1. **Header & `embed`:** Declares a causal NoPE `hybrid` model (`conv` width `4`, continuous `val` input). Each position initializes to `x · (d 1) + 2 · (d 0)`, where `(bias ...)` keeps `|x|` visible after Layer 0 RMSNorm. Discrete / positional `btga` models instead use `(tok v vec)` and `(pos t vec)` inside `(embed ...)`.
+2. **`L 0 bgdn`:** Head `0` declares its scalar recurrence controls (`alpha` with `A_log = 1.2`, `dt_bias = -3.5`, and `beta`), two `k` neurons and two `q` neurons with 4-tap causal conv kernels (oldest tap to lag `0`), and two gated `ov` units with `v_conv`. `q 0` explicitly routes across both keys via `B_0[0, :] = 0.9 (k 0) − 0.4 (k 1)`, while `q 1` omits its route and defaults to identity `(k 1)`. Empty `(h 1)` defaults to zero reads/writes and `B_1 = I`.
+3. **`L 1 btga`:** Head `0` uses separate `k` and `q` neurons without convolutions: `q 0` carries query gain `γ = 2.5` and bilinear routing `1.2 (k 0) − 0.3 (k 1)`, while `q 1` carries `γ = 0.8` and default identity routing `(k 1)`.
+4. **MLPs & `readout`:** SwiGLU `(mlp c gate up write)` units act identically after either mixer; omitted units (like `mlp 1` in `L 1` and `out 2`–`out 5`) default to zero.
 
 ---
 
