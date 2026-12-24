@@ -7,10 +7,10 @@ algorithmic tasks (`longest_cycle`, `2nd_argmax`, `argmax`, `argmedian`,
 `sort`, `reverse`, `mode`, `dyck`, `induction`, `argsort`), and the tools to
 read their circuits unit by unit.
 
-This is a sister experiment to `pretrain-experiment` (condition `DS` / Sprout
-TGA) and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman
+This is a sister experiment to `pretrain-experiment` (conditions `DB` and `DBC`)
+and `tga-retrofit-experiment`. Where ARC's AlgZoo uses bias-free Elman
 ReLU RNNs and unprivileged linear-QK attention-only transformers, this repo
-trains models whose every Q, K, OV and MLP unit sits in a privileged basis,
+trains models whose Q, K, OV and MLP units sit in privileged bases,
 so each one can be read on its own, as in `neuron-lens`.
 
 ## Organisms
@@ -18,21 +18,29 @@ so each one can be read on its own, as in `neuron-lens`.
 Models live in `tga_algzoo/models.py`, matching `pretrain-experiment`'s
 pre-RMSNorm blocks:
 
-- **TGA (`--arch tga`, default):** `TGATransformer` uses canonical TGA on every layer:
+- **bTGA (`--arch btga`, default):** `BTGATransformer` uses Bilinear Triply
+  Gated Attention (`pretrain-experiment` condition `DB`) on every layer:
   - `q = HeadRMSNorm_q(SiLU(W_q x))` (per-head learned gain, initialized to 1)
   - `k = RMS(SiLU(W_k x))` (gain-free RMSNorm)
+  - `q_routed_h = q_h B_h` (per-head identity-initialized Hyperball routing matrix `B_h ∈ ℝ^{d_h × d_h}`)
   - `v = W_v x`
-  - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q kᵀ / √d_head + mask) v))`
+  - `y = W_o(sigmoid(W_gate x) ⊙ concat_heads(softmax(q_routed kᵀ / √d_head + mask) v))`
 - **Hybrid (`--arch hybrid`):** `HybridTransformer` uses
   `pretrain-experiment`'s plain Gated DeltaNet (GDN) with negative eigenvalues
   (`β = 2 sigmoid(b(x))`, causal depthwise `Conv1d` + `SiLU`, per-head
-  L2-normalized Q/K, low-rank output gate + shared head `RMSNorm`) on layers
-  `0..L−2`, followed by canonical causal NoPE TGA on the final layer `L−1` (no
+  L2-normalized Q/K, full-rank bias-free output gate + shared head `RMSNorm`) on layers
+  `0..L−2`, followed by causal NoPE **bTGA** on the final layer `L−1` (no
   positional embeddings). Continuous inputs enter as `x w + c`, with `c` a
   learned constant: with no position vector beside it, layer 0's `RMSNorm`
   would reduce `x w` to `sign(x)`.
-- **Pure GDN (`--arch gdn`):** `GDNTransformer` uses `pretrain-experiment`'s
-  causal NoPE GDN with negative eigenvalues on every layer `0..L−1`.
+- **bHybrid (`--arch bhybrid`):** `BHybridTransformer` matches
+  `pretrain-experiment` condition `DBC`: bilinear GDN (**bGDN**, adding a
+  per-head identity-initialized Hyperball routing matrix `B_h` on L2-normalized
+  GDN queries before the recurrence) on layers `0..L−2`, followed by causal
+  NoPE **bTGA** on layer `L−1`.
+- **Pure GDN (`--arch gdn`) / Pure bGDN (`--arch bgdn`):** `GDNTransformer` and
+  `BGDNTransformer` use `pretrain-experiment`'s causal NoPE GDN (or bilinear
+  bGDN) with negative eigenvalues on every layer `0..L−1`.
 - **MLP:** Bias-free SwiGLU (`W_down(SiLU(W_gate h) ⊙ W_up h)`), or omitted
   with `--mlp-dim 0` for mixer-only ablations.
 - **RNN baseline (`--arch rnn`):** `AlgZooRNN` provides ARC's reference 1-layer
@@ -63,15 +71,15 @@ exact population evaluation over all $5^5 = 3{,}125$ inputs):
 
 ```bash
 tga-algzoo train \
-  --task longest_cycle --seq-len 5 --arch tga \
+  --task longest_cycle --seq-len 5 --arch btga \
   --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 \
-  --steps 10000 --run lc5_tga_d8
+  --steps 10000 --run lc5_btga_d8
 ```
 
-Compare TGA with AlgZoo's 1-layer ReLU RNN on `2nd_argmax` (`L = 10`):
+Compare bTGA with AlgZoo's 1-layer ReLU RNN on `2nd_argmax` (`L = 10`):
 
 ```bash
-tga-algzoo train --task 2nd_argmax --seq-len 10 --arch tga --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 --steps 10000 --run 2nd10_tga_d8
+tga-algzoo train --task 2nd_argmax --seq-len 10 --arch btga --d-model 8 --n-layers 2 --n-heads 2 --mlp-dim 16 --steps 10000 --run 2nd10_btga_d8
 tga-algzoo train --task 2nd_argmax --seq-len 10 --arch rnn --d-model 16 --steps 10000 --run 2nd10_rnn_h16
 ```
 
@@ -176,10 +184,12 @@ tga-algzoo census train
 
 - `tga_algzoo/tasks.py`: AlgZoo task registry, the census's sequence tasks,
   online batch sampling, and exact enumeration for small discrete tasks.
-- `tga_algzoo/models.py`: `TGATransformer` (default; canonical TGA + SwiGLU),
-  `HybridTransformer` (GDN with negative eigenvalues + final-layer NoPE TGA),
-  `GDNTransformer` (pure GDN with negative eigenvalues), `forward_with_cache`,
-  `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
+- `tga_algzoo/models.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU,
+  condition `DB`), `HybridTransformer` (GDN with negative eigenvalues +
+  final-layer NoPE bTGA), `BHybridTransformer` (bilinear GDN + final-layer NoPE
+  bTGA, condition `DBC`), `GDNTransformer` / `BGDNTransformer` (pure GDN /
+  bilinear bGDN with negative eigenvalues), `forward_with_cache`, `pretrain-experiment` scaling init, and reference
+  `AlgZooRNN`.
 - `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),
   constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u`
   cooldown).

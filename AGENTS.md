@@ -63,21 +63,33 @@ The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings a
 
 ## Models
 
-`tga_algzoo/models.py` has four paths, chosen by `ModelConfig.arch`:
+`tga_algzoo/models.py` has six paths, chosen by `ModelConfig.arch`:
 
-- `tga` (default): canonical TGA (`pretrain-experiment` condition `S`). Queries
-  are SiLU then a per-head RMSNorm with gain, keys SiLU then gain-free RMSNorm,
-  values linear, and a sigmoid output gate multiplies the attention output
+- `btga` (default): Bilinear Triply Gated Attention (`pretrain-experiment`
+  condition `DB`). Queries are SiLU then a per-head RMSNorm with gain, keys SiLU
+  then gain-free RMSNorm, a per-head identity-initialized Hyperball routing
+  matrix `B_h` right-multiplies gated queries (`q_h @ B_h`) before attention,
+  values are linear, and a sigmoid output gate multiplies the attention output
   before `W_o`. Non-causal, with learned absolute positions. Because SiLU and
-  the norms are elementwise and the gate is per channel, every QK channel, OV
-  unit and SwiGLU unit sits in a privileged basis, which is what reading a model
-  unit by unit relies on.
+  the norms are elementwise and the gate is per channel, Q units, K units, OV
+  units and SwiGLU units each sit in a privileged basis, with `B_h` wiring Q to
+  K inside each head.
 - `hybrid`: `pretrain-experiment`'s Gated DeltaNet (negative eigenvalues) on
-  every layer but the last, then causal NoPE TGA.
-- `gdn`: that GDN on every layer. Both NoPE paths give the continuous value
-  embedding a learned bias; without a position vector, layer 0's RMSNorm would
-  otherwise see only `sign(x)`.
+  every layer but the last, then causal NoPE bTGA (`pretrain-experiment`
+  condition `DB`).
+- `bhybrid`: bilinear GDN (**bGDN**, adding a per-head identity-initialized
+  Hyperball routing matrix `B_h` on L2-normalized GDN queries before the
+  recurrence) on layers `0..L-2`, then causal NoPE bTGA on layer `L-1`
+  (`pretrain-experiment` condition `DBC`).
+- `gdn` / `bgdn`: plain GDN or bilinear bGDN on every layer. The NoPE paths
+  (`hybrid`, `bhybrid`, `gdn`, `bgdn`) give the continuous value embedding a
+  learned bias; without a position vector, layer 0's RMSNorm would otherwise see
+  only `sign(x)`.
 - `rnn`: ARC's one-layer bias-free ReLU RNN, as a reference.
+
+Note: `asm.py`, `frame.py`, `unit_graph.py`, and `simplify.py` (and their tests)
+still target the old non-bilinear TGA format and are being kept as-is until
+ported to `btga` / `hybrid`.
 
 Every model reads out at its last input token, as ARC's do; there is no
 separate readout token. `forward_with_cache` exposes Q/K before and after their
@@ -110,10 +122,9 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 
 ## Data
 
-`runs/`, `logs/` and `export/` are local. `data/summary/` is tracked: ARC's reference numbers
-(`arc_zoo_reference.json`), the twin plan and best-seed selection, and every twin seed's circuit
-(`zoo_circuits/`). The twin grid trains in well under an hour on an M-series Mac, and the census in under
-three.
+`runs/`, `logs/` and `export/` are local. `data/summary/` tracks ARC's reference
+numbers (`arc_zoo_reference.json`). The twin grid trains in well under an hour
+on an M-series Mac, and the census in under three.
 
 ## Working here
 

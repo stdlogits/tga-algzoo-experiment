@@ -1,4 +1,4 @@
-"""Small TGA + SwiGLU model organisms and AlgZoo reference baselines."""
+"""Small bTGA + SwiGLU, Hybrid (GDN + bTGA), bHybrid (bGDN + bTGA), and reference organisms."""
 
 from __future__ import annotations
 
@@ -14,14 +14,13 @@ from .optim import (
     BASE_NORMAL_INIT_STD,
     CONTROL_LR_SCALE,
     is_control_matrix,
-    is_expansion_matrix,
     is_hyperball_group,
     matrix_rate_name,
 )
 from .tasks import InputType, TaskType, get_task
 
-ArchType = Literal["tga", "hybrid", "gdn", "rnn"]
-MixerType = Literal["tga", "gdn"]
+ArchType = Literal["btga", "hybrid", "bhybrid", "gdn", "bgdn", "rnn"]
+MixerType = Literal["btga", "gdn", "bgdn"]
 
 DECAY_STEP_RANGE = (1e-3, 1e-1)
 GDN_WY_CHUNK_SIZE = 64
@@ -46,7 +45,7 @@ def _gdn_masks(size: int, device: torch.device) -> tuple[torch.Tensor, torch.Ten
 class ModelConfig:
     task: str
     seq_len: int
-    arch: ArchType = "tga"
+    arch: ArchType = "btga"
     d_model: int = 8
     n_layers: int = 2
     n_heads: int = 2
@@ -67,7 +66,7 @@ class ModelConfig:
             self.readout = spec.readout
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
-        if self.arch in ("tga", "hybrid", "gdn"):
+        if self.arch in ("btga", "hybrid", "bhybrid", "gdn", "bgdn"):
             if self.d_model % self.n_heads != 0:
                 raise ValueError(
                     f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
@@ -78,11 +77,11 @@ class ModelConfig:
                 )
             if self.mlp_dim < 0:
                 raise ValueError(f"mlp_dim must be >= 0, got {self.mlp_dim}")
-            if self.arch in ("hybrid", "gdn"):
-                if self.arch == "hybrid" and self.n_layers < 2:
-                    raise ValueError(f"hybrid requires n_layers >= 2, got {self.n_layers}")
-                if self.arch == "gdn" and self.n_layers < 1:
-                    raise ValueError(f"gdn requires n_layers >= 1, got {self.n_layers}")
+            if self.arch in ("hybrid", "bhybrid", "gdn", "bgdn"):
+                if self.arch in ("hybrid", "bhybrid") and self.n_layers < 2:
+                    raise ValueError(f"{self.arch} requires n_layers >= 2, got {self.n_layers}")
+                if self.arch in ("gdn", "bgdn") and self.n_layers < 1:
+                    raise ValueError(f"{self.arch} requires n_layers >= 1, got {self.n_layers}")
                 if self.gdn_conv_size < 1:
                     raise ValueError(f"gdn_conv_size must be >= 1, got {self.gdn_conv_size}")
                 self.pos_embed = False
@@ -132,7 +131,8 @@ class LayerCache:
     mlp_units: torch.Tensor | None      # [B, T, mlp_dim]
     resid_mid: torch.Tensor             # [B, T, d_model]
     resid_out: torch.Tensor             # [B, T, d_model]
-    mixer: MixerType = "tga"
+    mixer: MixerType = "btga"
+    q_routed: torch.Tensor | None = None         # [B, T, H, D_h] post-B_h queries for bTGA / bGDN
     gdn_alpha: torch.Tensor | None = None        # [B, T, H]
     gdn_beta: torch.Tensor | None = None         # [B, T, H]
     gdn_final_state: torch.Tensor | None = None  # [B, H, D_h, D_h]
@@ -168,8 +168,13 @@ class RMSNorm(nn.Module):
         ).to(x.dtype)
 
 
-class TGAAttention(nn.Module):
-    """Canonical Triply Gated Attention matching pretrain-experiment condition S."""
+class BTGAAttention(nn.Module):
+    """Bilinear Triply Gated Attention (bTGA) matching pretrain-experiment condition DB.
+
+    SiLU + per-head RMSNorm on queries and keys, per-head identity-initialized Hyperball
+    bilinear routing matrix B_h right-multiplying gated queries (q_h @ B_h) before SDPA,
+    and a per-channel sigmoid output gate before W_o.
+    """
 
     def __init__(
         self,
@@ -196,6 +201,14 @@ class TGAAttention(nn.Module):
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
         self.gate_proj = nn.Linear(d_model, d_model, bias=False)
         self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
+        self.qk_bilinear = nn.ParameterList(
+            [nn.Parameter(torch.eye(self.head_dim)) for _ in range(n_heads)]
+        )
+
+    def _route_q(self, q: torch.Tensor) -> torch.Tensor:
+        """Apply per-head bilinear routing q_h @ B_h on [B, T_q, H, D_h]."""
+        b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).to(q.dtype)
+        return torch.matmul(q.transpose(1, 2), b_mat).transpose(1, 2)
 
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False, last_only: bool = False
@@ -219,15 +232,16 @@ class TGAAttention(nn.Module):
             q = (
                 F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float()
             ).to(x.dtype)
+            q_routed = self._route_q(q)
             k = F.rms_norm(F.silu(k_pre.float()), (D_h,), None, self.eps).to(x.dtype)
 
             if self.kv_repeat > 1:
                 k = k.repeat_interleave(self.kv_repeat, dim=2)
                 v = v.repeat_interleave(self.kv_repeat, dim=2)
 
-            q_h = q.transpose(1, 2).float()  # [B, H, 1, D_h]
-            k_h = k.transpose(1, 2).float()  # [B, H, T, D_h]
-            v_h = v.transpose(1, 2).float()  # [B, H, T, D_h]
+            q_h = q_routed.transpose(1, 2).float()  # [B, H, 1, D_h]
+            k_h = k.transpose(1, 2).float()         # [B, H, T, D_h]
+            v_h = v.transpose(1, 2).float()         # [B, H, T, D_h]
             scores = torch.matmul(q_h, k_h.transpose(-2, -1)) * (1.0 / math.sqrt(D_h))
             attn_out = (
                 torch.matmul(F.softmax(scores, dim=-1), v_h)
@@ -252,12 +266,13 @@ class TGAAttention(nn.Module):
 
         q_act = F.silu(q_pre.float())
         q = (F.rms_norm(q_act, (D_h,), None, self.eps) * self.q_norm.float()).to(x.dtype)
+        q_routed = self._route_q(q)
         k_act = F.silu(k_pre.float())
         k = F.rms_norm(k_act, (D_h,), None, self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
 
         if not return_cache:
-            q_h = q.transpose(1, 2).float()
+            q_h = q_routed.transpose(1, 2).float()
             k_h = k.transpose(1, 2).float()
             v_h = v.transpose(1, 2).float()
             attn_out = (
@@ -282,7 +297,7 @@ class TGAAttention(nn.Module):
             v_attn = v
 
         # [B, H, T, D_h]
-        q_h = q.transpose(1, 2).float()
+        q_h = q_routed.transpose(1, 2).float()
         k_h = k_attn.transpose(1, 2).float()
         v_h = v_attn.transpose(1, 2).float()
 
@@ -299,6 +314,7 @@ class TGAAttention(nn.Module):
         return out, {
             "q_pre": q_pre,
             "q": q,
+            "q_routed": q_routed,
             "k_pre": k_pre,
             "k": k,
             "v": v,
@@ -324,6 +340,7 @@ class GatedDeltaNet(nn.Module):
         n_heads: int,
         *,
         conv_size: int = 4,
+        qk_bilinear: bool = False,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -343,13 +360,17 @@ class GatedDeltaNet(nn.Module):
 
         self.a_proj = nn.Linear(d_model, n_heads, bias=False)
         self.b_proj = nn.Linear(d_model, n_heads, bias=False)
-        self.output_gate_down = nn.Linear(d_model, self.head_dim, bias=False)
+        self.g_proj = nn.Linear(d_model, d_model, bias=False)
 
         self.A_log = nn.Parameter(torch.empty(n_heads, dtype=torch.float32))
         self.dt_bias = nn.Parameter(torch.empty(n_heads, dtype=torch.float32))
 
-        self.output_gate_up = nn.Linear(self.head_dim, d_model, bias=True)
         self.output_norm = nn.Parameter(torch.ones(self.head_dim))
+        self.qk_bilinear: nn.ParameterList | None = (
+            nn.ParameterList([nn.Parameter(torch.eye(self.head_dim)) for _ in range(n_heads)])
+            if qk_bilinear
+            else None
+        )
         self.o_proj = nn.Linear(d_model, d_model, bias=False)
 
         self.reset_recurrence_parameters()
@@ -515,21 +536,25 @@ class GatedDeltaNet(nn.Module):
         if last_only and not return_cache:
             ab = F.linear(x, torch.cat((self.a_proj.weight, self.b_proj.weight), dim=0))
             raw_decay, b_logits = ab.split((H, H), dim=-1)
-            gate_hidden = self.output_gate_down(x[:, -1:])
+            gate_logits = self.g_proj(x[:, -1:])
         else:
             ctrl = F.linear(
                 x,
-                torch.cat(
-                    (self.a_proj.weight, self.b_proj.weight, self.output_gate_down.weight), dim=0
-                ),
+                torch.cat((self.a_proj.weight, self.b_proj.weight, self.g_proj.weight), dim=0),
             )
-            raw_decay, b_logits, gate_hidden = ctrl.split((H, H, D_h), dim=-1)
+            raw_decay, b_logits, gate_logits = ctrl.split((H, H, self.d_model), dim=-1)
 
         decay = -self.A_log.float().exp()[None, None, :] * F.softplus(
             raw_decay.float() + self.dt_bias.float()[None, None, :]
         )
         beta = 2.0 * torch.sigmoid(b_logits.float())
-        q_f = q_f_unit * (D_h**-0.5)
+        if self.qk_bilinear is not None:
+            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
+            q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
+            q_f = q_routed_f * (D_h**-0.5)
+        else:
+            q_routed_f = None
+            q_f = q_f_unit * (D_h**-0.5)
 
         if x.device.type in ("mps", "cuda"):
             output, state = self._recurrence_wy(
@@ -553,7 +578,7 @@ class GatedDeltaNet(nn.Module):
             )
 
         out_t = 1 if (last_only and not return_cache) else T
-        gate_logits = self.output_gate_up(gate_hidden).view(B, out_t, H, D_h)
+        gate_logits = gate_logits.view(B, out_t, H, D_h)
         normalized = F.rms_norm(output, (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
         ov_units = (normalized * attn_gate).reshape(B, out_t, self.d_model)
@@ -564,6 +589,7 @@ class GatedDeltaNet(nn.Module):
         return out, {
             "q_pre": q_pre,
             "q": q_f_unit.to(x.dtype),
+            "q_routed": q_routed_f.to(x.dtype) if q_routed_f is not None else None,
             "k_pre": k_pre,
             "k": k_f.to(x.dtype),
             "v": v_f.to(x.dtype),
@@ -597,19 +623,20 @@ class SwiGLUMLP(nn.Module):
 
 
 class TGABlock(nn.Module):
-    def __init__(self, cfg: ModelConfig, *, mixer: MixerType = "tga") -> None:
+    def __init__(self, cfg: ModelConfig, *, mixer: MixerType = "btga") -> None:
         super().__init__()
         self.mixer: MixerType = mixer
         self.pre_attn_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
-        if mixer == "gdn":
+        if mixer in ("gdn", "bgdn"):
             self.attn: nn.Module = GatedDeltaNet(
                 d_model=cfg.d_model,
                 n_heads=cfg.n_heads,
                 conv_size=cfg.gdn_conv_size,
+                qk_bilinear=(mixer == "bgdn"),
                 eps=cfg.eps,
             )
         else:
-            self.attn = TGAAttention(
+            self.attn = BTGAAttention(
                 d_model=cfg.d_model,
                 n_heads=cfg.n_heads,
                 n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
@@ -659,6 +686,7 @@ class TGABlock(nn.Module):
             resid_mid=resid_mid,
             resid_out=resid_out,
             mixer=self.mixer,
+            q_routed=ac.get("q_routed"),
             gdn_alpha=ac.get("gdn_alpha"),
             gdn_beta=ac.get("gdn_beta"),
             gdn_final_state=ac.get("gdn_final_state"),
@@ -666,8 +694,8 @@ class TGABlock(nn.Module):
         return resid_out, cache
 
 
-class TGATransformer(nn.Module):
-    """Small pre-RMSNorm TGA + SwiGLU transformer organism."""
+class BTGATransformer(nn.Module):
+    """Small pre-RMSNorm bTGA + SwiGLU transformer organism (condition DB)."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
@@ -685,7 +713,7 @@ class TGATransformer(nn.Module):
         else:
             self.pos_embed = None
 
-        self.blocks = nn.ModuleList([TGABlock(cfg) for _ in range(cfg.n_layers)])
+        self.blocks = nn.ModuleList([TGABlock(cfg, mixer="btga") for _ in range(cfg.n_layers)])
         self.final_norm = RMSNorm(cfg.d_model, eps=cfg.eps)
         self.unembed = nn.Linear(cfg.d_model, cfg.output_size, bias=False)
         self._init_weights()
@@ -693,6 +721,7 @@ class TGATransformer(nn.Module):
     def _init_weights(self) -> None:
         """Initialize weights to match pretrain-experiment's NorMuonH/NAdam scaling.
 
+        - Bilinear QK routing matrices: identity (zero RNG draws, radius sqrt(head_dim))
         - Hyperball matrices: Normal(0, 1 / sqrt(fan_in))
         - Free-norm output gates: Normal(0, CONTROL_LR_SCALE / sqrt(fan_in))
         - Embeddings (embed, pos_embed, val_embed): Normal(0, 1)
@@ -702,7 +731,9 @@ class TGATransformer(nn.Module):
         with torch.no_grad():
             for name, p in self.named_parameters():
                 rate = matrix_rate_name(name, p)
-                if rate is not None and is_hyperball_group(rate):
+                if ".attn.qk_bilinear." in name:
+                    nn.init.eye_(p)
+                elif rate is not None and is_hyperball_group(rate):
                     nn.init.normal_(p, mean=0.0, std=1.0 / math.sqrt(p.shape[1]))
                 elif is_control_matrix(name):
                     nn.init.normal_(p, mean=0.0, std=CONTROL_LR_SCALE / math.sqrt(p.shape[1]))
@@ -779,14 +810,12 @@ class _NoPETransformer(nn.Module):
         with torch.no_grad():
             for name, p in self.named_parameters():
                 rate = matrix_rate_name(name, p)
-                if rate is not None and is_hyperball_group(rate):
+                if ".attn.qk_bilinear." in name:
+                    nn.init.eye_(p)
+                elif rate is not None and is_hyperball_group(rate):
                     nn.init.normal_(p, mean=0.0, std=1.0 / math.sqrt(p.shape[1]))
                 elif is_control_matrix(name):
                     nn.init.normal_(p, mean=0.0, std=CONTROL_LR_SCALE / math.sqrt(p.shape[1]))
-                elif is_expansion_matrix(name):
-                    nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
-                elif name.endswith(".attn.output_gate_up.bias"):
-                    nn.init.zeros_(p)
                 elif name == "unembed.weight":
                     nn.init.normal_(p, mean=0.0, std=BASE_NORMAL_INIT_STD)
                 elif name in ("embed.weight", "val_embed.weight", "val_embed.bias"):
@@ -831,10 +860,18 @@ class _NoPETransformer(nn.Module):
 
 
 class HybridTransformer(_NoPETransformer):
-    """Pre-RMSNorm hybrid organism: GDN (negative eigenvalues) for layers 0..L-2, NoPE TGA for layer L-1."""
+    """Pre-RMSNorm hybrid organism: GDN (negative eigenvalues) for layers 0..L-2, NoPE bTGA for layer L-1 (condition DB)."""
 
     def __init__(self, cfg: ModelConfig) -> None:
-        mixers: list[MixerType] = ["gdn" if i < cfg.n_layers - 1 else "tga" for i in range(cfg.n_layers)]
+        mixers: list[MixerType] = ["gdn" if i < cfg.n_layers - 1 else "btga" for i in range(cfg.n_layers)]
+        super().__init__(cfg, mixers)
+
+
+class BHybridTransformer(_NoPETransformer):
+    """Pre-RMSNorm bhybrid organism: bGDN (GDN + bilinear QK) for layers 0..L-2, NoPE bTGA for layer L-1 (condition DBC)."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        mixers: list[MixerType] = ["bgdn" if i < cfg.n_layers - 1 else "btga" for i in range(cfg.n_layers)]
         super().__init__(cfg, mixers)
 
 
@@ -843,6 +880,14 @@ class GDNTransformer(_NoPETransformer):
 
     def __init__(self, cfg: ModelConfig) -> None:
         mixers: list[MixerType] = ["gdn" for _ in range(cfg.n_layers)]
+        super().__init__(cfg, mixers)
+
+
+class BGDNTransformer(_NoPETransformer):
+    """Pre-RMSNorm pure bGDN organism: bilinear GDN (GDN + qk_bilinear) on every layer, NoPE."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        mixers: list[MixerType] = ["bgdn" for _ in range(cfg.n_layers)]
         super().__init__(cfg, mixers)
 
 
@@ -876,12 +921,16 @@ def build_model(cfg: ModelConfig, *, seed: int | None = None) -> nn.Module:
     """Build a model with optional deterministic initialization seed."""
     if seed is not None:
         torch.manual_seed(seed)
-    if cfg.arch == "tga":
-        return TGATransformer(cfg)
+    if cfg.arch == "btga":
+        return BTGATransformer(cfg)
     if cfg.arch == "hybrid":
         return HybridTransformer(cfg)
+    if cfg.arch == "bhybrid":
+        return BHybridTransformer(cfg)
     if cfg.arch == "gdn":
         return GDNTransformer(cfg)
+    if cfg.arch == "bgdn":
+        return BGDNTransformer(cfg)
     if cfg.arch == "rnn":
         return AlgZooRNN(cfg)
     raise ValueError(f"Unknown arch: {cfg.arch!r}")

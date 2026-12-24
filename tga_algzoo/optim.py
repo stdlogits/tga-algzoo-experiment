@@ -34,7 +34,6 @@ MUP_BASE_DIM = 1536
 CONTROL_LR_SCALE = BASE_NORMAL_INIT_STD * math.sqrt(MUP_BASE_DIM)
 
 FREE_CONTROL_GROUP = "normuon_control"
-FREE_EXPANSION_GROUP = "normuon_expansion"
 
 _GAIN_EXACT_NAMES = frozenset(
     {
@@ -51,7 +50,6 @@ _GAIN_SUFFIXES = (
     "final_norm.weight",
     ".attn.q_norm",
     ".attn.output_norm",
-    ".attn.output_gate_up.bias",
     ".attn.A_log",
     ".attn.dt_bias",
     ".attn.q_conv.weight",
@@ -63,14 +61,11 @@ _GAIN_SUFFIXES = (
 def is_control_matrix(name: str) -> bool:
     """Free-norm 2D matrices whose scale sets sigmoid/softplus temperature or RNN gain."""
     return (
-        name.endswith((".attn.gate_proj.weight", ".attn.a_proj.weight", ".attn.b_proj.weight"))
+        name.endswith(
+            (".attn.gate_proj.weight", ".attn.a_proj.weight", ".attn.b_proj.weight", ".attn.g_proj.weight")
+        )
         or name == "rnn.weight_hh_l0"
     )
-
-
-def is_expansion_matrix(name: str) -> bool:
-    """Free-norm 2D output-gate expansion matrix in GatedDeltaNet."""
-    return name.endswith(".attn.output_gate_up.weight")
 
 
 def matrix_rate_name(name: str, parameter: Tensor) -> str | None:
@@ -85,8 +80,6 @@ def matrix_rate_name(name: str, parameter: Tensor) -> str | None:
         return None
     if is_control_matrix(name):
         return FREE_CONTROL_GROUP
-    if is_expansion_matrix(name):
-        return FREE_EXPANSION_GROUP
     return "normuonh"
 
 
@@ -603,7 +596,7 @@ class WSDSchedule:
 
 
 OPTIMIZER_GROUPS = (
-    ("normuonh", FREE_CONTROL_GROUP, FREE_EXPANSION_GROUP),
+    ("normuonh", FREE_CONTROL_GROUP),
     ("nadam", "nadam_gain"),
 )
 
@@ -627,17 +620,9 @@ def build_optimizers(
     """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
     parameters = split_parameters(model)
     budget = lr * NORMUONH_LR_RATIO
-    expansion_params = parameters[FREE_EXPANSION_GROUP]
-    head_dim = (
-        expansion_params[0].shape[1]
-        if expansion_params
-        else getattr(getattr(model, "cfg", None), "head_dim", 1)
-    )
-    expansion_lr_scale = BASE_NORMAL_INIT_STD * math.sqrt(head_dim)
     rates = {
         "normuonh": budget,
         FREE_CONTROL_GROUP: budget * CONTROL_LR_SCALE,
-        FREE_EXPANSION_GROUP: budget * expansion_lr_scale,
         "nadam": lr,
         "nadam_gain": budget,
     }

@@ -78,7 +78,7 @@ def test_every_token_readout(tmp_path):
 
 
 def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
-    for arch, n_layers in (("hybrid", 2), ("tga", 1), ("gdn", 1), ("rnn", 1)):
+    for arch, n_layers in (("btga", 1), ("hybrid", 2), ("bhybrid", 2), ("gdn", 1), ("bgdn", 1), ("rnn", 1)):
         model_cfg = ModelConfig(
             task="2nd_argmax",
             seq_len=4,
@@ -102,7 +102,19 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
         report = inspect_model(model, cfg, n_samples=256, top_examples=2, top_units=2)
         text = format_report(report)
         assert len(text) > 0
+        if arch == "btga":
+            assert "L0" in text and "B_h:" in text
         if arch == "hybrid":
-            assert "L0(gdn)" in text and "L1(tga)" in text and "GDN:" in text
+            assert "L0(gdn)" in text and "L1(btga)" in text and "GDN:" in text and "L1 B_h:" in text
+        if arch == "bhybrid":
+            assert (
+                "L0(bgdn)" in text
+                and "L1(btga)" in text
+                and "GDN:" in text
+                and "L0 B_h:" in text
+                and "L1 B_h:" in text
+            )
         if arch == "gdn":
             assert "L0" in text and "GDN:" in text
+        if arch == "bgdn":
+            assert "L0" in text and "GDN:" in text and "L0 B_h:" in text

@@ -26,7 +26,7 @@ import math
 import numpy as np
 import torch
 
-from .models import ModelConfig, TGATransformer, build_model
+from .models import BTGATransformer, ModelConfig, build_model
 from .tasks import (
     can_enumerate_discrete,
     enumerate_discrete,
@@ -54,7 +54,7 @@ def _attn_reads(blk) -> dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def residual_stream(model: TGATransformer, x: torch.Tensor) -> tuple[list[dict], dict[str, torch.Tensor]]:
+def residual_stream(model: BTGATransformer, x: torch.Tensor) -> tuple[list[dict], dict[str, torch.Tensor]]:
     """Every residual site with the norm and matrices that read it, and every writer's write [B, T, d].
 
     A site's `where` is the positions its reader uses: "all", or "last" for the last block's sites when
@@ -170,14 +170,14 @@ def _read_norm(R: np.ndarray, S: np.ndarray) -> float:
     return float(np.sqrt((np.linalg.norm(R @ S, axis=0) ** 2).mean())) if S.shape[1] else float("nan")
 
 
-def _next_reads(model: TGATransformer) -> tuple[str, dict[str, np.ndarray]]:
+def _next_reads(model: BTGATransformer) -> tuple[str, dict[str, np.ndarray]]:
     if len(model.blocks) > 1:
         return "L1 attn", {k: v.detach().double().numpy() for k, v in _attn_reads(model.blocks[1]).items()}
     return "final", {"unembed": (model.unembed.weight * model.final_norm.weight).detach().double().numpy()}
 
 
 @torch.no_grad()
-def held_directions(model: TGATransformer, x: torch.Tensor, lab: dict[str, np.ndarray], *, table: bool = True) -> dict:
+def held_directions(model: BTGATransformer, x: torch.Tensor, lab: dict[str, np.ndarray], *, table: bool = True) -> dict:
     """Held, written and free directions of the residual across block 0 (see the module docstring)."""
     sites, writes = residual_stream(model, x)
     d = model.cfg.d_model
@@ -223,7 +223,7 @@ def held_directions(model: TGATransformer, x: torch.Tensor, lab: dict[str, np.nd
 
 
 @torch.no_grad()
-def _answer_from(model: TGATransformer, h: torch.Tensor, start: int) -> torch.Tensor:
+def _answer_from(model: BTGATransformer, h: torch.Tensor, start: int) -> torch.Tensor:
     for blk in model.blocks[start:-1]:
         h = blk(h)
     h = model.blocks[-1](h, last_only=True)[:, 0]
@@ -231,7 +231,7 @@ def _answer_from(model: TGATransformer, h: torch.Tensor, start: int) -> torch.Te
 
 
 @torch.no_grad()
-def address_patch(model: TGATransformer, x: torch.Tensor, y: torch.Tensor, Q: np.ndarray, E: np.ndarray,
+def address_patch(model: BTGATransformer, x: torch.Tensor, y: torch.Tensor, Q: np.ndarray, E: np.ndarray,
                   *, n_rand: int = 8, seed: int = 0) -> dict | None:
     """Copy slot j's projection onto a subspace into answer slot i at block 1's input; share answering j.
 
@@ -270,11 +270,11 @@ def address_patch(model: TGATransformer, x: torch.Tensor, y: torch.Tensor, Q: np
 
 
 @torch.no_grad()
-def residual_report(model: TGATransformer, cfg: ModelConfig, *, n_samples: int = 8192, seed: int = 0,
+def residual_report(model: BTGATransformer, cfg: ModelConfig, *, n_samples: int = 8192, seed: int = 0,
                     init_seed: int | None = None) -> dict:
-    """All four reads for one TGA model; with init_seed, the held summary of its untrained initialization."""
-    if not isinstance(model, TGATransformer):
-        raise TypeError("residual reads cover the TGA arch")
+    """All four reads for one bTGA model; with init_seed, the held summary of its untrained initialization."""
+    if not isinstance(model, BTGATransformer):
+        raise TypeError("residual reads cover the bTGA arch")
     model = model.eval().cpu().float()
     x, y, source = _inputs(cfg, n_samples, seed)
     lab = labels(cfg, x)

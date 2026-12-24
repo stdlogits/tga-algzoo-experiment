@@ -17,10 +17,12 @@ from torch import nn
 
 from .models import (
     AlgZooRNN,
+    BGDNTransformer,
+    BHybridTransformer,
+    BTGATransformer,
     GDNTransformer,
     HybridTransformer,
     ModelConfig,
-    TGATransformer,
     count_parameters,
 )
 from .tasks import (
@@ -109,11 +111,15 @@ def qk_dot_concentration(
     k: torch.Tensor,
     *,
     generator: torch.Generator,
+    qk_bilinear: torch.Tensor | None = None,
     max_pairs: int = 1024,
 ) -> dict:
-    """Fraction of sum_c |q_c * k_c| carried by top-1 and top-k channels, vs. rotated control.
+    """Fraction of score L1 mass carried by top-1 and top-k terms, vs. rotated control.
 
-    q: [B, T, H, D_h], k: [B, T, H_kv, D_h]
+    q: [B, T, H, D_h], k: [B, T, H_kv, D_h], optional qk_bilinear: [H, D_h, D_h].
+    For TGA (qk_bilinear=None), terms are q_c * k_c over D_h channels.
+    For STGA, terms are q_a * B_{h,a,b} * k_b over D_h * D_h pairs, with an independent
+    per-head orthogonal control (q R_q)(R_q^T B R_k)(k R_k)^T that preserves exact scores.
     """
     qf = q.detach().cpu().double()
     kf = k.detach().cpu().double()
@@ -126,26 +132,53 @@ def qk_dot_concentration(
         qf = qf[:max_pairs]
         kf = kf[:max_pairs]
 
-    # Compare query at last position (or all positions) against all keys in the same sequence.
-    # Product shape: [B, H, T_q, T_k, D_h] -> flatten to [M, H, D_h]
-    prod = (qf.permute(0, 2, 1, 3).unsqueeze(3) * kf.permute(0, 2, 1, 3).unsqueeze(2)).abs()
-    denom = prod.sum(dim=-1).clamp_min(1e-12)
     top_k = min(3, d_h)
-    top1 = (prod.max(dim=-1).values / denom).mean().item()
-    topk = (prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item()
+    if qk_bilinear is None:
+        # Product shape: [B, H, T_q, T_k, D_h]
+        prod = (qf.permute(0, 2, 1, 3).unsqueeze(3) * kf.permute(0, 2, 1, 3).unsqueeze(2)).abs()
+        denom = prod.sum(dim=-1).clamp_min(1e-12)
+        top1 = (prod.max(dim=-1).values / denom).mean().item()
+        topk = (prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item()
 
-    # Rotated control: apply the same per-head orthogonal matrix R to both Q and K
-    # (exact inner product q·k is preserved, while coordinate sparsity is destroyed).
-    rot_top1_list = []
-    rot_topk_list = []
-    for hi in range(h):
-        r = random_orthogonal(d_h, generator)
-        qr = qf[:, :, hi, :] @ r
-        kr = kf[:, :, hi, :] @ r
-        pr = (qr.unsqueeze(2) * kr.unsqueeze(1)).abs()
-        dr = pr.sum(dim=-1).clamp_min(1e-12)
-        rot_top1_list.append((pr.max(dim=-1).values / dr).mean().item())
-        rot_topk_list.append((pr.topk(top_k, dim=-1).values.sum(dim=-1) / dr).mean().item())
+        rot_top1_list = []
+        rot_topk_list = []
+        for hi in range(h):
+            r = random_orthogonal(d_h, generator)
+            qr = qf[:, :, hi, :] @ r
+            kr = kf[:, :, hi, :] @ r
+            pr = (qr.unsqueeze(2) * kr.unsqueeze(1)).abs()
+            dr = pr.sum(dim=-1).clamp_min(1e-12)
+            rot_top1_list.append((pr.max(dim=-1).values / dr).mean().item())
+            rot_topk_list.append((pr.topk(top_k, dim=-1).values.sum(dim=-1) / dr).mean().item())
+    else:
+        bf = qk_bilinear.detach().cpu().double()
+        top1_list, topk_list = [], []
+        rot_top1_list, rot_topk_list = [], []
+        for hi in range(h):
+            qh = qf[:, :, hi, :]  # [B, T, D_h]
+            kh = kf[:, :, hi, :]  # [B, T, D_h]
+            bh = bf[hi]           # [D_h, D_h]
+            # [B, T_q, T_k, D_h, D_h] -> flatten last two dims to D_h^2
+            prod = (
+                qh[:, :, None, :, None] * bh[None, None, None, :, :] * kh[:, None, :, None, :]
+            ).abs().flatten(-2)
+            denom = prod.sum(dim=-1).clamp_min(1e-12)
+            top1_list.append((prod.max(dim=-1).values / denom).mean().item())
+            topk_list.append((prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item())
+
+            rq = random_orthogonal(d_h, generator)
+            rk = random_orthogonal(d_h, generator)
+            qr = qh @ rq
+            kr = kh @ rk
+            br = rq.T @ bh @ rk
+            pr = (
+                qr[:, :, None, :, None] * br[None, None, None, :, :] * kr[:, None, :, None, :]
+            ).abs().flatten(-2)
+            dr = pr.sum(dim=-1).clamp_min(1e-12)
+            rot_top1_list.append((pr.max(dim=-1).values / dr).mean().item())
+            rot_topk_list.append((pr.topk(top_k, dim=-1).values.sum(dim=-1) / dr).mean().item())
+        top1 = sum(top1_list) / h
+        topk = sum(topk_list) / h
 
     return {
         "top_k": top_k,
@@ -156,6 +189,36 @@ def qk_dot_concentration(
     }
 
 
+def bilinear_matrix_stats(b_mat: torch.Tensor) -> dict:
+    """Structural diagnostics for per-head STGA bilinear routing matrices B_h [H, D_h, D_h]."""
+    bf = b_mat.detach().cpu().double()
+    h, d_h, _ = bf.shape
+    off_diags, cos_eyes, row_top1s, col_top1s, eff_ranks = [], [], [], [], []
+    for hi in range(h):
+        m = bf[hi]
+        sq = m.square()
+        total = sq.sum().clamp_min(1e-12)
+        diag_sq = torch.diagonal(sq).sum()
+        off_diags.append((1.0 - diag_sq / total).item())
+        cos_eyes.append((torch.trace(m) / (total.sqrt() * math.sqrt(d_h))).item())
+        row_e = sq.sum(dim=-1).clamp_min(1e-12)
+        col_e = sq.sum(dim=-2).clamp_min(1e-12)
+        row_top1s.append((sq.max(dim=-1).values / row_e).mean().item())
+        col_top1s.append((sq.max(dim=-2).values / col_e).mean().item())
+        sv = torch.linalg.svdvals(m)
+        p = sv.square()
+        p = p / p.sum().clamp_min(1e-12)
+        ent = -(p * p.clamp_min(1e-12).log()).sum().item()
+        eff_ranks.append(math.exp(ent) / d_h)
+    return {
+        "off_diag_frac": sum(off_diags) / h,
+        "cos_to_eye": sum(cos_eyes) / h,
+        "row_top1_energy": sum(row_top1s) / h,
+        "col_top1_energy": sum(col_top1s) / h,
+        "eff_rank_frac": sum(eff_ranks) / h,
+    }
+
+
 def _format_input_example(
     x_row: torch.Tensor,
     target: torch.Tensor,
@@ -163,13 +226,14 @@ def _format_input_example(
     input_type: str,
     seq_len: int,
 ) -> str:
+    t_val = target[pos] if target.ndim > 0 else target
     if input_type == "discrete":
         vals = x_row.tolist()
         parts = [f"«{v}»" if i == pos else str(v) for i, v in enumerate(vals)]
-        return f"[{', '.join(parts)}] -> y={int(target.item())}"
+        return f"[{', '.join(parts)}] -> y={int(t_val.item())}"
     vals = [f"{v:+.2f}" for v in x_row.tolist()]
     parts = [f"«{v}»" if i == pos else v for i, v in enumerate(vals)]
-    t_str = f"{int(target.item())}" if target.dtype == torch.long else f"{target.item():+.2f}"
+    t_str = f"{int(t_val.item())}" if t_val.dtype == torch.long else f"{t_val.item():+.2f}"
     return f"[{', '.join(parts)}] -> y={t_str}"
 
 
@@ -265,10 +329,15 @@ def inspect_model(
         }
         return report
 
-    assert isinstance(model, (TGATransformer, HybridTransformer, GDNTransformer))
+    assert isinstance(
+        model, (BTGATransformer, HybridTransformer, BHybridTransformer, GDNTransformer, BGDNTransformer)
+    )
     for layer_idx, lc in enumerate(cache.layers):
         b, t, h, d_h = lc.q.shape
         h_kv = lc.k.shape[2]
+        attn_mod = model.blocks[layer_idx].attn
+        raw_b = getattr(attn_mod, "qk_bilinear", None)
+        b_mat = torch.stack(tuple(raw_b), dim=0) if raw_b is not None else None
 
         q_stats = unit_cleanliness(
             lc.q.reshape(b * t, h, d_h), generator=rot_gen, per_head=True
@@ -279,7 +348,9 @@ def inspect_model(
         ov_stats = unit_cleanliness(
             lc.ov_units.reshape(b * t, h, d_h), generator=rot_gen, per_head=True
         )
-        dot_stats = qk_dot_concentration(lc.q, lc.k, generator=rot_gen)
+        dot_stats = qk_dot_concentration(
+            lc.q, lc.k, generator=rot_gen, qk_bilinear=b_mat
+        )
 
         q_pos_frac = (lc.q_pre > 0).float().mean().item()
         k_pos_frac = (lc.k_pre > 0).float().mean().item()
@@ -298,6 +369,15 @@ def inspect_model(
                 "gt_half": (lc.attn_gate > 0.5).float().mean().item(),
             },
         }
+        if b_mat is not None:
+            b_info = bilinear_matrix_stats(b_mat)
+            if lc.q_routed is not None:
+                qr_stats = unit_cleanliness(
+                    lc.q_routed.reshape(b * t, h, d_h), generator=rot_gen, per_head=True
+                )
+                b_info["q_routed_kurt_med"] = qr_stats["kurt_med"]
+                b_info["q_routed_rot_kurt_med"] = qr_stats["rot_kurt_med"]
+            layer_entry["qk_bilinear"] = b_info
         if lc.gdn_alpha is not None and lc.gdn_beta is not None:
             layer_entry["gdn"] = {
                 "alpha_mean": lc.gdn_alpha.float().mean().item(),
@@ -325,29 +405,65 @@ def inspect_model(
             top_q_idx = torch.topk(valid_q, min(top_units, valid_q.numel())).indices.tolist()
 
             qk_pairs = []
-            for ch in top_q_idx:
-                head_i = ch // d_h
-                dim_i = ch % d_h
-                kv_head_i = head_i // (h // h_kv)
-                k_ch = kv_head_i * d_h + dim_i
-                qk_pairs.append(
-                    {
-                        "channel": f"h{head_i}:d{dim_i}",
-                        "q_kurt": round(q_kurts[ch].item(), 2),
-                        "k_kurt": round(k_stats["per_unit_kurt"][k_ch], 2),
-                        "q_top": _top_examples_for_unit(
-                            q_flat[:, :, ch], x_cpu, y_cpu, cfg.input_type, cfg.seq_len, top_examples
-                        ),
-                        "k_top": _top_examples_for_unit(
-                            k_flat[:, :, k_ch],
-                            x_cpu,
-                            y_cpu,
-                            cfg.input_type,
-                            cfg.seq_len,
-                            top_examples,
-                        ),
-                    }
-                )
+            if b_mat is not None:
+                # Rank bilinear (h, a, b) interactions by |B_{h,a,b}| * rms(q_a) * rms(k_b).
+                q_rms = lc.q.detach().cpu().float().pow(2).mean(dim=(0, 1)).sqrt()  # [H, D_h]
+                k_rms = lc.k.detach().cpu().float().pow(2).mean(dim=(0, 1)).sqrt()  # [H_kv, D_h]
+                if h_kv != h:
+                    k_rms = k_rms.repeat_interleave(h // h_kv, dim=0)
+                b_cpu = b_mat.detach().cpu().float()
+                strength = (b_cpu.abs() * q_rms[:, :, None] * k_rms[:, None, :]).reshape(-1)
+                top_pair_idx = torch.topk(
+                    strength, min(top_units, strength.numel())
+                ).indices.tolist()
+                for flat_idx in top_pair_idx:
+                    head_i, rem = divmod(flat_idx, d_h * d_h)
+                    q_i, k_i = divmod(rem, d_h)
+                    kv_head_i = head_i // (h // h_kv)
+                    q_ch = head_i * d_h + q_i
+                    k_ch = kv_head_i * d_h + k_i
+                    qk_pairs.append(
+                        {
+                            "channel": f"h{head_i}:q{q_i}->k{k_i} (B={b_cpu[head_i, q_i, k_i].item():+.2f})",
+                            "q_kurt": round(q_kurts[q_ch].item(), 2),
+                            "k_kurt": round(k_stats["per_unit_kurt"][k_ch], 2),
+                            "q_top": _top_examples_for_unit(
+                                q_flat[:, :, q_ch], x_cpu, y_cpu, cfg.input_type, cfg.seq_len, top_examples
+                            ),
+                            "k_top": _top_examples_for_unit(
+                                k_flat[:, :, k_ch],
+                                x_cpu,
+                                y_cpu,
+                                cfg.input_type,
+                                cfg.seq_len,
+                                top_examples,
+                            ),
+                        }
+                    )
+            else:
+                for ch in top_q_idx:
+                    head_i = ch // d_h
+                    dim_i = ch % d_h
+                    kv_head_i = head_i // (h // h_kv)
+                    k_ch = kv_head_i * d_h + dim_i
+                    qk_pairs.append(
+                        {
+                            "channel": f"h{head_i}:d{dim_i}",
+                            "q_kurt": round(q_kurts[ch].item(), 2),
+                            "k_kurt": round(k_stats["per_unit_kurt"][k_ch], 2),
+                            "q_top": _top_examples_for_unit(
+                                q_flat[:, :, ch], x_cpu, y_cpu, cfg.input_type, cfg.seq_len, top_examples
+                            ),
+                            "k_top": _top_examples_for_unit(
+                                k_flat[:, :, k_ch],
+                                x_cpu,
+                                y_cpu,
+                                cfg.input_type,
+                                cfg.seq_len,
+                                top_examples,
+                            ),
+                        }
+                    )
             layer_entry["top_qk_pairs"] = qk_pairs
 
             if mlp_stats is not None and lc.mlp_units is not None:
@@ -377,16 +493,17 @@ def format_report(report: dict) -> str:
     cfg = report["model_config"]
     ev = report["eval"]
     ev_str = ", ".join(f"{k}={v:.4f}" for k, v in ev.items())
-    if cfg["arch"] == "tga":
-        arch_desc = f"tga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
-    elif cfg["arch"] == "hybrid":
+    if cfg["arch"] == "btga":
+        arch_desc = f"btga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
+    elif cfg["arch"] in ("hybrid", "bhybrid"):
+        gdn_kind = "bGDN" if cfg["arch"] == "bhybrid" else "GDN"
         arch_desc = (
-            f"hybrid (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} GDN + 1 TGA NoPE], "
+            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} {gdn_kind} + 1 bTGA NoPE], "
             f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
         )
-    elif cfg["arch"] == "gdn":
+    elif cfg["arch"] in ("gdn", "bgdn"):
         arch_desc = (
-            f"gdn (d={cfg['d_model']}, L={cfg['n_layers']}, "
+            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']}, "
             f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
         )
     else:
@@ -421,7 +538,11 @@ def format_report(report: dict) -> str:
             if "mlp" in ly
             else "-"
         )
-        layer_lbl = f"L{ly['layer']}({ly['mixer']})" if cfg["arch"] == "hybrid" else f"L{ly['layer']}"
+        layer_lbl = (
+            f"L{ly['layer']}({ly['mixer']})"
+            if cfg["arch"] in ("hybrid", "bhybrid")
+            else f"L{ly['layer']}"
+        )
         lines.append(
             f"| {layer_lbl} "
             f"| {q['kurt_med']:.2f} ({q['rot_kurt_med']:.2f}) "
@@ -435,6 +556,18 @@ def format_report(report: dict) -> str:
         )
 
     for ly in report["layers"]:
+        if "qk_bilinear" in ly:
+            bm = ly["qk_bilinear"]
+            qr_s = (
+                f", qB_kurt={bm['q_routed_kurt_med']:.2f} ({bm['q_routed_rot_kurt_med']:.2f})"
+                if "q_routed_kurt_med" in bm
+                else ""
+            )
+            lines.append(
+                f"L{ly['layer']} B_h: off_diag={100*bm['off_diag_frac']:.1f}%, "
+                f"cos_I={bm['cos_to_eye']:.2f}, row/col_top1={100*bm['row_top1_energy']:.0f}%/"
+                f"{100*bm['col_top1_energy']:.0f}%, eff_rank={100*bm['eff_rank_frac']:.0f}%{qr_s}"
+            )
         if "gdn" in ly:
             g = ly["gdn"]
             lines.append(

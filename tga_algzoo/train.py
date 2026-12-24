@@ -323,20 +323,21 @@ def train(
     start_time = time.perf_counter()
 
     if verbose:
-        if model_cfg.arch == "tga":
+        if model_cfg.arch == "btga":
             arch_desc = (
-                f"tga (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"btga (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
             )
-        elif model_cfg.arch == "hybrid":
+        elif model_cfg.arch in ("hybrid", "bhybrid"):
+            gdn_kind = "bGDN" if model_cfg.arch == "bhybrid" else "GDN"
             arch_desc = (
-                f"hybrid (d={model_cfg.d_model}, L={model_cfg.n_layers} "
-                f"[{model_cfg.n_layers - 1} GDN + 1 TGA NoPE], "
+                f"{model_cfg.arch} (d={model_cfg.d_model}, L={model_cfg.n_layers} "
+                f"[{model_cfg.n_layers - 1} {gdn_kind} + 1 bTGA NoPE], "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
             )
-        elif model_cfg.arch == "gdn":
+        elif model_cfg.arch in ("gdn", "bgdn"):
             arch_desc = (
-                f"gdn (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"{model_cfg.arch} (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
             )
         else:
