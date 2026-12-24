@@ -540,6 +540,7 @@ def interpret(
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
     slot_mask: torch.Tensor | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
 ) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
@@ -571,6 +572,8 @@ def interpret(
     block = block or {}
     patch_B = patch_B or {}
     patch_route = patch_route or {}
+    if inject_resid:
+        base = None
 
     if prepared is not None:
         dev = prepared.device
@@ -1063,6 +1066,16 @@ def interpret(
                     attn_write_br = write
                     r = r[:, at] + write
 
+        if inject_resid and (l, "attn") in inject_resid:
+            inj_a = inject_resid[(l, "attn")]
+            if inj_a.device != dev or inj_a.dtype != dtype:
+                inj_a = inj_a.to(device=dev, dtype=dtype)
+            if inj_a.shape[1] != Tq and Tq == 1:
+                inj_a = inj_a[:, -1:]
+            attn_write_br = inj_a if attn_write_br is None else (attn_write_br + inj_a)
+            if not use_br:
+                r = r + inj_a
+
         if use_br:
             aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r_attn_in[:, at])
             cell_partial = aw if opens else cell_partial[:, at] + aw
@@ -1116,6 +1129,15 @@ def interpret(
                                 run.writes.defer(name, _write, act, Wd, u)
                             run.layers[l].update({"mlp": act, "mlp write": write})
                         r = r + write
+
+        if inject_resid and (l, "mlp") in inject_resid:
+            inj_m = inject_resid[(l, "mlp")]
+            if inj_m.device != dev or inj_m.dtype != dtype:
+                inj_m = inj_m.to(device=dev, dtype=dtype)
+            if inj_m.shape[1] != Tq and Tq == 1:
+                inj_m = inj_m[:, -1:]
+            mlp_write_br = inj_m if mlp_write_br is None else (mlp_write_br + inj_m)
+            r = r + inj_m
 
         if use_br:
             if mlp_write_br is not None:

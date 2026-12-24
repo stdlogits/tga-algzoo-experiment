@@ -1,0 +1,174 @@
+"""Tests for exact `shrdlu` simplifier/linter/prettifier (`shrdlu_opt.py`) and Ghidra-style
+modular iterative decompilation checkpoints (`peel.py`)."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from tga_algzoo import asm, interp, peel, shrdlu, shrdlu_opt
+from tga_algzoo.compile import compile_program
+from tga_algzoo.tasks import sample_batch, step_generator
+
+
+def test_shrdlu_opt_simplify_lint_prettify_exact():
+    """`simplify_shrdlu` preserves semantics bit-for-bit while folding identities, duplicates, and combine weights."""
+    raw_src = """
+    (hybrid (n 6) (tok 6) (out 6) (readout all) causal nope
+      (define-rep r1 (or (= tok 3) (= tok 1) (= tok 3)))
+      (define-rep r2 (in? tok (1 3)))
+      (define-rep unused (= tok 5))
+      (define sqx (* (+ (if #t 1 0) 0) (+ (if (not (not r1)) 1 0) 0)))
+      (define lg
+        (combine
+          (boost r1 2 2.5)
+          (suppress r2 2 1.0)
+          (boost r1 4 0)
+          (boost unused 5 0)
+          (? (in r1 r2) (out 6))))
+      (scale-temp lg 1))
+    """
+    p_raw = shrdlu.parse_program(raw_src)
+    lint_raw = shrdlu_opt.lint_shrdlu(p_raw)
+    codes = {f["code"] for f in lint_raw}
+    assert "duplicate_binding" in codes or "unused_binding" in codes
+    assert "noop_scale_temp" in codes
+
+    p_simp = shrdlu_opt.simplify_shrdlu(p_raw)
+    assert shrdlu.check_program(p_simp) == []
+    # Exact semantics match on random batch
+    x = torch.randint(0, 6, (32, 6), generator=torch.Generator().manual_seed(0))
+    ev_raw = shrdlu.eval_program(p_raw, x)
+    ev_simp = shrdlu.eval_program(p_simp, x)
+    assert torch.allclose(ev_raw.value.data, ev_simp.value.data, atol=1e-6)
+    # Duplicate `r2` merged into `r1`, `unused` and `sqx` pruned, `boost 2.5 + suppress 1.0 -> boost 1.5`, `scale-temp 1` gone
+    txt = shrdlu_opt.prettify_shrdlu(p_simp, glosses={"r1": "tokens 1 or 3"}, sections=True)
+    assert "unused" not in txt
+    assert "r2" not in txt
+    assert "scale-temp" not in txt
+    assert "1.5" in txt
+    assert "; tokens 1 or 3" in txt
+    # Prettified output re-parses cleanly with 0 lint errors!
+    p_re = shrdlu.parse_program(txt)
+    assert [f for f in shrdlu_opt.lint_shrdlu(p_re) if f["severity"] == "error"] == []
+
+
+def test_peel_full_mechanistic_and_checkpoint_roundtrip(tmp_path):
+    """Full mechanistic peel zeroes `remainder.etaoin`, saves pure `.shrdlu` + sidecar, and reloads cleanly."""
+    src = "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))"
+    lst = compile_program(src)
+    x, _ = sample_batch("flip_flop", 8, 128, generator=step_generator(3, 0), input_range=8)
+
+    ckpt = peel.DecompileCheckpoint(lst)
+    rec = peel.peel_step(ckpt, x)
+    assert rec["hole_fraction"] == 0.0
+    assert rec["cum_agree"] >= 0.99
+
+    save_dir = ckpt.save(tmp_path / "ff_ckpt", write_etaoin=True, split_modules=True)
+    assert (save_dir / "program.shrdlu").exists()
+    assert (save_dir / "remainder.etaoin").exists()
+    assert (save_dir / "bridges.etaoin").exists()
+    assert (save_dir / "checkpoint.json").exists()
+
+    reloaded = peel.DecompileCheckpoint.load(save_dir, orig=lst)
+    assert reloaded.hole_fraction == 0.0
+    assert reloaded.round_idx == 1
+    comp = peel.compact_checkpoint(reloaded)
+    assert comp["lint_errors"] == []
+
+
+def test_peel_multi_session_incremental_and_bounded_search(tmp_path):
+    """Multi-session peeling: Session 1 peels one bank, saves to disk; Session 2 reloads & peels next bank via bounded search!"""
+    # Construct a 2-layer bTGA model with 2 distinct MLP circuits in L0 and L1 reading `tok`:
+    #   L0 MLP 0: fires on `tok == 1`, writes to slot 6
+    #   L1 MLP 0: fires on `tok == 2`, writes to slot 7
+    #   Readout reads tok + slot 6 (boosts class 3) + slot 7 (boosts class 4)
+    d, V, n = 8, 6, 6
+    embed = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0
+    pos = np.zeros((n, d), dtype=np.float32)
+
+    def _empty_layer() -> asm.Layer:
+        return asm.Layer(
+            mixer="btga",
+            q=np.zeros((1, 2, d), dtype=np.float32),
+            k=np.zeros((1, 2, d), dtype=np.float32),
+            B=np.eye(2, dtype=np.float32)[None],
+            ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+            mlp=np.zeros((2, 3, d), dtype=np.float32),
+            gamma=np.ones((1, 2), dtype=np.float32),
+        )
+
+    l0 = _empty_layer()
+    l0.mlp[0, 0, 1] = 4.0   # gate on tok==1
+    l0.mlp[0, 1, 1] = 4.0   # up on tok==1
+    l0.mlp[0, 2, 6] = 2.0   # write slot 6
+    # Redundant dense-ish weights so bank_dof > expr_dof
+    l0.mlp[0, 0, 0] = -1.0
+    l0.mlp[0, 1, 0] = -1.0
+    l0.mlp[0, 0, 2] = -0.5
+
+    l1 = _empty_layer()
+    l1.mlp[0, 0, 2] = 4.0   # gate on tok==2
+    l1.mlp[0, 1, 2] = 4.0   # up on tok==2
+    l1.mlp[0, 2, 7] = 2.0   # write slot 7
+    l1.mlp[0, 0, 0] = -1.0
+    l1.mlp[0, 1, 0] = -1.0
+    l1.mlp[0, 0, 3] = -0.5
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        reads[t, t] = 1.5
+    reads[3, 6] = 5.0
+    reads[4, 7] = 5.0
+
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, layers=[l0, l1], reads=reads,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(11))
+
+    # Session 1: force bounded circuit-aware search to peel 1 circuit (`max_commits_per_step=1`, skip Round-0 full seed)
+    ckpt = peel.DecompileCheckpoint(lst)
+    ckpt.round_idx = 1  # enter Tier-2 hotspot search directly
+    cfg1 = peel.PeelConfig(max_commits_per_step=1, max_cum_kl=0.05, min_cum_agree=0.98)
+    r1 = peel.peel_step(ckpt, x, cfg=cfg1)
+    assert len(r1["committed"]) == 1
+    assert ckpt.remainder_units == 1
+    assert r1["cum_agree"] >= 0.99
+    assert r1["cum_kl"] < 0.01
+
+    # Save to disk at end of Session 1 (with human-readable `remainder.etaoin` and `bridges.etaoin`!)
+    sdir = ckpt.save(tmp_path / "sess_ckpt", write_etaoin=True)
+    assert (sdir / "remainder.etaoin").exists()
+    assert (sdir / "bridges.etaoin").exists()
+
+    # Session 2: reload from disk and peel the remaining circuit!
+    ckpt2 = peel.DecompileCheckpoint.load(sdir, orig=lst)
+    assert len(ckpt2.circuits) == 1 and ckpt2.remainder_units == 1
+    r2 = peel.peel_step(ckpt2, x, cfg=cfg1)
+    assert len(r2["committed"]) == 1
+    assert ckpt2.remainder_units == 0
+    assert ckpt2.hole_fraction == 0.0
+    assert r2["cum_agree"] >= 0.99 and r2["cum_kl"] < 0.01
+
+    # Verify final hybrid run matches original logits closely and program lints cleanly!
+    comp = peel.compact_checkpoint(ckpt2, x[32:])
+    assert comp["lint_errors"] == []
+    assert comp["fidelity"]["cum_agree"] >= 0.99
+
+
+def test_peel_from_prompt_on_heterogeneous_routed_listing(tmp_path):
+    """`peel_from_prompt` runs cleanly on a heterogeneous block-routed model and persists checkpoint."""
+    from test_lm_decompile import _make_heterogeneous_routed_listing
+
+    lst = _make_heterogeneous_routed_listing(seed=29)
+    x = torch.randint(0, 32, (12, 12), generator=torch.Generator().manual_seed(31))
+    ckpt = peel.DecompileCheckpoint(lst)
+    rec = peel.peel_from_prompt(ckpt, x[0], x, cfg=peel.PeelConfig(max_commits_per_step=2))
+    assert "cum_kl" in rec and "cum_agree" in rec
+    sdir = ckpt.save(tmp_path / "routed_ckpt", write_etaoin=False)
+    ckpt_re = peel.DecompileCheckpoint.load(sdir, orig=lst)
+    assert ckpt_re.round_idx == ckpt.round_idx
