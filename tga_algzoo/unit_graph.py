@@ -1089,7 +1089,7 @@ def node_groups(lst: Listing, cfg: ModelConfig, x: torch.Tensor, *, run: Run | N
     else:
         tok, n_tok, tok_label = x_cpu.argsort(-1, descending=True).argsort(-1), cfg.seq_len, "rank (largest first)"
     if cfg.task_type == "scalar":
-        y0 = y[:, 0].float()
+        y0 = y[:, 0].float().contiguous()
         q = torch.quantile(y0, torch.linspace(0, 1, 11, dtype=torch.float32)[1:-1])
         ans, n_ans, ans_label = torch.bucketize(y0, q), 10, "output decile"
     else:
