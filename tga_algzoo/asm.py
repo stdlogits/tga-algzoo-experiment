@@ -439,20 +439,37 @@ def parse(text: str) -> Listing:
             if arch == "hybrid":
                 mixers[li] = f[2]
             for item in f[3:]:
-                if isinstance(item, list) and len(item) == 3 and item[0] == "geom":
-                    layer_hd[li] = (_int(item[1], "layer heads"), _int(item[2], "layer head width"))
+                if isinstance(item, list) and item[:1] == ["geom"]:
+                    if len(item) != 3:
+                        raise SyntaxError(f"expected (geom H D), got {item!r}")
+                    gH, gD = _int(item[1], "layer heads"), _int(item[2], "layer head width")
+                    if gH < 1 or gD < 1:
+                        raise SyntaxError(f"(geom H D) needs positive counts, got {gH} {gD}")
+                    layer_hd[li] = (gH, gD)
     layers = [_empty_layer(mx, lH, lD, M, d, K) for mx, (lH, lD) in zip(mixers, layer_hd)]
     readout_router: tuple[np.ndarray, np.ndarray] | None = None
 
-    def _parse_router(form) -> tuple[np.ndarray, np.ndarray]:
+    def _parse_router(form, expected_sources: int | None = None) -> tuple[np.ndarray, np.ndarray]:
         if not isinstance(form, list) or len(form) != 3 or form[0] != "router":
             raise SyntaxError(f"expected (router query (bias ...)), got {form!r}")
         q_r = vec.vector(form[1])
         bf = form[2]
-        if not isinstance(bf, list) or bf[:1] != ["bias"]:
-            raise SyntaxError(f"expected (bias b0 ...), got {bf!r}")
+        if not isinstance(bf, list) or bf[:1] != ["bias"] or len(bf) < 2:
+            raise SyntaxError(f"expected non-empty (bias b0 ...), got {bf!r}")
         b_r = np.array([_float(v, "router bias") for v in bf[1:]], dtype=np.float64)
+        if expected_sources is not None and len(b_r) != expected_sources:
+            raise SyntaxError(f"router bias expects {expected_sources} sources, got {len(b_r)}")
         return q_r, b_r
+
+    def _expected_router_sources(l: int, sub: str) -> int | None:
+        if routing_block_size <= 0:
+            return None
+        n_banks = 1 + (l // routing_block_size)
+        if sub == "attn":
+            return n_banks if (l % routing_block_size == 0) else (n_banks + 1)
+        if sub == "mlp":
+            return n_banks + 1
+        return 1 + (L + routing_block_size - 1) // routing_block_size if L > 0 else 1
 
     embed = np.zeros((vocab or 1, d))
     pos = np.zeros((n, d))
@@ -496,7 +513,7 @@ def parse(text: str) -> Listing:
             if f[2] == "mlp":
                 for g in f[3:]:
                     if isinstance(g, list) and g[:1] == ["router"]:
-                        ly.mlp_router = _parse_router(g)
+                        ly.mlp_router = _parse_router(g, _expected_router_sources(l, "mlp"))
                     else:
                         c, ops = unit(g, "mlp", M, 3)
                         ly.mlp[c] = [vec.vector(e) for e in ops]
@@ -509,7 +526,7 @@ def parse(text: str) -> Listing:
                     if isinstance(hf, list) and hf[:1] == ["geom"]:
                         continue
                     if isinstance(hf, list) and hf[:1] == ["router"]:
-                        ly.attn_router = _parse_router(hf)
+                        ly.attn_router = _parse_router(hf, _expected_router_sources(l, "attn"))
                         continue
                     if not isinstance(hf, list) or hf[:1] != ["h"] or len(hf) < 2:
                         raise SyntaxError(f"expected (h k ...), got {hf!r}")
@@ -574,7 +591,7 @@ def parse(text: str) -> Listing:
         elif f[0] == "readout":
             for g in f[1:]:
                 if isinstance(g, list) and g[:1] == ["router"]:
-                    readout_router = _parse_router(g)
+                    readout_router = _parse_router(g, _expected_router_sources(L, "readout"))
                 else:
                     c, (e,) = unit(g, "out", C, 1)
                     reads[c] = vec.vector(e)
@@ -667,9 +684,7 @@ def _is_eye_row(row: np.ndarray, c: int) -> bool:
 def format_listing(lst: Listing) -> str:
     """etaoin source for a listing: defaults left out, numbers as shortest float32 decimals."""
     slots = lst.slot_names()
-    knames = [f"(k {c})" for c in range(lst.head_dim)]
     V = lambda v: _vec_str(v, slots)
-    K_ = lambda v: _vec_str(v, knames)
     H, D = lst.heads, lst.head_dim
 
     flags = f"({lst.arch} (n {lst.n}) (readout {lst.readout})"
@@ -779,6 +794,21 @@ def format_listing(lst: Listing) -> str:
 
 def config(lst: Listing, task: str) -> ModelConfig:
     """The ModelConfig a listing describes, checked against `task`."""
+    if lst.routing_block_size > 0 or lst.readout_router is not None or any(
+        ly.attn_router is not None or ly.mlp_router is not None for ly in lst.layers
+    ):
+        raise ValueError("listings with banked depth routing cannot be assembled into standard ModelConfig")
+    if lst.heads * lst.head_dim != lst.d:
+        raise ValueError(f"standard ModelConfig requires heads*head_dim == d ({lst.heads}*{lst.head_dim} != {lst.d})")
+    for l, ly in enumerate(lst.layers):
+        if (ly.heads, ly.head_dim) != (lst.heads, lst.head_dim):
+            raise ValueError(
+                f"layer {l} has heterogeneous geometry ({ly.heads}, {ly.head_dim}) != ({lst.heads}, {lst.head_dim})"
+            )
+    exp_mix = _expected_mixers(lst.arch, lst.n_layers)
+    got_mix = [ly.mixer for ly in lst.layers]
+    if got_mix != exp_mix:
+        raise ValueError(f"standard {lst.arch} ModelConfig expects mixers {exp_mix}, got {got_mix}")
     cfg = ModelConfig(
         task=task,
         seq_len=lst.n,

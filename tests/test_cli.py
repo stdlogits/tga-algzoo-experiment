@@ -36,7 +36,7 @@ def test_cli_compile_eval_decompile_and_lm(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert "agree=1.00000" in out
 
-    # 4. decompile compiled listing
+    # 4. decompile compiled listing (both generic AND with --task, plus assembled .pt checkpoint!)
     main(["decompile", str(eta), "--n-samples", "128", "--out", str(dec), "--json", str(side)])
     out = capsys.readouterr().out
     assert dec.exists() and side.exists()
@@ -44,8 +44,34 @@ def test_cli_compile_eval_decompile_and_lm(tmp_path: Path, capsys):
     meta = json.loads(side.read_text())
     assert meta["hole_fraction"] == 0.0
 
-    # 5. decompile-lm on compiled listing
-    main(["decompile-lm", str(eta), "--n-samples", "32", "--top-k-heads", "2", "--out", str(lm_dec), "--json", str(lm_side)])
+    dec_task = tmp_path / "parity_task_dec.shrdlu"
+    main(["decompile", str(eta), "--task", "prefix_parity", "--n-samples", "128", "--out", str(dec_task)])
+    assert dec_task.exists()
+    assert "agree=1.0000" in capsys.readouterr().out
+
+    ckpt = tmp_path / "parity.pt"
+    main(["asm", str(eta), "--task", "prefix_parity", "--out", str(ckpt)])
+    capsys.readouterr()
+    dec_pt = tmp_path / "parity_pt_dec.shrdlu"
+    main(["decompile", str(ckpt), "--n-samples", "128", "--out", str(dec_pt)])
+    assert dec_pt.exists()
+    assert "agree=1.0000" in capsys.readouterr().out
+
+    # 5. eval-shrdlu with BOTH --task and --etaoin runs both checks; compile --verify without --out uses stderr
+    main(["eval-shrdlu", str(src), "--task", "prefix_parity", "--etaoin", str(eta), "--n-samples", "32"])
+    both_out = capsys.readouterr().out
+    assert "task prefix_parity acc=1.00000" in both_out and "agree=1.00000" in both_out
+
+    main(["compile", str(src), "--verify", "--n-samples", "32"])
+    cap = capsys.readouterr()
+    assert "(hybrid" in cap.out and "verify:" not in cap.out
+    assert "verify: agree=1.00000" in cap.err
+
+    # 6. decompile-lm with --tokens .npy file
+    import numpy as np
+    tok_npy = tmp_path / "toks.npy"
+    np.save(tok_npy, np.random.default_rng(0).integers(0, 2, size=(16, 8)))
+    main(["decompile-lm", str(eta), "--tokens", str(tok_npy), "--top-k-heads", "2", "--out", str(lm_dec), "--json", str(lm_side)])
     assert lm_dec.exists() and lm_side.exists()
     lm_meta = json.loads(lm_side.read_text())
     assert lm_meta["stats"]["check_issues"] == []

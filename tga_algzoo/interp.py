@@ -65,10 +65,11 @@ def unit_names(lst: Listing) -> list[str]:
 def _route_bank(sources: list[torch.Tensor], query: torch.Tensor, bias: torch.Tensor, eps: float = EPS) -> torch.Tensor:
     """Single-head softmax routing over a banked list of `[B, T, d]` residual sources."""
     values = torch.stack(sources, dim=0)  # [N, B, T, d]
-    proj = query.to(values.dtype)
-    dots = (values * proj).float().sum(dim=-1)  # [N, B, T]
-    inv_rms = torch.rsqrt(values.float().square().mean(dim=-1) + eps)
-    weights = (dots * inv_rms + bias.float()[:, None, None]).softmax(dim=0)
+    acc_dt = torch.float32 if values.dtype in (torch.float16, torch.bfloat16) else values.dtype
+    v_acc = values.to(acc_dt)
+    dots = (v_acc * query.to(acc_dt)).sum(dim=-1)  # [N, B, T]
+    inv_rms = torch.rsqrt(v_acc.square().mean(dim=-1) + eps)
+    weights = (dots * inv_rms + bias.to(acc_dt)[:, None, None]).softmax(dim=0)
     return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
 
 
@@ -295,6 +296,8 @@ class PreparedListing:
             pos=self.pos,
             reads=self.reads,
             layers=new_layers,
+            readout_router_q=self.readout_router_q,
+            readout_router_b=self.readout_router_b,
         )
 
 
@@ -481,12 +484,13 @@ def prepare_layer(
             else:
                 pl.W_mlp_gu_sub = pl.W_mlp_gu
                 pl.W_mlp_d_sub = pl.W_mlp_d
+    rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
     if ly.attn_router is not None:
         pl.attn_router_q = _to_tensor(ly.attn_router[0], device, dtype)
-        pl.attn_router_b = _to_tensor(ly.attn_router[1], device, torch.float32)
+        pl.attn_router_b = _to_tensor(ly.attn_router[1], device, rt_b_dt)
     if ly.mlp_router is not None:
         pl.mlp_router_q = _to_tensor(ly.mlp_router[0], device, dtype)
-        pl.mlp_router_b = _to_tensor(ly.mlp_router[1], device, torch.float32)
+        pl.mlp_router_b = _to_tensor(ly.mlp_router[1], device, rt_b_dt)
     return pl
 
 
@@ -504,6 +508,7 @@ def prepare_listing(
     if dev.type == "mps" and dtype == torch.float64:
         dtype = torch.float32
     T_ = lambda a: _to_tensor(a, dev, dtype)
+    rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
     return PreparedListing(
         device=dev,
         dtype=dtype,
@@ -513,7 +518,7 @@ def prepare_listing(
         reads=T_(lst.reads),
         layers=[prepare_layer(ly, lst.d, lst.conv_size, dev, dtype, logits_only=logits_only) for ly in lst.layers],
         readout_router_q=None if lst.readout_router is None else T_(lst.readout_router[0]),
-        readout_router_b=None if lst.readout_router is None else _to_tensor(lst.readout_router[1], dev, torch.float32),
+        readout_router_b=None if lst.readout_router is None else _to_tensor(lst.readout_router[1], dev, rt_b_dt),
     )
 
 
@@ -590,6 +595,8 @@ def interpret(
     K_br = lst.routing_block_size
     start = 0
     if use_br:
+        if r_init is not None:
+            raise ValueError("r_init is unsupported for listings with block-routing")
         base = None
     order = _site_order(L, M)
     if not use_br:
@@ -676,11 +683,12 @@ def interpret(
                 col += len(names)
         return out
 
-    def ablated(name: str, shape: tuple) -> torch.Tensor:
+    def ablated(name: str, shape: tuple, target_dtype: torch.dtype | None = None) -> torch.Tensor:
+        tdt = dtype if target_dtype is None else target_dtype
         v = ablate[name]
-        vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=dtype, device=dev)
-        if vt.device != dev or vt.dtype != dtype:
-            vt = vt.to(device=dev, dtype=dtype)
+        vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=tdt, device=dev)
+        if vt.device != dev or vt.dtype != tdt:
+            vt = vt.to(device=dev, dtype=tdt)
         return vt.expand(shape).clone()
 
     cmask = causal_mask(T, dev) if lst.causal else None
@@ -718,14 +726,15 @@ def interpret(
         is_last_only = last and l == L - 1
 
         opens = use_br and (l % K_br == 0)
+        rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
         if use_br:
             attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
             if ly.attn_router is not None:
                 rq = pl.attn_router_q if (pl is not None and pl.attn_router_q is not None) else T_(ly.attn_router[0])
-                rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, torch.float32)
+                rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, rt_b_dt)
                 r = _route_bank(attn_srcs, rq, rb)
             else:
-                r = attn_srcs[-1]
+                r = sum(attn_srcs[1:], attn_srcs[0])
 
         r_attn_in = r
         attn_write_br: torch.Tensor | None = None
@@ -982,11 +991,11 @@ def interpret(
                                 q[:, :, h, c] = ablated(name, (B, Tq))
                         for h, name in enumerate(a_names):
                             if name in ablate:
-                                alpha[:, :, h] = ablated(name, (B, T))
+                                alpha[:, :, h] = ablated(name, (B, T), target_dtype=alpha.dtype)
                                 alpha_ablated = True
                         for h, name in enumerate(b_names):
                             if name in ablate:
-                                beta[:, :, h] = ablated(name, (B, T))
+                                beta[:, :, h] = ablated(name, (B, T), target_dtype=beta.dtype)
                                 beta_ablated = True
 
                     q_routed_h = torch.matmul(q.transpose(1, 2), B_mat.to(q.dtype))
@@ -1056,10 +1065,10 @@ def interpret(
             mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
             if ly.mlp_router is not None:
                 rq = pl.mlp_router_q if (pl is not None and pl.mlp_router_q is not None) else T_(ly.mlp_router[0])
-                rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, torch.float32)
+                rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, rt_b_dt)
                 r = _route_bank(mlp_srcs, rq, rb)
             else:
-                r = mlp_srcs[-1]
+                r = sum(mlp_srcs[1:], mlp_srcs[0])
 
         mlp_write_br: torch.Tensor | None = None
         if M_l:
@@ -1113,11 +1122,12 @@ def interpret(
         at_f = slice(-1, None) if last else every
         final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
         if lst.readout_router is not None:
+            rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
             rq = prepared.readout_router_q if (prepared is not None and prepared.readout_router_q is not None) else T_(lst.readout_router[0])
-            rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, torch.float32)
+            rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, rt_b_dt)
             r = _route_bank(final_srcs, rq, rb)
         else:
-            r = final_srcs[-1]
+            r = sum(final_srcs[1:], final_srcs[0])
 
     if not logits_only:
         run.resid["output"] = r

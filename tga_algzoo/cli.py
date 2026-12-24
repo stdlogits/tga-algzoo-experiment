@@ -411,8 +411,9 @@ def main(argv: list[str] | None = None) -> None:
         if issues:
             print(f"INVALID ({len(issues)} issues): " + "; ".join(issues))
             raise SystemExit(1)
-        g = torch.Generator().manual_seed(args.seed)
+        ran_check = False
         if args.task is not None:
+            g = torch.Generator().manual_seed(args.seed)
             x, y = sample_batch(args.task, prog.n, args.n_samples, generator=g, input_range=prog.vocab)
             res = shrdlu.eval_program(prog, x)
             if prog.out == 1:
@@ -423,9 +424,16 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 acc = float((res.preds == y).float().mean().item())
                 print(f"ok (dof={dof}, holes={res.has_holes}): task {args.task} acc={acc:.5f}")
-            return
+            ran_check = True
         if args.etaoin is not None:
             lst = asm.parse(Path(args.etaoin).read_text())
+            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, prog.vocab, prog.out):
+                raise SystemExit(
+                    f"program/listing mismatch: shrdlu has (readout={prog.readout}, n={prog.n}, "
+                    f"vocab={prog.vocab}, out={prog.out}) vs etaoin (readout={lst.readout}, "
+                    f"n={lst.n}, vocab={lst.vocab}, out={lst.out})"
+                )
+            g = torch.Generator().manual_seed(args.seed)
             x = (
                 torch.randint(0, prog.vocab, (args.n_samples, prog.n), generator=g)
                 if prog.vocab is not None
@@ -441,11 +449,13 @@ def main(argv: list[str] | None = None) -> None:
             else:
                 acc = float((res.preds == run.logits.argmax(-1)).float().mean().item())
                 print(f"ok (dof={dof}, holes={res.has_holes}): vs {args.etaoin} agree={acc:.5f}")
-            return
-        print(f"ok ({prog.arch}, n={prog.n}, out={prog.out}, dof={dof})")
+            ran_check = True
+        if not ran_check:
+            print(f"ok ({prog.arch}, n={prog.n}, out={prog.out}, dof={dof})")
         return
 
     if args.command == "compile":
+        import sys
         import torch
 
         from . import asm, shrdlu
@@ -469,14 +479,15 @@ def main(argv: list[str] | None = None) -> None:
             )
             ev = shrdlu.eval_program(prog, x)
             run = asm.interpret(lst, x)
+            v_stream = sys.stdout if args.out else sys.stderr
             if prog.out == 1:
                 yv = ev.preds.float().reshape(-1)
                 mv = run.logits.float().reshape(-1)
                 r2 = float(1.0 - ((yv - mv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
-                print(f"verify: R2={r2:.5f}")
+                print(f"verify: R2={r2:.5f}", file=v_stream)
             else:
                 agree = float((ev.preds == run.logits.argmax(-1)).float().mean().item())
-                print(f"verify: agree={agree:.5f}")
+                print(f"verify: agree={agree:.5f}", file=v_stream)
         return
 
     if args.command == "decompile":
@@ -484,18 +495,19 @@ def main(argv: list[str] | None = None) -> None:
 
         from .asm import config, disassemble, parse
         from .decompile import DecompileConfig, decompile
-        from .frame import inputs
+        from .tasks import sample_batch
 
+        g = torch.Generator().manual_seed(args.seed)
         if args.source.endswith(".pt"):
             model, cfg, _ = load_checkpoint(args.source, device="cpu")
             lst = disassemble(model, np.eye(cfg.d_model))
-            x = inputs(cfg, args.n_samples, seed=args.seed)
+            x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=g, input_range=cfg.input_range)
         else:
             lst = parse(Path(args.source).read_text())
             if args.task is not None:
-                x = inputs(config(lst, args.task), args.n_samples, seed=args.seed)
+                cfg = config(lst, args.task)
+                x, _ = sample_batch(cfg.task, cfg.seq_len, args.n_samples, generator=g, input_range=cfg.input_range)
             else:
-                g = torch.Generator().manual_seed(args.seed)
                 x = (
                     torch.randint(0, lst.vocab, (args.n_samples, lst.n), generator=g)
                     if lst.vocab is not None
@@ -535,16 +547,22 @@ def main(argv: list[str] | None = None) -> None:
         from .lm_decompile import LMDecompileConfig, decompile_lm
 
         lst = parse(Path(args.listing).read_text())
+        if lst.vocab is None:
+            raise SystemExit("decompile-lm requires a discrete-token listing")
+        if lst.readout != "all":
+            raise SystemExit(f"decompile-lm requires readout='all', got {lst.readout!r}")
         if args.tokens is not None:
             tp = Path(args.tokens)
             arr = np.load(tp) if tp.suffix == ".npy" else torch.load(tp, map_location="cpu", weights_only=True)
             x = torch.as_tensor(arr, dtype=torch.long)
         else:
-            if lst.vocab is None:
-                raise SystemExit("decompile-lm requires a discrete-token listing")
             T = args.seq_len if args.seq_len > 0 else lst.n
             g = torch.Generator().manual_seed(args.seed)
             x = torch.randint(0, lst.vocab, (args.n_samples, T), generator=g)
+        if x.ndim != 2 or x.shape[0] < 2:
+            raise SystemExit(f"decompile-lm requires a 2D token batch [B, T] with B >= 2, got {tuple(x.shape)}")
+        if lst.pos_embed and x.shape[1] > lst.n:
+            raise SystemExit(f"sequence length {x.shape[1]} exceeds listing pos_embed length {lst.n}")
         cfg = LMDecompileConfig(
             top_k_heads=args.top_k_heads,
             top_k_mlps=args.top_k_mlps,

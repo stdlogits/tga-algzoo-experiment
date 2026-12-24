@@ -155,8 +155,8 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
 
     # 3. Compiled causal bTGA duplicate-token copy (`dup-copy` with W_U polarity + causal route patch!)
     lst_dup = compile_program("""
-        (btga (n 12) (tok 8) (out 9) (readout all) causal nope
-          (fetch (select (= tok (key tok))) tok 'none))
+        (btga (n 12) (tok 8) (out 9) (readout all) causal
+          (fetch (select (where (and (= tok (key tok)) (< (key pos) pos)) (key pos))) tok 'none))
     """)
     x_dup = torch.randint(0, 8, (64, 12), generator=g)
     x_dup[:, 6:10] = x_dup[:, 1:5]
@@ -165,6 +165,12 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     dup_cs = [c for c in res_dup.circuits if c.kind == "dup-copy"]
     assert dup_cs and dup_cs[0].causal_kl is not None and dup_cs[0].control_kl is not None
     assert dup_cs[0].causal_kl < dup_cs[0].control_kl
+    # Verify emitted dup-copy expression actually returns `'none` on unmatched positions in `shrdlu.eval_program`!
+    dup_prog = shrdlu.Program(arch="btga", n=12, vocab=8, out=9, readout="all", causal=True, nope=False, body=[dup_cs[0].expr])
+    ev_dup = shrdlu.eval_program(dup_prog, torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]]))
+    assert ev_dup.value.is_none is not None
+    assert bool(ev_dup.value.is_none[0, :8].all()) and bool((~ev_dup.value.is_none[0, 8:]).all())
+    assert ev_dup.preds[0, 8:].tolist() == [0, 1, 2, 3]
 
     # 4. Random heterogeneous routed model emits honest holes
     lst_rand = _make_heterogeneous_routed_listing(seed=9)
@@ -172,3 +178,45 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     res_rand = decompile_lm(lst_rand, x_rand, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
     assert res_rand.stats["check_issues"] == []
     assert "(?" in res_rand.text
+
+
+def test_audit_regressions_etaoin_relp_and_lm_decompile():
+    """Regressions for Gate 3 audit: parse/assemble validation, with_layer routers, relp pos_mask, input guards."""
+    lst = _make_heterogeneous_routed_listing(seed=7)
+
+    # 1. assemble / config must reject block-routing & heterogeneous listings explicitly
+    with pytest.raises(ValueError, match="block|routing|depth"):
+        asm.config(lst, "prefix_parity")
+
+    # 2. PreparedListing.with_layer must preserve readout routers
+    prep = asm.prepare_listing(lst, "cpu", torch.float64)
+    prep2 = prep.with_layer(0, lst.layers[0], lst, part="attn")
+    assert prep2.readout_router_q is not None and prep2.readout_router_b is not None
+
+    # 3. parse must reject malformed (geom ...) and bad router bias length
+    txt = asm.format_listing(lst)
+    with pytest.raises(SyntaxError, match="geom"):
+        asm.parse(txt.replace("(geom 1 16)", "(geom 1 16 99)"))
+    with pytest.raises(SyntaxError, match="geom"):
+        asm.parse(txt.replace("(geom 1 16)", "(geom 0 16)"))
+    with pytest.raises(SyntaxError, match="bias|router"):
+        asm.parse(txt.replace("(router", "(router").replace("(bias ", "(bias 0.0 ", 1))
+
+    # 4. relp_attribution with pos_mask matches full-logits masked path (gather-before-projection)
+    x = torch.randint(0, 32, (4, 8))
+    pm = torch.zeros((4, 8), dtype=torch.float32)
+    pm[:, -2:] = 1.0
+    sc_fast = relp.relp_attribution(lst, x, dtype=torch.float64, pos_mask=pm)
+    sc_trace, _ = relp._relp_pass(lst, x, dtype=torch.float64, collect_trace=True, pos_mask=pm)
+    assert np.allclose(sc_fast["ov"], sc_trace["ov"], atol=1e-5, rtol=1e-4)
+    assert np.allclose(sc_fast["mlp"], sc_trace["mlp"], atol=1e-5, rtol=1e-4)
+
+    # 5. decompile_lm validates B >= 2, 2D shape, readout == 'all', vocab != None
+    with pytest.raises(ValueError, match="B >= 2"):
+        decompile_lm(lst, x[:1])
+    with pytest.raises(ValueError, match="2D"):
+        decompile_lm(lst, x[0])
+    lst_last = compile_program("(btga (n 6) (tok 4) (out 4) (readout last) tok)")
+    with pytest.raises(ValueError, match="readout='all'"):
+        decompile_lm(lst_last, torch.randint(0, 4, (4, 6)))
+

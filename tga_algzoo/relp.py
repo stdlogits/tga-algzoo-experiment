@@ -141,10 +141,11 @@ def _relp_route_bank(
 ) -> torch.Tensor:
     """Banked depth routing under RelP: detached key RMSNorm (LN rule), true softmax derivative."""
     values = torch.stack(sources, dim=0)
-    proj = query.to(values.dtype)
-    dots = (values * proj).float().sum(dim=-1)
-    inv_rms = torch.rsqrt(values.detach().float().square().mean(dim=-1) + EPS)
-    weights = (dots * inv_rms + bias.float()[:, None, None]).softmax(dim=0)
+    acc_dt = torch.float32 if values.dtype in (torch.float16, torch.bfloat16) else values.dtype
+    v_acc = values.to(acc_dt)
+    dots = (v_acc * query.to(acc_dt)).sum(dim=-1)
+    inv_rms = torch.rsqrt(v_acc.detach().square().mean(dim=-1) + EPS)
+    weights = (dots * inv_rms + bias.to(acc_dt)[:, None, None]).softmax(dim=0)
     return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
 
 
@@ -219,12 +220,13 @@ def _relp_pass(
         is_last_only = last and l == L - 1
 
         opens = use_br and (l % K_br == 0)
+        rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
         if use_br:
             attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
             if ly.attn_router is not None:
-                r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=torch.float32, device=dev))
+                r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev))
             else:
-                r = attn_srcs[-1]
+                r = sum(attn_srcs[1:], attn_srcs[0])
 
         lh = [h for h in range(H) if ly.ov[h, :, 2].any()]
         live_heads_per_layer.append(lh)
@@ -345,7 +347,12 @@ def _relp_pass(
                 q.retain_grad()
                 k.retain_grad()
 
-                decay = gdn_decay(raw_a, T_(ly.A_log[lh]), T_(ly.dt_bias[lh]))
+                decay_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                decay = gdn_decay(
+                    raw_a,
+                    torch.as_tensor(np.ascontiguousarray(ly.A_log[lh]), dtype=decay_dt, device=dev),
+                    torch.as_tensor(np.ascontiguousarray(ly.dt_bias[lh]), dtype=decay_dt, device=dev),
+                )
                 decay.retain_grad()
                 alpha = decay.exp()
                 raw_b_f = raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
@@ -399,9 +406,9 @@ def _relp_pass(
             cell_partial = aw if opens else cell_partial[:, at] + aw
             mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
             if ly.mlp_router is not None:
-                r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=torch.float32, device=dev))
+                r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev))
             else:
-                r = mlp_srcs[-1]
+                r = sum(mlp_srcs[1:], mlp_srcs[0])
 
         mlp_write_br: torch.Tensor | None = None
         if M > 0 and ly.mlp[:, 2].any():
@@ -435,39 +442,67 @@ def _relp_pass(
         at_f = slice(-1, None) if last else every
         final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
         if lst.readout_router is not None:
-            r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=torch.float32, device=dev))
+            rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+            r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev))
         else:
-            r = final_srcs[-1]
+            r = sum(final_srcs[1:], final_srcs[0])
 
     nr_out = _exact_norm(r)
     if collect_trace:
         nr_out.retain_grad()
         inv_rms_out = torch.rsqrt(r.detach().pow(2).mean(-1, keepdim=True) + EPS)
-    logits = nr_out @ T_(lst.reads).T
-    if last:
-        logits = logits[:, -1]
-    if scalar:
-        obj = logits[..., 0].sum()
+
+    W_U_t = T_(lst.reads)
+    # When pos_mask is active and no full trace is needed, gather masked positions BEFORE `@ W_U.T`
+    # so large-vocabulary LMs (V >= 50k) never materialize full `[B, T, V]` logits/grad buffers!
+    if pos_mask is not None and not last and not collect_trace:
+        pm = pos_mask.to(device=dev, dtype=dtype).reshape(-1)
+        nz = pm > 0
+        nr_sel = nr_out.reshape(-1, d)[nz]
+        pm_w = pm[nz]
+        flat = nr_sel @ W_U_t.T
+        if scalar:
+            obj = (flat[:, 0] * pm_w).sum()
+        else:
+            top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
+            if top2.shape[-1] == 2:
+                idx = torch.arange(len(flat), device=dev)
+                margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
+                centered = flat - flat.mean(dim=-1, keepdim=True)
+                spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
+                obj = ((margin + 0.15 * spread) * pm_w).sum()
+            else:
+                obj = (flat[:, 0] * pm_w).sum()
     else:
-        if pos_mask is not None and logits.ndim == 3:
-            pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
-            flat = logits.reshape(-1, logits.shape[-1])
-            nz = pm > 0
-            flat = flat[nz]
-            pm_w = pm[nz]
+        logits = nr_out @ W_U_t.T
+        if last:
+            logits = logits[:, -1]
+        if scalar:
+            if pos_mask is not None and logits.ndim == 3:
+                pm = pos_mask.to(device=dev, dtype=logits.dtype)
+                obj = (logits[..., 0] * pm).sum()
+            else:
+                obj = logits[..., 0].sum()
         else:
-            flat = logits.reshape(-1, logits.shape[-1])
-            pm_w = None
-        top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
-        if top2.shape[-1] == 2:
-            idx = torch.arange(len(flat), device=dev)
-            margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
-            centered = flat - flat.mean(dim=-1, keepdim=True)
-            spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
-            per_tok = margin + 0.15 * spread
-            obj = (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
-        else:
-            obj = (flat[:, 0] * pm_w).sum() if pm_w is not None else flat[:, 0].sum()
+            if pos_mask is not None and logits.ndim == 3:
+                pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
+                flat = logits.reshape(-1, logits.shape[-1])
+                nz = pm > 0
+                flat = flat[nz]
+                pm_w = pm[nz]
+            else:
+                flat = logits.reshape(-1, logits.shape[-1])
+                pm_w = None
+            top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
+            if top2.shape[-1] == 2:
+                idx = torch.arange(len(flat), device=dev)
+                margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
+                centered = flat - flat.mean(dim=-1, keepdim=True)
+                spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
+                per_tok = margin + 0.15 * spread
+                obj = (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
+            else:
+                obj = (flat[:, 0] * pm_w).sum() if pm_w is not None else flat[:, 0].sum()
     obj.backward()
 
     q_s = np.zeros((L, max_H, max_D))

@@ -1572,6 +1572,11 @@ class _Compiler:
         self, hd: _HeadSpec, expr: Any, env: dict[str, Any], *, scale: float,
         deps_out: list[LinearStream] | None = None,
     ) -> None:
+        if isinstance(expr, list) and len(expr) >= 2 and expr[0] == "and":
+            for sub in expr[1:]:
+                self._add_score_factor(hd, sub, env, scale=scale, deps_out=deps_out)
+            return
+
         if isinstance(expr, list) and len(expr) == 2 and expr[0] == "key":
             s = self._compile_expr(expr[1], env)
             if deps_out is not None:
@@ -1647,6 +1652,30 @@ class _Compiler:
                 hd.B_entries.append((qi, ki, s_sign))
                 return
             raise CompileError(f"cannot lower attention equality {expr!r}")
+
+        # Binary positional comparison `(< (key pos) pos)`, `(<= (key pos) pos)`, `(> pos (key pos))`, etc.!
+        if isinstance(expr, list) and len(expr) == 3 and expr[0] in ("<", "<=", ">", ">="):
+            a_e, b_e = expr[1], expr[2]
+            if not self.prog.nope and ((a_e == ["key", "pos"] and b_e == "pos") or (a_e == "pos" and b_e == ["key", "pos"])):
+                if deps_out is not None:
+                    deps_out.append(env["pos"])
+                op = expr[0]
+                key_left = (a_e == ["key", "pos"])
+                Wp = self._mat_of(env["pos"])
+                n = self.prog.n
+                q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                for t in range(n):
+                    hd.q_reads.append(4.0 * Wp[t])
+                    hd.gammas.append(abs(scale))
+                    hd.k_reads.append(4.0 * Wp[t])
+                s_sign = 1.0 if scale >= 0 else -1.0
+                for i in range(n):
+                    for j in range(n):
+                        lhs, rhs = (j, i) if key_left else (i, j)
+                        ok = (lhs < rhs) if op == "<" else (lhs <= rhs) if op == "<=" else (lhs > rhs) if op == ">" else (lhs >= rhs)
+                        if ok:
+                            hd.B_entries.append((q0 + i, k0 + j, s_sign))
+                return
 
         # Chained positional window `(<= (- pos w) (key pos) pos)` or `(<= c (key pos) pos)`!
         if isinstance(expr, list) and len(expr) == 4 and expr[0] in ("<", "<="):
