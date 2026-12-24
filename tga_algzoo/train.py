@@ -14,6 +14,14 @@ from torch import nn
 
 from .models import ModelConfig, build_model, count_parameters
 from .optim import DEFAULT_LR, WSDSchedule, apply_schedule, build_optimizers
+from .runtime import (
+    autocast_ctx,
+    configure_cuda_backend,
+    parse_amp_dtype,
+    resolve_device,
+    save_state_dict_checkpoint,
+    to_device_async,
+)
 from .tasks import (
     can_enumerate_discrete,
     enumerate_discrete,
@@ -40,23 +48,15 @@ class TrainConfig:
     device: str = "auto"
     compile: bool = False
     compile_mode: str = "default"
+    amp_dtype: str = "none"
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict) -> TrainConfig:
-        return cls(**data)
-
-
-def resolve_device(device: str = "auto") -> torch.device:
-    if device != "auto":
-        return torch.device(device)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        return cls(**{k: v for k, v in data.items() if k in valid})
 
 
 def _flat(out: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -239,19 +239,15 @@ def save_checkpoint(
     step: int,
     eval_metrics: dict,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "format_version": 1,
-        "step": step,
-        "n_params": count_parameters(model),
-        "model_config": model_cfg.to_dict(),
-        "train_config": train_cfg.to_dict(),
-        "eval_metrics": eval_metrics,
-        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-    }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    tmp.replace(path)
+    save_state_dict_checkpoint(
+        path,
+        {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        model_cfg,
+        train_cfg,
+        n_params=count_parameters(model),
+        step=step,
+        eval_metrics=eval_metrics,
+    )
 
 
 def load_checkpoint(
@@ -279,6 +275,9 @@ def train(
     run_path.mkdir(parents=True, exist_ok=True)
 
     dev = resolve_device(train_cfg.device)
+    if dev.type == "cuda":
+        configure_cuda_backend(dev)
+    amp_dt = parse_amp_dtype(train_cfg.amp_dtype)
     raw_model = build_model(model_cfg, seed=train_cfg.seed).to(dev)
     n_params = count_parameters(raw_model)
 
@@ -299,6 +298,7 @@ def train(
         lr=train_cfg.lr,
         compile=use_compile,
         compile_mode=train_cfg.compile_mode,
+        bf16_ns=(dev.type == "cuda" and amp_dt == torch.bfloat16),
     )
     model: nn.Module = (
         torch.compile(raw_model, mode=train_cfg.compile_mode) if use_compile else raw_model
@@ -367,14 +367,17 @@ def train(
 
     def _next_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         seed_step_generator(batch_gen, train_cfg.data_seed, step_idx)
-        return sample_batch(
+        xb, yb = sample_batch(
             model_cfg.task,
             model_cfg.seq_len,
             train_cfg.batch_size,
             generator=batch_gen,
-            device=dev,
+            device="cpu" if dev.type == "cuda" else dev,
             input_range=model_cfg.input_range,
         )
+        if dev.type == "cuda":
+            return to_device_async(xb, dev), to_device_async(yb, dev)
+        return xb, yb
 
     raw_model.train()
     rates: dict[str, float] = {}
@@ -397,16 +400,18 @@ def train(
             if use_cudagraph:
                 torch.compiler.cudagraph_mark_step_begin()
 
-            out = model(x)
+            with autocast_ctx(dev, amp_dt):
+                out = model(x)
+            out_f = out.float() if out.dtype != torch.float32 else out
             is_eval = (
                 step == 1
                 or step == train_cfg.steps
                 or (train_cfg.eval_every > 0 and step % train_cfg.eval_every == 0)
             )
             if is_eval:
-                loss, batch_metric = compute_loss_and_metric(out, targets, model_cfg.task_type)
+                loss, batch_metric = compute_loss_and_metric(out_f, targets, model_cfg.task_type)
             else:
-                loss = compute_loss(out, targets, model_cfg.task_type)
+                loss = compute_loss(out_f, targets, model_cfg.task_type)
                 batch_metric = 0.0
 
             for p in trainable_params:

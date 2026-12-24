@@ -44,15 +44,13 @@ def _grid(ax, rows: list[dict], task: str, value, text, cmap, norm):
             ax.add_patch(__import__("matplotlib").patches.Rectangle((j - 0.48, i - 0.48), 0.96, 0.96, fc=fc, ec="none"))
             lum = np.dot(__import__("matplotlib").colors.to_rgb(fc), [0.299, 0.587, 0.114])
             ax.text(j, i, text(r), ha="center", va="center", fontsize=6.5, color="white" if lum < 0.5 else INK, linespacing=1.15)
-            if r["params"] > 1.25 * r["arc_params"]:
-                ax.plot([j + 0.2, j + 0.46], [i - 0.46, i - 0.46], color=CAT[1], lw=2.2, solid_capstyle="butt")
     ax.set_xlim(-0.5, len(seq) - 0.5)
     ax.set_ylim(len(hid) - 0.5, -0.5)
     ax.set_xticks(range(len(seq)), seq)
     ax.set_yticks(range(len(hid)), hid)
     ax.set_xlabel("sequence length n")
-    ax.set_ylabel("ARC hidden size")
-    ax.set_title(task, loc="left")
+    ax.set_ylabel("ARC hidden size (d_model = h)")
+    ax.set_title(f"{task} ({FAMILIES[task]['arch']})", loc="left")
     for s in ax.spines.values():
         s.set_visible(False)
     ax.tick_params(length=0)
@@ -88,8 +86,13 @@ def zoo_figures(rows: list[dict], out: Path) -> None:
     sm = plt.cm.ScalarMappable(norm=norm, cmap=div)
     cb = fig.colorbar(sm, ax=ax, location="bottom", shrink=0.4, pad=0.02)
     cb.set_label("twin minus ARC, accuracy points (median: 20 · log10 of ARC's RMSE over the twin's)")
-    fig.suptitle("AlgZoo twins beside ARC's models (cell text: twin above, ARC below; accuracy % or RMSE; "
-                 "orange tick: twin has > 1.25× ARC's parameters)", x=0.01, ha="left", fontsize=10, color=INK)
+    fig.suptitle(
+        "Width-matched bTGA/Hybrid AlgZoo twins beside ARC's models (cell text: twin above, ARC below; accuracy % or RMSE)",
+        x=0.01,
+        ha="left",
+        fontsize=10,
+        color=INK,
+    )
     fig.savefig(out / "zoo_vs_arc.png")
     plt.close(fig)
 

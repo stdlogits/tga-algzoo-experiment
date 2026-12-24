@@ -40,9 +40,10 @@ import torch
 import torch.nn.functional as F
 
 from . import asm, frame
-from .asm import EPS, Layer, Listing, PreparedListing, Run, _causal_depthwise_conv, _site_order, interpret, prepare_listing
+from .asm import EPS, Layer, Listing, PreparedListing, Run, _causal_depthwise_conv, _is_eye_row, _site_order, interpret, prepare_listing
 from .inspect import excess_kurtosis, random_orthogonal
 from .relp import HALF_RULE_BETA, relp_attribution
+from .runtime import resolve_eval_device_dtype
 
 
 @dataclass
@@ -52,9 +53,15 @@ class Simplified:
     listing: Listing
     report: dict
 
-    def text(self, x: torch.Tensor) -> str:
+    def text(
+        self,
+        x: torch.Tensor,
+        *,
+        dtype: torch.dtype | None = torch.float32,
+        device: torch.device | str | None = None,
+    ) -> str:
         """Commented etaoin source for the simplified listing."""
-        return frame.slot_comments(self.listing, x, dtype=torch.float32) + asm.format_listing(self.listing)
+        return frame.slot_comments(self.listing, x, dtype=dtype, device=device) + asm.format_listing(self.listing)
 
 
 def _resolve_device_dtype(
@@ -63,24 +70,20 @@ def _resolve_device_dtype(
     device: torch.device | str | None,
     dtype: torch.dtype | None,
 ) -> tuple[torch.device, torch.dtype]:
-    if device == "auto":
-        if torch.cuda.is_available():
-            dev = torch.device("cuda")
-        elif torch.backends.mps.is_available() and x.numel() * lst.d >= 32768:
-            dev = torch.device("mps")
-        else:
-            dev = torch.device("cpu")
-    elif device is None:
-        dev = x.device
-    else:
-        dev = torch.device(device)
-    if dtype is None:
-        dt = torch.float32
-    elif dev.type == "mps" and dtype == torch.float64:
-        dt = torch.float32
-    else:
-        dt = dtype
-    return dev, dt
+    return resolve_eval_device_dtype(
+        device,
+        dtype,
+        fallback_device=x.device,
+        work_size=x.numel() * lst.d,
+    )
+
+
+def _np32(t: torch.Tensor) -> np.ndarray:
+    return t.detach().float().cpu().numpy()
+
+
+def _np64(t: torch.Tensor) -> np.ndarray:
+    return t.detach().cpu().to(torch.float64).numpy()
 
 
 class _FastEval:
@@ -115,7 +118,7 @@ class _FastEval:
 
         prep0 = prepare_listing(lst, device=device, dtype=dtype)
         run0 = interpret(lst, self.x, prepared=prep0)
-        self.ref_logits = run0.logits
+        self.ref_logits = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
         if scalar:
             self.ref_sd = float(self.ref_logits[..., 0].std().item())
             self.ref_argmax = None
@@ -150,16 +153,20 @@ class _FastEval:
         ] | None = None
 
     def metrics(self, logits: torch.Tensor) -> tuple[float, float | None, float | None]:
+        lg_f = logits.float() if logits.dtype == torch.bfloat16 else logits
         if self.scalar:
             if self.ref_sd <= 0:
                 return 1.0, None, None
-            rmse = float((logits[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item())
+            rmse = float((lg_f[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item())
             return 1.0 - rmse / self.ref_sd, None, None
-        ag = float((logits.argmax(-1) == self.ref_argmax).float().mean().item())
-        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(logits, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
-        mkl = float(per_pred.mean().item())
-        tkl = float(per_pred.topk(self.k_tail).values.mean().item())
-        return ag, mkl, tkl
+        ag_t = (lg_f.argmax(-1) == self.ref_argmax).float().mean()
+        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+        mkl_t = per_pred.mean()
+        tkl_t = per_pred.topk(self.k_tail).values.mean()
+        if self.device.type != "cpu":
+            ag, mkl, tkl = torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist()
+            return float(ag), float(mkl), float(tkl)
+        return float(ag_t.item()), float(mkl_t.item()), float(tkl_t.item())
 
     def set_current(self, lst: Listing, *, start_site: str | None = None, edit_layer: int | None = None) -> None:
         if lst is self.cur_lst:
@@ -265,22 +272,39 @@ class _FastEval:
             else:
                 lg = interpret(cand, self.x, dtype=self.dtype, device=self.device, logits_only=True).logits
 
+        lg_f = lg.float() if lg.dtype == torch.bfloat16 else lg
         if self.scalar:
             ag = (
                 1.0
                 if self.ref_sd <= 0
-                else 1.0 - float((lg[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item()) / self.ref_sd
+                else 1.0 - float((lg_f[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item()) / self.ref_sd
             )
             if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
                 return False
             self._last_ok = (cand, lg, (ag, None, None), start_site, edit_layer, prep_c)
             return True
 
-        ag = float((lg.argmax(-1) == self.ref_argmax).float().mean().item())
+        if self.device.type != "cpu":
+            # Batch all three scalar readouts into a single GPU->CPU synchronization.
+            ag_t = (lg_f.argmax(-1) == self.ref_argmax).float().mean()
+            per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+            mkl_t = per_pred.mean()
+            tkl_t = per_pred.topk(self.k_tail).values.mean()
+            ag, mkl, tkl = (float(v) for v in torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist())
+            if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
+                return False
+            if self.max_kl is not None and mkl > self.max_kl * frac:
+                return False
+            if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
+                return False
+            self._last_ok = (cand, lg, (ag, mkl, tkl), start_site, edit_layer, prep_c)
+            return True
+
+        ag = float((lg_f.argmax(-1) == self.ref_argmax).float().mean().item())
         if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
             return False
 
-        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
         mkl = float(per_pred.mean().item())
         if self.max_kl is not None and mkl > self.max_kl * frac:
             return False
@@ -339,12 +363,6 @@ def _eye_row(D: int, c: int) -> np.ndarray:
     e = np.zeros(D, dtype=np.float32)
     e[c] = 1.0
     return e
-
-
-def _is_eye_row(row: np.ndarray, c: int) -> bool:
-    e = np.zeros_like(row)
-    e[c] = 1.0
-    return bool(np.array_equal(row, e))
 
 
 def _zero_q_unit(ly: Layer, h: int, c: int) -> None:
@@ -638,7 +656,7 @@ def canonicalize_gauge(lst: Listing, *, center_reads: bool = True) -> Listing:
 def _constant_anchor_slot(run: Run, d: int) -> int | None:
     """Slot with the largest mean embedding magnitude (`one_slot`), if nonzero."""
     emb = sum(run.writes[s] for s in ("token", "x", "bias", "pos") if s in run.writes).reshape(-1, d)
-    one_dir = emb.mean(0).detach().cpu().numpy()
+    one_dir = _np32(emb.mean(0))
     if float(np.linalg.norm(one_dir)) <= 1e-6:
         return None
     return int(np.argmax(np.abs(one_dir)))
@@ -1274,7 +1292,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
             if live_ov:
                 Wg = _to_like(np.stack([ly.ov[h, u, 0] for h, u in live_ov], axis=0), nr_a)
                 gp_all = nr_a[:, at] @ Wg.T  # [B, Tq, K]
-                gmax = torch.sigmoid(gp_all).amax(dim=(0, 1)).detach().cpu().numpy()
+                gmax = _np32(torch.sigmoid(gp_all).amax(dim=(0, 1)))
                 for idx, (h, u) in enumerate(live_ov):
                     if float(gmax[idx]) < 0.02:
                         _zero_ov_unit(ly, h, u)
@@ -1289,7 +1307,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
             live_m = [u for u in range(M) if ly.mlp[u].any()]
             if live_m:
                 Wg_m = _to_like(ly.mlp[live_m, 0], nr_m)
-                gmax_m = (nr_m @ Wg_m.T).amax(dim=(0, 1)).detach().cpu().numpy()
+                gmax_m = _np32((nr_m @ Wg_m.T).amax(dim=(0, 1)))
                 for idx, u in enumerate(live_m):
                     if float(gmax_m[idx]) < -6.0:
                         ly.mlp[u] = 0.0
@@ -1316,11 +1334,11 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 if ly.mixer == "btga":
                     Wk = _to_like(ly.k[h, alive_k], nr_a)
                     k_pre_all = nr_a @ Wk.T
-                    kmax = k_pre_all.amax(dim=(0, 1)).detach().cpu().numpy()
+                    kmax = _np32(k_pre_all.amax(dim=(0, 1)))
                     ks_all = F.silu(k_pre_all)
-                    k_rms_all = ks_all.pow(2).mean(dim=(0, 1)).sqrt().detach().cpu().numpy()
+                    k_rms_all = _np32(ks_all.pow(2).mean(dim=(0, 1)).sqrt())
                     if ks_all.shape[1] > 1:
-                        k_seq_std_all = ks_all.std(dim=1).pow(2).mean(dim=0).sqrt().detach().cpu().numpy()
+                        k_seq_std_all = _np32(ks_all.std(dim=1).pow(2).mean(dim=0).sqrt())
                     else:
                         k_seq_std_all = np.zeros(len(alive_k))
                     for idx, u in enumerate(alive_k):
@@ -1331,7 +1349,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 else:
                     k_lin = nr_a @ _to_like(ly.k[h], nr_a).T
                     k_pre_all = _causal_depthwise_conv(k_lin, _to_like(ly.k_conv[h], nr_a))
-                    kmax = k_pre_all.amax(dim=(0, 1)).detach().cpu().numpy()
+                    kmax = _np32(k_pre_all.amax(dim=(0, 1)))
                     for u in alive_k:
                         if float(kmax[u]) < -6.0:
                             drop_k.add(u)
@@ -1351,14 +1369,14 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 drop_q: set[int] = set()
                 if ly.mixer == "btga":
                     Wq = _to_like(ly.q[h, alive_q], nr_a)
-                    qmax = (nr_a[:, at] @ Wq.T).amax(dim=(0, 1)).detach().cpu().numpy()
+                    qmax = _np32((nr_a[:, at] @ Wq.T).amax(dim=(0, 1)))
                     for idx, u in enumerate(alive_q):
                         if float(qmax[idx]) < -6.0:
                             drop_q.add(u)
                 else:
                     q_lin = nr_a @ _to_like(ly.q[h], nr_a).T
                     q_pre_all = _causal_depthwise_conv(q_lin, _to_like(ly.q_conv[h], nr_a))[:, at]
-                    qmax = q_pre_all.amax(dim=(0, 1)).detach().cpu().numpy()
+                    qmax = _np32(q_pre_all.amax(dim=(0, 1)))
                     for u in alive_q:
                         if float(qmax[u]) < -6.0:
                             drop_q.add(u)
@@ -1395,9 +1413,9 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
             Wg = _to_like(np.stack([ly.ov[h, u, 0] for h, u in cand_ov], axis=0), nr_a)
             gp = nr_a[:, at] @ Wg.T
             g = torch.sigmoid(gp)
-            g_mu = g.mean(dim=(0, 1)).detach().cpu().numpy()
-            g_sd = g.reshape(-1, len(cand_ov)).std(dim=0).detach().cpu().numpy()
-            gp_mu = gp.mean(dim=(0, 1)).detach().cpu().numpy()
+            g_mu = _np32(g.mean(dim=(0, 1)))
+            g_sd = _np32(g.reshape(-1, len(cand_ov)).std(dim=0))
+            gp_mu = _np32(gp.mean(dim=(0, 1)))
             for idx, (h, u) in enumerate(cand_ov):
                 if float(g_mu[idx]) > 0.90 and float(g_sd[idx]) < 0.03:
                     ov_snaps.setdefault((l, h), []).append((u, float(gp_mu[idx]) / nr_one))
@@ -1438,8 +1456,8 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 continue
             Wg_m = _to_like(ly.mlp[cand_m, 0], nr_m)
             gp = (nr_m @ Wg_m.T).reshape(-1, len(cand_m))
-            mu_all = gp.mean(dim=0).detach().cpu().numpy()
-            sd_all = gp.std(dim=0).detach().cpu().numpy()
+            mu_all = _np32(gp.mean(dim=0))
+            sd_all = _np32(gp.std(dim=0))
             for idx, u in enumerate(cand_m):
                 mu, sd = float(mu_all[idx]), float(sd_all[idx])
                 if mu > 1.5 and sd < 0.03 * mu:
@@ -1484,8 +1502,8 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 continue
             Wq = _to_like(np.stack([ly.q[h, u] for h, u in cand_q], axis=0), nr_a)
             qp = (nr_a[:, at] @ Wq.T).reshape(-1, len(cand_q))
-            mu_all = qp.mean(dim=0).detach().cpu().numpy()
-            sd_all = qp.std(dim=0).detach().cpu().numpy()
+            mu_all = _np32(qp.mean(dim=0))
+            sd_all = _np32(qp.std(dim=0))
             for idx, (h, u) in enumerate(cand_q):
                 mu, sd = float(mu_all[idx]), float(sd_all[idx])
                 if mu > 0.5 and sd < 0.03 * mu:
@@ -1604,7 +1622,7 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
                 continue
             Wg = _to_like(ly.ov[h, open_ov, 0], nr_a)
             Wv = _to_like(ly.ov[h, open_ov, 1], nr_a)
-            g_mean = torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(open_ov)).mean(0).detach().cpu().numpy()
+            g_mean = _np32(torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(open_ov)).mean(0))
             o_open = torch.einsum("bij,bjk->bik", A_l[:, h], nr_a @ Wv.T).reshape(-1, len(open_ov))
             if not _basis_is_unprivileged(o_open):
                 continue
@@ -1658,7 +1676,7 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
                 continue
             Wg = _to_like(ly.mlp[open_mlp, 0], nr_m)
             Wu = _to_like(ly.mlp[open_mlp, 1], nr_m)
-            a_mean = F.silu(nr_m @ Wg.T).reshape(-1, len(open_mlp)).mean(0).detach().cpu().numpy()
+            a_mean = _np32(F.silu(nr_m @ Wg.T).reshape(-1, len(open_mlp)).mean(0))
             u_open = (nr_m @ Wu.T).reshape(-1, len(open_mlp))
             if not _basis_is_unprivileged(u_open):
                 continue
@@ -1718,8 +1736,8 @@ def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 
         A_h = cur_run.layers[l]["A"][:, h]
         Wg = _to_like(ly_c.ov[h, units, 0], nr_a)
         Wv = _to_like(ly_c.ov[h, units, 1], nr_a)
-        g_acts = torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(units)).detach().cpu().numpy().astype(np.float64)
-        o_acts = torch.einsum("bij,bjk->bik", A_h, nr_a @ Wv.T).reshape(-1, len(units)).detach().cpu().numpy().astype(np.float64)
+        g_acts = _np64(torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(units)))
+        o_acts = _np64(torch.einsum("bij,bjk->bik", A_h, nr_a @ Wv.T).reshape(-1, len(units)))
         vs = ly_c.ov[h, units, 1].astype(np.float64)
         ws = ly_c.ov[h, units, 2].astype(np.float64)
         return g_acts, o_acts, vs, ws
@@ -1941,8 +1959,8 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                     continue
                 Wg = _to_like(ly.ov[h, act, 0], nr_a)
                 Wv = _to_like(ly.ov[h, act, 1], nr_a)
-                g_acts = torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(act)).detach().cpu().numpy().astype(np.float64)
-                v_acts = torch.einsum("bij,bjk->bik", A_l[:, h], nr_a @ Wv.T).reshape(-1, len(act)).detach().cpu().numpy().astype(np.float64)
+                g_acts = _np64(torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(act)))
+                v_acts = _np64(torch.einsum("bij,bjk->bik", A_l[:, h], nr_a @ Wv.T).reshape(-1, len(act)))
                 vs = ly.ov[h, act, 1].astype(np.float64)
                 ws = ly.ov[h, act, 2].astype(np.float64)
 
@@ -1968,7 +1986,7 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 if len(act_k) <= 1:
                     continue
                 Wk = _to_like(ly.k[h, act_k], nr_a)
-                ks = F.silu(nr_a @ Wk.T).reshape(-1, len(act_k)).detach().cpu().numpy().astype(np.float64)
+                ks = _np64(F.silu(nr_a @ Wk.T).reshape(-1, len(act_k)))
 
                 k_cands = _find_linear_pair_merges(ks, act_k, max_err=0.25)
                 touched_k: set[int] = set()
@@ -2017,7 +2035,7 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 if len(act_q) <= 1:
                     continue
                 Wq = _to_like(ly.q[h, act_q], nr_a)
-                qs = F.silu(nr_a[:, at] @ Wq.T).reshape(-1, len(act_q)).detach().cpu().numpy().astype(np.float64)
+                qs = _np64(F.silu(nr_a[:, at] @ Wq.T).reshape(-1, len(act_q)))
 
                 q_cands = _find_linear_pair_merges(qs, act_q, max_err=0.25)
                 touched_q: set[int] = set()
@@ -2075,8 +2093,8 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 nr_m = _norm_resid(run, site_m)
                 Wg_m = _to_like(ly.mlp[act_m, 0], nr_m)
                 Wu_m = _to_like(ly.mlp[act_m, 1], nr_m)
-                g_acts = F.silu(nr_m @ Wg_m.T).reshape(-1, len(act_m)).detach().cpu().numpy().astype(np.float64)
-                u_acts = (nr_m @ Wu_m.T).reshape(-1, len(act_m)).detach().cpu().numpy().astype(np.float64)
+                g_acts = _np64(F.silu(nr_m @ Wg_m.T).reshape(-1, len(act_m)))
+                u_acts = _np64((nr_m @ Wu_m.T).reshape(-1, len(act_m)))
                 us = ly.mlp[act_m, 1].astype(np.float64)
                 ws = ly.mlp[act_m, 2].astype(np.float64)
 

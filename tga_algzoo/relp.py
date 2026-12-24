@@ -31,7 +31,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .asm import EPS, Listing, _causal_depthwise_conv, _causal_mask, _gdn_recurrence
+from .asm import EPS, Listing
+from .gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
+from .runtime import configure_cuda_backend
 
 HALF_RULE_BETA = 0.5
 
@@ -61,13 +63,14 @@ def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
     """Aggregate per-example attribution `[B, ...]` combining RMS and top-1% mean (`CVaR_99`) so
     units firing strongly on rare (`<= 1%`) branches are not drowned out by common-case noise."""
-    rms = per_batch.pow(2).mean(dim=0).sqrt()
-    B = per_batch.shape[0]
+    pb = per_batch.float() if per_batch.dtype == torch.bfloat16 else per_batch
+    rms = pb.pow(2).mean(dim=0).sqrt()
+    B = pb.shape[0]
     if B > 4:
         k = max(1, math.ceil(0.01 * B))
-        top1 = per_batch.topk(k, dim=0).values.mean(dim=0)
-        return (rms + 0.5 * top1).detach().cpu().numpy().astype(np.float64, copy=False)
-    return rms.detach().cpu().numpy().astype(np.float64, copy=False)
+        top1 = pb.topk(k, dim=0).values.mean(dim=0)
+        return (rms + 0.5 * top1).detach().cpu().to(torch.float64).numpy()
+    return rms.detach().cpu().to(torch.float64).numpy()
 
 
 def relp_attribution(
@@ -92,6 +95,8 @@ def relp_attribution(
     Strictly invariant to orthogonal residual rotations (`asm.reframe(lst, Q)`).
     """
     dev = x.device if device is None else torch.device(device)
+    if dev.type == "cuda":
+        configure_cuda_backend(dev)
     if dtype is None:
         dtype = torch.float32 if dev.type == "mps" else torch.float64
     elif dev.type == "mps" and dtype == torch.float64:
@@ -103,7 +108,7 @@ def relp_attribution(
     B, T = x.shape
     L, H, D, d, M = lst.n_layers, lst.heads, lst.head_dim, lst.d, lst.mlp_dim
     HD, last = H * D, lst.readout == "last"
-    causal = _causal_mask(T, dev) if lst.causal else None
+    causal = causal_mask(T, dev) if lst.causal else None
     every = slice(None)
 
     r = T_(lst.embed)[x] if lst.vocab is not None else x.to(dtype)[..., None] * T_(lst.embed[0])
@@ -204,7 +209,7 @@ def relp_attribution(
                         axis=0,
                     )
                 )
-                qkv_pre = _causal_depthwise_conv(qkv_lin, qkv_conv)
+                qkv_pre = causal_depthwise_conv(qkv_lin, qkv_conv)
                 q_act, k_act, v_act = _relp_silu(qkv_pre).split(HlD, dim=-1)
                 q_act = q_act.reshape(B, T, Hl, D)
                 k_act = k_act.reshape(B, T, Hl, D)
@@ -217,20 +222,23 @@ def relp_attribution(
                 q.retain_grad()
                 k.retain_grad()
 
-                decay = -torch.exp(T_(ly.A_log[lh]))[None, None, :] * F.softplus(raw_a + T_(ly.dt_bias[lh])[None, None, :])
+                decay = gdn_decay(raw_a, T_(ly.A_log[lh]), T_(ly.dt_bias[lh]))
                 decay.retain_grad()
                 alpha = decay.exp()
-                beta = 2.0 * torch.sigmoid(raw_b)
+                raw_b_f = raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
+                raw_b_f.retain_grad()
+                beta = 2.0 * torch.sigmoid(raw_b_f)
                 alpha.retain_grad()
                 beta.retain_grad()
 
                 q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
                 q_routed_h.retain_grad()
                 q_h = q_routed_h * (D ** -0.5)
-                out_raw = _gdn_recurrence(
+                out_raw, _ = gdn_recurrence(
                     q_h, k.transpose(1, 2), v_act.transpose(1, 2),
                     alpha.transpose(1, 2), beta.transpose(1, 2),
                     decay_h=decay.transpose(1, 2),
+                    b_logits=raw_b_f,
                     last_only=is_last_only,
                 )
                 # Output RMSNorm takes the LN rule; output gate takes the half rule with true sigmoid
@@ -243,7 +251,7 @@ def relp_attribution(
                 qr_list.append(q_routed_h)
                 k_list.append(k)
                 a_list.append((alpha, decay))
-                b_list.append(beta)
+                b_list.append((beta, raw_b_f))
                 ov_acts.append(act_ov)
                 r = r[:, at] + act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
 
@@ -322,7 +330,16 @@ def relp_attribution(
                 a_cent = a_d - a_d.mean(dim=(0, 1), keepdim=True)
                 a_s[l, lh] = _tail_agg((a_cent * g_a).abs().sum(dim=1))
             if b_list[l] is not None:
-                b_d, g_b = b_list[l].detach(), b_list[l].grad.detach()
+                b_t, rb_t = b_list[l]
+                b_d = b_t.detach()
+                if b_t.grad is not None:
+                    g_b = b_t.grad.detach()
+                elif rb_t.grad is not None:
+                    # FLA differentiates directly through pre-sigmoid beta logits
+                    dbeta_drb = (b_d * (1.0 - 0.5 * b_d)).clamp_min(1e-30)
+                    g_b = rb_t.grad.detach() / dbeta_drb
+                else:
+                    g_b = torch.zeros_like(b_d)
                 b_cent = b_d - b_d.mean(dim=(0, 1), keepdim=True)
                 b_s[l, lh] = _tail_agg((b_cent * g_b).abs().sum(dim=1))
 

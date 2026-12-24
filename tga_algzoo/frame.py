@@ -22,10 +22,20 @@ from __future__ import annotations
 
 import math
 
-import numba
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+try:
+    import numba as _numba
+
+    _HAS_NUMBA = True
+    _njit = _numba.njit(cache=True)
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
+    def _njit(fn):
+        return fn
 
 from .asm import EPS, Listing, Run, disassemble, format_listing, interpret
 from .models import ModelConfig
@@ -40,7 +50,7 @@ def inputs(cfg: ModelConfig, n: int = 4096) -> torch.Tensor:
 
 
 def _np64(t: torch.Tensor) -> np.ndarray:
-    return t.detach().cpu().numpy().astype(np.float64, copy=False)
+    return t.detach().cpu().to(torch.float64).numpy()
 
 
 def _sites(lst: Listing, run: Run) -> np.ndarray:
@@ -157,6 +167,45 @@ def channel_matrices(
     return norm(W), norm(R)
 
 
+def _jacobi_numpy(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:
+    """Vectorized NumPy fallback for joint diagonalization when numba is not installed."""
+    d = A.shape[0]
+    for _ in range(sweeps):
+        rotated = False
+        for p in range(d - 1):
+            for q in range(p + 1, d):
+                h0 = A[p, p] - A[q, q]
+                h1 = 2.0 * A[p, q]
+                g00 = float(np.dot(h0, h0))
+                g01 = float(np.dot(h0, h1))
+                g11 = float(np.dot(h1, h1))
+                t = (g00 - g11) * 0.5
+                rho = math.hypot(t, g01)
+                if (rho - t) * 0.5 <= gain:
+                    continue
+                if t >= 0.0:
+                    x, y = rho + t, g01
+                elif g01 >= 0.0:
+                    x, y = g01, rho - t
+                else:
+                    x, y = -g01, t - rho
+                r = math.hypot(x, y)
+                c = math.sqrt((x + r) / (2.0 * r))
+                s = y / math.sqrt(2.0 * r * (x + r))
+                ap, aq = A[:, p].copy(), A[:, q].copy()
+                A[:, p] = c * ap + s * aq
+                A[:, q] = -s * ap + c * aq
+                ap, aq = A[p, :].copy(), A[q, :].copy()
+                A[p, :] = c * ap + s * aq
+                A[q, :] = -s * ap + c * aq
+                qp, qq = Q[:, p].copy(), Q[:, q].copy()
+                Q[:, p] = c * qp + s * qq
+                Q[:, q] = -s * qp + c * qq
+                rotated = True
+        if not rotated:
+            break
+
+
 def joint_diagonalize(As: list[np.ndarray], *, sweeps: int = 200, gain: float = 1e-7) -> np.ndarray:
     """The orthogonal Q that makes every symmetric A_k as diagonal as possible at once (maximizing
     Σ_k Σ_i (Qᵀ A_k Q)_ii²), by cyclic Jacobi sweeps with each pair's angle in closed form. A pair
@@ -164,11 +213,11 @@ def joint_diagonalize(As: list[np.ndarray], *, sweeps: int = 200, gain: float = 
     jointly diagonal, or interchangeable, stay where they are."""
     A = np.ascontiguousarray(np.moveaxis(np.array(As, dtype=np.float64), 0, -1))   # [d, d, K]
     Q = np.eye(A.shape[0])
-    _jacobi(A, Q, sweeps, gain)
+    (_jacobi if _HAS_NUMBA else _jacobi_numpy)(A, Q, sweeps, gain)
     return Q
 
 
-@numba.njit(cache=True)
+@_njit
 def _jacobi(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:   # pragma: no cover (compiled)
     """Joint diagonalization sweeps on A [d, d, K] in place, accumulating the rotation into Q."""
     d, K = A.shape[0], A.shape[2]

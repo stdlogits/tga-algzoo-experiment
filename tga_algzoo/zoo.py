@@ -21,6 +21,7 @@ import torch
 
 from .batched import train_batched
 from .models import ModelConfig, build_model, count_parameters
+from .runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
 FAMILIES: dict[str, dict] = {
@@ -125,21 +126,12 @@ def plan(tasks=None, *, arch: str = "auto") -> list[dict]:
     return rows
 
 
-_ZOO_DEVICE = "cpu"
-
-
-def _init_zoo_worker(devices, threads: int) -> None:
-    global _ZOO_DEVICE
-    _ZOO_DEVICE = devices.get()
-    torch.set_num_threads(threads)
-
-
-def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, int, str, bool, str]) -> str:
+def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, int, str, bool, str, str]) -> str:
     """Train all missing seeds for one cell config (batched on MPS/CUDA, sequential on CPU)."""
-    task, h, n, seeds, runs_dir, device, threads, steps, arch, compile_flag, compile_mode = job
+    task, h, n, seeds, runs_dir, device, threads, steps, arch, compile_flag, compile_mode, amp_dtype = job
     if device is not None:
         torch.set_num_threads(threads)
-    dev = _ZOO_DEVICE if device is None else device
+    dev = worker_device("cpu") if device is None else device
     c = Cell(task, h, n, arch=arch)
     missing: list[tuple[int, Path]] = []
     for s in seeds:
@@ -156,6 +148,7 @@ def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, i
         "device": dev,
         "compile": compile_flag,
         "compile_mode": compile_mode,
+        "amp_dtype": amp_dtype,
     }
     if len(missing) > 1 and dev in ("mps", "cuda"):
         m_seeds = [s for s, _ in missing]
@@ -179,13 +172,16 @@ def train_grid(
     workers: int = 8,
     threads: int = 2,
     mps: int = 0,
+    cuda: int = 0,
     runs_dir: str = "runs",
     device: str = "cpu",
     compile: bool = False,
     compile_mode: str = "default",
+    amp_dtype: str = "none",
 ) -> None:
     jobs, seen = [], set()
-    dev_arg = None if mps > 0 else device
+    heterogeneous = (mps > 0) or (cuda > 0)
+    dev_arg = None if heterogeneous else device
     seed_tuple = tuple(range(seeds))
     for c in cells(tasks, names, arch=arch):
         base_run = c.run(0, steps)[:-3]
@@ -193,22 +189,18 @@ def train_grid(
             seen.add(base_run)
             jobs.append(
                 (c.task, c.hidden, c.seq_len, seed_tuple, runs_dir, dev_arg, threads, steps,
-                 c.resolved_arch, compile, compile_mode)
+                 c.resolved_arch, compile, compile_mode, amp_dtype)
             )
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
-    ctx = torch.multiprocessing.get_context("spawn")
-    if mps > 0:
-        with ctx.Manager() as mgr:
-            devices = mgr.Queue()
-            for d in ["mps"] * mps + [device] * workers:
-                devices.put(d)
-            with ctx.Pool(mps + workers, initializer=_init_zoo_worker, initargs=(devices, threads)) as pool:
-                for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
-                    print(f"[{i}/{len(jobs)}] {r}", flush=True)
-    else:
-        with ctx.Pool(workers) as pool:
-            for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
-                print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    devices = (["cuda"] * cuda + ["mps"] * mps + [device] * workers) if heterogeneous else None
+    run_device_pool(
+        train_one,
+        jobs,
+        devices=devices,
+        workers=workers,
+        threads=threads,
+        on_result=lambda i, n, r: print(f"[{i}/{n}] {r}", flush=True),
+    )
 
 
 @torch.no_grad()
@@ -239,13 +231,14 @@ def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_
 
 ZOO_CIRCUITS = "data/summary/zoo_circuits"
 ZOO_SIMPLIFIED = "data/summary/zoo_simplified"
-ETAOIN_DOC = "https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md"
 
 
-def circuit_one(job: tuple[str, str, int, str]) -> str:
+def circuit_one(job: tuple[str, str, int, str, str]) -> str:
     """Simplify one twin and trace its unit circuit into `<out_dir>/<run>.json` + simplified listing."""
-    run, runs_dir, threads, out_dir = job
+    run, runs_dir, threads, out_dir, eval_dtype_str = job
     torch.set_num_threads(threads)
+    dev = worker_device("cpu")
+    eval_dt = parse_eval_dtype(eval_dtype_str)
     out = Path(out_dir) / f"{run}.json"
     simp_dir = Path(ZOO_SIMPLIFIED)
     simp_etaoin = simp_dir / f"{run}.etaoin"
@@ -260,78 +253,241 @@ def circuit_one(job: tuple[str, str, int, str]) -> str:
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
     raw_lst = disassemble(model, np.eye(cfg.d_model))
     x_cal = frame.inputs(cfg, 2048)
-    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"))
-    g = circuit_report(simp, cfg, raw_listing=raw_lst)
+    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
+    g = circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
     g["run"] = run
     out.parent.mkdir(parents=True, exist_ok=True)
     simp_dir.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(g) + "\n")
-    simp_etaoin.write_text(simp.text(x_cal))
+    simp_etaoin.write_text(simp.text(x_cal, dtype=eval_dt or torch.float32, device=dev))
     return str(out)
 
 
-def circuit_grid(select_path: str = "data/summary/zoo_select.json", *, workers: int = 8, threads: int = 1,
-                 runs_dir: str = "runs") -> None:
+def circuit_grid(
+    select_path: str = "data/summary/zoo_select.json",
+    *,
+    workers: int = 8,
+    cuda: int = 0,
+    mps: int = 0,
+    threads: int = 1,
+    runs_dir: str = "runs",
+    dtype: str = "fp32",
+) -> None:
     """Trace the unit circuit of every seed of every selected cell (cells that share a config share its runs)."""
     sel = json.loads(Path(select_path).read_text())
-    jobs = sorted({(Cell(r["task"], r["hidden"], r["seq_len"]).run(int(s), r.get("steps")), runs_dir, threads, ZOO_CIRCUITS)
-                   for r in sel for s in r["by_seed"]})
-    ctx = torch.multiprocessing.get_context("spawn")
-    with ctx.Pool(workers) as pool:
-        for i, r in enumerate(pool.imap_unordered(circuit_one, jobs), 1):
-            print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    jobs = sorted({
+        (Cell(r["task"], r["hidden"], r["seq_len"], arch=r.get("arch")).run(int(s), r.get("steps")), runs_dir, threads, ZOO_CIRCUITS, dtype)
+        for r in sel
+        for s in r["by_seed"]
+    })
+    devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
+    run_device_pool(
+        circuit_one,
+        jobs,
+        devices=devices,
+        workers=workers,
+        threads=threads,
+        on_result=lambda i, n, r: print(f"[{i}/{n}] {r}", flush=True),
+    )
 
 
 # ---------------------------------------------------------------- export for the Hugging Face model repo
-def export(select_path: str = "data/summary/zoo_select.json", out: str = "export/tga-algzoo", runs_dir: str = "runs") -> list[dict]:
-    """Write the model repo. Per cell, `cell.json` (ARC's numbers, every seed's score, the best seed) and one
-    folder per seed, `seed<k>/`, with weights (safetensors), config, unit circuit (JSON and diagram)
-    and etaoin listing."""
+def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, float, str, str, str, int, str]) -> dict:
+    """Export one AlgZoo twin seed straight into `<out>/<task>/h<h>_n<n>/seed<s>/` (resumable)."""
+    import numpy as np
     from safetensors.torch import save_file
 
-    from .figures import circuit_title, draw_circuit, zoo_figures
-    from .frame import disassembly
+    from . import asm, figures, frame, simplify, unit_graph
+
+    cell, task, hidden, seq_len, arch, seed, is_best, metric, value, run, runs_dir, out_dir, threads, eval_dtype_str = job
+    torch.set_num_threads(threads)
+    dev = worker_device("cpu")
+    eval_dt = parse_eval_dtype(eval_dtype_str)
+
+    rel_path = f"{task}/h{hidden}_n{seq_len}"
+    sd = Path(out_dir) / rel_path / f"seed{seed}"
+    required = (
+        "model.safetensors",
+        "config.json",
+        "model.etaoin",
+        "simplified.etaoin",
+        "circuit.json",
+        "circuit.png",
+    )
+    if all((sd / f).exists() for f in required):
+        g = json.loads((sd / "circuit.json").read_text())
+        sr = g.get("simplify") or {}
+        return {
+            "cell": cell,
+            "seed": seed,
+            "metric_value": value,
+            "circuit_units": len(g["nodes"]),
+            "units": sr.get("raw", {}).get("units", g["n_units"]),
+            "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
+            "circuit_agree": g["circuit_agree"],
+            "kl": sr.get("kl", g.get("kl")),
+            "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+            "path": f"{rel_path}/seed{seed}",
+            "cached": True,
+        }
+
+    model, cfg, payload = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
+    sd.mkdir(parents=True, exist_ok=True)
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
+
+    cached_circ = Path(ZOO_CIRCUITS) / f"{run}.json"
+    cached_simp = Path(ZOO_SIMPLIFIED) / f"{run}.etaoin"
+    if cached_circ.exists() and cached_simp.exists():
+        g = json.loads(cached_circ.read_text())
+        simp_text = cached_simp.read_text()
+    else:
+        raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
+        x_cal = frame.inputs(cfg, 2048)
+        simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
+        g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
+        g["run"] = run
+        simp_text = simp.text(x_cal, dtype=eval_dt or torch.float32, device=dev)
+
+    (sd / "model.etaoin").write_text(
+        f"; {cell}, seed {seed}, in etaoin ({ETAOIN_DOC})\n"
+        + frame.disassembly(model, dtype=eval_dt or torch.float32, device=dev)
+    )
+    (sd / "simplified.etaoin").write_text(
+        f"; {cell}, seed {seed}, simplified etaoin ({ETAOIN_DOC})\n" + simp_text
+    )
+    (sd / "circuit.json").write_text(json.dumps(g) + "\n")
+    figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{cell}, seed {seed}", g))
+    (sd / "config.json").write_text(
+        json.dumps(
+            {
+                "cell": cell,
+                "task": task,
+                "arch": arch,
+                "seed": seed,
+                "best": is_best,
+                "params": count_parameters(model),
+                "model_config": cfg.to_dict(),
+                "train": payload.get("train_config", {**ZOO_TRAIN, "seed": seed, "data_seed": seed}),
+                metric: value,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    sr = g.get("simplify") or {}
+    return {
+        "cell": cell,
+        "seed": seed,
+        "metric_value": value,
+        "circuit_units": len(g["nodes"]),
+        "units": sr.get("raw", {}).get("units", g["n_units"]),
+        "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
+        "circuit_agree": g["circuit_agree"],
+        "kl": sr.get("kl", g.get("kl")),
+        "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+        "path": f"{rel_path}/seed{seed}",
+        "cached": False,
+    }
+
+
+def export(
+    select_path: str = "data/summary/zoo_select.json",
+    out: str = "export/tga-algzoo",
+    runs_dir: str = "runs",
+    *,
+    workers: int = 6,
+    cuda: int = 0,
+    mps: int = 0,
+    threads: int = 1,
+    dtype: str = "fp32",
+) -> list[dict]:
+    """Export the full AlgZoo twins folder in parallel (resumable). Per cell, writes `cell.json`
+    and per seed `seed<k>/` with weights (safetensors), config, raw & simplified etaoin listings,
+    and unit circuit (JSON and diagram), then updates `index.json`, figures, and `README.md`."""
+    from .figures import zoo_figures
 
     arc = json.loads(Path("data/summary/arc_zoo_reference.json").read_text())["cells"]
+    selections = json.loads(Path(select_path).read_text())
+
+    jobs = []
+    for sel in selections:
+        c = Cell(sel["task"], sel["hidden"], sel["seq_len"], arch=sel.get("arch"))
+        for s in sorted(int(k) for k in sel["by_seed"]):
+            run = c.run(s, sel.get("steps"))
+            jobs.append((
+                sel["cell"],
+                sel["task"],
+                sel["hidden"],
+                sel["seq_len"],
+                c.resolved_arch,
+                s,
+                s == sel["best_seed"],
+                sel["metric"],
+                sel["by_seed"][str(s)],
+                run,
+                runs_dir,
+                out,
+                threads,
+                dtype,
+            ))
+    # Heaviest models (largest hidden size and seq_len) first for smooth parallel load balancing.
+    jobs.sort(key=lambda j: (-j[2], -j[3], j[5]))
+
+    devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
+    seed_results = run_device_pool(
+        _export_zoo_seed_one,
+        jobs,
+        devices=devices,
+        workers=workers,
+        threads=threads,
+        on_result=lambda i, n, r: print(
+            f"[{i}/{n}] {r['path']} "
+            f"({'cached' if r['cached'] else f'{r['units']}->{r['simplified_units']}u, agree={r['circuit_agree']:.3f}'})",
+            flush=True,
+        ),
+    )
+
+    by_cell: dict[str, list[dict]] = {}
+    for r in seed_results:
+        by_cell.setdefault(r["cell"], []).append(r)
+
     rows = []
-    for sel in json.loads(Path(select_path).read_text()):
-        cell, c = sel["cell"], Cell(sel["task"], sel["hidden"], sel["seq_len"])
+    for sel in selections:
+        cell = sel["cell"]
+        c = Cell(sel["task"], sel["hidden"], sel["seq_len"], arch=sel.get("arch"))
         path = f"{sel['task']}/h{sel['hidden']}_n{sel['seq_len']}"
         d = Path(out) / path
-        seeds = []
-        for s in sorted(int(k) for k in sel["by_seed"]):
-            run = c.run(s)
-            model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
-            sd = d / f"seed{s}"
-            sd.mkdir(parents=True, exist_ok=True)
-            save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
-            value = sel["by_seed"][str(s)]
-            (sd / "config.json").write_text(json.dumps({
-                "cell": cell, "task": sel["task"], "seed": s, "best": s == sel["best_seed"], "params": count_parameters(model),
-                "model_config": cfg.to_dict(), "train": {**ZOO_TRAIN, "seed": s, "data_seed": s},
-                sel["metric"]: value}, indent=2) + "\n")
-            g = json.loads((Path(ZOO_CIRCUITS) / f"{run}.json").read_text())
-            (sd / "circuit.json").write_text(json.dumps(g) + "\n")
-            draw_circuit(g, sd / "circuit.png", circuit_title(f"{cell}, seed {s}", g))
-            (sd / "model.etaoin").write_text(
-                f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model, dtype=torch.float32)
-            )
-            simp_src = Path(ZOO_SIMPLIFIED) / f"{run}.etaoin"
-            if simp_src.exists():
-                (sd / "simplified.etaoin").write_text(
-                    f"; {cell}, seed {s}, simplified etaoin ({ETAOIN_DOC})\n" + simp_src.read_text()
-                )
-            seeds.append({"seed": s, "metric_value": value, "circuit_units": len(g["nodes"]), "units": g["n_units"],
-                          "circuit_agree": g["circuit_agree"], "path": f"{path}/seed{s}"})
-        meta = {"cell": cell, "task": sel["task"], "arc_hidden_size": sel["hidden"], "seq_len": sel["seq_len"],
-                "arc_params": arc_params(sel["task"], sel["hidden"], sel["seq_len"]), "params": tga_params(c.config),
-                "model_config": c.config.to_dict(), "run": c.run(0)[:-3], "train": dict(ZOO_TRAIN),
-                "metric": sel["metric"], "arc_metric": arc.get(cell), "best_seed": sel["best_seed"],
-                "seeds": [{k: v for k, v in e.items() if k != "path"} for e in seeds]}
+        seeds = sorted(by_cell.get(cell, []), key=lambda r: r["seed"])
+        clean_seeds = [{k: v for k, v in e.items() if k not in ("cell", "cached")} for e in seeds]
+        meta = {
+            "cell": cell,
+            "task": sel["task"],
+            "arch": c.resolved_arch,
+            "arc_hidden_size": sel["hidden"],
+            "seq_len": sel["seq_len"],
+            "arc_params": arc_params(sel["task"], sel["hidden"], sel["seq_len"]),
+            "params": tga_params(c.config),
+            "model_config": c.config.to_dict(),
+            "run": c.run(0, sel.get("steps"))[:-3],
+            "train": dict(ZOO_TRAIN),
+            "metric": sel["metric"],
+            "arc_metric": arc.get(cell),
+            "best_seed": sel["best_seed"],
+            "seeds": [{k: v for k, v in e.items() if k != "path"} for e in clean_seeds],
+        }
+        d.mkdir(parents=True, exist_ok=True)
         (d / "cell.json").write_text(json.dumps(meta, indent=2) + "\n")
-        best = next(e for e in seeds if e["seed"] == sel["best_seed"])
-        rows.append({**meta, "metric_value": best["metric_value"], "circuit_units": best["circuit_units"], "units": best["units"],
-                     "path": path, "seeds": seeds})
+        best = next(e for e in clean_seeds if e["seed"] == sel["best_seed"])
+        rows.append({
+            **meta,
+            "metric_value": best["metric_value"],
+            "circuit_units": best["circuit_units"],
+            "units": best["units"],
+            "simplified_units": best["simplified_units"],
+            "path": path,
+            "seeds": clean_seeds,
+        })
+    Path(out).mkdir(parents=True, exist_ok=True)
     (Path(out) / "index.json").write_text(json.dumps(rows, indent=2) + "\n")
     zoo_figures(rows, Path(out) / "figures")
     card(rows, out)
@@ -359,64 +515,64 @@ tags:
 - mechanistic-interpretability
 - algorithmic-reasoning
 - triply-gated-attention
+- gated-deltanet
 - alg-zoo
 ---
 
-# TGA AlgZoo twins
+# bTGA & Hybrid AlgZoo twins (plus algorithmic census)
 
-Parameter-matched **Triply Gated Attention (TGA) + SwiGLU** twins of the {n_cells} models in ARC's
-[AlgZoo](https://github.com/alignment-research-center/alg-zoo), every seed published with its unit
-circuit: the QK channels, OV units and MLP units it needs, and the causal edges between them.
+Width-matched **Bilinear Triply Gated Attention (bTGA)** and **Hybrid (bGDN + bTGA NoPE)** twins
+of the {n_cells} models in ARC's [AlgZoo](https://github.com/alignment-research-center/alg-zoo),
+together with a census of small algorithmic organisms — every seed published with its raw and
+mechanistically simplified [etaoin](https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md)
+listings and its unit-level `k -> q -> ov -> mlp` circuit.
 
 AlgZoo is a set of tiny models on algorithmic tasks (`2nd_argmax`, `argmedian`, `median`,
 `longest_cycle`), trained by ARC as targets for mechanistic interpretability and estimation: ReLU
 RNNs for the first three, two-layer attention-only transformers for `longest_cycle`, over a grid of
-hidden size × sequence length. For every cell of that grid this repository holds a two-layer TGA
-model on the same task and sequence length, with the parameter count closest to ARC's model (in log
-ratio), reading out at its last token as ARC's models do, trained from {seeds} seeds. Every seed is
-here, and the cell's twin is its best seed (highest accuracy, or lowest RMSE for `median`).
-Neighbouring cells that map to the same TGA config share its runs. Training is not data-matched:
-these twins see {n_seq} sequences each ({steps:,} steps × {batch:,}), where ARC's models see 2^30.
+hidden size × sequence length. For every cell of that grid this repository holds a two-layer twin
+aligned by stream width (`d_model = h`, `mlp_dim = 2h`, `n_heads = 2` for even `h ≥ 4` and `1`
+otherwise) — using **Hybrid** (`bGDN` on layer 0 + causal NoPE `bTGA` on layer 1) for ARC's RNN
+families and **bTGA** for `longest_cycle`, reading out at its last token as ARC's models do,
+trained from {seeds} seeds. Every seed is here, and the cell's twin is its best seed (highest
+accuracy, or lowest RMSE for `median`). Training is not data-matched: these twins see {n_seq}
+sequences each ({steps:,} steps × {batch:,}), where ARC's models see 2^30.
 
-TGA puts SiLU on queries and keys, normalizes them, and gates each head's output with a sigmoid, so
-attention scores and writes sit in a privileged basis: each query-key channel adds its own term to
-the score, and each gated value channel writes on its own. The code is in
-[stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
+In **bTGA**, queries and keys pass through SiLU and RMSNorm before a per-head bilinear routing
+matrix `B_h` mixes Q into K, and a sigmoid output gate multiplies each head's value output; in
+**bGDN**, depthwise-convolved SiLU + L2-normalized Q/K feed a negative-eigenvalue Gated DeltaNet
+recurrence with `B_h` routing. Because the nonlinearities, norms, and gates act channelwise, Q
+units, K units, OV units, SwiGLU MLP units, and bGDN α/β controls sit in a privileged basis. The
+code is in [stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
 
 ![twins beside ARC's models](figures/zoo_vs_arc.png)
 
 ARC's numbers are read from the text labels of the charts in their repository (accuracy, or RMSE
-for `median`, rounded as they show it). Some small cells have no TGA twin as small as ARC's model,
-since a two-layer TGA model with attention needs about 64 parameters at least; those are marked in
-the figure and the table.
+for `median`, rounded as they show it).
 
 {glance}
 
-## Circuits
+## Simplification and circuits
 
-Each seed's circuit is found by mean ablation over its units: per-channel QK score terms, gated OV
-units and SwiGLU MLP units. Starting from the least important, units are replaced by their mean
-over inputs while the network's answers survive ({keep:.0%} agreement, or for `median`
-1 − RMSE / sd of the output). An edge from one unit to another is scored by path patching inside the
-circuit: the target's read on one side (query or key, value or gate, gate or up) sees the source's
-write replaced by its mean, and the edge's weight is how much agreement falls. Each node in
-`circuit.png` plots what the unit does by token group (rank, or for `longest_cycle` the cycle a
-node's walk reaches) and by the network's answer.
+Each seed is mechanistically simplified (`simplify.py`) into `simplified.etaoin` using deterministic
+RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, and rounding while
+preserving fidelity on calibration inputs (default ≥ {keep:.1%} agreement, mean KL ≤ 0.05 nats,
+worst-1% tail KL ≤ 0.25 nats). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
+directly on the simplified listing by path-patching residual reads, bilinear `K -> Q` (`B_h`) wires,
+and intra-head `Q / α / β -> OV` routing edges. Each node in `circuit.png` plots the unit's mean
+activation by token group and by network answer.
 
 ## Listings
 
-Every seed is also written out as `model.etaoin`, in
-[etaoin](https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md), an assembly
-language for TGA in s-expressions: one form per QK channel, OV unit and MLP unit, each of its reads
-and writes a sum of residual slots. The residual is written in a canonical frame, the rotation that
-makes every writer's write energy and every reader's read matrix as diagonal as possible at once,
-and a comment line per slot names the writers and readers that hold the most of theirs there. A
-listing is exact: assembled, it gives the seed's model back to float32 rounding.
+Every seed includes both its exact canonical-frame disassembly (`model.etaoin`, reconstructing the
+weights to float32 rounding) and its sparse simplified disassembly (`simplified.etaoin`), written in
+[etaoin](https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md) with per-slot
+writer/reader comments.
 
-## Cells
+## AlgZoo Cells
 
-| Cell | Task | ARC hidden | n | ARC params | Twin params | Twin (best seed) | Seeds | ARC | Circuit units (best seed) | Folder |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Cell | Task | Arch | d_model (= h) | n | Twin params | Twin (best seed) | Seeds | ARC | Simplified units (best seed) | Folder |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
 """
 
 
@@ -428,31 +584,65 @@ def _at_least_arc(r: dict) -> bool:
 
 
 def _glance(rows: list[dict]) -> str:
-    L = ["| Task | Cells | Twin ≥ ARC | of them param-matched (≤ 1.25×) | Median circuit (units kept of all) |",
-         "|---|---:|---:|---:|---:|"]
+    L = [
+        "| Task | Arch | Cells | Twin ≥ ARC | Median simplified units (of raw) |",
+        "|---|---|---:|---:|---:|",
+    ]
     for task in FAMILIES:
         R = [r for r in rows if r["task"] == task]
         if not R:
             continue
-        pm = [r for r in R if r["params"] <= 1.25 * r["arc_params"]]
-        kept = sorted(e["circuit_units"] / e["units"] for r in R for e in r["seeds"])
-        L.append(f"| `{task}` | {len(R)} | {sum(map(_at_least_arc, R))} | {sum(map(_at_least_arc, pm))} of {len(pm)} | "
-                 f"{kept[len(kept) // 2]:.0%} |")
-    return ("At a glance (twin ≥ ARC: the best seed matches or beats ARC's model at the precision ARC shows; "
-            "circuits over every seed):\n\n" + "\n".join(L))
+        arch = R[0].get("arch", FAMILIES[task]["arch"])
+        kept = sorted(e["circuit_units"] / max(1, e["units"]) for r in R for e in r["seeds"])
+        L.append(
+            f"| `{task}` | `{arch}` | {len(R)} | {sum(map(_at_least_arc, R))} / {len(R)} | {kept[len(kept) // 2]:.0%} |"
+        )
+    return (
+        "At a glance (twin ≥ ARC: the best seed matches or beats ARC's model at the precision ARC shows; "
+        "simplified units over every seed):\n\n" + "\n".join(L)
+    )
+
+
+def _census_section(out: str | Path) -> str:
+    idx_path = Path(out) / "census" / "index.json"
+    if not idx_path.exists():
+        return ""
+    groups = json.loads(idx_path.read_text())
+    if not groups:
+        return ""
+    n_seeds = sum(len(g.get("seeds", [])) for g in groups)
+    lines = [
+        "\n## Algorithmic Census\n",
+        f"Under `census/`, {len(groups)} groups ({n_seeds} trained seeds across small `s` (`d=8`) and "
+        "large `l` (`d=32`) widths, 3 seeds each) cover the algorithmic primitives targeted by `shrdlu` "
+        "(selection, aggregation, comparison, pointer chasing, state tracking, stacks, and associative recall). "
+        "Each seed folder has the same layout (`model.safetensors`, `config.json`, `model.etaoin`, "
+        "`simplified.etaoin`, `circuit.json`, `circuit.png`).\n",
+        "| Slug | Arch | Width | Params | Best seed | Units (raw → simplified) | Folder |",
+        "|---|---|---|---:|---:|---:|---|",
+    ]
+    for g in groups:
+        val = f"{g['metric_value']:.4f}" if g["metric"] == "rmse" else f"{100 * g['metric_value']:.1f}%"
+        lines.append(
+            f"| `{g['slug']}` | `{g['arch']}` | `{g['width']}` | {g['params']:,} | "
+            f"{val} (seed {g['best_seed']}) | {g['raw_units']} → {g['simplified_units']} | "
+            f"[{g['path']}]({g['path']}) |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 CARD_TAIL = """
 ## Files
 
-Each cell folder `<task>/h<hidden>_n<n>/` holds `cell.json` (ARC's numbers, the model config,
-every seed's score and circuit size, and the best seed) and one folder per seed, `seed<k>/`, with:
+Each AlgZoo cell folder `<task>/h<hidden>_n<n>/` holds `cell.json` (ARC's numbers, the model config,
+every seed's score and simplified unit count, and the best seed) and one folder per seed, `seed<k>/`,
+with (and identically under `census/<slug>/<width>/seed<k>/`):
 
-- `model.safetensors`, `config.json`: weights, model config, training seed and score.
-- `circuit.json`, `circuit.png`: the seed's unit circuit, with each unit's profile by token group
-  and by answer. `circuit.json` also records how sharply the readout points at the answer, and how
-  many answers change when a token may not attend to itself in layer 0.
-- `model.etaoin`: the seed's etaoin listing, in the canonical frame with each slot commented.
+- `model.safetensors`, `config.json`: weights, model config, training seed, and score.
+- `model.etaoin`: exact canonical-frame etaoin listing with per-slot writer/reader comments.
+- `simplified.etaoin`: sparse, mechanistically simplified etaoin listing.
+- `circuit.json`, `circuit.png`: the simplified listing's unit circuit (`k -> q -> ov -> mlp`),
+  per-stage simplification report, unit activation profiles, and readout diagnostics.
 
 ## Use
 
@@ -470,14 +660,14 @@ model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10", seed=2)  # any other
 
 from tga_algzoo.asm import assemble, parse
 
-text = open(f"{path}/2nd_argmax/h16_n10/seed2/model.etaoin").read()
-model = assemble(parse(text), "2nd_argmax")                    # the same seed, from its listing
+text = open(f"{path}/2nd_argmax/h16_n10/seed2/simplified.etaoin").read()
+model = assemble(parse(text), "2nd_argmax")                    # simplified circuit, runnable in PyTorch
 ```
 
 ## Credits
 
-Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, circuit tracer, etaoin and
-cards by a9lim and treetowntree (Standard Logits).
+Tasks, reference models and the grid are ARC's AlgZoo (MIT-0). Twins, census, simplifier, circuit
+tracer, etaoin and cards by a9lim and treetowntree (Standard Logits).
 """
 
 
@@ -490,20 +680,35 @@ def card(rows: list[dict], out: str | Path) -> str:
     order = {t: i for i, t in enumerate(FAMILIES)}
     lines = []
     for r in sorted(rows, key=lambda r: (order[r["task"]], r["arc_hidden_size"], r["seq_len"])):
-        over = " ▲" if r["params"] > 1.25 * r["arc_params"] else ""
+        arch = r.get("arch", FAMILIES[r["task"]]["arch"])
         vals = [e["metric_value"] for e in r["seeds"]]
         spread = f"{m(r, min(vals))}–{m(r, max(vals))}" if len(vals) > 1 else "–"
-        lines.append(f"| `{r['cell']}` | {r['task']} | {r['arc_hidden_size']} | {r['seq_len']} | {r['arc_params']:,} | "
-                     f"{r['params']:,}{over} | {m(r, r['metric_value'])} (seed {r['best_seed']}) | {spread} | {m(r, r['arc_metric'])} | "
-                     f"{r['circuit_units']} of {r['units']} | [{r['path']}]({r['path']}) |")
+        lines.append(
+            f"| `{r['cell']}` | {r['task']} | `{arch}` | {r['arc_hidden_size']} | {r['seq_len']} | "
+            f"{r['params']:,} | {m(r, r['metric_value'])} (seed {r['best_seed']}) | {spread} | "
+            f"{m(r, r['arc_metric'])} | {r['circuit_units']} of {r['units']} | [{r['path']}]({r['path']}) |"
+        )
     import inspect
 
     from .unit_graph import circuit_report
 
     keep = inspect.signature(circuit_report).parameters["keep"].default
-    text = CARD_HEAD.format(glance=_glance(rows), n_cells=len(rows), seeds=SEEDS, n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
-                            steps=ZOO_TRAIN["steps"], batch=ZOO_TRAIN["batch_size"], keep=keep)
-    text += "\n".join(lines) + ("\n\nSeeds: the range of the metric over the cell's seeds. "
-                                "▲ twin has more than 1.25× ARC's parameters.\n") + CARD_TAIL
+    text = CARD_HEAD.format(
+        glance=_glance(rows),
+        n_cells=len(rows),
+        seeds=SEEDS,
+        n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
+        steps=ZOO_TRAIN["steps"],
+        batch=ZOO_TRAIN["batch_size"],
+        keep=keep,
+    )
+    text += "\n".join(lines) + "\n\nSeeds: the range of the metric over the cell's seeds.\n"
+    text += _census_section(out) + CARD_TAIL
     Path(out, "README.md").write_text(text)
     return text
+
+
+def refresh_card(out: str | Path = "export/tga-algzoo") -> str:
+    """Regenerate `<out>/README.md` from `<out>/index.json` (and `<out>/census/index.json` if present)."""
+    rows = json.loads(Path(out, "index.json").read_text())
+    return card(rows, out)

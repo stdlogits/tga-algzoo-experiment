@@ -7,7 +7,6 @@ trained at two widths (`s`: d 8, `l`: d 32, both with 2 heads) from 3 seeds.
 
 from __future__ import annotations
 
-import multiprocessing as mp
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +14,7 @@ import torch
 
 from .batched import train_batched
 from .models import ModelConfig
+from .runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
 from .train import TrainConfig, train
 
 WIDTHS = {"s": {"d_model": 8, "n_heads": 2, "mlp_dim": 16}, "l": {"d_model": 32, "n_heads": 2, "mlp_dim": 64}}
@@ -122,18 +122,12 @@ def find_entry(run: str) -> Entry:
 
 
 # ------------------------------------------------------------------------------------- training
-_DEVICE = "cpu"
 
 
-def _init_worker(devices, threads: int) -> None:
-    global _DEVICE
-    _DEVICE = devices.get()
-    torch.set_num_threads(threads)
-
-
-def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str]) -> str:
+def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str:
     """Train all missing seeds for one (entry, width) (batched on MPS/CUDA, sequential on CPU)."""
-    entry_name, width, seeds, runs_dir, compile_flag, compile_mode = job
+    entry_name, width, seeds, runs_dir, compile_flag, compile_mode, amp_dtype = job
+    dev = worker_device("cpu")
     e = find_entry(f"{entry_name}_{width}_s0")
     missing: list[tuple[int, Path]] = []
     for s in seeds:
@@ -144,11 +138,12 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str]) -> str:
         return f"{entry_name}_{width} (all {len(seeds)} exist)"
     base_kwargs = {
         **TRAIN,
-        "device": _DEVICE,
+        "device": dev,
         "compile": compile_flag,
         "compile_mode": compile_mode,
+        "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and _DEVICE in ("mps", "cuda"):
+    if len(missing) > 1 and dev in ("mps", "cuda"):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
@@ -156,7 +151,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str]) -> str:
         ms = [o["eval_metrics"] for o in outs]
         key = "accuracy" if "accuracy" in ms[0] else "rmse"
         vals = "/".join(f"{m[key]:.3f}" for m in ms)
-        return f"{entry_name}_{width} x{len(m_seeds)} [{_DEVICE}, batched] {key} {vals}"
+        return f"{entry_name}_{width} x{len(m_seeds)} [{dev}, batched] {key} {vals}"
     outs = []
     for s, rd in missing:
         tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
@@ -164,7 +159,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str]) -> str:
     ms = [o["eval_metrics"] for o in outs]
     key = "accuracy" if "accuracy" in ms[0] else "rmse"
     vals = "/".join(f"{m[key]:.3f}" for m in ms)
-    return f"{entry_name}_{width} x{len(missing)} [{_DEVICE}] {key} {vals}"
+    return f"{entry_name}_{width} x{len(missing)} [{dev}] {key} {vals}"
 
 
 def train_batches(
@@ -177,27 +172,30 @@ def train_batches(
     runs_dir: str = "runs",
     compile: bool = False,
     compile_mode: str = "default",
+    amp_dtype: str = "none",
 ) -> None:
     """Train every run of the given batches (grouped by entry+width so GPU workers batch all seeds)."""
     seed_tuple = tuple(range(SEEDS))
-    jobs = [(e.name, w, seed_tuple, runs_dir, compile, compile_mode) for e in entries(batches) for w in WIDTHS]
+    jobs = [
+        (e.name, w, seed_tuple, runs_dir, compile, compile_mode, amp_dtype)
+        for e in entries(batches)
+        for w in WIDTHS
+    ]
     jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
-    n_workers = cuda + mps + cpu
-    ctx = mp.get_context("spawn")
-    with ctx.Manager() as mgr:
-        devices = mgr.Queue()
-        for d in ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu:
-            devices.put(d)
-        with ctx.Pool(n_workers, initializer=_init_worker, initargs=(devices, threads)) as pool:
-            for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
-                print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    devices = ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu
+    run_device_pool(
+        train_one,
+        jobs,
+        devices=devices,
+        threads=threads,
+        on_result=lambda i, n, r: print(f"[{i}/{n}] {r}", flush=True),
+    )
 
 
 # ------------------------------------------------------------------------------------- export
-ETAOIN_DOC = "https://github.com/stdlogits/tga-algzoo-experiment/blob/main/docs/etaoin.md"
 
 
-def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
+def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     """Export one census seed straight into `<out>/<slug>/<width>/seed<k>/` (resumable)."""
     import json
     import numpy as np
@@ -207,8 +205,10 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
     from .models import count_parameters
     from .train import load_checkpoint
 
-    entry_name, width, seed, runs_dir, out_dir, threads = job
+    entry_name, width, seed, runs_dir, out_dir, threads, eval_dtype_str = job
     torch.set_num_threads(threads)
+    dev = worker_device("cpu")
+    eval_dt = parse_eval_dtype(eval_dtype_str)
     e = find_entry(f"{entry_name}_{width}_s0")
     slug = entry_name.removeprefix("census_")
     run = e.run(width, seed)
@@ -257,15 +257,17 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
 
     raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
     x_cal = frame.inputs(cfg, 2048)
-    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"))
-    g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst)
+    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
+    g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
     g["run"] = run
 
     (sd / "model.etaoin").write_text(
-        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n" + frame.disassembly(model, dtype=torch.float32)
+        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n"
+        + frame.disassembly(model, dtype=eval_dt or torch.float32, device=dev)
     )
     (sd / "simplified.etaoin").write_text(
-        f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n" + simp.text(x_cal)
+        f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n"
+        + simp.text(x_cal, dtype=eval_dt or torch.float32, device=dev)
     )
     (sd / "circuit.json").write_text(json.dumps(g) + "\n")
     figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{slug} ({width}), seed {seed}", g))
@@ -313,7 +315,10 @@ def export(
     out: str = "export/tga-algzoo/census",
     runs_dir: str = "runs",
     workers: int = 5,
+    cuda: int = 0,
+    mps: int = 0,
     threads: int = 1,
+    dtype: str = "fp32",
 ) -> list[dict]:
     """Export all trained census models (weights, raw & simplified etaoin, simplify report,
     circuit JSON & PNG) directly into the HF upload folder `out` in parallel."""
@@ -321,7 +326,7 @@ def export(
 
     es = entries(batches)
     jobs = [
-        (e.name, w, s, runs_dir, out, threads)
+        (e.name, w, s, runs_dir, out, threads, dtype)
         for e in es
         for w in WIDTHS
         for s in range(SEEDS)
@@ -330,13 +335,19 @@ def export(
     # Run heaviest (d=32, L=3) first so parallel workers balance cleanly.
     jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
 
-    seed_rows: list[dict] = []
-    ctx = mp.get_context("spawn")
-    with ctx.Pool(workers) as pool:
-        for i, row in enumerate(pool.imap_unordered(_export_seed_one, jobs), 1):
-            seed_rows.append(row)
-            tag = "cached" if row["cached"] else f"{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}"
-            print(f"[{i}/{len(jobs)}] {row['slug']}/{row['width']}/seed{row['seed']} ({tag})", flush=True)
+    devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
+    seed_rows = run_device_pool(
+        _export_seed_one,
+        jobs,
+        devices=devices,
+        workers=workers,
+        threads=threads,
+        on_result=lambda i, n, row: print(
+            f"[{i}/{n}] {row['slug']}/{row['width']}/seed{row['seed']} "
+            f"({'cached' if row['cached'] else f'{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}'})",
+            flush=True,
+        ),
+    )
 
     by_group: dict[tuple[str, str], list[dict]] = {}
     for r in seed_rows:
@@ -388,4 +399,9 @@ def export(
 
     Path(out).mkdir(parents=True, exist_ok=True)
     (Path(out) / "index.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
+    parent_index = Path(out).parent / "index.json"
+    if parent_index.exists():
+        from .zoo import refresh_card
+
+        refresh_card(Path(out).parent)
     return summary_rows

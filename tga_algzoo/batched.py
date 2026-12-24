@@ -18,29 +18,21 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .models import (
-    GDN_WY_CHUNK_SIZE,
-    ModelConfig,
-    _gdn_tril_mask,
-    _l2norm,
-    build_model,
-    count_parameters,
-    fla_gdn_recurrence,
-    should_use_fla_gdn,
-)
+from .gdn_ops import gdn_recurrence, l2norm as _l2norm
+from .models import ModelConfig, build_model, count_parameters
 from .optim import (
-    CONTROL_LR_SCALE,
     DEFAULT_LR,
-    FREE_CONTROL_GROUP,
-    NORMUONH_LR_RATIO,
-    OPTIMIZER_GROUPS,
-    NAdam,
-    NorMuonH,
     WSDSchedule,
     apply_schedule,
-    is_hyperball_group,
-    matrix_rate_name,
-    nadam_rate_name,
+    build_optimizers_from_named,
+)
+from .runtime import (
+    autocast_ctx,
+    configure_cuda_backend,
+    parse_amp_dtype,
+    resolve_device,
+    save_state_dict_checkpoint,
+    to_device_async,
 )
 from .tasks import (
     can_enumerate_discrete,
@@ -50,7 +42,7 @@ from .tasks import (
     seed_step_generator,
     step_generator,
 )
-from .train import TrainConfig, resolve_device
+from .train import TrainConfig
 
 
 def _blinear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -170,9 +162,11 @@ class _BatchedBTGAAttention(nn.Module):
             ) * self.q_norm.float().view(S, 1, 1, H, D_h)
             k = F.rms_norm(F.silu(k_pre.float()).view(S, B, T, H_kv, D_h), (D_h,), None, self.eps)
 
-        q_h = torch.matmul(q.transpose(2, 3), b_mat.unsqueeze(1)).reshape(S * B, H, T, D_h)
-        k_h = k.transpose(2, 3).reshape(S * B, H_kv, T, D_h)
-        v_h = v.view(S, B, T, H_kv, D_h).transpose(2, 3).reshape(S * B, H_kv, T, D_h).float()
+        q_h = torch.matmul(q.to(x.dtype).transpose(2, 3), b_mat.to(x.dtype).unsqueeze(1)).reshape(
+            S * B, H, T, D_h
+        )
+        k_h = k.to(x.dtype).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
+        v_h = v.view(S, B, T, H_kv, D_h).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
         attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
         attn_out = (
             F.scaled_dot_product_attention(
@@ -259,109 +253,6 @@ class _BatchedGatedDeltaNet(nn.Module):
             out = out + xp[:, :, K - 1 - lag : T + K - 1 - lag] * wf[K - 1 - lag]
         return out
 
-    def _recurrence_cpu(
-        self,
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        v_h: torch.Tensor,
-        alpha_h: torch.Tensor,
-        beta_h: torch.Tensor,
-        *,
-        last_only: bool = False,
-    ) -> torch.Tensor:
-        SB, H, T, D_h = k_h.shape
-        SBH = SB * H
-        ks = k_h.reshape(SBH, T, D_h).unbind(1)
-        bks = (beta_h.unsqueeze(-1) * k_h).reshape(SBH, T, D_h).unbind(1)
-        vs = v_h.reshape(SBH, T, D_h).unbind(1)
-        alphas = alpha_h.reshape(SBH, T, 1, 1).unbind(1)
-
-        state = k_h.new_zeros(SBH, D_h, D_h)
-        if last_only:
-            for t in range(T):
-                state = state * alphas[t]
-                res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
-                state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            q_last = q_h[:, :, -1:].reshape(SBH, 1, D_h)
-            return torch.bmm(q_last, state).view(SB, H, 1, D_h).transpose(1, 2)
-
-        qs = q_h.reshape(SBH, T, D_h).unbind(1)
-        outputs = []
-        for t in range(T):
-            state = state * alphas[t]
-            res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
-            state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
-        return torch.stack(outputs, dim=1).view(SB, H, T, D_h).transpose(1, 2)
-
-    def _recurrence_wy(
-        self,
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        v_h: torch.Tensor,
-        g_h: torch.Tensor,
-        b_h: torch.Tensor,
-        *,
-        last_only: bool = False,
-    ) -> torch.Tensor:
-        _SB, _H, T, _D_h = k_h.shape
-        state: torch.Tensor | None = None
-        chunks_out: list[torch.Tensor] = []
-        for start in range(0, T, GDN_WY_CHUNK_SIZE):
-            end = min(start + GDN_WY_CHUNK_SIZE, T)
-            C = end - start
-            is_last_chunk = end == T
-            tril_f = _gdn_tril_mask(C, k_h.device)
-
-            kc = k_h[:, :, start:end]
-            vc = v_h[:, :, start:end]
-            gc = g_h[:, :, start:end]
-            bc = b_h[:, :, start:end]
-
-            G = gc.cumsum(dim=-1)
-            diff = G.unsqueeze(-1) - G.unsqueeze(-2)
-            decay_causal = (diff * tril_f).exp() * tril_f
-
-            kk = torch.matmul(kc, kc.transpose(-2, -1))
-            M = (bc.unsqueeze(-1) * decay_causal) * kk
-            if state is None:
-                rhs = bc.unsqueeze(-1) * vc
-            else:
-                e_c = G.exp().unsqueeze(-1)
-                rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_c * kc, state))
-
-            U = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
-
-            if not last_only or is_last_chunk:
-                if last_only:
-                    qc_last = q_h[:, :, -1:]
-                    a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
-                    oc = torch.matmul(a_last, U)
-                    if state is not None:
-                        e_last = G[:, :, -1:].exp().unsqueeze(-1)
-                        oc = oc + torch.matmul(e_last * qc_last, state)
-                    chunks_out.append(oc)
-                else:
-                    qc = q_h[:, :, start:end]
-                    A = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
-                    oc = torch.matmul(A, U)
-                    if state is not None:
-                        e_c = G.exp().unsqueeze(-1)
-                        oc = oc + torch.matmul(e_c * qc, state)
-                    chunks_out.append(oc)
-
-            if not is_last_chunk:
-                g_end = G[:, :, -1:]
-                decay_end = (g_end - G).exp().unsqueeze(-1)
-                state_write = torch.matmul(kc.transpose(-2, -1), decay_end * U)
-                if state is None:
-                    state = state_write
-                else:
-                    state = g_end.exp().unsqueeze(-1) * state + state_write
-
-        out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
-        return out_h.transpose(1, 2)
-
     def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
         S, B, T, _ = x.shape
         H, D_h = self.n_heads, self.head_dim
@@ -390,51 +281,44 @@ class _BatchedGatedDeltaNet(nn.Module):
         qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H, D_h), self.eps)
         q_f_unit, k_f = qk_norm.split((H, H), dim=3)
 
-        b_mat = torch.stack(tuple(self.qk_bilinear), dim=1).float()  # [S, H, D_h, D_h]
+        rec_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
+        b_mat = torch.stack(tuple(self.qk_bilinear), dim=1).to(rec_dtype)
         decay = -self.A_log.float().exp().view(S, 1, 1, H) * F.softplus(
             raw_decay.float() + self.dt_bias.float().view(S, 1, 1, H)
         )
         beta = 2.0 * torch.sigmoid(b_logits.float())
 
-        if should_use_fla_gdn(x.device, T, D_h) and not last_only:
-            q_routed = torch.matmul(q_f_unit.transpose(2, 3), b_mat.unsqueeze(1)).transpose(2, 3)
-            out_sb, _ = fla_gdn_recurrence(
-                q=q_routed.reshape(S * B, T, H, D_h),
-                k=k_f.reshape(S * B, T, H, D_h),
-                v=v_act.reshape(S * B, T, H, D_h),
-                b_logits=b_logits.reshape(S * B, T, H),
-                decay=decay.reshape(S * B, T, H),
-                scale=D_h**-0.5,
-                need_state=False,
-            )
-            output = out_sb.view(S, B, T, H, D_h)
+        k_h = k_f.to(rec_dtype).transpose(2, 3).reshape(S * B, H, T, D_h)
+        v_h = v_act.to(rec_dtype).reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
+        decay_h = decay.transpose(2, 3).reshape(S * B, H, T)
+        beta_h = beta.transpose(2, 3).reshape(S * B, H, T)
+        if last_only:
+            q_h = torch.matmul(
+                q_f_unit[:, :, -1:].to(rec_dtype).transpose(2, 3),
+                (b_mat * (D_h**-0.5)).unsqueeze(1),
+            ).reshape(S * B, H, 1, D_h)
         else:
-            k_h = k_f.transpose(2, 3).reshape(S * B, H, T, D_h)
-            v_h = v_act.reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
-            decay_h = decay.transpose(2, 3).reshape(S * B, H, T)
-            beta_h = beta.transpose(2, 3).reshape(S * B, H, T)
-            if last_only:
-                q_h = torch.matmul(
-                    q_f_unit[:, :, -1:].transpose(2, 3), (b_mat * (D_h**-0.5)).unsqueeze(1)
-                ).reshape(S * B, H, 1, D_h)
-            else:
-                q_h = torch.matmul(
-                    q_f_unit.transpose(2, 3), (b_mat * (D_h**-0.5)).unsqueeze(1)
-                ).reshape(S * B, H, T, D_h)
+            q_h = torch.matmul(
+                q_f_unit.to(rec_dtype).transpose(2, 3),
+                (b_mat * (D_h**-0.5)).unsqueeze(1),
+            ).reshape(S * B, H, T, D_h)
 
-            if x.device.type in ("mps", "cuda") or D_h > 8:
-                out_sb = self._recurrence_wy(q_h, k_h, v_h, decay_h, beta_h, last_only=last_only)
-            else:
-                out_sb = self._recurrence_cpu(
-                    q_h, k_h, v_h, decay_h.exp(), beta_h, last_only=last_only
-                )
-            out_t = 1 if last_only else T
-            output = out_sb.view(S, B, out_t, H, D_h)
-
+        out_sb, _ = gdn_recurrence(
+            q_h,
+            k_h,
+            v_h,
+            None,
+            beta_h,
+            decay_h=decay_h,
+            b_logits=b_logits.reshape(S * B, T, H),
+            last_only=last_only,
+        )
         out_t = 1 if last_only else T
+        output = out_sb.view(S, B, out_t, H, D_h)
+
         gate_logits = gate_logits.view(S, B, out_t, H, D_h)
         normalized = (
-            F.rms_norm(output, (D_h,), None, self.eps) * self.output_norm.float().view(S, 1, 1, 1, D_h)
+            F.rms_norm(output.float(), (D_h,), None, self.eps) * self.output_norm.float().view(S, 1, 1, 1, D_h)
         ).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
         ov_units = (normalized * attn_gate).reshape(S, B, out_t, self.d_model)
@@ -604,43 +488,17 @@ def build_batched_optimizers(
     lr: float = DEFAULT_LR,
     compile: bool = False,
     compile_mode: str = "default",
+    bf16_ns: bool = False,
 ) -> list[torch.optim.Optimizer]:
     """Partition BatchedModel's stacked parameters identically to single-seed build_optimizers."""
-    groups: dict[str, list[nn.Parameter]] = {
-        name: [] for names in OPTIMIZER_GROUPS for name in names
-    }
-    for orig_name, param in model.canonical_parameters():
-        if not param.requires_grad:
-            continue
-        # Evaluate matrix_rate_name on a single seed's slice so ndim matches the unbatched param.
-        rate_name = matrix_rate_name(orig_name, param[0]) or nadam_rate_name(orig_name)
-        groups[rate_name].append(param)
-
-    budget = lr * NORMUONH_LR_RATIO
-    rates = {
-        "normuonh": budget,
-        FREE_CONTROL_GROUP: budget * CONTROL_LR_SCALE,
-        "nadam": lr,
-        "nadam_gain": budget,
-    }
-
-    def make_group(name: str, **extra) -> dict:
-        return {
-            "params": groups[name],
-            "lr": rates[name],
-            "rate_name": name,
-            "stable_lr": rates[name],
-            **extra,
-        }
-
-    normuonh = NorMuonH(
-        [make_group(name, hyperball=is_hyperball_group(name)) for name in OPTIMIZER_GROUPS[0]],
-        lr=budget,
+    return build_optimizers_from_named(
+        model.canonical_parameters(),
+        lr=lr,
         compile=compile,
         compile_mode=compile_mode,
+        bf16_ns=bf16_ns,
+        batched_dim=True,
     )
-    nadam = NAdam([make_group(name) for name in OPTIMIZER_GROUPS[1]], lr=lr)
-    return [normuonh, nadam]
 
 
 def _batched_loss(
@@ -761,31 +619,6 @@ def evaluate_batched(
     ]
 
 
-def _save_state_dict_checkpoint(
-    path: Path,
-    state_dict: dict[str, torch.Tensor],
-    model_cfg: ModelConfig,
-    train_cfg: TrainConfig,
-    *,
-    n_params: int,
-    step: int,
-    eval_metrics: dict,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "format_version": 1,
-        "step": step,
-        "n_params": n_params,
-        "model_config": model_cfg.to_dict(),
-        "train_config": train_cfg.to_dict(),
-        "eval_metrics": eval_metrics,
-        "state_dict": state_dict,
-    }
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    tmp.replace(path)
-
-
 def train_batched(
     model_cfg: ModelConfig,
     seeds: list[int],
@@ -798,6 +631,9 @@ def train_batched(
     """Train S seeds of the same ``ModelConfig`` together, writing standard per-seed checkpoints."""
     assert len(seeds) == len(run_dirs) and len(seeds) >= 1
     dev = resolve_device(base_train_cfg.device)
+    if dev.type == "cuda":
+        configure_cuda_backend(dev)
+    amp_dt = parse_amp_dtype(base_train_cfg.amp_dtype)
     S = len(seeds)
 
     single_models = [build_model(model_cfg, seed=s) for s in seeds]
@@ -822,7 +658,11 @@ def train_batched(
     use_compile = bool(base_train_cfg.compile) and dev.type in ("cuda", "cpu")
     use_cudagraph = use_compile and dev.type == "cuda" and compile_mode == "reduce-overhead"
     optimizers = build_batched_optimizers(
-        raw_model, lr=base_train_cfg.lr, compile=use_compile, compile_mode=compile_mode
+        raw_model,
+        lr=base_train_cfg.lr,
+        compile=use_compile,
+        compile_mode=compile_mode,
+        bf16_ns=(dev.type == "cuda" and amp_dt == torch.bfloat16),
     )
     model: nn.Module = (
         torch.compile(raw_model, mode=compile_mode) if use_compile else raw_model
@@ -875,14 +715,7 @@ def train_batched(
             ys.append(yb)
         x_cat = torch.stack(xs, dim=0)
         y_cat = torch.stack(ys, dim=0)
-        if dev.type == "cpu":
-            return x_cat, y_cat
-        if dev.type == "cuda":
-            return (
-                x_cat.pin_memory().to(dev, non_blocking=True),
-                y_cat.pin_memory().to(dev, non_blocking=True),
-            )
-        return x_cat.to(dev), y_cat.to(dev)
+        return to_device_async(x_cat, dev), to_device_async(y_cat, dev)
 
     raw_model.train()
     rates: dict[str, float] = {}
@@ -908,14 +741,16 @@ def train_batched(
             if use_cudagraph:
                 torch.compiler.cudagraph_mark_step_begin()
 
-            out = model(x)
+            with autocast_ctx(dev, amp_dt):
+                out = model(x)
+            out_f = out.float() if out.dtype != torch.float32 else out
             is_eval = (
                 step == 1
                 or step == base_train_cfg.steps
                 or (base_train_cfg.eval_every > 0 and step % base_train_cfg.eval_every == 0)
             )
             loss_sum, losses_s, metrics_s = _batched_loss(
-                out, targets, model_cfg.task_type, per_seed=is_eval
+                out_f, targets, model_cfg.task_type, per_seed=is_eval
             )
 
             for p in trainable_params:
@@ -981,7 +816,7 @@ def train_batched(
                 raw_model.train()
                 sds = raw_model.export_state_dicts()
                 for idx in range(S):
-                    _save_state_dict_checkpoint(
+                    save_state_dict_checkpoint(
                         run_paths[idx] / f"checkpoint_step{step}.pt",
                         sds[idx],
                         model_cfg,
@@ -998,7 +833,7 @@ def train_batched(
     results: list[dict] = []
     for idx in range(S):
         ckpt_path = run_paths[idx] / "checkpoint.pt"
-        _save_state_dict_checkpoint(
+        save_state_dict_checkpoint(
             ckpt_path,
             final_sds[idx],
             model_cfg,

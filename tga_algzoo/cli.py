@@ -11,6 +11,7 @@ import numpy as np
 from .inspect import format_report, inspect_model
 from .models import ModelConfig
 from .optim import DEFAULT_LR
+from .runtime import parse_eval_dtype
 from .tasks import TASK_REGISTRY
 from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
 
@@ -69,6 +70,13 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["default", "reduce-overhead"],
         help="torch.compile mode (reduce-overhead enables CUDA Graphs on CUDA).",
     )
+    p_train.add_argument(
+        "--amp-dtype",
+        type=str,
+        default="none",
+        choices=["none", "bf16"],
+        help="Mixed-precision autocast dtype on CUDA (bf16 enables Hopper Tensor Core BF16 + Flash SDPA).",
+    )
     p_train.add_argument("--run", required=True, help="Run directory name under runs/ (or path).")
 
     p_eval = sub.add_parser("eval", help="Evaluate a checkpoint (and optional weight noise).")
@@ -107,24 +115,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--seeds", type=int, default=5)
     p_zoo.add_argument("--workers", type=int, default=8)
     p_zoo.add_argument("--mps", type=int, default=0, help="Additional MPS workers alongside --workers CPU workers.")
+    p_zoo.add_argument("--cuda", type=int, default=0, help="Additional CUDA workers alongside --workers CPU workers.")
     p_zoo.add_argument("--threads", type=int, default=2, help="Torch threads per worker.")
     p_zoo.add_argument("--device", type=str, default="cpu")
     p_zoo.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
     p_zoo.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
+    p_zoo.add_argument("--amp-dtype", type=str, default="none", choices=["none", "bf16"])
+    p_zoo.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"],
+                       help="Evaluation dtype for `zoo circuits`.")
+    p_zoo.add_argument("--export-dir", type=str, default="export/tga-algzoo",
+                       help="Output directory for `zoo export`.")
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
     p_cen = sub.add_parser("census", help="Train or export the census: small models on tasks chosen to cover what shrdlu can say.")
     p_cen.add_argument("action", choices=["train", "export"])
     p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
-    p_cen.add_argument("--mps", type=int, default=3, help="MPS training workers (each batches all seeds).")
+    p_cen.add_argument("--mps", type=int, default=None, help="MPS workers (train default 3; export default 0).")
     p_cen.add_argument("--cpu", type=int, default=8, help="CPU training workers.")
-    p_cen.add_argument("--cuda", type=int, default=0, help="CUDA training workers (each batches all seeds).")
+    p_cen.add_argument("--cuda", type=int, default=0, help="CUDA workers (train batches seeds; export runs simplify/graph on CUDA).")
     p_cen.add_argument("--workers", type=int, default=5, help="Parallel CPU workers for `census export`.")
     p_cen.add_argument("--threads", type=int, default=1, help="Torch threads per worker for `census export`.")
     p_cen.add_argument("--out", type=str, default="export/tga-algzoo/census", help="Output folder for `census export`.")
     p_cen.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
     p_cen.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
+    p_cen.add_argument("--amp-dtype", type=str, default="none", choices=["none", "bf16"])
+    p_cen.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"],
+                       help="Evaluation dtype for `census export`.")
     p_cen.add_argument("--runs-dir", type=str, default="runs")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (K, Q, OV, MLP, and bGDN α/β units and causal edges) and draw it.")
@@ -137,12 +154,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
     p_circ.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
+    p_circ.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
 
     p_dis = sub.add_parser("disasm", help="Disassemble a bTGA/Hybrid/bGDN checkpoint into an etaoin listing in the canonical "
                                           "frame, each slot commented with its writers and readers (docs/etaoin.md).")
     p_dis.add_argument("checkpoint", type=str)
     p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the frame and slot comments run on.")
     p_dis.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda).")
+    p_dis.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
     p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a bTGA/Hybrid/bGDN checkpoint.")
@@ -160,6 +179,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_simp.add_argument("--max-tail-kl", type=float, default=0.25, help="Maximum worst-1%% mean KL (CVaR_99) in nats (<= 0 disables).")
     p_simp.add_argument("--sigfigs", type=int, default=2, help="Decimal significant figures (0 disables rounding).")
     p_simp.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
+    p_simp.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
     p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
     p_simp.add_argument("--json", type=str, default=None, help="Optional JSON path for the per-stage simplification report.")
 
@@ -198,6 +218,7 @@ def main(argv: list[str] | None = None) -> None:
             device=args.device,
             compile=args.compile,
             compile_mode=args.compile_mode,
+            amp_dtype=args.amp_dtype,
         )
         run_dir = Path(args.run) if "/" in args.run else Path("runs") / args.run
         train(model_cfg, train_cfg, run_dir)
@@ -274,7 +295,14 @@ def main(argv: list[str] | None = None) -> None:
             lst = parse(Path(args.checkpoint).read_text())
             cfg, title = config(lst, args.task), Path(args.checkpoint).stem
         title = args.title or title
-        g = circuit_report(lst, cfg, n_samples=args.n_samples, keep=args.keep, device=args.device)
+        g = circuit_report(
+            lst,
+            cfg,
+            n_samples=args.n_samples,
+            keep=args.keep,
+            device=args.device,
+            dtype=parse_eval_dtype(args.dtype),
+        )
         draw_circuit(g, Path(args.out), circuit_title(title, g), min_edge=args.min_edge)
         if args.json:
             Path(args.json).write_text(json.dumps(g, indent=2) + "\n")
@@ -285,7 +313,7 @@ def main(argv: list[str] | None = None) -> None:
         from .frame import disassembly
 
         model, _, _ = load_checkpoint(args.checkpoint, device="cpu")
-        text = disassembly(model, n_samples=args.n_samples, device=args.device)
+        text = disassembly(model, n_samples=args.n_samples, device=args.device, dtype=parse_eval_dtype(args.dtype))
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(text)
@@ -324,9 +352,18 @@ def main(argv: list[str] | None = None) -> None:
         keep = None if args.keep <= 0 else args.keep
         max_kl = None if args.max_kl <= 0 else args.max_kl
         max_tail_kl = None if args.max_tail_kl <= 0 else args.max_tail_kl
-        res = simplify(lst, x, keep=keep, max_kl=max_kl, max_tail_kl=max_tail_kl,
-                       scalar=(cfg.task_type == "scalar"), sigfigs=sf, device=args.device)
-        text = res.text(x)
+        res = simplify(
+            lst,
+            x,
+            keep=keep,
+            max_kl=max_kl,
+            max_tail_kl=max_tail_kl,
+            scalar=(cfg.task_type == "scalar"),
+            sigfigs=sf,
+            device=args.device,
+            dtype=parse_eval_dtype(args.dtype),
+        )
+        text = res.text(x, dtype=parse_eval_dtype(args.dtype) or None, device=args.device)
         if args.json:
             Path(args.json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.json).write_text(json.dumps(res.report, indent=2) + "\n")
@@ -352,18 +389,22 @@ def main(argv: list[str] | None = None) -> None:
                 out=args.out,
                 runs_dir=args.runs_dir,
                 workers=args.workers,
+                cuda=args.cuda,
+                mps=0 if args.mps is None else args.mps,
                 threads=args.threads,
+                dtype=args.dtype,
             )
             print(f"exported {len(rows)} census groups to {args.out}")
             return
         census.train_batches(
             args.batches,
-            mps=args.mps,
+            mps=3 if args.mps is None else args.mps,
             cpu=args.cpu,
             cuda=args.cuda,
             runs_dir=args.runs_dir,
             compile=args.compile,
             compile_mode=args.compile_mode,
+            amp_dtype=args.amp_dtype,
         )
         return
 
@@ -380,19 +421,37 @@ def main(argv: list[str] | None = None) -> None:
                 workers=args.workers,
                 threads=args.threads,
                 mps=args.mps,
+                cuda=args.cuda,
                 runs_dir=args.runs_dir,
                 device=args.device,
                 compile=args.compile,
                 compile_mode=args.compile_mode,
+                amp_dtype=args.amp_dtype,
             )
             return
         if args.action == "export":
-            rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
-            print(f"exported {len(rows)} cells to export/tga-algzoo")
+            rows = zoo.export(
+                args.out or "data/summary/zoo_select.json",
+                args.export_dir,
+                runs_dir=args.runs_dir,
+                workers=args.workers,
+                cuda=args.cuda,
+                mps=args.mps,
+                threads=args.threads,
+                dtype=args.dtype,
+            )
+            print(f"exported {len(rows)} cells to {args.export_dir}")
             return
         if args.action == "circuits":
-            zoo.circuit_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,
-                             runs_dir=args.runs_dir)
+            zoo.circuit_grid(
+                args.out or "data/summary/zoo_select.json",
+                workers=args.workers,
+                cuda=args.cuda,
+                mps=args.mps,
+                threads=args.threads,
+                runs_dir=args.runs_dir,
+                dtype=args.dtype,
+            )
             return
         rows = zoo.plan(args.tasks, arch=args.arch) if args.action == "plan" else zoo.select_best(
             args.tasks, names=args.cells, arch=args.arch, steps=args.steps or zoo.ZOO_TRAIN["steps"],

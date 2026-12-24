@@ -30,7 +30,8 @@ import torch.nn.functional as F
 from . import frame
 from .asm import EPS, Listing, PreparedListing, Run, interpret, prepare_listing, unit_means, write_means
 from .models import ModelConfig
-from .simplify import Simplified, _resolve_device_dtype, listing_stats, simplify
+from .runtime import resolve_eval_device_dtype
+from .simplify import Simplified, listing_stats, simplify
 from .tasks import sample_batch, step_generator
 
 
@@ -156,7 +157,7 @@ def unit_graph(
             generator=step_generator(seed + 515_151, 0),
             input_range=cfg.input_range,
         )
-    dev, dt = _resolve_device_dtype(lst, x, device, dtype)
+    dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x.device, work_size=x.numel() * lst.d)
     x_dev = x.to(dev) if x.device != dev else x
     prep = prepare_listing(lst, device=dev, dtype=dt)
     run = interpret(lst, x_dev, prepared=prep)
@@ -733,8 +734,9 @@ def node_groups(lst: Listing, cfg: ModelConfig, x: torch.Tensor, *, run: Run | N
     else:
         tok, n_tok, tok_label = x_cpu.argsort(-1, descending=True).argsort(-1), cfg.seq_len, "rank (largest first)"
     if cfg.task_type == "scalar":
-        q = torch.quantile(y[:, 0], torch.linspace(0, 1, 11, dtype=y.dtype)[1:-1])
-        ans, n_ans, ans_label = torch.bucketize(y[:, 0], q), 10, "output decile"
+        y0 = y[:, 0].float()
+        q = torch.quantile(y0, torch.linspace(0, 1, 11, dtype=torch.float32)[1:-1])
+        ans, n_ans, ans_label = torch.bucketize(y0, q), 10, "output decile"
     else:
         ans, n_ans, ans_label = y.argmax(-1), cfg.output_size, "network answer"
     return tok, n_tok, tok_label, ans, n_ans, ans_label
@@ -787,7 +789,7 @@ def circuit_report(
             generator=step_generator(seed + 515_151, 0),
             input_range=cfg.input_range,
         )
-        dev, dt = _resolve_device_dtype(simp_lst, x, device, dtype)
+        dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x.device, work_size=x.numel() * simp_lst.d)
         x_dev = x.to(dev) if x.device != dev else x
         ref_logits = (
             interpret(raw_lst, x_dev, dtype=dt, device=dev, logits_only=True).logits

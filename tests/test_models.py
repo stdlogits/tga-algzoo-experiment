@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+from tga_algzoo import gdn_ops, interp, runtime
 from tga_algzoo.models import (
     BGDNTransformer,
     BTGAAttention,
@@ -298,7 +299,6 @@ def test_bgdn_structure_nope_causality_and_cache_equivalence(n_layers, mlp_dim):
 @pytest.mark.parametrize("last_only", [False, True])
 def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
     torch.manual_seed(0)
-    gdn = GatedDeltaNet(d_model=8, n_heads=2, conv_size=4).eval()
     B, H, D = 4, 2, 4
     q_f = torch.nn.functional.normalize(torch.randn(B, seq_len, H, D), dim=-1) * (D**-0.5)
     k_f = torch.nn.functional.normalize(torch.randn(B, seq_len, H, D), dim=-1)
@@ -306,15 +306,62 @@ def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
     decay = -torch.nn.functional.softplus(torch.randn(B, seq_len, H))
     beta = 2.0 * torch.sigmoid(torch.randn(B, seq_len, H))
 
-    out_cpu, st_cpu = gdn._recurrence_cpu(
+    out_cpu, st_cpu = gdn_ops.gdn_recurrence_seq(
         q_f, k_f, v_f, decay.exp(), beta, last_only=last_only, need_state=True
     )
-    out_wy, st_wy = gdn._recurrence_wy(
+    out_wy, st_wy = gdn_ops.gdn_recurrence_wy(
         q_f, k_f, v_f, decay, beta, last_only=last_only, need_state=True
     )
     assert torch.allclose(out_cpu, out_wy, atol=1e-5)
     assert st_cpu is not None and st_wy is not None
     assert torch.allclose(st_cpu, st_wy, atol=1e-5)
+
+
+def test_gdn_ops_fused_qkv_and_decay_match_reference():
+    torch.manual_seed(3)
+    B, T, H, D, K = 3, 9, 2, 4, 4
+    d = H * D
+    qkv = torch.randn(B, T, 3 * d)
+    w = torch.randn(3 * d, K)
+    q, k, v = gdn_ops.fused_qkv_conv_silu_l2norm(qkv, w, n_heads=H, head_dim=D)
+    q_in, k_in, v_in = qkv.split(d, dim=-1)
+    wq, wk, wv = w.split(d, dim=0)
+    q_ref = gdn_ops.l2norm(torch.nn.functional.silu(gdn_ops.causal_depthwise_conv(q_in, wq)).reshape(B, T, H, D))
+    k_ref = gdn_ops.l2norm(torch.nn.functional.silu(gdn_ops.causal_depthwise_conv(k_in, wk)).reshape(B, T, H, D))
+    v_ref = torch.nn.functional.silu(gdn_ops.causal_depthwise_conv(v_in, wv)).reshape(B, T, H, D)
+    assert torch.allclose(q, q_ref, atol=1e-6)
+    assert torch.allclose(k, k_ref, atol=1e-6)
+    assert torch.allclose(v, v_ref, atol=1e-6)
+
+    raw_a = torch.randn(B, T, H)
+    A_log = torch.randn(H)
+    dt_bias = torch.randn(H)
+    dec = gdn_ops.gdn_decay(raw_a, A_log, dt_bias)
+    dec_ref = -A_log.exp() * torch.nn.functional.softplus(raw_a + dt_bias)
+    assert torch.allclose(dec, dec_ref, atol=1e-6)
+
+
+def test_runtime_helpers_and_bf16_eval_smoke():
+    from tga_algzoo import asm, simplify, unit_graph
+
+    assert runtime.parse_amp_dtype("none") is None
+    assert runtime.parse_amp_dtype("bf16") is torch.bfloat16
+    assert runtime.parse_eval_dtype("fp32") is torch.float32
+    assert runtime.parse_eval_dtype("bf16") is torch.bfloat16
+    assert asm.interpret is interp.interpret
+    assert asm.prepare_listing is interp.prepare_listing
+
+    dev, dt = runtime.resolve_eval_device_dtype("cpu", torch.bfloat16, fallback_device=torch.device("cpu"))
+    assert dev.type == "cpu" and dt is torch.bfloat16
+
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="hybrid", d_model=4, n_layers=2, n_heads=1, mlp_dim=4)
+    model = build_model(cfg, seed=0).eval()
+    lst = asm.disassemble(model)
+    x, _ = sample_batch(cfg.task, cfg.seq_len, 32, generator=step_generator(0, 0))
+    simp = simplify.simplify(lst, x, keep=0.8, max_kl=None, max_tail_kl=None, dtype=torch.bfloat16, device="cpu", max_rounds=1)
+    assert simp.report["simplified"]["units"] <= simp.report["raw"]["units"]
+    g = unit_graph.circuit_report(simp, cfg, n_samples=32, raw_listing=lst, dtype=torch.bfloat16, device="cpu")
+    assert len(g["nodes"]) >= simp.report["simplified"]["units"]
 
 
 def test_nope_layer0_sees_value_magnitude():

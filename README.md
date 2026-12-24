@@ -143,37 +143,39 @@ tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_tga_d8/assembled.p
 
 ## The AlgZoo twins
 
-`tga_algzoo/zoo.py` trains a parameter-matched TGA twin of each of ARC's 116
-AlgZoo models (same task and sequence length, the parameter count closest to
-ARC's model), from 5 seeds each, marks each cell's best seed on a fixed
-evaluation set, traces every seed's circuit, and writes the Hugging Face model
-folder:
+`tga_algzoo/zoo.py` trains a width-matched twin (`d_model = h`, `mlp_dim = 2h`,
+`n_heads = 2` for even `h ≥ 4` else `1`) of each of ARC's 116 AlgZoo models
+(`hybrid` for the three RNN families, `btga` for `longest_cycle`), from 5 seeds
+each, marks each cell's best seed on a fixed evaluation set, simplifies and
+traces every seed's circuit, and writes the Hugging Face model folder:
 
 ```bash
 tga-algzoo zoo plan --out data/summary/zoo_plan.json
 tga-algzoo zoo train --workers 8 --threads 2
 tga-algzoo zoo select --out data/summary/zoo_select.json
-tga-algzoo zoo circuits
-tga-algzoo zoo export
+tga-algzoo zoo export --workers 6 --threads 1
 ```
 
-`zoo circuits` writes every seed's circuit to `data/summary/zoo_circuits/`.
-`zoo export` writes `export/tga-algzoo`: per cell, `cell.json` with ARC's
-numbers, every seed's score and circuit size and the best seed, and a
-`seed<k>/` folder per seed (weights, config, and the circuit as JSON and a
-diagram), plus the card and its figure. `load_twin(cell_folder)` loads the best
-seed, and `load_twin(cell_folder, seed=k)` any other. The published twins are
-at [stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
+`zoo export` runs in parallel (and resumes cleanly) straight into
+`export/tga-algzoo`: per cell, `cell.json` with ARC's numbers, every seed's
+score and simplified unit count and the best seed, and a `seed<k>/` folder per
+seed (weights, config, `model.etaoin`, `simplified.etaoin`, and `circuit.json`
+/ `circuit.png`), plus `index.json`, `figures/zoo_vs_arc.png`, and `README.md`.
+`load_twin(cell_folder)` loads the best seed, and `load_twin(cell_folder, seed=k)`
+any other. The published models are at
+[stdlogits/tga-algzoo](https://huggingface.co/stdlogits/tga-algzoo).
 
 ## The census
 
 `tga_algzoo/census.py` trains small models on AlgZoo tasks and on sequence tasks
-chosen to show how TGA computes each kind of thing shrdlu has to say
+chosen to show how bTGA and Hybrid compute each kind of thing shrdlu can say
 (selection, aggregation, gathers, pointer chasing, `last`, comparisons, stacks,
-causal state), at two widths and three seeds each, 330 models in all:
+causal state, associative recall), at two widths (`d=8` and `d=32`) and three
+seeds each, 246 models in all:
 
 ```bash
 tga-algzoo census train
+tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo/census
 ```
 
 ## Layout
@@ -197,13 +199,27 @@ tga-algzoo census train
   random rotations, norm gains against storage scale, held/written/free
   directions across block 0 with an initialization control, and the address
   patch).
-- `tga_algzoo/unit_graph.py`: unit circuits traced on etaoin listings (greedy
-  circuit search by mean ablation, causal edges by path patching, node
-  profiles, readout reads).
-- `tga_algzoo/asm.py`: etaoin (reader, listing, assembler, disassembler, and an interpreter with
-  ablation and patching).
-- `tga_algzoo/frame.py`: the disassembler's canonical frame (every writer's and reader's
-  matrix jointly diagonalized) and slot comments naming each slot's writers and readers.
+- `tga_algzoo/gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused
+  QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential
+  reference recurrence, cached masks, and optional CUDA FLA dispatch).
+- `tga_algzoo/runtime.py`: shared device resolution, CUDA Tensor Core / Flash
+  SDPA setup, BF16 autocast, pinned async H2D transfers, atomic checkpoint
+  saving, and heterogeneous multi-device worker pools.
+- `tga_algzoo/batched.py`: multi-seed batched training (`BatchedModel` +
+  `train_batched`) for GPU/MPS throughput.
+- `tga_algzoo/unit_graph.py`: unit circuits traced directly on simplified
+  etaoin listings (causal residual read edges, bilinear `K -> Q` `B_h` wires,
+  intra-head routing edges, node profiles, and readout diagnostics).
+- `tga_algzoo/asm.py`: etaoin reader, `Listing`, formatter, assembler, and
+  disassembler (re-exporting the interpreter from `interp.py`).
+- `tga_algzoo/interp.py`: unit-by-unit etaoin interpreter (`interpret`,
+  `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation,
+  patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
+- `tga_algzoo/relp.py`: single-pass RelP attribution scoring every K, Q, `B_h`
+  wire, bGDN α/β control, OV unit, and MLP unit with `CVaR_99` tail aggregation.
+- `tga_algzoo/frame.py`: the disassembler's canonical frame (RelP-weighted
+  writer/reader joint diagonalization, numba JIT with vectorized NumPy fallback)
+  and slot comments naming each slot's writers and readers.
 - `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (exact gauge
   normalization, `neuron-lens` RelP attribution with exact final-norm and `CVaR_99` tail scoring,
   RelP-ordered coarse & unit pruning, constant/dead unit snapping, kurtosis-guarded constant-open

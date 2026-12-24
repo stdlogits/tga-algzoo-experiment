@@ -142,6 +142,7 @@ def _padded_normuonh_step(
     beta2: float,
     eps: float,
     ns_steps: int,
+    bf16_ns: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Branchless, sync-free padded NorMuonH update for canonical tall-or-square [N, L_max, S_max] matrices."""
     updated_mom = torch.lerp(mom, grad, 1.0 - mu)
@@ -150,10 +151,17 @@ def _padded_normuonh_step(
     a, b, c = NS_COEFFS
     x = direction.mT
     x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for _ in range(ns_steps):
-        gram = torch.bmm(x, x.mT)
-        x = a * x + torch.bmm(b * gram + c * torch.bmm(gram, gram), x)
-    update = x.mT * valid_mask
+    if bf16_ns:
+        x_ns = x.bfloat16()
+        for _ in range(ns_steps):
+            gram = torch.bmm(x_ns, x_ns.mT)
+            x_ns = a * x_ns + torch.bmm(b * gram + c * torch.bmm(gram, gram), x_ns)
+        update = x_ns.float().mT * valid_mask
+    else:
+        for _ in range(ns_steps):
+            gram = torch.bmm(x, x.mT)
+            x = a * x + torch.bmm(b * gram + c * torch.bmm(gram, gram), x)
+        update = x.mT * valid_mask
 
     updated_sec = torch.lerp(
         sec, update.square().sum(dim=-1, keepdim=True) * short_inv, 1.0 - beta2
@@ -257,6 +265,7 @@ class NorMuonH(torch.optim.Optimizer):
         hyperball: bool = True,
         compile: bool = False,
         compile_mode: str = "default",
+        bf16_ns: bool = False,
     ) -> None:
         defaults = {
             "lr": lr,
@@ -269,6 +278,7 @@ class NorMuonH(torch.optim.Optimizer):
         super().__init__(params, defaults)
         self._bucket_cache: dict[tuple, _PaddedBucket] = {}
         self._fast_plan: tuple[list[Tensor], list[_PaddedBucket]] | None = None
+        self._bf16_ns = bool(bf16_ns)
         self._step_fn = (
             torch.compile(_padded_normuonh_step, mode=compile_mode)
             if compile
@@ -565,6 +575,7 @@ class NorMuonH(torch.optim.Optimizer):
             bucket.beta2,
             bucket.eps,
             bucket.ns_steps,
+            self._bf16_ns and bucket.device.type == "cuda",
         )
         bucket.momentum.copy_(updated_mom)
         bucket.second_moment.copy_(updated_sec)
@@ -846,15 +857,26 @@ def split_parameters(model: torch.nn.Module) -> dict[str, list[torch.nn.Paramete
     return groups
 
 
-def build_optimizers(
-    model: torch.nn.Module,
+def build_optimizers_from_named(
+    named_params,
     *,
     lr: float = DEFAULT_LR,
     compile: bool = False,
     compile_mode: str = "default",
+    bf16_ns: bool = False,
+    batched_dim: bool = False,
 ) -> list[torch.optim.Optimizer]:
-    """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
-    parameters = split_parameters(model)
+    """Build NorMuonH + NAdam from `(name, param)` pairs (shared by single-seed and batched models)."""
+    groups: dict[str, list[torch.nn.Parameter]] = {
+        name: [] for names in OPTIMIZER_GROUPS for name in names
+    }
+    for name, parameter in named_params:
+        if not parameter.requires_grad:
+            continue
+        probe = parameter[0] if batched_dim else parameter
+        rate_name = matrix_rate_name(name, probe) or nadam_rate_name(name)
+        groups[rate_name].append(parameter)
+
     budget = lr * NORMUONH_LR_RATIO
     rates = {
         "normuonh": budget,
@@ -865,7 +887,7 @@ def build_optimizers(
 
     def make_group(name: str, **extra) -> dict:
         return {
-            "params": parameters[name],
+            "params": groups[name],
             "lr": rates[name],
             "rate_name": name,
             "stable_lr": rates[name],
@@ -877,9 +899,29 @@ def build_optimizers(
         lr=budget,
         compile=compile,
         compile_mode=compile_mode,
+        bf16_ns=bf16_ns,
     )
     nadam = NAdam([make_group(name) for name in OPTIMIZER_GROUPS[1]], lr=lr)
     return [normuonh, nadam]
+
+
+def build_optimizers(
+    model: torch.nn.Module,
+    *,
+    lr: float = DEFAULT_LR,
+    compile: bool = False,
+    compile_mode: str = "default",
+    bf16_ns: bool = False,
+) -> list[torch.optim.Optimizer]:
+    """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
+    return build_optimizers_from_named(
+        model.named_parameters(),
+        lr=lr,
+        compile=compile,
+        compile_mode=compile_mode,
+        bf16_ns=bf16_ns,
+        batched_dim=False,
+    )
 
 
 def apply_schedule(

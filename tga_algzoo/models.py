@@ -10,6 +10,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .gdn_ops import (
+    GDN_WY_CHUNK_SIZE,
+    causal_depthwise_conv,
+    fla_gdn_available,
+    fla_gdn_recurrence,
+    fused_qkv_conv_silu_l2norm,
+    gdn_decay,
+    gdn_recurrence,
+    gdn_tril_mask as _gdn_tril_mask,
+    l2norm as _l2norm,
+    should_use_fla_gdn,
+)
 from .optim import (
     BASE_NORMAL_INIT_STD,
     CONTROL_LR_SCALE,
@@ -23,81 +35,6 @@ ArchType = Literal["btga", "hybrid", "bgdn", "rnn"]
 MixerType = Literal["btga", "bgdn"]
 
 DECAY_STEP_RANGE = (1e-3, 1e-1)
-GDN_WY_CHUNK_SIZE = 64
-
-try:
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdn
-except (ImportError, OSError):
-    _fla_chunk_gdn = None
-
-
-def fla_gdn_available() -> bool:
-    """Whether optional CUDA flash-linear-attention gated delta rule kernels are available."""
-    return _fla_chunk_gdn is not None
-
-
-def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
-    """Dispatch to FLA on CUDA at scale-ladder shapes (T >= 32 or head_dim >= 32) where it beats WY."""
-    return (
-        _fla_chunk_gdn is not None
-        and device.type == "cuda"
-        and (seq_len >= 32 or head_dim >= 32)
-        and not torch.compiler.is_compiling()
-    )
-
-
-def fla_gdn_recurrence(
-    *,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    b_logits: torch.Tensor,
-    scale: float,
-    decay: torch.Tensor | None = None,
-    raw_decay: torch.Tensor | None = None,
-    A_log: torch.Tensor | None = None,
-    dt_bias: torch.Tensor | None = None,
-    need_state: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Run FLA's fused chunk_gated_delta_rule on CUDA with negative eigenvalues."""
-    assert _fla_chunk_gdn is not None
-    kwargs: dict = {
-        "q": q.contiguous(),
-        "k": k.contiguous(),
-        "v": v.contiguous(),
-        "beta": b_logits.float().contiguous(),
-        "scale": scale,
-        "output_final_state": need_state,
-        "use_qk_l2norm_in_kernel": False,
-        "use_beta_sigmoid_in_kernel": True,
-        "allow_neg_eigval": True,
-        "state_v_first": False,
-        "disable_recompute": False,
-    }
-    if raw_decay is not None and A_log is not None and dt_bias is not None:
-        kwargs["g"] = raw_decay.contiguous()
-        kwargs["A_log"] = A_log
-        kwargs["dt_bias"] = dt_bias
-        kwargs["use_gate_in_kernel"] = True
-    else:
-        assert decay is not None
-        kwargs["g"] = decay.float().contiguous()
-        kwargs["use_gate_in_kernel"] = False
-    return _fla_chunk_gdn(**kwargs)
-
-
-_GDN_MASK_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
-
-
-def _gdn_tril_mask(size: int, device: torch.device) -> torch.Tensor:
-    """Cached float32 lower-triangular mask for WY GDN chunks."""
-    key = (size, device)
-    cached = _GDN_MASK_CACHE.get(key)
-    if cached is not None:
-        return cached
-    tril_f = torch.tril(torch.ones((size, size), dtype=torch.float32, device=device), diagonal=0)
-    _GDN_MASK_CACHE[key] = tril_f
-    return tril_f
 
 
 @dataclass
@@ -207,12 +144,6 @@ class ModelCache:
 def rms_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Gain-free RMS normalization in FP32, matching pretrain-experiment."""
     return F.rms_norm(x.float(), (x.shape[-1],), None, eps).to(x.dtype)
-
-
-def _l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """FP32 per-head L2 normalization matching pretrain-experiment's GDN."""
-    f = x.float()
-    return (f * torch.rsqrt(f.square().sum(dim=-1, keepdim=True) + eps)).to(x.dtype)
 
 
 class RMSNorm(nn.Module):
@@ -333,10 +264,10 @@ class BTGAAttention(nn.Module):
                 )
                 k = F.rms_norm(F.silu(k_pre.float()).view(B, T, H_kv, D_h), (D_h,), None, self.eps)
 
-            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
-            q_h = torch.matmul(q.transpose(1, 2), b_mat)
-            k_h = k.transpose(1, 2)
-            v_h = v.view(B, T, H_kv, D_h).transpose(1, 2).float()
+            b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).to(x.dtype)
+            q_h = torch.matmul(q.to(x.dtype).transpose(1, 2), b_mat)
+            k_h = k.to(x.dtype).transpose(1, 2)
+            v_h = v.view(B, T, H_kv, D_h).transpose(1, 2)
             attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
             attn_out = (
                 F.scaled_dot_product_attention(
@@ -456,132 +387,9 @@ class GatedDeltaNet(nn.Module):
         self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
     def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
-        """Fused causal depthwise conv on [B, T, 3*d_model]: native conv1d on GPU, shift-add on CPU."""
-        K = self.conv_size
-        w_cat = torch.cat((self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0)
-        if K == 1:
-            return qkv * w_cat.reshape(1, 1, -1)
-        T = qkv.shape[1]
-        if qkv.device.type in ("mps", "cuda"):
-            return F.conv1d(
-                qkv.transpose(1, 2), w_cat, padding=K - 1, groups=3 * self.d_model
-            )[:, :, :T].transpose(1, 2)
-        wf = w_cat.squeeze(1).transpose(0, 1)  # [K, 3*d_model]
-        xp = F.pad(qkv, (0, 0, K - 1, 0))
-        out = xp[:, K - 1 :] * wf[K - 1]
-        for lag in range(1, K):
-            out = out + xp[:, K - 1 - lag : T + K - 1 - lag] * wf[K - 1 - lag]
-        return out
-
-    def _recurrence_cpu(
-        self,
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        v_h: torch.Tensor,
-        alpha_h: torch.Tensor,
-        beta_h: torch.Tensor,
-        *,
-        last_only: bool = False,
-        need_state: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        B, H, T, D_h = k_h.shape
-        BH = B * H
-        ks = k_h.reshape(BH, T, D_h).unbind(1)
-        bks = (beta_h.unsqueeze(-1) * k_h).reshape(BH, T, D_h).unbind(1)
-        vs = v_h.reshape(BH, T, D_h).unbind(1)
-        alphas = alpha_h.reshape(BH, T, 1, 1).unbind(1)
-
-        state = k_h.new_zeros(BH, D_h, D_h)
-        if last_only:
-            for t in range(T):
-                state = state * alphas[t]
-                res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
-                state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            q_last = q_h[:, :, -1:].reshape(BH, 1, D_h)
-            out = torch.bmm(q_last, state).view(B, H, 1, D_h).transpose(1, 2)
-            return out, (state.view(B, H, D_h, D_h) if need_state else None)
-
-        qs = q_h.reshape(BH, T, D_h).unbind(1)
-        outputs = []
-        for t in range(T):
-            state = state * alphas[t]
-            res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
-            state = state + torch.bmm(bks[t].unsqueeze(2), res)
-            outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
-        out = torch.stack(outputs, dim=1).view(B, H, T, D_h).transpose(1, 2)
-        return out, (state.view(B, H, D_h, D_h) if need_state else None)
-
-    def _recurrence_wy(
-        self,
-        q_h: torch.Tensor,
-        k_h: torch.Tensor,
-        v_h: torch.Tensor,
-        g_h: torch.Tensor,
-        b_h: torch.Tensor,
-        *,
-        last_only: bool = False,
-        need_state: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Exact parallel chunked WY formulation (zero Python loop for T <= 64)."""
-        _B, _H, T, _D_h = k_h.shape
-
-        state: torch.Tensor | None = None
-        chunks_out: list[torch.Tensor] = []
-        for start in range(0, T, GDN_WY_CHUNK_SIZE):
-            end = min(start + GDN_WY_CHUNK_SIZE, T)
-            C = end - start
-            is_last_chunk = end == T
-            tril_f = _gdn_tril_mask(C, k_h.device)
-
-            kc = k_h[:, :, start:end]
-            vc = v_h[:, :, start:end]
-            gc = g_h[:, :, start:end]
-            bc = b_h[:, :, start:end]
-
-            G = gc.cumsum(dim=-1)  # [B, H, C], <= 0
-            diff = G.unsqueeze(-1) - G.unsqueeze(-2)
-            decay_causal = (diff * tril_f).exp() * tril_f
-
-            kk = torch.matmul(kc, kc.transpose(-2, -1))
-            # solve_triangular(..., upper=False, unitriangular=True) ignores the diagonal and upper triangle.
-            M = (bc.unsqueeze(-1) * decay_causal) * kk
-            if state is None:
-                rhs = bc.unsqueeze(-1) * vc
-            else:
-                e_c = G.exp().unsqueeze(-1)
-                rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_c * kc, state))
-
-            U = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
-
-            if not last_only or is_last_chunk:
-                if last_only:
-                    qc_last = q_h[:, :, -1:]
-                    a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
-                    oc = torch.matmul(a_last, U)
-                    if state is not None:
-                        e_last = G[:, :, -1:].exp().unsqueeze(-1)
-                        oc = oc + torch.matmul(e_last * qc_last, state)
-                    chunks_out.append(oc)
-                else:
-                    qc = q_h[:, :, start:end]
-                    A = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
-                    oc = torch.matmul(A, U)
-                    if state is not None:
-                        e_c = G.exp().unsqueeze(-1)
-                        oc = oc + torch.matmul(e_c * qc, state)
-                    chunks_out.append(oc)
-
-            if not is_last_chunk or need_state:
-                g_end = G[:, :, -1:]
-                decay_end = (g_end - G).exp().unsqueeze(-1)
-                state_write = torch.matmul(kc.transpose(-2, -1), decay_end * U)
-                if state is None:
-                    state = state_write
-                else:
-                    state = g_end.exp().unsqueeze(-1) * state + state_write
-
-        out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
-        return out_h.transpose(1, 2), state
+        """Fused causal depthwise conv on [B, T, 3*d_model] via shared `gdn_ops`."""
+        w_cat = torch.cat((self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0).squeeze(1)
+        return causal_depthwise_conv(qkv, w_cat)
 
     def forward(
         self, x: torch.Tensor, *, return_cache: bool = False, last_only: bool = False
@@ -625,76 +433,61 @@ class GatedDeltaNet(nn.Module):
                 (3 * self.d_model, H, H, self.d_model), dim=-1
             )
 
-        qkv_pre = self._fused_causal_conv(qkv)
-        qkv_act = F.silu(qkv_pre.float())
-        qk_act, v_act = qkv_act.split((2 * self.d_model, self.d_model), dim=-1)
-        qk_norm = _l2norm(qk_act.view(B, T, 2 * H, D_h), self.eps)
-        q_f_unit, k_f = qk_norm.split((H, H), dim=2)
-
-        b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
-
-        if should_use_fla_gdn(x.device, T, D_h) and not return_cache and not fast_last:
-            q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
-            output, state = fla_gdn_recurrence(
-                q=q_routed_f,
-                k=k_f,
-                v=v_act.view(B, T, H, D_h),
-                b_logits=b_logits,
-                scale=D_h**-0.5,
-                raw_decay=raw_decay,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                need_state=False,
+        if not return_cache:
+            w_qkv = torch.cat((self.q_conv.weight, self.k_conv.weight, self.v_conv.weight), dim=0).squeeze(1)
+            q_f_unit, k_f, v_act = fused_qkv_conv_silu_l2norm(
+                qkv, w_qkv, n_heads=H, head_dim=D_h, eps=self.eps
             )
-            decay_h = beta_h = q_routed_h = None
+            qkv_pre = None
         else:
-            decay_h = (
-                -self.A_log.float().exp()[None, None, :]
-                * F.softplus(raw_decay.float() + self.dt_bias.float()[None, None, :])
-            ).transpose(1, 2)
-            beta_h = (2.0 * torch.sigmoid(b_logits.float())).transpose(1, 2)
+            qkv_pre = self._fused_causal_conv(qkv)
+            qkv_act = F.silu(qkv_pre.float())
+            qk_act, v_act_flat = qkv_act.split((2 * self.d_model, self.d_model), dim=-1)
+            qk_norm = _l2norm(qk_act.view(B, T, 2 * H, D_h), self.eps)
+            q_f_unit, k_f = qk_norm.split((H, H), dim=2)
+            v_act = v_act_flat.view(B, T, H, D_h)
 
-            k_h = k_f.transpose(1, 2)
-            v_h = v_act.view(B, T, H, D_h).transpose(1, 2)
-            if fast_last:
-                q_h = torch.matmul(q_f_unit[:, -1:].transpose(1, 2), b_mat * (D_h**-0.5))
-            elif not return_cache:
-                q_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat * (D_h**-0.5))
-            else:
-                q_routed_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat)
-                q_h = q_routed_h * (D_h**-0.5)
+        rec_dtype = q_f_unit.dtype
+        b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).to(rec_dtype)
+        decay = gdn_decay(raw_decay, self.A_log, self.dt_bias)
+        beta = 2.0 * torch.sigmoid(b_logits.float())
 
-            use_wy = x.device.type in ("mps", "cuda") or D_h > 8
-            if use_wy:
-                output, state = self._recurrence_wy(
-                    q_h,
-                    k_h,
-                    v_h,
-                    decay_h,
-                    beta_h,
-                    last_only=fast_last,
-                    need_state=return_cache,
-                )
-            else:
-                output, state = self._recurrence_cpu(
-                    q_h,
-                    k_h,
-                    v_h,
-                    decay_h.exp(),
-                    beta_h,
-                    last_only=fast_last,
-                    need_state=return_cache,
-                )
+        if fast_last:
+            q_h = torch.matmul(q_f_unit[:, -1:].transpose(1, 2), b_mat * (D_h**-0.5))
+            q_routed_h = None
+        elif not return_cache:
+            q_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat * (D_h**-0.5))
+            q_routed_h = None
+        else:
+            q_routed_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat)
+            q_h = q_routed_h * (D_h**-0.5)
+
+        output, state = gdn_recurrence(
+            q_h,
+            k_f.transpose(1, 2),
+            v_act.transpose(1, 2),
+            None,
+            beta.transpose(1, 2),
+            decay_h=decay.transpose(1, 2),
+            b_logits=b_logits,
+            raw_decay=raw_decay,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            last_only=fast_last,
+            need_state=return_cache,
+            allow_fla=not return_cache,
+        )
 
         out_t = 1 if fast_last else T
         gate_logits = gate_logits.view(B, out_t, H, D_h)
-        normalized = F.rms_norm(output, (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
+        normalized = F.rms_norm(output.float(), (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
         ov_units = (normalized * attn_gate).reshape(B, out_t, self.d_model)
         out = self.o_proj(ov_units)
 
         if not return_cache:
             return out
+        assert qkv_pre is not None and q_routed_h is not None
         q_pre, k_pre, v_pre = qkv_pre.split((self.d_model, self.d_model, self.d_model), dim=-1)
         return out, {
             "q_pre": q_pre.view(B, T, H, D_h),
@@ -702,12 +495,12 @@ class GatedDeltaNet(nn.Module):
             "q_routed": q_routed_h.transpose(1, 2).to(x.dtype),
             "k_pre": k_pre.view(B, T, H, D_h),
             "k": k_f.to(x.dtype),
-            "v": v_act.view(B, T, H, D_h).to(x.dtype),
+            "v": v_act.to(x.dtype),
             "attn_weights": None,
             "attn_gate": attn_gate.reshape(B, T, self.d_model),
             "ov_units": ov_units,
-            "gdn_alpha": decay_h.transpose(1, 2).exp().to(x.dtype),
-            "gdn_beta": beta_h.transpose(1, 2).to(x.dtype),
+            "gdn_alpha": decay.exp().to(x.dtype),
+            "gdn_beta": beta.to(x.dtype),
             "gdn_final_state": state,
         }
 
