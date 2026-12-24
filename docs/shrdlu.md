@@ -269,6 +269,7 @@ Inside `select`, `select~`, `-select`, or `-select~`, `score` is composed from *
 | `(<> a b)` | Hard | Exact inequality `a ≠ b` (soft `(<>~ a b [w])` is sugar for `(- (=~ a b [w]))`) | 1 sublayer: negated `B_h` matching / self-suppression |
 | `(< a b ...)` / `(<~ a b)` | Hard / Soft | Exact (possibly chained) order relation (`<`, `<=`, `>`, `>=`) vs. smooth order ramp (`<~`, `>~`) | 1 head: triangular/band `B_h`-wired SiLU Q/K bank |
 | `(when q? (key k?))` | Hard | Asymmetric conjunction `q?_i ∧ k?_j` (for soft attention use `(select~ (when ...))`) | 1 Q neuron + 1 K neuron + 1 `B_h` wire (`SiLU(q?) · B · SiLU(k?)`) |
+| `(steer q k [w])` | Inherits kernel | **Split-Q/K bilinear routing factor** `w · q_i · k_j`: evaluates `q` on the query side and `k` on the key side directly (generalizes `when` to boolean, continuous, and named representation streams; multiple `steer` factors compose with `+`, `-`, `where`, and `lex`) | Directly mirrors `bTGA`/`bGDN` split `Q_i --B_{h,ij}--> K_j` routing without exposing unit indices |
 
 Because bilinear terms sum inside a head (`Σ γ_i B_{h,ij} q_i k_j`), `+` and `lex` compose independent factors in one head for free, and one K neuron can serve multiple Q factors simultaneously.
 
@@ -325,10 +326,11 @@ Language models construct calibrated probability distributions rather than singl
 | `(combine [base] rule ...)` | Sums symbolic evidence into a `logits` stream, optionally starting from a base `logits` stream `base` (e.g., a draft distribution refined by late output-space `R→R` rules reading `(argmax-vec draft)` or `(vec-ref draft c)`). Rules are `(boost cond target [w])`, `(suppress cond target [w])`, and `(copy stream [w])`. | Additive MLP/OV writes into the readout subspace. **Guardrail:** every `cond` must be an interpretable circuit/predicate, and every `target` must be a **sparse named symbol, named token class, or copied stream** (at most one scalar weight `w`) — dense $V$-dimensional fitted logit vectors are forbidden and must stay in `(?)`. |
 | `(scale-temp logits T)` | Divides readout `logits` by positive scalar stream `T` (entropy / confidence calibration). | **1 null-space MLP unit** inflating `ρ = RMS(r_final)` orthogonal to `W_U` (scales all $V$ logits simultaneously). **Guardrail:** restricted strictly to readout `logits`; intermediate continuous `ρ`-dewarping is a low-level numerical artifact handled in the simplifier/decompiler, never in `shrdlu`. |
 
-### 6. Position scoping and honest holes
+### 6. Named representations, position scoping, and honest holes
 
 | Form | Semantics |
 |---|---|
+| `(define-rep name expr)` | Binds a reusable symbolic **representation** (concept/token set, composed stream, or readout-null routing predicate) that downstream `steer`, `kv-store`/`kv-get`, and `combine` rules read or write. **Guardrail:** `expr` must be a valid low-DOF symbolic expression or honest `(?)` — never a raw vector or dense table. |
 | `(at pos-pred expr)` | Evaluates/writes `expr` only at positions satisfying `pos-pred` (otherwise inactive). Captures non-readout scratchpads (`count_distinct`) and checkpoint registers cleanly without per-position lookup tables. |
 | `(? (in s1 ...) (out type))` | **Honest hole:** an opaque sub-circuit with known typed input streams and output type, used whenever real units are superposed, dense/polysemantic, or fail causal verification. |
 
@@ -428,23 +430,23 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
 
 (define-syntax attend
   (syntax-rules ()
-    ((_ q? k? val)     (fetch (select (where (when q? (key k?)) 1)) val 'none))
-    ((_ q? k? val def) (fetch (select (where (when q? (key k?)) 1)) val def))))
+    ((_ q? k? val)     (fetch (select (where (steer q? k?) 1)) val 'none))
+    ((_ q? k? val def) (fetch (select (where (steer q? k?) 1)) val def))))
 
 (define-syntax attend~
   (syntax-rules ()
-    ((_ q? k? val)     (fetch (select~ (where (when q? (key k?)) 1)) val 'none))
-    ((_ q? k? val def) (fetch (select~ (where (when q? (key k?)) 1)) val def))))
+    ((_ q? k? val)     (fetch (select~ (where (steer q? k?) 1)) val 'none))
+    ((_ q? k? val def) (fetch (select~ (where (steer q? k?) 1)) val def))))
 
 (define-syntax -attend
   (syntax-rules ()
-    ((_ q? k? val)     (fetch (-select (where (when q? (key k?)) 1)) val 'none))
-    ((_ q? k? val def) (fetch (-select (where (when q? (key k?)) 1)) val def))))
+    ((_ q? k? val)     (fetch (-select (where (steer q? k?) 1)) val 'none))
+    ((_ q? k? val def) (fetch (-select (where (steer q? k?) 1)) val def))))
 
 (define-syntax -attend~
   (syntax-rules ()
-    ((_ q? k? val)     (fetch (-select~ (where (when q? (key k?)) 1)) val 'none))
-    ((_ q? k? val def) (fetch (-select~ (where (when q? (key k?)) 1)) val def))))
+    ((_ q? k? val)     (fetch (-select~ (where (steer q? k?) 1)) val 'none))
+    ((_ q? k? val def) (fetch (-select~ (where (steer q? k?) 1)) val def))))
 
 (define-syntax gather
   (syntax-rules () ((_ addr val) (fetch (select (= addr (key pos))) val))))

@@ -118,7 +118,7 @@ def _scan_input_usage(body: list[Any]) -> dict[str, bool]:
             return
         if h in ("%", "modulo"):
             u["uses_mod"] = True
-        if h == "define" and len(e) >= 3:
+        if h in ("define", "define-rep") and len(e) >= 3:
             walk(e[2], in_kernel)
             return
         if h in ("let", "let*") and len(e) >= 3:
@@ -725,7 +725,7 @@ class _Compiler:
         h = expr[0]
         if h == "quote":
             return self._compile_expr(f"'{expr[1]}", env)
-        if h == "define":
+        if h in ("define", "define-rep"):
             val = self._compile_expr(expr[2], env)
             env[expr[1]] = val
             return val
@@ -2286,6 +2286,26 @@ class _Compiler:
                         if ok:
                             hd.B_entries.append((q0 + i, k0 + j, s_sign))
                 return
+
+        if isinstance(expr, list) and len(expr) in (3, 4) and expr[0] == "steer":
+            q_s = self._materialize_lag(self._compile_expr(expr[1], env))
+            k_e = expr[2]
+            k_s = self._materialize_lag(
+                self._compile_expr(k_e[1], env)
+                if (isinstance(k_e, list) and len(k_e) == 2 and k_e[0] == "key")
+                else self._compile_expr(k_e, env)
+            )
+            w_s = float(_as_num(expr[3])) if len(expr) == 4 and _as_num(expr[3]) is not None else 1.0
+            eff_sc = scale * w_s
+            if deps_out is not None:
+                deps_out.extend([q_s, k_s])
+            qi, ki = len(hd.q_reads), len(hd.k_reads)
+            hd.q_reads.append(4.0 * self._vec_of(q_s))
+            hd.gammas.append(abs(eff_sc))
+            hd.k_reads.append(4.0 * self._vec_of(k_s))
+            hd.k_reads.append(self._anchor(0.5))
+            hd.B_entries.append((qi, ki, 1.0 if eff_sc >= 0 else -1.0))
+            return
 
         if isinstance(expr, list) and len(expr) == 3 and expr[0] == "when":
             q_s = self._materialize_lag(self._compile_expr(expr[1], env))

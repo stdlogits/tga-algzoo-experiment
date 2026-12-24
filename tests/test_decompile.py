@@ -242,4 +242,34 @@ def test_decompile_simplify_first_end_to_end():
     assert res.eval_agree is not None and res.eval_agree >= 0.99
 
 
+def test_fused_rep_graph_and_prompt_zooid_decompile():
+    """Fused decompiler emits signed `carry`/`steer` `rep_graph` and `decompile_prompt` lifts single-prompt zooid circuits."""
+    from test_lm_decompile import _make_heterogeneous_routed_listing
+    from tga_algzoo.decompile import decompile_prompt
+
+    # 1. Corpus-level fused decompile produces a valid `rep_graph` with carry/steer edge breakdown!
+    src_ind = "(hybrid (n 6) (tok 4) (out 5) (readout all) causal nope (kv-get (kv-store (shift 1 tok) tok) tok 'none))"
+    lst_ind = compile_program(src_ind)
+    x_ind = torch.randint(0, 4, (64, 6), generator=torch.Generator().manual_seed(17))
+    res_ind = decompile(lst_ind, x_ind)
+    assert res_ind.hole_fraction == 0.0
+    assert "nodes" in res_ind.rep_graph and "edges" in res_ind.rep_graph
+    assert res_ind.rep_graph["summary"]["n_reps"] >= 1
+    assert any("pos_frac" in e for e in res_ind.edges if e["side"] not in ("B", "route"))
+
+    # 2. Prompt-level zooid decompiler works on heterogeneous block-routed models (`B == 1`)!
+    lst_lm = _make_heterogeneous_routed_listing(seed=19)
+    x_bg = torch.randint(0, 32, (8, 12), generator=torch.Generator().manual_seed(21))
+    x_one = x_bg[0]
+    p_res = decompile_prompt(lst_lm, x_one, x_bg=x_bg, max_zooids=3)
+    assert p_res.stats["pass"] == "prompt"
+    assert p_res.stats["check_issues"] == []
+    assert shrdlu.check_program(shrdlu.parse_program(p_res.text)) == []
+    assert not re.search(r"\bL\d+\b|\bOV\b|\bMLP\b|\bALPHA\b|\bBETA\b", p_res.text)
+    assert len(p_res.edges) > 0
+    assert "zooids" in p_res.rep_graph and "spine" in p_res.rep_graph
+    assert "circuit_margin_drop" in p_res.subcircuit_metrics
+
+
+
 

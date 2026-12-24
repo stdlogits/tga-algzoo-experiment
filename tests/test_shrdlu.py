@@ -403,6 +403,34 @@ def test_gate4_shrdlu_edge_cases():
     # On tok==1: draft puts 4.0 on 3 and 2.5 on 4 -> refinement suppresses 3 (-3.0 -> 1.0) and boosts 4 (+1.0 -> 3.5) -> pred 4!
     assert ev_ref.preds[0, 1].item() == 4 and abs(ev_ref.value.data[0, 1, 3].item() - 1.0) < 1e-5
 
+    # 9. Split-Q/K `(steer q k [w])` inside `select`/`select~` and strictly symbolic `(define-rep ...)`
+    src_steer = """
+    (btga (n 5) (tok 6) (out 7) (readout all) causal
+      (define-rep q-rep (in? tok (2 4)))
+      (define-rep k-rep (in? tok (1 5)))
+      (fetch (select (where (steer q-rep k-rep) 1)) tok 'none))
+    """
+    p_st = shrdlu.parse_program(src_steer)
+    assert shrdlu.check_program(p_st) == []
+    ev_st = shrdlu.eval_program(p_st, torch.tensor([[3, 1, 0, 2, 4]]))
+    assert ev_st.preds[0, 3].item() == 1 and ev_st.preds[0, 2].item() == 6  # 'none
+    # Multi-factor bilinear `(steer ...)` weighting inside `select~`
+    src_st2 = """
+    (btga (n 4) (tok 6) (out 6) (readout all) causal
+      (define-rep q-a (= tok 4))
+      (define-rep k-hi (= tok 2))
+      (define-rep k-lo (= tok 1))
+      (fetch (select (+ (steer q-a k-hi 2.0) (steer q-a k-lo 0.5))) tok))
+    """
+    p_st2 = shrdlu.parse_program(src_st2)
+    assert shrdlu.check_program(p_st2) == []
+    ev_st2 = shrdlu.eval_program(p_st2, torch.tensor([[1, 2, 0, 4]]))
+    assert ev_st2.preds[0, 3].item() == 2
+    # `(steer ...)` outside an attention score is rejected by static checker
+    p_bad = shrdlu.parse_program("(btga (n 4) (tok 4) (out 4) (readout all) (steer tok tok))")
+    assert any("steer" in msg for msg in shrdlu.check_program(p_bad))
+
+
 
 
 

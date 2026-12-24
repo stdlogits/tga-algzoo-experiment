@@ -118,7 +118,8 @@ class LedgerStream:
 
 @dataclass
 class DecompileResult:
-    """Standalone `shrdlu` program plus unit-circuit provenance, real RelP `unit_graph` edges, and metrics."""
+    """Standalone `shrdlu` program plus unit-circuit provenance, real RelP `unit_graph` edges,
+    representation graph (`carry` vs `steer`), and causal verification metrics."""
 
     program: shrdlu.Program
     text: str
@@ -128,6 +129,7 @@ class DecompileResult:
     stats: dict[str, Any]
     edges: list[dict[str, Any]] = field(default_factory=list)
     subcircuit_metrics: dict[str, Any] = field(default_factory=dict)
+    rep_graph: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -585,6 +587,162 @@ def _classify_conv_taps(c: np.ndarray) -> tuple[str, list[int]]:
     return "smooth", [int(lags[i]) for i in order if fracs[i] >= 0.12]
 
 
+def _attribute_unit_read(
+    unit_name: str,
+    sides: tuple[str, ...],
+    w: np.ndarray,
+    nr_by_stream: dict[str, np.ndarray],
+    nr_total: np.ndarray,
+    in_edges_by_target: dict[str, list[dict[str, Any]]] | None,
+    unit_to_stream: dict[str, str] | None,
+    *,
+    var_frac: float = 0.08,
+    max_streams: int = 2,
+) -> list[tuple[str, float]]:
+    """Fuse Stage 1's real RelP incoming edges with residual variance attribution for one unit read."""
+    var_attr = _attribute_vector(w, nr_by_stream, nr_total, var_frac=var_frac, max_streams=max_streams)
+    # A zero-variance read (e.g. a constant anchor Q reading a constant slot of `pos`) must stay `"one"`.
+    if not var_attr or not in_edges_by_target or not unit_to_stream:
+        return var_attr
+    relp_shares: dict[str, float] = {}
+    for e in in_edges_by_target.get(unit_name, ()):
+        if str(e.get("side", "")) not in sides:
+            continue
+        src = str(e.get("source", ""))
+        if src == "token":
+            sname = "tok"
+        elif src in ("x", "pos"):
+            sname = src
+        else:
+            sname = unit_to_stream.get(src, "")
+        if sname and sname in nr_by_stream and sname != "one":
+            relp_shares[sname] = relp_shares.get(sname, 0.0) + float(e.get("share", 0.0))
+    if not relp_shares:
+        return var_attr
+    # Combine variance share and real RelP share (giving causal RelP edges genuine tie-breaking power
+    # when residual streams are superposed or correlated!)
+    combined: dict[str, float] = {nm: 0.55 * sc for nm, sc in var_attr}
+    for nm, rs in relp_shares.items():
+        if rs >= 0.06:
+            combined[nm] = combined.get(nm, 0.0) + 0.45 * rs
+    if not combined:
+        return var_attr
+    ranked = sorted(combined.items(), key=lambda kv: -kv[1])
+    return [(nm, sc) for nm, sc in ranked if sc >= var_frac * 0.65][:max_streams]
+
+
+def _build_rep_graph(
+    provenance: list[dict[str, Any]],
+    ug_edges: list[dict[str, Any]],
+    *,
+    bos_ratios: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Build a cumulative representation graph (`carry` vs `steer` edges + `inherent` vs `dependent` roots)
+    by aggregating real signed RelP `unit_graph` edges across lifted circuits/representations."""
+    steer_sides = {"q", "k", "B", "route", "a", "b"}
+    carry_sides = {"v", "gate", "up", "output"}
+
+    nodes: list[dict[str, Any]] = []
+    unit_to_rep: dict[str, str] = {"token": "tok", "x": "x", "pos": "pos"}
+    for pv in provenance:
+        if pv.get("is_hole") or pv.get("kind") == "dead":
+            continue
+        nm = str(pv["name"])
+        units = [str(u) for u in pv.get("units", [])]
+        for u in units:
+            base_u = u.rstrip("+-")
+            unit_to_rep.setdefault(base_u, nm)
+        br = None if bos_ratios is None else bos_ratios.get(nm)
+        root_type = "inherent" if (br is not None and br >= 2.5) else "dependent"
+        nodes.append({
+            "name": nm,
+            "kind": pv.get("kind"),
+            "basis": pv.get("basis"),
+            "layer": pv.get("layer", -1),
+            "layers": pv.get("layers", [pv.get("layer", -1)]),
+            "n_units": len(units),
+            "root_type": root_type,
+            "gloss": pv.get("gloss") or pv.get("notes", ""),
+        })
+
+    # Aggregate real RelP edges between representations, separated by role (`carry` vs `steer`)!
+    # Also bridge 2-hop steering paths `rep_A --(q/k/a/b)--> ctrl_unit --(B / route)--> OV(rep_B)`
+    # so `rep_graph` captures genuine representation-to-representation `steer` edges!
+    ctrl_to_targets: dict[str, list[tuple[str, float]]] = {}
+    for e in ug_edges:
+        side = str(e.get("side", ""))
+        src_u = str(e.get("source", "")).rstrip("+-")
+        dst_u = str(e.get("target", "")).rstrip("+-")
+        sh = float(e.get("share", 0.0))
+        if side == "route":
+            dst_r = unit_to_rep.get(dst_u)
+            if dst_r:
+                ctrl_to_targets.setdefault(src_u, []).append((dst_r, sh))
+    # Propagate 1 hop backward across `K --(B)--> Q` so `K` also reaches `Q`'s routed OV reps!
+    for e in ug_edges:
+        if str(e.get("side", "")) == "B":
+            src_k = str(e.get("source", "")).rstrip("+-")
+            dst_q = str(e.get("target", "")).rstrip("+-")
+            sh_b = float(e.get("share", 0.0))
+            for dst_r, sh_r in ctrl_to_targets.get(dst_q, ()):
+                ctrl_to_targets.setdefault(src_k, []).append((dst_r, sh_b * sh_r))
+
+    agg: dict[tuple[str, str, str], dict[str, float]] = {}
+
+    def _add_agg(src_r: str, dst_r: str, role: str, sh: float, pf: float) -> None:
+        if not src_r or not dst_r or src_r == dst_r or sh <= 1e-6:
+            return
+        rec = agg.setdefault((src_r, dst_r, role), {"share": 0.0, "pos_w": 0.0, "neg_w": 0.0, "count": 0.0})
+        rec["share"] += sh
+        rec["pos_w"] += sh * pf
+        rec["neg_w"] += sh * (1.0 - pf)
+        rec["count"] += 1.0
+
+    for e in ug_edges:
+        src_u = str(e.get("source", "")).rstrip("+-")
+        dst_u = str(e.get("target", "")).rstrip("+-")
+        side = str(e.get("side", ""))
+        src_r = unit_to_rep.get(src_u)
+        dst_r = "output" if dst_u == "output" else unit_to_rep.get(dst_u)
+        sh = float(e.get("share", 0.0))
+        pf = float(e.get("pos_frac", 0.5))
+        if src_r and dst_r:
+            role = "steer" if side in steer_sides else ("carry" if side in carry_sides else "other")
+            _add_agg(src_r, dst_r, role, sh, pf)
+        elif src_r and side in ("q", "k", "a", "b") and dst_u in ctrl_to_targets:
+            # Bridge `rep_A --(q/k/a/b)--> Q/K/ALPHA/BETA --(B/route)--> rep_B` as a `steer` edge!
+            for br_dst, br_sh in ctrl_to_targets[dst_u]:
+                _add_agg(src_r, br_dst, "steer", sh * br_sh, pf)
+
+    rep_edges: list[dict[str, Any]] = []
+    for (src_r, dst_r, role), rec in sorted(agg.items(), key=lambda kv: -kv[1]["share"]):
+        tot_w = rec["pos_w"] + rec["neg_w"]
+        pf_agg = rec["pos_w"] / tot_w if tot_w > 1e-12 else 0.5
+        rep_edges.append({
+            "source": src_r,
+            "target": dst_r,
+            "role": role,
+            "share": round(rec["share"], 4),
+            "pos_frac": round(pf_agg, 4),
+            "sign": round(2.0 * pf_agg - 1.0, 4),
+            "edge_count": int(rec["count"]),
+        })
+
+    n_carry = sum(1 for e in rep_edges if e["role"] == "carry")
+    n_steer = sum(1 for e in rep_edges if e["role"] == "steer")
+    return {
+        "nodes": nodes,
+        "edges": rep_edges,
+        "summary": {
+            "n_reps": len(nodes),
+            "n_edges": len(rep_edges),
+            "n_carry_edges": n_carry,
+            "n_steer_edges": n_steer,
+            "n_inherent": sum(1 for n in nodes if n["root_type"] == "inherent"),
+        },
+    }
+
+
 def _attribute_vector(
     w: np.ndarray,
     nr_by_stream: dict[str, np.ndarray],
@@ -1028,18 +1186,34 @@ def _factor_discrete_score_table(
                 if r2_e > 0.94 and slope < -0.05:
                     return (["ema~", _round_clean(-slope)], span)
 
-    # 6. Rank-1 binary outer product `(when p(u) (key q(v)))`
+    # 6. Rank-1 & Rank-2 split-Q/K bilinear outer product `(steer q_pred k_pred)` (with peeling!)
     Mc = Ms - Ms.mean()
     U_svd, S_svd, Vt_svd = np.linalg.svd(Mc, full_matrices=False)
-    if len(S_svd) >= 1 and float(S_svd[0] ** 2 / max(1e-12, np.sum(S_svd**2))) > 0.90:
+    tot_sv2 = max(1e-12, float(np.sum(S_svd**2)))
+    if len(S_svd) >= 1 and float(S_svd[0] ** 2 / tot_sv2) > 0.88:
         u1, v1 = U_svd[:, 0], Vt_svd[0]
         if np.max(np.abs(u1)) > 1e-6 and np.max(np.abs(v1)) > 1e-6:
             if u1[np.argmax(np.abs(u1))] < 0:
                 u1, v1 = -u1, -v1
             u_res = _analyze_1d_curve(seen_rows.astype(np.float64), u1, u_name, u_kind, U)
             v_res = _analyze_1d_curve(seen_cols.astype(np.float64), v1, v_name, v_kind, V)
-            if u_res is not None and v_res is not None and u_res[2] == "bool" and v_res[2] == "bool":
-                return (["when", u_res[0], ["key", v_res[0]]], span)
+            if u_res is not None and v_res is not None:
+                return (["steer", u_res[0], v_res[0]], span)
+    elif len(S_svd) >= 2 and float((S_svd[0] ** 2 + S_svd[1] ** 2) / tot_sv2) > 0.92:
+        # Peel 2 orthogonal rank-1 split-Q/K steering factors `(+ (steer q1 k1) (steer q2 k2))`
+        steers: list[Any] = []
+        for rk in range(2):
+            ur, vr = U_svd[:, rk], Vt_svd[rk]
+            if np.max(np.abs(ur)) <= 1e-6 or np.max(np.abs(vr)) <= 1e-6:
+                continue
+            if ur[np.argmax(np.abs(ur))] < 0:
+                ur, vr = -ur, -vr
+            u_r = _analyze_1d_curve(seen_rows.astype(np.float64), ur, u_name, u_kind, U)
+            v_r = _analyze_1d_curve(seen_cols.astype(np.float64), vr, v_name, v_kind, V)
+            if u_r is not None and v_r is not None:
+                steers.append(["steer", u_r[0], v_r[0]])
+        if len(steers) == 2:
+            return (["+", steers[0], steers[1]], span)
 
     return None
 
@@ -1055,6 +1229,8 @@ def _factor_btga_head_kernel(
     nr_total: np.ndarray,
     vs: int,
     cfg: DecompileConfig,
+    in_edges_by_target: dict[str, list[dict[str, Any]]] | None = None,
+    unit_to_stream: dict[str, str] | None = None,
 ) -> _KernelInfo:
     """Stage 3a: Pair-credit-guided algebraic factoring of `bTGA` Q/K/B_h units on train split `[:vs]`."""
     D = ly.head_dim
@@ -1102,18 +1278,36 @@ def _factor_btga_head_kernel(
             if not active_q or not active_k:
                 return _KernelInfo(expr="uniform", score_expr=None, kind="uniform", units=qk_units, bank_dof=qk_dof)
 
-    # Attribute active Q (using query slice `nr_q`!) and K on train split `[:vs]`
+    # Attribute active Q (using query slice `nr_q`!) and K on train split `[:vs]`, fused with Stage 1 RelP edges!
     nr_q_tot = nr_total[:, -1:] if (Tq == 1 and nr_total.shape[1] > 1) else nr_total
     nr_q_map = {
         nm: (arr[:, -1:] if (Tq == 1 and arr.shape[1] > 1) else arr)
         for nm, arr in nr_by_stream.items()
     }
     q_attr = {
-        i: (at[0][0] if (at := _attribute_vector(ly.q[h, i], nr_q_map, nr_q_tot, var_frac=cfg.read_var_frac, max_streams=1)) else "one")
+        i: (
+            at[0][0]
+            if (
+                at := _attribute_unit_read(
+                    f"L{l} Q {h}.{i}", ("q",), ly.q[h, i], nr_q_map, nr_q_tot,
+                    in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+                )
+            )
+            else "one"
+        )
         for i in active_q
     }
     k_attr = {
-        j: (at[0][0] if (at := _attribute_vector(ly.k[h, j], nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=1)) else "one")
+        j: (
+            at[0][0]
+            if (
+                at := _attribute_unit_read(
+                    f"L{l} K {h}.{j}", ("k",), ly.k[h, j], nr_by_stream, nr_total,
+                    in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+                )
+            )
+            else "one"
+        )
         for j in active_k
     }
 
@@ -1267,7 +1461,7 @@ def _factor_btga_head_kernel(
             )
     elif len(factors) == 2:
         (f1, _s1, d1), (f2, _s2, d2) = factors
-        is_pred1 = isinstance(f1, list) and f1[0] in ("=", "<>", "<", "<=", ">", ">=", "when")
+        is_pred1 = isinstance(f1, list) and f1[0] in ("=", "<>", "<", "<=", ">", ">=", "when", "steer")
         if is_pred1 and d1 > 1.5 * d2:
             sc_expr = ["where", f1, f2]
         else:
@@ -1347,6 +1541,8 @@ def _try_lift_bgdn_head(
     x_tr: torch.Tensor,
     vs: int,
     cfg: DecompileConfig,
+    in_edges_by_target: dict[str, list[dict[str, Any]]] | None = None,
+    unit_to_stream: dict[str, str] | None = None,
 ) -> list[tuple[Any, str, int | None, list[int], str]]:
     """Stage 3b: Derive candidate `(expr, kind, domain, ov_cols, note)` circuits on train split `[:vs]`.
 
@@ -1364,9 +1560,15 @@ def _try_lift_bgdn_head(
     B_tr, Tq, _ = o_h.shape
     T = alpha_h.shape[1]
 
-    def attr_conv_read(w: np.ndarray, c_tap: np.ndarray) -> tuple[str, str, list[int]]:
+    def attr_conv_read(w: np.ndarray, c_tap: np.ndarray, unit_name: str = "", side: str = "v") -> tuple[str, str, list[int]]:
         ck, lags = _classify_conv_taps(c_tap)
-        at = _attribute_vector(w, nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=1)
+        if unit_name:
+            at = _attribute_unit_read(
+                unit_name, (side,), w, nr_by_stream, nr_total,
+                in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+            )
+        else:
+            at = _attribute_vector(w, nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=1)
         return (at[0][0] if at else "one"), ck, lags
 
     def wrap_lag(sname: str, ck: str, lags: list[int]) -> Any:
@@ -1382,7 +1584,7 @@ def _try_lift_bgdn_head(
     if float(np.median(alpha_h)) < 0.08 or float(np.quantile(alpha_h, 0.90)) < 0.15:
         by_shift: dict[tuple[str, str, tuple[int, ...]], list[int]] = {}
         for c in active_ov:
-            sn, ck, lags = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c])
+            sn, ck, lags = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c], f"L{l} OV {h}.{c}", "v")
             if sn != "one" and ck in ("shift", "diff"):
                 by_shift.setdefault((sn, ck, tuple(lags)), []).append(c)
         out: list[tuple[Any, str, int | None, list[int], str]] = []
@@ -1395,7 +1597,10 @@ def _try_lift_bgdn_head(
 
     # --- Regime 2: Negative-eigenvalue `toggle` / `scan-group` (`max(beta) > 1.25`) ---
     if float(np.quantile(beta_h, 0.95)) > 1.25:
-        b_attr = _attribute_vector(ly.b_read[h], nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=1)
+        b_attr = _attribute_unit_read(
+            f"L{l} BETA {h}", ("b",), ly.b_read[h], nr_by_stream, nr_total,
+            in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+        )
         if b_attr:
             bs_name = b_attr[0][0]
             bs = ledger[bs_name]
@@ -1459,10 +1664,11 @@ def _try_lift_bgdn_head(
     active_k = [j for j in range(D) if np.linalg.norm(ly.k[h, j]) > cfg.active_eps]
     active_q = [i for i in range(D) if np.linalg.norm(ly.q[h, i]) > cfg.active_eps]
     if len(active_k) >= 2 and len(active_q) >= 2 and float(np.quantile(beta_h, 0.95)) > 0.30:
-        def majority_stream(reads_mat: np.ndarray, convs_mat: np.ndarray, idxs: list[int]) -> tuple[str, str, list[int]] | None:
+        def majority_stream(reads_mat: np.ndarray, convs_mat: np.ndarray, idxs: list[int], role: str) -> tuple[str, str, list[int]] | None:
             votes: dict[tuple[str, str, tuple[int, ...]], float] = {}
+            side = "k" if role == "K" else "q"
             for idx in idxs:
-                sn, ck, lags = attr_conv_read(reads_mat[idx], convs_mat[idx])
+                sn, ck, lags = attr_conv_read(reads_mat[idx], convs_mat[idx], f"L{l} {role} {h}.{idx}", side)
                 if sn != "one" and ck == "shift":
                     votes[(sn, ck, tuple(lags))] = votes.get((sn, ck, tuple(lags)), 0.0) + float(np.linalg.norm(reads_mat[idx]))
             if not votes:
@@ -1470,8 +1676,8 @@ def _try_lift_bgdn_head(
             best = max(votes.items(), key=lambda kv: kv[1])[0]
             return best[0], best[1], list(best[2])
 
-        k_maj = majority_stream(ly.k[h], ly.k_conv[h], active_k)
-        q_maj = majority_stream(ly.q[h], ly.q_conv[h], active_q)
+        k_maj = majority_stream(ly.k[h], ly.k_conv[h], active_k, "K")
+        q_maj = majority_stream(ly.q[h], ly.q_conv[h], active_q, "Q")
 
         if k_maj is not None and q_maj is not None:
             ks_n, k_ck, k_lags = k_maj
@@ -1575,7 +1781,10 @@ def _try_lift_bgdn_head(
 
     # 4a. Binary reset alpha (`latch` vs `reset-count`)
     if a_low < 0.25 and a_high > 0.75:
-        a_at = _attribute_vector(ly.a_read[h], nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=1)
+        a_at = _attribute_unit_read(
+            f"L{l} ALPHA {h}", ("a",), ly.a_read[h], nr_by_stream, nr_total,
+            in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+        )
         if a_at:
             as_n = a_at[0][0]
             as_s = ledger[as_n]
@@ -1686,6 +1895,8 @@ def _lift_btga_ov_groups(
     nr_total: np.ndarray,
     vs: int,
     cfg: DecompileConfig,
+    in_edges_by_target: dict[str, list[dict[str, Any]]] | None = None,
+    unit_to_stream: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     """Stage 3c: Group active bTGA OV units across & inside heads on train split `[:vs]`."""
     H, D, d = lst.heads, lst.head_dim, lst.d
@@ -1733,7 +1944,10 @@ def _lift_btga_ov_groups(
         for h, c, _ in items:
             g_pre = nr_q @ ly.ov[h, c, 0].astype(np.float64)
             g_act = 1.0 / (1.0 + np.exp(-np.clip(g_pre, -40.0, 40.0)))
-            v_at = _attribute_vector(ly.ov[h, c, 1], nr_by_stream, nr_total, var_frac=cfg.read_var_frac, max_streams=2)
+            v_at = _attribute_unit_read(
+                f"L{l} OV {h}.{c}", ("v",), ly.ov[h, c, 1], nr_by_stream, nr_total,
+                in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=2,
+            )
             v_names = [s for s, _ in v_at]
             v_name = v_names[0] if v_names else "one"
             if float(np.std(g_act)) < 0.08 and float(np.mean(g_act)) > 0.50:
@@ -1742,7 +1956,10 @@ def _lift_btga_ov_groups(
                 else:
                     open_units.append((h, c, v_name, v_names))
             else:
-                g_at = _attribute_vector(ly.ov[h, c, 0], nr_q_map, nr_q, var_frac=cfg.read_var_frac, max_streams=1)
+                g_at = _attribute_unit_read(
+                    f"L{l} OV {h}.{c}", ("gate",), ly.ov[h, c, 0], nr_q_map, nr_q,
+                    in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+                )
                 g_name = g_at[0][0] if g_at else "one"
                 if g_name == "one" or v_name == "one":
                     unattr_units.append((h, c))
@@ -2794,8 +3011,9 @@ def _lift_dual_lens_pass(
     decode_token: Callable[[int], str] | None = None,
     t_start: float = 0.0,
     simp_stats: dict[str, Any] | None = None,
+    seed_streams: dict[str, LedgerStream] | None = None,
 ) -> DecompileResult:
-    """Dual S/R-lens unit-circuit lifting reusing Stage 1's real RelP `unit_graph` edges & lenses."""
+    """Fused RelP-driven Dual S/R-Lens & Representation unit-circuit lifter (Unified Stage 2B)."""
     top_k_qk_heads = cfg.top_k_qk_heads
     top_k_btga_heads = cfg.top_k_btga_heads
     top_k_mlp_units = cfg.top_k_mlp_units
@@ -2813,10 +3031,12 @@ def _lift_dual_lens_pass(
     L, d, V, C = lst.n_layers, lst.d, lst.vocab, lst.out
     assert V is not None
 
-    # Index real incoming RelP edges from `unit_graph.trace_listing` by target unit name!
+    # Index real incoming AND outgoing signed RelP edges from `unit_graph.trace_listing`!
     in_edges_by_target: dict[str, list[dict[str, Any]]] = {}
+    out_edges_by_source: dict[str, list[dict[str, Any]]] = {}
     for e in ug_edges:
         in_edges_by_target.setdefault(str(e["target"]), []).append(e)
+        out_edges_by_source.setdefault(str(e["source"]), []).append(e)
 
     prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
     base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
@@ -2995,6 +3215,55 @@ def _lift_dual_lens_pass(
     # Map lifted upstream unit names (`"L{l} OV {h}.{c}"`, `"L{l} MLP {m}"`) -> stream names for real RelP edge composition!
     unit_to_stream: dict[str, str] = {}
     stream_info: dict[str, dict[str, Any]] = {}
+    bos_ratios: dict[str, float] = {}
+
+    def _record_bos_ratio(cname: str, act_tr: np.ndarray) -> None:
+        if act_tr.ndim == 2 and act_tr.shape[1] >= 2:
+            m_bos = float(np.mean(np.abs(act_tr[:, 0])))
+            m_rest = float(np.mean(np.abs(act_tr[:, 1:]))) + 1e-6
+            bos_ratios[cname] = m_bos / m_rest
+
+    # Ingest any verified algebraic Ledger streams handed over from Stage 2A!
+    if seed_streams:
+        for nm_s, st_s in seed_streams.items():
+            if st_s.is_hole or st_s.sym.ndim != 2 or st_s.sym.shape[1] != T:
+                continue
+            used_names.add(nm_s)
+            stream_exprs.append((nm_s, st_s.expr, "ledger-stream", st_s.notes))
+            sym_tr_s = st_s.sym[:vs].astype(np.float64)
+            sym_va_s = st_s.sym[vs:].astype(np.float64)
+            stream_info[nm_s] = {
+                "kind": st_s.kind,
+                "act_tr": sym_tr_s,
+                "act_va": sym_va_s,
+                "bool_tr": sym_tr_s > 0.5,
+                "bool_va": sym_va_s > 0.5,
+                "gloss": st_s.notes,
+            }
+            _record_bos_ratio(nm_s, sym_tr_s)
+            circuits.append(_CircuitEntry(
+                name=nm_s, kind="ledger-stream", expr=st_s.expr, units=list(st_s.units),
+                layers=[st_s.layer] if st_s.layer >= 0 else [],
+                relp_score=1.0, bank_dof=st_s.bank_dof, expr_dof=st_s.expr_dof,
+                causal_kl=round(st_s.causal_kl, 5), control_kl=round(st_s.control_kl, 5),
+                metrics={"basis": "Ledger", "subspace_r2": round(st_s.subspace_r2, 4)},
+                is_hole=False, gloss=st_s.notes, layer=st_s.layer, sublayer=st_s.sublayer,
+                notes=f"[Ledger->DualLens] {st_s.notes}",
+            ))
+            for uid in st_s.units:
+                base_u = str(uid).rstrip("+-")
+                unit_to_stream[base_u] = nm_s
+                parts_u = base_u.split()
+                if len(parts_u) == 3 and parts_u[0].startswith("L"):
+                    li_u = int(parts_u[0][1:])
+                    if parts_u[1] == "OV" and "." in parts_u[2]:
+                        hh_u, cc_u = (int(z) for z in parts_u[2].split(".", 1))
+                        claimed_ov.add((li_u, hh_u, cc_u))
+                        lifted_unit_dof[base_u] = _ov_unit_dof(lst.layers[li_u], hh_u, cc_u)
+                    elif parts_u[1] == "MLP":
+                        mm_u = int(parts_u[2])
+                        claimed_mlp.add((li_u, mm_u))
+                        lifted_unit_dof[base_u] = _mlp_unit_dof(lst.layers[li_u], mm_u)
 
     # =============================================================================================
     # FAMILY 1 & 2: Individual bGDN OV-Channel Circuits (Sub-Head Split + Cross-Head Unification!)
@@ -3688,8 +3957,10 @@ def _lift_dual_lens_pass(
                         else:
                             combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_dup_eff], "duplicate suppress"))
 
-    # --- 4b. Feature-to-Feature Attention-Neuron Pairs `(Q_i --B_{h,ij}--> K_j)` via Exact Centered Pair Credit ---
-    # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `lens.btga_pair_credits` (avoiding dense-neuron cancellation)!
+    # --- 4b. Split-Q/K Steering Circuits `(Q_i --B_{h,ij}--> K_j -> OV)` via Centered Pair Credit + RelP Edges ---
+    # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `lens.btga_pair_credits`,
+    # linking Q_i and K_j to upstream representations in `stream_info` via Stage 1 RelP edges OR `tok`
+    # and tracing downstream `route` edges to routed OV channels!
     attn_pair_cands: list[tuple[float, int, int, int, int, float, float]] = []
     for l, (rms_c, sgn_c) in btga_credits.items():
         ly = lst.layers[l]
@@ -3707,8 +3978,38 @@ def _lift_dual_lens_pass(
                     attn_pair_cands.append((cred, l, h, qi, kj, float(ly.B[h, qi, kj]), float(sgn_c[h, qi, kj])))
     attn_pair_cands.sort(key=lambda z: -z[0])
 
-    # Group co-aligned `(Q_i, K_j)` attention-neuron pairs (e.g. twin wires carrying the same Q/K feature match)
-    # into a single circuit before causal `patch_B` verification!
+    def _resolve_qk_driver(unit_name: str, side: str, a_tr: np.ndarray, a_va: np.ndarray) -> dict[str, Any] | None:
+        """Resolve a Q or K neuron's symbolic driver from Stage 1 RelP upstream representations OR `tok`."""
+        # 1. Check real incoming RelP edges from lifted upstream representations in `stream_info`
+        if in_edges_by_target and stream_info:
+            src_sc: dict[str, float] = {}
+            for e in in_edges_by_target.get(unit_name, ()):
+                if str(e.get("side", "")) != side:
+                    continue
+                sn = unit_to_stream.get(str(e["source"]).rstrip("+-"))
+                if sn and sn in stream_info:
+                    src_sc[sn] = src_sc.get(sn, 0.0) + float(e["share"])
+            a_f = a_tr.reshape(-1)
+            an = float(np.linalg.norm(a_f)) + 1e-12
+            for sn, esc in sorted(src_sc.items(), key=lambda kv: -kv[1]):
+                si = stream_info[sn]
+                sf = si["act_tr"].reshape(-1)
+                corr_s = float(np.dot(a_f, sf) / (an * (float(np.linalg.norm(sf)) + 1e-12)))
+                if corr_s >= 0.45:
+                    mv = si["bool_va"]
+                    if mv.any() and (~mv).any() and float(a_va[mv].mean()) > 2.0 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
+                        return {"rep": sn, "expr": sn if si["kind"] == "bool" else [">", sn, 0.5], "toks": [], "mask_va": mv, "gloss": sn, "edge_share": esc}
+        # 2. Fall back to selective `tok` concept set
+        toks = _top_firing_tokens(a_tr, x_tr, max_tokens=5)
+        if not toks:
+            return None
+        mv = np.isin(x_va, toks)
+        if not (mv.any() and (~mv).any()):
+            return None
+        if float(a_va[mv].mean()) <= 2.2 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
+            return None
+        return {"rep": None, "expr": _in_set_expr("tok", toks), "toks": toks, "mask_va": mv, "gloss": _gloss_tokens(toks[:3], decode_token), "edge_share": 0.0}
+
     raw_pairs: list[dict[str, Any]] = []
     for cred, l, h, qi, kj, bval, sgn_cred in attn_pair_cands[: cfg.top_k_attn_pairs]:
         ly = lst.layers[l]
@@ -3716,23 +4017,20 @@ def _lift_dual_lens_pass(
         qa_va = base_run.layers[l]["q"][vs:, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
         ka_tr = base_run.layers[l]["k"][:vs, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
         ka_va = base_run.layers[l]["k"][vs:, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
-        q_toks = _top_firing_tokens(qa_tr, x_tr, max_tokens=5)
-        k_toks = _top_firing_tokens(ka_tr, x_tr, max_tokens=5)
-        if not q_toks or not k_toks:
+        q_drv = _resolve_qk_driver(f"L{l} Q {h}.{qi}", "q", qa_tr, qa_va)
+        k_drv = _resolve_qk_driver(f"L{l} K {h}.{kj}", "k", ka_tr, ka_va)
+        if q_drv is None or k_drv is None:
             continue
-        qm_va = np.isin(x_va, q_toks)
-        km_va = np.isin(x_va, k_toks)
-        if not (qm_va.any() and (~qm_va).any() and km_va.any() and (~km_va).any()):
-            continue
-        # Out-of-sample selectivity check on BOTH Q_i and K_j!
-        if float(qa_va[qm_va].mean()) <= 2.2 * (float(np.mean(np.abs(qa_va[~qm_va]))) + 1e-4):
-            continue
-        if float(ka_va[km_va].mean()) <= 2.2 * (float(np.mean(np.abs(ka_va[~km_va]))) + 1e-4):
-            continue
-        att_op = "attend~" if (sgn_cred >= 0 if abs(sgn_cred) > 1e-6 else bval > 0) else "-attend~"
+        ker_op = "select~" if (sgn_cred >= 0 if abs(sgn_cred) > 1e-6 else bval > 0) else "-select~"
+        # Trace downstream `route` edges from `L{l} Q {h}.{qi}` to OV channels!
+        routed_ovs = [
+            str(e["target"]) for e in out_edges_by_source.get(f"L{l} Q {h}.{qi}", ())
+            if str(e.get("side", "")) == "route" and float(e.get("share", 0.0)) >= 0.05
+        ]
         raw_pairs.append({
             "cred": cred, "l": l, "h": h, "qi": qi, "kj": kj, "bval": bval, "sgn_cred": sgn_cred,
-            "q_toks": q_toks, "k_toks": k_toks, "att_op": att_op, "dof": _qk_pair_dof(ly, h, qi, kj),
+            "q_drv": q_drv, "k_drv": k_drv, "ker_op": ker_op, "routed_ovs": routed_ovs,
+            "dof": _qk_pair_dof(ly, h, qi, kj),
         })
 
     used_rp: set[int] = set()
@@ -3745,18 +4043,44 @@ def _lift_dual_lens_pass(
             if j in used_rp:
                 continue
             pj = raw_pairs[j]
-            if pj["att_op"] != p0["att_op"]:
+            if pj["ker_op"] != p0["ker_op"]:
                 continue
-            q_ov = len(set(p0["q_toks"]) & set(pj["q_toks"])) / max(1, min(len(p0["q_toks"]), len(pj["q_toks"])))
-            k_ov = len(set(p0["k_toks"]) & set(pj["k_toks"])) / max(1, min(len(p0["k_toks"]), len(pj["k_toks"])))
-            if q_ov >= 0.60 and k_ov >= 0.60:
+            q_same = (
+                (p0["q_drv"]["rep"] is not None and p0["q_drv"]["rep"] == pj["q_drv"]["rep"])
+                or (bool(p0["q_drv"]["toks"]) and bool(pj["q_drv"]["toks"]) and len(set(p0["q_drv"]["toks"]) & set(pj["q_drv"]["toks"])) / max(1, min(len(p0["q_drv"]["toks"]), len(pj["q_drv"]["toks"]))) >= 0.60)
+            )
+            k_same = (
+                (p0["k_drv"]["rep"] is not None and p0["k_drv"]["rep"] == pj["k_drv"]["rep"])
+                or (bool(p0["k_drv"]["toks"]) and bool(pj["k_drv"]["toks"]) and len(set(p0["k_drv"]["toks"]) & set(pj["k_drv"]["toks"])) / max(1, min(len(p0["k_drv"]["toks"]), len(pj["k_drv"]["toks"]))) >= 0.60)
+            )
+            if q_same and k_same:
                 pgrp.append(pj)
                 used_rp.add(j)
 
-        q_merged = list(dict.fromkeys(t for p in pgrp for t in p["q_toks"]))[:5]
-        k_merged = list(dict.fromkeys(t for p in pgrp for t in p["k_toks"]))[:5]
-        qm_va = np.isin(x_va, q_merged)
-        km_va = np.isin(x_va, k_merged)
+        if p0["q_drv"]["rep"] is not None:
+            _materialize_stream(p0["q_drv"]["rep"])
+            q_ex = p0["q_drv"]["expr"]
+            q_merged: list[int] = []
+            qm_va = p0["q_drv"]["mask_va"]
+            q_gl = p0["q_drv"]["gloss"]
+        else:
+            q_merged = list(dict.fromkeys(t for p in pgrp for t in p["q_drv"]["toks"]))[:5]
+            q_ex = _in_set_expr("tok", q_merged)
+            qm_va = np.isin(x_va, q_merged)
+            q_gl = _gloss_tokens(q_merged[:3], decode_token)
+
+        if p0["k_drv"]["rep"] is not None:
+            _materialize_stream(p0["k_drv"]["rep"])
+            k_ex = p0["k_drv"]["expr"]
+            k_merged: list[int] = []
+            km_va = p0["k_drv"]["mask_va"]
+            k_gl = p0["k_drv"]["gloss"]
+        else:
+            k_merged = list(dict.fromkeys(t for p in pgrp for t in p["k_drv"]["toks"]))[:5]
+            k_ex = _in_set_expr("tok", k_merged)
+            km_va = np.isin(x_va, k_merged)
+            k_gl = _gloss_tokens(k_merged[:3], decode_token)
+
         has_k = (np.cumsum(km_va.astype(np.int32), axis=1) > 0) if lst.causal else np.broadcast_to(km_va.any(axis=1, keepdims=True), km_va.shape)
         pair_active = qm_va & has_k
         if not (pair_active.any() and (~pair_active).any()):
@@ -3767,20 +4091,22 @@ def _lift_dual_lens_pass(
         kl_off, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(~pair_active, device=dev))
         if kl_on <= max(1e-6, 1.3 * kl_off):
             continue
-        ex = [p0["att_op"], _in_set_expr("tok", q_merged), _in_set_expr("tok", k_merged), "tok"]
+        # Native split-Q/K `select~` with `(steer q-expr k-expr)`!
+        ex = ["fetch", [p0["ker_op"], ["where", ["steer", q_ex, k_ex], 1]], "tok", "'none"]
         b_dof = sum(p["dof"] for p in pgrp)
         e_dof = shrdlu.expr_dof(ex)
         if e_dof >= b_dof:
             continue
-        cname = _slug_name("attn", [q_merged[0], k_merged[0]], decode_token, used_names)
-        gl = f"Q({_gloss_tokens(q_merged[:3], decode_token)}) -> K({_gloss_tokens(k_merged[:3], decode_token)})"
+        slug_ids = (q_merged[:1] or []) + (k_merged[:1] or [])
+        cname = _slug_name("steer", slug_ids, decode_token, used_names)
+        gl = f"steer Q({q_gl}) -> K({k_gl})"
         u_ids: list[str] = []
+        routed_ov_all = list(dict.fromkeys(u for p in pgrp for u in p["routed_ovs"]))
         for p in pgrp:
             for uid in (f"L{p['l']} Q {p['h']}.{p['qi']}", f"L{p['l']} K {p['h']}.{p['kj']}", f"L{p['l']} B {p['h']}.{p['qi']}->{p['kj']}"):
                 if uid not in u_ids:
                     u_ids.append(uid)
             lifted_unit_dof[f"L{p['l']} QKPAIR {p['h']}.{p['qi']}->{p['kj']}"] = p["dof"]
-            ly_p = lst.layers[p["l"]]
 
         lyrs_p = sorted({p["l"] for p in pgrp})
         circuits.append(_CircuitEntry(
@@ -3793,9 +4119,11 @@ def _lift_dual_lens_pass(
                 "n_pairs": len(pgrp), "pair_credit": round(sum(p["cred"] for p in pgrp), 4),
                 "signed_credit": round(sum(p["sgn_cred"] for p in pgrp), 4),
                 "q_toks": q_merged, "k_toks": k_merged,
+                "q_rep": p0["q_drv"]["rep"], "k_rep": p0["k_drv"]["rep"],
+                "routed_ov_count": len(routed_ov_all),
             },
             is_hole=False, gloss=gl, layer=lyrs_p[0], sublayer="btga", head=p0["h"] if len({(p["l"], p["h"]) for p in pgrp}) == 1 else None,
-            notes=f"attention-neuron circuit ({len(pgrp)} Q/K pairs, credit={sum(p['cred'] for p in pgrp):.3f}, kl_on={kl_on:.5f} vs off={kl_off:.5f}): {gl}",
+            notes=f"split-Q/K steer circuit ({len(pgrp)} Q/K pairs, {len(routed_ov_all)} routed OVs, credit={sum(p['cred'] for p in pgrp):.3f}, kl_on={kl_on:.5f} vs off={kl_off:.5f}): {gl}",
         ))
         stream_exprs.append((cname, ex, "attn-neuron", gl))
 
@@ -4221,52 +4549,206 @@ def _lift_dual_lens_pass(
 
 
     # =============================================================================================
-    # FAMILY 6: Superposition-Resolved Cooperative Circuits (Constructive-Sum Unmixing!)
-    #   Groups co-firing superposed MLP + OV poles across layers whose INDIVIDUAL R-lens/W_U
-    #   writes are noisy/polysemantic, but whose router-weighted SUM cancels interference noise
-    #   and concentrates sharply onto a clean low-DOF symbolic target set!
+    # FAMILY 5f: Blind / Readout-Null Steering Representations (task-circuits-experiment blind_subspace)
+    #   Lifts unclaimed high-RelP MLP/OV units whose R-lens and S-lens writes are weak, but whose
+    #   real outgoing RelP edges steer downstream Q/K/ALPHA/BETA routing!
     # =============================================================================================
-    if cfg.top_k_coop_contexts > 0 and superposed_mlp_pool:
-        # Build pool of unlifted active units (MLP + OV) on train split `[:vs]`
-        pool_units: list[tuple[str, int, int, int, int, np.ndarray, np.ndarray, np.ndarray, int]] = []
-        # tuple: (kind, l, h_or_0, idx, sgn, act_tr, act_va, write_vec, dof)
-        for _, l, m, sgn in superposed_mlp_pool[:96]:
-            if (l, m) in claimed_mlp:
+    if out_edges_by_source:
+        steer_sides = {"q", "k", "a", "b"}
+        blind_cands: list[dict[str, Any]] = []
+        for sc, l, m, sgn in superposed_mlp_pool[:96]:
+            if (l, m) in claimed_mlp or l >= L - 1:
+                continue
+            unm = f"L{l} MLP {m}"
+            out_st = [e for e in out_edges_by_source.get(unm, ()) if str(e.get("side", "")) in steer_sides]
+            steer_sh = sum(float(e.get("share", 0.0)) for e in out_st)
+            if steer_sh < 0.08:
                 continue
             ly = lst.layers[l]
             a_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
-            pool_units.append(("mlp", l, 0, m, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.mlp[m, 2] * sgn).astype(np.float64), _mlp_unit_dof(ly, m)))
-        for _, l, h, c, mx in sel_ov_units[:64]:
-            if (l, h, c) in claimed_ov:
+            a_tr_p, a_va_p = a_all[:vs] * sgn, a_all[vs:] * sgn
+            trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
+            if not trig_b:
+                continue
+            va_b = np.isin(x_va, trig_b)
+            if not (va_b.any() and (~va_b).any()):
+                continue
+            if float(a_va_p[va_b].mean()) <= 2.4 * (float(np.mean(np.abs(a_va_p[~va_b]))) + 1e-4):
+                continue
+            blind_cands.append({
+                "kind": "mlp", "l": l, "h": 0, "idx": m, "sgn": sgn, "sc": sc,
+                "steer_share": steer_sh, "n_steer": len(out_st), "trig": trig_b,
+                "act_tr": a_tr_p, "act_va": a_va_p, "dof": _mlp_unit_dof(ly, m),
+            })
+        for sc, l, h, c, mx in sel_ov_units[:64]:
+            if (l, h, c) in claimed_ov or l >= L - 1:
+                continue
+            unm = f"L{l} OV {h}.{c}"
+            out_st = [e for e in out_edges_by_source.get(unm, ()) if str(e.get("side", "")) in steer_sides]
+            steer_sh = sum(float(e.get("share", 0.0)) for e in out_st)
+            if steer_sh < 0.08:
                 continue
             ly = lst.layers[l]
             u = h * ly.head_dim + c
             a_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
             sgn = 1 if float(a_all[:vs].max()) >= float(abs(a_all[:vs].min())) else -1
-            pool_units.append(("ov", l, h, c, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.ov[h, c, 2] * sgn).astype(np.float64), _ov_unit_dof(ly, h, c)))
+            a_tr_p, a_va_p = a_all[:vs] * sgn, a_all[vs:] * sgn
+            trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
+            if not trig_b:
+                continue
+            va_b = np.isin(x_va, trig_b)
+            if not (va_b.any() and (~va_b).any()):
+                continue
+            if float(a_va_p[va_b].mean()) <= 2.4 * (float(np.mean(np.abs(a_va_p[~va_b]))) + 1e-4):
+                continue
+            blind_cands.append({
+                "kind": "ov", "l": l, "h": h, "idx": c, "sgn": sgn, "sc": sc,
+                "steer_share": steer_sh, "n_steer": len(out_st), "trig": trig_b,
+                "act_tr": a_tr_p, "act_va": a_va_p, "dof": _ov_unit_dof(ly, h, c),
+            })
 
-        if len(pool_units) >= 3:
-            # Candidate recurring tokens selected STRICTLY from train split `x_tr` (zero val peeking!)
-            if pm_tr is not None:
-                pm_tr_np = pm_tr.detach().cpu().numpy().astype(bool)
-                cand_x = x_tr[pm_tr_np] if pm_tr_np.any() else x_tr.reshape(-1)
+        blind_cands.sort(key=lambda z: -z["steer_share"])
+        used_bl: set[int] = set()
+        for i, b0 in enumerate(blind_cands):
+            if i in used_bl:
+                continue
+            grp = [b0]
+            used_bl.add(i)
+            v0 = b0["act_tr"].reshape(-1)
+            v0_n = float(np.linalg.norm(v0)) + 1e-12
+            for j in range(i + 1, len(blind_cands)):
+                if j in used_bl:
+                    continue
+                bj = blind_cands[j]
+                if abs(bj["l"] - b0["l"]) > 2:
+                    continue
+                vj = bj["act_tr"].reshape(-1)
+                if float(np.dot(v0, vj) / (v0_n * (float(np.linalg.norm(vj)) + 1e-12))) >= 0.55:
+                    grp.append(bj)
+                    used_bl.add(j)
+
+            trig_m = list(dict.fromkeys(t for g in grp for t in g["trig"]))[: cfg.max_set_tokens]
+            tr_in_b = np.isin(x_tr, trig_m)
+            va_in_b = np.isin(x_va, trig_m)
+            if not (tr_in_b.any() and va_in_b.any() and (~va_in_b).any()):
+                continue
+            ab_bl: dict[str, torch.Tensor] = {}
+            u_ids_bl: list[str] = []
+            for g in grp:
+                if g["kind"] == "mlp":
+                    mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["idx"]]
+                    ov_f = mt[torch.as_tensor(~tr_in_b, device=dev)].mean() if (~tr_in_b).any() else mt.mean()
+                    ab_bl[f"L{g['l']} MLP {g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
+                    u_ids_bl.append(f"L{g['l']} MLP {g['idx']}{'+' if g['sgn'] > 0 else '-'}")
+                else:
+                    u_fl = g["h"] * lst.layers[g["l"]].head_dim + g["idx"]
+                    ot = base_run.layers[g["l"]]["ov"][:vs, :, u_fl]
+                    ov_f = ot[torch.as_tensor(~tr_in_b, device=dev)].mean() if (~tr_in_b).any() else ot.mean()
+                    ab_bl[f"L{g['l']} OV {g['h']}.{g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
+                    u_ids_bl.append(f"L{g['l']} OV {g['h']}.{g['idx']}{'+' if g['sgn'] > 0 else '-'}")
+            lg_ab = interp.interpret(lst, x_val, ablate=ab_bl, logits_only=True, prepared=prep).logits
+            kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in_b, device=dev))
+            kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in_b, device=dev))
+            if kl_on <= max(1e-5, 1.3 * kl_off):
+                continue
+            ex_bl = _in_set_expr("tok", trig_m)
+            b_dof_bl = sum(g["dof"] for g in grp)
+            e_dof_bl = shrdlu.expr_dof(ex_bl)
+            if e_dof_bl >= b_dof_bl:
+                continue
+            cname = _slug_name("rep", trig_m, decode_token, used_names)
+            gl = f"blind-steer({_gloss_tokens(trig_m[:4], decode_token)}, out_steer={sum(g['steer_share'] for g in grp):.2f})"
+            lyrs_b = sorted({g["l"] for g in grp})
+            circuits.append(_CircuitEntry(
+                name=cname, kind="blind-rep", expr=ex_bl, units=u_ids_bl, layers=lyrs_b,
+                relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof_bl, expr_dof=e_dof_bl,
+                ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                metrics={
+                    "basis": "S->blind(steer)", "n_units": len(grp),
+                    "steer_share": round(sum(g["steer_share"] for g in grp), 3),
+                    "trig": trig_m,
+                },
+                is_hole=False, gloss=gl, layer=lyrs_b[0], sublayer="blind", head=None,
+                notes=f"[S->blind(steer)] readout-null steering representation ({len(grp)} units): {gl}",
+            ))
+            stream_exprs.append((cname, ex_bl, "blind-rep", gl))
+            grp_a_tr = np.mean([g["act_tr"] for g in grp], axis=0)
+            grp_a_va = np.mean([g["act_va"] for g in grp], axis=0)
+            _record_bos_ratio(cname, grp_a_tr)
+            stream_info[cname] = {
+                "kind": "bool", "act_tr": grp_a_tr, "act_va": grp_a_va,
+                "bool_tr": tr_in_b, "bool_va": va_in_b, "gloss": gl,
+            }
+            for g in grp:
+                if g["kind"] == "mlp":
+                    claimed_mlp.add((g["l"], g["idx"]))
+                    lifted_unit_dof[f"L{g['l']} MLP {g['idx']}"] = g["dof"]
+                    unit_to_stream[f"L{g['l']} MLP {g['idx']}"] = cname
+                else:
+                    claimed_ov.add((g["l"], g["h"], g["idx"]))
+                    lifted_unit_dof[f"L{g['l']} OV {g['h']}.{g['idx']}"] = g["dof"]
+                    unit_to_stream[f"L{g['l']} OV {g['h']}.{g['idx']}"] = cname
+
+    # =============================================================================================
+    # FAMILY 6: Iterative-Peeling Superposition-Resolved Cooperative Circuits!
+    #   Runs up to 2 peeling rounds over unclaimed superposed MLP + OV poles, testing BOTH
+    #   token-conditioned AND upstream-representation-conditioned cooperative banks!
+    # =============================================================================================
+    if cfg.top_k_coop_contexts > 0 and superposed_mlp_pool:
+        p_scale_c = float(C / d) if (d > 0 and C > d) else 1.0
+        coop_found = 0
+        used_coop_conds: set[str] = set()
+        for peel_round in range(2):
+            if coop_found >= cfg.top_k_coop_contexts:
+                break
+            pool_units: list[tuple[str, int, int, int, int, np.ndarray, np.ndarray, np.ndarray, int]] = []
+            for _, l, m, sgn in superposed_mlp_pool[:96]:
+                if (l, m) in claimed_mlp:
+                    continue
+                ly = lst.layers[l]
+                a_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+                pool_units.append(("mlp", l, 0, m, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.mlp[m, 2] * sgn).astype(np.float64), _mlp_unit_dof(ly, m)))
+            for _, l, h, c, mx in sel_ov_units[:64]:
+                if (l, h, c) in claimed_ov:
+                    continue
+                ly = lst.layers[l]
+                u = h * ly.head_dim + c
+                a_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+                sgn = 1 if float(a_all[:vs].max()) >= float(abs(a_all[:vs].min())) else -1
+                pool_units.append(("ov", l, h, c, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.ov[h, c, 2] * sgn).astype(np.float64), _ov_unit_dof(ly, h, c)))
+
+            if len(pool_units) < 3:
+                break
+
+            # Build candidate conditions STRICTLY on train split `[:vs]`:
+            #   Round 0: frequent input tokens `tok = tid`
+            #   Round 1: lifted upstream representations in `stream_info` (enabling representation -> superposed bank!)
+            coop_conds: list[tuple[str, Any, np.ndarray, np.ndarray, list[int], str]] = []
+            if peel_round == 0:
+                if pm_tr is not None:
+                    pm_tr_np = pm_tr.detach().cpu().numpy().astype(bool)
+                    cand_x = x_tr[pm_tr_np] if pm_tr_np.any() else x_tr.reshape(-1)
+                else:
+                    cand_x = x_tr.reshape(-1)
+                u_toks, u_cnts = np.unique(cand_x, return_counts=True)
+                cand_toks = [
+                    int(t) for t, c in sorted(zip(u_toks.tolist(), u_cnts.tolist()), key=lambda z: -z[1])
+                    if c >= 2
+                ][: max(32, cfg.top_k_coop_contexts * 4)]
+                for tid in cand_toks:
+                    coop_conds.append((f"tok:{tid}", ["=", "tok", tid], x_tr == tid, x_va == tid, [tid], _tok_label(tid, decode_token)))
             else:
-                cand_x = x_tr.reshape(-1)
-            u_toks, u_cnts = np.unique(cand_x, return_counts=True)
-            cand_toks = [
-                int(t) for t, c in sorted(zip(u_toks.tolist(), u_cnts.tolist()), key=lambda z: -z[1])
-                if c >= 2
-            ][: max(32, cfg.top_k_coop_contexts * 4)]
+                for sn, si in stream_info.items():
+                    bm_tr, bm_va = si["bool_tr"], si["bool_va"]
+                    if int(bm_tr.sum()) >= 2 and int(bm_va.sum()) >= 2 and (~bm_va).any():
+                        cex = sn if si["kind"] == "bool" else [">", sn, 0.5]
+                        coop_conds.append((f"rep:{sn}", cex, bm_tr, bm_va, [], sn))
 
-            # Precompute train background scales
             unit_z_mean_bg = [float(np.mean(np.abs(p[5]))) + 1e-6 for p in pool_units]
-            p_scale_c = float(C / d) if (d > 0 and C > d) else 1.0
-            coop_found = 0
-            for tid in cand_toks:
-                if coop_found >= cfg.top_k_coop_contexts:
-                    break
-                tr_m = x_tr == tid
-                # Select cooperating units that fire selectively (> 2.0x bg) on `tid` strictly in `x_tr`!
+            round_claimed_any = False
+            for ckey, cond_ex, tr_m, va_m, slug_tids, cond_gl in coop_conds:
+                if coop_found >= cfg.top_k_coop_contexts or ckey in used_coop_conds:
+                    continue
                 sel_idx: list[tuple[float, int, float]] = []
                 for pi, p in enumerate(pool_units):
                     m_on = float(p[5][tr_m].mean())
@@ -4278,7 +4760,6 @@ def _lift_dual_lens_pass(
                 sel_idx.sort(key=lambda z: -z[0])
                 sel_idx = sel_idx[:16]
 
-                # Constructive R-lens write sum across the cooperating bank vs. individual energy on the SAME target set!
                 u_sum = np.zeros(C, dtype=np.float64)
                 u_indiv_list: list[np.ndarray] = []
                 for _, pi, m_on in sel_idx:
@@ -4289,9 +4770,6 @@ def _lift_dual_lens_pass(
                 pol_c, tgt_c, ef_c, mean_c = _select_sharp_targets(u_sum, d_model=d, max_targets=4, min_energy_frac=max(0.18, cfg.min_wu_energy_frac))
                 if pol_c == "none" or not tgt_c:
                     continue
-                # Compare `u_sum` on `tgt_c` against BOTH:
-                #   (a) mean individual unit Parseval energy on the SAME `tgt_c`, and
-                #   (b) mean individual unit Parseval energy on its own top-`len(tgt_c)` targets (matched cardinality!).
                 k_tgt = len(tgt_c)
                 indiv_same_efs: list[float] = []
                 indiv_topk_efs: list[float] = []
@@ -4308,8 +4786,6 @@ def _lift_dual_lens_pass(
                 if ef_c <= 1.25 * mean_indiv:
                     continue
 
-                # Held-out causal bank ablation on `[vs:]` (only now inspect `x_va`!)
-                va_m = x_va == tid
                 if int(va_m.sum()) < 2 or not (~va_m).any():
                     continue
                 ab_bank: dict[str, torch.Tensor] = {}
@@ -4340,33 +4816,41 @@ def _lift_dual_lens_pass(
                 w_eff = _round_clean(abs(mean_c / max(rho_out_tr, 1e-6)))
                 if float(w_eff) <= 0.05:
                     continue
-                rule = [pol_c, ["=", "tok", tid], tgt_c if len(tgt_c) > 1 else tgt_c[0], w_eff]
+                if ckey.startswith("rep:"):
+                    _materialize_stream(ckey[4:])
+                rule = [pol_c, cond_ex, tgt_c if len(tgt_c) > 1 else tgt_c[0], w_eff]
                 e_dof = shrdlu.expr_dof(rule)
                 if e_dof >= b_dof_c:
                     continue
-                cname = _slug_name("coop", [tid, tgt_c[0]], decode_token, used_names)
-                gl = f"{_tok_label(tid, decode_token)} => {pol_c} {_gloss_tokens(tgt_c[:4], decode_token)} ({len(sel_idx)} superposed units, sharpen {ef_c / max(mean_indiv, 1e-4):.1f}x)"
+                cname = _slug_name("coop", slug_tids + [tgt_c[0]], decode_token, used_names)
+                gl = f"{cond_gl} => {pol_c} {_gloss_tokens(tgt_c[:4], decode_token)} ({len(sel_idx)} superposed units, peel={peel_round}, sharpen {ef_c / max(mean_indiv, 1e-4):.1f}x)"
                 circuits.append(_CircuitEntry(
                     name=cname, kind="coop-rule", expr=rule, units=u_ids_c, layers=sorted(lyrs_c),
                     relp_score=float(kl_on), bank_dof=b_dof_c, expr_dof=e_dof,
                     ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
                     metrics={
-                        "basis": "S->R", "n_units": len(sel_idx), "sum_energy_frac": round(ef_c, 3),
-                        "mean_indiv_energy_frac": round(mean_indiv, 3),
+                        "basis": "S->R", "n_units": len(sel_idx), "peel_round": peel_round,
+                        "sum_energy_frac": round(ef_c, 3), "mean_indiv_energy_frac": round(mean_indiv, 3),
                         "sharpen_ratio": round(ef_c / max(mean_indiv, 1e-4), 2),
-                        "trigger_tok": tid, "targets": tgt_c,
+                        "cond": cond_gl, "targets": tgt_c,
                     },
                     is_hole=False, gloss=gl, layer=min(lyrs_c), sublayer="coop", head=None,
-                    notes=f"superposition-resolved cooperative {pol_c} ({gl})",
+                    notes=f"peeled cooperative {pol_c} ({gl})",
                 ))
                 combine_rules.append((rule, gl))
+                used_coop_conds.add(ckey)
+                round_claimed_any = True
                 for _, pi, _ in sel_idx:
                     kind_p, lp, hp, idxp, _, _, _, _, dof_p = pool_units[pi]
                     if kind_p == "mlp":
+                        claimed_mlp.add((lp, idxp))
                         lifted_unit_dof[f"L{lp} MLP {idxp}"] = dof_p
                     else:
+                        claimed_ov.add((lp, hp, idxp))
                         lifted_unit_dof[f"L{lp} OV {hp}.{idxp}"] = dof_p
                 coop_found += 1
+            if not round_claimed_any and peel_round == 0:
+                continue
 
     # =============================================================================================
     # FAMILY 7: Final-Layer W_U-Null-Space Temperature / Entropy Control (`scale-temp`)
@@ -4418,11 +4902,15 @@ def _lift_dual_lens_pass(
     body: list[Any] = []
     stream_names: list[str] = []
     gloss_map: dict[str, str] = {}
-    for sname, sexpr, _, sgloss in stream_exprs:
-        body.append(["define", sname, sexpr])
+    rep_kinds = {"mlp-feature", "topic-state", "blind-rep", "feature"}
+    for sname, sexpr, skind, sgloss in stream_exprs:
+        def_head = "define-rep" if skind in rep_kinds else "define"
+        body.append([def_head, sname, sexpr])
         stream_names.append(sname)
         if sgloss:
             gloss_map[sname] = sgloss
+        if sname in stream_info and sname not in bos_ratios:
+            _record_bos_ratio(sname, stream_info[sname]["act_tr"])
 
     # Count remaining unlifted selected units for honest hole reporting
     unclaimed_ov = [z for z in sel_ov_units if (z[1], z[2], z[3]) not in claimed_ov]
@@ -4463,7 +4951,7 @@ def _lift_dual_lens_pass(
     if gloss_map:
         out_lines: list[str] = []
         for line in raw_text.splitlines():
-            m_def = re.match(r"^\s*\(define\s+([^\s()]+)\b", line)
+            m_def = re.match(r"^\s*\(define(?:-rep)?\s+([^\s()]+)\b", line)
             if m_def and m_def.group(1) in gloss_map:
                 line = f"{line}  ; {gloss_map[m_def.group(1)]}"
             out_lines.append(line)
@@ -4524,6 +5012,7 @@ def _lift_dual_lens_pass(
             basis_counts[b_tag] = basis_counts.get(b_tag, 0) + 1
 
     prov = [c.to_provenance() for c in circuits]
+    rep_graph = _build_rep_graph(prov, unit_edges, bos_ratios=bos_ratios)
     ev_ag = sym_eval_stats.get("symbolic_active_top1_agree")
     n_sel = max(1, len(sel_ov_units) + len(mlp_rank))
     n_cl = len(claimed_ov) + len(claimed_mlp)
@@ -4536,6 +5025,8 @@ def _lift_dual_lens_pass(
         "circuits_by_basis": basis_counts,
         "units_lifted": total_lifted_units,
         "edges_traced": len(unit_edges),
+        "rep_graph_summary": rep_graph["summary"],
+        "seed_ledger_streams": len(seed_streams) if seed_streams else 0,
         "ov_units_claimed": len(claimed_ov),
         "ov_units_selected": len(sel_ov_units),
         "mlp_units_claimed": len(claimed_mlp),
@@ -4564,6 +5055,7 @@ def _lift_dual_lens_pass(
         stats=out_stats,
         edges=unit_edges,
         subcircuit_metrics=subcircuit_metrics,
+        rep_graph=rep_graph,
     )
 
 def _lift_ledger_pass(
@@ -4576,8 +5068,8 @@ def _lift_ledger_pass(
     rs_lenses: lens.RSLenses | None,
     t_start: float,
     simp_stats: dict[str, Any] | None,
-) -> DecompileResult:
-    """Typed Stream Ledger + subspace-targeted causal patching pass (Unified Stage 2A)."""
+) -> tuple[DecompileResult, dict[str, LedgerStream]]:
+    """RelP-guided Typed Stream Ledger + subspace-targeted causal patching pass (Unified Stage 2A)."""
     rng = np.random.default_rng(cfg.seed)
 
     base_run = asm.interpret(lst, x, dtype=dt)
@@ -4587,6 +5079,12 @@ def _lift_ledger_pass(
     x_tr = x[:vs]
     d = lst.d
     L = lst.n_layers
+
+    # Index Stage 1's real incoming RelP edges by target unit name so Ledger read attribution is causally grounded!
+    in_edges_by_target: dict[str, list[dict[str, Any]]] = {}
+    for e in ug_edges:
+        in_edges_by_target.setdefault(str(e["target"]), []).append(e)
+    unit_to_ledger: dict[str, str] = {"token": "tok", "x": "x", "pos": "pos"}
 
     # Precompute W_U Gram matrix `G_U = W_U.T @ W_U` ([d, d]) ONCE (LM-safe: O(C * d^2), 0 [B,T,C]!)
     W_U = lst.reads.astype(np.float64)
@@ -4722,6 +5220,8 @@ def _lift_ledger_pass(
             )
             ledger[nm] = st
             bindings.append((nm, expr))
+            for u_nm in units:
+                unit_to_ledger[str(u_nm).rstrip("+-")] = nm
             provenance.append({
                 "name": nm, "kind": "hole", "units": units, "bank_dof": bank_dof,
                 "expr_dof": st.expr_dof, "dof_ratio": 1.0, "is_hole": True,
@@ -4829,6 +5329,8 @@ def _lift_ledger_pass(
             )
             ledger[nm] = st
             bindings.append((nm, expr))
+            for u_nm in units:
+                unit_to_ledger[str(u_nm).rstrip("+-")] = nm
             provenance.append({
                 "name": nm, "kind": kind, "units": units, "bank_dof": bank_dof,
                 "expr_dof": e_dof, "dof_ratio": round(e_dof / max(1, bank_dof), 4),
@@ -4883,10 +5385,12 @@ def _lift_ledger_pass(
             for h in range(lst.heads):
                 if ly.ov[h, :, 2].any():
                     head_kernels[h] = _factor_btga_head_kernel(
-                        lst, l, h, ly, l_cache, ledger, nr_map_a, nr_tot_a, vs, cfg
+                        lst, l, h, ly, l_cache, ledger, nr_map_a, nr_tot_a, vs, cfg,
+                        in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger,
                     )
             ov_banks, ejected_ov = _lift_btga_ov_groups(
-                lst, l, ly, l_cache, head_kernels, ledger, nr_map_a, nr_tot_a, vs, cfg
+                lst, l, ly, l_cache, head_kernels, ledger, nr_map_a, nr_tot_a, vs, cfg,
+                in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger,
             )
             ov_all = l_cache["ov"].detach().cpu().numpy().astype(np.float64)
             Wo_flat = ly.ov[:, :, 2].reshape(lst.heads * D, d).astype(np.float64)
@@ -4922,7 +5426,10 @@ def _lift_ledger_pass(
                 }
                 ej_items = []
                 for h, c in ejected_ov:
-                    g_at = _attribute_vector(ly.ov[h, c, 0], nr_q_map_a, nr_q_a, var_frac=cfg.read_var_frac, max_streams=2)
+                    g_at = _attribute_unit_read(
+                        f"L{l} OV {h}.{c}", ("gate",), ly.ov[h, c, 0], nr_q_map_a, nr_q_a,
+                        in_edges_by_target, unit_to_ledger, var_frac=cfg.read_var_frac, max_streams=2,
+                    )
                     ej_items.append({
                         "unit": f"L{l} OV {h}.{c}",
                         "reads": tuple(sorted({s for s, _ in g_at})),
@@ -4948,7 +5455,10 @@ def _lift_ledger_pass(
                 active_ov = [c for c in range(D) if np.linalg.norm(ly.ov[h, c, 2]) > cfg.active_eps]
                 if not active_ov:
                     continue
-                cands = _try_lift_bgdn_head(lst, l, h, ly, l_cache, ledger, nr_map_a, nr_tot_a, x_tr, vs, cfg)
+                cands = _try_lift_bgdn_head(
+                    lst, l, h, ly, l_cache, ledger, nr_map_a, nr_tot_a, x_tr, vs, cfg,
+                    in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger,
+                )
                 h_ctrl_dof = (
                     _nnz(ly.q[h], cfg.active_eps) + _nnz(ly.k[h], cfg.active_eps)
                     + _nnz(ly.B[h], cfg.active_eps) + _nnz(ly.a_read[h], cfg.active_eps)
@@ -5019,8 +5529,14 @@ def _lift_ledger_pass(
             for m in range(lst.mlp_dim):
                 if float(np.linalg.norm(W_d[m])) <= cfg.active_eps:
                     continue
-                g_at = _attribute_vector(W_g[m], nr_map_m, nr_tot_m, var_frac=cfg.read_var_frac, max_streams=2)
-                u_at = _attribute_vector(W_u[m], nr_map_m, nr_tot_m, var_frac=cfg.read_var_frac, max_streams=2)
+                g_at = _attribute_unit_read(
+                    f"L{l} MLP {m}", ("gate",), W_g[m], nr_map_m, nr_tot_m,
+                    in_edges_by_target, unit_to_ledger, var_frac=cfg.read_var_frac, max_streams=2,
+                )
+                u_at = _attribute_unit_read(
+                    f"L{l} MLP {m}", ("up",), W_u[m], nr_map_m, nr_tot_m,
+                    in_edges_by_target, unit_to_ledger, var_frac=cfg.read_var_frac, max_streams=2,
+                )
                 r_streams = tuple(sorted({s for s, _ in g_at + u_at}))
                 dof_m = _nnz(W_g[m], cfg.active_eps) + _nnz(W_u[m], cfg.active_eps) + _nnz(W_d[m], cfg.active_eps)
 
@@ -5228,6 +5744,13 @@ def _lift_ledger_pass(
         out_stats["simplified_first"] = True
         out_stats["simplify_stats"] = simp_stats
 
+    rep_graph = _build_rep_graph(provenance, ug_edges)
+    out_stats["rep_graph_summary"] = rep_graph["summary"]
+    verified_streams = {
+        nm: st for nm, st in ledger.items()
+        if nm not in ("tok", "x", "pos", "one") and not st.is_hole and st.units
+    }
+
     return DecompileResult(
         program=prog,
         text=text,
@@ -5236,7 +5759,8 @@ def _lift_ledger_pass(
         hole_fraction=hole_frac,
         edges=ug_edges,
         stats=out_stats,
-    )
+        rep_graph=rep_graph,
+    ), verified_streams
 
 
 # --- Unified S/R/Ledger Decompiler Driver --------------------------------------------------------
@@ -5320,6 +5844,7 @@ def decompile(
             dtype=dt,
             device=dev,
             return_scores=True,
+            signed=True,
         )
         ug_edges = ug_graph["edges"]
     relp_s = time.perf_counter() - t_relp
@@ -5352,8 +5877,9 @@ def decompile(
     )
 
     ledger_res: DecompileResult | None = None
+    verified_ledger_streams: dict[str, LedgerStream] = {}
     if can_run_ledger:
-        ledger_res = _lift_ledger_pass(
+        ledger_res, verified_ledger_streams = _lift_ledger_pass(
             lst,
             x,
             cfg=cfg,
@@ -5370,7 +5896,8 @@ def decompile(
         if ledger_solved or lst.vocab is None or lst.readout != "all":
             return ledger_res
 
-    # Discrete `readout="all"` model not fully solved by the closed-form Ledger: run Dual S/R-Lens lifter
+    # Discrete `readout="all"` model not fully solved by the closed-form Ledger: hand verified Ledger
+    # streams straight into the fused Dual S/R-Lens & Representation Lifter!
     if lst.vocab is not None and lst.readout == "all":
         if relp_scores is None:
             from . import relp as _relp
@@ -5391,6 +5918,7 @@ def decompile(
             decode_token=decode_token,
             t_start=t_start,
             simp_stats=simp_stats,
+            seed_streams=verified_ledger_streams or None,
         )
         if ledger_res is None:
             return dual_res
@@ -5402,3 +5930,558 @@ def decompile(
 
     assert ledger_res is not None
     return ledger_res
+
+
+# --- Prompt-Level Siphonophore Zooid & Representation Circuit Decompiler -------------------------
+
+def decompile_prompt(
+    lst: asm.Listing,
+    x_prompt: torch.Tensor,
+    *,
+    target_pos: int = -1,
+    target_tokens: tuple[int, int] | int | None = None,
+    x_bg: torch.Tensor | None = None,
+    decode_token: Callable[[int], str] | None = None,
+    config: DecompileConfig | None = None,
+    max_zooids: int = 4,
+    max_reps: int = 12,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> DecompileResult:
+    """Decompile the mechanistic representation circuit of a single prompt (`B == 1`).
+
+    Combines:
+    1. Single-prompt signed RelP tracing (`unit_graph.trace_listing` on `B == 1`, `signed=True`)
+       for the target margin (`ans - distractor`) or top-2 prediction at `target_pos`.
+    2. Siphonophore zooid peeling (`max_zooids`): detects intermediate residual-stream R-lens
+       flips across layers and traces each zooid back via `relp.relp_trace(..., target_site=...)`
+       to uncover upstream writers & Q/K steering chains.
+    3. Joint `(R, S, downstream-read)` representation clustering (after Vogel's ARM and
+       `task-circuits-experiment/rep_graph.py`), separating `carry` (OV/MLP) vs `steer` (split Q/K)
+       edges, `inherent` (BOS) vs `dependent` roots, and writers vs late suppressors.
+    4. Causal prompt-level verification: ablates the lifted circuit's units vs an equal-sized
+       random subset of non-circuit active units and compares margin drop & KL.
+    """
+    t_start = time.perf_counter()
+    if x_prompt.ndim == 1:
+        x_1 = x_prompt.unsqueeze(0)
+    elif x_prompt.ndim == 2 and x_prompt.shape[0] == 1:
+        x_1 = x_prompt
+    else:
+        raise ValueError(f"decompile_prompt expects [T] or [1, T], got shape {tuple(x_prompt.shape)}")
+    if lst.vocab is None:
+        raise ValueError("decompile_prompt currently requires a discrete-token listing (vocab is not None)")
+
+    cfg = config or DecompileConfig()
+    req_dev = device if device is not None else cfg.device
+    req_dt = dtype if dtype is not None else cfg.dtype
+    if req_dt is None:
+        req_dt = torch.float32
+    dev, dt = resolve_eval_device_dtype(req_dev, req_dt, fallback_device=x_1.device, work_size=x_1.numel() * lst.d)
+    x_dev = x_1.to(dev)
+    T = int(x_dev.shape[1])
+    t_pos = target_pos if target_pos >= 0 else (T + target_pos)
+    if not (0 <= t_pos < T):
+        raise ValueError(f"target_pos={target_pos} out of range for prompt length {T}")
+
+    L, d, V, C = lst.n_layers, lst.d, lst.vocab, lst.out
+    x_np = x_1[0].detach().cpu().numpy()  # [T]
+    prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
+    base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
+
+    # Resolve target logit vector & margin tokens at `t_pos`
+    base_lg_all = base_run.logits  # [1, T, C] or [1, C]
+    if base_lg_all.ndim == 3:
+        lg_tgt = base_lg_all[0, t_pos].detach().float()
+    else:
+        lg_tgt = base_lg_all[0].detach().float()
+    top2_ids = lg_tgt.topk(min(2, C)).indices.cpu().tolist()
+    if target_tokens is None:
+        ans_id = int(top2_ids[0])
+        dist_id = int(top2_ids[1]) if len(top2_ids) > 1 else ans_id
+        t_spec: tuple[int, int] | int | None = (ans_id, dist_id) if ans_id != dist_id else ans_id
+    elif isinstance(target_tokens, tuple):
+        ans_id, dist_id = int(target_tokens[0]), int(target_tokens[1])
+        t_spec = (ans_id, dist_id)
+    else:
+        ans_id = int(target_tokens)
+        dist_id = int(top2_ids[1]) if (len(top2_ids) > 1 and int(top2_ids[0]) == ans_id) else int(top2_ids[0])
+        t_spec = ans_id
+
+    base_margin = float((lg_tgt[ans_id] - lg_tgt[dist_id]).item()) if ans_id != dist_id else float(lg_tgt[ans_id].item())
+
+    # Build position mask focusing RelP strictly on `t_pos`
+    pm_1 = torch.zeros((1, T), dtype=torch.float32, device=dev)
+    pm_1[0, t_pos] = 1.0
+
+    unit_budget = {
+        "ov": min(cfg.top_k_ov_units, 64),
+        "mlp": min(cfg.top_k_mlp_units, 96),
+        "q": min(cfg.top_k_qk_units, 48),
+        "k": min(cfg.top_k_qk_units, 48),
+        "alpha": min(cfg.top_k_ctrl_units, 16),
+        "beta": min(cfg.top_k_ctrl_units, 16),
+    }
+
+    # --- Step 1: Primary signed single-prompt RelP trace ---
+    ug_main, scores_main = unit_graph.trace_listing(
+        lst,
+        x_dev,
+        scalar=(C == 1),
+        min_edge=max(0.015, cfg.min_relp_edge),
+        unit_budget=unit_budget,
+        pos_mask=pm_1 if lst.readout == "all" else None,
+        dtype=dt,
+        device=dev,
+        return_scores=True,
+        signed=True,
+        target_tokens=t_spec,
+    )
+    all_edges: list[dict[str, Any]] = list(ug_main["edges"])
+
+    # --- Step 2: Fit dual R/S lenses (on `x_bg` if supplied, else directly on prompt positions) ---
+    rs_lenses: lens.RSLenses | None = None
+    if cfg.fit_rs_lens and L >= 1:
+        x_lens = x_bg.to(dev) if x_bg is not None else x_dev
+        rs_lenses = lens.fit_rs_lenses(
+            lst,
+            x_lens,
+            device=dev,
+            dtype=torch.float32,
+            skip_first=0 if x_bg is None else min(4, max(0, int(x_lens.shape[1]) // 8)),
+            max_docs=min(int(x_lens.shape[0]), 16),
+            max_seq=min(int(x_lens.shape[1]), 128),
+        )
+
+    W_U_dev = prep.reads.float()
+    W_E_dev = prep.embed.float()
+    W_U_np = lst.reads.astype(np.float64)
+    W_E_np = lst.embed.astype(np.float64)
+    r_out_1 = base_run.resid["output"][0].detach().float().cpu().numpy().astype(np.float64)
+    rho_out = float(np.sqrt(np.mean(r_out_1[min(t_pos, len(r_out_1) - 1)] ** 2) + EPS))
+
+    def _bank_rw(l: int) -> float:
+        if lst.routing_block_size <= 0 or rs_lenses is None or rs_lenses.mean_readout_rw is None:
+            return 1.0
+        bi = 1 + (l // lst.routing_block_size)
+        return float(rs_lenses.mean_readout_rw[bi]) if bi < len(rs_lenses.mean_readout_rw) else 1.0
+
+    def _r_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        if rs_lenses is not None:
+            return rs_lenses.r_write(l, site, vec_d, W_U_dev)
+        return (W_U_dev @ torch.as_tensor((vec_d * _bank_rw(l)).astype(np.float32), device=dev)).detach().cpu().numpy()
+
+    def _s_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        if rs_lenses is not None:
+            return rs_lenses.s_write(l, site, vec_d, W_E_dev)
+        return (W_E_dev @ torch.as_tensor(vec_d.astype(np.float32), device=dev)).detach().cpu().numpy()
+
+    # --- Step 3: Siphonophore Zooid Discovery & Tracing ---
+    # Scan the residual spine at `t_pos` through R-lens across layers to detect intermediate
+    # representation flips (`zooids`), and trace each flip backward through RelP!
+    spine_reads: list[dict[str, Any]] = []
+    zooids: list[dict[str, Any]] = []
+    zooid_units: set[str] = set()
+    if max_zooids > 0 and L >= 2:
+        prev_top = -1
+        flip_cands: list[tuple[float, int, int, torch.Tensor]] = []  # (gap, l, tok_id, r_dir)
+        for l in range(L - 1):
+            r_key = f"L{l + 1} attn"
+            if r_key not in base_run.resid:
+                continue
+            r_l = base_run.resid[r_key][0].detach().float()  # [T, d]
+            p_idx = min(t_pos, int(r_l.shape[0]) - 1)
+            r_vec = r_l[p_idx]
+            if rs_lenses is not None:
+                R_m = torch.as_tensor(rs_lenses.R_attn[l + 1].astype(np.float32), device=dev)
+                lg_l = (r_vec @ R_m.T) @ W_U_dev.T
+            else:
+                lg_l = (r_vec * _bank_rw(l)) @ W_U_dev.T
+            top2_l = lg_l.topk(min(2, C))
+            t1_l = int(top2_l.indices[0].item())
+            gap_l = float((top2_l.values[0] - top2_l.values[1]).item()) if C > 1 else float(top2_l.values[0].item())
+            spine_reads.append({
+                "layer": l, "pos": p_idx, "top1": t1_l,
+                "label": _tok_label(t1_l, decode_token), "margin": round(gap_l, 3),
+            })
+            if t1_l != prev_top and gap_l > 0.5:
+                # Transport target token unembedding direction back into layer `l`'s residual space
+                if rs_lenses is not None:
+                    r_dir = W_U_dev[t1_l] @ torch.as_tensor(rs_lenses.R_attn[l + 1].astype(np.float32), device=dev)
+                else:
+                    r_dir = W_U_dev[t1_l]
+                flip_cands.append((gap_l, l, t1_l, r_dir.detach()))
+                prev_top = t1_l
+
+        # Trace top `max_zooids` distinct layer flips!
+        flip_cands.sort(key=lambda z: -z[0])
+        for gap_l, l_z, tok_z, r_dir_z in flip_cands[:max_zooids]:
+            z_graph, _ = unit_graph.trace_listing(
+                lst,
+                x_dev,
+                scalar=(C == 1),
+                min_edge=max(0.03, cfg.min_relp_edge),
+                unit_budget={"ov": 24, "mlp": 32, "q": 16, "k": 16, "alpha": 8, "beta": 8},
+                dtype=dt,
+                device=dev,
+                return_scores=True,
+                signed=True,
+                target_site=(l_z, t_pos, r_dir_z),
+            )
+            top_z_nodes = sorted(z_graph["nodes"], key=lambda n: -float(n["relp"]))[:8]
+            z_unames = [str(n["name"]) for n in top_z_nodes if float(n["relp"]) > 0]
+            zooid_units.update(z_unames)
+            for e in z_graph["edges"]:
+                e_copy = dict(e)
+                e_copy["zooid"] = f"L{l_z}:{_tok_label(tok_z, decode_token)}"
+                all_edges.append(e_copy)
+            zooids.append({
+                "layer": l_z,
+                "pos": t_pos,
+                "tok": tok_z,
+                "label": _tok_label(tok_z, decode_token),
+                "margin": round(gap_l, 3),
+                "top_units": z_unames[:6],
+                "n_edges": len(z_graph["edges"]),
+            })
+
+    # --- Step 4: Collect top prompt-active OV & MLP units and cluster into Representations ---
+    in_by_tgt: dict[str, list[dict[str, Any]]] = {}
+    out_by_src: dict[str, list[dict[str, Any]]] = {}
+    for e in all_edges:
+        in_by_tgt.setdefault(str(e["target"]), []).append(e)
+        out_by_src.setdefault(str(e["source"]), []).append(e)
+
+    unit_records: list[dict[str, Any]] = []
+    seen_u: set[str] = set()
+    # Rank OV & MLP units from primary trace + zooids
+    cand_u_list: list[tuple[float, str, int, str, int, int]] = []
+    for l, ly in enumerate(lst.layers):
+        for h in range(ly.heads):
+            for c in range(ly.head_dim):
+                sc = float(scores_main["ov"][l, h, c])
+                unm = f"L{l} OV {h}.{c}"
+                if sc > 0 or unm in zooid_units:
+                    cand_u_list.append((sc + (1e-3 if unm in zooid_units else 0.0), unm, l, "ov", h, c))
+        for m in range(lst.mlp_dim):
+            sc = float(scores_main["mlp"][l, m])
+            unm = f"L{l} MLP {m}"
+            if sc > 0 or unm in zooid_units:
+                cand_u_list.append((sc + (1e-3 if unm in zooid_units else 0.0), unm, l, "mlp", 0, m))
+    cand_u_list.sort(key=lambda z: -z[0])
+    max_sc_p = cand_u_list[0][0] if cand_u_list else 1.0
+
+    for sc, unm, l, kind_u, h, idx in cand_u_list[:48]:
+        if unm in seen_u or sc < 0.02 * max(max_sc_p, 1e-12):
+            continue
+        seen_u.add(unm)
+        ly = lst.layers[l]
+        if kind_u == "ov":
+            u_flat = h * ly.head_dim + idx
+            act_1 = base_run.layers[l]["ov"][0, :, u_flat].detach().float().cpu().numpy().astype(np.float64)
+            w_out = ly.ov[h, idx, 2].astype(np.float64)
+            site_u = "attn"
+            dof_u = _ov_unit_dof(ly, h, idx)
+        else:
+            act_1 = base_run.layers[l]["mlp"][0, :, idx].detach().float().cpu().numpy().astype(np.float64)
+            w_out = ly.mlp[idx, 2].astype(np.float64)
+            site_u = "mlp"
+            dof_u = _mlp_unit_dof(ly, idx)
+
+        p_len = len(act_1)
+        a_tgt = float(act_1[min(t_pos, p_len - 1)])
+        peak_p = int(np.argmax(np.abs(act_1)))
+        a_peak = float(act_1[peak_p])
+        eff_a = a_tgt if abs(a_tgt) >= 0.25 * max(abs(a_peak), 1e-8) else a_peak
+        if abs(eff_a) < 1e-5:
+            continue
+        w_eff = w_out * eff_a
+        u_r = _r_proj(l, site_u, w_eff)
+        u_s = _s_proj(l, site_u, w_eff)
+        pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=4, min_energy_frac=max(0.10, cfg.min_wu_energy_frac * 0.7))
+        pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=4, min_energy_frac=max(0.10, cfg.min_wu_energy_frac * 0.7))
+
+        # Margin contribution on `(ans_id, dist_id)` at `t_pos`!
+        m_push = float(u_r[ans_id] - u_r[dist_id]) if ans_id != dist_id else float(u_r[ans_id])
+        # Inherent (BOS / pos 0) vs dependent (content pos > 0) root check
+        bos_dom = (abs(float(act_1[0])) > 2.5 * (float(np.mean(np.abs(act_1[1:]))) + 1e-6)) if p_len >= 2 else False
+        out_st = [e for e in out_by_src.get(unm, ()) if str(e.get("side", "")) in ("q", "k", "a", "b")]
+        steer_out_sh = sum(float(e.get("share", 0.0)) for e in out_st)
+        steer_targets = sorted({str(e["target"]) for e in out_st})
+
+        # Compact normalized R and S signatures for joint clustering (after `rep_graph.py`)
+        r_norm = float(np.linalg.norm(u_r)) + 1e-12
+        s_norm = float(np.linalg.norm(u_s)) + 1e-12
+        # Keep top-64 sparse R/S coordinates or full when small for O(N^2 * k) cosine!
+        unit_records.append({
+            "unit": unm, "kind": kind_u, "l": l, "h": h, "idx": idx, "site": site_u,
+            "relp": sc, "dof": dof_u, "act": act_1, "eff_a": eff_a, "peak_pos": peak_p,
+            "peak_tok": int(x_np[min(peak_p, T - 1)]), "w_eff": w_eff,
+            "u_r": u_r, "u_s": u_s, "r_unit": u_r / r_norm, "s_unit": u_s / s_norm,
+            "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
+            "pol_s": pol_s, "tgt_s": tgt_s, "ef_s": ef_s,
+            "margin_push": m_push, "bos_dom": bos_dom,
+            "steer_out_sh": steer_out_sh, "steer_targets": set(steer_targets),
+            "in_zooid": unm in zooid_units,
+        })
+
+    # Cluster units into Representations where BOTH R & S agree (`min(cos_R, cos_S) >= 0.40`)
+    # OR where blind-subspace units share downstream Q/K steer targets!
+    clusters: list[list[dict[str, Any]]] = []
+    used_ur: set[int] = set()
+    for i, u0 in enumerate(unit_records):
+        if i in used_ur:
+            continue
+        grp = [u0]
+        used_ur.add(i)
+        for j in range(i + 1, len(unit_records)):
+            if j in used_ur:
+                continue
+            uj = unit_records[j]
+            cos_r = float(np.dot(u0["r_unit"], uj["r_unit"]))
+            cos_s = float(np.dot(u0["s_unit"], uj["s_unit"]))
+            same_rs = min(cos_r, cos_s) >= 0.40
+            same_blind = (
+                u0["pol_r"] == "none" and uj["pol_r"] == "none"
+                and bool(u0["steer_targets"] & uj["steer_targets"])
+                and float(np.dot(u0["w_eff"], uj["w_eff"]) / ((np.linalg.norm(u0["w_eff"]) * np.linalg.norm(uj["w_eff"])) + 1e-12)) >= 0.35
+            )
+            if same_rs or same_blind:
+                grp.append(uj)
+                used_ur.add(j)
+        clusters.append(grp)
+
+    # Emit top `max_reps` representations + split-Q/K steering streams + combine rules!
+    used_names: set[str] = {"tok", "pos", "x", "n", "lg", "uniform"}
+    circuits: list[_CircuitEntry] = []
+    body: list[Any] = []
+    gloss_map: dict[str, str] = {}
+    combine_rules: list[Any] = []
+    bos_ratios: dict[str, float] = {}
+    rep_unit_set: set[str] = set()
+
+    clusters.sort(key=lambda g: -sum(u["relp"] for u in g))
+    for grp in clusters[:max_reps]:
+        u_r_sum = sum(u["u_r"] for u in grp)
+        u_s_sum = sum(u["u_s"] for u in grp)
+        pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r_sum, d_model=d, max_targets=4, min_energy_frac=max(0.08, cfg.min_wu_energy_frac * 0.5))
+        pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=4, min_energy_frac=max(0.08, cfg.min_wu_energy_frac * 0.5))
+        tot_mpush = sum(u["margin_push"] for u in grp)
+        peak_toks = list(dict.fromkeys(u["peak_tok"] for u in grp))[:4]
+        is_inh = all(u["bos_dom"] for u in grp)
+        is_blind = (pol_r == "none" and sum(u["steer_out_sh"] for u in grp) >= 0.08)
+        is_zooid = any(u["in_zooid"] for u in grp)
+
+        if is_inh:
+            rep_ex: Any = ["=", "tok", int(x_np[0])]
+            pref = "inh"
+        elif peak_toks:
+            rep_ex = _in_set_expr("tok", peak_toks)
+            pref = "blind" if is_blind else ("zooid" if is_zooid else "rep")
+        else:
+            rep_ex = ["?", ["in", "tok"], ["out", 1]]
+            pref = "rep"
+
+        slug_t = tgt_r[:1] if tgt_r else peak_toks[:1]
+        cname = _slug_name(pref, slug_t, decode_token, used_names)
+        u_ids = [u["unit"] for u in grp]
+        lyrs = sorted({u["l"] for u in grp})
+        b_dof = sum(u["dof"] for u in grp)
+        e_dof = shrdlu.expr_dof(rep_ex)
+        basis_tag = "S->blind(steer)" if is_blind else ("S->S+R" if (pol_s != "none" and pol_r != "none") else ("S->R" if pol_r != "none" else ("S->S" if pol_s != "none" else "S->latent")))
+
+        gl_parts = [f"in({_gloss_tokens(peak_toks[:3], decode_token) or peak_toks[:3]})"]
+        if pol_r != "none" and tgt_r:
+            gl_parts.append(f"{pol_r}({_gloss_tokens(tgt_r[:3], decode_token) or tgt_r[:3]})")
+        elif is_blind:
+            gl_parts.append(f"steer({len(set().union(*(u['steer_targets'] for u in grp)))} Q/K)")
+        if is_inh:
+            gl_parts.append("inherent/BOS")
+        if is_zooid:
+            gl_parts.append("zooid")
+        gl = " -> ".join(gl_parts)
+
+        bos_ratios[cname] = 5.0 if is_inh else 0.5
+        body.append(["define-rep", cname, rep_ex])
+        gloss_map[cname] = gl
+        rep_unit_set.update(u_ids)
+
+        circuits.append(_CircuitEntry(
+            name=cname,
+            kind="blind-rep" if is_blind else ("zooid-rep" if is_zooid else "prompt-rep"),
+            expr=rep_ex, units=u_ids, layers=lyrs,
+            relp_score=sum(u["relp"] for u in grp),
+            bank_dof=b_dof, expr_dof=e_dof,
+            metrics={
+                "basis": basis_tag, "n_units": len(grp),
+                "margin_push": round(tot_mpush, 4),
+                "root_type": "inherent" if is_inh else "dependent",
+                "in_zooid": is_zooid, "r_targets": tgt_r, "s_targets": tgt_s,
+            },
+            is_hole=False, gloss=gl, layer=lyrs[0], sublayer="prompt-rep",
+            notes=f"[{basis_tag}] prompt representation ({len(grp)} units, Δmargin={tot_mpush:+.3f}): {gl}",
+        ))
+
+        # Emit boost/suppress rule for writers & late suppressors targeting the prompt's readout!
+        if pol_r in ("boost", "suppress") and tgt_r:
+            w_p = _round_clean(max(0.1, abs(mean_r / max(rho_out, 1e-6))))
+            combine_rules.append([pol_r, cname, tgt_r if len(tgt_r) > 1 else tgt_r[0], w_p])
+        elif abs(tot_mpush) > 0.15 * max(abs(base_margin), 0.5):
+            rk_m = "boost" if tot_mpush > 0 else "suppress"
+            w_p = _round_clean(max(0.1, abs(tot_mpush / max(rho_out, 1e-6))))
+            combine_rules.append([rk_m, cname, ans_id, w_p])
+
+    # --- Step 5: Lift Prompt Split-Q/K `bTGA` Steering Pathways (`(fetch (select~ (steer q k)) tok 'none)`) ---
+    # Filter to `bTGA` layers BEFORE taking top-K so bGDN `B` edges don't crowd out bTGA attention steering!
+    btga_b_edges = []
+    for e in all_edges:
+        if str(e.get("side", "")) != "B":
+            continue
+        t_parts = str(e["target"]).split()
+        if len(t_parts) == 3 and t_parts[0].startswith("L"):
+            l_b = int(t_parts[0][1:])
+            if 0 <= l_b < L and lst.layers[l_b].mixer == "btga":
+                btga_b_edges.append(e)
+    btga_b_edges.sort(key=lambda e: -float(e.get("score", 0.0)))
+    seen_steer_pairs: set[tuple[int, int]] = set()
+    for be in btga_b_edges[:16]:
+        # source: "L{l} K {h}.{j}", target: "L{l} Q {h}.{i}"
+        s_parts = str(be["source"]).split()
+        t_parts = str(be["target"]).split()
+        if len(s_parts) != 3 or len(t_parts) != 3:
+            continue
+        l_b = int(t_parts[0][1:])
+        h_b, qi_b = (int(z) for z in t_parts[2].split("."))
+        _, kj_b = (int(z) for z in s_parts[2].split("."))
+        q_act_1 = base_run.layers[l_b]["q"][0, :, h_b, qi_b].detach().float().cpu().numpy()
+        k_act_1 = base_run.layers[l_b]["k"][0, :, h_b, kj_b].detach().float().cpu().numpy()
+        q_pk = min(t_pos, len(q_act_1) - 1)
+        k_pk = int(np.argmax(np.abs(k_act_1[: t_pos + 1]))) if lst.causal else int(np.argmax(np.abs(k_act_1)))
+        q_tok, k_tok = int(x_np[q_pk]), int(x_np[k_pk])
+        if (q_tok, k_tok) in seen_steer_pairs:
+            continue
+        seen_steer_pairs.add((q_tok, k_tok))
+        ker_p = "select~" if float(be.get("weight", 1.0)) >= 0 else "-select~"
+        ex_st = ["fetch", [ker_p, ["where", ["steer", ["=", "tok", q_tok], ["=", "tok", k_tok]], 1]], "tok", "'none"]
+        sname = _slug_name("steer", [q_tok, k_tok], decode_token, used_names)
+        gl_st = f"Q({_tok_label(q_tok, decode_token)}) --B--> K({_tok_label(k_tok, decode_token)}@{k_pk})"
+        body.append(["define", sname, ex_st])
+        gloss_map[sname] = gl_st
+        u_st = [str(be["target"]), str(be["source"])]
+        routed_st = [str(e["target"]) for e in out_by_src.get(str(be["target"]), ()) if str(e.get("side", "")) == "route"]
+        u_st.extend(routed_st[:4])
+        circuits.append(_CircuitEntry(
+            name=sname, kind="prompt-steer", expr=ex_st, units=u_st, layers=[l_b],
+            relp_score=float(be.get("score", 0.0)),
+            bank_dof=_qk_pair_dof(lst.layers[l_b], h_b, qi_b, kj_b),
+            expr_dof=shrdlu.expr_dof(ex_st),
+            metrics={"basis": "steer", "q_pos": q_pk, "k_pos": k_pk, "q_tok": q_tok, "k_tok": k_tok, "routed_ov": len(routed_st)},
+            is_hole=False, gloss=gl_st, layer=l_b, sublayer="btga", head=h_b,
+            notes=f"prompt split-Q/K steer ({gl_st})",
+        ))
+        if len(seen_steer_pairs) >= 4:
+            break
+
+    # --- Step 6: Prompt-Level Causal Ablation Verification (Circuit vs. Random Non-Circuit Units!) ---
+    rng = np.random.default_rng(cfg.seed)
+    ab_circ: dict[str, torch.Tensor] = {}
+    for unm in rep_unit_set:
+        parts = unm.split()
+        if len(parts) == 3 and parts[1] in ("OV", "MLP"):
+            l_u = int(parts[0][1:])
+            t_len = base_run.layers[l_u]["ov"].shape[1] if parts[1] == "OV" else base_run.layers[l_u]["mlp"].shape[1]
+            ab_circ[unm] = torch.zeros((1, t_len), device=dev, dtype=dt)
+
+    prompt_causal: dict[str, Any] = {
+        "target_pos": t_pos,
+        "ans_tok": ans_id,
+        "ans_label": _tok_label(ans_id, decode_token),
+        "dist_tok": dist_id,
+        "dist_label": _tok_label(dist_id, decode_token),
+        "base_margin": round(base_margin, 4),
+        "n_circuit_units": len(ab_circ),
+    }
+    if ab_circ:
+        lg_ab_c = interp.interpret(lst, x_dev, ablate=ab_circ, logits_only=True, prepared=prep).logits
+        lg_c_t = lg_ab_c[0, t_pos].detach().float() if lg_ab_c.ndim == 3 else lg_ab_c[0].detach().float()
+        c_margin = float((lg_c_t[ans_id] - lg_c_t[dist_id]).item()) if ans_id != dist_id else float(lg_c_t[ans_id].item())
+        c_kl, _ = _kl_and_agree(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
+        prompt_causal["circuit_ablate_margin"] = round(c_margin, 4)
+        prompt_causal["circuit_margin_drop"] = round(base_margin - c_margin, 4)
+        prompt_causal["circuit_ablate_kl"] = round(c_kl, 5)
+
+        # Matched-size random non-circuit control ablation
+        all_ov_mlp = [u for u in unit_graph.active_units(lst) if u.split()[1] in ("OV", "MLP") and u not in ab_circ]
+        if all_ov_mlp:
+            k_r = min(len(ab_circ), len(all_ov_mlp))
+            pick_r = rng.choice(len(all_ov_mlp), size=k_r, replace=False)
+            ab_rand: dict[str, torch.Tensor] = {}
+            for ri in pick_r.tolist():
+                unm_r = all_ov_mlp[ri]
+                parts_r = unm_r.split()
+                l_r = int(parts_r[0][1:])
+                t_len_r = base_run.layers[l_r]["ov"].shape[1] if parts_r[1] == "OV" else base_run.layers[l_r]["mlp"].shape[1]
+                ab_rand[unm_r] = torch.zeros((1, t_len_r), device=dev, dtype=dt)
+            lg_ab_r = interp.interpret(lst, x_dev, ablate=ab_rand, logits_only=True, prepared=prep).logits
+            lg_r_t = lg_ab_r[0, t_pos].detach().float() if lg_ab_r.ndim == 3 else lg_ab_r[0].detach().float()
+            r_margin = float((lg_r_t[ans_id] - lg_r_t[dist_id]).item()) if ans_id != dist_id else float(lg_r_t[ans_id].item())
+            r_kl, _ = _kl_and_agree(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
+            prompt_causal["random_margin_drop"] = round(base_margin - r_margin, 4)
+            prompt_causal["random_ablate_kl"] = round(r_kl, 5)
+
+    # Assemble standalone `.shrdlu` prompt circuit program
+    hole_ins = [c.name for c in circuits[:8]] or ["tok"]
+    combine_rules.append(["?", ["in", *hole_ins], ["out", C]])
+    body.append(["combine", *combine_rules])
+
+    prog = shrdlu.Program(
+        arch=lst.arch,
+        n=T,
+        vocab=V,
+        out=C,
+        readout=lst.readout,
+        causal=lst.causal,
+        nope=(not lst.pos_embed),
+        body=body,
+    )
+    raw_text = shrdlu.format_program(prog)
+    if gloss_map:
+        out_lines = []
+        for line in raw_text.splitlines():
+            m_def = re.match(r"^\s*\(define(?:-rep)?\s+([^\s()]+)\b", line)
+            if m_def and m_def.group(1) in gloss_map:
+                line = f"{line}  ; {gloss_map[m_def.group(1)]}"
+            out_lines.append(line)
+        text = "\n".join(out_lines) + "\n"
+    else:
+        text = raw_text
+
+    issues = shrdlu.check_program(prog)
+    prov = [c.to_provenance() for c in circuits]
+    rep_graph = _build_rep_graph(prov, all_edges, bos_ratios=bos_ratios)
+    rep_graph["zooids"] = zooids
+    rep_graph["spine"] = spine_reads
+
+    n_all_active = max(1, len([u for u in unit_graph.active_units(lst) if u.split()[1] in ("OV", "MLP")]))
+    hole_frac = max(0.0, min(1.0, 1.0 - len(rep_unit_set) / n_all_active))
+
+    return DecompileResult(
+        program=prog,
+        text=text,
+        provenance=prov,
+        eval_agree=None,
+        hole_fraction=round(hole_frac, 4),
+        edges=all_edges,
+        subcircuit_metrics=prompt_causal,
+        rep_graph=rep_graph,
+        stats={
+            "pass": "prompt",
+            "circuits_lifted": len(circuits),
+            "zooids_traced": len(zooids),
+            "edges_traced": len(all_edges),
+            "rep_graph_summary": rep_graph["summary"],
+            "prompt_causal": prompt_causal,
+            "check_issues": issues,
+            "elapsed_s": round(time.perf_counter() - t_start, 3),
+        },
+    )

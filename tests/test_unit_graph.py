@@ -203,3 +203,31 @@ def test_unit_graph_attributes_constant_query_key_only_head():
     route_edges = [(e["source"], e["target"]) for e in g["edges"] if e["side"] == "route"]
     assert ("L0 K 0.0", "L0 Q 0.0") in b_edges
     assert any(src == "L0 Q 0.0" and tgt.startswith("L0 OV 0.") for src, tgt in route_edges)
+
+
+def test_trace_listing_signed_and_single_prompt_and_zooid():
+    """`trace_listing` supports signed edges (`pos_frac`, `sign`), `B == 1` prompt tracing, and zooid `target_site`."""
+    from tga_algzoo.compile import compile_program
+    from tga_algzoo.unit_graph import trace_listing
+
+    src = """
+    (hybrid (n 8) (tok 6) (out 7) (readout all) causal nope
+      (kv-get (kv-store (shift 1 tok) tok) tok 'none))
+    """
+    lst = compile_program(src)
+    x_batch = torch.tensor([[1, 3, 2, 1, 4, 2, 5, 1], [2, 4, 1, 2, 3, 5, 1, 2]])
+    g_signed = trace_listing(lst, x_batch, min_edge=0.01, signed=True)
+    res_edges = [e for e in g_signed["edges"] if e["side"] not in ("B", "route")]
+    assert res_edges and all("pos_frac" in e and "sign" in e for e in res_edges)
+
+    # Single-prompt `B == 1` tracing must NOT collapse to zero via batch-mean centering!
+    x_one = x_batch[:1]
+    g_one = trace_listing(lst, x_one, min_edge=0.01, signed=True, target_tokens=(3, 0))
+    assert len(g_one["edges"]) > 0
+    assert any(e["target"] == "output" for e in g_one["edges"])
+
+    # Siphonophore zooid trace targeting an intermediate layer direction
+    z_dir = torch.as_tensor(lst.reads[3], dtype=torch.float32)
+    g_z = trace_listing(lst, x_one, min_edge=0.01, signed=True, target_site=(0, 3, z_dir))
+    assert any(nd["relp"] > 0 for nd in g_z["nodes"])
+

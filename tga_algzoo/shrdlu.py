@@ -209,7 +209,7 @@ def format_expr(expr: Any, indent: int = 0, width: int = 88) -> str:
         return flat
     head = format_expr(expr[0], 0, width)
     pad = " " * (indent + 2)
-    if expr[0] in ("define", "lambda") and len(expr) >= 3:
+    if expr[0] in ("define", "define-rep", "lambda") and len(expr) >= 3:
         sig = format_expr(expr[1], 0, width)
         rest = "\n".join(pad + format_expr(e, indent + 2, width) for e in expr[2:])
         return f"({head} {sig}\n{rest})"
@@ -281,10 +281,10 @@ class _MacroExpander:
 
         if head in ("quote", "?"):
             return copy.deepcopy(expr)
-        if head == "define":
+        if head in ("define", "define-rep"):
             if len(expr) != 3 or not isinstance(expr[1], str):
-                raise SyntaxError(f"malformed define: {expr!r}")
-            return ["define", expr[1], self.expand(expr[2])]
+                raise SyntaxError(f"malformed {head}: {expr!r}")
+            return [head, expr[1], self.expand(expr[2])]
         if head in ("let", "let*"):
             if len(expr) < 3 or not isinstance(expr[1], list):
                 raise SyntaxError(f"malformed {head}: {expr!r}")
@@ -422,7 +422,7 @@ class _MacroExpander:
             k_p = self.expand(expr[2], in_score=True)
             val = self.expand(expr[3])
             default = self.expand(expr[4]) if len(expr) == 5 else "'none"
-            return ["fetch", [ker_map[head], ["where", ["when", q_p, ["key", k_p]], 1]], val, default]
+            return ["fetch", [ker_map[head], ["where", ["steer", q_p, k_p], 1]], val, default]
         if head == "in?" and len(expr) == 3 and isinstance(expr[2], list):
             x = self.expand(expr[1], in_score=in_score)
             vals = [self.expand(v, in_score=in_score) for v in expr[2]]
@@ -490,8 +490,8 @@ def expand_macros(prog: Program) -> Program:
 _CORE_HEADS = (
     _BIN_ARITH | _CMP_OPS | _SOFT_CMP_OPS | _BOOL_OPS | _KERNEL_HEADS
     | {
-        "quote", "?", "define", "let", "let*", "lambda", "if", "cond", "case", "at",
-        "key", "where", "lex", "when", "fetch", "gated-pool", "rank~",
+        "quote", "?", "define", "define-rep", "let", "let*", "lambda", "if", "cond", "case", "at",
+        "key", "where", "lex", "when", "steer", "fetch", "gated-pool", "rank~",
         "shift", "accum", "accum~", "kv-store", "kv-get", "toggle", "scan-group",
         "one-hot", "cumsum-vec", "vec-ref", "argmax-vec", "argmin-vec",
         "abs", "bin", "combine", "scale-temp",
@@ -542,7 +542,7 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
                         if isinstance(ident, str) and ident not in env:
                             issues.append(f"unbound identifier {ident!r} in hole (?)")
             return
-        if h == "define":
+        if h in ("define", "define-rep"):
             walk(e[2], env)
             env.add(e[1])
             return
@@ -583,6 +583,14 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
             for a in e[1:]:
                 walk(a, env, in_score=True)
             return
+        if h == "steer":
+            if not in_score:
+                issues.append("(steer ...) used outside an attention score")
+            if len(e) not in (3, 4):
+                issues.append(f"malformed steer: expected 2 or 3 args, got {len(e) - 1}")
+            for a in e[1:]:
+                walk(a, env, in_score=True)
+            return
         if h == "bin":
             walk(e[1], env)
             for c in e[2]:
@@ -617,7 +625,7 @@ def expr_dof(expr: Any) -> int:
     h = expr[0]
     if h == "?":
         return 0
-    if h == "define":
+    if h in ("define", "define-rep"):
         return expr_dof(expr[2])
     if h in ("let", "let*"):
         return sum(expr_dof(b[1]) for b in expr[1]) + sum(expr_dof(b) for b in expr[2:])
@@ -854,6 +862,10 @@ def eval_program(
             return m
         if h == "when":
             return eval_score_pred(expr[1], loc) & eval_score_pred(expr[2], loc)
+        if h == "steer":
+            q_v, _ = eval_score_val(expr[1], loc, side="query")
+            k_v, _ = eval_score_val(expr[2], loc, side="key")
+            return (q_v > 0.5) & (k_v > 0.5)
         if h in _CMP_OPS:
             vals = [eval_score_val(a, loc, side="query") for a in expr[1:]]
             m = torch.ones(B, T, T, dtype=torch.bool, device=dev)
@@ -915,6 +927,12 @@ def eval_program(
             q_p = eval_score_pred(expr[1], loc)
             k_p = eval_score_pred(expr[2], loc)
             return (q_p & k_p).to(dtype), None
+        if h == "steer":
+            # Split Q/K bilinear routing factor `w * q(i) * k(j)`: query arg on `i`, key arg on `j`!
+            q_v, _ = eval_score_val(expr[1], loc, side="query")
+            k_v, _ = eval_score_val(expr[2], loc, side="key")
+            w_s = float(expr[3]) if len(expr) >= 4 else 1.0
+            return (w_s * q_v * k_v).to(dtype), None
         if h in _CMP_OPS or h in _BOOL_OPS:
             return eval_score_pred(expr, loc).to(dtype), None
         if h in _SOFT_CMP_OPS:
@@ -1041,7 +1059,7 @@ def eval_program(
         if h == "?":
             has_holes = True
             return StreamVal(torch.zeros(B, T, dtype=dtype, device=dev), kind="real")
-        if h == "define":
+        if h in ("define", "define-rep"):
             val = eval_expr(expr[2], loc)
             loc[expr[1]] = val
             return val

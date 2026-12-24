@@ -1,6 +1,6 @@
 # Decompiler design (`clean.etaoin → shrdlu`)
 
-*Status: design draft (updated for `btga`, `hybrid`, and `bgdn`). `etaoin`, `relp.py`, `frame.py`, `simplify.py`, and `unit_graph.py` are built across all three architectures; the decompiler itself is not yet implemented.*
+*Status: implemented in `tga_algzoo/decompile.py` (`decompile` and `decompile_prompt`), backed by `relp.py`, `unit_graph.py`, `lens.py`, `simplify.py`, and `shrdlu.py` across `btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and `block-routing` models).*
 
 The **decompiler** translates a simplified [etaoin](etaoin.md) listing (`btga`, `hybrid`, or `bgdn`) into a symbolic [shrdlu](shrdlu.md) circuit program:
 
@@ -84,7 +84,7 @@ Summing over `(i, j)` handles rectangular/asymmetric `B_h` banks (`14 Q × 2 K` 
 | Discrete × discrete: unique minimum per row on `π(u)` | `(<> u (key v))` (or `-select` when paired with negated OV write) |
 | Discrete × discrete: triangular step (`v < u`, `v <= u`) or band (`u - w <= v <= u`) | `(< (key v) u)`, `(<= (key v) u)`, `(<= (- u w) (key v) u)` |
 | Discrete × discrete: `log A(i, j)` linear in `i - j` | `(ema~ lam)` |
-| Discrete × discrete: rank-1 binary outer product `a(u) · b(v)` | `(when a(u) (key b(v)))` |
+| Discrete × discrete: rank-1/2 asymmetric outer product `a(u) · b(v)` | `(steer a(u) b(v))` (or `(+ (steer a1 b1) (steer a2 b2))` via split-Q/K peeling) |
 | Continuous × continuous: rotate to `(u - v, u + v)` — ridge peaked at `u - v ≈ 0` | `(=~ u (key v))` (width from peak FWHM); inverted ridge → `(<>~ u (key v))` |
 | Continuous × continuous: monotone ramp/step in `v - u` | `(<~ u (key v))` / `(>~ u (key v))` |
 | Unstructured | `(?)` |
@@ -174,8 +174,10 @@ Walk backwards from `readout` to drop lifted streams unused by the final output,
 
 ---
 
-## Open design forks (to resolve when implementing)
+## Unified S/R/Ledger, Representations & Prompt-Level Zooids
 
-1. **Read-side attribution weighting (`RMSNorm`):** Using `Var(w · (Δ_s / ρ))` accounts for RMSNorm exactly and avoids cancellation errors between correlated writers, whereas pure weight inner products (`W_read · W_write`) are data-free. Combining weight inner products with `Δ_s / ρ` variance verification is the default plan.
-2. **Multi-layer gradual refinement:** When a deep model refines a single continuous quantity across multiple layers (e.g. refining `rank~` across L0 → L1 → L2, or refining a NoPE position clock across two `bGDN` layers), decide whether Stage 5 emits each layer's verified step or collapses redundant refinement steps whenever one expression causally explains the combined subspace.
-3. **Default `(?)` strictness:** Pick default causal-patch thresholds (e.g. `KL <= 0.10`, agreement `>= 0.95`, and clear margin over the freedom-matched control) plus a diagnostic mode to inspect borderline derivations.
+To scale from tiny algorithmic models to full language models without maintaining separate decompilers, `tga_algzoo/decompile.py` fuses three mechanisms onto one Stage 1 **signed RelP unit circuit graph** (`unit_graph.trace_listing(..., signed=True)`) and **dual RelP-linearized S/R lenses** (`lens.fit_rs_lenses`: `polar(S)` for input space `(tok V)`, `read_metric(R, Σ, W̄_Uᵀ W̄_U)` for output space `(out C)`):
+
+1. **RelP-guided Ledger → S/R handoff:** Stage 2A's Typed Stream Ledger fuses Stage 1's real incoming RelP shares with residual variance attribution (`_attribute_unit_read`), and hands all verified Ledger streams directly into Stage 2B's Dual S/R-Lens & Representation lifter whenever closed-form algebraic rules leave residual capacity unexplained.
+2. **Representations, blind subspaces & iterative peeling:** Units cluster into reusable symbolic `(define-rep ...)` representations (`S→S`, `S→R`, `R→R` draft refinement, and readout-null `S→blind(steer)` representations that steer downstream `Q`/`K`/`ALPHA`/`BETA` controls), while 2-round iterative peeling unmixes superposed cooperative banks and split-Q/K `bTGA` pairs lift directly into `(select~ (steer q-rep k-rep))`. The returned `rep_graph` aggregates real signed RelP traffic into **`carry`** (`v`/`gate`/`up`/`output`) vs. **`steer`** (`q`/`k`/`B`/`route`/`a`/`b`, bridged across 2-hop steering paths) edges and **`inherent` (BOS) vs. `dependent`** roots.
+3. **Prompt-level siphonophore zooids (`decompile_prompt`):** Runs exact single-prompt (`B == 1`) signed RelP tracing for a target token/margin plus backward `target_site` traces on intermediate residual-stream R-lens flips (*zooids*), merges active units into joint `(R, S, downstream-read)` representations (separating writers from late suppressors), verifies circuit-vs-random unit ablation margin drop on the prompt, and emits a standalone `.shrdlu` prompt circuit.

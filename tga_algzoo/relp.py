@@ -165,6 +165,8 @@ def _relp_pass(
     device: torch.device | str | None = None,
     collect_trace: bool = False,
     pos_mask: torch.Tensor | None = None,
+    target_tokens: tuple[int, int] | int | None = None,
+    target_site: tuple[int, int, torch.Tensor] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict | None]:
     dev = x.device if device is None else torch.device(device)
     if dev.type == "cuda":
@@ -464,6 +466,8 @@ def _relp_pass(
                 cell_partial = None
         if collect_trace:
             layer_traces.append(lt)
+            if target_site is not None and l == target_site[0]:
+                lt["_zooid_r"] = r
 
     readout_rw_t: torch.Tensor | None = None
     if use_br:
@@ -489,56 +493,59 @@ def _relp_pass(
         inv_rms_out = torch.rsqrt(r.detach().pow(2).mean(-1, keepdim=True) + EPS)
 
     W_U_t = T_(lst.reads)
+
+    def _tok_objective(flat_lg: torch.Tensor, pm_w: torch.Tensor | None) -> torch.Tensor:
+        if target_tokens is not None:
+            if isinstance(target_tokens, tuple):
+                t_pos, t_neg = target_tokens
+                per_tok = flat_lg[:, t_pos] - flat_lg[:, t_neg]
+            else:
+                per_tok = flat_lg[:, int(target_tokens)]
+            return (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
+        if scalar:
+            return (flat_lg[:, 0] * pm_w).sum() if pm_w is not None else flat_lg[:, 0].sum()
+        top2 = flat_lg.detach().topk(min(2, flat_lg.shape[-1]), dim=-1).indices
+        if top2.shape[-1] == 2:
+            idx = torch.arange(len(flat_lg), device=dev)
+            margin = flat_lg[idx, top2[:, 0]] - flat_lg[idx, top2[:, 1]]
+            centered = flat_lg - flat_lg.mean(dim=-1, keepdim=True)
+            spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
+            per_tok = margin + 0.15 * spread
+            return (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
+        return (flat_lg[:, 0] * pm_w).sum() if pm_w is not None else flat_lg[:, 0].sum()
+
+    # Siphonophore zooid target: trace an intermediate residual direction at `(layer_l, pos_t)`!
+    if target_site is not None:
+        z_l, z_pos, z_dir = target_site
+        z_dir_t = z_dir.to(device=dev, dtype=dtype)
+        z_r = layer_traces[z_l].pop("_zooid_r") if (collect_trace and z_l < len(layer_traces) and "_zooid_r" in layer_traces[z_l]) else r
+        obj = (z_r[:, z_pos] @ z_dir_t).sum()
+        logits = (nr_out.detach() @ W_U_t.T)
+        if last:
+            logits = logits[:, -1]
     # When pos_mask is active and no full trace is needed, gather masked positions BEFORE `@ W_U.T`
     # so large-vocabulary LMs (V >= 50k) never materialize full `[B, T, V]` logits/grad buffers!
-    if pos_mask is not None and not last and not collect_trace:
+    elif pos_mask is not None and not last and not collect_trace:
         pm = pos_mask.to(device=dev, dtype=dtype).reshape(-1)
         nz = pm > 0
         nr_sel = nr_out.reshape(-1, d)[nz]
         pm_w = pm[nz]
         flat = nr_sel @ W_U_t.T
-        if scalar:
-            obj = (flat[:, 0] * pm_w).sum()
-        else:
-            top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
-            if top2.shape[-1] == 2:
-                idx = torch.arange(len(flat), device=dev)
-                margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
-                centered = flat - flat.mean(dim=-1, keepdim=True)
-                spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
-                obj = ((margin + 0.15 * spread) * pm_w).sum()
-            else:
-                obj = (flat[:, 0] * pm_w).sum()
+        obj = _tok_objective(flat, pm_w)
     else:
         logits = nr_out @ W_U_t.T
         if last:
             logits = logits[:, -1]
-        if scalar:
-            if pos_mask is not None and logits.ndim == 3:
-                pm = pos_mask.to(device=dev, dtype=logits.dtype)
-                obj = (logits[..., 0] * pm).sum()
-            else:
-                obj = logits[..., 0].sum()
+        if pos_mask is not None and logits.ndim == 3:
+            pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
+            flat = logits.reshape(-1, logits.shape[-1])
+            nz = pm > 0
+            flat = flat[nz]
+            pm_w = pm[nz]
         else:
-            if pos_mask is not None and logits.ndim == 3:
-                pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
-                flat = logits.reshape(-1, logits.shape[-1])
-                nz = pm > 0
-                flat = flat[nz]
-                pm_w = pm[nz]
-            else:
-                flat = logits.reshape(-1, logits.shape[-1])
-                pm_w = None
-            top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
-            if top2.shape[-1] == 2:
-                idx = torch.arange(len(flat), device=dev)
-                margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
-                centered = flat - flat.mean(dim=-1, keepdim=True)
-                spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
-                per_tok = margin + 0.15 * spread
-                obj = (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
-            else:
-                obj = (flat[:, 0] * pm_w).sum() if pm_w is not None else flat[:, 0].sum()
+            flat = logits.reshape(-1, logits.shape[-1])
+            pm_w = None
+        obj = _tok_objective(flat, pm_w)
     obj.backward()
 
     q_s = np.zeros((L, max_H, max_D))
@@ -557,18 +564,22 @@ def _relp_pass(
         packed_parts.append(t.reshape(-1))
         packed_meta.append((name, layer_i, lh_i, shape))
 
+    def _g(t: torch.Tensor) -> torch.Tensor:
+        return t.grad.detach() if t.grad is not None else torch.zeros_like(t)
+
     for l, ly in enumerate(lst.layers):
         D = ly.head_dim
         lh = live_heads_per_layer[l]
         if lh and ov_acts[l] is not None:
             Hl = len(lh)
-            ov_b = (ov_acts[l].detach() * ov_acts[l].grad.detach()).abs().sum(dim=1)
+            ov_g = _g(ov_acts[l])
+            ov_b = (ov_acts[l].detach() * ov_g).abs().sum(dim=1)
             _enqueue("ov", l, lh, _tail_agg_tensor(ov_b), (Hl, D))
 
-            q_d, g_q = q_list[l].detach(), q_list[l].grad.detach()
+            q_d, g_q = q_list[l].detach(), _g(q_list[l])
             _enqueue("q", l, lh, _tail_agg_tensor((q_d * g_q).abs().sum(dim=1)), (Hl, D))
 
-            k_d, g_k = k_list[l].detach(), k_list[l].grad.detach()
+            k_d, g_k = k_list[l].detach(), _g(k_list[l])
             if ly.mixer == "btga":
                 # Softmax is shift-invariant across keys: centering k scores key-constant channels at 0
                 # while keeping static positional keys nonzero.
@@ -578,7 +589,7 @@ def _relp_pass(
                 k_eff = k_d
             _enqueue("k", l, lh, _tail_agg_tensor((k_eff * g_k).abs().sum(dim=1)), (Hl, D))
 
-            g_qr = qr_list[l].grad.detach()  # [B, Hl, Tq, D]
+            g_qr = _g(qr_list[l])  # [B, Hl, Tq, D]
             Tq_l = q_d.shape[1]
             qa_flat = q_d.abs().transpose(1, 2).reshape(B * Hl, Tq_l, D)
             ga_flat = g_qr.abs().reshape(B * Hl, Tq_l, D)
@@ -617,29 +628,30 @@ def _relp_pass(
             if collect_trace:
                 lt = layer_traces[l]
                 lt["ov_act"] = ov_acts[l].detach()
-                lt["ov_grad"] = ov_acts[l].grad.detach().reshape(B, -1, Hl, D)
+                lt["ov_grad"] = ov_g.reshape(B, -1, Hl, D)
                 lt["q"] = q_d
                 lt["k"] = k_d
                 if ly.mixer == "btga":
-                    lt["g_q_pre"] = lt.pop("q_pre").grad.detach()
-                    lt["g_k_pre"] = lt.pop("k_pre").grad.detach()
-                    lt["g_v_pre"] = lt.pop("v_pre").grad.detach()
-                    lt["g_g_pre"] = lt.pop("g_pre").grad.detach()
+                    lt["g_q_pre"] = _g(lt.pop("q_pre"))
+                    lt["g_k_pre"] = _g(lt.pop("k_pre"))
+                    lt["g_v_pre"] = _g(lt.pop("v_pre"))
+                    lt["g_g_pre"] = _g(lt.pop("g_pre"))
                 else:
-                    g_qkv = lt.pop("qkv_lin").grad.detach()
+                    g_qkv = _g(lt.pop("qkv_lin"))
                     lt["g_q_pre"], lt["g_k_pre"], lt["g_v_pre"] = g_qkv.split(Hl * D, dim=-1)
-                    lt["g_a_pre"] = lt.pop("raw_a").grad.detach()
-                    lt["g_b_pre"] = lt.pop("raw_b").grad.detach()
-                    lt["g_g_pre"] = lt.pop("g_pre").grad.detach()
+                    lt["g_a_pre"] = _g(lt.pop("raw_a"))
+                    lt["g_b_pre"] = _g(lt.pop("raw_b"))
+                    lt["g_g_pre"] = _g(lt.pop("g_pre"))
 
         if M > 0 and mlp_acts[l] is not None:
-            m_b = (mlp_acts[l].detach() * mlp_acts[l].grad.detach()).abs().sum(dim=1)
+            m_g = _g(mlp_acts[l])
+            m_b = (mlp_acts[l].detach() * m_g).abs().sum(dim=1)
             _enqueue("mlp", l, None, _tail_agg_tensor(m_b), (M,))
             if collect_trace:
                 lt = layer_traces[l]
                 lt["mlp_act"] = mlp_acts[l].detach()
-                lt["g_mlp_g_pre"] = lt.pop("mlp_g_pre").grad.detach()
-                lt["g_mlp_u_pre"] = lt.pop("mlp_u_pre").grad.detach()
+                lt["g_mlp_g_pre"] = _g(lt.pop("mlp_g_pre"))
+                lt["g_mlp_u_pre"] = _g(lt.pop("mlp_u_pre"))
 
     if packed_parts:
         flat_cpu = torch.cat(packed_parts, dim=0).cpu().to(torch.float64).numpy()
@@ -671,7 +683,7 @@ def _relp_pass(
         "emb_writes": emb_writes,
         "layers": layer_traces,
         "inv_rms_out": inv_rms_out,
-        "g_nr_out": nr_out.grad.detach(),
+        "g_nr_out": nr_out.grad.detach() if nr_out.grad is not None else torch.zeros_like(nr_out),
         "readout_rw": readout_rw_t,
     }
     return scores_out, trace
@@ -685,10 +697,13 @@ def relp_attribution(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     pos_mask: torch.Tensor | None = None,
+    target_tokens: tuple[int, int] | int | None = None,
+    target_site: tuple[int, int, torch.Tensor] | None = None,
 ) -> dict[str, np.ndarray]:
     """Single forward + RelP backward pass ranking every K, Q, B_h, alpha, beta, OV, and MLP unit."""
     scores, _ = _relp_pass(
-        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=False, pos_mask=pos_mask
+        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=False,
+        pos_mask=pos_mask, target_tokens=target_tokens, target_site=target_site,
     )
     return scores
 
@@ -701,11 +716,14 @@ def relp_trace(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     pos_mask: torch.Tensor | None = None,
+    target_tokens: tuple[int, int] | int | None = None,
+    target_site: tuple[int, int, torch.Tensor] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Run `relp_attribution` and also return the detached pre-activation gradients and forward
     activations needed for `neuron-lens`-style residual push and intra-head routing edges."""
     scores, trace = _relp_pass(
-        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=True, pos_mask=pos_mask
+        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=True,
+        pos_mask=pos_mask, target_tokens=target_tokens, target_site=target_site,
     )
     assert trace is not None
     return scores, trace
