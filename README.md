@@ -184,8 +184,9 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 - `tga_algzoo/batched.py`: multi-seed batched training (`BatchedModel` +
   `train_batched`) for GPU/MPS throughput.
 - `tga_algzoo/unit_graph.py`: unit circuits traced directly on simplified
-  etaoin listings (causal residual read edges, bilinear `K -> Q` `B_h` wires,
-  intra-head routing edges, node profiles, and readout diagnostics).
+  etaoin listings via `neuron-lens`-style single-pass RelP attribution (direct
+  residual read pushes, bilinear `K -> Q` `B_h` wires, first-order intra-head
+  `Q / α / β -> OV` routing shares, node profiles, and readout diagnostics).
 - `tga_algzoo/asm.py`: etaoin reader, `Listing`, formatter, assembler, and
   disassembler (re-exporting the interpreter from `interp.py`).
 - `tga_algzoo/interp.py`: unit-by-unit etaoin interpreter (`interpret`,

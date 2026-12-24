@@ -109,56 +109,51 @@ def test_cycle_reached():
     ],
     ids=lambda c: f"{c.arch}_{c.task}",
 )
-def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
-    """Rank-1 and single-head delta patching in unit_graph matches exact interpret patch/ablate."""
+def test_unit_graph_relp_edges_rotation_invariant_and_normalized(cfg):
+    """Neuron-lens-style RelP + residual push + routing edges are strictly invariant to orthogonal
+    residual reframing and sum to 1.0 per target/group."""
+    import numpy as np
+    from tga_algzoo.asm import reframe
+
     model = build_model(cfg, seed=2).eval()
-    # Perturb B_h off-identity so off-diagonal patch_B edges are active too.
     rng = torch.Generator().manual_seed(11)
     with torch.no_grad():
         for blk in model.blocks:
             for p in blk.attn.qk_bilinear:
                 p.add_(0.25 * torch.randn(p.shape, generator=rng))
     lst = disassemble(model)
+    # Random orthogonal residual rotation Q
+    Q, _ = np.linalg.qr(np.random.default_rng(7).standard_normal((cfg.d_model, cfg.d_model)))
+    lst_rot = reframe(lst, Q)
+
     x, _ = sample_batch(cfg.task, cfg.seq_len, 128, generator=step_generator(7, 0), input_range=cfg.input_range)
-    g = unit_graph(lst, cfg, x=x, min_edge=0.0, dtype=torch.float64)
-    run = interpret(lst, x, dtype=torch.float64)
-    ref = run.logits.argmax(-1)
-    means = {u: run.units[u].mean(0) for u in run.units}
-    wmeans = {s: run.writes[s].mean(0) for s in run.writes}
-    if "pos" in wmeans:
-        wmeans["pos"] = wmeans["pos"].clone()
-        wmeans["pos"][: cfg.seq_len] = wmeans["pos"][: cfg.seq_len].mean(0)
+    g1 = unit_graph(lst, cfg, x=x, min_edge=0.0, dtype=torch.float64)
+    g2 = unit_graph(lst_rot, cfg, x=x, min_edge=0.0, dtype=torch.float64)
+    assert g1["edge_metric"] == "relp_share"
 
-    def judge(lg):
-        return (lg.argmax(-1) == ref).float().mean().item()
+    # Node RelP importance is invariant to residual rotation
+    n1 = {nd["name"]: (nd["inside"], nd["relp"]) for nd in g1["nodes"]}
+    n2 = {nd["name"]: (nd["inside"], nd["relp"]) for nd in g2["nodes"]}
+    assert set(n1) == set(n2)
+    for u in n1:
+        assert n1[u][0] == pytest.approx(n2[u][0], abs=1e-5), f"node inside drift: {u}"
+        assert n1[u][1] == pytest.approx(n2[u][1], rel=1e-5, abs=1e-8), f"node relp drift: {u}"
 
-    # Check every node kind (K, Q, OV, MLP, ALPHA, BETA) across layers
-    for node in g["nodes"]:
-        u = node["name"]
-        exp = 1.0 - judge(interpret(lst, x, ablate={u: means[u]}, base=run).logits)
-        assert node["inside"] == pytest.approx(exp, abs=1e-6), f"node mismatch: {u}"
+    # Every edge share & score is invariant to residual rotation
+    e1 = {(e["source"], e["target"], e["side"]): (e["share"], e["score"]) for e in g1["edges"]}
+    e2 = {(e["source"], e["target"], e["side"]): (e["share"], e["score"]) for e in g2["edges"]}
+    assert set(e1) == set(e2)
+    for k in e1:
+        assert e1[k][0] == pytest.approx(e2[k][0], abs=1e-5), f"edge share drift: {k}"
 
-    # Sample up to 6 edges per edge side so B, route, k, q, v, gate, a, b, up, read are all verified
-    by_side: dict[str, list[dict]] = {}
-    for e in g["edges"]:
-        by_side.setdefault(e["side"], []).append(e)
-    checked = [e for es in by_side.values() for e in es[:6]]
-    for e in checked:
-        src, tgt, side = e["source"], e["target"], e["side"]
-        if side == "B":
-            l = int(src.split()[0][1:])
-            h, j = map(int, src.split()[2].split("."))
-            _, i = map(int, tgt.split()[2].split("."))
-            lg = interpret(lst, x, base=run, patch_B={(l, h, i, j): 0.0}).logits
-        elif side == "route":
-            l = int(tgt.split()[0][1:])
-            h, c = map(int, tgt.split()[2].split("."))
-            o_abl = interpret(lst, x, ablate={src: means[src]}, base=run).layers[l]["o"][:, :, h, c]
-            lg = interpret(lst, x, base=run, patch_route={(l, h, c): o_abl}).logits
-        else:
-            read = ("output", "read") if tgt == "output" else (tgt, side)
-            lg = interpret(lst, x, base=run, patch={read: {src: wmeans[src]}}).logits
-        assert e["drop"] == pytest.approx(1.0 - judge(lg), abs=1e-6), f"edge mismatch: {src} -> {tgt} ({side})"
+    # Incoming shares sum to 1.0 per (target, group)
+    by_grp: dict[tuple[str, str], float] = {}
+    for (src, tgt, side), (sh, _) in e1.items():
+        grp = "B" if side == "B" else ("route" if side == "route" else "resid")
+        by_grp[(tgt, grp)] = by_grp.get((tgt, grp), 0.0) + sh
+    assert len(by_grp) > 0
+    for (tgt, grp), tot in by_grp.items():
+        assert tot == pytest.approx(1.0, abs=1e-6), f"share sum != 1 for {(tgt, grp)}: {tot}"
 
 
 def test_unit_graph_attributes_constant_query_key_only_head():

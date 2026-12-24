@@ -558,9 +558,10 @@ Each seed is mechanistically simplified (`simplify.py`) into `simplified.etaoin`
 RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, and rounding while
 preserving fidelity on calibration inputs (default ≥ {keep:.1%} agreement, mean KL ≤ 0.05 nats,
 worst-1% tail KL ≤ 0.25 nats). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
-directly on the simplified listing by path-patching residual reads, bilinear `K -> Q` (`B_h`) wires,
-and intra-head `Q / α / β -> OV` routing edges. Each node in `circuit.png` plots the unit's mean
-activation by token group and by network answer.
+directly on the simplified listing using `neuron-lens`-style single-pass RelP attribution: direct
+residual read pushes (`w_write · w_read` weighted by RelP pre-activation gradients), bilinear
+`K -> Q` (`B_h`) routing attribution, and first-order intra-head `Q / α / β -> OV` routing shares.
+Each node in `circuit.png` plots the unit's mean activation by token group and by network answer.
 
 ## Listings
 

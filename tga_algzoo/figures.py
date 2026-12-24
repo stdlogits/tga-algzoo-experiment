@@ -171,7 +171,14 @@ def _short_label(name: str, task: str) -> str:
     return f"{kind} {idx}"
 
 
-def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, max_edges: int = 80) -> None:
+def draw_circuit(
+    graph: dict,
+    path: Path,
+    title: str,
+    min_edge: float = 0.05,
+    max_edges: int | None = None,
+    top_k_in: int = 3,
+) -> None:
     """Draw a `circuit_report` in a left-to-right `k -> q -> ov -> mlp` layout per layer.
 
     Inside each layer's mixer (`btga` or `bgdn`), active heads are horizontally aligned in dashed
@@ -362,18 +369,49 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
             hlbl = f"{mx_tag if show_mixer_tag else ''}head {h}"
             ax.text(x_left + 0.08, top_y + pad_y + 0.03, hlbl, fontsize=7.3, color=INK2, va="bottom")
 
-    # Edges, merged by (source, target, side class)
+    # Edges, merged by (source, target, side class), keeping top incoming drivers per (target, group)
     merged: dict[tuple[str, str, str], float] = {}
     for e in graph["edges"]:
         if e["source"] not in pos or e["target"] not in pos:
             continue
         k = (e["source"], e["target"], _side_class(e))
-        merged[k] = max(merged.get(k, 0.0), e["drop"])
-    shown = sorted(merged.items(), key=lambda kv: -kv[1])[:max_edges]
+        val = e.get("share", e["drop"])
+        merged[k] = max(merged.get(k, 0.0), val)
 
-    for (s, t, sc), dval in sorted(shown, key=lambda kv: kv[1]):
-        if dval < min_edge:
-            continue
+    def _edge_group(sc: str) -> str:
+        if sc == "B":
+            return "B"
+        if sc == "route":
+            return "route"
+        return "resid"
+
+    by_tgt_grp: dict[tuple[str, str], list[tuple[tuple[str, str, str], float]]] = {}
+    for k, val in merged.items():
+        by_tgt_grp.setdefault((k[1], _edge_group(k[2])), []).append((k, val))
+
+    selected: list[tuple[tuple[str, str, str], float]] = []
+    for (tgt, _grp), items in by_tgt_grp.items():
+        items.sort(key=lambda kv: -kv[1])
+        k_lim = max(top_k_in, 8) if tgt == "output" else top_k_in
+        kept_items = [it for it in items if it[1] >= min_edge][:k_lim]
+        if not kept_items and items and items[0][1] > 1e-4:
+            # Wide targets (e.g. readout across 50+ units) can split share below min_edge; keep top drivers.
+            floor = 0.5 * items[0][1]
+            kept_items = [it for it in items if it[1] >= floor][:k_lim]
+        selected.extend(kept_items)
+
+    if max_edges is not None and len(selected) > max_edges:
+        def _prio(item: tuple[tuple[str, str, str], float]) -> float:
+            (_, tgt, _), val = item
+            imp = 1.0 if tgt == "output" else float(nodes.get(tgt, {}).get("inside", 0.5))
+            return val * (0.25 + 0.75 * imp)
+
+        selected.sort(key=_prio, reverse=True)
+        selected = selected[:max_edges]
+
+    is_relp = graph.get("edge_metric") == "relp_share"
+
+    for (s, t, sc), dval in sorted(selected, key=lambda kv: kv[1]):
         (xs, ys), (xt, yt) = pos[s], pos[t]
         p0, p3 = (xs + W, ys + Hn / 2), (xt, yt + Hn / 2)
         span_cols = node_col[t] - node_col[s]
@@ -384,13 +422,18 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
             dy_arc = 0.42 if p0[1] >= height / 2 else -0.42
         verts = [p0, (p0[0] + dx, p0[1] + dy_arc), (p3[0] - dx, p3[1] + dy_arc), p3]
         ls = (0, (3, 1.5)) if sc == "route" else "-"
-        alpha = 0.72 if sc in ("B", "route") else (0.42 if span_cols >= 2 else 0.56)
+        base_alpha = 0.72 if sc in ("B", "route") else (0.42 if span_cols >= 2 else 0.56)
+        if is_relp:
+            t_imp = 1.0 if t == "output" else float(nodes.get(t, {}).get("inside", 0.5))
+            alpha = base_alpha * (0.35 + 0.65 * min(1.0, t_imp ** 0.5))
+        else:
+            alpha = base_alpha
         ax.add_patch(
             PathPatch(
                 MPath(verts, [MPath.MOVETO, MPath.CURVE4, MPath.CURVE4, MPath.CURVE4]),
                 fc="none",
                 ec=SIDE_COLOR[sc],
-                lw=0.6 + 5.5 * min(1.0, dval),
+                lw=0.55 + 3.8 * min(1.0, dval),
                 ls=ls,
                 alpha=alpha,
                 zorder=1.2 if sc in ("B", "route") else 1.0,
@@ -438,7 +481,11 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
                     yz = y0 + 0.08 + (Hn * 0.48) * (0 - lo) / span
                     ax.plot([x0 + 0.1, x0 + W - 0.1], [yz, yz], color="#c8c8c8", lw=0.5, zorder=2.5)
 
-    what = "RMSE added, as a share of the output's sd," if graph["metric"] != "agreement" else "answers changed"
+    if graph.get("edge_metric") == "relp_share":
+        edge_lbl = "edge width: target RelP input share; node %: relative RelP importance"
+    else:
+        what = "RMSE added, as a share of the output's sd," if graph["metric"] != "agreement" else "answers changed"
+        edge_lbl = f"edge width / node %: {what}"
     hand = [
         Line2D([], [], color=SIDE_COLOR["kv"], lw=2.8, alpha=0.65, label="residual → key / value / α / β"),
         Line2D([], [], color=SIDE_COLOR["qg"], lw=2.8, alpha=0.65, label="residual → query / OV gate"),
@@ -447,7 +494,7 @@ def draw_circuit(graph: dict, path: Path, title: str, min_edge: float = 0.05, ma
         Line2D([], [], color=SIDE_COLOR["mlp"], lw=2.8, alpha=0.65, label="residual → MLP or answer"),
         Line2D([], [], color=CAT[0], lw=1.2, marker="o", ms=2, label=f"node plot: mean by {tok_label}"),
         Line2D([], [], color=CAT[2], lw=1.2, marker="o", ms=2, label=f"node plot (readout): mean by {ans_label}"),
-        Line2D([], [], color="none", label=f"edge width / node %: {what}"),
+        Line2D([], [], color="none", label=edge_lbl),
     ]
     ax.legend(handles=hand, loc="upper center", bbox_to_anchor=(0.5, -0.02), ncol=3, fontsize=7.4, frameon=False)
     ax.set_title(title, loc="left", fontsize=9.5, color=INK)
