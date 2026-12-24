@@ -604,7 +604,7 @@ def _glance(rows: list[dict]) -> str:
 
 
 def _census_section(out: str | Path) -> str:
-    idx_path = Path(out) / "census" / "index.json"
+    idx_path = Path(out) / "census_index.json"
     if not idx_path.exists():
         return ""
     groups = json.loads(idx_path.read_text())
@@ -613,18 +613,20 @@ def _census_section(out: str | Path) -> str:
     n_seeds = sum(len(g.get("seeds", [])) for g in groups)
     lines = [
         "\n## Algorithmic Census\n",
-        f"Under `census/`, {len(groups)} groups ({n_seeds} trained seeds across small `s` (`d=8`) and "
-        "large `l` (`d=32`) widths, 3 seeds each) cover the algorithmic primitives targeted by `shrdlu` "
-        "(selection, aggregation, comparison, pointer chasing, state tracking, stacks, and associative recall). "
-        "Each seed folder has the same layout (`model.safetensors`, `config.json`, `model.etaoin`, "
-        "`simplified.etaoin`, `circuit.json`, `circuit.png`).\n",
-        "| Slug | Arch | Width | Params | Best seed | Units (raw → simplified) | Folder |",
-        "|---|---|---|---:|---:|---:|---|",
+        f"Alongside the AlgZoo families under the same `<task>/h<d>_n<n>[_L<L>]/` layout, {len(groups)} "
+        f"additional cells ({n_seeds} trained seeds across `d=8` and `d=32`, 3 seeds each; the 7 configs "
+        "overlapping AlgZoo are already covered by the 5-seed cells above) span the algorithmic primitives "
+        "targeted by `shrdlu` (selection, aggregation, comparison, pointer chasing, state tracking, stacks, "
+        "and associative recall). Every cell has the identical `cell.json` + `seed<k>/` layout and loads "
+        "directly with `load_twin()`.\n",
+        "| Task | Arch | d_model | n | L | Params | Best seed | Units (raw → simplified) | Folder |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for g in groups:
+    for g in sorted(groups, key=lambda r: (r["task"], r.get("layers", 2), r.get("d_model", 0), r["seq_len"])):
         val = f"{g['metric_value']:.4f}" if g["metric"] == "rmse" else f"{100 * g['metric_value']:.1f}%"
+        d_val = g.get("d_model", 8 if g.get("width") == "s" else 32)
         lines.append(
-            f"| `{g['slug']}` | `{g['arch']}` | `{g['width']}` | {g['params']:,} | "
+            f"| `{g['task']}` | `{g['arch']}` | {d_val} | {g['seq_len']} | {g['layers']} | {g['params']:,} | "
             f"{val} (seed {g['best_seed']}) | {g['raw_units']} → {g['simplified_units']} | "
             f"[{g['path']}]({g['path']}) |"
         )
@@ -634,15 +636,18 @@ def _census_section(out: str | Path) -> str:
 CARD_TAIL = """
 ## Files
 
-Each AlgZoo cell folder `<task>/h<hidden>_n<n>/` holds `cell.json` (ARC's numbers, the model config,
-every seed's score and simplified unit count, and the best seed) and one folder per seed, `seed<k>/`,
-with (and identically under `census/<slug>/<width>/seed<k>/`):
+Every task sits at the top level under `<task>/h<d>_n<n>[_L<L>]/` with `cell.json` (model config,
+every seed's score and simplified unit count, the best seed, and ARC's reference number for AlgZoo
+cells) and one folder per seed, `seed<k>/`:
 
 - `model.safetensors`, `config.json`: weights, model config, training seed, and score.
 - `model.etaoin`: exact canonical-frame etaoin listing with per-slot writer/reader comments.
 - `simplified.etaoin`: sparse, mechanistically simplified etaoin listing.
 - `circuit.json`, `circuit.png`: the simplified listing's unit circuit (`k -> q -> ov -> mlp`),
   per-stage simplification report, unit activation profiles, and readout diagnostics.
+
+Top-level metadata: `index.json` (116 AlgZoo cells), `census_index.json` (75 additional census
+cells), and `figures/zoo_vs_arc.png`.
 
 ## Use
 

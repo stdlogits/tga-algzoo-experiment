@@ -49,6 +49,14 @@ class Entry:
     def run(self, width: str, seed: int) -> str:
         return f"{self.name}_{width}_s{seed}"
 
+    def export_path(self, width: str) -> str:
+        """Uniform HF repo folder path: `<task>/h<d>_n<n>[_v<vocab>][_L<layers>][_c]`."""
+        d = WIDTHS[width]["d_model"]
+        v = "" if self.vocab is None else f"_v{self.vocab}"
+        L = "" if self.layers == 2 else f"_L{self.layers}"
+        c = "_c" if (self.arch == "btga" and self.causal) else ""
+        return f"{self.task}/h{d}_n{self.n}{v}{L}{c}"
+
 
 BATCHES: dict[int, list[Entry]] = {
     1: [
@@ -196,7 +204,7 @@ def train_batches(
 
 
 def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
-    """Export one census seed straight into `<out>/<slug>/<width>/seed<k>/` (resumable)."""
+    """Export one census seed into `<out>/<task>/h<d>_n<n>[_L<L>]/seed<k>/` (resumable)."""
     import json
     import numpy as np
     from safetensors.torch import save_file
@@ -211,8 +219,10 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     eval_dt = parse_eval_dtype(eval_dtype_str)
     e = find_entry(f"{entry_name}_{width}_s0")
     slug = entry_name.removeprefix("census_")
+    rel_path = e.export_path(width)
+    cell_label = rel_path.replace("/", "_")
     run = e.run(width, seed)
-    sd = Path(out_dir) / slug / width / f"seed{seed}"
+    sd = Path(out_dir) / rel_path / f"seed{seed}"
     required = (
         "model.safetensors",
         "config.json",
@@ -241,7 +251,7 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
             "circuit_agree": g["circuit_agree"],
             "kl": sr.get("kl", g.get("kl")),
             "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
-            "path": f"census/{slug}/{width}/seed{seed}",
+            "path": f"{rel_path}/seed{seed}",
             "cached": True,
         }
 
@@ -262,18 +272,19 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     g["run"] = run
 
     (sd / "model.etaoin").write_text(
-        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n"
+        f"; {rel_path}, seed {seed}, in etaoin ({ETAOIN_DOC})\n"
         + frame.disassembly(model, dtype=eval_dt or torch.float32, device=dev)
     )
     (sd / "simplified.etaoin").write_text(
-        f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n"
+        f"; {rel_path}, seed {seed}, simplified etaoin ({ETAOIN_DOC})\n"
         + simp.text(x_cal, dtype=eval_dt or torch.float32, device=dev)
     )
     (sd / "circuit.json").write_text(json.dumps(g) + "\n")
-    figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{slug} ({width}), seed {seed}", g))
+    figures.draw_circuit(g, sd / "circuit.png", figures.circuit_title(f"{cell_label}, seed {seed}", g))
     (sd / "config.json").write_text(
         json.dumps(
             {
+                "cell": cell_label,
                 "entry": entry_name,
                 "slug": slug,
                 "task": e.task,
@@ -304,7 +315,7 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
         "circuit_agree": g["circuit_agree"],
         "kl": simp.report.get("kl"),
         "tail_kl": simp.report.get("tail_kl"),
-        "path": f"census/{slug}/{width}/seed{seed}",
+        "path": f"{rel_path}/seed{seed}",
         "cached": False,
     }
 
@@ -312,23 +323,31 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
 def export(
     batches=None,
     *,
-    out: str = "export/tga-algzoo/census",
+    out: str = "export/tga-algzoo",
     runs_dir: str = "runs",
     workers: int = 5,
     cuda: int = 0,
     mps: int = 0,
     threads: int = 1,
     dtype: str = "fp32",
+    skip_zoo_overlaps: bool = True,
 ) -> list[dict]:
-    """Export all trained census models (weights, raw & simplified etaoin, simplify report,
-    circuit JSON & PNG) directly into the HF upload folder `out` in parallel."""
+    """Export trained census models into the uniform top-level layout `<out>/<task>/h<d>_n<n>[_L<L>]/`
+    (weights, raw & simplified etaoin, simplify report, circuit JSON & PNG, `cell.json`) in parallel.
+
+    By default skips the 7 `(task, h, n)` configs already covered by 5-seed AlgZoo cells.
+    """
     import json
 
+    from .zoo import cells as zoo_cells
+
+    zoo_paths = {f"{c.task}/h{c.hidden}_n{c.seq_len}" for c in zoo_cells()} if skip_zoo_overlaps else set()
     es = entries(batches)
     jobs = [
         (e.name, w, s, runs_dir, out, threads, dtype)
         for e in es
         for w in WIDTHS
+        if e.export_path(w) not in zoo_paths
         for s in range(SEEDS)
         if (Path(runs_dir) / e.run(w, s) / "checkpoint.pt").exists()
     ]
@@ -343,7 +362,7 @@ def export(
         workers=workers,
         threads=threads,
         on_result=lambda i, n, row: print(
-            f"[{i}/{n}] {row['slug']}/{row['width']}/seed{row['seed']} "
+            f"[{i}/{n}] {row['path']} "
             f"({'cached' if row['cached'] else f'{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}'})",
             flush=True,
         ),
@@ -357,22 +376,26 @@ def export(
     for e in es:
         slug = e.name.removeprefix("census_")
         for w in WIDTHS:
+            rel_path = e.export_path(w)
+            if rel_path in zoo_paths:
+                continue
             rows = sorted(by_group.get((e.name, w), []), key=lambda r: r["seed"])
             if not rows:
                 continue
             metric = rows[0]["metric"]
             best = min(rows, key=(lambda r: r["metric_value"]) if metric == "rmse" else (lambda r: -r["metric_value"]))
-            # Mark best=True/False in each seed's config.json
             for r in rows:
-                cfg_p = Path(out) / slug / w / f"seed{r['seed']}" / "config.json"
+                cfg_p = Path(out) / rel_path / f"seed{r['seed']}" / "config.json"
                 doc = json.loads(cfg_p.read_text())
                 doc["best"] = r["seed"] == best["seed"]
                 cfg_p.write_text(json.dumps(doc, indent=2) + "\n")
             meta = {
+                "cell": rel_path.replace("/", "_"),
                 "entry": e.name,
                 "slug": slug,
                 "task": e.task,
                 "arch": e.arch,
+                "d_model": WIDTHS[w]["d_model"],
                 "seq_len": e.n,
                 "layers": e.layers,
                 "vocab": e.vocab,
@@ -386,22 +409,21 @@ def export(
                 "raw_units": best["raw_units"],
                 "simplified_units": best["simplified_units"],
                 "circuit_units": best["circuit_units"],
-                "path": f"census/{slug}/{w}",
+                "path": rel_path,
                 "seeds": [
                     {k: v for k, v in r.items() if k not in ("entry", "slug", "width", "cached")}
                     for r in rows
                 ],
             }
-            group_dir = Path(out) / slug / w
+            group_dir = Path(out) / rel_path
             group_dir.mkdir(parents=True, exist_ok=True)
-            (group_dir / "entry.json").write_text(json.dumps(meta, indent=2) + "\n")
+            (group_dir / "cell.json").write_text(json.dumps(meta, indent=2) + "\n")
             summary_rows.append(meta)
 
     Path(out).mkdir(parents=True, exist_ok=True)
-    (Path(out) / "index.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
-    parent_index = Path(out).parent / "index.json"
-    if parent_index.exists():
+    (Path(out) / "census_index.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
+    if (Path(out) / "index.json").exists():
         from .zoo import refresh_card
 
-        refresh_card(Path(out).parent)
+        refresh_card(out)
     return summary_rows

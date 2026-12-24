@@ -136,7 +136,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cen.add_argument("--cuda", type=int, default=0, help="CUDA workers (train batches seeds; export runs simplify/graph on CUDA).")
     p_cen.add_argument("--workers", type=int, default=5, help="Parallel CPU workers for `census export`.")
     p_cen.add_argument("--threads", type=int, default=1, help="Torch threads per worker for `census export`.")
-    p_cen.add_argument("--out", type=str, default="export/tga-algzoo/census", help="Output folder for `census export`.")
+    p_cen.add_argument("--out", type=str, default="export/tga-algzoo", help="Output folder for `census export`.")
     p_cen.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
     p_cen.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
     p_cen.add_argument("--amp-dtype", type=str, default="none", choices=["none", "bf16"])

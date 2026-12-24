@@ -175,7 +175,7 @@ seeds each, 246 models in all:
 
 ```bash
 tga-algzoo census train
-tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo/census
+tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 ```
 
 ## Layout
