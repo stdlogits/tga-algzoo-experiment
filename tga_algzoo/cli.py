@@ -90,13 +90,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--json", action="store_true")
     p_res.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
 
-    p_zoo = sub.add_parser("zoo", help="Parameter-matched TGA twins of ARC's AlgZoo models.")
+    p_zoo = sub.add_parser("zoo", help="Parameter-matched twins of ARC's AlgZoo models.")
     p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "export"])
+    p_zoo.add_argument("--arch", choices=["btga", "hybrid"], default="btga")
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
     p_zoo.add_argument("--steps", type=int, default=None, help="Training length (train, select); default the grid's.")
     p_zoo.add_argument("--seeds", type=int, default=5)
     p_zoo.add_argument("--workers", type=int, default=8)
+    p_zoo.add_argument("--mps", type=int, default=0, help="Additional MPS workers alongside --workers CPU workers.")
     p_zoo.add_argument("--threads", type=int, default=2, help="Torch threads per worker.")
     p_zoo.add_argument("--device", type=str, default="cpu")
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
@@ -331,8 +333,9 @@ def main(argv: list[str] | None = None) -> None:
         from . import zoo
 
         if args.action == "train":
-            zoo.train_grid(args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds,
-                           workers=args.workers, threads=args.threads, runs_dir=args.runs_dir, device=args.device)
+            zoo.train_grid(args.tasks, names=args.cells, arch=args.arch, steps=args.steps or zoo.ZOO_TRAIN["steps"],
+                           seeds=args.seeds, workers=args.workers, threads=args.threads, mps=args.mps,
+                           runs_dir=args.runs_dir, device=args.device)
             return
         if args.action == "export":
             rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)
@@ -342,8 +345,9 @@ def main(argv: list[str] | None = None) -> None:
             zoo.circuit_grid(args.out or "data/summary/zoo_select.json", workers=args.workers, threads=args.threads,
                              runs_dir=args.runs_dir)
             return
-        rows = zoo.plan(args.tasks) if args.action == "plan" else zoo.select_best(
-            args.tasks, names=args.cells, steps=args.steps or zoo.ZOO_TRAIN["steps"], seeds=args.seeds, runs_dir=args.runs_dir)
+        rows = zoo.plan(args.tasks, arch=args.arch) if args.action == "plan" else zoo.select_best(
+            args.tasks, names=args.cells, arch=args.arch, steps=args.steps or zoo.ZOO_TRAIN["steps"],
+            seeds=args.seeds, runs_dir=args.runs_dir)
         if args.out:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(json.dumps(rows, indent=2) + "\n")

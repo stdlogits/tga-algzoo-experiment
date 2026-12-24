@@ -29,6 +29,7 @@ FAMILIES: dict[str, dict] = {
     "median": {"hidden": (2, 4, 8, 16, 32), "seq": (2, 3, 5, 10), "arc_arch": "ReLU RNN"},
     "longest_cycle": {"hidden": (2, 3, 4, 6, 8), "seq": (3, 4, 5, 6), "arc_arch": "attention-only transformer"},
 }
+HYBRID_FAMILIES: tuple[str, ...] = ("2nd_argmax", "argmedian", "median")
 SEEDS = 5
 ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3}
 
@@ -42,14 +43,15 @@ def arc_params(task: str, h: int, n: int) -> int:
     return h + h * h + h * n  # input h, recurrence h^2, readout h n
 
 
-def _candidates(task: str, n: int):
+def _candidates(task: str, n: int, arch: str = "btga"):
+    extra = {"causal": True, "pos_embed": False} if arch in ("hybrid", "bgdn") else {}
     for d in (2, 3, 4, 5, 6, 8, 10, 12, 16):
         for heads in (1, 2):
             if d % heads or d // heads < 2:
                 continue
             for mlp in (0, d, 2 * d):
-                yield ModelConfig(task=task, seq_len=n, d_model=d, n_layers=2, n_heads=heads, n_kv_heads=heads,
-                                  mlp_dim=mlp)
+                yield ModelConfig(task=task, seq_len=n, arch=arch, d_model=d, n_layers=2, n_heads=heads,
+                                  n_kv_heads=heads, mlp_dim=mlp, **extra)
 
 
 _PARAMS: dict = {}
@@ -62,10 +64,10 @@ def tga_params(cfg: ModelConfig) -> int:
     return _PARAMS[key]
 
 
-def twin_config(task: str, h: int, n: int) -> ModelConfig:
-    """The TGA config closest in parameter count to ARC's model (fewer parameters wins a tie)."""
+def twin_config(task: str, h: int, n: int, arch: str = "btga") -> ModelConfig:
+    """The twin config closest in parameter count to ARC's model (fewer parameters wins a tie)."""
     target = arc_params(task, h, n)
-    return min(_candidates(task, n), key=lambda c: (abs(math.log(tga_params(c) / target)), tga_params(c)))
+    return min(_candidates(task, n, arch=arch), key=lambda c: (abs(math.log(tga_params(c) / target)), tga_params(c)))
 
 
 @dataclass(frozen=True)
@@ -73,73 +75,100 @@ class Cell:
     task: str
     hidden: int
     seq_len: int
+    arch: str = "btga"
 
     @property
     def name(self) -> str:
-        return f"zoo_{self.task}_h{self.hidden}_n{self.seq_len}"
+        prefix = "" if self.arch == "btga" else f"{self.arch}_"
+        return f"zoo_{prefix}{self.task}_h{self.hidden}_n{self.seq_len}"
 
     @property
     def config(self) -> ModelConfig:
         """The twin's config."""
-        return twin_config(self.task, self.hidden, self.seq_len)
+        return twin_config(self.task, self.hidden, self.seq_len, arch=self.arch)
 
     def run(self, seed: int, steps: int | None = None) -> str:
         """Run name, keyed by the twin's config: cells that share a config share its runs. A training
         length other than the grid's adds `_t<steps>`."""
         c = self.config
+        prefix = "" if self.arch == "btga" else f"{self.arch}_"
         t = "" if steps in (None, ZOO_TRAIN["steps"]) else f"_t{steps}"
-        return f"zoo_{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}_s{seed}"
+        return f"zoo_{prefix}{self.task}_n{self.seq_len}_d{c.d_model}_h{c.n_heads}_m{c.mlp_dim}{t}_s{seed}"
 
 
-def cells(tasks=None, names=None) -> list[Cell]:
-    return [c for c in (Cell(t, h, n) for t, f in FAMILIES.items() if tasks is None or t in tasks for h in f["hidden"]
-                        for n in f["seq"]) if names is None or c.name in names]
+def cells(tasks=None, names=None, *, arch: str = "btga") -> list[Cell]:
+    default_tasks = HYBRID_FAMILIES if (tasks is None and arch == "hybrid") else tuple(FAMILIES)
+    selected = default_tasks if tasks is None else tasks
+    return [c for c in (Cell(t, h, n, arch=arch) for t, f in FAMILIES.items() if t in selected
+                        for h in f["hidden"] for n in f["seq"])
+            if names is None or c.name in names]
 
 
-def plan(tasks=None) -> list[dict]:
+def plan(tasks=None, *, arch: str = "btga") -> list[dict]:
     rows = []
-    for c in cells(tasks):
-        cfg = twin_config(c.task, c.hidden, c.seq_len)
-        rows.append({"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
+    for c in cells(tasks, arch=arch):
+        cfg = c.config
+        rows.append({"cell": c.name, "arch": arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
                      "run": c.run(0)[:-3], "arc_params": arc_params(c.task, c.hidden, c.seq_len), "tga_params": tga_params(cfg),
                      "d_model": cfg.d_model, "n_heads": cfg.n_heads, "mlp_dim": cfg.mlp_dim})
     return rows
 
 
-def train_one(job: tuple[str, int, int, int, str, str, int, int]) -> str:
-    """Train one (cell config, seed); skipped if its checkpoint exists. Returns the run directory."""
-    task, h, n, seed, runs_dir, device, threads, steps = job
+_ZOO_DEVICE = "cpu"
+
+
+def _init_zoo_worker(devices, threads: int) -> None:
+    global _ZOO_DEVICE
+    _ZOO_DEVICE = devices.get()
     torch.set_num_threads(threads)
-    c = Cell(task, h, n)
+
+
+def train_one(job: tuple[str, int, int, int, str, str | None, int, int, str]) -> str:
+    """Train one (cell config, seed); skipped if its checkpoint exists. Returns the run directory."""
+    task, h, n, seed, runs_dir, device, threads, steps, arch = job
+    if device is not None:
+        torch.set_num_threads(threads)
+    dev = _ZOO_DEVICE if device is None else device
+    c = Cell(task, h, n, arch=arch)
     run_dir = Path(runs_dir) / c.run(seed, steps)
     if (run_dir / "checkpoint.pt").exists():
-        return str(run_dir)
-    tc = TrainConfig(**{**ZOO_TRAIN, "steps": steps}, eval_every=max(500, steps // 32), seed=seed, data_seed=seed, device=device)
+        return f"{run_dir} (exists)"
+    tc = TrainConfig(**{**ZOO_TRAIN, "steps": steps}, eval_every=max(500, steps // 32), seed=seed, data_seed=seed, device=dev)
     train(c.config, tc, run_dir, verbose=False)
-    return str(run_dir)
+    return f"{run_dir} [{dev}]"
 
 
-def train_grid(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, workers: int = 8,
-               threads: int = 2, runs_dir: str = "runs", device: str = "cpu") -> None:
+def train_grid(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
+               workers: int = 8, threads: int = 2, mps: int = 0, runs_dir: str = "runs", device: str = "cpu") -> None:
     jobs, seen = [], set()
-    for c in cells(tasks, names):
+    dev_arg = None if mps > 0 else device
+    for c in cells(tasks, names, arch=arch):
         for s in range(seeds):
             if c.run(s, steps) not in seen:
                 seen.add(c.run(s, steps))
-                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, device, threads, steps))
-    jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2])))  # big ones first
+                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, dev_arg, threads, steps, arch))
+    jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
     ctx = torch.multiprocessing.get_context("spawn")
-    with ctx.Pool(workers) as pool:
-        for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
-            print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    if mps > 0:
+        with ctx.Manager() as mgr:
+            devices = mgr.Queue()
+            for d in ["mps"] * mps + [device] * workers:
+                devices.put(d)
+            with ctx.Pool(mps + workers, initializer=_init_zoo_worker, initargs=(devices, threads)) as pool:
+                for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
+                    print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    else:
+        with ctx.Pool(workers) as pool:
+            for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
+                print(f"[{i}/{len(jobs)}] {r}", flush=True)
 
 
 @torch.no_grad()
-def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS, runs_dir: str = "runs",
-                n_eval: int = 200_000) -> list[dict]:
+def select_best(tasks=None, *, names=None, arch: str = "btga", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
+                runs_dir: str = "runs", n_eval: int = 200_000) -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
     rows = []
-    for c in cells(tasks, names):
+    for c in cells(tasks, names, arch=arch):
         evals = []
         for s in range(seeds):
             ck = Path(runs_dir) / c.run(s, steps) / "checkpoint.pt"
@@ -153,7 +182,7 @@ def select_best(tasks=None, *, names=None, steps: int = ZOO_TRAIN["steps"], seed
         scalar = "rmse" in evals[0][1]
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)
-        rows.append({"cell": c.name, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
+        rows.append({"cell": c.name, "arch": arch, "task": c.task, "hidden": c.hidden, "seq_len": c.seq_len,
                      "best_seed": best[0], "run": c.run(best[0], steps), "steps": steps,
                      "metric": "rmse" if scalar else "accuracy",
                      "by_seed": {s: (e["rmse"] if scalar else e["accuracy"]) for s, e in evals}})

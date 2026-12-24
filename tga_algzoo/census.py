@@ -29,15 +29,21 @@ class Entry:
     vocab: int | None = None   # input range, when not the task's default
     layers: int = 2
     causal: bool = False       # TGA's causal mask: a query sees only keys at or before it
+    arch: str = "btga"
 
     @property
     def name(self) -> str:
         v = "" if self.vocab is None else f"_v{self.vocab}"
-        return f"census_{self.task}_n{self.n}{v}_L{self.layers}" + ("_c" if self.causal else "")
+        if self.arch == "btga":
+            return f"census_{self.task}_n{self.n}{v}_L{self.layers}" + ("_c" if self.causal else "")
+        return f"census_{self.arch}_{self.task}_n{self.n}{v}_L{self.layers}"
 
     def config(self, width: str) -> ModelConfig:
-        return ModelConfig(task=self.task, seq_len=self.n, n_layers=self.layers, input_range=self.vocab,
-                           causal=self.causal, **WIDTHS[width])
+        if self.arch in ("hybrid", "bgdn"):
+            return ModelConfig(task=self.task, seq_len=self.n, arch=self.arch, n_layers=self.layers,
+                               input_range=self.vocab, causal=True, pos_embed=False, **WIDTHS[width])
+        return ModelConfig(task=self.task, seq_len=self.n, arch=self.arch, n_layers=self.layers,
+                           input_range=self.vocab, causal=self.causal, **WIDTHS[width])
 
     def run(self, width: str, seed: int) -> str:
         return f"{self.name}_{width}_s{seed}"
@@ -112,6 +118,33 @@ BATCHES: dict[int, list[Entry]] = {
         Entry("nearest_smaller", 6, "causal arm: `last` under a comparison", causal=True),
         Entry("prev_same", 8, "causal arm: `last` under an equality", causal=True),
         Entry("greater_before", 6, "causal arm: comparison under j < i", causal=True),
+    ],
+    3: [
+        # hybrid (bGDN + bTGA NoPE) arm: causal prefix/state tasks (1:1 with batch 2's causal arm)
+        Entry("prefix_count", 8, "hybrid causal arm: aggregation under j <= i", arch="hybrid"),
+        Entry("prefix_parity", 8, "hybrid causal arm: mod 2 of a count", arch="hybrid"),
+        Entry("count_prev", 6, "hybrid causal arm: aggregation under j < i", arch="hybrid"),
+        Entry("flip_flop", 8, "hybrid causal arm: the latest write", arch="hybrid"),
+        Entry("since_zero", 8, "hybrid causal arm: distance to the latest reset", arch="hybrid"),
+        Entry("dyck", 8, "hybrid causal arm: a running sum", arch="hybrid"),
+        Entry("dyck2", 8, "hybrid causal arm: a stack", arch="hybrid"),
+        Entry("dyck2", 8, "hybrid causal arm: a stack, given a third layer", layers=3, arch="hybrid"),
+        Entry("induction", 6, "hybrid causal arm: gather after a match", arch="hybrid"),
+        Entry("nearest_smaller", 6, "hybrid causal arm: `last` under a comparison", arch="hybrid"),
+        Entry("prev_same", 8, "hybrid causal arm: `last` under an equality", arch="hybrid"),
+        Entry("greater_before", 6, "hybrid causal arm: comparison under j < i", arch="hybrid"),
+        # hybrid readout='last' tasks (causal-compatible at the last token)
+        Entry("argmax", 8, "hybrid last-readout: selection", arch="hybrid"),
+        Entry("2nd_argmax", 8, "hybrid last-readout: selection (AlgZoo RNN)", arch="hybrid"),
+        Entry("argmedian", 7, "hybrid last-readout: selection (AlgZoo RNN)", arch="hybrid"),
+        Entry("median", 5, "hybrid last-readout: soft against hard (AlgZoo RNN)", arch="hybrid"),
+        Entry("mode", 6, "hybrid last-readout: aggregation then selection", arch="hybrid"),
+        Entry("majority", 7, "hybrid last-readout: threshold on a mean", arch="hybrid"),
+        Entry("count_distinct", 6, "hybrid last-readout: two-level aggregation", arch="hybrid"),
+        Entry("modadd", 2, "hybrid last-readout: (a + b) mod 17", arch="hybrid"),
+        Entry("argoutlier", 6, "hybrid last-readout: abs", arch="hybrid"),
+        Entry("longest_cycle", 5, "hybrid last-readout: pointer chase", arch="hybrid"),
+        Entry("inversions", 6, "hybrid last-readout: pair comparisons summed", arch="hybrid"),
     ],
 }
 
