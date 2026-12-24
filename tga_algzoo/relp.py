@@ -60,17 +60,80 @@ def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a * b).detach() + HALF_RULE_BETA * (da * b.detach() + a.detach() * db)
 
 
-def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
-    """Aggregate per-example attribution `[B, ...]` combining RMS and top-1% mean (`CVaR_99`) so
-    units firing strongly on rare (`<= 1%`) branches are not drowned out by common-case noise."""
-    pb = per_batch.detach().cpu().double()
-    rms = pb.pow(2).mean(dim=0).sqrt()
+def _tail_agg_tensor(per_batch: torch.Tensor) -> torch.Tensor:
+    """On-device `RMS + 0.5 * CVaR_99` reduction over batch dimension 0 (returns a detached tensor)."""
+    pb = per_batch.detach()
+    if pb.dtype in (torch.float16, torch.bfloat16):
+        pb = pb.float()
+    scale = pb.amax(dim=0)
+    pb_s = pb / scale.clamp_min(1e-30)
+    rms = pb_s.pow(2).mean(dim=0).sqrt() * scale
     B = pb.shape[0]
     if B > 4:
         k = max(1, math.ceil(0.01 * B))
-        top1 = pb.topk(k, dim=0).values.mean(dim=0)
-        return (rms + 0.5 * top1).numpy()
-    return rms.numpy()
+        top1 = pb.topk(k, dim=0, sorted=False).values.mean(dim=0)
+        return rms + 0.5 * top1
+    return rms
+
+
+def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
+    """Aggregate per-example attribution `[B, ...]` combining RMS and top-1% mean (`CVaR_99`) so
+    units firing strongly on rare (`<= 1%`) branches are not drowned out by common-case noise.
+
+    Runs on-device with max-scaling so `pow(2)` never overflows float32 on CUDA/MPS and only the
+    reduced tensor crosses device->host.
+    """
+    return _tail_agg_tensor(per_batch).cpu().to(torch.float64).numpy()
+
+
+class _StreamingTailAgg:
+    """Chunk-streaming equivalent of `_tail_agg` over batch dimension 0.
+
+    Avoids materializing `[B, ...]` concatenations across chunks and reduces `topk` work by
+    keeping only each chunk's top-`k` values (`k = ceil(0.01 * B)`).
+    """
+
+    def __init__(self, total_B: int) -> None:
+        self.total_B = total_B
+        self.k = max(1, math.ceil(0.01 * total_B)) if total_B > 4 else 0
+        self._scale: torch.Tensor | None = None
+        self._sum_sq_scaled: torch.Tensor | None = None
+        self._top_chunks: list[torch.Tensor] = []
+
+    def update(self, chunk: torch.Tensor) -> None:
+        pb = chunk.detach()
+        if pb.dtype in (torch.float16, torch.bfloat16):
+            pb = pb.float()
+        c_max = pb.amax(dim=0)
+        if self._scale is None:
+            self._scale = c_max
+            s_safe = c_max.clamp_min(1e-30)
+            self._sum_sq_scaled = (pb / s_safe).pow(2).sum(dim=0)
+        else:
+            new_scale = torch.maximum(self._scale, c_max)
+            ratio = self._scale / new_scale.clamp_min(1e-30)
+            s_safe = new_scale.clamp_min(1e-30)
+            self._sum_sq_scaled = self._sum_sq_scaled * (ratio * ratio) + (pb / s_safe).pow(2).sum(dim=0)
+            self._scale = new_scale
+        if self.k > 0:
+            ck = min(self.k, pb.shape[0])
+            self._top_chunks.append(pb.topk(ck, dim=0, sorted=False).values)
+
+    def finalize_tensor(self) -> torch.Tensor:
+        assert self._scale is not None and self._sum_sq_scaled is not None
+        rms = (self._sum_sq_scaled / float(self.total_B)).sqrt() * self._scale
+        if self.k > 0:
+            merged = self._top_chunks[0] if len(self._top_chunks) == 1 else torch.cat(self._top_chunks, dim=0)
+            top1 = (
+                merged.mean(dim=0)
+                if merged.shape[0] <= self.k
+                else merged.topk(self.k, dim=0, sorted=False).values.mean(dim=0)
+            )
+            return rms + 0.5 * top1
+        return rms
+
+    def finalize(self) -> np.ndarray:
+        return self.finalize_tensor().cpu().to(torch.float64).numpy()
 
 
 def _relp_pass(
@@ -349,15 +412,23 @@ def _relp_pass(
     a_s = np.zeros((L, H))
     b_s = np.zeros((L, H))
 
+    # Accumulate all reduced score tensors on-device and transfer in ONE GPU->CPU sync.
+    packed_parts: list[torch.Tensor] = []
+    packed_meta: list[tuple[str, int, list[int] | None, tuple[int, ...]]] = []
+
+    def _enqueue(name: str, layer_i: int, lh_i: list[int] | None, t: torch.Tensor, shape: tuple[int, ...]) -> None:
+        packed_parts.append(t.reshape(-1))
+        packed_meta.append((name, layer_i, lh_i, shape))
+
     for l, ly in enumerate(lst.layers):
         lh = live_heads_per_layer[l]
         if lh and ov_acts[l] is not None:
             Hl = len(lh)
             ov_b = (ov_acts[l].detach() * ov_acts[l].grad.detach()).abs().sum(dim=1)
-            ov_s[l, lh] = _tail_agg(ov_b).reshape(Hl, D)
+            _enqueue("ov", l, lh, _tail_agg_tensor(ov_b), (Hl, D))
 
             q_d, g_q = q_list[l].detach(), q_list[l].grad.detach()
-            q_s[l, lh] = _tail_agg((q_d * g_q).abs().sum(dim=1))
+            _enqueue("q", l, lh, _tail_agg_tensor((q_d * g_q).abs().sum(dim=1)), (Hl, D))
 
             k_d, g_k = k_list[l].detach(), k_list[l].grad.detach()
             if ly.mixer == "btga":
@@ -367,12 +438,14 @@ def _relp_pass(
             else:
                 # In bGDN, a constant key is a valid accumulator key.
                 k_eff = k_d
-            k_s[l, lh] = _tail_agg((k_eff * g_k).abs().sum(dim=1))
+            _enqueue("k", l, lh, _tail_agg_tensor((k_eff * g_k).abs().sum(dim=1)), (Hl, D))
 
-            g_qr = qr_list[l].grad.detach().transpose(1, 2)
-            B_abs = torch.as_tensor(np.abs(ly.B[lh]), dtype=dtype, device=dev)
-            B_b = torch.einsum("bthi,bthj->bhij", q_d.abs(), g_qr.abs()) * B_abs[None]
-            B_s[l, lh] = _tail_agg(B_b)
+            g_qr = qr_list[l].grad.detach()  # [B, Hl, Tq, D]
+            Tq_l = q_d.shape[1]
+            qa_flat = q_d.abs().transpose(1, 2).reshape(B * Hl, Tq_l, D)
+            ga_flat = g_qr.abs().reshape(B * Hl, Tq_l, D)
+            B_raw = torch.bmm(qa_flat.transpose(1, 2), ga_flat).view(B, Hl, D, D)
+            _enqueue("B", l, lh, _tail_agg_tensor(B_raw), (Hl, D, D))
 
             if a_list[l] is not None:
                 a_t, d_t = a_list[l]
@@ -387,7 +460,7 @@ def _relp_pass(
                 else:
                     g_a = torch.zeros_like(a_d)
                 a_cent = a_d - a_d.mean(dim=(0, 1), keepdim=True)
-                a_s[l, lh] = _tail_agg((a_cent * g_a).abs().sum(dim=1))
+                _enqueue("alpha", l, lh, _tail_agg_tensor((a_cent * g_a).abs().sum(dim=1)), (Hl,))
             if b_list[l] is not None:
                 b_t, rb_t = b_list[l]
                 b_d = b_t.detach()
@@ -401,7 +474,7 @@ def _relp_pass(
                 else:
                     g_b = torch.zeros_like(b_d)
                 b_cent = b_d - b_d.mean(dim=(0, 1), keepdim=True)
-                b_s[l, lh] = _tail_agg((b_cent * g_b).abs().sum(dim=1))
+                _enqueue("beta", l, lh, _tail_agg_tensor((b_cent * g_b).abs().sum(dim=1)), (Hl,))
 
             if collect_trace:
                 lt = layer_traces[l]
@@ -423,12 +496,28 @@ def _relp_pass(
 
         if M > 0 and mlp_acts[l] is not None:
             m_b = (mlp_acts[l].detach() * mlp_acts[l].grad.detach()).abs().sum(dim=1)
-            mlp_s[l] = _tail_agg(m_b)
+            _enqueue("mlp", l, None, _tail_agg_tensor(m_b), (M,))
             if collect_trace:
                 lt = layer_traces[l]
                 lt["mlp_act"] = mlp_acts[l].detach()
                 lt["g_mlp_g_pre"] = lt.pop("mlp_g_pre").grad.detach()
                 lt["g_mlp_u_pre"] = lt.pop("mlp_u_pre").grad.detach()
+
+    if packed_parts:
+        flat_cpu = torch.cat(packed_parts, dim=0).cpu().to(torch.float64).numpy()
+        off = 0
+        target_map = {"q": q_s, "k": k_s, "B": B_s, "ov": ov_s, "mlp": mlp_s, "alpha": a_s, "beta": b_s}
+        for name, layer_i, lh_i, shape in packed_meta:
+            sz = math.prod(shape)
+            arr = flat_cpu[off : off + sz].reshape(shape)
+            off += sz
+            if name == "B":
+                assert lh_i is not None
+                B_s[layer_i, lh_i] = arr * np.abs(lst.layers[layer_i].B[lh_i]).astype(np.float64)
+            elif lh_i is not None:
+                target_map[name][layer_i, lh_i] = arr
+            else:
+                target_map[name][layer_i] = arr
 
     scores_out = {"q": q_s, "k": k_s, "B": B_s, "ov": ov_s, "mlp": mlp_s, "alpha": a_s, "beta": b_s}
     if not collect_trace:
@@ -436,6 +525,7 @@ def _relp_pass(
     trace = {
         "device": dev,
         "dtype": dtype,
+        "logits": logits.detach(),
         "emb_writes": emb_writes,
         "layers": layer_traces,
         "inv_rms_out": inv_rms_out,

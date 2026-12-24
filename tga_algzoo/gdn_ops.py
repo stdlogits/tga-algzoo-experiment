@@ -354,6 +354,97 @@ def gdn_recurrence_seq(
     return out.to(q_h.dtype), (state.view(B, H, D, D) if need_state else None)
 
 
+def gdn_wy_precompute(
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    decay_h: torch.Tensor,
+    beta_h: torch.Tensor,
+    *,
+    last_only: bool = False,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
+    """Precompute query-independent WY chunk factors `(kc, decay_causal, U, G, state_in, e_in)`
+    for repeated exact `q_h` / `B_h` evaluations on fixed `(k_h, v_h, decay_h, beta_h)`."""
+    _B, _H, T, _D = k_h.shape
+    work_dtype = torch.float32 if k_h.dtype in (torch.float16, torch.bfloat16) else k_h.dtype
+    k_w = k_h.to(work_dtype)
+    v_w = v_h.to(work_dtype)
+    g_w = decay_h.to(work_dtype)
+    b_w = beta_h.to(work_dtype)
+
+    state: torch.Tensor | None = None
+    chunks: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+    for start in range(0, T, GDN_WY_CHUNK_SIZE):
+        end = min(start + GDN_WY_CHUNK_SIZE, T)
+        C = end - start
+        is_last = end == T
+        tril = gdn_tril_mask(C, k_w.device, work_dtype)
+
+        kc = k_w[:, :, start:end]
+        vc = v_w[:, :, start:end]
+        gc = g_w[:, :, start:end]
+        bc = b_w[:, :, start:end]
+
+        G = gc.cumsum(dim=-1)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        decay_causal = (diff * tril).exp() * tril
+
+        kk = torch.matmul(kc, kc.transpose(-2, -1))
+        M = (bc.unsqueeze(-1) * decay_causal) * kk
+        state_in = state
+        if state_in is None:
+            rhs = bc.unsqueeze(-1) * vc
+            e_in = None
+        else:
+            e_in = G.exp().unsqueeze(-1)
+            rhs = bc.unsqueeze(-1) * (vc - torch.matmul(e_in * kc, state_in))
+
+        U = torch.linalg.solve_triangular(M, rhs, upper=False, unitriangular=True)
+        if not last_only or is_last:
+            chunks.append((kc, decay_causal, U, G, state_in, e_in))
+
+        if not is_last:
+            G_end = G[:, :, -1:]
+            end_decay = (G_end - G).exp().unsqueeze(-1)
+            state_write = torch.matmul(kc.transpose(-2, -1), end_decay * U)
+            state = state_write if state_in is None else G_end.exp().unsqueeze(-1) * state_in + state_write
+
+    return chunks
+
+
+def gdn_wy_query(
+    q_h: torch.Tensor,
+    cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
+    *,
+    last_only: bool = False,
+) -> torch.Tensor:
+    """Evaluate exact bGDN output `[B, Tq, H, D]` for `q_h [B, H, Tq, D]` using `gdn_wy_precompute`."""
+    work_dtype = cache[0][0].dtype
+    q_w = q_h.to(work_dtype)
+    if last_only:
+        kc, decay_causal, U, G, state_in, _ = cache[-1]
+        qc_last = q_w[:, :, -1:]
+        a_last = decay_causal[:, :, -1:, :] * torch.matmul(qc_last, kc.transpose(-2, -1))
+        oc = torch.matmul(a_last, U)
+        if state_in is not None:
+            e_last = G[:, :, -1:].exp().unsqueeze(-1)
+            oc = oc + torch.matmul(e_last * qc_last, state_in)
+        return oc.transpose(1, 2).to(q_h.dtype)
+
+    chunks_out: list[torch.Tensor] = []
+    pos = 0
+    for kc, decay_causal, U, _G, state_in, e_in in cache:
+        C = kc.shape[2]
+        qc = q_w[:, :, pos : pos + C]
+        pos += C
+        a = decay_causal * torch.matmul(qc, kc.transpose(-2, -1))
+        oc = torch.matmul(a, U)
+        if state_in is not None and e_in is not None:
+            oc = oc + torch.matmul(e_in * qc, state_in)
+        chunks_out.append(oc)
+    out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
+    return out_h.transpose(1, 2).to(q_h.dtype)
+
+
 def gdn_recurrence_wy(
     q_h: torch.Tensor,
     k_h: torch.Tensor,

@@ -198,8 +198,8 @@ class PreparedLayer:
     mixer: MixerType
     mixer_alive: bool
     live_heads: tuple[int, ...]
-    # Full-shape tensors (used by full interpret / interventions)
-    B: torch.Tensor
+    # Full-shape tensors (used by full interpret / interventions; None when prepared with logits_only=True)
+    B: torch.Tensor | None = None
     W_qg: torch.Tensor | None = None       # btga: [2*HD, d]
     W_kv: torch.Tensor | None = None       # btga: [2*HD, d]
     gamma: torch.Tensor | None = None      # btga: [H, D]
@@ -249,10 +249,28 @@ class PreparedListing:
     reads: torch.Tensor
     layers: list[PreparedLayer]
 
-    def with_layer(self, l: int, ly: Layer, lst: Listing) -> PreparedListing:
-        """Return a shallow copy with only layer `l` re-prepared."""
+    def with_layer(
+        self,
+        l: int,
+        ly: Layer,
+        lst: Listing,
+        *,
+        part: str = "both",
+        logits_only: bool = False,
+    ) -> PreparedListing:
+        """Return a shallow copy with only layer `l` (or its `attn`/`mlp` half) re-prepared."""
         new_layers = list(self.layers)
-        new_layers[l] = prepare_layer(ly, lst.d, lst.conv_size, self.device, self.dtype)
+        old_pl = self.layers[l]
+        new_layers[l] = prepare_layer(
+            ly,
+            lst.d,
+            lst.conv_size,
+            self.device,
+            self.dtype,
+            logits_only=logits_only,
+            reuse_attn=old_pl if part == "mlp" else None,
+            reuse_mlp=old_pl if part == "attn" else None,
+        )
         return PreparedListing(
             device=self.device,
             dtype=self.dtype,
@@ -265,118 +283,182 @@ class PreparedListing:
 
 
 def _to_tensor(a: np.ndarray, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    return torch.as_tensor(np.ascontiguousarray(a), dtype=dtype, device=device)
+    arr = np.ascontiguousarray(a)
+    if device.type != "cpu" and arr.dtype == np.float32 and dtype in (torch.bfloat16, torch.float16):
+        return torch.from_numpy(arr).to(device=device, dtype=dtype)
+    return torch.as_tensor(arr, dtype=dtype, device=device)
 
 
-def prepare_layer(ly: Layer, d: int, conv_size: int, device: torch.device, dtype: torch.dtype) -> PreparedLayer:
+def prepare_layer(
+    ly: Layer,
+    d: int,
+    conv_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    logits_only: bool = False,
+    reuse_attn: PreparedLayer | None = None,
+    reuse_mlp: PreparedLayer | None = None,
+) -> PreparedLayer:
     H, D = ly.q.shape[:2]
     M = ly.mlp.shape[0]
     HD = H * D
     T_ = lambda a: _to_tensor(a, device, dtype)
 
-    live_heads = tuple(h for h in range(H) if ly.ov[h, :, 2].any())
-    mixer_alive = len(live_heads) > 0
-    B_t = T_(ly.B)
+    if reuse_attn is not None:
+        pl = PreparedLayer(
+            mixer=reuse_attn.mixer,
+            mixer_alive=reuse_attn.mixer_alive,
+            live_heads=reuse_attn.live_heads,
+            B=reuse_attn.B,
+            W_qg=reuse_attn.W_qg,
+            W_kv=reuse_attn.W_kv,
+            gamma=reuse_attn.gamma,
+            W_all=reuse_attn.W_all,
+            W_g=reuse_attn.W_g,
+            q_conv=reuse_attn.q_conv,
+            k_conv=reuse_attn.k_conv,
+            v_conv=reuse_attn.v_conv,
+            qkv_conv=reuse_attn.qkv_conv,
+            A_log=reuse_attn.A_log,
+            dt_bias_1d=reuse_attn.dt_bias_1d,
+            Wo=reuse_attn.Wo,
+            all_uniform=reuse_attn.all_uniform,
+            live_k_cols=reuse_attn.live_k_cols,
+            live_q_cols=reuse_attn.live_q_cols,
+            live_ov_cols=reuse_attn.live_ov_cols,
+            B_sub=reuse_attn.B_sub,
+            gamma_sub=reuse_attn.gamma_sub,
+            W_q_sub=reuse_attn.W_q_sub,
+            W_k_sub=reuse_attn.W_k_sub,
+            W_g_sub=reuse_attn.W_g_sub,
+            W_v_sub=reuse_attn.W_v_sub,
+            Wo_sub=reuse_attn.Wo_sub,
+            W_all_sub=reuse_attn.W_all_sub,
+            qkv_conv_sub=reuse_attn.qkv_conv_sub,
+            A_log_sub=reuse_attn.A_log_sub,
+            dt_bias_sub=reuse_attn.dt_bias_sub,
+        )
+    else:
+        ov_w_any = ly.ov[:, :, 2].any(axis=-1)  # [H, D]
+        live_heads = tuple(int(h) for h in np.flatnonzero(ov_w_any.any(axis=-1)).tolist())
+        mixer_alive = len(live_heads) > 0
+        B_t = None if logits_only else T_(ly.B)
 
-    pl = PreparedLayer(mixer=ly.mixer, mixer_alive=mixer_alive, live_heads=live_heads, B=B_t)
-    if mixer_alive:
-        lh = list(live_heads)
-        Hl = len(lh)
-        pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
-        if ly.mixer == "btga":
-            pl.W_qg = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
-            pl.W_kv = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
-            pl.gamma = T_(ly.gamma)
+        pl = PreparedLayer(mixer=ly.mixer, mixer_alive=mixer_alive, live_heads=live_heads, B=B_t)
+        if mixer_alive:
+            lh = list(live_heads)
+            Hl = len(lh)
+            if not logits_only:
+                pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+            if ly.mixer == "btga":
+                if not logits_only:
+                    pl.W_qg = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
+                    pl.W_kv = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
+                    pl.gamma = T_(ly.gamma)
 
-            live_ov = tuple(c for c in range(D) if ly.ov[lh, c, 2].any())
-            pl.live_ov_cols = live_ov
-            all_uniform = all((not ly.q[h].any()) or (not ly.k[h].any()) for h in lh)
-            pl.all_uniform = all_uniform
+                live_ov = tuple(int(c) for c in np.flatnonzero(ov_w_any[lh].any(axis=0)).tolist())
+                pl.live_ov_cols = live_ov
+                q_lh_any = ly.q[lh].any(axis=-1)  # [Hl, D]
+                k_lh_any = ly.k[lh].any(axis=-1)  # [Hl, D]
+                all_uniform = bool(np.all((~q_lh_any.any(axis=-1)) | (~k_lh_any.any(axis=-1))))
+                pl.all_uniform = all_uniform
 
-            ov_l = ly.ov[lh][:, list(live_ov)]  # [Hl, Ol, 3, d]
-            Ol = len(live_ov)
-            pl.W_g_sub = T_(ov_l[:, :, 0].reshape(Hl * Ol, d))
-            pl.W_v_sub = T_(ov_l[:, :, 1].reshape(Hl * Ol, d))
-            pl.Wo_sub = T_(ov_l[:, :, 2].reshape(Hl * Ol, d))
-            if not all_uniform:
-                live_q = tuple(c for c in range(D) if ly.q[lh, c].any())
-                live_k = tuple(c for c in range(D) if ly.k[lh, c].any())
-                pl.live_q_cols = live_q
-                pl.live_k_cols = live_k
-                if live_q and live_k:
-                    Ql, Kl = len(live_q), len(live_k)
-                    pl.W_q_sub = T_(ly.q[lh][:, list(live_q)].reshape(Hl * Ql, d))
-                    pl.W_k_sub = T_(ly.k[lh][:, list(live_k)].reshape(Hl * Kl, d))
-                    pl.gamma_sub = T_(ly.gamma[lh][:, list(live_q)])
-                    pl.B_sub = T_(ly.B[lh][:, list(live_q)][:, :, list(live_k)])
-                else:
-                    pl.all_uniform = True
-        else:  # bgdn
-            pl.W_all = T_(
-                np.concatenate(
-                    [
-                        ly.q.reshape(HD, d),
-                        ly.k.reshape(HD, d),
-                        ly.ov[:, :, 1].reshape(HD, d),
-                        ly.a_read,
-                        ly.b_read,
-                    ],
-                    axis=0,
-                )
-            )
-            pl.W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
-            pl.q_conv = T_(ly.q_conv.reshape(HD, conv_size))
-            pl.k_conv = T_(ly.k_conv.reshape(HD, conv_size))
-            pl.v_conv = T_(ly.v_conv.reshape(HD, conv_size))
-            pl.qkv_conv = torch.cat((pl.q_conv, pl.k_conv, pl.v_conv), dim=0)
-            gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-            pl.A_log = _to_tensor(ly.A_log, device, gate_dt)
-            pl.dt_bias_1d = _to_tensor(ly.dt_bias, device, gate_dt)
-
-            if Hl < H:
-                HlD = Hl * D
-                pl.W_all_sub = T_(
-                    np.concatenate(
-                        [
-                            ly.q[lh].reshape(HlD, d),
-                            ly.k[lh].reshape(HlD, d),
-                            ly.ov[lh, :, 1].reshape(HlD, d),
-                            ly.a_read[lh],
-                            ly.b_read[lh],
-                        ],
-                        axis=0,
+                ov_l = ly.ov[lh][:, list(live_ov)]  # [Hl, Ol, 3, d]
+                Ol = len(live_ov)
+                pl.W_g_sub = T_(ov_l[:, :, 0].reshape(Hl * Ol, d))
+                pl.W_v_sub = T_(ov_l[:, :, 1].reshape(Hl * Ol, d))
+                pl.Wo_sub = T_(ov_l[:, :, 2].reshape(Hl * Ol, d))
+                if not all_uniform:
+                    live_q = tuple(int(c) for c in np.flatnonzero(q_lh_any.any(axis=0)).tolist())
+                    live_k = tuple(int(c) for c in np.flatnonzero(k_lh_any.any(axis=0)).tolist())
+                    pl.live_q_cols = live_q
+                    pl.live_k_cols = live_k
+                    if live_q and live_k:
+                        Ql, Kl = len(live_q), len(live_k)
+                        pl.W_q_sub = T_(ly.q[lh][:, list(live_q)].reshape(Hl * Ql, d))
+                        pl.W_k_sub = T_(ly.k[lh][:, list(live_k)].reshape(Hl * Kl, d))
+                        pl.gamma_sub = T_(ly.gamma[lh][:, list(live_q)])
+                        pl.B_sub = T_(ly.B[lh][:, list(live_q)][:, :, list(live_k)])
+                    else:
+                        pl.all_uniform = True
+            else:  # bgdn
+                gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                if not logits_only:
+                    pl.W_all = T_(
+                        np.concatenate(
+                            [
+                                ly.q.reshape(HD, d),
+                                ly.k.reshape(HD, d),
+                                ly.ov[:, :, 1].reshape(HD, d),
+                                ly.a_read,
+                                ly.b_read,
+                            ],
+                            axis=0,
+                        )
                     )
-                )
-                pl.W_g_sub = T_(ly.ov[lh, :, 0].reshape(HlD, d))
-                pl.Wo_sub = T_(ly.ov[lh, :, 2].reshape(HlD, d))
-                pl.B_sub = T_(ly.B[lh])
-                pl.qkv_conv_sub = torch.cat(
-                    (
-                        T_(ly.q_conv[lh].reshape(HlD, conv_size)),
-                        T_(ly.k_conv[lh].reshape(HlD, conv_size)),
-                        T_(ly.v_conv[lh].reshape(HlD, conv_size)),
-                    ),
-                    dim=0,
-                )
-                pl.A_log_sub = _to_tensor(ly.A_log[lh], device, gate_dt)
-                pl.dt_bias_sub = _to_tensor(ly.dt_bias[lh], device, gate_dt)
-            else:
-                pl.W_all_sub = pl.W_all
-                pl.W_g_sub = pl.W_g
-                pl.Wo_sub = pl.Wo
-                pl.B_sub = pl.B
-                pl.qkv_conv_sub = pl.qkv_conv
-                pl.A_log_sub = pl.A_log
-                pl.dt_bias_sub = pl.dt_bias_1d
+                    pl.W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
+                    pl.q_conv = T_(ly.q_conv.reshape(HD, conv_size))
+                    pl.k_conv = T_(ly.k_conv.reshape(HD, conv_size))
+                    pl.v_conv = T_(ly.v_conv.reshape(HD, conv_size))
+                    pl.qkv_conv = torch.cat((pl.q_conv, pl.k_conv, pl.v_conv), dim=0)
+                    pl.A_log = _to_tensor(ly.A_log, device, gate_dt)
+                    pl.dt_bias_1d = _to_tensor(ly.dt_bias, device, gate_dt)
 
-    if M > 0:
-        live_mlp = tuple(u for u in range(M) if ly.mlp[u, 2].any())
+                if Hl < H or logits_only:
+                    HlD = Hl * D
+                    pl.W_all_sub = T_(
+                        np.concatenate(
+                            [
+                                ly.q[lh].reshape(HlD, d),
+                                ly.k[lh].reshape(HlD, d),
+                                ly.ov[lh, :, 1].reshape(HlD, d),
+                                ly.a_read[lh],
+                                ly.b_read[lh],
+                            ],
+                            axis=0,
+                        )
+                    )
+                    pl.W_g_sub = T_(ly.ov[lh, :, 0].reshape(HlD, d))
+                    pl.Wo_sub = T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                    pl.B_sub = T_(ly.B[lh])
+                    pl.qkv_conv_sub = T_(
+                        np.concatenate(
+                            [
+                                ly.q_conv[lh].reshape(HlD, conv_size),
+                                ly.k_conv[lh].reshape(HlD, conv_size),
+                                ly.v_conv[lh].reshape(HlD, conv_size),
+                            ],
+                            axis=0,
+                        )
+                    )
+                    pl.A_log_sub = _to_tensor(ly.A_log[lh], device, gate_dt)
+                    pl.dt_bias_sub = _to_tensor(ly.dt_bias[lh], device, gate_dt)
+                else:
+                    pl.W_all_sub = pl.W_all
+                    pl.W_g_sub = pl.W_g
+                    pl.Wo_sub = pl.Wo
+                    pl.B_sub = pl.B
+                    pl.qkv_conv_sub = pl.qkv_conv
+                    pl.A_log_sub = pl.A_log
+                    pl.dt_bias_sub = pl.dt_bias_1d
+
+    if reuse_mlp is not None:
+        pl.mlp_alive = reuse_mlp.mlp_alive
+        pl.live_mlp = reuse_mlp.live_mlp
+        pl.W_mlp_gu = reuse_mlp.W_mlp_gu
+        pl.W_mlp_d = reuse_mlp.W_mlp_d
+        pl.W_mlp_gu_sub = reuse_mlp.W_mlp_gu_sub
+        pl.W_mlp_d_sub = reuse_mlp.W_mlp_d_sub
+    elif M > 0:
+        live_mlp = tuple(int(u) for u in np.flatnonzero(ly.mlp[:, 2].any(axis=-1)).tolist())
         pl.live_mlp = live_mlp
         pl.mlp_alive = len(live_mlp) > 0
         if pl.mlp_alive:
-            pl.W_mlp_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
-            pl.W_mlp_d = T_(ly.mlp[:, 2])
-            if len(live_mlp) < M:
+            if not logits_only:
+                pl.W_mlp_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
+                pl.W_mlp_d = T_(ly.mlp[:, 2])
+            if len(live_mlp) < M or logits_only:
                 lm = list(live_mlp)
                 pl.W_mlp_gu_sub = T_(ly.mlp[lm, :2].transpose(1, 0, 2).reshape(2 * len(lm), d))
                 pl.W_mlp_d_sub = T_(ly.mlp[lm, 2])
@@ -390,6 +472,8 @@ def prepare_listing(
     lst: Listing,
     device: torch.device | str = "cpu",
     dtype: torch.dtype = torch.float64,
+    *,
+    logits_only: bool = False,
 ) -> PreparedListing:
     """Pre-upload all listing arrays to `(device, dtype)` once for fast repeated `interpret` calls."""
     dev = torch.device(device)
@@ -405,7 +489,7 @@ def prepare_listing(
         val_bias=None if lst.val_bias is None else T_(lst.val_bias),
         pos=T_(lst.pos) if lst.pos_embed else None,
         reads=T_(lst.reads),
-        layers=[prepare_layer(ly, lst.d, lst.conv_size, dev, dtype) for ly in lst.layers],
+        layers=[prepare_layer(ly, lst.d, lst.conv_size, dev, dtype, logits_only=logits_only) for ly in lst.layers],
     )
 
 
@@ -426,6 +510,7 @@ def interpret(
     start_site: str | None = None,
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
+    slot_mask: torch.Tensor | None = None,
 ) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
@@ -526,6 +611,8 @@ def interpret(
             if not logits_only:
                 run.writes.put("pos", w_pos)
             r = r + w_pos
+        if slot_mask is not None:
+            r = r * slot_mask
 
     def norm(r_: torch.Tensor) -> torch.Tensor:
         return F.rms_norm(r_, (r_.shape[-1],), None, EPS)
@@ -608,7 +695,7 @@ def interpret(
             if logits_only and not mixer_alive:
                 r = r[:, at]
             elif logits_only and l not in iv_attn_layers:
-                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype)
+                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
                 nr = norm(r)
                 Hl = len(pl_eff.live_heads)
                 if ly.mixer == "btga":
@@ -656,6 +743,8 @@ def interpret(
                             o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, Hl * Ol)
                     r = r[:, at] + act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        r = r * slot_mask
                 else:  # bgdn
                     HlD = Hl * D
                     all_lin = nr @ pl_eff.W_all_sub.T
@@ -684,11 +773,17 @@ def interpret(
                     o = F.rms_norm(out_raw, (D,), None, EPS).to(dtype)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HlD)
                     r = r[:, at] + act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        r = r * slot_mask
             else:
                 nr = norm(r)
-                B_mat = pl.B.clone() if (pl is not None and patch_B) else (pl.B if pl is not None else T_(ly.B))
+                B_mat = (
+                    pl.B.clone()
+                    if (pl is not None and pl.B is not None and patch_B)
+                    else (pl.B if (pl is not None and pl.B is not None) else T_(ly.B))
+                )
                 if patch_B:
-                    if pl is None:
+                    if pl is None or pl.B is None:
                         B_mat = B_mat.clone()
                     for (pl_i, ph, pi, pj), val in patch_B.items():
                         if pl_i == l:
@@ -917,10 +1012,12 @@ def interpret(
             if logits_only and not mlp_alive:
                 continue
             if logits_only and l not in iv_mlp_layers:
-                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype)
+                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
                 Ml = len(pl_eff.live_mlp)
                 gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
                 r = r + (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
+                if slot_mask is not None:
+                    r = r * slot_mask
             else:
                 W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
                     ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d)

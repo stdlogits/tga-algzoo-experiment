@@ -210,20 +210,140 @@ def _jacobi_numpy(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> Non
             break
 
 
+def _jacobi_numpy_rr(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:
+    """Vectorized round-robin tournament Jacobi fallback for large d when numba is unavailable."""
+    d = A.shape[0]
+    n_even = d if (d & 1) == 0 else d + 1
+    half = n_even // 2
+    ring = np.arange(n_even, dtype=np.int64)
+    for _ in range(sweeps):
+        any_rot = False
+        for _rnd in range(n_even - 1):
+            p = ring[:half]
+            q = ring[n_even - 1 : half - 1 : -1]
+            valid = (p < d) & (q < d)
+            p, q = p[valid], q[valid]
+            h0 = A[p, p] - A[q, q]
+            h1 = 2.0 * A[p, q]
+            g00 = np.einsum("pk,pk->p", h0, h0)
+            g01 = np.einsum("pk,pk->p", h0, h1)
+            g11 = np.einsum("pk,pk->p", h1, h1)
+            t = (g00 - g11) * 0.5
+            rho = np.hypot(t, g01)
+            rot = (rho - t) * 0.5 > gain
+            if rot.any():
+                any_rot = True
+                pa, qa = p[rot], q[rot]
+                ta, ga, ra = t[rot], g01[rot], rho[rot]
+                x = np.where(ta >= 0.0, ra + ta, np.where(ga >= 0.0, ga, -ga))
+                y = np.where(ta >= 0.0, ga, np.where(ga >= 0.0, ra - ta, ta - ra))
+                r = np.hypot(x, y)
+                c = np.sqrt((x + r) / (2.0 * r))
+                s = y / np.sqrt(2.0 * r * (x + r))
+                c3, s3 = c[:, None, None], s[:, None, None]
+                ap, aq = A[pa].copy(), A[qa].copy()
+                A[pa] = c3 * ap + s3 * aq
+                A[qa] = -s3 * ap + c3 * aq
+                c3c, s3c = c[None, :, None], s[None, :, None]
+                ap, aq = A[:, pa].copy(), A[:, qa].copy()
+                A[:, pa] = c3c * ap + s3c * aq
+                A[:, qa] = -s3c * ap + c3c * aq
+                qp, qq = Q[:, pa].copy(), Q[:, qa].copy()
+                Q[:, pa] = c[None, :] * qp + s[None, :] * qq
+                Q[:, qa] = -s[None, :] * qp + c[None, :] * qq
+            last_v = ring[-1]
+            ring[2:] = ring[1:-1]
+            ring[1] = last_v
+        if not any_rot:
+            break
+
+
+@torch.no_grad()
+def _jacobi_cuda(As: list[np.ndarray], sweeps: int, gain: float) -> np.ndarray:
+    """Vectorized round-robin tournament Jacobi on CUDA FP64 for large d (fast even without numba)."""
+    dev = torch.device("cuda")
+    A = torch.as_tensor(
+        np.ascontiguousarray(np.moveaxis(np.array(As, dtype=np.float64), 0, -1)),
+        dtype=torch.float64,
+        device=dev,
+    )  # [d, d, K]
+    d = A.shape[0]
+    Q = torch.eye(d, dtype=torch.float64, device=dev)
+    n_even = d if (d & 1) == 0 else d + 1
+    half = n_even // 2
+    ring = list(range(n_even))
+    # Precompute all round-robin pair schedules on GPU once
+    round_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for _ in range(n_even - 1):
+        ps, qs = [], []
+        for idx in range(half):
+            a, b = ring[idx], ring[n_even - 1 - idx]
+            if a < d and b < d:
+                ps.append(a)
+                qs.append(b)
+        round_pairs.append((
+            torch.tensor(ps, dtype=torch.long, device=dev),
+            torch.tensor(qs, dtype=torch.long, device=dev),
+        ))
+        ring = [ring[0], ring[-1], *ring[1:-1]]
+
+    for _ in range(sweeps):
+        sweep_rot = torch.zeros((), dtype=torch.bool, device=dev)
+        for p, q in round_pairs:
+            h0 = A[p, p] - A[q, q]       # [P, K]
+            h1 = 2.0 * A[p, q]           # [P, K]
+            g00 = (h0 * h0).sum(dim=-1)
+            g01 = (h0 * h1).sum(dim=-1)
+            g11 = (h1 * h1).sum(dim=-1)
+            t = (g00 - g11) * 0.5
+            rho = torch.hypot(t, g01)
+            rot = (rho - t) * 0.5 > gain
+            sweep_rot |= rot.any()
+            x = torch.where(t >= 0.0, rho + t, torch.where(g01 >= 0.0, g01, -g01))
+            y = torch.where(t >= 0.0, g01, torch.where(g01 >= 0.0, rho - t, t - rho))
+            r = torch.hypot(x, y).clamp_min(1e-300)
+            denom = (2.0 * r * (x + r).clamp_min(1e-300)).sqrt()
+            c_rot = ((x + r).clamp_min(0.0) / (2.0 * r)).sqrt()
+            s_rot = y / denom
+            c = torch.where(rot, c_rot, torch.ones_like(c_rot))
+            s = torch.where(rot, s_rot, torch.zeros_like(s_rot))
+            c3, s3 = c[:, None, None], s[:, None, None]
+            ap, aq = A[p], A[q]
+            A[p] = c3 * ap + s3 * aq
+            A[q] = -s3 * ap + c3 * aq
+            c3c, s3c = c[None, :, None], s[None, :, None]
+            ap, aq = A[:, p], A[:, q]
+            A[:, p] = c3c * ap + s3c * aq
+            A[:, q] = -s3c * ap + c3c * aq
+            qp, qq = Q[:, p], Q[:, q]
+            Q[:, p] = c[None, :] * qp + s[None, :] * qq
+            Q[:, q] = -s[None, :] * qp + c[None, :] * qq
+        if not bool(sweep_rot.item()):
+            break
+    return Q.cpu().numpy()
+
+
 def joint_diagonalize(As: list[np.ndarray], *, sweeps: int = 200, gain: float = 1e-7) -> np.ndarray:
     """The orthogonal Q that makes every symmetric A_k as diagonal as possible at once (maximizing
     Σ_k Σ_i (Qᵀ A_k Q)_ii²), by cyclic Jacobi sweeps with each pair's angle in closed form. A pair
     is rotated only when that raises the objective by more than `gain`, so slots that are already
     jointly diagonal, or interchangeable, stay where they are."""
+    d = As[0].shape[0]
+    if (not _HAS_NUMBA) and d >= 64 and torch.cuda.is_available():
+        return _jacobi_cuda(As, sweeps, gain)
     A = np.ascontiguousarray(np.moveaxis(np.array(As, dtype=np.float64), 0, -1))   # [d, d, K]
-    Q = np.eye(A.shape[0])
-    (_jacobi if _HAS_NUMBA else _jacobi_numpy)(A, Q, sweeps, gain)
+    if _HAS_NUMBA:
+        QT = np.eye(d, dtype=np.float64)
+        _jacobi(A, QT, sweeps, gain)
+        return np.ascontiguousarray(QT.T)
+    Q = np.eye(d, dtype=np.float64)
+    (_jacobi_numpy_rr if d >= 64 else _jacobi_numpy)(A, Q, sweeps, gain)
     return Q
 
 
 @_njit
-def _jacobi(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:   # pragma: no cover (compiled)
-    """Joint diagonalization sweeps on A [d, d, K] in place, accumulating the rotation into Q."""
+def _jacobi(A: np.ndarray, QT: np.ndarray, sweeps: int, gain: float) -> None:   # pragma: no cover (compiled)
+    """Symmetric [d, d, K] cyclic Jacobi sweeps in place, accumulating Q^T with contiguous row updates."""
     d, K = A.shape[0], A.shape[2]
     for _ in range(sweeps):
         rotated = False
@@ -235,9 +355,9 @@ def _jacobi(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:   #
                     g00 += h0 * h0
                     g01 += h0 * h1
                     g11 += h1 * h1
-                t = (g00 - g11) / 2.0
+                t = (g00 - g11) * 0.5
                 rho = math.hypot(t, g01)
-                if (rho - t) / 2.0 <= gain:
+                if (rho - t) * 0.5 <= gain:
                     continue
                 if t >= 0.0:
                     x, y = rho + t, g01
@@ -247,17 +367,28 @@ def _jacobi(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> None:   #
                     x, y = -g01, t - rho
                 r = math.hypot(x, y)
                 c, s = math.sqrt((x + r) / (2.0 * r)), y / math.sqrt(2.0 * r * (x + r))
-                for i in range(d):
-                    for k in range(K):
-                        mp, mq = A[i, p, k], A[i, q, k]
-                        A[i, p, k], A[i, q, k] = c * mp + s * mq, -s * mp + c * mq
                 for j in range(d):
                     for k in range(K):
                         mp, mq = A[p, j, k], A[q, j, k]
-                        A[p, j, k], A[q, j, k] = c * mp + s * mq, -s * mp + c * mq
+                        A[p, j, k] = c * mp + s * mq
+                        A[q, j, k] = -s * mp + c * mq
+                for k in range(K):
+                    app, apq = A[p, p, k], A[p, q, k]
+                    aqp, aqq = A[q, p, k], A[q, q, k]
+                    A[p, p, k] = c * app + s * apq
+                    v_pq = -s * app + c * apq
+                    A[p, q, k] = v_pq
+                    A[q, p, k] = v_pq
+                    A[q, q, k] = -s * aqp + c * aqq
                 for i in range(d):
-                    qp, qq = Q[i, p], Q[i, q]
-                    Q[i, p], Q[i, q] = c * qp + s * qq, -s * qp + c * qq
+                    if i != p and i != q:
+                        for k in range(K):
+                            A[i, p, k] = A[p, i, k]
+                            A[i, q, k] = A[q, i, k]
+                for i in range(d):
+                    qp, qq = QT[p, i], QT[q, i]
+                    QT[p, i] = c * qp + s * qq
+                    QT[q, i] = -s * qp + c * qq
                 rotated = True
         if not rotated:
             break
