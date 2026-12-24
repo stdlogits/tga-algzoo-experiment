@@ -1,14 +1,13 @@
-"""Parameter-matched TGA twins of ARC's AlgZoo models.
+"""Width-matched bTGA/Hybrid twins of ARC's AlgZoo models.
 
 ARC's AlgZoo (`alignment-research-center/alg-zoo`, MIT-0) holds 116 tiny models: ReLU RNNs for
 `2nd_argmax`, `argmedian` and `median`, and two-layer attention-only transformers for
 `longest_cycle`, each the best of 5 seeds over a grid of hidden size x sequence length. A twin
-here is a two-layer TGA model on the same task and sequence length whose parameter count is
-the closest available to the ARC model's (in log ratio), reading out at its last token. Cells whose
-ARC model is smaller than any TGA model that can attend get the smallest one, and the ratio says
-so. Each twin is trained from 5 seeds with `ZOO_TRAIN`; the best seed on a fixed evaluation set
-is the cell's twin. Every seed's unit circuit (QK channels, OV units, MLP units and the causal
-edges between them) is traced with `unit_graph.circuit_report`.
+here is a two-layer model on the same task and sequence length aligned by stream width (`d_model = h`,
+`mlp_dim = 2h`, `n_heads = 2` for even `h >= 4` and `1` for `h in {2, 3, 5}`), matching the census
+conventions (`h=8` matches census `s`, `h=32` matches census `l`), using `hybrid` (`bGDN + bTGA`)
+for ARC's RNN families and `btga` for `longest_cycle`. Each twin is trained from 5 seeds with
+`ZOO_TRAIN`; the best seed on a fixed evaluation set is the cell's twin.
 """
 
 from __future__ import annotations
@@ -44,17 +43,6 @@ def arc_params(task: str, h: int, n: int) -> int:
     return h + h * h + h * n  # input h, recurrence h^2, readout h n
 
 
-def _candidates(task: str, n: int, arch: str = "btga"):
-    extra = {"causal": True, "pos_embed": False} if arch in ("hybrid", "bgdn") else {}
-    for d in (2, 3, 4, 5, 6, 8, 10, 12, 16):
-        for heads in (1, 2):
-            if d % heads or d // heads < 2:
-                continue
-            for mlp in (0, d, 2 * d):
-                yield ModelConfig(task=task, seq_len=n, arch=arch, d_model=d, n_layers=2, n_heads=heads,
-                                  n_kv_heads=heads, mlp_dim=mlp, **extra)
-
-
 _PARAMS: dict = {}
 
 
@@ -66,9 +54,20 @@ def tga_params(cfg: ModelConfig) -> int:
 
 
 def twin_config(task: str, h: int, n: int, arch: str = "btga") -> ModelConfig:
-    """The twin config closest in parameter count to ARC's model (fewer parameters wins a tie)."""
-    target = arc_params(task, h, n)
-    return min(_candidates(task, n, arch=arch), key=lambda c: (abs(math.log(tga_params(c) / target)), tga_params(c)))
+    """Width-matched twin config: d_model = h, mlp_dim = 2h, n_heads = 2 (1 when h < 4 or odd)."""
+    heads = 2 if (h >= 4 and h % 2 == 0) else 1
+    extra = {"causal": True, "pos_embed": False} if arch in ("hybrid", "bgdn") else {}
+    return ModelConfig(
+        task=task,
+        seq_len=n,
+        arch=arch,
+        d_model=h,
+        n_layers=2,
+        n_heads=heads,
+        n_kv_heads=heads,
+        mlp_dim=2 * h,
+        **extra,
+    )
 
 
 @dataclass(frozen=True)
