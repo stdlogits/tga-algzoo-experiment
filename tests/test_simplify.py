@@ -689,3 +689,9 @@ def test_simplify_heterogeneous_block_routed_lm():
     back = asm.parse(txt)
     assert torch.allclose(asm.interpret(res.listing, x).logits, asm.interpret(back, x).logits, atol=1e-4)
 
+    # Even with `keep=None` (KL-governed LM mode), Stage 2a must not drop agreement by more than 5%.
+    res_kl = simp.simplify(lst, x, keep=None, max_kl=0.5, max_tail_kl=1.0, max_rounds=1)
+    st_2a = next(s for s in res_kl.report["stages"] if s["stage"] == "r1_2a_coarse_drop")
+    assert st_2a["agree"] >= 0.95
+
+

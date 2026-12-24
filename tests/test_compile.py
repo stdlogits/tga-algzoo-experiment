@@ -257,5 +257,25 @@ def test_compile_natural_embeddings_and_superposition():
     st_kv = simplify.listing_stats(lst_kv)
     assert st_kv["ov"] == 5  # V_out - 1 simplex-packed OV channels!
 
+    # 4. General algebraic passes: lazy lag folding + linear subset narrowing + 0-MLP linear `cond`!
+    st_sort = simplify.listing_stats(lst_sort)
+    assert st_sort["layers"] == 2 and st_sort["mlp"] == 6  # 0-MLP linear precedence `cond` (was L=3, 14 MLPs)
+
+    src_ff = "(hybrid (n 8) (tok 8) (out 3) (readout all) causal nope (latch (< tok 2) tok 'none))"
+    lst_ff = compile_program(src_ff)
+    st_ff = simplify.listing_stats(lst_ff)
+    assert st_ff["layers"] == 1 and st_ff["ov"] == 2 and st_ff["mlp"] == 0
+    xff = torch.randint(0, 8, (128, 8), generator=torch.Generator().manual_seed(23))
+    assert (asm.interpret(lst_ff, xff).logits.argmax(-1) == shrdlu.eval_program(shrdlu.parse_program(src_ff), xff).preds).float().mean().item() == 1.0
+
+    src_kvo = """(hybrid (n 13) (tok 8) (out 4) (readout last) causal nope
+                   (define k (shift 2 tok))
+                   (define v (shift 1 tok))
+                   (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) tok))"""
+    lst_kvo = compile_program(src_kvo)
+    st_kvo = simplify.listing_stats(lst_kvo)
+    assert st_kvo["layers"] == 1 and st_kvo["heads"] == 1 and st_kvo["k"] == 4 and st_kvo["ov"] == 3 and st_kvo["mlp"] == 0
+
+
 
 
