@@ -52,7 +52,7 @@ def unit_names(lst: Listing) -> list[str]:
     """Every privileged unit in layer order: K, ALPHA/BETA (bGDN), Q, OV, MLP."""
     out: list[str] = []
     for l, ly in enumerate(lst.layers):
-        k_n, q_n, a_n, b_n, ov_n, m_n = _layer_names(l, ly.mixer, lst.heads, lst.head_dim, lst.mlp_dim)
+        k_n, q_n, a_n, b_n, ov_n, m_n = _layer_names(l, ly.mixer, ly.heads, ly.head_dim, ly.mlp.shape[0])
         out.extend(k_n)
         out.extend(a_n)
         out.extend(b_n)
@@ -60,6 +60,16 @@ def unit_names(lst: Listing) -> list[str]:
         out.extend(ov_n)
         out.extend(m_n)
     return out
+
+
+def _route_bank(sources: list[torch.Tensor], query: torch.Tensor, bias: torch.Tensor, eps: float = EPS) -> torch.Tensor:
+    """Single-head softmax routing over a banked list of `[B, T, d]` residual sources."""
+    values = torch.stack(sources, dim=0)  # [N, B, T, d]
+    proj = query.to(values.dtype)
+    dots = (values * proj).float().sum(dim=-1)  # [N, B, T]
+    inv_rms = torch.rsqrt(values.float().square().mean(dim=-1) + eps)
+    weights = (dots * inv_rms + bias.float()[:, None, None]).softmax(dim=0)
+    return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
 
 
 @cache
@@ -235,6 +245,10 @@ class PreparedLayer:
     W_mlp_d: torch.Tensor | None = None       # [M, d]
     W_mlp_gu_sub: torch.Tensor | None = None  # [2*Ml, d]
     W_mlp_d_sub: torch.Tensor | None = None   # [Ml, d]
+    attn_router_q: torch.Tensor | None = None
+    attn_router_b: torch.Tensor | None = None
+    mlp_router_q: torch.Tensor | None = None
+    mlp_router_b: torch.Tensor | None = None
 
 
 @dataclass
@@ -248,6 +262,8 @@ class PreparedListing:
     pos: torch.Tensor | None
     reads: torch.Tensor
     layers: list[PreparedLayer]
+    readout_router_q: torch.Tensor | None = None
+    readout_router_b: torch.Tensor | None = None
 
     def with_layer(
         self,
@@ -465,6 +481,12 @@ def prepare_layer(
             else:
                 pl.W_mlp_gu_sub = pl.W_mlp_gu
                 pl.W_mlp_d_sub = pl.W_mlp_d
+    if ly.attn_router is not None:
+        pl.attn_router_q = _to_tensor(ly.attn_router[0], device, dtype)
+        pl.attn_router_b = _to_tensor(ly.attn_router[1], device, torch.float32)
+    if ly.mlp_router is not None:
+        pl.mlp_router_q = _to_tensor(ly.mlp_router[0], device, dtype)
+        pl.mlp_router_b = _to_tensor(ly.mlp_router[1], device, torch.float32)
     return pl
 
 
@@ -490,6 +512,8 @@ def prepare_listing(
         pos=T_(lst.pos) if lst.pos_embed else None,
         reads=T_(lst.reads),
         layers=[prepare_layer(ly, lst.d, lst.conv_size, dev, dtype, logits_only=logits_only) for ly in lst.layers],
+        readout_router_q=None if lst.readout_router is None else T_(lst.readout_router[0]),
+        readout_router_b=None if lst.readout_router is None else _to_tensor(lst.readout_router[1], dev, torch.float32),
     )
 
 
@@ -560,19 +584,25 @@ def interpret(
 
     T_ = lambda a: _to_tensor(a, dev, dtype)
     B, T = x.shape
-    H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
-    HD, last = H * D, lst.readout == "last"
+    d, M, L = lst.d, lst.mlp_dim, lst.n_layers
+    last = lst.readout == "last"
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
+    start = 0
+    if use_br:
+        base = None
     order = _site_order(L, M)
-    if r_init is not None:
-        if start_site is None:
-            raise ValueError("r_init requires start_site")
-        start = order[start_site]
-    elif base is None:
-        start = 0
-    elif start_site is not None:
-        start = order[start_site]
-    else:
-        start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, base)
+    if not use_br:
+        if r_init is not None:
+            if start_site is None:
+                raise ValueError("r_init requires start_site")
+            start = order[start_site]
+        elif base is None:
+            start = 0
+        elif start_site is not None:
+            start = order[start_site]
+        else:
+            start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, base)
 
     run = Run(setup=(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route))
 
@@ -674,12 +704,31 @@ def interpret(
         for key in patch_route:
             iv_attn_layers.add(key[0])
 
+    bank_sources: list[torch.Tensor] = [r] if use_br else []
+    cell_partial: torch.Tensor | None = None
+
     for l, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
+        HD = H * D
+        M_l = ly.mlp.shape[0]
         pl = prepared.layers[l] if prepared is not None else None
-        k_names, q_names, a_names, b_names, ov_names, mlp_names = _layer_names(l, ly.mixer, H, D, M)
+        k_names, q_names, a_names, b_names, ov_names, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
         at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
         is_last_only = last and l == L - 1
+
+        opens = use_br and (l % K_br == 0)
+        if use_br:
+            attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
+            if ly.attn_router is not None:
+                rq = pl.attn_router_q if (pl is not None and pl.attn_router_q is not None) else T_(ly.attn_router[0])
+                rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, torch.float32)
+                r = _route_bank(attn_srcs, rq, rb)
+            else:
+                r = attn_srcs[-1]
+
+        r_attn_in = r
+        attn_write_br: torch.Tensor | None = None
 
         if order[f"L{l} attn"] < start:
             if not logits_only:
@@ -742,7 +791,8 @@ def interpret(
                             A = scores.softmax(-1)
                             o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, Hl * Ol)
-                    r = r[:, at] + act @ pl_eff.Wo_sub
+                    attn_write_br = act @ pl_eff.Wo_sub
+                    r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
                 else:  # bgdn
@@ -772,7 +822,8 @@ def interpret(
                     )
                     o = F.rms_norm(out_raw, (D,), None, EPS).to(dtype)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HlD)
-                    r = r[:, at] + act @ pl_eff.Wo_sub
+                    attn_write_br = act @ pl_eff.Wo_sub
+                    r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
             else:
@@ -864,6 +915,7 @@ def interpret(
                             "ov": act,
                             "attn write": write,
                         })
+                    attn_write_br = write
                     r = r[:, at] + write
                 else:  # bgdn
                     W_all = pl.W_all if (pl is not None and pl.W_all is not None) else T_(
@@ -995,47 +1047,77 @@ def interpret(
                             "ov": act,
                             "attn write": write,
                         })
+                    attn_write_br = write
                     r = r[:, at] + write
 
-        if not M:
-            continue
-        if order[f"L{l} mlp"] < start:
-            if not logits_only:
-                run.resid[f"L{l} mlp"] = base.resid[f"L{l} mlp"]
-                run.units.take(base.units, mlp_names)
-                run.writes.take(base.writes, mlp_names)
-                run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
-        else:
-            if not logits_only:
-                run.resid[f"L{l} mlp"] = r
-            mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
-            if logits_only and not mlp_alive:
-                continue
-            if logits_only and l not in iv_mlp_layers:
-                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
-                Ml = len(pl_eff.live_mlp)
-                gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
-                r = r + (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
-                if slot_mask is not None:
-                    r = r * slot_mask
+        if use_br:
+            aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r_attn_in[:, at])
+            cell_partial = aw if opens else cell_partial[:, at] + aw
+            mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
+            if ly.mlp_router is not None:
+                rq = pl.mlp_router_q if (pl is not None and pl.mlp_router_q is not None) else T_(ly.mlp_router[0])
+                rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, torch.float32)
+                r = _route_bank(mlp_srcs, rq, rb)
             else:
-                W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
-                    ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d)
-                )
-                Wd = pl.W_mlp_d if (pl is not None and pl.W_mlp_d is not None) else T_(ly.mlp[:, 2])
-                gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M, -1)
-                act = F.silu(gate) * up
-                if ablate:
-                    for u, name in enumerate(mlp_names):
-                        if name in ablate:
-                            act[..., u] = ablated(name, (B, Tq))
-                write = act @ Wd
+                r = mlp_srcs[-1]
+
+        mlp_write_br: torch.Tensor | None = None
+        if M_l:
+            if order[f"L{l} mlp"] < start:
                 if not logits_only:
-                    for u, name in enumerate(mlp_names):
-                        run.units.defer(name, _column, act, u)
-                        run.writes.defer(name, _write, act, Wd, u)
-                    run.layers[l].update({"mlp": act, "mlp write": write})
-                r = r + write
+                    run.resid[f"L{l} mlp"] = base.resid[f"L{l} mlp"]
+                    run.units.take(base.units, mlp_names)
+                    run.writes.take(base.writes, mlp_names)
+                    run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
+            else:
+                if not logits_only:
+                    run.resid[f"L{l} mlp"] = r
+                mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
+                if not (logits_only and not mlp_alive):
+                    if logits_only and l not in iv_mlp_layers:
+                        pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
+                        Ml = len(pl_eff.live_mlp)
+                        gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
+                        mlp_write_br = (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
+                        r = r + mlp_write_br
+                        if slot_mask is not None:
+                            r = r * slot_mask
+                    else:
+                        W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
+                            ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M_l, d)
+                        )
+                        Wd = pl.W_mlp_d if (pl is not None and pl.W_mlp_d is not None) else T_(ly.mlp[:, 2])
+                        gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M_l, -1)
+                        act = F.silu(gate) * up
+                        if ablate:
+                            for u, name in enumerate(mlp_names):
+                                if name in ablate:
+                                    act[..., u] = ablated(name, (B, Tq))
+                        write = act @ Wd
+                        mlp_write_br = write
+                        if not logits_only:
+                            for u, name in enumerate(mlp_names):
+                                run.units.defer(name, _column, act, u)
+                                run.writes.defer(name, _write, act, Wd, u)
+                            run.layers[l].update({"mlp": act, "mlp write": write})
+                        r = r + write
+
+        if use_br:
+            if mlp_write_br is not None:
+                cell_partial = cell_partial + mlp_write_br
+            if (l + 1) % K_br == 0 or l == L - 1:
+                bank_sources.append(cell_partial)
+                cell_partial = None
+
+    if use_br:
+        at_f = slice(-1, None) if last else every
+        final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
+        if lst.readout_router is not None:
+            rq = prepared.readout_router_q if (prepared is not None and prepared.readout_router_q is not None) else T_(lst.readout_router[0])
+            rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, torch.float32)
+            r = _route_bank(final_srcs, rq, rb)
+        else:
+            r = final_srcs[-1]
 
     if not logits_only:
         run.resid["output"] = r
@@ -1061,11 +1143,11 @@ def write_means(lst: Listing, run: Run, *, units: list[str] | set[str] | None = 
     for s in ("token", "x", "bias", "pos"):
         if s in run.writes:
             out[s] = run.writes[s].mean(0)
-    H, D, M = lst.heads, lst.head_dim, lst.mlp_dim
     unit_set = set(units) if units is not None else None
     dev = run.logits.device if run.logits is not None else torch.device("cpu")
     dtype = run.logits.dtype if run.logits is not None else torch.float64
     for l, ly in enumerate(lst.layers):
+        H, D, M = ly.heads, ly.head_dim, ly.mlp.shape[0]
         ov_act = run.layers[l]["ov"]
         ov_mu = ov_act.mean(0)
         Wo = None

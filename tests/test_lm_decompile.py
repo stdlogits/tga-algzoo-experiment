@@ -1,0 +1,174 @@
+"""Tests for LM-scale `etaoin` extensions (heterogeneous H*D!=d, banked depth routing) & `lm_decompile`."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from tga_algzoo import asm, relp, shrdlu
+from tga_algzoo.compile import compile_program
+from tga_algzoo.lm_decompile import LMDecompileConfig, decompile_lm
+
+
+def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
+    """Build a synthetic 4-layer hybrid listing with `H_l * D_l != d`, mixed `(H_l, D_l)`,
+    and banked depth-routed residuals (`routing_block_size = 2`)."""
+    rng = np.random.default_rng(seed)
+    d, V, M, K = 12, 32, 16, 4
+    # Layers 0, 1, 2: bgdn (H=2, D=8 -> 16 != 12); Layer 3: btga (H=1, D=16 -> 16 != 12)
+    layers: list[asm.Layer] = []
+    block_size = 2
+    n_banks = 1  # token bank initially
+    for l in range(4):
+        mx = "btga" if l == 3 else "bgdn"
+        H, D = (1, 16) if mx == "btga" else (2, 8)
+        opens = (l % block_size == 0)
+        n_src_attn = n_banks if opens else (n_banks + 1)
+        attn_rt = None if (l == 0) else (
+            (rng.standard_normal(d) * 0.2).astype(np.float32),
+            (rng.standard_normal(n_src_attn) * 0.1).astype(np.float32),
+        )
+        n_src_mlp = n_banks + 1
+        mlp_rt = (
+            (rng.standard_normal(d) * 0.2).astype(np.float32),
+            (rng.standard_normal(n_src_mlp) * 0.1).astype(np.float32),
+        )
+        B_eye = np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy()
+        B_w = B_eye + (rng.standard_normal((H, D, D)) * 0.05).astype(np.float32)
+        if mx == "btga":
+            ly = asm.Layer(
+                mixer="btga",
+                q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                B=B_w,
+                ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+                mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+                gamma=(np.ones((H, D)) + rng.standard_normal((H, D)) * 0.1).astype(np.float32),
+                attn_router=attn_rt,
+                mlp_router=mlp_rt,
+            )
+        else:
+            ly = asm.Layer(
+                mixer="bgdn",
+                q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                B=B_w,
+                ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+                mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+                q_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                k_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                v_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                a_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+                b_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+                A_log=(rng.standard_normal(H) * 0.2).astype(np.float32),
+                dt_bias=(rng.standard_normal(H) * 0.5).astype(np.float32),
+                attn_router=attn_rt,
+                mlp_router=mlp_rt,
+            )
+        layers.append(ly)
+        if (l + 1) % block_size == 0:
+            n_banks += 1
+
+    readout_rt = (
+        (rng.standard_normal(d) * 0.2).astype(np.float32),
+        (rng.standard_normal(n_banks) * 0.1).astype(np.float32),
+    )
+    return asm.Listing(
+        arch="hybrid",
+        n=16,
+        readout="all",
+        causal=True,
+        pos_embed=False,
+        heads=2,
+        head_dim=8,
+        mlp_dim=M,
+        d=d,
+        vocab=V,
+        out=V,
+        embed=(rng.standard_normal((V, d)) * 0.3).astype(np.float32),
+        pos=np.zeros((16, d), dtype=np.float32),
+        layers=layers,
+        reads=(rng.standard_normal((V, d)) * 0.2).astype(np.float32),
+        conv_size=K,
+        routing_block_size=block_size,
+        readout_router=readout_rt,
+    )
+
+
+def test_etaoin_heterogeneous_routed_roundtrip_and_rotation_invariance():
+    """Heterogeneous `(H_l, D_l)` (`H*D != d`) + banked depth routing round-trips & is Q-invariant."""
+    lst = _make_heterogeneous_routed_listing(seed=3)
+    text = asm.format_listing(lst)
+    back = asm.parse(text)
+    assert back.routing_block_size == 2
+    assert back.layers[0].heads == 2 and back.layers[0].head_dim == 8
+    assert back.layers[3].heads == 1 and back.layers[3].head_dim == 16
+
+    x = torch.randint(0, 32, (8, 12))
+    r1 = asm.interpret(lst, x, dtype=torch.float32)
+    r2 = asm.interpret(back, x, dtype=torch.float32)
+    assert torch.allclose(r1.logits, r2.logits, atol=1e-5)
+
+    # Exact fast-path `logits_only` equivalence!
+    prep = asm.prepare_listing(back, "cpu", torch.float32, logits_only=True)
+    r_fast = asm.interpret(back, x, dtype=torch.float32, logits_only=True, prepared=prep)
+    assert torch.allclose(r2.logits, r_fast.logits, atol=1e-5)
+
+    # Exact orthogonal frame invariance of both `interpret` AND `relp_attribution`!
+    rng = np.random.default_rng(11)
+    Q, _ = np.linalg.qr(rng.standard_normal((lst.d, lst.d)))
+    rot = asm.reframe(back, Q)
+    r_rot = asm.interpret(rot, x, dtype=torch.float64)
+    r_ref = asm.interpret(back, x, dtype=torch.float64)
+    assert torch.allclose(r_ref.logits, r_rot.logits, atol=1e-5)
+
+    sc_ref = relp.relp_attribution(back, x, dtype=torch.float64)
+    sc_rot = relp.relp_attribution(rot, x, dtype=torch.float64)
+    assert np.allclose(sc_ref["ov"], sc_rot["ov"], atol=1e-4, rtol=1e-3)
+    assert np.allclose(sc_ref["mlp"], sc_rot["mlp"], atol=1e-4, rtol=1e-3)
+
+
+def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
+    """`decompile_lm` lifts associative `kv-get` induction and sharp-reset `latch` cleanly."""
+    # 1. Compiled hybrid induction (kv-store on bGDN)
+    lst_ind = compile_program("""
+        (hybrid (n 12) (tok 8) (out 9) (readout all) causal nope
+          (kv-get (kv-store (shift 1 tok) tok) tok 'none))
+    """)
+    g = torch.Generator().manual_seed(5)
+    x_ind = torch.randint(0, 8, (64, 12), generator=g)
+    x_ind[:, 6:10] = x_ind[:, 1:5]
+    res_ind = decompile_lm(lst_ind, x_ind, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    assert res_ind.stats["check_issues"] == []
+    assert any(c.kind == "kv-get" for c in res_ind.circuits)
+
+    # 2. Compiled hybrid latch (sharp-reset alpha on bGDN)
+    lst_lat = compile_program("""
+        (hybrid (n 12) (tok 8) (out 3) (readout all) causal nope
+          (latch (< tok 2) tok 'none))
+    """)
+    x_lat = torch.randint(0, 8, (64, 12), generator=g)
+    res_lat = decompile_lm(lst_lat, x_lat, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    assert res_lat.stats["check_issues"] == []
+    assert any(c.kind == "latch" for c in res_lat.circuits)
+
+    # 3. Compiled causal bTGA duplicate-token copy (`dup-copy` with W_U polarity + causal route patch!)
+    lst_dup = compile_program("""
+        (btga (n 12) (tok 8) (out 9) (readout all) causal nope
+          (fetch (select (= tok (key tok))) tok 'none))
+    """)
+    x_dup = torch.randint(0, 8, (64, 12), generator=g)
+    x_dup[:, 6:10] = x_dup[:, 1:5]
+    res_dup = decompile_lm(lst_dup, x_dup, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    assert res_dup.stats["check_issues"] == []
+    dup_cs = [c for c in res_dup.circuits if c.kind == "dup-copy"]
+    assert dup_cs and dup_cs[0].causal_kl is not None and dup_cs[0].control_kl is not None
+    assert dup_cs[0].causal_kl < dup_cs[0].control_kl
+
+    # 4. Random heterogeneous routed model emits honest holes
+    lst_rand = _make_heterogeneous_routed_listing(seed=9)
+    x_rand = torch.randint(0, 32, (16, 12), generator=g)
+    res_rand = decompile_lm(lst_rand, x_rand, config=LMDecompileConfig(top_k_heads=4, top_k_mlps=4))
+    assert res_rand.stats["check_issues"] == []
+    assert "(?" in res_rand.text

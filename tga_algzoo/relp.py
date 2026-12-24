@@ -136,6 +136,18 @@ class _StreamingTailAgg:
         return self.finalize_tensor().cpu().to(torch.float64).numpy()
 
 
+def _relp_route_bank(
+    sources: list[torch.Tensor], query: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """Banked depth routing under RelP: detached key RMSNorm (LN rule), true softmax derivative."""
+    values = torch.stack(sources, dim=0)
+    proj = query.to(values.dtype)
+    dots = (values * proj).float().sum(dim=-1)
+    inv_rms = torch.rsqrt(values.detach().float().square().mean(dim=-1) + EPS)
+    weights = (dots * inv_rms + bias.float()[:, None, None]).softmax(dim=0)
+    return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
+
+
 def _relp_pass(
     lst: Listing,
     x: torch.Tensor,
@@ -144,6 +156,7 @@ def _relp_pass(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     collect_trace: bool = False,
+    pos_mask: torch.Tensor | None = None,
 ) -> tuple[dict[str, np.ndarray], dict | None]:
     dev = x.device if device is None else torch.device(device)
     if dev.type == "cuda":
@@ -157,8 +170,12 @@ def _relp_pass(
 
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype, device=dev)
     B, T = x.shape
-    L, H, D, d, M = lst.n_layers, lst.heads, lst.head_dim, lst.d, lst.mlp_dim
-    HD, last = H * D, lst.readout == "last"
+    L, d, M = lst.n_layers, lst.d, lst.mlp_dim
+    max_H = max((ly.heads for ly in lst.layers), default=lst.heads)
+    max_D = max((ly.head_dim for ly in lst.layers), default=lst.head_dim)
+    last = lst.readout == "last"
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
     causal = causal_mask(T, dev) if lst.causal else None
     every = slice(None)
 
@@ -192,14 +209,27 @@ def _relp_pass(
     live_heads_per_layer: list[list[int]] = []
     layer_traces: list[dict] = []
 
+    bank_sources: list[torch.Tensor] = [r] if use_br else []
+    cell_partial: torch.Tensor | None = None
+
     for l, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
         at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
         is_last_only = last and l == L - 1
 
+        opens = use_br and (l % K_br == 0)
+        if use_br:
+            attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
+            if ly.attn_router is not None:
+                r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=torch.float32, device=dev))
+            else:
+                r = attn_srcs[-1]
+
         lh = [h for h in range(H) if ly.ov[h, :, 2].any()]
         live_heads_per_layer.append(lh)
         lt: dict = {"mixer": ly.mixer, "lh": lh, "at": at} if collect_trace else {}
+        attn_write_br: torch.Tensor | None = None
         if not lh:
             q_list.append(None)
             qr_list.append(None)
@@ -269,7 +299,8 @@ def _relp_pass(
                         "sig_g": g.detach().reshape(B, Tq, Hl, D),
                         "B_mat": B_mat.detach(),
                     })
-                r = r[:, at] + act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                attn_write_br = act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                r = r[:, at] + attn_write_br
             else:  # bgdn
                 W_all = T_(
                     np.concatenate(
@@ -360,8 +391,19 @@ def _relp_pass(
                         "B_mat": B_mat.detach(),
                         "is_last_only": is_last_only,
                     })
-                r = r[:, at] + act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                attn_write_br = act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                r = r[:, at] + attn_write_br
 
+        if use_br:
+            aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r)
+            cell_partial = aw if opens else cell_partial[:, at] + aw
+            mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
+            if ly.mlp_router is not None:
+                r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=torch.float32, device=dev))
+            else:
+                r = mlp_srcs[-1]
+
+        mlp_write_br: torch.Tensor | None = None
         if M > 0 and ly.mlp[:, 2].any():
             inv_rms_m = torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
             nrm = r * inv_rms_m
@@ -376,11 +418,26 @@ def _relp_pass(
             act_m = _relp_half(_relp_silu(g_m), u_m)
             act_m.retain_grad()
             mlp_acts.append(act_m)
-            r = r + act_m @ T_(ly.mlp[:, 2])
+            mlp_write_br = act_m @ T_(ly.mlp[:, 2])
+            r = r + mlp_write_br
         else:
             mlp_acts.append(None)
+        if use_br:
+            if mlp_write_br is not None:
+                cell_partial = cell_partial + mlp_write_br
+            if (l + 1) % K_br == 0 or l == L - 1:
+                bank_sources.append(cell_partial)
+                cell_partial = None
         if collect_trace:
             layer_traces.append(lt)
+
+    if use_br:
+        at_f = slice(-1, None) if last else every
+        final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
+        if lst.readout_router is not None:
+            r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=torch.float32, device=dev))
+        else:
+            r = final_srcs[-1]
 
     nr_out = _exact_norm(r)
     if collect_trace:
@@ -392,25 +449,34 @@ def _relp_pass(
     if scalar:
         obj = logits[..., 0].sum()
     else:
-        flat = logits.reshape(-1, logits.shape[-1])
+        if pos_mask is not None and logits.ndim == 3:
+            pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
+            flat = logits.reshape(-1, logits.shape[-1])
+            nz = pm > 0
+            flat = flat[nz]
+            pm_w = pm[nz]
+        else:
+            flat = logits.reshape(-1, logits.shape[-1])
+            pm_w = None
         top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
         if top2.shape[-1] == 2:
             idx = torch.arange(len(flat), device=dev)
             margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
             centered = flat - flat.mean(dim=-1, keepdim=True)
             spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
-            obj = (margin + 0.15 * spread).sum()
+            per_tok = margin + 0.15 * spread
+            obj = (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
         else:
-            obj = flat[:, 0].sum()
+            obj = (flat[:, 0] * pm_w).sum() if pm_w is not None else flat[:, 0].sum()
     obj.backward()
 
-    q_s = np.zeros((L, H, D))
-    k_s = np.zeros((L, H, D))
-    B_s = np.zeros((L, H, D, D))
-    ov_s = np.zeros((L, H, D))
+    q_s = np.zeros((L, max_H, max_D))
+    k_s = np.zeros((L, max_H, max_D))
+    B_s = np.zeros((L, max_H, max_D, max_D))
+    ov_s = np.zeros((L, max_H, max_D))
     mlp_s = np.zeros((L, M))
-    a_s = np.zeros((L, H))
-    b_s = np.zeros((L, H))
+    a_s = np.zeros((L, max_H))
+    b_s = np.zeros((L, max_H))
 
     # Accumulate all reduced score tensors on-device and transfer in ONE GPU->CPU sync.
     packed_parts: list[torch.Tensor] = []
@@ -421,6 +487,7 @@ def _relp_pass(
         packed_meta.append((name, layer_i, lh_i, shape))
 
     for l, ly in enumerate(lst.layers):
+        D = ly.head_dim
         lh = live_heads_per_layer[l]
         if lh and ov_acts[l] is not None:
             Hl = len(lh)
@@ -511,9 +578,13 @@ def _relp_pass(
             sz = math.prod(shape)
             arr = flat_cpu[off : off + sz].reshape(shape)
             off += sz
+            lD = lst.layers[layer_i].head_dim
             if name == "B":
                 assert lh_i is not None
-                B_s[layer_i, lh_i] = arr * np.abs(lst.layers[layer_i].B[lh_i]).astype(np.float64)
+                B_s[layer_i, lh_i, :lD, :lD] = arr * np.abs(lst.layers[layer_i].B[lh_i]).astype(np.float64)
+            elif name in ("q", "k", "ov"):
+                assert lh_i is not None
+                target_map[name][layer_i, lh_i, :lD] = arr
             elif lh_i is not None:
                 target_map[name][layer_i, lh_i] = arr
             else:
@@ -541,21 +612,12 @@ def relp_attribution(
     scalar: bool = False,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
+    pos_mask: torch.Tensor | None = None,
 ) -> dict[str, np.ndarray]:
-    """Single forward + RelP backward pass ranking every K, Q, B_h, alpha, beta, OV, and MLP unit.
-
-    Returns a dict of float64 numpy arrays:
-      - `q`:     [L, H, D]
-      - `k`:     [L, H, D]
-      - `B`:     [L, H, D, D]
-      - `ov`:    [L, H, D]
-      - `mlp`:   [L, M]
-      - `alpha`: [L, H]  (nonzero on bGDN layers, 0 on bTGA layers)
-      - `beta`:  [L, H]  (nonzero on bGDN layers, 0 on bTGA layers)
-
-    Strictly invariant to orthogonal residual rotations (`asm.reframe(lst, Q)`).
-    """
-    scores, _ = _relp_pass(lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=False)
+    """Single forward + RelP backward pass ranking every K, Q, B_h, alpha, beta, OV, and MLP unit."""
+    scores, _ = _relp_pass(
+        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=False, pos_mask=pos_mask
+    )
     return scores
 
 
@@ -566,9 +628,12 @@ def relp_trace(
     scalar: bool = False,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
+    pos_mask: torch.Tensor | None = None,
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Run `relp_attribution` and also return the detached pre-activation gradients and forward
     activations needed for `neuron-lens`-style residual push and intra-head routing edges."""
-    scores, trace = _relp_pass(lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=True)
+    scores, trace = _relp_pass(
+        lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=True, pos_mask=pos_mask
+    )
     assert trace is not None
     return scores, trace

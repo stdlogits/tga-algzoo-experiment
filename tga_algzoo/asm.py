@@ -125,6 +125,17 @@ class Layer:
     b_read: np.ndarray | None = None
     A_log: np.ndarray | None = None
     dt_bias: np.ndarray | None = None
+    # Optional banked depth routers `(query [d], bias [N_src])` for block-routed residuals
+    attn_router: tuple[np.ndarray, np.ndarray] | None = None
+    mlp_router: tuple[np.ndarray, np.ndarray] | None = None
+
+    @property
+    def heads(self) -> int:
+        return int(self.q.shape[0])
+
+    @property
+    def head_dim(self) -> int:
+        return int(self.q.shape[1])
 
     def copy(self) -> Layer:
         return Layer(
@@ -142,6 +153,8 @@ class Layer:
             b_read=None if self.b_read is None else self.b_read.copy(),
             A_log=None if self.A_log is None else self.A_log.copy(),
             dt_bias=None if self.dt_bias is None else self.dt_bias.copy(),
+            attn_router=None if self.attn_router is None else (self.attn_router[0].copy(), self.attn_router[1].copy()),
+            mlp_router=None if self.mlp_router is None else (self.mlp_router[0].copy(), self.mlp_router[1].copy()),
         )
 
 
@@ -170,6 +183,8 @@ class Listing:
     reads: np.ndarray           # [out, d]: the readout
     conv_size: int = 0          # bGDN conv width (> 0 for hybrid/bgdn, 0 for btga)
     val_bias: np.ndarray | None = None  # [d] learned constant token vector for continuous NoPE models
+    routing_block_size: int = 0         # > 0 enables banked depth-routed residuals every K layers
+    readout_router: tuple[np.ndarray, np.ndarray] | None = None  # (query [d], bias [N_banks])
 
     @property
     def n_layers(self) -> int:
@@ -206,6 +221,11 @@ class Listing:
             val_bias=(
                 None if self.val_bias is None
                 else (self.val_bias.copy() if copy_io else self.val_bias)
+            ),
+            routing_block_size=self.routing_block_size,
+            readout_router=(
+                None if self.readout_router is None
+                else (self.readout_router[0].copy(), self.readout_router[1].copy())
             ),
         )
 
@@ -349,7 +369,7 @@ def parse(text: str) -> Listing:
     if not forms or not isinstance(forms[0], list) or not forms[0] or forms[0][0] not in ARCHES:
         raise SyntaxError(f"a listing starts with one of {ARCHES}, got {forms[0][:1] if forms else None!r}")
     arch = forms[0][0]
-    _HEADER_ARITY = {"n": 2, "readout": 2, "h": 3, "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2}
+    _HEADER_ARITY = {"n": 2, "readout": 2, "h": 3, "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2, "block-routing": 2}
     _HEADER_FLAGS = {"val", "causal", "nope"}
     head = {}
     for f in forms[0][1:]:
@@ -388,8 +408,9 @@ def parse(text: str) -> Listing:
     if C < 1:
         raise SyntaxError(f"out must be >= 1, got {C}")
     d = _int(head["d"][1], "d")
-    if H * D != d:
-        raise SyntaxError(f"heads × width ({H} × {D}) must equal d ({d})")
+    if d < 1:
+        raise SyntaxError(f"d must be >= 1, got {d}")
+    routing_block_size = _int(head["block-routing"][1], "block-routing") if "block-routing" in head else 0
 
     has_bgdn = arch in ("hybrid", "bgdn")
     if has_bgdn:
@@ -406,12 +427,32 @@ def parse(text: str) -> Listing:
         pos_embed = "nope" not in head
 
     vec = _Vectors(d, "d")
-    kvec = _Vectors(D, "k")
 
     layer_forms = [f for f in forms[1:] if isinstance(f, list) and f[:1] == ["L"]]
     L = 1 + max((_int(f[1], "layer") for f in layer_forms), default=-1)
     mixers = _expected_mixers(arch, L)
-    layers = [_empty_layer(mx, H, D, M, d, K) for mx in mixers]
+    layer_hd: list[tuple[int, int]] = [(H, D)] * L
+    # Allow per-layer mixer schedule on `hybrid` and optional `(geom H_l D_l)` inside layer forms!
+    for f in layer_forms:
+        if len(f) >= 3 and f[2] in ("btga", "bgdn"):
+            li = _int(f[1], "layer")
+            if arch == "hybrid":
+                mixers[li] = f[2]
+            for item in f[3:]:
+                if isinstance(item, list) and len(item) == 3 and item[0] == "geom":
+                    layer_hd[li] = (_int(item[1], "layer heads"), _int(item[2], "layer head width"))
+    layers = [_empty_layer(mx, lH, lD, M, d, K) for mx, (lH, lD) in zip(mixers, layer_hd)]
+    readout_router: tuple[np.ndarray, np.ndarray] | None = None
+
+    def _parse_router(form) -> tuple[np.ndarray, np.ndarray]:
+        if not isinstance(form, list) or len(form) != 3 or form[0] != "router":
+            raise SyntaxError(f"expected (router query (bias ...)), got {form!r}")
+        q_r = vec.vector(form[1])
+        bf = form[2]
+        if not isinstance(bf, list) or bf[:1] != ["bias"]:
+            raise SyntaxError(f"expected (bias b0 ...), got {bf!r}")
+        b_r = np.array([_float(v, "router bias") for v in bf[1:]], dtype=np.float64)
+        return q_r, b_r
 
     embed = np.zeros((vocab or 1, d))
     pos = np.zeros((n, d))
@@ -454,38 +495,48 @@ def parse(text: str) -> Listing:
             ly = layers[l]
             if f[2] == "mlp":
                 for g in f[3:]:
-                    c, ops = unit(g, "mlp", M, 3)
-                    ly.mlp[c] = [vec.vector(e) for e in ops]
+                    if isinstance(g, list) and g[:1] == ["router"]:
+                        ly.mlp_router = _parse_router(g)
+                    else:
+                        c, ops = unit(g, "mlp", M, 3)
+                        ly.mlp[c] = [vec.vector(e) for e in ops]
             else:
                 if f[2] != ly.mixer:
                     raise SyntaxError(f"layer {l} of {arch} expects {ly.mixer}, got {f[2]}")
+                lH, lD = ly.heads, ly.head_dim
+                kvec = _Vectors(lD, "k")
                 for hf in f[3:]:
+                    if isinstance(hf, list) and hf[:1] == ["geom"]:
+                        continue
+                    if isinstance(hf, list) and hf[:1] == ["router"]:
+                        ly.attn_router = _parse_router(hf)
+                        continue
                     if not isinstance(hf, list) or hf[:1] != ["h"] or len(hf) < 2:
                         raise SyntaxError(f"expected (h k ...), got {hf!r}")
                     h = _int(hf[1], "head")
-                    if h >= H:
-                        raise SyntaxError(f"head {h} is out of range ({H} heads)")
+                    if h >= lH:
+                        raise SyntaxError(f"head {h} is out of range ({lH} heads)")
                     for g in hf[2:]:
                         if not isinstance(g, list) or not g:
                             raise SyntaxError(f"unexpected {g!r} in head {h}")
                         tag = g[0]
                         if ly.mixer == "btga":
                             if tag == "k":
-                                c, (kr,) = unit(g, "k", D, 1)
+                                c, (kr,) = unit(g, "k", lD, 1)
                                 ly.k[h, c] = vec.vector(kr)
                             elif tag == "q":
                                 if len(g) not in (3, 4, 5):
                                     raise SyntaxError(f"expected (q c read [γ] [route]), got {g!r}")
                                 c = _int(g[1], "q")
-                                if c >= D:
-                                    raise SyntaxError(f"q {c} is out of range (size {D})")
+                                if c >= lD:
+                                    raise SyntaxError(f"q {c} is out of range (size {lD})")
                                 ly.q[h, c] = vec.vector(g[2])
                                 if len(g) >= 4:
                                     ly.gamma[h, c] = _float(g[3], "γ")
                                 if len(g) == 5:
                                     ly.B[h, c] = kvec.vector(g[4])
                             elif tag == "ov":
-                                c, ops = unit(g, "ov", D, 3)
+                                c, ops = unit(g, "ov", lD, 3)
                                 ly.ov[h, c] = [vec.vector(e) for e in ops]
                             else:
                                 raise SyntaxError(f"unexpected {g!r} in btga head {h}")
@@ -501,34 +552,40 @@ def parse(text: str) -> Listing:
                                     raise SyntaxError(f"expected (beta read), got {g!r}")
                                 ly.b_read[h] = vec.vector(g[1])
                             elif tag == "k":
-                                c, (kr, cv) = unit(g, "k", D, 2)
+                                c, (kr, cv) = unit(g, "k", lD, 2)
                                 ly.k[h, c] = vec.vector(kr)
                                 ly.k_conv[h, c] = _parse_conv(cv, K)
                             elif tag == "q":
                                 if len(g) not in (4, 5):
                                     raise SyntaxError(f"expected (q c read (conv ...) [route]), got {g!r}")
                                 c = _int(g[1], "q")
-                                if c >= D:
-                                    raise SyntaxError(f"q {c} is out of range (size {D})")
+                                if c >= lD:
+                                    raise SyntaxError(f"q {c} is out of range (size {lD})")
                                 ly.q[h, c] = vec.vector(g[2])
                                 ly.q_conv[h, c] = _parse_conv(g[3], K)
                                 if len(g) == 5:
                                     ly.B[h, c] = kvec.vector(g[4])
                             elif tag == "ov":
-                                c, (gr, vr, cv, wr) = unit(g, "ov", D, 4)
+                                c, (gr, vr, cv, wr) = unit(g, "ov", lD, 4)
                                 ly.ov[h, c] = [vec.vector(gr), vec.vector(vr), vec.vector(wr)]
                                 ly.v_conv[h, c] = _parse_conv(cv, K)
                             else:
                                 raise SyntaxError(f"unexpected {g!r} in bgdn head {h}")
         elif f[0] == "readout":
             for g in f[1:]:
-                c, (e,) = unit(g, "out", C, 1)
-                reads[c] = vec.vector(e)
+                if isinstance(g, list) and g[:1] == ["router"]:
+                    readout_router = _parse_router(g)
+                else:
+                    c, (e,) = unit(g, "out", C, 1)
+                    reads[c] = vec.vector(e)
         else:
             raise SyntaxError(f"unexpected top-level form ({f[0]} ...)")
 
     def f32(a: np.ndarray | None) -> np.ndarray | None:
         return None if a is None else a.astype(np.float32)
+
+    def f32_r(rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
+        return None if rt is None else (rt[0].astype(np.float32), rt[1].astype(np.float32))
 
     f32_layers = [
         Layer(
@@ -546,6 +603,8 @@ def parse(text: str) -> Listing:
             b_read=f32(ly.b_read),
             A_log=f32(ly.A_log),
             dt_bias=f32(ly.dt_bias),
+            attn_router=f32_r(ly.attn_router),
+            mlp_router=f32_r(ly.mlp_router),
         )
         for ly in layers
     ]
@@ -567,6 +626,8 @@ def parse(text: str) -> Listing:
         reads=f32(reads),
         conv_size=K,
         val_bias=f32(val_bias),
+        routing_block_size=routing_block_size,
+        readout_router=f32_r(readout_router),
     )
 
 
@@ -619,9 +680,15 @@ def format_listing(lst: Listing) -> str:
     inp = f"(tok {lst.vocab})" if lst.vocab is not None else "val"
     conv_part = f" (conv {lst.conv_size})" if lst.conv_size else ""
     indent_hdr = " " * (len(lst.arch) + 2)
+    def _router_str(rt: tuple[np.ndarray, np.ndarray]) -> str:
+        q_r, b_r = rt
+        bs = "(bias " + " ".join(num(c) for c in b_r.tolist()) + ")"
+        return _form("router", [V(q_r), bs], 2)
+
+    br_part = f" (block-routing {lst.routing_block_size})" if lst.routing_block_size else ""
     lines = [
         flags,
-        f"{indent_hdr}(h {H} {D}) (mlp {lst.mlp_dim}){conv_part} {inp} (out {lst.out})",
+        f"{indent_hdr}(h {H} {D}) (mlp {lst.mlp_dim}){conv_part}{br_part} {inp} (out {lst.out})",
         f"{indent_hdr}(d {lst.d}))",
         "",
     ]
@@ -639,14 +706,21 @@ def format_listing(lst: Listing) -> str:
     lines += _nest("(embed", rows) + [""]
 
     for l, ly in enumerate(lst.layers):
+        lH, lD = ly.heads, ly.head_dim
+        knames = [f"(k {c})" for c in range(lD)]
+        K_ = lambda v: _vec_str(v, knames)
         heads = []
-        for h in range(H):
+        if (lH, lD) != (H, D):
+            heads.append(f"  (geom {lH} {lD})")
+        if ly.attn_router is not None:
+            heads.append(_router_str(ly.attn_router))
+        for h in range(lH):
             units = []
             if ly.mixer == "btga":
-                for c in range(D):
+                for c in range(lD):
                     if ly.k[h, c].any():
                         units.append(_form(f"k {c}", [V(ly.k[h, c])], 4))
-                for c in range(D):
+                for c in range(lD):
                     row_is_eye = _is_eye_row(ly.B[h, c], c)
                     g_is_one = float(ly.gamma[h, c]) == 1.0
                     if ly.q[h, c].any() or not g_is_one or not row_is_eye:
@@ -656,7 +730,7 @@ def format_listing(lst: Listing) -> str:
                         if not row_is_eye:
                             ops.append(K_(ly.B[h, c]))
                         units.append(_form(f"q {c}", ops, 4))
-                for c in range(D):
+                for c in range(lD):
                     if ly.ov[h, c].any():
                         units.append(_form(f"ov {c}", [V(e) for e in ly.ov[h, c]], 4))
             else:  # bgdn
@@ -664,17 +738,17 @@ def format_listing(lst: Listing) -> str:
                     units.append(_form("alpha", [V(ly.a_read[h]), num(ly.A_log[h]), num(ly.dt_bias[h])], 4))
                 if ly.b_read[h].any():
                     units.append(_form("beta", [V(ly.b_read[h])], 4))
-                for c in range(D):
+                for c in range(lD):
                     if ly.k[h, c].any() or ly.k_conv[h, c].any():
                         units.append(_form(f"k {c}", [V(ly.k[h, c]), _conv_str(ly.k_conv[h, c])], 4))
-                for c in range(D):
+                for c in range(lD):
                     row_is_eye = _is_eye_row(ly.B[h, c], c)
                     if ly.q[h, c].any() or ly.q_conv[h, c].any() or not row_is_eye:
                         ops = [V(ly.q[h, c]), _conv_str(ly.q_conv[h, c])]
                         if not row_is_eye:
                             ops.append(K_(ly.B[h, c]))
                         units.append(_form(f"q {c}", ops, 4))
-                for c in range(D):
+                for c in range(lD):
                     if ly.ov[h, c].any() or ly.v_conv[h, c].any():
                         units.append(
                             _form(
@@ -686,11 +760,17 @@ def format_listing(lst: Listing) -> str:
             heads += _nest(f"  (h {h}", units)
         lines += _nest(f"(L {l} {ly.mixer}", heads) + [""]
         if lst.mlp_dim:
-            units = [_form(f"mlp {c}", [V(e) for e in ly.mlp[c]], 2)
-                     for c in range(lst.mlp_dim) if ly.mlp[c].any()]
+            units = []
+            if ly.mlp_router is not None:
+                units.append(_router_str(ly.mlp_router))
+            units += [_form(f"mlp {c}", [V(e) for e in ly.mlp[c]], 2)
+                      for c in range(lst.mlp_dim) if ly.mlp[c].any()]
             lines += _nest(f"(L {l} mlp", units) + [""]
 
-    rows = [_form(f"out {c}", [V(e)], 2) for c, e in enumerate(lst.reads) if e.any()]
+    rows = []
+    if lst.readout_router is not None:
+        rows.append(_router_str(lst.readout_router))
+    rows += [_form(f"out {c}", [V(e)], 2) for c, e in enumerate(lst.reads) if e.any()]
     lines += _nest("(readout", rows)
     return "\n".join(lines) + "\n"
 
@@ -945,6 +1025,9 @@ def reframe(lst: Listing, Q: np.ndarray) -> Listing:
     def rot(a: np.ndarray | None) -> np.ndarray | None:
         return None if a is None else _rotate(a, Q).astype(np.float32)
 
+    def rot_r(rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
+        return None if rt is None else (_rotate(rt[0][None, :], Q)[0].astype(np.float32), rt[1].copy())
+
     new_layers = [
         Layer(
             mixer=ly.mixer,
@@ -961,6 +1044,8 @@ def reframe(lst: Listing, Q: np.ndarray) -> Listing:
             b_read=rot(ly.b_read),
             A_log=None if ly.A_log is None else ly.A_log.copy(),
             dt_bias=None if ly.dt_bias is None else ly.dt_bias.copy(),
+            attn_router=rot_r(ly.attn_router),
+            mlp_router=rot_r(ly.mlp_router),
         )
         for ly in lst.layers
     ]
@@ -982,4 +1067,6 @@ def reframe(lst: Listing, Q: np.ndarray) -> Listing:
         reads=rot(lst.reads),
         conv_size=lst.conv_size,
         val_bias=None if lst.val_bias is None else rot(lst.val_bias[None, :])[0],
+        routing_block_size=lst.routing_block_size,
+        readout_router=rot_r(lst.readout_router),
     )
