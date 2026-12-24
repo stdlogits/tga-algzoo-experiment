@@ -262,7 +262,7 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int]) -> dict:
     g["run"] = run
 
     (sd / "model.etaoin").write_text(
-        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n" + frame.disassembly(model)
+        f"; {slug} ({width}), seed {seed}, in etaoin ({ETAOIN_DOC})\n" + frame.disassembly(model, dtype=torch.float32)
     )
     (sd / "simplified.etaoin").write_text(
         f"; {slug} ({width}), seed {seed}, simplified etaoin ({ETAOIN_DOC})\n" + simp.text(x_cal)

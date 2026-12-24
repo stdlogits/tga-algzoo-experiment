@@ -313,7 +313,9 @@ def export(select_path: str = "data/summary/zoo_select.json", out: str = "export
             g = json.loads((Path(ZOO_CIRCUITS) / f"{run}.json").read_text())
             (sd / "circuit.json").write_text(json.dumps(g) + "\n")
             draw_circuit(g, sd / "circuit.png", circuit_title(f"{cell}, seed {s}", g))
-            (sd / "model.etaoin").write_text(f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model))
+            (sd / "model.etaoin").write_text(
+                f"; {cell}, seed {s}, in etaoin ({ETAOIN_DOC})\n" + disassembly(model, dtype=torch.float32)
+            )
             simp_src = Path(ZOO_SIMPLIFIED) / f"{run}.etaoin"
             if simp_src.exists():
                 (sd / "simplified.etaoin").write_text(

@@ -31,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .asm import EPS, Listing, _causal_depthwise_conv, _gdn_recurrence_exact
+from .asm import EPS, Listing, _causal_depthwise_conv, _causal_mask, _gdn_recurrence
 
 HALF_RULE_BETA = 0.5
 
@@ -43,7 +43,7 @@ def _relp_norm(r: torch.Tensor) -> torch.Tensor:
 
 def _exact_norm(r: torch.Tensor) -> torch.Tensor:
     """Exact RMSNorm (used at the final readout so W_U-null-space temperature units get grad)."""
-    return r * torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS)
+    return F.rms_norm(r, (r.shape[-1],), None, EPS)
 
 
 def _relp_silu(z: torch.Tensor) -> torch.Tensor:
@@ -66,11 +66,18 @@ def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
     if B > 4:
         k = max(1, math.ceil(0.01 * B))
         top1 = per_batch.topk(k, dim=0).values.mean(dim=0)
-        return (rms + 0.5 * top1).numpy()
-    return rms.numpy()
+        return (rms + 0.5 * top1).detach().cpu().numpy().astype(np.float64, copy=False)
+    return rms.detach().cpu().numpy().astype(np.float64, copy=False)
 
 
-def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> dict[str, np.ndarray]:
+def relp_attribution(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    scalar: bool = False,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> dict[str, np.ndarray]:
     """Single forward + RelP backward pass ranking every K, Q, B_h, alpha, beta, OV, and MLP unit.
 
     Returns a dict of float64 numpy arrays:
@@ -84,120 +91,167 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
 
     Strictly invariant to orthogonal residual rotations (`asm.reframe(lst, Q)`).
     """
-    T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64)
+    dev = x.device if device is None else torch.device(device)
+    if dtype is None:
+        dtype = torch.float32 if dev.type == "mps" else torch.float64
+    elif dev.type == "mps" and dtype == torch.float64:
+        dtype = torch.float32
+    if x.device != dev:
+        x = x.to(dev)
+
+    T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype, device=dev)
     B, T = x.shape
     L, H, D, d, M = lst.n_layers, lst.heads, lst.head_dim, lst.d, lst.mlp_dim
     HD, last = H * D, lst.readout == "last"
-    causal = torch.triu(torch.ones(T, T, dtype=torch.bool), 1)
+    causal = _causal_mask(T, dev) if lst.causal else None
     every = slice(None)
 
-    r = T_(lst.embed)[x] if lst.vocab is not None else x.double()[..., None] * T_(lst.embed[0])
+    r = T_(lst.embed)[x] if lst.vocab is not None else x.to(dtype)[..., None] * T_(lst.embed[0])
     if lst.val_bias is not None:
         r = r + T_(lst.val_bias)
     if lst.pos_embed:
         r = r + T_(lst.pos)[:T]
     r = r.requires_grad_(True)
 
-    q_list: list[torch.Tensor] = []
-    qr_list: list[torch.Tensor] = []
-    k_list: list[torch.Tensor] = []
-    a_list: list[torch.Tensor | None] = []
+    q_list: list[torch.Tensor | None] = []
+    qr_list: list[torch.Tensor | None] = []
+    k_list: list[torch.Tensor | None] = []
+    a_list: list[tuple[torch.Tensor, torch.Tensor] | None] = []
     b_list: list[torch.Tensor | None] = []
-    ov_acts: list[torch.Tensor] = []
+    ov_acts: list[torch.Tensor | None] = []
     mlp_acts: list[torch.Tensor | None] = []
+    live_heads_per_layer: list[list[int]] = []
 
     for l, ly in enumerate(lst.layers):
         at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
         is_last_only = last and l == L - 1
-        nr = _relp_norm(r)
-        B_mat = T_(ly.B)
 
-        if ly.mixer == "btga":
-            q_pre = (nr[:, at] @ T_(ly.q.reshape(HD, d)).T).reshape(B, Tq, H, D)
-            k_pre = (nr @ T_(ly.k.reshape(HD, d)).T).reshape(B, T, H, D)
-            qs, ks = _relp_silu(q_pre), _relp_silu(k_pre)
-            # Q/K norms keep their true derivative (neuron-lens: include_qk_norms=False)
-            q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * T_(ly.gamma)
-            k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + EPS)
-            q.retain_grad()
-            k.retain_grad()
-
-            # Bilinear scores and softmax keep their true derivative
-            q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
-            q_routed.retain_grad()
-            scores = torch.einsum("bihd,bjhd->bhij", q_routed, k) * (1.0 / math.sqrt(D))
-            if lst.causal:
-                scores = scores.masked_fill(causal[at], float("-inf"))
-            A = scores.softmax(-1)
-
-            v = (nr @ T_(ly.ov[:, :, 1].reshape(HD, d)).T).reshape(B, T, H, D)
-            g = torch.sigmoid(nr[:, at] @ T_(ly.ov[:, :, 0].reshape(HD, d)).T)
-            o = torch.einsum("bhij,bjhc->bihc", A, v).reshape(B, Tq, HD)
-            act_ov = _relp_half(o, g)
-            act_ov.retain_grad()
-
-            q_list.append(q)
-            qr_list.append(q_routed)
-            k_list.append(k)
+        lh = [h for h in range(H) if ly.ov[h, :, 2].any()]
+        live_heads_per_layer.append(lh)
+        if not lh:
+            q_list.append(None)
+            qr_list.append(None)
+            k_list.append(None)
             a_list.append(None)
             b_list.append(None)
-            ov_acts.append(act_ov)
-            r = r[:, at] + act_ov @ T_(ly.ov[:, :, 2].reshape(HD, d))
-        else:  # bgdn
-            q_lin = nr @ T_(ly.q.reshape(HD, d)).T
-            k_lin = nr @ T_(ly.k.reshape(HD, d)).T
-            v_lin = nr @ T_(ly.ov[:, :, 1].reshape(HD, d)).T
-            raw_a = nr @ T_(ly.a_read).T
-            raw_b = nr @ T_(ly.b_read).T
-            g_pre = nr[:, at] @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+            ov_acts.append(None)
+            r = r[:, at]
+        else:
+            Hl = len(lh)
+            HlD = Hl * D
+            nr = _relp_norm(r)
+            B_mat = T_(ly.B[lh])
 
-            q_pre = _causal_depthwise_conv(q_lin, T_(ly.q_conv.reshape(HD, lst.conv_size)))
-            k_pre = _causal_depthwise_conv(k_lin, T_(ly.k_conv.reshape(HD, lst.conv_size)))
-            v_pre = _causal_depthwise_conv(v_lin, T_(ly.v_conv.reshape(HD, lst.conv_size)))
+            if ly.mixer == "btga":
+                W_qg = T_(np.concatenate([ly.q[lh].reshape(HlD, d), ly.ov[lh, :, 0].reshape(HlD, d)], axis=0))
+                W_kv = T_(np.concatenate([ly.k[lh].reshape(HlD, d), ly.ov[lh, :, 1].reshape(HlD, d)], axis=0))
+                q_pre_f, g_pre = (nr[:, at] @ W_qg.T).split(HlD, dim=-1)
+                k_pre_f, v_f = (nr @ W_kv.T).split(HlD, dim=-1)
+                q_pre = q_pre_f.reshape(B, Tq, Hl, D)
+                k_pre = k_pre_f.reshape(B, T, Hl, D)
+                qs, ks = _relp_silu(q_pre), _relp_silu(k_pre)
+                # Q/K norms keep their true derivative (neuron-lens: include_qk_norms=False)
+                q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * T_(ly.gamma[lh])
+                k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + EPS)
+                q.retain_grad()
+                k.retain_grad()
 
-            q_act = _relp_silu(q_pre).reshape(B, T, H, D)
-            k_act = _relp_silu(k_pre).reshape(B, T, H, D)
-            v_act = _relp_silu(v_pre).reshape(B, T, H, D)
+                # Bilinear scores and softmax keep their true derivative
+                q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
+                q_routed_h.retain_grad()
+                scores = torch.matmul(q_routed_h, k.permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
+                if lst.causal:
+                    scores = scores.masked_fill(causal[at], float("-inf"))
+                A = scores.softmax(-1)
 
-            # L2 norms, alpha/beta, and the delta-rule recurrence keep their true derivative
-            q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)
-            k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)
-            q = q_full[:, at]
-            q.retain_grad()
-            k.retain_grad()
+                v = v_f.reshape(B, T, Hl, D)
+                g = torch.sigmoid(g_pre)
+                o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2).reshape(B, Tq, HlD)
+                act_ov = _relp_half(o, g)
+                act_ov.retain_grad()
 
-            decay = -torch.exp(T_(ly.A_log))[None, None, :] * F.softplus(raw_a + T_(ly.dt_bias)[None, None, :])
-            alpha = decay.exp()
-            beta = 2.0 * torch.sigmoid(raw_b)
-            alpha.retain_grad()
-            beta.retain_grad()
+                q_list.append(q)
+                qr_list.append(q_routed_h)
+                k_list.append(k)
+                a_list.append(None)
+                b_list.append(None)
+                ov_acts.append(act_ov)
+                r = r[:, at] + act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+            else:  # bgdn
+                W_all = T_(
+                    np.concatenate(
+                        [
+                            ly.q[lh].reshape(HlD, d),
+                            ly.k[lh].reshape(HlD, d),
+                            ly.ov[lh, :, 1].reshape(HlD, d),
+                            ly.a_read[lh],
+                            ly.b_read[lh],
+                        ],
+                        axis=0,
+                    )
+                )
+                qkv_lin, raw_a, raw_b = (nr @ W_all.T).split((3 * HlD, Hl, Hl), dim=-1)
+                g_pre = nr[:, at] @ T_(ly.ov[lh, :, 0].reshape(HlD, d)).T
 
-            q_routed = torch.einsum("bihc,hcd->bihd", q, B_mat)
-            q_routed.retain_grad()
-            q_h = q_routed.transpose(1, 2) * (D ** -0.5)
-            out_raw = _gdn_recurrence_exact(
-                q_h, k.transpose(1, 2), v_act.transpose(1, 2),
-                alpha.transpose(1, 2), beta.transpose(1, 2),
-                last_only=is_last_only,
-            )
-            # Output RMSNorm takes the LN rule; output gate takes the half rule with true sigmoid
-            o = _relp_norm(out_raw)
-            g = torch.sigmoid(g_pre)
-            act_ov = _relp_half(o.reshape(B, Tq, HD), g)
-            act_ov.retain_grad()
+                qkv_conv = T_(
+                    np.concatenate(
+                        [
+                            ly.q_conv[lh].reshape(HlD, lst.conv_size),
+                            ly.k_conv[lh].reshape(HlD, lst.conv_size),
+                            ly.v_conv[lh].reshape(HlD, lst.conv_size),
+                        ],
+                        axis=0,
+                    )
+                )
+                qkv_pre = _causal_depthwise_conv(qkv_lin, qkv_conv)
+                q_act, k_act, v_act = _relp_silu(qkv_pre).split(HlD, dim=-1)
+                q_act = q_act.reshape(B, T, Hl, D)
+                k_act = k_act.reshape(B, T, Hl, D)
+                v_act = v_act.reshape(B, T, Hl, D)
 
-            q_list.append(q)
-            qr_list.append(q_routed)
-            k_list.append(k)
-            a_list.append(alpha)
-            b_list.append(beta)
-            ov_acts.append(act_ov)
-            r = r[:, at] + act_ov @ T_(ly.ov[:, :, 2].reshape(HD, d))
+                # L2 norms, alpha/beta, and the delta-rule recurrence keep their true derivative
+                q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)
+                k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)
+                q = q_full[:, at]
+                q.retain_grad()
+                k.retain_grad()
 
-        if M > 0:
+                decay = -torch.exp(T_(ly.A_log[lh]))[None, None, :] * F.softplus(raw_a + T_(ly.dt_bias[lh])[None, None, :])
+                decay.retain_grad()
+                alpha = decay.exp()
+                beta = 2.0 * torch.sigmoid(raw_b)
+                alpha.retain_grad()
+                beta.retain_grad()
+
+                q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
+                q_routed_h.retain_grad()
+                q_h = q_routed_h * (D ** -0.5)
+                out_raw = _gdn_recurrence(
+                    q_h, k.transpose(1, 2), v_act.transpose(1, 2),
+                    alpha.transpose(1, 2), beta.transpose(1, 2),
+                    decay_h=decay.transpose(1, 2),
+                    last_only=is_last_only,
+                )
+                # Output RMSNorm takes the LN rule; output gate takes the half rule with true sigmoid
+                o = _relp_norm(out_raw)
+                g = torch.sigmoid(g_pre)
+                act_ov = _relp_half(o.reshape(B, Tq, HlD), g)
+                act_ov.retain_grad()
+
+                q_list.append(q)
+                qr_list.append(q_routed_h)
+                k_list.append(k)
+                a_list.append((alpha, decay))
+                b_list.append(beta)
+                ov_acts.append(act_ov)
+                r = r[:, at] + act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+
+        if M > 0 and ly.mlp[:, 2].any():
             nrm = _relp_norm(r)
-            act_m = _relp_half(_relp_silu(nrm @ T_(ly.mlp[:, 0]).T), nrm @ T_(ly.mlp[:, 1]).T)
+            W_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
+            g_m, u_m = (nrm @ W_gu.T).split(M, dim=-1)
+            act_m = _relp_half(_relp_silu(g_m), u_m)
             act_m.retain_grad()
             mlp_acts.append(act_m)
             r = r + act_m @ T_(ly.mlp[:, 2])
@@ -213,7 +267,8 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
         flat = logits.reshape(-1, logits.shape[-1])
         top2 = flat.detach().topk(min(2, flat.shape[-1]), dim=-1).indices
         if top2.shape[-1] == 2:
-            margin = flat[torch.arange(len(flat)), top2[:, 0]] - flat[torch.arange(len(flat)), top2[:, 1]]
+            idx = torch.arange(len(flat), device=dev)
+            margin = flat[idx, top2[:, 0]] - flat[idx, top2[:, 1]]
             centered = flat - flat.mean(dim=-1, keepdim=True)
             spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
             obj = (margin + 0.15 * spread).sum()
@@ -230,38 +285,49 @@ def relp_attribution(lst: Listing, x: torch.Tensor, *, scalar: bool = False) -> 
     b_s = np.zeros((L, H))
 
     for l, ly in enumerate(lst.layers):
-        ov_b = (ov_acts[l].detach() * ov_acts[l].grad.detach()).abs().sum(dim=1)
-        ov_s[l] = _tail_agg(ov_b).reshape(H, D)
+        lh = live_heads_per_layer[l]
+        if lh and ov_acts[l] is not None:
+            Hl = len(lh)
+            ov_b = (ov_acts[l].detach() * ov_acts[l].grad.detach()).abs().sum(dim=1)
+            ov_s[l, lh] = _tail_agg(ov_b).reshape(Hl, D)
+
+            q_d, g_q = q_list[l].detach(), q_list[l].grad.detach()
+            q_s[l, lh] = _tail_agg((q_d * g_q).abs().sum(dim=1))
+
+            k_d, g_k = k_list[l].detach(), k_list[l].grad.detach()
+            if ly.mixer == "btga":
+                # Softmax is shift-invariant across keys: centering k scores key-constant channels at 0
+                # while keeping static positional keys nonzero.
+                k_eff = k_d - k_d.mean(dim=1, keepdim=True)
+            else:
+                # In bGDN, a constant key is a valid accumulator key.
+                k_eff = k_d
+            k_s[l, lh] = _tail_agg((k_eff * g_k).abs().sum(dim=1))
+
+            g_qr = qr_list[l].grad.detach().transpose(1, 2)
+            B_abs = torch.as_tensor(np.abs(ly.B[lh]), dtype=dtype, device=dev)
+            B_b = torch.einsum("bthi,bthj->bhij", q_d.abs(), g_qr.abs()) * B_abs[None]
+            B_s[l, lh] = _tail_agg(B_b)
+
+            if a_list[l] is not None:
+                a_t, d_t = a_list[l]
+                a_d = a_t.detach()
+                if a_t.grad is not None:
+                    g_a = a_t.grad.detach()
+                elif d_t.grad is not None:
+                    # WY recurrence differentiates directly through decay = log(alpha)
+                    g_a = d_t.grad.detach() / a_d.clamp_min(1e-30)
+                else:
+                    g_a = torch.zeros_like(a_d)
+                a_cent = a_d - a_d.mean(dim=(0, 1), keepdim=True)
+                a_s[l, lh] = _tail_agg((a_cent * g_a).abs().sum(dim=1))
+            if b_list[l] is not None:
+                b_d, g_b = b_list[l].detach(), b_list[l].grad.detach()
+                b_cent = b_d - b_d.mean(dim=(0, 1), keepdim=True)
+                b_s[l, lh] = _tail_agg((b_cent * g_b).abs().sum(dim=1))
 
         if M > 0 and mlp_acts[l] is not None:
             m_b = (mlp_acts[l].detach() * mlp_acts[l].grad.detach()).abs().sum(dim=1)
             mlp_s[l] = _tail_agg(m_b)
-
-        q_d, g_q = q_list[l].detach(), q_list[l].grad.detach()
-        q_s[l] = _tail_agg((q_d * g_q).abs().sum(dim=1))
-
-        k_d, g_k = k_list[l].detach(), k_list[l].grad.detach()
-        if ly.mixer == "btga":
-            # Softmax is shift-invariant across keys: centering k scores key-constant channels at 0
-            # while keeping static positional keys nonzero.
-            k_eff = k_d - k_d.mean(dim=1, keepdim=True)
-        else:
-            # In bGDN, a constant key is a valid accumulator key.
-            k_eff = k_d
-        k_s[l] = _tail_agg((k_eff * g_k).abs().sum(dim=1))
-
-        g_qr = qr_list[l].grad.detach()
-        B_abs = torch.as_tensor(np.abs(ly.B), dtype=torch.float64)
-        B_b = torch.einsum("bthi,bthj->bhij", q_d.abs(), g_qr.abs()) * B_abs[None]
-        B_s[l] = _tail_agg(B_b)
-
-        if a_list[l] is not None:
-            a_d, g_a = a_list[l].detach(), a_list[l].grad.detach()
-            a_cent = a_d - a_d.mean(dim=(0, 1), keepdim=True)
-            a_s[l] = _tail_agg((a_cent * g_a).abs().sum(dim=1))
-        if b_list[l] is not None:
-            b_d, g_b = b_list[l].detach(), b_list[l].grad.detach()
-            b_cent = b_d - b_d.mean(dim=(0, 1), keepdim=True)
-            b_s[l] = _tail_agg((b_cent * g_b).abs().sum(dim=1))
 
     return {"q": q_s, "k": k_s, "B": B_s, "ov": ov_s, "mlp": mlp_s, "alpha": a_s, "beta": b_s}

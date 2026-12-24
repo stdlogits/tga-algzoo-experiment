@@ -236,3 +236,34 @@ def test_a_run_from_a_base_is_the_same_run(cfg):
         assert torch.equal(chained.logits, fresh.logits)
     with pytest.raises(ValueError):
         asm.interpret(lst, x.clone(), base=base)
+
+
+@pytest.mark.parametrize("cfg", CONFIGS, ids=lambda c: f"{c.arch}_{c.task}")
+def test_fast_prepared_logits_only_and_write_means_exact(cfg):
+    """PreparedListing + logits_only (including dead heads/MLPs/uniform heads) + start_site/r_init
+    and write_means match full interpret exactly without populating Lazy unit writes."""
+    lst = asm.disassemble(_perturb_B(build_model(cfg, seed=1).eval()), np.eye(cfg.d_model))
+    # Zero one head and half the MLP units to exercise compact active-only slicing.
+    if lst.heads > 1:
+        lst.layers[0].ov[1] = 0.0
+    if lst.layers[-1].mixer == "btga":
+        lst.layers[-1].q[0] = 0.0  # make head 0 uniform
+    if lst.mlp_dim > 1:
+        lst.layers[0].mlp[1:] = 0.0
+
+    x = _batch(cfg, 64)
+    full = asm.interpret(lst, x, dtype=torch.float64)
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.float64)
+    fast = asm.interpret(lst, x, prepared=prep, logits_only=True)
+    assert torch.allclose(fast.logits, full.logits, atol=1e-11)
+
+    # Suffix resume from start_site + r_init matches full run
+    last_site = f"L{lst.n_layers - 1} attn"
+    suf = asm.interpret(lst, x, r_init=full.resid[last_site], start_site=last_site, prepared=prep, logits_only=True)
+    assert torch.allclose(suf.logits, full.logits, atol=1e-11)
+
+    # write_means matches run.writes[s].mean(0) without materializing unit write tensors in run.writes._made
+    wm = asm.write_means(lst, full)
+    assert not any(k.startswith("L") for k in full.writes._made)
+    for k, v in wm.items():
+        assert torch.allclose(v, full.writes[k].mean(0), atol=1e-12)

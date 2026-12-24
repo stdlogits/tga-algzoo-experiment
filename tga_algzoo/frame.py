@@ -25,6 +25,7 @@ import math
 import numba
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .asm import EPS, Listing, Run, disassemble, format_listing, interpret
 from .models import ModelConfig
@@ -38,11 +39,14 @@ def inputs(cfg: ModelConfig, n: int = 4096) -> torch.Tensor:
     return x
 
 
+def _np64(t: torch.Tensor) -> np.ndarray:
+    return t.detach().cpu().numpy().astype(np.float64, copy=False)
+
+
 def _sites(lst: Listing, run: Run) -> np.ndarray:
     """What the reads see, r/ρ at every read site and position, pooled: [N, d]."""
     d = lst.d
-    return torch.cat([(r / torch.sqrt(r.pow(2).mean(-1, keepdim=True) + EPS)).reshape(-1, d)
-                      for r in run.resid.values()]).numpy()
+    return _np64(torch.cat([F.rms_norm(r, (d,), None, EPS).reshape(-1, d) for r in run.resid.values()]))
 
 
 def channel_matrices(
@@ -51,6 +55,8 @@ def channel_matrices(
     *,
     x: torch.Tensor | None = None,
     scores: dict[str, np.ndarray] | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Writers' and readers' d × d matrices, each normalized to trace 1.
 
@@ -66,7 +72,7 @@ def channel_matrices(
     """
     d = lst.d
     if scores is None and x is not None and lst.reads.any():
-        scores = relp_attribution(lst, x, scalar=(lst.out == 1))
+        scores = relp_attribution(lst, x, scalar=(lst.out == 1), dtype=dtype, device=device)
     use_relp = scores is not None and any(
         float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
     )
@@ -74,13 +80,13 @@ def channel_matrices(
     W: dict[str, np.ndarray] = {}
     R: dict[str, np.ndarray] = {}
     emb = sum(run.writes[s] for s in ("token", "x", "bias", "pos") if s in run.writes).reshape(-1, d)
-    m = emb.mean(0).numpy()
+    m = _np64(emb.mean(0))
     W["one"] = np.outer(m, m)
     for s in ("token", "x", "pos"):
         if s in run.writes:
             w = run.writes[s][0] if s == "pos" else run.writes[s].reshape(-1, d)
-            w = (w - w.mean(0)).numpy()
-            W[s] = w.T @ w / len(w)
+            w = w - w.mean(0)
+            W[s] = _np64(w.T @ w) / len(w)
 
     def add_mat(dst: dict[str, np.ndarray], name: str, vecs: np.ndarray, imps: np.ndarray) -> None:
         V = np.asarray(vecs, dtype=np.float64).reshape(-1, d)
@@ -110,18 +116,18 @@ def channel_matrices(
                 add_mat(R, f"L{layer} up", ly_cfg.mlp[:, 1], scores["mlp"][layer])
     else:
         def rms(act: torch.Tensor) -> np.ndarray:   # [B, T, ...] -> flat RMS per channel
-            return act.pow(2).reshape(-1, act.shape[-1]).mean(0).sqrt().numpy()
+            return _np64(act.pow(2).reshape(-1, act.shape[-1]).mean(0).sqrt())
 
         def rms_hd(act: torch.Tensor) -> np.ndarray:  # [B, T, H, D] -> [H * D]
-            return act.pow(2).reshape(-1, act.shape[-2] * act.shape[-1]).mean(0).sqrt().numpy()
+            return _np64(act.pow(2).reshape(-1, act.shape[-2] * act.shape[-1]).mean(0).sqrt())
 
         for layer, (ly_cfg, ly) in enumerate(zip(lst.layers, run.layers)):
             if "attn write" in ly:
-                w = ly["attn write"].reshape(-1, d).numpy()
-                W[f"L{layer} {ly_cfg.mixer}"] = w.T @ w / len(w)
+                w = ly["attn write"].reshape(-1, d)
+                W[f"L{layer} {ly_cfg.mixer}"] = _np64(w.T @ w) / len(w)
             if "mlp write" in ly:
-                w = ly["mlp write"].reshape(-1, d).numpy()
-                W[f"L{layer} mlp"] = w.T @ w / len(w)
+                w = ly["mlp write"].reshape(-1, d)
+                W[f"L{layer} mlp"] = _np64(w.T @ w) / len(w)
 
             q, k = ly["q"], ly["k"]
             B_row_norm = np.linalg.norm(ly_cfg.B.astype(np.float64), axis=2).reshape(-1)
@@ -132,8 +138,8 @@ def channel_matrices(
             add_mat(R, f"L{layer} q", ly_cfg.q, qi)
             add_mat(R, f"L{layer} k", ly_cfg.k, ki)
             if ly_cfg.mixer == "bgdn":
-                ai = ly["alpha"].reshape(-1, lst.heads).std(0).numpy()
-                bi = ly["beta"].reshape(-1, lst.heads).std(0).numpy()
+                ai = _np64(ly["alpha"].reshape(-1, lst.heads).std(0))
+                bi = _np64(ly["beta"].reshape(-1, lst.heads).std(0))
                 add_mat(R, f"L{layer} alpha", ly_cfg.a_read, ai)
                 add_mat(R, f"L{layer} beta", ly_cfg.b_read, bi)
             add_mat(R, f"L{layer} gate", ly_cfg.ov[:, :, 0], oi)
@@ -227,17 +233,42 @@ def _order(Q: np.ndarray, Z: np.ndarray, W: dict[str, np.ndarray]) -> np.ndarray
     return Q[:, perm] * np.where(sign == 0, 1.0, sign)
 
 
+def canonical_frame_with_mats(
+    lst: Listing,
+    x: torch.Tensor,
+    *,
+    scores: dict[str, np.ndarray] | None = None,
+    run: Run | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Compute canonical frame `Q` together with rotated `(W_rot, R_rot)` in one pass."""
+    if run is None:
+        run = interpret(lst, x, dtype=dtype, device=device)
+    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device)
+    As = [*W.values(), *R.values()]
+    Q = joint_diagonalize(As) if As else np.eye(lst.d)
+    Q = _order(Q, _sites(lst, run), W)
+    W_rot = {k: Q.T @ v @ Q for k, v in W.items()}
+    R_rot = {k: Q.T @ v @ Q for k, v in R.items()}
+    return Q, W_rot, R_rot
+
+
 def canonical_frame(
     lst: Listing,
     x: torch.Tensor,
     *,
     scores: dict[str, np.ndarray] | None = None,
+    run: Run | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
 ) -> np.ndarray:
     """The rotation whose slots make every writer's write matrix and every reader's read matrix as
     diagonal as possible at once, ordered by first writer, then by the residual's energy, and
     signed so the residual's mean (or skew) along each is positive."""
-    run = interpret(lst, x)
-    W, R = channel_matrices(lst, run, x=x, scores=scores)
+    if run is None:
+        run = interpret(lst, x, dtype=dtype, device=device)
+    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device)
     As = [*W.values(), *R.values()]
     Q = joint_diagonalize(As) if As else np.eye(lst.d)
     return _order(Q, _sites(lst, run), W)
@@ -248,11 +279,37 @@ def slot_map(
     x: torch.Tensor,
     *,
     scores: dict[str, np.ndarray] | None = None,
+    run: Run | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
 ) -> tuple[list[str], int, np.ndarray]:
     """For each of the listing's own slots, each writer's and reader's share there: (names,
     number of writers, shares [d, K]); each column sums to 1 over the slots."""
-    W, R = channel_matrices(lst, interpret(lst, x), x=x, scores=scores)
+    if run is None:
+        run = interpret(lst, x, dtype=dtype, device=device)
+    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device)
     return [*W, *R], len(W), _shares(np.eye(lst.d), {**W, **R})
+
+
+def _slot_comments_from_mats(
+    W: dict[str, np.ndarray],
+    R: dict[str, np.ndarray],
+    d: int,
+    *,
+    floor: float | None = None,
+    top: int = 4,
+) -> str:
+    names = [*W, *R]
+    n_w = len(W)
+    M = _shares(np.eye(d), {**W, **R})
+    floor = min(0.1, 4 / d) if floor is None else floor
+    lines = []
+    for i, row in enumerate(M):
+        best = [k for k in np.argsort(-row, kind="stable") if row[k] >= floor]
+        say = [" ".join(f"{names[k]} {row[k]:.2f}" for k in ks[:top]) or "-"
+               for ks in ([k for k in best if k < n_w], [k for k in best if k >= n_w])]
+        lines.append(f"; (d {i})  w: {say[0]}  r: {say[1]}")
+    return "\n".join(lines) + "\n"
 
 
 def slot_comments(
@@ -262,10 +319,13 @@ def slot_comments(
     floor: float | None = None,
     top: int = 4,
     scores: dict[str, np.ndarray] | None = None,
+    run: Run | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
 ) -> str:
     """A comment line per slot naming the writers (w) and readers (r) with the most of their energy
     or read there, each at least `floor` (default min(0.1, 4/d)) of its whole."""
-    names, n_w, M = slot_map(lst, x, scores=scores)
+    names, n_w, M = slot_map(lst, x, scores=scores, run=run, dtype=dtype, device=device)
     floor = min(0.1, 4 / lst.d) if floor is None else floor
     lines = []
     for i, row in enumerate(M):
@@ -276,9 +336,18 @@ def slot_comments(
     return "\n".join(lines) + "\n"
 
 
-def disassembly(model, *, n_samples: int = 4096) -> str:
+def disassembly(
+    model,
+    *,
+    n_samples: int = 4096,
+    x: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+) -> str:
     """A model's etaoin source, in the canonical frame with each slot commented (what
     `tga-algzoo disasm` writes)."""
-    x = inputs(model.cfg, n_samples)
-    lst = disassemble(model, x=x)
-    return slot_comments(lst, x) + format_listing(lst)
+    x = inputs(model.cfg, n_samples) if x is None else x
+    own = disassemble(model, np.eye(model.cfg.d_model))
+    Q, W_rot, R_rot = canonical_frame_with_mats(own, x, dtype=dtype, device=device)
+    lst = disassemble(model, Q)
+    return _slot_comments_from_mats(W_rot, R_rot, lst.d) + format_listing(lst)

@@ -97,3 +97,50 @@ def test_cycle_reached():
 
     x = torch.tensor([[1, 0, 2, 2], [1, 2, 3, 0]])
     assert cycle_reached(x).tolist() == [[1, 1, 0, 0], [3, 3, 3, 3]]
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        ModelConfig(task="hist", seq_len=4, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+        ModelConfig(task="2nd_argmax", seq_len=5, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+    ],
+    ids=lambda c: c.arch,
+)
+def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
+    """Rank-1 and single-head delta patching in unit_graph matches exact interpret patch/ablate."""
+    lst = disassemble(build_model(cfg, seed=2).eval())
+    x, _ = sample_batch(cfg.task, cfg.seq_len, 128, generator=step_generator(7, 0), input_range=cfg.input_range)
+    g = unit_graph(lst, cfg, x=x, min_edge=0.0, dtype=torch.float64)
+    run = interpret(lst, x, dtype=torch.float64)
+    ref = run.logits.argmax(-1)
+    means = {u: run.units[u].mean(0) for u in run.units}
+    wmeans = {s: run.writes[s].mean(0) for s in run.writes}
+    if "pos" in wmeans:
+        wmeans["pos"] = wmeans["pos"].clone()
+        wmeans["pos"][: cfg.seq_len] = wmeans["pos"][: cfg.seq_len].mean(0)
+
+    def judge(lg):
+        return (lg.argmax(-1) == ref).float().mean().item()
+
+    for node in g["nodes"][:8]:
+        u = node["name"]
+        exp = 1.0 - judge(interpret(lst, x, ablate={u: means[u]}, base=run).logits)
+        assert node["inside"] == pytest.approx(exp, abs=1e-6)
+
+    for e in g["edges"][:20]:
+        src, tgt, side = e["source"], e["target"], e["side"]
+        if side == "B":
+            l = int(src.split()[0][1:])
+            h, j = map(int, src.split()[2].split("."))
+            _, i = map(int, tgt.split()[2].split("."))
+            lg = interpret(lst, x, base=run, patch_B={(l, h, i, j): 0.0}).logits
+        elif side == "route":
+            l = int(tgt.split()[0][1:])
+            h, c = map(int, tgt.split()[2].split("."))
+            o_abl = interpret(lst, x, ablate={src: means[src]}, base=run).layers[l]["o"][:, :, h, c]
+            lg = interpret(lst, x, base=run, patch_route={(l, h, c): o_abl}).logits
+        else:
+            read = ("output", "read") if tgt == "output" else (tgt, side)
+            lg = interpret(lst, x, base=run, patch={read: {src: wmeans[src]}}).logits
+        assert e["drop"] == pytest.approx(1.0 - judge(lg), abs=1e-6)
