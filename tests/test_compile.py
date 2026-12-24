@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 import torch
 
@@ -209,4 +210,21 @@ def test_compile_gate1_regressions():
     run_gp = asm.interpret(lst_gp, x_gp, dtype=torch.float32)
     # At pos 0 (tok=0): mean_j |tok_j - 0| = 1.5; at pos 1 (tok=1): mean(|0-1|,0,1,2) = 1.0
     assert torch.allclose(run_gp.logits[0, :, 0], torch.tensor([1.5, 1.0, 1.0, 1.5]), atol=0.2)
+
+
+def test_compile_natural_embeddings_and_superposition():
+    """Compiled models use natural O(1) embeddings (no giant 12x anchor) and support Welch-bound ETF superposition."""
+    src = "(btga (n 12) (tok 12) (out 12) (readout all) (gather (- (- n 1) pos) tok))"
+    lst_std = compile_program(src, superpose=False)
+    lst_sup = compile_program(src, superpose=True)
+    # 1. Natural O(1) embedding norm (no 12x anchor spike!)
+    assert float(np.linalg.norm(lst_std.embed, axis=-1).max()) < 3.0
+    assert float(np.linalg.norm(lst_sup.embed, axis=-1).max()) < 3.0
+    # 2. Superposition compresses residual width `d` strictly while staying 100% exact!
+    assert lst_sup.d < lst_std.d
+    x = torch.randint(0, 12, (128, 12), generator=torch.Generator().manual_seed(3))
+    y = shrdlu.eval_program(shrdlu.parse_program(src), x).preds
+    assert (asm.interpret(lst_std, x).logits.argmax(-1) == y).float().mean().item() == 1.0
+    assert (asm.interpret(lst_sup, x).logits.argmax(-1) == y).float().mean().item() == 1.0
+
 

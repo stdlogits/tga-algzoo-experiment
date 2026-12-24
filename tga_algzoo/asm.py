@@ -320,7 +320,7 @@ def _parse_conv(form, K: int) -> np.ndarray:
     return np.array([_float(v, "conv weight") for v in form[1:]], dtype=np.float64)
 
 
-def _expected_mixers(arch: str, L: int) -> list[MixerType]:
+def _expected_mixers(arch: str, L: int, routing_block_size: int = 0) -> list[MixerType]:
     if L < 1:
         raise SyntaxError(f"{arch} listing needs at least 1 layer")
     if arch == "btga":
@@ -330,6 +330,8 @@ def _expected_mixers(arch: str, L: int) -> list[MixerType]:
     if arch == "hybrid":
         if L < 2:
             raise SyntaxError(f"hybrid requires at least 2 layers, got {L}")
+        if routing_block_size > 0:
+            return ["btga" if (l + 1) % routing_block_size == 0 else "bgdn" for l in range(L)]
         return ["bgdn"] * (L - 1) + ["btga"]
     raise SyntaxError(f"unknown architecture {arch!r}")
 
@@ -369,7 +371,10 @@ def parse(text: str) -> Listing:
     if not forms or not isinstance(forms[0], list) or not forms[0] or forms[0][0] not in ARCHES:
         raise SyntaxError(f"a listing starts with one of {ARCHES}, got {forms[0][:1] if forms else None!r}")
     arch = forms[0][0]
-    _HEADER_ARITY = {"n": 2, "readout": 2, "h": 3, "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2, "block-routing": 2}
+    _HEADER_ARITY = {
+        "n": 2, "readout": 2, "h": 3, "bgdn": 3, "btga": 3,
+        "mlp": 2, "out": 2, "d": 2, "tok": 2, "conv": 2, "block-routing": 2,
+    }
     _HEADER_FLAGS = {"val", "causal", "nope"}
     head = {}
     for f in forms[0][1:]:
@@ -386,9 +391,11 @@ def parse(text: str) -> Listing:
             head[key] = f
         else:
             raise SyntaxError(f"unexpected {arch} header item {f!r}")
-    for key in ("n", "readout", "h", "mlp", "out", "d"):
+    for key in ("n", "readout", "mlp", "out", "d"):
         if key not in head:
             raise SyntaxError(f"the {arch} form needs ({key} ...)")
+    if not any(k in head for k in ("h", "bgdn", "btga")):
+        raise SyntaxError(f"the {arch} form needs (h H D) or per-mixer (bgdn H D) / (btga H D)")
     if ("tok" in head) == ("val" in head):
         raise SyntaxError(f"the {arch} form needs one of (tok V) or val")
     n = _int(head["n"][1], "n")
@@ -397,9 +404,21 @@ def parse(text: str) -> Listing:
     readout = head["readout"][1]
     if readout not in ("last", "all"):
         raise SyntaxError(f"readout is last or all, got {readout!r}")
-    H, D = _int(head["h"][1], "heads"), _int(head["h"][2], "head width")
-    if H < 1 or D < 1:
-        raise SyntaxError(f"heads and head width must be >= 1, got {H} and {D}")
+
+    def _parse_hd(form, label: str) -> tuple[int, int]:
+        hh, dd = _int(form[1], f"{label} heads"), _int(form[2], f"{label} head width")
+        if hh < 1 or dd < 1:
+            raise SyntaxError(f"{label} heads and head width must be >= 1, got {hh} and {dd}")
+        return hh, dd
+
+    default_hd = _parse_hd(head["h"], "h") if "h" in head else None
+    mixer_hd: dict[str, tuple[int, int]] = {}
+    for mk in ("bgdn", "btga"):
+        if mk in head:
+            mixer_hd[mk] = _parse_hd(head[mk], mk)
+        elif default_hd is not None:
+            mixer_hd[mk] = default_hd
+    H, D = default_hd if default_hd is not None else next(iter(mixer_hd.values()))
     M = _int(head["mlp"][1], "mlp")
     vocab = _int(head["tok"][1], "tok") if "tok" in head else None
     if vocab is not None and vocab < 1:
@@ -430,14 +449,22 @@ def parse(text: str) -> Listing:
 
     layer_forms = [f for f in forms[1:] if isinstance(f, list) and f[:1] == ["L"]]
     L = 1 + max((_int(f[1], "layer") for f in layer_forms), default=-1)
-    mixers = _expected_mixers(arch, L)
-    layer_hd: list[tuple[int, int]] = [(H, D)] * L
-    # Allow per-layer mixer schedule on `hybrid` and optional `(geom H_l D_l)` inside layer forms!
+    mixers = _expected_mixers(arch, L, routing_block_size)
+    # First resolve any explicit per-layer mixer tags (for custom non-periodic hybrid schedules)
     for f in layer_forms:
         if len(f) >= 3 and f[2] in ("btga", "bgdn"):
             li = _int(f[1], "layer")
             if arch == "hybrid":
                 mixers[li] = f[2]
+    layer_hd: list[tuple[int, int]] = []
+    for mx in mixers:
+        if mx not in mixer_hd:
+            raise SyntaxError(f"missing header geometry ({mx} H D) or (h H D) for {mx} layer")
+        layer_hd.append(mixer_hd[mx])
+    # Allow optional per-layer `(geom H_l D_l)` override if a bespoke listing varies within one mixer kind
+    for f in layer_forms:
+        if len(f) >= 3 and f[2] in ("btga", "bgdn", "attn"):
+            li = _int(f[1], "layer")
             for item in f[3:]:
                 if isinstance(item, list) and item[:1] == ["geom"]:
                     if len(item) != 3:
@@ -506,8 +533,8 @@ def parse(text: str) -> Listing:
                 else:
                     raise SyntaxError(f"unexpected {g!r} in embed")
         elif f[0] == "L":
-            if len(f) < 3 or f[2] not in ("btga", "bgdn", "mlp"):
-                raise SyntaxError(f"a layer form is (L l btga|bgdn|mlp ...), got {f[:3]!r}")
+            if len(f) < 3 or f[2] not in ("btga", "bgdn", "attn", "mlp"):
+                raise SyntaxError(f"a layer form is (L l btga|bgdn|attn|mlp ...), got {f[:3]!r}")
             l = _int(f[1], "layer")
             ly = layers[l]
             if f[2] == "mlp":
@@ -518,7 +545,7 @@ def parse(text: str) -> Listing:
                         c, ops = unit(g, "mlp", M, 3)
                         ly.mlp[c] = [vec.vector(e) for e in ops]
             else:
-                if f[2] != ly.mixer:
+                if f[2] != "attn" and f[2] != ly.mixer:
                     raise SyntaxError(f"layer {l} of {arch} expects {ly.mixer}, got {f[2]}")
                 lH, lD = ly.heads, ly.head_dim
                 kvec = _Vectors(lD, "k")
@@ -701,9 +728,39 @@ def format_listing(lst: Listing) -> str:
         return _form("router", [V(q_r), bs], 2)
 
     br_part = f" (block-routing {lst.routing_block_size})" if lst.routing_block_size else ""
+    # Declare per-mixer-kind geometry once in the header when mixers differ (e.g. `(bgdn 4 128) (btga 2 256)`),
+    # otherwise keep compact `(h H D)` for uniform listings!
+    all_hds = {(ly.heads, ly.head_dim) for ly in lst.layers}
+    mixer_hd_hdr: dict[str, tuple[int, int]] = {}
+    if len(all_hds) <= 1:
+        hd_part = f"(h {H} {D})"
+        for mx in ("bgdn", "btga"):
+            mixer_hd_hdr[mx] = (H, D)
+    else:
+        parts = []
+        for mx in ("bgdn", "btga"):
+            mx_hds = [(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == mx]
+            if mx_hds:
+                # Pick most common (H, D) for this mixer kind as the header declaration
+                dom_hd = max(set(mx_hds), key=mx_hds.count)
+                mixer_hd_hdr[mx] = dom_hd
+                parts.append(f"({mx} {dom_hd[0]} {dom_hd[1]})")
+        hd_part = " ".join(parts) if parts else f"(h {H} {D})"
+
+    # When `block-routing` is enabled on `hybrid` and layer mixers follow the standard block period
+    # (`K-1` bgdn then `1` btga), omit redundant per-layer mixer tags and print `(L l attn ...)`!
+    periodic_attn = (
+        lst.routing_block_size > 0
+        and lst.arch == "hybrid"
+        and all(
+            ly.mixer == ("btga" if (l + 1) % lst.routing_block_size == 0 else "bgdn")
+            for l, ly in enumerate(lst.layers)
+        )
+    )
+
     lines = [
         flags,
-        f"{indent_hdr}(h {H} {D}) (mlp {lst.mlp_dim}){conv_part}{br_part} {inp} (out {lst.out})",
+        f"{indent_hdr}{hd_part} (mlp {lst.mlp_dim}){conv_part}{br_part} {inp} (out {lst.out})",
         f"{indent_hdr}(d {lst.d}))",
         "",
     ]
@@ -725,7 +782,7 @@ def format_listing(lst: Listing) -> str:
         knames = [f"(k {c})" for c in range(lD)]
         K_ = lambda v: _vec_str(v, knames)
         heads = []
-        if (lH, lD) != (H, D):
+        if (lH, lD) != mixer_hd_hdr.get(ly.mixer, (H, D)):
             heads.append(f"  (geom {lH} {lD})")
         if ly.attn_router is not None:
             heads.append(_router_str(ly.attn_router))
@@ -773,7 +830,8 @@ def format_listing(lst: Listing) -> str:
                             )
                         )
             heads += _nest(f"  (h {h}", units)
-        lines += _nest(f"(L {l} {ly.mixer}", heads) + [""]
+        layer_tag = "attn" if periodic_attn else ly.mixer
+        lines += _nest(f"(L {l} {layer_tag}", heads) + [""]
         if lst.mlp_dim:
             units = []
             if ly.mlp_router is not None:

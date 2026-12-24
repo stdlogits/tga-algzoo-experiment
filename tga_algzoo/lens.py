@@ -159,6 +159,54 @@ def bgdn_slot_to_ov_energy(un: UnrolledBGDN) -> torch.Tensor:
     return out
 
 
+@torch.no_grad()
+def btga_pair_credits(
+    ly: asm.Layer,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    A: torch.Tensor,
+    *,
+    causal: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact per-`(Q_i, K_j)` attention-neuron pair credits `[H, D, D]` for a `bTGA` layer.
+
+    Computes both:
+    - `rms_credit[h, i, j]`: exact attention-weighted RMS of the uniform-centered score contribution
+      `(B_h[i,j] / sqrt(D)) * q_{t,i} * (k_{s,j} - E_unif[k_j])`, computed in `O(B*H*T*D^2)` via the
+      exact bias-variance identity `E_A[(k - k_unif)^2] = Var_A(k) + (E_A[k] - k_unif)^2`.
+      This is identically zero for constant dense neurons AND stays maximal on 1-hot hard `select`!
+    - `signed_credit[h, i, j]`: exact mean attention lift `(B_h[i,j] / sqrt(D)) * E[q_{t,i} * (E_A[k_j] - E_unif[k_j])]`
+      measuring whether pair `(i, j)` concentrates attention (`> 0`) or pushes it away (`< 0`).
+    """
+    assert ly.mixer == "btga"
+    dev = A.device
+    B, T, H, D = q.shape
+    qf = q.float().permute(0, 2, 1, 3)  # [B, H, T, D]
+    kf = k.float().permute(0, 2, 1, 3)  # [B, H, T, D]
+    Af = A.float()                      # [B, H, T, T]
+    B_h = torch.as_tensor(np.ascontiguousarray(ly.B), dtype=torch.float32, device=dev)  # [H, D, D]
+
+    if causal:
+        denom = torch.arange(1, T + 1, dtype=torch.float32, device=dev).view(1, 1, T, 1)
+        k_unif = kf.cumsum(dim=2) / denom
+    else:
+        k_unif = kf.mean(dim=2, keepdim=True).expand_as(kf)
+
+    k_mean = torch.matmul(Af, kf)                                       # [B, H, T, D]
+    k2_mean = torch.matmul(Af, kf.square())                             # [B, H, T, D]
+    # Exact bias-variance: E_A[(k - k_unif)^2] = (E_A[k^2] - E_A[k]^2) + (E_A[k] - k_unif)^2
+    k_dev2 = (k2_mean - k_mean.square()).clamp_min(0.0) + (k_mean - k_unif).square()
+
+    scale = D ** -0.5
+    pair_ms = torch.einsum("bhti,bhtj->hij", qf.square(), k_dev2) / max(1, B * T)
+    rms_credit = (B_h.abs() * scale) * pair_ms.clamp_min(0.0).sqrt()
+
+    lift = torch.einsum("bhti,bhtj->hij", qf, k_mean - k_unif) / max(1, B * T)
+    signed_credit = (B_h * scale) * lift
+    return rms_credit, signed_credit
+
+
+
 @dataclass
 class RSLenses:
     """RelP-linearized S-lens (embed -> site) and R-lens (site -> output) transport matrices."""

@@ -379,6 +379,17 @@ def test_gate4_shrdlu_edge_cases():
     # Token 7 >= out=3 must NOT clamp onto class 2!
     assert ev_oob.value.data[0, 2, 2].item() < 1e-6
 
+    # 7. `(attend~ q? k? val [default])` macro expands cleanly with `in?` inside score
+    src_att = """
+    (btga (n 5) (tok 6) (out 7) (readout all) causal
+      (attend~ (in? tok (2 4)) (in? tok (1 5)) tok))
+    """
+    p_att = shrdlu.parse_program(src_att)
+    assert shrdlu.check_program(p_att) == []
+    ev_att = shrdlu.eval_program(p_att, torch.tensor([[3, 1, 0, 2, 4]]))
+    assert ev_att.preds[0, 3].item() == 1 and ev_att.preds[0, 2].item() == 6  # 'none
+
+
 
 
 

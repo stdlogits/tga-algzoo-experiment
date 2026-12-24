@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,7 +39,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, interp, shrdlu
+from . import asm, interp, lens, shrdlu
 from .gdn_ops import causal_mask, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence
 
 EPS = asm.EPS
@@ -58,6 +59,7 @@ class DecompileConfig:
     strict_dof: bool = True            # enforce expr_dof < bank_dof
     fold_macros: bool = True           # Stage 5 macro folding
     max_discrete_table: int = 64       # never materialize U x V tables or [B,T,C] logits above this
+    trace_edges: bool = True           # compute metric-weighted `lens.trace_unit_edges` provenance graph
     seed: int = 0                      # deterministic permutation seed for freedom-matched controls
 
 
@@ -90,14 +92,16 @@ class LedgerStream:
 
 @dataclass
 class DecompileResult:
-    """Standalone `shrdlu` program plus provenance sidecar and verification metrics."""
+    """Standalone `shrdlu` program plus unit-circuit provenance, `UnitEdge` graph, and metrics."""
 
     program: shrdlu.Program
     text: str
     provenance: list[dict[str, Any]]
-    eval_agree: float | None           # end-to-end agreement of shrdlu.eval_program vs model (None if holes)
+    eval_agree: float | None           # end-to-end (or active-position symbolic) agreement vs model
     hole_fraction: float               # fraction of active units still inside (?) holes
     stats: dict[str, Any]
+    edges: list[lens.UnitEdge] = field(default_factory=list)
+    subcircuit_metrics: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -496,8 +500,9 @@ class _SubspacePatcher:
         lg_sym = self.run_from_residual(next_l, next_sub, r_sym)
         sym_agree, sym_kl = self.metrics(lg_sym)
 
-        # 2. Mean-ablation control in U_B
-        delta_mean = torch.as_tensor(pos_mu, device=self.device, dtype=self.dtype).expand_as(delta_true_val)
+        # 2. Mean-ablation control in U_B (mean over BOTH batch and position so pure-position clocks like step-index aren't no-ops!)
+        global_mu = delta_bank[:vs].mean(axis=(0, 1), keepdims=True)
+        delta_mean = torch.as_tensor(global_mu, device=self.device, dtype=self.dtype).expand_as(delta_true_val)
         r_mean = r_after - delta_true_val + delta_mean
         lg_mean = self.run_from_residual(next_l, next_sub, r_mean)
         mean_agree, mean_kl = self.metrics(lg_mean)
@@ -1025,8 +1030,8 @@ def _factor_btga_head_kernel(
     vs: int,
     cfg: DecompileConfig,
 ) -> _KernelInfo:
-    """Stage 3a: Algebraically factor head `h`'s bilinear Q/K/B_h on train split `[:vs]`."""
-    D = lst.head_dim
+    """Stage 3a: Pair-credit-guided algebraic factoring of `bTGA` Q/K/B_h units on train split `[:vs]`."""
+    D = ly.head_dim
     A_h = layer_cache["A"][:vs, h].detach().cpu().numpy().astype(np.float64)  # [vs, Tq, T]
     B_tr, Tq, T = A_h.shape
 
@@ -1055,6 +1060,21 @@ def _factor_btga_head_kernel(
 
     if not active_q or not active_k or float(np.max(np.abs(A_h - A_unif))) < 0.03:
         return _KernelInfo(expr="uniform", score_expr=None, kind="uniform", units=qk_units, bank_dof=qk_dof)
+
+    # Exact Goodfire-style centered pair credit on `[:vs]` when `Tq == T`: prune negligible-credit `(Q_i, K_j)` pairs!
+    credit_mask: np.ndarray | None = None
+    if Tq == T:
+        rms_c, _ = lens.btga_pair_credits(
+            ly, layer_cache["q"][:vs], layer_cache["k"][:vs], layer_cache["A"][:vs], causal=lst.causal,
+        )
+        c_h = rms_c[h].detach().cpu().numpy()
+        c_max = float(c_h.max()) if c_h.size else 0.0
+        if c_max > 1e-6:
+            credit_mask = c_h >= (0.015 * c_max)
+            active_q = [i for i in active_q if bool(credit_mask[i].any())]
+            active_k = [j for j in active_k if bool(credit_mask[:, j].any())]
+            if not active_q or not active_k:
+                return _KernelInfo(expr="uniform", score_expr=None, kind="uniform", units=qk_units, bank_dof=qk_dof)
 
     # Attribute active Q (using query slice `nr_q`!) and K on train split `[:vs]`
     nr_q_tot = nr_total[:, -1:] if (Tq == 1 and nr_total.shape[1] > 1) else nr_total
@@ -1093,6 +1113,8 @@ def _factor_btga_head_kernel(
             if ks_name == "one":
                 continue
             B_sub = B_h[np.ix_(qi_list, kj_list)]
+            if credit_mask is not None:
+                B_sub = np.where(credit_mask[np.ix_(qi_list, kj_list)], B_sub, 0.0)
             if np.max(np.abs(B_sub)) <= cfg.active_eps:
                 continue
             # Vectorized bilinear score surface: `(q_sub @ B_sub) @ k_sub.T / sqrt(D)`
@@ -2427,15 +2449,78 @@ def decompile(
     lst: asm.Listing,
     x: torch.Tensor,
     *,
+    pos_mask: torch.Tensor | None = None,
+    decode_token: Callable[[int], str] | None = None,
     config: DecompileConfig | None = None,
+    lm_config: Any | None = None,
+    mode: str = "auto",
     dtype: torch.dtype = torch.float32,
 ) -> DecompileResult:
-    """Decompile a simplified `etaoin` listing into a `shrdlu` circuit program + sidecar.
+    """Unified unit-circuit mechanistic decompiler (`etaoin -> shrdlu`) across all model scales.
 
-    Label-free: `x` is an unlabeled input batch (`[B, T]`, recommended `B >= 128`).
-    Stage 2–3 derivation uses strictly the first half `[:B//2]`; Stage 4 causal patching
-    and readout verification run strictly on the held-out second half `[B//2:]`.
+    Supports both:
+    - **`mode="exhaustive"`** (default for compact models: `d <= 64`, `L <= 6`, `V <= 256`, no
+      block-routing): exhaustive layer-by-layer typed stream ledger + pair-credit `bTGA` factoring
+      + `lens.fit_rs_lenses` unit edges + subspace-targeted causal patching on `[vs:]`.
+    - **`mode="unit"`** (default for LM-scale, heterogeneous, or block-routed models): RelP unit
+      localization + exact linearized R/S-lens reading + Goodfire centered pair-credit attention
+      neurons + `UnitEdge`-guided hierarchical composition + constructive-sum superposition
+      unmixing + unit-level causal verification on `[vs:]`.
+    - **`mode="auto"`**: selects the matching path automatically, returning the same unified
+      `DecompileResult` (executable `.shrdlu`, unit provenance, `UnitEdge` graph, and metrics).
     """
+    if mode not in ("auto", "exhaustive", "unit"):
+        raise ValueError(f"mode must be 'auto', 'exhaustive', or 'unit', got {mode!r}")
+
+    is_lm_scale = (
+        lst.d > 64
+        or lst.n_layers > 6
+        or (lst.vocab is not None and lst.vocab > 256)
+        or lst.routing_block_size > 0
+        or len({(ly.heads, ly.head_dim) for ly in lst.layers}) > 1
+    )
+    if mode == "unit" or (mode == "auto" and is_lm_scale):
+        from . import lm_decompile as _lmd
+
+        lcfg = lm_config if lm_config is not None else _lmd.LMDecompileConfig(dtype=dtype)
+        lres = _lmd.decompile_lm(lst, x, pos_mask=pos_mask, config=lcfg, decode_token=decode_token)
+        prov = [
+            {
+                "name": c.name,
+                "kind": c.kind,
+                "units": c.units,
+                "layers": c.layers,
+                "bank_dof": c.bank_dof,
+                "expr_dof": c.expr_dof,
+                "dof_ratio": round(c.expr_dof / max(1, c.bank_dof), 5),
+                "causal_kl": c.causal_kl,
+                "control_kl": c.control_kl,
+                "ablate_kl": c.ablate_kl,
+                "metrics": c.metrics,
+                "is_hole": c.is_hole,
+                "layer": c.layer,
+                "sublayer": c.sublayer,
+                "notes": c.notes,
+                "gloss": c.gloss,
+            }
+            for c in lres.circuits
+        ]
+        sym_ev = lres.stats.get("symbolic_eval", {})
+        ev_ag = sym_ev.get("symbolic_active_top1_agree")
+        n_sel = max(1, lres.stats.get("ov_units_selected", 0) + lres.stats.get("mlp_units_selected", 0))
+        n_cl = lres.stats.get("ov_units_claimed", 0) + lres.stats.get("mlp_units_claimed", 0)
+        hole_frac = max(0.0, min(1.0, 1.0 - n_cl / n_sel))
+        return DecompileResult(
+            program=lres.program,
+            text=lres.text,
+            provenance=prov,
+            eval_agree=ev_ag,
+            hole_fraction=round(hole_frac, 4),
+            stats={**lres.stats, "mode": "unit", "program_dof": shrdlu.program_dof(lres.program)},
+            edges=lres.edges,
+            subcircuit_metrics=lres.subcircuit_metrics,
+        )
+
     t_start = time.perf_counter()
     cfg = config or DecompileConfig()
     rng = np.random.default_rng(cfg.seed)
@@ -3010,6 +3095,37 @@ def decompile(
                 b_at_p = bl_va.gather(-1, p_sym.clamp(0, lst.out - 1).unsqueeze(-1)).squeeze(-1)
                 eval_agree = float(((p_sym == b_pred) | ((b_max - b_at_p) < 1e-3)).float().mean().item())
 
+    # Trace metric-weighted unit-to-unit `UnitEdge`s via `lens.fit_rs_lenses` on `[:vs]`!
+    unit_edges: list[lens.UnitEdge] = []
+    if cfg.trace_edges and lst.n_layers >= 1:
+        try:
+            rs_lenses = lens.fit_rs_lenses(
+                lst, x[:vs], device=x.device, dtype=torch.float32,
+                skip_first=0, max_docs=min(vs, 16), max_seq=T,
+            )
+            e_srcs: list[tuple[int, str, int, int]] = []
+            e_dsts: list[tuple[int, str, int] | tuple[int, str, int, int]] = []
+            for l_i, ly_i in enumerate(lst.layers):
+                for h_i in range(ly_i.heads):
+                    for c_i in range(ly_i.head_dim):
+                        u_i = h_i * ly_i.head_dim + c_i
+                        if np.linalg.norm(ly_i.ov[h_i, c_i, 2]) > cfg.active_eps:
+                            e_srcs.append((l_i, "ov", u_i, 1))
+                        if np.linalg.norm(ly_i.ov[h_i, c_i, 1]) > cfg.active_eps:
+                            e_dsts.append((l_i, "ov_v", u_i))
+                        if np.linalg.norm(ly_i.q[h_i, c_i]) > cfg.active_eps:
+                            e_dsts.append((l_i, "q", u_i))
+                        if np.linalg.norm(ly_i.k[h_i, c_i]) > cfg.active_eps:
+                            e_dsts.append((l_i, "k", u_i))
+                for m_i in range(lst.mlp_dim):
+                    if np.linalg.norm(ly_i.mlp[m_i, 2]) > cfg.active_eps:
+                        e_srcs.append((l_i, "mlp", m_i, 1))
+                        e_dsts.append((l_i, "mlp", m_i))
+            if e_srcs and e_dsts:
+                unit_edges = lens.trace_unit_edges(lst, rs_lenses, e_srcs, e_dsts, min_abs_cos=0.25, top_k_per_dst=3)
+        except Exception:
+            unit_edges = []
+
     p_dof = shrdlu.program_dof(prog)
     total_active = len(counted_units)
     hole_active = len(hole_units_set)
@@ -3022,9 +3138,12 @@ def decompile(
         provenance=provenance,
         eval_agree=eval_agree,
         hole_fraction=hole_frac,
+        edges=unit_edges,
         stats={
+            "mode": "exhaustive",
             "active_units": total_active,
             "hole_units": hole_active,
+            "edges_traced": len(unit_edges),
             "bank_dof": total_bank_dof,
             "program_dof": p_dof,
             "dof_ratio": round(p_dof / max(1, total_bank_dof), 4),

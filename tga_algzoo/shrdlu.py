@@ -415,6 +415,13 @@ class _MacroExpander:
             return ["fetch", ["select", ["where", ["key", self.expand(expr[1])], ["-", ["key", "pos"]]]], self.expand(expr[2]), self.expand(expr[3])]
         if head == "last-where" and len(expr) == 4:
             return ["fetch", ["select", ["where", ["key", self.expand(expr[1])], ["key", "pos"]]], self.expand(expr[2]), self.expand(expr[3])]
+        if head in ("attend", "attend~", "-attend", "-attend~") and len(expr) in (4, 5):
+            ker_map = {"attend": "select", "attend~": "select~", "-attend": "-select", "-attend~": "-select~"}
+            q_p = self.expand(expr[1], in_score=True)
+            k_p = self.expand(expr[2], in_score=True)
+            val = self.expand(expr[3])
+            default = self.expand(expr[4]) if len(expr) == 5 else "'none"
+            return ["fetch", [ker_map[head], ["where", ["when", q_p, ["key", k_p]], 1]], val, default]
         if head == "in?" and len(expr) == 3 and isinstance(expr[2], list):
             x = self.expand(expr[1], in_score=in_score)
             vals = [self.expand(v, in_score=in_score) for v in expr[2]]

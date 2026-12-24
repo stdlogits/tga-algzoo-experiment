@@ -16,12 +16,12 @@ def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
     and banked depth-routed residuals (`routing_block_size = 2`)."""
     rng = np.random.default_rng(seed)
     d, V, M, K = 12, 32, 16, 4
-    # Layers 0, 1, 2: bgdn (H=2, D=8 -> 16 != 12); Layer 3: btga (H=1, D=16 -> 16 != 12)
+    # Periodic block_size=2 hybrid schedule: L0/L2 bgdn (H=2, D=8 -> 16 != 12), L1/L3 btga (H=1, D=16 -> 16 != 12)
     layers: list[asm.Layer] = []
     block_size = 2
     n_banks = 1  # token bank initially
     for l in range(4):
-        mx = "btga" if l == 3 else "bgdn"
+        mx = "btga" if (l + 1) % block_size == 0 else "bgdn"
         H, D = (1, 16) if mx == "btga" else (2, 8)
         opens = (l % block_size == 0)
         n_src_attn = n_banks if opens else (n_banks + 1)
@@ -97,13 +97,19 @@ def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
 
 
 def test_etaoin_heterogeneous_routed_roundtrip_and_rotation_invariance():
-    """Heterogeneous `(H_l, D_l)` (`H*D != d`) + banked depth routing round-trips & is Q-invariant."""
+    """Heterogeneous `(bgdn H1 D1) (btga H2 D2)` (`H*D != d`) + periodic `(block-routing K)` `(L l attn)` round-trips & is Q-invariant."""
     lst = _make_heterogeneous_routed_listing(seed=3)
     text = asm.format_listing(lst)
+    assert "(bgdn 2 8) (btga 1 16)" in text
+    assert "(block-routing 2)" in text
+    assert "(L 0 attn" in text and "(L 3 attn" in text
+    assert "(geom " not in text
     back = asm.parse(text)
     assert back.routing_block_size == 2
-    assert back.layers[0].heads == 2 and back.layers[0].head_dim == 8
-    assert back.layers[3].heads == 1 and back.layers[3].head_dim == 16
+    assert back.layers[0].heads == 2 and back.layers[0].head_dim == 8 and back.layers[0].mixer == "bgdn"
+    assert back.layers[1].heads == 1 and back.layers[1].head_dim == 16 and back.layers[1].mixer == "btga"
+    assert back.layers[2].heads == 2 and back.layers[2].head_dim == 8 and back.layers[2].mixer == "bgdn"
+    assert back.layers[3].heads == 1 and back.layers[3].head_dim == 16 and back.layers[3].mixer == "btga"
 
     x = torch.randint(0, 32, (8, 12))
     r1 = asm.interpret(lst, x, dtype=torch.float32)
@@ -193,14 +199,16 @@ def test_audit_regressions_etaoin_relp_and_lm_decompile():
     prep2 = prep.with_layer(0, lst.layers[0], lst, part="attn")
     assert prep2.readout_router_q is not None and prep2.readout_router_b is not None
 
-    # 3. parse must reject malformed (geom ...) and bad router bias length
+    # 3. parse must reject malformed header geometry, (geom ...), and bad router bias length
     txt = asm.format_listing(lst)
+    with pytest.raises(SyntaxError, match="header"):
+        asm.parse(txt.replace("(btga 1 16)", "(btga 1 16 99)"))
+    with pytest.raises(SyntaxError, match="btga heads"):
+        asm.parse(txt.replace("(btga 1 16)", "(btga 0 16)"))
     with pytest.raises(SyntaxError, match="geom"):
-        asm.parse(txt.replace("(geom 1 16)", "(geom 1 16 99)"))
-    with pytest.raises(SyntaxError, match="geom"):
-        asm.parse(txt.replace("(geom 1 16)", "(geom 0 16)"))
+        asm.parse(txt.replace("(L 3 attn", "(L 3 attn\n  (geom 0 16)"))
     with pytest.raises(SyntaxError, match="bias|router"):
-        asm.parse(txt.replace("(router", "(router").replace("(bias ", "(bias 0.0 ", 1))
+        asm.parse(txt.replace("(bias ", "(bias 0.0 ", 1))
 
     # 4. relp_attribution with pos_mask matches full-logits masked path (gather-before-projection)
     x = torch.randint(0, 32, (4, 8))

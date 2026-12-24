@@ -29,10 +29,55 @@ import numpy as np
 
 from . import asm, shrdlu
 
-ANCHOR_AMP = 12.0      # slot 0 constant anchor amplitude (keeps RMSNorm rho stable across layers)
-GATE_OPEN = 12.0       # saturated open sigmoid gate on anchor (sigmoid(12) ≈ 1)
+BIAS_AMP = 2.0         # natural O(1) constant bias direction (matches real trained |μ_E|/rms_c ≈ 1–2)
+VAL_EMBED_AMP = 0.15   # natural continuous val embed scale (matches real trained |bias|/|e| ≈ 3–8 without 12x spike)
+WRITE_SCALE = 0.12     # natural per-layer residual write scale (keeps ||Δr|| << ||r|| without giant anchor)
+GATE_OPEN = 10.0       # saturated open sigmoid gate on bias (sigmoid(10) ≈ 1)
 STEP_GAIN = 24.0       # sharp step / threshold gain
 ATTN_SHARP = 40.0      # sharp bTGA query norm gain γ
+
+
+def _simplex_frame(K: int) -> np.ndarray:
+    """Deterministic unit-norm zero-mean regular simplex `[K, K-1]` (exact `1` vs `-1/(K-1)` dots)."""
+    if K <= 1:
+        return np.zeros((K, 0), dtype=np.float64)
+    if K == 4:
+        # Exact symmetric tetrahedron (identical float32 entry magnitudes -> zero asymmetric tie noise!)
+        return np.array(
+            [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]],
+            dtype=np.float64,
+        ) / math.sqrt(3.0)
+    H = np.zeros((K, K - 1), dtype=np.float64)
+    for j in range(K - 1):
+        H[: j + 1, j] = 1.0
+        H[j + 1, j] = -(j + 1)
+        H[:, j] /= math.sqrt((j + 1) * (j + 2))
+    return H * math.sqrt(K / (K - 1))
+
+
+def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
+    """Deterministic Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`).
+
+    Uses Tropp–Dhillon–Heath–Strohmer alternating spectral projection starting from a deterministic
+    DCT-II seed: zero search, zero randomness, near-optimal mutual coherence `μ ≈ sqrt((M-m)/(m(M-1)))`.
+    """
+    if m >= M:
+        return np.eye(M, m, dtype=np.float64)
+    i_idx = np.arange(M, dtype=np.float64)[:, None]
+    j_idx = np.arange(1, m + 1, dtype=np.float64)[None, :]
+    E = np.cos(math.pi * (i_idx + 0.5) * j_idx / M)
+    E /= np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
+    mu = math.sqrt(max(1e-6, (M - m) / max(1, m * (M - 1))))
+    for _ in range(n_iter):
+        G = E @ E.T
+        np.fill_diagonal(G, 0.0)
+        G = np.clip(G, -mu, mu)
+        np.fill_diagonal(G, 1.0)
+        vals, vecs = np.linalg.eigh(G)
+        top_vals = np.maximum(vals[-m:], 1e-8)
+        E = vecs[:, -m:] * np.sqrt(top_vals)[None, :]
+        E /= np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
+    return E
 
 
 class CompileError(ValueError):
@@ -61,6 +106,8 @@ class LinearStream:
     shift_k: int = 0
     # True only for `(accum 1 1)` synthesized `pos` stream (1..n) awaiting `(- ... 1)` in `step-index`
     is_step_index_accum: bool = False
+    # True when discrete basis rows live in a superposed ETF frame (use SiLU-thresholded Q/K reads)
+    superposed: bool = False
 
 
 @dataclass
@@ -126,13 +173,15 @@ def _as_num(x: Any) -> float | None:
 
 
 class _Compiler:
-    def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4) -> None:
+    def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4, superpose: bool = False) -> None:
         self.prog = shrdlu.expand_macros(prog)
         issues = shrdlu.check_program(self.prog)
         if issues:
             raise CompileError("invalid shrdlu program: " + "; ".join(issues))
         self.conv_size = conv_size
-        self.d = 1  # slot 0 = constant anchor `one` (amplitude ANCHOR_AMP)
+        self.superpose = superpose
+        self._bias_amp = BIAS_AMP
+        self.d = 1  # slot 0 = natural O(1) shared bias direction (omitted at finalize if unused)
         self.layers: list[_LayerBuilder] = []
         self.embed_vecs: np.ndarray | None = None
         self.pos_vecs: np.ndarray | None = None
@@ -141,49 +190,97 @@ class _Compiler:
         self.sym_table = dict(shrdlu._DEFAULT_SYMBOLS)
         self.sym_table["'none"] = self.prog.out - 1
 
-        # Allocate input embeddings
+        # Allocate natural O(1) input embeddings (zero-mean regular simplex, or Welch-bound ETF when superpose=True!)
         self.env: dict[str, Any] = {}
         self.env["n"] = self._const_stream(float(self.prog.n))
         self.env["uniform"] = CompiledKernel(kind="uniform")
 
-        if self.prog.vocab is not None:
-            V = self.prog.vocab
-            tok_slots = self._alloc(V)
-            self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
-            self.embed_vecs[:, 0] = ANCHOR_AMP
-            for v in range(V):
-                self.embed_vecs[v, tok_slots[v]] = 1.0
-            W_tok = np.zeros((V, self.d), dtype=np.float64)
-            sw_tok = np.zeros((1, self.d), dtype=np.float64)
-            for v in range(V):
-                W_tok[v, tok_slots[v]] = 1.0
-                sw_tok[0, tok_slots[v]] = float(v)
-            self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
-        else:
-            if self.prog.arch == "btga" and self.prog.nope:
-                raise CompileError("btga with continuous (val) requires learned pos (remove (nope))")
-            x_slot = self._alloc(1)[0]
-            self.val_embed_slots[x_slot] = 1.0
-            if self.prog.nope:
-                self.val_bias_slots[0] = ANCHOR_AMP
-            W_x = np.zeros((1, self.d), dtype=np.float64)
-            W_x[0, x_slot] = 1.0
-            self.env["x"] = LinearStream(kind="real", W=W_x)
+        use_etf = (
+            superpose
+            and self.prog.vocab is not None
+            and ((self.prog.vocab + (0 if self.prog.nope else self.prog.n)) >= 8)
+        )
 
-        if not self.prog.nope:
-            n = self.prog.n
-            pos_slots = self._alloc(n)
-            self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
-            if self.prog.vocab is None:
-                self.pos_vecs[:, 0] = ANCHOR_AMP
-            for t in range(n):
-                self.pos_vecs[t, pos_slots[t]] = 1.0
-            W_pos = np.zeros((n, self.d), dtype=np.float64)
-            sw_pos = np.zeros((1, self.d), dtype=np.float64)
-            for t in range(n):
-                W_pos[t, pos_slots[t]] = 1.0
-                sw_pos[0, pos_slots[t]] = float(t)
-            self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos)
+        if use_etf:
+            V = self.prog.vocab
+            has_p = not self.prog.nope
+            n = self.prog.n if has_p else 0
+            M_tot = V + n
+            m_pack = max(4, min(M_tot - 3, math.ceil(0.67 * M_tot)))
+            pack_slots = self._alloc(m_pack)
+            E = _etf_frame(M_tot, m_pack)  # [V + n, m_pack]
+            E_tok = E[:V]
+            self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+            self.embed_vecs[:, 0] = self._bias_amp
+            self.embed_vecs[:, pack_slots] = E_tok
+            W_tok = np.zeros((V, self.d), dtype=np.float64)
+            W_tok[:, pack_slots] = E_tok
+            self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, superposed=True)
+            if has_p:
+                E_pos = E[V:]
+                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                self.pos_vecs[:, pack_slots] = E_pos
+                W_pos = np.zeros((n, self.d), dtype=np.float64)
+                W_pos[:, pack_slots] = E_pos
+                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, superposed=True)
+            self._r_sq_embed = self._bias_amp ** 2 + (2.0 if has_p else 1.0)
+        else:
+            if self.prog.vocab is not None:
+                V = self.prog.vocab
+                if V >= 2:
+                    S_tok = _simplex_frame(V)  # [V, V-1], exact unit norm & zero mean!
+                    tok_slots = self._alloc(V - 1)
+                    self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                    self.embed_vecs[:, 0] = self._bias_amp
+                    self.embed_vecs[:, tok_slots] = S_tok * 0.45
+                    W_tok = np.zeros((V, self.d), dtype=np.float64)
+                    W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
+                    W_tok[:, 0] = (1.0 / V) / self._bias_amp
+                    sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
+                else:
+                    self.embed_vecs = np.zeros((1, self.d), dtype=np.float64)
+                    self.embed_vecs[0, 0] = self._bias_amp
+                    W_tok = np.zeros((1, self.d), dtype=np.float64)
+                    W_tok[0, 0] = 1.0 / self._bias_amp
+                    sw_tok = np.zeros((1, self.d), dtype=np.float64)
+                self.env["tok"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
+            else:
+                if self.prog.arch == "btga" and self.prog.nope:
+                    raise CompileError("btga with continuous (val) requires learned pos (remove (nope))")
+                x_slot = self._alloc(1)[0]
+                self.val_embed_slots[x_slot] = VAL_EMBED_AMP
+                if self.prog.nope:
+                    self.val_bias_slots[0] = self._bias_amp
+                W_x = np.zeros((1, self.d), dtype=np.float64)
+                W_x[0, x_slot] = 1.0 / VAL_EMBED_AMP
+                self.env["x"] = LinearStream(kind="real", W=W_x)
+
+            if not self.prog.nope:
+                n = self.prog.n
+                if n >= 2:
+                    S_pos = _simplex_frame(n)  # [n, n-1], exact unit norm & zero mean!
+                    pos_slots = self._alloc(n - 1)
+                    self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                    if self.prog.vocab is None:
+                        self.pos_vecs[:, 0] = self._bias_amp
+                    self.pos_vecs[:, pos_slots] = S_pos * 0.45
+                    W_pos = np.zeros((n, self.d), dtype=np.float64)
+                    W_pos[:, pos_slots] = ((n - 1.0) / n) * (S_pos / 0.45)
+                    W_pos[:, 0] = (1.0 / n) / self._bias_amp
+                    sw_pos = np.sum(W_pos * np.arange(n, dtype=np.float64)[:, None], axis=0, keepdims=True)
+                else:
+                    self.pos_vecs = np.zeros((1, self.d), dtype=np.float64)
+                    if self.prog.vocab is None:
+                        self.pos_vecs[0, 0] = self._bias_amp
+                    W_pos = np.zeros((1, self.d), dtype=np.float64)
+                    W_pos[0, 0] = 1.0 / self._bias_amp
+                    sw_pos = np.zeros((1, self.d), dtype=np.float64)
+                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos)
+
+            sig_sq = (0.45 ** 2 if self.prog.vocab is not None else VAL_EMBED_AMP ** 2) + (0.0 if self.prog.nope else 0.45 ** 2)
+            self._r_sq_embed = self._bias_amp ** 2 + sig_sq
+        self._n_embed_slots = self.d
+        self._null_temp_slots: set[int] = set()
 
     # --- Slot & layer management ---
     def _alloc(self, k: int) -> list[int]:
@@ -193,16 +290,16 @@ class _Compiler:
 
     def _anchor(self, scale: float = 1.0) -> np.ndarray:
         v = np.zeros(self.d, dtype=np.float64)
-        v[0] = scale / ANCHOR_AMP
+        v[0] = scale / self._bias_amp
         return v
 
     def _const_stream(self, val: float, kind: str = "real", is_none: bool = False) -> LinearStream:
         W = np.zeros((1, self.d), dtype=np.float64)
-        W[0, 0] = val / ANCHOR_AMP
+        W[0, 0] = val / self._bias_amp
         in_w = None
         if is_none:
             in_w = np.zeros((1, self.d), dtype=np.float64)
-            in_w[0, 0] = 1.0 / ANCHOR_AMP
+            in_w[0, 0] = 1.0 / self._bias_amp
         return LinearStream(kind=kind, W=W, is_none_w=in_w)
 
     def _vec_of(self, s: LinearStream) -> np.ndarray:
@@ -775,16 +872,18 @@ class _Compiler:
         if h == "scale-temp":
             lg = self._compile_expr(expr[1], env)
             temp = self._compile_expr(expr[2], env)
-            # Null-space temperature neuron: write sqrt(max(0, T^2 - 1)) * ANCHOR_AMP into an unused slot orthogonal to W_U
+            # Null-space temperature neuron: write sqrt(max(0, T^2 - 1)) * ||r_out|| into an unused slot orthogonal to W_U
             l = self._ready_mlp_layer([lg, temp])
             ns_slot = self._alloc(1)[0]
+            self._null_temp_slots.add(ns_slot)
             ct = self._is_const_scalar(temp)
+            r_norm_est = math.sqrt(self._r_sq_embed)
             if ct is not None:
-                amp = math.sqrt(max(0.0, ct * ct - 1.0)) * ANCHOR_AMP
+                amp = math.sqrt(max(0.0, ct * ct - 1.0)) * r_norm_est
                 if amp > 0.0:
                     self._emit_relu_mlp_cal(l, self._anchor(1.0), ns_slot, scale=amp)
             else:
-                self._emit_relu_mlp_cal(l, self._vec_of(temp) - self._anchor(1.0), ns_slot, scale=ANCHOR_AMP)
+                self._emit_relu_mlp_cal(l, self._vec_of(temp) - self._anchor(1.0), ns_slot, scale=r_norm_est)
             return LinearStream(kind="logits", W=self._mat_of(lg), domain=lg.domain, layer_ready=l + 1, sublayer_ready="attn")
 
         raise CompileError(f"unsupported shrdlu form in compiler: {h!r}")
@@ -800,7 +899,7 @@ class _Compiler:
         if s.W.shape[0] != 1:
             return None
         if np.abs(s.W[0, 1:]).max() < 1e-12 if s.W.shape[1] > 1 else True:
-            return float(s.W[0, 0] * ANCHOR_AMP)
+            return float(s.W[0, 0] * self._bias_amp)
         return None
 
     def _scale_stream(self, s: LinearStream, c: float) -> LinearStream:
@@ -1199,8 +1298,8 @@ class _Compiler:
         hd.v_convs.append(c_imp.copy())
         self.layers[l].heads.append(hd)
 
-        rho_ratio = math.sqrt(1.0 + 1.0 / (ANCHOR_AMP * ANCHOR_AMP))
-        beta_nr = 2.0 / (1.0 + math.exp(2.0 / rho_ratio))
+        # Exact layer-0 beta at natural O(1) embedding RMS (r_sq_0 calibrated in _finalize -> exact beta_nr!)
+        beta_nr = 2.0 / (1.0 + math.exp(2.0))
         # For k = 1..n: ratio r(k) = o_1(k)/o_0(k) = β(1-β)^(k-1) / (1 - (1-β)^k) is strictly decreasing!
         ratios = [
             (beta_nr * ((1.0 - beta_nr) ** (k - 1))) / (1.0 - (1.0 - beta_nr) ** k)
@@ -1454,17 +1553,29 @@ class _Compiler:
         deps = [val, *score_deps] + ([default] if default is not None else [])
         l = self._ready_attn_layer(deps, "btga")
 
-        # Lower OV bundle
+        # Lower OV bundle (use compact ETF output subspace when `superpose=True` on wide discrete streams!)
         sign = -1.0 if ker.anti else 1.0
         K = val.W.shape[0]
-        slots = self._alloc(K)
         W_val = self._mat_of(val)
-        W_out = np.zeros((K, self.d), dtype=np.float64)
-        for c in range(K):
-            w_wr = np.zeros(self.d, dtype=np.float64)
-            w_wr[slots[c]] = sign
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), W_val[c], w_wr, rho_pow=1)
-            W_out[c, slots[c]] = 1.0
+        use_etf_out = self.superpose and K >= 4 and (not has_where or default is None) and val.kind in ("enum", "pos")
+        if use_etf_out:
+            m_out = max(3, min(K - 1, math.ceil(0.67 * K)))
+            out_slots = self._alloc(m_out)
+            E_out = _etf_frame(K, m_out)  # [K, m_out]
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            W_out[:, out_slots] = E_out
+            for c in range(K):
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[out_slots] = sign * E_out[c]
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), W_val[c], w_wr, rho_pow=1)
+        else:
+            slots = self._alloc(K)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            for c in range(K):
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[slots[c]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), W_val[c], w_wr, rho_pow=1)
+                W_out[c, slots[c]] = 1.0
 
         # If `where` + `default`, add an indicator channel `has_match` via the same head!
         # Wait: if `where` masks invalid keys with a large negative penalty (-40) and we don't have
@@ -1484,7 +1595,7 @@ class _Compiler:
 
         self.layers[l].heads.append(hd)
         sw = None
-        if val.scalar_w is not None and K == val.W.shape[0]:
+        if not use_etf_out and val.scalar_w is not None and K == val.W.shape[0]:
             # Reconstruct scalar view if val was enum/pos
             sw = np.zeros((1, self.d), dtype=np.float64)
             for c in range(K):
@@ -1492,7 +1603,7 @@ class _Compiler:
         return LinearStream(
             kind=val.kind if not ker.anti else ("logits" if K >= 2 else val.kind),
             W=W_out, domain=val.domain, scalar_w=sw,
-            layer_ready=l, sublayer_ready="mlp",
+            layer_ready=l, sublayer_ready="mlp", superposed=use_etf_out,
         )
 
     def _extract_where_key_pred(self, sc_expr: Any, env: dict[str, Any]) -> np.ndarray | None:
@@ -1505,15 +1616,19 @@ class _Compiler:
 
     def _lower_score_into_head(
         self, hd: _HeadSpec, sc_expr: Any, env: dict[str, Any], *, anti: bool, soft: bool, temp: float,
-        deps_out: list[LinearStream] | None = None,
+        deps_out: list[LinearStream] | None = None, score_sgn: float = 1.0,
     ) -> bool:
         """Lower a shrdlu attention score expression into Q/K/B_h on `hd`. Returns True if `where` was used."""
-        gain = (1.0 / max(1e-4, temp)) if soft else ATTN_SHARP
-        sgn = -1.0 if anti else 1.0
+        # For `-select` (anti-pointer), keep moderate gain so `softmax(-gain*s)` preserves margin between top-2;
+        # for normal `(select (- (key x)))` (argmin), keep sharp `ATTN_SHARP`!
+        gain = (1.0 / max(1e-4, temp)) if soft else (6.0 if anti else ATTN_SHARP)
+        sgn = (-1.0 if anti else 1.0) * score_sgn
 
-        # Unwrap unary negation `-`
+        # Unwrap unary negation `-` (flips score sign WITHOUT turning sharp `select` into soft anti-pointer!)
         if isinstance(sc_expr, list) and len(sc_expr) == 2 and sc_expr[0] == "-":
-            return self._lower_score_into_head(hd, sc_expr[1], env, anti=(not anti), soft=soft, temp=temp, deps_out=deps_out)
+            return self._lower_score_into_head(
+                hd, sc_expr[1], env, anti=anti, soft=soft, temp=temp, deps_out=deps_out, score_sgn=-score_sgn,
+            )
 
         # Unwrap `(where pred score)`
         if isinstance(sc_expr, list) and len(sc_expr) == 3 and sc_expr[0] == "where":
@@ -1616,10 +1731,12 @@ class _Compiler:
                     n = self.prog.n
                     q0, k0 = len(hd.q_reads), len(hd.k_reads)
                     s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
+                    sup_p = env["pos"].superposed
                     for t in range(n):
-                        hd.q_reads.append(4.0 * Wp[t])
+                        rv = 6.0 * (Wp[t] - self._anchor(0.55)) if sup_p else 4.0 * Wp[t]
+                        hd.q_reads.append(rv)
                         hd.gammas.append(abs(scale))
-                        hd.k_reads.append(4.0 * Wp[t])
+                        hd.k_reads.append(rv.copy())
                     for i, j in enumerate(perm):
                         if 0 <= j < n:
                             hd.B_entries.append((q0 + i, k0 + j, s_sign))
@@ -1634,9 +1751,11 @@ class _Compiler:
                 q0, k0 = len(hd.q_reads), len(hd.k_reads)
                 s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
                 for c in range(C):
-                    hd.q_reads.append(4.0 * Wq[c])
+                    qv = 6.0 * (Wq[c] - self._anchor(0.55)) if q_s.superposed else 4.0 * Wq[c]
+                    kv = 6.0 * (Wk[c] - self._anchor(0.55)) if k_s.superposed else 4.0 * Wk[c]
+                    hd.q_reads.append(qv)
                     hd.gammas.append(abs(scale))
-                    hd.k_reads.append(4.0 * Wk[c])
+                    hd.k_reads.append(kv)
                     hd.B_entries.append((q0 + c, k0 + c, s_sign))
                 return
             # Scalar constant equality `(= const (key pos))`
@@ -1816,9 +1935,17 @@ class _Compiler:
         d = H * D
         M = max((len(lb.mlps) for lb in self.layers), default=0)
 
-        # RMSNorm baseline scale rho_0 = ANCHOR_AMP / sqrt(d) (exact at anchor-dominated residual)
-        rho_0 = ANCHOR_AMP / math.sqrt(d)
+        # Natural per-layer RMS calibration (no fake 12x anchor spike!):
+        # Intermediate slots s >= _n_embed_slots are stored at natural WRITE_SCALE (0.12) and read at 1/WRITE_SCALE,
+        # matching real trained transformers where ||Δr_l|| << ||r|| while embed stays O(1)!
+        r_sq = float(self._r_sq_embed)
         sqrt_D = math.sqrt(D)
+        ws_w = np.ones(d, dtype=np.float64)
+        ws_r = np.ones(d, dtype=np.float64)
+        for s_i in range(self._n_embed_slots, d):
+            if s_i not in self._null_temp_slots:
+                ws_w[s_i] = WRITE_SCALE
+                ws_r[s_i] = 1.0 / WRITE_SCALE
 
         # Build embeddings & pos padded to d
         if self.prog.vocab is not None:
@@ -1840,29 +1967,33 @@ class _Compiler:
 
         out_layers: list[asm.Layer] = []
         for lb in self.layers:
+            rho_attn = math.sqrt(max(1e-6, r_sq) / d)
             q = np.zeros((H, D, d), dtype=np.float32)
             k = np.zeros((H, D, d), dtype=np.float32)
             B_arr = np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy()
             ov = np.zeros((H, D, 3, d), dtype=np.float32)
             mlp = np.zeros((M, 3, d), dtype=np.float32)
 
+            attn_write_sq = 0.0
             if lb.mixer == "btga":
                 gamma = np.ones((H, D), dtype=np.float32)
                 for h_i, hd in enumerate(lb.heads):
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
                     for qi, qr in enumerate(hd.q_reads):
-                        q[h_i, qi] = _pad_vec(qr, d) * rho_0
+                        q[h_i, qi] = _pad_vec(qr, d) * ws_r * rho_attn
                         gamma[h_i, qi] = hd.gammas[qi] if qi < len(hd.gammas) else 1.0
                     for ki, kr in enumerate(hd.k_reads):
-                        k[h_i, ki] = _pad_vec(kr, d) * rho_0
+                        k[h_i, ki] = _pad_vec(kr, d) * ws_r * rho_attn
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
                     rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
                     for ci, ((g_v, v_v, w_v), rp) in enumerate(zip(hd.ov_units, rhos)):
-                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_0
-                        ov[h_i, ci, 1] = _pad_vec(v_v, d)
-                        ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_0 ** rp)
+                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * ws_r * rho_attn
+                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * ws_r
+                        ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w * (rho_attn ** rp)
+                    if hd.ov_units:
+                        attn_write_sq += (WRITE_SCALE ** 2) * max(1, len(hd.ov_units) // 4)
                 ly = asm.Layer(mixer="btga", q=q, k=k, B=B_arr, ov=ov, mlp=mlp, gamma=gamma)
             else:
                 K = self.conv_size
@@ -1877,45 +2008,49 @@ class _Compiler:
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
                     if hd.a_read is not None:
-                        a_read[h_i] = _pad_vec(hd.a_read, d) * rho_0
+                        a_read[h_i] = _pad_vec(hd.a_read, d) * ws_r * rho_attn
                     if hd.b_read is not None:
-                        b_read[h_i] = _pad_vec(hd.b_read, d) * rho_0
+                        b_read[h_i] = _pad_vec(hd.b_read, d) * ws_r * rho_attn
                     A_log[h_i] = hd.A_log
                     dt_bias[h_i] = hd.dt_bias
                     for qi, (qr, qc) in enumerate(zip(hd.q_reads, hd.q_convs)):
-                        q[h_i, qi] = _pad_vec(qr, d) * rho_0
+                        q[h_i, qi] = _pad_vec(qr, d) * ws_r * rho_attn
                         q_conv[h_i, qi] = qc
                     for ki, (kr, kc) in enumerate(zip(hd.k_reads, hd.k_convs)):
-                        k[h_i, ki] = _pad_vec(kr, d) * rho_0
+                        k[h_i, ki] = _pad_vec(kr, d) * ws_r * rho_attn
                         k_conv[h_i, ki] = kc
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
                     rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
                     for ci, ((g_v, v_v, w_v), vc, rp) in enumerate(zip(hd.ov_units, hd.v_convs, rhos)):
-                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_0
-                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * rho_0
+                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * ws_r * rho_attn
+                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * ws_r * rho_attn
                         if rp == 100:
                             # bGDN 1-hot / RMSNorm_D output has amplitude sqrt(D) -> divide by sqrt(D)
-                            ov[h_i, ci, 2] = _pad_vec(w_v, d) / sqrt_D
+                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w / sqrt_D
                         else:
-                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_0 ** rp)
+                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w * (rho_attn ** rp)
                         v_conv[h_i, ci] = vc
+                    if hd.ov_units:
+                        attn_write_sq += (WRITE_SCALE ** 2) * max(1, len(hd.ov_units) // 4)
                 ly = asm.Layer(
                     mixer="bgdn", q=q, k=k, B=B_arr, ov=ov, mlp=mlp,
                     q_conv=q_conv, k_conv=k_conv, v_conv=v_conv,
                     a_read=a_read, b_read=b_read, A_log=A_log, dt_bias=dt_bias,
                 )
 
+            r_sq_mlp = r_sq + attn_write_sq
+            rho_mlp = math.sqrt(max(1e-6, r_sq_mlp) / d)
             mlp_rhos = getattr(lb, "mlp_rho_pow", [2] * len(lb.mlps))
             for mi, ((g_v, u_v, d_v), rp) in enumerate(zip(lb.mlps, mlp_rhos)):
-                ly.mlp[mi, 0] = _pad_vec(g_v, d)
-                ly.mlp[mi, 1] = _pad_vec(u_v, d)
-                ly.mlp[mi, 2] = _pad_vec(d_v, d) * (rho_0 ** rp)
+                ly.mlp[mi, 0] = _pad_vec(g_v, d) * ws_r
+                ly.mlp[mi, 1] = _pad_vec(u_v, d) * ws_r
+                ly.mlp[mi, 2] = _pad_vec(d_v, d) * ws_w * (rho_mlp ** rp)
+            r_sq = r_sq_mlp + ((WRITE_SCALE ** 2) * max(1, len(lb.mlps) // 4) if lb.mlps else 0.0)
             out_layers.append(ly)
 
-        reads_pad = _pad_vec(reads, d)
-        if getattr(self, "_scalar_readout", False):
-            reads_pad = reads_pad * rho_0
+        rho_out = math.sqrt(max(1e-6, r_sq) / d)
+        reads_pad = _pad_vec(reads, d) * ws_r * rho_out
 
         return asm.Listing(
             arch=self.prog.arch,
@@ -1938,7 +2073,16 @@ class _Compiler:
         )
 
 
-def compile_program(prog: shrdlu.Program | str, *, conv_size: int = 4) -> asm.Listing:
-    """Deterministically compile a `shrdlu` program (or source string) into an exact `etaoin` `Listing`."""
+def compile_program(
+    prog: shrdlu.Program | str,
+    *,
+    conv_size: int = 4,
+    superpose: bool = False,
+) -> asm.Listing:
+    """Deterministically compile a `shrdlu` program (or source string) into an exact `etaoin` `Listing`.
+
+    When `superpose=True`, discrete token/position embeddings are packed into a compact deterministic
+    Welch-bound ETF subspace (`m < V + n`) with SiLU-thresholded Q/K reads to compress `d`.
+    """
     p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
-    return _Compiler(p, conv_size=conv_size).compile_program()
+    return _Compiler(p, conv_size=conv_size, superpose=superpose).compile_program()

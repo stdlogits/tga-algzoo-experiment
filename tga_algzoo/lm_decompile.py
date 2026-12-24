@@ -22,11 +22,12 @@ attention-neuron pairs, and `alpha`/`beta` controls — never treating heads as 
      negative-suppress OV channels via `W_U` dot polarity and verifies causally via vectorized
      per-channel `patch_route` vs. wrong-lag control.
    - **`bTGA` feature-to-feature attention-neuron circuits**: extracts individual `(Q_i, K_j, B_{h,ij})`
-     attention-neuron pairs (`(fetch (select~ (where (when Q_set (key K_set)) 1)) tok 'none)`),
-     verified causally by `patch_B` on that exact wire comparing KL on active vs. inactive positions.
-   - **Monosemantic MLP-pole circuits**: reads MLP poles across ALL layers through S-lens and
-     R-lens, groups co-firing/aligned poles into shared feature & sparse `combine` rules, and
-     links them to upstream circuits via metric-weighted `lens.trace_unit_edges`.
+     attention-neuron pairs ranked by exact centered pair credit (`lens.btga_pair_credits`) and emits
+     concise `(attend~ Q_set K_set tok)` / `(-attend~ ...)`, verified causally by `patch_B` on that
+     exact wire comparing KL on active vs. inactive positions.
+   - **Monosemantic & hierarchically composed MLP-pole circuits**: reads MLP poles across ALL layers
+     through S-lens, R-lens, and incoming metric-weighted `UnitEdge`s (`lens.trace_unit_edges`) —
+     composing downstream MLP rules directly on top of upstream lifted circuits when causally aligned!
    - **Superposition-resolved cooperative circuits**: groups co-firing superposed MLP + OV poles
      whose router-weighted constructive R-lens/`W_U` sum cancels individual interference noise
      to isolate a sharp low-DOF target set, verified by bank-only causal ablation on `[vs:]`.
@@ -544,9 +545,11 @@ def decompile_lm(
     stream_exprs: list[tuple[str, Any, str, str]] = []  # (name, expr, kind, gloss)
     combine_rules: list[tuple[Any, str]] = []           # (rule_expr, gloss)
 
-    # Track active writer poles for `trace_unit_edges`!
+    # Track active writer poles for `trace_unit_edges` + hierarchical upstream circuit composition!
     edge_srcs: list[tuple[int, str, int, int]] = []
     edge_dsts: list[tuple[int, str, int] | tuple[int, str, int, int]] = []
+    unit_to_stream: dict[tuple[int, str, int, int], str] = {}
+    stream_info: dict[str, dict[str, Any]] = {}
 
     # =============================================================================================
     # FAMILY 1 & 2: Individual bGDN OV-Channel Circuits (Sub-Head Split + Cross-Head Unification!)
@@ -635,6 +638,11 @@ def decompile_lm(
                                 claimed_ov.add((l, h, c))
                                 lifted_unit_dof[f"L{l} OV {h}.{c}"] = b_dof
                                 edge_srcs.append((l, "ov", u, sgn))
+                                unit_to_stream[(l, "ov", u, sgn)] = cname
+                                stream_info[cname] = {
+                                    "kind": "bool", "act_tr": a_tr_p, "act_va": a_va_p,
+                                    "bool_tr": conj_tr, "bool_va": conj_va, "gloss": gl,
+                                }
                                 edge_dsts.append((l, "ov_v", u))
                                 edge_dsts.append((l, "ov_g", u))
                                 if pol_r in ("boost", "suppress") and tgt_r:
@@ -735,10 +743,20 @@ def decompile_lm(
             notes=f"monosemantic {ckind} ({len(grp)} OV units, α={a_med_g:.3f}): {gl}",
         ))
         stream_exprs.append((cname, ex, ckind, gl))
+        grp_act_tr = np.mean([g["act_tr"] for g in grp], axis=0)
+        grp_act_va = np.mean([g["act_va"] for g in grp], axis=0)
+        tr_in_g = np.isin(x_tr, trig_merged)
+        stream_info[cname] = {
+            "kind": "real" if ckind == "topic-state" else "bool",
+            "act_tr": grp_act_tr, "act_va": grp_act_va,
+            "bool_tr": tr_in_g, "bool_va": va_in, "gloss": gl,
+            "decay": float(min(0.995, a_med_g)) if ckind == "topic-state" else 0.0,
+        }
         for g in grp:
             claimed_ov.add((g["l"], g["h"], g["c"]))
             lifted_unit_dof[f"L{g['l']} OV {g['h']}.{g['c']}"] = g["dof"]
             edge_srcs.append((g["l"], "ov", g["u"], g["sgn"]))
+            unit_to_stream[(g["l"], "ov", g["u"], g["sgn"])] = cname
             edge_dsts.append((g["l"], "ov_v", g["u"]))
             edge_dsts.append((g["l"], "ov_g", g["u"]))
         if pol_g in ("boost", "suppress") and tgt_g:
@@ -971,6 +989,16 @@ def decompile_lm(
     dup_mask_va[:, :, 0] = False
     has_dup_va = dup_mask_va.any(axis=-1)
 
+    # Precompute Goodfire-style exact centered `(Q_i, K_j)` pair credits on train split `[:vs]` for ALL bTGA layers!
+    btga_credits: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for l, ly in enumerate(lst.layers):
+        if ly.mixer != "btga":
+            continue
+        rms_c, sgn_c = lens.btga_pair_credits(
+            ly, base_run.layers[l]["q"][:vs], base_run.layers[l]["k"][:vs], base_run.layers[l]["A"][:vs], causal=lst.causal,
+        )
+        btga_credits[l] = (rms_c.cpu().numpy(), sgn_c.cpu().numpy())
+
     for sc_h, l, h in btga_head_rank[:top_k_btga_heads]:
         ly = lst.layers[l]
         D = ly.head_dim
@@ -1031,10 +1059,16 @@ def decompile_lm(
                         copy_chs.append(c)
                     elif ch_mean[c] < -1e-5 and pr_c <= 0.45:
                         supp_chs.append(c)
-            # Also find top B_h wires driving induction!
-            B_mag = np.abs(ly.B[h])
-            top_b = np.argsort(-B_mag.reshape(-1))[:16]
-            b_units = [f"L{l} B {h}.{wi // D}->{wi % D}" for wi in top_b.tolist() if B_mag.reshape(-1)[wi] > 0.05]
+            # Identify the top centered-credit `(Q_i, K_j, B_ij)` neuron pairs driving this head's routing!
+            pair_cred_h = btga_credits[l][0][h]  # [D, D]
+            k_bp = min(16, pair_cred_h.size)
+            top_b = np.argpartition(-pair_cred_h.reshape(-1), k_bp - 1)[:k_bp]
+            top_b = top_b[np.argsort(-pair_cred_h.reshape(-1)[top_b])]
+            b_units = [
+                f"L{l} B {h}.{wi // D}->{wi % D}"
+                for wi in top_b.tolist()
+                if pair_cred_h.reshape(-1)[wi] > 0.02 * max(1e-6, float(pair_cred_h.max()))
+            ]
 
             A_sym_va = _last_match_or_bos(ind_mask_va)
             ctrl_m_va = (x_va[:, :, None] == prev2_va[:, None, :]) & (prev2_va[:, None, :] >= 0) & tril_past
@@ -1195,29 +1229,29 @@ def decompile_lm(
                         else:
                             combine_rules.append((["suppress", ["<>", cname, "'none"], cname, w_dup_eff], "duplicate suppress"))
 
-    # --- 4b. Cammarata Feature-to-Feature Attention-Neuron Pairs `(Q_i --B_{h,ij}--> K_j)` ---
-    # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `|B_ij| * rms(q_i) * rms(k_j)`!
-    attn_pair_cands: list[tuple[float, int, int, int, int, float]] = []
-    for l, ly in enumerate(lst.layers):
-        if ly.mixer != "btga":
-            continue
-        q_tr = base_run.layers[l]["q"][:vs].detach().float()  # [Bs, T, H, D]
-        k_tr = base_run.layers[l]["k"][:vs].detach().float()
+    # --- 4b. Feature-to-Feature Attention-Neuron Pairs `(Q_i --B_{h,ij}--> K_j)` via Exact Centered Pair Credit ---
+    # Rank individual (l, h, qi, kj) wires across ALL bTGA layers by `lens.btga_pair_credits` (avoiding dense-neuron cancellation)!
+    attn_pair_cands: list[tuple[float, int, int, int, int, float, float]] = []
+    for l, (rms_c, sgn_c) in btga_credits.items():
+        ly = lst.layers[l]
         for h in range(ly.heads):
-            B_h = torch.as_tensor(ly.B[h], device=dev, dtype=torch.float32)
-            q_r = q_tr[:, :, h].square().mean(dim=(0, 1)).sqrt()
-            k_r = k_tr[:, :, h].square().mean(dim=(0, 1)).sqrt()
-            pmag = (B_h.abs() * q_r[:, None] * k_r[None, :]).cpu().numpy()
-            k_pick = min(8, pmag.size)
+            pmag = rms_c[h]  # [D, D]
+            c_max = float(pmag.max()) if pmag.size else 0.0
+            if c_max <= 1e-4:
+                continue
+            k_pick = min(10, pmag.size)
             top_fi = np.argpartition(-pmag.reshape(-1), k_pick - 1)[:k_pick]
             for fi in top_fi.tolist():
                 qi, kj = divmod(fi, ly.head_dim)
-                mag = float(pmag[qi, kj])
-                if mag > 0.25:
-                    attn_pair_cands.append((mag, l, h, qi, kj, float(ly.B[h, qi, kj])))
+                cred = float(pmag[qi, kj])
+                if cred >= max(0.05, 0.15 * c_max):
+                    attn_pair_cands.append((cred, l, h, qi, kj, float(ly.B[h, qi, kj]), float(sgn_c[h, qi, kj])))
     attn_pair_cands.sort(key=lambda z: -z[0])
 
-    for mag, l, h, qi, kj, bval in attn_pair_cands[: cfg.top_k_attn_pairs]:
+    # Group co-aligned `(Q_i, K_j)` attention-neuron pairs (e.g. twin wires carrying the same Q/K feature match)
+    # into a single circuit before causal `patch_B` verification!
+    raw_pairs: list[dict[str, Any]] = []
+    for cred, l, h, qi, kj, bval, sgn_cred in attn_pair_cands[: cfg.top_k_attn_pairs]:
         ly = lst.layers[l]
         qa_tr = base_run.layers[l]["q"][:vs, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
         qa_va = base_run.layers[l]["q"][vs:, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
@@ -1236,41 +1270,76 @@ def decompile_lm(
             continue
         if float(ka_va[km_va].mean()) <= 2.2 * (float(np.mean(np.abs(ka_va[~km_va]))) + 1e-4):
             continue
-        # Causal wire verification via `patch_B`: zero ONLY `B[h, qi, kj]` on `x_va` and compare
-        # KL on positions where `Q_set` is active & a reachable `K_set` exists vs. inactive positions!
+        att_op = "attend~" if (sgn_cred >= 0 if abs(sgn_cred) > 1e-6 else bval > 0) else "-attend~"
+        raw_pairs.append({
+            "cred": cred, "l": l, "h": h, "qi": qi, "kj": kj, "bval": bval, "sgn_cred": sgn_cred,
+            "q_toks": q_toks, "k_toks": k_toks, "att_op": att_op, "dof": _qk_pair_dof(ly, h, qi, kj),
+        })
+
+    used_rp: set[int] = set()
+    for i, p0 in enumerate(raw_pairs):
+        if i in used_rp:
+            continue
+        pgrp = [p0]
+        used_rp.add(i)
+        for j in range(i + 1, len(raw_pairs)):
+            if j in used_rp:
+                continue
+            pj = raw_pairs[j]
+            if pj["att_op"] != p0["att_op"]:
+                continue
+            q_ov = len(set(p0["q_toks"]) & set(pj["q_toks"])) / max(1, min(len(p0["q_toks"]), len(pj["q_toks"])))
+            k_ov = len(set(p0["k_toks"]) & set(pj["k_toks"])) / max(1, min(len(p0["k_toks"]), len(pj["k_toks"])))
+            if q_ov >= 0.60 and k_ov >= 0.60:
+                pgrp.append(pj)
+                used_rp.add(j)
+
+        q_merged = list(dict.fromkeys(t for p in pgrp for t in p["q_toks"]))[:5]
+        k_merged = list(dict.fromkeys(t for p in pgrp for t in p["k_toks"]))[:5]
+        qm_va = np.isin(x_va, q_merged)
+        km_va = np.isin(x_va, k_merged)
         has_k = (np.cumsum(km_va.astype(np.int32), axis=1) > 0) if lst.causal else np.broadcast_to(km_va.any(axis=1, keepdims=True), km_va.shape)
         pair_active = qm_va & has_k
         if not (pair_active.any() and (~pair_active).any()):
             continue
-        lg_z = interp.interpret(
-            lst, x_val, patch_B={(l, h, qi, kj): 0.0}, logits_only=True, prepared=prep,
-        ).logits
+        pb_dict = {(p["l"], p["h"], p["qi"], p["kj"]): 0.0 for p in pgrp}
+        lg_z = interp.interpret(lst, x_val, patch_B=pb_dict, logits_only=True, prepared=prep).logits
         kl_on, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(pair_active, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(~pair_active, device=dev))
         if kl_on <= max(1e-6, 1.3 * kl_off):
             continue
-        ker_op = "select~" if bval > 0 else "-select~"
-        ex = ["fetch", [ker_op, ["where", ["when", _in_set_expr("tok", q_toks), ["key", _in_set_expr("tok", k_toks)]], 1]], "tok", "'none"]
-        b_dof = _qk_pair_dof(ly, h, qi, kj)
+        ex = [p0["att_op"], _in_set_expr("tok", q_merged), _in_set_expr("tok", k_merged), "tok"]
+        b_dof = sum(p["dof"] for p in pgrp)
         e_dof = shrdlu.expr_dof(ex)
         if e_dof >= b_dof:
             continue
-        cname = _slug_name("attn", [q_toks[0], k_toks[0]], decode_token, used_names)
-        gl = f"Q({_gloss_tokens(q_toks[:3], decode_token)}) -> K({_gloss_tokens(k_toks[:3], decode_token)})"
+        cname = _slug_name("attn", [q_merged[0], k_merged[0]], decode_token, used_names)
+        gl = f"Q({_gloss_tokens(q_merged[:3], decode_token)}) -> K({_gloss_tokens(k_merged[:3], decode_token)})"
+        u_ids: list[str] = []
+        for p in pgrp:
+            for uid in (f"L{p['l']} Q {p['h']}.{p['qi']}", f"L{p['l']} K {p['h']}.{p['kj']}", f"L{p['l']} B {p['h']}.{p['qi']}->{p['kj']}"):
+                if uid not in u_ids:
+                    u_ids.append(uid)
+            lifted_unit_dof[f"L{p['l']} QKPAIR {p['h']}.{p['qi']}->{p['kj']}"] = p["dof"]
+            ly_p = lst.layers[p["l"]]
+            edge_dsts.append((p["l"], "q", p["h"] * ly_p.head_dim + p["qi"]))
+            edge_dsts.append((p["l"], "k", p["h"] * ly_p.head_dim + p["kj"]))
+        lyrs_p = sorted({p["l"] for p in pgrp})
         circuits.append(LMCircuitEntry(
             name=cname, kind="attn-neuron", expr=ex,
-            units=[f"L{l} Q {h}.{qi}", f"L{l} K {h}.{kj}", f"L{l} B {h}.{qi}->{kj}"], layers=[l],
-            relp_score=float(scores["q"][l, h, qi] + scores["k"][l, h, kj]),
+            units=u_ids, layers=lyrs_p,
+            relp_score=sum(float(scores["q"][p["l"], p["h"], p["qi"]] + scores["k"][p["l"], p["h"], p["kj"]]) for p in pgrp),
             bank_dof=b_dof, expr_dof=e_dof,
             ablate_kl=round(kl_on, 6), control_kl=round(kl_off, 6),
-            metrics={"B_val": round(bval, 3), "pair_mag": round(mag, 3), "q_toks": q_toks, "k_toks": k_toks},
-            is_hole=False, gloss=gl, layer=l, sublayer="btga", head=h,
-            notes=f"attention-neuron pair (B={bval:+.2f}, kl_on={kl_on:.5f} vs off={kl_off:.5f}): {gl}",
+            metrics={
+                "n_pairs": len(pgrp), "pair_credit": round(sum(p["cred"] for p in pgrp), 4),
+                "signed_credit": round(sum(p["sgn_cred"] for p in pgrp), 4),
+                "q_toks": q_merged, "k_toks": k_merged,
+            },
+            is_hole=False, gloss=gl, layer=lyrs_p[0], sublayer="btga", head=p0["h"] if len({(p["l"], p["h"]) for p in pgrp}) == 1 else None,
+            notes=f"attention-neuron circuit ({len(pgrp)} Q/K pairs, credit={sum(p['cred'] for p in pgrp):.3f}, kl_on={kl_on:.5f} vs off={kl_off:.5f}): {gl}",
         ))
         stream_exprs.append((cname, ex, "attn-neuron", gl))
-        lifted_unit_dof[f"L{l} QKPAIR {h}.{qi}->{kj}"] = b_dof
-        edge_dsts.append((l, "q", h * ly.head_dim + qi))
-        edge_dsts.append((l, "k", h * ly.head_dim + kj))
 
     # =============================================================================================
     # FAMILY 5: Monosemantic MLP-Pole Circuits Across ALL Layers (R-Lens + S-Lens + Grouping!)
@@ -1371,23 +1440,66 @@ def decompile_lm(
         w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
         if float(w_eff) <= 0.05:
             continue
-        cond_ex = _in_set_expr("tok", trig_m)
+
+        # Hierarchical `UnitEdge`-guided circuit composition: check if an already-lifted upstream
+        # circuit feeds this MLP pole bank via a strong metric-weighted `UnitEdge` AND co-fires on `[:vs]`!
+        composed_src: str | None = None
+        composed_edge_sc: float = 0.0
+        cond_ex: Any = _in_set_expr("tok", trig_m)
+        if rs_lenses is not None and edge_srcs and stream_info:
+            grp_dsts = [(g["l"], "mlp", g["m"], g["sgn"]) for g in grp]
+            in_edges = lens.trace_unit_edges(lst, rs_lenses, list(dict.fromkeys(edge_srcs)), grp_dsts, min_abs_cos=0.22, top_k_per_dst=3)
+            best_src_sc: dict[str, float] = {}
+            for e in in_edges:
+                s_nm = unit_to_stream.get((e.src_layer, e.src_kind, e.src_unit, e.src_sign))
+                if s_nm is not None and s_nm in stream_info:
+                    best_src_sc[s_nm] = max(best_src_sc.get(s_nm, 0.0), abs(e.score))
+            if best_src_sc:
+                grp_a_tr = np.mean([g["act_tr"] for g in grp], axis=0).reshape(-1)
+                gn_tr = float(np.linalg.norm(grp_a_tr)) + 1e-12
+                for s_nm, esc in sorted(best_src_sc.items(), key=lambda kv: -kv[1]):
+                    si = stream_info[s_nm]
+                    sa_tr = si["act_tr"].reshape(-1)
+                    corr_s = float(np.dot(grp_a_tr, sa_tr) / (gn_tr * (float(np.linalg.norm(sa_tr)) + 1e-12)))
+                    if corr_s >= 0.45:
+                        # Verify held-out causal specificity on the upstream stream's active mask too!
+                        sv_va = si["bool_va"]
+                        if sv_va.any() and (~sv_va).any():
+                            kl_s_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(sv_va, device=dev))
+                            kl_s_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~sv_va, device=dev))
+                            if kl_s_on > max(1e-5, 1.3 * kl_s_off):
+                                composed_src = s_nm
+                                composed_edge_sc = esc
+                                if si["kind"] == "bool":
+                                    cond_ex = s_nm
+                                else:
+                                    # Continuous `accum~` state: threshold strictly calibrated on `[:vs]`!
+                                    cond_ex = [">", s_nm, 0.5]
+                                break
+
         rule = [pol_g, cond_ex, tgt_g if len(tgt_g) > 1 else tgt_g[0], w_eff]
         b_dof = sum(g["dof"] for g in grp)
         e_dof = shrdlu.expr_dof(rule)
         if e_dof >= b_dof:
             continue
         cname = _slug_name("rule", [trig_m[0], tgt_g[0]], decode_token, used_names)
-        gl = f"{_gloss_tokens(trig_m[:4], decode_token)} => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
+        if composed_src is not None:
+            gl = f"{composed_src} => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)} (via UnitEdge {composed_edge_sc:.2f})"
+        else:
+            gl = f"{_gloss_tokens(trig_m[:4], decode_token)} => {pol_g} {_gloss_tokens(tgt_g[:4], decode_token)}"
         u_ids = [f"L{g['l']} MLP {g['m']}{'+' if g['sgn'] > 0 else '-'}" for g in grp]
         lyrs = sorted({g["l"] for g in grp})
+        meta_m: dict[str, Any] = {"n_units": len(grp), "r_energy": round(ef_g, 3), "trig": trig_m, "targets": tgt_g}
+        if composed_src is not None:
+            meta_m["composed_from"] = composed_src
+            meta_m["edge_score"] = round(composed_edge_sc, 3)
         circuits.append(LMCircuitEntry(
             name=cname, kind="mlp-rule", expr=rule, units=u_ids, layers=lyrs,
             relp_score=sum(g["sc"] for g in grp), bank_dof=b_dof, expr_dof=e_dof,
             ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
-            metrics={"n_units": len(grp), "r_energy": round(ef_g, 3), "trig": trig_m, "targets": tgt_g},
+            metrics=meta_m,
             is_hole=False, gloss=gl, layer=lyrs[0], sublayer="mlp", head=None,
-            notes=f"monosemantic MLP {pol_g} circuit ({len(grp)} poles): {gl}",
+            notes=f"{'composed ' if composed_src else 'monosemantic '}MLP {pol_g} circuit ({len(grp)} poles): {gl}",
         ))
         combine_rules.append((rule, gl))
         for g in grp:

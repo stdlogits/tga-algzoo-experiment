@@ -93,9 +93,10 @@ A listing opens with `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)`, followed by 
 - `(readout last)` or `(readout all)` — predict at the final position only (the last layer's query/OV/MLP run at the last position only) or at every position.
 - `causal` — enables causal masking (always set for `hybrid` and `bgdn`).
 - `nope` — disables learned positional embeddings (always set for `hybrid` and `bgdn`, optional for `btga`).
-- `(h H D)` — `H` heads of width `D` each (`H × D = d`).
+- `(h H D)` — `H` heads of width `D` each (uniform across mixers). When `bgdn` and `btga` layers use different head geometries, declare each mixer kind once in the header as `(bgdn H1 D1) (btga H2 D2)` (with `H × D` free to differ from `d`).
 - `(mlp M)` — `M` SwiGLU units per layer (`0` for MLP-free models).
 - `(conv K)` — causal depthwise conv width (required for `hybrid` and `bgdn`).
+- `(block-routing K)` — optional banked depth-routed residual stream every `K` layers (each sublayer and `readout` may carry `(router query (bias b0 ...))`). On `hybrid` listings whose layers follow the standard period (`K-1` `bgdn` layers then `1` `btga` layer per block), layer blocks print concisely as `(L l attn ...)`.
 - `(tok V)` or `val` — discrete vocabulary of size `V`, or a continuous scalar input.
 - `(out C)` — number of output classes.
 - `(d d)` — residual width.

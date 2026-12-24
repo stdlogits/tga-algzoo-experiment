@@ -206,3 +206,26 @@ def test_decompile_gate2_adversarial_regressions():
     res_big = decompile(lst_big, x_big, config=DecompileConfig(max_discrete_table=32))
     assert shrdlu.check_program(res_big.program) == []
 
+
+def test_unified_decompile_auto_dispatch_and_superposed_compile():
+    """Unified `decompile()` works seamlessly across compact (exhaustive) and LM-scale (unit) models."""
+    from test_lm_decompile import _make_heterogeneous_routed_listing
+
+    # 1. Compact superposed compiled `reverse` model decompiles cleanly under `mode="auto"` -> `"exhaustive"`!
+    src_rev = "(btga (n 6) (tok 6) (out 6) (readout all) (gather (- (- n 1) pos) tok))"
+    lst_sup = compile_program(src_rev, superpose=True)
+    x_rev = torch.randint(0, 6, (256, 6), generator=torch.Generator().manual_seed(5))
+    res_sup = decompile(lst_sup, x_rev)
+    assert res_sup.stats["mode"] == "exhaustive"
+    assert res_sup.hole_fraction == 0.0
+    assert res_sup.eval_agree is not None and res_sup.eval_agree >= 0.99
+
+    # 2. Heterogeneous block-routed listing auto-dispatches to `"unit"` mode and returns unified `DecompileResult`!
+    lst_lm = _make_heterogeneous_routed_listing(seed=13)
+    x_lm = torch.randint(0, 32, (16, 12), generator=torch.Generator().manual_seed(7))
+    res_lm = decompile(lst_lm, x_lm)
+    assert res_lm.stats["mode"] == "unit"
+    assert "program_dof" in res_lm.stats
+    assert res_lm.stats["check_issues"] == []
+
+

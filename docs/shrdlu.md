@@ -422,6 +422,30 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
 (define-syntax prefix-or~
   (syntax-rules () ((_ flag) (> (fetch (select~ (key flag)) (if flag 1 0)) 0))))
 
+(define-syntax in?
+  (syntax-rules ()
+    ((_ x (c1 c2 ...)) (or (= x c1) (= x c2) ...))))         ; discrete membership class
+
+(define-syntax attend
+  (syntax-rules ()
+    ((_ q? k? val)     (fetch (select (where (when q? (key k?)) 1)) val 'none))
+    ((_ q? k? val def) (fetch (select (where (when q? (key k?)) 1)) val def))))
+
+(define-syntax attend~
+  (syntax-rules ()
+    ((_ q? k? val)     (fetch (select~ (where (when q? (key k?)) 1)) val 'none))
+    ((_ q? k? val def) (fetch (select~ (where (when q? (key k?)) 1)) val def))))
+
+(define-syntax -attend
+  (syntax-rules ()
+    ((_ q? k? val)     (fetch (-select (where (when q? (key k?)) 1)) val 'none))
+    ((_ q? k? val def) (fetch (-select (where (when q? (key k?)) 1)) val def))))
+
+(define-syntax -attend~
+  (syntax-rules ()
+    ((_ q? k? val)     (fetch (-select~ (where (when q? (key k?)) 1)) val 'none))
+    ((_ q? k? val def) (fetch (-select~ (where (when q? (key k?)) 1)) val def))))
+
 (define-syntax gather
   (syntax-rules () ((_ addr val) (fetch (select (= addr (key pos))) val))))
 

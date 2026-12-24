@@ -88,11 +88,11 @@ def test_trace_unit_edges_negative_mlp_pole_and_zero_sum_conv():
     ly0.ov[0, 0, 2] = v
     ly0.mlp[0, 0] = v       # gate = +v
     ly0.mlp[0, 1] = -v      # up = -v  -> negative pole active!
-    # Also plant a zero-sum differencing bGDN conv filter `[-1, +1]` on layer 1 ov_v (head 0, ch 0) reading `v`
-    ly1 = lst.layers[1]
-    assert ly1.mixer == "bgdn"
-    ly1.v_conv[0, 0] = np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
-    ly1.ov[0, 0, 1] = v
+    # Also plant a zero-sum differencing bGDN conv filter `[-1, +1]` on layer 2 (bgdn) ov_v (head 0, ch 0) reading `v`
+    ly2 = lst.layers[2]
+    assert ly2.mixer == "bgdn"
+    ly2.v_conv[0, 0] = np.array([0.0, 0.0, -1.0, 1.0], dtype=np.float32)
+    ly2.ov[0, 0, 1] = v
 
     x = torch.randint(0, 32, (4, 10))
     rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0)
@@ -103,7 +103,35 @@ def test_trace_unit_edges_negative_mlp_pole_and_zero_sum_conv():
     edges_uns = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(0, "mlp", 0)], min_abs_cos=0.1)
     assert len(edges_uns) == 1 and abs(edges_uns[0].score) > 0.1
 
-    # 2. Zero-sum differencing bGDN conv filter must NOT zero out the L0 OV -> L1 OV_v edge!
-    edges_conv = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(1, "ov_v", 0)], min_abs_cos=0.05)
+    # 2. Zero-sum differencing bGDN conv filter must NOT zero out the L0 OV -> L2 OV_v edge!
+    edges_conv = lens.trace_unit_edges(lst, rs, [(0, "ov", 0, 1)], [(2, "ov_v", 0)], min_abs_cos=0.05)
     assert len(edges_conv) == 1 and abs(edges_conv[0].score) > 0.05
+
+
+def test_btga_pair_credits_exact_variance_identity():
+    """`btga_pair_credits` matches direct brute-force centered `(Q_i, K_j)` attention credit to < 1e-5."""
+    lst = _make_heterogeneous_routed_listing(seed=17)
+    x = torch.randint(0, 32, (4, 8))
+    run = interp.interpret(lst, x, dtype=torch.float32)
+    # Layer 1 is bTGA (H=1, D=16)
+    ly = lst.layers[1]
+    assert ly.mixer == "btga"
+    q = run.layers[1]["q"]
+    k = run.layers[1]["k"]
+    A = run.layers[1]["A"]
+    rms_c, signed_c = lens.btga_pair_credits(ly, q, k, A, causal=lst.causal)
+
+    # Brute-force reference for (h=0, i=2, j=5): uniform-centered score contribution E_A[(raw - mean_unif_raw)^2]
+    B, T, H, D = q.shape
+    scale = D ** -0.5
+    B_0 = float(ly.B[0, 2, 5])
+    qi = q[:, :, 0, 2]           # [B, T]
+    kj = k[:, :, 0, 5]           # [B, T]
+    A0 = A[:, 0]                 # [B, T, T]
+    k_unif = kj.cumsum(dim=1) / torch.arange(1, T + 1, dtype=torch.float32).view(1, T)
+    diff = (B_0 * scale) * qi[:, :, None] * (kj[:, None, :] - k_unif[:, :, None])
+    ref_rms = ((A0 * diff.square()).sum(dim=-1).mean()).sqrt().item()
+    assert abs(float(rms_c[0, 2, 5].item()) - ref_rms) < 1e-5
+    assert signed_c.shape == (H, D, D)
+
 
