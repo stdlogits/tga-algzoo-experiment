@@ -1,3 +1,4 @@
+from .batched import BatchedModel, train_batched
 from .inspect import format_report, inspect_model
 from .models import (
     AlgZooRNN,
@@ -9,6 +10,7 @@ from .models import (
     ModelConfig,
     build_model,
     count_parameters,
+    fla_gdn_available,
 )
 from .optim import (
     DEFAULT_LR,
@@ -31,6 +33,7 @@ __all__ = [
     "BGDNTransformer",
     "BTGAAttention",
     "BTGATransformer",
+    "BatchedModel",
     "GatedDeltaNet",
     "HybridTransformer",
     "ModelConfig",
@@ -46,6 +49,7 @@ __all__ = [
     "enumerate_discrete",
     "evaluate",
     "evaluate_weight_noise",
+    "fla_gdn_available",
     "format_report",
     "get_task",
     "inspect_model",
@@ -53,4 +57,5 @@ __all__ = [
     "sample_batch",
     "split_parameters",
     "train",
+    "train_batched",
 ]

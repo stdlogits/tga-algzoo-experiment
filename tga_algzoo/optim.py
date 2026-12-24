@@ -211,8 +211,9 @@ def _padded_normuonh_moments_only(
 @dataclass
 class _PaddedBucket:
     params: list[Tensor]
-    shapes: list[tuple[int, int]]
-    shape_runs: list[tuple[int, int, int, int, bool]]  # (start, end, long_dim, short_dim, transposed)
+    shapes: list[tuple[int, ...]]
+    # (slot_start, slot_end, p_start, p_end, long_dim, short_dim, transposed, is_3d)
+    shape_runs: list[tuple[int, int, int, int, int, int, bool, bool]]
     group_indices: list[int]
     unpadded_views: list[Tensor]
     master: Tensor
@@ -232,17 +233,17 @@ class _PaddedBucket:
     beta2: float
     eps: float
     ns_steps: int
-    uniform_untransposed: bool
+    uniform_untransposed_2d: bool
     base_lrs: tuple[float, ...] | None = None
 
 
 class NorMuonH(torch.optim.Optimizer):
     """Spectrally scaled NorMuon with Hyperball sphere retraction or free norm.
 
-    Packs all 2D matrices across parameter groups into ONE canonical tall-or-square
-    padded batch ``[N, L_max, S_max]`` per device/dtype/hyperparameter set (storing
-    wide ``R < C`` matrices transposed) so MPS, CUDA, and CPU execute a single set
-    of batched kernels per step without triggering multi-bucket dispatch overhead.
+    Packs all 2D ``(R, C)`` and stacked 3D ``(S, R, C)`` matrices across parameter
+    groups into ONE canonical tall-or-square padded batch ``[N, L_max, S_max]`` per
+    device/dtype/hyperparameter set (storing wide ``R < C`` matrices transposed) so
+    MPS, CUDA, and CPU execute a single set of batched kernels per step.
     """
 
     def __init__(
@@ -255,6 +256,7 @@ class NorMuonH(torch.optim.Optimizer):
         ns_steps: int = 5,
         hyperball: bool = True,
         compile: bool = False,
+        compile_mode: str = "default",
     ) -> None:
         defaults = {
             "lr": lr,
@@ -267,7 +269,11 @@ class NorMuonH(torch.optim.Optimizer):
         super().__init__(params, defaults)
         self._bucket_cache: dict[tuple, _PaddedBucket] = {}
         self._fast_plan: tuple[list[Tensor], list[_PaddedBucket]] | None = None
-        self._step_fn = torch.compile(_padded_normuonh_step) if compile else _padded_normuonh_step
+        self._step_fn = (
+            torch.compile(_padded_normuonh_step, mode=compile_mode)
+            if compile
+            else _padded_normuonh_step
+        )
 
     def _get_or_build_bucket(
         self,
@@ -291,73 +297,137 @@ class NorMuonH(torch.optim.Optimizer):
             ):
                 return bucket
 
-        # Sort by (rows, cols) so same-shape matrices form contiguous slices for grad packing.
-        sorted_entries = sorted(entries, key=lambda item: (item[0].shape[0], item[0].shape[1]))
+        # Sort by (ndim, rows, cols) so same-shape matrices form contiguous slices for grad packing.
+        sorted_entries = sorted(
+            entries, key=lambda item: (item[0].ndim, item[0].shape[-2], item[0].shape[-1])
+        )
         params = [item[0] for item in sorted_entries]
-        group_indices = [item[1] for item in sorted_entries]
-        hyperballs = [item[2] for item in sorted_entries]
-        shapes = [(p.shape[0], p.shape[1]) for p in params]
+        shapes = [tuple(p.shape) for p in params]
 
-        n = len(params)
-        l_max = max(max(r, c) for r, c in shapes)
-        s_max = max(min(r, c) for r, c in shapes)
+        n_slots = sum(1 if p.ndim == 2 else p.shape[0] for p in params)
+        l_max = max(max(p.shape[-2], p.shape[-1]) for p in params)
+        s_max = max(min(p.shape[-2], p.shape[-1]) for p in params)
 
-        master = torch.zeros((n, l_max, s_max), dtype=torch.float32, device=dev)
-        grad_buf = torch.zeros((n, l_max, s_max), dtype=torch.float32, device=dev)
-        mom = torch.zeros((n, l_max, s_max), dtype=torch.float32, device=dev)
-        sec = torch.zeros((n, l_max, 1), dtype=torch.float32, device=dev)
-        radius = torch.empty((n, 1, 1), dtype=torch.float32, device=dev)
-        vec = torch.zeros((n, s_max), dtype=torch.float32, device=dev)
+        master = torch.zeros((n_slots, l_max, s_max), dtype=torch.float32, device=dev)
+        grad_buf = torch.zeros((n_slots, l_max, s_max), dtype=torch.float32, device=dev)
+        mom = torch.zeros((n_slots, l_max, s_max), dtype=torch.float32, device=dev)
+        sec = torch.zeros((n_slots, l_max, 1), dtype=torch.float32, device=dev)
+        radius = torch.empty((n_slots, 1, 1), dtype=torch.float32, device=dev)
+        vec = torch.zeros((n_slots, s_max), dtype=torch.float32, device=dev)
         vec[:, 0] = 1.0
-        aspect_factors = torch.empty((n, 1, 1), dtype=torch.float32, device=dev)
-        short_inv = torch.empty((n, 1, 1), dtype=torch.float32, device=dev)
-        hyperball_mask = torch.tensor(hyperballs, dtype=torch.bool, device=dev).view(n, 1, 1)
-        valid_mask = torch.zeros((n, l_max, s_max), dtype=torch.float32, device=dev)
+        aspect_factors = torch.empty((n_slots, 1, 1), dtype=torch.float32, device=dev)
+        short_inv = torch.empty((n_slots, 1, 1), dtype=torch.float32, device=dev)
+        hyperballs_flat: list[bool] = []
+        group_indices: list[int] = []
+        valid_mask = torch.zeros((n_slots, l_max, s_max), dtype=torch.float32, device=dev)
 
         unpadded_views: list[Tensor] = []
-        for i, (p, (r, c)) in enumerate(zip(params, shapes)):
+        slot_offsets: list[tuple[int, int]] = []
+        off = 0
+        for p, gi, hb in sorted_entries:
+            is_3d = p.ndim == 3
+            count = p.shape[0] if is_3d else 1
+            r, c = p.shape[-2], p.shape[-1]
             transposed = r < c
             long_d, short_d = (c, r) if transposed else (r, c)
             st = self.state[p]
+
             if st:
                 m_src = st["master"].to(dev, dtype=torch.float32)
                 mom_src = st["momentum"].to(dev, dtype=torch.float32)
                 sec_src = st["second_moment"].to(dev, dtype=torch.float32)
-                master[i, :long_d, :short_d].copy_(m_src.T if transposed else m_src)
-                mom[i, :long_d, :short_d].copy_(mom_src.T if transposed else mom_src)
-                sec[i, :long_d, :1].copy_(sec_src.T if transposed else sec_src)
-                radius[i].copy_(st["radius"].to(dev, dtype=torch.float32).reshape(1, 1))
-                v_src = st["spectral_vector"].to(dev, dtype=torch.float32)
-                if v_src.numel() == short_d:
-                    vec[i, :short_d].copy_(v_src)
+                if is_3d:
+                    master[off : off + count, :long_d, :short_d].copy_(m_src.mT if transposed else m_src)
+                    mom[off : off + count, :long_d, :short_d].copy_(mom_src.mT if transposed else mom_src)
+                    sec[off : off + count, :long_d, :1].copy_(sec_src.mT if transposed else sec_src)
+                    radius[off : off + count].copy_(
+                        st["radius"].to(dev, dtype=torch.float32).reshape(count, 1, 1)
+                    )
+                    v_src = st["spectral_vector"].to(dev, dtype=torch.float32)
+                    if v_src.shape == (count, short_d):
+                        vec[off : off + count, :short_d].copy_(v_src)
+                else:
+                    master[off, :long_d, :short_d].copy_(m_src.T if transposed else m_src)
+                    mom[off, :long_d, :short_d].copy_(mom_src.T if transposed else mom_src)
+                    sec[off, :long_d, :1].copy_(sec_src.T if transposed else sec_src)
+                    radius[off].copy_(st["radius"].to(dev, dtype=torch.float32).reshape(1, 1))
+                    v_src = st["spectral_vector"].to(dev, dtype=torch.float32)
+                    if v_src.numel() == short_d:
+                        vec[off, :short_d].copy_(v_src)
             else:
                 p_f = p.detach().float()
-                master[i, :long_d, :short_d].copy_(p_f.T if transposed else p_f)
-                radius[i].fill_(master[i, :long_d, :short_d].norm())
+                if is_3d:
+                    master[off : off + count, :long_d, :short_d].copy_(p_f.mT if transposed else p_f)
+                    radius[off : off + count].copy_(
+                        master[off : off + count, :long_d, :short_d].norm(dim=(-2, -1), keepdim=True)
+                    )
+                else:
+                    master[off, :long_d, :short_d].copy_(p_f.T if transposed else p_f)
+                    radius[off].fill_(master[off, :long_d, :short_d].norm())
 
-            aspect_factors[i].fill_(math.sqrt(r / c))
-            short_inv[i].fill_(1.0 / short_d)
-            valid_mask[i, :long_d, :short_d].fill_(1.0)
+            aspect_factors[off : off + count].fill_(math.sqrt(r / c))
+            short_inv[off : off + count].fill_(1.0 / short_d)
+            valid_mask[off : off + count, :long_d, :short_d].fill_(1.0)
+            hyperballs_flat.extend([hb] * count)
+            group_indices.extend([gi] * count)
 
-            view = master[i, :long_d, :short_d].T if transposed else master[i, :long_d, :short_d]
+            if is_3d:
+                view = (
+                    master[off : off + count, :long_d, :short_d].mT
+                    if transposed
+                    else master[off : off + count, :long_d, :short_d]
+                )
+                st["master"] = view
+                st["momentum"] = (
+                    mom[off : off + count, :long_d, :short_d].mT
+                    if transposed
+                    else mom[off : off + count, :long_d, :short_d]
+                )
+                st["second_moment"] = (
+                    sec[off : off + count, :long_d, :1].mT
+                    if transposed
+                    else sec[off : off + count, :long_d, :1]
+                )
+                st["radius"] = radius[off : off + count].reshape(count)
+                st["spectral_vector"] = vec[off : off + count, :short_d]
+            else:
+                view = (
+                    master[off, :long_d, :short_d].T if transposed else master[off, :long_d, :short_d]
+                )
+                st["master"] = view
+                st["momentum"] = (
+                    mom[off, :long_d, :short_d].T if transposed else mom[off, :long_d, :short_d]
+                )
+                st["second_moment"] = (
+                    sec[off, :long_d, :1].T if transposed else sec[off, :long_d, :1]
+                )
+                st["radius"] = radius[off].squeeze()
+                st["spectral_vector"] = vec[off, :short_d]
+
             unpadded_views.append(view)
-            # Zero-copy unpadded views in self.state[p] for state_dict compatibility.
-            st["master"] = view
-            st["momentum"] = mom[i, :long_d, :short_d].T if transposed else mom[i, :long_d, :short_d]
-            st["second_moment"] = sec[i, :long_d, :1].T if transposed else sec[i, :long_d, :1]
-            st["radius"] = radius[i].squeeze()
-            st["spectral_vector"] = vec[i, :short_d]
+            slot_offsets.append((off, off + count))
+            off += count
 
-        shape_runs: list[tuple[int, int, int, int, bool]] = []
+        hyperball_mask = torch.tensor(hyperballs_flat, dtype=torch.bool, device=dev).view(n_slots, 1, 1)
+
+        shape_runs: list[tuple[int, int, int, int, int, int, bool, bool]] = []
         i = 0
-        while i < n:
-            r, c = shapes[i]
+        while i < len(params):
+            is_3d = params[i].ndim == 3
+            r, c = params[i].shape[-2], params[i].shape[-1]
             j = i + 1
-            while j < n and shapes[j] == (r, c):
+            while (
+                j < len(params)
+                and (params[j].ndim == 3) == is_3d
+                and params[j].shape[-2] == r
+                and params[j].shape[-1] == c
+            ):
                 j += 1
             transposed = r < c
             long_d, short_d = (c, r) if transposed else (r, c)
-            shape_runs.append((i, j, long_d, short_d, transposed))
+            shape_runs.append(
+                (slot_offsets[i][0], slot_offsets[j - 1][1], i, j, long_d, short_d, transposed, is_3d)
+            )
             i = j
 
         bucket = _PaddedBucket(
@@ -376,40 +446,59 @@ class NorMuonH(torch.optim.Optimizer):
             short_inv=short_inv,
             hyperball_mask=hyperball_mask,
             valid_mask=valid_mask,
-            base_step_scale=torch.zeros((n, 1, 1), dtype=torch.float32, device=dev),
+            base_step_scale=torch.zeros((n_slots, 1, 1), dtype=torch.float32, device=dev),
             dtype=dtype,
             device=dev,
             mu=mu,
             beta2=beta2,
             eps=eps,
             ns_steps=ns_steps,
-            uniform_untransposed=(len(shape_runs) == 1 and not shape_runs[0][4]),
+            uniform_untransposed_2d=(
+                len(shape_runs) == 1 and not shape_runs[0][6] and not shape_runs[0][7]
+            ),
         )
         self._bucket_cache[cache_key] = bucket
         return bucket
 
     def _step_bucket(self, bucket: _PaddedBucket, group_lrs: list[float]) -> None:
         dtype = bucket.dtype
-        if bucket.uniform_untransposed:
+        if bucket.uniform_untransposed_2d:
             if dtype == torch.float32:
                 grad = torch.stack([p.grad.detach() for p in bucket.params])
             else:
                 grad = torch.stack([p.grad.detach().float() for p in bucket.params])
         else:
             # Padded entries of grad_buf stay zero from initialization; only valid slices are written.
-            for start, end, long_d, short_d, transposed in bucket.shape_runs:
-                if end - start == 1:
-                    g_raw = bucket.params[start].grad.detach()
+            for s_start, s_end, p_start, p_end, long_d, short_d, transposed, is_3d in bucket.shape_runs:
+                if p_end - p_start == 1:
+                    g_raw = bucket.params[p_start].grad.detach()
                     g_f = g_raw if dtype == torch.float32 else g_raw.float()
-                    bucket.grad_buf[start, :long_d, :short_d].copy_(g_f.T if transposed else g_f)
+                    if is_3d:
+                        bucket.grad_buf[s_start:s_end, :long_d, :short_d].copy_(
+                            g_f.mT if transposed else g_f
+                        )
+                    else:
+                        bucket.grad_buf[s_start, :long_d, :short_d].copy_(
+                            g_f.T if transposed else g_f
+                        )
+                elif is_3d:
+                    if dtype == torch.float32:
+                        cat_g = torch.cat([p.grad.detach() for p in bucket.params[p_start:p_end]], dim=0)
+                    else:
+                        cat_g = torch.cat(
+                            [p.grad.detach().float() for p in bucket.params[p_start:p_end]], dim=0
+                        )
+                    bucket.grad_buf[s_start:s_end, :long_d, :short_d].copy_(
+                        cat_g.mT if transposed else cat_g
+                    )
                 else:
                     if dtype == torch.float32:
-                        stacked = torch.stack([p.grad.detach() for p in bucket.params[start:end]])
+                        stacked = torch.stack([p.grad.detach() for p in bucket.params[p_start:p_end]])
                     else:
                         stacked = torch.stack(
-                            [p.grad.detach().float() for p in bucket.params[start:end]]
+                            [p.grad.detach().float() for p in bucket.params[p_start:p_end]]
                         )
-                    bucket.grad_buf[start:end, :long_d, :short_d].copy_(
+                    bucket.grad_buf[s_start:s_end, :long_d, :short_d].copy_(
                         stacked.mT if transposed else stacked
                     )
             grad = bucket.grad_buf
@@ -486,13 +575,20 @@ class NorMuonH(torch.optim.Optimizer):
             torch._foreach_copy_(bucket.params, bucket.unpadded_views)
         else:
             cast = new_master.to(dtype)
-            torch._foreach_copy_(
-                bucket.params,
-                [
-                    cast[i, :c, :r].T if r < c else cast[i, :r, :c]
-                    for i, (r, c) in enumerate(bucket.shapes)
-                ],
-            )
+            cast_views = []
+            off = 0
+            for shape in bucket.shapes:
+                if len(shape) == 3:
+                    cnt, r, c = shape
+                    cast_views.append(
+                        cast[off : off + cnt, :c, :r].mT if r < c else cast[off : off + cnt, :r, :c]
+                    )
+                    off += cnt
+                else:
+                    r, c = shape
+                    cast_views.append(cast[off, :c, :r].T if r < c else cast[off, :r, :c])
+                    off += 1
+            torch._foreach_copy_(bucket.params, cast_views)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -755,6 +851,7 @@ def build_optimizers(
     *,
     lr: float = DEFAULT_LR,
     compile: bool = False,
+    compile_mode: str = "default",
 ) -> list[torch.optim.Optimizer]:
     """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
     parameters = split_parameters(model)
@@ -779,6 +876,7 @@ def build_optimizers(
         [make_group(name, hyperball=is_hyperball_group(name)) for name in OPTIMIZER_GROUPS[0]],
         lr=budget,
         compile=compile,
+        compile_mode=compile_mode,
     )
     nadam = NAdam([make_group(name) for name in OPTIMIZER_GROUPS[1]], lr=lr)
     return [normuonh, nadam]

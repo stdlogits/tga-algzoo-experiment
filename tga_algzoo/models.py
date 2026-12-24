@@ -25,6 +25,67 @@ MixerType = Literal["btga", "bgdn"]
 DECAY_STEP_RANGE = (1e-3, 1e-1)
 GDN_WY_CHUNK_SIZE = 64
 
+try:
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdn
+except (ImportError, OSError):
+    _fla_chunk_gdn = None
+
+
+def fla_gdn_available() -> bool:
+    """Whether optional CUDA flash-linear-attention gated delta rule kernels are available."""
+    return _fla_chunk_gdn is not None
+
+
+def should_use_fla_gdn(device: torch.device, seq_len: int, head_dim: int) -> bool:
+    """Dispatch to FLA on CUDA at scale-ladder shapes (T >= 32 or head_dim >= 32) where it beats WY."""
+    return (
+        _fla_chunk_gdn is not None
+        and device.type == "cuda"
+        and (seq_len >= 32 or head_dim >= 32)
+        and not torch.compiler.is_compiling()
+    )
+
+
+def fla_gdn_recurrence(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b_logits: torch.Tensor,
+    scale: float,
+    decay: torch.Tensor | None = None,
+    raw_decay: torch.Tensor | None = None,
+    A_log: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    need_state: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run FLA's fused chunk_gated_delta_rule on CUDA with negative eigenvalues."""
+    assert _fla_chunk_gdn is not None
+    kwargs: dict = {
+        "q": q.contiguous(),
+        "k": k.contiguous(),
+        "v": v.contiguous(),
+        "beta": b_logits.float().contiguous(),
+        "scale": scale,
+        "output_final_state": need_state,
+        "use_qk_l2norm_in_kernel": False,
+        "use_beta_sigmoid_in_kernel": True,
+        "allow_neg_eigval": True,
+        "state_v_first": False,
+        "disable_recompute": False,
+    }
+    if raw_decay is not None and A_log is not None and dt_bias is not None:
+        kwargs["g"] = raw_decay.contiguous()
+        kwargs["A_log"] = A_log
+        kwargs["dt_bias"] = dt_bias
+        kwargs["use_gate_in_kernel"] = True
+    else:
+        assert decay is not None
+        kwargs["g"] = decay.float().contiguous()
+        kwargs["use_gate_in_kernel"] = False
+    return _fla_chunk_gdn(**kwargs)
+
+
 _GDN_MASK_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
 
 
@@ -570,44 +631,60 @@ class GatedDeltaNet(nn.Module):
         qk_norm = _l2norm(qk_act.view(B, T, 2 * H, D_h), self.eps)
         q_f_unit, k_f = qk_norm.split((H, H), dim=2)
 
-        decay_h = (
-            -self.A_log.float().exp()[None, None, :]
-            * F.softplus(raw_decay.float() + self.dt_bias.float()[None, None, :])
-        ).transpose(1, 2)
-        beta_h = (2.0 * torch.sigmoid(b_logits.float())).transpose(1, 2)
         b_mat = torch.stack(tuple(self.qk_bilinear), dim=0).float()
 
-        k_h = k_f.transpose(1, 2)
-        v_h = v_act.view(B, T, H, D_h).transpose(1, 2)
-        if fast_last:
-            q_h = torch.matmul(q_f_unit[:, -1:].transpose(1, 2), b_mat * (D_h**-0.5))
-        elif not return_cache:
-            q_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat * (D_h**-0.5))
+        if should_use_fla_gdn(x.device, T, D_h) and not return_cache and not fast_last:
+            q_routed_f = torch.matmul(q_f_unit.transpose(1, 2), b_mat).transpose(1, 2)
+            output, state = fla_gdn_recurrence(
+                q=q_routed_f,
+                k=k_f,
+                v=v_act.view(B, T, H, D_h),
+                b_logits=b_logits,
+                scale=D_h**-0.5,
+                raw_decay=raw_decay,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                need_state=False,
+            )
+            decay_h = beta_h = q_routed_h = None
         else:
-            q_routed_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat)
-            q_h = q_routed_h * (D_h**-0.5)
+            decay_h = (
+                -self.A_log.float().exp()[None, None, :]
+                * F.softplus(raw_decay.float() + self.dt_bias.float()[None, None, :])
+            ).transpose(1, 2)
+            beta_h = (2.0 * torch.sigmoid(b_logits.float())).transpose(1, 2)
 
-        use_wy = x.device.type in ("mps", "cuda") or D_h > 8
-        if use_wy:
-            output, state = self._recurrence_wy(
-                q_h,
-                k_h,
-                v_h,
-                decay_h,
-                beta_h,
-                last_only=fast_last,
-                need_state=return_cache,
-            )
-        else:
-            output, state = self._recurrence_cpu(
-                q_h,
-                k_h,
-                v_h,
-                decay_h.exp(),
-                beta_h,
-                last_only=fast_last,
-                need_state=return_cache,
-            )
+            k_h = k_f.transpose(1, 2)
+            v_h = v_act.view(B, T, H, D_h).transpose(1, 2)
+            if fast_last:
+                q_h = torch.matmul(q_f_unit[:, -1:].transpose(1, 2), b_mat * (D_h**-0.5))
+            elif not return_cache:
+                q_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat * (D_h**-0.5))
+            else:
+                q_routed_h = torch.matmul(q_f_unit.transpose(1, 2), b_mat)
+                q_h = q_routed_h * (D_h**-0.5)
+
+            use_wy = x.device.type in ("mps", "cuda") or D_h > 8
+            if use_wy:
+                output, state = self._recurrence_wy(
+                    q_h,
+                    k_h,
+                    v_h,
+                    decay_h,
+                    beta_h,
+                    last_only=fast_last,
+                    need_state=return_cache,
+                )
+            else:
+                output, state = self._recurrence_cpu(
+                    q_h,
+                    k_h,
+                    v_h,
+                    decay_h.exp(),
+                    beta_h,
+                    last_only=fast_last,
+                    need_state=return_cache,
+                )
 
         out_t = 1 if fast_last else T
         gate_logits = gate_logits.view(B, out_t, H, D_h)

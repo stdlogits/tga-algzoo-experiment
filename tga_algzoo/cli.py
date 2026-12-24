@@ -62,6 +62,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use torch.compile for model and batched NorMuonH updates.",
     )
+    p_train.add_argument(
+        "--compile-mode",
+        type=str,
+        default="default",
+        choices=["default", "reduce-overhead"],
+        help="torch.compile mode (reduce-overhead enables CUDA Graphs on CUDA).",
+    )
     p_train.add_argument("--run", required=True, help="Run directory name under runs/ (or path).")
 
     p_eval = sub.add_parser("eval", help="Evaluate a checkpoint (and optional weight noise).")
@@ -102,14 +109,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_zoo.add_argument("--mps", type=int, default=0, help="Additional MPS workers alongside --workers CPU workers.")
     p_zoo.add_argument("--threads", type=int, default=2, help="Torch threads per worker.")
     p_zoo.add_argument("--device", type=str, default="cpu")
+    p_zoo.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
+    p_zoo.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
     p_zoo.add_argument("--runs-dir", type=str, default="runs")
     p_zoo.add_argument("--out", type=str, default=None, help="JSON output path (plan, select); selection to read (circuits, export).")
 
     p_cen = sub.add_parser("census", help="Train the census: small models on tasks chosen to cover what shrdlu can say.")
     p_cen.add_argument("action", choices=["train"])
     p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
-    p_cen.add_argument("--mps", type=int, default=6, help="MPS training workers.")
-    p_cen.add_argument("--cpu", type=int, default=10, help="CPU training workers.")
+    p_cen.add_argument("--mps", type=int, default=3, help="MPS training workers (each batches all seeds).")
+    p_cen.add_argument("--cpu", type=int, default=8, help="CPU training workers.")
+    p_cen.add_argument("--cuda", type=int, default=0, help="CUDA training workers (each batches all seeds).")
+    p_cen.add_argument("--compile", action="store_true", help="Enable torch.compile (CUDA/CPU).")
+    p_cen.add_argument("--compile-mode", type=str, default="default", choices=["default", "reduce-overhead"])
     p_cen.add_argument("--runs-dir", type=str, default="runs")
 
     p_circ = sub.add_parser("circuit", help="Trace a unit circuit (QK, OV, MLP units and causal edges) and draw it.")
@@ -179,6 +191,7 @@ def main(argv: list[str] | None = None) -> None:
             save_intermediate=args.save_intermediate,
             device=args.device,
             compile=args.compile,
+            compile_mode=args.compile_mode,
         )
         run_dir = Path(args.run) if "/" in args.run else Path("runs") / args.run
         train(model_cfg, train_cfg, run_dir)
@@ -327,16 +340,35 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "census":
         from . import census
 
-        census.train_batches(args.batches, mps=args.mps, cpu=args.cpu, runs_dir=args.runs_dir)
+        census.train_batches(
+            args.batches,
+            mps=args.mps,
+            cpu=args.cpu,
+            cuda=args.cuda,
+            runs_dir=args.runs_dir,
+            compile=args.compile,
+            compile_mode=args.compile_mode,
+        )
         return
 
     if args.command == "zoo":
         from . import zoo
 
         if args.action == "train":
-            zoo.train_grid(args.tasks, names=args.cells, arch=args.arch, steps=args.steps or zoo.ZOO_TRAIN["steps"],
-                           seeds=args.seeds, workers=args.workers, threads=args.threads, mps=args.mps,
-                           runs_dir=args.runs_dir, device=args.device)
+            zoo.train_grid(
+                args.tasks,
+                names=args.cells,
+                arch=args.arch,
+                steps=args.steps or zoo.ZOO_TRAIN["steps"],
+                seeds=args.seeds,
+                workers=args.workers,
+                threads=args.threads,
+                mps=args.mps,
+                runs_dir=args.runs_dir,
+                device=args.device,
+                compile=args.compile,
+                compile_mode=args.compile_mode,
+            )
             return
         if args.action == "export":
             rows = zoo.export(args.out or "data/summary/zoo_select.json", "export/tga-algzoo", runs_dir=args.runs_dir)

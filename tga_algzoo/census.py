@@ -13,12 +13,13 @@ from pathlib import Path
 
 import torch
 
+from .batched import train_batched
 from .models import ModelConfig
 from .train import TrainConfig, train
 
 WIDTHS = {"s": {"d_model": 8, "n_heads": 2, "mlp_dim": 16}, "l": {"d_model": 32, "n_heads": 2, "mlp_dim": 64}}
 SEEDS = 3
-TRAIN = {"steps": 10_000, "batch_size": 1024, "eval_every": 1000}
+TRAIN = {"steps": 10_000, "batch_size": 1024, "eval_every": 2000, "eval_samples": 8192}
 
 
 @dataclass(frozen=True)
@@ -130,27 +131,63 @@ def _init_worker(devices, threads: int) -> None:
     torch.set_num_threads(threads)
 
 
-def train_one(job: tuple[str, str, int, str]) -> str:
-    """Train one (entry, width, seed); skipped if its checkpoint exists. Returns the run directory."""
-    run, width, seed, runs_dir = job
-    e = find_entry(run)
-    run_dir = Path(runs_dir) / run
-    if (run_dir / "checkpoint.pt").exists():
-        return f"{run} (exists)"
-    tc = TrainConfig(**TRAIN, seed=seed, data_seed=seed, device=_DEVICE)
-    out = train(e.config(width), tc, run_dir, verbose=False)
-    m = out["eval_metrics"]
-    return f"{run} [{_DEVICE}] " + (f"acc {m['accuracy']:.4f}" if "accuracy" in m else f"rmse {m['rmse']:.4f}")
+def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str]) -> str:
+    """Train all missing seeds for one (entry, width) (batched on MPS/CUDA, sequential on CPU)."""
+    entry_name, width, seeds, runs_dir, compile_flag, compile_mode = job
+    e = find_entry(f"{entry_name}_{width}_s0")
+    missing: list[tuple[int, Path]] = []
+    for s in seeds:
+        rd = Path(runs_dir) / e.run(width, s)
+        if not (rd / "checkpoint.pt").exists():
+            missing.append((s, rd))
+    if not missing:
+        return f"{entry_name}_{width} (all {len(seeds)} exist)"
+    base_kwargs = {
+        **TRAIN,
+        "device": _DEVICE,
+        "compile": compile_flag,
+        "compile_mode": compile_mode,
+    }
+    if len(missing) > 1 and _DEVICE in ("mps", "cuda"):
+        m_seeds = [s for s, _ in missing]
+        m_dirs = [rd for _, rd in missing]
+        tc = TrainConfig(**base_kwargs)
+        outs = train_batched(e.config(width), m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        ms = [o["eval_metrics"] for o in outs]
+        key = "accuracy" if "accuracy" in ms[0] else "rmse"
+        vals = "/".join(f"{m[key]:.3f}" for m in ms)
+        return f"{entry_name}_{width} x{len(m_seeds)} [{_DEVICE}, batched] {key} {vals}"
+    outs = []
+    for s, rd in missing:
+        tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
+        outs.append(train(e.config(width), tc, rd, verbose=False))
+    ms = [o["eval_metrics"] for o in outs]
+    key = "accuracy" if "accuracy" in ms[0] else "rmse"
+    vals = "/".join(f"{m[key]:.3f}" for m in ms)
+    return f"{entry_name}_{width} x{len(missing)} [{_DEVICE}] {key} {vals}"
 
 
-def train_batches(batches=None, *, mps: int = 6, cpu: int = 10, threads: int = 1, runs_dir: str = "runs") -> None:
-    """Train every run of the given batches on a pool of MPS and CPU workers (biggest first)."""
-    jobs = [(e.run(w, s), w, s, runs_dir) for e in entries(batches) for w in WIDTHS for s in range(SEEDS)]
-    jobs.sort(key=lambda j: (j[1] != "l", -find_entry(j[0]).layers))
+def train_batches(
+    batches=None,
+    *,
+    mps: int = 3,
+    cpu: int = 8,
+    cuda: int = 0,
+    threads: int = 1,
+    runs_dir: str = "runs",
+    compile: bool = False,
+    compile_mode: str = "default",
+) -> None:
+    """Train every run of the given batches (grouped by entry+width so GPU workers batch all seeds)."""
+    seed_tuple = tuple(range(SEEDS))
+    jobs = [(e.name, w, seed_tuple, runs_dir, compile, compile_mode) for e in entries(batches) for w in WIDTHS]
+    jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
+    n_workers = cuda + mps + cpu
     ctx = mp.get_context("spawn")
-    devices = ctx.Manager().Queue()
-    for d in ["mps"] * mps + ["cpu"] * cpu:
-        devices.put(d)
-    with ctx.Pool(mps + cpu, initializer=_init_worker, initargs=(devices, threads)) as pool:
-        for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
-            print(f"[{i}/{len(jobs)}] {r}", flush=True)
+    with ctx.Manager() as mgr:
+        devices = mgr.Queue()
+        for d in ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu:
+            devices.put(d)
+        with ctx.Pool(n_workers, initializer=_init_worker, initargs=(devices, threads)) as pool:
+            for i, r in enumerate(pool.imap_unordered(train_one, jobs), 1):
+                print(f"[{i}/{len(jobs)}] {r}", flush=True)

@@ -20,6 +20,7 @@ from pathlib import Path
 
 import torch
 
+from .batched import train_batched
 from .models import ModelConfig, build_model, count_parameters
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
@@ -31,7 +32,7 @@ FAMILIES: dict[str, dict] = {
 }
 HYBRID_FAMILIES: tuple[str, ...] = ("2nd_argmax", "argmedian", "median")
 SEEDS = 5
-ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3}
+ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3, "eval_every": 2500, "eval_samples": 4096}
 
 
 def arc_params(task: str, h: int, n: int) -> int:
@@ -134,30 +135,67 @@ def _init_zoo_worker(devices, threads: int) -> None:
     torch.set_num_threads(threads)
 
 
-def train_one(job: tuple[str, int, int, int, str, str | None, int, int, str]) -> str:
-    """Train one (cell config, seed); skipped if its checkpoint exists. Returns the run directory."""
-    task, h, n, seed, runs_dir, device, threads, steps, arch = job
+def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, int, str, bool, str]) -> str:
+    """Train all missing seeds for one cell config (batched on MPS/CUDA, sequential on CPU)."""
+    task, h, n, seeds, runs_dir, device, threads, steps, arch, compile_flag, compile_mode = job
     if device is not None:
         torch.set_num_threads(threads)
     dev = _ZOO_DEVICE if device is None else device
     c = Cell(task, h, n, arch=arch)
-    run_dir = Path(runs_dir) / c.run(seed, steps)
-    if (run_dir / "checkpoint.pt").exists():
-        return f"{run_dir} (exists)"
-    tc = TrainConfig(**{**ZOO_TRAIN, "steps": steps}, eval_every=max(500, steps // 32), seed=seed, data_seed=seed, device=dev)
-    train(c.config, tc, run_dir, verbose=False)
-    return f"{run_dir} [{dev}]"
+    missing: list[tuple[int, Path]] = []
+    for s in seeds:
+        rd = Path(runs_dir) / c.run(s, steps)
+        if not (rd / "checkpoint.pt").exists():
+            missing.append((s, rd))
+    if not missing:
+        return f"{c.run(seeds[0], steps)[:-3]} (all {len(seeds)} exist)"
+    eval_every = min(ZOO_TRAIN["eval_every"], max(500, steps // 4))
+    base_kwargs = {
+        **ZOO_TRAIN,
+        "steps": steps,
+        "eval_every": eval_every,
+        "device": dev,
+        "compile": compile_flag,
+        "compile_mode": compile_mode,
+    }
+    if len(missing) > 1 and dev in ("mps", "cuda"):
+        m_seeds = [s for s, _ in missing]
+        m_dirs = [rd for _, rd in missing]
+        tc = TrainConfig(**base_kwargs)
+        train_batched(c.config, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        return f"{c.run(m_seeds[0], steps)[:-3]} x{len(m_seeds)} [{dev}, batched]"
+    for s, rd in missing:
+        tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
+        train(c.config, tc, rd, verbose=False)
+    return f"{c.run(missing[0][0], steps)[:-3]} x{len(missing)} [{dev}]"
 
 
-def train_grid(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
-               workers: int = 8, threads: int = 2, mps: int = 0, runs_dir: str = "runs", device: str = "cpu") -> None:
+def train_grid(
+    tasks=None,
+    *,
+    names=None,
+    arch: str = "auto",
+    steps: int = ZOO_TRAIN["steps"],
+    seeds: int = SEEDS,
+    workers: int = 8,
+    threads: int = 2,
+    mps: int = 0,
+    runs_dir: str = "runs",
+    device: str = "cpu",
+    compile: bool = False,
+    compile_mode: str = "default",
+) -> None:
     jobs, seen = [], set()
     dev_arg = None if mps > 0 else device
+    seed_tuple = tuple(range(seeds))
     for c in cells(tasks, names, arch=arch):
-        for s in range(seeds):
-            if c.run(s, steps) not in seen:
-                seen.add(c.run(s, steps))
-                jobs.append((c.task, c.hidden, c.seq_len, s, runs_dir, dev_arg, threads, steps, c.resolved_arch))
+        base_run = c.run(0, steps)[:-3]
+        if base_run not in seen:
+            seen.add(base_run)
+            jobs.append(
+                (c.task, c.hidden, c.seq_len, seed_tuple, runs_dir, dev_arg, threads, steps,
+                 c.resolved_arch, compile, compile_mode)
+            )
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
     ctx = torch.multiprocessing.get_context("spawn")
     if mps > 0:

@@ -39,6 +39,7 @@ class TrainConfig:
     save_intermediate: int = 0
     device: str = "auto"
     compile: bool = False
+    compile_mode: str = "default"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -289,8 +290,19 @@ def train(
     }
     (run_path / "config.json").write_text(json.dumps(config_doc, indent=2) + "\n")
 
-    optimizers = build_optimizers(raw_model, lr=train_cfg.lr, compile=train_cfg.compile)
-    model: nn.Module = torch.compile(raw_model) if train_cfg.compile else raw_model
+    use_compile = bool(train_cfg.compile) and dev.type in ("cuda", "cpu")
+    use_cudagraph = (
+        use_compile and dev.type == "cuda" and train_cfg.compile_mode == "reduce-overhead"
+    )
+    optimizers = build_optimizers(
+        raw_model,
+        lr=train_cfg.lr,
+        compile=use_compile,
+        compile_mode=train_cfg.compile_mode,
+    )
+    model: nn.Module = (
+        torch.compile(raw_model, mode=train_cfg.compile_mode) if use_compile else raw_model
+    )
     schedule = WSDSchedule(
         total_steps=train_cfg.steps,
         warmup_frac=train_cfg.warmup_frac,
@@ -381,6 +393,9 @@ def train(
                 x, targets = next_batch
             else:
                 x, targets = _next_batch(step - 1)
+
+            if use_cudagraph:
+                torch.compiler.cudagraph_mark_step_begin()
 
             out = model(x)
             is_eval = (

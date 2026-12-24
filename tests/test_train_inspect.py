@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from tga_algzoo.inspect import format_report, inspect_model, unit_cleanliness
@@ -114,3 +115,40 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
             )
         if arch == "bgdn":
             assert "L0" in text and "GDN:" in text and "L0 B_h:" in text
+
+
+@pytest.mark.parametrize(
+    "arch,task,n",
+    [
+        ("btga", "longest_cycle", 4),
+        ("hybrid", "2nd_argmax", 5),
+        ("hybrid", "dyck2", 6),
+        ("bgdn", "running_max", 5),
+    ],
+)
+def test_batched_multi_seed_matches_single_seed(tmp_path, arch: str, task: str, n: int):
+    from tga_algzoo.batched import BatchedModel, train_batched
+    from tga_algzoo.models import build_model
+    from tga_algzoo.tasks import sample_batch, step_generator
+
+    cfg = ModelConfig(task=task, seq_len=n, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
+    seeds = [0, 1, 2]
+
+    # Exact step-0 forward parity
+    singles = [build_model(cfg, seed=s) for s in seeds]
+    bm = BatchedModel(cfg, [build_model(cfg, seed=s) for s in seeds])
+    xs = [sample_batch(task, n, 32, generator=step_generator(s, 0), input_range=cfg.input_range)[0] for s in seeds]
+    out_b = bm(torch.stack(xs, dim=0))
+    for i, s_mod in enumerate(singles):
+        assert torch.allclose(out_b[i], s_mod(xs[i]), atol=1e-5)
+
+    # Full batched training writes standard per-seed checkpoints matching single-seed training
+    tc = TrainConfig(steps=15, batch_size=64, lr=1e-3, eval_every=15, eval_samples=256, device="cpu")
+    b_dirs = [tmp_path / f"b_s{s}" for s in seeds]
+    train_batched(cfg, seeds, tc, b_dirs, verbose=False)
+    for s, bdir in zip(seeds, b_dirs):
+        sdir = tmp_path / f"s_s{s}"
+        train(cfg, TrainConfig(**{**tc.to_dict(), "seed": s, "data_seed": s}), sdir, verbose=False)
+        _, _, pb = load_checkpoint(bdir / "checkpoint.pt", device="cpu")
+        _, _, ps = load_checkpoint(sdir / "checkpoint.pt", device="cpu")
+        assert abs(pb["eval_metrics"]["loss"] - ps["eval_metrics"]["loss"]) < 5e-3
