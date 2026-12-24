@@ -176,6 +176,43 @@ def _build_parser() -> argparse.ArgumentParser:
     p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
     p_simp.add_argument("--json", type=str, default=None, help="Optional JSON path for the per-stage simplification report.")
 
+    p_ev_s = sub.add_parser("eval-shrdlu", help="Check a shrdlu program and optionally evaluate it against a task or etaoin listing.")
+    p_ev_s.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_ev_s.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="Optional task to evaluate exact accuracy/R^2 on.")
+    p_ev_s.add_argument("--etaoin", type=str, default=None, help="Optional .etaoin listing to compare predictions against.")
+    p_ev_s.add_argument("--n-samples", type=int, default=256)
+    p_ev_s.add_argument("--seed", type=int, default=0)
+
+    p_comp = sub.add_parser("compile", help="Mechanistically compile a shrdlu program into an etaoin listing.")
+    p_comp.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_comp.add_argument("--conv-size", type=int, default=4, help="Causal conv width for hybrid/bgdn models.")
+    p_comp.add_argument("--out", type=str, default=None, help="Write the compiled .etaoin listing here instead of printing it.")
+    p_comp.add_argument("--verify", action="store_true", help="Verify compiled listing against shrdlu.eval_program.")
+    p_comp.add_argument("--n-samples", type=int, default=128)
+    p_comp.add_argument("--seed", type=int, default=0)
+
+    p_dec = sub.add_parser("decompile", help="Mechanistically decompile an etaoin listing or checkpoint into a shrdlu program.")
+    p_dec.add_argument("source", type=str, help="An .etaoin listing or .pt checkpoint.")
+    p_dec.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="Optional task for realistic input sampling (label-free).")
+    p_dec.add_argument("--n-samples", type=int, default=256, help="Unlabeled calibration+held-out inputs (split 50/50).")
+    p_dec.add_argument("--seed", type=int, default=0)
+    p_dec.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64"], help="Evaluation dtype.")
+    p_dec.add_argument("--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
+    p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for provenance and verification metrics.")
+
+    p_dlm = sub.add_parser("decompile-lm", help="Decompile a prompt/behavior-scoped sparse RelP subcircuit of an LM-scale etaoin listing.")
+    p_dlm.add_argument("listing", type=str, help="Path to an .etaoin listing.")
+    p_dlm.add_argument("--tokens", type=str, default=None, help="Optional .npy or .pt int token batch [B, T].")
+    p_dlm.add_argument("--n-samples", type=int, default=32, help="Fallback synthetic batch size if --tokens is omitted.")
+    p_dlm.add_argument("--seq-len", type=int, default=0, help="Fallback sequence length if --tokens is omitted (0 = listing n).")
+    p_dlm.add_argument("--top-k-heads", type=int, default=12)
+    p_dlm.add_argument("--top-k-mlps", type=int, default=24)
+    p_dlm.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda).")
+    p_dlm.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"])
+    p_dlm.add_argument("--seed", type=int, default=0)
+    p_dlm.add_argument("--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
+    p_dlm.add_argument("--json", type=str, default=None, help="Optional JSON path for subcircuit provenance and metrics.")
+
     return parser
 
 
@@ -360,6 +397,188 @@ def main(argv: list[str] | None = None) -> None:
                   f"{res.report['metric']} {res.report['agree']:.4f}{kl_s}; wrote {args.out}")
         else:
             print(text, end="")
+        return
+
+    if args.command == "eval-shrdlu":
+        import torch
+
+        from . import asm, shrdlu
+        from .tasks import sample_batch
+
+        prog = shrdlu.parse_program(Path(args.program).read_text())
+        issues = shrdlu.check_program(prog)
+        dof = shrdlu.program_dof(prog)
+        if issues:
+            print(f"INVALID ({len(issues)} issues): " + "; ".join(issues))
+            raise SystemExit(1)
+        g = torch.Generator().manual_seed(args.seed)
+        if args.task is not None:
+            x, y = sample_batch(args.task, prog.n, args.n_samples, generator=g, input_range=prog.vocab)
+            res = shrdlu.eval_program(prog, x)
+            if prog.out == 1:
+                yv = y.float().reshape(-1)
+                pv = res.preds.float().reshape(-1)
+                r2 = float(1.0 - ((yv - pv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
+                print(f"ok (dof={dof}, holes={res.has_holes}): task {args.task} R2={r2:.5f}")
+            else:
+                acc = float((res.preds == y).float().mean().item())
+                print(f"ok (dof={dof}, holes={res.has_holes}): task {args.task} acc={acc:.5f}")
+            return
+        if args.etaoin is not None:
+            lst = asm.parse(Path(args.etaoin).read_text())
+            x = (
+                torch.randint(0, prog.vocab, (args.n_samples, prog.n), generator=g)
+                if prog.vocab is not None
+                else torch.randn(args.n_samples, prog.n, generator=g)
+            )
+            res = shrdlu.eval_program(prog, x)
+            run = asm.interpret(lst, x)
+            if prog.out == 1:
+                mv = run.logits.float().reshape(-1)
+                pv = res.preds.float().reshape(-1)
+                r2 = float(1.0 - ((mv - pv) ** 2).sum() / (((mv - mv.mean()) ** 2).sum() + 1e-12))
+                print(f"ok (dof={dof}, holes={res.has_holes}): vs {args.etaoin} R2={r2:.5f}")
+            else:
+                acc = float((res.preds == run.logits.argmax(-1)).float().mean().item())
+                print(f"ok (dof={dof}, holes={res.has_holes}): vs {args.etaoin} agree={acc:.5f}")
+            return
+        print(f"ok ({prog.arch}, n={prog.n}, out={prog.out}, dof={dof})")
+        return
+
+    if args.command == "compile":
+        import torch
+
+        from . import asm, shrdlu
+        from .compile import compile_program
+
+        prog = shrdlu.parse_program(Path(args.program).read_text())
+        lst = compile_program(prog, conv_size=args.conv_size)
+        text = asm.format_listing(lst)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+            print(f"compiled {args.program} -> {args.out} (arch={lst.arch}, L={lst.n_layers}, d={lst.d}, H={lst.heads}, D={lst.head_dim}, M={lst.mlp_dim})")
+        else:
+            print(text, end="")
+        if args.verify:
+            g = torch.Generator().manual_seed(args.seed)
+            x = (
+                torch.randint(0, prog.vocab, (args.n_samples, prog.n), generator=g)
+                if prog.vocab is not None
+                else torch.randn(args.n_samples, prog.n, generator=g)
+            )
+            ev = shrdlu.eval_program(prog, x)
+            run = asm.interpret(lst, x)
+            if prog.out == 1:
+                yv = ev.preds.float().reshape(-1)
+                mv = run.logits.float().reshape(-1)
+                r2 = float(1.0 - ((yv - mv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
+                print(f"verify: R2={r2:.5f}")
+            else:
+                agree = float((ev.preds == run.logits.argmax(-1)).float().mean().item())
+                print(f"verify: agree={agree:.5f}")
+        return
+
+    if args.command == "decompile":
+        import torch
+
+        from .asm import config, disassemble, parse
+        from .decompile import DecompileConfig, decompile
+        from .frame import inputs
+
+        if args.source.endswith(".pt"):
+            model, cfg, _ = load_checkpoint(args.source, device="cpu")
+            lst = disassemble(model, np.eye(cfg.d_model))
+            x = inputs(cfg, args.n_samples, seed=args.seed)
+        else:
+            lst = parse(Path(args.source).read_text())
+            if args.task is not None:
+                x = inputs(config(lst, args.task), args.n_samples, seed=args.seed)
+            else:
+                g = torch.Generator().manual_seed(args.seed)
+                x = (
+                    torch.randint(0, lst.vocab, (args.n_samples, lst.n), generator=g)
+                    if lst.vocab is not None
+                    else torch.randn(args.n_samples, lst.n, generator=g)
+                )
+        res = decompile(
+            lst,
+            x,
+            config=DecompileConfig(seed=args.seed),
+            dtype=parse_eval_dtype(args.dtype) or torch.float32,
+        )
+        if args.json:
+            Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json).write_text(json.dumps({
+                "eval_agree": res.eval_agree,
+                "hole_fraction": res.hole_fraction,
+                "stats": res.stats,
+                "provenance": res.provenance,
+            }, indent=2) + "\n")
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(res.text)
+            ag_s = f"{res.eval_agree:.4f}" if res.eval_agree is not None else "n/a (holes)"
+            print(
+                f"decompiled {args.source} -> {args.out}: agree={ag_s}, "
+                f"holes={res.hole_fraction:.2%}, dof={res.stats['program_dof']}/{res.stats['bank_dof']} "
+                f"({res.stats['elapsed_s']:.2f}s)"
+            )
+        else:
+            print(res.text, end="")
+        return
+
+    if args.command == "decompile-lm":
+        import torch
+
+        from .asm import parse
+        from .lm_decompile import LMDecompileConfig, decompile_lm
+
+        lst = parse(Path(args.listing).read_text())
+        if args.tokens is not None:
+            tp = Path(args.tokens)
+            arr = np.load(tp) if tp.suffix == ".npy" else torch.load(tp, map_location="cpu", weights_only=True)
+            x = torch.as_tensor(arr, dtype=torch.long)
+        else:
+            if lst.vocab is None:
+                raise SystemExit("decompile-lm requires a discrete-token listing")
+            T = args.seq_len if args.seq_len > 0 else lst.n
+            g = torch.Generator().manual_seed(args.seed)
+            x = torch.randint(0, lst.vocab, (args.n_samples, T), generator=g)
+        cfg = LMDecompileConfig(
+            top_k_heads=args.top_k_heads,
+            top_k_mlps=args.top_k_mlps,
+            device=args.device,
+            dtype=parse_eval_dtype(args.dtype) or torch.float32,
+            seed=args.seed,
+        )
+        res = decompile_lm(lst, x, config=cfg)
+        if args.json:
+            Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.json).write_text(json.dumps({
+                "subcircuit_metrics": res.subcircuit_metrics,
+                "stats": res.stats,
+                "circuits": [
+                    {
+                        "name": c.name, "layer": c.layer, "sublayer": c.sublayer, "head": c.head,
+                        "kind": c.kind, "relp_score": c.relp_score, "bank_dof": c.bank_dof,
+                        "expr_dof": c.expr_dof, "causal_kl": c.causal_kl, "control_kl": c.control_kl,
+                        "ablate_kl": c.ablate_kl, "is_hole": c.is_hole, "notes": c.notes,
+                        "metrics": c.metrics,
+                    }
+                    for c in res.circuits
+                ],
+            }, indent=2) + "\n")
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(res.text)
+            print(
+                f"decompiled LM {args.listing} -> {args.out}: "
+                f"lifted {res.stats['heads_lifted']}/{res.stats['heads_inspected']} heads, "
+                f"dof={res.stats['lifted_expr_dof']}/{res.stats['bank_dof']} ({res.stats['elapsed_s']:.2f}s)"
+            )
+        else:
+            print(res.text, end="")
         return
 
     if args.command == "census":
