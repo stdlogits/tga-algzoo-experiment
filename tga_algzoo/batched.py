@@ -401,7 +401,7 @@ class _BatchedGatedDeltaNet(nn.Module):
             out_sb, _ = fla_gdn_recurrence(
                 q=q_routed.reshape(S * B, T, H, D_h),
                 k=k_f.reshape(S * B, T, H, D_h),
-                v=v_act.view(S * B, T, H, D_h),
+                v=v_act.reshape(S * B, T, H, D_h),
                 b_logits=b_logits.reshape(S * B, T, H),
                 decay=decay.reshape(S * B, T, H),
                 scale=D_h**-0.5,
@@ -410,7 +410,7 @@ class _BatchedGatedDeltaNet(nn.Module):
             output = out_sb.view(S, B, T, H, D_h)
         else:
             k_h = k_f.transpose(2, 3).reshape(S * B, H, T, D_h)
-            v_h = v_act.view(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
+            v_h = v_act.reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
             decay_h = decay.transpose(2, 3).reshape(S * B, H, T)
             beta_h = beta.transpose(2, 3).reshape(S * B, H, T)
             if last_only:
