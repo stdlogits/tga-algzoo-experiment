@@ -593,3 +593,80 @@ def test_simplify_bgdn_snaps_controls_convs_and_drops_dead_head():
     # Round-trips cleanly through text -> parse -> interpret
     back = asm.parse(res.text(x))
     assert torch.allclose(asm.interpret(back, x).logits, asm.interpret(res.listing, x).logits, atol=1e-5)
+
+
+def test_simplify_bgdn_merges_q_and_ov_and_compensates_rmsnorm():
+    # 1-layer 1-head bGDN model with duplicate Q channels (q0 == q1, both reading k0 via B)
+    # and duplicate OV channels (ov0 == ov1, identical gate/v/conv -> shared-write merge with
+    # RMSNorm_D write compensation).
+    n, d, H, D, K = 5, 6, 1, 4, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.zeros(d, dtype=np.float32)
+    val_bias[0] = 6.0
+
+    ly = _bgdn_layer(H, D, 0, d, K)
+    ly.A_log[0] = -2.0
+    ly.dt_bias[0] = -1.0
+    ly.k[0, 0, 0] = 1.0
+    ly.k_conv[0, 0] = [0.0, 0.0, 0.0, 2.0]
+    # Duplicate Q channels q0 & q1 (identical reads/convs, splitting weight in B[:, 0])
+    for qi in (0, 1):
+        ly.q[0, qi, 0] = 1.0
+        ly.q_conv[0, qi] = [0.0, 0.0, 0.0, 2.0]
+        ly.B[0, qi] = [1.0, 0.0, 0.0, 0.0]
+    # Duplicate OV channels ov0 & ov1 (identical gate, v, v_conv) writing to slot 2
+    for oi in (0, 1):
+        ly.ov[0, oi, 0, 0] = 6.0
+        ly.ov[0, oi, 1, 1] = 1.0
+        ly.ov[0, oi, 2, 2] = 4.0
+        ly.v_conv[0, oi] = [0.0, 0.0, 0.0, 2.0]
+    # Third OV channel ov2 reading different direction (slot 0) so RMSNorm_D couples ov0/ov1 with ov2
+    ly.ov[0, 2, 0, 0] = 6.0
+    ly.ov[0, 2, 1, 0] = 1.0
+    ly.ov[0, 2, 2, 3] = 2.0
+    ly.v_conv[0, 2] = [0.0, 0.0, 0.0, 1.0]
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 6.0, 1.0, 0.0, 0.0]
+    reads[1] = [0.0, 0.0, -6.0, -1.0, 0.0, 0.0]
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="last", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=2,
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32),
+        layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
+    )
+    x = torch.randn(256, n, generator=torch.Generator().manual_seed(14))
+    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    st = res.report["simplified"]
+    assert st["q"] == 1
+    assert st["ov"] <= 2
+    assert res.report["agree"] >= 0.99
+
+
+def test_simplify_folds_constant_pos_into_discrete_embed():
+    # Discrete 1-layer bTGA where pos is constant across all positions and supplies the anchor
+    # slot needed by the OV gate (zeroing pos alone breaks the model, folding mean(pos) into
+    # embed drops pos cleanly with 100% agreement).
+    n, d, H, D, V = 4, 6, 1, 2, 3
+    embed = np.zeros((V, d), dtype=np.float32)
+    for v in range(V):
+        embed[v, 1 + v] = 2.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    pos[:, 0] = 6.0  # constant across all positions
+    ly = _btga_layer(H, D, 0, d)
+    ly.ov[0, 0, 0, 0] = 6.0   # relies on anchor slot 0 (supplied by pos)
+    ly.ov[0, 0, 1, 1] = 1.0
+    ly.ov[0, 0, 2, 4] = 8.0
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 4] = 6.0
+    reads[1, 2] = 6.0
+    reads[2, 3] = 6.0
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
+    )
+    x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(15))
+    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    assert not res.listing.pos.any()
+    assert res.report["agree"] >= 0.99

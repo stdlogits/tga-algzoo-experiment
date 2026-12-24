@@ -266,7 +266,7 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
 
     raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
-    x_cal = frame.inputs(cfg, 2048)
+    x_cal = frame.inputs(cfg, simplify.default_cal_samples(cfg))
     simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
     g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
     g["run"] = run

@@ -31,7 +31,7 @@ from . import frame
 from .asm import EPS, Listing, PreparedListing, Run, interpret, prepare_listing, unit_means, write_means
 from .models import ModelConfig
 from .runtime import resolve_eval_device_dtype
-from .simplify import Simplified, listing_stats, simplify
+from .simplify import Simplified, default_cal_samples, listing_stats, simplify
 from .tasks import sample_batch, step_generator
 
 
@@ -95,13 +95,16 @@ def active_units(lst: Listing) -> list[str]:
                 k_live = bool(ly.k[h, c].any()) and (ly.mixer == "btga" or bool(ly.k_conv[h, c].any()))
                 if k_live:
                     out.append(f"L{li} K {h}.{c}")
-                q_live = bool(ly.q[h, c].any()) and (
+                q_live = bool(ly.q[h, c].any()) and bool(ly.B[h, c].any()) and (
                     (ly.mixer == "btga" and float(ly.gamma[h, c]) != 0.0)
                     or (ly.mixer == "bgdn" and bool(ly.q_conv[h, c].any()))
                 )
                 if q_live:
                     out.append(f"L{li} Q {h}.{c}")
-                if ly.ov[h, c, 2].any():
+                ov_live = bool(ly.ov[h, c, 2].any()) and (
+                    ly.mixer == "btga" or (bool(ly.ov[h, c, 1].any()) and bool(ly.v_conv[h, c].any()))
+                )
+                if ov_live:
                     out.append(f"L{li} OV {h}.{c}")
         for u in range(M):
             if ly.mlp[u, 2].any():
@@ -180,7 +183,23 @@ def unit_graph(
 
     kept = active_units(lst)
     kept_set = set(kept)
-    means = {u: run.units[u].mean(0) for u in kept}
+
+    def _ablation_baseline(act: torch.Tensor, kind: str) -> torch.Tensor:
+        """Per-position batch mean normally; falls back when a unit has negligible batch variance
+        (constant Q/K key-only/accumulator channels -> 0; purely static positional units -> scalar
+        mean over batch & time, matching `wmeans["pos"]`)."""
+        m = act.mean(0)
+        rms = act.pow(2).mean().sqrt()
+        if float(rms.item()) > 1e-12:
+            b_res = (act - m.unsqueeze(0)).pow(2).mean().sqrt()
+            if float(b_res.item()) < 0.05 * float(rms.item()):
+                if kind in ("k", "q"):
+                    return torch.zeros_like(m)
+                if m.numel() > 1 and float(m.std().item()) > 0.05 * float(rms.item()):
+                    return act.mean().expand_as(m)
+        return m
+
+    means = {u: _ablation_baseline(run.units[u], unit_kind(u)[0]) for u in kept}
     circuit = judge(run.logits)
 
     # Lightweight write means (no [B, T, d] per-unit write caching in run.writes)
@@ -212,14 +231,16 @@ def unit_graph(
             h_u, c_u = map(int, u.split()[2].split("."))
             idx_u = h_u * dh + c_u
             act_u = run.layers[ul]["ov"][..., idx_u]
-            da_u = act_u - act_u.mean(0, keepdim=True)
+            da_u = act_u - means[u].unsqueeze(0)
             W_u = prep.layers[ul].Wo[idx_u]
+            wmeans[u] = means[u][..., None] * W_u
             unit_writer_info[u] = (da_u, W_u, (W_u * W_u).sum())
         elif uk == "mlp":
             c_u = int(u.split()[2])
             act_u = run.layers[ul]["mlp"][..., c_u]
-            da_u = act_u - act_u.mean(0, keepdim=True)
+            da_u = act_u - means[u].unsqueeze(0)
             W_u = prep.layers[ul].W_mlp_d[c_u]
+            wmeans[u] = means[u][..., None] * W_u
             unit_writer_info[u] = (da_u, W_u, (W_u * W_u).sum())
 
     src_deltas: dict[str, torch.Tensor] = {}
@@ -747,7 +768,7 @@ def circuit_report(
     cfg: ModelConfig,
     *,
     n_samples: int = 8192,
-    simplify_samples: int = 2048,
+    simplify_samples: int | None = None,
     keep: float | None = 0.985,
     max_kl: float | None = 0.05,
     max_tail_kl: float | None = 0.25,
@@ -766,7 +787,8 @@ def circuit_report(
         raw_lst = raw_listing
     else:
         raw_lst = source
-        x_cal = frame.inputs(cfg, simplify_samples)
+        n_cal = default_cal_samples(cfg) if simplify_samples is None else simplify_samples
+        x_cal = frame.inputs(cfg, n_cal)
         with torch.enable_grad():
             simp = simplify(
                 raw_lst,
@@ -845,7 +867,9 @@ def readout_report(
 
     out: dict = {"change_metric": "RMSE / sd" if scalar else "answers changed"}
     if cfg.task in POSITION_TASKS and run.layers[-1]["A"] is not None:
-        A = run.layers[-1]["A"][:, :, -1, :n].mean(1)
+        lh = [h for h in range(lst.heads) if lst.layers[-1].ov[h, :, 2].any()]
+        A_raw = run.layers[-1]["A"]
+        A = (A_raw[:, lh, -1, :n] if lh else A_raw[:, :, -1, :n]).mean(1)
         last = _last(ref, lst)
         out["pointer"] = {
             "attention_on_answer": A.gather(1, last[:, None]).mean().item(),

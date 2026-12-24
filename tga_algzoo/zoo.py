@@ -252,7 +252,7 @@ def circuit_one(job: tuple[str, str, int, str, str]) -> str:
 
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
     raw_lst = disassemble(model, np.eye(cfg.d_model))
-    x_cal = frame.inputs(cfg, 2048)
+    x_cal = frame.inputs(cfg, simplify.default_cal_samples(cfg))
     simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
     g = circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
     g["run"] = run
@@ -342,7 +342,7 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
         simp_text = cached_simp.read_text()
     else:
         raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
-        x_cal = frame.inputs(cfg, 2048)
+        x_cal = frame.inputs(cfg, simplify.default_cal_samples(cfg))
         simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
         g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
         g["run"] = run

@@ -173,7 +173,8 @@ def _build_parser() -> argparse.ArgumentParser:
                                              "into a sparse, canonical listing (tga_algzoo/simplify.py).")
     p_simp.add_argument("source", type=str, help="A checkpoint (.pt) or an etaoin listing (with --task).")
     p_simp.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
-    p_simp.add_argument("--n-samples", type=int, default=2048, help="Calibration inputs for simplification.")
+    p_simp.add_argument("--n-samples", type=int, default=0,
+                        help="Calibration inputs for simplification (0 = 4096 for readout=last, 2048 for readout=all).")
     p_simp.add_argument("--keep", type=float, default=0.985, help="Agreement floor (<= 0 disables argmax floor, using KL only).")
     p_simp.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL(p_ref || p_new) in nats (<= 0 disables).")
     p_simp.add_argument("--max-tail-kl", type=float, default=0.25, help="Maximum worst-1%% mean KL (CVaR_99) in nats (<= 0 disables).")
@@ -337,7 +338,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "simplify":
         from .asm import config, disassemble, parse
         from .frame import inputs
-        from .simplify import simplify
+        from .simplify import default_cal_samples, simplify
 
         if args.source.endswith(".pt"):
             model, cfg, _ = load_checkpoint(args.source, device="cpu")
@@ -347,7 +348,8 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit("a listing needs --task")
             lst = parse(Path(args.source).read_text())
             cfg = config(lst, args.task)
-        x = inputs(cfg, args.n_samples)
+        n_cal = default_cal_samples(cfg) if args.n_samples <= 0 else args.n_samples
+        x = inputs(cfg, n_cal)
         sf = None if args.sigfigs <= 0 else args.sigfigs
         keep = None if args.keep <= 0 else args.keep
         max_kl = None if args.max_kl <= 0 else args.max_kl

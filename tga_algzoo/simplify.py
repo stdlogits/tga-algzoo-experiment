@@ -675,6 +675,53 @@ def _is_snapped_open_gate(gate_vec: np.ndarray, one_slot: int | None, nr_one: fl
     return int(np.count_nonzero(gate_vec)) == 1 and float(gate_vec[one_slot]) * nr_one > 1.5
 
 
+def default_cal_samples(cfg) -> int:
+    """Default calibration batch size for `simplify`: 4096 for `readout="last"` (so CVaR_99
+    averages >= 41 predictions) and 2048 for `readout="all"` (which already has 2048 * T)."""
+    return 4096 if getattr(cfg, "readout", "all") == "last" else 2048
+
+
+def _prune_bgdn_ov_layer(
+    lst: Listing,
+    run: Run,
+    l: int,
+    keep_ov: set[tuple[int, int]],
+    *,
+    compensate: bool = True,
+) -> Listing:
+    """Keep only `(h, u) in keep_ov` OV units in layer `l`. For bGDN heads where at least one OV
+    unit was dropped, optionally compensate surviving `ov_write` vectors for the `RMSNorm_D(out_raw)`
+    denominator shift `sqrt(mean(o_kept^2) / mean(o_all^2))`."""
+    out = lst.copy(layers={l}, copy_io=False)
+    ly = out.layers[l]
+    H, D = out.heads, out.head_dim
+    o_l = run.layers[l]["o"] if (compensate and ly.mixer == "bgdn" and l < len(run.layers)) else None
+
+    for h in range(H):
+        dropped_any = False
+        kept_h: list[int] = []
+        for u in range(D):
+            was_live = bool(ly.ov[h, u].any() or (ly.mixer == "bgdn" and ly.v_conv[h, u].any()))
+            if (h, u) not in keep_ov:
+                if was_live:
+                    _zero_ov_unit(ly, h, u)
+                    dropped_any = True
+            elif was_live:
+                kept_h.append(u)
+        if not _head_alive(ly, h):
+            _zero_head(ly, h)
+        elif compensate and ly.mixer == "bgdn" and dropped_any and kept_h and o_l is not None:
+            o_h = o_l[:, :, h]
+            tot = o_h.pow(2).mean()
+            kept_e = o_h[..., kept_h].pow(2).sum(dim=-1).mean() * (1.0 / D)
+            ratio = float(torch.sqrt((kept_e + EPS) / (tot + EPS)).item())
+            if ratio != 1.0:
+                for u in kept_h:
+                    if ly.ov[h, u, 2].any():
+                        ly.ov[h, u, 2] = (ly.ov[h, u, 2].astype(np.float64) * ratio).astype(np.float32)
+    return out
+
+
 def _prune_k_head(
     lst: Listing,
     run: Run,
@@ -927,6 +974,51 @@ def _find_bilinear_pair_merges(
     return cands
 
 
+def _find_shared_write_merges(
+    g_acts: np.ndarray,
+    o_acts: np.ndarray,
+    ws: np.ndarray,
+    act_ids: list[int],
+    *,
+    max_err: float = 0.35,
+) -> list[tuple[float, int, int, np.ndarray]]:
+    """Vectorized Gram-matrix search for mergeable OV pairs in shared-write mode only (valid for
+    bGDN, where `v` passes through conv+SiLU and cannot be linearly combined in weight space)."""
+    k = len(act_ids)
+    if k <= 1:
+        return []
+    G = np.ascontiguousarray(g_acts, dtype=np.float64)
+    GG = G.T @ G
+    g_sq = np.diag(GG)
+    iu, ju = np.triu_indices(k, k=1)
+    g1_sq, g2_sq, g12 = g_sq[iu], g_sq[ju], GG[iu, ju]
+    keep = (g1_sq > 1e-20) & (g2_sq > 1e-20) & (g12 > 0.0)
+    if not keep.any():
+        return []
+    iu_k, ju_k = iu[keep], ju[keep]
+    alpha_k = g12[keep] / g1_sq[keep]
+    res_sq = np.maximum(0.0, g2_sq[keep] - alpha_k * alpha_k * g1_sq[keep]) / g2_sq[keep]
+    pass_idx = np.flatnonzero(res_sq <= 0.09)
+    if len(pass_idx) == 0:
+        return []
+    cands: list[tuple[float, int, int, np.ndarray]] = []
+    for idx in pass_idx.tolist():
+        i, j = int(iu_k[idx]), int(ju_k[idx])
+        g1, g2 = G[:, i], G[:, j]
+        o1, o2 = o_acts[:, i], o_acts[:, j]
+        o1_sq = float(np.dot(o1, o1))
+        if o1_sq <= 1e-20:
+            continue
+        alpha = float(alpha_k[idx])
+        beta_o = float(np.dot(o2, o1) / o1_sq)
+        w_new = ws[i] + (alpha * beta_o) * ws[j]
+        err = _rank1_merge_err(g1 * o1, w_new, g1 * o1, ws[i], g2 * o2, ws[j])
+        if err < max_err:
+            cands.append((err, act_ids[i], act_ids[j], w_new))
+    cands.sort(key=lambda t: t[0])
+    return cands
+
+
 def _find_linear_pair_merges(
     acts: np.ndarray,
     act_ids: list[int],
@@ -971,6 +1063,15 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
         if _ok(ok_fn, c):
             out = c
             _accept(ok_fn, out)
+        elif out.vocab is not None:
+            # Constant positional bias on a discrete task folds cleanly into token embeddings
+            c = out.copy(layers=(), copy_io=True)
+            pos_mu = c.pos.astype(np.float64).mean(axis=0, keepdims=True)
+            c.embed = (c.embed.astype(np.float64) + pos_mu).astype(np.float32)
+            c.pos[:] = 0.0
+            if _ok(ok_fn, c):
+                out = c
+                _accept(ok_fn, out)
 
     sublayers: list[tuple[float, int, str]] = []
     for l, ly in enumerate(out.layers):
@@ -1104,6 +1205,7 @@ def _stage_unit_drop(
         # 2. Per-head K, Q, and bilinear B_h entries (`resid["L{l} attn"]` is invariant across all h!)
         site_a = f"L{l} attn"
         nr_a = _norm_resid(run_cur, site_a) if out.layers[l].mixer == "btga" else None
+        kqb_changed = False
         for h in range(H):
             ly = out.layers[l]
             if not _head_alive(ly, h):
@@ -1144,6 +1246,7 @@ def _stage_unit_drop(
                 if best_cand is not out:
                     out = best_cand
                     _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                    kqb_changed = True
 
             # 2b. Q units
             ly = out.layers[l]
@@ -1181,8 +1284,9 @@ def _stage_unit_drop(
                 if best_cand is not out:
                     out = best_cand
                     _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                    kqb_changed = True
 
-            # 2c. Individual B_h[i, j] wires
+            # 2c. Individual B_h[i, j] wires (with RMS gamma compensation if dead K/Q drop on bTGA)
             ly = out.layers[l]
             live_wires = [
                 (i, j)
@@ -1192,67 +1296,94 @@ def _stage_unit_drop(
             if len(live_wires) > 1:
                 order_b = sorted(live_wires, key=lambda ij: scores["B"][l, h, ij[0], ij[1]], reverse=True)
                 lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_b), out
+                at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+                n_q_before = sum(1 for i in range(D) if ly.q[h, i].any())
+                n_k_before = sum(1 for j in range(D) if ly.k[h, j].any())
+                qs_sq_b = ks_sq_b = None
+                if ly.mixer == "btga" and nr_a is not None:
+                    qs_sq_b = F.silu(nr_a[:, at_l] @ _to_like(ly.q[h], nr_a).T).pow(2)
+                    ks_sq_b = F.silu(nr_a @ _to_like(ly.k[h], nr_a).T).pow(2)
+
+                def _try_b_drop(drop_wires: list[tuple[int, int]]) -> Listing | None:
+                    c_raw = out.copy(layers={l}, copy_io=False)
+                    c_ly = c_raw.layers[l]
+                    for i, j in drop_wires:
+                        c_ly.B[h, i, j] = 0.0
+                    _cleanup_dead_kq(c_ly, h)
+                    if ly.mixer == "btga" and qs_sq_b is not None and ks_sq_b is not None:
+                        keep_q = [i for i in range(D) if c_ly.q[h, i].any()]
+                        keep_k = [j for j in range(D) if c_ly.k[h, j].any()]
+                        if keep_q and keep_k and (len(keep_q) < n_q_before or len(keep_k) < n_k_before):
+                            cq = float(torch.sqrt((qs_sq_b[..., keep_q].sum(-1).mean() / D + EPS) / (qs_sq_b.mean() + EPS)).item())
+                            ck = float(torch.sqrt((ks_sq_b[..., keep_k].sum(-1).mean() / D + EPS) / (ks_sq_b.mean() + EPS)).item())
+                            comp = cq * ck
+                            if abs(comp - 1.0) > 1e-4:
+                                c_comp = c_raw.copy(layers={l}, copy_io=False)
+                                for i in keep_q:
+                                    c_comp.layers[l].gamma[h, i] = np.float32(float(c_comp.layers[l].gamma[h, i]) * comp)
+                                if _ok(ok_fn, c_comp, start_site=site_a, edit_layer=l):
+                                    return c_comp
+                    if _ok(ok_fn, c_raw, start_site=site_a, edit_layer=l):
+                        return c_raw
+                    return None
+
                 if probe_last and hi - lo >= 2:
                     mid = hi - 1
-                    c = out.copy(layers={l}, copy_io=False)
-                    c_ly = c.layers[l]
-                    i, j = order_b[mid]
-                    c_ly.B[h, i, j] = 0.0
-                    _cleanup_dead_kq(c_ly, h)
-                    if _ok(ok_fn, c, start_site=site_a, edit_layer=l):
-                        best_cand = c
+                    accepted = _try_b_drop([order_b[mid]])
+                    if accepted is not None:
+                        best_cand = accepted
                         hi = mid - 1
                     else:
                         lo = hi + 1
                 while lo <= hi:
                     mid = (lo + hi) // 2
-                    c = out.copy(layers={l}, copy_io=False)
-                    c_ly = c.layers[l]
-                    for i, j in order_b[mid:]:
-                        c_ly.B[h, i, j] = 0.0
-                    _cleanup_dead_kq(c_ly, h)
-                    if _ok(ok_fn, c, start_site=site_a, edit_layer=l):
-                        best_cand = c
+                    accepted = _try_b_drop(order_b[mid:])
+                    if accepted is not None:
+                        best_cand = accepted
                         hi = mid - 1
                     else:
                         lo = mid + 1
                 if best_cand is not out:
                     out = best_cand
                     _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                    kqb_changed = True
 
-        # 3. OV units across layer l
+        # 3. OV units across layer l (with RMSNorm_D write compensation on bGDN layers)
         ly = out.layers[l]
-        if ly.ov.any():
+        if ly.ov.any() or (ly.mixer == "bgdn" and ly.v_conv.any()):
+            run_ov = _get_run(ok_fn, out, x) if (ly.mixer == "bgdn" and kqb_changed) else run_cur
             alive_ov = [
                 (h, u) for h in range(H) for u in range(D)
                 if ly.ov[h, u].any() or (ly.mixer == "bgdn" and ly.v_conv[h, u].any())
             ]
             order_ov = sorted(alive_ov, key=lambda hu: scores["ov"][l, hu[0], hu[1]], reverse=True)
             lo, hi, best_cand = 0, len(order_ov), out
+            ov_comps = (True, False) if ly.mixer == "bgdn" else (False,)
             if probe_last and hi - lo >= 2:
                 mid = hi - 1
-                c = out.copy(layers={l}, copy_io=False)
-                c_ly = c.layers[l]
-                h0, u0 = order_ov[mid]
-                _zero_ov_unit(c_ly, h0, u0)
-                if not _head_alive(c_ly, h0):
-                    _zero_head(c_ly, h0)
-                if _ok(ok_fn, c, start_site=site_a, edit_layer=l):
-                    best_cand = c
+                keep_set = set(order_ov[:mid])
+                accepted = None
+                for comp in ov_comps:
+                    cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
+                    if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                        accepted = cand
+                        break
+                if accepted is not None:
+                    best_cand = accepted
                     hi = mid - 1
                 else:
                     lo = hi + 1
             while lo <= hi:
                 mid = (lo + hi) // 2
-                c = out.copy(layers={l}, copy_io=False)
-                c_ly = c.layers[l]
-                for h, u in order_ov[mid:]:
-                    _zero_ov_unit(c_ly, h, u)
-                for h in range(H):
-                    if not _head_alive(c_ly, h):
-                        _zero_head(c_ly, h)
-                if _ok(ok_fn, c, start_site=site_a, edit_layer=l):
-                    best_cand = c
+                keep_set = set(order_ov[:mid])
+                accepted = None
+                for comp in ov_comps:
+                    cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
+                    if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                        accepted = cand
+                        break
+                if accepted is not None:
+                    best_cand = accepted
                     hi = mid - 1
                 else:
                     lo = mid + 1
@@ -1280,8 +1411,10 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     L, H, D, M, d = out.n_layers, out.heads, out.head_dim, out.mlp_dim, out.d
     one_slot = _constant_anchor_slot(run, d)
 
-    # 1. Always-closed OV & MLP units -> 0 (vectorized per layer)
+    # 1. Always-closed OV & MLP units -> 0 (vectorized per layer; RMSNorm_D compensation on bGDN OV)
     c = out.copy()
+    c_comp = out.copy()
+    has_bgdn_closed = False
     n_closed = 0
     first_closed_site: str | None = None
     for l, ly in enumerate(c.layers):
@@ -1293,15 +1426,26 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 Wg = _to_like(np.stack([ly.ov[h, u, 0] for h, u in live_ov], axis=0), nr_a)
                 gp_all = nr_a[:, at] @ Wg.T  # [B, Tq, K]
                 gmax = _np32(torch.sigmoid(gp_all).amax(dim=(0, 1)))
+                closed_in_l: set[tuple[int, int]] = set()
                 for idx, (h, u) in enumerate(live_ov):
                     if float(gmax[idx]) < 0.02:
                         _zero_ov_unit(ly, h, u)
+                        closed_in_l.add((h, u))
                         n_closed += 1
                         if first_closed_site is None:
                             first_closed_site = f"L{l} attn"
                 for h in range(H):
                     if not _head_alive(ly, h):
                         _zero_head(ly, h)
+                if closed_in_l:
+                    keep_ov = {
+                        (h, u) for h in range(H) for u in range(D)
+                        if (h, u) not in closed_in_l
+                        and (out.layers[l].ov[h, u].any() or (ly.mixer == "bgdn" and out.layers[l].v_conv[h, u].any()))
+                    }
+                    c_comp.layers[l] = _prune_bgdn_ov_layer(c_comp, run, l, keep_ov, compensate=(ly.mixer == "bgdn")).layers[l]
+                    if ly.mixer == "bgdn":
+                        has_bgdn_closed = True
         if M > 0 and ly.mlp.any():
             nr_m = _norm_resid(run, f"L{l} mlp")
             live_m = [u for u in range(M) if ly.mlp[u].any()]
@@ -1311,13 +1455,19 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 for idx, u in enumerate(live_m):
                     if float(gmax_m[idx]) < -6.0:
                         ly.mlp[u] = 0.0
+                        c_comp.layers[l].mlp[u] = 0.0
                         n_closed += 1
                         if first_closed_site is None:
                             first_closed_site = f"L{l} mlp"
-    if n_closed > 0 and _ok(ok_fn, c, start_site=first_closed_site):
-        out = c
-        _accept(ok_fn, out, start_site=first_closed_site)
-        run = _get_run(ok_fn, out, x)
+    if n_closed > 0:
+        if has_bgdn_closed and _ok(ok_fn, c_comp, start_site=first_closed_site):
+            out = c_comp
+            _accept(ok_fn, out, start_site=first_closed_site)
+            run = _get_run(ok_fn, out, x)
+        elif _ok(ok_fn, c, start_site=first_closed_site):
+            out = c
+            _accept(ok_fn, out, start_site=first_closed_site)
+            run = _get_run(ok_fn, out, x)
 
     # 2. Always-closed K/Q units (both mixers) and key-constant K channels (bTGA only)
     for l in range(L):
@@ -1584,6 +1734,39 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 if n_csnap > 0 and _ok(ok_fn, c, start_site=site_a, edit_layer=l):
                     out = c
                     _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                    ly = out.layers[l]
+
+            # 6d. Constant pre-conv Q / K reads -> 1-term one_slot (keeps conv intact for NoPE ramps)
+            if one_slot is not None and abs(nr_one) >= 0.05:
+                for attr in ("q", "k"):
+                    arr = getattr(ly, attr)
+                    cand_u = [
+                        (h, u)
+                        for h in range(H) if _head_alive(ly, h)
+                        for u in range(D)
+                        if int(np.count_nonzero(arr[h, u])) > 1
+                    ]
+                    if not cand_u:
+                        continue
+                    W_u = _to_like(np.stack([arr[h, u] for h, u in cand_u], axis=0), nr_a)
+                    lin_u = (nr_a @ W_u.T).reshape(-1, len(cand_u))
+                    mu_all = _np32(lin_u.mean(dim=0))
+                    sd_all = _np32(lin_u.std(dim=0))
+                    snaps_u: list[tuple[int, int, float]] = []
+                    for idx, (h, u) in enumerate(cand_u):
+                        mu, sd = float(mu_all[idx]), float(sd_all[idx])
+                        if abs(mu) > 0.2 and sd < 0.03 * abs(mu):
+                            snaps_u.append((h, u, mu / nr_one))
+                    if snaps_u:
+                        c = out.copy(layers={l}, copy_io=False)
+                        c_arr = getattr(c.layers[l], attr)
+                        for h, u, val in snaps_u:
+                            c_arr[h, u] = 0.0
+                            c_arr[h, u, one_slot] = np.float32(val)
+                        if _ok(ok_fn, c, start_site=site_a, edit_layer=l):
+                            out = c
+                            _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                            ly = out.layers[l]
 
     return lst if out is init_out else canonicalize_gauge(out, center_reads=False)
 
@@ -2082,6 +2265,90 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                                 touched_q.add(i2)
                                 accepted = True
                                 break
+        else:  # bgdn: Q merging into B_h rows + shared-write OV merging
+            site_a = f"L{l} attn"
+            run = _get_run(ok_fn, out, x)
+            nr_a = _norm_resid(run, site_a)
+            at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+
+            # 1. bGDN Q neuron merging within each head (folding into B_h rows)
+            for h in range(H):
+                if not _head_alive(ly, h):
+                    continue
+                act_q = [u for u in range(D) if ly.q[h, u].any() and ly.q_conv[h, u].any()]
+                if len(act_q) <= 1:
+                    continue
+                Wq = _to_like(ly.q[h, act_q], nr_a)
+                qc = _to_like(ly.q_conv[h, act_q], nr_a)
+                q_pre = _causal_depthwise_conv(nr_a @ Wq.T, qc)[:, at]
+                qs = _np64(F.silu(q_pre).reshape(-1, len(act_q)))
+
+                q_cands = _find_linear_pair_merges(qs, act_q, max_err=0.25)
+                touched_q: set[int] = set()
+                for _, i1, i2, aq in q_cands:
+                    if i1 in touched_q or i2 in touched_q:
+                        continue
+                    # Try norm-preserving merge first (keeps head L2Norm denominator unchanged),
+                    # then direct fold (since RMSNorm_D cancels uniform scale on q_routed).
+                    accepted = False
+                    sq = math.sqrt(1.0 + aq * aq)
+                    for scale_q in (sq, 1.0):
+                        cand = out.copy(layers={l}, copy_io=False)
+                        c_ly = cand.layers[l]
+                        row_comb = (
+                            c_ly.B[h, i1].astype(np.float64)
+                            + aq * c_ly.B[h, i2].astype(np.float64)
+                        ) / scale_q
+                        if scale_q != 1.0:
+                            c_ly.q_conv[h, i1] = (c_ly.q_conv[h, i1].astype(np.float64) * scale_q).astype(np.float32)
+                        c_ly.B[h, i1] = row_comb.astype(np.float32)
+                        _zero_q_unit(c_ly, h, i2)
+                        _cleanup_dead_kq(c_ly, h)
+                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                            out = cand
+                            _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                            ly = out.layers[l]
+                            touched_q.add(i1)
+                            touched_q.add(i2)
+                            accepted = True
+                            break
+
+            # 2. bGDN OV unit merging (shared-write mode with RMSNorm_D write compensation)
+            run = _get_run(ok_fn, out, x)
+            nr_a = _norm_resid(run, site_a)
+            o_l = run.layers[l]["o"]
+            for h in range(H):
+                if not _head_alive(ly, h):
+                    continue
+                act = [u for u in range(D) if ly.ov[h, u, 2].any()]
+                if len(act) <= 1:
+                    continue
+                Wg = _to_like(ly.ov[h, act, 0], nr_a)
+                g_acts = _np64(torch.sigmoid(nr_a[:, at] @ Wg.T).reshape(-1, len(act)))
+                o_acts = _np64(o_l[:, :, h, act].reshape(-1, len(act)))
+                ws = ly.ov[h, act, 2].astype(np.float64)
+
+                cands = _find_shared_write_merges(g_acts, o_acts, ws, act, max_err=0.35)
+                touched_o: set[int] = set()
+                for _, c1, c2, w_new in cands:
+                    if c1 in touched_o or c2 in touched_o:
+                        continue
+                    keep_ov = {
+                        (hh, uu) for hh in range(H) for uu in range(D)
+                        if (hh != h or uu != c2)
+                        and (ly.ov[hh, uu].any() or ly.v_conv[hh, uu].any())
+                    }
+                    base_m = out.copy(layers={l}, copy_io=False)
+                    base_m.layers[l].ov[h, c1, 2] = w_new.astype(np.float32)
+                    for comp in (True, False):
+                        cand = _prune_bgdn_ov_layer(base_m, run, l, keep_ov, compensate=comp)
+                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                            out = cand
+                            _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                            ly = out.layers[l]
+                            touched_o.add(c1)
+                            touched_o.add(c2)
+                            break
 
         # 3. MLP unit merging within layer l (all architectures)
         ly = out.layers[l]
@@ -2189,7 +2456,7 @@ def _stage_reframe_slots(
             lo = mid + 1
     if not force_reframe and best_s >= cur_slots:
         return out
-    if best_cand is not cand:
+    if best_cand is not out:
         _accept(ok_fn, best_cand)
     return best_cand
 
@@ -2312,9 +2579,20 @@ def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
             if c.mlp_dim > 0:
                 _thresh_arr(ly.mlp, w_tol)
             for h in range(c.heads):
-                for i in range(c.head_dim):
-                    if ly.q[h, i].any():
+                live_q = [i for i in range(c.head_dim) if ly.q[h, i].any()]
+                if not live_q:
+                    continue
+                if ly.mixer == "btga":
+                    for i in live_q:
                         _thresh_arr(ly.B[h, i], w_tol)
+                else:
+                    # bGDN has no per-row gamma, so threshold live B_h rows against head max row norm
+                    max_rn = max(float(np.linalg.norm(ly.B[h, i])) for i in live_q)
+                    if max_rn > 0.0:
+                        thr = w_tol * max_rn
+                        for i in live_q:
+                            row = ly.B[h, i]
+                            row[np.abs(row) < thr] = 0.0
             if ly.mixer == "bgdn":
                 _thresh_arr(ly.a_read, w_tol)
                 _thresh_arr(ly.b_read, w_tol)
@@ -2565,7 +2843,7 @@ def simplify(
 def simplify_model(
     model,
     *,
-    n_samples: int = 2048,
+    n_samples: int | None = None,
     keep: float | None = 0.985,
     max_kl: float | None = 0.05,
     max_tail_kl: float | None = 0.25,
@@ -2576,7 +2854,8 @@ def simplify_model(
 ) -> tuple[Simplified, torch.Tensor]:
     """Disassemble and simplify a bTGA, Hybrid, or bGDN checkpoint on task inputs."""
     cfg = model.cfg
-    x = frame.inputs(cfg, n_samples) if x is None else x
+    n_cal = default_cal_samples(cfg) if n_samples is None else n_samples
+    x = frame.inputs(cfg, n_cal) if x is None else x
     lst = asm.disassemble(model, np.eye(cfg.d_model))
     res = simplify(
         lst,

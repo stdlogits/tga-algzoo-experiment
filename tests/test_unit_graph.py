@@ -144,3 +144,52 @@ def test_unit_graph_fast_deltas_match_naive_interpret(cfg):
             read = ("output", "read") if tgt == "output" else (tgt, side)
             lg = interpret(lst, x, base=run, patch={read: {src: wmeans[src]}}).logits
         assert e["drop"] == pytest.approx(1.0 - judge(lg), abs=1e-6)
+
+
+def test_unit_graph_attributes_constant_query_key_only_head():
+    # Hand-built key-only bTGA argmax head: Q 0.0 reads only the constant anchor (zero batch
+    # variance), K 0.0 reads x, and OV copies position tags. Zero-ablation fallback for constant
+    # Q ensures L0 Q 0.0 gets strong inside importance and connects K -> Q -> OV in the graph.
+    import numpy as np
+    from tga_algzoo.asm import Layer, Listing
+
+    n, d, H, D = 4, 6, 1, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0  # x
+    pos = np.zeros((n, d), dtype=np.float32)
+    pos[:, 0] = 4.0    # constant anchor
+    for t in range(n):
+        pos[t, 2 + t] = 2.0
+    ly = Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((0, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+    )
+    ly.q[0, 0, 0] = 6.0     # constant query on anchor slot 0
+    ly.k[0, 0, 1] = 6.0     # key reads x
+    ly.gamma[0, 0] = 12.0
+    for t in range(n):
+        ly.ov[0, t, 0, 0] = 6.0
+        ly.ov[0, t, 1, 2 + t] = 1.0
+        ly.ov[0, t, 2, 2 + t] = 8.0
+    reads = np.zeros((n, d), dtype=np.float32)
+    for t in range(n):
+        reads[t, 2 + t] = 6.0
+    lst = Listing(
+        arch="btga", n=n, readout="last", causal=False, pos_embed=True,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=n,
+        embed=embed, pos=pos, layers=[ly], reads=reads,
+    )
+    cfg = ModelConfig(task="argmax", seq_len=n, arch="btga", d_model=d, n_layers=1, n_heads=H, mlp_dim=0)
+    x, _ = sample_batch(cfg.task, n, 256, generator=step_generator(0, 0))
+    g = unit_graph(lst, cfg, x=x, min_edge=0.05)
+    by_name = {nd["name"]: nd["inside"] for nd in g["nodes"]}
+    assert by_name["L0 Q 0.0"] > 0.4
+    b_edges = [(e["source"], e["target"]) for e in g["edges"] if e["side"] == "B"]
+    route_edges = [(e["source"], e["target"]) for e in g["edges"] if e["side"] == "route"]
+    assert ("L0 K 0.0", "L0 Q 0.0") in b_edges
+    assert any(src == "L0 Q 0.0" and tgt.startswith("L0 OV 0.") for src, tgt in route_edges)
