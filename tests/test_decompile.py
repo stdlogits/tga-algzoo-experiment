@@ -343,6 +343,113 @@ def test_value_manifold_detector_linear_and_modular():
     assert _detect_value_manifold(s_noise, act_noise[:16], act_noise[16:], x_tr, x_va, fams, tlit_fn=lambda i: i) is None
 
 
+def test_decompile_mechanisms_1_to_5_smoke():
+    """Fast CPU smoke test for Mechanisms 1–5: `stream_mine.build_rare_unit_batches`,
+    `lens.r_read_batch_tensor`, polysemantic `(cond ...)`, `bGDN`/`bTGA` routing, and gated `(if pred cont 0)`."""
+    import numpy as np
+    from tga_algzoo import decompile as dec_mod, lens, stream_mine
+
+    dev = torch.device("cpu")
+    dt = torch.float32
+
+    # 1. `stream_mine.build_rare_unit_batches` packs a rare unit (~0.8% fire rate) into train/val-balanced batches
+    d, V, n = 16, 16, 8
+    ly0 = asm.Layer(
+        mixer="bgdn",
+        q=np.zeros((1, 2, d), dtype=np.float32),
+        k=np.zeros((1, 2, d), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+        mlp=np.zeros((2, 3, d), dtype=np.float32),
+        a_read=np.zeros((1, d), dtype=np.float32),
+        b_read=np.zeros((1, d), dtype=np.float32),
+        A_log=np.zeros((1,), dtype=np.float32),
+        dt_bias=np.zeros((1,), dtype=np.float32),
+        q_conv=np.zeros((1, 2, 2), dtype=np.float32),
+        k_conv=np.zeros((1, 2, 2), dtype=np.float32),
+        v_conv=np.zeros((1, 2, 2), dtype=np.float32),
+    )
+    ly0.mlp[0, 0, 15] = 4.0
+    ly0.mlp[0, 1, 15] = 4.0
+    ly0.mlp[0, 2, 14] = 2.0
+    lst_rare = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V, conv_size=2,
+        embed=np.eye(V, d, dtype=np.float32), pos=np.zeros((n, d), dtype=np.float32),
+        layers=[ly0], reads=np.eye(V, d, dtype=np.float32) * 2.0,
+    )
+    g = torch.Generator().manual_seed(211)
+    x_stream = torch.randint(0, 15, (96, n), generator=g)
+    for di in range(6):
+        x_stream[di * 12, 3] = 15
+    st = stream_mine.mine_streaming_corpus(lst_rare, x_stream, chunk_size=32, device=dev, dtype=dt)
+    batches = stream_mine.build_rare_unit_batches(x_stream, st, 0, max_fire_rate=0.02, batch_docs=16, max_batches=2, seed=0)
+    assert len(batches) >= 1
+    cov_u, x_b = batches[0]
+    assert "L0 MLP 0" in cov_u
+    assert x_b.shape == (16, n)
+    # Rare token 15 must appear in BOTH train half `[:8]` and held-out half `[8:]`!
+    assert bool((x_b[:8] == 15).any()) and bool((x_b[8:] == 15).any())
+
+    # 2. `lens.r_read_batch_tensor` matches row-by-row `r_read` closely on CPU
+    lst_ind = compile_program(
+        "(hybrid (n 6) (in 4) (out 5) (readout all) causal nope (kv-get (kv-store (shift 1 in) in) in 'none))"
+    )
+    x_ind = torch.randint(0, 4, (16, 6), generator=torch.Generator().manual_seed(213))
+    rsl = lens.fit_rs_lenses(lst_ind, x_ind, device=dev, dtype=dt)
+    rng = np.random.default_rng(215)
+    W_probe = rng.normal(0, 1.0, size=(4, lst_ind.d)).astype(np.float64)
+    W_U_t = torch.as_tensor(lst_ind.reads, dtype=dt, device=dev)
+    batched_rr = rsl.r_read_batch_tensor(0, "mlp", W_probe, W_U_t).cpu().numpy()
+    single_rr = np.stack([rsl.r_read(0, "mlp", W_probe[i], lst_ind.reads) for i in range(4)], axis=0)
+    assert np.allclose(batched_rr, single_rr, atol=1e-4, rtol=1e-3)
+
+    # 3. Polysemantic `(cond (p1 1) (p2 2) (else 0))` evaluation & multi-feature OLS held-out R^2
+    cond_p = shrdlu.parse_program(
+        "(hybrid (n 6) (in 6) (out 6) (readout all) causal nope (cond ((= in 1) 1) ((= in 2) 2) (else 0)))"
+    )
+    assert shrdlu.check_program(cond_p) == []
+    x_c = torch.randint(0, 6, (32, 6), generator=torch.Generator().manual_seed(217))
+    ev_c = shrdlu.eval_program(cond_p, x_c)
+    y_c = np.where(x_c.numpy() == 1, 3.0, np.where(x_c.numpy() == 2, -2.5, 0.0))
+    X_oh = np.stack([(ev_c.value.data.numpy() == 1).astype(np.float64), (ev_c.value.data.numpy() == 2).astype(np.float64)], axis=-1)
+    assert dec_mod._heldout_r2_multi(X_oh[:16], y_c[:16], X_oh[16:], y_c[16:]) > 0.999
+
+    # 4. bGDN multi-slot / bTGA routing simulation primitives & fast CPU decompile
+    k_s = x_c.numpy()
+    v_s = np.roll(k_s, -1, axis=1)
+    vals_kv, found_kv = dec_mod._sim_kv_get(k_s, v_s, k_s)
+    assert found_kv.all() and vals_kv.shape == k_s.shape
+    rc_s = dec_mod._sim_reset_count(k_s == 0)
+    assert rc_s.shape == k_s.shape and float(rc_s[k_s == 0].max()) == 0.0
+    lw_v, lw_f = dec_mod._sim_last_where(k_s == 1, v_s.astype(np.float64), causal=True)
+    assert lw_v.shape == k_s.shape and lw_f.shape == k_s.shape
+    sel_v = dec_mod._sim_select_soft_eq(k_s.astype(np.float64), k_s.astype(np.float64), v_s.astype(np.float64), causal=True)
+    assert sel_v.shape == k_s.shape
+
+    # 5. Gated continuous `(if pred cont 0)` upgrade detector beats bare predicate on held-out split
+    pred_tr = (x_c[:16].numpy() == 1).astype(np.float64)
+    pred_va = (x_c[16:].numpy() == 1).astype(np.float64)
+    cont_tr = dec_mod._sim_accum_decay(0.7, (x_c[:16].numpy() == 0).astype(np.float64))
+    cont_va = dec_mod._sim_accum_decay(0.7, (x_c[16:].numpy() == 0).astype(np.float64))
+    a_tr = np.where(pred_tr > 0.5, 2.0 * cont_tr + 0.1, 0.0)
+    a_va = np.where(pred_va > 0.5, 2.0 * cont_va + 0.1, 0.0)
+    r2_p_tr = dec_mod._heldout_r2_1d(pred_tr, a_tr, pred_tr, a_tr)
+    r2_p_va = dec_mod._heldout_r2_1d(pred_tr, a_tr, pred_va, a_va)
+    up = dec_mod._find_best_gated_cont_upgrade(
+        ("tok", 0, (1,)), pred_tr, pred_va, a_tr, a_va, r2_p_tr, r2_p_va,
+        [("ctx0", {"act_tr": cont_tr, "act_va": cont_va, "kind": "real", "layer": 0})],
+        b_dof=32, strict_dof=True,
+    )
+    assert up is not None and up[4] > max(0.95, r2_p_va + 0.05) and up[5] == "ctx0"
+    gated_p = shrdlu.parse_program(
+        "(hybrid (n 6) (in 6) (out 6) (readout all) causal nope (define-rep c (accum~ 0.7 (= in 0))) (if (= in 1) c 0))"
+    )
+    assert shrdlu.check_program(gated_p) == []
+    assert shrdlu.eval_program(gated_p, x_c[:4]).value.kind == "real"
+
+
+
 
 
 

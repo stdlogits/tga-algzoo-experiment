@@ -17,8 +17,8 @@ from . import asm, interp
 from .runtime import resolve_eval_device_dtype
 
 _N_LAGS = 4
-_MAX_ACTIVE_DOCS = 32
-_MAX_EVENTS_PER_UNIT = 1024
+_MAX_ACTIVE_DOCS = 16
+_MAX_EVENTS_PER_UNIT = 256
 
 
 @dataclass
@@ -40,8 +40,10 @@ class StreamCorpusStats:
     mlp_fire_rate: dict[int, np.ndarray] = field(default_factory=dict)          # layer -> [M] float32
     # (layer, "ov"|"mlp", unit_idx, pole_sgn (+1|-1), lag in 0..3) -> [(tok_id, precision, recall), ...]
     lag_triggers: dict[tuple[int, str, int, int, int], list[tuple[int, float, float]]] = field(default_factory=dict)
-    # (layer, "ov"|"mlp", unit_idx) -> up to 32 doc_idx ints where that unit fired strongly
+    # (layer, "ov"|"mlp", unit_idx) -> up to max_active_docs strongest-firing doc_idx ints (int32)
     unit_active_docs: dict[tuple[int, str, int], np.ndarray] = field(default_factory=dict)
+    # layer -> head_dim for formatting canonical `"L{l} OV {h}.{c}"` unit names
+    ov_head_dim: dict[int, int] = field(default_factory=dict)
 
 
 def _needs_full_prepare(prep: interp.PreparedListing) -> bool:
@@ -124,16 +126,28 @@ def mine_streaming_corpus(
     top_k_toks: int = 12,
     fire_z: float = 3.0,
     min_fire_count: int = 3,
+    max_tokens: int | None = None,
+    max_events_per_unit: int = 256,
+    max_active_docs: int = 16,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> StreamCorpusStats:
-    """Stream `x_stream` `[N_docs, T]` through `lst` and mine per-unit stats & lag-`0..3` triggers."""
+    """Stream `x_stream` `[N_docs, T]` through `lst` and mine memory-bounded stats & lag-`0..3` triggers."""
     if x_stream.ndim != 2:
         raise ValueError(f"x_stream must be 2D [N_docs, T], got shape {tuple(x_stream.shape)}")
 
-    n_docs, seq_len = int(x_stream.shape[0]), int(x_stream.shape[1])
+    n_docs_raw, seq_len = int(x_stream.shape[0]), int(x_stream.shape[1])
+    if max_tokens is not None and seq_len > 0:
+        if int(max_tokens) <= 0:
+            n_docs = 0
+        else:
+            n_docs = min(n_docs_raw, max(1, int(max_tokens) // seq_len))
+    else:
+        n_docs = n_docs_raw
     n_tokens = n_docs * seq_len
-    x_cpu = x_stream.detach().cpu()
+    ev_cap = max(1, int(max_events_per_unit))
+    act_cap = max(1, int(max_active_docs))
+    x_cpu = x_stream[:n_docs].detach().cpu()
     x_np = x_cpu.numpy().astype(np.int64, copy=False)
 
     if lst.vocab is not None:
@@ -201,8 +215,10 @@ def mine_streaming_corpus(
 
     # Per-(layer, kind) live masks and streaming accumulators
     site_specs: list[tuple[int, str, int, torch.Tensor]] = []
+    ov_head_dim: dict[int, int] = {}
     for l in target_layers:
         ly = lst.layers[l]
+        ov_head_dim[l] = int(ly.head_dim)
         u_ov = ly.heads * ly.head_dim
         ov_live = torch.as_tensor(
             ly.ov[:, :, 2].any(axis=-1).reshape(u_ov), dtype=torch.bool, device=dev
@@ -234,8 +250,8 @@ def mine_streaming_corpus(
         max_abs[key] = np.zeros(U, dtype=np.float32)
         n_seen[key] = 0
         fire_any_cnt[key] = np.zeros(U, dtype=np.int64)
-        top_doc_vals[key] = torch.zeros((U, _MAX_ACTIVE_DOCS), dtype=torch.float32, device=dev)
-        top_doc_ids[key] = torch.full((U, _MAX_ACTIVE_DOCS), -1, dtype=torch.int64, device=dev)
+        top_doc_vals[key] = torch.zeros((U, act_cap), dtype=torch.float32, device=dev)
+        top_doc_ids[key] = torch.full((U, act_cap), -1, dtype=torch.int64, device=dev)
         for sgn in (1, -1):
             pk = (l, kind, sgn)
             fire_lag_cnt[pk] = np.zeros((_N_LAGS, U), dtype=np.int64)
@@ -290,22 +306,22 @@ def mine_streaming_corpus(
             fire_any_bt = fire_pos_bt | fire_neg_bt
             fire_any_cnt[key] += fire_any_bt.sum(dim=(0, 1)).cpu().numpy().astype(np.int64)
 
-            # Update exact top-32 active docs per unit on device (`[U, 32 + Bc]` topk)
+            # Update exact top-`act_cap` active docs per unit on device (`[U, act_cap + Bc]` topk)
             doc_fired = fire_any_bt.any(dim=1)  # [Bc, U]
             doc_peak = torch.where(doc_fired, a_bt.abs().amax(dim=1), torch.zeros((), device=dev, dtype=torch.float32))
-            cand_vals = torch.cat((top_doc_vals[key], doc_peak.T), dim=1)  # [U, 32 + Bc]
+            cand_vals = torch.cat((top_doc_vals[key], doc_peak.T), dim=1)  # [U, act_cap + Bc]
             cand_ids = torch.cat(
                 (top_doc_ids[key], doc_ids_c.unsqueeze(0).expand(U, Bc)),
                 dim=1,
             )
-            k_top = min(_MAX_ACTIVE_DOCS, int(cand_vals.shape[1]))
+            k_top = min(act_cap, int(cand_vals.shape[1]))
             new_vals, top_idx = torch.topk(cand_vals, k=k_top, dim=1, largest=True, sorted=True)
             new_ids = torch.gather(cand_ids, 1, top_idx)
             new_ids = torch.where(new_vals > 0.0, new_ids, torch.full_like(new_ids, -1))
             top_doc_vals[key] = new_vals
             top_doc_ids[key] = new_ids
 
-            # Harvest sparse firing events per pole (exact lag fire counts + bounded event collection)
+            # Harvest sparse firing events per pole (exact lag fire counts + strictly capped per-unit events)
             for sgn, f_bt in ((1, fire_pos_bt), (-1, fire_neg_bt)):
                 pk = (l, kind, sgn)
                 # Exact total firing count at each lag valid range (`t >= lag`)
@@ -322,7 +338,8 @@ def mine_streaming_corpus(
                             lag_cnts_t[lag] = 0
                 fire_lag_cnt[pk] += lag_cnts_t.cpu().numpy()
 
-                need_more = collected_cnt[pk] < _MAX_EVENTS_PER_UNIT
+                rem = (ev_cap - collected_cnt[pk]).clamp_min(0)
+                need_more = rem > 0
                 if not bool(need_more.any().item()):
                     continue
                 f_collect = f_bt.reshape(N_c, U) & need_more.unsqueeze(0)
@@ -331,6 +348,19 @@ def mine_streaming_corpus(
                     continue
                 pos_idx = nz[:, 0]
                 u_idx = nz[:, 1]
+                # Enforce strict per-unit cap `ev_cap` even within a single chunk
+                chunk_cnts = torch.bincount(u_idx, minlength=U)
+                if bool((chunk_cnts > rem).any().item()):
+                    order_u = torch.argsort(u_idx, stable=True)
+                    u_s = u_idx.index_select(0, order_u)
+                    p_s = pos_idx.index_select(0, order_u)
+                    starts = torch.cumsum(chunk_cnts, dim=0) - chunk_cnts
+                    ranks = torch.arange(int(u_s.numel()), device=dev, dtype=torch.int64) - starts.index_select(0, u_s)
+                    keep_ev = ranks < rem.index_select(0, u_s)
+                    u_idx = u_s[keep_ev]
+                    pos_idx = p_s[keep_ev]
+                    if u_idx.numel() == 0:
+                        continue
                 # Update per-unit collected counts on device
                 collected_cnt[pk].scatter_add_(
                     0, u_idx, torch.ones_like(u_idx, dtype=torch.int64)
@@ -338,6 +368,10 @@ def mine_streaming_corpus(
                 toks_ev = lag_toks_c[:, pos_idx]  # [4, K]
                 ev_units[pk].append(u_idx.to(torch.int32).cpu().numpy())
                 ev_toks[pk].append(toks_ev.to(torch.int32).cpu().numpy())
+                # Periodically compact fragment lists so 16k+ doc streams stay flat in RAM
+                if len(ev_units[pk]) >= 64:
+                    ev_units[pk] = [np.concatenate(ev_units[pk], axis=0)]
+                    ev_toks[pk] = [np.concatenate(ev_toks[pk], axis=1)]
 
         del run_c
 
@@ -374,13 +408,13 @@ def mine_streaming_corpus(
             mlp_max_abs[l] = max_abs[key]
             mlp_fire_rate[l] = fr_np
 
-        # Store active doc indices per unit (filtering sentinel -1)
+        # Store compact int32 active doc indices per unit (filtering sentinel -1)
         ids_np = top_doc_ids[key].cpu().numpy()
         vals_np = top_doc_vals[key].cpu().numpy()
         for u in range(U):
             valid_d = (ids_np[u] >= 0) & (vals_np[u] > 0.0)
             if valid_d.any():
-                unit_active_docs[(l, kind, u)] = ids_np[u, valid_d].astype(np.int64, copy=True)
+                unit_active_docs[(l, kind, u)] = ids_np[u, valid_d][:act_cap].astype(np.int32, copy=True)
 
         # Vectorized lag-trigger aggregation via packed `(u * V + tok)` sorting
         tc_lags = tok_counts_last_lag if (lst.readout == "last" and n_seen[key] == n_docs and seq_len > 1) else tok_counts_lag
@@ -456,6 +490,7 @@ def mine_streaming_corpus(
         mlp_fire_rate=mlp_fire_rate,
         lag_triggers=lag_triggers,
         unit_active_docs=unit_active_docs,
+        ov_head_dim=ov_head_dim,
     )
 
 
@@ -535,3 +570,173 @@ def build_stratified_batch(
     rng.shuffle(va_docs)
     idx = torch.as_tensor(tr_docs + va_docs, dtype=torch.long, device=x_stream.device)
     return x_stream.index_select(0, idx)
+
+
+def build_rare_unit_batches(
+    x_stream: torch.Tensor,
+    stats: StreamCorpusStats,
+    layer: int,
+    *,
+    max_fire_rate: float = 0.015,
+    min_fire_rate: float = 0.0,
+    batch_docs: int = 64,
+    max_batches: int = 4,
+    seed: int = 0,
+) -> list[tuple[list[str], torch.Tensor]]:
+    """Pack rare OV & MLP units in `layer` into up to `max_batches` train/val-balanced stratified batches.
+
+    Finds live rare units with `min_fire_rate < fire_rate <= max_fire_rate` having at least 2 active
+    documents in `stats.unit_active_docs`, greedily packs them rarest-first placing half of each unit's
+    selected active docs in `[:vs]` train and half in `[vs:]` held-out val, and fills remaining slots
+    uniformly from `x_stream`. Returns `[(unit_names_covered, x_batch), ...]`.
+    """
+    n_docs = int(x_stream.shape[0])
+    if n_docs < 2 or batch_docs < 2 or max_batches <= 0:
+        return []
+
+    eff_batch = min(int(batch_docs), n_docs)
+    vs = eff_batch // 2
+    n_va = eff_batch - vs
+    if vs < 1 or n_va < 1:
+        return []
+
+    head_dim = int(stats.ov_head_dim.get(layer, 0))
+    rare_units: list[tuple[float, str, list[int]]] = []
+
+    if layer in stats.ov_fire_rate:
+        fr_ov = stats.ov_fire_rate[layer]
+        for u in range(int(fr_ov.shape[0])):
+            fr = float(fr_ov[u])
+            if not (min_fire_rate < fr <= max_fire_rate):
+                continue
+            docs_raw = stats.unit_active_docs.get((layer, "ov", u))
+            if docs_raw is None:
+                continue
+            docs_u = list(dict.fromkeys(int(d) for d in docs_raw.tolist() if 0 <= int(d) < n_docs))
+            if len(docs_u) < 2:
+                continue
+            if head_dim > 0:
+                h_i, c_i = divmod(u, head_dim)
+                uname = f"L{layer} OV {h_i}.{c_i}"
+            else:
+                uname = f"L{layer} OV {u}"
+            rare_units.append((fr, uname, docs_u))
+
+    if layer in stats.mlp_fire_rate:
+        fr_m = stats.mlp_fire_rate[layer]
+        for u in range(int(fr_m.shape[0])):
+            fr = float(fr_m[u])
+            if not (min_fire_rate < fr <= max_fire_rate):
+                continue
+            docs_raw = stats.unit_active_docs.get((layer, "mlp", u))
+            if docs_raw is None:
+                continue
+            docs_u = list(dict.fromkeys(int(d) for d in docs_raw.tolist() if 0 <= int(d) < n_docs))
+            if len(docs_u) < 2:
+                continue
+            rare_units.append((fr, f"L{layer} MLP {u}", docs_u))
+
+    if not rare_units:
+        return []
+
+    rare_units.sort(key=lambda z: (z[0], z[1]))
+
+    bg_tr = min(vs - 1, max(1, vs // 4)) if vs >= 2 else 0
+    bg_va = min(n_va - 1, max(1, n_va // 4)) if n_va >= 2 else 0
+    rare_tr_cap = max(1, vs - bg_tr)
+    rare_va_cap = max(1, n_va - bg_va)
+
+    remaining = list(rare_units)
+    batches: list[tuple[list[str], torch.Tensor]] = []
+
+    for b_idx in range(int(max_batches)):
+        if not remaining:
+            break
+        rng = np.random.default_rng(int(seed) + b_idx)
+        tr_docs: list[int] = []
+        va_docs: list[int] = []
+        tr_set: set[int] = set()
+        va_set: set[int] = set()
+        used: set[int] = set()
+        covered: list[str] = []
+        next_remaining: list[tuple[float, str, list[int]]] = []
+
+        per_half_cap = 2 if len(remaining) > 6 else 4
+
+        for entry in remaining:
+            fr, uname, docs_u = entry
+            in_tr = sum(1 for d in docs_u if d in tr_set)
+            in_va = sum(1 for d in docs_u if d in va_set)
+            if in_tr >= 1 and in_va >= 1:
+                covered.append(uname)
+                continue
+
+            avail = [d for d in docs_u if d not in used]
+            need_tr_u = max(0, 1 - in_tr)
+            need_va_u = max(0, 1 - in_va)
+            rem_tr = rare_tr_cap - len(tr_docs)
+            rem_va = rare_va_cap - len(va_docs)
+            if len(avail) < (need_tr_u + need_va_u) or rem_tr < need_tr_u or rem_va < need_va_u:
+                next_remaining.append(entry)
+                continue
+
+            # Place half of this unit's selected active docs in `[:vs]` and half in `[vs:]`
+            max_pairs = min(
+                per_half_cap,
+                len(avail) // 2 if (need_tr_u == 1 and need_va_u == 1) else max(need_tr_u, need_va_u),
+                rem_tr,
+                rem_va,
+            )
+            add_tr = max(need_tr_u, max_pairs) if need_tr_u > 0 else 0
+            add_va = max(need_va_u, max_pairs) if need_va_u > 0 else 0
+            while add_tr + add_va > len(avail) or add_tr > rem_tr or add_va > rem_va:
+                if add_tr > need_tr_u and add_tr >= add_va:
+                    add_tr -= 1
+                elif add_va > need_va_u:
+                    add_va -= 1
+                else:
+                    break
+            if add_tr < need_tr_u or add_va < need_va_u or (add_tr + add_va) > len(avail):
+                next_remaining.append(entry)
+                continue
+
+            # Interleave strongest-firing docs across train and val halves (even -> train, odd -> val)
+            picked_tr: list[int] = []
+            picked_va: list[int] = []
+            for d in avail:
+                if len(picked_tr) < add_tr and (len(picked_tr) <= len(picked_va) or len(picked_va) >= add_va):
+                    picked_tr.append(d)
+                elif len(picked_va) < add_va:
+                    picked_va.append(d)
+                if len(picked_tr) >= add_tr and len(picked_va) >= add_va:
+                    break
+
+            for d in picked_tr:
+                tr_docs.append(d)
+                tr_set.add(d)
+                used.add(d)
+            for d in picked_va:
+                va_docs.append(d)
+                va_set.add(d)
+                used.add(d)
+            covered.append(uname)
+
+        if not covered:
+            break
+
+        need_tr = vs - len(tr_docs)
+        need_va = n_va - len(va_docs)
+        need_tot = need_tr + need_va
+        if need_tot > 0:
+            avail_all = np.array([d for d in range(n_docs) if d not in used], dtype=np.int64)
+            pick = rng.choice(avail_all, size=min(need_tot, avail_all.size), replace=False).tolist()
+            tr_docs.extend(pick[:need_tr])
+            va_docs.extend(pick[need_tr : need_tr + need_va])
+
+        rng.shuffle(tr_docs)
+        rng.shuffle(va_docs)
+        idx = torch.as_tensor(tr_docs + va_docs, dtype=torch.long, device=x_stream.device)
+        batches.append((covered, x_stream.index_select(0, idx)))
+        remaining = next_remaining
+
+    return batches

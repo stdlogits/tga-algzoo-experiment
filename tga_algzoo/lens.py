@@ -491,6 +491,29 @@ class RSLenses:
             self._read_metric_cache[m_key] = G
         return self._proj(W_U, R @ (G @ w_read.astype(np.float64)))
 
+    def r_read_batch_tensor(
+        self,
+        l: int,
+        site: str,
+        W_read: np.ndarray,
+        W_U: np.ndarray | torch.Tensor,
+    ) -> torch.Tensor:
+        """Device-resident batched R-lens read projection: `W_read` `[K, d]` -> Tensor `[K, C]` via `W_read @ G.T @ R.T @ W_U.T`."""
+        _, R, cov, _ = self._mat_pair(l, site)
+        w_key = self._w_cache_key(W_U)
+        gram = self._gram_cache.get(w_key)
+        if gram is None:
+            gram = readout_gram(W_U)
+            self._gram_cache[w_key] = gram
+        m_key = (l, site, w_key)
+        G = self._read_metric_cache.get(m_key)
+        if G is None:
+            S_cov = cov if cov is not None else np.diag((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2)
+            eigh_dev = W_U.device if (isinstance(W_U, torch.Tensor) and W_U.device.type == "cuda") else None
+            G = read_metric_matrix(R, S_cov, gram, device=eigh_dev)
+            self._read_metric_cache[m_key] = G
+        return self._proj_batch_tensor(W_U, (np.asarray(W_read, dtype=np.float64) @ G.T) @ R.T)
+
     def r_write(self, l: int, site: str, w_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit write vector `w_write` `[d]` into output logit space `(out C)` via R-lens."""
         _, R, _, _ = self._mat_pair(l, site)

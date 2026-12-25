@@ -363,6 +363,316 @@ def test_probes_and_peel_with_probes_and_seed_streams():
     assert guard_fid["cum_kl"] <= 0.05 and guard_fid["cum_tail_kl"] <= 0.25
 
 
+def test_peel_post_draft_r_refine_and_progressive_budget(tmp_path):
+    """Verify post-draft `r-refine` commit, two-stage `(define draft ...)`, save/load round-trip,
+    `run_hybrid` exactness (both logits and `return_hidden=True`), and progressive depth budget scaling."""
+    import json
+
+    d, V, n = 8, 6, 6
+    embed = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0
+    pos = np.zeros((n, d), dtype=np.float32)
+
+    def _empty_btga() -> asm.Layer:
+        return asm.Layer(
+            mixer="btga",
+            q=np.zeros((1, 2, d), dtype=np.float32),
+            k=np.zeros((1, 2, d), dtype=np.float32),
+            B=np.eye(2, dtype=np.float32)[None],
+            ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+            mlp=np.zeros((2, 3, d), dtype=np.float32),
+            gamma=np.ones((1, 2), dtype=np.float32),
+        )
+
+    # Layer 0: passthrough; Layer 1 MLP 0: when draft top-1 == 1, suppresses class 1 and boosts class 2!
+    l0 = _empty_btga()
+    l1 = _empty_btga()
+    l1.mlp[0, 0, 1] = 4.0
+    l1.mlp[0, 1, 1] = 4.0
+    l1.mlp[0, 2, 1] = -0.8
+    l1.mlp[0, 2, 2] = 1.6
+    reads = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        reads[t, t] = 2.0
+
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, layers=[l0, l1], reads=reads,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(131))
+    vs = 32
+    x_va = x[vs:]
+
+    ckpt = peel.DecompileCheckpoint(lst)
+    dev = torch.device("cpu")
+    dt = torch.float32
+    prep = interp.prepare_listing(ckpt.remainder, device=dev, dtype=dt, logits_only=False)
+    hyb_run = ckpt.run_hybrid(x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep)
+    orig_lg_va = hyb_run.logits[vs:].clone()
+
+    # Fit exact post-draft output-space bridge from `nr_with - nr_draft` using `R_mlp[1]`!
+    from tga_algzoo import lens as lens_mod
+    rsl = lens_mod.fit_rs_lenses(lst, x[:vs], device=dev, dtype=dt)
+    r_out = hyb_run.resid["output"].float()
+    delta_l1 = peel._bank_delta_from_run_tensor(ckpt.remainder, hyb_run, ["L1 MLP 0"], 1, "mlp", prep=prep)
+    R_l1 = torch.as_tensor(rsl.R_mlp[1], dtype=torch.float32, device=dev)
+    nr_with = torch.nn.functional.rms_norm(r_out, (d,), None, asm.EPS)
+    nr_draft = torch.nn.functional.rms_norm(r_out - delta_l1 @ R_l1.T, (d,), None, asm.EPS)
+    delta_hid = (nr_with - nr_draft).numpy().astype(np.float64)
+    draft_top1 = peel._draft_top1_from_hidden(nr_draft, prep.reads)
+    feats = peel._isin_tensor(draft_top1, [1]).float().numpy().astype(np.float64)
+    W_p, b_p = peel._fit_bridge(feats[:vs].reshape(-1, 1), delta_hid[:vs].reshape(-1, d))
+    mu_p = delta_hid[:vs].reshape(-1, d).mean(axis=0).astype(np.float32)
+
+    # Also test rule normalization: `(argmax draft)` -> `out` inside `(combine draft ...)`
+    raw_rule = ["boost", ["in?", ["argmax", "draft"], [1]], ["out", 2], 1.5]
+    norm_rule = peel._normalize_refine_rule(raw_rule)
+    cand_pd = peel.PeeledCircuit(
+        name="refine-1-2", kind="r-refine", expr=norm_rule, def_head="define",
+        units=["L1 MLP 0"],
+        bridges=[peel.SiteBridge(layer=1, sublayer="output", feat_kind="scalar", domain=2, W=W_p, b=b_p)],
+        bank_dof=24, expr_dof=shrdlu.expr_dof(norm_rule), round_added=1, source="mechanistic",
+        combine_rules=[norm_rule], draft_trig=[1],
+    )
+    mean_pd = [(
+        [],
+        peel.SiteBridge(layer=1, sublayer="output", feat_kind="scalar", domain=2, W=np.zeros((1, d), dtype=np.float32), b=mu_p),
+    )]
+    ok, cum_kl, cum_tkl, reason = peel._commit_circuit_if_cum_ok(
+        ckpt, cand_pd, x_va, orig_lg_va,
+        peel.PeelConfig(max_cum_kl=0.05, max_cum_tail_kl=0.10, device="cpu", dtype=dt),
+        prepared_rem=prep, hyb_logits_val=orig_lg_va,
+        mean_post_draft=mean_pd,
+        active_mask_val=torch.as_tensor(feats[vs:, :, 0] > 0.5),
+        device=dev, dtype=dt, cur_cum_kl=0.0,
+    )
+    assert ok and reason == "ok", f"r-refine commit failed: reason={reason}, kl={cum_kl}"
+    assert cum_kl < 1e-4 and cum_tkl < 1e-3
+    assert ckpt.remainder_units == 0
+
+    # Verify `run_hybrid` exactness in both logits and `return_hidden=True` modes!
+    lg_hyb = ckpt.run_hybrid(x_va, device=dev, dtype=dt, logits_only=True, return_hidden=False).logits
+    hid_hyb = ckpt.run_hybrid(x_va, device=dev, dtype=dt, logits_only=True, return_hidden=True).logits
+    assert torch.allclose(lg_hyb, hid_hyb @ prep.reads.T, atol=1e-5)
+    assert torch.allclose(lg_hyb, orig_lg_va, atol=1e-3)
+
+    # Verify two-stage `(define draft ...)` program builds, simplifies, lints, and evaluates cleanly!
+    prog = ckpt.build_program(simplify=True)
+    assert shrdlu.check_program(prog) == []
+    assert [f for f in shrdlu_opt.lint_shrdlu(prog) if f["severity"] == "error"] == []
+    txt = ckpt.format_program(simplify=True)
+    assert "(define draft" in txt
+    assert "(combine draft" in txt
+    assert "define-rep refine-1-2" not in txt
+    ev_p = shrdlu.eval_program(prog, x_va[:4])
+    assert ev_p.value.data.shape == (4, n, V)
+
+    # Verify save/load round-trip preserves `draft_trig` and hybrid logits bit-for-bit
+    sdir = ckpt.save(tmp_path / "r_refine_ckpt", write_etaoin=True, split_modules=True)
+    loaded = peel.DecompileCheckpoint.load(sdir, orig=lst)
+    assert len(loaded.circuits) == 1
+    assert loaded.circuits[0].kind == "r-refine"
+    assert loaded.circuits[0].draft_trig == [1]
+    lg_re = loaded.run_hybrid(x_va, device=dev, dtype=dt, logits_only=True).logits
+    assert torch.allclose(lg_re, lg_hyb, atol=1e-5)
+
+    # Verify backward-compatibility with legacy checkpoint.json lacking `draft_trig`
+    manifest_p = sdir / "checkpoint.json"
+    man = json.loads(manifest_p.read_text())
+    man["circuits"][0].pop("draft_trig", None)
+    manifest_p.write_text(json.dumps(man))
+    legacy_re = peel.DecompileCheckpoint.load(sdir, orig=lst)
+    assert legacy_re.circuits[0].draft_trig == []
+
+    # Mechanism 5B: Progressive depth budget scaling schedule
+    base_cfg = peel.PeelConfig(max_cum_kl=0.10, max_cum_tail_kl=0.75, progressive_budget=True, progressive_budget_floor=0.55)
+    c0 = peel._band_peel_cfg(base_cfg, 0, 16)
+    c7 = peel._band_peel_cfg(base_cfg, 7, 16)
+    c15 = peel._band_peel_cfg(base_cfg, 15, 16)
+    assert abs(c0.max_cum_kl - 0.10 * (0.55 + 0.45 * (1 / 16))) < 1e-9
+    assert abs(c7.max_cum_kl - 0.10 * (0.55 + 0.45 * (8 / 16))) < 1e-9
+    assert abs(c15.max_cum_kl - 0.10) < 1e-9
+    assert c0.max_cum_tail_kl < c7.max_cum_tail_kl < c15.max_cum_tail_kl == 0.75
+    # Disabled when < 4 bands or `progressive_budget=False`
+    assert peel._band_peel_cfg(base_cfg, 0, 2).max_cum_kl == 0.10
+    off_cfg = peel.PeelConfig(max_cum_kl=0.10, max_cum_tail_kl=0.75, progressive_budget=False)
+    assert peel._band_peel_cfg(off_cfg, 0, 16).max_cum_kl == 0.10
+
+    # End-to-end progressive budget recording inside 4-layer `peel_loop` on CPU
+    l4 = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, layers=[_empty_btga(), _empty_btga(), _empty_btga(), l1], reads=reads,
+    )
+    ckpt4 = peel.DecompileCheckpoint(l4)
+    res4 = peel.peel_loop(
+        ckpt4, x[:16], layers_per_band=1, max_outer_rounds=1,
+        cfg=peel.PeelConfig(
+            max_cum_kl=0.10, max_cum_tail_kl=0.40, progressive_budget=True, progressive_budget_floor=0.55,
+            simplify_first=False, use_search=False, device="cpu", dtype=dt,
+        ),
+        device="cpu", dtype=dt,
+    )
+    b_recs = res4["sweeps"][0]["bands"]
+    assert len(b_recs) == 4
+    b_kls = [r["band_max_cum_kl"] for r in b_recs]
+    assert b_kls[0] < b_kls[1] < b_kls[2] < b_kls[3] == 0.10
+
+
+def test_peel_polysemantic_cond_and_rare_tail_stratified():
+    """Verify `(cond (p1 1) (p2 2) (else 0))` multi-branch commit, gated continuous `(if pred cont 0)`
+    feature bridging, and `peel_loop(..., x_stream=..., peel_rare_tail=True)` on a synthetic hybrid model."""
+    dev = torch.device("cpu")
+    dt = torch.float32
+
+    # 1. Polysemantic `(cond (p1 1) (p2 2) (else 0))` multi-branch commit (2 orthogonal writes require 1-hot!)
+    d, V, n = 8, 6, 6
+    embed = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = asm.Layer(
+        mixer="btga",
+        q=np.zeros((1, 2, d), dtype=np.float32),
+        k=np.zeros((1, 2, d), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+        mlp=np.zeros((2, 3, d), dtype=np.float32),
+        gamma=np.ones((1, 2), dtype=np.float32),
+    )
+    # Branch 1 (tok==1) writes dim 6; Branch 2 (tok==2) writes orthogonal dim 7
+    ly.mlp[0, 0, 1] = 4.0
+    ly.mlp[0, 1, 1] = 4.0
+    ly.mlp[0, 2, 6] = 2.0
+    ly.mlp[1, 0, 2] = 4.0
+    ly.mlp[1, 1, 2] = 4.0
+    ly.mlp[1, 2, 7] = 2.0
+    reads = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        reads[t, t] = 1.5
+    reads[3, 6] = 4.0
+    reads[4, 7] = 4.0
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=pos, layers=[ly], reads=reads,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(149))
+    vs = 32
+    cond_expr = ["cond", [["=", "in", 1], 1], [["=", "in", 2], 2], ["else", 0]]
+    prog_cond = shrdlu.Program(
+        arch="btga", n=n, vocab=V, out=V, readout="all", causal=False, nope=True,
+        body=[["define-rep", "poly-12", cond_expr], 0],
+    )
+    assert shrdlu.check_program(prog_cond) == []
+    ev_c = shrdlu.eval_program(prog_cond, x)
+    feats_c, fk_c, fd_c = peel._stream_to_features(ev_c.env["poly-12"], lst, expr=cond_expr)
+    assert fk_c == "onehot" and fd_c == 3 and feats_c.shape == (64, n, 3)
+
+    # Also verify `swiglu-gated` `(if pred cont 0)` produces a clean 1D scalar continuous feature
+    gated_expr = ["if", ["=", "in", 1], ["accum~", 0.5, ["=", "in", 0]], 0]
+    prog_g = shrdlu.Program(
+        arch="hybrid", n=n, vocab=V, out=V, readout="all", causal=True, nope=True,
+        body=[["define-rep", "gate-c", gated_expr], 0],
+    )
+    ev_g = shrdlu.eval_program(prog_g, x)
+    feats_g, fk_g, _ = peel._stream_to_features(ev_g.env["gate-c"], lst, expr=gated_expr)
+    assert fk_g == "scalar" and feats_g.shape == (64, n, 1)
+
+    ckpt_p = peel.DecompileCheckpoint(lst)
+    prep_p = interp.prepare_listing(ckpt_p.remainder, device=dev, dtype=dt, logits_only=False)
+    hyb_p = ckpt_p.run_hybrid(x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_p)
+    delta_p = peel._bank_delta_from_run(ckpt_p.remainder, hyb_p, ["L0 MLP 0", "L0 MLP 1"], 0, "mlp", prep=prep_p)
+    W_c, b_c = peel._fit_bridge(feats_c[:vs].reshape(-1, 3), delta_p[:vs].reshape(-1, d))
+    mu_c = delta_p[:vs].reshape(-1, d).mean(axis=0).astype(np.float32)
+    cand_c = peel.PeeledCircuit(
+        name="poly-12", kind="poly-branch", expr=cond_expr, def_head="define-rep",
+        units=["L0 MLP 0", "L0 MLP 1"],
+        bridges=[peel.SiteBridge(layer=0, sublayer="mlp", feat_kind="onehot", domain=3, W=W_c, b=b_c)],
+        bank_dof=48, expr_dof=shrdlu.expr_dof(cond_expr), round_added=1, source="mechanistic",
+    )
+    ok_c, kl_c, tkl_c, reason_c = peel._commit_circuit_if_cum_ok(
+        ckpt_p, cand_c, x[vs:], hyb_p.logits[vs:],
+        peel.PeelConfig(max_cum_kl=0.05, max_cum_tail_kl=0.10, device="cpu", dtype=dt),
+        prepared_rem=prep_p, cand_feats_val=feats_c[vs:], hyb_logits_val=hyb_p.logits[vs:],
+        mean_inject={(0, "mlp"): torch.as_tensor(mu_c.reshape(1, 1, d), device=dev, dtype=dt)},
+        active_mask_val=torch.as_tensor((x[vs:] == 1) | (x[vs:] == 2)),
+        device=dev, dtype=dt, cur_cum_kl=0.0,
+    )
+    assert ok_c and reason_c == "ok" and kl_c < 1e-4 and tkl_c < 1e-3
+    assert ckpt_p.remainder_units == 0
+    lg_hyb_c = ckpt_p.run_hybrid(x[vs:], device=dev, dtype=dt, logits_only=True).logits
+    assert torch.allclose(lg_hyb_c, hyb_p.logits[vs:], atol=2e-3)
+
+    # 2. Stratified rare-tail peeling via `peel_loop(..., x_stream=..., peel_rare_tail=True)` on a synthetic hybrid model
+    d_h, V_h, n_h = 16, 16, 8
+    embed_h = np.eye(V_h, d_h, dtype=np.float32)
+    pos_h = np.zeros((n_h, d_h), dtype=np.float32)
+    # Build a 2-layer hybrid model (L0=bgdn with a rare-token MLP unit, L1=btga empty/passthrough)
+    l0_h = asm.Layer(
+        mixer="bgdn",
+        q=np.zeros((1, 2, d_h), dtype=np.float32),
+        k=np.zeros((1, 2, d_h), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d_h), dtype=np.float32),
+        mlp=np.zeros((2, 3, d_h), dtype=np.float32),
+        a_read=np.zeros((1, d_h), dtype=np.float32),
+        b_read=np.zeros((1, d_h), dtype=np.float32),
+        A_log=np.zeros((1,), dtype=np.float32),
+        dt_bias=np.zeros((1,), dtype=np.float32),
+        q_conv=np.zeros((1, 2, 2), dtype=np.float32),
+        k_conv=np.zeros((1, 2, 2), dtype=np.float32),
+        v_conv=np.zeros((1, 2, 2), dtype=np.float32),
+    )
+    # Rare unit `L0 MLP 0` fires ONLY on rare token 15 -> boosts token 14
+    l0_h.mlp[0, 0, 15] = 4.0
+    l0_h.mlp[0, 1, 15] = 4.0
+    l0_h.mlp[0, 2, 14] = 3.0
+    l0_h.mlp[0, 0, 0] = -0.5
+    l0_h.mlp[0, 1, 0] = -0.5
+    l1_h = asm.Layer(
+        mixer="btga",
+        q=np.zeros((1, 2, d_h), dtype=np.float32),
+        k=np.zeros((1, 2, d_h), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d_h), dtype=np.float32),
+        mlp=np.zeros((2, 3, d_h), dtype=np.float32),
+        gamma=np.ones((1, 2), dtype=np.float32),
+    )
+    reads_h = np.eye(V_h, d_h, dtype=np.float32) * 2.0
+    lst_h = asm.Listing(
+        arch="hybrid", n=n_h, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d_h, vocab=V_h, out=V_h, conv_size=2,
+        embed=embed_h, pos=pos_h, layers=[l0_h, l1_h], reads=reads_h,
+    )
+    g_h = torch.Generator().manual_seed(157)
+    # General batch has NO rare token 15 (tokens 0..14 only)
+    x_gen = torch.randint(0, 15, (16, n_h), generator=g_h)
+    # Streaming corpus has 96 docs; rare token 15 appears once in each of 6 docs (~0.8% fire rate <= 0.015!)
+    x_stream = torch.randint(0, 15, (96, n_h), generator=g_h)
+    for d_i in range(6):
+        x_stream[d_i * 10, (d_i % (n_h - 1)) + 1] = 15
+
+    ckpt_h = peel.DecompileCheckpoint(lst_h)
+    loop_h = peel.peel_loop(
+        ckpt_h, x_gen, layers_per_band=1, max_outer_rounds=1, x_stream=x_stream,
+        cfg=peel.PeelConfig(
+            peel_rare_tail=True, rare_max_fire_rate=0.02, rare_max_batches=2,
+            simplify_first=False, max_cum_kl=0.05, max_cum_tail_kl=0.20,
+            device="cpu", dtype=dt,
+        ),
+        device="cpu", dtype=dt,
+    )
+    b_recs_h = loop_h["sweeps"][0]["bands"]
+    rare_recs = [r for r in b_recs_h if "rare_tail_batch" in r]
+    assert len(rare_recs) >= 1
+    assert any("L0 MLP 0" in r.get("rare_target_units", []) for r in rare_recs)
+    assert loop_h["final"]["cum_kl"] <= 0.05 and loop_h["final"]["cum_tail_kl"] <= 0.20
+
+
+
 
 
 
