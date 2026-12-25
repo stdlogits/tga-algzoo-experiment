@@ -166,7 +166,7 @@ class ModelConfig:
                 self.causal = True
 
             if self.branch_scale is None:
-                self.branch_scale = 1.0 / math.sqrt(2.0 * self.n_layers)
+                self.branch_scale = math.sqrt(2.0 / self.n_layers)
             elif self.branch_scale <= 0.0:
                 raise ValueError(f"branch_scale must be > 0, got {self.branch_scale}")
             if self.mup_base_dim is None:
@@ -677,7 +677,7 @@ class TGABlock(nn.Module):
         self.mixer: MixerType = mixer
         self.layer_idx = layer_idx
         self.branch_scale = float(
-            cfg.branch_scale if cfg.branch_scale is not None else 1.0 / math.sqrt(2.0 * cfg.n_layers)
+            cfg.branch_scale if cfg.branch_scale is not None else math.sqrt(2.0 / cfg.n_layers)
         )
         self.attn_scale = nn.Parameter(torch.ones(()))
         self.pre_attn_norm = RMSNorm(cfg.d_model, eps=cfg.eps)

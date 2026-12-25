@@ -23,7 +23,7 @@ BATCH_SIZE_BY_READOUT = {"last": 2048, "all": 1024}
 TRAIN = {
     "steps": 6_000,
     "batch_size": 1024,
-    "lr": 1e-3,
+    "lr": 1.5e-3,
     "cooldown_z_loss": 1e-5,
     "eval_every": 1500,
     "eval_samples": 8192,
