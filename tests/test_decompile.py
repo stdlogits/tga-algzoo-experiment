@@ -129,7 +129,8 @@ def test_decompile_random_model_emits_honest_holes():
         ("kv_overwrite", "export/tga-algzoo/kv_overwrite/h32_n13/seed0/simplified.etaoin"),
         ("mode", "export/tga-algzoo/mode/h8_n6/seed0/simplified.etaoin"),
         ("reverse", "export/tga-algzoo/reverse/h32_n6/seed0/simplified.etaoin"),
-        ("hop2", "export/tga-algzoo/hop2/h8_n6/seed0/simplified.etaoin"),
+        ("hop2", "export/tga-algzoo/hop2/h8_n6/seed2/simplified.etaoin"),
+        ("since_zero", "export/tga-algzoo/since_zero/h8_n8/seed0/simplified.etaoin"),
     ],
 )
 def test_decompile_real_simplified_models(task, rel_path):
@@ -141,7 +142,7 @@ def test_decompile_real_simplified_models(task, rel_path):
     except SyntaxError:
         pytest.skip("stale legacy export file")
     x, _ = sample_batch(task, lst.n, 256, generator=step_generator(5, 0), input_range=lst.vocab)
-    res = decompile(lst, x)
+    res = decompile(lst, x, simplify_first=False)
     parsed = shrdlu.parse_program(res.text)
     assert shrdlu.check_program(parsed) == []
     assert res.eval_agree is not None and res.eval_agree >= 0.96

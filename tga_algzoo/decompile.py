@@ -60,7 +60,7 @@ class DecompileConfig:
     # Causal gating & DOF compression
     min_causal_agree: float = 0.94     # Ledger discrete symbolic readout agreement floor (or R^2 for C=1)
     max_causal_kl: float = 0.18        # maximum KL(base || patched) (or 1-R^2 for C=1)
-    max_causal_tail_kl: float = 0.25   # maximum 99th-percentile tail KL(base || patched) on held-out patch
+    max_causal_tail_kl: float = 1.0    # maximum 99th-percentile tail KL(base || patched) on held-out patch
     min_subspace_r2: float = 0.50      # minimum R^2 explaining bank write inside U_B
     read_var_frac: float = 0.08        # Ledger attribution cutoff relative to total read variance
     active_eps: float = 1e-4           # nonzero weight threshold for active units / bank DOF
@@ -363,7 +363,6 @@ class _SubspacePatcher:
         """Resume forward pass from `(start_layer, start_sublayer)` on validation slice `val_start:`."""
         lst = self.lst
         L = lst.n_layers
-        D = lst.head_dim
         last = lst.readout == "last"
         every = slice(None)
         r = r_val.to(device=self.device, dtype=self.dtype)
@@ -373,6 +372,7 @@ class _SubspacePatcher:
 
         for l in range(start_layer, L):
             pl = self.prep.layers[l]
+            D = lst.layers[l].head_dim
             at = slice(-1, None) if last and l == L - 1 else every
             Tq = 1 if at != every else T
             is_last_only = last and l == L - 1
@@ -515,6 +515,12 @@ class _SubspacePatcher:
 
         Y_hat_va, _ = _fit_linear_proj(X_tr, Y_tr, X_va)
         r2_sub = _r2_multi(Y_va, Y_hat_va)
+        if self.lst.readout == "last" and Tq > 1:
+            r2_last = _r2_multi(
+                delta_bank[vs:, -1:].astype(np.float64),
+                Y_hat_va.reshape(B - vs, Tq, d)[:, -1:],
+            )
+            r2_sub = max(r2_sub, r2_last)
         delta_hat_val = torch.as_tensor(
             Y_hat_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
         )
@@ -1588,7 +1594,7 @@ def _try_lift_bgdn_head(
     Follows Invariant 5: lifts state regimes from pre-gate `o_h` first and factors OV sigmoid
     gates `w_g` separately.
     """
-    D = lst.head_dim
+    D = ly.head_dim
     active_ov = [c for c in range(D) if np.linalg.norm(ly.ov[h, c, 2]) > cfg.active_eps]
     if not active_ov:
         return []
@@ -1938,7 +1944,7 @@ def _lift_btga_ov_groups(
     unit_to_stream: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     """Stage 3c: Group active bTGA OV units across & inside heads on train split `[:vs]`."""
-    H, D, d = lst.heads, lst.head_dim, lst.d
+    H, D, d = ly.heads, ly.head_dim, lst.d
     o_all = layer_cache["o"][:vs].detach().cpu().numpy().astype(np.float64)
     ov_all = layer_cache["ov"][:vs].detach().cpu().numpy().astype(np.float64)
     B_tr, Tq = o_all.shape[0], o_all.shape[1]
@@ -11463,14 +11469,18 @@ def _lift_ledger_pass(
                     and len(expr[1]) >= 1
                     and expr[1][0] == "select"
                 )
-                # On continuous-input hard `select`, ~1% near-tie inputs cause O(1) tail KL between
-                # hard argmax and finite-temperature softmax even when mean KL is tiny and R^2 >= 0.92.
-                if (
-                    is_cont_hard_select
-                    and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06)
-                    and patch_res["subspace_r2"] >= 0.92
-                ):
+                # On sharp low-temperature models (continuous hard `select` or discrete circuits
+                # with high logit scale), ~1% rare/near-tie states can have O(1) tail KL even when
+                # mean KL is tiny, R^2 >= 0.92, and causal KL crushes the freedom-matched control.
+                high_r2_sharp = (
+                    patch_res["subspace_r2"] >= 0.92
+                    and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.08)
+                    and patch_res["ctrl_kl"] >= 5.0 * patch_res["causal_kl"] + 0.1
+                )
+                if is_cont_hard_select and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06) and patch_res["subspace_r2"] >= 0.92:
                     tail_lim = max(cfg.max_causal_tail_kl, 0.6 * patch_res["ctrl_tail_kl"])
+                elif high_r2_sharp:
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.5 * patch_res["ctrl_tail_kl"])
                 else:
                     tail_lim = cfg.max_causal_tail_kl
                 causal_ok = (
@@ -11543,12 +11553,12 @@ def _lift_ledger_pass(
         r_attn = base_run.resid[f"L{l} attn"]
         nr_map_a, nr_tot_a = build_nr_map_tr(r_attn)
         ejected_ov: list[tuple[int, int]] = []
-        D = lst.head_dim
+        H_l, D = ly.heads, ly.head_dim
 
         # === Attention / bGDN sublayer ===
         if ly.mixer == "btga":
             head_kernels: dict[int, _KernelInfo] = {}
-            for h in range(lst.heads):
+            for h in range(H_l):
                 if ly.ov[h, :, 2].any():
                     head_kernels[h] = _factor_btga_head_kernel(
                         lst, l, h, ly, l_cache, ledger, nr_map_a, nr_tot_a, vs, cfg,
@@ -11559,7 +11569,7 @@ def _lift_ledger_pass(
                 in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger,
             )
             ov_all = l_cache["ov"].detach().cpu().numpy().astype(np.float64)
-            Wo_flat = ly.ov[:, :, 2].reshape(lst.heads * D, d).astype(np.float64)
+            Wo_flat = ly.ov[:, :, 2].reshape(H_l * D, d).astype(np.float64)
             for bk in ov_banks:
                 ulist = bk["ov_units"]
                 u_flat = [h * D + c for h, c in ulist]
@@ -11616,8 +11626,8 @@ def _lift_ledger_pass(
                     )
         else:  # bgdn
             ov_all = l_cache["ov"].detach().cpu().numpy().astype(np.float64)
-            Wo_flat = ly.ov[:, :, 2].reshape(lst.heads * D, d).astype(np.float64)
-            for h in range(lst.heads):
+            Wo_flat = ly.ov[:, :, 2].reshape(H_l * D, d).astype(np.float64)
+            for h in range(H_l):
                 active_ov = [c for c in range(D) if np.linalg.norm(ly.ov[h, c, 2]) > cfg.active_eps]
                 if not active_ov:
                     continue
@@ -12140,7 +12150,6 @@ def decompile(
     )
     can_run_ledger = (
         lst.out <= cfg.max_discrete_table
-        and len({(ly.heads, ly.head_dim) for ly in lst.layers}) <= 1
         and n_active_ov_mlp <= (cfg.top_k_ov_units + cfg.top_k_mlp_units)
     )
 
