@@ -124,11 +124,31 @@ def causal_mask(size: int, device: torch.device) -> torch.Tensor:
     return m
 
 
+class _L2NormFn(torch.autograd.Function):
+    """Exact analytical backward for `x * rsqrt(sum(x^2) + eps)` (holds for any eps >= 0)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, eps: float) -> torch.Tensor:
+        inv = torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + eps)
+        y = x * inv
+        ctx.save_for_backward(y, inv)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        y, inv = ctx.saved_tensors
+        return inv * (dy - y * (dy * y).sum(dim=-1, keepdim=True)), None
+
+
 def l2norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Per-head L2 normalization along the last axis (computed in FP32 for lower-precision inputs)."""
     if x.dtype in (torch.float16, torch.bfloat16):
         f = x.float()
+        if f.requires_grad and torch.is_grad_enabled() and f.device.type == "mps":
+            return _L2NormFn.apply(f, eps).to(x.dtype)
         return (f * torch.rsqrt(f.square().sum(dim=-1, keepdim=True) + eps)).to(x.dtype)
+    if x.requires_grad and torch.is_grad_enabled() and x.device.type == "mps":
+        return _L2NormFn.apply(x, eps)
     return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + eps)
 
 
@@ -317,8 +337,9 @@ def gdn_recurrence_seq(
     *,
     last_only: bool = False,
     need_state: bool = False,
+    return_bhtd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Exact sequential delta-rule recurrence (`[B, H, T, D]` -> `[B, Tq, H, D]`)."""
+    """Exact sequential delta-rule recurrence (`[B, H, T, D]` -> `[B, Tq, H, D]` or `[B, H, Tq, D]`)."""
     B, H, T, D = k_h.shape
     BH = B * H
     work_dtype = torch.float32 if k_h.dtype in (torch.float16, torch.bfloat16) else k_h.dtype
@@ -340,7 +361,9 @@ def gdn_recurrence_seq(
             res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
             state = state + torch.bmm(bks[t].unsqueeze(2), res)
         q_last = q_w[:, :, -1:].reshape(BH, 1, D)
-        out = torch.bmm(q_last, state).view(B, H, 1, D).transpose(1, 2)
+        out = torch.bmm(q_last, state).view(B, H, 1, D)
+        if not return_bhtd:
+            out = out.transpose(1, 2)
         return out.to(q_h.dtype), (state.view(B, H, D, D) if need_state else None)
 
     qs = q_w.reshape(BH, T, D).unbind(1)
@@ -350,7 +373,9 @@ def gdn_recurrence_seq(
         res = vs[t].unsqueeze(1) - torch.bmm(ks[t].unsqueeze(1), state)
         state = state + torch.bmm(bks[t].unsqueeze(2), res)
         outputs.append(torch.bmm(qs[t].unsqueeze(1), state).squeeze(1))
-    out = torch.stack(outputs, dim=1).view(B, H, T, D).transpose(1, 2)
+    out = torch.stack(outputs, dim=1).view(B, H, T, D)
+    if not return_bhtd:
+        out = out.transpose(1, 2)
     return out.to(q_h.dtype), (state.view(B, H, D, D) if need_state else None)
 
 
@@ -454,15 +479,41 @@ def gdn_recurrence_wy(
     *,
     last_only: bool = False,
     need_state: bool = False,
+    return_bhtd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Exact parallel chunked WY delta-rule recurrence (differentiable, GPU & CPU fast path)."""
-    _B, _H, T, _D = k_h.shape
+    B, H, T, D = k_h.shape
     work_dtype = torch.float32 if k_h.dtype in (torch.float16, torch.bfloat16) else k_h.dtype
     q_w = q_h.to(work_dtype)
     k_w = k_h.to(work_dtype)
     v_w = v_h.to(work_dtype)
     g_w = decay_h.to(work_dtype)
     b_w = beta_h.to(work_dtype)
+
+    if T <= GDN_WY_CHUNK_SIZE and not need_state:
+        BH = B * H
+        tril = gdn_tril_mask(T, k_w.device, work_dtype)
+        k3 = k_w.reshape(BH, T, D)
+        v3 = v_w.reshape(BH, T, D)
+        g3 = g_w.reshape(BH, T)
+        b3 = b_w.reshape(BH, T)
+
+        G = g3.cumsum(dim=-1)
+        decay_causal = ((G.unsqueeze(-1) - G.unsqueeze(-2)) * tril).exp() * tril
+        M = (b3.unsqueeze(-1) * decay_causal) * torch.bmm(k3, k3.transpose(-2, -1))
+        U = torch.linalg.solve_triangular(M, b3.unsqueeze(-1) * v3, upper=False, unitriangular=True)
+
+        if last_only:
+            q3 = q_w[:, :, -1:].reshape(BH, 1, D)
+            a_last = decay_causal[:, -1:, :] * torch.bmm(q3, k3.transpose(-2, -1))
+            out_h = torch.bmm(a_last, U).view(B, H, 1, D)
+        else:
+            q3 = q_w.reshape(BH, T, D)
+            a = decay_causal * torch.bmm(q3, k3.transpose(-2, -1))
+            out_h = torch.bmm(a, U).view(B, H, T, D)
+        if not return_bhtd:
+            out_h = out_h.transpose(1, 2)
+        return out_h.to(q_h.dtype), None
 
     state: torch.Tensor | None = None
     chunks_out: list[torch.Tensor] = []
@@ -517,7 +568,9 @@ def gdn_recurrence_wy(
             state = state_write if state is None else G_end.exp().unsqueeze(-1) * state + state_write
 
     out_h = chunks_out[0] if len(chunks_out) == 1 else torch.cat(chunks_out, dim=2)
-    return out_h.transpose(1, 2).to(q_h.dtype), state
+    if not return_bhtd:
+        out_h = out_h.transpose(1, 2)
+    return out_h.to(q_h.dtype), state
 
 
 def gdn_recurrence(
@@ -535,11 +588,12 @@ def gdn_recurrence(
     last_only: bool = False,
     need_state: bool = False,
     allow_fla: bool = True,
+    return_bhtd: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Unified exact bGDN recurrence dispatcher (FLA on CUDA -> WY -> sequential fallback).
 
     Inputs use `[B, H, T, D]` layout (`q_h` already routed by `B_h` and scaled by `D**-0.5`);
-    returns `(output [B, Tq, H, D], final_state [B, H, D, D] | None)`.
+    returns `(output [B, Tq, H, D] or [B, H, Tq, D] if return_bhtd, final_state [B, H, D, D] | None)`.
     """
     T, D = k_h.shape[2], k_h.shape[3]
     if (
@@ -562,15 +616,16 @@ def gdn_recurrence(
             dt_bias=dt_bias,
             need_state=need_state,
         )
+        out = out.transpose(1, 2) if return_bhtd else out
         return out.to(q_h.dtype), st
 
     if decay_h is not None and (k_h.device.type != "cpu" or D > 8 or T >= 4):
         return gdn_recurrence_wy(
-            q_h, k_h, v_h, decay_h, beta_h, last_only=last_only, need_state=need_state
+            q_h, k_h, v_h, decay_h, beta_h, last_only=last_only, need_state=need_state, return_bhtd=return_bhtd
         )
 
     assert alpha_h is not None or decay_h is not None
     alpha_eff = decay_h.exp() if alpha_h is None else alpha_h
     return gdn_recurrence_seq(
-        q_h, k_h, v_h, alpha_eff, beta_h, last_only=last_only, need_state=need_state
+        q_h, k_h, v_h, alpha_eff, beta_h, last_only=last_only, need_state=need_state, return_bhtd=return_bhtd
     )

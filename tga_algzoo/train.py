@@ -27,8 +27,10 @@ from .tasks import (
     enumerate_discrete,
     get_task,
     sample_batch,
+    sample_inputs,
     seed_step_generator,
     step_generator,
+    task_targets,
 )
 
 
@@ -383,17 +385,20 @@ def train(
 
     def _next_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         seed_step_generator(batch_gen, train_cfg.data_seed, step_idx)
-        xb, yb = sample_batch(
+        xb, spec, high = sample_inputs(
             model_cfg.task,
             model_cfg.seq_len,
             train_cfg.batch_size,
             generator=batch_gen,
-            device="cpu" if dev.type == "cuda" else dev,
             input_range=model_cfg.input_range,
         )
+        if dev.type == "mps":
+            x_dev = xb.to(dev, non_blocking=True)
+            return x_dev, task_targets(spec, x_dev, high)
         if dev.type == "cuda":
-            return to_device_async(xb, dev), to_device_async(yb, dev)
-        return xb, yb
+            x_dev = to_device_async(xb, dev)
+            return x_dev, task_targets(spec, x_dev, high)
+        return xb, task_targets(spec, xb, high)
 
     raw_model.train()
     rates: dict[str, float] = {}

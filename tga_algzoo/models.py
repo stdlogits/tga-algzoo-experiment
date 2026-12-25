@@ -13,6 +13,7 @@ from torch import nn
 from .gdn_ops import (
     GDN_WY_CHUNK_SIZE,
     causal_depthwise_conv,
+    causal_mask,
     fla_gdn_available,
     fla_gdn_recurrence,
     fused_qkv_conv_silu_l2norm,
@@ -291,6 +292,14 @@ class BlockRouter(nn.Module):
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         if len(sources) != self.n_sources:
             raise ValueError(f"BlockRouter expected {self.n_sources} sources, got {len(sources)}")
+        if self.n_sources == 2:
+            s0, s1 = sources
+            q = self.query.to(s0.dtype)
+            l0 = (s0 * q).float().sum(dim=-1) * torch.rsqrt(s0.float().square().mean(dim=-1) + self.eps)
+            l1 = (s1 * q).float().sum(dim=-1) * torch.rsqrt(s1.float().square().mean(dim=-1) + self.eps)
+            b = self.bias.float()
+            w1 = torch.sigmoid(l1 - l0 + (b[1] - b[0])).to(s0.dtype).unsqueeze(-1)
+            return s0 + w1 * (s1 - s0)
         values = torch.stack(sources, dim=0)  # [N, B, T, d]
         q = self.query.to(values.dtype)
         dots = (values * q).float().sum(dim=-1)
@@ -411,18 +420,36 @@ class BTGAAttention(nn.Module):
             k_h = k.to(x.dtype).transpose(1, 2)
             v_h = v.view(B, T, H_kv, D_h).transpose(1, 2)
             attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
-            attn_out = (
-                F.scaled_dot_product_attention(
-                    q_h,
-                    k_h,
-                    v_h,
-                    is_causal=self.causal,
-                    enable_gqa=(self.kv_repeat > 1),
+            if x.device.type == "mps" and T <= 32:
+                if self.kv_repeat > 1:
+                    k_h = k_h.repeat_interleave(self.kv_repeat, dim=1)
+                    v_h = v_h.repeat_interleave(self.kv_repeat, dim=1)
+                bh = B * H
+                scores = torch.bmm(q_h.reshape(bh, T, D_h), k_h.reshape(bh, T, D_h).transpose(-2, -1)) * (
+                    D_h**-0.5
                 )
-                .transpose(1, 2)
-                .reshape(B, T, self.d_model)
-                .to(x.dtype)
-            )
+                if self.causal:
+                    scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+                attn_out = (
+                    torch.bmm(F.softmax(scores, dim=-1), v_h.reshape(bh, T, D_h))
+                    .view(B, H, T, D_h)
+                    .transpose(1, 2)
+                    .reshape(B, T, self.d_model)
+                    .to(x.dtype)
+                )
+            else:
+                attn_out = (
+                    F.scaled_dot_product_attention(
+                        q_h,
+                        k_h,
+                        v_h,
+                        is_causal=self.causal,
+                        enable_gqa=(self.kv_repeat > 1),
+                    )
+                    .transpose(1, 2)
+                    .reshape(B, T, self.d_model)
+                    .to(x.dtype)
+                )
             return self.o_proj(attn_gate * attn_out)
 
         q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
@@ -622,11 +649,19 @@ class GatedDeltaNet(nn.Module):
             last_only=fast_last,
             need_state=return_cache,
             allow_fla=not return_cache,
+            return_bhtd=not return_cache,
         )
 
         out_t = 1 if fast_last else T
         gate_logits = gate_logits.view(B, out_t, H, D_h)
-        normalized = F.rms_norm(output.float(), (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
+        if not return_cache:
+            normalized = (
+                F.rms_norm(output.float(), (D_h,), self.output_norm.float(), self.eps)
+                .transpose(1, 2)
+                .to(x.dtype)
+            )
+        else:
+            normalized = F.rms_norm(output.float(), (D_h,), self.output_norm.float(), self.eps).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
         ov_units = (normalized * attn_gate).reshape(B, out_t, proj)
         out = self.o_proj(ov_units)

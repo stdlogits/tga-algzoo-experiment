@@ -161,7 +161,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
         "compile_mode": compile_mode,
         "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and dev in ("mps", "cuda"):
+    if len(missing) > 1 and (dev in ("mps", "cuda") or cfg.d_model <= 16):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
@@ -194,7 +194,7 @@ def train_batches(
     skip_zoo_overlaps: bool = False,
 ) -> None:
     """Train every run of the given batches (grouped by entry+width so GPU workers batch all seeds)."""
-    from .zoo import cells as zoo_cells
+    from .zoo import cells as zoo_cells, run_heterogeneous_pool
 
     zoo_paths = {f"{c.task}/h{c.hidden}_n{c.seq_len}" for c in zoo_cells()} if skip_zoo_overlaps else set()
     seed_tuple = tuple(range(SEEDS))
@@ -204,9 +204,15 @@ def train_batches(
         for w in WIDTHS
         if e.export_path(w) not in zoo_paths
     ]
-    jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
+    # Sort heaviest first (d=32 hybrid longest sequences -> d=32 btga -> d=8 hybrid -> d=8 btga)
+    # so GPU workers pull from the heavy front and CPU workers pull from the light back.
+    def _job_weight(j: tuple) -> tuple:
+        e = find_entry(f"{j[0]}_{j[1]}_s0")
+        return (j[1] != "l", e.arch != "hybrid", -e.layers, -e.n)
+
+    jobs.sort(key=_job_weight)
     devices = ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu
-    run_device_pool(
+    run_heterogeneous_pool(
         train_one,
         jobs,
         devices=devices,

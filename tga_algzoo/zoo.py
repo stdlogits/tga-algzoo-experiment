@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing as mp
+import traceback
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
-from .batched import train_batched
+from .batched import BatchedModel, evaluate_batched, train_batched
 from .models import ModelConfig, build_model, count_parameters
-from .runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
+from .runtime import ETAOIN_DOC, configure_cuda_backend, parse_eval_dtype, resolve_device, run_device_pool, worker_device
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
 FAMILIES: dict[str, dict] = {
@@ -133,8 +137,103 @@ def plan(tasks=None, *, arch: str = "auto") -> list[dict]:
     return rows
 
 
+def _deque_worker(
+    worker_fn: Callable[[Any], Any],
+    device: str,
+    threads: int,
+    jobs: Sequence[Any],
+    lock,
+    head,
+    tail,
+    result_queue,
+) -> None:
+    from . import runtime as _rt
+
+    _rt._WORKER_DEVICE = device
+    torch.set_num_threads(threads)
+    if device.startswith("cuda"):
+        configure_cuda_backend(device)
+    is_gpu = device.startswith(("cuda", "mps"))
+    while True:
+        with lock:
+            if head.value >= tail.value:
+                return
+            if is_gpu:
+                idx = head.value
+                head.value += 1
+            else:
+                tail.value -= 1
+                idx = tail.value
+        try:
+            res = worker_fn(jobs[idx])
+        except Exception:
+            result_queue.put((False, traceback.format_exc()))
+            return
+        result_queue.put((True, res))
+
+
+def run_heterogeneous_pool(
+    worker_fn: Callable[[Any], Any],
+    jobs: Sequence[Any],
+    *,
+    devices: list[str] | None = None,
+    workers: int = 1,
+    threads: int = 1,
+    on_result: Callable[[int, int, Any], None] | None = None,
+) -> list[Any]:
+    """Run sorted-heaviest-first `jobs` across heterogeneous workers using a double-ended queue.
+
+    GPU (`cuda`/`mps`) workers pull from the front (heaviest cells) while CPU workers pull from
+    the back (lightest cells), meeting in the middle without leaving CPU workers stranded on
+    large models. Falls back to `run_device_pool` when all workers share the same device tier.
+    """
+    if not jobs:
+        return []
+    has_gpu = bool(devices) and any(d.startswith(("cuda", "mps")) for d in devices)
+    has_cpu = bool(devices) and any(not d.startswith(("cuda", "mps")) for d in devices)
+    if not (has_gpu and has_cpu):
+        return run_device_pool(
+            worker_fn,
+            jobs,
+            devices=devices,
+            workers=workers,
+            threads=threads,
+            on_result=on_result,
+        )
+    assert devices is not None
+    ctx = mp.get_context("spawn")
+    n_total = len(jobs)
+    lock = ctx.Lock()
+    head = ctx.Value("i", 0)
+    tail = ctx.Value("i", n_total)
+    result_queue = ctx.Queue()
+    job_tuple = tuple(jobs)
+    procs = [
+        ctx.Process(
+            target=_deque_worker,
+            args=(worker_fn, dev, threads, job_tuple, lock, head, tail, result_queue),
+        )
+        for dev in devices
+    ]
+    for p in procs:
+        p.start()
+    results: list[Any] = []
+    try:
+        for i in range(1, n_total + 1):
+            ok, payload = result_queue.get()
+            if not ok:
+                raise RuntimeError(f"Worker failed:\n{payload}")
+            results.append(payload)
+            if on_result is not None:
+                on_result(i, n_total, payload)
+    finally:
+        for p in procs:
+            p.join()
+    return results
+
+
 def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, int, str, bool, str, str]) -> str:
-    """Train all missing seeds for one cell config (batched on MPS/CUDA, sequential on CPU)."""
+    """Train all missing seeds for one cell config (batched on MPS/CUDA and small CPU widths)."""
     task, h, n, seeds, runs_dir, device, threads, steps, arch, compile_flag, compile_mode, amp_dtype = job
     if device is not None:
         torch.set_num_threads(threads)
@@ -157,15 +256,16 @@ def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, i
         "compile_mode": compile_mode,
         "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and dev in ("mps", "cuda"):
+    cfg = c.config
+    if len(missing) > 1 and (dev in ("mps", "cuda") or cfg.d_model <= 16):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
-        train_batched(c.config, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        train_batched(cfg, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
         return f"{c.run(m_seeds[0], steps)[:-3]} x{len(m_seeds)} [{dev}, batched]"
     for s, rd in missing:
         tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
-        train(c.config, tc, rd, verbose=False)
+        train(cfg, tc, rd, verbose=False)
     return f"{c.run(missing[0][0], steps)[:-3]} x{len(missing)} [{dev}]"
 
 
@@ -200,7 +300,7 @@ def train_grid(
             )
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
     devices = (["cuda"] * cuda + ["mps"] * mps + [device] * workers) if heterogeneous else None
-    run_device_pool(
+    run_heterogeneous_pool(
         train_one,
         jobs,
         devices=devices,
@@ -212,20 +312,32 @@ def train_grid(
 
 @torch.no_grad()
 def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
-                runs_dir: str = "runs", n_eval: int = 200_000) -> list[dict]:
+                runs_dir: str = "runs", n_eval: int = 200_000, device: str = "auto") -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
+    dev = resolve_device(device)
     rows = []
     for c in cells(tasks, names, arch=arch):
-        evals = []
+        loaded_seeds: list[int] = []
+        loaded_models: list[torch.nn.Module] = []
+        cfg = None
         for s in range(seeds):
             ck = Path(runs_dir) / c.run(s, steps) / "checkpoint.pt"
             if not ck.exists():
                 continue
             model, cfg, _ = load_checkpoint(str(ck), device="cpu")
-            torch.manual_seed(12345)
-            evals.append((s, evaluate(model, cfg, n_samples=n_eval)))
-        if not evals:
+            loaded_seeds.append(s)
+            loaded_models.append(model)
+        if not loaded_models or cfg is None:
             continue
+        if len(loaded_models) > 1 and cfg.arch in ("btga", "hybrid", "bgdn"):
+            batched = BatchedModel(cfg, loaded_models).to(dev)
+            evs = evaluate_batched(batched, cfg, n_samples=n_eval, device=dev)
+            evals = list(zip(loaded_seeds, evs))
+        else:
+            evals = [
+                (s, evaluate(m.to(dev), cfg, n_samples=n_eval, device=dev))
+                for s, m in zip(loaded_seeds, loaded_models)
+            ]
         scalar = "rmse" in evals[0][1]
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)

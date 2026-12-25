@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .gdn_ops import gdn_recurrence, l2norm as _l2norm
+from .gdn_ops import causal_mask, gdn_recurrence, l2norm as _l2norm
 from .models import ModelConfig, build_model, count_parameters
 from .optim import (
     DEFAULT_LR,
@@ -39,18 +39,62 @@ from .tasks import (
     enumerate_discrete,
     get_task,
     sample_batch,
+    sample_inputs,
     seed_step_generator,
     step_generator,
+    task_targets,
 )
 from .train import TrainConfig
 
 
+class _MPSBatchedLinear(torch.autograd.Function):
+    """Zero-stack batched linear on MPS using direct MPSMatrixMultiplication (`torch.mm(..., out=...)`).
+
+    Avoids both `torch.stack` output/grad copies and MPSGraph cache thrashing from `torch.bmm`.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        S = x.shape[0]
+        in_dim = w.shape[2]
+        out_dim = w.shape[1]
+        x2 = x.reshape(S, -1, in_dim)
+        w_t = w if w.dtype == x2.dtype else w.to(x2.dtype)
+        ctx.save_for_backward(x2, w_t)
+        ctx.x_shape = x.shape
+        ctx.w_dtype = w.dtype
+        out = x2.new_empty(S, x2.shape[1], out_dim)
+        wt = w_t.transpose(1, 2)
+        for s in range(S):
+            torch.mm(x2[s], wt[s], out=out[s])
+        return out.view(*x.shape[:-1], out_dim)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x2, w_t = ctx.saved_tensors
+        S = x2.shape[0]
+        g2 = grad_out.reshape(S, -1, w_t.shape[1])
+        gx = None
+        gw = None
+        if ctx.needs_input_grad[0]:
+            gx = x2.new_empty(x2.shape)
+            for s in range(S):
+                torch.mm(g2[s], w_t[s], out=gx[s])
+            gx = gx.view(ctx.x_shape)
+        if ctx.needs_input_grad[1]:
+            gw = w_t.new_empty(w_t.shape)
+            for s in range(S):
+                torch.mm(g2[s].t(), x2[s], out=gw[s])
+            if gw.dtype != ctx.w_dtype:
+                gw = gw.to(ctx.w_dtype)
+        return gx, gw
+
+
 def _blinear(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """Batched linear over leading seed dim S: x [S, ..., in] @ w [S, out, in]^T."""
-    S = x.shape[0]
     if x.device.type == "mps":
-        # Avoid an Apple MPS batched-matmul backward stall on large [S, B*T, d] projections.
-        return torch.stack([F.linear(x[s], w[s]) for s in range(S)], dim=0)
+        return _MPSBatchedLinear.apply(x, w)
+    S = x.shape[0]
     out_dim = w.shape[1]
     in_dim = w.shape[2]
     y = torch.bmm(x.reshape(S, -1, in_dim), w.transpose(1, 2))
@@ -82,6 +126,15 @@ class _BatchedBlockRouter(nn.Module):
 
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         # sources: list of N tensors shaped [S, B, T, d]
+        if self.n_sources == 2:
+            s0, s1 = sources
+            S = s0.shape[0]
+            q = self.query.to(s0.dtype).view(S, 1, 1, self.d_model)
+            l0 = (s0 * q).float().sum(dim=-1) * torch.rsqrt(s0.float().square().mean(dim=-1) + self.eps)
+            l1 = (s1 * q).float().sum(dim=-1) * torch.rsqrt(s1.float().square().mean(dim=-1) + self.eps)
+            db = (self.bias[:, 1] - self.bias[:, 0]).float().view(S, 1, 1)
+            w1 = torch.sigmoid(l1 - l0 + db).to(s0.dtype).unsqueeze(-1)
+            return s0 + w1 * (s1 - s0)
         values = torch.stack(sources, dim=0)  # [N, S, B, T, d]
         q = self.query.to(values.dtype).view(1, values.shape[1], 1, 1, self.d_model)
         dots = (values * q).float().sum(dim=-1)
@@ -147,28 +200,33 @@ class _BatchedBTGAAttention(nn.Module):
             q_pre, g_pre = qg.split((self.d_model, self.d_model), dim=-1)
             q_pre = q_pre.view(S, B, 1, H, D_h)
 
-            q = F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float().view(
+            q = F.rms_norm(F.silu(q_pre.float().contiguous()), (D_h,), None, self.eps) * self.q_norm.float().view(
                 S, 1, 1, H, D_h
             )
-            q_h = torch.matmul(
-                q.transpose(2, 3), (b_mat * (1.0 / math.sqrt(D_h))).unsqueeze(1)
-            )  # [S, B, H, 1, D_h]
-            k = F.rms_norm(F.silu(k_pre.float()), (D_h,), None, self.eps)
+            q_sh = q.squeeze(2).transpose(1, 2).reshape(S * H, B, D_h)
+            q_h = (
+                torch.bmm(q_sh, (b_mat * (1.0 / math.sqrt(D_h))).reshape(S * H, D_h, D_h))
+                .view(S, H, B, 1, D_h)
+                .transpose(1, 2)
+                .reshape(S * B * H, 1, D_h)
+            )
+            k = F.rms_norm(F.silu(k_pre.float().contiguous()), (D_h,), None, self.eps)
 
             if self.kv_repeat > 1:
                 k = k.repeat_interleave(self.kv_repeat, dim=3)
                 v = v.repeat_interleave(self.kv_repeat, dim=3)
 
-            k_h = k.transpose(2, 3)         # [S, B, H, T, D_h]
-            v_h = v.transpose(2, 3).float()
-            scores = torch.matmul(q_h, k_h.transpose(-2, -1))
+            k_h = k.transpose(2, 3).reshape(S * B * H, T, D_h)
+            v_h = v.transpose(2, 3).float().reshape(S * B * H, T, D_h)
+            scores = torch.bmm(q_h, k_h.transpose(-2, -1))
             attn_out = (
-                torch.matmul(F.softmax(scores, dim=-1), v_h)
+                torch.bmm(F.softmax(scores, dim=-1), v_h)
+                .view(S, B, H, 1, D_h)
                 .transpose(2, 3)
                 .reshape(S, B, 1, self.d_model)
                 .to(x.dtype)
             )
-            attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
+            attn_gate = torch.sigmoid(g_pre.float().contiguous()).to(x.dtype)
             return _blinear(attn_gate * attn_out, self.o_proj)
 
         qkvg = _blinear(
@@ -177,7 +235,7 @@ class _BatchedBTGAAttention(nn.Module):
         if H_kv == H:
             qk_pre, v, g_pre = qkvg.split((2 * self.d_model, kv_dim, self.d_model), dim=-1)
             qk_norm = F.rms_norm(
-                F.silu(qk_pre.float()).view(S, B, T, 2 * H, D_h), (D_h,), None, self.eps
+                F.silu(qk_pre.float().contiguous()).view(S, B, T, 2 * H, D_h), (D_h,), None, self.eps
             )
             q_base, k = qk_norm.split((H, H), dim=3)
             q = q_base * self.q_norm.float().view(S, 1, 1, H, D_h)
@@ -186,28 +244,52 @@ class _BatchedBTGAAttention(nn.Module):
                 (self.d_model, kv_dim, kv_dim, self.d_model), dim=-1
             )
             q = F.rms_norm(
-                F.silu(q_pre.float()).view(S, B, T, H, D_h), (D_h,), None, self.eps
+                F.silu(q_pre.float().contiguous()).view(S, B, T, H, D_h), (D_h,), None, self.eps
             ) * self.q_norm.float().view(S, 1, 1, H, D_h)
-            k = F.rms_norm(F.silu(k_pre.float()).view(S, B, T, H_kv, D_h), (D_h,), None, self.eps)
-
-        q_h = torch.matmul(q.to(x.dtype).transpose(2, 3), b_mat.to(x.dtype).unsqueeze(1)).reshape(
-            S * B, H, T, D_h
-        )
-        k_h = k.to(x.dtype).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
-        v_h = v.view(S, B, T, H_kv, D_h).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
-        attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
-        attn_out = (
-            F.scaled_dot_product_attention(
-                q_h,
-                k_h,
-                v_h,
-                is_causal=self.causal,
-                enable_gqa=(self.kv_repeat > 1),
+            k = F.rms_norm(
+                F.silu(k_pre.float().contiguous()).view(S, B, T, H_kv, D_h), (D_h,), None, self.eps
             )
-            .transpose(1, 2)
-            .reshape(S, B, T, self.d_model)
-            .to(x.dtype)
-        )
+
+        q_sh = q.to(x.dtype).permute(0, 3, 1, 2, 4).reshape(S * H, B * T, D_h)
+        q_routed = torch.bmm(q_sh, b_mat.to(x.dtype).reshape(S * H, D_h, D_h)).view(S, H, B, T, D_h)
+        attn_gate = torch.sigmoid(g_pre.float().contiguous()).to(x.dtype)
+
+        if x.device.type == "mps" and T <= 32:
+            k_sh = k.to(x.dtype).permute(0, 3, 1, 2, 4)
+            v_sh = v.view(S, B, T, H_kv, D_h).permute(0, 3, 1, 2, 4)
+            if self.kv_repeat > 1:
+                k_sh = k_sh.repeat_interleave(self.kv_repeat, dim=1)
+                v_sh = v_sh.repeat_interleave(self.kv_repeat, dim=1)
+            n_shb = S * H * B
+            scores = torch.bmm(
+                q_routed.reshape(n_shb, T, D_h),
+                k_sh.reshape(n_shb, T, D_h).transpose(-2, -1),
+            ) * (D_h**-0.5)
+            if self.causal:
+                scores = scores.masked_fill(causal_mask(T, x.device), float("-inf"))
+            attn_out = (
+                torch.bmm(F.softmax(scores, dim=-1), v_sh.reshape(n_shb, T, D_h))
+                .view(S, H, B, T, D_h)
+                .permute(0, 2, 3, 1, 4)
+                .reshape(S, B, T, self.d_model)
+                .to(x.dtype)
+            )
+        else:
+            q_h = q_routed.transpose(1, 2).reshape(S * B, H, T, D_h)
+            k_h = k.to(x.dtype).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
+            v_h = v.view(S, B, T, H_kv, D_h).transpose(2, 3).reshape(S * B, H_kv, T, D_h)
+            attn_out = (
+                F.scaled_dot_product_attention(
+                    q_h,
+                    k_h,
+                    v_h,
+                    is_causal=self.causal,
+                    enable_gqa=(self.kv_repeat > 1),
+                )
+                .transpose(1, 2)
+                .reshape(S, B, T, self.d_model)
+                .to(x.dtype)
+            )
         return _blinear(attn_gate * attn_out, self.o_proj)
 
 
@@ -305,35 +387,57 @@ class _BatchedGatedDeltaNet(nn.Module):
                 (3 * proj, H, H, proj), dim=-1
             )
 
-        qkv_pre = self._fused_causal_conv(qkv)
-        qkv_act = F.silu(qkv_pre.float())
-        qk_act, v_act = qkv_act.split((2 * proj, proj), dim=-1)
-        qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H, D_h), self.eps)
-        q_f_unit, k_f = qk_norm.split((H, H), dim=3)
-
         rec_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
         b_mat = torch.stack(tuple(self.qk_bilinear), dim=1).to(rec_dtype)
         decay = -self.A_log.float().exp().view(S, 1, 1, H) * F.softplus(
             raw_decay.float() + self.dt_bias.float().view(S, 1, 1, H)
         )
         beta = 2.0 * torch.sigmoid(b_logits.float())
+        out_t = 1 if last_only else T
 
-        k_h = k_f.to(rec_dtype).transpose(2, 3).reshape(S * B, H, T, D_h)
-        v_h = v_act.to(rec_dtype).reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
+        if qkv.device.type in ("mps", "cuda") and self.conv_size > 1:
+            K = self.conv_size
+            C3 = 3 * proj
+            w_cat = torch.cat((self.q_conv, self.k_conv, self.v_conv), dim=1)
+            x_bct = qkv.permute(1, 0, 3, 2).reshape(B, S * C3, T)
+            y_bct = F.conv1d(x_bct, w_cat.reshape(S * C3, 1, K), padding=K - 1, groups=S * C3)[:, :, :T]
+            y_act = F.silu(y_bct.float())
+            # Rearrange directly to contiguous [3, S, B, H, T, D_h] for fast L2Norm & recurrence.
+            qkv_h = y_act.view(B, S, 3, H, D_h, T).permute(2, 1, 0, 3, 5, 4).contiguous()
+            qk_norm = _l2norm(qkv_h[:2], self.eps)
+            q_src = qk_norm[0][:, :, :, -1:] if last_only else qk_norm[0]
+            q_sh = q_src.to(rec_dtype).transpose(1, 2).reshape(S * H, B * out_t, D_h)
+            q_h = (
+                torch.bmm(q_sh, (b_mat * (D_h**-0.5)).reshape(S * H, D_h, D_h))
+                .view(S, H, B, out_t, D_h)
+                .transpose(1, 2)
+                .reshape(S * B, H, out_t, D_h)
+            )
+            k_h = qk_norm[1].to(rec_dtype).reshape(S * B, H, T, D_h)
+            v_h = qkv_h[2].to(rec_dtype).reshape(S * B, H, T, D_h)
+        else:
+            qkv_pre = self._fused_causal_conv(qkv)
+            qkv_act = F.silu(qkv_pre.float())
+            qk_act, v_act = qkv_act.split((2 * proj, proj), dim=-1)
+            qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H, D_h), self.eps)
+            q_f_unit, k_f = qk_norm.split((H, H), dim=3)
+            k_h = k_f.to(rec_dtype).transpose(2, 3).reshape(S * B, H, T, D_h)
+            v_h = v_act.to(rec_dtype).reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
+            if last_only:
+                q_h = torch.matmul(
+                    q_f_unit[:, :, -1:].to(rec_dtype).transpose(2, 3),
+                    (b_mat * (D_h**-0.5)).unsqueeze(1),
+                ).reshape(S * B, H, 1, D_h)
+            else:
+                q_h = torch.matmul(
+                    q_f_unit.to(rec_dtype).transpose(2, 3),
+                    (b_mat * (D_h**-0.5)).unsqueeze(1),
+                ).reshape(S * B, H, T, D_h)
+
         decay_h = decay.transpose(2, 3).reshape(S * B, H, T)
         beta_h = beta.transpose(2, 3).reshape(S * B, H, T)
-        if last_only:
-            q_h = torch.matmul(
-                q_f_unit[:, :, -1:].to(rec_dtype).transpose(2, 3),
-                (b_mat * (D_h**-0.5)).unsqueeze(1),
-            ).reshape(S * B, H, 1, D_h)
-        else:
-            q_h = torch.matmul(
-                q_f_unit.to(rec_dtype).transpose(2, 3),
-                (b_mat * (D_h**-0.5)).unsqueeze(1),
-            ).reshape(S * B, H, T, D_h)
 
-        out_sb, _ = gdn_recurrence(
+        out_bhtd, _ = gdn_recurrence(
             q_h,
             k_h,
             v_h,
@@ -342,15 +446,15 @@ class _BatchedGatedDeltaNet(nn.Module):
             decay_h=decay_h,
             b_logits=b_logits.reshape(S * B, T, H),
             last_only=last_only,
+            return_bhtd=True,
         )
-        out_t = 1 if last_only else T
-        output = out_sb.view(S, B, out_t, H, D_h)
-
-        gate_logits = gate_logits.view(S, B, out_t, H, D_h)
+        # Apply RMSNorm on contiguous [S, B, H, out_t, D_h] before transposing H and T.
         normalized = (
-            F.rms_norm(output.float(), (D_h,), None, self.eps) * self.output_norm.float().view(S, 1, 1, 1, D_h)
-        ).to(x.dtype)
-        attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
+            F.rms_norm(out_bhtd.view(S, B, H, out_t, D_h).float(), (D_h,), None, self.eps)
+            * self.output_norm.float().view(S, 1, 1, 1, D_h)
+        ).transpose(2, 3).to(x.dtype)
+        gate_logits_c = gate_logits if last_only else gate_logits.contiguous()
+        attn_gate = torch.sigmoid(gate_logits_c.view(S, B, out_t, H, D_h).float()).to(x.dtype)
         ov_units = (normalized * attn_gate).reshape(S, B, out_t, proj)
         return _blinear(ov_units, self.o_proj)
 
@@ -795,22 +899,36 @@ def train_batched(
     async_prefetch = dev.type in ("cuda", "mps")
 
     def _next_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        xs, ys = [], []
+        xs = []
+        spec = None
+        high = 0
         for s in seeds:
             seed_step_generator(batch_gen, s, step_idx)
-            xb, yb = sample_batch(
+            xb, spec, high = sample_inputs(
                 model_cfg.task,
                 model_cfg.seq_len,
                 base_train_cfg.batch_size,
                 generator=batch_gen,
-                device="cpu",
                 input_range=model_cfg.input_range,
             )
             xs.append(xb)
-            ys.append(yb)
+        assert spec is not None
         x_cat = torch.stack(xs, dim=0)
-        y_cat = torch.stack(ys, dim=0)
-        return to_device_async(x_cat, dev), to_device_async(y_cat, dev)
+        if dev.type == "mps":
+            x_dev = x_cat.to(dev, non_blocking=True)
+            y_flat = task_targets(
+                spec, x_dev.reshape(S * base_train_cfg.batch_size, model_cfg.seq_len), high
+            )
+            return x_dev, y_flat.view(S, base_train_cfg.batch_size, *y_flat.shape[1:])
+        if dev.type == "cuda":
+            x_dev = to_device_async(x_cat, dev)
+            y_flat = task_targets(
+                spec, x_dev.reshape(S * base_train_cfg.batch_size, model_cfg.seq_len), high
+            )
+            return x_dev, y_flat.view(S, base_train_cfg.batch_size, *y_flat.shape[1:])
+        y_flat = task_targets(spec, x_cat.reshape(S * base_train_cfg.batch_size, model_cfg.seq_len), high)
+        y_cat = y_flat.view(S, base_train_cfg.batch_size, *y_flat.shape[1:])
+        return x_cat, y_cat
 
     raw_model.train()
     rates: dict[str, float] = {}
