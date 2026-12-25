@@ -1,6 +1,6 @@
-# Transpiler & Detranspiler (`python/rust ↔ shrdlu`, draft)
+# Transpiler & Detranspiler (`python ↔ shrdlu`)
 
-*Status: design draft (`tga_algzoo/transpile.py` and `tga_algzoo/detranspile.py` planned, targeting Python first and Rust later).*
+*Status: Python direction implemented and verified (`tga_algzoo/transpile.py`, `tga_algzoo/detranspile.py`, `tests/test_transpile.py`); Rust target planned.*
 
 [shrdlu](shrdlu.md) is the circuit-level intermediate representation sitting between human programming languages and neural-network assembly ([etaoin](etaoin.md)). The **transpiler** and **detranspiler** complete the two-way tower:
 
@@ -118,6 +118,26 @@ To keep the compiler honest and prevent hidden Turing-machine bloat:
 
 Every transpiled or detranspiled program can be checked mechanically without human guesswork:
 
-1. **Detranspiler exactness (`shrdlu → python`):** For any hole-free `shrdlu.Program`, executing the generated Python on random/task batches `x` must match `shrdlu.eval_program(prog, x)` **bit-for-bit** (exact integer/argmax agreement and `< 1e-6` float tolerance).
-2. **End-to-end forward compilation (`python → shrdlu → etaoin → weights`):** Executing the transpiled Python directly must match `shrdlu.eval_program(p)` **and** `asm.interpret(compile_program(p), x)` **and** `asm.assemble(lst)(x)`.
-3. **Full loop (`weights → ... → python → shrdlu → etaoin → weights`):** For fully decompiled models (zero holes), detranspiling to Python and re-transpiling back to `shrdlu → etaoin` must preserve exact task behavior while remaining readable at every layer.
+1. **Detranspiler exactness (`shrdlu → python`):** For any hole-free `shrdlu.Program`, `detranspile.verify_detranspiled(prog, x)` verifies that executing the generated standalone Python on batches `x` matches `shrdlu.eval_program(prog, x)` **bit-for-bit** (exact integer/argmax agreement and `< 1e-5` float tolerance).
+2. **End-to-end forward compilation (`python → shrdlu → etaoin → weights`):** `transpile.compile_python(src_or_fn)` lowers Python to `shrdlu`, compiles to `etaoin`, and assembles into PyTorch weights matching direct Python execution, `shrdlu.eval_program`, and `asm.interpret`.
+3. **Full loop (`weights → ... → python → shrdlu → etaoin → weights`):** For hole-free programs (including all 20 standalone programs in `docs/shrdlu.md`), detranspiling to Python and re-transpiling back to `shrdlu` preserves exact behavior while remaining readable at every layer.
+
+### CLI & Python API
+
+```bash
+# Detranspile a .shrdlu program to standalone Python
+tga-algzoo detranspile program.shrdlu -o program.py [--harden] [--no-simplify]
+
+# Transpile a @shrdlu_program Python file to .shrdlu (and optionally compile to .etaoin)
+tga-algzoo transpile algo.py -o algo.shrdlu [--compile algo.etaoin]
+```
+
+```python
+from tga_algzoo import detranspile, transpile
+
+py_src = detranspile.detranspile(prog, func_name="run", harden=False)
+report = detranspile.verify_detranspiled(prog, x)
+
+prog2 = transpile.transpile(py_src)
+prog3, listing, model = transpile.compile_python(py_src)
+```

@@ -220,6 +220,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dlm.add_argument("--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
     p_dlm.add_argument("--json", type=str, default=None, help="Optional JSON path for subcircuit provenance and metrics.")
 
+    p_det = sub.add_parser("detranspile", help="Detranspile a .shrdlu program into standalone, runnable Python source.")
+    p_det.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_det.add_argument("-o", "--out", type=str, default=None, help="Write the .py file here instead of printing it.")
+    p_det.add_argument("--func-name", type=str, default="run", help="Name of the emitted Python function.")
+    p_det.add_argument("--harden", action="store_true", help="Lower disjoint mutually-exclusive rule groups into if/elif chains.")
+    p_det.add_argument("--no-simplify", action="store_true", help="Skip shrdlu_opt simplification before emitting Python.")
+    p_det.add_argument("--no-decorator", action="store_true", help="Omit the @shrdlu_program(...) decorator.")
+
+    p_tr = sub.add_parser("transpile", help="Transpile a @shrdlu_program Python file into .shrdlu (and optionally compile to .etaoin).")
+    p_tr.add_argument("source", type=str, help="Path to a Python file defining a @shrdlu_program function.")
+    p_tr.add_argument("-o", "--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
+    p_tr.add_argument("--compile", dest="compile_out", type=str, default=None, help="Also compile to an .etaoin listing at this path.")
+    p_tr.add_argument("--no-simplify", action="store_true", help="Skip shrdlu_opt simplification after lowering.")
+
     return parser
 
 
@@ -617,6 +631,49 @@ def main(argv: list[str] | None = None) -> None:
             )
         else:
             print(res.text, end="")
+        return
+
+    if args.command == "detranspile":
+        from .detranspile import detranspile
+        from .shrdlu import parse_program
+
+        prog = parse_program(Path(args.program).read_text())
+        py_src = detranspile(
+            prog,
+            simplify=not args.no_simplify,
+            func_name=args.func_name,
+            include_decorator=not args.no_decorator,
+            harden=args.harden,
+        )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(py_src)
+            print(f"detranspiled {args.program} -> {args.out} ({len(py_src.splitlines())} lines)")
+        else:
+            print(py_src, end="")
+        return
+
+    if args.command == "transpile":
+        from .compile import compile_program
+        from .shrdlu import format_program
+        from .transpile import transpile
+
+        src = Path(args.source).read_text()
+        prog = transpile(src, simplify=not args.no_simplify)
+        text = format_program(prog)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+            print(f"transpiled {args.source} -> {args.out}")
+        elif not args.compile_out:
+            print(text, end="")
+        if args.compile_out:
+            from .asm import format_listing
+
+            lst = compile_program(prog)
+            Path(args.compile_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.compile_out).write_text(format_listing(lst))
+            print(f"compiled {args.source} -> {args.compile_out}")
         return
 
     if args.command == "census":

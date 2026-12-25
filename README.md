@@ -111,8 +111,8 @@ model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), sim
 ([docs/simplifier.md](docs/simplifier.md)), compile/decompile between etaoin and the circuit
 language shrdlu ([docs/shrdlu.md](docs/shrdlu.md), [docs/compiler.md](docs/compiler.md),
 [docs/decompiler.md](docs/decompiler.md)), and assemble a listing back into a checkpoint.
-[docs/transpiler.md](docs/transpiler.md) sketches the planned Python/Rust transpiler and
-detranspiler above shrdlu. The disassembler writes the residual in a RelP-weighted canonical frame
+[docs/transpiler.md](docs/transpiler.md) documents the Python transpiler and detranspiler
+(`tga_algzoo/transpile.py` and `tga_algzoo/detranspile.py`, with Rust planned). The disassembler writes the residual in a RelP-weighted canonical frame
 and comments each slot with the units that write and read it. `etaoin shrdlu` is the first two
 columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
