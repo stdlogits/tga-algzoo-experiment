@@ -31,6 +31,7 @@ DEFAULT_LR = 5e-4
 NORMUONH_LR_RATIO = 20.0
 BASE_NORMAL_INIT_STD = 0.02
 MUP_BASE_DIM = 1536
+MUP_READOUT_BASE_DIM = 16
 CONTROL_LR_SCALE = BASE_NORMAL_INIT_STD * math.sqrt(MUP_BASE_DIM)
 
 FREE_CONTROL_GROUP = "normuon_control"
@@ -55,6 +56,9 @@ _GAIN_SUFFIXES = (
     ".attn.q_conv.weight",
     ".attn.k_conv.weight",
     ".attn.v_conv.weight",
+    ".attn_scale",
+    ".mlp_scale",
+    "_router.bias",
 )
 
 
@@ -85,6 +89,8 @@ def matrix_rate_name(name: str, parameter: Tensor) -> str | None:
 
 def nadam_rate_name(name: str) -> str:
     """NAdam rate group for parameters not owned by NorMuonH."""
+    if name.endswith("_router.query"):
+        return "nadam_router"
     if name in _GAIN_EXACT_NAMES or name.endswith(_GAIN_SUFFIXES):
         return "nadam_gain"
     return "nadam"
@@ -843,7 +849,7 @@ class WSDSchedule:
 
 OPTIMIZER_GROUPS = (
     ("normuonh", FREE_CONTROL_GROUP),
-    ("nadam", "nadam_gain"),
+    ("nadam", "nadam_router", "nadam_gain"),
 )
 
 
@@ -861,6 +867,7 @@ def build_optimizers_from_named(
     named_params,
     *,
     lr: float = DEFAULT_LR,
+    mup_ratio: float = 1.0,
     compile: bool = False,
     compile_mode: str = "default",
     bf16_ns: bool = False,
@@ -882,6 +889,7 @@ def build_optimizers_from_named(
         "normuonh": budget,
         FREE_CONTROL_GROUP: budget * CONTROL_LR_SCALE,
         "nadam": lr,
+        "nadam_router": lr * mup_ratio,
         "nadam_gain": budget,
     }
 
@@ -909,14 +917,19 @@ def build_optimizers(
     model: torch.nn.Module,
     *,
     lr: float = DEFAULT_LR,
+    mup_ratio: float | None = None,
     compile: bool = False,
     compile_mode: str = "default",
     bf16_ns: bool = False,
 ) -> list[torch.optim.Optimizer]:
     """Build the NorMuonH + NAdam stack with stable rates keyed to one base lr."""
+    if mup_ratio is None:
+        cfg = getattr(model, "cfg", None)
+        mup_ratio = float(getattr(cfg, "mup_ratio", 1.0))
     return build_optimizers_from_named(
         model.named_parameters(),
         lr=lr,
+        mup_ratio=mup_ratio,
         compile=compile,
         compile_mode=compile_mode,
         bf16_ns=bf16_ns,

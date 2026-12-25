@@ -19,7 +19,15 @@ from .train import TrainConfig, train
 
 WIDTHS = {"s": {"d_model": 8, "n_heads": 2, "mlp_dim": 16}, "l": {"d_model": 32, "n_heads": 2, "mlp_dim": 64}}
 SEEDS = 3
-TRAIN = {"steps": 10_000, "batch_size": 1024, "eval_every": 2000, "eval_samples": 8192}
+BATCH_SIZE_BY_READOUT = {"last": 2048, "all": 1024}
+TRAIN = {
+    "steps": 6_000,
+    "batch_size": 1024,
+    "lr": 1e-3,
+    "cooldown_z_loss": 1e-5,
+    "eval_every": 1500,
+    "eval_samples": 8192,
+}
 
 
 @dataclass(frozen=True)
@@ -144,8 +152,10 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
             missing.append((s, rd))
     if not missing:
         return f"{entry_name}_{width} (all {len(seeds)} exist)"
+    cfg = e.config(width)
     base_kwargs = {
         **TRAIN,
+        "batch_size": BATCH_SIZE_BY_READOUT.get(cfg.readout, TRAIN["batch_size"]),
         "device": dev,
         "compile": compile_flag,
         "compile_mode": compile_mode,
@@ -155,7 +165,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
-        outs = train_batched(e.config(width), m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        outs = train_batched(cfg, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
         ms = [o["eval_metrics"] for o in outs]
         key = "accuracy" if "accuracy" in ms[0] else "rmse"
         vals = "/".join(f"{m[key]:.3f}" for m in ms)
@@ -163,7 +173,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
     outs = []
     for s, rd in missing:
         tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
-        outs.append(train(e.config(width), tc, rd, verbose=False))
+        outs.append(train(cfg, tc, rd, verbose=False))
     ms = [o["eval_metrics"] for o in outs]
     key = "accuracy" if "accuracy" in ms[0] else "rmse"
     vals = "/".join(f"{m[key]:.3f}" for m in ms)
@@ -181,13 +191,18 @@ def train_batches(
     compile: bool = False,
     compile_mode: str = "default",
     amp_dtype: str = "none",
+    skip_zoo_overlaps: bool = False,
 ) -> None:
     """Train every run of the given batches (grouped by entry+width so GPU workers batch all seeds)."""
+    from .zoo import cells as zoo_cells
+
+    zoo_paths = {f"{c.task}/h{c.hidden}_n{c.seq_len}" for c in zoo_cells()} if skip_zoo_overlaps else set()
     seed_tuple = tuple(range(SEEDS))
     jobs = [
         (e.name, w, seed_tuple, runs_dir, compile, compile_mode, amp_dtype)
         for e in entries(batches)
         for w in WIDTHS
+        if e.export_path(w) not in zoo_paths
     ]
     jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
     devices = ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu

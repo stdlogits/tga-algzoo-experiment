@@ -64,6 +64,34 @@ def _brmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor
     return (F.rms_norm(x.float(), (d,), None, eps) * weight.float().view(view_shape)).to(x.dtype)
 
 
+class _BatchedBlockRouter(nn.Module):
+    def __init__(self, routers: list[nn.Module]) -> None:
+        super().__init__()
+        r0 = routers[0]
+        self.d_model = r0.d_model
+        self.n_sources = r0.n_sources
+        self.eps = r0.eps
+        self.query = nn.Parameter(torch.stack([r.query.detach() for r in routers]))  # [S, d]
+        self.bias = nn.Parameter(torch.stack([r.bias.detach() for r in routers]))    # [S, N]
+
+    def export_entries(self, prefix: str) -> list[tuple[str, nn.Parameter]]:
+        return [
+            (f"{prefix}.query", self.query),
+            (f"{prefix}.bias", self.bias),
+        ]
+
+    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+        # sources: list of N tensors shaped [S, B, T, d]
+        values = torch.stack(sources, dim=0)  # [N, S, B, T, d]
+        q = self.query.to(values.dtype).view(1, values.shape[1], 1, 1, self.d_model)
+        dots = (values * q).float().sum(dim=-1)
+        inv_rms = torch.rsqrt(values.float().square().mean(dim=-1) + self.eps)
+        b = self.bias.float().transpose(0, 1).unsqueeze(-1).unsqueeze(-1)  # [N, S, 1, 1]
+        logits = dots * inv_rms + b
+        weights = logits.softmax(dim=0)
+        return (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
+
+
 class _BatchedBTGAAttention(nn.Module):
     def __init__(self, modules: list[nn.Module]) -> None:
         super().__init__()
@@ -190,6 +218,7 @@ class _BatchedGatedDeltaNet(nn.Module):
         self.d_model = m0.d_model
         self.n_heads = m0.n_heads
         self.head_dim = m0.head_dim
+        self.projection_size = m0.projection_size
         self.conv_size = m0.conv_size
         self.eps = m0.eps
 
@@ -256,12 +285,13 @@ class _BatchedGatedDeltaNet(nn.Module):
     def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
         S, B, T, _ = x.shape
         H, D_h = self.n_heads, self.head_dim
+        proj = self.projection_size
 
         if last_only:
             qkvab = _blinear(
                 x, torch.cat((self.q_proj, self.k_proj, self.v_proj, self.a_proj, self.b_proj), dim=1)
             )
-            qkv, raw_decay, b_logits = qkvab.split((3 * self.d_model, H, H), dim=-1)
+            qkv, raw_decay, b_logits = qkvab.split((3 * proj, H, H), dim=-1)
             gate_logits = _blinear(x[:, :, -1:], self.g_proj)
         else:
             qkvabg = _blinear(
@@ -272,12 +302,12 @@ class _BatchedGatedDeltaNet(nn.Module):
                 ),
             )
             qkv, raw_decay, b_logits, gate_logits = qkvabg.split(
-                (3 * self.d_model, H, H, self.d_model), dim=-1
+                (3 * proj, H, H, proj), dim=-1
             )
 
         qkv_pre = self._fused_causal_conv(qkv)
         qkv_act = F.silu(qkv_pre.float())
-        qk_act, v_act = qkv_act.split((2 * self.d_model, self.d_model), dim=-1)
+        qk_act, v_act = qkv_act.split((2 * proj, proj), dim=-1)
         qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H, D_h), self.eps)
         q_f_unit, k_f = qk_norm.split((H, H), dim=3)
 
@@ -321,7 +351,7 @@ class _BatchedGatedDeltaNet(nn.Module):
             F.rms_norm(output.float(), (D_h,), None, self.eps) * self.output_norm.float().view(S, 1, 1, 1, D_h)
         ).to(x.dtype)
         attn_gate = torch.sigmoid(gate_logits.float()).to(x.dtype)
-        ov_units = (normalized * attn_gate).reshape(S, B, out_t, self.d_model)
+        ov_units = (normalized * attn_gate).reshape(S, B, out_t, proj)
         return _blinear(ov_units, self.o_proj)
 
 
@@ -350,6 +380,8 @@ class _BatchedBlock(nn.Module):
         super().__init__()
         b0 = blocks[0]
         self.eps = eps
+        self.branch_scale = float(b0.branch_scale)
+        self.attn_scale = nn.Parameter(torch.stack([b.attn_scale.detach() for b in blocks]))
         self.pre_attn_norm = nn.Parameter(
             torch.stack([b.pre_attn_norm.weight.detach() for b in blocks])
         )
@@ -362,29 +394,61 @@ class _BatchedBlock(nn.Module):
                 torch.stack([b.pre_mlp_norm.weight.detach() for b in blocks])
             )
             self.mlp: _BatchedSwiGLUMLP | None = _BatchedSwiGLUMLP([b.mlp for b in blocks])
+            self.mlp_scale: nn.Parameter | None = nn.Parameter(
+                torch.stack([b.mlp_scale.detach() for b in blocks])
+            )
         else:
             self.pre_mlp_norm = None
             self.mlp = None
+            self.mlp_scale = None
+        self.attn_router: _BatchedBlockRouter | None = (
+            _BatchedBlockRouter([b.attn_router for b in blocks]) if b0.attn_router is not None else None
+        )
+        self.mlp_router: _BatchedBlockRouter | None = (
+            _BatchedBlockRouter([b.mlp_router for b in blocks]) if b0.mlp_router is not None else None
+        )
 
     def export_entries(self, prefix: str) -> list[tuple[str, nn.Parameter]]:
-        entries: list[tuple[str, nn.Parameter]] = [(f"{prefix}.pre_attn_norm.weight", self.pre_attn_norm)]
+        entries: list[tuple[str, nn.Parameter]] = [
+            (f"{prefix}.attn_scale", self.attn_scale),
+            (f"{prefix}.pre_attn_norm.weight", self.pre_attn_norm),
+        ]
         entries.extend(self.attn.export_entries(f"{prefix}.attn"))
         if self.mlp is not None:
-            assert self.pre_mlp_norm is not None
+            assert self.pre_mlp_norm is not None and self.mlp_scale is not None
             entries.append((f"{prefix}.pre_mlp_norm.weight", self.pre_mlp_norm))
             entries.extend(self.mlp.export_entries(f"{prefix}.mlp"))
+            entries.append((f"{prefix}.mlp_scale", self.mlp_scale))
+        if self.attn_router is not None:
+            entries.extend(self.attn_router.export_entries(f"{prefix}.attn_router"))
+        if self.mlp_router is not None:
+            entries.extend(self.mlp_router.export_entries(f"{prefix}.mlp_router"))
         return entries
 
-    def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
-        normed = _brmsnorm(x, self.pre_attn_norm, self.eps)
-        if last_only:
-            h = x[:, :, -1:] + self.attn(normed, last_only=True)
+    def forward(
+        self,
+        banks: list[torch.Tensor],
+        cell_partial: torch.Tensor | None,
+        *,
+        opens: bool,
+        last_only: bool = False,
+    ) -> torch.Tensor:
+        attn_sources = banks if opens else [*banks, cell_partial]
+        x_attn = attn_sources[0] if self.attn_router is None else self.attn_router(attn_sources)
+        a_scale = (self.branch_scale * self.attn_scale).to(x_attn.dtype).view(-1, 1, 1, 1)
+        a = a_scale * self.attn(_brmsnorm(x_attn, self.pre_attn_norm, self.eps), last_only=last_only)
+        if opens:
+            partial = a
         else:
-            h = x + self.attn(normed)
+            assert cell_partial is not None
+            partial = (cell_partial[:, :, -1:] if last_only else cell_partial) + a
         if self.mlp is not None:
-            assert self.pre_mlp_norm is not None
-            h = h + self.mlp(_brmsnorm(h, self.pre_mlp_norm, self.eps))
-        return h
+            assert self.pre_mlp_norm is not None and self.mlp_scale is not None and self.mlp_router is not None
+            mlp_banks = [s[:, :, -1:] for s in banks] if last_only else banks
+            x_mlp = self.mlp_router([*mlp_banks, partial])
+            m_scale = (self.branch_scale * self.mlp_scale).to(x_mlp.dtype).view(-1, 1, 1, 1)
+            partial = partial + m_scale * self.mlp(_brmsnorm(x_mlp, self.pre_mlp_norm, self.eps))
+        return partial
 
 
 class BatchedModel(nn.Module):
@@ -426,6 +490,7 @@ class BatchedModel(nn.Module):
         self.blocks = nn.ModuleList(
             [_BatchedBlock([m.blocks[i] for m in models], cfg.eps) for i in range(cfg.n_layers)]
         )
+        self.readout_router = _BatchedBlockRouter([m.readout_router for m in models])
         self.final_norm = nn.Parameter(torch.stack([m.final_norm.weight.detach() for m in models]))
         self.unembed = nn.Parameter(torch.stack([m.unembed.weight.detach() for m in models]))
 
@@ -441,6 +506,7 @@ class BatchedModel(nn.Module):
             entries.append(("pos_embed.weight", self.pos_embed))
         for i, blk in enumerate(self.blocks):
             entries.extend(blk.export_entries(f"blocks.{i}"))
+        entries.extend(self.readout_router.export_entries("readout_router"))
         entries.append(("final_norm.weight", self.final_norm))
         entries.append(("unembed.weight", self.unembed))
         self._param_entries = entries
@@ -470,16 +536,32 @@ class BatchedModel(nn.Module):
             h = h + self.pos_embed[:, :T].unsqueeze(1)
         return h
 
+    def _readout(self, h_top: torch.Tensor) -> torch.Tensor:
+        normed = _brmsnorm(h_top, self.final_norm, self.eps)
+        ratio = self.cfg.mup_ratio
+        if ratio != 1.0:
+            normed = normed * ratio
+        return _blinear(normed, self.unembed)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._embed_inputs(x)
+        k_blk = self.cfg.layers_per_block or self.cfg.n_layers
+        n_layers = len(self.blocks)
+        banks: list[torch.Tensor] = [h]
+        partial: torch.Tensor | None = None
+        for l, block in enumerate(self.blocks):
+            is_last = (self.cfg.readout != "all") and (l == n_layers - 1)
+            opens = (l % k_blk) == 0
+            partial = block(banks, partial, opens=opens, last_only=is_last)
+            if (l + 1) % k_blk == 0 or l == n_layers - 1:
+                banks.append(partial)
+                partial = None
         if self.cfg.readout == "all":
-            for block in self.blocks:
-                h = block(h)
-            return _blinear(_brmsnorm(h, self.final_norm, self.eps), self.unembed)
-        for block in self.blocks[:-1]:
-            h = block(h)
-        h_last = self.blocks[-1](h, last_only=True)[:, :, 0]  # [S, B, d]
-        return _blinear(_brmsnorm(h_last, self.final_norm, self.eps), self.unembed)
+            h_top = self.readout_router(banks)
+        else:
+            ro_sources = [s[:, :, -1:] if s.shape[2] > 1 else s for s in banks]
+            h_top = self.readout_router(ro_sources)[:, :, 0]
+        return self._readout(h_top)
 
 
 def build_batched_optimizers(
@@ -494,6 +576,7 @@ def build_batched_optimizers(
     return build_optimizers_from_named(
         model.canonical_parameters(),
         lr=lr,
+        mup_ratio=model.cfg.mup_ratio,
         compile=compile,
         compile_mode=compile_mode,
         bf16_ns=bf16_ns,
@@ -502,14 +585,23 @@ def build_batched_optimizers(
 
 
 def _batched_loss(
-    out: torch.Tensor, targets: torch.Tensor, task_type: str, *, per_seed: bool = False
+    out: torch.Tensor,
+    targets: torch.Tensor,
+    task_type: str,
+    *,
+    per_seed: bool = False,
+    z_loss_coef: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Return (sum_loss_for_backward, per_seed_loss, per_seed_metric)."""
     S = out.shape[0]
     if not per_seed:
         if task_type == "dist":
             C = out.shape[-1]
-            return F.cross_entropy(out.reshape(-1, C), targets.reshape(-1)) * S, None, None
+            flat_out = out.reshape(-1, C)
+            loss = F.cross_entropy(flat_out, targets.reshape(-1)) * S
+            if z_loss_coef > 0.0:
+                loss = loss + z_loss_coef * torch.logsumexp(flat_out, dim=-1).square().mean() * S
+            return loss, None, None
         return F.mse_loss(out.reshape(-1), targets.reshape(-1).float()) * S, None, None
 
     if task_type == "dist":
@@ -518,7 +610,10 @@ def _batched_loss(
         flat_tgt = targets.reshape(-1)
         losses = F.cross_entropy(flat_out, flat_tgt, reduction="none").view(S, -1).mean(dim=1)
         accs = (flat_out.argmax(dim=-1) == flat_tgt).float().view(S, -1).mean(dim=1)
-        return losses.sum(), losses.detach(), accs.detach()
+        total = losses.sum()
+        if z_loss_coef > 0.0:
+            total = total + z_loss_coef * torch.logsumexp(flat_out, dim=-1).square().view(S, -1).mean(dim=1).sum()
+        return total, losses.detach(), accs.detach()
 
     losses = (
         F.mse_loss(out.reshape(S, -1), targets.reshape(S, -1).float(), reduction="none")
@@ -749,8 +844,13 @@ def train_batched(
                 or step == base_train_cfg.steps
                 or (base_train_cfg.eval_every > 0 and step % base_train_cfg.eval_every == 0)
             )
+            z_coef = (
+                base_train_cfg.cooldown_z_loss
+                if (base_train_cfg.cooldown_z_loss > 0.0 and schedule.phase(step) == "cooldown")
+                else 0.0
+            )
             loss_sum, losses_s, metrics_s = _batched_loss(
-                out_f, targets, model_cfg.task_type, per_seed=is_eval
+                out_f, targets, model_cfg.task_type, per_seed=is_eval, z_loss_coef=z_coef
             )
 
             for p in trainable_params:

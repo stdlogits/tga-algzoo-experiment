@@ -3171,6 +3171,14 @@ class _Compiler:
 
         rho_out = math.sqrt(max(1e-6, r_sq) / d)
         reads_pad = _pad_vec(reads, d) * rho_out
+        n_layers = len(out_layers)
+        z_q = np.zeros(d, dtype=np.float32)
+        z_b2 = np.zeros(2, dtype=np.float32)
+        for li, ly in enumerate(out_layers):
+            if li > 0:
+                ly.attn_router = (z_q.copy(), z_b2.copy())
+            if M > 0:
+                ly.mlp_router = (z_q.copy(), z_b2.copy())
 
         return asm.Listing(
             arch=self.prog.arch,
@@ -3190,6 +3198,8 @@ class _Compiler:
             reads=reads_pad.astype(np.float32),
             conv_size=self.conv_size if self.prog.arch in ("hybrid", "bgdn") else 0,
             val_bias=val_bias,
+            routing_block_size=n_layers,
+            readout_router=(z_q.copy(), z_b2.copy()),
         )
 
 

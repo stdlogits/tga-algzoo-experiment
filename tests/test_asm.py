@@ -123,24 +123,18 @@ def test_interpreter_ablation_and_patching(cfg):
     own = {n: run.units[n] for n in own_units}
     assert close(asm.interpret(lst, x, ablate=own).logits, run.logits)
 
-    # Patching every upstream writer to zero on a read side equals zeroing that read vector.
-    writers = [w for w in run.writes if not w.startswith(("L1", "L2"))]
-    blank = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in writers}
-    edited = copy.deepcopy(lst)
-    edited.layers[1].ov[0, 1, 0] = 0
-    edited.layers[1].q[0, 0] = 0
-    patched = asm.interpret(lst, x, patch={("L1 OV 0.1", "gate"): blank, ("L1 Q 0.0", "q"): blank})
-    assert close(patched.logits, asm.interpret(edited, x).logits)
-
-    # Also test patching through bGDN causal conv on layer 0 k/v and a/b controls.
+    # Patching every upstream writer on layer 0 (which reads bank 0 = embed directly) equals zeroing the read vector.
+    src_writers = [w for w in ("token", "x", "bias", "pos") if w in run.writes]
+    blank0 = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in src_writers}
+    ed0 = copy.deepcopy(lst)
+    ed0.layers[0].k[0, 0] = 0
+    ed0.layers[0].ov[0, 0, 0] = 0
+    patches0: dict = {("L0 K 0.0", "k"): blank0, ("L0 OV 0.0", "gate"): blank0}
     if lst.layers[0].mixer == "bgdn":
-        src_writers = [w for w in ("token", "x", "bias", "pos") if w in run.writes]
-        blank0 = {w: torch.zeros(cfg.d_model, dtype=torch.float64) for w in src_writers}
-        ed0 = copy.deepcopy(lst)
-        ed0.layers[0].k[0, 0] = 0
         ed0.layers[0].a_read[0] = 0
-        p0 = asm.interpret(lst, x, patch={("L0 K 0.0", "k"): blank0, ("L0 ALPHA 0", "a"): blank0})
-        assert close(p0.logits, asm.interpret(ed0, x).logits)
+        patches0[("L0 ALPHA 0", "a")] = blank0
+    p0 = asm.interpret(lst, x, patch=patches0)
+    assert close(p0.logits, asm.interpret(ed0, x).logits)
 
     # Patching a writer with its own write is a no-op.
     target = f"L1 OV {1 // D}.{1 % D}"
@@ -185,22 +179,23 @@ def test_the_doc_listing_round_trips():
 
 
 @pytest.mark.parametrize("bad", [
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (d 2)))",
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (d 0 1)))",
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 1 1))",
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (+ 1 (d 0))))",
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (* a (d 0))))",
-    "(btga (n 2) (readout all) (h 1 3) (mlp 0) (in 2) (out 3) (d 2))",
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",
-    "(hybrid (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # missing (conv K)
-    "(bgdn (n 2) (readout all) (h 1 2) (mlp 0) (conv 4) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # wrong mixer
-    "(btga (n 0) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # n < 1
-    "(btga (n 2) (readout all) (h 0 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # H < 1
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 0) (out 3) (d 2))\n(L 0 btga (h 0))",  # vocab < 1
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 0) (d 2))\n(L 0 btga (h 0))",  # out < 1
-    "(btga (n 2) (readout all) causl (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # unknown flag
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (val 3) (out 3) (d 2))\n(L 0 btga (h 0))",  # flag with arg
-    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(btga (n 2))\n(L 0 btga (h 0))",  # duplicate arch
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (d 2)))",
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (d 0 1)))",
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 1 1))",
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (+ 1 (d 0))))",
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(embed (in 0 (* a (d 0))))",
+    "(btga (n 2) (readout all) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # missing (blocks B K)
+    "(btga (n 2) (readout all) (layers 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # removed (layers L)
+    "(btga (n 2) (readout all) (blocks 1 1) (block-routing 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # removed (block-routing K)
+    "(hybrid (n 2) (readout all) (blocks 1 2) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # missing (conv K)
+    "(bgdn (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (conv 4) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # wrong mixer
+    "(btga (n 0) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # n < 1
+    "(btga (n 2) (readout all) (blocks 1 1) (h 0 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # H < 1
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 0) (out 3) (d 2))\n(L 0 btga (h 0))",  # vocab < 1
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 0) (d 2))\n(L 0 btga (h 0))",  # out < 1
+    "(btga (n 2) (readout all) (blocks 1 1) causl (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # unknown flag
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (val 3) (out 3) (d 2))\n(L 0 btga (h 0))",  # flag with arg
+    "(btga (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(btga (n 2))\n(L 0 btga (h 0))",  # duplicate arch
 ])
 def test_bad_listings(bad):
     with pytest.raises(SyntaxError):
@@ -264,9 +259,11 @@ def test_fast_prepared_logits_only_and_write_means_exact(cfg):
     fast = asm.interpret(lst, x, prepared=prep, logits_only=True)
     assert torch.allclose(fast.logits, full.logits, atol=1e-11)
 
-    # Suffix resume from start_site + r_init matches full run
+    # Suffix resume from start_site + br_init matches full run
     last_site = f"L{lst.n_layers - 1} attn"
-    suf = asm.interpret(lst, x, r_init=full.resid[last_site], start_site=last_site, prepared=prep, logits_only=True)
+    n_fin, cp = full.br_state[last_site]
+    banks = [full.br_banks[i] for i in range(n_fin)]
+    suf = asm.interpret(lst, x, br_init=(banks, cp), start_site=last_site, prepared=prep, logits_only=True)
     assert torch.allclose(suf.logits, full.logits, atol=1e-11)
 
     # write_means matches run.writes[s].mean(0) without materializing unit write tensors in run.writes._made
@@ -274,3 +271,58 @@ def test_fast_prepared_logits_only_and_write_means_exact(cfg):
     assert not any(k.startswith("L") for k in full.writes._made)
     for k, v in wm.items():
         assert torch.allclose(v, full.writes[k].mean(0), atol=1e-12)
+
+
+@pytest.mark.parametrize("n_blocks,k,perturb_routers", [(1, 2, False), (1, 2, True), (2, 2, True), (2, 3, True)])
+def test_dbc_blocks_header_routing_and_2xh_roundtrip(n_blocks, k, perturb_routers):
+    """Multi-block hybrid, 2xH/0.5xD bGDN, always-on Block AttnRes, branch_scale, and mup_ratio round-trip through etaoin."""
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=5,
+        arch="hybrid",
+        d_model=16,
+        n_blocks=n_blocks,
+        layers_per_block=k,
+        n_heads=2,
+        mlp_dim=16,
+    )
+    model = _perturb_B(build_model(cfg, seed=3).eval())
+    gen = torch.Generator().manual_seed(17)
+    with torch.no_grad():
+        for blk in model.blocks:
+            blk.attn_scale.fill_(1.25)
+            blk.mlp_scale.fill_(0.8)
+            if perturb_routers:
+                if blk.attn_router is not None:
+                    blk.attn_router.query.normal_(0, 0.3, generator=gen)
+                    blk.attn_router.bias.normal_(0, 0.2, generator=gen)
+                if blk.mlp_router is not None:
+                    blk.mlp_router.query.normal_(0, 0.3, generator=gen)
+                    blk.mlp_router.bias.normal_(0, 0.2, generator=gen)
+        if perturb_routers:
+            model.readout_router.query.normal_(0, 0.3, generator=gen)
+            model.readout_router.bias.normal_(0, 0.2, generator=gen)
+
+    x = _batch(cfg, 32)
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    text = asm.format_listing(lst)
+    assert f"(blocks {n_blocks} {k})" in text
+    assert "(bgdn 4 4) (btga 2 8)" in text
+    assert "block-routing" not in text
+    if perturb_routers:
+        assert "(router " in text
+    else:
+        assert "(router " not in text  # zero-initialized routers are omitted as default
+
+    back = asm.parse(text)
+    assert back.routing_block_size == k
+    assert asm.format_listing(back) == text
+    again = asm.assemble(back, cfg.task)
+    assert asm.format_listing(asm.disassemble(again, np.eye(cfg.d_model))) == text
+
+    with torch.no_grad():
+        y_ref = model(x)
+        y_int = asm.interpret(back, x, dtype=torch.float32).logits
+        y_asm = again(x)
+        assert torch.allclose(y_int, y_ref, atol=1e-4)
+        assert torch.allclose(y_asm, y_ref, atol=1e-4)

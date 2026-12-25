@@ -403,7 +403,7 @@ def test_simplify_drops_cancelling_sublayer_pair():
     r_l1 = run0.resid["L1 mlp"]
     nr_l1 = r_l1 / torch.sqrt(r_l1.pow(2).mean(-1, keepdim=True) + asm.EPS)
     act_l1 = (torch.nn.functional.silu(6.0 * nr_l1[..., 0]) * nr_l1[..., 0]).mean().item()
-    r2_l0 = r_l1[..., 2].mean().item()
+    r2_l0 = run0.layers[0]["mlp write"][..., 2].mean().item()
     lst.layers[1].mlp[0, 2, 2] = np.float32(-r2_l0 / act_l1)
 
     c_solo = simp.canonicalize_gauge(lst)
@@ -685,7 +685,7 @@ def test_simplify_heterogeneous_block_routed_lm():
     assert res.report["agree"] >= 0.95
     # Simplified listing must round-trip cleanly through new header-geometry etaoin text!
     txt = asm.format_listing(res.listing)
-    assert "(bgdn 2 8) (btga 1 16)" in txt and "(block-routing 2)" in txt
+    assert "(bgdn 2 8) (btga 1 16)" in txt and "(blocks 2 2)" in txt and "block-routing" not in txt
     back = asm.parse(txt)
     assert torch.allclose(asm.interpret(res.listing, x).logits, asm.interpret(back, x).logits, atol=1e-4)
 
