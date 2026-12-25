@@ -205,4 +205,222 @@ def test_polar_and_read_metric_properties():
     )
 
 
+def _relp_autograd_reference_lenses(
+    lst: asm.Listing,
+    x: torch.Tensor,
+    *,
+    skip_first: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Exact PyTorch autograd reference directly using `relp.py`'s primitives (`_relp_norm`,
+    `_exact_norm`, `_relp_silu`, `_relp_half`, `_relp_route_bank`, `gdn_recurrence`, `F.rms_norm`)."""
+    from tga_algzoo import relp
+    from tga_algzoo.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
+
+    B, T = x.shape
+    L, d, M = lst.n_layers, lst.d, lst.mlp_dim
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
+    T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64)
+
+    t_lo = min(skip_first, max(0, T - 1))
+    t_hi = max(t_lo + 1, T - 1) if T > 1 else T
+    pos_sl = slice(t_lo, t_hi)
+    n_tot = float(B * (t_hi - t_lo))
+
+    def _run_graph(
+        d_in: torch.Tensor,
+        d_attn_writes: list[torch.Tensor],
+        d_mlp_writes: list[torch.Tensor],
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor]:
+        if lst.vocab is not None:
+            r = T_(lst.embed)[x]
+        else:
+            r = x.to(torch.float64).unsqueeze(-1) * T_(lst.embed[0])
+            if lst.val_bias is not None:
+                r = r + T_(lst.val_bias)
+        if lst.pos_embed:
+            r = r + T_(lst.pos)[:T].unsqueeze(0)
+        r = r + d_in
+
+        bank_sources: list[torch.Tensor] = [r] if use_br else []
+        cell_partial: torch.Tensor | None = None
+        attn_ins: list[torch.Tensor] = []
+        mlp_ins: list[torch.Tensor] = []
+
+        for l, ly in enumerate(lst.layers):
+            H, D = ly.heads, ly.head_dim
+            HD = H * D
+            opens = use_br and (l % K_br == 0)
+            if use_br:
+                attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
+                if ly.attn_router is not None:
+                    r = relp._relp_route_bank(attn_srcs, T_(ly.attn_router[0]), T_(ly.attn_router[1]))
+                else:
+                    r = sum(attn_srcs[1:], attn_srcs[0])
+            attn_ins.append(r)
+
+            if not ly.ov[:, :, 2].any():
+                aw = torch.zeros_like(r)
+            else:
+                nr = relp._relp_norm(r)
+                if ly.mixer == "btga":
+                    q_pre = nr @ T_(ly.q.reshape(HD, d)).T
+                    k_pre = nr @ T_(ly.k.reshape(HD, d)).T
+                    g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+                    v_lin = nr @ T_(ly.ov[:, :, 1].reshape(HD, d)).T
+                    qs = relp._relp_silu(q_pre).reshape(B, T, H, D)
+                    ks = relp._relp_silu(k_pre).reshape(B, T, H, D)
+                    q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + asm.EPS) * T_(ly.gamma)
+                    k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + asm.EPS)
+                    qr = torch.matmul(q.transpose(1, 2), T_(ly.B))
+                    sc = torch.matmul(qr, k.permute(0, 2, 3, 1)) * (D ** -0.5)
+                    if lst.causal:
+                        cm = torch.triu(torch.ones(T, T, dtype=torch.bool), diagonal=1)
+                        sc = sc.masked_fill(cm, float("-inf"))
+                    A = sc.softmax(-1)
+                    o = torch.matmul(A, v_lin.reshape(B, T, H, D).transpose(1, 2)).transpose(1, 2).reshape(B, T, HD)
+                    act_ov = o * torch.sigmoid(g_pre)
+                    aw = act_ov @ T_(ly.ov[:, :, 2].reshape(HD, d))
+                else:
+                    W_qkv = torch.cat([
+                        T_(ly.q.reshape(HD, d)),
+                        T_(ly.k.reshape(HD, d)),
+                        T_(ly.ov[:, :, 1].reshape(HD, d)),
+                    ], dim=0)
+                    qkv_conv = torch.cat([
+                        T_(ly.q_conv.reshape(HD, -1)),
+                        T_(ly.k_conv.reshape(HD, -1)),
+                        T_(ly.v_conv.reshape(HD, -1)),
+                    ], dim=0)
+                    qkv_pre = causal_depthwise_conv(nr @ W_qkv.T, qkv_conv)
+                    q_act, k_act, v_act = relp._relp_silu(qkv_pre).split(HD, dim=-1)
+                    q_act = q_act.reshape(B, T, H, D)
+                    k_act = k_act.reshape(B, T, H, D)
+                    v_act = v_act.reshape(B, T, H, D)
+                    q_u = q_act * torch.rsqrt(q_act.square().sum(-1, keepdim=True) + asm.EPS)
+                    k_u = k_act * torch.rsqrt(k_act.square().sum(-1, keepdim=True) + asm.EPS)
+                    nr_s = relp._exact_norm(r)
+                    raw_a = nr_s @ T_(ly.a_read).T
+                    raw_b = nr_s @ T_(ly.b_read).T
+                    decay = gdn_decay(raw_a, T_(ly.A_log), T_(ly.dt_bias))
+                    alpha = decay.exp()
+                    beta = 2.0 * torch.sigmoid(raw_b)
+                    q_h = torch.matmul(q_u.transpose(1, 2), T_(ly.B)) * (D ** -0.5)
+                    out_raw, _ = gdn_recurrence(
+                        q_h, k_u.transpose(1, 2), v_act.transpose(1, 2),
+                        alpha.transpose(1, 2), beta.transpose(1, 2),
+                        decay_h=decay.transpose(1, 2), b_logits=raw_b,
+                    )
+                    o = F.rms_norm(out_raw, (D,), None, asm.EPS).reshape(B, T, HD)
+                    g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+                    act_ov = o * torch.sigmoid(g_pre)
+                    aw = act_ov @ T_(ly.ov[:, :, 2].reshape(HD, d))
+
+            aw = aw + d_attn_writes[l]
+            r = r + aw
+            if use_br:
+                cell_partial = aw if opens else (cell_partial + aw)
+                mlp_srcs = [*bank_sources, cell_partial]
+                if ly.mlp_router is not None:
+                    r = relp._relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), T_(ly.mlp_router[1]))
+                else:
+                    r = sum(mlp_srcs[1:], mlp_srcs[0])
+            mlp_ins.append(r)
+
+            if M > 0 and ly.mlp[:, 2].any():
+                nrm = relp._relp_norm(r)
+                gm = nrm @ T_(ly.mlp[:, 0]).T
+                um = nrm @ T_(ly.mlp[:, 1]).T
+                act_m = relp._relp_half(relp._relp_silu(gm), um)
+                mw = act_m @ T_(ly.mlp[:, 2])
+            else:
+                mw = torch.zeros_like(r)
+            mw = mw + d_mlp_writes[l]
+            r = r + mw
+            if use_br:
+                cell_partial = cell_partial + mw
+                if (l + 1) % K_br == 0 or l == L - 1:
+                    bank_sources.append(cell_partial)
+                    cell_partial = None
+
+        if use_br:
+            if lst.readout_router is not None:
+                r_out = relp._relp_route_bank(bank_sources, T_(lst.readout_router[0]), T_(lst.readout_router[1]))
+            else:
+                r_out = sum(bank_sources[1:], bank_sources[0])
+        else:
+            r_out = r
+        return attn_ins, mlp_ins, r_out
+
+    d_in = torch.zeros((B, T, d), dtype=torch.float64, requires_grad=True)
+    d_aw = [torch.zeros((B, T, d), dtype=torch.float64, requires_grad=True) for _ in range(L)]
+    d_mw = [torch.zeros((B, T, d), dtype=torch.float64, requires_grad=True) for _ in range(L)]
+    attn_ins, mlp_ins, r_out = _run_graph(d_in, d_aw, d_mw)
+
+    S_a = np.zeros((L, d, d), dtype=np.float64)
+    S_m = np.zeros((L, d, d), dtype=np.float64)
+    R_a = np.zeros((L, d, d), dtype=np.float64)
+    R_m = np.zeros((L, d, d), dtype=np.float64)
+
+    for l in range(L):
+        for j in range(d):
+            ga = torch.autograd.grad(attn_ins[l][:, pos_sl, j].sum(), d_in, retain_graph=True)[0]
+            S_a[l, j] = (ga[:, pos_sl].sum(dim=(0, 1)) / n_tot).detach().numpy()
+            gm = torch.autograd.grad(mlp_ins[l][:, pos_sl, j].sum(), d_in, retain_graph=True)[0]
+            S_m[l, j] = (gm[:, pos_sl].sum(dim=(0, 1)) / n_tot).detach().numpy()
+
+    for j in range(d):
+        grads = torch.autograd.grad(r_out[:, pos_sl, j].sum(), [*d_aw, *d_mw], retain_graph=True)
+        for l in range(L):
+            R_a[l, j] = (grads[l][:, pos_sl].sum(dim=(0, 1)) / n_tot).detach().numpy()
+            R_m[l, j] = (grads[L + l][:, pos_sl].sum(dim=(0, 1)) / n_tot).detach().numpy()
+
+    return S_a, S_m, R_a, R_m
+
+
+def test_fit_rs_lenses_exact_relp_autograd_parity():
+    """`lens.fit_rs_lenses` analytical JVP/VJP matches PyTorch autograd through `relp.py`'s exact
+    rules to machine precision (`< 1e-10`) across `hybrid`+BlockAttnRes, pure `btga`, pure `bgdn`,
+    ballast OV channels (`W_o == 0`), dead heads, and `skip_first > 0`."""
+    # 1. Heterogeneous hybrid with Block AttnRes, a dead bGDN head, and a denominator-ballast OV channel
+    lst_h = _make_heterogeneous_routed_listing(seed=23)
+    lst_h.layers[0].ov[0, 1, 2] = 0.0  # W_o == 0 ballast channel (v/v_conv still live in output_norm!)
+    lst_h.layers[2].ov[1, :, 2] = 0.0  # dead head on layer 2
+    x_h = torch.randint(0, lst_h.vocab, (2, 7), generator=torch.Generator().manual_seed(3))
+    for sf in (0, 1):
+        rs = lens.fit_rs_lenses(lst_h, x_h, dtype=torch.float64, skip_first=sf, penultimate_r=False)
+        Sa, Sm, Ra, Rm = _relp_autograd_reference_lenses(lst_h, x_h, skip_first=sf)
+        assert np.allclose(rs.S_attn, Sa, atol=1e-10, rtol=1e-9), f"hybrid S_attn max diff {np.max(np.abs(rs.S_attn - Sa))}"
+        assert np.allclose(rs.S_mlp, Sm, atol=1e-10, rtol=1e-9), f"hybrid S_mlp max diff {np.max(np.abs(rs.S_mlp - Sm))}"
+        assert np.allclose(rs.R_attn, Ra, atol=1e-10, rtol=1e-9), f"hybrid R_attn max diff {np.max(np.abs(rs.R_attn - Ra))}"
+        assert np.allclose(rs.R_mlp, Rm, atol=1e-10, rtol=1e-9), f"hybrid R_mlp max diff {np.max(np.abs(rs.R_mlp - Rm))}"
+
+    # 2. Pure non-causal bTGA (routing_block_size = 0) + pure causal bGDN (routing_block_size = 0)
+    from tga_algzoo.models import ModelConfig, build_model
+
+    for arch, causal, pos_embed in (("btga", False, True), ("bgdn", True, False)):
+        cfg = ModelConfig(
+            task="hist" if arch == "btga" else "induction",
+            seq_len=6, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=12,
+            causal=causal, pos_embed=pos_embed, input_range=6, readout="all",
+        )
+        m = build_model(cfg, seed=11)
+        lst = asm.disassemble(m, np.eye(cfg.d_model, dtype=np.float32))
+        lst.routing_block_size = 0
+        lst.readout_router = None
+        for ly in lst.layers:
+            ly.attn_router = None
+            ly.mlp_router = None
+        if arch == "bgdn":
+            lst.layers[0].ov[0, 0, 2] = 0.0  # ballast channel
+        x = torch.randint(0, 6, (2, 6), generator=torch.Generator().manual_seed(5))
+        rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+        Sa, Sm, Ra, Rm = _relp_autograd_reference_lenses(lst, x, skip_first=0)
+        assert np.allclose(rs.S_attn, Sa, atol=1e-10, rtol=1e-9), f"{arch} S_attn max diff {np.max(np.abs(rs.S_attn - Sa))}"
+        assert np.allclose(rs.S_mlp, Sm, atol=1e-10, rtol=1e-9), f"{arch} S_mlp max diff {np.max(np.abs(rs.S_mlp - Sm))}"
+        assert np.allclose(rs.R_attn, Ra, atol=1e-10, rtol=1e-9), f"{arch} R_attn max diff {np.max(np.abs(rs.R_attn - Ra))}"
+        assert np.allclose(rs.R_mlp, Rm, atol=1e-10, rtol=1e-9), f"{arch} R_mlp max diff {np.max(np.abs(rs.R_mlp - Rm))}"
+
+
+
 

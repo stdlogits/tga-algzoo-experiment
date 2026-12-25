@@ -530,9 +530,9 @@ class RSLenses:
         return self._proj_batch_tensor(W_U, np.asarray(W_write, dtype=np.float64) @ R.T)
 
 
-def _silu_deriv(x: torch.Tensor) -> torch.Tensor:
-    s = torch.sigmoid(x)
-    return s * (1.0 + x * (1.0 - s))
+def _silu_id_deriv(x: torch.Tensor) -> torch.Tensor:
+    """RelP identity-rule SiLU derivative: `d/dx [x * sigma(x).detach()] = sigma(x)`."""
+    return torch.sigmoid(x)
 
 
 if _HAS_TRITON:  # pragma: no cover (CUDA-only Triton kernel)
@@ -851,7 +851,8 @@ def fit_rs_lenses(
             "inv_rms_a": inv_rms_a.to(mm_dt), "rmap_a": _rmap_to_mm(rmap_a),
         }
 
-        # Compact OV to live non-zero output rows (skip dead heads & trim dead OV channels losslessly!)
+        # Skip dead heads (heads with all-zero W_o); keep full head_dim `D` inside live heads for
+        # Q/K (RMSNorm_D / L2Norm + B_h) and for bGDN OV (true output_norm derivative).
         live_ov_mask = ly.ov[:, :, 2].any(axis=-1)  # [H, D]
         live_heads = np.flatnonzero(live_ov_mask.any(axis=-1))
         if len(live_heads) == 0:
@@ -859,98 +860,172 @@ def fit_rs_lenses(
             info["has_attn"] = False
         else:
             Hl = len(live_heads)
-            per_h_cols = [np.flatnonzero(live_ov_mask[h]) for h in live_heads]
-            Ol = max(len(c) for c in per_h_cols)
-            N_ov = Hl * Ol
-            is_full_ov = (Hl == H and Ol == D)
-
-            if is_full_ov:
-                W_g_sub = T_(ly.ov[:, :, 0].reshape(HD, d))
-                W_v_sub = T_(ly.ov[:, :, 1].reshape(HD, d))
-                W_o_sub = T_(ly.ov[:, :, 2].reshape(HD, d))
-            else:
-                Wg_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
-                Wv_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
-                Wo_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
-                for hi, (h_orig, cols) in enumerate(zip(live_heads.tolist(), per_h_cols)):
-                    nc = len(cols)
-                    Wg_np[hi, :nc] = ly.ov[h_orig, cols, 0]
-                    Wv_np[hi, :nc] = ly.ov[h_orig, cols, 1]
-                    Wo_np[hi, :nc] = ly.ov[h_orig, cols, 2]
-                W_g_sub = T_(Wg_np.reshape(N_ov, d))
-                W_v_sub = T_(Wv_np.reshape(N_ov, d))
-                W_o_sub = T_(Wo_np.reshape(N_ov, d))
-
-            W_gv = torch.cat([W_g_sub, W_v_sub], dim=0)  # [2*N_ov, d]
+            HlD = Hl * D
 
             if ly.mixer == "btga":
-                q_pre = nr_a @ T_(ly.q[live_heads].reshape(Hl * D, d)).T
-                k_pre = nr_a @ T_(ly.k[live_heads].reshape(Hl * D, d)).T
-                q_a = F.silu(q_pre).reshape(B, T, Hl, D)
-                k_a = F.silu(k_pre).reshape(B, T, Hl, D)
-                q_n = F.rms_norm(q_a, (D,), None, EPS) * T_(ly.gamma[live_heads])
-                k_n = F.rms_norm(k_a, (D,), None, EPS)
-                qr = torch.matmul(q_n.transpose(1, 2), T_(ly.B[live_heads]))
-                sc = torch.matmul(qr, k_n.transpose(1, 2).transpose(-1, -2)) * (D ** -0.5)
+                # On bTGA there is no output_norm, so compacting dead OV channels inside live heads
+                # is strictly exact while keeping all D channels for Q/K RMSNorm & B_h.
+                per_h_cols = [np.flatnonzero(live_ov_mask[h]) for h in live_heads]
+                Ol = max(len(c) for c in per_h_cols)
+                N_ov = Hl * Ol
+                is_full_ov = (Hl == H and Ol == D)
+                if is_full_ov:
+                    W_g_sub = T_(ly.ov[:, :, 0].reshape(HD, d))
+                    W_v_sub = T_(ly.ov[:, :, 1].reshape(HD, d))
+                    W_o_sub = T_(ly.ov[:, :, 2].reshape(HD, d))
+                else:
+                    Wg_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
+                    Wv_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
+                    Wo_np = np.zeros((Hl, Ol, d), dtype=ly.ov.dtype)
+                    for hi, (h_orig, cols) in enumerate(zip(live_heads.tolist(), per_h_cols)):
+                        nc = len(cols)
+                        Wg_np[hi, :nc] = ly.ov[h_orig, cols, 0]
+                        Wv_np[hi, :nc] = ly.ov[h_orig, cols, 1]
+                        Wo_np[hi, :nc] = ly.ov[h_orig, cols, 2]
+                    W_g_sub = T_(Wg_np.reshape(N_ov, d))
+                    W_v_sub = T_(Wv_np.reshape(N_ov, d))
+                    W_o_sub = T_(Wo_np.reshape(N_ov, d))
+
+                W_q_sub = T_(ly.q[live_heads].reshape(HlD, d))
+                W_k_sub = T_(ly.k[live_heads].reshape(HlD, d))
+                W_all = torch.cat([W_g_sub, W_v_sub, W_q_sub, W_k_sub], dim=0)  # [2*N_ov + 2*HlD, d]
+                gamma_sub = T_(ly.gamma[live_heads])  # [Hl, D]
+                B_sub = T_(ly.B[live_heads])          # [Hl, D, D]
+
+                g_pre, v_lin, q_pre, k_pre = (nr_a @ W_all.T).split((N_ov, N_ov, HlD, HlD), dim=-1)
+                qs = F.silu(q_pre).reshape(B, T, Hl, D)
+                ks = F.silu(k_pre).reshape(B, T, Hl, D)
+                inv_rq = torch.rsqrt(qs.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
+                inv_rk = torch.rsqrt(ks.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
+                q_hat = qs * inv_rq
+                q_n = q_hat * gamma_sub
+                k_n = ks * inv_rk
+                inv_sqrt_D = D ** -0.5
+                qr_s = torch.matmul(q_n.transpose(1, 2), B_sub) * inv_sqrt_D  # [B, Hl, T, D]
+                k_h = k_n.transpose(1, 2)                                     # [B, Hl, T, D]
+                sc = torch.matmul(qr_s, k_h.transpose(-1, -2))
                 if lst.causal:
                     cm = torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), diagonal=1)
                     sc = sc.masked_fill(cm, float("-inf"))
-                A_sub = F.softmax(sc, dim=-1)  # [B, Hl, T, T]
-                g_pre, v_lin = (nr_a @ W_gv.T).split(N_ov, dim=-1)
-                v_h = v_lin.reshape(B, T, Hl, Ol)
-                o_h = torch.matmul(A_sub, v_h.transpose(1, 2)).transpose(1, 2).reshape(B, T, N_ov)
+                A_sub = F.softmax(sc, dim=-1)                                 # [B, Hl, T, T]
+                v_h = v_lin.reshape(B, T, Hl, Ol).transpose(1, 2)             # [B, Hl, T, Ol]
+                o_h = torch.matmul(A_sub, v_h)                                # [B, Hl, T, Ol]
+                o_flat = o_h.transpose(1, 2).reshape(B, T, N_ov)
                 g_sig = torch.sigmoid(g_pre)
-                act_ov = g_sig * o_h
+                act_ov = g_sig * o_flat
                 attn_write = act_ov @ W_o_sub
+                # True product rule on attention output gate `o * sigma(g)` (matching relp.py)
+                o_gd = o_flat * g_sig * (1.0 - g_sig)
                 info.update({
-                    "has_attn": True, "Hl": Hl, "Ol": Ol, "N_ov": N_ov,
-                    "A": A_sub.to(mm_dt), "W_gv": W_gv.to(mm_dt), "W_o": W_o_sub.to(mm_dt),
-                    "half_g_sig": (0.5 * g_sig).to(mm_dt),
-                    "half_o_gd": (0.5 * o_h * g_sig * (1.0 - g_sig)).to(mm_dt),
+                    "has_attn": True, "Hl": Hl, "D": D, "Ol": Ol, "N_ov": N_ov, "HlD": HlD,
+                    "A": A_sub.to(mm_dt), "W_all": W_all.to(mm_dt), "W_o": W_o_sub.to(mm_dt),
+                    "B_sub": B_sub.to(mm_dt), "gamma": gamma_sub.to(mm_dt),
+                    "q_silu_d": _silu_id_deriv(q_pre).to(mm_dt),
+                    "k_silu_d": _silu_id_deriv(k_pre).to(mm_dt),
+                    "q_hat": q_hat.to(mm_dt), "inv_rq": inv_rq.to(mm_dt),
+                    "k_n": k_n.to(mm_dt), "inv_rk": inv_rk.to(mm_dt),
+                    "qr_s": qr_s.to(mm_dt), "k_h": k_h.to(mm_dt),
+                    "v_h": v_h.to(mm_dt), "o_h": o_h.to(mm_dt),
+                    "g_sig": g_sig.to(mm_dt), "o_gd": o_gd.to(mm_dt),
                 })
             else:
-                # Keep `unroll_bgdn_layer` (`solve_triangular`) strictly in `acc_dt` (fp32/fp64)!
-                un = unroll_bgdn_layer(ly, r, eps=EPS)
-                if is_full_ov:
-                    A_sub = un.A
-                    o_n = (un.o_raw * un.inv_rms_o).reshape(B, T, N_ov)
-                    g_pre_sub = un.g_pre
-                    v_pre_sub = un.v_pre
-                    inv_rms_o_sub = un.inv_rms_o
-                    v_conv_sub = T_(ly.v_conv.reshape(HD, -1))
-                else:
-                    lh_t = torch.as_tensor(live_heads, device=dev, dtype=torch.long)
-                    A_sub = un.A[:, lh_t]  # [B, Hl, T, T]
-                    inv_rms_o_sub = un.inv_rms_o[:, :, lh_t]  # [B, T, Hl, 1]
-                    o_full = un.o_raw * un.inv_rms_o  # [B, T, H, D]
-                    g_full = un.g_pre.reshape(B, T, H, D)
-                    vp_full = un.v_pre.reshape(B, T, H, D)
-                    o_pack = torch.zeros((B, T, Hl, Ol), dtype=acc_dt, device=dev)
-                    g_pack = torch.zeros((B, T, Hl, Ol), dtype=acc_dt, device=dev)
-                    vp_pack = torch.zeros((B, T, Hl, Ol), dtype=acc_dt, device=dev)
-                    vc_np = np.zeros((Hl, Ol, ly.v_conv.shape[-1]), dtype=ly.v_conv.dtype)
-                    for hi, (h_orig, cols) in enumerate(zip(live_heads.tolist(), per_h_cols)):
-                        nc = len(cols)
-                        cols_t = torch.as_tensor(cols, device=dev, dtype=torch.long)
-                        o_pack[:, :, hi, :nc] = o_full[:, :, h_orig, cols_t]
-                        g_pack[:, :, hi, :nc] = g_full[:, :, h_orig, cols_t]
-                        vp_pack[:, :, hi, :nc] = vp_full[:, :, h_orig, cols_t]
-                        vc_np[hi, :nc] = ly.v_conv[h_orig, cols]
-                    o_n = o_pack.reshape(B, T, N_ov)
-                    g_pre_sub = g_pack.reshape(B, T, N_ov)
-                    v_pre_sub = vp_pack.reshape(B, T, N_ov)
-                    v_conv_sub = T_(vc_np.reshape(N_ov, -1))
-                g_sig = torch.sigmoid(g_pre_sub)
-                act_ov = g_sig * o_n
+                # bGDN: exact triangular unroll in `acc_dt` (fp32/fp64) on live heads `Hl` with
+                # full `D` channels so `L2Norm`, `B_h`, and `output_norm` derivatives are exact.
+                W_qkv = torch.cat([
+                    T_(ly.q[live_heads].reshape(HlD, d)),
+                    T_(ly.k[live_heads].reshape(HlD, d)),
+                    T_(ly.ov[live_heads, :, 1].reshape(HlD, d)),
+                ], dim=0)  # [3*HlD, d]
+                W_g_sub = T_(ly.ov[live_heads, :, 0].reshape(HlD, d))
+                W_o_sub = T_(ly.ov[live_heads, :, 2].reshape(HlD, d))
+                W_ab = torch.cat([
+                    T_(ly.a_read[live_heads]),
+                    T_(ly.b_read[live_heads]),
+                ], dim=0)  # [2*Hl, d]
+                qkv_conv = torch.cat([
+                    T_(ly.q_conv[live_heads].reshape(HlD, -1)),
+                    T_(ly.k_conv[live_heads].reshape(HlD, -1)),
+                    T_(ly.v_conv[live_heads].reshape(HlD, -1)),
+                ], dim=0)  # [3*HlD, K]
+                B_sub = T_(ly.B[live_heads])            # [Hl, D, D]
+                A_log_sub = T_(ly.A_log[live_heads])    # [Hl]
+                dt_bias_sub = T_(ly.dt_bias[live_heads])  # [Hl]
+
+                qkv_lin = nr_a @ W_qkv.T
+                qkv_pre = causal_depthwise_conv(qkv_lin, qkv_conv)
+                q_pre, k_pre, v_pre = qkv_pre.split(HlD, dim=-1)
+                q_act = F.silu(q_pre).reshape(B, T, Hl, D)
+                k_act = F.silu(k_pre).reshape(B, T, Hl, D)
+                v_act = F.silu(v_pre).reshape(B, T, Hl, D)
+
+                inv_l2_q = torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
+                inv_l2_k = torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
+                q_u = q_act * inv_l2_q
+                k_u = k_act * inv_l2_k
+                inv_sqrt_D = D ** -0.5
+                qr_s = torch.matmul(q_u.transpose(1, 2), B_sub) * inv_sqrt_D  # [B, Hl, T, D]
+                k_h = k_u.transpose(1, 2)                                     # [B, Hl, T, D]
+                v_h = v_act.transpose(1, 2)                                   # [B, Hl, T, D]
+
+                raw_a, raw_b = (nr_a @ W_ab.T).split((Hl, Hl), dim=-1)
+                decay = gdn_decay(raw_a, A_log_sub, dt_bias_sub).transpose(1, 2)  # [B, Hl, T]
+                d_decay_dra = -torch.exp(A_log_sub)[None, :, None] * torch.sigmoid(
+                    raw_a.transpose(1, 2) + dt_bias_sub[None, :, None]
+                )
+                beta = (2.0 * torch.sigmoid(raw_b)).transpose(1, 2)  # [B, Hl, T]
+                dbeta_drb = beta * (1.0 - 0.5 * beta)
+                gc = decay.cumsum(dim=-1)
+
+                idx_t = torch.arange(T, device=dev)
+                causal_t = idx_t[:, None] >= idx_t[None, :]
+                strict_t = idx_t[:, None] > idx_t[None, :]
+                gam = (gc[..., :, None] - gc[..., None, :]).masked_fill(~causal_t, float("-inf")).exp()
+                gam_strict = gam * strict_t.to(acc_dt)
+
+                kk = torch.matmul(k_h, k_h.transpose(-1, -2))
+                qk_s = torch.matmul(qr_s, k_h.transpose(-1, -2))
+                E_mat = kk * gam_strict  # strictly lower triangular
+                W_mat = qk_s * gam       # lower triangular
+                eye_t = torch.eye(T, dtype=acc_dt, device=dev)
+                L_mat = eye_t + beta[..., None] * E_mat
+                L_inv = torch.linalg.solve_triangular(L_mat, eye_t.expand_as(L_mat), upper=False, unitriangular=True)
+                P_mat = torch.matmul(W_mat, L_inv)        # [B, Hl, T, T]
+                A_sub = P_mat * beta[..., None, :]        # [B, Hl, T, T]
+                M_mat = L_inv * beta[..., None, :]
+                u_pseudo = torch.matmul(M_mat, v_h)       # [B, Hl, T, D]
+                Eu = torch.matmul(E_mat, u_pseudo)        # [B, Hl, T, D]
+                r_beta = v_h - Eu                         # [B, Hl, T, D]
+                o_raw_h = torch.matmul(W_mat, u_pseudo)   # [B, Hl, T, D]
+                o_raw = o_raw_h.transpose(1, 2)           # [B, T, Hl, D]
+                inv_rms_o = torch.rsqrt(o_raw.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
+                o_norm = o_raw * inv_rms_o                # [B, T, Hl, D]
+
+                g_pre = nr_a @ W_g_sub.T
+                g_sig = torch.sigmoid(g_pre)
+                o_flat = o_norm.reshape(B, T, HlD)
+                act_ov = g_sig * o_flat
                 attn_write = act_ov @ W_o_sub
+                o_gd = o_flat * g_sig * (1.0 - g_sig)
                 info.update({
-                    "has_attn": True, "Hl": Hl, "Ol": Ol, "N_ov": N_ov,
-                    "A": A_sub.to(mm_dt), "W_gv": W_gv.to(mm_dt), "W_o": W_o_sub.to(mm_dt),
-                    "v_conv": v_conv_sub.to(mm_dt),
-                    "v_silu_d": _silu_deriv(v_pre_sub).to(mm_dt),
-                    "inv_rms_o": inv_rms_o_sub.to(mm_dt),  # [B, T, Hl, 1]
-                    "half_g_sig": (0.5 * g_sig).to(mm_dt),
-                    "half_o_gd": (0.5 * o_n * g_sig * (1.0 - g_sig)).to(mm_dt),
+                    "has_attn": True, "Hl": Hl, "D": D, "HlD": HlD,
+                    "nr_a": nr_a.to(mm_dt),
+                    "W_qkv": W_qkv.to(mm_dt), "W_g": W_g_sub.to(mm_dt),
+                    "W_ab": W_ab.to(mm_dt), "W_o": W_o_sub.to(mm_dt),
+                    "qkv_conv": qkv_conv.to(mm_dt),
+                    "qkv_silu_d": _silu_id_deriv(qkv_pre).to(mm_dt),
+                    "B_sub": B_sub.to(mm_dt),
+                    "q_u": q_u.to(mm_dt), "inv_l2_q": inv_l2_q.to(mm_dt),
+                    "k_u": k_u.to(mm_dt), "inv_l2_k": inv_l2_k.to(mm_dt),
+                    "qr_s": qr_s.to(mm_dt), "k_h": k_h.to(mm_dt),
+                    "beta": beta.to(mm_dt), "d_decay_dra": d_decay_dra.to(mm_dt),
+                    "dbeta_drb": dbeta_drb.to(mm_dt),
+                    "gam": gam.to(mm_dt), "gam_strict": gam_strict.to(mm_dt),
+                    "W_mat": W_mat.to(mm_dt), "E_mat": E_mat.to(mm_dt),
+                    "P_mat": P_mat.to(mm_dt), "A": A_sub.to(mm_dt),
+                    "u": u_pseudo.to(mm_dt), "Eu": Eu.to(mm_dt), "r_beta": r_beta.to(mm_dt),
+                    "o_raw_h": o_raw_h.to(mm_dt), "o_norm": o_norm.to(mm_dt),
+                    "inv_rms_o": inv_rms_o.to(mm_dt),
+                    "g_sig": g_sig.to(mm_dt), "o_gd": o_gd.to(mm_dt),
                 })
 
         r = r + attn_write
@@ -989,7 +1064,7 @@ def fit_rs_lenses(
             W_mgu = torch.cat([W_mg, W_mu], dim=0)  # [2*Ml, d]
             gm, um = (nr_m @ W_mgu.T).split(Ml, dim=-1)
             sg = F.silu(gm)
-            sd_g = _silu_deriv(gm)
+            sd_g = _silu_id_deriv(gm)
             act_m = sg * um
             mlp_write = act_m @ W_md
             r = r + mlp_write
@@ -1032,45 +1107,263 @@ def fit_rs_lenses(
         return t[:, pos_sl].sum(dim=1).mean(dim=0, dtype=acc_dt) / n_pos_f
 
     # --- Helpers for RelP JVP (forward) & VJP (reverse) on `[B, T, K_dir, d]` ---
+    # Exact 1:1 analytical match to `tga_algzoo/relp.py` rules:
+    # - LN rule on pre-sublayer residual RMSNorms (`v`, `mlp`, `q`/`k` pre-SiLU, output gate `g`);
+    # - `_scores_norm` (true-derivative RMSNorm) on un-normed bGDN `a_read`/`b_read`;
+    # - Identity rule on all SiLUs (`sigma(z)`);
+    # - Half rule (`beta=0.5`) on SwiGLU `SiLU(g)*u`, true product rule on attention `o*sigma(g)`;
+    # - True derivatives on Q/K RMSNorms, L2 norms, B_h, softmax `A`, bGDN delta recurrence,
+    #   bGDN per-head `output_norm`, and Block AttnRes router key RMSNorms + softmax.
+    _TT_ELEM_BUDGET = 8_388_608  # <= 32 MB fp32 / 16 MB bf16 per attention [T, T] scratch chunk
+
     def _jvp_attn(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
         if not info["has_attn"]:
             return torch.zeros_like(dx)
         K_dir = dx.shape[2]
-        Hl, Ol, N_ov = info["Hl"], info["Ol"], info["N_ov"]
-        dnr = dx * info["inv_rms_a"].unsqueeze(2)  # [B, T, K, d]
-        # Fused W_gv = cat([W_g, W_v]) GEMM!
-        dg_pre, dv = (dnr @ info["W_gv"].T).split(N_ov, dim=-1)
-        dg = dg_pre * info["half_o_gd"].unsqueeze(2)
-        if info["mixer"] == "bgdn":
-            dv = _apply_conv_linear(dv, info["v_conv"])
-            dv.mul_(info["v_silu_d"].unsqueeze(2))
-        dv_h = dv.reshape(B, T, K_dir, Hl, Ol).permute(0, 3, 1, 2, 4).reshape(B, Hl, T, K_dir * Ol)
-        do_h = torch.matmul(info["A"], dv_h).reshape(B, Hl, T, K_dir, Ol).permute(0, 2, 3, 1, 4)
-        if info["mixer"] == "bgdn":
-            do_h = do_h * info["inv_rms_o"].unsqueeze(2)  # [B, T, 1, Hl, 1]
-        dg.addcmul_(do_h.reshape(B, T, K_dir, N_ov), info["half_g_sig"].unsqueeze(2))
-        return dg @ info["W_o"]
+        Hl, D_h = info["Hl"], info["D"]
+        inv_sqrt_D = D_h ** -0.5
+        dnr = dx * info["inv_rms_a"].unsqueeze(2)  # [B, T, K_dir, d]
+        k_chunk = max(1, min(K_dir, int(_TT_ELEM_BUDGET // max(1, B * Hl * T * T))))
+
+        if info["mixer"] == "btga":
+            Ol, N_ov, HlD = info["Ol"], info["N_ov"], info["HlD"]
+            dg_pre, dv, dq_pre, dk_pre = (dnr @ info["W_all"].T).split((N_ov, N_ov, HlD, HlD), dim=-1)
+            dqs = (dq_pre * info["q_silu_d"].unsqueeze(2)).reshape(B, T, K_dir, Hl, D_h)
+            q_hat = info["q_hat"].unsqueeze(2)
+            dq_hat = (dqs - (q_hat * dqs).sum(dim=-1, keepdim=True) * (1.0 / D_h) * q_hat) * info["inv_rq"].unsqueeze(2)
+            dq = dq_hat * info["gamma"][None, None, None, :, :]
+
+            dks = (dk_pre * info["k_silu_d"].unsqueeze(2)).reshape(B, T, K_dir, Hl, D_h)
+            k_n = info["k_n"].unsqueeze(2)
+            dk = (dks - (k_n * dks).sum(dim=-1, keepdim=True) * (1.0 / D_h) * k_n) * info["inv_rk"].unsqueeze(2)
+
+            # [B, Hl, K_dir, T, D_h] and [B, Hl, K_dir, T, Ol]
+            dq_b = dq.permute(0, 3, 2, 1, 4)
+            dk_b = dk.permute(0, 3, 2, 1, 4)
+            dv_b = dv.reshape(B, T, K_dir, Hl, Ol).permute(0, 3, 2, 1, 4)
+            dq_s = torch.matmul(dq_b, info["B_sub"][None, :, None, :, :]) * inv_sqrt_D
+
+            A_m = info["A"].unsqueeze(2)      # [B, Hl, 1, T, T]
+            qr_s = info["qr_s"].unsqueeze(2)  # [B, Hl, 1, T, D_h]
+            k_h = info["k_h"].unsqueeze(2)    # [B, Hl, 1, T, D_h]
+            v_h = info["v_h"].unsqueeze(2)    # [B, Hl, 1, T, Ol]
+            o_h = info["o_h"].unsqueeze(2)    # [B, Hl, 1, T, Ol]
+
+            do_b = torch.empty_like(dv_b)
+            for k0 in range(0, K_dir, k_chunk):
+                k1 = min(K_dir, k0 + k_chunk)
+                dS = torch.matmul(dq_s[:, :, k0:k1], k_h.transpose(-1, -2)) + torch.matmul(
+                    qr_s, dk_b[:, :, k0:k1].transpose(-1, -2)
+                )
+                AdS = A_m * dS
+                do_b[:, :, k0:k1] = (
+                    torch.matmul(A_m, dv_b[:, :, k0:k1])
+                    + torch.matmul(AdS, v_h)
+                    - AdS.sum(dim=-1, keepdim=True) * o_h
+                )
+
+            do_flat = do_b.permute(0, 3, 2, 1, 4).reshape(B, T, K_dir, N_ov)
+            d_act = dg_pre * info["o_gd"].unsqueeze(2)
+            d_act.addcmul_(do_flat, info["g_sig"].unsqueeze(2))
+            return d_act @ info["W_o"]
+
+        # bGDN: exact implicit JVP of `O_raw = W u`, `L u = diag(beta) V` + true L2Norm, _scores_norm, output_norm
+        HlD = info["HlD"]
+        dg_pre = dnr @ info["W_g"].T
+        dqkv_lin = dnr @ info["W_qkv"].T
+        nr_a = info["nr_a"].unsqueeze(2)  # [B, T, 1, d]
+        dnr_s = (dx - (nr_a * dx).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * info["inv_rms_a"].unsqueeze(2)
+        draw_a, draw_b = (dnr_s @ info["W_ab"].T).split((Hl, Hl), dim=-1)
+
+        dqkv_pre = _apply_conv_linear(dqkv_lin, info["qkv_conv"])
+        dqkv_pre.mul_(info["qkv_silu_d"].unsqueeze(2))
+        dq_act, dk_act, dv_act = dqkv_pre.split(HlD, dim=-1)
+        dq_act = dq_act.reshape(B, T, K_dir, Hl, D_h)
+        dk_act = dk_act.reshape(B, T, K_dir, Hl, D_h)
+        dv_act = dv_act.reshape(B, T, K_dir, Hl, D_h)
+
+        q_u = info["q_u"].unsqueeze(2)
+        k_u = info["k_u"].unsqueeze(2)
+        dq_u = (dq_act - (q_u * dq_act).sum(dim=-1, keepdim=True) * q_u) * info["inv_l2_q"].unsqueeze(2)
+        dk_u = (dk_act - (k_u * dk_act).sum(dim=-1, keepdim=True) * k_u) * info["inv_l2_k"].unsqueeze(2)
+
+        dq_b = dq_u.permute(0, 3, 2, 1, 4)
+        dk_b = dk_u.permute(0, 3, 2, 1, 4)
+        dv_b = dv_act.permute(0, 3, 2, 1, 4)
+        dq_s = torch.matmul(dq_b, info["B_sub"][None, :, None, :, :]) * inv_sqrt_D
+
+        d_decay = draw_a.permute(0, 3, 2, 1) * info["d_decay_dra"].unsqueeze(2)  # [B, Hl, K_dir, T]
+        dgc = d_decay.cumsum(dim=-1)
+        dbeta = draw_b.permute(0, 3, 2, 1) * info["dbeta_drb"].unsqueeze(2)      # [B, Hl, K_dir, T]
+
+        qr_s = info["qr_s"].unsqueeze(2)
+        k_h = info["k_h"].unsqueeze(2)
+        gam = info["gam"].unsqueeze(2)
+        gam_s = info["gam_strict"].unsqueeze(2)
+        W_m = info["W_mat"].unsqueeze(2)
+        E_m = info["E_mat"].unsqueeze(2)
+        P_m = info["P_mat"].unsqueeze(2)
+        A_m = info["A"].unsqueeze(2)
+        u_m = info["u"].unsqueeze(2)
+        Eu_m = info["Eu"].unsqueeze(2)
+        r_beta = info["r_beta"].unsqueeze(2)
+        o_raw_h = info["o_raw_h"].unsqueeze(2)
+        beta_m = info["beta"][:, :, None, :, None]  # [B, Hl, 1, T, 1]
+
+        do_raw_b = torch.empty_like(dv_b)
+        for k0 in range(0, K_dir, k_chunk):
+            k1 = min(K_dir, k0 + k_chunk)
+            dk_c = dk_b[:, :, k0:k1]
+            dgc_c = dgc[:, :, k0:k1].unsqueeze(-1)  # [B, Hl, kc, T, 1]
+            dgc_u = dgc_c * u_m
+            dW_qk = (
+                torch.matmul(dq_s[:, :, k0:k1], k_h.transpose(-1, -2))
+                + torch.matmul(qr_s, dk_c.transpose(-1, -2))
+            ) * gam
+            dW_u = torch.matmul(dW_qk, u_m) + dgc_c * o_raw_h - torch.matmul(W_m, dgc_u)
+
+            dk_k = torch.matmul(dk_c, k_h.transpose(-1, -2))
+            dE_kk = (dk_k + dk_k.transpose(-1, -2)) * gam_s
+            dE_u = torch.matmul(dE_kk, u_m) + dgc_c * Eu_m - torch.matmul(E_m, dgc_u)
+
+            rhs = dbeta[:, :, k0:k1].unsqueeze(-1) * r_beta - beta_m * dE_u
+            do_raw_b[:, :, k0:k1] = dW_u + torch.matmul(A_m, dv_b[:, :, k0:k1]) + torch.matmul(P_m, rhs)
+
+        do_raw = do_raw_b.permute(0, 3, 2, 1, 4)  # [B, T, K_dir, Hl, D_h]
+        o_norm = info["o_norm"].unsqueeze(2)
+        do_norm = (
+            do_raw - (o_norm * do_raw).sum(dim=-1, keepdim=True) * (1.0 / D_h) * o_norm
+        ) * info["inv_rms_o"].unsqueeze(2)
+
+        d_act = dg_pre * info["o_gd"].unsqueeze(2)
+        d_act.addcmul_(do_norm.reshape(B, T, K_dir, HlD), info["g_sig"].unsqueeze(2))
+        return d_act @ info["W_o"]
 
     def _vjp_attn(info: dict[str, Any], dy: torch.Tensor) -> torch.Tensor:
         if not info["has_attn"]:
             return torch.zeros_like(dy)
         K_dir = dy.shape[2]
-        Hl, Ol, N_ov = info["Hl"], info["Ol"], info["N_ov"]
-        d_act = dy @ info["W_o"].T  # [B, T, K, N_ov]
-        dg_pre = d_act * info["half_o_gd"].unsqueeze(2)
-        do_flat = d_act * info["half_g_sig"].unsqueeze(2)
-        do_h = do_flat.reshape(B, T, K_dir, Hl, Ol)
-        if info["mixer"] == "bgdn":
-            do_h = do_h * info["inv_rms_o"].unsqueeze(2)
-        do_bht = do_h.permute(0, 3, 1, 2, 4).reshape(B, Hl, T, K_dir * Ol)
-        dv_h = torch.matmul(info["A"].transpose(-1, -2), do_bht).reshape(B, Hl, T, K_dir, Ol).permute(0, 2, 3, 1, 4).reshape(B, T, K_dir, N_ov)
-        if info["mixer"] == "bgdn":
-            dv_h.mul_(info["v_silu_d"].unsqueeze(2))
-            dv_h = _apply_conv_transpose(dv_h, info["v_conv"])
-        W_g, W_v = info["W_gv"].split(N_ov, dim=0)
-        dx = dg_pre @ W_g
-        dx.add_(dv_h @ W_v)
-        return dx.mul_(info["inv_rms_a"].unsqueeze(2))
+        Hl, D_h = info["Hl"], info["D"]
+        inv_sqrt_D = D_h ** -0.5
+        d_act = dy @ info["W_o"].T  # [B, T, K_dir, N_ov / HlD]
+        dg_pre = d_act * info["o_gd"].unsqueeze(2)
+        do_flat = d_act * info["g_sig"].unsqueeze(2)
+        k_chunk = max(1, min(K_dir, int(_TT_ELEM_BUDGET // max(1, B * Hl * T * T))))
+
+        if info["mixer"] == "btga":
+            Ol, N_ov, HlD = info["Ol"], info["N_ov"], info["HlD"]
+            do_b = do_flat.reshape(B, T, K_dir, Hl, Ol).permute(0, 3, 2, 1, 4)
+
+            A_m = info["A"].unsqueeze(2)
+            A_T = A_m.transpose(-1, -2)
+            qr_s = info["qr_s"].unsqueeze(2)
+            k_h = info["k_h"].unsqueeze(2)
+            v_h = info["v_h"].unsqueeze(2)
+            o_h = info["o_h"].unsqueeze(2)
+
+            dv_b = torch.empty_like(do_b)
+            dq_s = torch.empty((B, Hl, K_dir, T, D_h), dtype=dy.dtype, device=dev)
+            dk_b = torch.empty((B, Hl, K_dir, T, D_h), dtype=dy.dtype, device=dev)
+            for k0 in range(0, K_dir, k_chunk):
+                k1 = min(K_dir, k0 + k_chunk)
+                do_c = do_b[:, :, k0:k1]
+                dv_b[:, :, k0:k1] = torch.matmul(A_T, do_c)
+                dA_c = torch.matmul(do_c, v_h.transpose(-1, -2))
+                dot_do_o = (do_c * o_h).sum(dim=-1, keepdim=True)
+                dS_c = A_m * (dA_c - dot_do_o)
+                dq_s[:, :, k0:k1] = torch.matmul(dS_c, k_h)
+                dk_b[:, :, k0:k1] = torch.matmul(dS_c.transpose(-1, -2), qr_s)
+
+            dq = (torch.matmul(dq_s, info["B_sub"].transpose(-1, -2)[None, :, None, :, :]) * inv_sqrt_D).permute(
+                0, 3, 2, 1, 4
+            )
+            dk = dk_b.permute(0, 3, 2, 1, 4)
+            dv = dv_b.permute(0, 3, 2, 1, 4).reshape(B, T, K_dir, N_ov)
+
+            dq_hat = dq * info["gamma"][None, None, None, :, :]
+            q_hat = info["q_hat"].unsqueeze(2)
+            dqs = (dq_hat - (q_hat * dq_hat).sum(dim=-1, keepdim=True) * (1.0 / D_h) * q_hat) * info["inv_rq"].unsqueeze(2)
+            k_n = info["k_n"].unsqueeze(2)
+            dks = (dk - (k_n * dk).sum(dim=-1, keepdim=True) * (1.0 / D_h) * k_n) * info["inv_rk"].unsqueeze(2)
+
+            dq_pre = dqs.reshape(B, T, K_dir, HlD) * info["q_silu_d"].unsqueeze(2)
+            dk_pre = dks.reshape(B, T, K_dir, HlD) * info["k_silu_d"].unsqueeze(2)
+            dx = torch.cat([dg_pre, dv, dq_pre, dk_pre], dim=-1) @ info["W_all"]
+            return dx.mul_(info["inv_rms_a"].unsqueeze(2))
+
+        # bGDN VJP: exact transpose of `_jvp_attn`
+        HlD = info["HlD"]
+        gO_norm = do_flat.reshape(B, T, K_dir, Hl, D_h)
+        o_norm = info["o_norm"].unsqueeze(2)
+        gO_b = (
+            (gO_norm - (o_norm * gO_norm).sum(dim=-1, keepdim=True) * (1.0 / D_h) * o_norm)
+            * info["inv_rms_o"].unsqueeze(2)
+        ).permute(0, 3, 2, 1, 4)  # [B, Hl, K_dir, T, D_h]
+
+        qr_s = info["qr_s"].unsqueeze(2)
+        k_h = info["k_h"].unsqueeze(2)
+        gam = info["gam"].unsqueeze(2)
+        gam_s = info["gam_strict"].unsqueeze(2)
+        W_m = info["W_mat"].unsqueeze(2)
+        E_m = info["E_mat"].unsqueeze(2)
+        P_T = info["P_mat"].unsqueeze(2).transpose(-1, -2)
+        u_T = info["u"].unsqueeze(2).transpose(-1, -2)
+        r_beta = info["r_beta"].unsqueeze(2)
+        beta_m = info["beta"][:, :, None, :, None]
+
+        gV_b = torch.empty_like(gO_b)
+        gQ_s = torch.empty_like(gO_b)
+        gK_b = torch.empty_like(gO_b)
+        g_decay = torch.empty((B, Hl, K_dir, T), dtype=dy.dtype, device=dev)
+        g_beta = torch.empty((B, Hl, K_dir, T), dtype=dy.dtype, device=dev)
+
+        for k0 in range(0, K_dir, k_chunk):
+            k1 = min(K_dir, k0 + k_chunk)
+            gO_c = gO_b[:, :, k0:k1]
+            gP_c = torch.matmul(P_T, gO_c)
+            gV_c = beta_m * gP_c
+            gV_b[:, :, k0:k1] = gV_c
+            g_beta[:, :, k0:k1] = (gP_c * r_beta).sum(dim=-1)
+
+            gW_c = torch.matmul(gO_c, u_T)
+            gE_c = -torch.matmul(gV_c, u_T)
+            # `gam` already zeroes upper triangle; `gam_s` already zeroes upper + diagonal!
+            gW_gam = gW_c * gam
+            gE_gam = gE_c * gam_s
+            gQ_s[:, :, k0:k1] = torch.matmul(gW_gam, k_h)
+            gK_b[:, :, k0:k1] = torch.matmul(gW_gam.transpose(-1, -2), qr_s) + torch.matmul(
+                gE_gam + gE_gam.transpose(-1, -2), k_h
+            )
+            gM_c = gW_c * W_m + gE_c * E_m
+            g_gc_c = gM_c.sum(dim=-1) - gM_c.sum(dim=-2)
+            g_decay[:, :, k0:k1] = g_gc_c.flip(-1).cumsum(dim=-1).flip(-1)
+
+        g_raw_a = (g_decay * info["d_decay_dra"].unsqueeze(2)).permute(0, 3, 2, 1)  # [B, T, K_dir, Hl]
+        g_raw_b = (g_beta * info["dbeta_drb"].unsqueeze(2)).permute(0, 3, 2, 1)    # [B, T, K_dir, Hl]
+        gQ_u = (
+            torch.matmul(gQ_s, info["B_sub"].transpose(-1, -2)[None, :, None, :, :]) * inv_sqrt_D
+        ).permute(0, 3, 2, 1, 4)
+        gK_u = gK_b.permute(0, 3, 2, 1, 4)
+        gV_act = gV_b.permute(0, 3, 2, 1, 4)
+
+        q_u = info["q_u"].unsqueeze(2)
+        k_u = info["k_u"].unsqueeze(2)
+        gQ_act = (gQ_u - (q_u * gQ_u).sum(dim=-1, keepdim=True) * q_u) * info["inv_l2_q"].unsqueeze(2)
+        gK_act = (gK_u - (k_u * gK_u).sum(dim=-1, keepdim=True) * k_u) * info["inv_l2_k"].unsqueeze(2)
+
+        gqkv_pre = torch.cat(
+            [gQ_act.reshape(B, T, K_dir, HlD), gK_act.reshape(B, T, K_dir, HlD), gV_act.reshape(B, T, K_dir, HlD)],
+            dim=-1,
+        )
+        gqkv_pre.mul_(info["qkv_silu_d"].unsqueeze(2))
+        gqkv_lin = _apply_conv_transpose(gqkv_pre, info["qkv_conv"])
+
+        inv_rms_a = info["inv_rms_a"].unsqueeze(2)
+        dx = (dg_pre @ info["W_g"] + gqkv_lin @ info["W_qkv"]) * inv_rms_a
+        g_ab_nr = torch.cat([g_raw_a, g_raw_b], dim=-1) @ info["W_ab"]
+        nr_a = info["nr_a"].unsqueeze(2)
+        dx.add_((g_ab_nr - (nr_a * g_ab_nr).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * inv_rms_a)
+        return dx
 
     def _jvp_mlp(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
         if not info["has_mlp"]:
