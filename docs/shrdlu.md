@@ -1,503 +1,403 @@
-# shrdlu: a circuit language for bTGA, Hybrid, and bGDN
+# shrdlu (v4): a circuit language for bTGA, Hybrid, and bGDN
 
-**shrdlu** is a Scheme-like symbolic language for expressing what a model computes, one **circuit** at a time. It sits between human programming languages and [etaoin](etaoin.md) (exact, unit-by-unit assembly for `btga`, `hybrid`, and `bgdn`):
+**shrdlu** is a Scheme-like symbolic language for expressing what a model computes, one **circuit** at a time. It sits between human programming languages and [etaoin](etaoin.md) (exact, unit-by-unit assembly for `btga`, `hybrid`, and `bgdn`, including multi-block DBC with Block AttnRes):
 
 ```text
 python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  weights
 python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
-Programs open with their target architecture — `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)` — matching `etaoin`. The language (`tga_algzoo/shrdlu.py`, `tga_algzoo/shrdlu_opt.py`), simplifier ([simplifier.md](simplifier.md)), compiler ([compiler.md](compiler.md)), and decompiler ([decompiler.md](decompiler.md)) all work across `btga`, `hybrid`, and `bgdn`, with Python/Rust transpilation drafted in [transpiler.md](transpiler.md). The design is grounded in an empirical survey of simplified `btga` and `hybrid` models across ARC's AlgZoo twins, the 75-cell algorithmic census, and language models, aimed at scaling to ~300M-parameter models.
+v4 is a clean-sheet redesign built directly around the full DBC architecture (`bGDN` with `K`-tap causal convs, `β ∈ (0, 2)` negative eigenvalues, `B_h`, and per-head `output_norm`; `bTGA` with split Q/K neurons wired via `B_h` and per-channel sigmoid output gates; and **Block AttnRes** residual routing). Every non-local operation belongs to one of three cohesive sequence mechanisms — **local history** (`prev`), **causal scans** (`scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`), and **global attention** (`attend`, `attend~`, `at`) — over **5 structural types** (`real`, `bool`, `int`, `vec`, `dict`), backed by a lean, zero-`lambda` standard macro library.
 
 ---
 
 ## Design principles
 
-Earlier iterations exposed three failure modes that v3 is built to avoid:
+Every form in shrdlu v4 obeys four rules:
 
-- **Not opaque vectors (v0):** dumping fitted matrices, dense logit vectors, raw RNN state transition matrices, or lookup tables just reimplements the neural network. Every shrdlu form is a structured, interpretable symbolic operation, with an explicit hole `(?)` for anything that cannot be read.
-- **Not head-centric or search-based (v1):** in `bTGA` and `bGDN`, elementwise SiLU, per-head norms, depthwise causal convs, per-channel sigmoid output gates, and per-head recurrence controls (`alpha`, `beta`) make individual **K neurons, Q neurons (wired to K via `B_h`), OV units, SwiGLU MLP units, and `alpha`/`beta` controls** privileged. A single head routinely mixes unrelated factors or splits OV channels into distinct jobs, while one logical circuit routinely spans multiple heads. Compilation and decompilation must be **mechanistic translations**, not program search.
-- **Not unit-by-unit assembly (v2):** writing one line per unit reproduces `etaoin`. A logical match (`pos == ptr`), proximity kernel (`x_q ≈ x_k`), associative KV table, Householder sign-flip, or class decoder is realized by a *cooperating bank of units*, and should read as one expression.
-
-From these follow four rules:
-
-1. **Firmly at the circuit layer:** shrdlu expresses *what* each circuit computes over typed streams — above layers, heads, units, and residual slots. Hardware provenance (which `etaoin` units implement a circuit) belongs in tooling/sidecars for verification, not in shrdlu syntax.
-2. **Hard vs. soft marked in the symbol itself:** hard (sharp, exact) operations are unadorned (`select`, `=`, `<>`, `<`, `>`, `when`, `accum`, `latch`, `kv-store`, `toggle`); soft operations carry a **`~` suffix** (`select~`, `=~`, `<>~`, `<~`, `>~`, `ema~`, `accum~`, `latch~`, `rank~`, `max~`, `prefix-or~`), and anti-pointer polarity carries a **`-` prefix** (`-select`, `-select~`). Hard is ideal; soft primitives are allowed where a mechanism genuinely depends on softness, but every `~` primitive is a named mathematical kernel/estimator with 0–1 scalar parameters — never a raw neuron activation (`silu`, `sigmoid`, `rmsnorm`), lookup table, or dense weight matrix — and every lifted circuit must strictly compress the degrees of freedom of the `etaoin` unit bank it replaces (anything that does not compress stays in `(?)`).
-3. **Few primitives, many macros — with an efficiency rule:** an interpretable circuit earns its own primitive if `bTGA` or `bGDN` can implement it **strictly more efficiently** (fewer layers or asymptotically fewer units) than naively stacking other primitives. Everything else is a Scheme macro.
-4. **Scheme-like syntax:** uniform s-expressions (`define`, `let`, `let*`, `lambda`, `if`, `cond`, `case`, word booleans `not`/`and`/`or`/`xor`, chained `<`/`<=`/`>`/`>=`, predicates ending in `?`, no keyword arguments), sharing `asm.py`'s s-expression reader with `etaoin`.
+1. **Firmly at the circuit layer (avoiding all three failure modes):**
+   - *No neural-network dumps (FM1):* raw weight matrices, dense $V$-dim float tables, raw RNN transition matrices, unfactored conv kernels, and bare `silu`/`sigmoid`/`rmsnorm` calls are forbidden. Anything that cannot be expressed cleanly with strict DOF compression stays in an honest hole `(? ...)`.
+   - *No head-level or search-based abstractions (FM2):* Q neurons, K neurons (wired through `B_h`), OV units, SwiGLU MLP units, `alpha`/`beta` controls, and Block AttnRes routers sit in privileged bases; one head can serve multiple factors and one circuit can span multiple heads.
+   - *No unit-by-unit assembly (FM3):* hardware indices (layers, heads, units, slots) never appear in `.shrdlu` source; provenance belongs in tooling sidecars.
+2. **Hard vs. soft marked in the symbol itself:** exact/sharp operations are unadorned (`scan`, `scan-dict`, `attend`, `if`, `=`, `<`); soft operations carry a **`~` suffix** (`scan~`, `scan-dict~`, `attend~`, `if~`, `=~`, `<~`) and share the exact same argument shape as their hard counterparts.
+3. **Minimal orthogonal core, lean macro library:** a form earns core-primitive status *only* when DBC implements it strictly more efficiently (fewer layers or asymptotically fewer units) than composing other primitives. Zero-cost derived ops (`<>`, `<=`, `>`, `>=`, `or`, `min`, `abs`, `argmin`, `cumsum`, `bin`) and high-reuse algorithmic patterns live in the standard macro library.
+4. **Uniform Scheme syntax with associative `vec` folds:** s-expressions (`define`, `let`, `let*`, `if`, `cond`, `case`, word booleans `not`/`and`/`or`, predicates ending in `?`, threading pipe `->`), sharing `asm.py`'s s-expression reader with `etaoin` (no `lambda` needed). Operators are **never variadic**: associative folds (`+`, `*`, `max`, `min`, `and`, `or`) take either **two operands** `(op a b)` or **one `vec` operand** `(op v)` to reduce across its elements, while comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`, plus `=~`, `<~` with optional width `[w]`) are non-chaining binary ops.
 
 ---
 
 ## Worked examples
 
-Each example reflects the actual circuit discovered by simplified trained `btga` and `hybrid` models in this repository.
+How real algorithmic tasks and LM fragments read in v4 (all architectures default to causal + NoPE; `btga` opts into `bidirectional` and/or `ape`):
 
-### `bGDN` & `hybrid` circuits (NoPE, causal)
+### `bGDN` & `hybrid` circuits
 
-**Prefix parity (`prefix_parity`, `hybrid` `d = 8`, 6 simplified units, L1 dead)** — 1-layer negative-eigenvalue Householder reflection (`α = 1`, `β = 2` on `tok = 1`) with head `RMSNorm_D` normalizing the single OV channel to exact `±2`:
+**Prefix parity (`prefix_parity`, 1 `bGDN` layer, 3–4 units)** — negative-eigenvalue Householder reflection (`β = 2`) from $S_{-1} = 0$ (`S_t ∈ {0, 2}`, snapped by `output_norm`):
 ```scheme
-(hybrid (n 8) (in 2) (out 2) (readout all) causal nope
-  (toggle (= in 1) #f))
+(hybrid (n 8) (in 2) (out 2) (readout all)
+  (prefix-parity (= in 1)))
 ```
 
-**Flip-flop latch (`flip_flop`, `hybrid` `d = 8`, 6 simplified units)** — L0 `bGDN` hard-resets (`α = 0, β = 2`) on write tokens `{0, 1}` and holds (`α = 1, β = 0`) on ignore tokens `{2..7}`:
+**Flip-flop latch (`flip_flop`, 1 `bGDN` layer + dynamic Block AttnRes router)** — `bGDN` holds state on ignore tokens while a Block AttnRes router selects `in` directly on write tokens (`0` MLPs):
 ```scheme
-(hybrid (n 8) (in 8) (out 3) (readout all) causal nope
+(hybrid (n 8) (in 8) (out 2 none) (readout all)
   (latch (< in 2) in 'none))
 ```
 
-**Steps since zero (`since_zero`, `hybrid` `d = 8`, 26 simplified units)** — resetting causal accumulator (`α = 0` on `tok = 0`, `α = 1` otherwise):
+**Steps since zero (`since_zero`, 1 `bGDN` layer)** — resetting causal scan (`α = 0` on zero):
 ```scheme
-(hybrid (n 8) (in 4) (out 9) (readout all) causal nope
-  (reset-count (= in 0)))             ; expands to (accum (if (= in 0) 0 1) (if (= in 0) 0 1))
+(hybrid (n 8) (in 4) (out 9) (readout all)
+  (since (= in 0)))
 ```
 
-**Associative KV overwrite (`kv_overwrite`, `hybrid` `d = 32`, 16 simplified units, L1 dead)** — solved in **1 layer of `bGDN`**: causal conv aligns `(key, val)` via `k_conv` at lag 2 and `v_conv` at lag 1, delta-rule `β ≈ 1` overwrites old entries, and a 4-wire `B_h` bijection reads out at lag 0:
+**Balanced brackets (`dyck`, multi-block `hybrid`, 0-MLP hard `prefix-any?`)** — `bGDN` `output_norm` lowers `(> (scan ...) 0)` directly in 1 OV channel, and multi-block `hybrid` freely places MLPs or `bGDN` after `bTGA`:
 ```scheme
-(hybrid (n 13) (in 8) (out 4) (readout last) causal nope
-  (define k (shift 2 in))
-  (define v (shift 1 in))
-  (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) in))
+(hybrid (n 8) (in 2) (out (broken open balanced)) (readout all)
+  (define d (prefix-sum (if (= in 0) 1 -1)))
+  (cond ((prefix-any? (< d 0)) 'broken)
+        ((= d 0)               'balanced)
+        (else                  'open)))
 ```
 
-**Associative KV overflow (`kv_overflow`, `hybrid` `d = 8`, 40 simplified units, L0 + L1)** — when 10 pairs overflow `bGDN`'s `D = 4` state capacity, L0 `bGDN` collapses its recurrence (`α ≈ 0`) into a pure lag-1 `v_conv` shift and hands off exact content-addressed retrieval to L1 `bTGA`:
+**Associative KV overwrite (`kv_overwrite`, 1 `bGDN` layer)** — `prev` folds directly into `k_conv` (lag 2) and `v_conv` (lag 1), `β ≈ 1` overwrites old entries in the `dict`, and `ref` reads out via `B_h` at lag 0:
 ```scheme
-(hybrid (n 21) (in 20) (out 10) (readout last) causal nope
-  (define prev-k (shift 1 in))
-  (- (fetch (select (= in (key prev-k))) in) 10))
+(hybrid (n 13) (in 8) (out 4) (readout last)
+  (define k (prev in 2))
+  (define v (prev in 1))
+  (ref (scan-dict 1 (if (< k 4) k 'none) (- v 4)) in))
 ```
 
-**1-layer induction (`induction`, `hybrid` `d = 32`, L1 dead)** — causal conv replaces the previous-token head, writing `(shift 1 in) -> tok` directly into `bGDN`'s associative state and querying with `in` in 1 layer:
+**1-layer induction (`induction`, 1 `bGDN` layer):**
 ```scheme
-(hybrid (n 6) (in 4) (out 5) (readout all) causal nope
-  (kv-get (kv-store (shift 1 in) in) in 'none))
+(hybrid (n 6) (in 4) (out 4 none) (readout all)
+  (dict-lookup (prev in) in in 'none))
 ```
 
-**NoPE argmax (`argmax`, `hybrid` `d = 8`, 45 simplified units)** — without positional embeddings, L0 `bGDN` synthesizes `pos` from scratch (`step-index`), and L1 `bTGA` attends sharply to `argmax(x)` (`0.99` weight) to fetch it:
+**Associative KV overflow (`kv_overflow`, 2-layer `hybrid`)** — when pairs exceed `bGDN`'s state capacity, L0 shifts `prev` via `v_conv` and L1 `bTGA` retrieves via compressed binary-code `B_h`:
 ```scheme
-(hybrid (n 8) val (out 8) (readout last) causal nope
-  (define pos (step-index))
-  (fetch (select (key x)) pos))
+(hybrid (n 21) (in 20) (out 10) (readout last)
+  (- (lookup-last (prev in) in in) 10))
 ```
 
-**Running maximum (`running_max`, `hybrid` `d = 8`, 57 simplified units)** — L0 `bGDN` runs a salience-gated soft latch (`latch~`, dropping `α` and spiking `β` on large `x`) feeding L1 `bTGA`'s sharp key-only selection:
+**NoPE argmax (`argmax`, 2-layer `hybrid`)** — L0 `bGDN` synthesizes a monotonic clock, L1 `bTGA` attends sharply to `argmax(x)`:
 ```scheme
-(hybrid (n 8) val (out 1) (readout all) causal nope
-  (define base (latch~ (max 0 x) x))
-  (fetch (select (key (- x base))) x))
+(hybrid (n 8) val (out 8) (readout last)
+  (argmax-of x (step-index)))
 ```
 
-**Non-Abelian group composition (`s3_compose`, `hybrid` `d = 32`)** — L0 `bGDN` composes $S_3$ permutations via near-Householder reflections (`β ∈ [1.70, 2.00]` across all 6 group elements):
+**Running maximum (`running_max`, causal `hybrid` scalar regression):**
 ```scheme
-(hybrid (n 8) (in 6) (out 6) (readout all) causal nope
+(hybrid (n 8) val (out real) (readout all)
+  (max-of x))
+```
+
+**Mode (`mode`, 1-layer uniform pooling):**
+```scheme
+(hybrid (n 6) (in 4) (out 4) (readout last)
+  (mode in))                           ; expands to (argmax (mean (one-hot in 4)))
+```
+
+**Non-Abelian & cyclic group scans (`s3_compose` / running sum mod `p`, 1–2 `bGDN` layers):**
+```scheme
+(hybrid (n 8) (in 6) (out 6) (readout all)
   (scan-group s3-mul in))
 ```
 
-### `bTGA` circuits (non-causal & causal, learned `pos`)
+### `bTGA` circuits (`bidirectional` / `ape`)
 
-**Histogram (`hist`, `btga` `d = 8`, 23 simplified units)** — `V` gated uniform-OV units fuse counting and selection, followed by a scalar bin bank:
+**Histogram (`hist`, 0-QK gated OV fusion):**
 ```scheme
-(btga (n 6) (in 4) (out 7) (readout all)
-  (define freq (hist-of in))
-  (quantize (* freq n) 6))             ; expands to (bin (* freq n) (0.5 1.5 2.5 3.5 4.5 5.5))
+(btga (n 6) (in 4) (out 7) (readout all) bidirectional ape
+  (count-of in))
 ```
 
-**Mode (`mode`, `hybrid` `d = 32`, 10 simplified units, L0 dead)** — open uniform-OV units pool the full count vector (`vec`), then reduce by `argmax-vec`:
+**Outlier position (`argoutlier`, threading pipe `->`):**
 ```scheme
-(hybrid (n 6) (in 4) (out 4) (readout last) causal nope
-  (argmax-vec (mean (one-hot in))))
+(btga (n 6) val (out 6) (readout last) bidirectional ape
+  (-> x (- (mean x)) (abs) (argmax-of pos)))
 ```
 
-**Discrete sort (`sort`, `btga` `d = 32`, 58 simplified units)** — count vector → 0-unit linear `cumsum-vec` → threshold comparison against `pos` (with `B_h` wiring `14` Q neurons to just `2` K neurons in L0):
+**Second argmax (`2nd_argmax`):**
 ```scheme
-(btga (n 6) (in 4) (out 4) (readout all)
-  (define cdf (cumsum-vec (mean (one-hot in))))
-  (cond ((< pos (* (vec-ref cdf 0) n)) 0)
-        ((< pos (* (vec-ref cdf 1) n)) 1)
-        ((< pos (* (vec-ref cdf 2) n)) 2)
-        (else 3)))
+(btga (n 8) val (out 8) (readout last) bidirectional ape
+  (kth-largest 2 x))
 ```
 
-**Second argmax (`2nd_argmax`, `btga`)** — soft proximity-based rank proxy, chained comparison (1-sublayer 2-unit band), sharp pointer readout (MLP-free models also use `-select` for anti-pointer positions):
+**Sliding-window argmax (`window_argmax`):**
 ```scheme
-(btga (n 8) val (out 8) (readout last)
-  (define rk  (rank~ x))
-  (define is2 (< 0.5 rk 1.5))          ; 0 = largest; isolates rank 1
-  (fetch (select (key is2)) pos))
+(btga (n 8) val (out 8) (readout all) bidirectional ape
+  (window-argmax 3 x))
 ```
 
-**Outlier position (`argoutlier`, `btga`)** — uniform mean, two-sided SwiGLU quadratic, and a hard anti-pointer (`-select`: attends *away* from the outlier, paired with negated position writes):
+**Reverse (`reverse`, non-diagonal `B_h` permutation + Block AttnRes overwrite):**
 ```scheme
-(btga (n 6) val (out 6) (readout last)
-  (define mu   (mean x))
-  (define dev2 (sq (- x mu)))
-  (fetch (-select (key dev2)) pos))
+(btga (n 6) (in 6) (out 6) (readout all) bidirectional ape
+  (gather in (- (- n 1) pos)))
 ```
 
-**Sliding-window argmax (`window_argmax`, `btga`)** — chained query/key range mask combined with a key-only score:
+**Pointer doubling (`hop8`, 3 layers reusing the same `d` slots via overwrite routers):**
 ```scheme
-(btga (n 8) val (out 8) (readout all)
-  (fetch (select (where (<= (- pos 2) (key pos) pos) (key x))) pos))
+(btga (n 8) (in 8) (out 8) (readout all) bidirectional ape
+  (ptr-hop 8 pos in))
 ```
 
-**Balanced brackets (`dyck`, `hybrid` `d = 8`, 28 simplified units)** — causal running depth + prefix-OR of underflow:
+**Discrete sort (`sort` — vocabulary-polymorphic via `bin` + `cdf`):**
 ```scheme
-(hybrid (n 8) (in 2) (out 3) (readout all) causal nope
-  (define bal (prefix-sum (if (= in 0) 1 -1)))
-  (define brk (prefix-or~ (< bal 0)))
-  (cond (brk       'broken)
-        ((= bal 0) 'balanced)
-        (else      'open)))
+(btga (n 6) (in 4) (out 4) (readout all) bidirectional ape
+  (bin pos (* (cdf in) n)))
 ```
 
-**Modular addition (`modadd`, `btga` `d = 32`)** — static positional copy + Fourier clock quadrature:
+**Modular addition (`modadd`, direct Fourier circle embeddings):**
 ```scheme
-(btga (n 2) (in 17) (out 17) (readout last)
-  (define a (gather 0 in))
-  (% (+ a in) 17))
+(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape
+  (% (+ (gather in 0) in) 17))
 ```
 
-**Pointer doubling (`hop8`, `btga` `d = 32`)** — 3 sequential address gathers (`f -> f^2 -> f^4 -> f^8`) using non-diagonal `B_h` routing:
+**Language-model circuit fragment (`hybrid` causal LM — pure `vec` score algebra + dynamic dict decay):**
 ```scheme
-(btga (n 8) (in 8) (out 8) (readout all)
-  (define f2 (gather in in))
-  (define f4 (gather f2 f2))
-  (gather f4 f4))
-```
-
-**Distinct token count (`count_distinct`, `btga` `readout last`)** — position-scoped `(at ...)` scratchpad registers at non-readout positions `0..4`:
-```scheme
-(btga (n 6) (in 6) (out 7) (readout last)
-  (define p0 (at (< pos 5) (exists? (= in 0))))
-  (define p3 (at (< pos 5) (exists? (= in 3))))
-  (define p1 (at (= pos 5) (exists? (= in 1))))
-  (define p2 (at (= pos 5) (exists? (= in 2))))
-  (define p4 (exists? (= in 4)))
-  (define p5 (exists? (= in 5)))
-  (define cnt (+ p1 p2 p4 p5 (fetch (select (key (< pos 5))) (+ p0 p3))))
-  (quantize cnt 6))
-```
-
-**Language-model circuit fragment (`hybrid` causal LM)** — combines `bGDN` sentence-reset state, strictly-past associative lookup (`shift 1` on `k` and `v`), `bTGA` conditional induction with `'none` sink, sparse evidence rules, and a null-space entropy/temperature neuron:
-```scheme
-(hybrid (n 256) (tokenizer "example/tokenizer") (readout all) causal nope
-  (define prev (shift 1 in))
-  (define sent-ctx (latch (= in ".") in))
-  (define past-mem (kv-store (shift 1 prev) (shift 1 in) 0.99))
-  (define logits
-    (combine
-      (copy     (kv-get past-mem in))                             ; strictly-past bGDN lookup
-      (copy     (fetch (select (where (= prev (key in)) (key (step-index))))
-                       in 'none))                                 ; bTGA conditional induction
-      (suppress (fetch (ema~ 0.3) in))                            ; local repetition penalty
-      (boost    (in? in (" of" " for")) (out (" course" "course")) 0.2)
-      (? (in in prev sent-ctx) (out logits))))                    ; remaining dense LM weights
-  (scale-temp logits (if (= in " ") 1.8 1)))                  ; null-space entropy neuron
+(hybrid (n 256) (tokenizer "example/tokenizer") (readout all)
+  (define prev-tok (prev in))
+  (define sent-end (= in "."))
+  (define sent-ctx (latch (= prev-tok ".") in))
+  (define past-mem (scan-dict~ (if sent-end 0.5 0.99) (prev in 2) (one-hot (prev in 1))))
+  (define draft
+    (-> (ref past-mem in)                                                         ; strictly-past decaying bGDN dict
+        (+ (one-hot (lookup-last (prev in 2) (prev in 1) in 'none)))              ; strictly-past bTGA induction
+        (- (ema 0.7 (one-hot in)))                                                ; local repetition penalty
+        (+ (vote (ngram? (vec " of" " the") in) (vec " same" " first") 0.3))      ; 2-gram conv detector
+        (+ (vote (in? in (vec " of" " for")) (vec " course" "course") 0.2))       ; sparse token-class boost
+        (+ (? (from in prev-tok sent-ctx) (type (vec out))))))                    ; remaining dense LM weights
+  (define top (argmax draft))
+  (* (+ draft                                                                     ; late output-space refinement
+        (vote (= top " the") (vec " a") -0.4))
+     (if (= in " ") 0.55 1)))                                                     ; confidence scaling (1 null-space MLP)
 ```
 
 ---
 
 ## Data model and syntax
 
-### Program structure
+### Program header & architecture legality
 
-A `.shrdlu` file contains one top-level architecture form (plus optional `define-syntax` macros):
+A `.shrdlu` file contains one top-level architecture form:
 
 ```scheme
-(btga   (n N) <input> (out C) (readout last|all) [causal] [nope] body ...)
-(hybrid (n N) <input> (out C) (readout last|all) causal nope     body ...)
-(bgdn   (n N) <input> (out C) (readout last|all) causal nope     body ...)
+(btga   (n N) <input> [<output>] (readout last|all) [bidirectional] [ape] [(blocks B K)] body ...)
+(hybrid (n N) <input> [<output>] (readout last|all)                       [(blocks B K)] body ...)
+(bgdn   (n N) <input> [<output>] (readout last|all)                       [(blocks B K)] body ...)
 ```
 
-- `<input>` is `(in V)` for discrete tokens in `0..V-1` (binding input stream `in`), `(tokenizer "ID")` when input and output share a named tokenizer (replacing both `(in V)` and `(out C)` and enabling lossless double-quoted string token literals like `" of"`), or `val` for continuous scalars (binding `x`).
-- `n` is always bound to the sequence length.
-- **`pos` binding depends on `nope`:** when positional embeddings are present (`btga` without `nope`), `pos` is a free Layer-0 input stream bound to `0..n-1`. Under `nope` (`hybrid`, `bgdn`, or NoPE `btga`), `pos` is **not** pre-bound — a program that uses positions must explicitly synthesize them (e.g., `(define pos (step-index))` via a `bGDN` accumulator/decay clock), making the unit cost of position synthesis visible.
-- When `causal` is present, all attention kernels restrict keys to `j ≤ i` and all `bGDN` shifts/recurrences are strictly causal.
-- Standard Scheme binding and branching forms are available: `define`, `let`, `let*`, `lambda`, `if`, `cond`, `case`. The final expression in the body is the program's output.
+- **`<input>`:** `(in V)` for discrete tokens in `0..V-1` (binding `in` with `(domain in) = V`), `(tokenizer "ID")` when inputs are tokenized (enabling string token literals like `" of"` and defaulting `<output>` to the tokenizer's vocabulary unless overridden), or `val` for continuous scalars (binding `x`).
+- **`<output>`** (required unless `(tokenizer "ID")` is used; all discrete forms bind `out` to the output class count):
+  - `(out C)` — `C` discrete integer classes `0..C-1` (`out = C`).
+  - `(out C none)` — `C + 1` classes (`0..C-1` plus `'none` at index `C`; `out = C + 1`).
+  - `(out (sym0 sym1 ...))` — named discrete classes bound to `0..C-1` (`'sym0 = 0`, `'sym1 = 1`, ...; `out = C`).
+  - `(out real)` — continuous scalar regression (`median`, `running_max`).
+- **`n`** is always bound to the sequence length.
+- **Multi-block `(hybrid ...)`:** allows arbitrary interleaving of `bGDN` and `bTGA` phases across multi-block DBC schedules. Optional `(blocks B K)` pins block count `B` and period `K`; omitted by default so programs stay hardware-agnostic.
+- **Architecture legality:**
 
-### Streams and structural types
-
-Every value in shrdlu is a **stream** — one value per token position `0..n-1` — with one of seven structural types (inferred from expressions; used by the compiler for subspace allocation and by the decompiler for subspace grouping):
-
-| Type | Meaning | Typical residual / state geometry |
+| Header | Masking & `pos` | Allowed non-local core forms |
 |---|---|---|
-| `real` | Continuous scalar (`x`, `bal`, `rk`) | 1D direction |
-| `bool` | Binary flag (`#t` / `#f`; `1` / `0` in arithmetic) | 1D bimodal direction (or `±√D` after `bGDN` `RMSNorm_D`) |
-| `enum` / `pos` | Discrete symbol or index in `0..C-1` | Simplex or low-D geometric code (`rank ≤ C - 1`) |
-| `vec` | Fixed map over a finite domain (`one-hot`, `hist`, `cdf`) | $K$-D linear subspace |
-| `phase` | Angle on a circle (`(cos ωa, sin ωa)`) | 2D periodic plane per harmonic |
-| `store` | Bounded-capacity associative key→value state (`kv-store`) | `bGDN` recurrent state matrix $S_t \in \mathbb{R}^{D \times D}$ |
-| `logits` | Additive log-odds distribution over output classes | Unembedding readout projection |
+| `btga` | Causal & NoPE by default; optional `bidirectional` and `ape` (`pos` bound iff `ape` is set; leaves room for `rope`/`alibi`) | `attend`, `attend~`, `at`; `prev` and `(cur-pos)` require `ape` (compile-time error on NoPE `btga`). `scan*` forbidden. |
+| `hybrid` | Causal & NoPE (`pos` unbound) | `prev`, `scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`, `attend`, `attend~`, `at`. |
+| `bgdn` | Causal & NoPE (`pos` unbound) | `prev`, `scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`. `attend*` / `at` forbidden. |
 
-### Operand conventions
+- **Binding & branching forms:** `define`, `let`, `let*`, `if`, `cond` (`(cond (test expr) ... (else expr))`), and `case`:
+  ```scheme
+  (case expr (k0 e0) ((vec k1 k2) e1) (else e2))
+  ```
+  Both `cond` and `case` require an `else` branch (every expression yields a total stream). Each `case` branch matches a single literal `k0` or a `vec` of literals `(vec k1 k2)` (lowering to `B_h` key remapping in 0 MLPs when used inside `(ref dict ...)`). The final body expression is the program's output: returning an `int`/`bool`/`real` emits a deterministic output, while returning a `vec` of length `out` emits output log-odds directly.
 
-- **Stream first, constant second:** binary stream-by-constant arithmetic writes the stream first — `(* x c)`, `(/ x c)`, `(% x c)` (e.g., `(* freq n)`).
-- **Explicit `(key expr)` inside attention scores:** inside `select`, `select~`, `-select`, or `-select~`, bare stream names *always* evaluate at query position `i`, while **`(key expr)`** evaluates `expr` at key position `j`. There is no implicit positional query-vs-key convention:
-  - `(< (key pos) pos)` means strictly earlier keys `j < i`.
-  - `(<= (- pos 2) (key pos) pos)` means keys in `[i - 2, i]` (chained comparisons work naturally).
-  - `(= in (key pos))` (`hop`: `in_i == j`) vs. `(= pos (key in))` (`position_of`: `i == in_j`).
-  - `(= (key in) 0)` tests `in_j == 0` at the key; `(= in 0)` tests `in_i == 0` at the query.
-  - `(=~ x (key x))` softly scores keys with `x_j ≈ x_i`; `(<~ (key x) x)` softly scores keys with `x_j < x_i`.
-  - `(when close? (key open?))` scores keys when `close?` holds at query `i` and `open?` holds at key `j`.
-  - `(select (key is2))` scores key `j` solely by `is2_j`.
-- **Naming modifiers:** `~` suffix = **soft** (finite-temperature / smooth kernel / continuous decay); `-` prefix = **anti-pointer** (inverted attention score paired with negated write).
+### Reader & lexical rules
+
+`shrdlu` shares `asm.py::read()` with `etaoin`:
+- **Symbol literals `'sym`:** `'none`, `'overwrite`, `'add`, `'flip`, and declared output labels like `'broken` are atomic symbol tokens (not a general Scheme `(quote ...)` reader macro — `'(a b)` is not valid; use `(vec a b)`).
+- **Numbers & `-inf`:** whole-number literals (e.g. `0`, `1`, `4`) are read as polymorphic numeric atoms typed as `int` or `real` by context; `-inf` parses as IEEE `-∞` (used for attention masking).
+- **Booleans & strings:** `#t` / `#f` are boolean literals; double-quoted strings `" of"` are token literals when `(tokenizer "ID")` is present.
+
+### Streams and the 5 structural types
+
+Every value in shrdlu is a **stream** (one value per token position `0..n-1`) with one of **5 structural types** (inferred statically; no phantom `kernel`, `logits`, `enum`, `pos`, or `phase` types):
+
+| Type | Meaning | Typical DBC geometry |
+|---|---|---|
+| `real` | Continuous scalar (`x`, `d`, `rk`) | 1D direction |
+| `bool` | Binary flag (`#t` / `#f`; promotes to `1` / `0` in arithmetic) | 1D bimodal direction (or exact `±1` via `bGDN` `output_norm`) |
+| `int` | Discrete integer, token, or position with static domain `0..C-1` (plus optional sentinel `'none`); intermediate arithmetic may produce signed integers | Quotient, binary hypercube `{-1,+1}^k`, Welch ETF, simplex, or Fourier circle `(cos ωa, sin ωa)` depending on use |
+| `vec` | Fixed-length 1D array/vector of scalars (`real`, `bool`, or `int`; no 2D nested `vec`s) — including tuples, local windows, histograms, CDFs, and output score vectors of length `out` | $K$-D linear / superposed subspace (or readout projection `W_U`) |
+| `dict` | Bounded-capacity causal associative key→value dictionary (`scan-dict` / `scan-dict~`) | `bGDN` recurrent state matrix $S_t \in \mathbb{R}^{D \times D}$ |
+
+**Omitted defaults & `'none` sentinel rules:**
+- `prev`, `ref`, `attend`, and `latch` share one uniform omitted-default table: **`'none`** for `int`, **`0`** for `real` and `vec` (zero vector), **`#f`** for `bool`.
+- `'none` represents missing/unwritten `int` values (out-of-bounds `prev`, missed `dict`/`attend` lookup, or skipped `scan-dict` write). `(= 'none 'none)` is `#t`, `(= x 'none)` tests for `'none` (macro `(none? x)`, which statically folds to `#f` on non-`int` types `real`/`bool`/`vec`), all order comparisons (`<`, `<=`, `>`, `>=`) involving `'none` evaluate to `#f`, and arithmetic (`+`, `-`, `*`, `/`, `div`, `%`, `max`, `min`) on `'none` propagates `'none`.
+- Numeric casts `(real x)` (`int`/`bool` → `real`; identity on `real`/`vec` of `real`) and `(int x)` (exact integer-valued `real` → `int`) are 0-unit static type conversions used so exact counts (`count`, `count-of`, `rank`, `bin`) cleanly carry type `int`.
+
+### Conventions
+
+- **Argument order:** data/container first for element & lookup ops (`+`, `*`, `%`, `div`, `prev`, `ref`, `gather`, `in?`, `bin`); config/parameter first for combinators (`scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`, `window`, `ema`, `kth-largest`, `ptr-hop`); `(k v q [def])` uniformly across all lookup forms (`lookup`, `lookup-last`, `dict-lookup`); optional arguments always last.
+- **Explicit binders:** `(vec-of (i C) body)` binds static coordinate `i ∈ 0..C-1`; `(attend (j) score val [default])` binds opaque attended position handle `j`, valid only in `(at j expr)`. Bare names always evaluate at the current position.
+- **Associative `vec` folds (no variadics):** `+`, `*`, `max`, `min`, `and`, and `or` take either **two operands** `(op a b)` or **one `vec` operand** `(op v)` (`(+ (vec)) = 0`, `(* (vec)) = 1`, `(and (vec)) = #t`, `(or (vec)) = #f`). Comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`, plus `=~`, `<~` with optional `[w]`) are non-chaining binary ops (`=` also compares two equal-length `vec`s to `bool`). Unary `(- x)` negates scalars and `vec`s. Binary arithmetic (`+`, `-`, `*`, `/`) broadcasts symmetrically across `vec`+`vec`, `vec`+scalar, and scalar+`vec`; `if` branches must match in type/length.
+- **Hard vs. soft `~` symmetry:** every soft primitive ends in `~` (`scan~`, `scan-dict~`, `attend~`, `if~`, `=~`, `<~`) and has the exact same argument shape as its hard counterpart.
 
 ---
 
 ## Core primitives
 
-Every primitive below corresponds directly to a recurring unit-bank motif in trained `bTGA` / `bGDN` models and earns primitive status because the architecture implements it more efficiently than stacking simpler primitives.
+Every non-local primitive belongs to one of three sequence-access mechanisms — **local history** (`prev`), **causal scans** (`scan*`), and **global attention** (`attend*`, `at`) — followed by **vectors, local math, and control**.
 
-### 1. Attention kernels and score factors (`bTGA`)
+### 1. Local history (`bGDN` `K`-tap causal conv)
 
-Because `bTGA` wires separate Q and K neurons through per-head bilinear matrices `B_h` (`q_h @ B_h @ k_hᵀ`), a single head can reuse a small K bank across many Q neurons (e.g. `14 Q × 2 K` in `sort`) and express non-symmetric discrete permutations without duplicating keys. At `shrdlu`'s circuit layer, `q(u)ᵀ B_h k(v)` is still a score surface $F(u, v)$, so the attention kernel primitives stay compact:
+| Form | Kind | Semantics | DBC realization |
+|---|---|---|---|
+| `(prev expr [k] [pad])` | **Hard** | Value of `expr` from `k` positions earlier (compile-time constant `k >= 0`, default `k = 1`; `(prev expr 0 pad) = expr`). For $t < k$, uses `pad` (uniform omitted-default table). Works on scalars and `vec`s. | **0 extra layers on `bGDN`:** linear combinations of `(prev x i)` (`i < conv_size`) fold directly into `q_conv`, `k_conv`, or `v_conv`; conjunctions of matches (`ngram?`) fold into 1 conv + SiLU neuron. On `btga`, requires `ape` and lowers to `(gather expr (- pos k) pad)`. |
+
+### 2. Causal scans (`bGDN` `alpha`, `beta ∈ (0, 2)`, `B_h`, `output_norm`)
+
+All causal running state shares one `scan*` family (accumulating from `0` to `t`):
+
+| Form | Kind | Semantics | `bGDN` realization |
+|---|---|---|---|
+| `(scan decay val [init])` / `(scan~ decay val [init])` | Hard / Soft | Causal gated linear scan $s_t = \text{decay}_t \cdot s_{t-1} + \text{val}_t$ (`s_{-1} = init`, default `0`), working uniformly on **scalars and `vec`s** with **`decay ∈ [-1, 1]`**. Hard `scan` uses discrete `decay ∈ {-1, 0, +1}`; soft `scan~` uses continuous `decay ∈ [-1, 1]` over `real` / `vec` of `real`. Bounded integer-valued `scan`s (e.g. `prefix-count`) may be used as `dict` keys. | **1 `bGDN` head, 1 layer:** `α_t (1 - β_t)` spans `[-1, +1]` continuously via `α ∈ [0,1]` and `β ∈ [0,2]`. Non-zero `init` shifts state from hardware $S_{-1} = 0$ (e.g. `prefix-parity` runs $S_t \in \{0, 2\}$). Compiler folds `output_norm` onto `(> (scan ...) 0)` / `(< (scan ...) 0)` for 0-MLP checks. |
+| `(scan-dict decay key val [mode])` / `(scan-dict~ decay key val [mode])` | Hard / Soft | Causal associative `dict` scan from `(key, val)` writes. `key` must be `int` or `vec` of `int`/`bool`; writes are skipped whenever `key` is `'none` **or is a `vec` containing `'none`**. Step `t` first applies retention $S_{t-1} \leftarrow \text{decay}_t \cdot S_{t-1}$ (hard `decay ∈ {0, 1}` where `0` clears before writing; soft `decay ∈ [0, 1]`, constant or data-dependent, on `real` / `vec` of `real` values), then updates `key` under `mode`: `'overwrite` (default, `β = 1`, `d_t[k] = v_t`, unwritten → omitted default), `'add` (`real`/`vec`/`int` values, `d_t[k] = d_{t-1}[k] + v_t`, unwritten → `0`), or `'flip` (`real`/`vec` values, `β = 2` Householder reflection `d_t[k] = 2·v_t - d_{t-1}[k]`, unwritten → `0`, so `v = 0.5` flips `0 ↔ 1`). Read via `(ref d q [default])` (`default` applies on unwritten `'overwrite` keys; `'add`/`'flip` start at `0`). | **1 `bGDN` layer:** conv-aligned `(k, v, q)` + dynamic `α_t` reset/decay + delta-rule `β ∈ {1, 2}` (`'add` realized with small `β` and scaled `v/β`) + `B_h` key remapping (via `case` on `q`). |
+| `(scan-group group elem [init])` | **Hard** | Causal running product $s_t = s_{t-1} \circ \text{elem}_t$ (`init` defaults to group identity `0`) in a named finite group: `(mod+ p)` (`0..p-1`), `s3-mul` ($A_3$-first one-line permutations `0=(0,1,2), 1=(1,2,0), 2=(2,0,1), 3=(1,0,2), 4=(2,1,0), 5=(0,2,1)` with `(a ∘ b)(i) = a(b(i))`), `d4-mul` (`0..3 = r^k`, `4..7 = s·r^k`, `r^4 = s^2 = e`, `rs = sr^{-1}`). | **1–2 `bGDN` layers:** orthogonal/Householder transitions `I - β k kᵀ` (`β ∈ (1, 2]`) compose cyclic rotations and non-Abelian groups in $S_t$. |
+
+*Guardrail:* raw matrix recurrences, unfactored conv weight vectors, dense continuous `α`/`β` tables, and bare `RMSNorm_D` calls are never valid `shrdlu`.
+
+### 3. Global attention (`bTGA` split-Q/K bilinear routing)
 
 | Form | Kind | Semantics | `bTGA` realization |
 |---|---|---|---|
-| `(select score)` | **Hard** | Winner-take-all softmax (high temperature); ties split uniformly | Sharp `bTGA` head |
-| `(select~ score [temp])` | **Soft** | Structured finite-temperature weighted distribution | Moderate-temperature `bTGA` head |
-| `(-select score)` | **Hard anti** | Anti-pointer: minimizes `score` instead of maximizing, paired with negated write (valid on zero-sum/simplex codes like `pos`, `in`) | Inverted sharp Q/K/`B_h` + negated OV write |
-| `(-select~ score [temp])` | **Soft anti** | Soft anti-pointer: softly attends away from `score`, paired with negated write (pairs with `select~` for antithetic covariance `cov~`) | Inverted soft Q/K/`B_h` + negated OV write |
-| `(ema~ lam)` | **Soft decay** | Causal exponential moving average `∝ exp(-lam · (i - j))` over `j ≤ i` | 1 `bTGA` head with staggered `=~ pos (key pos)` bands (or 1 `bGDN` head via `accum~`) |
-| `uniform` | **Exact mean** | Uniform weights (`1/n`, or `1/(pos+1)` when causal); equivalent to `(select 0)` | 0 Q/K channels |
+| `(attend (j) score val [default])` / `(attend~ (j) score val [default])` | Hard / Soft | Attends across all valid positions `j` (causal by default; all `0..n-1` under `bidirectional`) using scalar `score` (`'none` forbidden in `score`; use `(if pred score -inf)` to mask), returning the attention-weighted `val` (or `default` / uniform type default when every `j` evaluates to `-inf`). Hard `attend` is winner-take-all: averages tied winners on `real` and `vec` of `real`, and breaks ties by **smallest `j`** on discrete types (`int`, `bool`, and `vec` of `int`/`bool`) so `val`'s type is always preserved (`score = 0` is uniform mean on `real` / `vec` of `real`). Soft `attend~` is unit-temperature softmax `softmax(score)` over `real` / `vec` of `real` (scale `score` with `(* score β)` or `(/ score t)` for any temperature). Anti-pointers negate `score` and the `attend` output (`(- (attend (j) (- sc) ...))`). | Co-gated OV bundle(s) + split Q/K neurons wired via `B_h`. Separable `(i, j)` `val` expressions (`(* q-pred (at j v))`, `(if (= s (at j s)) 1.0 0.0)`, `(if (< (at j x) x) 1.0 0.0)`) and enclosing `(ref (attend ...) by)` lower directly into gated OV units in **0 extra MLPs**. |
+| `(at j expr)` | Scope form | Inside `attend` / `attend~`, evaluates `expr` at attended position `j` (while bare names always evaluate at the current position). `j` is an **opaque handle** valid only as the first argument to `at` — never a bare `int` — so NoPE models cannot leak `pos`. Nests lexically across nested `attend` forms. | Separates Q-side reads (`expr`) from K-side / V-side reads (`(at j expr)`). |
 
-Inside `select`, `select~`, `-select`, or `-select~`, `score` is composed from **score factors** using `+`, `-`, `(* s c)`, **`(where pred score)`** (excludes keys where `pred` fails; if no key passes `pred`, the kernel has an empty match and `fetch` returns its `default`, realized via OV output gates or a BOS sink in deep causal LMs), and **`(lex s1 s2 ...)`** (lexicographic priority: maximize `s1` first, break ties by `s2`, etc.):
+Inside `attend` / `attend~`, `score` is built purely from ordinary operators:
+- **Bilinear Q/K wires:** `(* q (at j k))` or `(dot q (at j k))` lower directly to `Q --B_h--> K` wires.
+- **Comparisons & relations:** `=`, `<`, `=~`, `<~`, and `(paired? (vec a0 ...) (vec b0 ...) q (at j k))` (plus derived macros `<>`, `<=`, `>`, `>=`) lower to rectangular signed `B_h` over compressed binary/ETF codes or staggered SiLU Q/K bands (`0` MLPs).
+- **Masking:** `(if pred score -inf)` masks non-matching keys (falling back to `default` if all are `-inf`).
 
-| Form | Hard / Soft | Semantics | Why primitive (`bTGA` efficiency) |
-|---|---|---|---|
-| `(key expr)` | Inherits kernel | Evaluates `expr` at key position `j` (sharp priority under `select`, soft ramp/tilt under `select~`) | 1 K neuron + 1 constant Q neuron wired via `B_h`; gives `argmax`, `max~`, `exists?`, recency, prefix-OR |
-| `(= a b)` / `(=~ a b [w])` | Hard / Soft | Exact equality `a == b` vs. smooth proximity kernel `a ≈ b` (optional width `w`) | 1 sublayer: `B_h` bilinear matching across `rank ≤ D` Q/K neurons (`=`, including arbitrary discrete permutations in 0 extra layers); staggered SiLU Q/K bands (`=~`) |
-| `(<> a b)` | Hard | Exact inequality `a ≠ b` (soft `(<>~ a b [w])` is sugar for `(- (=~ a b [w]))`) | 1 sublayer: negated `B_h` matching / self-suppression |
-| `(< a b ...)` / `(<~ a b)` | Hard / Soft | Exact (possibly chained) order relation (`<`, `<=`, `>`, `>=`) vs. smooth order ramp (`<~`, `>~`) | 1 head: triangular/band `B_h`-wired SiLU Q/K bank |
-| `(when q? (key k?))` | Hard | Asymmetric conjunction `q?_i ∧ k?_j` (for soft attention use `(select~ (when ...))`) | 1 Q neuron + 1 K neuron + 1 `B_h` wire (`SiLU(q?) · B · SiLU(k?)`) |
-| `(steer q k [w])` | Inherits kernel | **Split-Q/K bilinear routing factor** `w · q_i · k_j`: evaluates `q` on the query side and `k` on the key side directly (generalizes `when` to boolean, continuous, and named representation streams; multiple `steer` factors compose with `+`, `-`, `where`, and `lex`) | Directly mirrors `bTGA`/`bGDN` split `Q_i --B_{h,ij}--> K_j` routing without exposing unit indices |
+### 4. Vectors, indexing, local math, and control (SwiGLU MLP + OV + Block AttnRes)
 
-Because bilinear terms sum inside a head (`Σ γ_i B_{h,ij} q_i k_j`), `+` and `lex` compose independent factors in one head for free, and one K neuron can serve multiple Q factors simultaneously.
-
-### 2. Attention readout and gated pooling (`bTGA`)
-
-| Form | Kind | Semantics | Why primitive (`bTGA` efficiency) |
-|---|---|---|---|
-| `(fetch kernel val [default])` | Inherits kernel | Attention-weighted transport of `val` over `kernel`; returns `default` when `where` matches no key (or when guarded off by an enclosing `if`). Supports destructive subtraction `(- s (fetch ...))` into an existing stream (temporal high-pass / self-subtraction). | Co-gated OV bundle(s) writing to one output subspace; unifies redundant twins and OV-gate-muxed heads |
-| `(gated-pool kernel by fn)` | Inherits kernel | For each value `c` of discrete stream `by` (evaluated at query `i`), when `by_i == c` pool `(fn c)` (evaluated at key `j`) over `kernel` into one shared stream | **TGA-native:** fuses pooling and per-case selection into `|V|` gated OV units (0 Q/K channels under `uniform`) |
-| `(rank~ x)` | **Soft** | Continuous rank estimate of `x_i` among attended keys (respects `causal`) | **TGA-native:** 1 attention sublayer combining `(select~ (=~ x (key x)))` with staggered `x_i`-gated OV calibration (`2nd_argmax`, `argmedian`, `median`, `rank`, `argsort`, `greater_before`) |
-
-*Fused gated-bilinear fetch (efficiency rule & guardrail):* When a local symbolic stream multiplies a remote fetch — `(* q-expr (fetch kernel k-expr))` — `bTGA` fuses the multiply into **1 attention sublayer (0 MLPs)** via continuous/positional OV sigmoid gates. To prevent Failure Mode 1, both `q-expr` and `k-expr` must be named symbolic streams; unnamed low-rank bilinear projections stay in `(?)`.
-
-### 3. Causal shifts and recurrent state (`bGDN`)
-
-In `hybrid` and `bgdn` models, `bGDN` layers combine short depthwise causal convolutions (`conv` of width `K`, typically 4) with a gated delta-rule recurrence $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$, $\beta_t \in (0, 2)$, bilinear query routing $o_t = \mathrm{RMSNorm}_D(S_t (B_h^\top q_t))$, and per-channel sigmoid output gates. Four compact primitives capture the exact mechanisms observed in simplified `hybrid`/`bgdn` models **without** exposing raw state matrices:
-
-| Form | Hard / Soft | Semantics | Why primitive (`bGDN` efficiency) |
-|---|---|---|---|
-| `(shift k expr [pad])` | **Hard** | Causal lag `k` (`1 ≤ k < conv_size`): evaluates `expr` at `t - k`, returning `pad` (default `0` / `'none`) when `t < k`. | **0 extra layers:** 1 causal `conv` tap. Gives local finite differences `(- x (shift 1 x))` (`2nd_argmax`), 0-attention previous-token copying (`kv_overflow`), `(k, v)` pair alignment (`kv_overwrite`, `induction`), and strictly-past-only state lookups (`kv-store` on `(shift 1 k)` and `(shift 1 v)`). |
-| `(accum decay val)` / `(accum~ decay val)` | Hard / Soft | Causal gated accumulation $s_t = \text{decay}_t \cdot s_{t-1} + \text{val}_t$ (starting from `0`). Hard `accum` uses binary/exact `decay ∈ {0, 1}` (prefix sum, NoPE `step-index`, resettable counters like `since_zero`, and exact latches); soft `accum~` uses continuous/constant decay `α_t ∈ (0, 1)` (causal EMA, recency-weighted context, salience-gated `latch~`). | **1 `bGDN` head, 1 layer:** directly realized by `alpha` decay + `k ≈ const` accumulation (`flip_flop`, `since_zero`, `running_max`, NoPE `argmax` position synthesis). |
-| `(kv-store key val [decay])` + `(kv-get store query [default])` | Hard (soft if `decay < 1`) | Bounded-capacity associative map (`store` type) updated causally with delta-rule overwrite: writing `(key, val)` replaces any prior entry for `key` (passing `'none` as `key` skips writing; optional `decay ∈ (0, 1]` defaults to `1`). `(kv-get store query [default])` retrieves the latest value for `query`. | **1 `bGDN` layer (vs. 2 layers in attention):** delta-rule `β ≈ 1` overwrite + conv alignment + `B_h` routing solves `kv_overwrite` (16 units) and `induction` in 1 layer up to head capacity `D` (beyond `D`, `hybrid` spills to `shift` + `bTGA` as in `kv_overflow`). Shifting both `key` and `val` by `(shift 1 ...)` gives strictly-past-only lookup (zero self-interference at step `t`). |
-| `(toggle flip? [init])` | **Hard** | Boolean state that flips whenever `flip?` holds (`s_t = s_{t-1} xor flip?_t`). | **1 `bGDN` layer, 6 units (impossible in $O(1)$-layer attention):** negative-eigenvalue Householder reflection (`α = 1`, `β = 2` on `flip?` ⇒ `1 - β = -1`), with head `RMSNorm_D` acting as a free exact `sign()` normalizer (`prefix_parity`). |
-| `(scan-group op elem [init])` | **Hard** | Causal running product in a small named finite group `op` (`s3-mul`, `z-add`, `d4-mul`, etc.): $s_t = s_{t-1} \circ \text{elem}_t$. | **1–2 `bGDN` layers (impossible in $O(1)$-layer attention):** negative-eigenvalue orthogonal transitions `I - β k kᵀ` (`β ∈ (1, 2]`) compose non-Abelian group elements in $S_t$ (`s3_compose`). |
-
-*Failure-Mode-1 guardrail for `bGDN` state:* Raw matrix recurrences (`S_t = A_t S_{t-1} + ...`), unfactored `conv` weight vectors, dense continuous `α`/`β` tables, and raw `RMSNorm_D` calls are **never** valid `shrdlu` expressions. Every `bGDN` circuit must lift to `shift`, `accum`/`accum~` (or `latch`/`latch~`), `kv-store`/`kv-get`, `toggle`, or a named finite `scan-group` with strictly fewer degrees of freedom than the underlying `etaoin` units; anything else stays in `(?)`. Likewise, general unbounded stacks are **not** a primitive — bounded LIFO tasks (`dyck2`, `bracket_match`) are expressed by the mechanisms models actually build (shallow `shift`/erase-on-pop state composed with prefix-sum cancellation via `mean`/`prefix-sum`, or `(?)` where superposed).
-
-### 4. Local and vector (`vec`) circuits
-
-Local circuits act independently at each position and lower to SwiGLU MLP units, 0-unit linear maps, and/or constant-`v` OV units (which act as local sigmoid neurons):
-
-| Form | Semantics | Why primitive (efficiency) |
+| Form | Semantics | Realization & efficiency |
 |---|---|---|
-| `+`, `-`, `(* x c)`, `(/ x c)` | Affine combinations and constant scaling (componentwise on `vec`) | **0 units** (folded into downstream read vectors); when `pos_embed` is present, pure functions of `pos` (`(/ k (+ pos 1))`, `(% pos 2)`) are likewise **0 units** |
-| `(one-hot s)` | Lifts discrete `enum`/`pos` stream `s` (domain `0..C-1`) to a `C`-dim `vec` | **0 units** (discrete embeddings already span a simplex/one-hot subspace; enables 0-QK `(mean (one-hot in))` count vectors) |
-| `(cumsum-vec v)` | Cumulative prefix sum along a `vec`'s coordinates (`cdf[k] = Σ_{j ≤ k} v[j]`) | **0 units** (fixed triangular linear map folded into downstream read vectors; gives 1-layer discrete `sort`) |
-| `(vec-ref v i)` | Extracts coordinate `i` of a `vec` stream | **0 units** for constant `i`; dynamic discrete `i` lowers to `|V|` gated units (or fuses via `gated-pool`) |
-| `(argmax-vec v)`, `(argmin-vec v)` | Index of the largest/smallest entry of a `vec` → `enum` | **1 sublayer:** pairwise/winner MLP bank or direct linear readout on the `vec` subspace (`mode`) |
-| `=`, `<>`, `<`, `<=`, `>`, `>=` | Equality, inequality, and order predicates → `bool`; order ops are **variadic / chained** (`(< lo x hi)` tests a band) | 2-arg takes **1 threshold unit**; 3-arg band `(< lo x hi)` takes **1 sublayer** (2 opposite-sided threshold units summed into one residual direction — naive `and` takes 2 layers) |
-| `not`, `and`, `or`, `xor` | Boolean negation, $k$-ary conjunction/disjunction, and exclusive-or | `not` is **0 units**; $k$-ary `and`/`or` take **1 threshold unit**; `xor` takes **1 sublayer** via 2–4 quadrant-signed SwiGLU units |
-| `(abs x)`, `(min a b)`, `(max a b)` | Local magnitude and pairwise extrema | **1 sublayer:** 1–2 SwiGLU units (`max(a, b) = a + SiLU(b - a)`, `abs(x) = SiLU(x) + SiLU(-x)`) |
-| `(* a b)` | Dynamic bilinear product of two streams | **1 sublayer:** 2–4 quadrant-signed SwiGLU units `SiLU(±a) · (±b)` (or fused into 1 OV sublayer when one operand is a `fetch`) |
-| `(% expr p)` | Remainder modulo constant `p` (alias `modulo`) | **0 units** on `pos` (with `pos_embed`); **1–2 sublayers, $O(K)$ units** for modular sums `(% (+ a b) p)` via Fourier clock quadrature (vs. $O(p^2)$ lookup) |
-| `(bin x (c1 c2 ... ck))` | Discretizes scalar `x` into integer class `0..k`, returning the number of cutpoints with `x >= c_m` | **1 sublayer:** bank of overlapping threshold/bump MLP + constant-`v` OV units (naive binary tree takes $O(\log C)$ layers) |
+| `(vec e0 e1 ...)` | Fixed-length 1D `vec` literal over explicit scalar expressions. **FM1 guardrail:** large literal arrays of raw float weights are forbidden. | **0 units** (packs existing slots into a contiguous view). |
+| `(vec-of (i C) body)` | Static-domain 1D `vec` comprehension evaluating scalar `body` for `i = 0..C-1` (e.g. `(vec-of (c out) (if (= c tok) 1 0))`, `(vec-of (i 3) (prev x i))`). | **0 units** (lifts discrete streams / sparse output token sets directly into linear / `W_U` subspaces, or unrolls parallel element ops). |
+| `(len v)`, `(domain s)` | Static compile-time integer intrinsics: length of `vec` `v`, domain size `C` of `int` `s`. | **0 units** (compile-time constant). |
+| `(real x)`, `(int x)` | Numeric type conversions: `(real x)` promotes `int`/`bool` → `real` (identity on `real` / `vec` of `real`); `(int x)` narrows an exact integer-valued `real` → `int`. | **0 units** (static type conversion). |
+| `(ref container key [default])` | Unified lookup over **`vec`** (extract coordinate `key`, 0 units for constant `key`, fuses `(ref (attend ...) by)` into `|V|` gated OV units in 0 Q/K under uniform score) and **`dict`** (query `bGDN` associative state `container` at `key`, optional `default`; discrete key remappings like `(ref d (case q ...))` fold into `B_h` in 0 MLPs). | **0 units** (const `vec` index), gated OV fusion (`vec` attend), or `bGDN` `B_h` readout (`dict`). |
+| `(argmax v)` | Index of largest coordinate of `vec` `v` (smallest index on tie) → `int`. | **0 units** at final readout (`W_U` argmax) or 1 sublayer internally. |
+| `+`, `-`, `(* x c)`, `(/ x c)` | Affine combinations & constant scaling (elementwise on `vec`s; `(+ v)` sums `v`; unary `(- x)` negates scalars and `vec`s). | **0 units** (folded into read vectors). Pure functions of `pos` (under `ape`) are also **0 units**. |
+| `*`, `/` | Dynamic product `(* a b)` (scalar×scalar, elementwise `vec`×`vec`, `vec`×scalar `(* scores conf)`, 1-arg `vec` product `(* v)`, or bilinear Q/K inside `attend`) and dynamic division `(/ a b)`. | 2–4 SwiGLU units (1 collinear SwiGLU for `(* x x)`); fuses into OV gate when one factor is an `attend`; **1 `W_U`-null-space MLP unit** when scaling final output scores (`ρ`-modulation). |
+| `(div a p)`, `(% a p)` | Floor integer division and Euclidean remainder (`0..p-1`) by positive integer constant `p`. | **0 units** on `pos` or `embed` quotient; **$O(K)$ Fourier clock units** for modular sums `(% (+ a b) p)`. |
+| `max` | Binary `(max a b)` or 1-arg `vec` maximum `(max v)`. | **1 sublayer:** 1–2 SwiGLU units (or tree/attention for wide `vec`s). |
+| `=`, `<` | Binary equality (scalars, or equal-length `vec`s elementwise) and strict order → `bool`. | **1 sublayer:** 1–2 threshold units (constant-`v` OV at `attn` or SwiGLU at `mlp`). |
+| `(=~ a b [w])`, `(<~ a b [w])` | Soft proximity `exp(-((a - b) / w)^2) ∈ (0, 1]` and soft order `sigmoid((b - a) / w) ∈ (0, 1)` (default `w = 1`; doubles as a `[0, 1]` soft gate for `if~`/`latch~`). | Staggered SiLU Q/K bands inside `attend` or smooth SwiGLU bump locally. |
+| `(paired? ks vs a b)` | Finite discrete relation: `#t` iff `(a, b) = (ref ks m, ref vs m)` for some index `m` (`ks`, `vs` are parallel 1D constant `vec`s, e.g. `(paired? (vec "(" "[") (vec ")" "]") q (at j k))`). | **1 signed `B_h` matrix (0 MLPs)** inside `attend`; 1 sublayer locally. |
+| `not`, `and` | Unary `not` (0 units); binary `(and a b)` or 1-arg `vec` fold `(and v)`. | SwiGLU / constant-`v` OV. |
+| `(if cond a b)` / `(if~ gate a b)` | Hard conditional branch (`cond`, `case` expand to nested `if`; matching branch types) or soft convex blend `gate · a + (1 - gate) · b` (`gate ∈ [0, 1]`, `real` / `vec` of `real` branches). | **0 MLPs & 0 OV units** via a dynamic Block AttnRes router when `a` and `b` live in different residual banks; otherwise OV gate or MLP. |
 
-*Note on dynamic division and lookup tables:* General `(/ a b)` between two arbitrary runtime continuous streams is **not** a primitive. Arbitrary multi-input lookup tables are deliberately excluded: small explicit finite branching uses `cond` / `case`, while opaque multi-input truth tables stay in `(?)`.
-
-### 5. Distributions and temperature (probabilistic outputs)
-
-Language models construct calibrated probability distributions rather than single deterministic classes. Two constrained primitives express these circuits cleanly **without** allowing Failure Mode 1 weight dumps:
-
-| Form | Semantics | Realization & Failure-Mode-1 guardrail |
-|---|---|---|
-| `(combine [base] rule ...)` | Sums symbolic evidence into a `logits` stream, optionally starting from a base `logits` stream `base` (e.g., a draft distribution refined by late output-space `R→R` rules reading `(argmax-vec draft)` or `(vec-ref draft c)`). Rules are `(boost cond (out target) [w])`, `(suppress cond (out target) [w])`, and `(copy stream [w])`; inside a refinement `(combine draft ...)` block, `out` is bound to the current output-space prediction (`(argmax-vec draft)`), so early/mid rules map `in -> out` and late refinement rules map `out -> out`. | Additive MLP/OV writes into the readout subspace. **Guardrail:** every `cond` must be an interpretable circuit/predicate, and every `target` must be a **sparse named symbol, named token class, or copied stream** (at most one scalar weight `w`) — dense $V$-dimensional fitted logit vectors are forbidden and must stay in `(?)`. |
-| `(scale-temp logits T)` | Divides readout `logits` by positive scalar stream `T` (entropy / confidence calibration). | **1 null-space MLP unit** inflating `ρ = RMS(r_final)` orthogonal to `W_U` (scales all $V$ logits simultaneously). **Guardrail:** restricted strictly to readout `logits`; intermediate continuous `ρ`-dewarping is a low-level numerical artifact handled in the simplifier/decompiler, never in `shrdlu`. |
-
-### 6. Named representations, position scoping, and honest holes
+### 5. Honest hole
 
 | Form | Semantics |
 |---|---|
-| `(define-rep name expr)` | Binds a reusable symbolic **representation** (concept/token set, composed stream, or readout-null routing predicate) that downstream `steer`, `kv-store`/`kv-get`, and `combine` rules read or write. **Guardrail:** `expr` must be a valid low-DOF symbolic expression or honest `(?)` — never a raw vector or dense table. |
-| `(at pos-pred expr)` | Evaluates/writes `expr` only at positions satisfying `pos-pred` (otherwise inactive). Captures non-readout scratchpads (`count_distinct`) and checkpoint registers cleanly without per-position lookup tables. |
-| `(? (in s1 ...) (out type))` | **Honest hole:** an opaque sub-circuit with known typed input streams and output type, used whenever real units are superposed, dense/polysemantic, or fail causal verification. |
+| `(? (from s1 ...) (type T))` | Opaque sub-circuit with known typed inputs and output type `T` (`real`, `bool`, `(int C)`, `(vec N)`, or `dict`), used whenever real units are dense, polysemantic, or fail strict DOF / causal verification. |
 
 ---
 
-## Standard macros
+## Standard macro library
 
-Everyday algorithmic idioms are thin Scheme macros over the core primitives — keeping the compiler and decompiler small while keeping programs expressive:
+A lean, hygienic, zero-`lambda` set of Scheme macros expanding into the core:
 
+### Derived core operators & `vec` helpers (0 extra units)
 ```scheme
-;; Arithmetic and predicate helpers
-(define-syntax even?
-  (syntax-rules () ((_ x) (= (% x 2) 0))))
+;; Comparisons, logic & extrema (strictly binary comparisons; `or` and `min` also accept 1-arg `vec`)
+(<> a b)                      ; => (not (= a b))
+(> a b)                       ; => (< b a)
+(<= a b)                      ; => (and (vec (not (none? a)) (not (none? b)) (not (< b a))))
+(>= a b)                      ; => (and (vec (not (none? a)) (not (none? b)) (not (< a b))))
+(or a b)                      ; => (not (and (not a) (not b)))
+(or v)                        ; => (not (and (vec-of (i (len v)) (not (ref v i)))))
+(min a b)                     ; => (- (max (- a) (- b)))
+(min v)                       ; => (- (max (- v)))
+(abs x)                       ; => (max x (- x))
+(argmin v)                    ; => (argmax (- v))
+(none? x)                     ; => (= x 'none)
 
-(define-syntax odd?
-  (syntax-rules () ((_ x) (= (% x 2) 1))))
+;; Vector helpers (compile-time unrolled over `vec-of`, `ref`, `len`)
+(cumsum v)                    ; => (vec-of (i (len v)) (+ (vec-of (k (+ i 1)) (ref v k))))
+(dot u v)                     ; => (+ (* u v))
+(one-hot tok [C])             ; => (vec-of (c C) (if (= c tok) 1.0 0.0))     ; real 0/1 vec; default C = out
+(bin x cutpoints)             ; => (+ (vec-of (m (len cutpoints)) (if (>= x (ref cutpoints m)) 1 0)))  ; -> int
+```
 
-(define-syntax sq
-  (syntax-rules () ((_ x) (* x x))))
+### Position, local history & causal scans
+```scheme
+;; Architecture-aware position & prefix length (`cur-pos` errors on NoPE `btga`)
+(cur-pos)                     ; => pos (when ape) | (step-index) (on hybrid/bgdn)
+(cur-len)                     ; => n (when bidirectional) | (+ (cur-pos) 1) (otherwise)
 
-(define-syntax diff
-  (syntax-rules ()
-    ((_ x)   (- x (shift 1 x)))
-    ((_ k x) (- x (shift k x)))))
+;; Local causal windows (fold into bGDN convs)
+(window k x)                  ; => (vec-of (i k) (prev x i))                  ; scalar x only; [x_t, ..., x_{t-k+1}]
+(ngram? pat x)                ; => (and (vec-of (i (len pat)) (= (prev x (- (- (len pat) 1) i)) (ref pat i))))
+                              ;    `pat` is oldest-to-newest `vec` (left-to-right text order, matching `etaoin` conv)
 
-(define-syntax quantize
-  (syntax-rules ()
-    ((_ x kmax) (bin x (0.5 1.5 ... (- kmax 0.5))))))        ; expands to kmax half-integer cuts
+;; Running state & associative `dict` (over `scan` / `scan~` / `scan-dict`)
+(prefix-sum x)                ; => (scan 1 x)
+(prefix-count pred)           ; => (scan 1 (if pred 1 0))
+(prefix-any? pred)            ; => (> (scan 1 (if pred 1 0)) 0)               ; 0-MLP via bGDN output_norm
+(prefix-parity pred)          ; => (> (scan (if pred -1 1) 0 -1) 0)           ; Householder β=2 (S_t in {0, 2})
+(step-index)                  ; => (- (scan 1 1) 1)                           ; 0..n-1 on hybrid/bgdn
+(since reset?)                ; => (scan (if reset? 0 1) (if reset? 0 1))
+(latch write? val [init])     ; => (ref (scan-dict 1 (if write? 0 'none) val) 0 init)  ; 1 bGDN head, all types
+(latch~ gate val)             ; => (scan~ (- 1 gate) (* gate val))            ; gate in [0, 1]
+(ema decay val)               ; => (scan~ decay (* (- 1 decay) val))          ; works on scalar & vec
+(dict-lookup k v q [def])     ; => (ref (scan-dict 1 k v) q def)
+```
 
-;; Causal state helpers (bGDN-native)
-(define-syntax prefix-sum
-  (syntax-rules () ((_ val) (accum 1 val))))
+### Attention, search, pointers & histograms
+```scheme
+;; Pooling, selection, extrema, rank & pointers (over `attend`; prefix-scoped when causal)
+(mean x)                      ; => (attend (j) 0 (real (at j x)))
+(sum x)                       ; => (* (mean x) (cur-len))
+(frac pred)                   ; => (mean (if pred 1.0 0.0))
+(count pred)                  ; => (int (* (frac pred) (cur-len)))            ; -> int
+(exists? pred)                ; => (attend (j) (if (at j pred) 0 -inf) #t #f)
+(gather arr idx [def])        ; => (attend (j) (if (= idx (at j (cur-pos))) 0 -inf) (at j arr) def)
+                              ;    compiler folds (gather arr (cur-pos)) => arr (0 layers)
+(lookup k v q [def])          ; => (attend (j) (if (= q (at j k)) 0 -inf) (at j v) def)
+(lookup-last k v q [def])     ; => (attend (j) (if (= q (at j k)) (at j (cur-pos)) -inf) (at j v) def)
+(argmax-of score val)         ; => (attend (j) (at j score) (at j val))
+(max-of x)                    ; => (argmax-of x x)
+(rank x)                      ; => (int (* (attend (j) 0 (if (< (at j x) x) 1.0 0.0)) (cur-len)))  ; -> int, 0 = min
+(kth-largest k x)             ; => (attend (j) (if (= (at j (rank (- x))) (- k 1)) 0 -inf) (at j (cur-pos))) ; bidirectional only
+(prev-same s val [def])       ; => (attend (j) (if (and (< (at j (cur-pos)) (cur-pos)) (= s (at j s))) (at j (cur-pos)) -inf) (at j val) def)
+(window-argmax k x)           ; => (attend (j) (if (between? (- (cur-pos) (- k 1)) (at j (cur-pos)) (cur-pos)) (at j x) -inf) (at j (cur-pos)))
+(ptr-hop k ptr next-ptr)      ; => compile-time binary exponentiation over `gather`:
+                              ;    k=0: ptr
+                              ;    k even: (let ((f2 (gather next-ptr next-ptr))) (ptr-hop (div k 2) ptr f2))
+                              ;    k odd:  (ptr-hop (- k 1) (gather next-ptr ptr) next-ptr)
 
-(define-syntax step-index
-  (syntax-rules () ((_) (- (accum 1 1) 1))))                 ; 0, 1, ..., n-1 under NoPE
+;; Histograms & output score helpers (prefix-scoped when causal)
+(hist s)                      ; => (mean (one-hot s (domain s)))
+(count-of s)                  ; => (int (* (attend (j) 0 (if (= s (at j s)) 1.0 0.0)) (cur-len)))  ; -> int, 0-QK gated OV
+(mode s)                      ; => (argmax (hist s))
+(cdf s)                       ; => (cumsum (hist s))
+(vote cond targets [w])       ; => (* (vec-of (c out) (if (in? c targets) 1.0 0.0)) (if cond w 0.0))  ; default w = 1.0
+```
 
-(define-syntax reset-count
-  (syntax-rules ()
-    ((_ reset?) (accum (if reset? 0 1) (if reset? 0 1)))))
-
-(define-syntax latch
-  (syntax-rules ()
-    ((_ write? val)      (accum (if write? 0 1) (if write? val 0)))
-    ((_ write? val init) (let ((seen (prefix-or write?)))
-                           (if seen (latch write? val) init)))))
-
-(define-syntax latch~
-  (syntax-rules ()
-    ((_ gate val) (accum~ (- 1 gate) (* gate val)))))        ; salience-gated soft latch
-
-;; Pooling, counting, high-pass, and antithetic covariance
-(define-syntax mean
-  (syntax-rules () ((_ val) (fetch uniform val))))
-
-(define-syntax frac
-  (syntax-rules () ((_ pred) (fetch uniform (if pred 1 0)))))
-
-(define-syntax hist-of
-  (syntax-rules ()
-    ((_ s) (gated-pool uniform s (lambda (c) (if (= s c) 1 0))))))
-
-(define-syntax causal-count
-  (syntax-rules ()
-    ((_ pred kmax)
-     (let ((f (frac pred)))
-       (bin f ((/ 0.5 (+ pos 1)) ... (/ (- kmax 0.5) (+ pos 1))))))))
-
-(define-syntax high-pass~
-  (syntax-rules () ((_ lam val) (- val (fetch (ema~ lam) val)))))
-
-(define-syntax cov~
-  (syntax-rules ()
-    ((_ s v) (+ (fetch (select~ (key s)) v)
-                (fetch (-select~ (key s)) v)))))
-
-(define-syntax exclude-self
-  (syntax-rules () ((_ vec-dist) (- vec-dist (one-hot pos))))) ; 0-QK self-subtraction on a position vec
-
-;; Selection, score sugar, extrema, pointers, existence, and parallel prefix scan
-(define-syntax <>~
-  (syntax-rules ()
-    ((_ a b)   (- (=~ a b)))
-    ((_ a b w) (- (=~ a b w)))))
-
-(define-syntax exists?
-  (syntax-rules () ((_ pred) (fetch (select (key pred)) pred #f))))
-
-(define-syntax prefix-or
-  (syntax-rules () ((_ flag) (exists? flag))))               ; under causal mask
-
-(define-syntax prefix-or~
-  (syntax-rules () ((_ flag) (> (fetch (select~ (key flag)) (if flag 1 0)) 0))))
-
-(define-syntax in?
-  (syntax-rules ()
-    ((_ x (c1 c2 ...)) (or (= x c1) (= x c2) ...))))         ; discrete membership class
-
-(define-syntax attend
-  (syntax-rules ()
-    ((_ q? k? val)     (fetch (select (where (steer q? k?) 1)) val 'none))
-    ((_ q? k? val def) (fetch (select (where (steer q? k?) 1)) val def))))
-
-(define-syntax attend~
-  (syntax-rules ()
-    ((_ q? k? val)     (fetch (select~ (where (steer q? k?) 1)) val 'none))
-    ((_ q? k? val def) (fetch (select~ (where (steer q? k?) 1)) val def))))
-
-(define-syntax -attend
-  (syntax-rules ()
-    ((_ q? k? val)     (fetch (-select (where (steer q? k?) 1)) val 'none))
-    ((_ q? k? val def) (fetch (-select (where (steer q? k?) 1)) val def))))
-
-(define-syntax -attend~
-  (syntax-rules ()
-    ((_ q? k? val)     (fetch (-select~ (where (steer q? k?) 1)) val 'none))
-    ((_ q? k? val def) (fetch (-select~ (where (steer q? k?) 1)) val def))))
-
-(define-syntax gather
-  (syntax-rules () ((_ addr val) (fetch (select (= addr (key pos))) val))))
-
-(define-syntax argmax-of
-  (syntax-rules () ((_ score val) (fetch (select (key score)) val))))
-
-(define-syntax argmin-of
-  (syntax-rules () ((_ score val) (fetch (select (- (key score))) val))))
-
-(define-syntax max-of
-  (syntax-rules () ((_ x) (fetch (select (key x)) x))))
-
-(define-syntax max~
-  (syntax-rules () ((_ x) (fetch (select~ (key x)) x))))
-
-(define-syntax first-where
-  (syntax-rules ()
-    ((_ pred val default)
-     (fetch (select (where (key pred) (- (key pos)))) val default))))
-
-(define-syntax last-where
-  (syntax-rules ()
-    ((_ pred val default)
-     (fetch (select (where (key pred) (key pos))) val default))))
-
-(define-syntax scan
-  (syntax-rules ()
-    ((_ op x) (scan-tree op x 1))))                          ; expands to O(log n) Blelloch tree of gathers + op
+### Functional
+```scheme
+(-> x (f a) (g b))            ; => (g (f x a) b)                              ; thread-first pipe
+(in? x vals)                  ; => (or (vec-of (i (len vals)) (= x (ref vals i))))  ; `vals` is a `vec`
+(between? lo x hi)            ; => (and (<= lo x) (<= x hi))
 ```
 
 ---
 
-## Pipeline & exact optimizer
+## Compiler alignment (v4 targets)
 
-`shrdlu` is the hub of a bidirectional pipeline, documented in its companion specs:
+`shrdlu` v4 is co-designed with the v4 mechanistic compiler ([compiler.md](compiler.md)) so compiled listings match or beat real simplified DBC models without search:
 
-- **Simplifier (`etaoin → etaoin`):** [docs/simplifier.md](simplifier.md) (`tga_algzoo/simplify.py`) — bottom-up mechanistic pruning, snapping, merging, and re-framing.
-- **Compiler (`shrdlu → etaoin`):** [docs/compiler.md](compiler.md) (`tga_algzoo/compile.py`) — deterministic zero-search lowering with Welch/ETF superposition, live-range slot reuse, and trained-model-inspired unit motifs.
-- **Decompiler (`etaoin → shrdlu`):** [docs/decompiler.md](decompiler.md) (`tga_algzoo/decompile.py`, `peel.py`, `probes.py`) — unified signed-RelP S/R/Ledger lifting, bottom-up iterative peeling, and multi-domain probes.
-- **Exact `shrdlu` optimizer (`tga_algzoo/shrdlu_opt.py`):** semantics-preserving algebraic identities (including `(accum~ d (if bool 1 0)) → (accum~ d bool)`), constant folding, CSE, disjoint `combine`-rule merging, single-use trivial rule inlining, dead-binding pruning, linting, and section-grouped pretty-printing.
-- **Transpiler & detranspiler (`python/rust ↔ shrdlu`):** [docs/transpiler.md](transpiler.md) — planned top layer lowering between Python/Rust and `shrdlu`.
-
----
-
-## Boundary cases and open questions
-
-Empirical inspection surfaced several edge cases deliberately left outside the v3 core for now:
-
-- **Tight-width superposition & dense LM feature clouds:** When `d` is smaller than a task's natural geometry (`modadd` at `d = 8`, `kth_one` at `d = 8`, `s3_compose` at `d = 8`), or when an LM mixes dense polysemantic directions, units do not separate into sparse symbolic circuits. Honest `(?)` is preferred over a weight dump.
-- **Bounded stack hacks & cancellation tricks:** On `dyck2` (`n = 8`) and `bracket_match` (`n = 8`), 2-layer `hybrid` models solve depth-4 LIFO order with 100% accuracy in ~40 units without a general stack: L0 `bGDN` uses `conv` + `β > 1` erase-on-pop for depths 1–3 and writes popped payloads to the stream, while L1 **uniform** `bTGA` recovers the bottom stack element by **conservation-of-mass cancellation** (`sum(pushed) - sum(popped)`). The cancellation step is already expressible via `mean`/`prefix-sum`, while the shallow erase-on-pop state stays in `(?)` unless a clean general stack primitive emerges at larger depth/scale.
-- **BOS attention sinks in deep causal `bTGA`:** While tiny models absorb no-op attention into per-channel sigmoid output gates, deeper causal `bTGA` layers also use `pos = 0` (BOS) as a default sink for conditional induction. Both mechanisms lower to and lift from the same `default` branch of `(fetch (select (where ...)) val 'none)`.
-- **300M stream discovery & depth routing:** On toy models, input streams (`in`/`x`, `pos`) are small and complete; on a 300M language model, the residual carries sparse concepts and syntactic roles (and architectures with routed depth residuals reference earlier layer banks directly — which at `shrdlu`'s circuit layer is simply lexical scoping via `define`/`let`). Bridging v3's Layer-0 ledger to `neuron-lens`-style sparse feature streams is the main open question for scaling the decompiler.
+- **Multi-block DBC & Block AttnRes routers:** arbitrary `(blocks B K)` scheduling with `2×H / 0.5×D` head geometry; static overwrite routers `(router 0 (bias -15 15))` for 0-unit full-width slot reuse across layers; dynamic routers `(router q b)` for 0-MLP `(if cond early late)` and `(if~ gate early late)` across banks.
+- **Usage-driven `int` representations:** automatic equivalence-class quotient in `embed` (`flip_flop`, `since_zero`), direct Fourier circles for modular arithmetic (`modadd`), and binary hypercube `{-1, +1}^k` / Welch ETF superposed codes for discrete streams (`kv_overflow`, `hop4`, `reverse`).
+- **Low-rank rectangular `B_h` factorization:** `O(log V)` Q/K channels for `=` on hypercube codes, and direct signed rectangular `B_h` compilation for `paired?`, permutations, and windows.
+- **Full `bGDN` & OV-gate lowering:** `output_norm` for 0-MLP `(> (scan ...) 0)` / `(< (scan ...) 0)`, continuous monotonic clocks for NoPE `step-index`, full `q_conv`/`k_conv`/`v_conv` folding for `prev`/`window`/`ngram?`, `(ref (attend ...))` & `(if (= s (at j s)) 1 0)` OV-gate fusion, 1-unit `W_U`-null-space score scaling for `(* scores conf)`, and post-compile 0-KL canonicalization + minimal-width pruning.
