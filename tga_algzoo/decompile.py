@@ -35,7 +35,7 @@ import copy
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
@@ -87,6 +87,11 @@ class DecompileConfig:
     verify_subcircuit: bool = True     # measure unit-level subcircuit faithfulness on held-out [vs:]
     eval_symbolic: bool = True         # execute pure symbolic .shrdlu via shrdlu.eval_program on [vs:]
     chunk_size: int = 32               # max mini-batch size for GPU RelP/ablation streaming on large B
+    simplify_first: bool = True        # run mechanistic simplify.simplify before lifting (Stage 0)
+    simplify_keep: float | None = None # auto: 0.92 if lst.out >= 4096 else 0.995
+    simplify_max_kl: float = 0.025     # auto-tightened to <= 0.005 when lst.out < 4096
+    simplify_max_tail_kl: float = 0.20 # auto-tightened to <= 0.02 when lst.out < 4096
+    simplify_max_rounds: int = 1
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
     seed: int = 0                      # deterministic permutation seed for freedom-matched controls
@@ -2729,6 +2734,7 @@ class _CircuitEntry:
     layer: int = -1
     sublayer: str = "circuit"
     head: int | None = None
+    recruited: bool = False
 
     def to_provenance(self) -> dict[str, Any]:
         c_rule = (
@@ -2736,7 +2742,7 @@ class _CircuitEntry:
             if (isinstance(self.expr, list) and self.expr and self.expr[0] in ("boost", "suppress", "copy"))
             else None
         )
-        return {
+        pv: dict[str, Any] = {
             "name": self.name,
             "kind": self.kind,
             "basis": self.metrics.get("basis"),
@@ -2758,6 +2764,9 @@ class _CircuitEntry:
             "gloss": self.gloss,
             "combine_rule": c_rule,
         }
+        if self.recruited:
+            pv["recruited"] = True
+        return pv
 
 # --- Memory-safe metrics & helpers ---------------------------------------------------------------
 
@@ -3117,7 +3126,24 @@ def _resolve_tokenizer_io(
         def _dec_cached(tid: int) -> str:
             return _tobj_d.decode([tid])
 
-        dec_fn = lambda tid: _dec_cached(int(tid))
+        def _dec_wrap(tid: int) -> str:
+            return _dec_cached(int(tid))
+
+        _dec_wrap._agy_cached = True  # type: ignore[attr-defined]
+        dec_fn = _dec_wrap
+    elif dec_fn is not None and not getattr(dec_fn, "_agy_cached", False) and getattr(dec_fn, "__wrapped__", None) is None:
+        _raw_d = dec_fn
+
+        @lru_cache(maxsize=65536)
+        def _dec_cached_u(tid: int) -> str:
+            return _raw_d(tid)
+
+        def _dec_wrap_u(tid: int) -> str:
+            return _dec_cached_u(int(tid))
+
+        _dec_wrap_u._agy_cached = True  # type: ignore[attr-defined]
+        dec_fn = _dec_wrap_u
+
     if enc_fn is None and tok_obj is not None:
         _tobj_e = tok_obj
 
@@ -3125,7 +3151,23 @@ def _resolve_tokenizer_io(
         def _enc_cached(s: str) -> tuple[int, ...]:
             return tuple(int(i) for i in _tobj_e.encode(s, add_special_tokens=False))
 
-        enc_fn = lambda s: list(_enc_cached(s))
+        def _enc_wrap(s: str) -> list[int]:
+            return list(_enc_cached(s))
+
+        _enc_wrap._agy_cached = True  # type: ignore[attr-defined]
+        enc_fn = _enc_wrap
+    elif enc_fn is not None and not getattr(enc_fn, "_agy_cached", False) and getattr(enc_fn, "__wrapped__", None) is None:
+        _raw_e = enc_fn
+
+        @lru_cache(maxsize=65536)
+        def _enc_cached_u(s: str) -> tuple[int, ...]:
+            return tuple(int(i) for i in _raw_e(s))
+
+        def _enc_wrap_u(s: str) -> list[int]:
+            return list(_enc_cached_u(s))
+
+        _enc_wrap_u._agy_cached = True  # type: ignore[attr-defined]
+        enc_fn = _enc_wrap_u
     return tok_id, dec_fn, enc_fn
 
 
@@ -3435,12 +3477,14 @@ def _prepare_ordered_families(
     """Precompute `(m_tr, m_va, v_tr, v_va)` once per family for a `(x_tr, x_va)` batch."""
     if not families:
         return []
+    max_tid = max((int(f["tok_ids"].max()) + 1 for f in families if f["tok_ids"].size), default=1)
+    isin_lut = _make_isin_lut(max_tid, x_tr, x_va)
     prepared: list[dict[str, Any]] = []
     for fam in families:
         tids = fam["tok_ids"]
         vals = fam["vals"]
-        m_tr = np.isin(x_tr, tids)
-        m_va = np.isin(x_va, tids)
+        m_tr = _fast_isin(x_tr, tids, isin_lut)
+        m_va = _fast_isin(x_va, tids, isin_lut)
         if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
             continue
         if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
@@ -3556,8 +3600,8 @@ def _detect_value_manifold(
             m_tr, m_va = fam["m_tr"], fam["m_va"]
             v_tr, v_va = fam["v_tr"], fam["v_va"]
         else:
-            m_tr = np.isin(x_tr, tids)
-            m_va = np.isin(x_va, tids)
+            m_tr = _fast_isin(x_tr, tids)
+            m_va = _fast_isin(x_va, tids)
             if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
                 continue
             if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
@@ -4149,6 +4193,1816 @@ def _run_single_site_delta_chunk(
     ).logits
 
 
+# --- Ensemble Recruitment & Bulk Mechanistic Detectors (Pillars 3A / 3B / 3C) -------------------
+
+
+@torch.no_grad()
+def recruit_units_for_features(
+    lst: asm.Listing,
+    base_run: interp.Run,
+    layer: int,
+    feats_tr: np.ndarray,
+    feats_va: np.ndarray,
+    vs: int,
+    seed_units: list[str],
+    excluded_units: set[str],
+    *,
+    min_r2_tr: float = 0.35,
+    min_r2_va: float = 0.30,
+    max_units: int = 48,
+    device: torch.device | None = None,
+) -> list[str]:
+    """Recruit co-firing OV/MLP units in `layer` via exact train-only QR OLS `R^2` + held-out verify.
+
+    Strictly zero `x_val` peeking:
+    1. Computes exact OLS `R^2` of `feats_tr` (`[:vs]`) against ALL live unexcluded OV and MLP
+       units in `layer` via reduced QR decomposition (`< 0.5 ms` on GPU for 2,176 units).
+    2. Selects top candidates with `r2_tr >= min_r2_tr` (up to `max_units - len(seed_units)`).
+    3. Fits OLS weights strictly on `[:vs]`, predicts on `feats_va` (`[vs:]`), and keeps ONLY
+       recruits whose held-out `r2_va >= min_r2_va`.
+    """
+    dedup_seeds: list[str] = []
+    seed_base: set[str] = set()
+    for u in seed_units:
+        bu = str(u).rstrip("+-")
+        if bu not in seed_base:
+            seed_base.add(bu)
+            dedup_seeds.append(str(u))
+
+    budget = max(0, int(max_units) - len(dedup_seeds))
+    if budget <= 0 or not (0 <= layer < lst.n_layers):
+        return dedup_seeds
+
+    ly = lst.layers[layer]
+    ly_run = base_run.layers[layer] if layer < len(base_run.layers) else {}
+    excl_base = {str(u).rstrip("+-") for u in excluded_units} | seed_base
+
+    cand_names: list[str] = []
+    ov_idx: list[int] = []
+    mlp_idx: list[int] = []
+
+    ov_t = ly_run.get("ov")
+    if isinstance(ov_t, torch.Tensor):
+        H, D = ly.heads, ly.head_dim
+        ov_live = ly.ov[:, :, 2].any(axis=-1).reshape(-1)
+        for u in np.flatnonzero(ov_live).tolist():
+            h_i, c_i = divmod(int(u), D)
+            uname = f"L{layer} OV {h_i}.{c_i}"
+            if uname not in excl_base:
+                cand_names.append(uname)
+                ov_idx.append(int(u))
+
+    mlp_t = ly_run.get("mlp")
+    if isinstance(mlp_t, torch.Tensor) and ly.mlp.shape[0] > 0:
+        mlp_live = ly.mlp[:, 2].any(axis=-1)
+        for m in np.flatnonzero(mlp_live).tolist():
+            uname = f"L{layer} MLP {int(m)}"
+            if uname not in excl_base:
+                cand_names.append(uname)
+                mlp_idx.append(int(m))
+
+    if not cand_names:
+        return dedup_seeds
+
+    # Choose compute device (CUDA for GPU QR; CPU for CPU/MPS since MPS lacks QR/pinv)
+    if device is not None and device.type == "cuda":
+        calc_dev = device
+    elif isinstance(ov_t, torch.Tensor) and ov_t.device.type == "cuda":
+        calc_dev = ov_t.device
+    else:
+        calc_dev = torch.device("cpu")
+
+    ref_t = ov_t if isinstance(ov_t, torch.Tensor) else mlp_t
+    assert isinstance(ref_t, torch.Tensor)
+    B_tot, Tq = int(ref_t.shape[0]), int(ref_t.shape[1])
+    if vs <= 0 or vs >= B_tot:
+        return dedup_seeds
+
+    f_tr_arr = np.asarray(feats_tr, dtype=np.float32)
+    f_va_arr = np.asarray(feats_va, dtype=np.float32)
+    if f_tr_arr.ndim == 3 and Tq == 1 and f_tr_arr.shape[1] > 1:
+        f_tr_arr = f_tr_arr[:, -1:, :]
+        f_va_arr = f_va_arr[:, -1:, :]
+    if f_tr_arr.ndim == 1:
+        f_tr_arr = f_tr_arr[:, None]
+        f_va_arr = f_va_arr[:, None]
+    F_dim = int(f_tr_arr.shape[-1])
+    X_tr = torch.as_tensor(np.ascontiguousarray(f_tr_arr.reshape(-1, F_dim)), dtype=torch.float32, device=calc_dev)
+    X_va = torch.as_tensor(np.ascontiguousarray(f_va_arr.reshape(-1, F_dim)), dtype=torch.float32, device=calc_dev)
+
+    a_tr_parts: list[torch.Tensor] = []
+    a_va_parts: list[torch.Tensor] = []
+    if ov_idx and isinstance(ov_t, torch.Tensor):
+        oi = torch.as_tensor(ov_idx, dtype=torch.long, device=ov_t.device)
+        a_tr_parts.append(ov_t[:vs].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device=calc_dev, dtype=torch.float32))
+        a_va_parts.append(ov_t[vs:].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device=calc_dev, dtype=torch.float32))
+    if mlp_idx and isinstance(mlp_t, torch.Tensor):
+        mi = torch.as_tensor(mlp_idx, dtype=torch.long, device=mlp_t.device)
+        a_tr_parts.append(mlp_t[:vs].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device=calc_dev, dtype=torch.float32))
+        a_va_parts.append(mlp_t[vs:].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device=calc_dev, dtype=torch.float32))
+
+    A_tr = torch.cat(a_tr_parts, dim=1) if len(a_tr_parts) > 1 else a_tr_parts[0]
+    A_va = torch.cat(a_va_parts, dim=1) if len(a_va_parts) > 1 else a_va_parts[0]
+    if X_tr.shape[0] != A_tr.shape[0] or X_va.shape[0] != A_va.shape[0]:
+        return dedup_seeds
+
+    X_tr_mean = X_tr.mean(dim=0, keepdim=True)
+    X_tr_c = X_tr - X_tr_mean
+    col_norm = X_tr_c.norm(dim=0)
+    keep_f = col_norm > 1e-7
+    if not bool(keep_f.any().item()):
+        return dedup_seeds
+    X_tr_c = X_tr_c[:, keep_f]
+    X_va_c = (X_va - X_tr_mean)[:, keep_f]
+
+    A_tr_mean = A_tr.mean(dim=0, keepdim=True)
+    A_tr_c = A_tr - A_tr_mean
+    sst_tr = A_tr_c.square().sum(dim=0)
+
+    # Exact 3-line reduced QR OLS R^2 on train split `[:vs]` (filtering rank-deficient columns)
+    Q, R = torch.linalg.qr(X_tr_c, mode="reduced")
+    r_diag = R.diagonal().abs()
+    r_tol = r_diag.max().clamp_min(1e-12) * 1e-5
+    rank_ok = r_diag > r_tol
+    if not bool(rank_ok.any().item()):
+        return dedup_seeds
+    Q_eff = Q[:, rank_ok]
+    r2_tr = torch.where(
+        sst_tr > 1e-10,
+        (Q_eff.T @ A_tr_c).square().sum(dim=0) / sst_tr.clamp_min(1e-12),
+        torch.zeros_like(sst_tr),
+    )
+
+    cand_mask = r2_tr >= float(min_r2_tr)
+    if not bool(cand_mask.any().item()):
+        return dedup_seeds
+    hit_idx = cand_mask.nonzero(as_tuple=False).flatten()
+    hit_scores = r2_tr.index_select(0, hit_idx)
+    k_sel = min(budget, int(hit_idx.numel()))
+    top_pos = torch.topk(hit_scores, k=k_sel, largest=True, sorted=True).indices
+    rec_idx = hit_idx.index_select(0, top_pos)
+
+    # Fit OLS strictly on `[:vs]` for ONLY train-selected recruits, evaluate strictly on `[vs:]`
+    A_tr_sel = A_tr_c.index_select(1, rec_idx)
+    A_va_sel = A_va.index_select(1, rec_idx)
+    W_rec = torch.linalg.pinv(X_tr_c) @ A_tr_sel  # [F_eff, k_sel]
+    A_va_hat = X_va_c @ W_rec + A_tr_mean.index_select(1, rec_idx)
+    sse_va = (A_va_sel - A_va_hat).square().sum(dim=0)
+    sst_va = (A_va_sel - A_va_sel.mean(dim=0, keepdim=True)).square().sum(dim=0)
+    r2_va = torch.where(
+        sst_va > 1e-10,
+        1.0 - sse_va / sst_va.clamp_min(1e-12),
+        torch.zeros_like(sst_va),
+    )
+
+    rec_idx_cpu = rec_idx.cpu().tolist()
+    r2_va_cpu = r2_va.cpu().tolist()
+    out = list(dedup_seeds)
+    for ci, rv in zip(rec_idx_cpu, r2_va_cpu):
+        if rv >= float(min_r2_va):
+            out.append(cand_names[int(ci)])
+    return out
+
+
+def _batch_pos_r2(y_c: np.ndarray, y_ss: float, F_mat: np.ndarray) -> np.ndarray:
+    """Exact positive-slope OLS `R^2` for each candidate row of `F_mat` `[C, N]` vs centered `y_c` `[N]`."""
+    if y_ss < 1e-12 or F_mat.shape[0] == 0:
+        return np.zeros(F_mat.shape[0], dtype=np.float64)
+    Fc = F_mat - F_mat.mean(axis=1, keepdims=True)
+    f_ss = np.einsum("cn,cn->c", Fc, Fc)
+    dots = Fc @ y_c
+    valid = (f_ss > 1e-12) & (dots > 0.0)
+    out = np.zeros(F_mat.shape[0], dtype=np.float64)
+    out[valid] = (dots[valid] * dots[valid]) / (f_ss[valid] * y_ss)
+    return out
+
+
+def _heldout_r2_1d(f_tr: np.ndarray, y_tr: np.ndarray, f_va: np.ndarray, y_va: np.ndarray) -> float:
+    """Fit 1D OLS `(slope, intercept)` strictly on train `(f_tr, y_tr)` and return held-out `R^2`."""
+    xt = f_tr.reshape(-1).astype(np.float64)
+    yt = y_tr.reshape(-1).astype(np.float64)
+    xv = f_va.reshape(-1).astype(np.float64)
+    yv = y_va.reshape(-1).astype(np.float64)
+    xm, ym = float(xt.mean()), float(yt.mean())
+    xc, yc = xt - xm, yt - ym
+    xss = float(np.dot(xc, xc))
+    if xss < 1e-12:
+        return 0.0
+    slope = float(np.dot(xc, yc)) / xss
+    y_hat = ym + slope * (xv - xm)
+    sst = float(np.sum((yv - yv.mean()) ** 2))
+    if sst < 1e-12:
+        return 0.0
+    sse = float(np.sum((yv - y_hat) ** 2))
+    return float(1.0 - sse / sst)
+
+
+@torch.no_grad()
+def _extract_slens_peaks_batch(
+    V_t: torch.Tensor,
+    *,
+    max_tokens: int = 12,
+    row_chunk: int = 256,
+) -> list[tuple[list[int], list[int]]]:
+    """On-device sharp positive/negative token peak extractor (zero `[K, V]` CPU copy)."""
+    K_rows, V = int(V_t.shape[0]), int(V_t.shape[1])
+    out: list[tuple[list[int], list[int]]] = [([], []) for _ in range(K_rows)]
+    if K_rows == 0 or V < 2:
+        return out
+    k_lim = min(V, max_tokens + 4)
+    z_min = 3.0 if V >= 256 else (2.0 if V >= 32 else 1.4)
+
+    def _pick_peak(vals_np: np.ndarray, idx_np: np.ndarray) -> list[int]:
+        hi = int(np.sum(vals_np >= z_min))
+        if hi < 1:
+            return []
+        m_cap = min(hi, max_tokens)
+        if m_cap == 1:
+            return [int(idx_np[0])]
+        # Look for a clean spectral drop inside `[1..m_cap]`
+        best_k = m_cap
+        best_ratio = 1.25
+        for kk in range(1, min(m_cap + 1, len(vals_np))):
+            if kk < len(vals_np):
+                nxt = max(float(vals_np[kk]), 0.1)
+                ratio = float(vals_np[kk - 1]) / nxt
+                if ratio > best_ratio:
+                    best_ratio = ratio
+                    best_k = kk
+        return [int(i) for i in idx_np[:best_k].tolist()]
+
+    for s in range(0, K_rows, row_chunk):
+        e = min(K_rows, s + row_chunk)
+        vf = V_t[s:e].float()
+        vc = vf - vf.mean(dim=-1, keepdim=True)
+        std = vc.square().mean(dim=-1).sqrt()
+        alive = (std >= 1e-6).nonzero(as_tuple=False).flatten()
+        if alive.numel() == 0:
+            continue
+        z_sub = vc.index_select(0, alive) / std.index_select(0, alive).unsqueeze(-1)
+        p_vals, p_idx = torch.topk(z_sub, k_lim, dim=-1, largest=True, sorted=True)
+        n_vals, n_idx = torch.topk(-z_sub, k_lim, dim=-1, largest=True, sorted=True)
+        alive_cpu = alive.cpu().tolist()
+        pv_np, pi_np = p_vals.cpu().numpy(), p_idx.cpu().numpy()
+        nv_np, ni_np = n_vals.cpu().numpy(), n_idx.cpu().numpy()
+        for r_i, orig_r in enumerate(alive_cpu):
+            out[s + int(orig_r)] = (
+                _pick_peak(pv_np[r_i], pi_np[r_i]),
+                _pick_peak(nv_np[r_i], ni_np[r_i]),
+            )
+    return out
+
+
+def _r_read_batch_tensor_for_layer(
+    rs_lenses: lens.RSLenses | None,
+    l: int,
+    site: str,
+    W_read: np.ndarray,
+    W_U_dt: torch.Tensor,
+    *,
+    bank_w: float = 1.0,
+) -> torch.Tensor:
+    """Batched on-device R-lens read projection `W_read @ G.T @ R.T @ W_U.T` (reusing `rs_lenses` cache)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    if W_read.shape[0] == 0:
+        return torch.empty((0, int(W_U_dt.shape[0])), dtype=dt, device=dev)
+    if rs_lenses is None:
+        vt = torch.as_tensor(np.ascontiguousarray(W_read * bank_w, dtype=np.float32), device=dev, dtype=dt)
+        return vt @ W_U_dt.T
+    _, R_l, cov_l, _ = rs_lenses._mat_pair(l, site)
+    w_key = rs_lenses._w_cache_key(W_U_dt)
+    gram = rs_lenses._gram_cache.get(w_key)
+    if gram is None:
+        gram = lens.readout_gram(W_U_dt)
+        rs_lenses._gram_cache[w_key] = gram
+    m_key = (l, site, w_key)
+    G_l = rs_lenses._read_metric_cache.get(m_key)
+    if G_l is None:
+        S_cov = cov_l if cov_l is not None else np.diag((rs_lenses.s2_attn[l] if site == "attn" else rs_lenses.s2_mlp[l]) ** 2)
+        eigh_dev = dev if dev.type == "cuda" else None
+        G_l = lens.read_metric_matrix(R_l, S_cov, gram, device=eigh_dev)
+        rs_lenses._read_metric_cache[m_key] = G_l
+    RG_T = (R_l @ G_l).T  # [d, d]
+    proj_d = np.asarray(W_read, dtype=np.float64) @ RG_T
+    vt = torch.as_tensor(np.ascontiguousarray(proj_d, dtype=np.float32), device=dev, dtype=dt)
+    return vt @ W_U_dt.T
+
+
+def _unit_dof_by_name(lst: asm.Listing, uid: str, eps: float = 1e-4) -> int:
+    parts = str(uid).rstrip("+-").split()
+    if len(parts) != 3 or not parts[0].startswith("L"):
+        return 1
+    l = int(parts[0][1:])
+    if not (0 <= l < lst.n_layers):
+        return 1
+    ly = lst.layers[l]
+    if parts[1] == "OV" and "." in parts[2]:
+        h, c = (int(z) for z in parts[2].split(".", 1))
+        return _ov_unit_dof(ly, h, c, eps=eps)
+    if parts[1] == "MLP":
+        return _mlp_unit_dof(ly, int(parts[2]), eps=eps)
+    return 1
+
+
+def _unit_write_vec_by_name(lst: asm.Listing, uid: str) -> tuple[int, str, np.ndarray] | None:
+    s_raw = str(uid)
+    sgn = -1.0 if s_raw.endswith("-") else 1.0
+    parts = s_raw.rstrip("+-").split()
+    if len(parts) != 3 or not parts[0].startswith("L"):
+        return None
+    l = int(parts[0][1:])
+    if not (0 <= l < lst.n_layers):
+        return None
+    ly = lst.layers[l]
+    if parts[1] == "OV" and "." in parts[2]:
+        h, c = (int(z) for z in parts[2].split(".", 1))
+        return (l, "attn", ly.ov[h, c, 2].astype(np.float64) * sgn)
+    if parts[1] == "MLP":
+        m = int(parts[2])
+        return (l, "mlp", ly.mlp[m, 2].astype(np.float64) * sgn)
+    return None
+
+
+def _stream_lag_toks(
+    stream_stats: Any | None,
+    l: int,
+    kind: str,
+    unit_idx: int,
+    pole_sgn: int,
+    lag: int,
+    max_tokens: int,
+) -> list[int]:
+    if stream_stats is None:
+        return []
+    lt = getattr(stream_stats, "lag_triggers", None)
+    if not lt:
+        return []
+    entries = lt.get((l, kind, unit_idx, pole_sgn, lag))
+    if not entries:
+        return []
+    return [int(tid) for tid, prec, rec in entries[:max_tokens] if prec >= 0.08 or rec >= 0.08]
+
+
+def _make_isin_lut(vocab_sz: int, *arrs: np.ndarray) -> np.ndarray:
+    """Allocate a reusable boolean LUT with `lut[-1]` permanently False for `-1` lag padding."""
+    hi = max(1, int(vocab_sz))
+    for a in arrs:
+        if a.size:
+            m = int(a.max()) + 1
+            if m > hi:
+                hi = m
+    return np.zeros(hi + 1, dtype=bool)
+
+
+def _fast_isin(
+    arr: np.ndarray,
+    tids: Sequence[int] | np.ndarray,
+    lut: np.ndarray | None = None,
+) -> np.ndarray:
+    """O(N) membership mask replacing `np.isin` for integer token arrays (handles `-1` lag padding)."""
+    if isinstance(tids, np.ndarray):
+        n = int(tids.size)
+        if n == 0:
+            return np.zeros(arr.shape, dtype=bool)
+        if n <= 4:
+            tl = tids.tolist()
+            if n == 1:
+                return arr == tl[0]
+            if n == 2:
+                return (arr == tl[0]) | (arr == tl[1])
+            if n == 3:
+                return (arr == tl[0]) | (arr == tl[1]) | (arr == tl[2])
+            return (arr == tl[0]) | (arr == tl[1]) | (arr == tl[2]) | (arr == tl[3])
+    else:
+        n = len(tids)
+        if n == 0:
+            return np.zeros(arr.shape, dtype=bool)
+        if n == 1:
+            return arr == tids[0]
+        if n == 2:
+            return (arr == tids[0]) | (arr == tids[1])
+        if n == 3:
+            return (arr == tids[0]) | (arr == tids[1]) | (arr == tids[2])
+        if n == 4:
+            return (arr == tids[0]) | (arr == tids[1]) | (arr == tids[2]) | (arr == tids[3])
+
+    if lut is not None:
+        lim = int(lut.shape[0]) - 1
+        if isinstance(tids, np.ndarray):
+            valid_t = tids[(tids >= 0) & (tids < lim)]
+            if valid_t.size == 0:
+                return np.zeros(arr.shape, dtype=bool)
+        else:
+            valid_t = [int(t) for t in tids if 0 <= int(t) < lim]
+            if not valid_t:
+                return np.zeros(arr.shape, dtype=bool)
+        lut[valid_t] = True
+        try:
+            out = lut[arr]
+        finally:
+            lut[valid_t] = False
+        return out
+    return np.isin(arr, tids)
+
+
+def _build_token_index(x_arr: np.ndarray) -> dict[int, np.ndarray]:
+    """Map each non-negative token ID in `x_arr` to its flat positions (zero-copy index views)."""
+    xf = x_arr.reshape(-1)
+    if xf.size == 0:
+        return {}
+    valid_idx = np.nonzero(xf >= 0)[0]
+    if valid_idx.size == 0:
+        return {}
+    vals = xf[valid_idx]
+    order = np.argsort(vals, kind="mergesort")
+    s_vals = vals[order]
+    s_idx = valid_idx[order]
+    u_toks, starts, counts = np.unique(s_vals, return_index=True, return_counts=True)
+    return {
+        int(t): s_idx[int(st) : int(st + cnt)]
+        for t, st, cnt in zip(u_toks.tolist(), starts.tolist(), counts.tolist())
+    }
+
+
+def _bin_pos_r2(n: int, s: float, N: int, y_ss: float) -> float:
+    """Exact positive-slope OLS R^2 of a binary indicator with `n` ones and `s = sum(y_c[m])`."""
+    if n <= 0 or n >= N or s <= 0.0 or y_ss < 1e-12:
+        return 0.0
+    return (N * s * s) / (n * (N - n) * y_ss)
+
+
+def _greedy_prune_tokens(
+    toks: Sequence[int],
+    pos_map: dict[int, np.ndarray],
+    y_c: np.ndarray,
+    y_ss: float,
+    *,
+    max_tokens: int,
+    first_min_r2: float = 0.08,
+    min_gain: float = 0.02,
+    allow_weak_seed: bool = False,
+) -> list[int]:
+    """Greedily add ranked tokens in order, keeping `t_i` iff `ΔR² >= min_gain`.
+
+    Always keeps the leading token `t0` if its standalone `r2_tr >= first_min_r2`.
+    """
+    if not toks or y_ss < 1e-12:
+        return []
+    N = int(y_c.size)
+    uniq = list(dict.fromkeys(int(t) for t in toks))[:max_tokens]
+    stats: list[tuple[int, int, float, float]] = []
+    for t in uniq:
+        p_idx = pos_map.get(t)
+        if p_idx is None:
+            continue
+        n_t = int(p_idx.size)
+        if n_t <= 0 or n_t >= N:
+            continue
+        s_t = float(y_c[p_idx].sum())
+        if s_t <= 0.0:
+            continue
+        stats.append((t, n_t, s_t, _bin_pos_r2(n_t, s_t, N, y_ss)))
+    if not stats:
+        return []
+
+    kept: list[int] = []
+    cur_n = 0
+    cur_s = 0.0
+    cur_r2 = 0.0
+
+    seed_pos = -1
+    for i, (_, _, _, r2_t) in enumerate(stats):
+        if r2_t >= first_min_r2:
+            seed_pos = i
+            break
+
+    if seed_pos >= 0:
+        t0, n0, s0, r2_0 = stats[seed_pos]
+        kept.append(t0)
+        cur_n, cur_s, cur_r2 = n0, s0, r2_0
+        for i, (t, n_t, s_t, _) in enumerate(stats):
+            if i == seed_pos:
+                continue
+            new_n = cur_n + n_t
+            new_s = cur_s + s_t
+            new_r2 = _bin_pos_r2(new_n, new_s, N, y_ss)
+            if new_r2 - cur_r2 >= min_gain:
+                kept.append(t)
+                cur_n, cur_s, cur_r2 = new_n, new_s, new_r2
+        return kept
+
+    for t, n_t, s_t, _ in stats:
+        new_n = cur_n + n_t
+        new_s = cur_s + s_t
+        new_r2 = _bin_pos_r2(new_n, new_s, N, y_ss)
+        if new_r2 - cur_r2 >= min_gain:
+            kept.append(t)
+            cur_n, cur_s, cur_r2 = new_n, new_s, new_r2
+    if kept:
+        return kept
+    if allow_weak_seed:
+        best_t, _, _, best_r2 = max(stats, key=lambda z: z[3])
+        if best_r2 > 0.002:
+            return [best_t]
+    return []
+
+
+def _desc_dof(desc: tuple[Any, ...]) -> int:
+    """Exact `shrdlu.expr_dof` computed directly on a lightweight raw factor descriptor."""
+    tag = desc[0]
+    if tag == "tok":
+        lag = int(desc[1])
+        return 1 + (0 if lag == 0 else 2) + len(desc[2])
+    if tag == "seed":
+        lag, is_bool = int(desc[1]), bool(desc[3])
+        base = 0 if lag == 0 else 2
+        return base if is_bool else (base + 2)
+    if tag == "cont":
+        return 0 if int(desc[2]) > 0 else 2
+    if tag in ("and", "or"):
+        return 1 + _desc_dof(desc[1]) + _desc_dof(desc[2])
+    if tag in ("and_not", "if0"):
+        return 2 + _desc_dof(desc[1]) + _desc_dof(desc[2])
+    return 1
+
+
+def _materialize_desc(
+    desc: tuple[Any, ...],
+    in_set_fn: Callable[[Any, list[int]], Any],
+) -> Any:
+    """Materialize a winning raw factor descriptor into its final `shrdlu` AST."""
+    tag = desc[0]
+    if tag == "tok":
+        lag = int(desc[1])
+        stream_ex: Any = "in" if lag == 0 else ["shift", lag, "in"]
+        return in_set_fn(stream_ex, list(desc[2]))
+    if tag == "seed":
+        lag, sn, is_bool = int(desc[1]), str(desc[2]), bool(desc[3])
+        base_ex: Any = sn if lag == 0 else ["shift", lag, sn]
+        return base_ex if is_bool else [">", base_ex, 0.5]
+    if tag == "cont":
+        sn, v_sgn = str(desc[1]), int(desc[2])
+        return sn if v_sgn > 0 else ["-", 0, sn]
+    if tag == "and":
+        return ["and", _materialize_desc(desc[1], in_set_fn), _materialize_desc(desc[2], in_set_fn)]
+    if tag == "and_not":
+        return ["and", _materialize_desc(desc[1], in_set_fn), ["not", _materialize_desc(desc[2], in_set_fn)]]
+    if tag == "or":
+        return ["or", _materialize_desc(desc[1], in_set_fn), _materialize_desc(desc[2], in_set_fn)]
+    if tag == "if0":
+        return ["if", _materialize_desc(desc[1], in_set_fn), _materialize_desc(desc[2], in_set_fn), 0]
+    raise ValueError(f"unknown factor descriptor tag: {tag!r}")
+
+
+def _eval_desc_split(
+    desc: tuple[Any, ...],
+    x_lags: dict[int, np.ndarray],
+    stream_info: dict[str, dict[str, Any]],
+    split: str,
+    lut: np.ndarray,
+) -> np.ndarray:
+    """Evaluate a winning raw factor descriptor into float64 features on the requested split."""
+    tag = desc[0]
+    if tag == "tok":
+        return _fast_isin(x_lags[int(desc[1])], desc[2], lut).astype(np.float64)
+    if tag == "seed":
+        lag, sn = int(desc[1]), str(desc[2])
+        arr = stream_info[sn][f"bool_{split}"].astype(np.float64)
+        return arr if lag == 0 else _shift_array(arr, lag)
+    if tag == "cont":
+        sn, v_sgn = str(desc[1]), int(desc[2])
+        return stream_info[sn][f"act_{split}"] * float(v_sgn)
+    if tag == "and":
+        a = _eval_desc_split(desc[1], x_lags, stream_info, split, lut) > 0.5
+        b = _eval_desc_split(desc[2], x_lags, stream_info, split, lut) > 0.5
+        return (a & b).astype(np.float64)
+    if tag == "and_not":
+        a = _eval_desc_split(desc[1], x_lags, stream_info, split, lut) > 0.5
+        b = _eval_desc_split(desc[2], x_lags, stream_info, split, lut) > 0.5
+        return (a & (~b)).astype(np.float64)
+    if tag == "or":
+        a = _eval_desc_split(desc[1], x_lags, stream_info, split, lut) > 0.5
+        b = _eval_desc_split(desc[2], x_lags, stream_info, split, lut) > 0.5
+        return (a | b).astype(np.float64)
+    if tag == "if0":
+        g = _eval_desc_split(desc[1], x_lags, stream_info, split, lut) > 0.5
+        v = _eval_desc_split(desc[2], x_lags, stream_info, split, lut)
+        return np.where(g, v, 0.0)
+    raise ValueError(f"unknown factor descriptor tag: {tag!r}")
+
+
+def _lift_bgdn_conv_circuits(
+    lst: asm.Listing,
+    base_run: interp.Run,
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+    *,
+    dev: torch.device,
+    dt: torch.dtype,
+    cfg: DecompileConfig,
+    scores: dict[str, np.ndarray],
+    W_E_dt: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    rs_lenses: lens.RSLenses | None,
+    layer_range: tuple[int, int],
+    claimed_ov: set[tuple[int, int, int]],
+    claimed_mlp: set[tuple[int, int]],
+    lifted_unit_dof: dict[str, int],
+    unit_to_stream: dict[str, str],
+    stream_info: dict[str, dict[str, Any]],
+    stream_exprs: list[tuple[str, Any, str, str]],
+    combine_rules: list[tuple[Any, str]],
+    circuits: list[_CircuitEntry],
+    used_names: set[str],
+    rho_out_tr: float,
+    stream_stats: Any | None = None,
+    scan_all_band_units: bool = False,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    use_str_lits: bool = False,
+    val_kl_on_off: Callable[..., tuple[float, float]] | None = None,
+    layer_act_cpu: Callable[[int, str], np.ndarray] | None = None,
+    s_read_batch_tensor: Callable[[int, str, np.ndarray], torch.Tensor] | None = None,
+    s_write_dvec: Callable[[int, str, np.ndarray], np.ndarray] | None = None,
+    r_write_dvec: Callable[[int, str, np.ndarray], np.ndarray] | None = None,
+    materialize_stream: Callable[[str], None] | None = None,
+) -> list[_CircuitEntry]:
+    """Mechanism 3A + 3C: bGDN 4-tap conv window / n-gram & shifted-composition detector."""
+    l_lo, l_hi = layer_range
+    vs, T = int(x_tr.shape[0]), int(x_tr.shape[1])
+    if T < 2:
+        return []
+    d = lst.d
+    V = int(lst.vocab) if lst.vocab is not None else int(W_E_dt.shape[0])
+    max_set = min(12, max(8, cfg.max_set_tokens))
+    _in_set = lambda s_ex, tids: _in_set_expr(
+        s_ex, tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token
+    )
+    _out_tgt = lambda tids: _out_target_expr(
+        tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token
+    )
+    _act_cpu = layer_act_cpu or (lambda li, ka: base_run.layers[li][ka].detach().float().cpu().numpy())
+
+    def _sr_batch(li: int, W_c: np.ndarray) -> torch.Tensor:
+        if s_read_batch_tensor is not None:
+            return s_read_batch_tensor(li, "attn", W_c)
+        if rs_lenses is not None:
+            return rs_lenses.s_read_batch_tensor(li, "attn", W_c, W_E_dt)
+        return torch.as_tensor(np.ascontiguousarray(W_c, dtype=np.float32), device=dev, dtype=dt) @ W_E_dt.T
+
+    def _sw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
+        if s_write_dvec is not None:
+            return s_write_dvec(li, site, v_d)
+        return v_d.astype(np.float64)
+
+    def _rw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
+        if r_write_dvec is not None:
+            return r_write_dvec(li, site, v_d)
+        if rs_lenses is not None:
+            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
+            return R @ v_d.astype(np.float64)
+        return v_d.astype(np.float64)
+
+    def _sharp_d(W_t: torch.Tensor, v_d: np.ndarray) -> tuple[str, list[int], float, float]:
+        vt = torch.as_tensor(np.ascontiguousarray(v_d, dtype=np.float32), device=dev, dtype=W_t.dtype)
+        u_t = vt.unsqueeze(0) @ W_t.T
+        return _select_sharp_targets_batch(
+            u_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac
+        )[0][0]
+
+    def _mat(sn: str) -> None:
+        if materialize_stream is not None:
+            materialize_stream(sn)
+
+    x_tr_lags = {k: _lag_arr(x_tr, k) for k in range(min(4, T))}
+    x_va_lags = {k: _lag_arr(x_va, k) for k in range(min(4, T))}
+    pos_maps_lags = {k: _build_token_index(arr) for k, arr in x_tr_lags.items()}
+    isin_lut = _make_isin_lut(max(V, int(W_U_dt.shape[0])), x_tr, x_va)
+    N_tr = int(x_tr.size)
+    added: list[_CircuitEntry] = []
+
+    for l in range(l_lo, l_hi):
+        ly = lst.layers[l]
+        if ly.mixer != "bgdn" or ly.v_conv is None or ly.v_conv.shape[-1] < 2:
+            continue
+        H, D = ly.heads, ly.head_dim
+        K = int(ly.v_conv.shape[-1])
+        ov_all_l = _act_cpu(l, "ov")  # [B, Tq, H*D]
+        if ov_all_l.shape[1] != T:
+            continue
+        alpha_all_l = _act_cpu(l, "alpha") if "alpha" in base_run.layers[l] else None
+
+        # Gather unclaimed live OV units with `lag_frac >= 0.20`
+        cand_hcs: list[tuple[float, int, int, int, int, int, np.ndarray]] = []
+        ov_sc_l = scores["ov"][l]
+        for h in range(H):
+            for c in range(D):
+                if (l, h, c) in claimed_ov or not ly.ov[h, c, 2].any():
+                    continue
+                w_lag = ly.v_conv[h, c].astype(np.float64)[::-1]  # index = lag (0..K-1)
+                w_abs = np.abs(w_lag)
+                w_tot = float(w_abs.sum())
+                if w_tot < 1e-8:
+                    continue
+                lag_frac = float(w_abs[1:].sum() / w_tot)
+                if lag_frac < 0.20:
+                    continue
+                tau_1 = int(np.argmax(w_abs))
+                tau_nz = 1 + int(np.argmax(w_abs[1:]))
+                if tau_nz >= T:
+                    continue
+                tap_sgn_nz = 1 if float(w_lag[tau_nz]) >= 0.0 else -1
+                cand_hcs.append((float(ov_sc_l[h, c]), h, c, tau_1, tau_nz, tap_sgn_nz, w_lag))
+
+        if not cand_hcs:
+            continue
+        cand_hcs.sort(key=lambda z: -z[0])
+        if not scan_all_band_units:
+            cand_hcs = cand_hcs[: max(cfg.top_k_ov_units, 128)]
+
+        n_c = len(cand_hcs)
+        W_v_mat = np.stack([ly.ov[h, c, 1] for _, h, c, *_ in cand_hcs], axis=0)
+        W_g_mat = np.stack([ly.ov[h, c, 0] for _, h, c, *_ in cand_hcs], axis=0)
+
+        # Chunked on-device batched S-lens on W_v and W_g (zero [N, V] CPU copy)
+        v_peaks: list[tuple[list[int], list[int]]] = []
+        g_peaks: list[tuple[list[int], list[int]]] = []
+        v_specs: list[tuple[list[int], list[int]]] = []
+        g_specs: list[tuple[list[int], list[int]]] = []
+        for s0 in range(0, n_c, 256):
+            e0 = min(n_c, s0 + 256)
+            sr_v = _sr_batch(l, W_v_mat[s0:e0])
+            v_peaks.extend(_extract_slens_peaks_batch(sr_v, max_tokens=max_set))
+            if V >= 64:
+                v_specs.extend(_spectral_s_read_tokens_batch(sr_v, max_tokens=max_set))
+            else:
+                v_specs.extend([([], []) for _ in range(e0 - s0)])
+            del sr_v
+            sr_g = _sr_batch(l, W_g_mat[s0:e0])
+            g_peaks.extend(_extract_slens_peaks_batch(sr_g, max_tokens=max_set))
+            if V >= 64:
+                g_specs.extend(_spectral_s_read_tokens_batch(sr_g, max_tokens=max_set))
+            else:
+                g_specs.extend([([], []) for _ in range(e0 - s0)])
+            del sr_g
+
+        # Precompute upstream `seed_streams` alignment against `W_v_mat` (`[n_c, n_seeds]`)
+        up_streams: list[tuple[str, dict[str, Any]]] = []
+        for sn, si in stream_info.items():
+            if si.get("write_dir") is not None and int(si.get("layer", -1)) < l:
+                up_streams.append((sn, si))
+        cos_v_up: np.ndarray | None = None
+        if up_streams:
+            S_dirs = np.stack([si["write_dir"].astype(np.float64) for _, si in up_streams], axis=0)
+            S_dirs /= np.maximum(np.linalg.norm(S_dirs, axis=-1, keepdims=True), 1e-12)
+            Wv_n = W_v_mat.astype(np.float64)
+            Wv_n /= np.maximum(np.linalg.norm(Wv_n, axis=-1, keepdims=True), 1e-12)
+            cos_v_up = Wv_n @ S_dirs.T  # [n_c, n_seeds]
+
+        ov_tr_l = ov_all_l[:vs].astype(np.float64)
+        ov_va_l = ov_all_l[vs:].astype(np.float64)
+        kurt_l = _excess_kurtosis(ov_tr_l.reshape(-1, H * D))
+        raw_winners: list[dict[str, Any]] = []
+
+        for idx_u, (sc_u, h, c, tau_1, tau_nz, tap_sgn_nz, w_lag) in enumerate(cand_hcs):
+            u = h * D + c
+            a_tr_raw = ov_tr_l[:, :, u]
+            a_va_raw = ov_va_l[:, :, u]
+            if float(a_tr_raw.std()) < 1e-5:
+                continue
+            a_med = float(np.median(alpha_all_l[:vs, :, h])) if alpha_all_l is not None else 0.0
+            p_max, n_max = float(a_tr_raw.max()), float(abs(a_tr_raw.min()))
+            pole_signs = [1] if p_max >= n_max else [-1]
+            if min(p_max, n_max) >= max(0.5, 0.35 * max(p_max, n_max)):
+                pole_signs.append(-pole_signs[0])
+
+            w_abs = np.abs(w_lag)
+            w_tot = float(w_abs.sum()) + 1e-12
+            do_emp = (stream_stats is None) or (idx_u < 64) or (float(kurt_l[u]) >= 8.0)
+            b_dof_u = _ov_unit_dof(ly, h, c)
+
+            for sgn in pole_signs:
+                a_tr_p = a_tr_raw * sgn
+                a_va_p = a_va_raw * sgn
+                y_flat = a_tr_p.reshape(-1)
+                y_c = y_flat - y_flat.mean()
+                y_ss = float(np.dot(y_c, y_c))
+                if y_ss < 1e-10:
+                    continue
+
+                eff_v_pos = (sgn * tap_sgn_nz) > 0
+                v_pk = v_peaks[idx_u][0] if eff_v_pos else v_peaks[idx_u][1]
+                v_sp = v_specs[idx_u][0] if eff_v_pos else v_specs[idx_u][1]
+                g_pk = g_peaks[idx_u][0]
+                g_sp = g_specs[idx_u][0]
+
+                def _tok_sets_for_lag(lag_k: int, extra_slens: list[list[int]]) -> list[list[int]]:
+                    sets_out: list[list[int]] = []
+                    seen_ts: set[tuple[int, ...]] = set()
+                    pmap = pos_maps_lags.get(lag_k)
+                    if pmap is None:
+                        return sets_out
+
+                    def _add(ts: list[int]) -> None:
+                        if not ts:
+                            return
+                        sub = _greedy_prune_tokens(
+                            ts, pmap, y_c, y_ss,
+                            max_tokens=max_set, first_min_r2=0.08, min_gain=0.02, allow_weak_seed=True,
+                        )
+                        if not sub:
+                            return
+                        tk = tuple(sub)
+                        if tk not in seen_ts:
+                            seen_ts.add(tk)
+                            sets_out.append(sub)
+
+                    st_t = _stream_lag_toks(stream_stats, l, "ov", u, sgn, lag_k, max_set)
+                    _add(st_t)
+                    for es in extra_slens:
+                        _add(es)
+                    if do_emp and lag_k in x_tr_lags:
+                        emp_t = _top_firing_tokens(a_tr_p, x_tr_lags[lag_k], max_tokens=max_set)
+                        _add(emp_t)
+                    return sets_out
+
+                sets_tau = _tok_sets_for_lag(tau_nz, [v_sp, v_pk])
+                sets_0 = _tok_sets_for_lag(0, [g_sp, g_pk])
+
+                cands_desc: list[tuple[tuple[Any, ...], np.ndarray, str, list[int], list[str], float]] = []
+                # (desc, f_tr, sub_tag, slug_tids, dep_streams, extra_min_r2)
+
+                # 1. Pure shifted token predicate at dominant nonzero lag `tau_nz`
+                tau_masks: list[tuple[list[int], np.ndarray, float]] = []
+                for ts in sets_tau[:4]:
+                    m_tr = _fast_isin(x_tr_lags[tau_nz], ts, isin_lut)
+                    n_m_tr = int(m_tr.sum())
+                    if n_m_tr <= 0 or n_m_tr >= N_tr:
+                        continue
+                    r2_t = _bin_pos_r2(n_m_tr, float(y_c[m_tr.reshape(-1)].sum()), N_tr, y_ss)
+                    tau_masks.append((ts, m_tr, r2_t))
+                    cands_desc.append((("tok", tau_nz, tuple(ts)), m_tr.astype(np.float64), "shift-pred", ts, [], 0.0))
+
+                # 2. Gated lag-`tau_nz` bigram: `(and (in? (shift tau in) S_tau) (in? in S_0))`
+                zero_masks: list[tuple[list[int], np.ndarray, float]] = []
+                for ts0 in sets_0[:4]:
+                    m0_tr = _fast_isin(x_tr_lags[0], ts0, isin_lut)
+                    n_m0 = int(m0_tr.sum())
+                    if n_m0 <= 0 or n_m0 >= N_tr:
+                        continue
+                    r2_0 = _bin_pos_r2(n_m0, float(y_c[m0_tr.reshape(-1)].sum()), N_tr, y_ss)
+                    zero_masks.append((ts0, m0_tr, r2_0))
+
+                for ts_t, mt_tr, r2_t in tau_masks[:3]:
+                    for ts_0, m0_tr, r2_0 in zero_masks[:3]:
+                        mc_tr = mt_tr & m0_tr
+                        if int(mc_tr.sum()) < 2:
+                            continue
+                        desc_c = ("and", ("tok", tau_nz, tuple(ts_t)), ("tok", 0, tuple(ts_0)))
+                        cands_desc.append((desc_c, mc_tr.astype(np.float64), "gated-bigram", ts_t[:2] + ts_0[:2], [], max(r2_t, r2_0) + 0.08))
+
+                # 3. Multi-lag bigram / disjunction when multiple taps carry >= 15% weight
+                if K >= 3 and T >= 3 and w_abs[1] >= 0.15 * w_tot and w_abs[2] >= 0.15 * w_tot:
+                    sets_1 = sets_tau if tau_nz == 1 else _tok_sets_for_lag(1, [v_pk])
+                    sets_2 = sets_tau if tau_nz == 2 else _tok_sets_for_lag(2, [v_pk])
+                    if sets_1 and sets_2:
+                        m1_tr = _fast_isin(x_tr_lags[1], sets_1[0], isin_lut)
+                        m2_tr = _fast_isin(x_tr_lags[2], sets_2[0], isin_lut)
+                        r2_1 = _bin_pos_r2(int(m1_tr.sum()), float(y_c[m1_tr.reshape(-1)].sum()), N_tr, y_ss)
+                        r2_2 = _bin_pos_r2(int(m2_tr.sum()), float(y_c[m2_tr.reshape(-1)].sum()), N_tr, y_ss)
+                        if int((m1_tr & m2_tr).sum()) >= 2:
+                            desc_a = ("and", ("tok", 2, tuple(sets_2[0])), ("tok", 1, tuple(sets_1[0])))
+                            cands_desc.append((desc_a, (m1_tr & m2_tr).astype(np.float64), "multilag-and", sets_2[0][:2] + sets_1[0][:2], [], max(r2_1, r2_2) + 0.08))
+                        if (m1_tr | m2_tr).any():
+                            desc_o = ("or", ("tok", 1, tuple(sets_1[0])), ("tok", 2, tuple(sets_2[0])))
+                            cands_desc.append((desc_o, (m1_tr | m2_tr).astype(np.float64), "multilag-or", sets_1[0][:2] + sets_2[0][:2], [], 0.0))
+
+                if w_abs[0] >= 0.15 * w_tot and w_abs[1] >= 0.15 * w_tot and zero_masks:
+                    m1_tr = tau_masks[0][1] if (tau_nz == 1 and tau_masks) else None
+                    ts_1 = tau_masks[0][0] if (tau_nz == 1 and tau_masks) else None
+                    if m1_tr is not None and ts_1 is not None:
+                        ts_0, m0_tr, _ = zero_masks[0]
+                        desc_w = ("or", ("tok", 0, tuple(ts_0)), ("tok", 1, tuple(ts_1)))
+                        cands_desc.append((desc_w, (m0_tr | m1_tr).astype(np.float64), "window-or", ts_0[:2] + ts_1[:2], [], 0.0))
+
+                # 4. Shifted upstream `seed_stream` composition (`w_v` aligned with committed upstream rep)
+                if cos_v_up is not None:
+                    row_cos = cos_v_up[idx_u]
+                    top_s_idx = np.argsort(-np.abs(row_cos))[:2]
+                    for si_k in top_s_idx.tolist():
+                        if abs(float(row_cos[si_k])) < 0.12:
+                            continue
+                        sn, sinfo = up_streams[si_k]
+                        sb_tr = _shift_array(sinfo["bool_tr"].astype(np.float64), tau_nz)
+                        if sb_tr.sum() < 2:
+                            continue
+                        sh_desc = ("seed", tau_nz, sn, sinfo["kind"] == "bool")
+                        r2_sh = float(_batch_pos_r2(y_c, y_ss, sb_tr.reshape(1, -1))[0])
+                        cands_desc.append((sh_desc, sb_tr, "shift-rep", [], [sn], 0.0))
+                        if zero_masks:
+                            ts_0, m0_tr, r2_0 = zero_masks[0]
+                            mc_tr = (sb_tr > 0.5) & m0_tr
+                            if int(mc_tr.sum()) >= 2:
+                                desc_rg = ("and", sh_desc, ("tok", 0, tuple(ts_0)))
+                                cands_desc.append((desc_rg, mc_tr.astype(np.float64), "shift-rep-gated", ts_0[:2], [sn], max(r2_sh, r2_0) + 0.08))
+
+                if not cands_desc:
+                    continue
+
+                F_mat = np.stack([c_item[1].reshape(-1) for c_item in cands_desc], axis=0)
+                r2_arr = _batch_pos_r2(y_c, y_ss, F_mat)
+                # Baseline pure lag-0 R^2: a conv-lag circuit must genuinely beat pure lag-0!
+                r2_lag0_best = max((zm[2] for zm in zero_masks), default=0.0)
+                # Prefer higher R^2 with a tiny parsimony bonus for lower expr_dof
+                best_idx = -1
+                best_obj = -1.0
+                for ci_k, c_item in enumerate(cands_desc):
+                    r2_k = float(r2_arr[ci_k])
+                    if r2_k < max(0.25, r2_lag0_best + 0.04, c_item[5]):
+                        continue
+                    # Protect stateful high-alpha channels from weak local approximations
+                    if a_med >= 0.75 and r2_k < 0.55:
+                        continue
+                    e_dof_k = _desc_dof(c_item[0])
+                    if cfg.strict_dof and not scan_all_band_units and e_dof_k >= b_dof_u:
+                        continue
+                    obj_k = r2_k - 0.002 * e_dof_k
+                    if obj_k > best_obj:
+                        best_obj = obj_k
+                        best_idx = ci_k
+
+                if best_idx < 0:
+                    continue
+                desc_b, f_tr_b, sub_tag, slug_tids, dep_streams, _ = cands_desc[best_idx]
+                r2_best = float(r2_arr[best_idx])
+                raw_winners.append({
+                    "r2_tr": r2_best,
+                    "l": l, "h": h, "c": c, "u": u, "sgn": sgn, "sc": sc_u,
+                    "seed_uid": f"L{l} OV {h}.{c}{'+' if sgn > 0 else '-'}",
+                    "desc": desc_b,
+                    "f_tr": f_tr_b,
+                    "sub_tag": sub_tag,
+                    "tau_nz": tau_nz,
+                    "slug_tids": slug_tids,
+                    "dep_streams": dep_streams,
+                    "a_tr": a_tr_p,
+                    "a_va": a_va_p,
+                    "a_med": a_med,
+                })
+
+        if not raw_winners:
+            continue
+
+        # Mechanism 3C: Deduplicate by raw descriptor, recruit co-firing siblings, greedily claim disjoint clusters
+        raw_winners.sort(key=lambda z: -z["r2_tr"])
+        by_desc: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for rw in raw_winners:
+            dk = rw["desc"]
+            if dk not in by_desc:
+                rw["seed_uids"] = [rw["seed_uid"]]
+                by_desc[dk] = rw
+            else:
+                if rw["seed_uid"] not in by_desc[dk]["seed_uids"]:
+                    by_desc[dk]["seed_uids"].append(rw["seed_uid"])
+
+        excl_layer: set[str] = {f"L{li} OV {hi}.{ci}" for (li, hi, ci) in claimed_ov if li == l}
+        excl_layer |= {f"L{li} MLP {mi}" for (li, mi) in claimed_mlp if li == l}
+        # Keep downstream L{l} MLP units free for `_lift_split_swiglu_circuits` (which may lift them
+        # as strictly higher-R^2 conjunctions over this OV stream!).
+        excl_ov_recruit = excl_layer | {f"L{l} MLP {mi}" for mi in range(ly.mlp.shape[0])}
+
+        clusters: list[dict[str, Any]] = []
+        seen_seed_bases: set[str] = set()
+        for rw in sorted(by_desc.values(), key=lambda z: -z["r2_tr"]):
+            s_bases = [su.rstrip("+-") for su in rw["seed_uids"]]
+            if all(sb in seen_seed_bases for sb in s_bases):
+                continue
+            rw["f_va"] = _eval_desc_split(rw["desc"], x_va_lags, stream_info, "va", isin_lut)
+            if scan_all_band_units:
+                rec = recruit_units_for_features(
+                    lst, base_run, l,
+                    rw["f_tr"][..., None], rw["f_va"][..., None], vs,
+                    rw["seed_uids"], excl_ov_recruit,
+                    min_r2_tr=0.35, min_r2_va=0.30, max_units=96, device=dev,
+                )
+                rw["recruited"] = True
+            else:
+                rec = list(rw["seed_uids"])
+                rw["recruited"] = False
+            for ru in rec:
+                seen_seed_bases.add(ru.rstrip("+-"))
+            rw["rec_units"] = rec
+            rw["cluster_score"] = rw["r2_tr"] * math.sqrt(max(1, len(rec)))
+            clusters.append(rw)
+
+        clusters.sort(key=lambda z: -z["cluster_score"])
+        layer_taken: set[str] = set(excl_layer)
+        run_causal = (val_kl_on_off is not None) and (cfg.verify_subcircuit or not scan_all_band_units)
+        n_causal_checks = 0
+        max_causal_per_layer = 32
+
+        for cl in clusters:
+            kept_units = [u_s for u_s in cl["rec_units"] if u_s.rstrip("+-") not in layer_taken]
+            if not kept_units:
+                continue
+            b_dof = sum(_unit_dof_by_name(lst, u_s) for u_s in kept_units)
+            e_dof_est = _desc_dof(cl["desc"])
+            if cfg.strict_dof and e_dof_est >= b_dof:
+                continue
+
+            # Held-out R^2 verification (train-fitted slope/intercept, zero val peeking!)
+            r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
+            if r2_va < 0.20:
+                continue
+
+            mask_tr = cl["f_tr"] > 0.5
+            mask_va = cl["f_va"] > 0.5
+            kl_on: float | None = None
+            kl_off: float | None = None
+            if run_causal and n_causal_checks < max_causal_per_layer:
+                if not (mask_va.any() and (~mask_va).any()):
+                    continue
+                ab_grp: dict[str, torch.Tensor] = {}
+                for u_s in kept_units:
+                    bu = u_s.rstrip("+-")
+                    pts = bu.split()
+                    if pts[1] == "OV":
+                        hi, ci = (int(z) for z in pts[2].split(".", 1))
+                        u_flat = hi * D + ci
+                        tr_u = ov_tr_l[:, :, u_flat]
+                    else:
+                        mi = int(pts[2])
+                        tr_u = _act_cpu(l, "mlp")[:vs, :, mi]
+                    off_v = float(tr_u[~mask_tr].mean()) if (~mask_tr).any() else float(tr_u.mean())
+                    ab_grp[bu] = torch.full((1, T), off_v, device=dev, dtype=dt)
+                assert val_kl_on_off is not None
+                kl_on, kl_off = val_kl_on_off(mask_va, ablate=ab_grp)
+                n_causal_checks += 1
+                if kl_on <= max(1e-5, 1.25 * kl_off):
+                    continue
+
+            ex_c = _materialize_desc(cl["desc"], _in_set)
+            e_dof = shrdlu.expr_dof(ex_c)
+            if cfg.strict_dof and e_dof >= b_dof:
+                continue
+
+            for dep in cl["dep_streams"]:
+                _mat(dep)
+
+            # Aggregate S/R writes across recruited units
+            w_s_sum = np.zeros(d, dtype=np.float64)
+            w_r_sum = np.zeros(d, dtype=np.float64)
+            w_dir_sum = np.zeros(d, dtype=np.float64)
+            a_sc_tr = float(cl["a_tr"][mask_tr].mean()) if mask_tr.any() else 1.0
+            for u_s in kept_units:
+                info_w = _unit_write_vec_by_name(lst, u_s)
+                if info_w is not None:
+                    li_w, site_w, wv = info_w
+                    w_dir_sum += wv
+                    w_s_sum += a_sc_tr * _sw_d(li_w, site_w, wv)
+                    w_r_sum += a_sc_tr * _rw_d(li_w, site_w, wv)
+            pol_s, tgt_s, ef_s, _ = _sharp_d(W_E_dt, w_s_sum)
+            pol_r, tgt_r, ef_r, mean_r = _sharp_d(W_U_dt, w_r_sum)
+            basis_tag = f"S->{'S+R' if (pol_s != 'none' and pol_r != 'none') else ('R' if pol_r != 'none' else ('S' if pol_s != 'none' else 'latent'))}"
+
+            cname = _slug_name(f"conv{cl['tau_nz']}", cl["slug_tids"], decode_token, used_names)
+            gl = f"{cl['sub_tag']} lag-{cl['tau_nz']} ({_gloss_tokens(cl['slug_tids'][:4], decode_token)}, r2_tr={cl['r2_tr']:.2f}, r2_va={r2_va:.2f})"
+            if pol_r != "none":
+                gl += f" => {pol_r} {_gloss_tokens(tgt_r[:4], decode_token)}"
+
+            entry = _CircuitEntry(
+                name=cname, kind="bgdn-conv", expr=ex_c,
+                units=kept_units, layers=[l],
+                relp_score=float(cl["sc"]), bank_dof=b_dof, expr_dof=e_dof,
+                ablate_kl=None if kl_on is None else round(kl_on, 5),
+                control_kl=None if kl_off is None else round(kl_off, 5),
+                metrics={
+                    "basis": basis_tag, "sub_kind": cl["sub_tag"], "tau_nz": cl["tau_nz"],
+                    "r2_tr": round(cl["r2_tr"], 4), "r2_va": round(r2_va, 4),
+                    "n_units": len(kept_units), "s_out": tgt_s[:4], "r_out": tgt_r[:4],
+                },
+                is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=cl["h"] if len(kept_units) == 1 else None,
+                recruited=bool(cl.get("recruited", False)),
+                notes=f"[{basis_tag}] bGDN conv {cl['sub_tag']} ({len(kept_units)} units): {gl}",
+            )
+            circuits.append(entry)
+            added.append(entry)
+            stream_exprs.append((cname, ex_c, "bgdn-conv", gl))
+
+            w_dir_n = float(np.linalg.norm(w_dir_sum))
+            stream_info[cname] = {
+                "kind": "bool",
+                "act_tr": cl["f_tr"], "act_va": cl["f_va"],
+                "bool_tr": mask_tr, "bool_va": mask_va,
+                "gloss": gl, "layer": l, "sublayer": "attn",
+                "write_dir": (w_dir_sum / w_dir_n).astype(np.float32) if w_dir_n > 1e-8 else None,
+            }
+            for u_s in kept_units:
+                bu = u_s.rstrip("+-")
+                layer_taken.add(bu)
+                lifted_unit_dof[bu] = _unit_dof_by_name(lst, bu)
+                unit_to_stream[bu] = cname
+                pts = bu.split()
+                if pts[1] == "OV":
+                    hi, ci = (int(z) for z in pts[2].split(".", 1))
+                    claimed_ov.add((l, hi, ci))
+                elif pts[1] == "MLP":
+                    claimed_mlp.add((l, int(pts[2])))
+
+            if pol_r in ("boost", "suppress") and tgt_r:
+                w_eff = _round_clean(abs(mean_r / max(rho_out_tr, 1e-6)))
+                if float(w_eff) > 0.05:
+                    combine_rules.append(([pol_r, cname, _out_tgt(tgt_r), w_eff], _gloss_tokens(tgt_r[:4], decode_token)))
+
+    return added
+
+
+def _lift_split_swiglu_circuits(
+    lst: asm.Listing,
+    base_run: interp.Run,
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+    *,
+    dev: torch.device,
+    dt: torch.dtype,
+    cfg: DecompileConfig,
+    scores: dict[str, np.ndarray],
+    W_E_dt: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    rs_lenses: lens.RSLenses | None,
+    layer_range: tuple[int, int],
+    claimed_ov: set[tuple[int, int, int]],
+    claimed_mlp: set[tuple[int, int]],
+    lifted_unit_dof: dict[str, int],
+    unit_to_stream: dict[str, str],
+    stream_info: dict[str, dict[str, Any]],
+    stream_exprs: list[tuple[str, Any, str, str]],
+    combine_rules: list[tuple[Any, str]],
+    refine_rules: list[tuple[Any, str]],
+    circuits: list[_CircuitEntry],
+    used_names: set[str],
+    rho_out_tr: float,
+    stream_stats: Any | None = None,
+    scan_all_band_units: bool = False,
+    include_single_factor: bool = True,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    use_str_lits: bool = False,
+    val_kl_on_off: Callable[..., tuple[float, float]] | None = None,
+    layer_act_cpu: Callable[[int, str], np.ndarray] | None = None,
+    layer_draft_top1: Callable[[int, str], np.ndarray] | None = None,
+    s_read_batch_tensor: Callable[[int, str, np.ndarray], torch.Tensor] | None = None,
+    s_write_dvec: Callable[[int, str, np.ndarray], np.ndarray] | None = None,
+    r_write_dvec: Callable[[int, str, np.ndarray], np.ndarray] | None = None,
+    materialize_stream: Callable[[str], None] | None = None,
+) -> list[_CircuitEntry]:
+    """Mechanism 3B + 3C: Split `w_g`/`w_u` SwiGLU conjunction, gated-value & bulk MLP detector."""
+    if lst.mlp_dim <= 0:
+        return []
+    l_lo, l_hi = layer_range
+    L, d = lst.n_layers, lst.d
+    vs, T = int(x_tr.shape[0]), int(x_tr.shape[1])
+    V = int(lst.vocab) if lst.vocab is not None else int(W_E_dt.shape[0])
+    max_set = min(12, max(8, cfg.max_set_tokens))
+    _in_set = lambda s_ex, tids: _in_set_expr(
+        s_ex, tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token
+    )
+    _out_tgt = lambda tids: _out_target_expr(
+        tids, use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token
+    )
+    _act_cpu = layer_act_cpu or (lambda li, ka: base_run.layers[li][ka].detach().float().cpu().numpy())
+
+    def _sr_batch(li: int, W_c: np.ndarray) -> torch.Tensor:
+        if s_read_batch_tensor is not None:
+            return s_read_batch_tensor(li, "mlp", W_c)
+        if rs_lenses is not None:
+            return rs_lenses.s_read_batch_tensor(li, "mlp", W_c, W_E_dt)
+        return torch.as_tensor(np.ascontiguousarray(W_c, dtype=np.float32), device=dev, dtype=dt) @ W_E_dt.T
+
+    def _sw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
+        if s_write_dvec is not None:
+            return s_write_dvec(li, site, v_d)
+        return v_d.astype(np.float64)
+
+    def _rw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
+        if r_write_dvec is not None:
+            return r_write_dvec(li, site, v_d)
+        if rs_lenses is not None:
+            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
+            return R @ v_d.astype(np.float64)
+        return v_d.astype(np.float64)
+
+    def _sharp_d(W_t: torch.Tensor, v_d: np.ndarray) -> tuple[str, list[int], float, float]:
+        vt = torch.as_tensor(np.ascontiguousarray(v_d, dtype=np.float32), device=dev, dtype=W_t.dtype)
+        u_t = vt.unsqueeze(0) @ W_t.T
+        return _select_sharp_targets_batch(
+            u_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac
+        )[0][0]
+
+    def _mat(sn: str) -> None:
+        if materialize_stream is not None:
+            materialize_stream(sn)
+
+    x_tr_lag1 = _lag_arr(x_tr, 1) if T >= 2 else None
+    x_va_lag1 = _lag_arr(x_va, 1) if T >= 2 else None
+    x_tr_lags: dict[int, np.ndarray] = {0: x_tr}
+    x_va_lags: dict[int, np.ndarray] = {0: x_va}
+    if x_tr_lag1 is not None and x_va_lag1 is not None:
+        x_tr_lags[1] = x_tr_lag1
+        x_va_lags[1] = x_va_lag1
+    pos_maps_lags = {k: _build_token_index(arr) for k, arr in x_tr_lags.items()}
+    pos_map_0 = pos_maps_lags[0]
+    isin_lut = _make_isin_lut(max(V, int(W_U_dt.shape[0])), x_tr, x_va)
+    N_tr = int(x_tr.size)
+    added: list[_CircuitEntry] = []
+
+    for l in range(l_lo, l_hi):
+        ly = lst.layers[l]
+        if ly.mlp.shape[0] <= 0 or "mlp" not in base_run.layers[l]:
+            continue
+        mlp_all_l = _act_cpu(l, "mlp")  # [B, Tq, M]
+        if mlp_all_l.shape[1] != T:
+            continue
+        M_l = int(ly.mlp.shape[0])
+        mlp_sc_l = scores["mlp"][l]
+
+        live_m = [m for m in range(M_l) if (l, m) not in claimed_mlp and ly.mlp[m, 2].any()]
+        if not live_m:
+            continue
+        live_m.sort(key=lambda mi: -float(mlp_sc_l[mi]))
+        if not scan_all_band_units:
+            live_m = live_m[: max(cfg.top_k_mlp_units, 128)]
+
+        n_m = len(live_m)
+        W_g = ly.mlp[live_m, 0]  # [n_m, d]
+        W_u = ly.mlp[live_m, 1]  # [n_m, d]
+
+        # Chunked batched on-device S-lens on W_g and W_u (zero [M, V] CPU copy)
+        g_peaks: list[tuple[list[int], list[int]]] = []
+        u_peaks: list[tuple[list[int], list[int]]] = []
+        g_specs: list[tuple[list[int], list[int]]] = []
+        u_specs: list[tuple[list[int], list[int]]] = []
+        for s0 in range(0, n_m, 512):
+            e0 = min(n_m, s0 + 512)
+            sr_g = _sr_batch(l, W_g[s0:e0])
+            g_peaks.extend(_extract_slens_peaks_batch(sr_g, max_tokens=max_set))
+            if V >= 64:
+                g_specs.extend(_spectral_s_read_tokens_batch(sr_g, max_tokens=max_set))
+            else:
+                g_specs.extend([([], []) for _ in range(e0 - s0)])
+            del sr_g
+            sr_u = _sr_batch(l, W_u[s0:e0])
+            u_peaks.extend(_extract_slens_peaks_batch(sr_u, max_tokens=max_set))
+            if V >= 64:
+                u_specs.extend(_spectral_s_read_tokens_batch(sr_u, max_tokens=max_set))
+            else:
+                u_specs.extend([([], []) for _ in range(e0 - s0)])
+            del sr_u
+
+        # Late-layer batched R-lens reads (`W_read @ G.T @ R.T @ W_U.T`) for draft refinement
+        r_g_peaks: list[tuple[list[int], list[int]]] | None = None
+        draft_tr_l: np.ndarray | None = None
+        draft_va_l: np.ndarray | None = None
+        draft_pos_map: dict[int, np.ndarray] | None = None
+        if include_single_factor and l >= max(1, L // 2) and layer_draft_top1 is not None and f"L{l} mlp" in base_run.resid:
+            r_g_peaks = []
+            W_gu_sum = (W_g + W_u).astype(np.float32)
+            for s0 in range(0, n_m, 512):
+                e0 = min(n_m, s0 + 512)
+                rr_t = _r_read_batch_tensor_for_layer(rs_lenses, l, "mlp", W_gu_sum[s0:e0], W_U_dt)
+                r_g_peaks.extend(_extract_slens_peaks_batch(rr_t, max_tokens=max_set))
+                del rr_t
+            d_all = layer_draft_top1(l, "mlp")
+            draft_tr_l, draft_va_l = d_all[:vs], d_all[vs:]
+            draft_pos_map = _build_token_index(draft_tr_l)
+
+        # Cosine similarity against committed upstream `seed_streams` (`[n_m, n_seeds]`)
+        up_streams: list[tuple[str, dict[str, Any]]] = []
+        for sn, si in stream_info.items():
+            if si.get("write_dir") is None:
+                continue
+            sl_s = int(si.get("layer", -1))
+            ssub_s = str(si.get("sublayer", ""))
+            if sl_s < l or (sl_s == l and ssub_s == "attn"):
+                up_streams.append((sn, si))
+
+        cos_g_up: np.ndarray | None = None
+        cos_u_up: np.ndarray | None = None
+        if up_streams:
+            S_dirs = np.stack([si["write_dir"].astype(np.float64) for _, si in up_streams], axis=0)
+            S_dirs /= np.maximum(np.linalg.norm(S_dirs, axis=-1, keepdims=True), 1e-12)
+            Wg_n = W_g.astype(np.float64)
+            Wg_n /= np.maximum(np.linalg.norm(Wg_n, axis=-1, keepdims=True), 1e-12)
+            Wu_n = W_u.astype(np.float64)
+            Wu_n /= np.maximum(np.linalg.norm(Wu_n, axis=-1, keepdims=True), 1e-12)
+            cos_g_up = Wg_n @ S_dirs.T
+            cos_u_up = Wu_n @ S_dirs.T
+
+        mlp_tr_l = mlp_all_l[:vs].astype(np.float64)
+        mlp_va_l = mlp_all_l[vs:].astype(np.float64)
+        kurt_l = _excess_kurtosis(mlp_tr_l.reshape(-1, M_l))
+        raw_winners: list[dict[str, Any]] = []
+        raw_r_refine: list[dict[str, Any]] = []
+
+        for idx_m, m in enumerate(live_m):
+            a_tr_raw = mlp_tr_l[:, :, m]
+            a_va_raw = mlp_va_l[:, :, m]
+            if float(a_tr_raw.std()) < 1e-5:
+                continue
+            p_max, n_max = float(a_tr_raw.max()), float(abs(a_tr_raw.min()))
+            pole_signs = [1] if p_max >= n_max else [-1]
+            if min(p_max, n_max) >= max(1.0, 0.35 * max(p_max, n_max)):
+                pole_signs.append(-pole_signs[0])
+
+            do_emp = (stream_stats is None) or (n_m <= 128) or (idx_m < 96) or (float(kurt_l[m]) >= 8.0)
+            b_dof_m = _mlp_unit_dof(ly, m)
+
+            for sgn in pole_signs:
+                a_tr_p = a_tr_raw * sgn
+                a_va_p = a_va_raw * sgn
+                y_flat = a_tr_p.reshape(-1)
+                y_c = y_flat - y_flat.mean()
+                y_ss = float(np.dot(y_c, y_c))
+                if y_ss < 1e-10:
+                    continue
+
+                # Build compact raw factor descriptors for `g` (SiLU gate, active on positive side) and `u` (linear up, sign = sgn)
+                g_factors: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str]]] = []
+                u_factors: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str]]] = []
+                u_cont_factors: list[tuple[tuple[Any, ...], np.ndarray, list[str]]] = []
+
+                seen_g: set[tuple[Any, ...]] = set()
+                seen_u: set[tuple[Any, ...]] = set()
+
+                def _add_tok_factor(
+                    target_list: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str]]],
+                    seen_set: set[tuple[Any, ...]],
+                    toks: list[int],
+                    lag_k: int,
+                ) -> None:
+                    if not toks:
+                        return
+                    x_tr_k = x_tr_lags.get(lag_k)
+                    pmap = pos_maps_lags.get(lag_k)
+                    if x_tr_k is None or pmap is None:
+                        return
+                    sub = _greedy_prune_tokens(
+                        toks, pmap, y_c, y_ss,
+                        max_tokens=max_set, first_min_r2=0.08, min_gain=0.02, allow_weak_seed=True,
+                    )
+                    if not sub:
+                        return
+                    desc_f = ("tok", lag_k, tuple(sub))
+                    if desc_f in seen_set:
+                        return
+                    m_tr = _fast_isin(x_tr_k, sub, isin_lut)
+                    if m_tr.any() and not m_tr.all():
+                        seen_set.add(desc_f)
+                        target_list.append((desc_f, m_tr.astype(np.float64), sub, []))
+
+                # Stream stats lag-0 and lag-1 triggers
+                st_l0 = _stream_lag_toks(stream_stats, l, "mlp", m, sgn, 0, max_set)
+                st_l1 = _stream_lag_toks(stream_stats, l, "mlp", m, sgn, 1, max_set)
+                _add_tok_factor(g_factors, seen_g, st_l1, 1)
+                _add_tok_factor(g_factors, seen_g, st_l0, 0)
+                _add_tok_factor(u_factors, seen_u, st_l0, 0)
+                _add_tok_factor(u_factors, seen_u, st_l1, 1)
+
+                # S-lens sharp w_g (positive) and w_u (aligned with sgn; opposite pole for inhibitory `not`)
+                _add_tok_factor(g_factors, seen_g, g_specs[idx_m][0], 0)
+                _add_tok_factor(g_factors, seen_g, g_peaks[idx_m][0], 0)
+                u_pos_pk = u_peaks[idx_m][0] if sgn > 0 else u_peaks[idx_m][1]
+                u_neg_pk = u_peaks[idx_m][1] if sgn > 0 else u_peaks[idx_m][0]
+                u_pos_sp = u_specs[idx_m][0] if sgn > 0 else u_specs[idx_m][1]
+                u_neg_sp = u_specs[idx_m][1] if sgn > 0 else u_specs[idx_m][0]
+                _add_tok_factor(u_factors, seen_u, u_pos_sp, 0)
+                _add_tok_factor(u_factors, seen_u, u_pos_pk, 0)
+                u_neg_tok_lists = [tl for tl in (u_neg_sp, u_neg_pk) if tl]
+
+                # Empirical lag-0 and lag-1 firing tokens (for units without stream_stats or high kurtosis)
+                if do_emp:
+                    emp0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=max_set)
+                    _add_tok_factor(g_factors, seen_g, emp0, 0)
+                    _add_tok_factor(u_factors, seen_u, emp0, 0)
+                    if x_tr_lag1 is not None:
+                        emp1 = _top_firing_tokens(a_tr_p, x_tr_lag1, max_tokens=max_set)
+                        _add_tok_factor(g_factors, seen_g, emp1, 1)
+                        _add_tok_factor(u_factors, seen_u, emp1, 1)
+
+                # Upstream committed `seed_streams` aligned with w_g / w_u
+                if cos_g_up is not None and cos_u_up is not None:
+                    rg = cos_g_up[idx_m]
+                    for si_k in np.argsort(-np.abs(rg))[:2].tolist():
+                        if abs(float(rg[si_k])) >= 0.12:
+                            sn, sinfo = up_streams[si_k]
+                            desc_s = ("seed", 0, sn, sinfo["kind"] == "bool")
+                            if desc_s not in seen_g and sinfo["bool_tr"].any():
+                                seen_g.add(desc_s)
+                                g_factors.append((desc_s, sinfo["bool_tr"].astype(np.float64), [], [sn]))
+                    ru = cos_u_up[idx_m]
+                    for si_k in np.argsort(-np.abs(ru))[:2].tolist():
+                        c_val = float(ru[si_k])
+                        if abs(c_val) >= 0.12:
+                            sn, sinfo = up_streams[si_k]
+                            if sinfo["kind"] == "bool":
+                                desc_s = ("seed", 0, sn, True)
+                                if desc_s not in seen_u and sinfo["bool_tr"].any():
+                                    seen_u.add(desc_s)
+                                    u_factors.append((desc_s, sinfo["bool_tr"].astype(np.float64), [], [sn]))
+                            else:
+                                # Continuous / ordered upstream stream -> gated value `(if pred_g val_u 0)`
+                                v_sgn = 1 if (c_val * sgn) >= 0 else -1
+                                desc_v = ("cont", sn, v_sgn)
+                                u_cont_factors.append((desc_v, sinfo["act_tr"] * float(v_sgn), [sn]))
+                                desc_sb = ("seed", 0, sn, False)
+                                if desc_sb not in seen_u and sinfo["bool_tr"].any():
+                                    seen_u.add(desc_sb)
+                                    u_factors.append((desc_sb, sinfo["bool_tr"].astype(np.float64), [], [sn]))
+
+                if not g_factors and not u_factors and not u_cont_factors:
+                    continue
+
+                # Score single factors first so conjunctions MUST strictly beat both components!
+                all_singles = list(g_factors)
+                seen_all = {f[0] for f in all_singles}
+                for uf in u_factors:
+                    if uf[0] not in seen_all:
+                        seen_all.add(uf[0])
+                        all_singles.append(uf)
+
+                single_r2_map: dict[tuple[Any, ...], float] = {}
+                if all_singles:
+                    F_s = np.stack([f[1].reshape(-1) for f in all_singles], axis=0)
+                    r2_s = _batch_pos_r2(y_c, y_ss, F_s)
+                    for fi_k, f_item in enumerate(all_singles):
+                        single_r2_map[f_item[0]] = float(r2_s[fi_k])
+
+                # Keep top-4 g_factors and top-4 u_factors to keep conjunction evaluation microseconds-fast
+                g_top = sorted(g_factors, key=lambda f: -single_r2_map.get(f[0], 0.0))[:4]
+                u_top = sorted(u_factors, key=lambda f: -single_r2_map.get(f[0], 0.0))[:4]
+
+                cands: list[tuple[tuple[Any, ...], np.ndarray, str, list[int], list[str], float]] = []
+                # (desc, f_tr, ckind, slug_tids, dep_streams, min_r2_req)
+
+                # 1. Two-factor conjunction: `(and pred_g pred_u)` (strict ΔR² >= 0.08 over both!)
+                seen_pairs: set[frozenset[tuple[Any, ...]]] = set()
+                for gf in g_top:
+                    gk = gf[0]
+                    r2_g = single_r2_map.get(gk, 0.0)
+                    gm_tr = gf[1] > 0.5
+                    for uf in u_top:
+                        uk = uf[0]
+                        if gk == uk:
+                            continue
+                        pk_f = frozenset((gk, uk))
+                        if pk_f in seen_pairs:
+                            continue
+                        seen_pairs.add(pk_f)
+                        um_tr = uf[1] > 0.5
+                        if np.array_equal(gm_tr, um_tr):
+                            continue
+                        mc_tr = gm_tr & um_tr
+                        if int(mc_tr.sum()) < 2:
+                            continue
+                        r2_u = single_r2_map.get(uk, 0.0)
+                        req = max(0.25, max(r2_g, r2_u) + 0.08)
+                        desc_c = ("and", gk, uk)
+                        cands.append((desc_c, mc_tr.astype(np.float64), "swiglu-conj", gf[2][:2] + uf[2][:2], gf[3] + uf[3], req))
+
+                # 2. Inhibitory conjunction: `(and pred_g (not pred_neg))` (greedy ΔR² >= 0.02 per token, strict +0.10 margin!)
+                if u_neg_tok_lists:
+                    seen_neg_descs: set[tuple[Any, ...]] = set()
+                    for gf in g_top[:3]:
+                        r2_g = single_r2_map.get(gf[0], 0.0)
+                        gm_tr = gf[1] > 0.5
+                        gm_flat = gm_tr.reshape(-1)
+                        base_n = int(gm_flat.sum())
+                        if base_n < 4:
+                            continue
+                        base_s = float(y_c[gm_flat].sum())
+                        req_neg = max(0.25, r2_g + 0.10)
+                        for neg_list in u_neg_tok_lists:
+                            cur_n, cur_s, cur_r2 = base_n, base_s, r2_g
+                            kept_neg: list[int] = []
+                            seen_nt: set[int] = set()
+                            for t_raw in neg_list[:max_set]:
+                                t = int(t_raw)
+                                if t in seen_nt:
+                                    continue
+                                seen_nt.add(t)
+                                p_idx = pos_map_0.get(t)
+                                if p_idx is None:
+                                    continue
+                                hit = p_idx[gm_flat[p_idx]]
+                                if hit.size == 0:
+                                    continue
+                                new_n = cur_n - int(hit.size)
+                                if new_n < 2:
+                                    continue
+                                new_s = cur_s - float(y_c[hit].sum())
+                                new_r2 = _bin_pos_r2(new_n, new_s, N_tr, y_ss)
+                                if new_r2 - cur_r2 >= 0.02:
+                                    kept_neg.append(t)
+                                    cur_n, cur_s, cur_r2 = new_n, new_s, new_r2
+                            if kept_neg and cur_r2 >= req_neg:
+                                desc_i = ("and_not", gf[0], ("tok", 0, tuple(kept_neg)))
+                                if desc_i in seen_neg_descs:
+                                    continue
+                                nm_tr = _fast_isin(x_tr, kept_neg, isin_lut)
+                                mc_tr = gm_tr & (~nm_tr)
+                                if int(mc_tr.sum()) >= 2 and not np.array_equal(mc_tr, gm_tr):
+                                    seen_neg_descs.add(desc_i)
+                                    cands.append((desc_i, mc_tr.astype(np.float64), "swiglu-conj", gf[2][:2] + kept_neg[:1], gf[3], req_neg))
+
+                # 3. Gated continuous value: `(if pred_g val_u 0)`
+                for gf in g_top[:3]:
+                    r2_g = single_r2_map.get(gf[0], 0.0)
+                    gm_tr = gf[1] > 0.5
+                    for v_desc, v_tr, v_deps in u_cont_factors[:2]:
+                        r2_v = float(_batch_pos_r2(y_c, y_ss, v_tr.reshape(1, -1))[0])
+                        fg_tr = np.where(gm_tr, v_tr, 0.0)
+                        req = max(0.25, r2_g + 0.05, r2_v + 0.05)
+                        desc_g = ("if0", gf[0], v_desc)
+                        cands.append((desc_g, fg_tr, "swiglu-gated", gf[2][:2], gf[3] + v_deps, req))
+
+                # 4. Sharp single-factor SwiGLU across ALL live units (when `include_single_factor=True`)
+                if include_single_factor:
+                    for sf in all_singles[:6]:
+                        r2_sf = single_r2_map.get(sf[0], 0.0)
+                        if r2_sf >= 0.25:
+                            cands.append((sf[0], sf[1], "mlp-feature", sf[2][:3], sf[3], 0.25))
+
+                if cands:
+                    F_c = np.stack([c_item[1].reshape(-1) for c_item in cands], axis=0)
+                    r2_c = _batch_pos_r2(y_c, y_ss, F_c)
+                    best_i = -1
+                    best_obj = -1.0
+                    for ci_k, c_item in enumerate(cands):
+                        rk = float(r2_c[ci_k])
+                        if rk < c_item[5]:
+                            continue
+                        ed_k = _desc_dof(c_item[0])
+                        if cfg.strict_dof and not scan_all_band_units and ed_k >= b_dof_m:
+                            continue
+                        # Small bonus for genuine two-factor conjunctions/gated-values when tied
+                        bonus = 0.02 if c_item[2] in ("swiglu-conj", "swiglu-gated") else 0.0
+                        obj_k = rk + bonus - 0.002 * ed_k
+                        if obj_k > best_obj:
+                            best_obj = obj_k
+                            best_i = ci_k
+                    if best_i >= 0:
+                        desc_b, f_tr_b, ckind_b, slug_tids, dep_streams, _ = cands[best_i]
+                        raw_winners.append({
+                            "r2_tr": float(r2_c[best_i]),
+                            "l": l, "m": m, "sgn": sgn, "sc": float(mlp_sc_l[m]),
+                            "seed_uid": f"L{l} MLP {m}{'+' if sgn > 0 else '-'}",
+                            "desc": desc_b,
+                            "f_tr": f_tr_b,
+                            "kind": ckind_b,
+                            "slug_tids": slug_tids,
+                            "dep_streams": dep_streams,
+                            "a_tr": a_tr_p,
+                            "a_va": a_va_p,
+                        })
+                        continue
+
+                # 5. Late-layer R-lens draft-read check (emitted strictly into `refine_rules`, never `define-rep`!)
+                if r_g_peaks is not None and draft_tr_l is not None and draft_va_l is not None and draft_pos_map is not None:
+                    r_pk = r_g_peaks[idx_m][0] if sgn > 0 else r_g_peaks[idx_m][1]
+                    if r_pk:
+                        r_sub = _greedy_prune_tokens(
+                            r_pk, draft_pos_map, y_c, y_ss,
+                            max_tokens=max_set, first_min_r2=0.08, min_gain=0.02, allow_weak_seed=False,
+                        )
+                        if r_sub:
+                            rm_tr = _fast_isin(draft_tr_l, r_sub, isin_lut)
+                            if rm_tr.any() and not rm_tr.all():
+                                r2_rr = float(_batch_pos_r2(y_c, y_ss, rm_tr.astype(np.float64).reshape(1, -1))[0])
+                                if r2_rr >= 0.30:
+                                    raw_r_refine.append({
+                                        "r2_tr": r2_rr, "l": l, "m": m, "sgn": sgn, "sc": float(mlp_sc_l[m]),
+                                        "r_toks": r_sub,
+                                        "f_tr": rm_tr.astype(np.float64),
+                                        "f_va": _fast_isin(draft_va_l, r_sub, isin_lut).astype(np.float64),
+                                        "a_tr": a_tr_p, "a_va": a_va_p,
+                                    })
+
+        # --- Mechanism 3C for layer `l` SwiGLU winners ---
+        excl_layer = {f"L{li} OV {hi}.{ci}" for (li, hi, ci) in claimed_ov if li == l}
+        excl_layer |= {f"L{li} MLP {mi}" for (li, mi) in claimed_mlp if li == l}
+        layer_taken: set[str] = set(excl_layer)
+        run_causal = (val_kl_on_off is not None) and (cfg.verify_subcircuit or not scan_all_band_units)
+        n_causal_checks = 0
+        max_causal_per_layer = 32
+
+        if raw_winners:
+            raw_winners.sort(key=lambda z: -z["r2_tr"])
+            by_desc: dict[tuple[Any, ...], dict[str, Any]] = {}
+            for rw in raw_winners:
+                dk = rw["desc"]
+                if dk not in by_desc:
+                    rw["seed_uids"] = [rw["seed_uid"]]
+                    by_desc[dk] = rw
+                else:
+                    if rw["seed_uid"] not in by_desc[dk]["seed_uids"]:
+                        by_desc[dk]["seed_uids"].append(rw["seed_uid"])
+
+            clusters: list[dict[str, Any]] = []
+            seen_seed_bases: set[str] = set()
+            for rw in sorted(by_desc.values(), key=lambda z: -z["r2_tr"]):
+                s_bases = [su.rstrip("+-") for su in rw["seed_uids"]]
+                if all(sb in seen_seed_bases for sb in s_bases):
+                    continue
+                rw["f_va"] = _eval_desc_split(rw["desc"], x_va_lags, stream_info, "va", isin_lut)
+                if scan_all_band_units:
+                    rec = recruit_units_for_features(
+                        lst, base_run, l,
+                        rw["f_tr"][..., None], rw["f_va"][..., None], vs,
+                        rw["seed_uids"], excl_layer,
+                        min_r2_tr=0.35, min_r2_va=0.30, max_units=96, device=dev,
+                    )
+                    rw["recruited"] = True
+                else:
+                    rec = list(rw["seed_uids"])
+                    rw["recruited"] = False
+                for ru in rec:
+                    seen_seed_bases.add(ru.rstrip("+-"))
+                rw["rec_units"] = rec
+                rw["cluster_score"] = rw["r2_tr"] * math.sqrt(max(1, len(rec)))
+                clusters.append(rw)
+
+            clusters.sort(key=lambda z: -z["cluster_score"])
+            for cl in clusters:
+                kept_units = [u_s for u_s in cl["rec_units"] if u_s.rstrip("+-") not in layer_taken]
+                if not kept_units:
+                    continue
+                b_dof = sum(_unit_dof_by_name(lst, u_s) for u_s in kept_units)
+                e_dof_est = _desc_dof(cl["desc"])
+                if cfg.strict_dof and e_dof_est >= b_dof:
+                    continue
+
+                r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
+                if r2_va < 0.20:
+                    continue
+
+                is_gated = cl["kind"] == "swiglu-gated"
+                mask_tr = (np.abs(cl["f_tr"]) > 1e-4) if is_gated else (cl["f_tr"] > 0.5)
+                mask_va = (np.abs(cl["f_va"]) > 1e-4) if is_gated else (cl["f_va"] > 0.5)
+                kl_on: float | None = None
+                kl_off: float | None = None
+                if run_causal and n_causal_checks < max_causal_per_layer:
+                    if not (mask_va.any() and (~mask_va).any()):
+                        continue
+                    ab_grp: dict[str, torch.Tensor] = {}
+                    for u_s in kept_units:
+                        bu = u_s.rstrip("+-")
+                        pts = bu.split()
+                        if pts[1] == "MLP":
+                            tr_u = mlp_tr_l[:, :, int(pts[2])]
+                        else:
+                            hi, ci = (int(z) for z in pts[2].split(".", 1))
+                            tr_u = _act_cpu(l, "ov")[:vs, :, hi * ly.head_dim + ci]
+                        off_v = float(tr_u[~mask_tr].mean()) if (~mask_tr).any() else float(tr_u.mean())
+                        ab_grp[bu] = torch.full((1, T), off_v, device=dev, dtype=dt)
+                    assert val_kl_on_off is not None
+                    kl_on, kl_off = val_kl_on_off(mask_va, ablate=ab_grp)
+                    n_causal_checks += 1
+                    if kl_on <= max(1e-5, 1.25 * kl_off):
+                        continue
+
+                ex_c = _materialize_desc(cl["desc"], _in_set)
+                e_dof = shrdlu.expr_dof(ex_c)
+                if cfg.strict_dof and e_dof >= b_dof:
+                    continue
+
+                for dep in cl["dep_streams"]:
+                    _mat(dep)
+
+                w_s_sum = np.zeros(d, dtype=np.float64)
+                w_r_sum = np.zeros(d, dtype=np.float64)
+                w_dir_sum = np.zeros(d, dtype=np.float64)
+                a_sc_tr = float(cl["a_tr"][mask_tr].mean()) if mask_tr.any() else 1.0
+                for u_s in kept_units:
+                    info_w = _unit_write_vec_by_name(lst, u_s)
+                    if info_w is not None:
+                        li_w, site_w, wv = info_w
+                        w_dir_sum += wv
+                        w_s_sum += a_sc_tr * _sw_d(li_w, site_w, wv)
+                        w_r_sum += a_sc_tr * _rw_d(li_w, site_w, wv)
+                pol_s, tgt_s, ef_s, _ = _sharp_d(W_E_dt, w_s_sum)
+                pol_r, tgt_r, ef_r, mean_r = _sharp_d(W_U_dt, w_r_sum)
+                basis_tag = f"S->{'S+R' if (pol_s != 'none' and pol_r != 'none') else ('R' if pol_r != 'none' else ('S' if pol_s != 'none' else 'latent'))}"
+
+                pref = "conj" if cl["kind"] == "swiglu-conj" else ("gated" if is_gated else "feat")
+                cname = _slug_name(pref, cl["slug_tids"], decode_token, used_names)
+                gl = f"{cl['kind']} ({_gloss_tokens(cl['slug_tids'][:4], decode_token)}, r2_tr={cl['r2_tr']:.2f}, r2_va={r2_va:.2f})"
+                if pol_r != "none":
+                    gl += f" => {pol_r} {_gloss_tokens(tgt_r[:4], decode_token)}"
+
+                entry = _CircuitEntry(
+                    name=cname, kind=cl["kind"], expr=ex_c,
+                    units=kept_units, layers=[l],
+                    relp_score=float(cl["sc"]), bank_dof=b_dof, expr_dof=e_dof,
+                    ablate_kl=None if kl_on is None else round(kl_on, 5),
+                    control_kl=None if kl_off is None else round(kl_off, 5),
+                    metrics={
+                        "basis": basis_tag, "r2_tr": round(cl["r2_tr"], 4), "r2_va": round(r2_va, 4),
+                        "n_units": len(kept_units), "s_out": tgt_s[:4], "r_out": tgt_r[:4],
+                        "trig": cl["slug_tids"][:max_set],
+                    },
+                    is_hole=False, gloss=gl, layer=l, sublayer="mlp", head=None,
+                    recruited=bool(cl.get("recruited", False)),
+                    notes=f"[{basis_tag}] {cl['kind']} ({len(kept_units)} units): {gl}",
+                )
+                circuits.append(entry)
+                added.append(entry)
+                stream_exprs.append((cname, ex_c, cl["kind"], gl))
+
+                w_dir_n = float(np.linalg.norm(w_dir_sum))
+                stream_info[cname] = {
+                    "kind": "real" if is_gated else "bool",
+                    "act_tr": cl["f_tr"], "act_va": cl["f_va"],
+                    "bool_tr": mask_tr, "bool_va": mask_va,
+                    "gloss": gl, "layer": l, "sublayer": "mlp",
+                    "write_dir": (w_dir_sum / w_dir_n).astype(np.float32) if w_dir_n > 1e-8 else None,
+                }
+                for u_s in kept_units:
+                    bu = u_s.rstrip("+-")
+                    layer_taken.add(bu)
+                    lifted_unit_dof[bu] = _unit_dof_by_name(lst, bu)
+                    unit_to_stream[bu] = cname
+                    pts = bu.split()
+                    if pts[1] == "MLP":
+                        claimed_mlp.add((l, int(pts[2])))
+                    elif pts[1] == "OV":
+                        hi, ci = (int(z) for z in pts[2].split(".", 1))
+                        claimed_ov.add((l, hi, ci))
+
+                if pol_r in ("boost", "suppress") and tgt_r:
+                    w_eff = _round_clean(abs(mean_r / max(rho_out_tr, 1e-6)))
+                    if float(w_eff) > 0.05:
+                        combine_rules.append(([pol_r, cname, _out_tgt(tgt_r), w_eff], _gloss_tokens(tgt_r[:4], decode_token)))
+
+        # Emit late-layer batched R-lens draft refinement rules cleanly into `refine_rules`
+        if raw_r_refine:
+            raw_r_refine.sort(key=lambda z: -z["r2_tr"])
+            for rr in raw_r_refine[:16]:
+                bu = f"L{l} MLP {rr['m']}"
+                if bu in layer_taken:
+                    continue
+                r2_va = _heldout_r2_1d(rr["f_tr"], rr["a_tr"], rr["f_va"], rr["a_va"])
+                if r2_va < 0.25:
+                    continue
+                mask_tr = rr["f_tr"] > 0.5
+                mask_va = rr["f_va"] > 0.5
+                if not (mask_va.any() and (~mask_va).any()):
+                    continue
+                a_sc_tr = float(rr["a_tr"][mask_tr].mean()) if mask_tr.any() else 1.0
+                wv = ly.mlp[rr["m"], 2].astype(np.float64) * rr["sgn"]
+                pol_r, tgt_r, ef_r, mean_r = _sharp_d(W_U_dt, a_sc_tr * _rw_d(l, "mlp", wv))
+                if pol_r == "none" or not tgt_r:
+                    continue
+                w_eff = _round_clean(abs(mean_r / max(rho_out_tr, 1e-6)))
+                if float(w_eff) <= 0.05:
+                    continue
+                rule = [pol_r, _in_set("out", rr["r_toks"]), _out_tgt(tgt_r), w_eff]
+                b_dof = _mlp_unit_dof(ly, rr["m"])
+                e_dof = shrdlu.expr_dof(rule)
+                if cfg.strict_dof and e_dof >= b_dof:
+                    continue
+                kl_on_r: float | None = None
+                kl_off_r: float | None = None
+                if run_causal and n_causal_checks < max_causal_per_layer:
+                    tr_u = mlp_tr_l[:, :, rr["m"]]
+                    off_v = float(tr_u[~mask_tr].mean()) if (~mask_tr).any() else float(tr_u.mean())
+                    assert val_kl_on_off is not None
+                    kl_on_r, kl_off_r = val_kl_on_off(mask_va, ablate={bu: torch.full((1, T), off_v, device=dev, dtype=dt)})
+                    n_causal_checks += 1
+                    if kl_on_r <= max(1e-5, 1.3 * kl_off_r):
+                        continue
+                cname = _slug_name("refine", [rr["r_toks"][0], tgt_r[0]], decode_token, used_names)
+                gl = f"draft({_gloss_tokens(rr['r_toks'][:4], decode_token)}) => {pol_r} {_gloss_tokens(tgt_r[:4], decode_token)}"
+                entry = _CircuitEntry(
+                    name=cname, kind="r-refine", expr=rule,
+                    units=[f"{bu}{'+' if rr['sgn'] > 0 else '-'}"], layers=[l],
+                    relp_score=float(rr["sc"]), bank_dof=b_dof, expr_dof=e_dof,
+                    ablate_kl=None if kl_on_r is None else round(kl_on_r, 5),
+                    control_kl=None if kl_off_r is None else round(kl_off_r, 5),
+                    metrics={"basis": "R->R", "draft_trig": rr["r_toks"], "targets": tgt_r, "r2_tr": round(rr["r2_tr"], 4), "r2_va": round(r2_va, 4)},
+                    is_hole=False, gloss=gl, layer=l, sublayer="mlp", head=None,
+                    notes=f"[R->R] batched draft refinement: {gl}",
+                )
+                circuits.append(entry)
+                added.append(entry)
+                refine_rules.append((rule, gl))
+                layer_taken.add(bu)
+                claimed_mlp.add((l, rr["m"]))
+                lifted_unit_dof[bu] = b_dof
+
+    return added
+
+
 # --- Core Unit-Circuit Decompiler ----------------------------------------------------------------
 
 
@@ -4178,6 +6032,8 @@ def _lift_dual_lens_pass(
     base_logits_tr: torch.Tensor | None = None,
     base_logits_val: torch.Tensor | None = None,
     shared_io: dict[str, Any] | None = None,
+    stream_stats: Any | None = None,
+    scan_all_band_units: bool = False,
 ) -> DecompileResult:
     """Fused RelP-driven Dual S/R-Lens & Representation unit-circuit lifter (Unified Stage 2B)."""
     tok_id, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
@@ -4201,6 +6057,7 @@ def _lift_dual_lens_pass(
     x_tr, x_va = x_np[:vs], x_np[vs:]
     L, d, V, C = lst.n_layers, lst.d, lst.vocab, lst.out
     assert V is not None
+    isin_lut = _make_isin_lut(max(V, C), x_tr, x_va)
 
     # Index real incoming AND outgoing signed RelP edges from `unit_graph.trace_listing`!
     in_edges_by_target: dict[str, list[dict[str, Any]]] = {}
@@ -4707,6 +6564,7 @@ def _lift_dual_lens_pass(
 
     # --- Rank INDIVIDUAL units (OV poles, MLP poles, bTGA Q/K/B pairs, bGDN QK heads) ---
     l_lo, l_hi = (0, L) if layer_range is None else (max(0, int(layer_range[0])), min(L, int(layer_range[1])))
+    scan_all_eff = bool(scan_all_band_units) or (layer_range is not None and (l_hi - l_lo) <= 2)
     _in_layer_range = lambda l_i: l_lo <= l_i < l_hi
     ov_rank: list[tuple[float, int, int, int, str]] = []  # (relp, l, h, c, mixer)
     for l in range(l_lo, l_hi):
@@ -4718,19 +6576,23 @@ def _lift_dual_lens_pass(
                     ov_rank.append((sc, l, h, c, ly.mixer))
     ov_rank.sort(key=lambda z: -z[0])
     max_ov_sc = ov_rank[0][0] if ov_rank else 1.0
-    sel_ov_units = [z for z in ov_rank[: cfg.top_k_ov_units] if z[0] >= cfg.min_relp_frac * max_ov_sc]
+    sel_ov_units = (
+        ov_rank
+        if scan_all_eff
+        else [z for z in ov_rank[: cfg.top_k_ov_units] if z[0] >= cfg.min_relp_frac * max_ov_sc]
+    )
 
     mlp_rank: list[tuple[float, int, int]] = []  # (relp, l, m)
     if lst.mlp_dim > 0 and l_lo < l_hi:
         ms = scores["mlp"][l_lo:l_hi]
         max_m_sc = float(ms.max()) if ms.size else 1.0
-        n_pick = min(top_k_mlp_units, ms.size)
+        n_pick = ms.size if scan_all_eff else min(top_k_mlp_units, ms.size)
         flat_idx = np.argsort(-ms.reshape(-1))[:n_pick]
         for fi in flat_idx.tolist():
             li_rel, mi = divmod(fi, lst.mlp_dim)
             li = l_lo + li_rel
             sc = float(ms[li_rel, mi])
-            if sc > 0 and sc >= cfg.min_relp_frac * max(max_m_sc, 1e-12):
+            if sc > 0 and (scan_all_eff or sc >= cfg.min_relp_frac * max(max_m_sc, 1e-12)):
                 mlp_rank.append((sc, li, mi))
 
     # Measure unit-level subcircuit faithfulness on `[vs:]` (mean-ablating non-selected OV + MLP units!)
@@ -4989,10 +6851,10 @@ def _lift_dual_lens_pass(
             neg_toks = _top_firing_tokens(-innov_tr, x_tr, max_tokens=6)
             neg_toks = [t for t in neg_toks if t not in set(pos_toks)]
             if pos_toks and neg_toks:
-                pos_tr = np.isin(x_tr, pos_toks)
-                neg_tr = np.isin(x_tr, neg_toks)
-                pos_va = np.isin(x_va, pos_toks)
-                neg_va = np.isin(x_va, neg_toks)
+                pos_tr = _fast_isin(x_tr, pos_toks, isin_lut)
+                neg_tr = _fast_isin(x_tr, neg_toks, isin_lut)
+                pos_va = _fast_isin(x_va, pos_toks, isin_lut)
+                neg_va = _fast_isin(x_va, neg_toks, isin_lut)
                 if pos_tr.any() and neg_tr.any() and pos_va.any() and neg_va.any():
                     a_eff = 1.0 if a_med >= 0.96 else float(_round_clean(a_med, tol=0.02))
                     # Simulate B1 (signed inc/dec counter) and B2 (set/reset latch)
@@ -5128,8 +6990,8 @@ def _lift_dual_lens_pass(
             # --- Sub-family 1a: Conjunctive Conv Bigram (`(and (in? (shift k tok) V_set) (in? tok G_set))`) ---
             if 1 <= v_lag < T and v_lf >= 0.65 and trig_lag and trig0:
                 x_va_lag = _lag_arr(x_va, v_lag)
-                conj_tr = np.isin(x_tr_lag, trig_lag[:4]) & np.isin(x_tr, trig0[:4])
-                conj_va = np.isin(x_va_lag, trig_lag[:4]) & np.isin(x_va, trig0[:4])
+                conj_tr = _fast_isin(x_tr_lag, trig_lag[:4], isin_lut) & _fast_isin(x_tr, trig0[:4], isin_lut)
+                conj_va = _fast_isin(x_va_lag, trig_lag[:4], isin_lut) & _fast_isin(x_va, trig0[:4], isin_lut)
                 if conj_tr.sum() >= 2 and conj_va.sum() >= 2 and (~conj_va).any():
                     m_in_va = float(a_va_p[conj_va].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~conj_va])))
@@ -5183,7 +7045,7 @@ def _lift_dual_lens_pass(
                 if spec_ov:
                     trig0 = spec_ov
             if trig0:
-                va_in = np.isin(x_va, trig0)
+                va_in = _fast_isin(x_va, trig0, isin_lut)
                 if va_in.any() and (~va_in).any():
                     m_in_va = float(a_va_p[va_in].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~va_in])))
@@ -5195,6 +7057,29 @@ def _lift_dual_lens_pass(
                             "s_v": s_v_toks, "act_tr": a_tr_p, "act_va": a_va_p,
                             "wo": wo_eff, "dof": _ov_unit_dof(ly, h, c),
                         })
+
+    # --- Mechanism 3A: Bulk bGDN 4-Tap Conv Window / N-gram & Shifted-Composition Detector ---
+    # Run BEFORE lag-0 `bgdn_state_candidates` so multi-tap / lag-1 conv units aren't mis-lifted as lag-0 features!
+    _lift_bgdn_conv_circuits(
+        lst, base_run, x_tr, x_va,
+        dev=dev, dt=dt, cfg=cfg, scores=scores,
+        W_E_dt=W_E_dt, W_U_dt=W_U_dt, rs_lenses=rs_lenses,
+        layer_range=(l_lo, l_hi),
+        claimed_ov=claimed_ov, claimed_mlp=claimed_mlp,
+        lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+        stream_info=stream_info, stream_exprs=stream_exprs,
+        combine_rules=combine_rules, circuits=circuits, used_names=used_names,
+        rho_out_tr=rho_out_tr,
+        stream_stats=stream_stats, scan_all_band_units=scan_all_eff,
+        decode_token=decode_token, encode_token=encode_token, use_str_lits=use_str_lits,
+        val_kl_on_off=_val_kl_on_off, layer_act_cpu=_layer_act_cpu,
+        s_read_batch_tensor=_s_read_batch_tensor,
+        s_write_dvec=_s_write_dvec, r_write_dvec=_r_write_dvec,
+        materialize_stream=_materialize_stream,
+    )
+    bgdn_state_candidates = [
+        c for c in bgdn_state_candidates if (c["l"], c["h"], c["c"]) not in claimed_ov
+    ]
 
     # Unify co-firing / aligned monosemantic bGDN OV channels across heads & layers into single circuits!
     used_cand: set[int] = set()
@@ -5223,11 +7108,11 @@ def _lift_dual_lens_pass(
                 if t not in trig_merged:
                     trig_merged.append(t)
         trig_merged = trig_merged[: cfg.max_set_tokens]
-        va_in = np.isin(x_va, trig_merged)
+        va_in = _fast_isin(x_va, trig_merged, isin_lut)
         if not (va_in.any() and (~va_in).any()):
             continue
         # Causal bank ablation to inactive train baseline on held-out [vs:]
-        tr_in_ov = np.isin(x_tr, trig_merged)
+        tr_in_ov = _fast_isin(x_tr, trig_merged, isin_lut)
         ab_grp = {}
         for g in grp:
             ov_tr_u = _layer_act_cpu(g["l"], "ov")[:vs, :, g["u"]]
@@ -5283,7 +7168,7 @@ def _lift_dual_lens_pass(
         stream_exprs.append((cname, ex, ckind, gl))
         grp_act_tr = np.mean([g["act_tr"] for g in grp], axis=0)
         grp_act_va = np.mean([g["act_va"] for g in grp], axis=0)
-        tr_in_g = np.isin(x_tr, trig_merged)
+        tr_in_g = tr_in_ov
         stream_info[cname] = {
             "kind": "real" if ckind == "topic-state" else "bool",
             "act_tr": grp_act_tr, "act_va": grp_act_va,
@@ -5298,7 +7183,7 @@ def _lift_dual_lens_pass(
             # Calibrate logit weight to match `accum~`'s symbolic scale (so high-decay `accum~` doesn't blow up!)
             acc_scale = 1.0
             if ckind == "topic-state":
-                p_trig = float(np.isin(x_tr, trig_merged).mean())
+                p_trig = float(tr_in_g.mean())
                 eff_len = min(float(T), 1.0 / max(1e-3, 1.0 - min(0.995, a_med_g)))
                 acc_scale = max(1.0, p_trig * eff_len)
             w_eff = _round_clean(abs(mean_g / (max(rho_out_tr, 1e-6) * acc_scale)))
@@ -5364,12 +7249,12 @@ def _lift_dual_lens_pass(
             rst = sorted([(int(t), int(c), float(m)) for t, c, m in zip(uniq_t.tolist(), cnts.tolist(), means.tolist()) if c >= 2 and m < 0.18], key=lambda z: (-z[1], z[2]))
             trig_ids = [z[0] for z in rst[: cfg.max_set_tokens]]
             if trig_ids:
-                tm_va = np.isin(x_va, trig_ids)
+                tm_va = _fast_isin(x_va, trig_ids, isin_lut)
                 if tm_va.any() and (~tm_va).any():
                     a_on, a_off = float(alpha[vs:][tm_va].mean()), float(alpha[vs:][~tm_va].mean())
                     b_on, b_off = float(beta[vs:][tm_va].mean()), float(beta[vs:][~tm_va].mean())
                     if a_on < 0.25 and a_off > 0.55 and b_on >= 0.30 and b_on >= 0.50 * b_off:
-                        a_hi = float(np.median(alpha[:vs][~np.isin(x_tr, trig_ids)]))
+                        a_hi = float(np.median(alpha[:vs][~_fast_isin(x_tr, trig_ids, isin_lut)]))
                         a_sym = np.where(tm_va, 0.0, a_hi).astype(np.float32)
                         ctrl_m = rng.permutation(tm_va.reshape(-1)).reshape(tm_va.shape)
                         a_ctrl = np.where(ctrl_m, 0.0, a_hi).astype(np.float32)
@@ -5821,7 +7706,7 @@ def _lift_dual_lens_pass(
         toks = _top_firing_tokens(a_tr, x_tr, max_tokens=5)
         if not toks:
             return None
-        mv = np.isin(x_va, toks)
+        mv = _fast_isin(x_va, toks, isin_lut)
         if not (mv.any() and (~mv).any()):
             return None
         if float(a_va[mv].mean()) <= 2.2 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
@@ -5886,7 +7771,7 @@ def _lift_dual_lens_pass(
         else:
             q_merged = list(dict.fromkeys(t for p in pgrp for t in p["q_drv"]["toks"]))[:5]
             q_ex = _in_set("in", q_merged)
-            qm_va = np.isin(x_va, q_merged)
+            qm_va = _fast_isin(x_va, q_merged, isin_lut)
             q_gl = _gloss_tokens(q_merged[:3], decode_token)
 
         if p0["k_drv"]["rep"] is not None:
@@ -5898,7 +7783,7 @@ def _lift_dual_lens_pass(
         else:
             k_merged = list(dict.fromkeys(t for p in pgrp for t in p["k_drv"]["toks"]))[:5]
             k_ex = _in_set("in", k_merged)
-            km_va = np.isin(x_va, k_merged)
+            km_va = _fast_isin(x_va, k_merged, isin_lut)
             k_gl = _gloss_tokens(k_merged[:3], decode_token)
 
         has_k = (np.cumsum(km_va.astype(np.int32), axis=1) > 0) if lst.causal else np.broadcast_to(km_va.any(axis=1, keepdims=True), km_va.shape)
@@ -5947,10 +7832,37 @@ def _lift_dual_lens_pass(
 
     # =============================================================================================
     # FAMILY 5: Dual S/R-Lens MLP-Pole Circuits Across ALL Layers
+    #   - Mechanism 3B (Pass 1): Genuine two-factor split `w_g`/`w_u` SwiGLU conjunctions & gated values
     #   - Early/mid `S->S` input-space MLP features (feed downstream layers via RelP edges!)
     #   - Topological `S->R` / `S->S+R` rules with hierarchical RelP edges (OV->MLP & MLP->MLP!)
     #   - Late `R->R` output-space draft refinement rules `(combine draft (suppress/boost ...))`!
     # =============================================================================================
+    swiglu_p1 = _lift_split_swiglu_circuits(
+        lst, base_run, x_tr, x_va,
+        dev=dev, dt=dt, cfg=cfg, scores=scores,
+        W_E_dt=W_E_dt, W_U_dt=W_U_dt, rs_lenses=rs_lenses,
+        layer_range=(l_lo, l_hi),
+        claimed_ov=claimed_ov, claimed_mlp=claimed_mlp,
+        lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+        stream_info=stream_info, stream_exprs=stream_exprs,
+        combine_rules=combine_rules, refine_rules=refine_rules,
+        circuits=circuits, used_names=used_names, rho_out_tr=rho_out_tr,
+        stream_stats=stream_stats, scan_all_band_units=scan_all_eff,
+        include_single_factor=False,
+        decode_token=decode_token, encode_token=encode_token, use_str_lits=use_str_lits,
+        val_kl_on_off=_val_kl_on_off, layer_act_cpu=_layer_act_cpu,
+        layer_draft_top1=_layer_draft_top1,
+        s_read_batch_tensor=_s_read_batch_tensor,
+        s_write_dvec=_s_write_dvec, r_write_dvec=_r_write_dvec,
+        materialize_stream=_materialize_stream,
+    )
+    swiglu_p1_mlp: set[tuple[int, int]] = set()
+    for ce_p1 in swiglu_p1:
+        for u_p1 in ce_p1.units:
+            pts_p1 = str(u_p1).rstrip("+-").split()
+            if len(pts_p1) == 3 and pts_p1[0].startswith("L") and pts_p1[1] == "MLP":
+                swiglu_p1_mlp.add((int(pts_p1[0][1:]), int(pts_p1[2])))
+
     null_temp_units: list[tuple[int, int, float]] = []
     mlp_s_feat_cands: list[dict[str, Any]] = []
     mlp_mono_cands: list[dict[str, Any]] = []
@@ -5961,7 +7873,10 @@ def _lift_dual_lens_pass(
     # Pre-filter null-temp units and batch S-write / R-write (and optional S-read for ordered_families) per layer!
     mlp_live_items: list[tuple[float, int, int, np.ndarray]] = []
     mlp_by_layer: dict[int, list[int]] = {}
-    for sc, l, m in mlp_rank:
+    mlp_rank_family5 = mlp_rank if not scan_all_eff else mlp_rank[: max(top_k_mlp_units, 192)]
+    for sc, l, m in mlp_rank_family5:
+        if (l, m) in swiglu_p1_mlp:
+            continue
         ly = lst.layers[l]
         wd = ly.mlp[m, 2].astype(np.float64)
         wd_norm = float(np.linalg.norm(wd))
@@ -6058,7 +7973,7 @@ def _lift_dual_lens_pass(
 
             sel_tok_tr = 0.0
             if trig0:
-                tm_tr = np.isin(x_tr, trig0)
+                tm_tr = _fast_isin(x_tr, trig0, isin_lut)
                 if tm_tr.any() and (~tm_tr).any():
                     sel_tok_tr = float(a_tr_p[tm_tr].mean()) / (float(np.mean(np.abs(a_tr_p[~tm_tr]))) + 1e-4)
 
@@ -6071,7 +7986,7 @@ def _lift_dual_lens_pass(
                 draft_tr, draft_va = draft_all[:vs], draft_all[vs:]
                 r_trig = _top_firing_tokens(a_tr_p, draft_tr, max_tokens=cfg.max_set_tokens)
                 if r_trig:
-                    dm_tr = np.isin(draft_tr, r_trig)
+                    dm_tr = _fast_isin(draft_tr, r_trig, isin_lut)
                     if dm_tr.any() and (~dm_tr).any():
                         sel_draft_tr = float(a_tr_p[dm_tr].mean()) / (float(np.mean(np.abs(a_tr_p[~dm_tr]))) + 1e-4)
                         w_rd = _mlp_read_dir(l, m, sgn)
@@ -6095,7 +8010,7 @@ def _lift_dual_lens_pass(
                             )
                         )
                         if prefers_draft:
-                            dm_va = np.isin(draft_va, r_trig)
+                            dm_va = _fast_isin(draft_va, r_trig, isin_lut)
                             if dm_va.any() and (~dm_va).any():
                                 m_in_dva = float(a_va_p[dm_va].mean())
                                 m_out_dva = float(np.mean(np.abs(a_va_p[~dm_va])))
@@ -6119,7 +8034,7 @@ def _lift_dual_lens_pass(
                 if spec_m:
                     trig0 = spec_m
             if not is_r_refine and trig0:
-                va_in = np.isin(x_va, trig0)
+                va_in = _fast_isin(x_va, trig0, isin_lut)
                 if va_in.any() and (~va_in).any():
                     m_in_va = float(a_va_p[va_in].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~va_in])))
@@ -6170,10 +8085,10 @@ def _lift_dual_lens_pass(
                 if t not in trig_s:
                     trig_s.append(t)
         trig_s = trig_s[: cfg.max_set_tokens]
-        va_in = np.isin(x_va, trig_s)
+        va_in = _fast_isin(x_va, trig_s, isin_lut)
         if not (va_in.any() and (~va_in).any()):
             continue
-        tr_in_s = np.isin(x_tr, trig_s)
+        tr_in_s = _fast_isin(x_tr, trig_s, isin_lut)
         ab_grp = {}
         for g in grp:
             mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["m"]]
@@ -6204,7 +8119,7 @@ def _lift_dual_lens_pass(
         grp_a_va = np.mean([g["act_va"] for g in grp], axis=0)
         stream_info[cname] = {
             "kind": "bool", "act_tr": grp_a_tr, "act_va": grp_a_va,
-            "bool_tr": np.isin(x_tr, trig_s), "bool_va": va_in, "gloss": gl,
+            "bool_tr": tr_in_s, "bool_va": va_in, "gloss": gl,
         }
         for g in grp:
             claimed_mlp.add((g["l"], g["m"]))
@@ -6238,10 +8153,10 @@ def _lift_dual_lens_pass(
                 if t not in trig_m:
                     trig_m.append(t)
         trig_m = trig_m[: cfg.max_set_tokens]
-        va_in = np.isin(x_va, trig_m)
+        va_in = _fast_isin(x_va, trig_m, isin_lut)
         if not (va_in.any() and (~va_in).any()):
             continue
-        tr_in_m = np.isin(x_tr, trig_m)
+        tr_in_m = _fast_isin(x_tr, trig_m, isin_lut)
         ab_grp = {}
         for g in grp:
             mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["m"]]
@@ -6365,7 +8280,7 @@ def _lift_dual_lens_pass(
                 "kind": "bool",
                 "act_tr": np.mean([g["act_tr"] for g in grp], axis=0),
                 "act_va": np.mean([g["act_va"] for g in grp], axis=0),
-                "bool_tr": np.isin(x_tr, trig_m), "bool_va": va_in,
+                "bool_tr": tr_in_m, "bool_va": va_in,
                 "gloss": _gloss_tokens(trig_m[:4], decode_token),
             }
         for g in grp:
@@ -6405,10 +8320,10 @@ def _lift_dual_lens_pass(
         l_ref = min(g["l"] for g in grp)
         draft_ref = _layer_draft_top1(l_ref, "mlp")
         draft_ref_tr, draft_ref_va = draft_ref[:vs], draft_ref[vs:]
-        va_in = np.isin(draft_ref_va, r_trig_m)
+        va_in = _fast_isin(draft_ref_va, r_trig_m, isin_lut)
         if not (va_in.any() and (~va_in).any()):
             continue
-        tr_in = np.isin(draft_ref_tr, r_trig_m)
+        tr_in = _fast_isin(draft_ref_tr, r_trig_m, isin_lut)
         if not tr_in.any():
             continue
         ab_grp = {}
@@ -6462,6 +8377,27 @@ def _lift_dual_lens_pass(
             claimed_mlp.add((g["l"], g["m"]))
             lifted_unit_dof[f"L{g['l']} MLP {g['m']}"] = g["dof"]
 
+    # --- Mechanism 3B (Pass 2): Bulk Single-Factor & R-Lens SwiGLU Sweep Across ALL Live MLPs ---
+    _lift_split_swiglu_circuits(
+        lst, base_run, x_tr, x_va,
+        dev=dev, dt=dt, cfg=cfg, scores=scores,
+        W_E_dt=W_E_dt, W_U_dt=W_U_dt, rs_lenses=rs_lenses,
+        layer_range=(l_lo, l_hi),
+        claimed_ov=claimed_ov, claimed_mlp=claimed_mlp,
+        lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+        stream_info=stream_info, stream_exprs=stream_exprs,
+        combine_rules=combine_rules, refine_rules=refine_rules,
+        circuits=circuits, used_names=used_names, rho_out_tr=rho_out_tr,
+        stream_stats=stream_stats, scan_all_band_units=scan_all_eff,
+        include_single_factor=True,
+        decode_token=decode_token, encode_token=encode_token, use_str_lits=use_str_lits,
+        val_kl_on_off=_val_kl_on_off, layer_act_cpu=_layer_act_cpu,
+        layer_draft_top1=_layer_draft_top1,
+        s_read_batch_tensor=_s_read_batch_tensor,
+        s_write_dvec=_s_write_dvec, r_write_dvec=_r_write_dvec,
+        materialize_stream=_materialize_stream,
+    )
+
 
     # =============================================================================================
     # FAMILY 5f: Blind / Readout-Null Steering Representations (task-circuits-experiment blind_subspace)
@@ -6485,7 +8421,7 @@ def _lift_dual_lens_pass(
             trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
             if not trig_b:
                 continue
-            va_b = np.isin(x_va, trig_b)
+            va_b = _fast_isin(x_va, trig_b, isin_lut)
             if not (va_b.any() and (~va_b).any()):
                 continue
             if float(a_va_p[va_b].mean()) <= 2.4 * (float(np.mean(np.abs(a_va_p[~va_b]))) + 1e-4):
@@ -6511,7 +8447,7 @@ def _lift_dual_lens_pass(
             trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
             if not trig_b:
                 continue
-            va_b = np.isin(x_va, trig_b)
+            va_b = _fast_isin(x_va, trig_b, isin_lut)
             if not (va_b.any() and (~va_b).any()):
                 continue
             if float(a_va_p[va_b].mean()) <= 2.4 * (float(np.mean(np.abs(a_va_p[~va_b]))) + 1e-4):
@@ -6543,8 +8479,8 @@ def _lift_dual_lens_pass(
                     used_bl.add(j)
 
             trig_m = list(dict.fromkeys(t for g in grp for t in g["trig"]))[: cfg.max_set_tokens]
-            tr_in_b = np.isin(x_tr, trig_m)
-            va_in_b = np.isin(x_va, trig_m)
+            tr_in_b = _fast_isin(x_tr, trig_m, isin_lut)
+            va_in_b = _fast_isin(x_va, trig_m, isin_lut)
             if not (tr_in_b.any() and va_in_b.any() and (~va_in_b).any()):
                 continue
             ab_bl: dict[str, torch.Tensor] = {}
@@ -6830,7 +8766,7 @@ def _lift_dual_lens_pass(
     body: list[Any] = []
     stream_names: list[str] = []
     gloss_map: dict[str, str] = {}
-    rep_kinds = {"mlp-feature", "topic-state", "blind-rep", "feature"}
+    rep_kinds = {"mlp-feature", "topic-state", "blind-rep", "feature", "bgdn-conv", "swiglu-conj", "swiglu-gated"}
     for sname, sexpr, skind, sgloss in stream_exprs:
         def_head = "define-rep" if skind in rep_kinds else "define"
         body.append([def_head, sname, sexpr])
@@ -6974,6 +8910,8 @@ def _lift_dual_lens_pass(
     if simp_stats is not None:
         out_stats["simplified_first"] = True
         out_stats["simplify_stats"] = simp_stats
+        out_stats["simplified_removed_units"] = int(simp_stats.get("simplified_removed_units", 0))
+        subcircuit_metrics["simplified_removed_units"] = int(simp_stats.get("simplified_removed_units", 0))
 
     return DecompileResult(
         program=prog,
@@ -7672,6 +9610,7 @@ def _lift_ledger_pass(
     if simp_stats is not None:
         out_stats["simplified_first"] = True
         out_stats["simplify_stats"] = simp_stats
+        out_stats["simplified_removed_units"] = int(simp_stats.get("simplified_removed_units", 0))
 
     rep_graph = _build_rep_graph(provenance, ug_edges)
     out_stats["rep_graph_summary"] = rep_graph["summary"]
@@ -7713,8 +9652,10 @@ def decompile(
     base_logits_tr: torch.Tensor | None = None,
     base_logits_val: torch.Tensor | None = None,
     shared_io: dict[str, Any] | None = None,
+    stream_stats: Any | None = None,
+    scan_all_band_units: bool = False,
     config: DecompileConfig | None = None,
-    simplify_first: bool = False,
+    simplify_first: bool | None = None,
     simplify_kwargs: dict[str, Any] | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
@@ -7752,21 +9693,67 @@ def decompile(
     dev, dt = resolve_eval_device_dtype(req_dev, req_dt, fallback_device=x.device, work_size=x.numel() * lst.d)
 
     simp_stats: dict[str, Any] | None = None
-    if simplify_first:
-        from . import simplify as _simp
+    do_simplify = (
+        bool(simplify_first)
+        if simplify_first is not None
+        else (
+            bool(cfg.simplify_first)
+            and layer_range is None
+            and prepared is None
+            and base_run is None
+            and lst.n_layers >= 1
+        )
+    )
+    if do_simplify:
+        n_live_before = sum(
+            int(ly.ov[:, :, 2].any(axis=-1).sum())
+            + (int(ly.mlp[:, 2].any(axis=-1).sum()) if lst.mlp_dim > 0 else 0)
+            for ly in lst.layers
+        )
+        if n_live_before > 0:
+            from . import simplify as _simp
 
-        x_cal = x[: max(1, x.shape[0] // 2)]
-        skw = dict(simplify_kwargs or {})
-        skw.setdefault("dtype", dt)
-        skw.setdefault("device", dev)
-        s_res = _simp.simplify(lst, x_cal, **skw)
-        lst = s_res.listing
-        simp_stats = dict(s_res.report)
-        prepared = None
-        base_run = None
-        base_logits_tr = None
-        base_logits_val = None
-        shared_io = None
+            x_cal = x[: max(1, x.shape[0] // 2)]
+            skw = dict(simplify_kwargs or {})
+            is_large_lm = lst.out >= 4096
+            auto_keep = cfg.simplify_keep if cfg.simplify_keep is not None else (0.92 if is_large_lm else 0.995)
+            auto_max_kl = cfg.simplify_max_kl if is_large_lm else min(cfg.simplify_max_kl, 0.005)
+            auto_max_tail_kl = cfg.simplify_max_tail_kl if is_large_lm else min(cfg.simplify_max_tail_kl, 0.02)
+            skw.setdefault("keep", auto_keep)
+            skw.setdefault("max_kl", auto_max_kl)
+            skw.setdefault("max_tail_kl", auto_max_tail_kl)
+            skw.setdefault("max_rounds", cfg.simplify_max_rounds)
+            skw.setdefault("scalar", lst.out == 1)
+            skw.setdefault("dtype", dt)
+            skw.setdefault("device", dev)
+            s_res = _simp.simplify(lst, x_cal, **skw)
+            n_live_after = sum(
+                int(ly.ov[:, :, 2].any(axis=-1).sum())
+                + (int(ly.mlp[:, 2].any(axis=-1).sum()) if lst.mlp_dim > 0 else 0)
+                for ly in s_res.listing.layers
+            )
+            removed_ov_mlp = max(0, n_live_before - n_live_after)
+            stages_rep = s_res.report.get("stages") or []
+            last_st = stages_rep[-1] if stages_rep else {}
+            st_ag = float(last_st.get("agree", 1.0))
+            st_kl = float(last_st.get("kl", 0.0))
+            fid_ok = (auto_keep is None or st_ag >= float(auto_keep) - 1e-6) and (
+                lst.out == 1 or auto_max_kl is None or st_kl <= float(auto_max_kl) + 1e-6
+            )
+            # Always apply when explicitly requested (`simplify_first=True`); for auto-simplify,
+            # apply only when it actually removed OV/MLP units while respecting fidelity bounds
+            # (avoids needless basis rotation / rounding drift on already-minimal compiled models).
+            apply_simp = (simplify_first is True) or (fid_ok and removed_ov_mlp > 0)
+            simp_stats = dict(s_res.report)
+            simp_stats["simplified_removed_units"] = removed_ov_mlp if apply_simp else 0
+            simp_stats["applied"] = bool(apply_simp)
+            if apply_simp:
+                lst = s_res.listing
+                prepared = None
+                base_run = None
+                base_logits_tr = None
+                base_logits_val = None
+                shared_io = None
 
     B, T = x.shape
     vs = B // 2
@@ -7887,6 +9874,8 @@ def decompile(
             base_logits_tr=base_logits_tr,
             base_logits_val=base_logits_val,
             shared_io=shared_io,
+            stream_stats=stream_stats,
+            scan_all_band_units=scan_all_band_units,
         )
         if ledger_res is None:
             return dual_res
