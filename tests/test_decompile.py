@@ -271,5 +271,37 @@ def test_fused_rep_graph_and_prompt_zooid_decompile():
     assert "circuit_margin_drop" in p_res.subcircuit_metrics
 
 
+def test_multi_doc_diversity_and_spectral_s_lens():
+    """`_top_firing_tokens` filters 1-doc repeats under multi-doc batches, and `_spectral_s_read_tokens`
+    extracts planted sharp weight classes while rejecting diffuse Gaussian spectra."""
+    from tga_algzoo.decompile import _spectral_s_read_tokens, _top_firing_tokens
+    import numpy as np
+
+    rng = np.random.default_rng(71)
+    B, T = 32, 32
+    toks = rng.integers(10, 200, size=(B, T), dtype=np.int64)
+    # Token 1 repeats 25 times inside ONLY doc 0 (single-doc stopword artifact!)
+    toks[0, :25] = 1
+    # Token 2 appears once in each of 12 diverse docs
+    for bi in range(1, 13):
+        toks[bi, 5] = 2
+    act = rng.normal(0.0, 0.05, size=(B, T))
+    act[toks == 1] = 5.0
+    act[toks == 2] = 4.5
+    top = _top_firing_tokens(act, toks, max_tokens=6)
+    assert 2 in top
+    assert 1 not in top  # rejected by automatic multi-doc `min_docs=3` guard!
+
+    # Spectral S-lens extractor: sharp planted 3-token class vs diffuse Gaussian spectrum
+    s_sharp = rng.normal(0.0, 0.1, size=256).astype(np.float64)
+    s_sharp[[17, 42, 199]] = [3.8, 3.5, 3.2]
+    cls_toks = _spectral_s_read_tokens(s_sharp, max_tokens=6)
+    assert set(cls_toks) == {17, 42, 199}
+
+    s_diffuse = rng.normal(0.0, 1.0, size=256).astype(np.float64)
+    assert _spectral_s_read_tokens(s_diffuse, max_tokens=6) == []
+
+
+
 
 

@@ -254,4 +254,61 @@ def test_shrdlu_opt_inlines_single_use_trivial_combine_rules_only():
     assert torch.allclose(ev_raw.value.data, ev_simp.value.data, atol=1e-12)
 
 
+def test_peel_prune_dead_remainder_mean_ablate_gate_and_bottom_up_loop():
+    """Verify exact `prune_dead_remainder`, Tier-1 per-unit mean-ablation rejection of bogus triggers,
+    and bottom-up `peel_loop` end-to-end."""
+    from tga_algzoo import unit_graph
+    # 1. `prune_dead_remainder` cascades zeroed OV writes -> dead head Q/K/B/gamma/controls with 0 logit drift
+    src = "(hybrid (n 6) (in 4) (out 4) (readout all) causal nope (shift 1 in))"
+    lst = compile_program(src)
+    x = torch.randint(0, 4, (32, 6), generator=torch.Generator().manual_seed(61))
+    rem = lst.copy()
+    rem.layers[0].ov[0, :, 2, :] = 0.0  # kill all OV writes in head 0
+    lg_before = asm.interpret(rem, x).logits
+    info = peel.prune_dead_remainder(rem)
+    lg_after = asm.interpret(rem, x).logits
+    assert info["dead_heads"] >= 1
+    assert not rem.layers[0].q[0].any() and not rem.layers[0].k[0].any()
+    assert float((lg_before - lg_after).abs().max().item()) == 0.0
+
+    # 2. Per-unit mean-ablation gate rejects a bogus/uncorrelated trigger on a real causal unit!
+    prog_if = shrdlu.parse_program("(btga (n 4) (in 4) (out 2) (readout all) (if (= in 0) 1 0))")
+    lst_if = compile_program(prog_if)
+    x_if = torch.randint(0, 4, (64, 4), generator=torch.Generator().manual_seed(67))
+    ckpt = peel.DecompileCheckpoint(lst_if)
+    x_va = x_if[32:]
+    orig_lg = asm.interpret(lst_if, x_va).logits
+    hyb_run = ckpt.run_hybrid(x_if, logits_only=False)
+    active_u = [u for u in unit_graph.active_units(lst_if) if "MLP" in u or "OV" in u]
+    if active_u:
+        u0 = active_u[0]
+        sl, ssub = peel._unit_site(u0)
+        delta_s = peel._bank_delta_from_run(ckpt.remainder, hyb_run, [u0], sl, ssub)
+        # Bogus trigger `(= in 3)` (orthogonal to actual `(= in 0)` unit!)
+        bogus_ex = ["=", "in", 3]
+        f_bogus = (x_if.numpy() == 3).astype(np.float64)[..., None]
+        W_b, b_b = peel._fit_bridge(f_bogus[:32].reshape(-1, 1), delta_s[:32].reshape(-1, lst_if.d))
+        mu_tr = delta_s[:32].reshape(-1, lst_if.d).mean(axis=0)
+        mean_inj = {(sl, ssub): torch.as_tensor(np.broadcast_to(mu_tr.reshape(1, 1, lst_if.d), delta_s[32:].shape).copy(), dtype=torch.float32)}
+        cand_bogus = peel.PeeledCircuit(
+            name="bogus", kind="mlp-rule", expr=bogus_ex, def_head="define-rep",
+            units=[u0], bridges=[peel.SiteBridge(layer=sl, sublayer=ssub, feat_kind="scalar", domain=2, W=W_b, b=b_b)],
+            bank_dof=10, expr_dof=2, round_added=1, source="mechanistic",
+        )
+        ok_b, _, _, reason_b = peel._commit_circuit_if_cum_ok(
+            ckpt, cand_bogus, x_va, orig_lg, peel.PeelConfig(max_cum_kl=10.0, min_cum_agree=0.0, max_step_kl_inc=10.0),
+            cand_feats_val=f_bogus[32:], hyb_logits_val=hyb_run.logits[32:],
+            mean_inject=mean_inj, active_mask_val=torch.as_tensor(f_bogus[32:, :, 0] > 0.5),
+            device=torch.device("cpu"), dtype=torch.float32, cur_cum_kl=0.0,
+        )
+        assert not ok_b and reason_b == "mean_ablate"
+
+    # 3. Bottom-up `peel_loop` runs cleanly end-to-end and returns structured sweep + dead-prune telemetry
+    ckpt_loop = peel.DecompileCheckpoint(lst)
+    loop_res = peel.peel_loop(ckpt_loop, x, layers_per_band=1, max_outer_rounds=2)
+    assert "final" in loop_res and "sweeps" in loop_res and "pruned_dead_total" in loop_res
+    assert loop_res["final"]["cum_agree"] >= 0.99
+
+
+
 

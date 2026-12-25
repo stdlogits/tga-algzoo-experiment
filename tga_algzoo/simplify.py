@@ -234,7 +234,10 @@ class _FastEval:
 
     def ensure_prep(self, lst: Listing, *, logits_only: bool = True) -> PreparedListing:
         if lst is self.cur_lst:
-            if self.cur_prep is None:
+            need_full = (not logits_only) and (
+                self.cur_prep is None or any(pl.B is None for pl in self.cur_prep.layers)
+            )
+            if self.cur_prep is None or need_full:
                 self.cur_prep = prepare_listing(lst, device=self.device, dtype=self.dtype, logits_only=logits_only)
             return self.cur_prep
         return prepare_listing(lst, device=self.device, dtype=self.dtype, logits_only=logits_only)
@@ -1354,7 +1357,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
             sublayers.append((float(scores["ov"][l].sum()), l, "attn"))
         if M > 0 and ly.mlp.any():
             sublayers.append((float(scores["mlp"][l].sum()), l, "mlp"))
-    sublayers.sort(key=lambda t: (t[0], -t[1]))
+    sublayers.sort(key=lambda t: (t[0], t[1]))
 
     def _zero_sub(c: Listing, l: int, kind: str) -> None:
         if kind == "mlp":
@@ -1406,7 +1409,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
         for h in range(ly.heads)
         if _head_alive(ly, h) and (ly.q[h].any() or ly.k[h].any())
     ]
-    qk_heads.sort(key=lambda t: (t[0], -t[1]))
+    qk_heads.sort(key=lambda t: (t[0], t[1]))
     for _, l, h in qk_heads:
         site = f"L{l} attn"
         c = out.copy(layers={l}, copy_io=False)
@@ -1421,7 +1424,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
         for l, ly in enumerate(out.layers) for h in range(ly.heads)
         if _head_alive(ly, h)
     ]
-    live_heads.sort(key=lambda t: (t[0], -t[1]))
+    live_heads.sort(key=lambda t: (t[0], t[1]))
     for _, l, h in live_heads:
         if not _head_alive(out.layers[l], h):
             continue
@@ -1438,21 +1441,20 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
 def _stage_unit_drop(
     lst: Listing, x: torch.Tensor, scores: dict[str, np.ndarray], ok_fn, *, probe_last: bool = False,
 ) -> Listing:
-    """Stage 2b: Per-sublayer RelP bisection (top-down: MLP, K, Q, individual `B_h` wires, OV).
+    """Stage 2b: Per-sublayer RelP bisection (bottom-up: attn K/Q/`B_h`/OV, then MLP).
 
-    When backed by `_FastEval`, caches per-sublayer/per-head activations and query-independent
-    bGDN WY chunk factors on-device so MLP, OV, single-head K/Q/`B_h` trials skip untouched heads,
-    recurrences, and host->device weight uploads.
+    Walks `L0 -> L(L-1)` so pruned early units clean the residual stream before later layers
+    are tested. When backed by `_FastEval`, caches per-sublayer/per-head activations and
+    query-independent bGDN WY chunk factors on-device, refreshing only the suffix from an
+    edited sublayer forward when a sublayer actually changes.
     """
     out = lst.copy()
     L, M, d = out.n_layers, out.mlp_dim, out.d
-    # Top-down order keeps prefix residuals `resid["L{l} mlp"]` and `resid["L{l} attn"]` valid
-    # across the entire stage from a single initial run.
     run_cur = _get_run(ok_fn, out, x)
     ev = ok_fn.ev if (isinstance(ok_fn, _BoundOk) and out.routing_block_size == 0) else None
     frac = ok_fn.frac if isinstance(ok_fn, _BoundOk) else 1.0
     if ev is not None:
-        ev.ensure_prep(out, logits_only=True)
+        ev.ensure_prep(out, logits_only=False)
     earliest_edit_site: str | None = None
 
     def _note_edit(site: str) -> None:
@@ -1461,6 +1463,10 @@ def _stage_unit_drop(
             return
         if earliest_edit_site is None or ev.order[site] < ev.order[earliest_edit_site]:
             earliest_edit_site = site
+        if ev.cur_run is not None:
+            si = ev.order[site]
+            ev.cur_resid_valid_upto = min(ev.cur_resid_valid_upto, si)
+            ev.cur_layer_valid_upto = min(ev.cur_layer_valid_upto, si - 1)
 
     def _sync_fast_accept(new_out: Listing, lg: torch.Tensor, l_idx: int, site: str, part: str) -> None:
         assert ev is not None
@@ -1468,88 +1474,19 @@ def _stage_unit_drop(
         ev.cur_logits = lg
         ev.cur_metrics = ev.metrics(lg)
         if ev.cur_prep is not None:
-            ev.cur_prep = ev.cur_prep.with_layer(l_idx, new_out.layers[l_idx], new_out, part=part, logits_only=True)
+            ev.cur_prep = ev.cur_prep.with_layer(l_idx, new_out.layers[l_idx], new_out, part=part, logits_only=False)
         _note_edit(site)
 
-    for l in range(L - 1, -1, -1):
+    for l in range(L):
         H, D = out.layers[l].heads, out.layers[l].head_dim
         ly = out.layers[l]
 
-        # 1. MLP units
-        if M > 0 and ly.mlp.any():
-            site_m = f"L{l} mlp"
-            alive = np.flatnonzero(ly.mlp.any(axis=(-2, -1))).tolist()
-            order = sorted(alive, key=lambda u: scores["mlp"][l, u], reverse=True)
-            if ev is not None:
-                next_site_m = f"L{l + 1} attn" if l + 1 < L else "output"
-                r_m = run_cur.resid[site_m]
-                act_m = run_cur.layers[l]["mlp"]
-                Wd_m = _to_like(ly.mlp[:, 2], r_m)
-                lo, hi = 0, len(order)
-                best_mid: int | None = None
-                best_lg_m: torch.Tensor | None = None
-
-                def _try_mlp_mid(mid_k: int) -> tuple[bool, torch.Tensor]:
-                    if mid_k == 0:
-                        r_after = r_m
-                    else:
-                        keep_t = order[:mid_k]
-                        r_after = r_m + act_m[..., keep_t] @ Wd_m[keep_t]
-                    return ev.check_from_resid(r_after, next_site_m, frac=frac)
-
-                if probe_last and hi - lo >= 2:
-                    mid = hi - 1
-                    ok_m, lg_m = _try_mlp_mid(mid)
-                    if ok_m:
-                        best_mid, best_lg_m = mid, lg_m
-                        hi = mid - 1
-                    else:
-                        lo = hi + 1
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    if mid == len(order):
-                        hi = mid - 1
-                        continue
-                    ok_m, lg_m = _try_mlp_mid(mid)
-                    if ok_m:
-                        best_mid, best_lg_m = mid, lg_m
-                        hi = mid - 1
-                    else:
-                        lo = mid + 1
-                if best_mid is not None and best_lg_m is not None:
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[best_mid:]] = 0.0
-                    out = c
-                    _sync_fast_accept(out, best_lg_m, l, site_m, "mlp")
-            else:
-                lo, hi, best_cand = 0, len(order), out
-                if probe_last and hi - lo >= 2:
-                    mid = hi - 1
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[mid]] = 0.0
-                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
-                        best_cand = c
-                        hi = mid - 1
-                    else:
-                        lo = hi + 1
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[mid:]] = 0.0
-                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
-                        best_cand = c
-                        hi = mid - 1
-                    else:
-                        lo = mid + 1
-                if best_cand is not out:
-                    out = best_cand
-                    _accept(ok_fn, out, start_site=site_m, edit_layer=l)
-
-        # 2. Per-head K, Q, and bilinear B_h entries (`resid["L{l} attn"]` is invariant across all h!)
+        # 1. Per-head K, Q, bilinear B_h wires, and OV units (`resid["L{l} attn"]` is invariant across all h!)
         site_a = f"L{l} attn"
         next_site_a = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
         nr_a = _norm_resid(run_cur, site_a) if (out.layers[l].mixer == "btga" or ev is not None) else None
         kqb_changed = False
+        attn_changed = False
 
         if ev is not None and _mixer_alive(out.layers[l]):
             assert nr_a is not None
@@ -2005,6 +1942,7 @@ def _stage_unit_drop(
                         keep_set = set(order_ov[:b_mid])
                         out = _prune_bgdn_ov_layer(out, run_cur, l, keep_set, compensate=False)
                         _sync_fast_accept(out, b_lg, l, site_a, "attn")
+                        attn_changed = True
                         kqb_changed = False
                 else:  # bgdn: mask out_raw on GPU + exact RMSNorm_D compensation!
                     out_raw_l = torch.stack(
@@ -2080,29 +2018,176 @@ def _stage_unit_drop(
                         run_fake = Run(layers=[{"o": o_norm_l} if idx_l == l else {} for idx_l in range(L)])
                         out = _prune_bgdn_ov_layer(out, run_fake, l, keep_set, compensate=b_comp)
                         _sync_fast_accept(out, b_lg, l, site_a, "attn")
+                        attn_changed = True
                         kqb_changed = False
 
-            if kqb_changed and ev.cur_prep is not None:
-                ev.cur_prep = ev.cur_prep.with_layer(l, out.layers[l], out, part="attn", logits_only=True)
-            continue
+            if kqb_changed:
+                attn_changed = True
+                if ev.cur_prep is not None:
+                    ev.cur_prep = ev.cur_prep.with_layer(l, out.layers[l], out, part="attn", logits_only=False)
+        elif _mixer_alive(out.layers[l]):
+            # Fallback path for custom non-_BoundOk callables
+            for h in range(H):
+                ly = out.layers[l]
+                if not _head_alive(ly, h):
+                    continue
 
-        # Fallback path for custom non-_BoundOk callables
-        for h in range(H):
+                # 2a. K units
+                alive_k = np.flatnonzero(ly.k[h].any(axis=-1)).tolist()
+                if alive_k:
+                    order_k = sorted(alive_k, key=lambda u: scores["k"][l, h, u], reverse=True)
+                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_k), out
+                    comps = (True, False) if ly.mixer == "btga" else (False,)
+                    if probe_last and hi - lo >= 2:
+                        mid = hi - 1
+                        accepted = None
+                        for comp in comps:
+                            cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
+                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                                accepted = cand
+                                break
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = hi + 1
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        accepted = None
+                        for comp in comps:
+                            cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
+                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                                accepted = cand
+                                break
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = mid + 1
+                    if best_cand is not out:
+                        out = best_cand
+                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        kqb_changed = True
+                        attn_changed = True
+
+                # 2b. Q units
+                ly = out.layers[l]
+                alive_q = np.flatnonzero(ly.q[h].any(axis=-1)).tolist()
+                if alive_q:
+                    order_q = sorted(alive_q, key=lambda u: scores["q"][l, h, u], reverse=True)
+                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_q), out
+                    comps = (True, False) if ly.mixer == "btga" else (False,)
+                    if probe_last and hi - lo >= 2:
+                        mid = hi - 1
+                        accepted = None
+                        for comp in comps:
+                            cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
+                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                                accepted = cand
+                                break
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = hi + 1
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        accepted = None
+                        for comp in comps:
+                            cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
+                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
+                                accepted = cand
+                                break
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = mid + 1
+                    if best_cand is not out:
+                        out = best_cand
+                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        kqb_changed = True
+                        attn_changed = True
+
+                # 2c. Individual B_h[i, j] wires
+                ly = out.layers[l]
+                q_live_b = ly.q[h].any(axis=-1)
+                k_live_b = ly.k[h].any(axis=-1)
+                live_wires = list(zip(*np.nonzero((ly.B[h] != 0.0) & q_live_b[:, None] & k_live_b[None, :])))
+                if len(live_wires) > 1:
+                    order_b = sorted(live_wires, key=lambda ij: scores["B"][l, h, ij[0], ij[1]], reverse=True)
+                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_b), out
+                    at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+                    n_q_before = int(q_live_b.sum())
+                    n_k_before = int(k_live_b.sum())
+                    qs_sq_b = ks_sq_b = None
+                    if ly.mixer == "btga" and nr_a is not None:
+                        qs_sq_b = F.silu(nr_a[:, at_l] @ _to_like(ly.q[h], nr_a).T).pow(2)
+                        ks_sq_b = F.silu(nr_a @ _to_like(ly.k[h], nr_a).T).pow(2)
+
+                    def _try_b_drop(drop_wires: list[tuple[int, int]]) -> Listing | None:
+                        c_raw = out.copy(layers={l}, copy_io=False)
+                        c_ly = c_raw.layers[l]
+                        for i, j in drop_wires:
+                            c_ly.B[h, i, j] = 0.0
+                        _cleanup_dead_kq(c_ly, h)
+                        if ly.mixer == "btga" and qs_sq_b is not None and ks_sq_b is not None:
+                            keep_q = np.flatnonzero(c_ly.q[h].any(axis=-1)).tolist()
+                            keep_k = np.flatnonzero(c_ly.k[h].any(axis=-1)).tolist()
+                            if keep_q and keep_k and (len(keep_q) < n_q_before or len(keep_k) < n_k_before):
+                                cq = float(torch.sqrt((qs_sq_b[..., keep_q].sum(-1).mean() / D + EPS) / (qs_sq_b.mean() + EPS)).item())
+                                ck = float(torch.sqrt((ks_sq_b[..., keep_k].sum(-1).mean() / D + EPS) / (ks_sq_b.mean() + EPS)).item())
+                                comp = cq * ck
+                                if abs(comp - 1.0) > 1e-4:
+                                    c_comp = c_raw.copy(layers={l}, copy_io=False)
+                                    c_comp.layers[l].gamma[h, keep_q] = (
+                                        c_comp.layers[l].gamma[h, keep_q].astype(np.float64) * comp
+                                    ).astype(np.float32)
+                                    if _ok(ok_fn, c_comp, start_site=site_a, edit_layer=l):
+                                        return c_comp
+                        if _ok(ok_fn, c_raw, start_site=site_a, edit_layer=l):
+                            return c_raw
+                        return None
+
+                    if probe_last and hi - lo >= 2:
+                        mid = hi - 1
+                        accepted = _try_b_drop([order_b[mid]])
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = hi + 1
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        accepted = _try_b_drop(order_b[mid:])
+                        if accepted is not None:
+                            best_cand = accepted
+                            hi = mid - 1
+                        else:
+                            lo = mid + 1
+                    if best_cand is not out:
+                        out = best_cand
+                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        kqb_changed = True
+                        attn_changed = True
+
+            # 3. OV units across layer l (fallback)
             ly = out.layers[l]
-            if not _head_alive(ly, h):
-                continue
-
-            # 2a. K units
-            alive_k = np.flatnonzero(ly.k[h].any(axis=-1)).tolist()
-            if alive_k:
-                order_k = sorted(alive_k, key=lambda u: scores["k"][l, h, u], reverse=True)
-                lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_k), out
-                comps = (True, False) if ly.mixer == "btga" else (False,)
+            if ly.ov.any() or (ly.mixer == "bgdn" and ly.v_conv.any()):
+                run_ov = _get_run(ok_fn, out, x) if (ly.mixer == "bgdn" and kqb_changed) else run_cur
+                ov_live_m = ly.ov.any(axis=(-2, -1))
+                if ly.mixer == "bgdn":
+                    ov_live_m = ov_live_m | ly.v_conv.any(axis=-1)
+                alive_ov = list(zip(*np.nonzero(ov_live_m)))
+                order_ov = sorted(alive_ov, key=lambda hu: scores["ov"][l, hu[0], hu[1]], reverse=True)
+                lo, hi, best_cand = 0, len(order_ov), out
+                ov_comps = (True, False) if ly.mixer == "bgdn" else (False,)
                 if probe_last and hi - lo >= 2:
                     mid = hi - 1
+                    keep_set = set(order_ov[:mid])
                     accepted = None
-                    for comp in comps:
-                        cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
+                    for comp in ov_comps:
+                        cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
                         if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
                             accepted = cand
                             break
@@ -2113,9 +2198,10 @@ def _stage_unit_drop(
                         lo = hi + 1
                 while lo <= hi:
                     mid = (lo + hi) // 2
+                    keep_set = set(order_ov[:mid])
                     accepted = None
-                    for comp in comps:
-                        cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
+                    for comp in ov_comps:
+                        cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
                         if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
                             accepted = cand
                             break
@@ -2127,149 +2213,89 @@ def _stage_unit_drop(
                 if best_cand is not out:
                     out = best_cand
                     _accept(ok_fn, out, start_site=site_a, edit_layer=l)
-                    kqb_changed = True
+                    attn_changed = True
 
-            # 2b. Q units
-            ly = out.layers[l]
-            alive_q = np.flatnonzero(ly.q[h].any(axis=-1)).tolist()
-            if alive_q:
-                order_q = sorted(alive_q, key=lambda u: scores["q"][l, h, u], reverse=True)
-                lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_q), out
-                comps = (True, False) if ly.mixer == "btga" else (False,)
-                if probe_last and hi - lo >= 2:
-                    mid = hi - 1
-                    accepted = None
-                    for comp in comps:
-                        cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
-                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                            accepted = cand
-                            break
-                    if accepted is not None:
-                        best_cand = accepted
-                        hi = mid - 1
-                    else:
-                        lo = hi + 1
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    accepted = None
-                    for comp in comps:
-                        cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
-                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                            accepted = cand
-                            break
-                    if accepted is not None:
-                        best_cand = accepted
-                        hi = mid - 1
-                    else:
-                        lo = mid + 1
-                if best_cand is not out:
-                    out = best_cand
-                    _accept(ok_fn, out, start_site=site_a, edit_layer=l)
-                    kqb_changed = True
+        # Refresh post-attention residual stream once if layer l's attn changed, before MLP / layer l+1
+        if attn_changed and ((M > 0 and out.layers[l].mlp.any()) or l + 1 < L):
+            run_cur = _get_run(ok_fn, out, x)
 
-            # 2c. Individual B_h[i, j] wires
-            ly = out.layers[l]
-            q_live_b = ly.q[h].any(axis=-1)
-            k_live_b = ly.k[h].any(axis=-1)
-            live_wires = list(zip(*np.nonzero((ly.B[h] != 0.0) & q_live_b[:, None] & k_live_b[None, :])))
-            if len(live_wires) > 1:
-                order_b = sorted(live_wires, key=lambda ij: scores["B"][l, h, ij[0], ij[1]], reverse=True)
-                lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_b), out
-                at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-                n_q_before = int(q_live_b.sum())
-                n_k_before = int(k_live_b.sum())
-                qs_sq_b = ks_sq_b = None
-                if ly.mixer == "btga" and nr_a is not None:
-                    qs_sq_b = F.silu(nr_a[:, at_l] @ _to_like(ly.q[h], nr_a).T).pow(2)
-                    ks_sq_b = F.silu(nr_a @ _to_like(ly.k[h], nr_a).T).pow(2)
-
-                def _try_b_drop(drop_wires: list[tuple[int, int]]) -> Listing | None:
-                    c_raw = out.copy(layers={l}, copy_io=False)
-                    c_ly = c_raw.layers[l]
-                    for i, j in drop_wires:
-                        c_ly.B[h, i, j] = 0.0
-                    _cleanup_dead_kq(c_ly, h)
-                    if ly.mixer == "btga" and qs_sq_b is not None and ks_sq_b is not None:
-                        keep_q = np.flatnonzero(c_ly.q[h].any(axis=-1)).tolist()
-                        keep_k = np.flatnonzero(c_ly.k[h].any(axis=-1)).tolist()
-                        if keep_q and keep_k and (len(keep_q) < n_q_before or len(keep_k) < n_k_before):
-                            cq = float(torch.sqrt((qs_sq_b[..., keep_q].sum(-1).mean() / D + EPS) / (qs_sq_b.mean() + EPS)).item())
-                            ck = float(torch.sqrt((ks_sq_b[..., keep_k].sum(-1).mean() / D + EPS) / (ks_sq_b.mean() + EPS)).item())
-                            comp = cq * ck
-                            if abs(comp - 1.0) > 1e-4:
-                                c_comp = c_raw.copy(layers={l}, copy_io=False)
-                                c_comp.layers[l].gamma[h, keep_q] = (
-                                    c_comp.layers[l].gamma[h, keep_q].astype(np.float64) * comp
-                                ).astype(np.float32)
-                                if _ok(ok_fn, c_comp, start_site=site_a, edit_layer=l):
-                                    return c_comp
-                    if _ok(ok_fn, c_raw, start_site=site_a, edit_layer=l):
-                        return c_raw
-                    return None
-
-                if probe_last and hi - lo >= 2:
-                    mid = hi - 1
-                    accepted = _try_b_drop([order_b[mid]])
-                    if accepted is not None:
-                        best_cand = accepted
-                        hi = mid - 1
-                    else:
-                        lo = hi + 1
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    accepted = _try_b_drop(order_b[mid:])
-                    if accepted is not None:
-                        best_cand = accepted
-                        hi = mid - 1
-                    else:
-                        lo = mid + 1
-                if best_cand is not out:
-                    out = best_cand
-                    _accept(ok_fn, out, start_site=site_a, edit_layer=l)
-                    kqb_changed = True
-
-        # 3. OV units across layer l (fallback)
+        # 2. MLP units in layer l (bottom-up: sees post-attn-pruned residual stream!)
         ly = out.layers[l]
-        if ly.ov.any() or (ly.mixer == "bgdn" and ly.v_conv.any()):
-            run_ov = _get_run(ok_fn, out, x) if (ly.mixer == "bgdn" and kqb_changed) else run_cur
-            ov_live_m = ly.ov.any(axis=(-2, -1))
-            if ly.mixer == "bgdn":
-                ov_live_m = ov_live_m | ly.v_conv.any(axis=-1)
-            alive_ov = list(zip(*np.nonzero(ov_live_m)))
-            order_ov = sorted(alive_ov, key=lambda hu: scores["ov"][l, hu[0], hu[1]], reverse=True)
-            lo, hi, best_cand = 0, len(order_ov), out
-            ov_comps = (True, False) if ly.mixer == "bgdn" else (False,)
-            if probe_last and hi - lo >= 2:
-                mid = hi - 1
-                keep_set = set(order_ov[:mid])
-                accepted = None
-                for comp in ov_comps:
-                    cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
-                    if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                        accepted = cand
-                        break
-                if accepted is not None:
-                    best_cand = accepted
-                    hi = mid - 1
-                else:
-                    lo = hi + 1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                keep_set = set(order_ov[:mid])
-                accepted = None
-                for comp in ov_comps:
-                    cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
-                    if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                        accepted = cand
-                        break
-                if accepted is not None:
-                    best_cand = accepted
-                    hi = mid - 1
-                else:
-                    lo = mid + 1
-            if best_cand is not out:
-                out = best_cand
-                _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+        mlp_changed = False
+        if M > 0 and ly.mlp.any():
+            site_m = f"L{l} mlp"
+            alive = np.flatnonzero(ly.mlp.any(axis=(-2, -1))).tolist()
+            order = sorted(alive, key=lambda u: scores["mlp"][l, u], reverse=True)
+            if ev is not None:
+                next_site_m = f"L{l + 1} attn" if l + 1 < L else "output"
+                r_m = run_cur.resid[site_m]
+                act_m = run_cur.layers[l]["mlp"]
+                Wd_m = _to_like(ly.mlp[:, 2], r_m)
+                lo, hi = 0, len(order)
+                best_mid: int | None = None
+                best_lg_m: torch.Tensor | None = None
+
+                def _try_mlp_mid(mid_k: int) -> tuple[bool, torch.Tensor]:
+                    if mid_k == 0:
+                        r_after = r_m
+                    else:
+                        keep_t = order[:mid_k]
+                        r_after = r_m + act_m[..., keep_t] @ Wd_m[keep_t]
+                    return ev.check_from_resid(r_after, next_site_m, frac=frac)
+
+                if probe_last and hi - lo >= 2:
+                    mid = hi - 1
+                    ok_m, lg_m = _try_mlp_mid(mid)
+                    if ok_m:
+                        best_mid, best_lg_m = mid, lg_m
+                        hi = mid - 1
+                    else:
+                        lo = hi + 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    if mid == len(order):
+                        hi = mid - 1
+                        continue
+                    ok_m, lg_m = _try_mlp_mid(mid)
+                    if ok_m:
+                        best_mid, best_lg_m = mid, lg_m
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                if best_mid is not None and best_lg_m is not None:
+                    c = out.copy(layers={l}, copy_io=False)
+                    c.layers[l].mlp[order[best_mid:]] = 0.0
+                    out = c
+                    _sync_fast_accept(out, best_lg_m, l, site_m, "mlp")
+                    mlp_changed = True
+            else:
+                lo, hi, best_cand = 0, len(order), out
+                if probe_last and hi - lo >= 2:
+                    mid = hi - 1
+                    c = out.copy(layers={l}, copy_io=False)
+                    c.layers[l].mlp[order[mid]] = 0.0
+                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
+                        best_cand = c
+                        hi = mid - 1
+                    else:
+                        lo = hi + 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    c = out.copy(layers={l}, copy_io=False)
+                    c.layers[l].mlp[order[mid:]] = 0.0
+                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
+                        best_cand = c
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                if best_cand is not out:
+                    out = best_cand
+                    _accept(ok_fn, out, start_site=site_m, edit_layer=l)
+                    mlp_changed = True
+
+        # Refresh downstream residuals once before layer l+1 if layer l's MLP changed
+        if mlp_changed and l + 1 < L:
+            run_cur = _get_run(ok_fn, out, x)
 
     if ev is not None and earliest_edit_site is not None and ev.cur_run is not None:
         si = ev.order[earliest_edit_site]

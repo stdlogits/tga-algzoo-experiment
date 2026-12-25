@@ -44,6 +44,26 @@ def _unwrap_out(tgt: Any) -> tuple[bool, Any]:
     return False, tgt
 
 
+def _is_bool_expr(expr: Any) -> bool:
+    if expr in ("#t", "#f"):
+        return True
+    if not isinstance(expr, list) or not expr:
+        return False
+    return expr[0] in ("in?", "=", "<>", "<", "<=", ">", ">=", "and", "or", "not", "xor", "even?", "odd?", "exists?", "prefix-or", "prefix-or~")
+
+
+def _tok_pred_set(expr: Any) -> tuple[str, list[Any]] | None:
+    """If `expr` is `(= s c)` or `(in? s (c1 ...))` over stream `s`, return `(s, [c1, ...])`."""
+    if not isinstance(expr, list) or len(expr) != 3:
+        return None
+    h, lhs, rhs = expr[0], expr[1], expr[2]
+    if not isinstance(lhs, str):
+        return None
+    if h == "=" and _is_const_tok(rhs):
+        return (lhs, [rhs])
+    if h == "in?" and isinstance(rhs, list) and rhs and all(_is_const_tok(v) for v in rhs):
+        return (lhs, list(rhs))
+    return None
 def _is_simple_tok_pred(expr: Any) -> bool:
     """True for trivial single-stream token membership/equality predicates suitable for inlining."""
     if not isinstance(expr, list) or len(expr) != 3:
@@ -387,6 +407,15 @@ def _simplify_expr(expr: Any, *, fold_macros: bool = True) -> Any:
         if n1 is not None and n2 is not None and abs(n2) > 1e-12:
             return _clean_num(n1 / n2)
 
+    # --- Exact `accum` / `accum~` boolean coercion: `(accum~ d (if bool? 1 0))` -> `(accum~ d bool?)` ---
+    if h in ("accum", "accum~") and len(e) == 3:
+        val_e = e[2]
+        if (
+            isinstance(val_e, list) and len(val_e) == 4 and val_e[0] == "if"
+            and _is_bool_expr(val_e[1]) and _num_val(val_e[2]) == 1.0 and _num_val(val_e[3]) == 0.0
+        ):
+            e = [h, e[1], val_e[1]]
+
     # --- Exact score / split-Q/K / temperature identities ---
     if h == "steer" and len(e) == 4:
         nv = _num_val(e[3])
@@ -513,13 +542,35 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
 
     out_rules: list[Any] = list(base_items)
     out_rules.extend(other_rules)
+    # Collect non-zero merged rules, then merge provably disjoint token predicates sharing `(op, target, weight)`!
+    final_signed: list[list[Any]] = []
     for key in order_keys:
         cond_e, tgt_e, sw = merged_rules[key]
         if abs(sw) < 1e-9:
             continue
         op = "boost" if sw > 0 else "suppress"
         w_c = _clean_num(abs(sw))
-        out_rules.append([op, cond_e, tgt_e, w_c])
+        tp = _tok_pred_set(cond_e)
+        merged_disjoint = False
+        if tp is not None:
+            s_nm, vals_new = tp
+            tk_new = _canonical_key(tgt_e)
+            for prev_r in final_signed:
+                if prev_r[0] == op and prev_r[3] == w_c and _canonical_key(prev_r[2]) == tk_new:
+                    tp_prev = _tok_pred_set(prev_r[1])
+                    if tp_prev is not None and tp_prev[0] == s_nm:
+                        prev_keys = {_canonical_key(v) for v in tp_prev[1]}
+                        new_keys = {_canonical_key(v) for v in vals_new}
+                        if prev_keys.isdisjoint(new_keys):
+                            comb_vals = list(tp_prev[1]) + list(vals_new)
+                            if all(_is_num(v) for v in comb_vals):
+                                comb_vals = sorted(comb_vals)
+                            prev_r[1] = ["in?", s_nm, comb_vals]
+                            merged_disjoint = True
+                            break
+        if not merged_disjoint:
+            final_signed.append([op, cond_e, tgt_e, w_c])
+    out_rules.extend(final_signed)
     out_rules.extend(holes)
     if not out_rules:
         return ["combine", ["?", ["in", "in"], ["out", 1]]]
@@ -758,7 +809,7 @@ def prettify_shrdlu(
     *,
     glosses: dict[str, str] | None = None,
     sections: bool = True,
-    width: int = 88,
+    width: int = 104,
 ) -> str:
     """Format a `shrdlu` program cleanly with optional logical section comments and aligned `; ...` glosses."""
     if prog.tokenizer:

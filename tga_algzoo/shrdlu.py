@@ -271,7 +271,7 @@ def _fmt_atom(x: Any) -> str:
     return str(x)
 
 
-def format_expr(expr: Any, indent: int = 0, width: int = 88) -> str:
+def format_expr(expr: Any, indent: int = 0, width: int = 104) -> str:
     """Format a shrdlu s-expression cleanly."""
     if not isinstance(expr, list):
         return _fmt_atom(expr)
@@ -282,6 +282,12 @@ def format_expr(expr: Any, indent: int = 0, width: int = 88) -> str:
         return flat
     head = format_expr(expr[0], 0, width)
     pad = " " * (indent + 2)
+    if expr[0] in ("boost", "suppress") and len(expr) in (3, 4):
+        c_s = format_expr(expr[1], 0, width)
+        t_s = format_expr(expr[2], 0, width)
+        w_s = (" " + format_expr(expr[3], 0, width)) if len(expr) == 4 else ""
+        if indent + len(head) + 2 + len(c_s) <= width + 16:
+            return f"({head} {c_s}\n{pad}{t_s}{w_s})"
     if expr[0] in ("define", "define-rep", "lambda") and len(expr) >= 3:
         sig = format_expr(expr[1], 0, width)
         rest = "\n".join(pad + format_expr(e, indent + 2, width) for e in expr[2:])

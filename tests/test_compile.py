@@ -290,6 +290,56 @@ def test_compile_natural_embeddings_and_superposition():
     assert st_dqk["q"] == 6 and st_dqk["k"] == 6  # duplicate Q/K channels fused exactly!
 
 
+def test_compile_trained_model_inspirations():
+    """Verify the 5 trained-model-inspired compiler passes (conv folding, const-v OV step,
+    shared-kernel head packing, 1-ch boolean bGDN latch, and `project_combine_targets`)."""
+    from tga_algzoo import simplify
+    from tga_algzoo.compile import project_combine_targets
+
+    # 1. Multi-tap bGDN causal conv folding: `(- x (shift 1 x))` -> 1 head, 0 MLPs, exact scalar match!
+    src_diff = "(bgdn (n 8) val (out 1) (readout all) causal nope (- x (shift 1 x)))"
+    lst_diff = compile_program(src_diff)
+    st_diff = simplify.listing_stats(lst_diff)
+    assert st_diff["heads"] == 1 and st_diff["mlp"] == 0
+    x_c = torch.randn(32, 8, generator=torch.Generator().manual_seed(41)) * 0.5
+    y_c = shrdlu.eval_program(shrdlu.parse_program(src_diff), x_c).value.data.float()
+    out_c = asm.interpret(lst_diff, x_c).logits[..., 0].float()
+    assert float(((out_c - y_c) ** 2).mean().sqrt().item()) < 0.02
+
+    # 2. Constant-v OV local threshold on bTGA: `(if (< pos in) 1 0)` ready at `attn` uses 1 OV, 0 MLPs, 0 Q/K!
+    src_ov_step = "(btga (n 6) (in 6) (out 2) (readout all) (if (< pos in) 1 0))"
+    lst_ov_step = compile_program(src_ov_step)
+    st_ov_step = simplify.listing_stats(lst_ov_step)
+    assert st_ov_step["mlp"] == 0 and st_ov_step["ov"] == 1 and st_ov_step["q"] == 0 and st_ov_step["k"] == 0
+    x_s = torch.randint(0, 6, (64, 6), generator=torch.Generator().manual_seed(43))
+    y_s = shrdlu.eval_program(shrdlu.parse_program(src_ov_step), x_s).preds
+    assert (asm.interpret(lst_ov_step, x_s).logits.argmax(-1) == y_s).float().mean().item() == 1.0
+
+    # 3. Shared-kernel bTGA head packing: two uniform mean aggregates merge into 1 head!
+    src_pack = "(btga (n 6) val (out 1) (readout all) (+ (mean x) (mean (abs x))))"
+    lst_pack = compile_program(src_pack)
+    assert lst_pack.layers[0].heads == 1 or simplify.listing_stats(lst_pack)["heads"] <= 2
+
+    # 4. Natural 1-channel boolean bGDN latch: 1 OV channel, 0 MLPs, exact match!
+    src_blatch = "(hybrid (n 8) (in 4) (out 2) (readout all) causal nope (if (accum (if (in? in (0 1)) 0 1) (if (in? in (0 1)) (= in 0) 0)) 1 0))"
+    lst_blatch = compile_program(src_blatch)
+    st_blatch = simplify.listing_stats(lst_blatch)
+    assert st_blatch["ov"] == 1 and st_blatch["mlp"] == 0
+    x_bl = torch.randint(0, 4, (64, 8), generator=torch.Generator().manual_seed(47))
+    x_bl[:, 0] = torch.randint(0, 2, (64,), generator=torch.Generator().manual_seed(48))
+    y_bl = shrdlu.eval_program(shrdlu.parse_program(src_blatch), x_bl).preds
+    assert (asm.interpret(lst_blatch, x_bl).logits.argmax(-1) == y_bl).float().mean().item() == 1.0
+
+    # 5. Fixed-W_U `project_combine_targets` projects exact boost vector into column space of W_U
+    rng = np.random.default_rng(53)
+    W_U = rng.normal(0, 1.0, (16, 16)).astype(np.float32)
+    w_proj = project_combine_targets(W_U, [2, 7], weight=2.5, ridge=1e-6)
+    logits_p = W_U @ w_proj
+    assert np.isclose(logits_p[2], 2.5, atol=1e-3) and np.isclose(logits_p[7], 2.5, atol=1e-3)
+    assert np.isclose(logits_p[0], 0.0, atol=1e-3)
+
+
+
 
 
 

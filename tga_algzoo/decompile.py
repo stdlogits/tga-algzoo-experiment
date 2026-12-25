@@ -84,6 +84,7 @@ class DecompileConfig:
     fit_rs_lens: bool = True           # compute exact RelP S-lens & R-lens
     verify_subcircuit: bool = True     # measure unit-level subcircuit faithfulness on held-out [vs:]
     eval_symbolic: bool = True         # execute pure symbolic .shrdlu via shrdlu.eval_program on [vs:]
+    chunk_size: int = 32               # max mini-batch size for GPU RelP/ablation streaming on large B
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
     seed: int = 0                      # deterministic permutation seed for freedom-matched controls
@@ -2753,6 +2754,8 @@ def _kl_and_agree(
     """Compute `(mean_KL(base || alt), top1_agreement)` memory-safely (mask-first, chunked, MPS-safe)."""
     b_t = base_logits.detach()
     a_t = alt_logits.detach()
+    if a_t.device != b_t.device:
+        a_t = a_t.to(device=b_t.device)
     if pos_mask is not None and b_t.ndim == 3:
         m = pos_mask.to(device=b_t.device).bool()
         if m.any():
@@ -2767,7 +2770,7 @@ def _kl_and_agree(
     n_tok = int(b_flat.shape[0])
     if n_tok == 0:
         return 0.0, 1.0
-    calc_dt = torch.float64 if b_flat.device.type == "cpu" else torch.float32
+    calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
     kl_sum = 0.0
     ag_sum = 0.0
     for s in range(0, n_tok, chunk_size):
@@ -2963,8 +2966,13 @@ def _top_firing_tokens(
     max_tokens: int,
     q_hi: float = 0.96,
     min_count: int = 2,
+    min_docs: int | None = None,
 ) -> list[int]:
-    """Extract the dominant triggering token IDs for a positive-pole activation on train split `[:vs]`."""
+    """Extract the dominant triggering token IDs for a positive-pole activation on train split `[:vs]`.
+
+    Enforces multi-document diversity (`min_docs`) on larger calibration corpora so single-document
+    incidental stopwords cannot hijack `(in? in (...))` triggers.
+    """
     hi = float(np.quantile(act_tr, q_hi))
     if hi <= 1e-4:
         return []
@@ -2972,23 +2980,77 @@ def _top_firing_tokens(
     if int(fired.sum()) < min_count:
         return []
     tids, cnts = np.unique(x_tr[fired], return_counts=True)
-    # Rank by enrichment * count so stop-words don't swamp genuine triggers
     valid_t = tids >= 0
     tids, cnts = tids[valid_t], cnts[valid_t]
     if len(tids) == 0:
         return []
-    # Compute per-token mean activation on train split for those candidate tokens
+
+    is_2d = x_tr.ndim == 2 and act_tr.ndim == 2
+    B_tr = int(x_tr.shape[0]) if is_2d else 1
+    if min_docs is None:
+        req_docs = 3 if B_tr >= 32 else (2 if B_tr >= 8 else 1)
+    else:
+        req_docs = max(1, int(min_docs))
+
+    # Rank by enrichment * log1p(distinct_docs) so multi-document triggers outrank 1-doc repeats!
     scored: list[tuple[float, int, int]] = []
     bg = float(np.mean(np.abs(act_tr))) + 1e-6
     for t, c in zip(tids.tolist(), cnts.tolist()):
         if c < min_count:
             continue
         m_t = x_tr == t
+        if is_2d and req_docs > 1:
+            n_docs = int((fired & m_t).any(axis=1).sum())
+            if n_docs < req_docs:
+                continue
+        else:
+            n_docs = int((fired & m_t).any(axis=1).sum()) if is_2d else c
         ma = float(act_tr[m_t].mean())
         if ma > 2.2 * bg:
-            scored.append((ma * math.log1p(c), int(t), int(c)))
+            scored.append((ma * math.log1p(max(1, n_docs)), int(t), int(c)))
     scored.sort(key=lambda z: -z[0])
     return [t for _, t, _ in scored[:max_tokens]]
+
+
+def _spectral_s_read_tokens(
+    s_read_vec: np.ndarray,
+    *,
+    max_tokens: int = 16,
+    min_kurtosis: float = 20.0,
+    min_z: float = 5.5,
+    min_gap_ratio: float = 1.25,
+) -> list[int]:
+    """Weight-first spectral S-lens class extraction directly from `W_E @ (S_l @ w_read)` `[V]`.
+
+    Recovers sharp, sparse linguistic/syntactic token classes directly from the weights when a
+    unit's full-vocabulary S-lens read spectrum exhibits a clean high-kurtosis upper-tail gap;
+    returns `[]` for diffuse/polysemantic spectra (preserving honest `(?)` holes).
+    """
+    v64 = np.asarray(s_read_vec, dtype=np.float64).reshape(-1)
+    V = v64.size
+    if V < 64:
+        return []
+    mu = float(v64.mean())
+    vc = v64 - mu
+    var = float(np.mean(vc * vc))
+    if var < 1e-12:
+        return []
+    std = math.sqrt(var)
+    kurt = float(np.mean(vc ** 4) / (var * var) - 3.0)
+    if kurt < min_kurtosis:
+        return []
+    z = vc / std
+    hi_idx = np.where(z >= min_z)[0]
+    if hi_idx.size < 1 or hi_idx.size > max_tokens * 2:
+        return []
+    order = hi_idx[np.argsort(-z[hi_idx])][:max_tokens]
+    # Require a genuine spectral gap separating the extracted class from the rest of the vocabulary
+    mask_out = np.ones(V, dtype=bool)
+    mask_out[order] = False
+    z_out = float(z[mask_out].max()) if mask_out.any() else 0.0
+    if float(z[order[-1]]) < max(min_z, z_out * min_gap_ratio):
+        return []
+    return [int(i) for i in order.tolist()]
 
 
 def _select_sharp_targets(
@@ -3073,6 +3135,7 @@ def _lift_dual_lens_pass(
     decode_token: Callable[[int], str] | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
+    layer_range: tuple[int, int] | None = None,
     t_start: float = 0.0,
     simp_stats: dict[str, Any] | None = None,
     seed_streams: dict[str, LedgerStream] | None = None,
@@ -3108,9 +3171,108 @@ def _lift_dual_lens_pass(
         out_edges_by_source.setdefault(str(e["source"]), []).append(e)
 
     prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
-    base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
+    cs_eval = max(1, int(cfg.chunk_size))
+
+    # Chunked GPU streaming when B > chunk_size so 128–512 docs run without OOM on 4090!
+    if B <= cs_eval:
+        base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
+    else:
+        sub_runs = [
+            interp.interpret(lst, x_dev[s : s + cs_eval], dtype=dt, device=dev, prepared=prep)
+            for s in range(0, B, cs_eval)
+        ]
+        # Concatenate compactly: keep logits on `dev` in `dt` when <= 1.5 GiB (avoids slow CPU KL!),
+        # while storing heavy layer activation caches on CPU to cap peak VRAM at O(chunk_size).
+        est_lg_bytes = B * T * int(sub_runs[0].logits.shape[-1]) * sub_runs[0].logits.element_size()
+        lg_dev = dev if (dev.type != "cpu" and est_lg_bytes <= 1_500_000_000) else torch.device("cpu")
+        lg_all = torch.cat([r.logits.detach().to(lg_dev) for r in sub_runs], dim=0)
+        res_all = {k: torch.cat([r.resid[k].detach().cpu() for r in sub_runs], dim=0) for k in sub_runs[0].resid}
+        ly_all = [
+            {
+                k: (
+                    torch.cat([r.layers[li][k].detach().cpu() for r in sub_runs], dim=0)
+                    if isinstance(v, torch.Tensor)
+                    else v
+                )
+                for k, v in sub_runs[0].layers[li].items()
+            }
+            for li in range(L)
+        ]
+        base_run = interp.Run(logits=lg_all, resid=res_all, layers=ly_all, writes={}, units={})
+
     base_logits_tr = base_run.logits[:vs]
     base_logits_val = base_run.logits[vs:]
+
+    def _slice_override(ov_d: dict | None, s: int, e: int, n_tot: int) -> dict | None:
+        if not ov_d:
+            return ov_d
+        out_d = {}
+        for k, v in ov_d.items():
+            if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_tot:
+                out_d[k] = v[s:e].to(dev)
+            elif isinstance(v, torch.Tensor):
+                out_d[k] = v.to(dev)
+            else:
+                out_d[k] = v
+        return out_d
+
+    def _tr_logits(
+        *,
+        ablate: dict | None = None,
+        patch_route: dict | None = None,
+        patch_B: dict | None = None,
+    ) -> torch.Tensor:
+        """Chunked GPU train logits matching `base_logits_tr.device`."""
+        n_t = int(x_tr_dev.shape[0])
+        if n_t <= cs_eval and base_logits_tr.device == dev:
+            return interp.interpret(
+                lst, x_tr_dev,
+                ablate=_slice_override(ablate, 0, n_t, n_t),
+                patch_route=_slice_override(patch_route, 0, n_t, n_t),
+                patch_B=patch_B,
+                logits_only=True, prepared=prep,
+            ).logits
+        chunks = []
+        for s in range(0, n_t, cs_eval):
+            e = min(n_t, s + cs_eval)
+            lg_c = interp.interpret(
+                lst, x_tr_dev[s:e],
+                ablate=_slice_override(ablate, s, e, n_t),
+                patch_route=_slice_override(patch_route, s, e, n_t),
+                patch_B=patch_B,
+                logits_only=True, prepared=prep,
+            ).logits
+            chunks.append(lg_c.detach().to(base_logits_tr.device))
+        return torch.cat(chunks, dim=0)
+
+    def _val_logits(
+        *,
+        ablate: dict | None = None,
+        patch_route: dict | None = None,
+        patch_B: dict | None = None,
+    ) -> torch.Tensor:
+        """Chunked GPU validation logits matching `base_logits_val.device` (O(chunk_size) VRAM!)."""
+        n_v = int(x_val.shape[0])
+        if n_v <= cs_eval and base_logits_val.device == dev:
+            return interp.interpret(
+                lst, x_val,
+                ablate=_slice_override(ablate, 0, n_v, n_v),
+                patch_route=_slice_override(patch_route, 0, n_v, n_v),
+                patch_B=patch_B,
+                logits_only=True, prepared=prep,
+            ).logits
+        chunks = []
+        for s in range(0, n_v, cs_eval):
+            e = min(n_v, s + cs_eval)
+            lg_c = interp.interpret(
+                lst, x_val[s:e],
+                ablate=_slice_override(ablate, s, e, n_v),
+                patch_route=_slice_override(patch_route, s, e, n_v),
+                patch_B=patch_B,
+                logits_only=True, prepared=prep,
+            ).logits
+            chunks.append(lg_c.detach().to(base_logits_val.device))
+        return torch.cat(chunks, dim=0)
 
     # Precompute W_U Gram `[d, d]` and device-resident W_U/W_E for fast batched lens reads!
     W_U_dev = prep.reads.float()          # [V, d]
@@ -3184,7 +3346,7 @@ def _lift_dual_lens_pass(
         key = (l, site)
         if key in draft_top1_cache:
             return draft_top1_cache[key]
-        r_site = base_run.resid[f"L{l} {site}"].detach().float()  # [B, T, d]
+        r_site = base_run.resid[f"L{l} {site}"].detach().float().to(dev)  # [B, T, d]
         if rs_lenses is not None:
             R_m = torch.as_tensor(
                 (rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]).astype(np.float32),
@@ -3216,8 +3378,11 @@ def _lift_dual_lens_pass(
         return f"{r_src}->latent"
 
     # --- Rank INDIVIDUAL units (OV poles, MLP poles, bTGA Q/K/B pairs, bGDN QK heads) ---
+    l_lo, l_hi = (0, L) if layer_range is None else (max(0, int(layer_range[0])), min(L, int(layer_range[1])))
+    _in_layer_range = lambda l_i: l_lo <= l_i < l_hi
     ov_rank: list[tuple[float, int, int, int, str]] = []  # (relp, l, h, c, mixer)
-    for l, ly in enumerate(lst.layers):
+    for l in range(l_lo, l_hi):
+        ly = lst.layers[l]
         for h in range(ly.heads):
             for c in range(ly.head_dim):
                 sc = float(scores["ov"][l, h, c])
@@ -3228,14 +3393,15 @@ def _lift_dual_lens_pass(
     sel_ov_units = [z for z in ov_rank[: cfg.top_k_ov_units] if z[0] >= cfg.min_relp_frac * max_ov_sc]
 
     mlp_rank: list[tuple[float, int, int]] = []  # (relp, l, m)
-    if lst.mlp_dim > 0:
-        ms = scores["mlp"]
+    if lst.mlp_dim > 0 and l_lo < l_hi:
+        ms = scores["mlp"][l_lo:l_hi]
         max_m_sc = float(ms.max()) if ms.size else 1.0
         n_pick = min(top_k_mlp_units, ms.size)
         flat_idx = np.argsort(-ms.reshape(-1))[:n_pick]
         for fi in flat_idx.tolist():
-            li, mi = divmod(fi, lst.mlp_dim)
-            sc = float(ms[li, mi])
+            li_rel, mi = divmod(fi, lst.mlp_dim)
+            li = l_lo + li_rel
+            sc = float(ms[li_rel, mi])
             if sc > 0 and sc >= cfg.min_relp_frac * max(max_m_sc, 1e-12):
                 mlp_rank.append((sc, li, mi))
 
@@ -3261,8 +3427,8 @@ def _lift_dual_lens_pass(
                 for c in range(ly.head_dim):
                     if (l, h, c) not in sel_ov_set:
                         ab_ov_only[f"L{l} OV {h}.{c}"] = ov_mu[:, :, h * ly.head_dim + c]
-        run_ov_sub = interp.interpret(lst, x_val, ablate=ab_ov_only, logits_only=True, prepared=prep)
-        ov_kl, ov_ag = _kl_and_agree(base_logits_val, run_ov_sub.logits, pm_val)
+        ov_lg_sub = _val_logits(ablate=ab_ov_only)
+        ov_kl, ov_ag = _kl_and_agree(base_logits_val, ov_lg_sub, pm_val)
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
         subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
 
@@ -3399,9 +3565,9 @@ def _lift_dual_lens_pass(
                     m_out_va = float(np.mean(np.abs(a_va_p[~conj_va])))
                     if m_in_va > 4.0 * (m_out_va + 1e-4):
                         ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
-                        off_val = ov_tr_u[torch.as_tensor(~conj_tr, device=dev)].mean() if (~conj_tr).any() else ov_tr_u.mean()
+                        off_val = ov_tr_u[torch.as_tensor(~conj_tr, device=ov_tr_u.device)].mean() if (~conj_tr).any() else ov_tr_u.mean()
                         mu_u = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
-                        lg_ab = interp.interpret(lst, x_val, ablate={f"L{l} OV {h}.{c}": mu_u}, logits_only=True, prepared=prep).logits
+                        lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
                         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(conj_va, device=dev))
                         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~conj_va, device=dev))
                         if kl_on > max(1e-5, 1.4 * kl_off):
@@ -3442,6 +3608,11 @@ def _lift_dual_lens_pass(
                                 continue
 
             # --- Sub-family 1b: Monosemantic Decaying State / Topic / Syntactic OV Channel ---
+            # Weight-first spectral S-lens fallback when activation triggers are sparse/empty!
+            if not trig0 and V >= 64:
+                spec_ov = _spectral_s_read_tokens(_s_read_proj(l, "attn", ly.ov[h, c, 1] * sgn), max_tokens=min(12, cfg.max_set_tokens + 4))
+                if spec_ov:
+                    trig0 = spec_ov
             if trig0:
                 va_in = np.isin(x_va, trig0)
                 if va_in.any() and (~va_in).any():
@@ -3491,9 +3662,9 @@ def _lift_dual_lens_pass(
         ab_grp = {}
         for g in grp:
             ov_tr_u = base_run.layers[g["l"]]["ov"][:vs, :, g["u"]]
-            off_val = ov_tr_u[torch.as_tensor(~tr_in_ov, device=dev)].mean() if (~tr_in_ov).any() else ov_tr_u.mean()
+            off_val = ov_tr_u[torch.as_tensor(~tr_in_ov, device=ov_tr_u.device)].mean() if (~tr_in_ov).any() else ov_tr_u.mean()
             ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
-        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        lg_ab = _val_logits(ablate=ab_grp)
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.25 * kl_off):
@@ -3513,7 +3684,7 @@ def _lift_dual_lens_pass(
         a_med_g = float(np.median([g["a_med"] for g in grp]))
         if a_med_g >= 0.35:
             dec_c = _round_clean(min(0.995, a_med_g), tol=0.01)
-            ex = ["accum~", dec_c, ["if", _in_set("in", trig_merged), 1, 0]]
+            ex = ["accum~", dec_c, _in_set("in", trig_merged)]
             ckind = "topic-state"
             pref = "ctx"
         else:
@@ -3598,7 +3769,7 @@ def _lift_dual_lens_pass(
         if a_med < 0.12 and 1 <= dom_v_lag < T and len(dom_v_ch) >= max(1, D // 4):
             ov_tr = base_run.layers[l]["ov"][:vs]
             ab_ch = {f"L{l} OV {h}.{c}": ov_tr[:, :, h * D + c].mean(dim=0, keepdim=True) for c in dom_v_ch}
-            lg_ab = interp.interpret(lst, x_val, ablate=ab_ch, logits_only=True, prepared=prep).logits
+            lg_ab = _val_logits(ablate=ab_ch)
             ab_kl, _ = _kl_and_agree(base_logits_val, lg_ab, pm_val)
             if ab_kl > 1e-4:
                 ex = ["shift", dom_v_lag, "in"]
@@ -3636,8 +3807,8 @@ def _lift_dual_lens_pass(
                         a_sym = np.where(tm_va, 0.0, a_hi).astype(np.float32)
                         ctrl_m = rng.permutation(tm_va.reshape(-1)).reshape(tm_va.shape)
                         a_ctrl = np.where(ctrl_m, 0.0, a_hi).astype(np.float32)
-                        lg_sym = interp.interpret(lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)}, logits_only=True, prepared=prep).logits
-                        lg_ctrl = interp.interpret(lst, x_val, ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)}, logits_only=True, prepared=prep).logits
+                        lg_sym = _val_logits(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)})
+                        lg_ctrl = _val_logits(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)})
                         sym_kl, _ = _kl_and_agree(base_logits_val, lg_sym, pm_val)
                         ctrl_kl, _ = _kl_and_agree(base_logits_val, lg_ctrl, pm_val)
                         if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
@@ -3685,15 +3856,13 @@ def _lift_dual_lens_pass(
                 z_kv = abs(diff_va) / (float(dots_va[neq_va].std()) + 1e-6)
                 if diff_tr * diff_va > 0 and z_kv >= 2.2 and abs(diff_va) >= 0.12:
                     # Causal memory-write ablation (`beta -> 0`) on `[vs:]`
-                    lg_nw = interp.interpret(
-                        lst, x_val,
+                    lg_nw = _val_logits(
                         ablate={f"L{l} BETA {h}": torch.zeros((x_val.shape[0], T), device=dev, dtype=torch.float32)},
-                        logits_only=True, prepared=prep,
-                    ).logits
+                    )
                     nw_kl, _ = _kl_and_agree(base_logits_val, lg_nw, pm_val)
                     if nw_kl > 1e-4:
                         # Identify the specific QK slots & fed OV channels via exact `unroll_bgdn_layer`!
-                        r_in_sub = base_run.resid[f"L{l} attn"][: min(vs, 8)]
+                        r_in_sub = base_run.resid[f"L{l} attn"][: min(vs, 8)].to(dev)
                         un_l = lens.unroll_bgdn_layer(ly, r_in_sub)
                         slot_ov = lens.bgdn_slot_to_ov_energy(un_l)[h].cpu().numpy()  # [D_k, D_v]
                         slot_e = slot_ov.sum(axis=1)
@@ -3762,7 +3931,7 @@ def _lift_dual_lens_pass(
     # =============================================================================================
     btga_head_rank: list[tuple[float, int, int]] = []
     for l, ly in enumerate(lst.layers):
-        if ly.mixer != "btga":
+        if ly.mixer != "btga" or not _in_layer_range(l):
             continue
         for h in range(ly.heads):
             sc = float(scores["ov"][l, h, : ly.head_dim].sum())
@@ -3789,10 +3958,10 @@ def _lift_dual_lens_pass(
     # Precompute Goodfire-style exact centered `(Q_i, K_j)` pair credits on train split `[:vs]` for ALL bTGA layers!
     btga_credits: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for l, ly in enumerate(lst.layers):
-        if ly.mixer != "btga":
+        if ly.mixer != "btga" or not _in_layer_range(l):
             continue
         rms_c, sgn_c = lens.btga_pair_credits(
-            ly, base_run.layers[l]["q"][:vs], base_run.layers[l]["k"][:vs], base_run.layers[l]["A"][:vs], causal=lst.causal,
+            ly, base_run.layers[l]["q"][:vs].to(dev), base_run.layers[l]["k"][:vs].to(dev), base_run.layers[l]["A"][:vs].to(dev), causal=lst.causal,
         )
         btga_credits[l] = (rms_c.cpu().numpy(), sgn_c.cpu().numpy())
 
@@ -3800,8 +3969,8 @@ def _lift_dual_lens_pass(
         ly = lst.layers[l]
         D = ly.head_dim
         A_tr = base_run.layers[l]["A"][:vs, h].detach().float().cpu().numpy().astype(np.float64)
-        r_in_tr = base_run.resid[f"L{l} attn"][:vs]
-        r_in_va = base_run.resid[f"L{l} attn"][vs:]
+        r_in_tr = base_run.resid[f"L{l} attn"][:vs].to(dev)
+        r_in_va = base_run.resid[f"L{l} attn"][vs:].to(dev)
         Wv_h = torch.as_tensor(ly.ov[h, :, 1], device=dev, dtype=r_in_va.dtype)
         v_h_tr = F.rms_norm(r_in_tr, (d,), None, EPS) @ Wv_h.T  # [Bs, T, D]
         v_h_va = F.rms_norm(r_in_va, (d,), None, EPS) @ Wv_h.T  # [Bv, T, D]
@@ -3812,11 +3981,11 @@ def _lift_dual_lens_pass(
             o_c = torch.matmul(torch.as_tensor(A_ctrl_np, device=dev, dtype=r_in_va.dtype), v_h_va)
             pr_s = {(l, h, c): o_s[:, :, c] for c in chs}
             pr_c = {(l, h, c): o_c[:, :, c] for c in chs}
-            lg_s = interp.interpret(lst, x_val, patch_route=pr_s, logits_only=True, prepared=prep).logits
-            lg_c = interp.interpret(lst, x_val, patch_route=pr_c, logits_only=True, prepared=prep).logits
-            mt = torch.as_tensor(mask_np, device=dev, dtype=torch.bool)
+            lg_s = _val_logits(patch_route=pr_s)
+            lg_c = _val_logits(patch_route=pr_c)
+            mt = torch.as_tensor(mask_np, device=base_logits_val.device, dtype=torch.bool)
             if pm_val is not None:
-                both = mt & pm_val.bool()
+                both = mt & pm_val.to(base_logits_val.device).bool()
                 mt = both if both.any() else mt
             s_kl, _ = _kl_and_agree(base_logits_val, lg_s, mt)
             c_kl, _ = _kl_and_agree(base_logits_val, lg_c, mt)
@@ -3825,7 +3994,7 @@ def _lift_dual_lens_pass(
         def _ctrl_logits_tr(A_ctrl_np: np.ndarray, chs: list[int]) -> torch.Tensor:
             o_c = torch.matmul(torch.as_tensor(A_ctrl_np, device=dev, dtype=r_in_tr.dtype), v_h_tr)
             pr_c = {(l, h, c): o_c[:, :, c] for c in chs}
-            return interp.interpret(lst, x_tr_dev, patch_route=pr_c, logits_only=True, prepared=prep).logits
+            return _tr_logits(patch_route=pr_c)
 
         # --- 4a(i). Sub-head Conditional Induction (fit strictly on train [:vs], verify on val [vs:]!) ---
         ind_mass_tr = float((A_tr * ind_mask_tr).sum(axis=-1)[has_ind_tr].mean()) if (T >= 3 and has_ind_tr.any()) else 0.0
@@ -4155,7 +4324,7 @@ def _lift_dual_lens_pass(
         if not (pair_active.any() and (~pair_active).any()):
             continue
         pb_dict = {(p["l"], p["h"], p["qi"], p["kj"]): 0.0 for p in pgrp}
-        lg_z = interp.interpret(lst, x_val, patch_B=pb_dict, logits_only=True, prepared=prep).logits
+        lg_z = _val_logits(patch_B=pb_dict)
         kl_on, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(pair_active, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(~pair_active, device=dev))
         if kl_on <= max(1e-6, 1.3 * kl_off):
@@ -4296,6 +4465,11 @@ def _lift_dual_lens_pass(
                                     is_r_refine = True
 
             # --- 5b. Input-space / Feature MLP poles (`S->R`, `S->S+R`, and early `S->S`) ---
+            # Weight-first spectral S-lens class fallback for sparse/monosemantic units!
+            if not is_r_refine and not trig0 and V >= 64:
+                spec_m = _spectral_s_read_tokens(_s_read_proj(l, "mlp", _mlp_read_dir(l, m, sgn)), max_tokens=min(12, cfg.max_set_tokens + 4))
+                if spec_m:
+                    trig0 = spec_m
             if not is_r_refine and trig0:
                 va_in = np.isin(x_va, trig0)
                 if va_in.any() and (~va_in).any():
@@ -4355,9 +4529,9 @@ def _lift_dual_lens_pass(
         ab_grp = {}
         for g in grp:
             mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in_s, device=dev)].mean() if (~tr_in_s).any() else mt.mean()
+            ov_f = mt[torch.as_tensor(~tr_in_s, device=mt.device)].mean() if (~tr_in_s).any() else mt.mean()
             ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        lg_ab = _val_logits(ablate=ab_grp)
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.3 * kl_off):
@@ -4425,9 +4599,9 @@ def _lift_dual_lens_pass(
         ab_grp = {}
         for g in grp:
             mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in_m, device=dev)].mean() if (~tr_in_m).any() else mt.mean()
+            ov_f = mt[torch.as_tensor(~tr_in_m, device=mt.device)].mean() if (~tr_in_m).any() else mt.mean()
             ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        lg_ab = _val_logits(ablate=ab_grp)
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.3 * kl_off):
@@ -4566,9 +4740,9 @@ def _lift_dual_lens_pass(
         ab_grp = {}
         for g in grp:
             mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in, device=dev)].mean() if (~tr_in).any() else mt.mean()
+            ov_f = mt[torch.as_tensor(~tr_in, device=mt.device)].mean() if (~tr_in).any() else mt.mean()
             ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = interp.interpret(lst, x_val, ablate=ab_grp, logits_only=True, prepared=prep).logits
+        lg_ab = _val_logits(ablate=ab_grp)
         kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
         kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
         if kl_on <= max(1e-5, 1.3 * kl_off):
@@ -4706,16 +4880,16 @@ def _lift_dual_lens_pass(
             for g in grp:
                 if g["kind"] == "mlp":
                     mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["idx"]]
-                    ov_f = mt[torch.as_tensor(~tr_in_b, device=dev)].mean() if (~tr_in_b).any() else mt.mean()
+                    ov_f = mt[torch.as_tensor(~tr_in_b, device=mt.device)].mean() if (~tr_in_b).any() else mt.mean()
                     ab_bl[f"L{g['l']} MLP {g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
                     u_ids_bl.append(f"L{g['l']} MLP {g['idx']}{'+' if g['sgn'] > 0 else '-'}")
                 else:
                     u_fl = g["h"] * lst.layers[g["l"]].head_dim + g["idx"]
                     ot = base_run.layers[g["l"]]["ov"][:vs, :, u_fl]
-                    ov_f = ot[torch.as_tensor(~tr_in_b, device=dev)].mean() if (~tr_in_b).any() else ot.mean()
+                    ov_f = ot[torch.as_tensor(~tr_in_b, device=ot.device)].mean() if (~tr_in_b).any() else ot.mean()
                     ab_bl[f"L{g['l']} OV {g['h']}.{g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
                     u_ids_bl.append(f"L{g['l']} OV {g['h']}.{g['idx']}{'+' if g['sgn'] > 0 else '-'}")
-            lg_ab = interp.interpret(lst, x_val, ablate=ab_bl, logits_only=True, prepared=prep).logits
+            lg_ab = _val_logits(ablate=ab_bl)
             kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in_b, device=dev))
             kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in_b, device=dev))
             if kl_on <= max(1e-5, 1.3 * kl_off):
@@ -4867,16 +5041,16 @@ def _lift_dual_lens_pass(
                     b_dof_c += dof_p
                     if kind_p == "mlp":
                         mt = base_run.layers[lp]["mlp"][:vs, :, idxp]
-                        ov_f = mt[torch.as_tensor(~tr_m, device=dev)].mean() if (~tr_m).any() else mt.mean()
+                        ov_f = mt[torch.as_tensor(~tr_m, device=mt.device)].mean() if (~tr_m).any() else mt.mean()
                         ab_bank[f"L{lp} MLP {idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
                         u_ids_c.append(f"L{lp} MLP {idxp}{'+' if sgnp > 0 else '-'}")
                     else:
                         u_flat = hp * lst.layers[lp].head_dim + idxp
                         ot = base_run.layers[lp]["ov"][:vs, :, u_flat]
-                        ov_f = ot[torch.as_tensor(~tr_m, device=dev)].mean() if (~tr_m).any() else ot.mean()
+                        ov_f = ot[torch.as_tensor(~tr_m, device=ot.device)].mean() if (~tr_m).any() else ot.mean()
                         ab_bank[f"L{lp} OV {hp}.{idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
                         u_ids_c.append(f"L{lp} OV {hp}.{idxp}{'+' if sgnp > 0 else '-'}")
-                lg_ab = interp.interpret(lst, x_val, ablate=ab_bank, logits_only=True, prepared=prep).logits
+                lg_ab = _val_logits(ablate=ab_bank)
                 kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_m, device=dev))
                 kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_m, device=dev))
                 if kl_on <= max(1e-4, 1.5 * kl_off):
@@ -5843,6 +6017,7 @@ def decompile(
     decode_token: Callable[[int], str] | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
+    layer_range: tuple[int, int] | None = None,
     config: DecompileConfig | None = None,
     simplify_first: bool = False,
     simplify_kwargs: dict[str, Any] | None = None,
@@ -5897,6 +6072,9 @@ def decompile(
     vs = B // 2
     x_tr_dev = x[:vs].to(dev)
     pm_tr = None if pos_mask is None else pos_mask[:vs].to(dev)
+    n_relp_b = min(vs, max(2, int(cfg.chunk_size)))
+    x_relp_dev = x_tr_dev[:n_relp_b]
+    pm_relp = None if pm_tr is None else pm_tr[:n_relp_b]
 
     # --- Stage 1: Real RelP Unit Circuit Graph (`unit_graph.trace_listing`) + Dual S/R Lenses ---
     t_relp = time.perf_counter()
@@ -5913,11 +6091,11 @@ def decompile(
     if cfg.trace_edges and lst.n_layers >= 1:
         ug_graph, relp_scores = unit_graph.trace_listing(
             lst,
-            x_tr_dev,
+            x_relp_dev,
             scalar=(lst.out == 1),
             min_edge=cfg.min_relp_edge,
             unit_budget=unit_budget,
-            pos_mask=pm_tr,
+            pos_mask=pm_relp,
             dtype=dt,
             device=dev,
             return_scores=True,
@@ -5995,6 +6173,7 @@ def decompile(
             decode_token=decode_token,
             encode_token=encode_token,
             tokenizer=tokenizer,
+            layer_range=layer_range,
             t_start=t_start,
             simp_stats=simp_stats,
             seed_streams=verified_ledger_streams or None,

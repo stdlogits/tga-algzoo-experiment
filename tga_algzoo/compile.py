@@ -631,6 +631,16 @@ class _Compiler:
         self.layers[l].mlps.append((gate.copy(), up.copy(), down.copy()))
         self.layers[l].mlp_rho_pow.append(rho_pow)
 
+    def _emit_step_mlp_vec(self, l: int, z_vec: np.ndarray, w_write: np.ndarray, delta: float = 0.2) -> None:
+        """Emit a calibrated 2-unit SiLU step writing vector `w_write` when `z_vec · r > 0`."""
+        G = 8.0 / max(delta, 0.02)
+        g1 = G * (_pad_vec(z_vec, self.d) + self._anchor(delta))
+        g2 = G * (_pad_vec(z_vec, self.d) - self._anchor(delta))
+        u = self._anchor(1.0)
+        sc = 1.0 / (2.0 * G * delta)
+        self._emit_mlp_tagged(l, g1, u, sc * _pad_vec(w_write, self.d), rho_pow=2)
+        self._emit_mlp_tagged(l, g2, u, -sc * _pad_vec(w_write, self.d), rho_pow=2)
+
     def _emit_step_mlp_cal(
         self, l: int, diff_vec: np.ndarray, out_slot: int, scale: float = 1.0, delta: float = 0.2
     ) -> None:
@@ -851,6 +861,10 @@ class _Compiler:
 
         # --- Local arithmetic (0 units for affine, 2 SwiGLU units for dynamic `*`) ---
         if h in ("+", "-"):
+            if self.prog.arch in ("hybrid", "bgdn") and len(expr) >= 3:
+                conv_folded = self._try_compile_bgdn_conv_linear(expr, env)
+                if conv_folded is not None:
+                    return conv_folded
             args = [self._compile_expr(a, env) for a in expr[1:]]
             if h == "-" and len(args) == 1:
                 a0 = args[0]
@@ -1096,9 +1110,31 @@ class _Compiler:
 
                     def _materialize_cond_mlp() -> LinearStream:
                         l_w = self._ready_mlp_layer(preds)
-                        slots = self._alloc(len(clauses))
+                        M_cl = len(clauses)
                         W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
                         p_vecs = [self._vec_of(p) for p in preds]
+                        # True M > d Welch/ETF superposition for >= 4 mutually exclusive cond branches!
+                        if M_cl >= 4 and len(set(int_vals)) == M_cl:
+                            m_etf = max(3, min(M_cl - 1, math.ceil(0.67 * M_cl)))
+                            slots = self._alloc(m_etf)
+                            E_cl = _etf_frame(M_cl, m_etf)  # [M_cl, m_etf]
+                            W_lg = _pad_vec(W_lg, self.d)
+                            for i, pv in enumerate(p_vecs):
+                                prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
+                                z_i = pv - 2.0 * prev_sum - self._anchor(0.5)
+                                w_i = np.zeros(self.d, dtype=np.float64)
+                                w_i[slots] = E_cl[i]
+                                self._emit_step_mlp_vec(l_w, z_i, w_i, delta=0.2)
+                                W_lg[int_vals[i], slots] += E_cl[i]
+                            all_sum = sum(p_vecs)
+                            z_e = self._anchor(0.5) - all_sum
+                            w_e = np.zeros(self.d, dtype=np.float64)
+                            w_e[slots] = E_cl[-1]
+                            self._emit_step_mlp_vec(l_w, z_e, w_e, delta=0.2)
+                            W_lg[int_vals[-1], slots] += E_cl[-1]
+                            return LinearStream(kind="logits", W=W_lg, domain=self.prog.out, layer_ready=l_w + 1, sublayer_ready="attn", superposed=True)
+                        slots = self._alloc(M_cl)
+                        W_lg = _pad_vec(W_lg, self.d)
                         for i, pv in enumerate(p_vecs):
                             prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
                             self._emit_step_mlp_cal(l_w, pv - 2.0 * prev_sum - self._anchor(0.5), slots[i], scale=1.0, delta=0.2)
@@ -1405,11 +1441,31 @@ class _Compiler:
 
         # 2-arg general scalar comparison
         a, b = args[0], args[1]
+        is_disc = a.kind in ("enum", "pos", "bool") or b.kind in ("enum", "pos", "bool")
+        eps = 0.25 if is_disc else 0.05
+        # On `btga`, when inputs are already ready before the attention sublayer, lower a 2-arg
+        # discrete/bounded threshold into ONE constant-v OV unit (0 MLP units, half a layer shallower!)
+        if op in ("<", "<=", ">", ">=") and is_disc and self.prog.arch == "btga":
+            l_a, s_a = self._join_ready([a, b])
+            if s_a == "attn":
+                slot = self._alloc(1)[0]
+                va, vb = self._vec_of(a), self._vec_of(b)
+                if op == "<":
+                    z_v = vb - va - self._anchor(0.5)
+                elif op == "<=":
+                    z_v = vb - va + self._anchor(0.5)
+                elif op == ">":
+                    z_v = va - vb - self._anchor(0.5)
+                else:
+                    z_v = va - vb + self._anchor(0.5)
+                self._emit_const_v_ov_step(l_a, z_v, slot, sharp=20.0)
+                W = np.zeros((1, self.d), dtype=np.float64)
+                W[0, slot] = 1.0
+                return LinearStream(kind="bool", W=W, domain=2, layer_ready=l_a, sublayer_ready="mlp")
+
         l = self._ready_mlp_layer([a, b])
         slot = self._alloc(1)[0]
         va, vb = self._vec_of(a), self._vec_of(b)
-        is_disc = a.kind in ("enum", "pos", "bool") or b.kind in ("enum", "pos", "bool")
-        eps = 0.25 if is_disc else 0.05
         if op == "<":
             self._emit_step_mlp_cal(l, vb - va - self._anchor(0.5 * eps), slot, scale=1.0, delta=eps)
         elif op == "<=":
@@ -1461,6 +1517,106 @@ class _Compiler:
         raise CompileError(f"mod % {p} currently lowers discrete Fourier sum (% (+ a b) p)")
 
     # --- bGDN lowerings ---
+    def _emit_const_v_ov_step(self, l: int, z_vec: np.ndarray, out_slot: int, *, sharp: float = 20.0) -> None:
+        """Emit 1 constant-v OV sigmoid unit inside a uniform bTGA head at layer `l` (0 MLPs, 0 Q/K!)."""
+        while len(self.layers) <= l:
+            self.layers.append(_LayerBuilder(mixer="btga"))
+        hd = _HeadSpec(mixer="btga")
+        w_wr = np.zeros(self.d, dtype=np.float64)
+        w_wr[out_slot] = 1.0
+        self._emit_ov_tagged(hd, sharp * _pad_vec(z_vec, self.d), self._anchor(1.0), w_wr, rho_pow=1)
+        self.layers[l].heads.append(hd)
+
+    def _try_compile_bgdn_conv_linear(self, expr: list[Any], env: dict[str, Any]) -> LinearStream | None:
+        """Fold linear combinations of causal lags `0..K-1` of one scalar stream (e.g. `(- x (shift 1 x))`)
+        directly into a single K-tap `bGDN` `v_conv` filter (0 MLPs, 1 head)!"""
+        taps: dict[int, float] = {}
+        base_key: str | None = None
+        base_expr: Any = None
+
+        def _extract(e: Any, mult: float) -> bool:
+            nonlocal base_key, base_expr
+            if isinstance(e, list) and e:
+                eh = e[0]
+                if eh == "+" and len(e) >= 2:
+                    return all(_extract(a, mult) for a in e[1:])
+                if eh == "-" and len(e) == 2:
+                    return _extract(e[1], -mult)
+                if eh == "-" and len(e) >= 3:
+                    return _extract(e[1], mult) and all(_extract(a, -mult) for a in e[2:])
+                if eh == "*" and len(e) == 3:
+                    c1, c2 = _as_num(e[1]), _as_num(e[2])
+                    if c1 is not None:
+                        return _extract(e[2], mult * float(c1))
+                    if c2 is not None:
+                        return _extract(e[1], mult * float(c2))
+                    return False
+                if eh == "shift" and len(e) == 3:
+                    k_v = _as_num(e[1])
+                    if k_v is None or not float(k_v).is_integer():
+                        return False
+                    ki = int(k_v)
+                    if not (0 <= ki < self.conv_size):
+                        return False
+                    inner = e[2]
+                    ik = shrdlu.format_expr(inner, width=10_000)
+                    if base_key is None:
+                        base_key, base_expr = ik, inner
+                    elif ik != base_key:
+                        return False
+                    taps[ki] = taps.get(ki, 0.0) + mult
+                    return True
+                return False
+            if isinstance(e, str) and e in env and isinstance(env[e], LinearStream):
+                ik = shrdlu.format_expr(e, width=10_000)
+                if base_key is None:
+                    base_key, base_expr = ik, e
+                elif ik != base_key:
+                    return False
+                taps[0] = taps.get(0, 0.0) + mult
+                return True
+            return False
+
+        if not _extract(expr, 1.0):
+            return None
+        # Only fold when at least one lag >= 1 and at least 2 distinct non-zero taps exist!
+        nz_taps = {k: v for k, v in taps.items() if abs(v) > 1e-12}
+        if len(nz_taps) < 2 or not any(k >= 1 for k in nz_taps):
+            return None
+        src = self._compile_expr(base_expr, env)
+        if not isinstance(src, LinearStream) or src.W.shape[0] != 1 or src.lag != 0:
+            return None
+
+        l = self._ready_attn_layer([src], "bgdn")
+        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)  # α ≈ 0 (stateless K-tap conv filter)
+        hd.a_read = np.zeros(self.d, dtype=np.float64)
+        hd.b_read = np.zeros(self.d, dtype=np.float64)        # β = 1.0
+        c0 = np.zeros(self.conv_size, dtype=np.float64)
+        c0[-1] = 1.0
+        cv = np.zeros(self.conv_size, dtype=np.float64)
+        for k_tap, coef in nz_taps.items():
+            cv[self.conv_size - 1 - k_tap] = coef
+        hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+        hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+        hd.B_entries.append((0, 0, 1.0))
+
+        # Differential pair + reference channel preserves exact signed filter output through RMSNorm_D!
+        slot = self._alloc(1)[0]
+        v_src = self._vec_of(src)
+        ref_amp = 100.0
+        w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
+        w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
+        hd.v_convs.append(cv.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_src, w_n, rho_pow=100)
+        hd.v_convs.append(cv.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(c0.copy())
+        self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64)
+        W_out[0, slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
+
     def _compile_shift(self, k: int, src: LinearStream) -> LinearStream:
         if k <= 0:
             return src
@@ -1530,7 +1686,7 @@ class _Compiler:
         # Signed scalar shift via differential pair + large reference channel for RMSNorm_D linearity
         slot = self._alloc(1)[0]
         v_src = self._vec_of(src)
-        ref_amp = 20.0
+        ref_amp = 100.0
         w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
         w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
         self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
@@ -1650,6 +1806,19 @@ class _Compiler:
                 kind=val_s.kind, W=W_out, domain=K, scalar_w=sw_out,
                 layer_ready=l, sublayer_ready="mlp", active_indices=act_idx,
             )
+
+        # Boolean latch: exploit bGDN's per-head RMSNorm_D directly (1 channel instead of 3!)
+        if val_s.kind == "bool":
+            slot = self._alloc(1)[0]
+            vv = self._vec_of(val_s)
+            w_wr = np.zeros(self.d, dtype=np.float64)
+            w_wr[slot] = 1.0
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * vv, w_wr, rho_pow=100)
+            hd.v_convs.append(cv.copy())
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64)
+            W_out[0, slot] = 1.0
+            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
 
         # Signed scalar latch via differential pair + reference channel so RMSNorm_D preserves magnitude
         slot = self._alloc(1)[0]
@@ -2412,6 +2581,71 @@ class _Compiler:
         W_out[0, rk_slot] = 1.0
         return LinearStream(kind="real", W=W_out, layer_ready=l_a, sublayer_ready="mlp")
 
+    def _merge_compatible_heads(self) -> None:
+        """Pack multiple circuits into one head whenever they share the exact same attention/recurrence kernel
+        (e.g. uniform 0-QK bTGA heads, constant-v OV local heads, or stateless bGDN conv shift heads)."""
+        for lb in self.layers:
+            if len(lb.heads) <= 1:
+                continue
+            is_bgdn = lb.mixer == "bgdn"
+            merged: list[_HeadSpec] = []
+            for hd in lb.heads:
+                placed = False
+                for tgt in merged:
+                    if len(tgt.q_reads) != len(hd.q_reads) or len(tgt.k_reads) != len(hd.k_reads):
+                        continue
+                    if len(tgt.B_entries) != len(hd.B_entries):
+                        continue
+                    if is_bgdn:
+                        if abs(tgt.A_log - hd.A_log) > 1e-6 or abs(tgt.dt_bias - hd.dt_bias) > 1e-6:
+                            continue
+                        ar_t = np.zeros(self.d) if tgt.a_read is None else _pad_vec(tgt.a_read, self.d)
+                        ar_h = np.zeros(self.d) if hd.a_read is None else _pad_vec(hd.a_read, self.d)
+                        br_t = np.zeros(self.d) if tgt.b_read is None else _pad_vec(tgt.b_read, self.d)
+                        br_h = np.zeros(self.d) if hd.b_read is None else _pad_vec(hd.b_read, self.d)
+                        if not (np.allclose(ar_t, ar_h, atol=1e-6) and np.allclose(br_t, br_h, atol=1e-6)):
+                            continue
+                        # Never merge two bGDN heads whose OV channels rely on RMSNorm_D normalization
+                        # if either uses a per-head reference channel or 1-hot normalization (changing D rescales RMSNorm_D!)
+                        t_rp = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
+                        h_rp = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
+                        if any(r == 100 for r in t_rp) or any(r == 100 for r in h_rp):
+                            continue
+                    else:
+                        if len(tgt.gammas) != len(hd.gammas) or not np.allclose(tgt.gammas, hd.gammas, atol=1e-6):
+                            continue
+                    qk_ok = all(
+                        np.allclose(_pad_vec(a, self.d), _pad_vec(b, self.d), atol=1e-6)
+                        for a, b in zip(tgt.q_reads, hd.q_reads)
+                    ) and all(
+                        np.allclose(_pad_vec(a, self.d), _pad_vec(b, self.d), atol=1e-6)
+                        for a, b in zip(tgt.k_reads, hd.k_reads)
+                    )
+                    if not qk_ok:
+                        continue
+                    if is_bgdn:
+                        conv_ok = all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.q_convs, hd.q_convs)) and all(
+                            np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.k_convs, hd.k_convs)
+                        )
+                        if not conv_ok:
+                            continue
+                    b_t = sorted((qi, ki, round(bv, 6)) for qi, ki, bv in tgt.B_entries)
+                    b_h = sorted((qi, ki, round(bv, 6)) for qi, ki, bv in hd.B_entries)
+                    if b_t != b_h:
+                        continue
+                    # Exact kernel match: pack OV channels together into `tgt`!
+                    tgt_rhos = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
+                    hd_rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
+                    tgt.ov_units.extend(hd.ov_units)
+                    tgt.ov_rho_pow = list(tgt_rhos) + list(hd_rhos)
+                    if is_bgdn:
+                        tgt.v_convs.extend(hd.v_convs)
+                    placed = True
+                    break
+                if not placed:
+                    merged.append(hd)
+            lb.heads = merged
+
     def _fuse_head_qk(self) -> None:
         """Exact within-head Q/K channel fusion: deduplicate identical `k_reads` and `q_reads`
         (matching conv taps on bGDN, and absorbing `gamma` ratios into `B_entries` on bTGA)."""
@@ -2719,7 +2953,8 @@ class _Compiler:
                 if self.layers[i].mixer != "bgdn":
                     raise CompileError("hybrid requires all bGDN layers before the final bTGA layer")
 
-        # 1. Exact within-head Q/K channel fusion + liveness-guided superposed slot packing!
+        # 1. Exact head packing + within-head Q/K channel fusion + liveness-guided superposed slot packing!
+        self._merge_compatible_heads()
         self._fuse_head_qk()
         reads, packed_d = self._pack_residual_slots(reads)
 
@@ -2864,6 +3099,26 @@ class _Compiler:
             conv_size=self.conv_size if self.prog.arch in ("hybrid", "bgdn") else 0,
             val_bias=val_bias,
         )
+
+
+def project_combine_targets(
+    W_U: np.ndarray,
+    targets: list[int],
+    weight: float = 1.0,
+    *,
+    ridge: float = 1e-3,
+) -> np.ndarray:
+    """Project a sparse `(boost/suppress cond (out targets) weight)` rule onto a fixed unembedding
+    matrix `W_U [C, d]`, returning the minimum-norm residual write direction `u [d]` such that
+    `W_U @ u` concentrates `weight` on `targets` (mirroring how trained LMs share fixed `W_U`)."""
+    W64 = W_U.astype(np.float64)
+    d = W64.shape[1]
+    if not targets:
+        return np.zeros(d, dtype=np.float64)
+    # Solve (W_U^T W_U + ridge I) u = W_U[targets]^T * weight (O(C d^2) -> fast even at V=50k!)
+    G = W64.T @ W64 + ridge * np.eye(d, dtype=np.float64)
+    rhs = W64[targets].sum(axis=0) * float(weight)
+    return np.linalg.solve(G, rhs)
 
 
 def compile_program(

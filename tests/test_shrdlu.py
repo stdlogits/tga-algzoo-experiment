@@ -479,6 +479,39 @@ def test_tokenizer_header_string_literals_and_explicit_out():
     assert int(ev.preds[0, 2].item()) == 7
 
 
+def test_shrdlu_opt_accum_bool_fold_and_disjoint_combine_merge():
+    """Exact rewrites: `(accum~ d (if bool 1 0))` -> `(accum~ d bool)`, disjoint `combine` rules merge,
+    and overlapping `combine` rules stay separate so double-boosted tokens remain bit-exact."""
+    from tga_algzoo import shrdlu_opt
+
+    src = """
+    (hybrid (n 5) (in 6) (out 6) (readout all) causal nope
+      (define-rep s1 (accum~ 0.7 (if (= in 1) 1 0)))
+      (combine
+        (boost (in? in (0 1)) (out 4) 1.5)
+        (boost (= in 2) (out 4) 1.5)
+        (boost (in? in (0 3)) (out 5) 2.0)
+        (boost (in? in (3 4)) (out 5) 2.0)
+        (boost (> s1 0.5) (out 0) 0.5)))
+    """
+    prog = shrdlu.parse_program(src)
+    simp = shrdlu_opt.simplify_shrdlu(prog, prune_dead=False, dedup_bindings=False)
+    txt = shrdlu.format_program(simp)
+    # 1. Boolean `(if (= in 1) 1 0)` folded cleanly inside `accum~`
+    assert "(accum~ 0.7 (= in 1))" in txt
+    # 2. Provably disjoint `(in? in (0 1))` + `(= in 2)` with identical `(out 4) 1.5` merged!
+    assert "(boost (in? in (0 1 2)) (out 4) 1.5)" in txt
+    # 3. Overlapping `(in? in (0 3))` and `(in? in (3 4))` MUST NOT merge (token 3 gets 4.0, not 2.0)!
+    assert "(boost (in? in (0 3)) (out 5) 2)" in txt
+    assert "(boost (in? in (3 4)) (out 5) 2)" in txt
+    # Exact numerical equivalence on all tokens including overlap token 3
+    x = torch.tensor([[0, 1, 2, 3, 4], [3, 1, 1, 0, 2]])
+    ev_raw = shrdlu.eval_program(prog, x)
+    ev_simp = shrdlu.eval_program(simp, x)
+    assert torch.allclose(ev_raw.value.data, ev_simp.value.data, atol=1e-12)
+
+
+
 
 
 
