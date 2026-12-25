@@ -835,11 +835,12 @@ def card(rows: list[dict], out: str | Path) -> str:
         )
     import inspect
 
+    from .simplify import resolve_tail_kl
     from .unit_graph import circuit_report
 
     params = inspect.signature(circuit_report).parameters
     max_kl = params["max_kl"].default
-    max_tail_kl = params["max_tail_kl"].default
+    max_tail_kl = resolve_tail_kl(max_kl, params["max_tail_kl"].default)
     min_score = params["min_score"].default
     text = CARD_HEAD.format(
         glance=_glance(rows),

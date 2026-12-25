@@ -48,6 +48,7 @@ class ModelConfig:
     n_layers: int = 2
     n_heads: int = 2
     n_kv_heads: int | None = None
+    btga_head_dim: int | None = None
     mlp_dim: int = 16
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
@@ -71,10 +72,13 @@ class ModelConfig:
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
         if self.arch in ("btga", "hybrid", "bgdn"):
-            if self.d_model % self.n_heads != 0:
-                raise ValueError(
-                    f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
-                )
+            if self.btga_head_dim is None and self.d_model % self.n_heads != 0:
+                if not (self.arch == "bgdn" and self.gdn_heads is not None and self.gdn_head_dim is not None):
+                    raise ValueError(
+                        f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})"
+                    )
+            if self.btga_head_dim is not None and self.btga_head_dim < 1:
+                raise ValueError(f"btga_head_dim must be >= 1, got {self.btga_head_dim}")
             if self.n_heads % self.n_kv_heads != 0:
                 raise ValueError(
                     f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})"
@@ -125,7 +129,7 @@ class ModelConfig:
 
             # Resolve bGDN geometry: 2xH / 0.5xD relative to bTGA when D_btga >= 8 (and even).
             if self.arch == "hybrid":
-                d_btga = self.d_model // self.n_heads
+                d_btga = self.btga_head_dim if self.btga_head_dim is not None else (self.d_model // self.n_heads)
                 if self.gdn_heads is None and self.gdn_head_dim is None:
                     if d_btga >= 8 and d_btga % 2 == 0:
                         self.gdn_heads = 2 * self.n_heads
@@ -198,6 +202,8 @@ class ModelConfig:
 
     @property
     def head_dim(self) -> int:
+        if self.btga_head_dim is not None:
+            return self.btga_head_dim
         return self.d_model // self.n_heads
 
     @property
@@ -323,6 +329,7 @@ class BTGAAttention(nn.Module):
         n_heads: int,
         n_kv_heads: int,
         *,
+        head_dim: int | None = None,
         causal: bool = False,
         eps: float = 1e-6,
     ) -> None:
@@ -330,17 +337,18 @@ class BTGAAttention(nn.Module):
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
-        self.head_dim = d_model // n_heads
+        self.head_dim = d_model // n_heads if head_dim is None else head_dim
+        self.q_dim = n_heads * self.head_dim
         self.kv_repeat = n_heads // n_kv_heads
         self.causal = causal
         self.eps = eps
 
         kv_dim = n_kv_heads * self.head_dim
-        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.q_proj = nn.Linear(d_model, self.q_dim, bias=False)
         self.k_proj = nn.Linear(d_model, kv_dim, bias=False)
         self.v_proj = nn.Linear(d_model, kv_dim, bias=False)
-        self.o_proj = nn.Linear(d_model, d_model, bias=False)
-        self.gate_proj = nn.Linear(d_model, d_model, bias=False)
+        self.o_proj = nn.Linear(self.q_dim, d_model, bias=False)
+        self.gate_proj = nn.Linear(d_model, self.q_dim, bias=False)
         self.q_norm = nn.Parameter(torch.ones(n_heads, self.head_dim))
         self.qk_bilinear = nn.ParameterList(
             [nn.Parameter(torch.eye(self.head_dim)) for _ in range(n_heads)]
@@ -367,7 +375,7 @@ class BTGAAttention(nn.Module):
 
             x_last = x[:, -1:]
             qg = F.linear(x_last, torch.cat((self.q_proj.weight, self.gate_proj.weight), dim=0))
-            q_pre, g_pre = qg.split((self.d_model, self.d_model), dim=-1)
+            q_pre, g_pre = qg.split((self.q_dim, self.q_dim), dim=-1)
             q_pre = q_pre.view(B, 1, H, D_h)
 
             q = F.rms_norm(F.silu(q_pre.float()), (D_h,), None, self.eps) * self.q_norm.float()
@@ -385,7 +393,7 @@ class BTGAAttention(nn.Module):
             attn_out = (
                 torch.matmul(F.softmax(scores, dim=-1), v_h)
                 .transpose(1, 2)
-                .reshape(B, 1, self.d_model)
+                .reshape(B, 1, self.q_dim)
                 .to(x.dtype)
             )
             attn_gate = torch.sigmoid(g_pre.float()).to(x.dtype)
@@ -401,14 +409,14 @@ class BTGAAttention(nn.Module):
 
         if not return_cache:
             if H_kv == H:
-                qk_pre, v, g_pre = qkvg.split((2 * self.d_model, kv_dim, self.d_model), dim=-1)
+                qk_pre, v, g_pre = qkvg.split((2 * self.q_dim, kv_dim, self.q_dim), dim=-1)
                 qk_norm = F.rms_norm(
                     F.silu(qk_pre.float()).view(B, T, 2 * H, D_h), (D_h,), None, self.eps
                 )
                 q_base, k = qk_norm.split((H, H), dim=2)
                 q = q_base * self.q_norm.float()
             else:
-                q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
+                q_pre, k_pre, v, g_pre = qkvg.split((self.q_dim, kv_dim, kv_dim, self.q_dim), dim=-1)
                 q = (
                     F.rms_norm(F.silu(q_pre.float()).view(B, T, H, D_h), (D_h,), None, self.eps)
                     * self.q_norm.float()
@@ -434,7 +442,7 @@ class BTGAAttention(nn.Module):
                     torch.bmm(F.softmax(scores, dim=-1), v_h.reshape(bh, T, D_h))
                     .view(B, H, T, D_h)
                     .transpose(1, 2)
-                    .reshape(B, T, self.d_model)
+                    .reshape(B, T, self.q_dim)
                     .to(x.dtype)
                 )
             else:
@@ -447,12 +455,12 @@ class BTGAAttention(nn.Module):
                         enable_gqa=(self.kv_repeat > 1),
                     )
                     .transpose(1, 2)
-                    .reshape(B, T, self.d_model)
+                    .reshape(B, T, self.q_dim)
                     .to(x.dtype)
                 )
             return self.o_proj(attn_gate * attn_out)
 
-        q_pre, k_pre, v, g_pre = qkvg.split((self.d_model, kv_dim, kv_dim, self.d_model), dim=-1)
+        q_pre, k_pre, v, g_pre = qkvg.split((self.q_dim, kv_dim, kv_dim, self.q_dim), dim=-1)
         q_pre = q_pre.view(B, T, H, D_h)
         k_pre = k_pre.view(B, T, H_kv, D_h)
         v = v.view(B, T, H_kv, D_h)
@@ -481,7 +489,7 @@ class BTGAAttention(nn.Module):
             mask = torch.triu(torch.ones((T, T), dtype=torch.bool, device=x.device), diagonal=1)
             scores = scores.masked_fill(mask, float("-inf"))
         attn_weights = F.softmax(scores, dim=-1)
-        attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.d_model)
+        attn_out = torch.matmul(attn_weights, v_h).transpose(1, 2).reshape(B, T, self.q_dim)
         attn_out = attn_out.to(x.dtype)
 
         ov_units = attn_gate * attn_out
@@ -729,6 +737,7 @@ class TGABlock(nn.Module):
                 d_model=cfg.d_model,
                 n_heads=cfg.n_heads,
                 n_kv_heads=cfg.n_kv_heads or cfg.n_heads,
+                head_dim=cfg.head_dim,
                 causal=cfg.causal,
                 eps=cfg.eps,
             )

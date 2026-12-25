@@ -11925,7 +11925,7 @@ def _lift_ledger_pass(
     p_dof = shrdlu.program_dof(prog)
     total_active = len(counted_units)
     hole_active = len(hole_units_set)
-    hole_frac = float(hole_active / max(1, total_active))
+    hole_frac = (1.0 if (total_active == 0 and "(?" in text) else float(hole_active / max(1, total_active)))
     elapsed = time.perf_counter() - t_start
 
     out_stats: dict[str, Any] = {
@@ -12213,9 +12213,18 @@ def decompile(
         )
         if ledger_res is None:
             return dual_res
-        # If both ran on a compact discrete model and Ledger left it unsolved, keep Dual-Lens when it lifts verified circuits
+        # If both ran on a compact discrete model and Ledger left it unsolved, keep Dual-Lens only
+        # when it lifts verified circuits that actually produce active symbolic predictions (not
+        # sub-noise nudges on random models).
         dl_lifted = int(dual_res.stats.get("circuits_lifted", 0))
-        if dl_lifted > 0:
+        dl_sym_eval = dual_res.stats.get("symbolic_eval") or {}
+        dl_active = float(dl_sym_eval.get("symbolic_active_pos_frac", 0.0))
+        dl_has_signal = dl_lifted > 0 and (
+            int(dual_res.stats.get("refine_rules", 0)) > 0
+            or dl_active > 0.0
+            or (dual_res.eval_agree is not None and dual_res.eval_agree > 0.0)
+        )
+        if dl_has_signal:
             return dual_res
         return ledger_res
 

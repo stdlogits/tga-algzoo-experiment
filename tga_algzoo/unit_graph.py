@@ -2585,7 +2585,7 @@ def circuit_report(
     n_samples: int = 8192,
     simplify_samples: int | None = None,
     max_kl: float | None = 0.05,
-    max_tail_kl: float | None = 0.25,
+    max_tail_kl: float | str | None = "auto",
     min_score: float | None = 0.985,
     sigfigs: int | None = 2,
     min_edge: float = 0.01,

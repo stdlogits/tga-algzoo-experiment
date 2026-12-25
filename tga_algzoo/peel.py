@@ -1186,6 +1186,7 @@ class DecompileCheckpoint:
             scalar=(self.orig.out == 1),
             sigfigs=None,
             max_rounds=max(1, int(pcfg.simplify_max_rounds)),
+            prune_width=False,
             device=dev,
             dtype=dt,
         )
@@ -4842,6 +4843,7 @@ def peel_loop(
             scalar=(ckpt.orig.out == 1),
             sigfigs=None,
             max_rounds=1,
+            prune_width=False,
             device=dev,
             dtype=dt,
         )

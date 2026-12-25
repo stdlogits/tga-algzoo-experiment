@@ -940,18 +940,15 @@ def config(lst: Listing, task: str) -> ModelConfig:
     if len(bgdn_hds) > 1:
         raise ValueError(f"ModelConfig requires uniform bgdn head geometry, got {sorted(bgdn_hds)}")
 
+    btga_head_dim: int | None = None
     if btga_hds:
         n_heads, d_btga = next(iter(btga_hds))
         if n_heads * d_btga != lst.d:
-            raise ValueError(
-                f"ModelConfig requires btga heads*head_dim == d ({n_heads}*{d_btga} != {lst.d})"
-            )
+            btga_head_dim = d_btga
     else:
         n_heads, d_btga = next(iter(bgdn_hds)) if bgdn_hds else (lst.heads, lst.head_dim)
         if n_heads * d_btga != lst.d:
-            raise ValueError(
-                f"ModelConfig requires heads*head_dim == d ({n_heads}*{d_btga} != {lst.d})"
-            )
+            btga_head_dim = d_btga
 
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
@@ -969,6 +966,7 @@ def config(lst: Listing, task: str) -> ModelConfig:
         d_model=lst.d,
         n_layers=L,
         n_heads=n_heads,
+        btga_head_dim=btga_head_dim,
         mlp_dim=lst.mlp_dim,
         gdn_heads=gdn_heads,
         gdn_head_dim=gdn_head_dim,

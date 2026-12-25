@@ -185,8 +185,8 @@ def test_audit_regressions_etaoin_relp_and_lm_decompile():
     """Regressions for Gate 3 audit: parse/assemble validation, with_layer routers, relp pos_mask, input guards."""
     lst = _make_heterogeneous_routed_listing(seed=7)
 
-    # 1. assemble / config must reject listings whose btga H*D != d
-    with pytest.raises(ValueError, match="heads\\*head_dim"):
+    # 1. assemble / config rejects mismatched task output size (while supporting minimal-width d != H*D!)
+    with pytest.raises(ValueError, match="classes"):
         asm.config(lst, "prefix_parity")
 
     # 2. PreparedListing.with_layer must preserve readout routers

@@ -248,7 +248,8 @@ def test_cli_simplify_listing(tmp_path, cfg):
     assert "agree" not in rep and "keep" not in rep
     assert rep["kl"] <= 0.05
     assert rep["tail_kl"] <= 0.25
-    assert asm.parse(out_path.read_text()).d == cfg.d_model
+    parsed_out = asm.parse(out_path.read_text())
+    assert 1 <= parsed_out.d <= cfg.d_model
 
 
 def test_simplify_preserves_null_space_temperature_unit():
@@ -727,5 +728,210 @@ def test_simplify_heterogeneous_block_routed_lm():
     assert "agree" not in st_2a
     assert st_2a["kl"] <= 0.5 * 0.02 + 1e-6
     assert st_2a["tail_kl"] <= 1.0 * 0.02 + 1e-6
+
+
+def test_simplify_scaled_tail_kl_auto():
+    """Default `max_tail_kl='auto'` scales proportionally as `20 * max_kl`, while `None` disables it."""
+    assert simp.resolve_tail_kl(0.05, "auto") == pytest.approx(1.0)
+    assert simp.resolve_tail_kl(0.02, "auto") == pytest.approx(0.4)
+    assert simp.resolve_tail_kl(None, "auto") is None
+    assert simp.resolve_tail_kl(0.05, None) is None
+    assert simp.resolve_tail_kl(0.05, 0.25) == pytest.approx(0.25)
+
+    cfg = ModelConfig(task="hist", seq_len=5, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=4)
+    model = build_model(cfg, seed=0).eval()
+    x = _batch(cfg, 64, seed=1)
+    res, _ = simp.simplify_model(model, max_kl=0.05, x=x)
+    assert res.report["max_tail_kl"] == pytest.approx(1.0)
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 1.0
+
+
+def test_simplify_routers_B_diagonalization_and_width_pruning():
+    """Simplifier drops dead routers, diagonalizes permutation `B_h`, shrinks `d -> k`, and assembles."""
+    d, H, D, V, n = 8, 2, 4, 4, 5
+    # Put all live signal in scattered slots {1, 4, 6}; leave {0, 2, 3, 5, 7} dead.
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[0, 1] = 3.0; embed[0, 4] = 2.0
+    embed[1, 1] = 3.0; embed[1, 4] = -2.0
+    embed[2, 1] = 3.0; embed[2, 6] = 2.0
+    embed[3, 1] = 3.0; embed[3, 6] = -2.0
+
+    # Layer 0: live bTGA head 0 with permuted 1-to-1 B_h (q0->k2, q1->k0), dead MLP with noisy router!
+    ly0 = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((4, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+        mlp_router=(np.full(d, 0.1234567, dtype=np.float32), np.array([-1.234567, 1.234567], dtype=np.float32)),
+    )
+    ly0.q[0, 0, 4] = 4.0
+    ly0.q[0, 1, 6] = 4.0
+    ly0.k[0, 2, 4] = 4.0
+    ly0.k[0, 0, 6] = 4.0
+    ly0.B[0] = 0.0
+    ly0.B[0, 0, 2] = 1.0
+    ly0.B[0, 1, 0] = 1.0
+    ly0.ov[0, 0, 0, 1] = 6.0
+    ly0.ov[0, 0, 1, 4] = 1.0
+    ly0.ov[0, 0, 2, 4] = 3.0
+    ly0.ov[0, 1, 0, 1] = 6.0
+    ly0.ov[0, 1, 1, 6] = 1.0
+    ly0.ov[0, 1, 2, 6] = 3.0
+
+    # Layer 1: completely dead attention & MLP with noisy routers
+    ly1 = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((4, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+        attn_router=(np.full(d, 0.05, dtype=np.float32), np.array([-0.5, 0.5], dtype=np.float32)),
+        mlp_router=(np.full(d, -0.05, dtype=np.float32), np.array([0.4, -0.4], dtype=np.float32)),
+    )
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 4] = 5.0
+    reads[1, 4] = -5.0
+    reads[2, 6] = 5.0
+    reads[3, 6] = -5.0
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=4, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly0, ly1], reads=reads,
+        routing_block_size=2,
+        readout_router=(np.full(d, 0.001, dtype=np.float32), np.array([0.001, -0.001], dtype=np.float32)),
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(7))
+    res = simp.simplify(lst, x, max_kl=0.05, sigfigs=2)
+    out = res.listing
+
+    # Width shrunk d=8 -> <= 3, dead routers zeroed, B_h diagonalized, and assembles cleanly!
+    assert out.d <= 3
+    assert not out.layers[0].mlp_router[0].any() and not out.layers[0].mlp_router[1].any()
+    assert not out.layers[1].attn_router[0].any() and not out.layers[1].attn_router[1].any()
+    assert not out.layers[1].mlp_router[0].any() and not out.layers[1].mlp_router[1].any()
+    # B_h on head 0 must be diagonal (zero off-diagonal entries!)
+    B0 = out.layers[0].B[0]
+    assert np.allclose(B0 - np.diag(np.diag(B0)), 0.0, atol=1e-6)
+    # Round-trips through etaoin text AND assembles into a working minimal-width PyTorch model!
+    back = asm.parse(asm.format_listing(out))
+    m_asm = asm.assemble(back, "reverse")
+    assert m_asm.cfg.d_model == out.d
+    assert torch.allclose(m_asm(x[:16]), asm.interpret(back, x[:16], dtype=torch.float32).logits, atol=1e-3, rtol=1e-4)
+
+
+def test_simplify_bgdn_convs_head_merge_and_collinear_swiglu():
+    """Simplifier snaps lag-k convs, merges compatible bGDN heads, and snaps collinear SwiGLU units."""
+    d, H, D, M, V, n, K = 4, 2, 4, 2, 4, 6, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 3.0
+    embed[0, 1] = 2.0; embed[0, 2] = 2.0
+    embed[1, 1] = 2.0; embed[1, 2] = -2.0
+    embed[2, 1] = -2.0; embed[2, 2] = 2.0
+    embed[3, 1] = -2.0; embed[3, 2] = -2.0
+
+    # Layer 0 (bGDN): two compatible alpha=1, beta=1 heads with 1 OV channel each -> pack into 1 head,
+    # plus a lag-1 conv with tiny older-tap noise and an unqueried K ballast channel!
+    ly0 = asm.Layer(
+        mixer="bgdn",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((M, 3, d), dtype=np.float32),
+        q_conv=np.zeros((H, D, K), dtype=np.float32),
+        k_conv=np.zeros((H, D, K), dtype=np.float32),
+        v_conv=np.zeros((H, D, K), dtype=np.float32),
+        a_read=np.zeros((H, d), dtype=np.float32),
+        b_read=np.zeros((H, d), dtype=np.float32),
+        A_log=np.zeros(H, dtype=np.float32),
+        dt_bias=np.full(H, -25.0, dtype=np.float32),
+    )
+    # Head 0: well-conditioned lag-1 k_conv with small older-tap noise + unqueried k[0, 2] ballast
+    ly0.q[0, 0, 0] = 2.0; ly0.q_conv[0, 0] = [0.02, -0.01, 0.0, 4.0]
+    ly0.k[0, 0, 0] = 2.0; ly0.k_conv[0, 0] = [0.02, -0.01, 5.0, 0.0]  # dominant lag-1!
+    ly0.k[0, 2, 0] = 0.05; ly0.k_conv[0, 2] = [0.0, 0.0, 0.0, 0.05]   # tiny unqueried K ballast
+    ly0.B[0, 0] = [1.0, 0.0, 0.0, 0.0]
+    ly0.ov[0, 0, 0, 0] = 6.0; ly0.ov[0, 0, 1] = [1.5, 0.5, 0.0, 0.0]; ly0.v_conv[0, 0] = [0.0, 0.0, 0.0, 3.0]; ly0.ov[0, 0, 2, 3] = 3.0
+
+    # Head 1: twin alpha=1, beta=1 dynamics and matching Q/K, 1 OV channel -> should merge into Head 0!
+    ly0.q[1, 0, 0] = 2.0; ly0.q_conv[1, 0] = [0.0, 0.0, 0.0, 4.0]
+    ly0.k[1, 0, 0] = 2.0; ly0.k_conv[1, 0] = [0.0, 0.0, 5.0, 0.0]
+    ly0.B[1, 0] = [1.0, 0.0, 0.0, 0.0]
+    ly0.ov[1, 0, 0, 0] = 6.0; ly0.ov[1, 0, 1] = [1.5, 0.0, 0.5, 0.0]; ly0.v_conv[1, 0] = [0.0, 0.0, 0.0, 3.0]; ly0.ov[1, 0, 2, 3] = -2.0
+
+    # Near-collinear SwiGLU unit in L0 MLP (`gate` and `up` nearly parallel!)
+    ly0.mlp[0, 0] = [0.5, 1.5, -1.0, 2.0]
+    ly0.mlp[0, 1] = [0.51, 1.49, -1.01, 2.0]
+    ly0.mlp[0, 2] = [0.0, 0.0, 0.0, 4.0]
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 3] = 4.0; reads[1, 3] = -4.0; reads[2, 1] = 3.0; reads[3, 2] = 3.0
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=M, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly0], reads=reads, conv_size=K, routing_block_size=1,
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(11))
+    res = simp.simplify(lst, x, max_kl=0.05, sigfigs=3)
+    out = res.listing
+    assert res.report["kl"] <= 0.05
+    # Compatible bGDN heads merged into 1 live head!
+    live_heads = sum(1 for h in range(H) if out.layers[0].ov[h, :, 2].any())
+    assert live_heads == 1
+    # All surviving live convs snapped to single tap!
+    for c_arr in (out.layers[0].q_conv, out.layers[0].k_conv, out.layers[0].v_conv):
+        assert int((np.count_nonzero(c_arr, axis=-1) > 1).sum()) == 0
+    # Surviving MLP unit has exact collinear gate & up!
+    if out.layers[0].mlp[0, 2].any():
+        wg = out.layers[0].mlp[0, 0].astype(np.float64)
+        wu = out.layers[0].mlp[0, 1].astype(np.float64)
+        cos_gu = abs(float(np.dot(wg, wu)) / (np.linalg.norm(wg) * np.linalg.norm(wu) + 1e-12))
+        assert cos_gu >= 0.999
+
+
+def test_simplify_mean_write_absorption_and_downstream_nullspace():
+    """Mild mean-write absorption drops constant-write units that fail raw zero-ablation, and
+    downstream-nullspace pruning clears unread final-layer write coordinates."""
+    d, H, D, V, n = 4, 1, 4, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 3.0
+    embed[0, 1] = 2.0; embed[1, 1] = -2.0; embed[2, 2] = 2.0; embed[3, 2] = -2.0
+
+    ly0 = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((0, 3, d), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+    )
+    # Unit 0: purely constant-value OV unit shifting slot 1 by a large constant +4 (zero-ablation hurts KL,
+    # while absorbing its mean write into `embed` drops the unit cleanly!). Also writes into unread slot 3!
+    ly0.ov[0, 0, 0, 0] = 8.0
+    ly0.ov[0, 0, 1, 0] = 1.0
+    ly0.ov[0, 0, 2, 1] = 4.0
+    ly0.ov[0, 0, 2, 3] = 2.0  # slot 3 is never read by readout!
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 1] = 4.0; reads[1, 1] = -4.0; reads[2, 2] = 4.0; reads[3, 2] = -4.0
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly0], reads=reads, routing_block_size=1,
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(19))
+    res = simp.simplify(lst, x, max_kl=0.05, sigfigs=2)
+    assert res.report["kl"] <= 0.05
+    # Constant OV unit absorbed & dropped (0 live units), and unread slot 3 pruned (`d <= 3`)!
+    assert simp.listing_stats(res.listing)["units"] == 0
+    assert res.listing.d <= 3
+
 
 
