@@ -1257,30 +1257,72 @@ def reframe(lst: Listing, Q: np.ndarray, *, device: torch.device | str | None = 
     if is_eye:
         return lst.copy()
 
-    use_cuda = (
-        (device is not None and torch.device(device).type == "cuda" and torch.cuda.is_available())
-        or (device is None and lst.d >= 128 and torch.cuda.is_available())
+    accel_dev: torch.device | None = None
+    if device is not None:
+        req = torch.device(device)
+        if req.type == "cuda" and torch.cuda.is_available():
+            accel_dev = req
+        elif req.type == "mps" and torch.backends.mps.is_available():
+            accel_dev = req
+    elif lst.d >= 128:
+        if torch.cuda.is_available():
+            accel_dev = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            accel_dev = torch.device("mps")
+
+    chunk_rows = 4096
+    Q_f32 = (
+        torch.as_tensor(np.ascontiguousarray(Q), dtype=torch.float32, device=accel_dev)
+        if accel_dev is not None
+        else None
     )
-    Q_t = (
-        torch.as_tensor(np.ascontiguousarray(Q), dtype=torch.float64, device=torch.device(device) if device is not None else torch.device("cuda"))
-        if use_cuda
+    Q_f64 = (
+        torch.as_tensor(np.ascontiguousarray(Q), dtype=torch.float64, device=accel_dev)
+        if accel_dev is not None and accel_dev.type == "cuda"
         else None
     )
 
+    @torch.no_grad()
     def rot(a: np.ndarray | None) -> np.ndarray | None:
         if a is None:
             return None
-        if Q_t is not None and a.size >= 4096:
-            a_t = torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64, device=Q_t.device)
-            out_t = a_t @ Q_t
-            abs_t = out_t.abs()
-            out_t = torch.where(
-                abs_t < (2.0**-24) * abs_t.amax(dim=-1, keepdim=True),
-                torch.zeros_like(out_t),
-                out_t,
-            )
-            return out_t.to(torch.float32).cpu().numpy()
-        return _rotate(a, Q, is_eye=False).astype(np.float32)
+        orig_shape = a.shape
+        flat = a.reshape(-1, lst.d)
+        rows = flat.shape[0]
+        if accel_dev is not None and a.size >= 4096:
+            use_f32 = accel_dev.type == "mps" or rows >= chunk_rows
+            dt_t = torch.float32 if use_f32 else torch.float64
+            q_dev = Q_f32 if use_f32 else Q_f64
+            if rows <= chunk_rows:
+                a_t = torch.as_tensor(np.ascontiguousarray(flat), dtype=dt_t, device=accel_dev)
+                out_t = a_t @ q_dev
+                abs_t = out_t.abs()
+                out_t = torch.where(
+                    abs_t < (2.0**-24) * abs_t.amax(dim=-1, keepdim=True),
+                    torch.zeros_like(out_t),
+                    out_t,
+                )
+                return out_t.to(torch.float32).cpu().numpy().reshape(orig_shape)
+            out = np.empty((rows, lst.d), dtype=np.float32)
+            for i in range(0, rows, chunk_rows):
+                j = min(i + chunk_rows, rows)
+                a_t = torch.as_tensor(np.ascontiguousarray(flat[i:j]), dtype=dt_t, device=accel_dev)
+                out_t = a_t @ q_dev
+                abs_t = out_t.abs()
+                out_t = torch.where(
+                    abs_t < (2.0**-24) * abs_t.amax(dim=-1, keepdim=True),
+                    torch.zeros_like(out_t),
+                    out_t,
+                )
+                out[i:j] = out_t.to(torch.float32).cpu().numpy()
+            return out.reshape(orig_shape)
+        if rows <= chunk_rows:
+            return _rotate(a, Q, is_eye=False).astype(np.float32)
+        out = np.empty((rows, lst.d), dtype=np.float32)
+        for i in range(0, rows, chunk_rows):
+            j = min(i + chunk_rows, rows)
+            out[i:j] = _rotate(flat[i:j], Q, is_eye=False).astype(np.float32)
+        return out.reshape(orig_shape)
 
     def rot_r(rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
         return None if rt is None else (_rotate(rt[0][None, :], Q, is_eye=False)[0].astype(np.float32), rt[1].copy())

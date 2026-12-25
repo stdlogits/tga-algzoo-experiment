@@ -1417,6 +1417,25 @@ def _factor_btga_head_kernel(
                     factors.append((fac, S_grp, dyn))
                     used_k.add(ks_name)
                     continue
+                if ks.kind == "real":
+                    # RMSNorm-ed SiLU keys without a constant ballast channel have mild monotone
+                    # saturation (`R^2 ~ 0.85..0.96`); let held-out causal gating decide fidelity.
+                    c_lin = _corr(ks_sym_tr, S_key)
+                    if c_lin * c_lin > 0.85:
+                        fac = ["key", ks_name] if c_lin >= 0 else ["-", ["key", ks_name]]
+                        factors.append((fac, S_grp, dyn))
+                        used_k.add(ks_name)
+                        continue
+                if qs_name == "one":
+                    # Never fall through with internal constant stream `"one"` into binary `(qs, ks)` rules.
+                    return _KernelInfo(
+                        expr=["?", ["in", ks_name]],
+                        score_expr=None, kind="hole",
+                        q_streams=sorted(set(q_attr.values()) - {"one"}),
+                        k_streams=sorted(set(k_attr.values()) - {"one"}),
+                        units=qk_units, bank_dof=qk_dof, is_hole=True,
+                        notes=f"unfactored key-only score ({ks_name})",
+                    )
 
             qs = ledger[qs_name]
             u_vals = qs.sym[:vs, -1:] if Tq == 1 else qs.sym[:vs]
@@ -1534,13 +1553,10 @@ def _factor_btga_head_kernel(
             sc_expr = sc_expr[1]
 
     if anti:
-        if top_mass < 0.55:
-            return _KernelInfo(
-                expr=["-select", sc_expr], score_expr=sc_expr, kind="-select", anti=True, soft=False,
-                q_streams=sorted(used_q), k_streams=sorted(used_k), units=qk_units, bank_dof=qk_dof,
-            )
-        # Estimate temperature strictly over valid causal keys
+        # Estimate temperature strictly over valid causal keys and compare actual TV distance
+        # against hard `-select` vs soft `-select~` (avoids arbitrary `top_mass` threshold cliffs).
         temp_est = 1.0
+        prefer_hard = top_mass < 0.55
         if isinstance(sc_expr, list) and len(sc_expr) == 2 and sc_expr[0] == "key" and isinstance(sc_expr[1], str) and sc_expr[1] in ledger:
             kv = ledger[sc_expr[1]].sym[:vs]
             logA = np.log(np.clip(A_h, 1e-12, 1.0))
@@ -1555,6 +1571,24 @@ def _factor_btga_head_kernel(
                 slope = float(np.sum(d_logA * dkv) / denom)
                 if slope > 0.05:
                     temp_est = _round_clean(1.0 / slope)
+                    # Compare softmax(-kv / temp_est) vs hard non-argmax uniform distribution
+                    sc_soft = np.where(valid_mask, kv_b / float(temp_est), -1e9)
+                    sc_soft = sc_soft - sc_soft.max(axis=-1, keepdims=True)
+                    ex_s = np.where(valid_mask, np.exp(sc_soft), 0.0)
+                    A_soft = ex_s / np.maximum(ex_s.sum(axis=-1, keepdims=True), 1e-12)
+                    tv_soft = float(0.5 * np.abs(A_h - A_soft).sum(axis=-1).mean())
+                    kv_pos = np.where(valid_mask, -kv_b, -1e9)
+                    kv_max = kv_pos.max(axis=-1, keepdims=True)
+                    non_max = valid_mask & (kv_pos < kv_max - 1e-9)
+                    nm_cnt = non_max.sum(axis=-1, keepdims=True)
+                    A_hard = np.where(nm_cnt > 0, non_max / np.maximum(nm_cnt, 1), valid_mask / cnt)
+                    tv_hard = float(0.5 * np.abs(A_h - A_hard).sum(axis=-1).mean())
+                    prefer_hard = tv_hard < tv_soft
+        if prefer_hard:
+            return _KernelInfo(
+                expr=["-select", sc_expr], score_expr=sc_expr, kind="-select", anti=True, soft=False,
+                q_streams=sorted(used_q), k_streams=sorted(used_k), units=qk_units, bank_dof=qk_dof,
+            )
         ex_k = ["-select~", sc_expr] if abs(float(temp_est) - 1.0) < 0.15 else ["-select~", sc_expr, temp_est]
         return _KernelInfo(
             expr=ex_k, score_expr=sc_expr, kind="-select~", anti=True, soft=True, temp=float(temp_est),
@@ -12050,8 +12084,8 @@ def decompile(
             x_cal = x[: max(1, x.shape[0] // 2)]
             skw = dict(simplify_kwargs or {})
             is_large_lm = lst.out >= 4096
-            auto_max_kl = cfg.simplify_max_kl if is_large_lm else min(cfg.simplify_max_kl, 0.005)
-            auto_max_tail_kl = cfg.simplify_max_tail_kl if is_large_lm else min(cfg.simplify_max_tail_kl, 0.02)
+            auto_max_kl = cfg.simplify_max_kl if is_large_lm else min(cfg.simplify_max_kl, 0.001)
+            auto_max_tail_kl = cfg.simplify_max_tail_kl if is_large_lm else min(cfg.simplify_max_tail_kl, 0.005)
             skw.setdefault("max_kl", auto_max_kl)
             skw.setdefault("max_tail_kl", auto_max_tail_kl)
             skw.setdefault("min_score", cfg.simplify_min_score)

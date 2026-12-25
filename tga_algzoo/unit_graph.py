@@ -2587,7 +2587,6 @@ def circuit_report(
     max_kl: float | None = 0.05,
     max_tail_kl: float | str | None = "auto",
     min_score: float | None = 0.985,
-    sigfigs: int | None = 2,
     min_edge: float = 0.01,
     seed: int = 0,
     raw_listing: Listing | None = None,
@@ -2612,7 +2611,6 @@ def circuit_report(
                 max_tail_kl=max_tail_kl,
                 min_score=min_score,
                 scalar=(cfg.task_type == "scalar"),
-                sigfigs=sigfigs,
                 dtype=dtype,
                 device=device,
             )

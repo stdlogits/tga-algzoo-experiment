@@ -694,7 +694,8 @@ for `median`, rounded as they show it).
 ## Simplification and circuits
 
 Each seed is mechanistically simplified (`simplify.py`) into `simplified.etaoin` using deterministic
-RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, and rounding while
+RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, downstream-nullspace
+cleanup, weight sparsification, and minimal-width `d -> k` pruning while
 preserving fidelity on calibration inputs (default mean KL ≤ {max_kl} nats,
 worst-1% tail KL ≤ {max_tail_kl} nats; or 1 − RMSE/sd ≥ {min_score:.1%} for scalar tasks). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
 directly on the simplified listing using `neuron-lens`-style single-pass RelP attribution: direct

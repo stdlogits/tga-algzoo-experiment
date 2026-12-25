@@ -177,7 +177,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_simp.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL(p_ref || p_new) in nats (<= 0 disables).")
     p_simp.add_argument("--max-tail-kl", type=float, default=-1.0, help="Maximum worst-1%% mean KL (CVaR_99) in nats (< 0 auto-scales 20x max-kl; 0 disables).")
     p_simp.add_argument("--min-score", type=float, default=0.985, help="Minimum 1 - RMSE/sd score for scalar tasks (<= 0 disables).")
-    p_simp.add_argument("--sigfigs", type=int, default=2, help="Decimal significant figures (0 disables rounding).")
     p_simp.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
     p_simp.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
     p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
@@ -402,7 +401,6 @@ def main(argv: list[str] | None = None) -> None:
             cfg = config(lst, args.task)
         n_cal = default_cal_samples(cfg) if args.n_samples <= 0 else args.n_samples
         x = inputs(cfg, n_cal)
-        sf = None if args.sigfigs <= 0 else args.sigfigs
         max_kl = None if args.max_kl <= 0 else args.max_kl
         max_tail_kl = "auto" if args.max_tail_kl < 0 else (None if args.max_tail_kl == 0 else args.max_tail_kl)
         min_score = None if args.min_score <= 0 else args.min_score
@@ -413,7 +411,6 @@ def main(argv: list[str] | None = None) -> None:
             max_tail_kl=max_tail_kl,
             min_score=min_score,
             scalar=(cfg.task_type == "scalar"),
-            sigfigs=sf,
             device=args.device,
             dtype=parse_eval_dtype(args.dtype),
         )
