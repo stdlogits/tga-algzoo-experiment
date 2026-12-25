@@ -24,7 +24,7 @@ python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier-- 
 An illustrative 2-layer `hybrid` listing (`1` block of `2` layers: `L 0` `bgdn` + `L 1` `btga`, `n = 6`, `d = 4`, `2` heads of width `2`) exercising every `etaoin` form (`tests/test_asm.py` parses, assembles, and checks round-trip equivalence on this exact listing):
 
 ```scheme
-(hybrid (n 6) (readout last) causal nope (blocks 1 2)
+(hybrid (n 6) (readout last) (blocks 1 2)
         (h 2 2) (mlp 2) (conv 4) val (out 6)
         (d 4))                   ; (d 0) one/bias, (d 1) x, (d 2) state, (d 3) score
 
@@ -92,8 +92,8 @@ A listing opens with `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)`, followed by 
 
 - `(n N)` — sequence length.
 - `(readout last)` or `(readout all)` — predict at the final position only (the last layer's query/OV/MLP run at the last position only) or at every position.
-- `causal` — enables causal masking (always set for `hybrid` and `bgdn`).
-- `nope` — disables learned positional embeddings (always set for `hybrid` and `bgdn`, optional for `btga`).
+- `bidirectional` — disables causal masking on `btga` (all architectures default to causal).
+- `ape` — enables learned absolute positional embeddings on `btga` (all architectures default to NoPE, leaving room for future schemes like `rope` or `alibi`).
 - `(blocks B K)` — uniform block layout of `B` blocks × `K` layers (`L = B · K`) with banked depth-routed residuals (Block AttnRes) closing a bank every `K` layers. Each routed sublayer (`l > 0` attn, every `mlp`, and `readout`) takes `(router query (bias b0 ...))`, defaulting to uniform `query = 0`, `bias = 0` when omitted. On `hybrid` listings, each block consists of `K − 1` `bgdn` layers followed by `1` `btga` layer, so layer blocks print concisely as `(L l attn ...)` without repeating per-layer mixer tags.
 - `(h H D)` — `H` heads of width `D` each (uniform across mixers). When `bgdn` and `btga` layers use different head geometries (such as `2×H / 0.5×D` bGDN), declare each mixer kind once in the header as `(bgdn H_g D_g) (btga H_a D_a)` (with `H × D` free to differ from `d`).
 - `(mlp M)` — `M` SwiGLU units per layer (`0` for MLP-free models).
@@ -115,7 +115,7 @@ Before every sublayer (`L l btga|bgdn|attn`, `L l mlp`, and `readout`), the resi
 | `(in v vec)` | Adds `vec` at positions with discrete input token `v` |
 | `(val vec)` | Adds `x · vec` for continuous input `x` |
 | `(bias vec)` | Adds constant `vec` at every position (continuous `hybrid`/`bgdn` NoPE models) |
-| `(pos t vec)` | Adds `vec` at position `t` (when `nope` is absent) |
+| `(pos t vec)` | Adds `vec` at position `t` (when `ape` is set) |
 | `(out c read)` | Computes logit for class `c` from `r_final / ρ` |
 
 #### `btga` layer: `(L l btga (h h ...))`

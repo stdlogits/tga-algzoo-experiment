@@ -419,7 +419,7 @@ def parse(text: str) -> Listing:
         "mlp": 2, "out": 2, "d": 2, "in": 2, "conv": 2,
         "blocks": 3,
     }
-    _HEADER_FLAGS = {"val", "causal", "nope"}
+    _HEADER_FLAGS = {"val", "bidirectional", "ape"} if arch == "btga" else {"val"}
     head = {}
     for f in forms[0][1:]:
         if isinstance(f, str):
@@ -493,8 +493,8 @@ def parse(text: str) -> Listing:
         pos_embed = False
     else:
         K = 0
-        causal = "causal" in head
-        pos_embed = "nope" not in head
+        causal = "bidirectional" not in head
+        pos_embed = "ape" in head
 
     vec = _Vectors(d, "d")
 
@@ -782,10 +782,11 @@ def format_listing(lst: Listing) -> str:
     H, D = lst.heads, lst.head_dim
 
     flags = f"({lst.arch} (n {lst.n}) (readout {lst.readout})"
-    if lst.causal:
-        flags += " causal"
-    if not lst.pos_embed:
-        flags += " nope"
+    if lst.arch == "btga":
+        if not lst.causal:
+            flags += " bidirectional"
+        if lst.pos_embed:
+            flags += " ape"
     inp = f"(in {lst.vocab})" if lst.vocab is not None else "val"
     conv_part = f" (conv {lst.conv_size})" if lst.conv_size else ""
     indent_hdr = " " * (len(lst.arch) + 2)
