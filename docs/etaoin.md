@@ -7,14 +7,15 @@ Because SiLU, the per-head normalizations, the causal depthwise convolutions, an
 Its name comes from *etaoin shrdlu* — the first two columns of a Linotype keyboard and the namesake of Terry Winograd's SHRDLU. Here, **etaoin** sits next to the weights and [shrdlu](shrdlu.md) is the higher-level circuit language above it:
 
 ```text
-shrdlu  --compiler-->   etaoin  --assembler-->        weights
-shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
+python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  weights
+python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
 - **Assembler, disassembler & interpreter** (`tga_algzoo/asm.py`, `tga_algzoo/interp.py`, `tga_algzoo/frame.py`): pure notation changes and exact inverses — no idealizations.
-- **Unit circuit graphs** (`tga_algzoo/unit_graph.py`, `tga_algzoo/figures.py`): greedy mean ablation and causal path patching laid out left-to-right as `k -> q -> ov -> mlp`.
-- **Simplifier** (`tga_algzoo/simplify.py`, sharing `tga_algzoo/relp.py` with `frame.py`): trades accuracy for sparsity while reporting exact fidelity cost across `btga`, `hybrid`, and `bgdn`.
-- **Compiler & decompiler** (planned; see [decompiler.md](decompiler.md)): translate between `etaoin` and `shrdlu`.
+- **Unit circuit graphs** (`tga_algzoo/unit_graph.py`, `tga_algzoo/figures.py`): greedy mean ablation and signed RelP causal path tracing laid out left-to-right as `k -> q -> ov -> mlp`.
+- **Simplifier** ([simplifier.md](simplifier.md), `tga_algzoo/simplify.py`): bottom-up `etaoin → etaoin` pruning, snapping, and merging across `btga`, `hybrid`, and `bgdn`.
+- **Compiler & decompiler** ([compiler.md](compiler.md), [decompiler.md](decompiler.md)): mechanistic translation between `etaoin` and `shrdlu`.
+- **Transpiler & detranspiler** ([transpiler.md](transpiler.md), draft): translation between Python/Rust and `shrdlu`.
 
 ---
 

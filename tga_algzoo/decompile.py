@@ -116,6 +116,8 @@ class LedgerStream:
     layer: int = -1
     sublayer: str = "embed"
     notes: str = ""
+    write_dir: np.ndarray | None = None  # optional [d] residual bridge direction for external committed reps
+    external: bool = False               # True for already-committed peel circuits (register in stream_info, do not re-emit)
 
 
 @dataclass
@@ -3019,6 +3021,189 @@ def _top_firing_tokens(
     return [t for _, t, _ in scored[:max_tokens]]
 
 
+def _build_ordered_token_families(
+    V: int,
+    decode_token: Callable[[int], str] | None,
+) -> list[dict[str, Any]]:
+    """Discover natural ordered / periodic token families directly from the tokenizer vocabulary.
+
+    Returns families like `digit` (`"0".."9"`), `space_digit` (`" 0".." 9"`), `small_int`,
+    `indent` (leading spaces), `month`, and `weekday` with `(name, tok_ids, vals, period)`.
+    """
+    if decode_token is None or V < 16:
+        return []
+    str_to_id: dict[str, int] = {}
+    for tid in range(V):
+        try:
+            s = decode_token(tid)
+        except Exception:
+            continue
+        if s and s not in str_to_id:
+            str_to_id[s] = tid
+
+    families: list[dict[str, Any]] = []
+
+    def _add_fam(name: str, items: list[tuple[str, float]], *, min_len: int = 5, period: int | None = None) -> None:
+        tids: list[int] = []
+        vals: list[float] = []
+        for s_k, v_k in items:
+            if s_k in str_to_id:
+                tids.append(str_to_id[s_k])
+                vals.append(float(v_k))
+        if len(tids) >= min_len:
+            families.append({
+                "name": name,
+                "tok_ids": np.asarray(tids, dtype=np.int64),
+                "vals": np.asarray(vals, dtype=np.float64),
+                "period": period,
+            })
+
+    _add_fam("digit", [(str(k), k) for k in range(10)], min_len=8, period=10)
+    _add_fam("space-digit", [(f" {k}", k) for k in range(10)], min_len=8, period=10)
+    _add_fam("small-int", [(str(k), k) for k in range(20)], min_len=12, period=None)
+    _add_fam("indent", [(" " * k, k) for k in range(1, 9)], min_len=4, period=None)
+    months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    _add_fam("month", [(f" {m}", k) for k, m in enumerate(months)], min_len=10, period=12)
+    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    _add_fam("weekday", [(f" {d_s}", k) for k, d_s in enumerate(days)], min_len=7, period=7)
+    return families
+
+
+def _detect_value_manifold(
+    s_read_vec: np.ndarray,
+    act_tr: np.ndarray,
+    act_va: np.ndarray,
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+    families: list[dict[str, Any]],
+    *,
+    tlit_fn: Callable[[int], Any],
+    min_weight_r2: float = 0.85,
+    min_val_corr: float = 0.65,
+) -> dict[str, Any] | None:
+    """Weight-first ordered linear & Fourier-modular manifold detector in `S`-space (Detector A).
+
+    Checks whether a unit's full-vocab `S`-lens read spectrum varies linearly (`a*v + b`) or
+    periodically (`cos/sin(2πv/P)`) over a natural ordered token family, then verifies that
+    held-out activations on `[vs:]` track that exact numeric/modular value!
+    """
+    if not families:
+        return None
+    sr = np.asarray(s_read_vec, dtype=np.float64).reshape(-1)
+    sr_std = float(np.std(sr))
+    if sr_std < 1e-8:
+        return None
+
+    best: dict[str, Any] | None = None
+    best_score = 0.0
+    for fam in families:
+        tids = fam["tok_ids"]
+        vals = fam["vals"]
+        if int(tids.max()) >= sr.size:
+            continue
+        m_tr = np.isin(x_tr, tids)
+        m_va = np.isin(x_va, tids)
+        # Need >= 4 distinct values seen on train and >= 3 on val to avoid degenerate 2-point fits!
+        if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
+            continue
+        if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
+            continue
+
+        y_w = sr[tids]
+        y_wc = y_w - y_w.mean()
+        sst_w = float(np.sum(y_wc ** 2))
+        if sst_w < 1e-10:
+            continue
+
+        # 1. Linear axis test in weight space
+        X_lin = np.stack([vals, np.ones_like(vals)], axis=1)
+        coef_l, *_ = np.linalg.lstsq(X_lin, y_w, rcond=None)
+        yhat_l = X_lin @ coef_l
+        r2_lin = 1.0 - float(np.sum((y_w - yhat_l) ** 2)) / sst_w
+        span_z = abs(float(coef_l[0] * (vals.max() - vals.min()))) / sr_std
+
+        # Map tokens -> numeric values on train/val
+        lut = {int(t): float(v) for t, v in zip(tids.tolist(), vals.tolist())}
+        v_tr = np.zeros_like(act_tr, dtype=np.float64)
+        v_va = np.zeros_like(act_va, dtype=np.float64)
+        for t_i, v_i in lut.items():
+            v_tr[x_tr == t_i] = v_i
+            v_va[x_va == t_i] = v_i
+
+        def _corr_on(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
+            av, bv = a[m], b[m]
+            ac, bc = av - av.mean(), bv - bv.mean()
+            den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
+            return float(np.dot(ac, bc) / den) if den > 1e-12 else 0.0
+
+        if r2_lin >= min_weight_r2 and span_z >= 2.0:
+            r_tr = _corr_on(act_tr, v_tr, m_tr)
+            r_va = _corr_on(act_va, v_va, m_va)
+            if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
+                branches: list[Any] = [[["=", "in", tlit_fn(int(t))], int(v) if float(v).is_integer() else float(v)] for t, v in zip(tids.tolist(), vals.tolist())]
+                branches.append(["else", 0])
+                ex = ["cond", *branches]
+                sc_c = r2_lin * abs(r_va)
+                if sc_c > best_score:
+                    best_score = sc_c
+                    best = {
+                        "kind": "value-manifold",
+                        "family": fam["name"],
+                        "mode": "linear",
+                        "period": None,
+                        "expr": ex,
+                        "weight_r2": round(r2_lin, 4),
+                        "val_corr": round(r_va, 4),
+                        "sym_tr": v_tr,
+                        "sym_va": v_va,
+                        "mask_tr": m_tr,
+                        "mask_va": m_va,
+                        "gloss": f"linear {fam['name']} axis (wR2={r2_lin:.2f}, r_val={r_va:.2f})",
+                    }
+
+        # 2. Circular / modular Fourier axis test in weight space
+        for P in (2, 3, 4, 5, 7, 10, 12):
+            if P > len(vals) or P >= len(vals) - 1:
+                continue
+            ang = 2.0 * math.pi * vals / float(P)
+            X_f = np.stack([np.cos(ang), np.sin(ang), np.ones_like(vals)], axis=1)
+            coef_f, *_ = np.linalg.lstsq(X_f, y_w, rcond=None)
+            yhat_f = X_f @ coef_f
+            r2_mod = 1.0 - float(np.sum((y_w - yhat_f) ** 2)) / sst_w
+            amp_z = float(math.hypot(coef_f[0], coef_f[1])) / sr_std
+            if r2_mod >= max(min_weight_r2 + 0.03, r2_lin + 0.12) and amp_z >= 1.5:
+                mv_tr = np.mod(v_tr, P)
+                mv_va = np.mod(v_va, P)
+                # Correlate against the exact modular Fourier coordinate predicted from weight phase
+                phi = math.atan2(float(coef_f[1]), float(coef_f[0]))
+                f_tr = np.cos(2.0 * math.pi * mv_tr / float(P) - phi)
+                f_va = np.cos(2.0 * math.pi * mv_va / float(P) - phi)
+                r_tr = _corr_on(act_tr, f_tr, m_tr)
+                r_va = _corr_on(act_va, f_va, m_va)
+                if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
+                    branches = [[["=", "in", tlit_fn(int(t))], int(v) if float(v).is_integer() else float(v)] for t, v in zip(tids.tolist(), vals.tolist())]
+                    branches.append(["else", 0])
+                    ex = ["%", ["cond", *branches], P]
+                    sc_c = r2_mod * abs(r_va)
+                    if sc_c > best_score:
+                        best_score = sc_c
+                        best = {
+                            "kind": "modular-manifold",
+                            "family": fam["name"],
+                            "mode": f"mod-{P}",
+                            "period": P,
+                            "expr": ex,
+                            "weight_r2": round(r2_mod, 4),
+                            "val_corr": round(r_va, 4),
+                            "sym_tr": mv_tr,
+                            "sym_va": mv_va,
+                            "mask_tr": m_tr,
+                            "mask_va": m_va,
+                            "gloss": f"mod-{P} {fam['name']} manifold (wR2={r2_mod:.2f}, r_val={r_va:.2f})",
+                        }
+    return best
+
+
 def _spectral_s_read_tokens(
     s_read_vec: np.ndarray,
     *,
@@ -3146,6 +3331,7 @@ def _lift_dual_lens_pass(
     t_start: float = 0.0,
     simp_stats: dict[str, Any] | None = None,
     seed_streams: dict[str, LedgerStream] | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
 ) -> DecompileResult:
     """Fused RelP-driven Dual S/R-Lens & Representation unit-circuit lifter (Unified Stage 2B)."""
     tok_id, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
@@ -3180,12 +3366,34 @@ def _lift_dual_lens_pass(
     prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
     cs_eval = max(1, int(cfg.chunk_size))
 
+    def _slice_override(ov_d: dict | None, s: int, e: int, n_tot: int) -> dict | None:
+        if not ov_d:
+            return ov_d
+        out_d = {}
+        for k, v in ov_d.items():
+            if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_tot:
+                out_d[k] = v[s:e].to(device=dev, dtype=dt if v.is_floating_point() else v.dtype)
+            elif isinstance(v, torch.Tensor):
+                out_d[k] = v.to(device=dev, dtype=dt if v.is_floating_point() else v.dtype)
+            else:
+                out_d[k] = v
+        return out_d
+
+    inj_tr = _slice_override(inject_resid, 0, vs, B) if inject_resid else None
+    inj_va = _slice_override(inject_resid, vs, B, B) if inject_resid else None
+
     # Chunked GPU streaming when B > chunk_size so 128–512 docs run without OOM on 4090!
     if B <= cs_eval:
-        base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
+        base_run = interp.interpret(
+            lst, x_dev, dtype=dt, device=dev, prepared=prep,
+            inject_resid=_slice_override(inject_resid, 0, B, B) if inject_resid else None,
+        )
     else:
         sub_runs = [
-            interp.interpret(lst, x_dev[s : s + cs_eval], dtype=dt, device=dev, prepared=prep)
+            interp.interpret(
+                lst, x_dev[s : s + cs_eval], dtype=dt, device=dev, prepared=prep,
+                inject_resid=_slice_override(inject_resid, s, min(B, s + cs_eval), B) if inject_resid else None,
+            )
             for s in range(0, B, cs_eval)
         ]
         # Concatenate compactly: keep logits on `dev` in `dt` when <= 1.5 GiB (avoids slow CPU KL!),
@@ -3210,19 +3418,6 @@ def _lift_dual_lens_pass(
     base_logits_tr = base_run.logits[:vs]
     base_logits_val = base_run.logits[vs:]
 
-    def _slice_override(ov_d: dict | None, s: int, e: int, n_tot: int) -> dict | None:
-        if not ov_d:
-            return ov_d
-        out_d = {}
-        for k, v in ov_d.items():
-            if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n_tot:
-                out_d[k] = v[s:e].to(dev)
-            elif isinstance(v, torch.Tensor):
-                out_d[k] = v.to(dev)
-            else:
-                out_d[k] = v
-        return out_d
-
     def _tr_logits(
         *,
         ablate: dict | None = None,
@@ -3237,6 +3432,7 @@ def _lift_dual_lens_pass(
                 ablate=_slice_override(ablate, 0, n_t, n_t),
                 patch_route=_slice_override(patch_route, 0, n_t, n_t),
                 patch_B=patch_B,
+                inject_resid=_slice_override(inj_tr, 0, n_t, n_t) if inj_tr else None,
                 logits_only=True, prepared=prep,
             ).logits
         chunks = []
@@ -3247,6 +3443,7 @@ def _lift_dual_lens_pass(
                 ablate=_slice_override(ablate, s, e, n_t),
                 patch_route=_slice_override(patch_route, s, e, n_t),
                 patch_B=patch_B,
+                inject_resid=_slice_override(inj_tr, s, e, n_t) if inj_tr else None,
                 logits_only=True, prepared=prep,
             ).logits
             chunks.append(lg_c.detach().to(base_logits_tr.device))
@@ -3266,6 +3463,7 @@ def _lift_dual_lens_pass(
                 ablate=_slice_override(ablate, 0, n_v, n_v),
                 patch_route=_slice_override(patch_route, 0, n_v, n_v),
                 patch_B=patch_B,
+                inject_resid=_slice_override(inj_va, 0, n_v, n_v) if inj_va else None,
                 logits_only=True, prepared=prep,
             ).logits
         chunks = []
@@ -3276,6 +3474,7 @@ def _lift_dual_lens_pass(
                 ablate=_slice_override(ablate, s, e, n_v),
                 patch_route=_slice_override(patch_route, s, e, n_v),
                 patch_B=patch_B,
+                inject_resid=_slice_override(inj_va, s, e, n_v) if inj_va else None,
                 logits_only=True, prepared=prep,
             ).logits
             chunks.append(lg_c.detach().to(base_logits_val.device))
@@ -3453,6 +3652,10 @@ def _lift_dual_lens_pass(
         if s_nm in lazy_streams:
             ex_l, kd_l, gl_l = lazy_streams.pop(s_nm)
             stream_exprs.append((s_nm, ex_l, kd_l, gl_l))
+        elif s_nm in stream_info and stream_info[s_nm].get("external") and not any(x[0] == s_nm for x in stream_exprs):
+            st_ext = seed_streams.get(s_nm) if seed_streams else None
+            if st_ext is not None:
+                stream_exprs.insert(0, (s_nm, st_ext.expr, "external-rep", st_ext.notes))
 
     # Map lifted upstream unit names (`"L{l} OV {h}.{c}"`, `"L{l} MLP {m}"`) -> stream names for real RelP edge composition!
     unit_to_stream: dict[str, str] = {}
@@ -3465,13 +3668,12 @@ def _lift_dual_lens_pass(
             m_rest = float(np.mean(np.abs(act_tr[:, 1:]))) + 1e-6
             bos_ratios[cname] = m_bos / m_rest
 
-    # Ingest any verified algebraic Ledger streams handed over from Stage 2A!
+    # Ingest any verified algebraic Ledger streams OR committed external `peel` circuits!
     if seed_streams:
         for nm_s, st_s in seed_streams.items():
             if st_s.is_hole or st_s.sym.ndim != 2 or st_s.sym.shape[1] != T:
                 continue
             used_names.add(nm_s)
-            stream_exprs.append((nm_s, st_s.expr, "ledger-stream", st_s.notes))
             sym_tr_s = st_s.sym[:vs].astype(np.float64)
             sym_va_s = st_s.sym[vs:].astype(np.float64)
             stream_info[nm_s] = {
@@ -3481,17 +3683,23 @@ def _lift_dual_lens_pass(
                 "bool_tr": sym_tr_s > 0.5,
                 "bool_va": sym_va_s > 0.5,
                 "gloss": st_s.notes,
+                "layer": st_s.layer,
+                "sublayer": st_s.sublayer,
+                "write_dir": st_s.write_dir,
+                "external": st_s.external,
             }
             _record_bos_ratio(nm_s, sym_tr_s)
-            circuits.append(_CircuitEntry(
-                name=nm_s, kind="ledger-stream", expr=st_s.expr, units=list(st_s.units),
-                layers=[st_s.layer] if st_s.layer >= 0 else [],
-                relp_score=1.0, bank_dof=st_s.bank_dof, expr_dof=st_s.expr_dof,
-                causal_kl=round(st_s.causal_kl, 5), control_kl=round(st_s.control_kl, 5),
-                metrics={"basis": "Ledger", "subspace_r2": round(st_s.subspace_r2, 4)},
-                is_hole=False, gloss=st_s.notes, layer=st_s.layer, sublayer=st_s.sublayer,
-                notes=f"[Ledger->DualLens] {st_s.notes}",
-            ))
+            if not st_s.external:
+                stream_exprs.append((nm_s, st_s.expr, "ledger-stream", st_s.notes))
+                circuits.append(_CircuitEntry(
+                    name=nm_s, kind="ledger-stream", expr=st_s.expr, units=list(st_s.units),
+                    layers=[st_s.layer] if st_s.layer >= 0 else [],
+                    relp_score=1.0, bank_dof=st_s.bank_dof, expr_dof=st_s.expr_dof,
+                    causal_kl=round(st_s.causal_kl, 5), control_kl=round(st_s.control_kl, 5),
+                    metrics={"basis": "Ledger", "subspace_r2": round(st_s.subspace_r2, 4)},
+                    is_hole=False, gloss=st_s.notes, layer=st_s.layer, sublayer=st_s.sublayer,
+                    notes=f"[Ledger->DualLens] {st_s.notes}",
+                ))
             for uid in st_s.units:
                 base_u = str(uid).rstrip("+-")
                 unit_to_stream[base_u] = nm_s
@@ -3501,11 +3709,61 @@ def _lift_dual_lens_pass(
                     if parts_u[1] == "OV" and "." in parts_u[2]:
                         hh_u, cc_u = (int(z) for z in parts_u[2].split(".", 1))
                         claimed_ov.add((li_u, hh_u, cc_u))
-                        lifted_unit_dof[base_u] = _ov_unit_dof(lst.layers[li_u], hh_u, cc_u)
+                        if not st_s.external:
+                            lifted_unit_dof[base_u] = _ov_unit_dof(lst.layers[li_u], hh_u, cc_u)
                     elif parts_u[1] == "MLP":
                         mm_u = int(parts_u[2])
                         claimed_mlp.add((li_u, mm_u))
-                        lifted_unit_dof[base_u] = _mlp_unit_dof(lst.layers[li_u], mm_u)
+                        if not st_s.external:
+                            lifted_unit_dof[base_u] = _mlp_unit_dof(lst.layers[li_u], mm_u)
+
+    # Precompute tokenizer-derived ordered / periodic value families once for Detector A!
+    ordered_families = _build_ordered_token_families(V, decode_token)
+
+    def _find_bridge_aligned_rep(
+        layer_idx: int,
+        sublayer_cur: str,
+        w_read: np.ndarray,
+        a_tr: np.ndarray,
+        a_va: np.ndarray,
+        *,
+        min_cos: float = 0.12,
+        min_corr: float = 0.45,
+    ) -> tuple[str, float] | None:
+        """Match a unit's read vector against upstream committed bridge directions (`write_dir`)."""
+        wn = float(np.linalg.norm(w_read))
+        if wn < 1e-8 or not stream_info:
+            return None
+        a_f = a_tr.reshape(-1)
+        an = float(np.linalg.norm(a_f)) + 1e-12
+        best_m: tuple[str, float] | None = None
+        best_sc = 0.0
+        for sn, si in stream_info.items():
+            wd_s = si.get("write_dir")
+            if wd_s is None:
+                continue
+            sl_s = int(si.get("layer", -1))
+            ssub_s = str(si.get("sublayer", ""))
+            is_upstream = (sl_s < layer_idx) or (sl_s == layer_idx and ssub_s == "attn" and sublayer_cur == "mlp")
+            if not is_upstream:
+                continue
+            wd_n = float(np.linalg.norm(wd_s))
+            if wd_n < 1e-8:
+                continue
+            cos_w = abs(float(np.dot(w_read, wd_s) / (wn * wd_n)))
+            if cos_w < min_cos:
+                continue
+            sf = si["act_tr"].reshape(-1)
+            corr_s = float(np.dot(a_f, sf) / (an * (float(np.linalg.norm(sf)) + 1e-12)))
+            if corr_s < min_corr:
+                continue
+            mv = si["bool_va"]
+            if mv.any() and (~mv).any() and float(a_va[mv].mean()) > 2.0 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
+                sc_b = cos_w * corr_s
+                if sc_b > best_sc:
+                    best_sc = sc_b
+                    best_m = (sn, cos_w)
+        return best_m
 
     # =============================================================================================
     # FAMILY 1 & 2: Individual bGDN OV-Channel Circuits (Sub-Head Split + Cross-Head Unification!)
@@ -3545,6 +3803,139 @@ def _lift_dual_lens_pass(
         v_lag, v_lf = _conv_lag_unit(ly.v_conv[h, c])
         v_conv_sum = float(ly.v_conv[h, c].sum())
         v_conv_sc = v_conv_sum if abs(v_conv_sum) > 1e-4 else 1.0
+
+        # --- Detector B: Bipolar Two-Class State Machines on high-alpha bGDN OV Channels ---
+        # Surfaces signed `(+1 on open, -1 on close)` depth counters AND `(set/reset)` latches!
+        if a_med >= 0.80 and min(p_max, n_max) >= max(0.5, 0.30 * max(p_max, n_max)) and T >= 4:
+            act_tr_prev = np.zeros_like(act_tr)
+            act_tr_prev[:, 1:] = act_tr[:, :-1]
+            innov_tr = act_tr - a_med * act_tr_prev
+            pos_toks = _top_firing_tokens(innov_tr, x_tr, max_tokens=6)
+            neg_toks = _top_firing_tokens(-innov_tr, x_tr, max_tokens=6)
+            neg_toks = [t for t in neg_toks if t not in set(pos_toks)]
+            if pos_toks and neg_toks:
+                pos_tr = np.isin(x_tr, pos_toks)
+                neg_tr = np.isin(x_tr, neg_toks)
+                pos_va = np.isin(x_va, pos_toks)
+                neg_va = np.isin(x_va, neg_toks)
+                if pos_tr.any() and neg_tr.any() and pos_va.any() and neg_va.any():
+                    a_eff = 1.0 if a_med >= 0.96 else float(_round_clean(a_med, tol=0.02))
+                    # Simulate B1 (signed inc/dec counter) and B2 (set/reset latch)
+                    def _sim_counter(p_m: np.ndarray, n_m: np.ndarray, dec_v: float) -> np.ndarray:
+                        out_s = np.zeros_like(p_m, dtype=np.float64)
+                        inp_s = p_m.astype(np.float64) - n_m.astype(np.float64)
+                        out_s[:, 0] = inp_s[:, 0]
+                        for ti in range(1, p_m.shape[1]):
+                            out_s[:, ti] = dec_v * out_s[:, ti - 1] + inp_s[:, ti]
+                        return out_s
+
+                    def _sim_latch(p_m: np.ndarray, n_m: np.ndarray) -> np.ndarray:
+                        out_s = np.zeros_like(p_m, dtype=np.float64)
+                        w_m = p_m | n_m
+                        cur = np.zeros(p_m.shape[0], dtype=np.float64)
+                        for ti in range(p_m.shape[1]):
+                            cur = np.where(w_m[:, ti], p_m[:, ti].astype(np.float64), cur)
+                            out_s[:, ti] = cur
+                        return out_s
+
+                    def _pcorr(a: np.ndarray, b: np.ndarray) -> float:
+                        ac, bc = a.reshape(-1) - a.mean(), b.reshape(-1) - b.mean()
+                        den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
+                        return float(np.dot(ac, bc) / den) if den > 1e-12 else 0.0
+
+                    s_cnt_tr = _sim_counter(pos_tr, neg_tr, a_eff)
+                    s_lch_tr = _sim_latch(pos_tr, neg_tr)
+                    r_cnt_tr = _pcorr(act_tr, s_cnt_tr)
+                    r_lch_tr = _pcorr(act_tr, s_lch_tr)
+                    if r_cnt_tr >= r_lch_tr:
+                        sm_kind = "bipolar-counter"
+                        s_tr_best = s_cnt_tr
+                        s_va_best = _sim_counter(pos_va, neg_va, a_eff)
+                        r_tr_b = r_cnt_tr
+                        p_ex, n_ex = _in_set("in", pos_toks), _in_set("in", neg_toks)
+                        step_ex = ["-", ["if", p_ex, 1, 0], ["if", n_ex, 1, 0]]
+                        sm_ex: Any = ["accum", 1, step_ex] if a_eff >= 0.999 else ["accum~", a_eff, step_ex]
+                        sm_prefix = "depth"
+                    else:
+                        sm_kind = "bipolar-latch"
+                        s_tr_best = s_lch_tr
+                        s_va_best = _sim_latch(pos_va, neg_va)
+                        r_tr_b = r_lch_tr
+                        all_t = pos_toks + neg_toks
+                        sm_ex = ["latch", _in_set("in", all_t), _in_set("in", pos_toks), False]
+                        sm_prefix = "mode"
+                    r_va_b = _pcorr(act_va, s_va_best)
+                    if r_tr_b >= 0.50 and r_va_b >= 0.50:
+                        act_m_va = np.abs(s_va_best) > 0.25
+                        if act_m_va.any() and (~act_m_va).any():
+                            ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
+                            mu_u = torch.full((1, T), float(ov_tr_u.mean().item()), device=dev, dtype=ov_tr_u.dtype)
+                            lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
+                            kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(act_m_va, device=dev))
+                            kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~act_m_va, device=dev))
+                            b_dof_sm = _ov_unit_dof(ly, h, c)
+                            e_dof_sm = shrdlu.expr_dof(sm_ex)
+                            if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_sm < b_dof_sm:
+                                cname = _slug_name(sm_prefix, [pos_toks[0], neg_toks[0]], decode_token, used_names)
+                                gl = f"+{_gloss_tokens(pos_toks[:3], decode_token)} / -{_gloss_tokens(neg_toks[:3], decode_token)} (r_val={r_va_b:.2f})"
+                                circuits.append(_CircuitEntry(
+                                    name=cname, kind=sm_kind, expr=sm_ex,
+                                    units=[f"L{l} OV {h}.{c}"], layers=[l],
+                                    relp_score=sc_u, bank_dof=b_dof_sm, expr_dof=e_dof_sm,
+                                    ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                                    metrics={"basis": "S->S", "alpha_med": round(a_med, 3), "r_val": round(r_va_b, 3), "pos": pos_toks[:4], "neg": neg_toks[:4]},
+                                    is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
+                                    notes=f"[S->S] {sm_kind} ({gl})",
+                                ))
+                                stream_exprs.append((cname, sm_ex, sm_kind, gl))
+                                claimed_ov.add((l, h, c))
+                                lifted_unit_dof[f"L{l} OV {h}.{c}"] = b_dof_sm
+                                unit_to_stream[f"L{l} OV {h}.{c}"] = cname
+                                stream_info[cname] = {
+                                    "kind": "bool" if sm_kind == "bipolar-latch" else "real",
+                                    "act_tr": s_tr_best, "act_va": s_va_best,
+                                    "bool_tr": np.abs(s_tr_best) > 0.25, "bool_va": act_m_va,
+                                    "gloss": gl, "layer": l, "sublayer": "attn",
+                                }
+                                continue
+
+        # --- Detector A (OV): Ordered / Circular Value Manifold in S-space ---
+        if ordered_families and (l, h, c) not in claimed_ov:
+            vm_ov = _detect_value_manifold(
+                _s_read_proj(l, "attn", ly.ov[h, c, 1] * v_conv_sc),
+                act_tr, act_va, x_tr, x_va, ordered_families, tlit_fn=_tlit,
+            )
+            if vm_ov is not None:
+                m_va_vm = vm_ov["mask_va"]
+                if m_va_vm.any() and (~m_va_vm).any():
+                    ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
+                    mu_u = torch.full((1, T), float(ov_tr_u.mean().item()), device=dev, dtype=ov_tr_u.dtype)
+                    lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
+                    kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(m_va_vm, device=dev))
+                    kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~m_va_vm, device=dev))
+                    b_dof_vm = _ov_unit_dof(ly, h, c)
+                    e_dof_vm = shrdlu.expr_dof(vm_ov["expr"])
+                    if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_vm < b_dof_vm:
+                        cname = _slug_name(f"num-{vm_ov['family']}", [], decode_token, used_names)
+                        circuits.append(_CircuitEntry(
+                            name=cname, kind=vm_ov["kind"], expr=vm_ov["expr"],
+                            units=[f"L{l} OV {h}.{c}"], layers=[l],
+                            relp_score=sc_u, bank_dof=b_dof_vm, expr_dof=e_dof_vm,
+                            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                            metrics={"basis": "S->S", "family": vm_ov["family"], "mode": vm_ov["mode"], "weight_r2": vm_ov["weight_r2"], "val_corr": vm_ov["val_corr"]},
+                            is_hole=False, gloss=vm_ov["gloss"], layer=l, sublayer="bgdn", head=h,
+                            notes=f"[S->S] {vm_ov['gloss']}",
+                        ))
+                        stream_exprs.append((cname, vm_ov["expr"], vm_ov["kind"], vm_ov["gloss"]))
+                        claimed_ov.add((l, h, c))
+                        lifted_unit_dof[f"L{l} OV {h}.{c}"] = b_dof_vm
+                        unit_to_stream[f"L{l} OV {h}.{c}"] = cname
+                        stream_info[cname] = {
+                            "kind": "real", "act_tr": vm_ov["sym_tr"], "act_va": vm_ov["sym_va"],
+                            "bool_tr": vm_ov["mask_tr"], "bool_va": m_va_vm,
+                            "gloss": vm_ov["gloss"], "layer": l, "sublayer": "attn",
+                        }
+                        continue
 
         for sgn in pole_signs:
             a_tr_p = act_tr * sgn
@@ -4223,8 +4614,17 @@ def _lift_dual_lens_pass(
                     attn_pair_cands.append((cred, l, h, qi, kj, float(ly.B[h, qi, kj]), float(sgn_c[h, qi, kj])))
     attn_pair_cands.sort(key=lambda z: -z[0])
 
-    def _resolve_qk_driver(unit_name: str, side: str, a_tr: np.ndarray, a_va: np.ndarray) -> dict[str, Any] | None:
-        """Resolve a Q or K neuron's symbolic driver from Stage 1 RelP upstream representations OR `tok`."""
+    def _resolve_qk_driver(
+        unit_name: str,
+        side: str,
+        a_tr: np.ndarray,
+        a_va: np.ndarray,
+        *,
+        layer_idx: int,
+        w_vec: np.ndarray,
+    ) -> dict[str, Any] | None:
+        """Resolve a Q or K neuron's symbolic driver from Stage 1 RelP upstream reps, committed
+        bridge-aligned reps (Detector C), OR selective `in` token sets."""
         # 1. Check real incoming RelP edges from lifted upstream representations in `stream_info`
         if in_edges_by_target and stream_info:
             src_sc: dict[str, float] = {}
@@ -4243,8 +4643,16 @@ def _lift_dual_lens_pass(
                 if corr_s >= 0.45:
                     mv = si["bool_va"]
                     if mv.any() and (~mv).any() and float(a_va[mv].mean()) > 2.0 * (float(np.mean(np.abs(a_va[~mv]))) + 1e-4):
+                        _materialize_stream(sn)
                         return {"rep": sn, "expr": sn if si["kind"] == "bool" else [">", sn, 0.5], "toks": [], "mask_va": mv, "gloss": sn, "edge_share": esc}
-        # 2. Fall back to selective `tok` concept set
+        # 2. Check direct weight-space bridge alignment against committed upstream `seed_streams`!
+        bm = _find_bridge_aligned_rep(layer_idx, "attn", w_vec.astype(np.float64), a_tr, a_va)
+        if bm is not None:
+            sn, cos_w = bm
+            si = stream_info[sn]
+            _materialize_stream(sn)
+            return {"rep": sn, "expr": sn if si["kind"] == "bool" else [">", sn, 0.5], "toks": [], "mask_va": si["bool_va"], "gloss": sn, "edge_share": cos_w}
+        # 3. Fall back to selective `in` concept set
         toks = _top_firing_tokens(a_tr, x_tr, max_tokens=5)
         if not toks:
             return None
@@ -4262,8 +4670,8 @@ def _lift_dual_lens_pass(
         qa_va = base_run.layers[l]["q"][vs:, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
         ka_tr = base_run.layers[l]["k"][:vs, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
         ka_va = base_run.layers[l]["k"][vs:, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
-        q_drv = _resolve_qk_driver(f"L{l} Q {h}.{qi}", "q", qa_tr, qa_va)
-        k_drv = _resolve_qk_driver(f"L{l} K {h}.{kj}", "k", ka_tr, ka_va)
+        q_drv = _resolve_qk_driver(f"L{l} Q {h}.{qi}", "q", qa_tr, qa_va, layer_idx=l, w_vec=ly.q[h, qi])
+        k_drv = _resolve_qk_driver(f"L{l} K {h}.{kj}", "k", ka_tr, ka_va, layer_idx=l, w_vec=ly.k[h, kj])
         if q_drv is None or k_drv is None:
             continue
         ker_op = "select~" if (sgn_cred >= 0 if abs(sgn_cred) > 1e-6 else bval > 0) else "-select~"
@@ -4401,6 +4809,44 @@ def _lift_dual_lens_pass(
 
         act_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
         act_tr, act_va = act_all[:vs], act_all[vs:]
+        # --- Detector A (MLP): Ordered / Circular Value Manifold in S-space ---
+        if ordered_families:
+            w_rd_m = ly.mlp[m, 0].astype(np.float64) + ly.mlp[m, 1].astype(np.float64)
+            vm_m = _detect_value_manifold(
+                _s_read_proj(l, "mlp", w_rd_m),
+                act_tr, act_va, x_tr, x_va, ordered_families, tlit_fn=_tlit,
+            )
+            if vm_m is not None:
+                m_va_vm = vm_m["mask_va"]
+                if m_va_vm.any() and (~m_va_vm).any():
+                    mt_vm = base_run.layers[l]["mlp"][:vs, :, m]
+                    mu_m = torch.full((1, T), float(mt_vm.mean().item()), device=dev, dtype=mt_vm.dtype)
+                    lg_ab = _val_logits(ablate={f"L{l} MLP {m}": mu_m})
+                    kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(m_va_vm, device=dev))
+                    kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~m_va_vm, device=dev))
+                    b_dof_vm = _mlp_unit_dof(ly, m)
+                    e_dof_vm = shrdlu.expr_dof(vm_m["expr"])
+                    if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_vm < b_dof_vm:
+                        cname = _slug_name(f"num-{vm_m['family']}", [], decode_token, used_names)
+                        circuits.append(_CircuitEntry(
+                            name=cname, kind=vm_m["kind"], expr=vm_m["expr"],
+                            units=[f"L{l} MLP {m}"], layers=[l],
+                            relp_score=sc, bank_dof=b_dof_vm, expr_dof=e_dof_vm,
+                            ablate_kl=round(kl_on, 5), control_kl=round(kl_off, 5),
+                            metrics={"basis": "S->S", "family": vm_m["family"], "mode": vm_m["mode"], "weight_r2": vm_m["weight_r2"], "val_corr": vm_m["val_corr"]},
+                            is_hole=False, gloss=vm_m["gloss"], layer=l, sublayer="mlp", head=None,
+                            notes=f"[S->S] {vm_m['gloss']}",
+                        ))
+                        stream_exprs.append((cname, vm_m["expr"], vm_m["kind"], vm_m["gloss"]))
+                        claimed_mlp.add((l, m))
+                        lifted_unit_dof[f"L{l} MLP {m}"] = b_dof_vm
+                        unit_to_stream[f"L{l} MLP {m}"] = cname
+                        stream_info[cname] = {
+                            "kind": "real", "act_tr": vm_m["sym_tr"], "act_va": vm_m["sym_va"],
+                            "bool_tr": vm_m["mask_tr"], "bool_va": m_va_vm,
+                            "gloss": vm_m["gloss"], "layer": l, "sublayer": "mlp",
+                        }
+                        continue
         # Bipolar SwiGLU pole-splitting: test BOTH + and - poles when secondary pole is substantial!
         p_max, n_max = float(act_tr.max()), float(abs(act_tr.min()))
         pole_signs = [1] if p_max >= n_max else [-1]
@@ -4659,6 +5105,25 @@ def _lift_dual_lens_pass(
                                 composed_edge_sc = esc
                                 cond_ex = s_nm if si["kind"] == "bool" else [">", s_nm, 0.5]
                                 break
+        # Also check direct weight-space bridge alignment against committed upstream `seed_streams`!
+        if composed_src is None and stream_info:
+            g0 = grp[0]
+            w_rd_g = _mlp_read_dir(g0["l"], g0["m"], g0["sgn"])
+            grp_a_tr = np.mean([g["act_tr"] for g in grp], axis=0)
+            grp_a_va = np.mean([g["act_va"] for g in grp], axis=0)
+            bm_m = _find_bridge_aligned_rep(g0["l"], "mlp", w_rd_g, grp_a_tr, grp_a_va)
+            if bm_m is not None:
+                s_nm, cos_w = bm_m
+                si = stream_info[s_nm]
+                sv_va = si["bool_va"]
+                if sv_va.any() and (~sv_va).any():
+                    kl_s_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(sv_va, device=dev))
+                    kl_s_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~sv_va, device=dev))
+                    if kl_s_on > max(1e-5, 1.3 * kl_s_off):
+                        _materialize_stream(s_nm)
+                        composed_src = s_nm
+                        composed_edge_sc = cos_w
+                        cond_ex = s_nm if si["kind"] == "bool" else [">", s_nm, 0.5]
 
         rule = [pol_g, cond_ex, _out_tgt(tgt_g), w_eff]
         b_dof = sum(g["dof"] for g in grp)
@@ -6025,6 +6490,8 @@ def decompile(
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
     layer_range: tuple[int, int] | None = None,
+    seed_streams: dict[str, LedgerStream] | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
     config: DecompileConfig | None = None,
     simplify_first: bool = False,
     simplify_kwargs: dict[str, Any] | None = None,
@@ -6165,6 +6632,9 @@ def decompile(
             from . import relp as _relp
 
             relp_scores = _relp.relp_attribution(lst, x_tr_dev, dtype=dt, device=dev, pos_mask=pm_tr)
+        merged_seeds = dict(verified_ledger_streams)
+        if seed_streams:
+            merged_seeds.update(seed_streams)
         dual_res = _lift_dual_lens_pass(
             lst,
             x,
@@ -6183,7 +6653,8 @@ def decompile(
             layer_range=layer_range,
             t_start=t_start,
             simp_stats=simp_stats,
-            seed_streams=verified_ledger_streams or None,
+            seed_streams=merged_seeds or None,
+            inject_resid=inject_resid,
         )
         if ledger_res is None:
             return dual_res

@@ -107,13 +107,14 @@ The tracer runs on etaoin listings (below), so it also takes a listing: `tga-alg
 lc5.etaoin --task longest_cycle --out circuit.png`.
 
 Disassemble a `btga`, `hybrid`, or `bgdn` model into etaoin, an assembly language that writes the
-model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it, and
-assemble a listing back into a checkpoint. The disassembler writes the residual in a RelP-weighted
-canonical frame and comments each slot with the units that write and read it.
-[docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the circuit language above etaoin, and
-[docs/decompiler.md](docs/decompiler.md) sketches the decompiler (neither is built yet).
-`etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
-program, took its name from them:
+model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it
+([docs/simplifier.md](docs/simplifier.md)), compile/decompile between etaoin and the circuit
+language shrdlu ([docs/shrdlu.md](docs/shrdlu.md), [docs/compiler.md](docs/compiler.md),
+[docs/decompiler.md](docs/decompiler.md)), and assemble a listing back into a checkpoint.
+[docs/transpiler.md](docs/transpiler.md) sketches the planned Python/Rust transpiler and
+detranspiler above shrdlu. The disassembler writes the residual in a RelP-weighted canonical frame
+and comments each slot with the units that write and read it. `etaoin shrdlu` is the first two
+columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
 ```bash
 tga-algzoo disasm runs/lc5_btga_d8/checkpoint.pt --out lc5.etaoin

@@ -1,13 +1,13 @@
-# shrdlu: a circuit language for bTGA, Hybrid, and bGDN (v3 draft)
+# shrdlu: a circuit language for bTGA, Hybrid, and bGDN
 
-**shrdlu** is a Scheme-like symbolic language for expressing what a model computes, one **circuit** at a time. It sits above [etaoin](etaoin.md) (exact, unit-by-unit assembly for `btga`, `hybrid`, and `bgdn`) and is co-designed with the simplifier, compiler, and decompiler:
+**shrdlu** is a Scheme-like symbolic language for expressing what a model computes, one **circuit** at a time. It sits between human programming languages and [etaoin](etaoin.md) (exact, unit-by-unit assembly for `btga`, `hybrid`, and `bgdn`):
 
 ```text
-shrdlu  --compiler-->   etaoin  --assembler-->        weights
-shrdlu  <--decompiler-- etaoin  <--simplifier-- etaoin  <--disassembler-- weights
+python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  weights
+python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
-Programs open with their target architecture — `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)` — matching `etaoin`. The simplifier (`tga_algzoo/simplify.py`) and unit circuit tracer (`tga_algzoo/unit_graph.py`) work across all three architectures; the compiler and decompiler (`docs/decompiler.md`) are not yet built. This v3 draft is grounded in an empirical survey of hundreds of simplified `btga` and `hybrid` models across ARC's AlgZoo twins and the 75-cell algorithmic census (`d = 2` through `d = 128`, including bilinear `B_h` routing, causal convolutions, delta-rule associative memory, negative-eigenvalue state transitions, and NoPE position synthesis), and is aimed at scaling to ~300M-parameter models.
+Programs open with their target architecture — `(btga ...)`, `(hybrid ...)`, or `(bgdn ...)` — matching `etaoin`. The language (`tga_algzoo/shrdlu.py`, `tga_algzoo/shrdlu_opt.py`), simplifier ([simplifier.md](simplifier.md)), compiler ([compiler.md](compiler.md)), and decompiler ([decompiler.md](decompiler.md)) all work across `btga`, `hybrid`, and `bgdn`, with Python/Rust transpilation drafted in [transpiler.md](transpiler.md). The design is grounded in an empirical survey of simplified `btga` and `hybrid` models across ARC's AlgZoo twins, the 75-cell algorithmic census, and language models, aimed at scaling to ~300M-parameter models.
 
 ---
 
@@ -481,44 +481,15 @@ Everyday algorithmic idioms are thin Scheme macros over the core primitives — 
 
 ---
 
-## Co-design: simplifier, compiler, and decompiler
+## Pipeline & exact optimizer
 
-The goal of the full pipeline is to produce **close mechanistic approximations of actual trained models** — or of sparse subnetworks of them that preserve behavior — with every approximation's cost measured explicitly.
+`shrdlu` is the hub of a bidirectional pipeline, documented in its companion specs:
 
-### 1. The simplifier bridge (`etaoin → etaoin`)
-
-Raw trained models carry substantial structural slack: dead layers (`L1` in `prefix_parity`, `kv_overwrite`, and `induction`; `L0` in `mode`), redundant twin heads, duplicate OV/Q/K/MLP units, dead `B_h` cross-wires, unused older conv taps, constant `alpha`/`beta` controls, and arbitrary per-unit gauges.
-
-The **simplifier** (`tga_algzoo/simplify.py`, CLI `tga-algzoo simplify`) is a deterministic, zero-search `etaoin → etaoin` pipeline across `btga`, `hybrid`, and `bgdn` that strips a raw listing down to a clean sparse submodel while reporting exact fidelity (`agreement`, mean `KL`, and worst-1% `CVaR_99` tail `KL`) against the original logits via `asm.interpret`:
-
-- **Stage 0 (`canonicalize`):** Exact gauge normalization (`‖B_h[c]‖ = 1` on `btga`, unit-norm `q`/`k` folded into `conv` on `bgdn`, unit-norm `v`/`up`, positive dominant write sign, centered classification readout).
-- **Repeat until converged:**
-  - **Stage 1 (`relp`):** Shared RelP attribution (`tga_algzoo/relp.py`, aligned to `neuron-lens` rules: LN rule on pre-sublayer and `bgdn` output norms, SiLU identity, `β = 0.5` half rule on elementwise gates, exact derivatives on Q/K norms, bilinear `B_h`, softmax, `alpha`/`beta`, and delta-rule recurrence, plus exact final-norm sensitivity and `CVaR_99` tail aggregation).
-  - **Stages 2a–2b (`coarse_drop` → `unit_drop`):** RelP-ordered removal of unused/constant `pos` (folding discrete constant `pos` into `embed`), dead sublayers (including cancelling pairs), uniform heads, and dead heads, followed by per-sublayer RelP bisection over OV (with `bGDN` `RMSNorm_D` write-scale compensation), K, Q, individual `B_h` wires (with `btga` `gamma` compensation), and MLPs.
-  - **Stages 3a–3d (`snap_units` → `realign_subsets` → `merge_heads` → `merge_units`):** Snap always-closed units, key-constant `btga` K channels, constant-open OV/MLP gates, constant `btga` Q queries, constant `bgdn` `alpha`/`beta` controls, unused `bgdn` older conv taps, and constant pre-conv `bgdn` Q/K channels; kurtosis-guarded SVD realignment of structurally constant-open OV & MLP subsets; generalized TV twin-head merging (`btga`); within-head OV/Q/K (including `bgdn` Q merging into `B_h` rows and shared-write OV merging) and within-layer MLP functional merges.
-  - **Stages 4a–4b (`reframe_slots` → `sparsify_compact`):** RelP-weighted active-subspace canonical re-framing and dead-slot bisection, then relative weight sparsification (including `bgdn` `B_h` rows) and index compaction.
-- **Stage 5 (`round`):** Clean decimal rounding (`sigfigs`).
-
-This cleanly separates two error budgets:
-- **Simplifier cost (`raw.etaoin → clean.etaoin`):** how much fidelity was traded for sparsity and deduplication.
-- **Idealization cost (`clean.etaoin → prog.shrdlu → compiled.etaoin`):** how faithfully the symbolic `shrdlu` program matches the simplified mechanism.
-
-### 2. Compiler (`shrdlu → etaoin`)
-
-Compilation is deterministic, zero-search **macro expansion → subspace allocation → naturalistic unit-bank lowering**, targeting the compact mechanisms that real simplified `btga` / `hybrid` / `bgdn` models learn:
-
-1. **Macro expansion & scheduling:** Expand macros into the core DAG and schedule circuits into minimal `bGDN` / `bTGA` / MLP rounds — fusing enclosing `if` guards, `at` predicates, and symbolic `(* a (fetch kernel b))` products into OV/MLP gates; folding affine ops, `one-hot`/`cumsum-vec`/`vec-ref`, and (when `pos_embed` is present) pure functions of `pos` into read vectors; and lowering `shift` directly into `bGDN` causal conv taps (`k_conv`, `q_conv`, `v_conv`).
-2. **Subspace allocation:** Allocate compact residual subspaces per live typed stream (width 1 for `real`/`bool`, simplex/low-D `≤ C - 1` for `enum`/`pos`, `C` or `C - 1` for `vec`, `2K` for `phase`, and a `W_U`-null-space slot for `scale-temp`), reusing dead subspaces when width is constrained.
-3. **Unit-bank lowering:** Emit exact `etaoin` forms mirroring how real simplified models realize each primitive:
-   - **`bTGA` attention:** `uniform` → 0 Q/K; `key` or `when` → 1 Q, 1 K, 1 `B_h` wire; `=`/`<>` → compact Q/K banks wired via `B_h`; `=~` / `<~` / `>~` / `ema~` → staggered SiLU Q/K banks; `fetch` → co-gated OV units (`-select` negates score and write); `gated-pool` → `|V|` gated OV units; `rank~` → `=~` Q/K + staggered `x`-gated OV.
-   - **`bGDN` shifts & state:** `shift` → causal conv tap (`α → 0` when stateless); `accum`/`accum~`/`latch`/`latch~` → `alpha`/`beta` controls + aligned `k`/`q`; `kv-store`/`kv-get` → `β ≈ 1` delta-rule head with conv-aligned `(k, v, q)` and `B_h` routing; `toggle` → `α = 1`, `β = 2` on `flip?` with 1 OV channel normalized by `RMSNorm_D`; `scan-group` → negative-eigenvalue Householder/orthogonal state transitions.
-   - **Local & readout:** `and`/`or`/2-arg comparisons → 1 MLP; chained 3-arg comparisons and `abs`/`min`/`max` → 1–2 SwiGLU MLPs; `xor` and local `(* a b)` → 2–4 quadrant SwiGLU MLPs; `bin`/`argmax-vec`/`cond`/`case` → threshold/winner MLP bank; `(% (+ a b) p)` → Fourier clock + quadrature bank; `combine` → sparse readout writes; `scale-temp` → 1 `W_U`-null-space MLP unit.
-
-Compiled listings assemble directly into exact checkpoints via `asm.assemble`. Exact `etaoin → shrdlu → etaoin` identity round-tripping is not required: decompiling and recompiling can produce a cleaner, smaller listing than local `etaoin → etaoin` simplification.
-
-### 3. Decompiler (`clean.etaoin → shrdlu`)
-
-Decompilation is **derivation-first** (no candidate-menu sweeps or program search), reading circuits directly from simplified weights, conv taps, `alpha`/`beta` controls, `B_h` score surfaces, unit poles, and subspaces, and using subspace-targeted causal patching strictly as a falsification gate. See [docs/decompiler.md](decompiler.md) for the full 5-stage design.
+- **Simplifier (`etaoin → etaoin`):** [docs/simplifier.md](simplifier.md) (`tga_algzoo/simplify.py`) — bottom-up mechanistic pruning, snapping, merging, and re-framing.
+- **Compiler (`shrdlu → etaoin`):** [docs/compiler.md](compiler.md) (`tga_algzoo/compile.py`) — deterministic zero-search lowering with Welch/ETF superposition, live-range slot reuse, and trained-model-inspired unit motifs.
+- **Decompiler (`etaoin → shrdlu`):** [docs/decompiler.md](decompiler.md) (`tga_algzoo/decompile.py`, `peel.py`, `probes.py`) — unified signed-RelP S/R/Ledger lifting, bottom-up iterative peeling, and multi-domain probes.
+- **Exact `shrdlu` optimizer (`tga_algzoo/shrdlu_opt.py`):** semantics-preserving algebraic identities (including `(accum~ d (if bool 1 0)) → (accum~ d bool)`), constant folding, CSE, disjoint `combine`-rule merging, single-use trivial rule inlining, dead-binding pruning, linting, and section-grouped pretty-printing.
+- **Transpiler & detranspiler (`python/rust ↔ shrdlu`):** [docs/transpiler.md](transpiler.md) — planned top layer lowering between Python/Rust and `shrdlu`.
 
 ---
 

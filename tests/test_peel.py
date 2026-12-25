@@ -330,6 +330,30 @@ def test_peel_combine_rules_bound_to_committed_circuits_and_roundtrip(tmp_path):
     assert "(boost (= in 0) (out 1) 1.5)" in loaded.format_program(simplify=True)
 
 
+def test_probes_and_peel_with_probes_and_seed_streams():
+    """Verify multi-domain `probes.make_probe_batches`, `_build_ckpt_seed_streams_and_inject`,
+    and `peel_with_probes` guard-batch verification end-to-end."""
+    from tga_algzoo import probes
+
+    # Byte-level mock encoder (vocab 256)
+    enc = lambda s: [b % 16 for b in s.encode("utf-8")]
+    batches = probes.make_probe_batches(enc, seq_len=12)
+    assert set(batches.keys()) == {"code", "math", "structured", "induction", "multilingual"}
+    for dom, t in batches.items():
+        assert t.ndim == 2 and t.shape[1] == 12 and t.shape[0] >= 12 and t.shape[0] % 2 == 0
+
+    lst = compile_program("(hybrid (n 12) (in 16) (out 16) (readout all) causal nope (shift 1 in))")
+    x_gen = torch.randint(0, 16, (16, 12), generator=torch.Generator().manual_seed(83))
+    ckpt = peel.DecompileCheckpoint(lst)
+    out = peel.peel_with_probes(
+        ckpt, x_gen, {"code": batches["code"][:8], "math": batches["math"][:8]},
+        layers_per_band=1, max_general_guard=4,
+    )
+    assert "final_general" in out and "domains" in out
+    assert out["final_general"]["cum_agree"] >= 0.99
+
+
+
 
 
 

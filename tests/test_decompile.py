@@ -302,6 +302,45 @@ def test_multi_doc_diversity_and_spectral_s_lens():
     assert _spectral_s_read_tokens(s_diffuse, max_tokens=6) == []
 
 
+def test_value_manifold_detector_linear_and_modular():
+    """Detector A recovers linear and Fourier-modular digit manifolds in S-space and rejects noise."""
+    from tga_algzoo.decompile import _build_ordered_token_families, _detect_value_manifold
+    import numpy as np
+
+    vocab = [str(k) for k in range(10)] + [f"w{k}" for k in range(54)]
+    dec = lambda i: vocab[i]
+    fams = _build_ordered_token_families(len(vocab), dec)
+    assert any(f["name"] == "digit" for f in fams)
+
+    rng = np.random.default_rng(101)
+    x = rng.integers(0, len(vocab), size=(32, 16), dtype=np.int64)
+    # Plant digits frequently across train and val
+    x[:, ::2] = rng.integers(0, 10, size=(32, 8), dtype=np.int64)
+    x_tr, x_va = x[:16], x[16:]
+
+    # 1. Linear digit manifold
+    s_lin = rng.normal(0.0, 0.1, size=len(vocab))
+    for k in range(10):
+        s_lin[k] = 0.5 * k - 2.0
+    act_lin = np.where(x < 10, 0.5 * x - 2.0, 0.0) + rng.normal(0.0, 0.05, size=x.shape)
+    res_l = _detect_value_manifold(s_lin, act_lin[:16], act_lin[16:], x_tr, x_va, fams, tlit_fn=lambda i: i)
+    assert res_l is not None and res_l["mode"] == "linear" and res_l["family"] == "digit"
+
+    # 2. Modular (mod-3) Fourier digit manifold
+    s_mod = rng.normal(0.0, 0.05, size=len(vocab))
+    for k in range(10):
+        s_mod[k] = 2.0 * np.cos(2.0 * np.pi * k / 3.0)
+    act_mod = np.where(x < 10, 2.0 * np.cos(2.0 * np.pi * x / 3.0), 0.0) + rng.normal(0.0, 0.05, size=x.shape)
+    res_m = _detect_value_manifold(s_mod, act_mod[:16], act_mod[16:], x_tr, x_va, fams, tlit_fn=lambda i: i)
+    assert res_m is not None and res_m["period"] == 3 and res_m["kind"] == "modular-manifold"
+
+    # 3. Diffuse noise returns None
+    s_noise = rng.normal(0.0, 1.0, size=len(vocab))
+    act_noise = rng.normal(0.0, 1.0, size=x.shape)
+    assert _detect_value_manifold(s_noise, act_noise[:16], act_noise[16:], x_tr, x_va, fams, tlit_fn=lambda i: i) is None
+
+
+
 
 
 

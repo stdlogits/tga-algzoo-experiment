@@ -249,14 +249,23 @@ def _eval_bindings_env(
     prog: shrdlu.Program,
     x_cpu: torch.Tensor,
     *,
+    prepend_bindings: list[tuple[str, str, Any]] | None = None,
     tokenizer: Any | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
 ) -> shrdlu.EvalResult:
     """Evaluate ONLY top-level `define`/`define-rep` bindings without allocating `[B, T, V]` combine logits."""
-    bind_body = [
-        f for f in prog.body[:-1]
-        if isinstance(f, list) and len(f) == 3 and f[0] in ("define", "define-rep") and f[1] != "draft"
-    ]
+    bind_body: list[Any] = []
+    seen_nms: set[str] = set()
+    if prepend_bindings:
+        for dh, nm, ex in prepend_bindings:
+            if nm not in seen_nms:
+                bind_body.append([dh, nm, ex])
+                seen_nms.add(nm)
+    for f in prog.body[:-1]:
+        if isinstance(f, list) and len(f) == 3 and f[0] in ("define", "define-rep") and f[1] != "draft":
+            if str(f[1]) not in seen_nms:
+                bind_body.append(f)
+                seen_nms.add(str(f[1]))
     bind_body.append(0)
     p_bind = shrdlu.Program(
         arch=prog.arch, n=int(x_cpu.shape[1]), vocab=prog.vocab, out=prog.out,
@@ -1686,6 +1695,68 @@ def _commit_circuit_if_cum_ok(
     return False, cur_cum_kl, 0.0, "cum_budget"
 
 
+def _build_ckpt_seed_streams_and_inject(
+    ckpt: DecompileCheckpoint,
+    x: torch.Tensor,
+    *,
+    max_one_hot: int = 64,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> tuple[dict[str, dec_mod.LedgerStream], dict[tuple[int, str], torch.Tensor]]:
+    """Evaluate all committed `ckpt.circuits` once on `x` and return:
+      - `seed_streams`: external `LedgerStream`s carrying symbolic streams + bridge write directions
+      - `inject_resid`: exact `[B, T, d]` residual injection map for `decompile(ckpt.remainder, ...)`
+    """
+    if not ckpt.circuits:
+        return {}, {}
+    B, T = int(x.shape[0]), int(x.shape[1])
+    prog = ckpt.build_program(simplify=False, seq_len=T)
+    ev = _eval_bindings_env(prog, x.detach().cpu(), encode_token=encode_token)
+    seed_streams: dict[str, dec_mod.LedgerStream] = {}
+    inject_resid: dict[tuple[int, str], torch.Tensor] = {}
+
+    for c in ckpt.circuits:
+        sv = ev.env.get(c.name)
+        if not isinstance(sv, shrdlu.StreamVal) or sv.data.ndim != 2:
+            continue
+        feats, _, _ = _stream_to_features(sv, ckpt.orig, max_one_hot=max_one_hot)
+        w_dir: np.ndarray | None = None
+        max_l = -1
+        sub_l = "attn"
+        for br in c.bridges:
+            if feats.shape[-1] != br.W.shape[0]:
+                continue
+            delta_np = feats @ br.W.astype(np.float64) + br.b.astype(np.float64)
+            dt_t = torch.as_tensor(delta_np, dtype=torch.float32)
+            key = (br.layer, br.sublayer)
+            inject_resid[key] = dt_t if key not in inject_resid else (inject_resid[key] + dt_t)
+            if br.layer >= max_l:
+                max_l = br.layer
+                sub_l = br.sublayer
+            # Dominant residual write direction of this circuit's bridge
+            w_row = br.W[0].astype(np.float64) if br.W.shape[0] == 1 else np.mean(br.W.astype(np.float64), axis=0)
+            w_dir = w_row if w_dir is None else (w_dir + w_row)
+        sym_np = sv.data.detach().float().cpu().numpy().astype(np.float64)
+        seed_streams[c.name] = dec_mod.LedgerStream(
+            name=c.name,
+            kind=sv.kind,
+            expr=c.expr,
+            delta=np.zeros((B, T, 1), dtype=np.float32),
+            sym=sym_np,
+            units=list(c.units),
+            bank_dof=c.bank_dof,
+            expr_dof=c.expr_dof,
+            causal_kl=c.local_kl,
+            control_kl=c.ctrl_kl,
+            subspace_r2=c.subspace_r2,
+            layer=max_l,
+            sublayer=sub_l,
+            notes=c.gloss or c.name,
+            write_dir=w_dir,
+            external=True,
+        )
+    return seed_streams, inject_resid
+
+
 def peel_step(
     ckpt: DecompileCheckpoint,
     x: torch.Tensor,
@@ -1694,6 +1765,7 @@ def peel_step(
     decompile_cfg: dec_mod.DecompileConfig | None = None,
     pos_mask: torch.Tensor | None = None,
     layer_range: tuple[int, int] | None = None,
+    x_eval_guard: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
@@ -1703,7 +1775,9 @@ def peel_step(
     """Run ONE incremental Ghidra-style peeling round on `ckpt`, committing verified circuits.
 
     Pass `layer_range=(lo, hi)` to restrict lifting and hotspot discovery to one layer band
-    (used by bottom-up `peel_loop`).
+    (used by bottom-up `peel_loop`). Pass `x_eval_guard` (e.g. held-out general prose when
+    discovering circuits on a targeted probe batch `x`) so every commit must preserve cumulative
+    fidelity on BOTH `x[vs:]` AND `x_eval_guard`!
     """
     t0 = time.perf_counter()
     tok_id_eff, decode_token, encode_token = dec_mod._resolve_tokenizer_io(
@@ -1716,8 +1790,14 @@ def peel_step(
     dev, dt = resolve_eval_device_dtype(device or pcfg.device, dtype or pcfg.dtype, fallback_device=x.device, work_size=x.numel() * ckpt.orig.d)
     B, T = x.shape
     vs = B // 2
-    x_val = x[vs:]
-    pm_val = None if pos_mask is None else pos_mask[vs:]
+    x_val_local = x[vs:]
+    # Combine local held-out split with optional general-prose guard batch for cumulative checks!
+    if x_eval_guard is not None and x_eval_guard.shape[1] == T:
+        x_val = torch.cat([x_val_local, x_eval_guard.to(x_val_local.device)], dim=0)
+        pm_val = None
+    else:
+        x_val = x_val_local
+        pm_val = None if pos_mask is None else pos_mask[vs:]
     orig_logits_val = _interpret_logits_chunked(
         ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
     )
@@ -1740,10 +1820,15 @@ def peel_step(
             dcfg = copy.copy(dcfg)
             dcfg.chunk_size = pcfg.chunk_size
         target_lst = ckpt.orig if (ckpt.round_idx == 0 and not ckpt.circuits) else ckpt.remainder
+        seed_streams_t1, inject_t1 = _build_ckpt_seed_streams_and_inject(
+            ckpt, x, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
+        )
         dres = dec_mod.decompile(
             target_lst, x, pos_mask=pos_mask, decode_token=decode_token, encode_token=encode_token,
             tokenizer=(tokenizer if tokenizer is not None else ckpt.tokenizer),
             layer_range=layer_range,
+            seed_streams=seed_streams_t1 or None,
+            inject_resid=inject_t1 or None,
             config=dcfg, device=dev, dtype=dt,
         )
         if not ckpt.rep_graph:
@@ -1787,8 +1872,19 @@ def peel_step(
             x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
             encode_token=encode_token, chunk_size=pcfg.chunk_size,
         )
-        hyb_logits_val_cur = hyb_t1.logits[vs:]
-        ev_seed = _eval_bindings_env(dres.program, x.detach().cpu(), encode_token=encode_token)
+        hyb_logits_val_cur = (
+            hyb_t1.logits[vs:]
+            if x_eval_guard is None
+            else ckpt.run_hybrid(
+                x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prep_rem,
+                encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            ).logits
+        )
+        ev_seed = _eval_bindings_env(
+            dres.program, x.detach().cpu(),
+            prepend_bindings=[(c.def_head, c.name, c.expr) for c in ckpt.circuits],
+            encode_token=encode_token,
+        )
         def_expr_by_name = {
             str(f[1]): (str(f[0]), f[2])
             for f in dres.program.body[:-1]
@@ -1904,7 +2000,7 @@ def peel_step(
                 va_sst += float(np.sum((Y_va_s - Y_va_s.mean(axis=0, keepdims=True)) ** 2))
                 if pcfg.tier1_beat_mean_ablate:
                     mu_tr = Y_tr_s.mean(axis=0, dtype=np.float64)  # [d]
-                    mu_arr = np.broadcast_to(mu_tr.reshape(1, 1, ckpt.orig.d), (B - vs, Tq_s, ckpt.orig.d)).copy()
+                    mu_arr = np.broadcast_to(mu_tr.reshape(1, 1, ckpt.orig.d), (int(x_val.shape[0]), Tq_s, ckpt.orig.d)).copy()
                     mean_inj_t1[(sl, ssub)] = torch.as_tensor(mu_arr, dtype=torch.float32)
 
             r2_va_t1 = 1.0 - va_sse / max(va_sst, 1e-12) if va_sst > 1e-12 else 0.0
@@ -1923,6 +2019,9 @@ def peel_step(
                 else:
                     mu_f = f_va_0.mean(axis=(0, 1), keepdims=True)
                     m_np = np.linalg.norm(f_va_0 - mu_f, axis=-1) > 0.25
+                if x_eval_guard is not None and int(x_val.shape[0]) > m_np.shape[0]:
+                    pad_m = np.zeros((int(x_val.shape[0]) - m_np.shape[0], m_np.shape[1]), dtype=bool)
+                    m_np = np.concatenate([m_np, pad_m], axis=0)
                 if bool(m_np.any()):
                     act_mask_va = torch.as_tensor(m_np, dtype=torch.bool)
 
@@ -1962,7 +2061,8 @@ def peel_step(
             )
             ok, cur_kl, _, reason = _commit_circuit_if_cum_ok(
                 ckpt, cand, x_val, orig_logits_val, pcfg,
-                pos_mask_val=pm_val, prepared_rem=prep_rem, cand_feats_val=feats[vs:],
+                pos_mask_val=pm_val, prepared_rem=prep_rem,
+                cand_feats_val=(feats[vs:] if x_eval_guard is None else None),
                 hyb_logits_val=(hyb_logits_val_cur if pcfg.tier1_beat_mean_ablate else None),
                 mean_inject=(mean_inj_t1 if pcfg.tier1_beat_mean_ablate else None),
                 active_mask_val=act_mask_va,
@@ -1996,7 +2096,8 @@ def peel_step(
                 continue
             cand = bounded_circuit_search(
                 ckpt, hs, x, cfg=pcfg, hyb_run=hyb_cached, base_ev=ev_cached, prepared_rem=prep_rem,
-                orig_logits_val=orig_logits_val, pos_mask=pos_mask,
+                orig_logits_val=(orig_logits_val[: B - vs] if x_eval_guard is not None else orig_logits_val),
+                pos_mask=pos_mask,
                 decode_token=decode_token, encode_token=encode_token, device=dev, dtype=dt,
             )
             if cand is not None:
@@ -2129,6 +2230,78 @@ def peel_loop(
     return {
         "final": final_fid,
         "sweeps": sweep_logs,
+        "pruned_dead_total": {
+            "dead_ov_channels": tot_dead_ov,
+            "dead_mlp_units": tot_dead_mlp,
+            "dead_heads": tot_dead_heads,
+        },
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
+def peel_with_probes(
+    ckpt: DecompileCheckpoint,
+    x_general: torch.Tensor,
+    probe_batches: dict[str, torch.Tensor],
+    *,
+    cfg: PeelConfig | None = None,
+    decompile_cfg: dec_mod.DecompileConfig | None = None,
+    layers_per_band: int = 4,
+    max_general_guard: int = 32,
+    decode_token: Callable[[int], str] | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+) -> dict[str, Any]:
+    """Discover algorithmic circuits on targeted domain probes (`code`, `math`, `structured`,
+    `induction`, `multilingual`) while verifying every commit against BOTH the probe's held-out
+    split AND a held-out guard slice of `x_general` (preventing any regression on general text!).
+    """
+    t0 = time.perf_counter()
+    pcfg = cfg or PeelConfig()
+    L = ckpt.orig.n_layers
+    band = max(1, int(layers_per_band))
+    bands = [(lo, min(L, lo + band)) for lo in range(0, L, band)]
+    vs_gen = int(x_general.shape[0]) // 2
+    x_guard = x_general[vs_gen : vs_gen + max(2, int(max_general_guard))]
+
+    domain_logs: dict[str, Any] = {}
+    tot_dead_ov = tot_dead_mlp = tot_dead_heads = 0
+
+    for dom, x_probe in probe_batches.items():
+        if x_probe.ndim != 2 or x_probe.shape[0] < 2:
+            continue
+        dom_recs: list[dict[str, Any]] = []
+        dom_commits: list[str] = []
+        for lo, hi in bands:
+            if ckpt.remainder_units == 0:
+                break
+            rec = peel_step(
+                ckpt, x_probe, cfg=pcfg, decompile_cfg=decompile_cfg,
+                layer_range=(lo, hi), x_eval_guard=x_guard,
+                decode_token=decode_token, encode_token=encode_token,
+                tokenizer=tokenizer, device=device, dtype=dtype,
+            )
+            dead_info = prune_dead_remainder(ckpt.remainder)
+            tot_dead_ov += dead_info["dead_ov_channels"]
+            tot_dead_mlp += dead_info["dead_mlp_units"]
+            tot_dead_heads += dead_info["dead_heads"]
+            rec["pruned_dead"] = dead_info
+            dom_recs.append(rec)
+            dom_commits.extend(rec.get("committed", ()))
+            if float(rec.get("cum_kl", 0.0)) >= pcfg.max_cum_kl * 0.95:
+                break
+        domain_logs[dom] = {"committed": dom_commits, "bands": dom_recs}
+
+    final_gen = ckpt.eval_cumulative_fidelity(
+        x_general[vs_gen:],
+        device=device or pcfg.device, dtype=dtype or pcfg.dtype,
+        encode_token=encode_token, chunk_size=pcfg.chunk_size,
+    )
+    return {
+        "final_general": final_gen,
+        "domains": domain_logs,
         "pruned_dead_total": {
             "dead_ov_channels": tot_dead_ov,
             "dead_mlp_units": tot_dead_mlp,
