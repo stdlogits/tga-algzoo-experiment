@@ -96,37 +96,6 @@ if _HAS_TRITON:  # pragma: no cover (CUDA-only Triton kernel)
         _tl.store(out_ptr + row, m_i + _tl.log(s_i))
 
 
-    @_triton.jit
-    def _logsumexp_argmax_row_kernel(
-        X_ptr,
-        lse_ptr,
-        argmax_ptr,
-        stride_m,
-        V,
-        BLOCK_V: _tl.constexpr,
-    ):
-        row = _tl.program_id(0).to(_tl.int64)
-        row_ptr = X_ptr + row * stride_m
-        m_i = _tl.full((), float("-inf"), _tl.float32)
-        s_i = _tl.full((), 0.0, _tl.float32)
-        argmax_i = _tl.full((), 0, _tl.int64)
-        offs_base = _tl.arange(0, BLOCK_V)
-        for start in range(0, V, BLOCK_V):
-            offs = start + offs_base
-            mask = offs < V
-            x = _tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(_tl.float32)
-            m_blk = _tl.max(x, axis=0)
-            idx_blk = start + _tl.argmax(x, axis=0).to(_tl.int64)
-            better = m_blk > m_i
-            argmax_i = _tl.where(better, idx_blk, argmax_i)
-            m_new = _tl.where(better, m_blk, m_i)
-            m_safe = _tl.where(m_new == -float("inf"), 0.0, m_new)
-            s_i = s_i * _tl.exp(m_i - m_safe) + _tl.sum(_tl.where(mask, _tl.exp(x - m_safe), 0.0), axis=0)
-            m_i = m_new
-        _tl.store(lse_ptr + row, m_i + _tl.log(s_i))
-        _tl.store(argmax_ptr + row, argmax_i)
-
-
 def _logsumexp_f32(lc: torch.Tensor) -> torch.Tensor:
     """Row-wise FP32 logsumexp reading BF16/FP16 directly on CUDA+Triton (avoiding `[M, V]` FP32 copy)."""
     if (
@@ -142,29 +111,6 @@ def _logsumexp_f32(lc: torch.Tensor) -> torch.Tensor:
         _logsumexp_row_kernel[(M_r,)](lc, out, lc.stride(0), V, BLOCK_V=BLOCK_V)
         return out
     return torch.logsumexp(lc.float(), dim=-1)
-
-
-def _logsumexp_argmax_f32(lc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass row-wise FP32 `(logsumexp, argmax)` on CUDA+Triton (halves DRAM reads on `[M, V]`)."""
-    if (
-        _HAS_TRITON
-        and lc.device.type == "cuda"
-        and lc.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and lc.ndim == 2
-        and lc.is_contiguous()
-        and lc.shape[0] > 0
-        and lc.shape[1] > 0
-    ):
-        M_r, V = lc.shape
-        lse = torch.empty(M_r, dtype=torch.float32, device=lc.device)
-        idx = torch.empty(M_r, dtype=torch.long, device=lc.device)
-        BLOCK_V = 4096 if V >= 4096 else max(128, int(_triton.next_power_of_2(V)))
-        _logsumexp_argmax_row_kernel[(M_r,)](lc, lse, idx, lc.stride(0), V, BLOCK_V=BLOCK_V)
-        return lse, idx
-    if lc.dtype == torch.float64:
-        return torch.logsumexp(lc.float(), dim=-1), lc.argmax(dim=-1)
-    lc_f = lc if lc.dtype == torch.float32 else lc.float()
-    return torch.logsumexp(lc_f, dim=-1), lc_f.argmax(dim=-1)
 
 
 def _pl_missing_full(pl: PreparedLayer) -> bool:
@@ -240,9 +186,9 @@ class _FastEval:
         lst: Listing,
         x: torch.Tensor,
         *,
-        keep: float | None,
         max_kl: float | None,
         max_tail_kl: float | None,
+        min_score: float | None,
         scalar: bool,
         device: torch.device,
         dtype: torch.dtype,
@@ -250,9 +196,9 @@ class _FastEval:
         self.device = device
         self.dtype = dtype
         self.x = x.to(device) if x.device != device else x
-        self.keep = keep
         self.max_kl = max_kl
         self.max_tail_kl = max_tail_kl
+        self.min_score = min_score
         self.scalar = scalar
         self.order = _site_order(lst.n_layers, lst.mlp_dim)
         self.sites = list(self.order)
@@ -267,7 +213,6 @@ class _FastEval:
         if scalar:
             self.ref_logits = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
             self.ref_sd = float(self.ref_logits[..., 0].std().item())
-            self.ref_argmax = None
             self.ref_p = None
             self.ref_ent = None
             self.k_tail = 1
@@ -279,13 +224,11 @@ class _FastEval:
             rf = self.ref_logits.reshape(-1, self.ref_logits.shape[-1])
             n_pred = rf.shape[0]
             W_U_f32 = prep0.reads.float()
-            self.ref_argmax = torch.empty(n_pred, dtype=torch.long, device=device)
             self.ref_ent = torch.empty(n_pred, dtype=torch.float32, device=device)
             self.ref_expected_w = torch.empty((n_pred, lst.d), dtype=torch.float32, device=device)
             for s in range(0, n_pred, 512):
                 e = min(n_pred, s + 512)
                 rc = rf[s:e].float()
-                self.ref_argmax[s:e] = rc.argmax(-1)
                 lp = F.log_softmax(rc, dim=-1)
                 p = lp.exp()
                 self.ref_ent[s:e] = (p * lp).sum(dim=-1)
@@ -297,7 +240,6 @@ class _FastEval:
         else:
             self.ref_logits = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
             self.ref_sd = 0.0
-            self.ref_argmax = self.ref_logits.argmax(-1)
             log_p = F.log_softmax(self.ref_logits, dim=-1)
             self.ref_p = log_p.exp()
             self.ref_ent = (self.ref_p * log_p).sum(dim=-1)
@@ -311,16 +253,16 @@ class _FastEval:
         self.cur_layer_valid_upto: int = self.order["output"]
         self.cur_logits: torch.Tensor | None = run0.logits
         self.cur_hidden: torch.Tensor | None = None
-        self.cur_metrics: tuple[float, float | None, float | None] = (
-            1.0, None if scalar else 0.0, None if scalar else 0.0
+        self.cur_metrics: tuple[float | None, float | None, float | None] = (
+            (1.0, None, None) if scalar else (None, 0.0, 0.0)
         )
         self._metrics_stale: bool = False
-        self._last_metrics: tuple[float, float | None, float | None] = self.cur_metrics
+        self._last_metrics: tuple[float | None, float | None, float | None] = self.cur_metrics
         self._last_ok: tuple[
             Listing,
             torch.Tensor,
             bool,
-            tuple[float, float | None, float | None],
+            tuple[float | None, float | None, float | None],
             str | None,
             int | None,
             PreparedListing | None,
@@ -348,46 +290,40 @@ class _FastEval:
         self._ref_reads_arr = reads_arr
         self._ref_W_U = W_U_t
 
-    def _chunked_ag_kl(self, logits: torch.Tensor, chunk: int = 512) -> tuple[float, float, float]:
+    def _chunked_kl_metrics(self, logits: torch.Tensor, chunk: int = 512) -> tuple[None, float, float]:
         rf = self.ref_logits.reshape(-1, self.ref_logits.shape[-1])
         lf = logits.reshape(-1, logits.shape[-1])
         n_tok = rf.shape[0]
         per_pred = torch.empty(n_tok, dtype=torch.float32, device=lf.device)
-        ag_hits = torch.zeros((), dtype=torch.long, device=lf.device)
         for s in range(0, n_tok, chunk):
             e = min(n_tok, s + chunk)
             rc = rf[s:e].float()
             lc = lf[s:e].float()
-            ag_hits += (lc.argmax(-1) == self.ref_argmax[s:e]).sum()
             lp = F.log_softmax(rc, dim=-1)
             lq = F.log_softmax(lc, dim=-1)
             per_pred[s:e] = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
-        ag_t = ag_hits.float() / float(max(1, n_tok))
         mkl_t = per_pred.mean()
         tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
-        ag, mkl, tkl = (float(v) for v in torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist())
-        return ag, mkl, tkl
+        mkl, tkl = (float(v) for v in torch.stack((mkl_t, tkl_t)).cpu().tolist())
+        return None, mkl, tkl
 
-    def _chunked_hidden_ag_kl(
+    def _chunked_hidden_kl(
         self,
         hidden: torch.Tensor,
         W_U: torch.Tensor,
         *,
         reads_same: bool,
-        need_agree: bool,
         chunk: int = 256,
         max_kl_sum: float | None = None,
-        max_miss_count: float | None = None,
-    ) -> tuple[float, float, float]:
+    ) -> tuple[None, float, float]:
         """Exact chunked KL(p || q) from post-final-norm hidden state `[B, Tq, d]` in L2-friendly
         256-token chunks with optional fused BF16->FP32 Triton logsumexp and exact monotone
-        early-abort when running KL sum or agreement misses already exceed the budget."""
+        early-abort when running KL sum already exceeds the budget."""
         hf = hidden.reshape(-1, hidden.shape[-1])
         n_tok = hf.shape[0]
         per_pred = torch.empty(n_tok, dtype=torch.float32, device=hf.device)
-        ag_hits = torch.zeros((), dtype=torch.long, device=hf.device) if need_agree else None
         W_U_T = W_U.T
-        can_abort = (n_tok >= 4 * chunk) and (max_kl_sum is not None or (need_agree and max_miss_count is not None))
+        can_abort = (n_tok >= 4 * chunk) and (max_kl_sum is not None)
         check_points = {chunk, 3 * chunk} if can_abort else ()
         running_kl = torch.zeros((), dtype=torch.float32, device=hf.device) if can_abort else None
 
@@ -397,82 +333,55 @@ class _FastEval:
                 e = min(n_tok, s + chunk)
                 hc = hf[s:e]
                 lc = hc @ W_U_T
-                if ag_hits is not None:
-                    lse, pred_idx = _logsumexp_argmax_f32(lc)
-                    ag_hits += (pred_idx == self.ref_argmax[s:e]).sum()
-                else:
-                    lse = _logsumexp_f32(lc)
+                lse = _logsumexp_f32(lc)
                 dot = (self.ref_expected_w[s:e] * hc.float()).sum(dim=-1)
                 pp = (self.ref_ent[s:e] + lse - dot).clamp_min(0.0)
                 per_pred[s:e] = pp
                 if can_abort:
-                    assert running_kl is not None
+                    assert running_kl is not None and max_kl_sum is not None
                     running_kl = running_kl + pp.sum()
                     if e in check_points:
-                        if ag_hits is not None:
-                            rk, ah = (float(v) for v in torch.stack((running_kl, ag_hits.float())).cpu().tolist())
-                            misses = float(e) - ah
-                            if (max_kl_sum is not None and rk > max_kl_sum) or (
-                                max_miss_count is not None and misses > max_miss_count
-                            ):
-                                return 1.0 - misses / float(n_tok), rk / float(n_tok), 0.0
-                        else:
-                            rk = float(running_kl.item())
-                            if max_kl_sum is not None and rk > max_kl_sum:
-                                return -1.0, rk / float(n_tok), 0.0
+                        rk = float(running_kl.item())
+                        if rk > max_kl_sum:
+                            return None, rk / float(n_tok), 0.0
         else:
             rf = self.ref_logits.reshape(-1, self.ref_logits.shape[-1])
             for s in range(0, n_tok, chunk):
                 e = min(n_tok, s + chunk)
                 hc = hf[s:e]
                 lc = hc @ W_U_T
-                if ag_hits is not None:
-                    ag_hits += (lc.argmax(-1) == self.ref_argmax[s:e]).sum()
                 lp = F.log_softmax(rf[s:e].float(), dim=-1)
                 lq = F.log_softmax(lc.float(), dim=-1)
                 pp = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
                 per_pred[s:e] = pp
                 if can_abort:
-                    assert running_kl is not None
+                    assert running_kl is not None and max_kl_sum is not None
                     running_kl = running_kl + pp.sum()
                     if e in check_points:
-                        if ag_hits is not None:
-                            rk, ah = (float(v) for v in torch.stack((running_kl, ag_hits.float())).cpu().tolist())
-                            misses = float(e) - ah
-                            if (max_kl_sum is not None and rk > max_kl_sum) or (
-                                max_miss_count is not None and misses > max_miss_count
-                            ):
-                                return 1.0 - misses / float(n_tok), rk / float(n_tok), 0.0
-                        else:
-                            rk = float(running_kl.item())
-                            if max_kl_sum is not None and rk > max_kl_sum:
-                                return -1.0, rk / float(n_tok), 0.0
+                        rk = float(running_kl.item())
+                        if rk > max_kl_sum:
+                            return None, rk / float(n_tok), 0.0
         mkl_t = per_pred.mean()
         tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
-        if ag_hits is not None:
-            ag_t = ag_hits.float() / float(max(1, n_tok))
-            ag, mkl, tkl = (float(v) for v in torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist())
-            return ag, mkl, tkl
         mkl, tkl = (float(v) for v in torch.stack((mkl_t, tkl_t)).cpu().tolist())
-        return -1.0, mkl, tkl
+        return None, mkl, tkl
 
-    def metrics(self, logits: torch.Tensor) -> tuple[float, float | None, float | None]:
+    def metrics(self, logits: torch.Tensor) -> tuple[float | None, float | None, float | None]:
         if self._chunked_kl:
-            return self._chunked_ag_kl(logits)
+            return self._chunked_kl_metrics(logits)
         lg_f = logits.float() if logits.dtype == torch.bfloat16 else logits
         if self.scalar:
             if self.ref_sd <= 0:
                 return 1.0, None, None
             rmse = float((lg_f[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item())
             return 1.0 - rmse / self.ref_sd, None, None
-        ag_t = (lg_f.argmax(-1) == self.ref_argmax).float().mean()
         per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
         mkl_t = per_pred.mean()
         tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
         if self.device.type != "cpu":
-            ag, mkl, tkl = torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist()
-            return float(ag), float(mkl), float(tkl)
-        return float(ag_t.item()), float(mkl_t.item()), float(tkl_t.item())
+            mkl, tkl = torch.stack((mkl_t, tkl_t)).cpu().tolist()
+            return None, float(mkl), float(tkl)
+        return None, float(mkl_t.item()), float(tkl_t.item())
 
     def set_current(self, lst: Listing, *, start_site: str | None = None, edit_layer: int | None = None) -> None:
         if lst is self.cur_lst:
@@ -569,11 +478,10 @@ class _FastEval:
             self.cur_hidden = run.logits
             self.cur_logits = None
             if self._metrics_stale:
-                self.cur_metrics = self._chunked_hidden_ag_kl(
+                self.cur_metrics = self._chunked_hidden_kl(
                     run.logits,
                     prep.reads,
                     reads_same=(lst.reads is self._ref_reads_arr),
-                    need_agree=(self.keep is not None),
                 )
                 self._metrics_stale = False
         else:
@@ -584,7 +492,7 @@ class _FastEval:
                 self._metrics_stale = False
         return run
 
-    def current_metrics(self, lst: Listing) -> tuple[float, float | None, float | None]:
+    def current_metrics(self, lst: Listing) -> tuple[float | None, float | None, float | None]:
         if lst is not self.cur_lst:
             self.set_current(lst)
         if self._chunked_kl:
@@ -592,19 +500,19 @@ class _FastEval:
                 prep = self.ensure_prep(lst, logits_only=True)
                 hid = interpret(lst, self.x, prepared=prep, logits_only=True, return_hidden=True).logits
                 self.cur_hidden = hid
-                self.cur_metrics = self._chunked_hidden_ag_kl(
-                    hid, prep.reads, reads_same=(lst.reads is self._ref_reads_arr), need_agree=True
+                self.cur_metrics = self._chunked_hidden_kl(
+                    hid, prep.reads, reads_same=(lst.reads is self._ref_reads_arr)
                 )
                 self._metrics_stale = False
-            elif self.cur_metrics[0] < 0.0:
+            elif self._metrics_stale:
                 if self.cur_hidden is not None:
                     prep = self.ensure_prep(lst, logits_only=True)
-                    self.cur_metrics = self._chunked_hidden_ag_kl(
-                        self.cur_hidden, prep.reads, reads_same=(lst.reads is self._ref_reads_arr), need_agree=True
+                    self.cur_metrics = self._chunked_hidden_kl(
+                        self.cur_hidden, prep.reads, reads_same=(lst.reads is self._ref_reads_arr)
                     )
                     self._metrics_stale = False
                 elif self.cur_logits is not None:
-                    self.cur_metrics = self._chunked_ag_kl(self.cur_logits)
+                    self.cur_metrics = self._chunked_kl_metrics(self.cur_logits)
                     self._metrics_stale = False
             return self.cur_metrics
         if self.cur_logits is None:
@@ -612,6 +520,9 @@ class _FastEval:
             lg = interpret(lst, self.x, prepared=prep, logits_only=True).logits
             self.cur_logits = lg
             self.cur_metrics = self.metrics(lg)
+            self._metrics_stale = False
+        elif self._metrics_stale:
+            self.cur_metrics = self.metrics(self.cur_logits)
             self._metrics_stale = False
         return self.cur_metrics
 
@@ -666,10 +577,8 @@ class _FastEval:
         edit_layer: int | None,
         prep_c: PreparedListing | None,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> bool:
         cur_kl = self.cur_metrics[1]
-        need_agree = (self.keep is not None) or (min_agree is not None)
         n_tok = hidden.numel() // hidden.shape[-1]
         kl_lim: float | None = None
         if self.max_kl is not None:
@@ -678,29 +587,14 @@ class _FastEval:
             step_lim = cur_kl + max_step_kl
             kl_lim = step_lim if kl_lim is None else min(kl_lim, step_lim)
         max_kl_sum = None if kl_lim is None else (kl_lim * float(n_tok))
-        max_miss_count: float | None = None
-        if need_agree:
-            ag_min = -1.0
-            if self.keep is not None:
-                ag_min = max(ag_min, 1.0 - (1.0 - self.keep) * frac)
-            if min_agree is not None:
-                ag_min = max(ag_min, min_agree)
-            if ag_min > 0.0:
-                max_miss_count = (1.0 - ag_min) * float(n_tok)
 
-        ag, mkl, tkl = self._chunked_hidden_ag_kl(
+        _, mkl, tkl = self._chunked_hidden_kl(
             hidden,
             W_U,
             reads_same=reads_same,
-            need_agree=need_agree,
             max_kl_sum=max_kl_sum,
-            max_miss_count=max_miss_count,
         )
-        self._last_metrics = (ag, mkl, tkl)
-        if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
-            return False
-        if min_agree is not None and ag < min_agree:
-            return False
+        self._last_metrics = (None, mkl, tkl)
         if self.max_kl is not None and mkl > self.max_kl * frac:
             return False
         if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
@@ -708,7 +602,7 @@ class _FastEval:
         if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
             return False
         if cand is not None:
-            self._last_ok = (cand, hidden, True, (ag, mkl, tkl), start_site, edit_layer, prep_c)
+            self._last_ok = (cand, hidden, True, (None, mkl, tkl), start_site, edit_layer, prep_c)
         return True
 
     def _eval_logits(
@@ -721,16 +615,11 @@ class _FastEval:
         edit_layer: int | None,
         prep_c: PreparedListing | None,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> bool:
         cur_kl = self.cur_metrics[1]
         if self._chunked_kl:
-            ag, mkl, tkl = self._chunked_ag_kl(lg)
-            self._last_metrics = (ag, mkl, tkl)
-            if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
-                return False
-            if min_agree is not None and ag < min_agree:
-                return False
+            _, mkl, tkl = self._chunked_kl_metrics(lg)
+            self._last_metrics = (None, mkl, tkl)
             if self.max_kl is not None and mkl > self.max_kl * frac:
                 return False
             if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
@@ -738,35 +627,30 @@ class _FastEval:
             if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
                 return False
             if cand is not None:
-                self._last_ok = (cand, lg, False, (ag, mkl, tkl), start_site, edit_layer, prep_c)
+                self._last_ok = (cand, lg, False, (None, mkl, tkl), start_site, edit_layer, prep_c)
             return True
 
         lg_f = lg.float() if lg.dtype == torch.bfloat16 else lg
         if self.scalar:
-            ag = (
+            sc = (
                 1.0
                 if self.ref_sd <= 0
                 else 1.0 - float((lg_f[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item()) / self.ref_sd
             )
-            self._last_metrics = (ag, None, None)
-            if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
+            self._last_metrics = (sc, None, None)
+            if self.min_score is not None and sc < 1.0 - (1.0 - self.min_score) * frac:
                 return False
             if cand is not None:
-                self._last_ok = (cand, lg, False, (ag, None, None), start_site, edit_layer, prep_c)
+                self._last_ok = (cand, lg, False, (sc, None, None), start_site, edit_layer, prep_c)
             return True
 
         if self.device.type != "cpu":
-            # Batch all three scalar readouts into a single GPU->CPU synchronization.
-            ag_t = (lg_f.argmax(-1) == self.ref_argmax).float().mean()
+            # Batch both scalar readouts into a single GPU->CPU synchronization.
             per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
             mkl_t = per_pred.mean()
             tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
-            ag, mkl, tkl = (float(v) for v in torch.stack((ag_t, mkl_t, tkl_t)).cpu().tolist())
-            self._last_metrics = (ag, mkl, tkl)
-            if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
-                return False
-            if min_agree is not None and ag < min_agree:
-                return False
+            mkl, tkl = (float(v) for v in torch.stack((mkl_t, tkl_t)).cpu().tolist())
+            self._last_metrics = (None, mkl, tkl)
             if self.max_kl is not None and mkl > self.max_kl * frac:
                 return False
             if max_step_kl is not None and cur_kl is not None and (mkl - cur_kl) > max_step_kl:
@@ -774,14 +658,8 @@ class _FastEval:
             if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
                 return False
             if cand is not None:
-                self._last_ok = (cand, lg, False, (ag, mkl, tkl), start_site, edit_layer, prep_c)
+                self._last_ok = (cand, lg, False, (None, mkl, tkl), start_site, edit_layer, prep_c)
             return True
-
-        ag = float((lg_f.argmax(-1) == self.ref_argmax).float().mean().item())
-        if self.keep is not None and ag < 1.0 - (1.0 - self.keep) * frac:
-            return False
-        if min_agree is not None and ag < min_agree:
-            return False
 
         per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
         mkl = float(per_pred.mean().item())
@@ -793,9 +671,9 @@ class _FastEval:
         if self.max_tail_kl is not None and tkl > self.max_tail_kl * frac:
             return False
 
-        self._last_metrics = (ag, mkl, tkl)
+        self._last_metrics = (None, mkl, tkl)
         if cand is not None:
-            self._last_ok = (cand, lg, False, (ag, mkl, tkl), start_site, edit_layer, prep_c)
+            self._last_ok = (cand, lg, False, (None, mkl, tkl), start_site, edit_layer, prep_c)
         return True
 
     def check(
@@ -807,7 +685,6 @@ class _FastEval:
         edit_layer: int | None = None,
         edit_layers: Mapping[int, str] | Iterable[int] | None = None,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> bool:
         prep_c: PreparedListing | None = None
         part = (
@@ -870,12 +747,11 @@ class _FastEval:
                 edit_layer=edit_layer,
                 prep_c=prep_c,
                 max_step_kl=max_step_kl,
-                min_agree=min_agree,
             )
 
         return self._eval_logits(
             res, cand, frac=frac, start_site=start_site, edit_layer=edit_layer, prep_c=prep_c,
-            max_step_kl=max_step_kl, min_agree=min_agree,
+            max_step_kl=max_step_kl,
         )
 
     def check_from_resid(
@@ -885,7 +761,6 @@ class _FastEval:
         *,
         frac: float = 1.0,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> tuple[bool, torch.Tensor]:
         """Evaluate fidelity from an already-computed post-sublayer residual `r_start` at `next_site`
         with zero weight re-uploads (downstream layers use `cur_prep`). Returns `(passed, logits_or_hidden)`."""
@@ -910,12 +785,11 @@ class _FastEval:
                 edit_layer=None,
                 prep_c=None,
                 max_step_kl=max_step_kl,
-                min_agree=min_agree,
             )
             return ok, res
         ok = self._eval_logits(
             res, None, frac=frac, start_site=None, edit_layer=None, prep_c=None,
-            max_step_kl=max_step_kl, min_agree=min_agree,
+            max_step_kl=max_step_kl,
         )
         return ok, res
 
@@ -926,7 +800,6 @@ class _FastEval:
         *,
         frac: float = 1.0,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> tuple[bool, torch.Tensor]:
         """Evaluate fidelity from an already-computed block-routing state `(banks, cell_partial)` at
         `next_site` with zero weight re-uploads (downstream layers use `cur_prep`)."""
@@ -981,12 +854,11 @@ class _FastEval:
                 edit_layer=None,
                 prep_c=None,
                 max_step_kl=max_step_kl,
-                min_agree=min_agree,
             )
             return ok, res
         ok = self._eval_logits(
             res, None, frac=frac, start_site=None, edit_layer=None, prep_c=None,
-            max_step_kl=max_step_kl, min_agree=min_agree,
+            max_step_kl=max_step_kl,
         )
         return ok, res
 
@@ -1027,9 +899,8 @@ class _FastEval:
         frac: float,
         *,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> _BoundOk:
-        return _BoundOk(self, frac, max_step_kl=max_step_kl, min_agree=min_agree)
+        return _BoundOk(self, frac, max_step_kl=max_step_kl)
 
 
 class _BoundOk:
@@ -1041,15 +912,13 @@ class _BoundOk:
         frac: float,
         *,
         max_step_kl: float | None = None,
-        min_agree: float | None = None,
     ) -> None:
         self.ev = ev
         self.frac = frac
         self.max_step_kl = max_step_kl
-        self.min_agree = min_agree
 
     def __call__(self, cand: Listing) -> bool:
-        return self.ev.check(cand, frac=self.frac, max_step_kl=self.max_step_kl, min_agree=self.min_agree)
+        return self.ev.check(cand, frac=self.frac, max_step_kl=self.max_step_kl)
 
     def at(
         self,
@@ -1060,7 +929,7 @@ class _BoundOk:
     ) -> bool:
         return self.ev.check(
             cand, frac=self.frac, start_site=start_site, edit_layer=edit_layer, edit_layers=edit_layers,
-            max_step_kl=self.max_step_kl, min_agree=self.min_agree,
+            max_step_kl=self.max_step_kl,
         )
 
     def accept(self, lst: Listing, *, start_site: str | None = None, edit_layer: int | None = None) -> None:
@@ -1331,23 +1200,32 @@ def listing_stats(
     }
 
 
-def agreement(ref_logits: torch.Tensor, new_logits: torch.Tensor, *, scalar: bool = False) -> float:
-    """Fidelity against reference logits: argmax agreement, or `1 - RMSE/sd` for scalar tasks."""
-    if scalar:
-        sd = float(ref_logits[..., 0].std().item())
-        if sd <= 0:
-            return 1.0
-        rmse = float((new_logits[..., 0] - ref_logits[..., 0]).pow(2).mean().sqrt().item())
-        return 1.0 - rmse / sd
-    return float((new_logits.argmax(-1) == ref_logits.argmax(-1)).float().mean().item())
+def scalar_score(ref_logits: torch.Tensor, new_logits: torch.Tensor) -> float:
+    """Scalar regression fidelity against reference outputs: `1 - RMSE/sd`."""
+    sd = float(ref_logits[..., 0].float().std().item())
+    if sd <= 0:
+        return 1.0
+    rmse = float((new_logits[..., 0].float() - ref_logits[..., 0].float()).pow(2).mean().sqrt().item())
+    return 1.0 - rmse / sd
 
 
-def kl_divergence(ref_logits: torch.Tensor, new_logits: torch.Tensor) -> tuple[float, float]:
+def kl_divergence(ref_logits: torch.Tensor, new_logits: torch.Tensor, *, chunk: int = 512) -> tuple[float, float]:
     """Mean and worst-1% mean (`CVaR_99`) per-prediction `KL(p_ref || p_new)` in nats."""
-    log_p = F.log_softmax(ref_logits, dim=-1)
-    log_q = F.log_softmax(new_logits, dim=-1)
-    p = log_p.exp()
-    per_pred = (p * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).reshape(-1)
+    V = ref_logits.shape[-1]
+    if V >= 4096:
+        rf = ref_logits.reshape(-1, V)
+        nf = new_logits.reshape(-1, V)
+        n_tok = rf.shape[0]
+        per_pred = torch.empty(n_tok, dtype=torch.float32, device=nf.device)
+        for s in range(0, n_tok, chunk):
+            e = min(n_tok, s + chunk)
+            lp = F.log_softmax(rf[s:e].float(), dim=-1)
+            lq = F.log_softmax(nf[s:e].float(), dim=-1)
+            per_pred[s:e] = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
+    else:
+        log_p = F.log_softmax(ref_logits.float(), dim=-1)
+        log_q = F.log_softmax(new_logits.float(), dim=-1)
+        per_pred = (log_p.exp() * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).reshape(-1)
     mean_kl = float(per_pred.mean().item())
     k = max(1, math.ceil(0.01 * len(per_pred)))
     tail_kl = float(per_pred.topk(k, sorted=False).values.mean().item())
@@ -2096,7 +1974,6 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
     frac_c = ok_fn.frac if isinstance(ok_fn, _BoundOk) else 1.0
     max_step_kl_c = ok_fn.max_step_kl if isinstance(ok_fn, _BoundOk) else None
-    min_agree_c = ok_fn.min_agree if isinstance(ok_fn, _BoundOk) else None
     use_br = out.routing_block_size > 0
 
     if out.pos_embed and out.pos.any():
@@ -2162,7 +2039,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                 if use_br:
                     next_site, br_cand = br_state_with_delta(out, run_2a, site, -w_sub)
                     ok_s, res_s = ev.check_from_br(
-                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c, min_agree=min_agree_c
+                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
                 else:
                     next_site = (
@@ -2173,7 +2050,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     at_l = slice(-1, None) if (kind == "attn" and out.readout == "last" and l == L - 1) else slice(None)
                     r_next = run_2a.resid[site][:, at_l] if kind == "attn" else run_2a.resid[site]
                     ok_s, res_s = ev.check_from_resid(
-                        r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c, min_agree=min_agree_c
+                        r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
                 if ok_s:
                     c = out.copy(layers={l}, copy_io=False)
@@ -2261,14 +2138,14 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                 if use_br:
                     next_site, br_cand = br_state_with_delta(out, run_2a, site, -write_h)
                     ok_h, res_h = ev.check_from_br(
-                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c, min_agree=min_agree_c
+                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
                 else:
                     next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
                     at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
                     r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] - write_h)
                     ok_h, res_h = ev.check_from_resid(
-                        r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c, min_agree=min_agree_c
+                        r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
                 if ok_h:
                     c = out.copy(layers={l}, copy_io=False)
@@ -6179,9 +6056,9 @@ def simplify(
     lst: Listing,
     x: torch.Tensor,
     *,
-    keep: float | None = 0.985,
     max_kl: float | None = 0.05,
     max_tail_kl: float | None = 0.25,
+    min_score: float | None = 0.985,
     scalar: bool = False,
     sigfigs: int | None = 2,
     tv_tol: float = 0.06,
@@ -6192,11 +6069,10 @@ def simplify(
     """Mechanistically simplify a bTGA, Hybrid, or bGDN etaoin listing to a sparse canonical form.
 
     Fidelity guards (all active constraints must hold against the ORIGINAL listing on `x`):
-    - `keep`: minimum argmax agreement (or `1 - RMSE/sd` when `scalar=True`). Pass `keep=None`
-      for probabilistic/LM models where KL divergence alone should govern fidelity.
     - `max_kl`: maximum mean `KL(p_ref || p_new)` in nats (ignored when `scalar=True` or `None`).
     - `max_tail_kl`: maximum worst-1% mean KL (`CVaR_99`) in nats (ignored when `scalar=True` or
       `None`). Protects rare (`<= 1%`) conditional branches and low-frequency edge cases.
+    - `min_score`: minimum `1 - RMSE/sd` fidelity for scalar regression (`scalar=True`).
     - `dtype`/`device`: compute backend for candidate evaluation & RelP (defaults to `float32` on
       `x.device`; pass `device="auto"`/`"mps"`/`"cuda"` for GPU acceleration).
     """
@@ -6204,9 +6080,9 @@ def simplify(
     ev = _FastEval(
         lst,
         x,
-        keep=keep,
         max_kl=max_kl,
         max_tail_kl=max_tail_kl,
+        min_score=min_score,
         scalar=scalar,
         device=dev,
         dtype=dt,
@@ -6216,10 +6092,12 @@ def simplify(
     stages: list[dict] = []
 
     def record(name: str, cur: Listing) -> dict[str, int]:
-        ag, mkl, tkl = ev.current_metrics(cur)
+        sc, mkl, tkl = ev.current_metrics(cur)
         st = listing_stats(cur, _io_cache=io_stats_cache)
-        row = {"stage": name, "agree": ag, **st}
-        if mkl is not None:
+        row: dict = {"stage": name, **st}
+        if scalar:
+            row["score"] = sc
+        else:
             row["kl"] = mkl
             row["tail_kl"] = tkl
         stages.append(row)
@@ -6245,8 +6123,7 @@ def simplify(
         tag = f"r{rnd + 1}"
 
         step_kl_cap = (0.01 * max_kl) if (rnd == 0 and max_kl is not None and not scalar) else None
-        coarse_min_agree = (ev.current_metrics(out)[0] - 0.005) if (rnd == 0 and not scalar) else ((ev.current_metrics(out)[0] - 0.05) if not scalar else None)
-        ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap, min_agree=coarse_min_agree)
+        ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap)
         ok_mid = ev.bind(f_mid)
         ok_late = ev.bind(f_late)
 
@@ -6339,17 +6216,17 @@ def simplify(
                 break
         record("5_round", out)
 
-    final_ag, final_kl, final_tail = ev.current_metrics(out)
+    final_score, final_kl, final_tail = ev.current_metrics(out)
     final_stats = listing_stats(out, _io_cache=io_stats_cache)
     logit_mae, logit_max = ev.final_logit_diff(out)
     report = {
-        "keep": keep,
         "max_kl": None if scalar else max_kl,
         "max_tail_kl": None if scalar else max_tail_kl,
-        "metric": "1 - RMSE/sd" if scalar else "agreement",
-        "agree": final_ag,
+        "min_score": min_score if scalar else None,
+        "metric": "1 - RMSE/sd" if scalar else "kl",
         "kl": final_kl,
         "tail_kl": final_tail,
+        "score": final_score,
         "logit_mae": logit_mae,
         "logit_max": logit_max,
         "sigfigs": used_sigfigs,
@@ -6365,9 +6242,9 @@ def simplify_model(
     model,
     *,
     n_samples: int | None = None,
-    keep: float | None = 0.985,
     max_kl: float | None = 0.05,
     max_tail_kl: float | None = 0.25,
+    min_score: float | None = 0.985,
     sigfigs: int | None = 2,
     x: torch.Tensor | None = None,
     dtype: torch.dtype | None = None,
@@ -6381,9 +6258,9 @@ def simplify_model(
     res = simplify(
         lst,
         x,
-        keep=keep,
         max_kl=max_kl,
         max_tail_kl=max_tail_kl,
+        min_score=min_score,
         scalar=(cfg.task_type == "scalar"),
         sigfigs=sigfigs,
         dtype=dtype,

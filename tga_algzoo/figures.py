@@ -484,7 +484,7 @@ def draw_circuit(
     if graph.get("edge_metric") == "relp_share":
         edge_lbl = "edge width: target RelP input share; node %: relative RelP importance"
     else:
-        what = "RMSE added, as a share of the output's sd," if graph["metric"] != "agreement" else "answers changed"
+        what = "RMSE added, as a share of the output's sd," if graph.get("metric") == "1 - RMSE/sd" else "answers changed"
         edge_lbl = f"edge width / node %: {what}"
     hand = [
         Line2D([], [], color=SIDE_COLOR["kv"], lw=2.8, alpha=0.65, label="residual → key / value / α / β"),
@@ -504,9 +504,17 @@ def draw_circuit(
 
 
 def circuit_title(name: str, g: dict) -> str:
-    metric = "agreement" if g["metric"] == "agreement" else "1 − RMSE/sd"
     arch = g.get("arch", "")
     tag = f" [{arch}]" if arch else ""
-    kl = g.get("kl")
-    kl_s = f", KL {kl:.2g}" if kl is not None else ""
-    return f"{name}{tag}: {len(g['nodes'])} of {g['n_units']} units, {metric} {g['circuit_agree']:.3f}{kl_s}"
+    if g.get("metric") == "1 - RMSE/sd":
+        score = g.get("circuit_score", g.get("score"))
+        fid_s = f", 1 − RMSE/sd {score:.3f}" if score is not None else ""
+    else:
+        kl = g.get("circuit_kl", g.get("kl"))
+        tkl = g.get("circuit_tail_kl", g.get("tail_kl"))
+        fid_s = ""
+        if kl is not None:
+            fid_s += f", KL {kl:.2g}"
+        if tkl is not None:
+            fid_s += f" (tail {tkl:.2g})"
+    return f"{name}{tag}: {len(g['nodes'])} of {g['n_units']} units{fid_s}"

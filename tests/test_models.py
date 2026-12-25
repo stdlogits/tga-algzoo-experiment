@@ -358,7 +358,7 @@ def test_runtime_helpers_and_bf16_eval_smoke():
     model = build_model(cfg, seed=0).eval()
     lst = asm.disassemble(model)
     x, _ = sample_batch(cfg.task, cfg.seq_len, 32, generator=step_generator(0, 0))
-    simp = simplify.simplify(lst, x, keep=0.8, max_kl=None, max_tail_kl=None, dtype=torch.bfloat16, device="cpu", max_rounds=1)
+    simp = simplify.simplify(lst, x, max_kl=0.2, max_tail_kl=0.5, dtype=torch.bfloat16, device="cpu", max_rounds=1)
     assert simp.report["simplified"]["units"] <= simp.report["raw"]["units"]
     g = unit_graph.circuit_report(simp, cfg, n_samples=32, raw_listing=lst, dtype=torch.bfloat16, device="cpu")
     assert len(g["nodes"]) >= simp.report["simplified"]["units"]

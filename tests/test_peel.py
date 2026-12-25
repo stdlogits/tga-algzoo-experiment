@@ -62,7 +62,7 @@ def test_peel_full_mechanistic_and_checkpoint_roundtrip(tmp_path):
     ckpt = peel.DecompileCheckpoint(lst)
     rec = peel.peel_step(ckpt, x)
     assert rec["hole_fraction"] == 0.0
-    assert rec["cum_agree"] >= 0.99
+    assert rec["cum_kl"] <= 0.01 and rec["cum_tail_kl"] <= 0.05
 
     save_dir = ckpt.save(tmp_path / "ff_ckpt", write_etaoin=True, split_modules=True)
     assert (save_dir / "program.shrdlu").exists()
@@ -132,12 +132,11 @@ def test_peel_multi_session_incremental_and_bounded_search(tmp_path):
 
     # Session 1: exercise Tier-2 bounded circuit-aware search directly (`use_mechanistic=False`, `max_commits_per_step=1`)
     ckpt = peel.DecompileCheckpoint(lst)
-    cfg1 = peel.PeelConfig(use_mechanistic=False, max_commits_per_step=1, max_cum_kl=0.05, min_cum_agree=0.98)
+    cfg1 = peel.PeelConfig(use_mechanistic=False, max_commits_per_step=1, max_cum_kl=0.05, max_cum_tail_kl=0.10)
     r1 = peel.peel_step(ckpt, x, cfg=cfg1)
     assert len(r1["committed"]) == 1
     assert ckpt.remainder_units == 1
-    assert r1["cum_agree"] >= 0.99
-    assert r1["cum_kl"] < 0.01
+    assert r1["cum_kl"] < 0.01 and r1["cum_tail_kl"] < 0.05
 
     # Save to disk at end of Session 1 (with human-readable `remainder.etaoin` and `bridges.etaoin`!)
     sdir = ckpt.save(tmp_path / "sess_ckpt", write_etaoin=True)
@@ -151,12 +150,12 @@ def test_peel_multi_session_incremental_and_bounded_search(tmp_path):
     assert len(r2["committed"]) == 1
     assert ckpt2.remainder_units == 0
     assert ckpt2.hole_fraction == 0.0
-    assert r2["cum_agree"] >= 0.99 and r2["cum_kl"] < 0.01
+    assert r2["cum_kl"] < 0.01 and r2["cum_tail_kl"] < 0.05
 
     # Verify final hybrid run matches original logits closely and program lints cleanly!
     comp = peel.compact_checkpoint(ckpt2, x[32:])
     assert comp["lint_errors"] == []
-    assert comp["fidelity"]["cum_agree"] >= 0.99
+    assert comp["fidelity"]["cum_kl"] < 0.01 and comp["fidelity"]["cum_tail_kl"] < 0.05
 
 
 def test_peel_from_prompt_on_heterogeneous_routed_listing(tmp_path):
@@ -167,7 +166,7 @@ def test_peel_from_prompt_on_heterogeneous_routed_listing(tmp_path):
     x = torch.randint(0, 32, (12, 12), generator=torch.Generator().manual_seed(31))
     ckpt = peel.DecompileCheckpoint(lst)
     rec = peel.peel_from_prompt(ckpt, x[0], x, cfg=peel.PeelConfig(max_commits_per_step=2))
-    assert "cum_kl" in rec and "cum_agree" in rec
+    assert "cum_kl" in rec and "cum_tail_kl" in rec and "cum_agree" not in rec
     sdir = ckpt.save(tmp_path / "routed_ckpt", write_etaoin=False)
     ckpt_re = peel.DecompileCheckpoint.load(sdir, orig=lst)
     assert ckpt_re.round_idx == ckpt.round_idx
@@ -271,6 +270,14 @@ def test_peel_prune_dead_remainder_mean_ablate_gate_and_bottom_up_loop():
     assert not rem.layers[0].q[0].any() and not rem.layers[0].k[0].any()
     assert float((lg_before - lg_after).abs().max().item()) == 0.0
 
+    # Partially-peeled bGDN head must ALSO have 0 logit drift (v/v_conv stay intact for RMSNorm!)
+    rem_part = lst.copy()
+    rem_part.layers[0].ov[0, 0, 2, :] = 0.0
+    lg_p0 = asm.interpret(rem_part, x).logits
+    peel.prune_dead_remainder(rem_part)
+    lg_p1 = asm.interpret(rem_part, x).logits
+    assert float((lg_p0 - lg_p1).abs().max().item()) == 0.0
+
     # 2. Per-unit mean-ablation gate rejects a bogus/uncorrelated trigger on a real causal unit!
     prog_if = shrdlu.parse_program("(btga (n 4) (in 4) (out 2) (readout all) (if (= in 0) 1 0))")
     lst_if = compile_program(prog_if)
@@ -296,7 +303,7 @@ def test_peel_prune_dead_remainder_mean_ablate_gate_and_bottom_up_loop():
             bank_dof=10, expr_dof=2, round_added=1, source="mechanistic",
         )
         ok_b, _, _, reason_b = peel._commit_circuit_if_cum_ok(
-            ckpt, cand_bogus, x_va, orig_lg, peel.PeelConfig(max_cum_kl=10.0, min_cum_agree=0.0, max_step_kl_inc=10.0),
+            ckpt, cand_bogus, x_va, orig_lg, peel.PeelConfig(max_cum_kl=10.0, max_cum_tail_kl=100.0, max_step_kl_inc=10.0),
             cand_feats_val=f_bogus[32:], hyb_logits_val=hyb_run.logits[32:],
             mean_inject=mean_inj, active_mask_val=torch.as_tensor(f_bogus[32:, :, 0] > 0.5),
             device=torch.device("cpu"), dtype=torch.float32, cur_cum_kl=0.0,
@@ -307,7 +314,7 @@ def test_peel_prune_dead_remainder_mean_ablate_gate_and_bottom_up_loop():
     ckpt_loop = peel.DecompileCheckpoint(lst)
     loop_res = peel.peel_loop(ckpt_loop, x, layers_per_band=1, max_outer_rounds=2)
     assert "final" in loop_res and "sweeps" in loop_res and "pruned_dead_total" in loop_res
-    assert loop_res["final"]["cum_agree"] >= 0.99
+    assert loop_res["final"]["cum_kl"] <= 0.05 and loop_res["final"]["cum_tail_kl"] <= 0.25
 
 
 def test_peel_combine_rules_bound_to_committed_circuits_and_roundtrip(tmp_path):
@@ -350,7 +357,10 @@ def test_probes_and_peel_with_probes_and_seed_streams():
         layers_per_band=1, max_general_guard=4,
     )
     assert "final_general" in out and "domains" in out
-    assert out["final_general"]["cum_agree"] >= 0.99
+    assert "cum_agree" not in out["final_general"]
+    assert out["final_general"]["cum_kl"] <= 0.05 and out["final_general"]["cum_tail_kl"] <= 0.25
+    guard_fid = ckpt.eval_cumulative_fidelity(x_gen[8:12])
+    assert guard_fid["cum_kl"] <= 0.05 and guard_fid["cum_tail_kl"] <= 0.25
 
 
 

@@ -263,9 +263,12 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
             "raw_units": sr.get("raw", {}).get("units", g["n_units"]),
             "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
             "circuit_units": len(g["nodes"]),
-            "circuit_agree": g["circuit_agree"],
+            "circuit_kl": g.get("circuit_kl"),
+            "circuit_tail_kl": g.get("circuit_tail_kl"),
+            "circuit_score": g.get("circuit_score"),
             "kl": sr.get("kl", g.get("kl")),
             "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+            "score": sr.get("score", g.get("score")),
             "path": f"{rel_path}/seed{seed}",
             "cached": True,
         }
@@ -327,9 +330,12 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
         "raw_units": simp.report["raw"]["units"],
         "simplified_units": simp.report["simplified"]["units"],
         "circuit_units": len(g["nodes"]),
-        "circuit_agree": g["circuit_agree"],
+        "circuit_kl": g.get("circuit_kl"),
+        "circuit_tail_kl": g.get("circuit_tail_kl"),
+        "circuit_score": g.get("circuit_score"),
         "kl": simp.report.get("kl"),
         "tail_kl": simp.report.get("tail_kl"),
+        "score": simp.report.get("score"),
         "path": f"{rel_path}/seed{seed}",
         "cached": False,
     }
@@ -369,6 +375,17 @@ def export(
     # Run heaviest (d=32, L=3) first so parallel workers balance cleanly.
     jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
 
+    def _fmt_row(row: dict) -> str:
+        if row["cached"]:
+            return "cached"
+        if row.get("circuit_score") is not None:
+            fid = f"score={row['circuit_score']:.3f}"
+        elif row.get("circuit_kl") is not None:
+            fid = f"kl={row['circuit_kl']:.4f}"
+        else:
+            fid = ""
+        return f"{row['raw_units']}->{row['simplified_units']}u" + (f", {fid}" if fid else "")
+
     devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
     seed_rows = run_device_pool(
         _export_seed_one,
@@ -377,8 +394,7 @@ def export(
         workers=workers,
         threads=threads,
         on_result=lambda i, n, row: print(
-            f"[{i}/{n}] {row['path']} "
-            f"({'cached' if row['cached'] else f'{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}'})",
+            f"[{i}/{n}] {row['path']} ({_fmt_row(row)})",
             flush=True,
         ),
     )

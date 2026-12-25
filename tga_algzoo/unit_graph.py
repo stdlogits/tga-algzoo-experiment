@@ -32,7 +32,7 @@ from .gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
 from .models import ModelConfig
 from .relp import _StreamingTailAgg, _tail_agg, _tail_agg_tensor, relp_trace
 from .runtime import resolve_eval_device_dtype
-from .simplify import Simplified, default_cal_samples, simplify
+from .simplify import Simplified, default_cal_samples, kl_divergence, scalar_score, simplify
 from .tasks import sample_batch, step_generator
 
 
@@ -1399,8 +1399,8 @@ def trace_listing(
     B_in, T_in = int(x_dev.shape[0]), int(x_dev.shape[1])
     single_prompt = B_in == 1
 
-    need_logits = bool(return_trace or (ref_logits is not None and scalar))
-    need_preds = bool((ref_logits is not None) and (not scalar) and (not need_logits))
+    need_logits = bool(return_trace or (ref_logits is not None))
+    need_preds = False
 
     with torch.enable_grad():
         scores, trace = relp_trace(
@@ -1417,19 +1417,23 @@ def trace_listing(
             prepared=prep_eff,
         )
 
+    circuit_kl: float | None = None
+    circuit_tail_kl: float | None = None
+    circuit_score: float | None = None
     if ref_logits is None:
-        circuit = 1.0
+        if scalar:
+            circuit_score = 1.0
+        else:
+            circuit_kl = 0.0
+            circuit_tail_kl = 0.0
     elif scalar:
         logits = trace["logits"]
         assert logits is not None
-        ref = ref_logits.to(device=dev, dtype=dt)[..., 0]
-        ref_sd = ref.std().clamp_min(1e-8)
-        circuit = float(1.0 - ((logits[..., 0] - ref).pow(2).mean().sqrt() / ref_sd).item())
+        circuit_score = scalar_score(ref_logits.to(device=dev, dtype=logits.dtype), logits)
     else:
-        preds = trace["logits"].argmax(-1) if trace["logits"] is not None else trace["preds"]
-        assert preds is not None
-        ref = ref_logits.to(device=dev).argmax(-1)
-        circuit = float((preds == ref).float().mean().item())
+        logits = trace["logits"]
+        assert logits is not None
+        circuit_kl, circuit_tail_kl = kl_divergence(ref_logits.to(device=dev), logits)
 
     d = lst.d
     L, M = lst.n_layers, lst.mlp_dim
@@ -2314,22 +2318,25 @@ def trace_listing(
         "mixers": [ly.mixer for ly in lst.layers],
         "seq_len": int(x.shape[1]),
         "n_samples": len(x),
-        "metric": "1 - RMSE/sd" if scalar else "agreement",
+        "metric": "1 - RMSE/sd" if scalar else "kl",
         "edge_metric": "relp_share",
         "n_units": total_units,
-        "circuit_agree": circuit,
+        "circuit_kl": circuit_kl,
+        "circuit_tail_kl": circuit_tail_kl,
+        "circuit_score": circuit_score,
         "nodes": nodes_out,
         "edges": edges,
     }
     if simplify_report is not None:
         out["kl"] = simplify_report.get("kl")
         out["tail_kl"] = simplify_report.get("tail_kl")
+        out["score"] = simplify_report.get("score")
         out["simplify"] = {
             "raw": simplify_report["raw"],
             "simplified": simplify_report["simplified"],
-            "agree": simplify_report["agree"],
             "kl": simplify_report.get("kl"),
             "tail_kl": simplify_report.get("tail_kl"),
+            "score": simplify_report.get("score"),
             "rounds": simplify_report.get("rounds"),
             "stages": simplify_report.get("stages"),
         }
@@ -2577,9 +2584,9 @@ def circuit_report(
     *,
     n_samples: int = 8192,
     simplify_samples: int | None = None,
-    keep: float | None = 0.985,
     max_kl: float | None = 0.05,
     max_tail_kl: float | None = 0.25,
+    min_score: float | None = 0.985,
     sigfigs: int | None = 2,
     min_edge: float = 0.01,
     seed: int = 0,
@@ -2601,9 +2608,9 @@ def circuit_report(
             simp = simplify(
                 raw_lst,
                 x_cal,
-                keep=keep,
                 max_kl=max_kl,
                 max_tail_kl=max_tail_kl,
+                min_score=min_score,
                 scalar=(cfg.task_type == "scalar"),
                 sigfigs=sigfigs,
                 dtype=dtype,

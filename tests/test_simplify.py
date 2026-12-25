@@ -134,7 +134,7 @@ def test_simplify_strips_dead_layer_twins_and_unused_slots():
     x_cal = _batch(cfg, 256, seed=10)
     x_test = _batch(cfg, 256, seed=11)
 
-    res = simp.simplify(lst, x_cal, keep=0.99, sigfigs=2)
+    res = simp.simplify(lst, x_cal, max_kl=0.05, max_tail_kl=0.25, sigfigs=2)
     st = res.report["simplified"]
     assert st["k"] == 0 and st["q"] == 0  # uniform heads snapped to 0 K/Q
     assert st["mlp"] == 0                 # dead MLPs removed
@@ -142,14 +142,18 @@ def test_simplify_strips_dead_layer_twins_and_unused_slots():
     assert st["heads"] == 1               # twin head merged into 1 head
     assert st["slots"] < d                # unused slots eliminated
     assert not res.listing.pos.any()      # unused pos removed
-    assert res.report["agree"] >= 0.99
+    assert "agree" not in res.report and "keep" not in res.report
+    assert res.report["metric"] == "kl"
+    assert res.report["score"] is None
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 0.25
 
     ref_test = asm.interpret(lst, x_test).logits
     new_test = asm.interpret(res.listing, x_test).logits
-    assert simp.agreement(ref_test, new_test) >= 0.98
+    assert simp.kl_divergence(ref_test, new_test)[0] <= 0.08
 
     parsed = asm.parse(res.text(x_cal))
-    assert simp.agreement(ref_test, asm.interpret(parsed, x_test).logits) >= 0.98
+    assert simp.kl_divergence(ref_test, asm.interpret(parsed, x_test).logits)[0] <= 0.08
 
 
 def test_simplify_preserves_static_positional_kq():
@@ -182,12 +186,13 @@ def test_simplify_preserves_static_positional_kq():
     scores = simp.relp_attribution(lst, x)
     assert (scores["k"][0, 0, :n] > 0).all()
     assert (scores["q"][0, 0, :n] > 0).all()
-    res = simp.simplify(lst, x, keep=0.99, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.25, sigfigs=2)
     assert res.report["simplified"]["k"] >= 2
     assert res.report["simplified"]["q"] >= 2
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 0.25
     x_test = _batch(cfg, 256, seed=4)
-    assert simp.agreement(asm.interpret(lst, x_test).logits, asm.interpret(res.listing, x_test).logits) >= 0.99
+    assert simp.kl_divergence(asm.interpret(lst, x_test).logits, asm.interpret(res.listing, x_test).logits)[0] <= 0.08
 
 
 @pytest.mark.parametrize("cfg", [
@@ -200,9 +205,19 @@ def test_simplify_preserves_static_positional_kq():
 def test_simplify_deterministic_and_roundtrips(cfg):
     model = build_model(cfg, seed=2).eval()
     x = _batch(cfg, 128, seed=5)
-    r1, _ = simp.simplify_model(model, keep=0.97, sigfigs=3, x=x)
-    r2, _ = simp.simplify_model(model, keep=0.97, sigfigs=3, x=x)
-    assert r1.report["agree"] >= 0.97
+    r1, _ = simp.simplify_model(model, max_kl=0.05, max_tail_kl=0.25, min_score=0.97, sigfigs=3, x=x)
+    r2, _ = simp.simplify_model(model, max_kl=0.05, max_tail_kl=0.25, min_score=0.97, sigfigs=3, x=x)
+    assert "agree" not in r1.report and "keep" not in r1.report
+    assert all("agree" not in st for st in r1.report["stages"])
+    if cfg.task_type == "scalar":
+        assert r1.report["metric"] == "1 - RMSE/sd"
+        assert r1.report["score"] >= 0.97
+        assert r1.report["kl"] is None and r1.report["tail_kl"] is None
+    else:
+        assert r1.report["metric"] == "kl"
+        assert r1.report["kl"] <= 0.05
+        assert r1.report["tail_kl"] <= 0.25
+        assert r1.report["score"] is None
     assert r1.text(x) == r2.text(x)  # completely deterministic
     back = asm.parse(r1.text(x))
     assert torch.allclose(asm.interpret(back, x).logits, asm.interpret(r1.listing, x).logits, atol=1e-5)
@@ -224,13 +239,15 @@ def test_cli_simplify_listing(tmp_path, cfg):
 
     proc = subprocess.run(
         [sys.executable, "-m", "tga_algzoo.cli", "simplify", str(src_path),
-         "--task", cfg.task, "--n-samples", "128", "--keep", "0.97",
+         "--task", cfg.task, "--n-samples", "128", "--max-kl", "0.05", "--max-tail-kl", "0.25",
          "--out", str(out_path), "--json", str(rep_path)],
         capture_output=True, text=True, check=True,
     )
     assert "simplified" in proc.stdout
     rep = json.loads(rep_path.read_text())
-    assert rep["agree"] >= 0.97
+    assert "agree" not in rep and "keep" not in rep
+    assert rep["kl"] <= 0.05
+    assert rep["tail_kl"] <= 0.25
     assert asm.parse(out_path.read_text()).d == cfg.d_model
 
 
@@ -257,12 +274,15 @@ def test_simplify_preserves_null_space_temperature_unit():
     scores = simp.relp_attribution(lst, x)
     assert scores["mlp"][0, 0] > 0.1
 
-    res_argmax = simp.simplify(lst, x, keep=0.99, max_kl=None, max_tail_kl=None, sigfigs=2)
-    assert res_argmax.report["simplified"]["mlp"] == 0
+    # Unconstrained KL drops the null-space temperature unit (only logit scale changes);
+    # strict max_kl preserves it and keeps KL within budget.
+    res_loose = simp.simplify(lst, x, max_kl=None, max_tail_kl=None, sigfigs=2)
+    assert res_loose.report["simplified"]["mlp"] == 0
 
-    res_kl = simp.simplify(lst, x, keep=None, max_kl=0.05, max_tail_kl=None, sigfigs=2)
+    res_kl = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.25, sigfigs=2)
     assert res_kl.report["simplified"]["mlp"] == 1
     assert res_kl.report["kl"] <= 0.05
+    assert res_kl.report["tail_kl"] <= 0.25
 
 
 def test_simplify_preserves_rare_branch_unit():
@@ -286,11 +306,15 @@ def test_simplify_preserves_rare_branch_unit():
     x_rare = torch.full((64, n), 3.2)
     assert (asm.interpret(lst, x_rare).logits.argmax(-1) == 1).all()
 
-    res_v1 = simp.simplify(lst, x_cal, keep=0.985, max_kl=None, max_tail_kl=None, sigfigs=2)
-    assert res_v1.report["simplified"]["mlp"] == 0
+    # Mean KL alone (no tail KL guard) allows dropping the rare (<=1%) conditional branch.
+    res_mean_only = simp.simplify(lst, x_cal, max_kl=0.1, max_tail_kl=None, sigfigs=2)
+    assert res_mean_only.report["simplified"]["mlp"] == 0
 
+    # Default max_kl + max_tail_kl (CVaR_99) strictly protects the rare branch.
     res_v2 = simp.simplify(lst, x_cal, sigfigs=2)
     assert res_v2.report["simplified"]["mlp"] == 1
+    assert res_v2.report["kl"] <= 0.05
+    assert res_v2.report["tail_kl"] <= 0.25
     assert (asm.interpret(res_v2.listing, x_rare).logits.argmax(-1) == 1).all()
 
 
@@ -321,9 +345,10 @@ def test_simplify_kurtosis_guards_realign_heads():
         embed=embed, pos=pos, reads=reads, vocab=None, out=2, readout="last",
     )
     x = torch.randn(256, n, generator=g)
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
     assert res.report["simplified"]["ov"] == 1
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.02
+    assert res.report["tail_kl"] <= 0.2
 
 
 def test_simplify_merges_separate_k_and_q_and_prunes_B_wires():
@@ -370,12 +395,13 @@ def test_simplify_merges_separate_k_and_q_and_prunes_B_wires():
         embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
     x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(4))
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
     st = res.report["simplified"]
     assert st["k"] <= 2
     assert st["q"] <= 2
     assert st["b_nnz"] <= 2  # tiny cross-wires pruned, leaving clean 1-to-1 tok0/tok1 wires
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 0.5
 
 
 def test_simplify_drops_cancelling_sublayer_pair():
@@ -409,11 +435,12 @@ def test_simplify_drops_cancelling_sublayer_pair():
     c_solo = simp.canonicalize_gauge(lst)
     c_solo.layers[0].mlp[:] = 0.0
     ref_lg = asm.interpret(lst, x).logits
-    assert simp.agreement(ref_lg, asm.interpret(c_solo, x).logits) < 0.7
+    assert simp.kl_divergence(ref_lg, asm.interpret(c_solo, x).logits)[0] > 0.5
 
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, sigfigs=2)
     assert res.report["simplified"]["mlp"] == 0
-    assert res.report["agree"] == 1.0
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 0.5
 
 
 def test_simplify_realigns_constant_open_ov_and_mlp_subsets_in_mixed_layers():
@@ -449,7 +476,7 @@ def test_simplify_realigns_constant_open_ov_and_mlp_subsets_in_mixed_layers():
     x = torch.randn(256, n, generator=torch.Generator().manual_seed(5))
 
     ref_lg = asm.interpret(lst, x).logits
-    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
+    ok = lambda c: simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
     snapped = simp._stage_snap_units(lst, x, ok)
     realigned = simp._stage_realign_subsets(snapped, x, ok, allow_same_rank=True)
     st = simp.listing_stats(realigned)
@@ -486,7 +513,7 @@ def test_simplify_merges_partially_overlapping_heads():
     )
     x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(6))
     ref_lg = asm.interpret(lst, x).logits
-    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
+    ok = lambda c: simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.02
     merged = simp._stage_merge_heads(lst, x, ok)
     st = simp.listing_stats(merged)
     assert st["heads"] == 1
@@ -523,7 +550,7 @@ def test_simplify_merges_behaviorally_equivalent_head_remainders():
     )
     x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(8))
     ref_lg = asm.interpret(lst, x).logits
-    ok = lambda c: simp.agreement(ref_lg, asm.interpret(c, x).logits) >= 0.99 and simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.05
+    ok = lambda c: simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.05
     merged = simp._stage_merge_heads(lst, x, ok)
     st = simp.listing_stats(merged)
     assert st["heads"] == 1
@@ -581,7 +608,7 @@ def test_simplify_bgdn_snaps_controls_convs_and_drops_dead_head():
         layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
     )
     x = torch.randn(256, n, generator=torch.Generator().manual_seed(9))
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
     st = res.report["simplified"]
     ly_s = res.listing.layers[0]
     assert st["heads"] == 1
@@ -589,7 +616,8 @@ def test_simplify_bgdn_snaps_controls_convs_and_drops_dead_head():
     assert not ly_s.a_read[0].any()          # constant alpha snapped to a_read = 0
     assert not ly_s.b_read[0].any()          # constant beta ~ 1 snapped to b_read = 0
     assert not ly_s.v_conv[0, 0, :-1].any()  # older conv taps snapped to 0
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.02
+    assert res.report["tail_kl"] <= 0.2
     # Round-trips cleanly through text -> parse -> interpret
     back = asm.parse(res.text(x))
     assert torch.allclose(asm.interpret(back, x).logits, asm.interpret(res.listing, x).logits, atol=1e-5)
@@ -637,11 +665,12 @@ def test_simplify_bgdn_merges_q_and_ov_and_compensates_rmsnorm():
         layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
     )
     x = torch.randn(256, n, generator=torch.Generator().manual_seed(14))
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
     st = res.report["simplified"]
     assert st["q"] == 1
     assert st["ov"] <= 2
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.02
+    assert res.report["tail_kl"] <= 0.2
 
 
 def test_simplify_folds_constant_pos_into_discrete_embed():
@@ -667,9 +696,10 @@ def test_simplify_folds_constant_pos_into_discrete_embed():
         embed=embed, pos=pos, reads=reads, vocab=V, out=V,
     )
     x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(15))
-    res = simp.simplify(lst, x, keep=0.99, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
+    res = simp.simplify(lst, x, max_kl=0.02, max_tail_kl=0.2, sigfigs=2)
     assert not res.listing.pos.any()
-    assert res.report["agree"] >= 0.99
+    assert res.report["kl"] <= 0.02
+    assert res.report["tail_kl"] <= 0.2
 
 
 def test_simplify_heterogeneous_block_routed_lm():
@@ -679,19 +709,23 @@ def test_simplify_heterogeneous_block_routed_lm():
     lst = _make_heterogeneous_routed_listing(seed=3)
     x = torch.randint(0, 32, (8, 12), generator=torch.Generator().manual_seed(0))
     s0 = simp.listing_stats(lst)
-    res = simp.simplify(lst, x, keep=0.95, max_kl=0.1, max_tail_kl=0.25, max_rounds=1)
+    res = simp.simplify(lst, x, max_kl=0.1, max_tail_kl=0.25, max_rounds=1)
     s1 = simp.listing_stats(res.listing)
     assert s1["nnz"] <= s0["nnz"]
-    assert res.report["agree"] >= 0.95
+    assert "agree" not in res.report and "keep" not in res.report
+    assert res.report["kl"] <= 0.1
+    assert res.report["tail_kl"] <= 0.25
     # Simplified listing must round-trip cleanly through new header-geometry etaoin text!
     txt = asm.format_listing(res.listing)
     assert "(bgdn 2 8) (btga 1 16)" in txt and "(blocks 2 2)" in txt and "block-routing" not in txt
     back = asm.parse(txt)
     assert torch.allclose(asm.interpret(res.listing, x).logits, asm.interpret(back, x).logits, atol=1e-4)
 
-    # Even with `keep=None` (KL-governed LM mode), Stage 2a must not drop agreement by more than 5%.
-    res_kl = simp.simplify(lst, x, keep=None, max_kl=0.5, max_tail_kl=1.0, max_rounds=1)
+    # Purely KL-governed Stage 2a respects both the round-1 coarse KL fraction and tail KL cap.
+    res_kl = simp.simplify(lst, x, max_kl=0.5, max_tail_kl=1.0, max_rounds=1)
     st_2a = next(s for s in res_kl.report["stages"] if s["stage"] == "r1_2a_coarse_drop")
-    assert st_2a["agree"] >= 0.95
+    assert "agree" not in st_2a
+    assert st_2a["kl"] <= 0.5 * 0.02 + 1e-6
+    assert st_2a["tail_kl"] <= 1.0 * 0.02 + 1e-6
 
 

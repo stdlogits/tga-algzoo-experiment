@@ -58,8 +58,9 @@ class DecompileConfig:
     """Unified thresholds, RelP unit budgets, and causal-gating knobs across all model scales."""
 
     # Causal gating & DOF compression
-    min_causal_agree: float = 0.94     # minimum logit agreement (or R^2 for C=1) on held-out patch
+    min_causal_agree: float = 0.94     # Ledger discrete symbolic readout agreement floor (or R^2 for C=1)
     max_causal_kl: float = 0.18        # maximum KL(base || patched) (or 1-R^2 for C=1)
+    max_causal_tail_kl: float = 0.25   # maximum 99th-percentile tail KL(base || patched) on held-out patch
     min_subspace_r2: float = 0.50      # minimum R^2 explaining bank write inside U_B
     read_var_frac: float = 0.08        # Ledger attribution cutoff relative to total read variance
     active_eps: float = 1e-4           # nonzero weight threshold for active units / bank DOF
@@ -88,9 +89,9 @@ class DecompileConfig:
     eval_symbolic: bool = True         # execute pure symbolic .shrdlu via shrdlu.eval_program on [vs:]
     chunk_size: int = 32               # max mini-batch size for GPU RelP/ablation streaming on large B
     simplify_first: bool = True        # run mechanistic simplify.simplify before lifting (Stage 0)
-    simplify_keep: float | None = None # auto: 0.92 if lst.out >= 4096 else 0.995
     simplify_max_kl: float = 0.025     # auto-tightened to <= 0.005 when lst.out < 4096
     simplify_max_tail_kl: float = 0.20 # auto-tightened to <= 0.02 when lst.out < 4096
+    simplify_min_score: float = 0.985  # scalar (out == 1) 1 - RMSE/sd floor for simplify
     simplify_max_rounds: int = 1
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
@@ -111,10 +112,10 @@ class LedgerStream:
     units: list[str] = field(default_factory=list)
     bank_dof: int = 0
     expr_dof: int = 0
-    causal_agree: float = 1.0
     causal_kl: float = 0.0
-    control_agree: float = 0.0
+    causal_tail_kl: float = 0.0
     control_kl: float = 0.0
+    control_tail_kl: float = 0.0
     subspace_r2: float = 1.0
     subspace_dim: int = 0
     is_hole: bool = False
@@ -460,22 +461,21 @@ class _SubspacePatcher:
         logits = norm(r) @ self.prep.reads.T
         return logits if lst.readout == "all" else logits[:, -1]
 
-    def metrics(self, patched_logits: torch.Tensor) -> tuple[float, float]:
-        """Return `(tie_aware_agreement_or_r2, kl_or_nmse)` vs `base_logits_val`."""
+    def metrics(self, patched_logits: torch.Tensor) -> tuple[float, float, float | None]:
+        """Return `(mean_kl_or_err, tail_kl_or_err, r2_or_none)` vs `base_logits_val`."""
         pl = patched_logits.detach().to(torch.float64)
         bl = self.base_logits_val
         if self.lst.out == 1:
             r2 = _r2(bl.cpu().numpy(), pl.cpu().numpy())
-            return r2, max(0.0, 1.0 - r2)
-        p_pred = pl.argmax(-1)
-        b_pred = bl.argmax(-1)
-        b_max = bl.amax(-1)
-        b_at_p = bl.gather(-1, p_pred.unsqueeze(-1)).squeeze(-1)
-        agree = float(((p_pred == b_pred) | ((b_max - b_at_p) < 1e-3)).float().mean().item())
+            err = max(0.0, 1.0 - r2)
+            return err, err, r2
         log_p = F.log_softmax(bl, dim=-1)
         log_q = F.log_softmax(pl, dim=-1)
-        kl = float((self.base_probs_val * (log_p - log_q)).sum(-1).mean().item())
-        return agree, max(0.0, kl)
+        kl_tok = (self.base_probs_val * (log_p - log_q)).sum(-1).clamp_min(0.0).reshape(-1)
+        mean_kl = float(kl_tok.mean().item())
+        k_top = max(1, int(math.ceil(0.01 * int(kl_tok.numel()))))
+        tail_kl = float(kl_tok.topk(k_top).values.mean().item())
+        return mean_kl, tail_kl, None
 
     def verify_bank_patch(
         self,
@@ -564,13 +564,13 @@ class _SubspacePatcher:
 
         # 1. Symbolic patch in U_B
         lg_sym = _eval_delta(delta_hat_val)
-        sym_agree, sym_kl = self.metrics(lg_sym)
+        sym_kl, sym_tail_kl, sym_r2 = self.metrics(lg_sym)
 
         # 2. Mean-ablation control in U_B (mean over BOTH batch and position so pure-position clocks like step-index aren't no-ops!)
         global_mu = delta_bank[:vs].mean(axis=(0, 1), keepdims=True)
         delta_mean = torch.as_tensor(global_mu, device=self.device, dtype=self.dtype).expand_as(delta_true_val)
         lg_mean = _eval_delta(delta_mean)
-        mean_agree, mean_kl = self.metrics(lg_mean)
+        mean_kl, mean_tail_kl, mean_r2 = self.metrics(lg_mean)
 
         # 3. Freedom-matched control: joint `(batch, pos)` permutation of identical feature rank in U_B!
         # Permuting over all `N = B * Tq` flattened positions ensures position-only streams (like
@@ -588,16 +588,19 @@ class _SubspacePatcher:
                 Yp_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
             )
         lg_perm = _eval_delta(delta_perm_val)
-        perm_agree, perm_kl = self.metrics(lg_perm)
+        perm_kl, perm_tail_kl, perm_r2 = self.metrics(lg_perm)
 
         return {
             "subspace_r2": r2_sub,
-            "causal_agree": sym_agree,
             "causal_kl": sym_kl,
-            "mean_agree": mean_agree,
+            "causal_tail_kl": sym_tail_kl,
+            "causal_r2": sym_r2,
             "mean_kl": mean_kl,
-            "ctrl_agree": perm_agree,
+            "mean_tail_kl": mean_tail_kl,
+            "mean_r2": mean_r2,
             "ctrl_kl": perm_kl,
+            "ctrl_tail_kl": perm_tail_kl,
+            "ctrl_r2": perm_r2,
         }
 
 
@@ -2680,8 +2683,10 @@ def _extract_final_readout(
                 return (["not", name], "bool", f"inverted bool readout ((not {name}), agree={ag_n:.3f})")
 
         if st.kind == "vec" and sq_va.ndim == 3 and sq_va.shape[-1] == C:
-            ag_max = float((sq_va.argmax(-1) == base_pred[va_sl]).mean())
-            ag_min = float((sq_va.argmin(-1) == base_pred[va_sl]).mean())
+            sq_at_b = np.take_along_axis(sq_va, base_pred[va_sl][..., None], axis=-1)[..., 0]
+            non_const = (sq_va.max(-1) - sq_va.min(-1)) > 1e-6
+            ag_max = float(((sq_va.argmax(-1) == base_pred[va_sl]) | (non_const & ((sq_va.max(-1) - sq_at_b) < 1e-6))).mean())
+            ag_min = float(((sq_va.argmin(-1) == base_pred[va_sl]) | (non_const & ((sq_at_b - sq_va.min(-1)) < 1e-6))).mean())
             if ag_max >= cfg.min_causal_agree:
                 return (["argmax-vec", name], "logits", f"argmax-vec readout ({name}, agree={ag_max:.3f})")
             if ag_min >= cfg.min_causal_agree:
@@ -2783,68 +2788,60 @@ class _CircuitEntry:
 
 # --- Memory-safe metrics & helpers ---------------------------------------------------------------
 
-def _kl_and_agree(
+def _kl_stats(
     base_logits: torch.Tensor,
     alt_logits: torch.Tensor,
     pos_mask: torch.Tensor | None = None,
     *,
     chunk_size: int = 256,
-    need_agree: bool = True,
+    need_tail: bool = False,
     base_lse: torch.Tensor | None = None,
-    base_top1: torch.Tensor | None = None,
 ) -> tuple[float, float]:
-    """Compute `(mean_KL(base || alt), top1_agreement)` memory-safely (mask-first, chunked, 1 sync)."""
+    """Compute `(mean_KL(base || alt), tail_KL_99)` memory-safely (mask-first, chunked, 1 sync)."""
     b_t = base_logits.detach()
     a_t = alt_logits.detach()
     if a_t.device != b_t.device:
         a_t = a_t.to(device=b_t.device)
     lse_t = base_lse.detach().to(device=b_t.device) if base_lse is not None else None
-    t1_t = base_top1.detach().to(device=b_t.device) if (need_agree and base_top1 is not None) else None
     if pos_mask is not None and b_t.ndim == 3:
         m = pos_mask.to(device=b_t.device).bool()
         if m.any():
             b_flat = b_t[m]
             a_flat = a_t[m]
             lse_flat = lse_t[m] if lse_t is not None else None
-            t1_flat = t1_t[m] if t1_t is not None else None
         else:
             b_flat = b_t.reshape(-1, b_t.shape[-1])
             a_flat = a_t.reshape(-1, a_t.shape[-1])
             lse_flat = lse_t.reshape(-1, 1) if lse_t is not None else None
-            t1_flat = t1_t.reshape(-1) if t1_t is not None else None
     else:
         b_flat = b_t.reshape(-1, b_t.shape[-1])
         a_flat = a_t.reshape(-1, a_t.shape[-1])
         lse_flat = lse_t.reshape(-1, 1) if lse_t is not None else None
-        t1_flat = t1_t.reshape(-1) if t1_t is not None else None
     n_tok = int(b_flat.shape[0])
     if n_tok == 0:
-        return 0.0, 1.0
+        return 0.0, 0.0
     calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
+    if need_tail:
+        kl_all = torch.empty(n_tok, dtype=torch.float32, device=b_flat.device)
+        for s in range(0, n_tok, chunk_size):
+            e = min(n_tok, s + chunk_size)
+            bc = b_flat[s:e].to(calc_dt)
+            ac = a_flat[s:e].to(calc_dt)
+            lp = (bc - lse_flat[s:e].to(calc_dt)) if lse_flat is not None else F.log_softmax(bc, dim=-1)
+            lq = F.log_softmax(ac, dim=-1)
+            kl_all[s:e] = (lp.exp() * (lp - lq)).sum(-1).clamp_min(0.0).float()
+        k_top = max(1, int(math.ceil(0.01 * n_tok)))
+        vals = torch.stack([kl_all.mean(), kl_all.topk(k_top).values.mean()]).cpu().tolist()
+        return max(0.0, float(vals[0])), max(0.0, float(vals[1]))
     kl_acc = torch.zeros((), dtype=calc_dt, device=b_flat.device)
-    ag_acc = torch.zeros((), dtype=torch.int64, device=b_flat.device) if need_agree else None
     for s in range(0, n_tok, chunk_size):
         e = min(n_tok, s + chunk_size)
         bc = b_flat[s:e].to(calc_dt)
         ac = a_flat[s:e].to(calc_dt)
-        if lse_flat is not None:
-            lp = bc - lse_flat[s:e].to(calc_dt)
-        else:
-            lp = F.log_softmax(bc, dim=-1)
+        lp = (bc - lse_flat[s:e].to(calc_dt)) if lse_flat is not None else F.log_softmax(bc, dim=-1)
         lq = F.log_softmax(ac, dim=-1)
         kl_acc = kl_acc + (lp.exp() * (lp - lq)).sum()
-        if ag_acc is not None:
-            if t1_flat is not None:
-                ag_acc = ag_acc + (t1_flat[s:e] == ac.argmax(-1)).sum()
-            else:
-                ag_acc = ag_acc + (bc.argmax(-1) == ac.argmax(-1)).sum()
-    if ag_acc is not None:
-        kl_v = float(kl_acc.item())
-        ag_v = float(ag_acc.item()) / n_tok
-    else:
-        kl_v = float(kl_acc.item())
-        ag_v = 0.0
-    return max(0.0, kl_v / n_tok), ag_v
+    return max(0.0, float(kl_acc.item()) / n_tok), 0.0
 
 
 def _kl_on_off_masked(
@@ -2870,7 +2867,7 @@ def _kl_on_off_masked(
     n_on = int(m_flat_np.sum())
     n_off = n_tok - n_on
     if n_on == 0 or n_off == 0:
-        kl_all, _ = _kl_and_agree(base_logits, alt_logits, need_agree=False, base_lse=base_lse, chunk_size=chunk_size)
+        kl_all, _ = _kl_stats(base_logits, alt_logits, need_tail=False, base_lse=base_lse, chunk_size=chunk_size)
         return kl_all, kl_all
     m_dev = torch.as_tensor(m_flat_np, device=b_t.device, dtype=torch.bool)
     calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
@@ -2889,21 +2886,13 @@ def _kl_on_off_masked(
     return max(0.0, float(s_cpu[0]) / n_on), max(0.0, float(s_cpu[1]) / n_off)
 
 
-def _lse_argmax_f32(lc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Row-wise FP32 `(logsumexp, argmax)` using fused Triton kernel when available."""
-    fn = getattr(simp_mod, "_logsumexp_argmax_f32", None)
-    if fn is not None:
-        return fn(lc)
-    return simp_mod._logsumexp_f32(lc), lc.argmax(dim=-1)
-
-
 def _precompute_hidden_kl_ref(
     logits: torch.Tensor,
     W_U_dev: torch.Tensor,
     *,
     chunk_size: int = 256,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Precompute `(ref_ent, ref_expected_w = p @ W_U, ref_top1)` on `W_U_dev.device` ONCE per batch
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute `(ref_ent, ref_expected_w = p @ W_U)` on `W_U_dev.device` ONCE per batch
     for exact algebraic hidden-state KL (`KL(p||q) = H_neg(p) + lse(W_U @ h) - <p @ W_U, h>`)."""
     lg = logits.detach()
     lead_shape = lg.shape[:-1]
@@ -2914,16 +2903,14 @@ def _precompute_hidden_kl_ref(
     n_tok = int(rf.shape[0])
     ref_ent = torch.empty(n_tok, dtype=torch.float32, device=dev)
     ref_expected_w = torch.empty((n_tok, d), dtype=torch.float32, device=dev)
-    ref_top1 = torch.empty(n_tok, dtype=torch.int64, device=dev)
     for s in range(0, n_tok, chunk_size):
         e = min(n_tok, s + chunk_size)
         rc = rf[s:e].to(device=dev, dtype=torch.float32)
-        ref_top1[s:e] = rc.argmax(dim=-1)
         lp = F.log_softmax(rc, dim=-1)
         p = lp.exp()
         ref_ent[s:e] = (p * lp).sum(dim=-1)
         ref_expected_w[s:e] = p @ wu_f32
-    return ref_ent.reshape(lead_shape), ref_expected_w.reshape(*lead_shape, d), ref_top1.reshape(lead_shape)
+    return ref_ent.reshape(lead_shape), ref_expected_w.reshape(*lead_shape, d)
 
 
 def _precompute_hidden_kl_ref_from_hidden(
@@ -2933,8 +2920,8 @@ def _precompute_hidden_kl_ref_from_hidden(
     W_U_f32: torch.Tensor | None = None,
     lead_shape: tuple[int, ...] | None = None,
     chunk_size: int = 256,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Precompute `(ref_ent, ref_expected_w, ref_top1)` directly from post-norm `hidden` without
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute `(ref_ent, ref_expected_w)` directly from post-norm `hidden` without
     ever materializing `[B, T, V]` logits."""
     dev = W_U_dt.device
     dt = W_U_dt.dtype
@@ -2947,40 +2934,32 @@ def _precompute_hidden_kl_ref_from_hidden(
     n_tok = int(hf.shape[0])
     ref_ent = torch.empty(n_tok, dtype=torch.float32, device=dev)
     ref_expected_w = torch.empty((n_tok, d), dtype=torch.float32, device=dev)
-    ref_top1 = torch.empty(n_tok, dtype=torch.int64, device=dev)
     for s in range(0, n_tok, chunk_size):
         e = min(n_tok, s + chunk_size)
         lc = (hf[s:e] @ W_U_T).float()
-        ref_top1[s:e] = lc.argmax(dim=-1)
         lp = F.log_softmax(lc, dim=-1)
         p = lp.exp()
         ref_ent[s:e] = (p * lp).sum(dim=-1)
         ref_expected_w[s:e] = p @ wu_f32
-    return ref_ent.reshape(shape_out), ref_expected_w.reshape(*shape_out, d), ref_top1.reshape(shape_out)
+    return ref_ent.reshape(shape_out), ref_expected_w.reshape(*shape_out, d)
 
 
-def _kl_and_agree_hidden(
+def _kl_stats_hidden(
     ref_ent: torch.Tensor,
     ref_expected_w: torch.Tensor,
-    ref_top1: torch.Tensor | None,
     alt_hidden: torch.Tensor,
     W_U_dt: torch.Tensor,
     *,
-    need_agree: bool = False,
+    need_tail: bool = False,
     pos_mask: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> tuple[float, float]:
-    """Exact `(mean_KL(ref || alt), top1_agreement)` directly from post-norm `alt_hidden` (zero `[B, T, V]` alloc)."""
+    """Exact `(mean_KL(ref || alt), tail_KL_99)` directly from post-norm `alt_hidden` (zero `[B, T, V]` alloc)."""
     dev = W_U_dt.device
     dt = W_U_dt.dtype
     d = int(W_U_dt.shape[1])
     ent_t = ref_ent.detach() if ref_ent.device == dev else ref_ent.detach().to(dev)
     expw_t = ref_expected_w.detach() if ref_expected_w.device == dev else ref_expected_w.detach().to(dev)
-    t1_t = (
-        (ref_top1.detach() if ref_top1.device == dev else ref_top1.detach().to(dev))
-        if (need_agree and ref_top1 is not None)
-        else None
-    )
     h_t = alt_hidden.detach()
     if h_t.device != dev or h_t.dtype != dt:
         h_t = h_t.to(device=dev, dtype=dt)
@@ -2989,39 +2968,37 @@ def _kl_and_agree_hidden(
         if m.any():
             ent_f = ent_t[m]
             expw_f = expw_t[m]
-            t1_f = t1_t[m] if t1_t is not None else None
             h_f = h_t[m]
         else:
             ent_f = ent_t.reshape(-1)
             expw_f = expw_t.reshape(-1, d)
-            t1_f = t1_t.reshape(-1) if t1_t is not None else None
             h_f = h_t.reshape(-1, d)
     else:
         ent_f = ent_t.reshape(-1)
         expw_f = expw_t.reshape(-1, d)
-        t1_f = t1_t.reshape(-1) if t1_t is not None else None
         h_f = h_t.reshape(-1, d)
     n_tok = int(ent_f.shape[0])
     if n_tok == 0:
-        return 0.0, 1.0
+        return 0.0, 0.0
     W_U_T = W_U_dt.T
+    if need_tail:
+        kl_all = torch.empty(n_tok, dtype=torch.float32, device=dev)
+        for s in range(0, n_tok, chunk_size):
+            e = min(n_tok, s + chunk_size)
+            hc = h_f[s:e]
+            lse = simp_mod._logsumexp_f32(hc @ W_U_T)
+            dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
+            kl_all[s:e] = (ent_f[s:e] + lse - dot).clamp_min(0.0)
+        k_top = max(1, int(math.ceil(0.01 * n_tok)))
+        vals = torch.stack([kl_all.mean(), kl_all.topk(k_top).values.mean()]).cpu().tolist()
+        return max(0.0, float(vals[0])), max(0.0, float(vals[1]))
     kl_acc = torch.zeros((), dtype=torch.float32, device=dev)
-    ag_acc = torch.zeros((), dtype=torch.int64, device=dev) if (need_agree and t1_f is not None) else None
     for s in range(0, n_tok, chunk_size):
         e = min(n_tok, s + chunk_size)
         hc = h_f[s:e]
-        lc = hc @ W_U_T
-        if ag_acc is not None:
-            lse, top1 = _lse_argmax_f32(lc)
-            assert t1_f is not None
-            ag_acc = ag_acc + (t1_f[s:e] == top1).sum()
-        else:
-            lse = simp_mod._logsumexp_f32(lc)
+        lse = simp_mod._logsumexp_f32(hc @ W_U_T)
         dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
         kl_acc = kl_acc + (ent_f[s:e] + lse - dot).clamp_min(0.0).sum()
-    if ag_acc is not None:
-        vals = torch.stack([kl_acc, ag_acc.float()]).cpu().tolist()
-        return max(0.0, float(vals[0]) / n_tok), float(vals[1]) / n_tok
     return max(0.0, float(kl_acc.item()) / n_tok), 0.0
 
 
@@ -3051,8 +3028,8 @@ def _kl_on_off_masked_hidden(
     n_on = int(m_flat_np.sum())
     n_off = n_tok - n_on
     if n_on == 0 or n_off == 0:
-        kl_all, _ = _kl_and_agree_hidden(
-            ref_ent, ref_expected_w, None, alt_hidden, W_U_dt, need_agree=False, chunk_size=chunk_size
+        kl_all, _ = _kl_stats_hidden(
+            ref_ent, ref_expected_w, alt_hidden, W_U_dt, need_tail=False, chunk_size=chunk_size
         )
         return kl_all, kl_all
     m_dev = torch.as_tensor(m_flat_np, device=dev, dtype=torch.float32)
@@ -5128,11 +5105,12 @@ def _lift_bgdn_conv_circuits(
                 # Baseline pure lag-0 R^2: a conv-lag circuit must genuinely beat pure lag-0!
                 r2_lag0_best = max((zm[2] for zm in zero_masks), default=0.0)
                 # Prefer higher R^2 with a tiny parsimony bonus for lower expr_dof
+                min_r2_tr_floor = 0.45 if (V is not None and V <= 32) else 0.25
                 best_idx = -1
                 best_obj = -1.0
                 for ci_k, c_item in enumerate(cands_desc):
                     r2_k = float(r2_arr[ci_k])
-                    if r2_k < max(0.25, r2_lag0_best + 0.04, c_item[5]):
+                    if r2_k < max(min_r2_tr_floor, r2_lag0_best + 0.04, c_item[5]):
                         continue
                     # Protect stateful high-alpha channels from weak local approximations
                     if a_med >= 0.75 and r2_k < 0.55:
@@ -5225,8 +5203,9 @@ def _lift_bgdn_conv_circuits(
                 continue
 
             # Held-out R^2 verification (train-fitted slope/intercept, zero val peeking!)
+            min_r2_va_floor = 0.40 if (V is not None and V <= 32) else 0.20
             r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
-            if r2_va < 0.20:
+            if r2_va < min_r2_va_floor:
                 continue
 
             mask_tr = cl["f_tr"] > 0.5
@@ -5252,7 +5231,10 @@ def _lift_bgdn_conv_circuits(
                 assert val_kl_on_off is not None
                 kl_on, kl_off = val_kl_on_off(mask_va, ablate=ab_grp)
                 n_causal_checks += 1
-                if kl_on <= max(1e-5, 1.25 * kl_off):
+                if cfg.verify_subcircuit:
+                    if kl_on < max(1e-4, 2.0 * kl_off):
+                        continue
+                elif kl_on <= max(1e-5, 1.25 * kl_off):
                     continue
 
             ex_c = _materialize_desc(cl["desc"], _in_set)
@@ -5747,13 +5729,14 @@ def _lift_split_swiglu_circuits(
                             cands.append((sf[0], sf[1], "mlp-feature", sf[2][:3], sf[3], 0.25))
 
                 if cands:
+                    min_r2_tr_floor = 0.45 if (V is not None and V <= 32) else 0.25
                     F_c = np.stack([c_item[1].reshape(-1) for c_item in cands], axis=0)
                     r2_c = _batch_pos_r2(y_c, y_ss, F_c)
                     best_i = -1
                     best_obj = -1.0
                     for ci_k, c_item in enumerate(cands):
                         rk = float(r2_c[ci_k])
-                        if rk < c_item[5]:
+                        if rk < max(min_r2_tr_floor, c_item[5]):
                             continue
                         ed_k = _desc_dof(c_item[0])
                         if cfg.strict_dof and not scan_all_band_units and ed_k >= b_dof_m:
@@ -5855,8 +5838,9 @@ def _lift_split_swiglu_circuits(
                 if cfg.strict_dof and e_dof_est >= b_dof:
                     continue
 
+                min_r2_va_floor = 0.40 if (V is not None and V <= 32) else 0.20
                 r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
-                if r2_va < 0.20:
+                if r2_va < min_r2_va_floor:
                     continue
 
                 is_gated = cl["kind"] == "swiglu-gated"
@@ -5881,7 +5865,10 @@ def _lift_split_swiglu_circuits(
                     assert val_kl_on_off is not None
                     kl_on, kl_off = val_kl_on_off(mask_va, ablate=ab_grp)
                     n_causal_checks += 1
-                    if kl_on <= max(1e-5, 1.25 * kl_off):
+                    if cfg.verify_subcircuit:
+                        if kl_on < max(1e-4, 2.0 * kl_off):
+                            continue
+                    elif kl_on <= max(1e-5, 1.25 * kl_off):
                         continue
 
                 ex_c = _materialize_desc(cl["desc"], _in_set)
@@ -5992,7 +5979,10 @@ def _lift_split_swiglu_circuits(
                     assert val_kl_on_off is not None
                     kl_on_r, kl_off_r = val_kl_on_off(mask_va, ablate={bu: torch.full((1, T), off_v, device=dev, dtype=dt)})
                     n_causal_checks += 1
-                    if kl_on_r <= max(1e-5, 1.3 * kl_off_r):
+                    if cfg.verify_subcircuit:
+                        if kl_on_r < max(1e-4, 2.0 * kl_off_r):
+                            continue
+                    elif kl_on_r <= max(1e-5, 1.3 * kl_off_r):
                         continue
                 cname = _slug_name("refine", [rr["r_toks"][0], tgt_r[0]], decode_token, used_names)
                 gl = f"draft({_gloss_tokens(rr['r_toks'][:4], decode_token)}) => {pol_r} {_gloss_tokens(tgt_r[:4], decode_token)}"
@@ -6356,28 +6346,27 @@ def _lift_dual_lens_pass(
 
     base_ent_val: torch.Tensor | None = None
     base_expw_val: torch.Tensor | None = None
-    base_top1_val: torch.Tensor | None = None
     if _use_hidden_kl:
-        base_ent_val, base_expw_val, base_top1_val = _precompute_hidden_kl_ref(base_logits_val, W_U_dev)
+        base_ent_val, base_expw_val = _precompute_hidden_kl_ref(base_logits_val, W_U_dev)
 
-    def _val_kl_agree(
+    def _val_kl_stats(
         *,
         ablate: dict | None = None,
         patch_route: dict | None = None,
         patch_B: dict | None = None,
         mask: torch.Tensor | None = None,
-        need_agree: bool = True,
+        need_tail: bool = False,
     ) -> tuple[float, float]:
         if _use_hidden_kl:
             assert base_ent_val is not None and base_expw_val is not None
             hid_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B, return_hidden=True)
-            return _kl_and_agree_hidden(
-                base_ent_val, base_expw_val, base_top1_val, hid_v, W_U_dt,
-                need_agree=need_agree, pos_mask=mask,
+            return _kl_stats_hidden(
+                base_ent_val, base_expw_val, hid_v, W_U_dt,
+                need_tail=need_tail, pos_mask=mask,
             )
         lg_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B)
-        return _kl_and_agree(
-            base_logits_val, lg_v, mask, need_agree=need_agree, base_lse=base_lse_val,
+        return _kl_stats(
+            base_logits_val, lg_v, mask, need_tail=need_tail, base_lse=base_lse_val,
         )
 
     def _val_kl_on_off(
@@ -6630,9 +6619,9 @@ def _lift_dual_lens_pass(
                 for c in range(ly.head_dim):
                     if (l, h, c) not in sel_ov_set:
                         ab_ov_only[f"L{l} OV {h}.{c}"] = ov_mu[:, :, h * ly.head_dim + c]
-        ov_kl, ov_ag = _val_kl_agree(ablate=ab_ov_only, mask=pm_val, need_agree=True)
+        ov_kl, ov_tail_kl = _val_kl_stats(ablate=ab_ov_only, mask=pm_val, need_tail=True)
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
-        subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
+        subcircuit_metrics["kept_ov_units_tail_kl"] = round(ov_tail_kl, 5)
 
     used_names: set[str] = {"in", "out", "pos", "x", "n", "lg", "draft", "uniform"}
     circuits: list[_CircuitEntry] = []
@@ -7234,7 +7223,7 @@ def _lift_dual_lens_pass(
         if a_med < 0.12 and 1 <= dom_v_lag < T and len(dom_v_ch) >= max(1, D // 4):
             ov_tr = base_run.layers[l]["ov"][:vs]
             ab_ch = {f"L{l} OV {h}.{c}": ov_tr[:, :, h * D + c].mean(dim=0, keepdim=True) for c in dom_v_ch}
-            ab_kl, _ = _val_kl_agree(ablate=ab_ch, mask=pm_val, need_agree=False)
+            ab_kl, _ = _val_kl_stats(ablate=ab_ch, mask=pm_val, need_tail=False)
             if ab_kl > 1e-4:
                 ex = ["shift", dom_v_lag, "in"]
                 b_dof_s = sum(_ov_unit_dof(ly, h, c) for c in dom_v_ch)
@@ -7271,8 +7260,8 @@ def _lift_dual_lens_pass(
                         a_sym = np.where(tm_va, 0.0, a_hi).astype(np.float32)
                         ctrl_m = rng.permutation(tm_va.reshape(-1)).reshape(tm_va.shape)
                         a_ctrl = np.where(ctrl_m, 0.0, a_hi).astype(np.float32)
-                        sym_kl, _ = _val_kl_agree(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)}, mask=pm_val, need_agree=False)
-                        ctrl_kl, _ = _val_kl_agree(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)}, mask=pm_val, need_agree=False)
+                        sym_kl, _ = _val_kl_stats(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)}, mask=pm_val, need_tail=False)
+                        ctrl_kl, _ = _val_kl_stats(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)}, mask=pm_val, need_tail=False)
                         if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
                             v_src = ["shift", dom_v_lag, "in"] if (1 <= dom_v_lag < T and len(dom_v_ch) >= D // 2) else "in"
                             ex = ["latch", _in_set("in", trig_ids), v_src]
@@ -7318,9 +7307,9 @@ def _lift_dual_lens_pass(
                 z_kv = abs(diff_va) / (float(dots_va[neq_va].std()) + 1e-6)
                 if diff_tr * diff_va > 0 and z_kv >= 2.2 and abs(diff_va) >= 0.12:
                     # Causal memory-write ablation (`beta -> 0`) on `[vs:]`
-                    nw_kl, _ = _val_kl_agree(
+                    nw_kl, _ = _val_kl_stats(
                         ablate={f"L{l} BETA {h}": torch.zeros((x_val.shape[0], T), device=dev, dtype=torch.float32)},
-                        mask=pm_val, need_agree=False,
+                        mask=pm_val, need_tail=False,
                     )
                     if nw_kl > 1e-4:
                         # Identify the specific QK slots & fed OV channels via exact `unroll_bgdn_layer`!
@@ -7448,8 +7437,8 @@ def _lift_dual_lens_pass(
             if pm_val is not None:
                 both = mt & pm_val.to(m_dev).bool()
                 mt = both if both.any() else mt
-            s_kl, _ = _val_kl_agree(patch_route=pr_s, mask=mt, need_agree=False)
-            c_kl, _ = _val_kl_agree(patch_route=pr_c, mask=mt, need_agree=False)
+            s_kl, _ = _val_kl_stats(patch_route=pr_s, mask=mt, need_tail=False)
+            c_kl, _ = _val_kl_stats(patch_route=pr_c, mask=mt, need_tail=False)
             return s_kl, c_kl
 
         def _ctrl_logit_diff_tr(A_ctrl_np: np.ndarray, chs: list[int], bi_arr: np.ndarray, ti_arr: np.ndarray, tok_arr: np.ndarray) -> float:
@@ -9114,9 +9103,10 @@ def _lift_ledger_pass(
         dof_ok = (not cfg.strict_dof) or (e_dof < max(bank_dof, 1))
 
         passed = False
-        patch_res: dict[str, float] = {
-            "subspace_r2": 0.0, "causal_agree": 0.0, "causal_kl": 99.0,
-            "mean_agree": 0.0, "mean_kl": 0.0, "ctrl_agree": 0.0, "ctrl_kl": 0.0,
+        patch_res: dict[str, Any] = {
+            "subspace_r2": 0.0, "causal_kl": 99.0, "causal_tail_kl": 99.0, "causal_r2": None,
+            "mean_kl": 0.0, "mean_tail_kl": 0.0, "mean_r2": None,
+            "ctrl_kl": 0.0, "ctrl_tail_kl": 0.0, "ctrl_r2": None,
         }
         sym_np = np.zeros(delta_bank.shape[:2], dtype=np.float64)
         is_none_np: np.ndarray | None = None
@@ -9171,7 +9161,12 @@ def _lift_ledger_pass(
             patch_res = patcher.verify_bank_patch(l, sublayer, delta_bank, Y_feats, rng)
 
             # Causally dead bank (mean ablation leaves logits identical): mark dead, not a hole!
-            if patch_res["mean_kl"] < 1e-4 and patch_res["mean_agree"] >= 0.9999:
+            is_dead = (
+                patch_res["mean_kl"] < 1e-4
+                if lst.out == 1
+                else (patch_res["mean_kl"] < 1e-4 and patch_res["mean_tail_kl"] < 1e-3)
+            )
+            if is_dead:
                 provenance.append({
                     "name": nm, "kind": "dead", "units": units, "bank_dof": bank_dof,
                     "expr_dof": 0, "dof_ratio": 0.0, "is_hole": False,
@@ -9183,16 +9178,38 @@ def _lift_ledger_pass(
                     is_hole=False, layer=l, sublayer=sublayer, notes=f"{note} (causally dead)",
                 )
 
-            # Strict Stage 4 gate (zero loopholes: must pass causal fit, beat joint-permuted control, AND meet R^2 floor!)
-            kl_lim = max(cfg.max_causal_kl, 0.45) if (patch_res["causal_agree"] >= 0.995 and patch_res["subspace_r2"] >= 0.95) else cfg.max_causal_kl
-            causal_ok = (
-                patch_res["causal_agree"] >= cfg.min_causal_agree
-                and patch_res["causal_kl"] <= kl_lim
-            )
-            beats_ctrl = (
-                patch_res["ctrl_kl"] > patch_res["causal_kl"] * 1.5 + 0.005
-                or patch_res["causal_agree"] > patch_res["ctrl_agree"] + 0.02
-            )
+            # Strict Stage 4 gate: pure KL + tail-KL for C > 1, R^2 for C == 1 (zero argmax loopholes!)
+            if lst.out == 1:
+                causal_ok = (
+                    patch_res["causal_r2"] is not None
+                    and patch_res["causal_r2"] >= cfg.min_causal_agree
+                    and patch_res["causal_kl"] <= cfg.max_causal_kl
+                )
+            else:
+                is_cont_hard_select = (
+                    lst.vocab is None
+                    and isinstance(expr, list)
+                    and len(expr) >= 2
+                    and expr[0] == "fetch"
+                    and isinstance(expr[1], list)
+                    and len(expr[1]) >= 1
+                    and expr[1][0] == "select"
+                )
+                # On continuous-input hard `select`, ~1% near-tie inputs cause O(1) tail KL between
+                # hard argmax and finite-temperature softmax even when mean KL is tiny and R^2 >= 0.92.
+                if (
+                    is_cont_hard_select
+                    and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06)
+                    and patch_res["subspace_r2"] >= 0.92
+                ):
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.6 * patch_res["ctrl_tail_kl"])
+                else:
+                    tail_lim = cfg.max_causal_tail_kl
+                causal_ok = (
+                    patch_res["causal_kl"] <= cfg.max_causal_kl
+                    and patch_res["causal_tail_kl"] <= tail_lim
+                )
+            beats_ctrl = patch_res["ctrl_kl"] > patch_res["causal_kl"] * 1.5 + 0.005
             r2_ok = patch_res["subspace_r2"] >= cfg.min_subspace_r2
             passed = causal_ok and beats_ctrl and r2_ok
 
@@ -9202,8 +9219,8 @@ def _lift_ledger_pass(
                 name=nm, kind=kind, expr=expr, delta=delta_bank.astype(np.float32), sym=sym_np,
                 domain=domain, is_none=is_none_np, units=units,
                 bank_dof=bank_dof, expr_dof=e_dof,
-                causal_agree=patch_res["causal_agree"], causal_kl=patch_res["causal_kl"],
-                control_agree=patch_res["ctrl_agree"], control_kl=patch_res["ctrl_kl"],
+                causal_kl=patch_res["causal_kl"], causal_tail_kl=patch_res["causal_tail_kl"],
+                control_kl=patch_res["ctrl_kl"], control_tail_kl=patch_res["ctrl_tail_kl"],
                 subspace_r2=patch_res["subspace_r2"], subspace_dim=sub_dim,
                 is_hole=False, is_pos_clock=(nm == "pos"), layer=l, sublayer=sublayer, notes=note,
             )
@@ -9214,10 +9231,10 @@ def _lift_ledger_pass(
             provenance.append({
                 "name": nm, "kind": kind, "units": units, "bank_dof": bank_dof,
                 "expr_dof": e_dof, "dof_ratio": round(e_dof / max(1, bank_dof), 4),
-                "causal_agree": round(patch_res["causal_agree"], 4),
                 "causal_kl": round(patch_res["causal_kl"], 5),
-                "control_agree": round(patch_res["ctrl_agree"], 4),
+                "causal_tail_kl": round(patch_res["causal_tail_kl"], 5),
                 "control_kl": round(patch_res["ctrl_kl"], 5),
+                "control_tail_kl": round(patch_res["ctrl_tail_kl"], 5),
                 "subspace_r2": round(patch_res["subspace_r2"], 4),
                 "is_hole": False, "layer": l, "sublayer": sublayer, "notes": note,
             })
@@ -9228,13 +9245,13 @@ def _lift_ledger_pass(
         _collect_refs(expr, refs)
         in_names = sorted(r for r in refs if r in ledger and r != "one")
         hole_ex = ["?", ["in", *in_names], ["out", max(1, sub_dim)]]
-        reason = "dof" if not dof_ok else f"gate(ag={patch_res['causal_agree']:.2f},kl={patch_res['causal_kl']:.3f},ctrl_ag={patch_res['ctrl_agree']:.2f},r2={patch_res['subspace_r2']:.2f})"
+        reason = "dof" if not dof_ok else f"gate(kl={patch_res['causal_kl']:.3f},tail={patch_res['causal_tail_kl']:.3f},ctrl_kl={patch_res['ctrl_kl']:.3f},r2={patch_res['subspace_r2']:.2f})"
         st = LedgerStream(
             name=nm, kind="real", expr=hole_ex, delta=delta_bank.astype(np.float32),
             sym=np.zeros(delta_bank.shape[:2], dtype=np.float64),
             units=units, bank_dof=bank_dof, expr_dof=shrdlu.expr_dof(hole_ex),
-            causal_agree=patch_res["causal_agree"], causal_kl=patch_res["causal_kl"],
-            control_agree=patch_res["ctrl_agree"], control_kl=patch_res["ctrl_kl"],
+            causal_kl=patch_res["causal_kl"], causal_tail_kl=patch_res["causal_tail_kl"],
+            control_kl=patch_res["ctrl_kl"], control_tail_kl=patch_res["ctrl_tail_kl"],
             subspace_r2=patch_res["subspace_r2"], subspace_dim=sub_dim,
             is_hole=True, layer=l, sublayer=sublayer, notes=f"{note} -> HOLE ({reason})",
         )
@@ -9243,9 +9260,10 @@ def _lift_ledger_pass(
         provenance.append({
             "name": nm, "kind": "hole", "units": units, "bank_dof": bank_dof,
             "expr_dof": st.expr_dof, "dof_ratio": 1.0,
-            "causal_agree": round(patch_res["causal_agree"], 4),
             "causal_kl": round(patch_res["causal_kl"], 5),
-            "control_agree": round(patch_res["ctrl_agree"], 4),
+            "causal_tail_kl": round(patch_res["causal_tail_kl"], 5),
+            "control_kl": round(patch_res["ctrl_kl"], 5),
+            "control_tail_kl": round(patch_res["ctrl_tail_kl"], 5),
             "subspace_r2": round(patch_res["subspace_r2"], 4),
             "is_hole": True, "layer": l, "sublayer": sublayer, "notes": st.notes,
         })
@@ -9544,7 +9562,32 @@ def _lift_ledger_pass(
                 b_pred = bl_va.argmax(-1)
                 b_max = bl_va.amax(-1)
                 b_at_p = bl_va.gather(-1, p_sym.clamp(0, lst.out - 1).unsqueeze(-1)).squeeze(-1)
-                eval_agree = float(((p_sym == b_pred) | ((b_max - b_at_p) < 1e-3)).float().mean().item())
+                eq_m = (p_sym == b_pred) | ((b_max - b_at_p) < 1e-3)
+                if ev_res.value.kind == "logits" and ev_res.value.data.shape == bl_va.shape:
+                    sv_d = ev_res.value.data.detach().cpu().to(torch.float64)
+                    sv_max = sv_d.amax(-1)
+                    sv_min = sv_d.amin(-1)
+                    sv_at_b = sv_d.gather(-1, b_pred.unsqueeze(-1)).squeeze(-1)
+                    eq_m = eq_m | (((sv_max - sv_min) > 1e-6) & ((sv_max - sv_at_b) < 1e-6))
+                elif (
+                    isinstance(prog.body[-1], list)
+                    and len(prog.body[-1]) == 2
+                    and prog.body[-1][0] in ("argmax-vec", "argmin-vec")
+                    and isinstance(prog.body[-1][1], str)
+                    and prog.body[-1][1] in ev_res.env
+                ):
+                    v_sv = ev_res.env[prog.body[-1][1]]
+                    if isinstance(v_sv, shrdlu.StreamVal) and v_sv.data.ndim == 3 and v_sv.data.shape[-1] == lst.out:
+                        sv_d = v_sv.data.detach().cpu().to(torch.float64)
+                        if lst.readout == "last":
+                            sv_d = sv_d[:, -1]
+                        if sv_d.shape == bl_va.shape:
+                            sv_max = sv_d.amax(-1)
+                            sv_min = sv_d.amin(-1)
+                            sv_at_b = sv_d.gather(-1, b_pred.unsqueeze(-1)).squeeze(-1)
+                            tie_ok = ((sv_max - sv_at_b) < 1e-6) if prog.body[-1][0] == "argmax-vec" else ((sv_at_b - sv_min) < 1e-6)
+                            eq_m = eq_m | (((sv_max - sv_min) > 1e-6) & tie_ok)
+                eval_agree = float(eq_m.float().mean().item())
 
     # Annotate discrete-model provenance with dual S/R basis tags using Stage 1's `rs_lenses`!
     basis_counts: dict[str, int] = {}
@@ -9729,12 +9772,11 @@ def decompile(
             x_cal = x[: max(1, x.shape[0] // 2)]
             skw = dict(simplify_kwargs or {})
             is_large_lm = lst.out >= 4096
-            auto_keep = cfg.simplify_keep if cfg.simplify_keep is not None else (0.92 if is_large_lm else 0.995)
             auto_max_kl = cfg.simplify_max_kl if is_large_lm else min(cfg.simplify_max_kl, 0.005)
             auto_max_tail_kl = cfg.simplify_max_tail_kl if is_large_lm else min(cfg.simplify_max_tail_kl, 0.02)
-            skw.setdefault("keep", auto_keep)
             skw.setdefault("max_kl", auto_max_kl)
             skw.setdefault("max_tail_kl", auto_max_tail_kl)
+            skw.setdefault("min_score", cfg.simplify_min_score)
             skw.setdefault("max_rounds", cfg.simplify_max_rounds)
             skw.setdefault("scalar", lst.out == 1)
             skw.setdefault("dtype", dt)
@@ -9746,13 +9788,16 @@ def decompile(
                 for ly in s_res.listing.layers
             )
             removed_ov_mlp = max(0, n_live_before - n_live_after)
-            stages_rep = s_res.report.get("stages") or []
-            last_st = stages_rep[-1] if stages_rep else {}
-            st_ag = float(last_st.get("agree", 1.0))
-            st_kl = float(last_st.get("kl", 0.0))
-            fid_ok = (auto_keep is None or st_ag >= float(auto_keep) - 1e-6) and (
-                lst.out == 1 or auto_max_kl is None or st_kl <= float(auto_max_kl) + 1e-6
-            )
+            if lst.out == 1:
+                st_sc = s_res.report.get("score")
+                fid_ok = st_sc is None or float(st_sc) >= float(skw["min_score"]) - 1e-6
+            else:
+                st_kl = float(s_res.report.get("kl") or 0.0)
+                st_tail = float(s_res.report.get("tail_kl") or 0.0)
+                fid_ok = (
+                    (skw["max_kl"] is None or st_kl <= float(skw["max_kl"]) + 1e-6)
+                    and (skw["max_tail_kl"] is None or st_tail <= float(skw["max_tail_kl"]) + 1e-6)
+                )
             # Always apply when explicitly requested (`simplify_first=True`); for auto-simplify,
             # apply only when it actually removed OV/MLP units while respecting fidelity bounds
             # (avoids needless basis rotation / rounding drift on already-minimal compiled models).
@@ -10381,7 +10426,7 @@ def decompile_prompt(
         lg_ab_c = interp.interpret(lst, x_dev, ablate=ab_circ, logits_only=True, prepared=prep).logits
         lg_c_t = lg_ab_c[0, t_pos].detach().float() if lg_ab_c.ndim == 3 else lg_ab_c[0].detach().float()
         c_margin = float((lg_c_t[ans_id] - lg_c_t[dist_id]).item()) if ans_id != dist_id else float(lg_c_t[ans_id].item())
-        c_kl, _ = _kl_and_agree(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
+        c_kl, _ = _kl_stats(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
         prompt_causal["circuit_ablate_margin"] = round(c_margin, 4)
         prompt_causal["circuit_margin_drop"] = round(base_margin - c_margin, 4)
         prompt_causal["circuit_ablate_kl"] = round(c_kl, 5)
@@ -10401,7 +10446,7 @@ def decompile_prompt(
             lg_ab_r = interp.interpret(lst, x_dev, ablate=ab_rand, logits_only=True, prepared=prep).logits
             lg_r_t = lg_ab_r[0, t_pos].detach().float() if lg_ab_r.ndim == 3 else lg_ab_r[0].detach().float()
             r_margin = float((lg_r_t[ans_id] - lg_r_t[dist_id]).item()) if ans_id != dist_id else float(lg_r_t[ans_id].item())
-            r_kl, _ = _kl_and_agree(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
+            r_kl, _ = _kl_stats(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
             prompt_causal["random_margin_drop"] = round(base_margin - r_margin, 4)
             prompt_causal["random_ablate_kl"] = round(r_kl, 5)
 

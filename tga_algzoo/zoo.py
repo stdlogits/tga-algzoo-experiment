@@ -331,9 +331,12 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
             "circuit_units": len(g["nodes"]),
             "units": sr.get("raw", {}).get("units", g["n_units"]),
             "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
-            "circuit_agree": g["circuit_agree"],
+            "circuit_kl": g.get("circuit_kl"),
+            "circuit_tail_kl": g.get("circuit_tail_kl"),
+            "circuit_score": g.get("circuit_score"),
             "kl": sr.get("kl", g.get("kl")),
             "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+            "score": sr.get("score", g.get("score")),
             "path": f"{rel_path}/seed{seed}",
             "cached": True,
         }
@@ -389,9 +392,12 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
         "circuit_units": len(g["nodes"]),
         "units": sr.get("raw", {}).get("units", g["n_units"]),
         "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
-        "circuit_agree": g["circuit_agree"],
+        "circuit_kl": g.get("circuit_kl"),
+        "circuit_tail_kl": g.get("circuit_tail_kl"),
+        "circuit_score": g.get("circuit_score"),
         "kl": sr.get("kl", g.get("kl")),
         "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+        "score": sr.get("score", g.get("score")),
         "path": f"{rel_path}/seed{seed}",
         "cached": False,
     }
@@ -440,6 +446,17 @@ def export(
     # Heaviest models (largest hidden size and seq_len) first for smooth parallel load balancing.
     jobs.sort(key=lambda j: (-j[2], -j[3], j[5]))
 
+    def _fmt_seed(r: dict) -> str:
+        if r["cached"]:
+            return "cached"
+        if r.get("circuit_score") is not None:
+            fid = f"score={r['circuit_score']:.3f}"
+        elif r.get("circuit_kl") is not None:
+            fid = f"kl={r['circuit_kl']:.4f}"
+        else:
+            fid = ""
+        return f"{r['units']}->{r['simplified_units']}u" + (f", {fid}" if fid else "")
+
     devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
     seed_results = run_device_pool(
         _export_zoo_seed_one,
@@ -448,8 +465,7 @@ def export(
         workers=workers,
         threads=threads,
         on_result=lambda i, n, r: print(
-            f"[{i}/{n}] {r['path']} "
-            f"({'cached' if r['cached'] else f'{r['units']}->{r['simplified_units']}u, agree={r['circuit_agree']:.3f}'})",
+            f"[{i}/{n}] {r['path']} ({_fmt_seed(r)})",
             flush=True,
         ),
     )
@@ -567,8 +583,8 @@ for `median`, rounded as they show it).
 
 Each seed is mechanistically simplified (`simplify.py`) into `simplified.etaoin` using deterministic
 RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, and rounding while
-preserving fidelity on calibration inputs (default ≥ {keep:.1%} agreement, mean KL ≤ 0.05 nats,
-worst-1% tail KL ≤ 0.25 nats). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
+preserving fidelity on calibration inputs (default mean KL ≤ {max_kl} nats,
+worst-1% tail KL ≤ {max_tail_kl} nats; or 1 − RMSE/sd ≥ {min_score:.1%} for scalar tasks). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
 directly on the simplified listing using `neuron-lens`-style single-pass RelP attribution: direct
 residual read pushes (`w_write · w_read` weighted by RelP pre-activation gradients), bilinear
 `K -> Q` (`B_h`) routing attribution, and first-order intra-head `Q / α / β -> OV` routing shares.
@@ -709,7 +725,10 @@ def card(rows: list[dict], out: str | Path) -> str:
 
     from .unit_graph import circuit_report
 
-    keep = inspect.signature(circuit_report).parameters["keep"].default
+    params = inspect.signature(circuit_report).parameters
+    max_kl = params["max_kl"].default
+    max_tail_kl = params["max_tail_kl"].default
+    min_score = params["min_score"].default
     text = CARD_HEAD.format(
         glance=_glance(rows),
         n_cells=len(rows),
@@ -717,7 +736,9 @@ def card(rows: list[dict], out: str | Path) -> str:
         n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
         steps=ZOO_TRAIN["steps"],
         batch=ZOO_TRAIN["batch_size"],
-        keep=keep,
+        max_kl=max_kl,
+        max_tail_kl=max_tail_kl,
+        min_score=min_score,
     )
     text += "\n".join(lines) + "\n\nSeeds: the range of the metric over the cell's seeds.\n"
     text += _census_section(out) + CARD_TAIL
