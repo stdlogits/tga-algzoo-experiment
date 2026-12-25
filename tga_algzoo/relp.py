@@ -31,11 +31,57 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .asm import EPS, Listing
+from .asm import EPS, Listing, PreparedListing
 from .gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
 from .runtime import configure_cuda_backend
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    _HAS_TRITON = False
+
 HALF_RULE_BETA = 0.5
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _tail_agg_lassq_kernel(
+        x_ptr,
+        out_ptr,
+        B,
+        N,
+        stride_b,
+        inv_B,
+        ADD_HALF_MAX: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs < N
+        row_ptr = x_ptr + offs.to(tl.int64)
+        scale = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        sum_sq = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for _ in range(B):
+            v = tl.load(row_ptr, mask=mask, other=0.0).to(tl.float32)
+            row_ptr += stride_b
+            av = tl.abs(v)
+            gt = av > scale
+            safe_av = tl.where(gt, av, 1.0)
+            safe_sc = tl.where(scale > 0.0, scale, 1.0)
+            r_up = scale / safe_av
+            r_dn = av / safe_sc
+            sum_sq = tl.where(
+                gt,
+                sum_sq * (r_up * r_up) + 1.0,
+                tl.where(scale > 0.0, sum_sq + r_dn * r_dn, sum_sq),
+            )
+            scale = tl.where(gt, av, scale)
+        rms = tl.sqrt(sum_sq * inv_B) * scale
+        res = rms + 0.5 * scale if ADD_HALF_MAX else rms
+        tl.store(out_ptr + offs, res, mask=mask)
 
 
 def _relp_norm(r: torch.Tensor) -> torch.Tensor:
@@ -60,20 +106,115 @@ def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a * b).detach() + HALF_RULE_BETA * (da * b.detach() + a.detach() * db)
 
 
+def _topk_vals_dim0(pb: torch.Tensor, k: int, acc_dt: torch.dtype) -> torch.Tensor:
+    """Return top-`k` values along batch dim 0 with coalesced transpose along `dim=-1`."""
+    B = pb.shape[0]
+    out_shape = pb.shape[1:]
+    N = pb.numel() // max(1, B)
+    if N <= 1:
+        return pb.topk(k, dim=0, sorted=False).values.to(acc_dt)
+    pb2 = pb.reshape(B, N)
+    tile_n = max(1, (16 * 1024 * 1024) // max(1, B * pb.element_size()))
+    if N <= tile_n:
+        vals = pb2.transpose(0, 1).contiguous().topk(k, dim=-1, sorted=False).values.to(acc_dt)
+        return vals.transpose(0, 1).contiguous().view(k, *out_shape)
+    out = torch.empty((k, N), dtype=acc_dt, device=pb.device)
+    for n0 in range(0, N, tile_n):
+        n1 = min(N, n0 + tile_n)
+        vals = pb2[:, n0:n1].transpose(0, 1).contiguous().topk(k, dim=-1, sorted=False).values.to(acc_dt)
+        out[:, n0:n1] = vals.transpose(0, 1)
+    return out.view(k, *out_shape)
+
+
+def _topk_mean_dim0(pb: torch.Tensor, k: int, acc_dt: torch.dtype) -> torch.Tensor:
+    """Mean of top-`k` values along batch dim 0 using coalesced transpose tiles."""
+    B = pb.shape[0]
+    out_shape = pb.shape[1:]
+    N = pb.numel() // max(1, B)
+    if N <= 1:
+        return pb.topk(k, dim=0, sorted=False).values.to(acc_dt).mean(dim=0)
+    pb2 = pb.reshape(B, N)
+    tile_n = max(1, (16 * 1024 * 1024) // max(1, B * pb.element_size()))
+    if N <= tile_n:
+        return (
+            pb2.transpose(0, 1)
+            .contiguous()
+            .topk(k, dim=-1, sorted=False)
+            .values.to(acc_dt)
+            .mean(dim=-1)
+            .view(out_shape)
+        )
+    out = torch.empty(N, dtype=acc_dt, device=pb.device)
+    for n0 in range(0, N, tile_n):
+        n1 = min(N, n0 + tile_n)
+        out[n0:n1] = (
+            pb2[:, n0:n1]
+            .transpose(0, 1)
+            .contiguous()
+            .topk(k, dim=-1, sorted=False)
+            .values.to(acc_dt)
+            .mean(dim=-1)
+        )
+    return out.view(out_shape)
+
+
 def _tail_agg_tensor(per_batch: torch.Tensor) -> torch.Tensor:
     """On-device `RMS + 0.5 * CVaR_99` reduction over batch dimension 0 (returns a detached tensor)."""
     pb = per_batch.detach()
-    if pb.dtype in (torch.float16, torch.bfloat16):
-        pb = pb.float()
-    scale = pb.amax(dim=0)
-    pb_s = pb / scale.clamp_min(1e-30)
-    rms = pb_s.pow(2).mean(dim=0).sqrt() * scale
+    acc_dt = torch.float32 if pb.dtype in (torch.float16, torch.bfloat16) else pb.dtype
     B = pb.shape[0]
-    if B > 4:
-        k = max(1, math.ceil(0.01 * B))
-        top1 = pb.topk(k, dim=0, sorted=False).values.mean(dim=0)
-        return rms + 0.5 * top1
-    return rms
+    out_shape = pb.shape[1:]
+    if B == 0:
+        return torch.zeros(out_shape, dtype=acc_dt, device=pb.device)
+    if B == 1:
+        return pb[0].abs().to(acc_dt)
+
+    k = max(1, math.ceil(0.01 * B)) if B > 4 else 0
+    N = pb.numel() // B
+    if N == 0:
+        return torch.empty(out_shape, dtype=acc_dt, device=pb.device)
+
+    # Fused 1-pass coalesced BLAS `lassq` Triton kernel on CUDA (zero FP32 intermediate, overflow-free)
+    if pb.is_cuda and _HAS_TRITON and acc_dt == torch.float32 and N >= 512 and B <= 256:
+        pb2 = pb.reshape(B, N)
+        if pb2.stride(1) != 1:
+            pb2 = pb2.contiguous()
+        out_flat = torch.empty(N, dtype=torch.float32, device=pb.device)
+        block_n = 256 if N >= 1024 else 128
+        grid = ((N + block_n - 1) // block_n,)
+        _tail_agg_lassq_kernel[grid](
+            pb2,
+            out_flat,
+            B,
+            N,
+            pb2.stride(0),
+            1.0 / float(B),
+            ADD_HALF_MAX=(k == 1),
+            BLOCK_N=block_n,
+        )
+        res = out_flat.view(out_shape)
+        if k > 1:
+            return res + 0.5 * _topk_mean_dim0(pb, k, acc_dt)
+        return res
+
+    # Fast pure-PyTorch path (CPU / MPS / float64 / non-Triton / small-N large-B):
+    # `vector_norm` reads bf16/fp16 directly into fp32 without materializing intermediate copies.
+    rms = torch.linalg.vector_norm(pb, dim=0, dtype=acc_dt) * (1.0 / math.sqrt(B))
+    need_scale = (k == 1) or (acc_dt == torch.float32 and pb.device.type == "cpu")
+    scale = pb.amax(dim=0).to(acc_dt) if need_scale else None
+    if acc_dt == torch.float32 and pb.device.type == "cpu" and scale is not None:
+        bad = (~torch.isfinite(rms)) | ((scale > 0) & (rms == 0))
+        if bool(bad.any().item()):
+            s_safe = scale.clamp_min(1e-30)
+            rms_fb = (pb.float() / s_safe).pow(2).mean(dim=0).sqrt() * scale
+            rms = torch.where(bad, rms_fb, rms)
+
+    if k == 0:
+        return rms
+    if k == 1:
+        assert scale is not None
+        return rms + 0.5 * scale
+    return rms + 0.5 * _topk_mean_dim0(pb, k, acc_dt)
 
 
 def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
@@ -90,7 +231,8 @@ class _StreamingTailAgg:
     """Chunk-streaming equivalent of `_tail_agg` over batch dimension 0.
 
     Avoids materializing `[B, ...]` concatenations across chunks and reduces `topk` work by
-    keeping only each chunk's top-`k` values (`k = ceil(0.01 * B)`).
+    keeping only each chunk's top-`k` values (`k = ceil(0.01 * B)`). For `k == 1` (`4 < B <= 100`),
+    skips `topk` completely because the running max `_scale` already is the exact top-1 value.
     """
 
     def __init__(self, total_B: int) -> None:
@@ -102,32 +244,40 @@ class _StreamingTailAgg:
 
     def update(self, chunk: torch.Tensor) -> None:
         pb = chunk.detach()
-        if pb.dtype in (torch.float16, torch.bfloat16):
-            pb = pb.float()
-        c_max = pb.amax(dim=0)
+        acc_dt = torch.float32 if pb.dtype in (torch.float16, torch.bfloat16) else pb.dtype
+        c_max = pb.amax(dim=0).to(acc_dt)
+        c_norm = torch.linalg.vector_norm(pb, dim=0, dtype=acc_dt)
+        if acc_dt == torch.float32 and pb.device.type == "cpu":
+            bad = (~torch.isfinite(c_norm)) | ((c_max > 0) & (c_norm == 0))
+            if bool(bad.any().item()):
+                s_fb = c_max.clamp_min(1e-30)
+                c_norm = torch.where(bad, (pb.float() / s_fb).pow(2).sum(dim=0).sqrt() * c_max, c_norm)
         if self._scale is None:
             self._scale = c_max
             s_safe = c_max.clamp_min(1e-30)
-            self._sum_sq_scaled = (pb / s_safe).pow(2).sum(dim=0)
+            self._sum_sq_scaled = (c_norm / s_safe).square()
         else:
             new_scale = torch.maximum(self._scale, c_max)
-            ratio = self._scale / new_scale.clamp_min(1e-30)
             s_safe = new_scale.clamp_min(1e-30)
-            self._sum_sq_scaled = self._sum_sq_scaled * (ratio * ratio) + (pb / s_safe).pow(2).sum(dim=0)
+            r_old = self._scale / s_safe
+            r_new = c_norm / s_safe
+            self._sum_sq_scaled = self._sum_sq_scaled * (r_old * r_old) + r_new * r_new
             self._scale = new_scale
-        if self.k > 0:
+        if self.k > 1:
             ck = min(self.k, pb.shape[0])
-            self._top_chunks.append(pb.topk(ck, dim=0, sorted=False).values)
+            self._top_chunks.append(_topk_vals_dim0(pb, ck, acc_dt))
 
     def finalize_tensor(self) -> torch.Tensor:
         assert self._scale is not None and self._sum_sq_scaled is not None
         rms = (self._sum_sq_scaled / float(self.total_B)).sqrt() * self._scale
-        if self.k > 0:
+        if self.k == 1:
+            return rms + 0.5 * self._scale
+        if self.k > 1:
             merged = self._top_chunks[0] if len(self._top_chunks) == 1 else torch.cat(self._top_chunks, dim=0)
             top1 = (
                 merged.mean(dim=0)
                 if merged.shape[0] <= self.k
-                else merged.topk(self.k, dim=0, sorted=False).values.mean(dim=0)
+                else _topk_mean_dim0(merged, self.k, merged.dtype)
             )
             return rms + 0.5 * top1
         return rms
@@ -164,19 +314,29 @@ def _relp_pass(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     collect_trace: bool = False,
+    need_logits: bool = True,
+    need_preds: bool = False,
     pos_mask: torch.Tensor | None = None,
     target_tokens: tuple[int, int] | int | None = None,
     target_site: tuple[int, int, torch.Tensor] | None = None,
+    prepared: PreparedListing | None = None,
 ) -> tuple[dict[str, np.ndarray], dict | None]:
-    dev = x.device if device is None else torch.device(device)
+    if prepared is not None and device is None:
+        dev = prepared.device
+    else:
+        dev = x.device if device is None else torch.device(device)
     if dev.type == "cuda":
         configure_cuda_backend(dev)
     if dtype is None:
-        dtype = torch.float32 if dev.type == "mps" else torch.float64
+        if prepared is not None:
+            dtype = prepared.dtype
+        else:
+            dtype = torch.float32 if dev.type == "mps" else torch.float64
     elif dev.type == "mps" and dtype == torch.float64:
         dtype = torch.float32
     if x.device != dev:
         x = x.to(dev)
+    use_prep = prepared is not None and prepared.device == dev and prepared.dtype == dtype
 
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=dtype, device=dev)
     B, T = x.shape
@@ -190,20 +350,23 @@ def _relp_pass(
     every = slice(None)
 
     emb_writes: dict[str, torch.Tensor] = {}
+    emb_t = prepared.embed if use_prep else T_(lst.embed)
     if lst.vocab is not None:
-        w_tok = T_(lst.embed)[x]
+        w_tok = emb_t[x]
         r = w_tok
         if collect_trace:
             emb_writes["token"] = w_tok.detach()
     else:
-        w_x = x.to(dtype)[..., None] * T_(lst.embed[0])
+        w_x = x.to(dtype)[..., None] * emb_t[0]
         r = w_x
         if collect_trace:
             emb_writes["x"] = w_x.detach()
     if lst.val_bias is not None:
-        r = r + T_(lst.val_bias)
+        vb_t = prepared.val_bias if (use_prep and prepared.val_bias is not None) else T_(lst.val_bias)
+        r = r + vb_t
     if lst.pos_embed:
-        w_pos = T_(lst.pos)[:T].unsqueeze(0).expand(B, T, d)
+        pos_t = prepared.pos if (use_prep and prepared.pos is not None) else T_(lst.pos)
+        w_pos = pos_t[:T].unsqueeze(0).expand(B, T, d)
         r = r + w_pos
         if collect_trace:
             emb_writes["pos"] = w_pos.detach()
@@ -217,6 +380,7 @@ def _relp_pass(
     ov_acts: list[torch.Tensor | None] = []
     mlp_acts: list[torch.Tensor | None] = []
     live_heads_per_layer: list[list[int]] = []
+    live_mlp_per_layer: list[list[int]] = []
     layer_traces: list[dict] = []
 
     bank_sources: list[torch.Tensor] = [r] if use_br else []
@@ -224,6 +388,7 @@ def _relp_pass(
 
     for l, ly in enumerate(lst.layers):
         H, D = ly.heads, ly.head_dim
+        pl = prepared.layers[l] if use_prep else None
         at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
         is_last_only = last and l == L - 1
@@ -234,19 +399,16 @@ def _relp_pass(
         if use_br:
             attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
             if ly.attn_router is not None:
+                rq = pl.attn_router_q if (pl is not None and pl.attn_router_q is not None) else T_(ly.attn_router[0])
+                rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev)
                 if collect_trace:
-                    r, attn_rw_t = _relp_route_bank(
-                        attn_srcs,
-                        T_(ly.attn_router[0]),
-                        torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev),
-                        return_weights=True,
-                    )
+                    r, attn_rw_t = _relp_route_bank(attn_srcs, rq, rb, return_weights=True)
                 else:
-                    r = _relp_route_bank(attn_srcs, T_(ly.attn_router[0]), torch.as_tensor(ly.attn_router[1], dtype=rt_b_dt, device=dev))
+                    r = _relp_route_bank(attn_srcs, rq, rb)
             else:
                 r = sum(attn_srcs[1:], attn_srcs[0])
 
-        lh = [h for h in range(H) if ly.ov[h, :, 2].any()]
+        lh = list(pl.live_heads) if pl is not None else [h for h in range(H) if ly.ov[h, :, 2].any()]
         live_heads_per_layer.append(lh)
         lt: dict = {"mixer": ly.mixer, "lh": lh, "at": at} if collect_trace else {}
         if collect_trace and attn_rw_t is not None:
@@ -265,13 +427,30 @@ def _relp_pass(
             HlD = Hl * D
             inv_rms_a = torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
             nr = r * inv_rms_a
-            B_mat = T_(ly.B[lh])
             if collect_trace:
                 lt["inv_rms_attn"] = inv_rms_a
 
             if ly.mixer == "btga":
-                W_qg = T_(np.concatenate([ly.q[lh].reshape(HlD, d), ly.ov[lh, :, 0].reshape(HlD, d)], axis=0))
-                W_kv = T_(np.concatenate([ly.k[lh].reshape(HlD, d), ly.ov[lh, :, 1].reshape(HlD, d)], axis=0))
+                if (
+                    pl is not None
+                    and Hl == H
+                    and pl.W_qg is not None
+                    and pl.W_kv is not None
+                    and pl.gamma is not None
+                    and pl.B is not None
+                    and pl.Wo is not None
+                ):
+                    W_qg = pl.W_qg
+                    W_kv = pl.W_kv
+                    gamma_t = pl.gamma
+                    B_mat = pl.B
+                    Wo_t = pl.Wo
+                else:
+                    W_qg = T_(np.concatenate([ly.q[lh].reshape(HlD, d), ly.ov[lh, :, 0].reshape(HlD, d)], axis=0))
+                    W_kv = T_(np.concatenate([ly.k[lh].reshape(HlD, d), ly.ov[lh, :, 1].reshape(HlD, d)], axis=0))
+                    gamma_t = T_(ly.gamma[lh])
+                    B_mat = T_(ly.B[lh])
+                    Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
                 q_pre_f, g_pre = (nr[:, at] @ W_qg.T).split(HlD, dim=-1)
                 k_pre_f, v_f = (nr @ W_kv.T).split(HlD, dim=-1)
                 if collect_trace:
@@ -283,7 +462,7 @@ def _relp_pass(
                 k_pre = k_pre_f.reshape(B, T, Hl, D)
                 qs, ks = _relp_silu(q_pre), _relp_silu(k_pre)
                 # Q/K norms keep their true derivative (neuron-lens: include_qk_norms=False)
-                q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * T_(ly.gamma[lh])
+                q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * gamma_t
                 k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + EPS)
                 q.retain_grad()
                 k.retain_grad()
@@ -321,39 +500,64 @@ def _relp_pass(
                         "sig_g": g.detach().reshape(B, Tq, Hl, D),
                         "B_mat": B_mat.detach(),
                     })
-                attn_write_br = act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                attn_write_br = act_ov @ Wo_t
                 r = r[:, at] + attn_write_br
             else:  # bgdn
-                W_all = T_(
-                    np.concatenate(
-                        [
-                            ly.q[lh].reshape(HlD, d),
-                            ly.k[lh].reshape(HlD, d),
-                            ly.ov[lh, :, 1].reshape(HlD, d),
-                            ly.a_read[lh],
-                            ly.b_read[lh],
-                        ],
-                        axis=0,
+                decay_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                if (
+                    pl is not None
+                    and pl.W_all_sub is not None
+                    and pl.W_g_sub is not None
+                    and pl.qkv_conv_sub is not None
+                    and pl.A_log_sub is not None
+                    and pl.dt_bias_sub is not None
+                    and pl.Wo_sub is not None
+                    and pl.B_sub is not None
+                ):
+                    W_all = pl.W_all_sub
+                    W_g = pl.W_g_sub
+                    qkv_conv = pl.qkv_conv_sub
+                    A_log_t = pl.A_log_sub
+                    dt_bias_t = pl.dt_bias_sub
+                    Wo_t = pl.Wo_sub
+                    B_mat = pl.B_sub
+                else:
+                    W_all = T_(
+                        np.concatenate(
+                            [
+                                ly.q[lh].reshape(HlD, d),
+                                ly.k[lh].reshape(HlD, d),
+                                ly.ov[lh, :, 1].reshape(HlD, d),
+                                ly.a_read[lh],
+                                ly.b_read[lh],
+                            ],
+                            axis=0,
+                        )
                     )
-                )
+                    W_g = T_(ly.ov[lh, :, 0].reshape(HlD, d))
+                    qkv_conv = T_(
+                        np.concatenate(
+                            [
+                                ly.q_conv[lh].reshape(HlD, lst.conv_size),
+                                ly.k_conv[lh].reshape(HlD, lst.conv_size),
+                                ly.v_conv[lh].reshape(HlD, lst.conv_size),
+                            ],
+                            axis=0,
+                        )
+                    )
+                    A_log_t = torch.as_tensor(np.ascontiguousarray(ly.A_log[lh]), dtype=decay_dt, device=dev)
+                    dt_bias_t = torch.as_tensor(np.ascontiguousarray(ly.dt_bias[lh]), dtype=decay_dt, device=dev)
+                    Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                    B_mat = T_(ly.B[lh])
+
                 qkv_lin, raw_a, raw_b = (nr @ W_all.T).split((3 * HlD, Hl, Hl), dim=-1)
-                g_pre = nr[:, at] @ T_(ly.ov[lh, :, 0].reshape(HlD, d)).T
+                g_pre = nr[:, at] @ W_g.T
                 if collect_trace:
                     qkv_lin.retain_grad()
                     raw_a.retain_grad()
                     raw_b.retain_grad()
                     g_pre.retain_grad()
 
-                qkv_conv = T_(
-                    np.concatenate(
-                        [
-                            ly.q_conv[lh].reshape(HlD, lst.conv_size),
-                            ly.k_conv[lh].reshape(HlD, lst.conv_size),
-                            ly.v_conv[lh].reshape(HlD, lst.conv_size),
-                        ],
-                        axis=0,
-                    )
-                )
                 qkv_pre = causal_depthwise_conv(qkv_lin, qkv_conv)
                 q_act, k_act, v_act = _relp_silu(qkv_pre).split(HlD, dim=-1)
                 q_act = q_act.reshape(B, T, Hl, D)
@@ -367,12 +571,7 @@ def _relp_pass(
                 q.retain_grad()
                 k.retain_grad()
 
-                decay_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-                decay = gdn_decay(
-                    raw_a,
-                    torch.as_tensor(np.ascontiguousarray(ly.A_log[lh]), dtype=decay_dt, device=dev),
-                    torch.as_tensor(np.ascontiguousarray(ly.dt_bias[lh]), dtype=decay_dt, device=dev),
-                )
+                decay = gdn_decay(raw_a, A_log_t, dt_bias_t)
                 decay.retain_grad()
                 alpha = decay.exp()
                 raw_b_f = raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
@@ -412,13 +611,14 @@ def _relp_pass(
                         "g_pre": g_pre,
                         "v_act": v_act.detach(),
                         "alpha": alpha.detach(),
+                        "decay": decay.detach(),
                         "beta": beta.detach(),
                         "inv_rms_o": inv_rms_o,
                         "sig_g": g.detach().reshape(B, Tq, Hl, D),
                         "B_mat": B_mat.detach(),
                         "is_last_only": is_last_only,
                     })
-                attn_write_br = act_ov @ T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                attn_write_br = act_ov @ Wo_t
                 r = r[:, at] + attn_write_br
 
         if use_br:
@@ -426,35 +626,48 @@ def _relp_pass(
             cell_partial = aw if opens else cell_partial[:, at] + aw
             mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
             if ly.mlp_router is not None:
+                rq = pl.mlp_router_q if (pl is not None and pl.mlp_router_q is not None) else T_(ly.mlp_router[0])
+                rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev)
                 if collect_trace:
-                    r, mlp_rw_t = _relp_route_bank(
-                        mlp_srcs,
-                        T_(ly.mlp_router[0]),
-                        torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev),
-                        return_weights=True,
-                    )
+                    r, mlp_rw_t = _relp_route_bank(mlp_srcs, rq, rb, return_weights=True)
                     lt["mlp_rw"] = mlp_rw_t
                 else:
-                    r = _relp_route_bank(mlp_srcs, T_(ly.mlp_router[0]), torch.as_tensor(ly.mlp_router[1], dtype=rt_b_dt, device=dev))
+                    r = _relp_route_bank(mlp_srcs, rq, rb)
             else:
                 r = sum(mlp_srcs[1:], mlp_srcs[0])
 
         mlp_write_br: torch.Tensor | None = None
-        if M > 0 and ly.mlp[:, 2].any():
+        lm = (
+            list(pl.live_mlp)
+            if (pl is not None and M > 0)
+            else (np.flatnonzero(ly.mlp[:, 2].any(axis=-1)).tolist() if M > 0 else [])
+        )
+        live_mlp_per_layer.append(lm)
+        if M > 0 and lm:
+            Ml = len(lm)
             inv_rms_m = torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
             nrm = r * inv_rms_m
-            W_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
-            g_m, u_m = (nrm @ W_gu.T).split(M, dim=-1)
+            if pl is not None and pl.W_mlp_gu_sub is not None and pl.W_mlp_d_sub is not None:
+                W_gu = pl.W_mlp_gu_sub
+                W_d = pl.W_mlp_d_sub
+            elif Ml < M:
+                W_gu = T_(ly.mlp[lm, :2].transpose(1, 0, 2).reshape(2 * Ml, d))
+                W_d = T_(ly.mlp[lm, 2])
+            else:
+                W_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
+                W_d = T_(ly.mlp[:, 2])
+            g_m, u_m = (nrm @ W_gu.T).split(Ml, dim=-1)
             if collect_trace:
                 g_m.retain_grad()
                 u_m.retain_grad()
                 lt["inv_rms_mlp"] = inv_rms_m
                 lt["mlp_g_pre"] = g_m
                 lt["mlp_u_pre"] = u_m
+                lt["live_mlp"] = lm
             act_m = _relp_half(_relp_silu(g_m), u_m)
             act_m.retain_grad()
             mlp_acts.append(act_m)
-            mlp_write_br = act_m @ T_(ly.mlp[:, 2])
+            mlp_write_br = act_m @ W_d
             r = r + mlp_write_br
         else:
             mlp_acts.append(None)
@@ -475,78 +688,164 @@ def _relp_pass(
         final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
         if lst.readout_router is not None:
             rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+            rq = prepared.readout_router_q if (use_prep and prepared.readout_router_q is not None) else T_(lst.readout_router[0])
+            rb = prepared.readout_router_b if (use_prep and prepared.readout_router_b is not None) else torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev)
             if collect_trace:
-                r, readout_rw_t = _relp_route_bank(
-                    final_srcs,
-                    T_(lst.readout_router[0]),
-                    torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev),
-                    return_weights=True,
-                )
+                r, readout_rw_t = _relp_route_bank(final_srcs, rq, rb, return_weights=True)
             else:
-                r = _relp_route_bank(final_srcs, T_(lst.readout_router[0]), torch.as_tensor(lst.readout_router[1], dtype=rt_b_dt, device=dev))
+                r = _relp_route_bank(final_srcs, rq, rb)
         else:
             r = sum(final_srcs[1:], final_srcs[0])
 
     nr_out = _exact_norm(r)
     if collect_trace:
-        nr_out.retain_grad()
         inv_rms_out = torch.rsqrt(r.detach().pow(2).mean(-1, keepdim=True) + EPS)
 
-    W_U_t = T_(lst.reads)
+    W_U_t = prepared.reads if use_prep else T_(lst.reads)
+    V = W_U_t.shape[0]
+    logits: torch.Tensor | None = None
+    preds: torch.Tensor | None = None
+    g_nr_out_saved: torch.Tensor | None = None
 
-    def _tok_objective(flat_lg: torch.Tensor, pm_w: torch.Tensor | None) -> torch.Tensor:
-        if target_tokens is not None:
-            if isinstance(target_tokens, tuple):
-                t_pos, t_neg = target_tokens
-                per_tok = flat_lg[:, t_pos] - flat_lg[:, t_neg]
-            else:
-                per_tok = flat_lg[:, int(target_tokens)]
-            return (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
-        if scalar:
-            return (flat_lg[:, 0] * pm_w).sum() if pm_w is not None else flat_lg[:, 0].sum()
-        top2 = flat_lg.detach().topk(min(2, flat_lg.shape[-1]), dim=-1).indices
-        if top2.shape[-1] == 2:
-            idx = torch.arange(len(flat_lg), device=dev)
-            margin = flat_lg[idx, top2[:, 0]] - flat_lg[idx, top2[:, 1]]
-            centered = flat_lg - flat_lg.mean(dim=-1, keepdim=True)
-            spread = torch.sqrt(centered.pow(2).mean(dim=-1) + 1e-12)
-            per_tok = margin + 0.15 * spread
-            return (per_tok * pm_w).sum() if pm_w is not None else per_tok.sum()
-        return (flat_lg[:, 0] * pm_w).sum() if pm_w is not None else flat_lg[:, 0].sum()
+    def _chunked_preds(nr_src: torch.Tensor) -> torch.Tensor:
+        nr_e = nr_src[:, -1:] if (last and nr_src.shape[1] > 1) else nr_src
+        nr_f = nr_e.reshape(-1, d)
+        N_p = nr_f.shape[0]
+        p_out = torch.empty(N_p, dtype=torch.long, device=dev)
+        W_U_T_loc = W_U_t.T
+        for s in range(0, N_p, 256):
+            e = min(N_p, s + 256)
+            p_out[s:e] = (nr_f[s:e] @ W_U_T_loc).argmax(dim=-1)
+        p_v = p_out.view(B, nr_e.shape[1])
+        return p_v[:, -1] if last else p_v
 
     # Siphonophore zooid target: trace an intermediate residual direction at `(layer_l, pos_t)`!
     if target_site is not None:
+        if collect_trace:
+            nr_out.retain_grad()
         z_l, z_pos, z_dir = target_site
         z_dir_t = z_dir.to(device=dev, dtype=dtype)
         z_r = layer_traces[z_l].pop("_zooid_r") if (collect_trace and z_l < len(layer_traces) and "_zooid_r" in layer_traces[z_l]) else r
         obj = (z_r[:, z_pos] @ z_dir_t).sum()
-        logits = (nr_out.detach() @ W_U_t.T)
-        if last:
-            logits = logits[:, -1]
-    # When pos_mask is active and no full trace is needed, gather masked positions BEFORE `@ W_U.T`
-    # so large-vocabulary LMs (V >= 50k) never materialize full `[B, T, V]` logits/grad buffers!
-    elif pos_mask is not None and not last and not collect_trace:
-        pm = pos_mask.to(device=dev, dtype=dtype).reshape(-1)
-        nz = pm > 0
-        nr_sel = nr_out.reshape(-1, d)[nz]
-        pm_w = pm[nz]
-        flat = nr_sel @ W_U_t.T
-        obj = _tok_objective(flat, pm_w)
+        if collect_trace:
+            with torch.no_grad():
+                if need_logits:
+                    logits = nr_out.detach() @ W_U_t.T
+                    if last:
+                        logits = logits[:, -1]
+                elif need_preds:
+                    preds = _chunked_preds(nr_out.detach())
+        obj.backward()
+        if collect_trace:
+            g_nr_out_saved = nr_out.grad.detach() if nr_out.grad is not None else torch.zeros_like(nr_out)
     else:
-        logits = nr_out @ W_U_t.T
-        if last:
-            logits = logits[:, -1]
-        if pos_mask is not None and logits.ndim == 3:
-            pm = pos_mask.to(device=dev, dtype=logits.dtype).reshape(-1)
-            flat = logits.reshape(-1, logits.shape[-1])
-            nz = pm > 0
-            flat = flat[nz]
-            pm_w = pm[nz]
-        else:
-            flat = logits.reshape(-1, logits.shape[-1])
-            pm_w = None
-        obj = _tok_objective(flat, pm_w)
-    obj.backward()
+        # Exact analytic chunked readout gradient: zero [B, T, V] autograd graph!
+        acc_dt = torch.float64 if dtype == torch.float64 else torch.float32
+        with torch.no_grad():
+            nr_det = nr_out.detach()
+            nr_eff = nr_det[:, -1:] if (last and nr_det.shape[1] > 1) else nr_det
+            nr_flat = nr_eff.reshape(-1, d)
+            if pos_mask is not None and not last:
+                pm = pos_mask.to(device=dev, dtype=acc_dt).reshape(-1)
+                nz = pm > 0
+                nr_work = nr_flat[nz]
+                pm_w: torch.Tensor | None = pm[nz]
+            else:
+                nz = None
+                nr_work = nr_flat
+                pm_w = None
+
+            N_work = nr_work.shape[0]
+            logits_chunks: list[torch.Tensor] | None = (
+                [] if (collect_trace and need_logits and nz is None) else None
+            )
+            preds_chunks: list[torch.Tensor] | None = (
+                [] if (collect_trace and need_preds and not need_logits and nz is None) else None
+            )
+
+            if N_work == 0:
+                g_work = torch.empty((0, d), dtype=acc_dt, device=dev)
+                logits_chunks = None
+                preds_chunks = None
+            elif target_tokens is not None:
+                if isinstance(target_tokens, tuple):
+                    w_dir = W_U_t[target_tokens[0]].to(acc_dt) - W_U_t[target_tokens[1]].to(acc_dt)
+                else:
+                    w_dir = W_U_t[int(target_tokens)].to(acc_dt)
+                g_work = w_dir.unsqueeze(0).expand(N_work, d)
+                if pm_w is not None:
+                    g_work = g_work * pm_w.unsqueeze(-1)
+                logits_chunks = None
+                preds_chunks = None
+            elif scalar or V == 1:
+                w_dir = W_U_t[0].to(acc_dt)
+                g_work = w_dir.unsqueeze(0).expand(N_work, d)
+                if pm_w is not None:
+                    g_work = g_work * pm_w.unsqueeze(-1)
+                logits_chunks = None
+                preds_chunks = None
+            else:
+                W_acc = W_U_t.to(acc_dt)
+                W_tilde = W_acc - W_acc.mean(dim=0, keepdim=True)
+                C_U = (W_tilde.T @ W_tilde) * (1.0 / float(V))
+                g_work = torch.empty((N_work, d), dtype=acc_dt, device=dev)
+                chunk = 256
+                W_U_T = W_U_t.T
+                for s in range(0, N_work, chunk):
+                    e = min(N_work, s + chunk)
+                    h_c = nr_work[s:e]
+                    lg_c = h_c @ W_U_T
+                    if logits_chunks is not None:
+                        logits_chunks.append(lg_c)
+                    top2 = lg_c.topk(2, dim=-1).indices
+                    if preds_chunks is not None:
+                        preds_chunks.append(top2[:, 0])
+                    g_margin = W_acc[top2[:, 0]] - W_acc[top2[:, 1]]
+                    h_acc = h_c.to(acc_dt)
+                    u_c = h_acc @ C_U
+                    var_c = (h_acc * u_c).sum(dim=-1).clamp_min(0.0)
+                    spread_c = torch.sqrt(var_c + 1e-12)
+                    g_c = g_margin + (0.15 / spread_c).unsqueeze(-1) * u_c
+                    if pm_w is not None:
+                        g_c = g_c * pm_w[s:e].unsqueeze(-1)
+                    g_work[s:e] = g_c
+
+            if nz is not None:
+                g_flat = torch.zeros_like(nr_flat)
+                g_flat[nz] = g_work.to(dtype)
+                g_eff = g_flat.view_as(nr_eff)
+            else:
+                g_eff = g_work.to(dtype).view_as(nr_eff)
+
+            if last and nr_det.shape[1] > 1:
+                g_nr_out_saved = torch.zeros_like(nr_det)
+                g_nr_out_saved[:, -1:] = g_eff
+            else:
+                g_nr_out_saved = g_eff
+
+            if collect_trace:
+                if need_logits:
+                    if logits_chunks is not None:
+                        logits = (
+                            logits_chunks[0] if len(logits_chunks) == 1 else torch.cat(logits_chunks, dim=0)
+                        ).view(B, nr_eff.shape[1], V)
+                        if last:
+                            logits = logits[:, -1]
+                    else:
+                        logits = nr_det @ W_U_t.T
+                        if last:
+                            logits = logits[:, -1]
+                elif need_preds:
+                    if preds_chunks is not None:
+                        preds = (
+                            preds_chunks[0] if len(preds_chunks) == 1 else torch.cat(preds_chunks, dim=0)
+                        ).view(B, nr_eff.shape[1])
+                        if last:
+                            preds = preds[:, -1]
+                    else:
+                        preds = _chunked_preds(nr_det)
+
+        nr_out.backward(g_nr_out_saved)
 
     q_s = np.zeros((L, max_H, max_D))
     k_s = np.zeros((L, max_H, max_D))
@@ -644,9 +943,10 @@ def _relp_pass(
                     lt["g_g_pre"] = _g(lt.pop("g_pre"))
 
         if M > 0 and mlp_acts[l] is not None:
+            lm = live_mlp_per_layer[l]
             m_g = _g(mlp_acts[l])
             m_b = (mlp_acts[l].detach() * m_g).abs().sum(dim=1)
-            _enqueue("mlp", l, None, _tail_agg_tensor(m_b), (M,))
+            _enqueue("mlp", l, None if len(lm) == M else lm, _tail_agg_tensor(m_b), (len(lm),))
             if collect_trace:
                 lt = layer_traces[l]
                 lt["mlp_act"] = mlp_acts[l].detach()
@@ -676,14 +976,18 @@ def _relp_pass(
     scores_out = {"q": q_s, "k": k_s, "B": B_s, "ov": ov_s, "mlp": mlp_s, "alpha": a_s, "beta": b_s}
     if not collect_trace:
         return scores_out, None
+    assert g_nr_out_saved is not None
+    if need_logits:
+        assert logits is not None
     trace = {
         "device": dev,
         "dtype": dtype,
-        "logits": logits.detach(),
+        "logits": None if logits is None else logits.detach(),
+        "preds": preds,
         "emb_writes": emb_writes,
         "layers": layer_traces,
         "inv_rms_out": inv_rms_out,
-        "g_nr_out": nr_out.grad.detach() if nr_out.grad is not None else torch.zeros_like(nr_out),
+        "g_nr_out": g_nr_out_saved,
         "readout_rw": readout_rw_t,
     }
     return scores_out, trace
@@ -699,11 +1003,13 @@ def relp_attribution(
     pos_mask: torch.Tensor | None = None,
     target_tokens: tuple[int, int] | int | None = None,
     target_site: tuple[int, int, torch.Tensor] | None = None,
+    prepared: PreparedListing | None = None,
 ) -> dict[str, np.ndarray]:
     """Single forward + RelP backward pass ranking every K, Q, B_h, alpha, beta, OV, and MLP unit."""
     scores, _ = _relp_pass(
         lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=False,
         pos_mask=pos_mask, target_tokens=target_tokens, target_site=target_site,
+        prepared=prepared,
     )
     return scores
 
@@ -715,15 +1021,20 @@ def relp_trace(
     scalar: bool = False,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
+    need_logits: bool = True,
+    need_preds: bool = False,
     pos_mask: torch.Tensor | None = None,
     target_tokens: tuple[int, int] | int | None = None,
     target_site: tuple[int, int, torch.Tensor] | None = None,
+    prepared: PreparedListing | None = None,
 ) -> tuple[dict[str, np.ndarray], dict]:
     """Run `relp_attribution` and also return the detached pre-activation gradients and forward
     activations needed for `neuron-lens`-style residual push and intra-head routing edges."""
     scores, trace = _relp_pass(
         lst, x, scalar=scalar, dtype=dtype, device=device, collect_trace=True,
+        need_logits=need_logits, need_preds=need_preds,
         pos_mask=pos_mask, target_tokens=target_tokens, target_site=target_site,
+        prepared=prepared,
     )
     assert trace is not None
     return scores, trace

@@ -956,11 +956,12 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
     return model.eval()
 
 
-def _rotate(a: np.ndarray, Q: np.ndarray) -> np.ndarray:
+def _rotate(a: np.ndarray, Q: np.ndarray, *, is_eye: bool | None = None) -> np.ndarray:
     """Rows of vectors into a frame, in float64. Outside the identity frame, a term below float32's
     resolution of its vector (2⁻²⁴ of its largest term) is rotation noise and becomes an exact 0."""
     out = a.astype(np.float64) @ Q
-    if not np.array_equal(Q, np.eye(len(Q))):
+    eye = np.array_equal(Q, np.eye(len(Q))) if is_eye is None else is_eye
+    if not eye:
         out[np.abs(out) < 2.0**-24 * np.abs(out).max(-1, keepdims=True)] = 0.0
     return out
 
@@ -1004,8 +1005,10 @@ def _listing(model, Q: np.ndarray) -> Listing:
     def W(t) -> np.ndarray:
         return t.detach().cpu().double().numpy()
 
+    is_eye = bool(np.array_equal(Q, np.eye(d)))
+
     def rot(rows: np.ndarray) -> np.ndarray:
-        return _rotate(rows, Q)
+        return _rotate(rows, Q, is_eye=is_eye)
 
     f32 = lambda a: a.astype(np.float32)
     embed = W(model.embed.weight) if model.embed is not None else W(model.val_embed.weight).T
@@ -1115,6 +1118,7 @@ from .interp import (  # noqa: E402, F401
     _layer_names,
     _site,
     _site_order,
+    br_state_with_delta,
     interpret,
     prepare_layer,
     prepare_listing,
@@ -1124,17 +1128,43 @@ from .interp import (  # noqa: E402, F401
 )
 
 
-def reframe(lst: Listing, Q: np.ndarray) -> Listing:
+def reframe(lst: Listing, Q: np.ndarray, *, device: torch.device | str | None = None) -> Listing:
     """The same listing in another orthonormal frame: Q's columns are the new slots in lst's slots."""
     Q = np.asarray(Q, dtype=np.float64)
     if Q.shape != (lst.d, lst.d) or not np.allclose(Q.T @ Q, np.eye(lst.d), atol=1e-9):
         raise ValueError("the frame must be an orthonormal d × d matrix")
 
+    is_eye = bool(np.array_equal(Q, np.eye(lst.d)))
+    if is_eye:
+        return lst.copy()
+
+    use_cuda = (
+        (device is not None and torch.device(device).type == "cuda" and torch.cuda.is_available())
+        or (device is None and lst.d >= 128 and torch.cuda.is_available())
+    )
+    Q_t = (
+        torch.as_tensor(np.ascontiguousarray(Q), dtype=torch.float64, device=torch.device(device) if device is not None else torch.device("cuda"))
+        if use_cuda
+        else None
+    )
+
     def rot(a: np.ndarray | None) -> np.ndarray | None:
-        return None if a is None else _rotate(a, Q).astype(np.float32)
+        if a is None:
+            return None
+        if Q_t is not None and a.size >= 4096:
+            a_t = torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64, device=Q_t.device)
+            out_t = a_t @ Q_t
+            abs_t = out_t.abs()
+            out_t = torch.where(
+                abs_t < (2.0**-24) * abs_t.amax(dim=-1, keepdim=True),
+                torch.zeros_like(out_t),
+                out_t,
+            )
+            return out_t.to(torch.float32).cpu().numpy()
+        return _rotate(a, Q, is_eye=False).astype(np.float32)
 
     def rot_r(rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
-        return None if rt is None else (_rotate(rt[0][None, :], Q)[0].astype(np.float32), rt[1].copy())
+        return None if rt is None else (_rotate(rt[0][None, :], Q, is_eye=False)[0].astype(np.float32), rt[1].copy())
 
     new_layers = [
         Layer(

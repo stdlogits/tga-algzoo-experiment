@@ -37,13 +37,14 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, interp, lens, shrdlu, unit_graph
+from . import asm, interp, lens, shrdlu, simplify as simp_mod, unit_graph
 from .gdn_ops import causal_mask, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence
 from .runtime import resolve_eval_device_dtype
 
@@ -259,10 +260,14 @@ def _eval_expr_on_env(
     *,
     tokenizer: Any | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
+    initial_env: dict[str, Any] | None = None,
 ) -> shrdlu.StreamVal | None:
     """Evaluate a candidate shrdlu expression on batch `x` with current ledger bindings."""
-    body: list[Any] = [["define", nm, ex] for nm, ex in extra_bindings]
-    body.append(expr)
+    if initial_env is not None:
+        body: list[Any] = [expr]
+    else:
+        body = [["define", nm, ex] for nm, ex in extra_bindings]
+        body.append(expr)
     tok_id = tokenizer if isinstance(tokenizer, str) else getattr(tokenizer, "name_or_path", None)
     tok_obj = None if isinstance(tokenizer, str) else tokenizer
     prog = shrdlu.Program(
@@ -277,7 +282,10 @@ def _eval_expr_on_env(
         tokenizer=tok_id,
     )
     try:
-        res = shrdlu.eval_program(prog, x, tokenizer=tok_obj, encode_token=encode_token, vocab_size=lst.out)
+        res = shrdlu.eval_program(
+            prog, x, tokenizer=tok_obj, encode_token=encode_token, vocab_size=lst.out,
+            initial_env=initial_env, skip_check=(initial_env is not None),
+        )
         return res.value
     except (KeyError, ValueError, TypeError, IndexError, ZeroDivisionError):
         return None
@@ -2759,37 +2767,287 @@ def _kl_and_agree(
     pos_mask: torch.Tensor | None = None,
     *,
     chunk_size: int = 256,
+    need_agree: bool = True,
+    base_lse: torch.Tensor | None = None,
+    base_top1: torch.Tensor | None = None,
 ) -> tuple[float, float]:
-    """Compute `(mean_KL(base || alt), top1_agreement)` memory-safely (mask-first, chunked, MPS-safe)."""
+    """Compute `(mean_KL(base || alt), top1_agreement)` memory-safely (mask-first, chunked, 1 sync)."""
     b_t = base_logits.detach()
     a_t = alt_logits.detach()
     if a_t.device != b_t.device:
         a_t = a_t.to(device=b_t.device)
+    lse_t = base_lse.detach().to(device=b_t.device) if base_lse is not None else None
+    t1_t = base_top1.detach().to(device=b_t.device) if (need_agree and base_top1 is not None) else None
     if pos_mask is not None and b_t.ndim == 3:
         m = pos_mask.to(device=b_t.device).bool()
         if m.any():
             b_flat = b_t[m]
             a_flat = a_t[m]
+            lse_flat = lse_t[m] if lse_t is not None else None
+            t1_flat = t1_t[m] if t1_t is not None else None
         else:
             b_flat = b_t.reshape(-1, b_t.shape[-1])
             a_flat = a_t.reshape(-1, a_t.shape[-1])
+            lse_flat = lse_t.reshape(-1, 1) if lse_t is not None else None
+            t1_flat = t1_t.reshape(-1) if t1_t is not None else None
     else:
         b_flat = b_t.reshape(-1, b_t.shape[-1])
         a_flat = a_t.reshape(-1, a_t.shape[-1])
+        lse_flat = lse_t.reshape(-1, 1) if lse_t is not None else None
+        t1_flat = t1_t.reshape(-1) if t1_t is not None else None
     n_tok = int(b_flat.shape[0])
     if n_tok == 0:
         return 0.0, 1.0
     calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
-    kl_sum = 0.0
-    ag_sum = 0.0
+    kl_acc = torch.zeros((), dtype=calc_dt, device=b_flat.device)
+    ag_acc = torch.zeros((), dtype=torch.int64, device=b_flat.device) if need_agree else None
     for s in range(0, n_tok, chunk_size):
-        bc = b_flat[s : s + chunk_size].to(calc_dt)
-        ac = a_flat[s : s + chunk_size].to(calc_dt)
-        lp = F.log_softmax(bc, dim=-1)
+        e = min(n_tok, s + chunk_size)
+        bc = b_flat[s:e].to(calc_dt)
+        ac = a_flat[s:e].to(calc_dt)
+        if lse_flat is not None:
+            lp = bc - lse_flat[s:e].to(calc_dt)
+        else:
+            lp = F.log_softmax(bc, dim=-1)
         lq = F.log_softmax(ac, dim=-1)
-        kl_sum += float((lp.exp() * (lp - lq)).sum(-1).sum().item())
-        ag_sum += float((bc.argmax(-1) == ac.argmax(-1)).sum().item())
-    return max(0.0, kl_sum / n_tok), ag_sum / n_tok
+        kl_acc = kl_acc + (lp.exp() * (lp - lq)).sum()
+        if ag_acc is not None:
+            if t1_flat is not None:
+                ag_acc = ag_acc + (t1_flat[s:e] == ac.argmax(-1)).sum()
+            else:
+                ag_acc = ag_acc + (bc.argmax(-1) == ac.argmax(-1)).sum()
+    if ag_acc is not None:
+        kl_v = float(kl_acc.item())
+        ag_v = float(ag_acc.item()) / n_tok
+    else:
+        kl_v = float(kl_acc.item())
+        ag_v = 0.0
+    return max(0.0, kl_v / n_tok), ag_v
+
+
+def _kl_on_off_masked(
+    base_logits: torch.Tensor,
+    alt_logits: torch.Tensor,
+    mask_np: np.ndarray,
+    *,
+    base_lse: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> tuple[float, float]:
+    """Compute `(kl_on, kl_off)` on complementary masks `mask_np` and `~mask_np` in ONE pass with 1 GPU sync."""
+    b_t = base_logits.detach()
+    a_t = alt_logits.detach()
+    if a_t.device != b_t.device:
+        a_t = a_t.to(device=b_t.device)
+    b_flat = b_t.reshape(-1, b_t.shape[-1])
+    a_flat = a_t.reshape(-1, a_t.shape[-1])
+    lse_flat = base_lse.detach().to(device=b_t.device).reshape(-1, 1) if base_lse is not None else None
+    n_tok = int(b_flat.shape[0])
+    if n_tok == 0:
+        return 0.0, 0.0
+    m_flat_np = np.asarray(mask_np, dtype=bool).reshape(-1)
+    n_on = int(m_flat_np.sum())
+    n_off = n_tok - n_on
+    if n_on == 0 or n_off == 0:
+        kl_all, _ = _kl_and_agree(base_logits, alt_logits, need_agree=False, base_lse=base_lse, chunk_size=chunk_size)
+        return kl_all, kl_all
+    m_dev = torch.as_tensor(m_flat_np, device=b_t.device, dtype=torch.bool)
+    calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
+    sums = torch.zeros(2, dtype=calc_dt, device=b_t.device)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        bc = b_flat[s:e].to(calc_dt)
+        ac = a_flat[s:e].to(calc_dt)
+        lp = (bc - lse_flat[s:e].to(calc_dt)) if lse_flat is not None else F.log_softmax(bc, dim=-1)
+        lq = F.log_softmax(ac, dim=-1)
+        kl_tok = (lp.exp() * (lp - lq)).sum(-1)
+        mc = m_dev[s:e].to(calc_dt)
+        sums[0] = sums[0] + (kl_tok * mc).sum()
+        sums[1] = sums[1] + (kl_tok * (1.0 - mc)).sum()
+    s_cpu = sums.cpu().tolist()
+    return max(0.0, float(s_cpu[0]) / n_on), max(0.0, float(s_cpu[1]) / n_off)
+
+
+def _lse_argmax_f32(lc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row-wise FP32 `(logsumexp, argmax)` using fused Triton kernel when available."""
+    fn = getattr(simp_mod, "_logsumexp_argmax_f32", None)
+    if fn is not None:
+        return fn(lc)
+    return simp_mod._logsumexp_f32(lc), lc.argmax(dim=-1)
+
+
+def _precompute_hidden_kl_ref(
+    logits: torch.Tensor,
+    W_U_dev: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute `(ref_ent, ref_expected_w = p @ W_U, ref_top1)` on `W_U_dev.device` ONCE per batch
+    for exact algebraic hidden-state KL (`KL(p||q) = H_neg(p) + lse(W_U @ h) - <p @ W_U, h>`)."""
+    lg = logits.detach()
+    lead_shape = lg.shape[:-1]
+    wu_f32 = W_U_dev.detach().float()
+    dev = wu_f32.device
+    d = int(wu_f32.shape[1])
+    rf = lg.reshape(-1, lg.shape[-1])
+    n_tok = int(rf.shape[0])
+    ref_ent = torch.empty(n_tok, dtype=torch.float32, device=dev)
+    ref_expected_w = torch.empty((n_tok, d), dtype=torch.float32, device=dev)
+    ref_top1 = torch.empty(n_tok, dtype=torch.int64, device=dev)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        rc = rf[s:e].to(device=dev, dtype=torch.float32)
+        ref_top1[s:e] = rc.argmax(dim=-1)
+        lp = F.log_softmax(rc, dim=-1)
+        p = lp.exp()
+        ref_ent[s:e] = (p * lp).sum(dim=-1)
+        ref_expected_w[s:e] = p @ wu_f32
+    return ref_ent.reshape(lead_shape), ref_expected_w.reshape(*lead_shape, d), ref_top1.reshape(lead_shape)
+
+
+def _precompute_hidden_kl_ref_from_hidden(
+    hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    W_U_f32: torch.Tensor | None = None,
+    lead_shape: tuple[int, ...] | None = None,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute `(ref_ent, ref_expected_w, ref_top1)` directly from post-norm `hidden` without
+    ever materializing `[B, T, V]` logits."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    d = int(W_U_dt.shape[1])
+    wu_f32 = W_U_f32 if W_U_f32 is not None else W_U_dt.detach().float()
+    W_U_T = W_U_dt.T
+    h_t = hidden.detach()
+    shape_out = lead_shape if lead_shape is not None else h_t.shape[:-1]
+    hf = h_t.to(device=dev, dtype=dt).reshape(-1, d)
+    n_tok = int(hf.shape[0])
+    ref_ent = torch.empty(n_tok, dtype=torch.float32, device=dev)
+    ref_expected_w = torch.empty((n_tok, d), dtype=torch.float32, device=dev)
+    ref_top1 = torch.empty(n_tok, dtype=torch.int64, device=dev)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        lc = (hf[s:e] @ W_U_T).float()
+        ref_top1[s:e] = lc.argmax(dim=-1)
+        lp = F.log_softmax(lc, dim=-1)
+        p = lp.exp()
+        ref_ent[s:e] = (p * lp).sum(dim=-1)
+        ref_expected_w[s:e] = p @ wu_f32
+    return ref_ent.reshape(shape_out), ref_expected_w.reshape(*shape_out, d), ref_top1.reshape(shape_out)
+
+
+def _kl_and_agree_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    ref_top1: torch.Tensor | None,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    need_agree: bool = False,
+    pos_mask: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> tuple[float, float]:
+    """Exact `(mean_KL(ref || alt), top1_agreement)` directly from post-norm `alt_hidden` (zero `[B, T, V]` alloc)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    d = int(W_U_dt.shape[1])
+    ent_t = ref_ent.detach() if ref_ent.device == dev else ref_ent.detach().to(dev)
+    expw_t = ref_expected_w.detach() if ref_expected_w.device == dev else ref_expected_w.detach().to(dev)
+    t1_t = (
+        (ref_top1.detach() if ref_top1.device == dev else ref_top1.detach().to(dev))
+        if (need_agree and ref_top1 is not None)
+        else None
+    )
+    h_t = alt_hidden.detach()
+    if h_t.device != dev or h_t.dtype != dt:
+        h_t = h_t.to(device=dev, dtype=dt)
+    if pos_mask is not None and ent_t.ndim == 2 and h_t.ndim == 3 and h_t.shape[:2] == ent_t.shape:
+        m = pos_mask.to(device=dev).bool()
+        if m.any():
+            ent_f = ent_t[m]
+            expw_f = expw_t[m]
+            t1_f = t1_t[m] if t1_t is not None else None
+            h_f = h_t[m]
+        else:
+            ent_f = ent_t.reshape(-1)
+            expw_f = expw_t.reshape(-1, d)
+            t1_f = t1_t.reshape(-1) if t1_t is not None else None
+            h_f = h_t.reshape(-1, d)
+    else:
+        ent_f = ent_t.reshape(-1)
+        expw_f = expw_t.reshape(-1, d)
+        t1_f = t1_t.reshape(-1) if t1_t is not None else None
+        h_f = h_t.reshape(-1, d)
+    n_tok = int(ent_f.shape[0])
+    if n_tok == 0:
+        return 0.0, 1.0
+    W_U_T = W_U_dt.T
+    kl_acc = torch.zeros((), dtype=torch.float32, device=dev)
+    ag_acc = torch.zeros((), dtype=torch.int64, device=dev) if (need_agree and t1_f is not None) else None
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        hc = h_f[s:e]
+        lc = hc @ W_U_T
+        if ag_acc is not None:
+            lse, top1 = _lse_argmax_f32(lc)
+            assert t1_f is not None
+            ag_acc = ag_acc + (t1_f[s:e] == top1).sum()
+        else:
+            lse = simp_mod._logsumexp_f32(lc)
+        dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
+        kl_acc = kl_acc + (ent_f[s:e] + lse - dot).clamp_min(0.0).sum()
+    if ag_acc is not None:
+        vals = torch.stack([kl_acc, ag_acc.float()]).cpu().tolist()
+        return max(0.0, float(vals[0]) / n_tok), float(vals[1]) / n_tok
+    return max(0.0, float(kl_acc.item()) / n_tok), 0.0
+
+
+def _kl_on_off_masked_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    mask_np: np.ndarray,
+    *,
+    chunk_size: int = 256,
+) -> tuple[float, float]:
+    """Exact `(kl_on, kl_off)` on complementary masks directly from post-norm `alt_hidden` (1 GPU sync)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    d = int(W_U_dt.shape[1])
+    ent_f = (ref_ent.detach() if ref_ent.device == dev else ref_ent.detach().to(dev)).reshape(-1)
+    expw_f = (ref_expected_w.detach() if ref_expected_w.device == dev else ref_expected_w.detach().to(dev)).reshape(-1, d)
+    h_t = alt_hidden.detach()
+    if h_t.device != dev or h_t.dtype != dt:
+        h_t = h_t.to(device=dev, dtype=dt)
+    h_f = h_t.reshape(-1, d)
+    n_tok = int(ent_f.shape[0])
+    if n_tok == 0:
+        return 0.0, 0.0
+    m_flat_np = np.asarray(mask_np, dtype=bool).reshape(-1)
+    n_on = int(m_flat_np.sum())
+    n_off = n_tok - n_on
+    if n_on == 0 or n_off == 0:
+        kl_all, _ = _kl_and_agree_hidden(
+            ref_ent, ref_expected_w, None, alt_hidden, W_U_dt, need_agree=False, chunk_size=chunk_size
+        )
+        return kl_all, kl_all
+    m_dev = torch.as_tensor(m_flat_np, device=dev, dtype=torch.float32)
+    W_U_T = W_U_dt.T
+    sums = torch.zeros(2, dtype=torch.float32, device=dev)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        hc = h_f[s:e]
+        lc = hc @ W_U_T
+        lse = simp_mod._logsumexp_f32(lc)
+        dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
+        kl_tok = (ent_f[s:e] + lse - dot).clamp_min(0.0)
+        mc = m_dev[s:e]
+        sums[0] = sums[0] + (kl_tok * mc).sum()
+        sums[1] = sums[1] + (kl_tok * (1.0 - mc)).sum()
+    s_cpu = sums.cpu().tolist()
+    return max(0.0, float(s_cpu[0]) / n_on), max(0.0, float(s_cpu[1]) / n_off)
 
 
 def _last_match_or_bos(mask: np.ndarray) -> np.ndarray:
@@ -2853,9 +3111,21 @@ def _resolve_tokenizer_io(
     dec_fn = decode_token
     enc_fn = encode_token
     if dec_fn is None and tok_obj is not None:
-        dec_fn = lambda tid: tok_obj.decode([int(tid)])
+        _tobj_d = tok_obj
+
+        @lru_cache(maxsize=65536)
+        def _dec_cached(tid: int) -> str:
+            return _tobj_d.decode([tid])
+
+        dec_fn = lambda tid: _dec_cached(int(tid))
     if enc_fn is None and tok_obj is not None:
-        enc_fn = lambda s: list(tok_obj.encode(s, add_special_tokens=False))
+        _tobj_e = tok_obj
+
+        @lru_cache(maxsize=65536)
+        def _enc_cached(s: str) -> tuple[int, ...]:
+            return tuple(int(i) for i in _tobj_e.encode(s, add_special_tokens=False))
+
+        enc_fn = lambda s: list(_enc_cached(s))
     return tok_id, dec_fn, enc_fn
 
 
@@ -2979,71 +3249,150 @@ def _top_firing_tokens(
 ) -> list[int]:
     """Extract the dominant triggering token IDs for a positive-pole activation on train split `[:vs]`.
 
-    Enforces multi-document diversity (`min_docs`) on larger calibration corpora so single-document
-    incidental stopwords cannot hijack `(in? in (...))` triggers.
+    Vectorized via `np.bincount` (mean activation across all tokens in one C call) and firing-only
+    `(doc, tok)` deduplication (zero per-token `x_tr == t` Python loops).
     """
     hi = float(np.quantile(act_tr, q_hi))
     if hi <= 1e-4:
         return []
     fired = act_tr >= hi
-    if int(fired.sum()) < min_count:
+    is_2d = x_tr.ndim == 2 and act_tr.ndim == 2
+    if is_2d:
+        b_idx, t_idx = np.nonzero(fired)
+        if b_idx.size < min_count:
+            return []
+        f_toks = x_tr[b_idx, t_idx]
+        valid_f = f_toks >= 0
+        if not valid_f.all():
+            b_idx = b_idx[valid_f]
+            f_toks = f_toks[valid_f]
+    else:
+        f_idx = np.nonzero(fired)[0]
+        if f_idx.size < min_count:
+            return []
+        f_toks = x_tr[f_idx]
+        f_toks = f_toks[f_toks >= 0]
+        b_idx = None
+
+    if f_toks.size < min_count:
         return []
-    tids, cnts = np.unique(x_tr[fired], return_counts=True)
-    valid_t = tids >= 0
-    tids, cnts = tids[valid_t], cnts[valid_t]
-    if len(tids) == 0:
+    tids, cnts = np.unique(f_toks, return_counts=True)
+    keep_c = cnts >= min_count
+    tids, cnts = tids[keep_c], cnts[keep_c]
+    if tids.size == 0:
         return []
 
-    is_2d = x_tr.ndim == 2 and act_tr.ndim == 2
     B_tr = int(x_tr.shape[0]) if is_2d else 1
     if min_docs is None:
         req_docs = 3 if B_tr >= 32 else (2 if B_tr >= 8 else 1)
     else:
         req_docs = max(1, int(min_docs))
 
-    # Rank by enrichment * log1p(distinct_docs) so multi-document triggers outrank 1-doc repeats!
-    scored: list[tuple[float, int, int]] = []
+    # Compute distinct firing documents strictly on the firing indices via np.unique + np.bincount!
+    if is_2d and b_idx is not None:
+        max_f_tok = int(f_toks.max()) + 1
+        uniq_pairs = np.unique(b_idx.astype(np.int64) * max_f_tok + f_toks.astype(np.int64))
+        pair_toks = uniq_pairs % max_f_tok
+        doc_counts_all = np.bincount(pair_toks, minlength=max_f_tok)
+        n_docs_arr = doc_counts_all[tids]
+        if req_docs > 1:
+            keep_d = n_docs_arr >= req_docs
+            tids = tids[keep_d]
+            n_docs_arr = n_docs_arr[keep_d]
+            if tids.size == 0:
+                return []
+    else:
+        n_docs_arr = cnts
+
+    # Vectorized mean activation across ALL tokens in one np.bincount C call!
+    x_flat = x_tr.reshape(-1)
+    a_flat = act_tr.reshape(-1)
+    if x_flat.size == 0:
+        return []
+    x_min = int(x_flat.min())
+    if x_min < 0:
+        valid_x = x_flat >= 0
+        xv = x_flat[valid_x]
+        av = a_flat[valid_x]
+    else:
+        xv = x_flat
+        av = a_flat
+    max_id = max(int(tids.max()), int(xv.max())) if xv.size else int(tids.max())
+    if max_id <= 262_144:
+        tot_cnt = np.bincount(xv, minlength=max_id + 1)
+        sum_a = np.bincount(xv, weights=av, minlength=max_id + 1)
+        ma_arr = sum_a[tids] / np.maximum(tot_cnt[tids], 1)
+    else:
+        # Fallback for arbitrarily huge synthetic token IDs: map only `tids` via searchsorted
+        pos = np.searchsorted(tids, xv)
+        in_t = (pos < tids.size) & (tids[np.minimum(pos, tids.size - 1)] == xv)
+        pos_hit = pos[in_t]
+        tot_cnt = np.bincount(pos_hit, minlength=tids.size)
+        sum_a = np.bincount(pos_hit, weights=av[in_t], minlength=tids.size)
+        ma_arr = sum_a / np.maximum(tot_cnt, 1)
+
     bg = float(np.mean(np.abs(act_tr))) + 1e-6
-    for t, c in zip(tids.tolist(), cnts.tolist()):
-        if c < min_count:
-            continue
-        m_t = x_tr == t
-        if is_2d and req_docs > 1:
-            n_docs = int((fired & m_t).any(axis=1).sum())
-            if n_docs < req_docs:
-                continue
-        else:
-            n_docs = int((fired & m_t).any(axis=1).sum()) if is_2d else c
-        ma = float(act_tr[m_t].mean())
-        if ma > 2.2 * bg:
-            scored.append((ma * math.log1p(max(1, n_docs)), int(t), int(c)))
-    scored.sort(key=lambda z: -z[0])
-    return [t for _, t, _ in scored[:max_tokens]]
+    keep_ma = ma_arr > 2.2 * bg
+    if not keep_ma.any():
+        return []
+    t_keep = tids[keep_ma]
+    sc_keep = ma_arr[keep_ma] * np.log1p(np.maximum(1, n_docs_arr[keep_ma]))
+    order = np.argsort(-sc_keep, kind="mergesort")[:max_tokens]
+    return [int(t) for t in t_keep[order].tolist()]
+
+
+_ORDERED_FAMILY_CACHE: dict[tuple[Any, Any, int], list[dict[str, Any]]] = {}
 
 
 def _build_ordered_token_families(
     V: int,
     decode_token: Callable[[int], str] | None,
+    encode_token: Callable[[str], list[int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover natural ordered / periodic token families directly from the tokenizer vocabulary.
 
-    Returns families like `digit` (`"0".."9"`), `space_digit` (`" 0".." 9"`), `small_int`,
-    `indent` (leading spaces), `month`, and `weekday` with `(name, tok_ids, vals, period)`.
+    Uses direct `encode_token(s)` lookup on the ~57 fixed candidate strings when available
+    (avoiding a 50k-token scan) and caches per `(decode_token, encode_token, V)`.
     """
     if decode_token is None or V < 16:
         return []
+    cache_key = (decode_token, encode_token, int(V))
+    cached = _ORDERED_FAMILY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    specs: list[tuple[str, list[tuple[str, float]], int, int | None]] = [
+        ("digit", [(str(k), k) for k in range(10)], 8, 10),
+        ("space-digit", [(f" {k}", k) for k in range(10)], 8, 10),
+        ("small-int", [(str(k), k) for k in range(20)], 12, None),
+        ("indent", [(" " * k, k) for k in range(1, 9)], 4, None),
+        ("month", [(f" {m}", k) for k, m in enumerate(months)], 10, 12),
+        ("weekday", [(f" {d_s}", k) for k, d_s in enumerate(days)], 7, 7),
+    ]
+
     str_to_id: dict[str, int] = {}
-    for tid in range(V):
-        try:
-            s = decode_token(tid)
-        except Exception:
-            continue
-        if s and s not in str_to_id:
-            str_to_id[s] = tid
+    if encode_token is not None:
+        wanted = {s_k for _, items, _, _ in specs for s_k, _ in items}
+        for s_k in wanted:
+            try:
+                ids = encode_token(s_k)
+                if len(ids) == 1 and 0 <= int(ids[0]) < V and decode_token(int(ids[0])) == s_k:
+                    str_to_id[s_k] = int(ids[0])
+            except Exception:
+                continue
+    else:
+        for tid in range(V):
+            try:
+                s = decode_token(tid)
+            except Exception:
+                continue
+            if s and s not in str_to_id:
+                str_to_id[s] = tid
 
     families: list[dict[str, Any]] = []
-
-    def _add_fam(name: str, items: list[tuple[str, float]], *, min_len: int = 5, period: int | None = None) -> None:
+    for name, items, min_len, period in specs:
         tids: list[int] = []
         vals: list[float] = []
         for s_k, v_k in items:
@@ -3051,26 +3400,67 @@ def _build_ordered_token_families(
                 tids.append(str_to_id[s_k])
                 vals.append(float(v_k))
         if len(tids) >= min_len:
+            vals_arr = np.asarray(vals, dtype=np.float64)
+            X_lin = np.stack([vals_arr, np.ones_like(vals_arr)], axis=1)
+            pinv_lin = np.linalg.pinv(X_lin)
+            mod_bases: list[tuple[int, np.ndarray, np.ndarray]] = []
+            for P in (2, 3, 4, 5, 7, 10, 12):
+                if P > len(vals_arr) or P >= len(vals_arr) - 1:
+                    continue
+                ang = 2.0 * math.pi * vals_arr / float(P)
+                X_f = np.stack([np.cos(ang), np.sin(ang), np.ones_like(vals_arr)], axis=1)
+                mod_bases.append((P, X_f, np.linalg.pinv(X_f)))
             families.append({
                 "name": name,
                 "tok_ids": np.asarray(tids, dtype=np.int64),
-                "vals": np.asarray(vals, dtype=np.float64),
+                "vals": vals_arr,
                 "period": period,
+                "X_lin": X_lin,
+                "pinv_lin": pinv_lin,
+                "val_span": float(vals_arr.max() - vals_arr.min()),
+                "mod_bases": mod_bases,
             })
 
-    _add_fam("digit", [(str(k), k) for k in range(10)], min_len=8, period=10)
-    _add_fam("space-digit", [(f" {k}", k) for k in range(10)], min_len=8, period=10)
-    _add_fam("small-int", [(str(k), k) for k in range(20)], min_len=12, period=None)
-    _add_fam("indent", [(" " * k, k) for k in range(1, 9)], min_len=4, period=None)
-    months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-    _add_fam("month", [(f" {m}", k) for k, m in enumerate(months)], min_len=10, period=12)
-    days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-    _add_fam("weekday", [(f" {d_s}", k) for k, d_s in enumerate(days)], min_len=7, period=7)
+    if len(_ORDERED_FAMILY_CACHE) >= 16:
+        _ORDERED_FAMILY_CACHE.pop(next(iter(_ORDERED_FAMILY_CACHE)))
+    _ORDERED_FAMILY_CACHE[cache_key] = families
     return families
 
 
+def _prepare_ordered_families(
+    families: list[dict[str, Any]],
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Precompute `(m_tr, m_va, v_tr, v_va)` once per family for a `(x_tr, x_va)` batch."""
+    if not families:
+        return []
+    prepared: list[dict[str, Any]] = []
+    for fam in families:
+        tids = fam["tok_ids"]
+        vals = fam["vals"]
+        m_tr = np.isin(x_tr, tids)
+        m_va = np.isin(x_va, tids)
+        if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
+            continue
+        if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
+            continue
+        v_tr = np.zeros(x_tr.shape, dtype=np.float64)
+        v_va = np.zeros(x_va.shape, dtype=np.float64)
+        for t_i, v_i in zip(tids.tolist(), vals.tolist()):
+            v_tr[x_tr == t_i] = v_i
+            v_va[x_va == t_i] = v_i
+        pf = dict(fam)
+        pf["m_tr"] = m_tr
+        pf["m_va"] = m_va
+        pf["v_tr"] = v_tr
+        pf["v_va"] = v_va
+        prepared.append(pf)
+    return prepared
+
+
 def _detect_value_manifold(
-    s_read_vec: np.ndarray,
+    s_read_vec: np.ndarray | None,
     act_tr: np.ndarray,
     act_va: np.ndarray,
     x_tr: np.ndarray,
@@ -3080,63 +3470,105 @@ def _detect_value_manifold(
     tlit_fn: Callable[[int], Any],
     min_weight_r2: float = 0.85,
     min_val_corr: float = 0.65,
+    sr_std_override: float | None = None,
+    sr_fam_vals: list[np.ndarray] | None = None,
 ) -> dict[str, Any] | None:
     """Weight-first ordered linear & Fourier-modular manifold detector in `S`-space (Detector A).
 
-    Checks whether a unit's full-vocab `S`-lens read spectrum varies linearly (`a*v + b`) or
-    periodically (`cos/sin(2πv/P)`) over a natural ordered token family, then verifies that
-    held-out activations on `[vs:]` track that exact numeric/modular value!
+    Checks weight-space `r2_lin` / `r2_mod` BEFORE touching activations, reusing batch-precomputed
+    `(m_tr, m_va, v_tr, v_va)` when supplied via `_prepare_ordered_families`.
     """
     if not families:
         return None
-    sr = np.asarray(s_read_vec, dtype=np.float64).reshape(-1)
-    sr_std = float(np.std(sr))
+    if sr_fam_vals is not None and sr_std_override is not None:
+        sr = None
+        sr_std = float(sr_std_override)
+    else:
+        assert s_read_vec is not None
+        sr = np.asarray(s_read_vec, dtype=np.float64).reshape(-1)
+        sr_std = float(np.std(sr))
     if sr_std < 1e-8:
         return None
 
+    def _corr_on(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
+        av, bv = a[m], b[m]
+        ac, bc = av - av.mean(), bv - bv.mean()
+        den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
+        return float(np.dot(ac, bc) / den) if den > 1e-12 else 0.0
+
     best: dict[str, Any] | None = None
     best_score = 0.0
-    for fam in families:
+    for fi, fam in enumerate(families):
         tids = fam["tok_ids"]
         vals = fam["vals"]
-        if int(tids.max()) >= sr.size:
-            continue
-        m_tr = np.isin(x_tr, tids)
-        m_va = np.isin(x_va, tids)
-        # Need >= 4 distinct values seen on train and >= 3 on val to avoid degenerate 2-point fits!
-        if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
-            continue
-        if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
-            continue
-
-        y_w = sr[tids]
+        if sr_fam_vals is not None:
+            y_w = np.asarray(sr_fam_vals[fi], dtype=np.float64)
+        else:
+            assert sr is not None
+            if int(tids.max()) >= sr.size:
+                continue
+            y_w = sr[tids]
         y_wc = y_w - y_w.mean()
         sst_w = float(np.sum(y_wc ** 2))
         if sst_w < 1e-10:
             continue
 
-        # 1. Linear axis test in weight space
-        X_lin = np.stack([vals, np.ones_like(vals)], axis=1)
-        coef_l, *_ = np.linalg.lstsq(X_lin, y_w, rcond=None)
+        if "pinv_lin" in fam:
+            X_lin = fam["X_lin"]
+            coef_l = fam["pinv_lin"] @ y_w
+            val_span = fam["val_span"]
+        else:
+            X_lin = np.stack([vals, np.ones_like(vals)], axis=1)
+            coef_l, *_ = np.linalg.lstsq(X_lin, y_w, rcond=None)
+            val_span = float(vals.max() - vals.min())
         yhat_l = X_lin @ coef_l
         r2_lin = 1.0 - float(np.sum((y_w - yhat_l) ** 2)) / sst_w
-        span_z = abs(float(coef_l[0] * (vals.max() - vals.min()))) / sr_std
+        span_z = abs(float(coef_l[0] * val_span)) / sr_std
+        lin_pass = (r2_lin >= min_weight_r2 and span_z >= 2.0)
 
-        # Map tokens -> numeric values on train/val
-        lut = {int(t): float(v) for t, v in zip(tids.tolist(), vals.tolist())}
-        v_tr = np.zeros_like(act_tr, dtype=np.float64)
-        v_va = np.zeros_like(act_va, dtype=np.float64)
-        for t_i, v_i in lut.items():
-            v_tr[x_tr == t_i] = v_i
-            v_va[x_va == t_i] = v_i
+        mod_hits: list[tuple[int, float, float]] = []  # (P, r2_mod, phi)
+        if "mod_bases" in fam:
+            for P, X_f, pinv_f in fam["mod_bases"]:
+                coef_f = pinv_f @ y_w
+                yhat_f = X_f @ coef_f
+                r2_mod = 1.0 - float(np.sum((y_w - yhat_f) ** 2)) / sst_w
+                amp_z = float(math.hypot(coef_f[0], coef_f[1])) / sr_std
+                if r2_mod >= max(min_weight_r2 + 0.03, r2_lin + 0.12) and amp_z >= 1.5:
+                    mod_hits.append((P, r2_mod, math.atan2(float(coef_f[1]), float(coef_f[0]))))
+        else:
+            for P in (2, 3, 4, 5, 7, 10, 12):
+                if P > len(vals) or P >= len(vals) - 1:
+                    continue
+                ang = 2.0 * math.pi * vals / float(P)
+                X_f = np.stack([np.cos(ang), np.sin(ang), np.ones_like(vals)], axis=1)
+                coef_f, *_ = np.linalg.lstsq(X_f, y_w, rcond=None)
+                yhat_f = X_f @ coef_f
+                r2_mod = 1.0 - float(np.sum((y_w - yhat_f) ** 2)) / sst_w
+                amp_z = float(math.hypot(coef_f[0], coef_f[1])) / sr_std
+                if r2_mod >= max(min_weight_r2 + 0.03, r2_lin + 0.12) and amp_z >= 1.5:
+                    mod_hits.append((P, r2_mod, math.atan2(float(coef_f[1]), float(coef_f[0]))))
 
-        def _corr_on(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
-            av, bv = a[m], b[m]
-            ac, bc = av - av.mean(), bv - bv.mean()
-            den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
-            return float(np.dot(ac, bc) / den) if den > 1e-12 else 0.0
+        if not lin_pass and not mod_hits:
+            continue
 
-        if r2_lin >= min_weight_r2 and span_z >= 2.0:
+        # 2. Only now inspect batch masks & activations (using precomputed arrays when present!)
+        if "m_tr" in fam:
+            m_tr, m_va = fam["m_tr"], fam["m_va"]
+            v_tr, v_va = fam["v_tr"], fam["v_va"]
+        else:
+            m_tr = np.isin(x_tr, tids)
+            m_va = np.isin(x_va, tids)
+            if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
+                continue
+            if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
+                continue
+            v_tr = np.zeros_like(act_tr, dtype=np.float64)
+            v_va = np.zeros_like(act_va, dtype=np.float64)
+            for t_i, v_i in zip(tids.tolist(), vals.tolist()):
+                v_tr[x_tr == t_i] = v_i
+                v_va[x_va == t_i] = v_i
+
+        if lin_pass:
             r_tr = _corr_on(act_tr, v_tr, m_tr)
             r_va = _corr_on(act_va, v_va, m_va)
             if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
@@ -3161,46 +3593,34 @@ def _detect_value_manifold(
                         "gloss": f"linear {fam['name']} axis (wR2={r2_lin:.2f}, r_val={r_va:.2f})",
                     }
 
-        # 2. Circular / modular Fourier axis test in weight space
-        for P in (2, 3, 4, 5, 7, 10, 12):
-            if P > len(vals) or P >= len(vals) - 1:
-                continue
-            ang = 2.0 * math.pi * vals / float(P)
-            X_f = np.stack([np.cos(ang), np.sin(ang), np.ones_like(vals)], axis=1)
-            coef_f, *_ = np.linalg.lstsq(X_f, y_w, rcond=None)
-            yhat_f = X_f @ coef_f
-            r2_mod = 1.0 - float(np.sum((y_w - yhat_f) ** 2)) / sst_w
-            amp_z = float(math.hypot(coef_f[0], coef_f[1])) / sr_std
-            if r2_mod >= max(min_weight_r2 + 0.03, r2_lin + 0.12) and amp_z >= 1.5:
-                mv_tr = np.mod(v_tr, P)
-                mv_va = np.mod(v_va, P)
-                # Correlate against the exact modular Fourier coordinate predicted from weight phase
-                phi = math.atan2(float(coef_f[1]), float(coef_f[0]))
-                f_tr = np.cos(2.0 * math.pi * mv_tr / float(P) - phi)
-                f_va = np.cos(2.0 * math.pi * mv_va / float(P) - phi)
-                r_tr = _corr_on(act_tr, f_tr, m_tr)
-                r_va = _corr_on(act_va, f_va, m_va)
-                if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
-                    branches = [[["=", "in", tlit_fn(int(t))], int(v) if float(v).is_integer() else float(v)] for t, v in zip(tids.tolist(), vals.tolist())]
-                    branches.append(["else", 0])
-                    ex = ["%", ["cond", *branches], P]
-                    sc_c = r2_mod * abs(r_va)
-                    if sc_c > best_score:
-                        best_score = sc_c
-                        best = {
-                            "kind": "modular-manifold",
-                            "family": fam["name"],
-                            "mode": f"mod-{P}",
-                            "period": P,
-                            "expr": ex,
-                            "weight_r2": round(r2_mod, 4),
-                            "val_corr": round(r_va, 4),
-                            "sym_tr": mv_tr,
-                            "sym_va": mv_va,
-                            "mask_tr": m_tr,
-                            "mask_va": m_va,
-                            "gloss": f"mod-{P} {fam['name']} manifold (wR2={r2_mod:.2f}, r_val={r_va:.2f})",
-                        }
+        for P, r2_mod, phi in mod_hits:
+            mv_tr = np.mod(v_tr, P)
+            mv_va = np.mod(v_va, P)
+            f_tr = np.cos(2.0 * math.pi * mv_tr / float(P) - phi)
+            f_va = np.cos(2.0 * math.pi * mv_va / float(P) - phi)
+            r_tr = _corr_on(act_tr, f_tr, m_tr)
+            r_va = _corr_on(act_va, f_va, m_va)
+            if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
+                branches = [[["=", "in", tlit_fn(int(t))], int(v) if float(v).is_integer() else float(v)] for t, v in zip(tids.tolist(), vals.tolist())]
+                branches.append(["else", 0])
+                ex = ["%", ["cond", *branches], P]
+                sc_c = r2_mod * abs(r_va)
+                if sc_c > best_score:
+                    best_score = sc_c
+                    best = {
+                        "kind": "modular-manifold",
+                        "family": fam["name"],
+                        "mode": f"mod-{P}",
+                        "period": P,
+                        "expr": ex,
+                        "weight_r2": round(r2_mod, 4),
+                        "val_corr": round(r_va, 4),
+                        "sym_tr": mv_tr,
+                        "sym_va": mv_va,
+                        "mask_tr": m_tr,
+                        "mask_va": m_va,
+                        "gloss": f"mod-{P} {fam['name']} manifold (wR2={r2_mod:.2f}, r_val={r_va:.2f})",
+                    }
     return best
 
 
@@ -3243,6 +3663,164 @@ def _spectral_s_read_tokens(
     if float(z[order[-1]]) < max(min_z, z_out * min_gap_ratio):
         return []
     return [int(i) for i in order.tolist()]
+
+
+@torch.no_grad()
+def _spectral_s_read_tokens_batch(
+    V_t: torch.Tensor,
+    *,
+    max_tokens: int = 16,
+    min_kurtosis: float = 20.0,
+    min_z: float = 5.5,
+    min_gap_ratio: float = 1.25,
+    row_chunk: int = 128,
+) -> list[tuple[list[int], list[int]]]:
+    """Batched on-device `_spectral_s_read_tokens` for BOTH `(+v, -v)` without copying `[K, V]` to CPU."""
+    K_rows, V = int(V_t.shape[0]), int(V_t.shape[1])
+    out: list[tuple[list[int], list[int]]] = [([], []) for _ in range(K_rows)]
+    if K_rows == 0 or V < 64:
+        return out
+    k_lim = min(V, max_tokens * 2 + 1)
+
+    def _check_sorted_top(vals_np: np.ndarray, idx_np: np.ndarray) -> list[int]:
+        hi_cnt = int(np.sum(vals_np >= min_z))
+        if hi_cnt < 1 or hi_cnt > max_tokens * 2:
+            return []
+        m_take = min(hi_cnt, max_tokens)
+        z_out = float(vals_np[m_take]) if m_take < len(vals_np) else 0.0
+        if float(vals_np[m_take - 1]) < max(min_z, z_out * min_gap_ratio):
+            return []
+        return [int(i) for i in idx_np[:m_take].tolist()]
+
+    for s in range(0, K_rows, row_chunk):
+        e = min(K_rows, s + row_chunk)
+        vf = V_t[s:e].float()
+        vc = vf - vf.mean(dim=-1, keepdim=True)
+        var = vc.square().mean(dim=-1)
+        kurt = vc.square().square().mean(dim=-1) / var.square().clamp_min(1e-24) - 3.0
+        alive = ((var >= 1e-12) & (kurt >= min_kurtosis)).nonzero(as_tuple=False).flatten()
+        if alive.numel() == 0:
+            continue
+        z_sub = vc.index_select(0, alive) / var.index_select(0, alive).sqrt().unsqueeze(-1)
+        p_vals, p_idx = torch.topk(z_sub, k_lim, dim=-1, largest=True, sorted=True)
+        n_vals, n_idx = torch.topk(-z_sub, k_lim, dim=-1, largest=True, sorted=True)
+        alive_cpu = alive.cpu().tolist()
+        pv_np = p_vals.cpu().numpy()
+        pi_np = p_idx.cpu().numpy()
+        nv_np = n_vals.cpu().numpy()
+        ni_np = n_idx.cpu().numpy()
+        for r_i, orig_r in enumerate(alive_cpu):
+            out[s + int(orig_r)] = (
+                _check_sorted_top(pv_np[r_i], pi_np[r_i]),
+                _check_sorted_top(nv_np[r_i], ni_np[r_i]),
+            )
+    return out
+
+
+@torch.no_grad()
+def _select_sharp_targets_batch(
+    U_t: torch.Tensor,
+    *,
+    d_model: int = 0,
+    max_targets: int = 6,
+    min_energy_frac: float = 0.15,
+    min_z: float = 5.0,
+    row_chunk: int = 128,
+) -> list[tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]]:
+    """Batched on-device `_select_sharp_targets` returning `((+u result), (-u result))` per row.
+
+    Transfers only `[K, 2*k + 3]` scalars to CPU instead of `[K, V]`.
+    """
+    K_rows, C = int(U_t.shape[0]), int(U_t.shape[1])
+    if K_rows == 0:
+        return []
+    k = min(max_targets, C)
+    p_scale = float(C / d_model) if (d_model > 0 and C > d_model) else 1.0
+    z_req = min(min_z, max(1.5, 0.55 * math.sqrt(max(1, C - 1)))) if C <= 64 else min_z
+    out: list[tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]] = []
+
+    for s in range(0, K_rows, row_chunk):
+        e = min(K_rows, s + row_chunk)
+        uf = U_t[s:e].float()
+        tot_e = uf.square().sum(dim=-1)
+        mu = uf.mean(dim=-1)
+        std = uf.std(dim=-1, correction=0) + 1e-12
+        pos_vals, pos_idx = torch.topk(uf, k, dim=-1, largest=True, sorted=True)
+        neg_vals, neg_idx = torch.topk(uf, k, dim=-1, largest=False, sorted=True)
+
+        tot_e_np = tot_e.cpu().numpy()
+        mu_np = mu.cpu().numpy()
+        std_np = std.cpu().numpy()
+        pv_np = pos_vals.cpu().numpy()
+        pi_np = pos_idx.cpu().numpy()
+        nv_np = neg_vals.cpu().numpy()
+        ni_np = neg_idx.cpu().numpy()
+
+        for r in range(e - s):
+            te = float(tot_e_np[r])
+            if te < 1e-12:
+                none_r = ("none", [], 0.0, 0.0)
+                out.append((none_r, none_r))
+                continue
+            mu_r = float(mu_np[r])
+            std_r = float(std_np[r])
+            pvs = pv_np[r].tolist()
+            pis = pi_np[r].tolist()
+            nvs = nv_np[r].tolist()
+            nis = ni_np[r].tolist()
+
+            pos_z = (pvs[0] - mu_r) / std_r if pvs else 0.0
+            pos_keep: list[int] = []
+            pos_sq = 0.0
+            pos_sum = 0.0
+            p_th = 0.65 * pvs[0]
+            p_zth = mu_r + 3.0 * std_r
+            for idx_v, v in zip(pis, pvs):
+                if v > p_th and v > p_zth:
+                    pos_keep.append(int(idx_v))
+                    pos_sq += v * v
+                    pos_sum += v
+            if not pos_keep and pvs[0] > 0.0:
+                pos_keep = [int(pis[0])]
+                pos_sq = pvs[0] * pvs[0]
+                pos_sum = pvs[0]
+            pos_e = p_scale * pos_sq / te if pos_keep else 0.0
+            pos_mean = pos_sum / len(pos_keep) if pos_keep else 0.0
+
+            neg_z = (mu_r - nvs[0]) / std_r if nvs else 0.0
+            neg_keep: list[int] = []
+            neg_sq = 0.0
+            neg_sum = 0.0
+            n_th = 0.65 * nvs[0]
+            n_zth = mu_r - 3.0 * std_r
+            for idx_v, v in zip(nis, nvs):
+                if v < n_th and v < n_zth:
+                    neg_keep.append(int(idx_v))
+                    neg_sq += v * v
+                    neg_sum += -v
+            if not neg_keep and nvs[0] < 0.0:
+                neg_keep = [int(nis[0])]
+                neg_sq = nvs[0] * nvs[0]
+                neg_sum = -nvs[0]
+            neg_e = p_scale * neg_sq / te if neg_keep else 0.0
+            neg_mean = neg_sum / len(neg_keep) if neg_keep else 0.0
+
+            if pos_e >= neg_e and pos_e >= min_energy_frac and pos_z >= z_req and pos_keep:
+                r_pos = ("boost", pos_keep, min(1.0, pos_e), pos_mean)
+            elif neg_e > pos_e and neg_e >= min_energy_frac and neg_z >= z_req and neg_keep:
+                r_pos = ("suppress", neg_keep, min(1.0, neg_e), neg_mean)
+            else:
+                r_pos = ("none", [], min(1.0, max(pos_e, neg_e)), 0.0)
+
+            if neg_e >= pos_e and neg_e >= min_energy_frac and neg_z >= z_req and neg_keep:
+                r_neg = ("boost", neg_keep, min(1.0, neg_e), neg_mean)
+            elif pos_e > neg_e and pos_e >= min_energy_frac and pos_z >= z_req and pos_keep:
+                r_neg = ("suppress", pos_keep, min(1.0, pos_e), pos_mean)
+            else:
+                r_neg = ("none", [], min(1.0, max(pos_e, neg_e)), 0.0)
+
+            out.append((r_pos, r_neg))
+    return out
 
 
 def _select_sharp_targets(
@@ -3308,6 +3886,269 @@ def _excess_kurtosis(mat_nt: np.ndarray) -> np.ndarray:
     return np.mean(xc ** 4, axis=0) / (v ** 2) - 3.0
 
 
+# --- Block-Routing Resume & Rank-k Single-Site OV/MLP Delta Skip Helpers -------------------------
+
+
+def _concat_br_objs(objs: list[Any], target_dev: torch.device | None = None) -> Any:
+    """Concatenate chunked `Run.br_banks` / `Run.br_state` structures along batch dim 0."""
+    first = objs[0]
+    if first is None:
+        return None
+    if isinstance(first, torch.Tensor):
+        if target_dev is None:
+            return torch.cat([o.detach() for o in objs], dim=0)
+        return torch.cat([o.detach() if o.device == target_dev else o.detach().to(target_dev) for o in objs], dim=0)
+    if isinstance(first, list):
+        return [_concat_br_objs([o[i] for o in objs], target_dev=target_dev) for i in range(len(first))]
+    if isinstance(first, tuple):
+        return tuple(_concat_br_objs([o[i] for o in objs], target_dev=target_dev) for i in range(len(first)))
+    if isinstance(first, dict):
+        return {k: _concat_br_objs([o[k] for o in objs], target_dev=target_dev) for k in first}
+    return first
+
+
+def _slice_br_obj(obj: Any, b0: int, b1: int, B_run: int, dev: torch.device, dt: torch.dtype) -> Any:
+    """Slice any nested `br_banks` / `br_state` structure along batch dim 0 and move to `(dev, dt)`."""
+    if obj is None:
+        return None
+    if isinstance(obj, torch.Tensor):
+        t = obj[b0:b1] if (obj.ndim >= 1 and int(obj.shape[0]) == B_run and (b0 != 0 or b1 != B_run)) else obj
+        if t.is_floating_point():
+            return t if (t.device == dev and t.dtype == dt) else t.to(device=dev, dtype=dt)
+        return t if t.device == dev else t.to(device=dev)
+    if isinstance(obj, list):
+        return [_slice_br_obj(z, b0, b1, B_run, dev, dt) for z in obj]
+    if isinstance(obj, tuple):
+        return tuple(_slice_br_obj(z, b0, b1, B_run, dev, dt) for z in obj)
+    if isinstance(obj, dict):
+        return {k: _slice_br_obj(v, b0, b1, B_run, dev, dt) for k, v in obj.items()}
+    return obj
+
+
+def _run_batch_size(run: interp.Run) -> int:
+    br_banks = getattr(run, "br_banks", None)
+    if br_banks:
+        return int(br_banks[0].shape[0])
+    if run.resid:
+        return int(next(iter(run.resid.values())).shape[0])
+    if run.logits is not None:
+        return int(run.logits.shape[0])
+    for ld in run.layers:
+        for v in ld.values():
+            if isinstance(v, torch.Tensor) and v.ndim >= 1:
+                return int(v.shape[0])
+    return 0
+
+
+def _slice_br_run(
+    base_run: interp.Run,
+    b0: int,
+    b1: int,
+    dev: torch.device,
+    dt: torch.dtype,
+    sites: tuple[str, ...] | None = None,
+) -> interp.Run:
+    """Build a thin `Run` with sliced `br_banks`/`br_state` (and `setup=()`) for exact BR resume."""
+    B_run = _run_batch_size(base_run)
+    br_banks = getattr(base_run, "br_banks", None)
+    br_state = getattr(base_run, "br_state", None)
+    s_banks = _slice_br_obj(br_banks, b0, b1, B_run, dev, dt) if br_banks is not None else None
+    if br_state is not None:
+        if sites is not None:
+            sub_state = {k: br_state[k] for k in sites if k in br_state}
+        else:
+            sub_state = br_state
+        s_state = _slice_br_obj(sub_state, b0, b1, B_run, dev, dt)
+    else:
+        s_state = None
+    s_resid: dict[str, torch.Tensor] = {}
+    if sites is not None and base_run.resid:
+        for k in sites:
+            if k in base_run.resid:
+                s_resid[k] = _slice_br_obj(base_run.resid[k], b0, b1, B_run, dev, dt)
+    r_out = interp.Run(resid=s_resid, setup=())
+    if s_banks is not None:
+        r_out.br_banks = s_banks
+    if s_state is not None:
+        r_out.br_state = s_state
+    return r_out
+
+
+def _filter_downstream_inject(
+    lst: asm.Listing,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None,
+    min_site_idx: int,
+) -> dict[tuple[int, str], torch.Tensor] | None:
+    """Keep only `inject_resid` entries at sites `>= min_site_idx` so resumed runs never double-inject."""
+    if not inject_resid:
+        return None
+    order = interp._site_order(lst.n_layers, lst.mlp_dim)
+    out: dict[tuple[int, str], torch.Tensor] = {}
+    for (li, ki), vt in inject_resid.items():
+        s_i = f"L{li} mlp" if (ki == "mlp" and lst.mlp_dim > 0) else f"L{li} attn"
+        if order.get(s_i, -1) >= min_site_idx:
+            out[(li, ki)] = vt
+    return out or None
+
+
+def _try_single_site_delta_spec(
+    lst: asm.Listing,
+    ablate: dict[str, Any] | None,
+    extra_inject: dict[tuple[int, str], torch.Tensor] | None = None,
+    patch_route: dict | None = None,
+    patch_B: dict | None = None,
+) -> tuple[int, str, list[tuple[int, Any]]] | None:
+    """If an intervention only touches OV or MLP units at ONE `(layer, sublayer)`, return `(l, sub, col_vals)`."""
+    if patch_route or patch_B:
+        return None
+    target_l: int | None = None
+    target_sub: str | None = None
+    col_vals: list[tuple[int, Any]] = []
+    if ablate:
+        for k_ab, v_ab in ablate.items():
+            parts = str(k_ab).split()
+            if len(parts) != 3 or not parts[0].startswith("L"):
+                return None
+            l = int(parts[0][1:])
+            if not (0 <= l < lst.n_layers):
+                return None
+            ly = lst.layers[l]
+            if parts[1] == "OV" and "." in parts[2]:
+                h, c = (int(z) for z in parts[2].split(".", 1))
+                if not (0 <= h < ly.heads and 0 <= c < ly.head_dim):
+                    return None
+                sub = "attn"
+                col = h * ly.head_dim + c
+            elif parts[1] == "MLP":
+                m = int(parts[2])
+                if not (0 <= m < ly.mlp.shape[0]):
+                    return None
+                sub = "mlp"
+                col = m
+            else:
+                return None
+            if target_l is None:
+                target_l, target_sub = l, sub
+            elif l != target_l or sub != target_sub:
+                return None
+            col_vals.append((col, v_ab))
+    if extra_inject:
+        for (l_i, sub_i) in extra_inject:
+            if target_l is None:
+                target_l, target_sub = int(l_i), str(sub_i)
+            elif int(l_i) != target_l or str(sub_i) != target_sub:
+                return None
+    if target_l is None or target_sub is None:
+        return None
+    return target_l, target_sub, col_vals
+
+
+def _run_single_site_delta_chunk(
+    lst: asm.Listing,
+    prep: interp.PreparedListing,
+    x_chunk: torch.Tensor,
+    base_run: interp.Run,
+    b0: int,
+    b1: int,
+    spec: tuple[int, str, list[tuple[int, Any]]],
+    *,
+    extra_inj_chunk: torch.Tensor | None,
+    base_inject_chunk: dict[tuple[int, str], torch.Tensor] | None,
+    dev: torch.device,
+    dt: torch.dtype,
+    return_hidden: bool = False,
+) -> torch.Tensor | None:
+    """Rank-`k` single-site OV/MLP delta skip: compute `+delta` and advance directly to `next_site`."""
+    l, sublayer, col_vals = spec
+    act_key = "ov" if sublayer == "attn" else "mlp"
+    if l >= len(base_run.layers) or act_key not in base_run.layers[l]:
+        return None
+    order = interp._site_order(lst.n_layers, lst.mlp_dim)
+    site_names = list(order)
+    site = f"L{l} {sublayer}"
+    if site not in order:
+        return None
+    site_idx = order[site]
+    next_idx = site_idx + 1
+    next_site = site_names[next_idx]
+    use_br = lst.routing_block_size > 0
+    if use_br:
+        if getattr(base_run, "br_banks", None) is None or getattr(base_run, "br_state", None) is None:
+            return None
+    else:
+        if next_site not in base_run.resid:
+            return None
+
+    act_base = base_run.layers[l][act_key][b0:b1]
+    B_c, Tq = int(act_base.shape[0]), int(act_base.shape[1])
+    delta: torch.Tensor | None = None
+    if col_vals:
+        cols = [c for c, _ in col_vals]
+        base_cols = act_base[:, :, cols].to(device=dev, dtype=dt)  # [B_c, Tq, k]
+        vals_list: list[torch.Tensor] = []
+        for _, v in col_vals:
+            if isinstance(v, torch.Tensor):
+                vt = v if (v.device == dev and v.dtype == dt) else v.to(device=dev, dtype=dt)
+                if vt.ndim == 0:
+                    vt = vt.expand(B_c, Tq)
+                elif vt.ndim == 1:
+                    if int(vt.shape[0]) == Tq:
+                        vt = vt.unsqueeze(0).expand(B_c, Tq)
+                    elif int(vt.shape[0]) == 1:
+                        vt = vt.expand(B_c, Tq)
+                    else:
+                        vt = vt[-1:].unsqueeze(0).expand(B_c, Tq)
+                else:
+                    if int(vt.shape[1]) != Tq and Tq == 1:
+                        vt = vt[:, -1:]
+                    if int(vt.shape[0]) == 1 and B_c > 1:
+                        vt = vt.expand(B_c, Tq)
+                vals_list.append(vt)
+            else:
+                vals_list.append(torch.full((B_c, Tq), float(v), device=dev, dtype=dt))
+        val_cols = torch.stack(vals_list, dim=-1)  # [B_c, Tq, k]
+        pl = prep.layers[l]
+        if sublayer == "attn":
+            W_out = pl.Wo if pl.Wo is not None else torch.as_tensor(
+                np.ascontiguousarray(lst.layers[l].ov[:, :, 2].reshape(-1, lst.d)), device=dev, dtype=dt
+            )
+        else:
+            W_out = pl.W_mlp_d if pl.W_mlp_d is not None else torch.as_tensor(
+                np.ascontiguousarray(lst.layers[l].mlp[:, 2]), device=dev, dtype=dt
+            )
+        cols_t = torch.as_tensor(cols, device=dev, dtype=torch.long)
+        delta = (val_cols - base_cols) @ W_out.index_select(0, cols_t)
+
+    if extra_inj_chunk is not None:
+        inj_t = extra_inj_chunk if (extra_inj_chunk.device == dev and extra_inj_chunk.dtype == dt) else extra_inj_chunk.to(device=dev, dtype=dt)
+        if int(inj_t.shape[1]) != Tq and Tq == 1:
+            inj_t = inj_t[:, -1:]
+        delta = inj_t if delta is None else (delta + inj_t)
+    if delta is None:
+        return None
+
+    down_inj = _filter_downstream_inject(lst, base_inject_chunk, next_idx)
+    if use_br:
+        base_c = _slice_br_run(base_run, b0, b1, dev, dt, (site, next_site))
+        ns, br_init = interp.br_state_with_delta(lst, base_c, site, delta)
+        return interp.interpret(
+            lst, x_chunk, start_site=ns, br_init=br_init,
+            inject_resid=down_inj, logits_only=True, return_hidden=return_hidden, prepared=prep,
+        ).logits
+
+    r_next = base_run.resid[next_site][b0:b1].to(device=dev, dtype=dt) + delta
+    if next_site == "output":
+        nr_out = F.rms_norm(r_next, (lst.d,), None, interp.EPS)
+        if return_hidden:
+            return nr_out[:, -1:] if lst.readout == "last" else nr_out
+        lg_out = nr_out @ prep.reads.T
+        return lg_out[:, -1] if lst.readout == "last" else lg_out
+    return interp.interpret(
+        lst, x_chunk, start_site=next_site, r_init=r_next,
+        inject_resid=down_inj, logits_only=True, return_hidden=return_hidden, prepared=prep,
+    ).logits
+
+
 # --- Core Unit-Circuit Decompiler ----------------------------------------------------------------
 
 
@@ -3332,6 +4173,11 @@ def _lift_dual_lens_pass(
     simp_stats: dict[str, Any] | None = None,
     seed_streams: dict[str, LedgerStream] | None = None,
     inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    prepared: interp.PreparedListing | None = None,
+    base_run: interp.Run | None = None,
+    base_logits_tr: torch.Tensor | None = None,
+    base_logits_val: torch.Tensor | None = None,
+    shared_io: dict[str, Any] | None = None,
 ) -> DecompileResult:
     """Fused RelP-driven Dual S/R-Lens & Representation unit-circuit lifter (Unified Stage 2B)."""
     tok_id, decode_token, encode_token = _resolve_tokenizer_io(tokenizer, decode_token, encode_token)
@@ -3363,7 +4209,7 @@ def _lift_dual_lens_pass(
         in_edges_by_target.setdefault(str(e["target"]), []).append(e)
         out_edges_by_source.setdefault(str(e["source"]), []).append(e)
 
-    prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
+    prep = prepared if prepared is not None else interp.prepare_listing(lst, dev, dt, logits_only=False)
     cs_eval = max(1, int(cfg.chunk_size))
 
     def _slice_override(ov_d: dict | None, s: int, e: int, n_tot: int) -> dict | None:
@@ -3382,112 +4228,312 @@ def _lift_dual_lens_pass(
     inj_tr = _slice_override(inject_resid, 0, vs, B) if inject_resid else None
     inj_va = _slice_override(inject_resid, vs, B, B) if inject_resid else None
 
-    # Chunked GPU streaming when B > chunk_size so 128–512 docs run without OOM on 4090!
-    if B <= cs_eval:
+    # Reuse caller-supplied `base_run` when available; otherwise run once with `defer_units=False`!
+    if base_run is not None:
+        if base_logits_tr is None:
+            assert base_run.logits is not None
+            base_logits_tr = base_run.logits[:vs]
+        if base_logits_val is None:
+            assert base_run.logits is not None
+            base_logits_val = base_run.logits[vs:]
+    elif B <= cs_eval:
         base_run = interp.interpret(
-            lst, x_dev, dtype=dt, device=dev, prepared=prep,
+            lst, x_dev, dtype=dt, device=dev, prepared=prep, defer_units=False,
             inject_resid=_slice_override(inject_resid, 0, B, B) if inject_resid else None,
         )
+        base_logits_tr = base_run.logits[:vs]
+        base_logits_val = base_run.logits[vs:]
     else:
-        sub_runs = [
-            interp.interpret(
-                lst, x_dev[s : s + cs_eval], dtype=dt, device=dev, prepared=prep,
-                inject_resid=_slice_override(inject_resid, s, min(B, s + cs_eval), B) if inject_resid else None,
+        sub_runs: list[tuple[int, int, interp.Run]] = [
+            (
+                s,
+                min(B, s + cs_eval),
+                interp.interpret(
+                    lst, x_dev[s : min(B, s + cs_eval)], dtype=dt, device=dev, prepared=prep, defer_units=False,
+                    inject_resid=_slice_override(inject_resid, s, min(B, s + cs_eval), B) if inject_resid else None,
+                ),
             )
             for s in range(0, B, cs_eval)
         ]
-        # Concatenate compactly: keep logits on `dev` in `dt` when <= 1.5 GiB (avoids slow CPU KL!),
-        # while storing heavy layer activation caches on CPU to cap peak VRAM at O(chunk_size).
-        est_lg_bytes = B * T * int(sub_runs[0].logits.shape[-1]) * sub_runs[0].logits.element_size()
-        lg_dev = dev if (dev.type != "cpu" and est_lg_bytes <= 1_500_000_000) else torch.device("cpu")
-        lg_all = torch.cat([r.logits.detach().to(lg_dev) for r in sub_runs], dim=0)
-        res_all = {k: torch.cat([r.resid[k].detach().cpu() for r in sub_runs], dim=0) for k in sub_runs[0].resid}
-        ly_all = [
-            {
-                k: (
-                    torch.cat([r.layers[li][k].detach().cpu() for r in sub_runs], dim=0)
-                    if isinstance(v, torch.Tensor)
-                    else v
-                )
-                for k, v in sub_runs[0].layers[li].items()
-            }
-            for li in range(L)
-        ]
-        base_run = interp.Run(logits=lg_all, resid=res_all, layers=ly_all, writes={}, units={})
+        # Keep `base_logits_val` in `dt` on `dev` (budgeted strictly by val size `(B-vs)*T*C`,
+        # so B=128..256 stays on GPU and never hits a CPU KL cliff!). Heavy layer activation caches
+        # live on CPU so peak VRAM stays O(chunk_size).
+        elem_bytes = sub_runs[0][2].logits.element_size()
+        n_c_lg = int(sub_runs[0][2].logits.shape[-1])
+        val_lg_bytes = (B - vs) * T * n_c_lg * elem_bytes
+        tr_lg_bytes = vs * T * n_c_lg * elem_bytes
+        lg_val_dev = dev if (dev.type != "cpu" and val_lg_bytes <= 2_500_000_000) else torch.device("cpu")
+        lg_tr_dev = dev if (dev.type != "cpu" and tr_lg_bytes <= 1_500_000_000) else torch.device("cpu")
+        tr_parts: list[torch.Tensor] = []
+        va_parts: list[torch.Tensor] = []
+        for s, e, r_sub in sub_runs:
+            lg_s = r_sub.logits.detach()
+            if s < vs:
+                hi_t = min(e, vs) - s
+                tr_parts.append(lg_s[:hi_t].to(lg_tr_dev))
+            if e > vs:
+                lo_v = max(s, vs) - s
+                va_parts.append(lg_s[lo_v:].to(lg_val_dev))
+        base_logits_tr = torch.cat(tr_parts, dim=0)
+        base_logits_val = torch.cat(va_parts, dim=0)
+        keep_on_dev = (dev.type == "cuda") and (B * T <= 8192)
+        br_dev = dev if dev.type == "cuda" else torch.device("cpu")
+        if keep_on_dev:
+            res_all = {k: torch.cat([r.resid[k].detach() for _, _, r in sub_runs], dim=0) for k in sub_runs[0][2].resid}
+            ly_all = [
+                {
+                    k: (
+                        torch.cat([r.layers[li][k].detach() for _, _, r in sub_runs], dim=0)
+                        if isinstance(v, torch.Tensor)
+                        else v
+                    )
+                    for k, v in sub_runs[0][2].layers[li].items()
+                }
+                for li in range(L)
+            ]
+        else:
+            res_all = {k: torch.cat([r.resid[k].detach().cpu() for _, _, r in sub_runs], dim=0) for k in sub_runs[0][2].resid}
+            ly_all = [
+                {
+                    k: (
+                        torch.cat([r.layers[li][k].detach().cpu() for _, _, r in sub_runs], dim=0)
+                        if isinstance(v, torch.Tensor)
+                        else v
+                    )
+                    for k, v in sub_runs[0][2].layers[li].items()
+                }
+                for li in range(L)
+            ]
+        base_run = interp.Run(logits=base_logits_val, resid=res_all, layers=ly_all, writes={}, units={})
+        if lst.routing_block_size > 0:
+            if getattr(sub_runs[0][2], "br_banks", None) is not None:
+                base_run.br_banks = _concat_br_objs([r.br_banks for _, _, r in sub_runs], target_dev=br_dev)
+            if getattr(sub_runs[0][2], "br_state", None) is not None:
+                base_run.br_state = _concat_br_objs([r.br_state for _, _, r in sub_runs], target_dev=br_dev)
 
-    base_logits_tr = base_run.logits[:vs]
-    base_logits_val = base_run.logits[vs:]
+    _use_hidden_kl = C >= 4096
+    base_lse_val: torch.Tensor | None = None
+    if not _use_hidden_kl:
+        # Precompute `base_lse_val` chunk-by-chunk ONCE on `base_logits_val.device` (32 KB!) to eliminate
+        # redundant `F.log_softmax(base_logits_val)` reductions across all subsequent KL calls!
+        _lse_dt = torch.float64 if (base_logits_val.device.type == "cpu" and C < 4096) else torch.float32
+        _bl_flat = base_logits_val.reshape(-1, C)
+        _lse_flat = torch.empty((_bl_flat.shape[0], 1), dtype=_lse_dt, device=base_logits_val.device)
+        for _s in range(0, int(_bl_flat.shape[0]), 256):
+            _e = min(int(_bl_flat.shape[0]), _s + 256)
+            _lse_flat[_s:_e] = torch.logsumexp(_bl_flat[_s:_e].to(_lse_dt), dim=-1, keepdim=True)
+        base_lse_val = _lse_flat.reshape(*base_logits_val.shape[:-1], 1)
+
+    _site_ord = interp._site_order(L, lst.mlp_dim)
+    _site_names = list(_site_ord)
+    _use_br = lst.routing_block_size > 0
+
+    def _earliest_start_site(
+        ablate: dict | None,
+        patch_route: dict | None,
+        patch_B: dict | None,
+    ) -> str | None:
+        min_idx: int | None = None
+        if ablate:
+            for k_ab in ablate:
+                idx_s = _site_ord.get(interp._site(str(k_ab)))
+                if idx_s is not None and (min_idx is None or idx_s < min_idx):
+                    min_idx = idx_s
+        if patch_route:
+            for k_pr in patch_route:
+                idx_s = _site_ord.get(f"L{int(k_pr[0])} attn")
+                if idx_s is not None and (min_idx is None or idx_s < min_idx):
+                    min_idx = idx_s
+        if patch_B:
+            for k_pb in patch_B:
+                idx_s = _site_ord.get(f"L{int(k_pb[0])} attn")
+                if idx_s is not None and (min_idx is None or idx_s < min_idx):
+                    min_idx = idx_s
+        if min_idx is not None and min_idx > 0:
+            s_nm = _site_names[min_idx]
+            if _use_br:
+                br_st = getattr(base_run, "br_state", None)
+                if getattr(base_run, "br_banks", None) is not None and br_st is not None and s_nm in br_st:
+                    return s_nm
+            elif s_nm in base_run.resid:
+                return s_nm
+        return None
+
+    def _run_split_logits(
+        x_sp: torch.Tensor,
+        b_offset: int,
+        target_dev: torch.device,
+        inj_sp: dict | None,
+        *,
+        ablate: dict | None = None,
+        patch_route: dict | None = None,
+        patch_B: dict | None = None,
+        return_hidden: bool = False,
+    ) -> torch.Tensor:
+        """Chunked GPU logits (or post-norm hidden states) with rank-`k` single-site delta skip & exact BR resume."""
+        n_sp = int(x_sp.shape[0])
+        spec_d = _try_single_site_delta_spec(lst, ablate, None, patch_route, patch_B)
+        st_site = None if spec_d is not None else _earliest_start_site(ablate, patch_route, patch_B)
+        st_idx = _site_ord[st_site] if st_site is not None else 0
+        r_src = (base_run.resid[st_site] if (st_site is not None and not _use_br) else None)
+        out_dev = dev if return_hidden else target_dev
+
+        def _exec_chunk(s: int, e: int) -> torch.Tensor:
+            ab_c = _slice_override(ablate, s, e, n_sp)
+            inj_c = _slice_override(inj_sp, s, e, n_sp) if inj_sp else None
+            if spec_d is not None:
+                l_d, sub_d, _ = spec_d
+                # Rebuild col_vals with chunk-sliced ablation tensors
+                spec_c = _try_single_site_delta_spec(lst, ab_c)
+                if spec_c is not None:
+                    lg_fast = _run_single_site_delta_chunk(
+                        lst, prep, x_sp[s:e], base_run, b_offset + s, b_offset + e, spec_c,
+                        extra_inj_chunk=None, base_inject_chunk=inj_c, dev=dev, dt=dt,
+                        return_hidden=return_hidden,
+                    )
+                    if lg_fast is not None:
+                        return lg_fast
+            pr_c = _slice_override(patch_route, s, e, n_sp)
+            if st_site is not None:
+                down_inj = _filter_downstream_inject(lst, inj_c, st_idx)
+                if _use_br:
+                    base_c = _slice_br_run(base_run, b_offset + s, b_offset + e, dev, dt, (st_site,))
+                    return interp.interpret(
+                        lst, x_sp[s:e],
+                        ablate=ab_c, patch_route=pr_c, patch_B=patch_B,
+                        inject_resid=down_inj, base=base_c, start_site=st_site,
+                        logits_only=True, return_hidden=return_hidden, prepared=prep,
+                    ).logits
+                assert r_src is not None
+                return interp.interpret(
+                    lst, x_sp[s:e],
+                    ablate=ab_c, patch_route=pr_c, patch_B=patch_B,
+                    inject_resid=down_inj, start_site=st_site,
+                    r_init=r_src[b_offset + s : b_offset + e],
+                    logits_only=True, return_hidden=return_hidden, prepared=prep,
+                ).logits
+            return interp.interpret(
+                lst, x_sp[s:e],
+                ablate=ab_c, patch_route=pr_c, patch_B=patch_B,
+                inject_resid=inj_c, logits_only=True, return_hidden=return_hidden, prepared=prep,
+            ).logits
+
+        if n_sp <= cs_eval and out_dev == dev:
+            return _exec_chunk(0, n_sp)
+        chunks = []
+        for s in range(0, n_sp, cs_eval):
+            e = min(n_sp, s + cs_eval)
+            c_out = _exec_chunk(s, e).detach()
+            chunks.append(c_out if c_out.device == out_dev else c_out.to(out_dev))
+        return torch.cat(chunks, dim=0)
 
     def _tr_logits(
         *,
         ablate: dict | None = None,
         patch_route: dict | None = None,
         patch_B: dict | None = None,
+        return_hidden: bool = False,
     ) -> torch.Tensor:
-        """Chunked GPU train logits matching `base_logits_tr.device`."""
-        n_t = int(x_tr_dev.shape[0])
-        if n_t <= cs_eval and base_logits_tr.device == dev:
-            return interp.interpret(
-                lst, x_tr_dev,
-                ablate=_slice_override(ablate, 0, n_t, n_t),
-                patch_route=_slice_override(patch_route, 0, n_t, n_t),
-                patch_B=patch_B,
-                inject_resid=_slice_override(inj_tr, 0, n_t, n_t) if inj_tr else None,
-                logits_only=True, prepared=prep,
-            ).logits
-        chunks = []
-        for s in range(0, n_t, cs_eval):
-            e = min(n_t, s + cs_eval)
-            lg_c = interp.interpret(
-                lst, x_tr_dev[s:e],
-                ablate=_slice_override(ablate, s, e, n_t),
-                patch_route=_slice_override(patch_route, s, e, n_t),
-                patch_B=patch_B,
-                inject_resid=_slice_override(inj_tr, s, e, n_t) if inj_tr else None,
-                logits_only=True, prepared=prep,
-            ).logits
-            chunks.append(lg_c.detach().to(base_logits_tr.device))
-        return torch.cat(chunks, dim=0)
+        """Chunked GPU train logits (or post-norm hidden states), resuming at earliest intervened site."""
+        return _run_split_logits(
+            x_tr_dev, 0, base_logits_tr.device, inj_tr,
+            ablate=ablate, patch_route=patch_route, patch_B=patch_B,
+            return_hidden=return_hidden,
+        )
 
     def _val_logits(
         *,
         ablate: dict | None = None,
         patch_route: dict | None = None,
         patch_B: dict | None = None,
+        return_hidden: bool = False,
     ) -> torch.Tensor:
-        """Chunked GPU validation logits matching `base_logits_val.device` (O(chunk_size) VRAM!)."""
-        n_v = int(x_val.shape[0])
-        if n_v <= cs_eval and base_logits_val.device == dev:
-            return interp.interpret(
-                lst, x_val,
-                ablate=_slice_override(ablate, 0, n_v, n_v),
-                patch_route=_slice_override(patch_route, 0, n_v, n_v),
-                patch_B=patch_B,
-                inject_resid=_slice_override(inj_va, 0, n_v, n_v) if inj_va else None,
-                logits_only=True, prepared=prep,
-            ).logits
-        chunks = []
-        for s in range(0, n_v, cs_eval):
-            e = min(n_v, s + cs_eval)
-            lg_c = interp.interpret(
-                lst, x_val[s:e],
-                ablate=_slice_override(ablate, s, e, n_v),
-                patch_route=_slice_override(patch_route, s, e, n_v),
-                patch_B=patch_B,
-                inject_resid=_slice_override(inj_va, s, e, n_v) if inj_va else None,
-                logits_only=True, prepared=prep,
-            ).logits
-            chunks.append(lg_c.detach().to(base_logits_val.device))
-        return torch.cat(chunks, dim=0)
+        """Chunked GPU validation logits (or post-norm hidden states), resuming at earliest intervened site."""
+        return _run_split_logits(
+            x_val, vs, base_logits_val.device, inj_va,
+            ablate=ablate, patch_route=patch_route, patch_B=patch_B,
+            return_hidden=return_hidden,
+        )
 
-    # Precompute W_U Gram `[d, d]` and device-resident W_U/W_E for fast batched lens reads!
-    W_U_dev = prep.reads.float()          # [V, d]
-    W_E_dev = prep.embed.float()          # [V, d]
-    G_U = (W_U_dev.T @ W_U_dev).detach().cpu().numpy().astype(np.float64)
-    W_U_np = lst.reads.astype(np.float32)
-    wu_rms_col = math.sqrt(max(0.0, float(np.trace(G_U)) / max(1, d)))
+    # Precompute (or reuse via `shared_io`) W_U Gram `[d, d]` and persistent device-resident W_U/W_E!
+    _io_key = (int(prep.reads.data_ptr()), int(prep.embed.data_ptr()), str(dev), str(dt))
+    if shared_io is not None and shared_io.get("_key") == _io_key:
+        W_U_dt = shared_io["W_U_dt"]
+        W_E_dt = shared_io["W_E_dt"]
+        W_U_dev = shared_io["W_U_dev"]
+        W_E_dev = shared_io["W_E_dev"]
+        G_U = shared_io["G_U"]
+        W_U_np = shared_io["W_U_np"]
+        wu_rms_col = shared_io["wu_rms_col"]
+    else:
+        W_U_dt = prep.reads                   # [V, d] in `dt`
+        W_E_dt = prep.embed                   # [V, d] in `dt`
+        W_U_dev = prep.reads.float()          # [V, d]
+        W_E_dev = prep.embed.float()          # [V, d]
+        G_U = (W_U_dev.T @ W_U_dev).detach().cpu().numpy().astype(np.float64)
+        W_U_np = lst.reads.astype(np.float32)
+        wu_rms_col = math.sqrt(max(0.0, float(np.trace(G_U)) / max(1, d)))
+        if shared_io is not None:
+            shared_io.clear()
+            shared_io.update({
+                "_key": _io_key,
+                "W_U_dt": W_U_dt, "W_E_dt": W_E_dt,
+                "W_U_dev": W_U_dev, "W_E_dev": W_E_dev,
+                "G_U": G_U, "W_U_np": W_U_np, "wu_rms_col": wu_rms_col,
+            })
     r_out_all = base_run.resid["output"].detach().float().cpu().numpy().astype(np.float64)
     rho_out_tr = float(np.median(np.sqrt(np.mean(r_out_all[:vs] ** 2, axis=-1) + EPS)))
+
+    base_ent_val: torch.Tensor | None = None
+    base_expw_val: torch.Tensor | None = None
+    base_top1_val: torch.Tensor | None = None
+    if _use_hidden_kl:
+        base_ent_val, base_expw_val, base_top1_val = _precompute_hidden_kl_ref(base_logits_val, W_U_dev)
+
+    def _val_kl_agree(
+        *,
+        ablate: dict | None = None,
+        patch_route: dict | None = None,
+        patch_B: dict | None = None,
+        mask: torch.Tensor | None = None,
+        need_agree: bool = True,
+    ) -> tuple[float, float]:
+        if _use_hidden_kl:
+            assert base_ent_val is not None and base_expw_val is not None
+            hid_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B, return_hidden=True)
+            return _kl_and_agree_hidden(
+                base_ent_val, base_expw_val, base_top1_val, hid_v, W_U_dt,
+                need_agree=need_agree, pos_mask=mask,
+            )
+        lg_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B)
+        return _kl_and_agree(
+            base_logits_val, lg_v, mask, need_agree=need_agree, base_lse=base_lse_val,
+        )
+
+    def _val_kl_on_off(
+        mask_np: np.ndarray,
+        *,
+        ablate: dict | None = None,
+        patch_route: dict | None = None,
+        patch_B: dict | None = None,
+    ) -> tuple[float, float]:
+        if _use_hidden_kl:
+            assert base_ent_val is not None and base_expw_val is not None
+            hid_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B, return_hidden=True)
+            return _kl_on_off_masked_hidden(base_ent_val, base_expw_val, hid_v, W_U_dt, mask_np)
+        lg_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B)
+        return _kl_on_off_masked(base_logits_val, lg_v, mask_np, base_lse=base_lse_val)
+
+    # Lazy per-layer float32 CPU activation cache (1 bulk copy per layer instead of 1 GPU sync per unit!)
+    _layer_cpu_cache: dict[tuple[int, str], np.ndarray] = {}
+
+    def _layer_act_cpu(l_i: int, key_a: str) -> np.ndarray:
+        k_c = (l_i, key_a)
+        arr = _layer_cpu_cache.get(k_c)
+        if arr is None:
+            arr = base_run.layers[l_i][key_a].detach().float().cpu().numpy()
+            _layer_cpu_cache[k_c] = arr
+        return arr
 
     def _bank_readout_w(l: int) -> float:
         if lst.routing_block_size <= 0 or rs_lenses is None or rs_lenses.mean_readout_rw is None:
@@ -3502,12 +4548,79 @@ def _lift_dual_lens_pass(
         c_t = torch.as_tensor(cov_d.astype(np.float32), device=dev)
         return (W_E_dev @ c_t).detach().cpu().numpy()
 
+    def _s_read_batch_proj(l: int, site: str, W_cov: np.ndarray) -> np.ndarray:
+        if rs_lenses is not None:
+            return rs_lenses.s_read_batch(l, site, W_cov, W_E_dev)
+        vt = torch.as_tensor(np.ascontiguousarray(W_cov, dtype=np.float32), device=dev)
+        return (vt @ W_E_dev.T).detach().cpu().numpy()
+
     def _s_write_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
-        """Project write vector `vec_d` `[d]` to input token space `(tok V)` via `Σ_l^{-1}` + S-lens."""
+        """Project write vector `vec_d` `[d]` to input token space `(tok V)` via `polar(S_l)` + S-lens."""
         if rs_lenses is not None:
             return rs_lenses.s_write(l, site, vec_d, W_E_dev)
         v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
         return (W_E_dev @ v_t).detach().cpu().numpy()
+
+    def _s_write_batch_proj(l: int, site: str, W_vec: np.ndarray) -> np.ndarray:
+        if rs_lenses is not None:
+            return rs_lenses.s_write_batch(l, site, W_vec, W_E_dev)
+        vt = torch.as_tensor(np.ascontiguousarray(W_vec, dtype=np.float32), device=dev)
+        return (vt @ W_E_dev.T).detach().cpu().numpy()
+
+    def _s_write_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        """Return `d`-dim S-space write vector before `W_E` projection (for linear sum in `R^d`)."""
+        v64 = vec_d.astype(np.float64)
+        if rs_lenses is None:
+            return v64
+        S = rs_lenses.S_attn[l] if site == "attn" else rs_lenses.S_mlp[l]
+        key = (l, site)
+        P = rs_lenses._polar_cache.get(key)
+        if P is None:
+            P = lens.polar_matrix(S)
+            rs_lenses._polar_cache[key] = P
+        return S.T @ (P @ v64)
+
+    def _r_write_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+        """Return `d`-dim R-space write vector before `W_U` projection (for linear sum in `R^d`)."""
+        v64 = vec_d.astype(np.float64)
+        if rs_lenses is None:
+            return v64 * _bank_readout_w(l)
+        R = rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]
+        return R @ v64
+
+    def _proj_d_to_E(v_d: np.ndarray) -> np.ndarray:
+        vt = torch.as_tensor(v_d.astype(np.float32), device=dev)
+        return (W_E_dev @ vt).detach().cpu().numpy().astype(np.float64)
+
+    def _proj_d_to_U(v_d: np.ndarray) -> np.ndarray:
+        vt = torch.as_tensor(v_d.astype(np.float32), device=dev)
+        return (W_U_dev @ vt).detach().cpu().numpy().astype(np.float64)
+
+    def _s_read_batch_tensor(l: int, site: str, W_cov: np.ndarray) -> torch.Tensor:
+        if rs_lenses is not None:
+            return rs_lenses.s_read_batch_tensor(l, site, W_cov, W_E_dt)
+        vt = torch.as_tensor(np.ascontiguousarray(W_cov, dtype=np.float32), device=dev, dtype=dt)
+        return vt @ W_E_dt.T
+
+    def _s_write_batch_tensor(l: int, site: str, W_vec: np.ndarray) -> torch.Tensor:
+        if rs_lenses is not None:
+            return rs_lenses.s_write_batch_tensor(l, site, W_vec, W_E_dt)
+        vt = torch.as_tensor(np.ascontiguousarray(W_vec, dtype=np.float32), device=dev, dtype=dt)
+        return vt @ W_E_dt.T
+
+    def _r_write_batch_tensor(l: int, site: str, W_vec: np.ndarray) -> torch.Tensor:
+        if rs_lenses is not None:
+            return rs_lenses.r_write_batch_tensor(l, site, W_vec, W_U_dt)
+        vt = torch.as_tensor(np.ascontiguousarray(W_vec * _bank_readout_w(l), dtype=np.float32), device=dev, dtype=dt)
+        return vt @ W_U_dt.T
+
+    def _sharp_from_dvec(
+        W_t: torch.Tensor, v_d: np.ndarray, *, max_targets: int = 6, min_energy_frac: float | None = None
+    ) -> tuple[str, list[int], float, float]:
+        vt = torch.as_tensor(np.ascontiguousarray(v_d, dtype=np.float32), device=dev, dtype=W_t.dtype)
+        u_t = (vt.unsqueeze(0) @ W_t.T)
+        ef = cfg.min_wu_energy_frac if min_energy_frac is None else min_energy_frac
+        return _select_sharp_targets_batch(u_t, d_model=d, max_targets=max_targets, min_energy_frac=ef)[0][0]
 
     def _r_read_proj(l: int, site: str, cov_d: np.ndarray) -> np.ndarray:
         """Project read covector `cov_d` `[d]` to draft output space `(out C)` via `Σ_l` + R-lens."""
@@ -3523,13 +4636,21 @@ def _lift_dual_lens_pass(
         v_t = torch.as_tensor(vec_d.astype(np.float32), device=dev)
         return (W_U_dev @ (v_t * _bank_readout_w(l))).detach().cpu().numpy()
 
-    def _s_lens_top(l: int, site: str, cov_d: np.ndarray, k: int = 8) -> list[int]:
-        """Top-k input token IDs driving covector `cov_d` `[d]` via S-lens."""
-        sc = _s_read_proj(l, site, cov_d)
+    def _r_write_batch_proj(l: int, site: str, W_vec: np.ndarray) -> np.ndarray:
+        if rs_lenses is not None:
+            return rs_lenses.r_write_batch(l, site, W_vec, W_U_dev)
+        vt = torch.as_tensor(np.ascontiguousarray(W_vec * _bank_readout_w(l), dtype=np.float32), device=dev)
+        return (vt @ W_U_dev.T).detach().cpu().numpy()
+
+    def _s_lens_top_from_vec(sc: np.ndarray, k: int = 8) -> list[int]:
         kk = min(k, len(sc))
         idx = np.argpartition(-sc, kk - 1)[:kk]
         idx = idx[np.argsort(-sc[idx])]
         return [int(i) for i in idx.tolist()]
+
+    def _s_lens_top(l: int, site: str, cov_d: np.ndarray, k: int = 8) -> list[int]:
+        """Top-k input token IDs driving covector `cov_d` `[d]` via S-lens."""
+        return _s_lens_top_from_vec(_s_read_proj(l, site, cov_d), k=k)
 
     def _mlp_read_dir(l: int, m: int, sgn: int) -> np.ndarray:
         """Covariance-normalized SwiGLU pole read covector `ĝ + sgn * û` in `R^d`."""
@@ -3547,27 +4668,28 @@ def _lift_dual_lens_pass(
 
     draft_top1_cache: dict[tuple[int, str], np.ndarray] = {}
 
-    def _layer_draft_top1(l: int, site: str, chunk: int = 512) -> np.ndarray:
-        """Chunked R-lens draft top-1 output prediction `[B, T]` entering `(l, site)`."""
+    def _layer_draft_top1(l: int, site: str, chunk: int = 1024) -> np.ndarray:
+        """Batched R-lens draft top-1 output prediction `[B, T]` in `dt` with 1 `.cpu().numpy()` sync."""
         key = (l, site)
         if key in draft_top1_cache:
             return draft_top1_cache[key]
-        r_site = base_run.resid[f"L{l} {site}"].detach().float().to(dev)  # [B, T, d]
+        r_site = base_run.resid[f"L{l} {site}"].detach().to(device=dev, dtype=dt)  # [B, T, d]
         if rs_lenses is not None:
             R_m = torch.as_tensor(
-                (rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]).astype(np.float32),
+                np.ascontiguousarray(rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]),
                 device=dev,
+                dtype=dt,
             )
             r_eff = r_site @ R_m.T
         else:
             r_eff = r_site * _bank_readout_w(l)
         r_flat = r_eff.reshape(-1, d)
         n_tok = int(r_flat.shape[0])
-        out_ids = np.empty(n_tok, dtype=np.int64)
+        out_ids_t = torch.empty(n_tok, dtype=torch.int64, device=dev)
         for s in range(0, n_tok, chunk):
-            lg_c = r_flat[s : s + chunk] @ W_U_dev.T
-            out_ids[s : s + chunk] = lg_c.argmax(dim=-1).detach().cpu().numpy()
-        res = out_ids.reshape(B, T)
+            e = min(n_tok, s + chunk)
+            out_ids_t[s:e] = (r_flat[s:e] @ W_U_dt.T).argmax(dim=-1)
+        res = out_ids_t.cpu().numpy().reshape(B, T)
         draft_top1_cache[key] = res
         return res
 
@@ -3633,8 +4755,7 @@ def _lift_dual_lens_pass(
                 for c in range(ly.head_dim):
                     if (l, h, c) not in sel_ov_set:
                         ab_ov_only[f"L{l} OV {h}.{c}"] = ov_mu[:, :, h * ly.head_dim + c]
-        ov_lg_sub = _val_logits(ablate=ab_ov_only)
-        ov_kl, ov_ag = _kl_and_agree(base_logits_val, ov_lg_sub, pm_val)
+        ov_kl, ov_ag = _val_kl_agree(ablate=ab_ov_only, mask=pm_val, need_agree=True)
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
         subcircuit_metrics["kept_ov_units_agree"] = round(ov_ag, 4)
 
@@ -3718,7 +4839,19 @@ def _lift_dual_lens_pass(
                             lifted_unit_dof[base_u] = _mlp_unit_dof(lst.layers[li_u], mm_u)
 
     # Precompute tokenizer-derived ordered / periodic value families once for Detector A!
-    ordered_families = _build_ordered_token_families(V, decode_token)
+    ordered_families = _prepare_ordered_families(
+        _build_ordered_token_families(V, decode_token, encode_token), x_tr, x_va
+    )
+    _fam_tids_t: list[torch.Tensor] = [
+        torch.as_tensor(fam["tok_ids"], dtype=torch.long, device=dev)
+        for fam in ordered_families
+    ]
+
+    def _extract_fam_slice_from_sr(sr_t: torch.Tensor) -> tuple[np.ndarray, list[np.ndarray]]:
+        srf = sr_t.float()
+        stds = srf.std(dim=-1, correction=0).cpu().numpy()
+        f_mats = [srf.index_select(1, tids_t).cpu().numpy() for tids_t in _fam_tids_t]
+        return stds, f_mats
 
     def _find_bridge_aligned_rep(
         layer_idx: int,
@@ -3777,9 +4910,9 @@ def _lift_dual_lens_pass(
         (l, h, c): sc for sc, l, h, c, mx in sel_ov_units if mx == "bgdn"
     }
     for l, ly in enumerate(lst.layers):
-        if ly.mixer != "bgdn":
+        if ly.mixer != "bgdn" or not _in_layer_range(l):
             continue
-        ov_tr_np = base_run.layers[l]["ov"][:vs].detach().float().cpu().numpy().reshape(-1, ly.heads * ly.head_dim)
+        ov_tr_np = _layer_act_cpu(l, "ov")[:vs].reshape(-1, ly.heads * ly.head_dim)
         kurt = _excess_kurtosis(ov_tr_np)
         rms = np.sqrt(np.mean(ov_tr_np ** 2, axis=0))
         k_score = rms * np.clip(kurt, 0.0, 250.0)
@@ -3788,17 +4921,59 @@ def _lift_dual_lens_pass(
             if (l, h, c) not in bgdn_ov_pool and rms[u] > 0.05 and kurt[u] >= 12.0:
                 bgdn_ov_pool[(l, h, c)] = float(scores["ov"][l, h, c])
 
+    # Batch S-read / S-write / R-write lens projections strictly ON-DEVICE across `bgdn_ov_pool`!
+    bgdn_ov_s_top: dict[tuple[int, int, int], tuple[list[int], list[int]]] = {}
+    bgdn_ov_s_spec: dict[tuple[int, int, int], tuple[list[int], list[int]]] = {}
+    bgdn_ov_s_vm: dict[tuple[int, int, int], tuple[float, list[np.ndarray]]] = {}
+    bgdn_ov_s_sharp: dict[tuple[int, int, int], tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]] = {}
+    bgdn_ov_r_sharp: dict[tuple[int, int, int], tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]] = {}
+    bgdn_by_layer: dict[int, list[tuple[int, int]]] = {}
+    for (l_i, h_i, c_i) in bgdn_ov_pool:
+        bgdn_by_layer.setdefault(l_i, []).append((h_i, c_i))
+    _ov_spec_max_toks = min(12, cfg.max_set_tokens + 4)
+    _ov_top_k = min(6, V)
+    for l_i, hcs in bgdn_by_layer.items():
+        ly_i = lst.layers[l_i]
+        W_v_l = np.stack([
+            ly_i.ov[h_i, c_i, 1] * (float(ly_i.v_conv[h_i, c_i].sum()) if abs(float(ly_i.v_conv[h_i, c_i].sum())) > 1e-4 else 1.0)
+            for h_i, c_i in hcs
+        ], axis=0)
+        W_o_l = np.stack([ly_i.ov[h_i, c_i, 2] for h_i, c_i in hcs], axis=0)
+        sr_t = _s_read_batch_tensor(l_i, "attn", W_v_l)
+        top_pos_np = torch.topk(sr_t, _ov_top_k, dim=-1, largest=True, sorted=True).indices.cpu().numpy()
+        top_neg_np = torch.topk(sr_t, _ov_top_k, dim=-1, largest=False, sorted=True).indices.cpu().numpy()
+        spec_list = _spectral_s_read_tokens_batch(sr_t, max_tokens=_ov_spec_max_toks) if V >= 64 else [([], []) for _ in hcs]
+        fam_stds, fam_mats = _extract_fam_slice_from_sr(sr_t) if ordered_families else (None, None)
+        del sr_t
+        sw_t = _s_write_batch_tensor(l_i, "attn", W_o_l)
+        sw_sharp_l = _select_sharp_targets_batch(sw_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        del sw_t
+        rw_t = _r_write_batch_tensor(l_i, "attn", W_o_l)
+        rw_sharp_l = _select_sharp_targets_batch(rw_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        del rw_t
+        for idx_k, (h_i, c_i) in enumerate(hcs):
+            key_u = (l_i, h_i, c_i)
+            bgdn_ov_s_top[key_u] = (
+                [int(z) for z in top_pos_np[idx_k].tolist()],
+                [int(z) for z in top_neg_np[idx_k].tolist()],
+            )
+            bgdn_ov_s_spec[key_u] = spec_list[idx_k]
+            if fam_stds is not None and fam_mats is not None:
+                bgdn_ov_s_vm[key_u] = (float(fam_stds[idx_k]), [fm[idx_k] for fm in fam_mats])
+            bgdn_ov_s_sharp[key_u] = sw_sharp_l[idx_k]
+            bgdn_ov_r_sharp[key_u] = rw_sharp_l[idx_k]
+
     for (l, h, c), sc_u in sorted(bgdn_ov_pool.items(), key=lambda kv: -kv[1]):
         ly = lst.layers[l]
         u = h * ly.head_dim + c
-        act_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+        act_all = _layer_act_cpu(l, "ov")[:, :, u].astype(np.float64)
         act_tr, act_va = act_all[:vs], act_all[vs:]
         # Bipolar pole-splitting: test BOTH + and - poles whenever secondary pole is substantial!
         p_max, n_max = float(act_tr.max()), float(abs(act_tr.min()))
         pole_signs = [1] if p_max >= n_max else [-1]
         if min(p_max, n_max) >= max(1.0, 0.35 * max(p_max, n_max)):
             pole_signs.append(-pole_signs[0])
-        alpha_h = base_run.layers[l]["alpha"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+        alpha_h = _layer_act_cpu(l, "alpha")[:, :, h].astype(np.float64)
         a_med = float(np.median(alpha_h[:vs]))
         v_lag, v_lf = _conv_lag_unit(ly.v_conv[h, c])
         v_conv_sum = float(ly.v_conv[h, c].sum())
@@ -3868,11 +5043,8 @@ def _lift_dual_lens_pass(
                     if r_tr_b >= 0.50 and r_va_b >= 0.50:
                         act_m_va = np.abs(s_va_best) > 0.25
                         if act_m_va.any() and (~act_m_va).any():
-                            ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
-                            mu_u = torch.full((1, T), float(ov_tr_u.mean().item()), device=dev, dtype=ov_tr_u.dtype)
-                            lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
-                            kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(act_m_va, device=dev))
-                            kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~act_m_va, device=dev))
+                            mu_u = torch.full((1, T), float(act_tr.mean()), device=dev, dtype=dt)
+                            kl_on, kl_off = _val_kl_on_off(act_m_va, ablate={f"L{l} OV {h}.{c}": mu_u})
                             b_dof_sm = _ov_unit_dof(ly, h, c)
                             e_dof_sm = shrdlu.expr_dof(sm_ex)
                             if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_sm < b_dof_sm:
@@ -3901,18 +5073,17 @@ def _lift_dual_lens_pass(
 
         # --- Detector A (OV): Ordered / Circular Value Manifold in S-space ---
         if ordered_families and (l, h, c) not in claimed_ov:
+            sr_std_ov, sr_fams_ov = bgdn_ov_s_vm[(l, h, c)]
             vm_ov = _detect_value_manifold(
-                _s_read_proj(l, "attn", ly.ov[h, c, 1] * v_conv_sc),
+                None,
                 act_tr, act_va, x_tr, x_va, ordered_families, tlit_fn=_tlit,
+                sr_std_override=sr_std_ov, sr_fam_vals=sr_fams_ov,
             )
             if vm_ov is not None:
                 m_va_vm = vm_ov["mask_va"]
                 if m_va_vm.any() and (~m_va_vm).any():
-                    ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
-                    mu_u = torch.full((1, T), float(ov_tr_u.mean().item()), device=dev, dtype=ov_tr_u.dtype)
-                    lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
-                    kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(m_va_vm, device=dev))
-                    kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~m_va_vm, device=dev))
+                    mu_u = torch.full((1, T), float(act_tr.mean()), device=dev, dtype=dt)
+                    kl_on, kl_off = _val_kl_on_off(m_va_vm, ablate={f"L{l} OV {h}.{c}": mu_u})
                     b_dof_vm = _ov_unit_dof(ly, h, c)
                     e_dof_vm = shrdlu.expr_dof(vm_ov["expr"])
                     if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_vm < b_dof_vm:
@@ -3937,16 +5108,17 @@ def _lift_dual_lens_pass(
                         }
                         continue
 
+        s_top_pos, s_top_neg = bgdn_ov_s_top[(l, h, c)]
+        s_spec_pos, s_spec_neg = bgdn_ov_s_spec[(l, h, c)]
+        sw_pos_r, sw_neg_r = bgdn_ov_s_sharp[(l, h, c)]
+        rw_pos_r, rw_neg_r = bgdn_ov_r_sharp[(l, h, c)]
         for sgn in pole_signs:
             a_tr_p = act_tr * sgn
             a_va_p = act_va * sgn
-            wv_eff = ly.ov[h, c, 1] * sgn * v_conv_sc
             wo_eff = ly.ov[h, c, 2] * sgn
-            s_v_toks = _s_lens_top(l, "attn", wv_eff, k=6)
-            u_s = _s_write_proj(l, "attn", wo_eff)
-            pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
-            u_r = _r_write_proj(l, "attn", wo_eff)
-            pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            s_v_toks = s_top_pos if sgn > 0 else s_top_neg
+            pol_s, tgt_s, ef_s, _ = sw_pos_r if sgn > 0 else sw_neg_r
+            pol_r, tgt_r, ef_r, mean_r = rw_pos_r if sgn > 0 else rw_neg_r
             ov_basis = _classify_basis(False, pol_s, pol_r)
 
             trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
@@ -3962,12 +5134,9 @@ def _lift_dual_lens_pass(
                     m_in_va = float(a_va_p[conj_va].mean())
                     m_out_va = float(np.mean(np.abs(a_va_p[~conj_va])))
                     if m_in_va > 4.0 * (m_out_va + 1e-4):
-                        ov_tr_u = base_run.layers[l]["ov"][:vs, :, u]
-                        off_val = ov_tr_u[torch.as_tensor(~conj_tr, device=ov_tr_u.device)].mean() if (~conj_tr).any() else ov_tr_u.mean()
-                        mu_u = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
-                        lg_ab = _val_logits(ablate={f"L{l} OV {h}.{c}": mu_u})
-                        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(conj_va, device=dev))
-                        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~conj_va, device=dev))
+                        off_val = float(act_tr[~conj_tr].mean()) if (~conj_tr).any() else float(act_tr.mean())
+                        mu_u = torch.full((1, T), off_val, device=dev, dtype=dt)
+                        kl_on, kl_off = _val_kl_on_off(conj_va, ablate={f"L{l} OV {h}.{c}": mu_u})
                         if kl_on > max(1e-5, 1.4 * kl_off):
                             ex = ["and", _in_set(["shift", v_lag, "in"], trig_lag[:4]), _in_set("in", trig0[:4])]
                             b_dof = _ov_unit_dof(ly, h, c)
@@ -4008,7 +5177,9 @@ def _lift_dual_lens_pass(
             # --- Sub-family 1b: Monosemantic Decaying State / Topic / Syntactic OV Channel ---
             # Weight-first spectral S-lens fallback when activation triggers are sparse/empty!
             if not trig0 and V >= 64:
-                spec_ov = _spectral_s_read_tokens(_s_read_proj(l, "attn", ly.ov[h, c, 1] * sgn), max_tokens=min(12, cfg.max_set_tokens + 4))
+                # `bgdn_ov_s_spec` was computed from `ly.ov[h, c, 1] * v_conv_sc`; match sign of `sgn`!
+                eff_pos = (sgn > 0) == (v_conv_sc > 0)
+                spec_ov = s_spec_pos if eff_pos else s_spec_neg
                 if spec_ov:
                     trig0 = spec_ov
             if trig0:
@@ -4059,24 +5230,22 @@ def _lift_dual_lens_pass(
         tr_in_ov = np.isin(x_tr, trig_merged)
         ab_grp = {}
         for g in grp:
-            ov_tr_u = base_run.layers[g["l"]]["ov"][:vs, :, g["u"]]
-            off_val = ov_tr_u[torch.as_tensor(~tr_in_ov, device=ov_tr_u.device)].mean() if (~tr_in_ov).any() else ov_tr_u.mean()
-            ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = torch.full((1, T), float(off_val.item()), device=dev, dtype=ov_tr_u.dtype)
-        lg_ab = _val_logits(ablate=ab_grp)
-        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
-        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+            ov_tr_u = _layer_act_cpu(g["l"], "ov")[:vs, :, g["u"]]
+            off_val = float(ov_tr_u[~tr_in_ov].mean()) if (~tr_in_ov).any() else float(ov_tr_u.mean())
+            ab_grp[f"L{g['l']} OV {g['h']}.{g['c']}"] = torch.full((1, T), off_val, device=dev, dtype=dt)
+        kl_on, kl_off = _val_kl_on_off(va_in, ablate=ab_grp)
         if kl_on <= max(1e-5, 1.25 * kl_off):
             continue
 
-        # Constructive dual S-lens & R-lens write sums across the unified OV bank!
-        u_s_sum = np.zeros(V, dtype=np.float64)
-        u_sum = np.zeros(C, dtype=np.float64)
+        # Constructive dual S-lens & R-lens write sums across the unified OV bank (sum in R^d first!)
+        w_s_sum = np.zeros(d, dtype=np.float64)
+        w_r_sum = np.zeros(d, dtype=np.float64)
         for g in grp:
-            a_sc = float(g["act_tr"][np.isin(x_tr, trig_merged)].mean())
-            u_s_sum += a_sc * _s_write_proj(g["l"], "attn", g["wo"])
-            u_sum += a_sc * _r_write_proj(g["l"], "attn", g["wo"])
-        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
-        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            a_sc = float(g["act_tr"][tr_in_ov].mean())
+            w_s_sum += a_sc * _s_write_dvec(g["l"], "attn", g["wo"])
+            w_r_sum += a_sc * _r_write_dvec(g["l"], "attn", g["wo"])
+        pol_sg, tgt_sg, ef_sg, _ = _sharp_from_dvec(W_E_dt, w_s_sum, max_targets=6)
+        pol_g, tgt_g, ef_g, mean_g = _sharp_from_dvec(W_U_dt, w_r_sum, max_targets=6)
         grp_basis = _classify_basis(False, pol_sg, pol_g)
 
         a_med_g = float(np.median([g["a_med"] for g in grp]))
@@ -4141,7 +5310,7 @@ def _lift_dual_lens_pass(
     # =============================================================================================
     bgdn_head_rank: list[tuple[float, int, int]] = []
     for l, ly in enumerate(lst.layers):
-        if ly.mixer != "bgdn":
+        if ly.mixer != "bgdn" or not _in_layer_range(l):
             continue
         for h in range(ly.heads):
             sc = float(scores["ov"][l, h, : ly.head_dim].sum() + scores["alpha"][l, h] + scores["beta"][l, h])
@@ -4153,8 +5322,8 @@ def _lift_dual_lens_pass(
     for sc_h, l, h in bgdn_head_rank[:top_k_qk_heads]:
         ly = lst.layers[l]
         D = ly.head_dim
-        alpha = base_run.layers[l]["alpha"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
-        beta = base_run.layers[l]["beta"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+        alpha = _layer_act_cpu(l, "alpha")[:, :, h].astype(np.float64)
+        beta = _layer_act_cpu(l, "beta")[:, :, h].astype(np.float64)
         a_med = float(np.median(alpha[:vs]))
         a_q05 = float(np.quantile(alpha[:vs], 0.05))
         b_q95 = float(np.quantile(beta[:vs], 0.95))
@@ -4167,8 +5336,7 @@ def _lift_dual_lens_pass(
         if a_med < 0.12 and 1 <= dom_v_lag < T and len(dom_v_ch) >= max(1, D // 4):
             ov_tr = base_run.layers[l]["ov"][:vs]
             ab_ch = {f"L{l} OV {h}.{c}": ov_tr[:, :, h * D + c].mean(dim=0, keepdim=True) for c in dom_v_ch}
-            lg_ab = _val_logits(ablate=ab_ch)
-            ab_kl, _ = _kl_and_agree(base_logits_val, lg_ab, pm_val)
+            ab_kl, _ = _val_kl_agree(ablate=ab_ch, mask=pm_val, need_agree=False)
             if ab_kl > 1e-4:
                 ex = ["shift", dom_v_lag, "in"]
                 b_dof_s = sum(_ov_unit_dof(ly, h, c) for c in dom_v_ch)
@@ -4205,10 +5373,8 @@ def _lift_dual_lens_pass(
                         a_sym = np.where(tm_va, 0.0, a_hi).astype(np.float32)
                         ctrl_m = rng.permutation(tm_va.reshape(-1)).reshape(tm_va.shape)
                         a_ctrl = np.where(ctrl_m, 0.0, a_hi).astype(np.float32)
-                        lg_sym = _val_logits(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)})
-                        lg_ctrl = _val_logits(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)})
-                        sym_kl, _ = _kl_and_agree(base_logits_val, lg_sym, pm_val)
-                        ctrl_kl, _ = _kl_and_agree(base_logits_val, lg_ctrl, pm_val)
+                        sym_kl, _ = _val_kl_agree(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_sym, device=dev)}, mask=pm_val, need_agree=False)
+                        ctrl_kl, _ = _val_kl_agree(ablate={f"L{l} ALPHA {h}": torch.as_tensor(a_ctrl, device=dev)}, mask=pm_val, need_agree=False)
                         if sym_kl < 0.85 * ctrl_kl and sym_kl <= 0.50:
                             v_src = ["shift", dom_v_lag, "in"] if (1 <= dom_v_lag < T and len(dom_v_ch) >= D // 2) else "in"
                             ex = ["latch", _in_set("in", trig_ids), v_src]
@@ -4238,8 +5404,8 @@ def _lift_dual_lens_pass(
         q_lag = int(len(q_e_tap) - 1 - int(np.argmax(q_e_tap))) if float(q_e_tap.sum()) > 1e-12 else 0
         k_lag = int(len(k_e_tap) - 1 - int(np.argmax(k_e_tap))) if float(k_e_tap.sum()) > 1e-12 else 0
         if q_lag < T and k_lag < T and dom_v_lag < T:
-            qr = base_run.layers[l]["q_routed"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
-            kh = base_run.layers[l]["k"][:, :, h].detach().float().cpu().numpy().astype(np.float64)
+            qr = _layer_act_cpu(l, "q_routed")[:, :, h].astype(np.float64)
+            kh = _layer_act_cpu(l, "k")[:, :, h].astype(np.float64)
             qt_tr, kt_tr = _lag_arr(x_tr, q_lag), _lag_arr(x_tr, k_lag)
             eq_tr = (qt_tr[:, :, None] == kt_tr[:, None, :]) & (qt_tr[:, :, None] >= 0) & tril_past
             neq_tr = (~eq_tr) & tril_past
@@ -4254,10 +5420,10 @@ def _lift_dual_lens_pass(
                 z_kv = abs(diff_va) / (float(dots_va[neq_va].std()) + 1e-6)
                 if diff_tr * diff_va > 0 and z_kv >= 2.2 and abs(diff_va) >= 0.12:
                     # Causal memory-write ablation (`beta -> 0`) on `[vs:]`
-                    lg_nw = _val_logits(
+                    nw_kl, _ = _val_kl_agree(
                         ablate={f"L{l} BETA {h}": torch.zeros((x_val.shape[0], T), device=dev, dtype=torch.float32)},
+                        mask=pm_val, need_agree=False,
                     )
-                    nw_kl, _ = _kl_and_agree(base_logits_val, lg_nw, pm_val)
                     if nw_kl > 1e-4:
                         # Identify the specific QK slots & fed OV channels via exact `unroll_bgdn_layer`!
                         r_in_sub = base_run.resid[f"L{l} attn"][: min(vs, 8)].to(dev)
@@ -4276,7 +5442,7 @@ def _lift_dual_lens_pass(
                         polarity = "neutral"
                         w_kv_eff = 1.0
                         if has_kv_tr.any() and top_ovs:
-                            ov_tr_kv = base_run.layers[l]["ov"][:vs, :, h * D : (h + 1) * D].detach().float().cpu().numpy().astype(np.float64)
+                            ov_tr_kv = _layer_act_cpu(l, "ov")[:vs, :, h * D : (h + 1) * D].astype(np.float64)
                             Wo_sel = ly.ov[h, top_ovs, 2].astype(np.float64)
                             Wo_kv = (Wo_sel @ rs_lenses.R_attn[l].T) if rs_lenses is not None else (Wo_sel * _bank_readout_w(l))
                             b_i, t_i = np.where(has_kv_tr)
@@ -4366,33 +5532,46 @@ def _lift_dual_lens_pass(
     for sc_h, l, h in btga_head_rank[:top_k_btga_heads]:
         ly = lst.layers[l]
         D = ly.head_dim
-        A_tr = base_run.layers[l]["A"][:vs, h].detach().float().cpu().numpy().astype(np.float64)
+        A_tr = _layer_act_cpu(l, "A")[:vs, h].astype(np.float64)
         r_in_tr = base_run.resid[f"L{l} attn"][:vs].to(dev)
         r_in_va = base_run.resid[f"L{l} attn"][vs:].to(dev)
         Wv_h = torch.as_tensor(ly.ov[h, :, 1], device=dev, dtype=r_in_va.dtype)
         v_h_tr = F.rms_norm(r_in_tr, (d,), None, EPS) @ Wv_h.T  # [Bs, T, D]
         v_h_va = F.rms_norm(r_in_va, (d,), None, EPS) @ Wv_h.T  # [Bv, T, D]
-        ov_tr_h = base_run.layers[l]["ov"][:vs, :, h * D : (h + 1) * D].detach().float().cpu().numpy().astype(np.float64)
+        ov_tr_h = _layer_act_cpu(l, "ov")[:vs, :, h * D : (h + 1) * D].astype(np.float64)
 
         def _patch_ch_route_val(A_sym_np: np.ndarray, A_ctrl_np: np.ndarray, chs: list[int], mask_np: np.ndarray) -> tuple[float, float]:
             o_s = torch.matmul(torch.as_tensor(A_sym_np, device=dev, dtype=r_in_va.dtype), v_h_va)
             o_c = torch.matmul(torch.as_tensor(A_ctrl_np, device=dev, dtype=r_in_va.dtype), v_h_va)
             pr_s = {(l, h, c): o_s[:, :, c] for c in chs}
             pr_c = {(l, h, c): o_c[:, :, c] for c in chs}
-            lg_s = _val_logits(patch_route=pr_s)
-            lg_c = _val_logits(patch_route=pr_c)
-            mt = torch.as_tensor(mask_np, device=base_logits_val.device, dtype=torch.bool)
+            m_dev = dev if _use_hidden_kl else base_logits_val.device
+            mt = torch.as_tensor(mask_np, device=m_dev, dtype=torch.bool)
             if pm_val is not None:
-                both = mt & pm_val.to(base_logits_val.device).bool()
+                both = mt & pm_val.to(m_dev).bool()
                 mt = both if both.any() else mt
-            s_kl, _ = _kl_and_agree(base_logits_val, lg_s, mt)
-            c_kl, _ = _kl_and_agree(base_logits_val, lg_c, mt)
+            s_kl, _ = _val_kl_agree(patch_route=pr_s, mask=mt, need_agree=False)
+            c_kl, _ = _val_kl_agree(patch_route=pr_c, mask=mt, need_agree=False)
             return s_kl, c_kl
 
-        def _ctrl_logits_tr(A_ctrl_np: np.ndarray, chs: list[int]) -> torch.Tensor:
+        def _ctrl_logit_diff_tr(A_ctrl_np: np.ndarray, chs: list[int], bi_arr: np.ndarray, ti_arr: np.ndarray, tok_arr: np.ndarray) -> float:
+            if bi_arr.size == 0:
+                return 0.0
             o_c = torch.matmul(torch.as_tensor(A_ctrl_np, device=dev, dtype=r_in_tr.dtype), v_h_tr)
             pr_c = {(l, h, c): o_c[:, :, c] for c in chs}
-            return _tr_logits(patch_route=pr_c)
+            bt_b = torch.as_tensor(bi_arr, device=base_logits_tr.device, dtype=torch.long)
+            tt_b = torch.as_tensor(ti_arr, device=base_logits_tr.device, dtype=torch.long)
+            tk_b = torch.as_tensor(tok_arr, device=base_logits_tr.device, dtype=torch.long)
+            base_sel = base_logits_tr[bt_b, tt_b, tk_b].float()
+            if _use_hidden_kl:
+                hid_c_tr = _tr_logits(patch_route=pr_c, return_hidden=True)
+                bt_d = torch.as_tensor(bi_arr, device=dev, dtype=torch.long)
+                tt_d = torch.as_tensor(ti_arr, device=dev, dtype=torch.long)
+                tk_d = torch.as_tensor(tok_arr, device=dev, dtype=torch.long)
+                ctrl_sel = (hid_c_tr[bt_d, tt_d].float() * W_U_dev[tk_d]).sum(dim=-1)
+                return float((base_sel.to(dev) - ctrl_sel).mean().item())
+            lg_c_tr = _tr_logits(patch_route=pr_c)
+            return float((base_sel - lg_c_tr[bt_b, tt_b, tk_b].float()).mean().item())
 
         # --- 4a(i). Sub-head Conditional Induction (fit strictly on train [:vs], verify on val [vs:]!) ---
         ind_mass_tr = float((A_tr * ind_mask_tr).sum(axis=-1)[has_ind_tr].mean()) if (T >= 3 and has_ind_tr.any()) else 0.0
@@ -4453,20 +5632,13 @@ def _lift_dual_lens_pass(
                 s_kl, c_kl = _patch_ch_route_val(A_sym_va, A_ctrl_va, chs, has_ind_va)
                 if s_kl < 0.85 * c_kl and s_kl <= 0.50:
                     # Fit end-to-end causal logit lift `(base_tr - ctrl_tr)` STRICTLY on train split `[:vs]`!
-                    lg_c_tr = _ctrl_logits_tr(A_ctrl_tr, chs)
                     mt_ind_tr = has_ind_tr & (pm_tr.detach().cpu().numpy().astype(bool) if pm_tr is not None else True)
                     if not mt_ind_tr.any():
                         mt_ind_tr = has_ind_tr
                     bi_m, ti_m = np.where(mt_ind_tr)
                     cop_m = x_tr[bi_m, s_star_tr[bi_m, ti_m]]
                     vm_m = (cop_m >= 0) & (cop_m < C)
-                    if vm_m.any():
-                        bt_t = torch.as_tensor(bi_m[vm_m], device=dev, dtype=torch.long)
-                        tt_t = torch.as_tensor(ti_m[vm_m], device=dev, dtype=torch.long)
-                        ct_t = torch.as_tensor(cop_m[vm_m], device=dev, dtype=torch.long)
-                        causal_dl = float((base_logits_tr[bt_t, tt_t, ct_t].float() - lg_c_tr[bt_t, tt_t, ct_t].float()).mean().item())
-                    else:
-                        causal_dl = 0.0
+                    causal_dl = _ctrl_logit_diff_tr(A_ctrl_tr, chs, bi_m[vm_m], ti_m[vm_m], cop_m[vm_m]) if vm_m.any() else 0.0
                     raw_w = abs(causal_dl) if (causal_dl > 0 if pol_tag == "copy" else causal_dl < 0) else (
                         abs(float(per_ch_dot[:, chs].sum(axis=1).mean())) / max(rho_out_tr, 1e-6)
                     )
@@ -4550,20 +5722,13 @@ def _lift_dual_lens_pass(
                     continue
                 s_kl, c_kl = _patch_ch_route_val(A_sym_va, A_ctrl_va, chs, has_dup_va)
                 if s_kl < 0.85 * c_kl and s_kl <= 0.50:
-                    lg_c_tr = _ctrl_logits_tr(A_ctrl_tr, chs)
                     mt_dup_tr = has_dup_tr & (pm_tr.detach().cpu().numpy().astype(bool) if pm_tr is not None else True)
                     if not mt_dup_tr.any():
                         mt_dup_tr = has_dup_tr
                     bi_m, ti_m = np.where(mt_dup_tr)
                     dt_m = x_tr[bi_m, ti_m]
                     vm_m = (dt_m >= 0) & (dt_m < C)
-                    if vm_m.any():
-                        bt_t = torch.as_tensor(bi_m[vm_m], device=dev, dtype=torch.long)
-                        tt_t = torch.as_tensor(ti_m[vm_m], device=dev, dtype=torch.long)
-                        dt_t = torch.as_tensor(dt_m[vm_m], device=dev, dtype=torch.long)
-                        causal_dl = float((base_logits_tr[bt_t, tt_t, dt_t].float() - lg_c_tr[bt_t, tt_t, dt_t].float()).mean().item())
-                    else:
-                        causal_dl = 0.0
+                    causal_dl = _ctrl_logit_diff_tr(A_ctrl_tr, chs, bi_m[vm_m], ti_m[vm_m], dt_m[vm_m]) if vm_m.any() else 0.0
                     raw_w = abs(causal_dl) if (causal_dl > 0 if pol_tag == "copy" else causal_dl < 0) else (
                         abs(float(per_ch_dot[:, chs].sum(axis=1).mean())) / max(rho_out_tr, 1e-6)
                     )
@@ -4666,10 +5831,12 @@ def _lift_dual_lens_pass(
     raw_pairs: list[dict[str, Any]] = []
     for cred, l, h, qi, kj, bval, sgn_cred in attn_pair_cands[: cfg.top_k_attn_pairs]:
         ly = lst.layers[l]
-        qa_tr = base_run.layers[l]["q"][:vs, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
-        qa_va = base_run.layers[l]["q"][vs:, :, h, qi].detach().float().cpu().numpy().astype(np.float64)
-        ka_tr = base_run.layers[l]["k"][:vs, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
-        ka_va = base_run.layers[l]["k"][vs:, :, h, kj].detach().float().cpu().numpy().astype(np.float64)
+        q_l = _layer_act_cpu(l, "q")
+        k_l = _layer_act_cpu(l, "k")
+        qa_tr = q_l[:vs, :, h, qi].astype(np.float64)
+        qa_va = q_l[vs:, :, h, qi].astype(np.float64)
+        ka_tr = k_l[:vs, :, h, kj].astype(np.float64)
+        ka_va = k_l[vs:, :, h, kj].astype(np.float64)
         q_drv = _resolve_qk_driver(f"L{l} Q {h}.{qi}", "q", qa_tr, qa_va, layer_idx=l, w_vec=ly.q[h, qi])
         k_drv = _resolve_qk_driver(f"L{l} K {h}.{kj}", "k", ka_tr, ka_va, layer_idx=l, w_vec=ly.k[h, kj])
         if q_drv is None or k_drv is None:
@@ -4739,9 +5906,7 @@ def _lift_dual_lens_pass(
         if not (pair_active.any() and (~pair_active).any()):
             continue
         pb_dict = {(p["l"], p["h"], p["qi"], p["kj"]): 0.0 for p in pgrp}
-        lg_z = _val_logits(patch_B=pb_dict)
-        kl_on, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(pair_active, device=dev))
-        kl_off, _ = _kl_and_agree(base_logits_val, lg_z, torch.as_tensor(~pair_active, device=dev))
+        kl_on, kl_off = _val_kl_on_off(pair_active, patch_B=pb_dict)
         if kl_on <= max(1e-6, 1.3 * kl_off):
             continue
         # Native split-Q/K `select~` with `(steer q-expr k-expr)`!
@@ -4793,6 +5958,9 @@ def _lift_dual_lens_pass(
     # Keep track of unlifted high-RelP MLP poles for Family 6 superposition resolution!
     superposed_mlp_pool: list[tuple[float, int, int, int]] = []  # (relp, l, m, sgn)
 
+    # Pre-filter null-temp units and batch S-write / R-write (and optional S-read for ordered_families) per layer!
+    mlp_live_items: list[tuple[float, int, int, np.ndarray]] = []
+    mlp_by_layer: dict[int, list[int]] = {}
     for sc, l, m in mlp_rank:
         ly = lst.layers[l]
         wd = ly.mlp[m, 2].astype(np.float64)
@@ -4806,24 +5974,50 @@ def _lift_dual_lens_pass(
             if proj_norm / (wu_rms_col * wd_norm) < null_th:
                 null_temp_units.append((l, m, sc))
                 continue
+        mlp_live_items.append((sc, l, m, wd))
+        mlp_by_layer.setdefault(l, []).append(m)
 
-        act_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+    mlp_s_sharp: dict[tuple[int, int], tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]] = {}
+    mlp_r_sharp: dict[tuple[int, int], tuple[tuple[str, list[int], float, float], tuple[str, list[int], float, float]]] = {}
+    mlp_s_vm: dict[tuple[int, int], tuple[float, list[np.ndarray]]] = {}
+    for l_i, ms_l in mlp_by_layer.items():
+        ly_i = lst.layers[l_i]
+        W_d_l = ly_i.mlp[ms_l, 2].astype(np.float64)
+        sw_t = _s_write_batch_tensor(l_i, "mlp", W_d_l)
+        sw_sharp_l = _select_sharp_targets_batch(sw_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        del sw_t
+        rw_t = _r_write_batch_tensor(l_i, "mlp", W_d_l)
+        rw_sharp_l = _select_sharp_targets_batch(rw_t, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+        del rw_t
+        if ordered_families:
+            sr_t = _s_read_batch_tensor(l_i, "mlp", (ly_i.mlp[ms_l, 0] + ly_i.mlp[ms_l, 1]).astype(np.float64))
+            fam_stds, fam_mats = _extract_fam_slice_from_sr(sr_t)
+            del sr_t
+        else:
+            fam_stds, fam_mats = None, None
+        for idx_k, m_i in enumerate(ms_l):
+            mlp_s_sharp[(l_i, m_i)] = sw_sharp_l[idx_k]
+            mlp_r_sharp[(l_i, m_i)] = rw_sharp_l[idx_k]
+            if fam_stds is not None and fam_mats is not None:
+                mlp_s_vm[(l_i, m_i)] = (float(fam_stds[idx_k]), [fm[idx_k] for fm in fam_mats])
+
+    for sc, l, m, wd in mlp_live_items:
+        ly = lst.layers[l]
+        act_all = _layer_act_cpu(l, "mlp")[:, :, m].astype(np.float64)
         act_tr, act_va = act_all[:vs], act_all[vs:]
         # --- Detector A (MLP): Ordered / Circular Value Manifold in S-space ---
         if ordered_families:
-            w_rd_m = ly.mlp[m, 0].astype(np.float64) + ly.mlp[m, 1].astype(np.float64)
+            sr_std_m, sr_fams_m = mlp_s_vm[(l, m)]
             vm_m = _detect_value_manifold(
-                _s_read_proj(l, "mlp", w_rd_m),
+                None,
                 act_tr, act_va, x_tr, x_va, ordered_families, tlit_fn=_tlit,
+                sr_std_override=sr_std_m, sr_fam_vals=sr_fams_m,
             )
             if vm_m is not None:
                 m_va_vm = vm_m["mask_va"]
                 if m_va_vm.any() and (~m_va_vm).any():
-                    mt_vm = base_run.layers[l]["mlp"][:vs, :, m]
-                    mu_m = torch.full((1, T), float(mt_vm.mean().item()), device=dev, dtype=mt_vm.dtype)
-                    lg_ab = _val_logits(ablate={f"L{l} MLP {m}": mu_m})
-                    kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(m_va_vm, device=dev))
-                    kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~m_va_vm, device=dev))
+                    mu_m = torch.full((1, T), float(act_tr.mean()), device=dev, dtype=dt)
+                    kl_on, kl_off = _val_kl_on_off(m_va_vm, ablate={f"L{l} MLP {m}": mu_m})
                     b_dof_vm = _mlp_unit_dof(ly, m)
                     e_dof_vm = shrdlu.expr_dof(vm_m["expr"])
                     if kl_on > max(1e-5, 1.3 * kl_off) and e_dof_vm < b_dof_vm:
@@ -4853,13 +6047,13 @@ def _lift_dual_lens_pass(
         if min(p_max, n_max) >= max(1.5, 0.35 * max(p_max, n_max)):
             pole_signs.append(-pole_signs[0])
 
+        sw_m_pos, sw_m_neg = mlp_s_sharp[(l, m)]
+        rw_m_pos, rw_m_neg = mlp_r_sharp[(l, m)]
         any_mono = False
         for sgn in pole_signs:
             a_tr_p, a_va_p = act_tr * sgn, act_va * sgn
-            u_s = _s_write_proj(l, "mlp", wd * sgn)
-            pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
-            u_r = _r_write_proj(l, "mlp", wd * sgn)
-            pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            pol_s, tgt_s, ef_s, _ = sw_m_pos if sgn > 0 else sw_m_neg
+            pol_r, tgt_r, ef_r, mean_r = rw_m_pos if sgn > 0 else rw_m_neg
             trig0 = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
 
             sel_tok_tr = 0.0
@@ -4918,9 +6112,10 @@ def _lift_dual_lens_pass(
                                     is_r_refine = True
 
             # --- 5b. Input-space / Feature MLP poles (`S->R`, `S->S+R`, and early `S->S`) ---
-            # Weight-first spectral S-lens class fallback for sparse/monosemantic units!
+            # Weight-first spectral S-lens class fallback for sparse/monosemantic units (computed on-device)!
             if not is_r_refine and not trig0 and V >= 64:
-                spec_m = _spectral_s_read_tokens(_s_read_proj(l, "mlp", _mlp_read_dir(l, m, sgn)), max_tokens=min(12, cfg.max_set_tokens + 4))
+                sr_m_t = _s_read_batch_tensor(l, "mlp", _mlp_read_dir(l, m, sgn)[None, :])
+                spec_m = _spectral_s_read_tokens_batch(sr_m_t, max_tokens=min(12, cfg.max_set_tokens + 4))[0][0]
                 if spec_m:
                     trig0 = spec_m
             if not is_r_refine and trig0:
@@ -4981,12 +6176,10 @@ def _lift_dual_lens_pass(
         tr_in_s = np.isin(x_tr, trig_s)
         ab_grp = {}
         for g in grp:
-            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in_s, device=mt.device)].mean() if (~tr_in_s).any() else mt.mean()
-            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = _val_logits(ablate=ab_grp)
-        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
-        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+            mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["m"]]
+            ov_f = float(mt[~tr_in_s].mean()) if (~tr_in_s).any() else float(mt.mean())
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
+        kl_on, kl_off = _val_kl_on_off(va_in, ablate=ab_grp)
         if kl_on <= max(1e-5, 1.3 * kl_off):
             continue
         ex = _in_set("in", trig_s)
@@ -5051,23 +6244,26 @@ def _lift_dual_lens_pass(
         tr_in_m = np.isin(x_tr, trig_m)
         ab_grp = {}
         for g in grp:
-            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in_m, device=mt.device)].mean() if (~tr_in_m).any() else mt.mean()
-            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = _val_logits(ablate=ab_grp)
-        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
-        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+            mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["m"]]
+            ov_f = float(mt[~tr_in_m].mean()) if (~tr_in_m).any() else float(mt.mean())
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
+        lg_ab = _val_logits(ablate=ab_grp, return_hidden=_use_hidden_kl)
+        if _use_hidden_kl:
+            assert base_ent_val is not None and base_expw_val is not None
+            kl_on, kl_off = _kl_on_off_masked_hidden(base_ent_val, base_expw_val, lg_ab, W_U_dt, va_in)
+        else:
+            kl_on, kl_off = _kl_on_off_masked(base_logits_val, lg_ab, va_in, base_lse=base_lse_val)
         if kl_on <= max(1e-5, 1.3 * kl_off):
             continue
 
-        u_s_sum = np.zeros(V, dtype=np.float64)
-        u_sum = np.zeros(C, dtype=np.float64)
+        w_s_sum = np.zeros(d, dtype=np.float64)
+        w_r_sum = np.zeros(d, dtype=np.float64)
         for g in grp:
-            a_sc = float(g["act_tr"][np.isin(x_tr, trig_m)].mean())
-            u_s_sum += a_sc * _s_write_proj(g["l"], "mlp", g["wd"])
-            u_sum += a_sc * _r_write_proj(g["l"], "mlp", g["wd"])
-        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
-        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            a_sc = float(g["act_tr"][tr_in_m].mean())
+            w_s_sum += a_sc * _s_write_dvec(g["l"], "mlp", g["wd"])
+            w_r_sum += a_sc * _r_write_dvec(g["l"], "mlp", g["wd"])
+        pol_sg, tgt_sg, ef_sg, _ = _sharp_from_dvec(W_E_dt, w_s_sum, max_targets=6)
+        pol_g, tgt_g, ef_g, mean_g = _sharp_from_dvec(W_U_dt, w_r_sum, max_targets=6)
         if pol_g == "none" or not tgt_g:
             continue
         w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
@@ -5097,8 +6293,11 @@ def _lift_dual_lens_pass(
                     if corr_s >= 0.45:
                         sv_va = si["bool_va"]
                         if sv_va.any() and (~sv_va).any():
-                            kl_s_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(sv_va, device=dev))
-                            kl_s_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~sv_va, device=dev))
+                            if _use_hidden_kl:
+                                assert base_ent_val is not None and base_expw_val is not None
+                                kl_s_on, kl_s_off = _kl_on_off_masked_hidden(base_ent_val, base_expw_val, lg_ab, W_U_dt, sv_va)
+                            else:
+                                kl_s_on, kl_s_off = _kl_on_off_masked(base_logits_val, lg_ab, sv_va, base_lse=base_lse_val)
                             if kl_s_on > max(1e-5, 1.3 * kl_s_off):
                                 _materialize_stream(s_nm)
                                 composed_src = s_nm
@@ -5117,8 +6316,11 @@ def _lift_dual_lens_pass(
                 si = stream_info[s_nm]
                 sv_va = si["bool_va"]
                 if sv_va.any() and (~sv_va).any():
-                    kl_s_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(sv_va, device=dev))
-                    kl_s_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~sv_va, device=dev))
+                    if _use_hidden_kl:
+                        assert base_ent_val is not None and base_expw_val is not None
+                        kl_s_on, kl_s_off = _kl_on_off_masked_hidden(base_ent_val, base_expw_val, lg_ab, W_U_dt, sv_va)
+                    else:
+                        kl_s_on, kl_s_off = _kl_on_off_masked(base_logits_val, lg_ab, sv_va, base_lse=base_lse_val)
                     if kl_s_on > max(1e-5, 1.3 * kl_s_off):
                         _materialize_stream(s_nm)
                         composed_src = s_nm
@@ -5211,22 +6413,20 @@ def _lift_dual_lens_pass(
             continue
         ab_grp = {}
         for g in grp:
-            mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["m"]]
-            ov_f = mt[torch.as_tensor(~tr_in, device=mt.device)].mean() if (~tr_in).any() else mt.mean()
-            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
-        lg_ab = _val_logits(ablate=ab_grp)
-        kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in, device=dev))
-        kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in, device=dev))
+            mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["m"]]
+            ov_f = float(mt[~tr_in].mean()) if (~tr_in).any() else float(mt.mean())
+            ab_grp[f"L{g['l']} MLP {g['m']}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
+        kl_on, kl_off = _val_kl_on_off(va_in, ablate=ab_grp)
         if kl_on <= max(1e-5, 1.3 * kl_off):
             continue
-        u_s_sum = np.zeros(V, dtype=np.float64)
-        u_sum = np.zeros(C, dtype=np.float64)
+        w_s_sum = np.zeros(d, dtype=np.float64)
+        w_r_sum = np.zeros(d, dtype=np.float64)
         for g in grp:
             a_sc = float(g["act_tr"][tr_in].mean())
-            u_s_sum += a_sc * _s_write_proj(g["l"], "mlp", g["wd"])
-            u_sum += a_sc * _r_write_proj(g["l"], "mlp", g["wd"])
-        pol_sg, tgt_sg, ef_sg, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
-        pol_g, tgt_g, ef_g, mean_g = _select_sharp_targets(u_sum, d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            w_s_sum += a_sc * _s_write_dvec(g["l"], "mlp", g["wd"])
+            w_r_sum += a_sc * _r_write_dvec(g["l"], "mlp", g["wd"])
+        pol_sg, tgt_sg, ef_sg, _ = _sharp_from_dvec(W_E_dt, w_s_sum, max_targets=6)
+        pol_g, tgt_g, ef_g, mean_g = _sharp_from_dvec(W_U_dt, w_r_sum, max_targets=6)
         if pol_g == "none" or not tgt_g:
             continue
         w_eff = _round_clean(abs(mean_g / max(rho_out_tr, 1e-6)))
@@ -5280,7 +6480,7 @@ def _lift_dual_lens_pass(
             if steer_sh < 0.08:
                 continue
             ly = lst.layers[l]
-            a_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+            a_all = _layer_act_cpu(l, "mlp")[:, :, m].astype(np.float64)
             a_tr_p, a_va_p = a_all[:vs] * sgn, a_all[vs:] * sgn
             trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
             if not trig_b:
@@ -5305,7 +6505,7 @@ def _lift_dual_lens_pass(
                 continue
             ly = lst.layers[l]
             u = h * ly.head_dim + c
-            a_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+            a_all = _layer_act_cpu(l, "ov")[:, :, u].astype(np.float64)
             sgn = 1 if float(a_all[:vs].max()) >= float(abs(a_all[:vs].min())) else -1
             a_tr_p, a_va_p = a_all[:vs] * sgn, a_all[vs:] * sgn
             trig_b = _top_firing_tokens(a_tr_p, x_tr, max_tokens=cfg.max_set_tokens)
@@ -5351,19 +6551,17 @@ def _lift_dual_lens_pass(
             u_ids_bl: list[str] = []
             for g in grp:
                 if g["kind"] == "mlp":
-                    mt = base_run.layers[g["l"]]["mlp"][:vs, :, g["idx"]]
-                    ov_f = mt[torch.as_tensor(~tr_in_b, device=mt.device)].mean() if (~tr_in_b).any() else mt.mean()
-                    ab_bl[f"L{g['l']} MLP {g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
+                    mt = _layer_act_cpu(g["l"], "mlp")[:vs, :, g["idx"]]
+                    ov_f = float(mt[~tr_in_b].mean()) if (~tr_in_b).any() else float(mt.mean())
+                    ab_bl[f"L{g['l']} MLP {g['idx']}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
                     u_ids_bl.append(f"L{g['l']} MLP {g['idx']}{'+' if g['sgn'] > 0 else '-'}")
                 else:
                     u_fl = g["h"] * lst.layers[g["l"]].head_dim + g["idx"]
-                    ot = base_run.layers[g["l"]]["ov"][:vs, :, u_fl]
-                    ov_f = ot[torch.as_tensor(~tr_in_b, device=ot.device)].mean() if (~tr_in_b).any() else ot.mean()
-                    ab_bl[f"L{g['l']} OV {g['h']}.{g['idx']}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
+                    ot = _layer_act_cpu(g["l"], "ov")[:vs, :, u_fl]
+                    ov_f = float(ot[~tr_in_b].mean()) if (~tr_in_b).any() else float(ot.mean())
+                    ab_bl[f"L{g['l']} OV {g['h']}.{g['idx']}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
                     u_ids_bl.append(f"L{g['l']} OV {g['h']}.{g['idx']}{'+' if g['sgn'] > 0 else '-'}")
-            lg_ab = _val_logits(ablate=ab_bl)
-            kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_in_b, device=dev))
-            kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_in_b, device=dev))
+            kl_on, kl_off = _val_kl_on_off(va_in_b, ablate=ab_bl)
             if kl_on <= max(1e-5, 1.3 * kl_off):
                 continue
             ex_bl = _in_set("in", trig_m)
@@ -5421,14 +6619,14 @@ def _lift_dual_lens_pass(
                 if (l, m) in claimed_mlp:
                     continue
                 ly = lst.layers[l]
-                a_all = base_run.layers[l]["mlp"][:, :, m].detach().float().cpu().numpy().astype(np.float64)
+                a_all = _layer_act_cpu(l, "mlp")[:, :, m].astype(np.float64)
                 pool_units.append(("mlp", l, 0, m, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.mlp[m, 2] * sgn).astype(np.float64), _mlp_unit_dof(ly, m)))
             for _, l, h, c, mx in sel_ov_units[:64]:
                 if (l, h, c) in claimed_ov:
                     continue
                 ly = lst.layers[l]
                 u = h * ly.head_dim + c
-                a_all = base_run.layers[l]["ov"][:, :, u].detach().float().cpu().numpy().astype(np.float64)
+                a_all = _layer_act_cpu(l, "ov")[:, :, u].astype(np.float64)
                 sgn = 1 if float(a_all[:vs].max()) >= float(abs(a_all[:vs].min())) else -1
                 pool_units.append(("ov", l, h, c, sgn, a_all[:vs] * sgn, a_all[vs:] * sgn, (ly.ov[h, c, 2] * sgn).astype(np.float64), _ov_unit_dof(ly, h, c)))
 
@@ -5459,44 +6657,61 @@ def _lift_dual_lens_pass(
                         cex = sn if si["kind"] == "bool" else [">", sn, 0.5]
                         coop_conds.append((f"rep:{sn}", cex, bm_tr, bm_va, [], sn))
 
-            unit_z_mean_bg = [float(np.mean(np.abs(p[5]))) + 1e-6 for p in pool_units]
+            if len(pool_units) < 3 or not coop_conds:
+                continue
+
+            # Stack `A_pool` `[P, N_tr]` once and compute ALL condition means in 1 GEMM (`A_pool @ M_tok`)!
+            P_pool = len(pool_units)
+            N_tr_flat = vs * T
+            A_pool = np.stack([p[5].reshape(-1) for p in pool_units], axis=0)  # [P, N_tr]
+            unit_z_mean_bg = np.mean(np.abs(A_pool), axis=1) + 1e-6            # [P]
+            M_tok = np.zeros((N_tr_flat, len(coop_conds)), dtype=np.float64)
+            for ci_c, (_, _, tr_m_c, _, _, _) in enumerate(coop_conds):
+                m_f = tr_m_c.reshape(-1)
+                cnt_c = int(m_f.sum())
+                if cnt_c > 0:
+                    M_tok[m_f, ci_c] = 1.0 / cnt_c
+            mean_on_mat = A_pool @ M_tok                                       # [P, C_cond]
+            ratio_mat = mean_on_mat / unit_z_mean_bg[:, None]                  # [P, C_cond]
+
+            # Precompute R-lens residual write vectors `W_r_pool` `[P, d]` and exact `||W_U w_r||^2 = w_r @ G_U @ w_r` (`O(d^2)`)!
+            W_r_pool = np.stack(
+                [_r_write_dvec(p[1], "mlp" if p[0] == "mlp" else "attn", p[7]) for p in pool_units],
+                axis=0,
+            )  # [P, d]
+            te_pool = np.einsum("pd,de,pe->p", W_r_pool, G_U, W_r_pool)        # [P]
+
             round_claimed_any = False
-            for ckey, cond_ex, tr_m, va_m, slug_tids, cond_gl in coop_conds:
+            for ci_c, (ckey, cond_ex, tr_m, va_m, slug_tids, cond_gl) in enumerate(coop_conds):
                 if coop_found >= cfg.top_k_coop_contexts or ckey in used_coop_conds:
                     continue
-                sel_idx: list[tuple[float, int, float]] = []
-                for pi, p in enumerate(pool_units):
-                    m_on = float(p[5][tr_m].mean())
-                    ratio = m_on / unit_z_mean_bg[pi]
-                    if ratio >= 2.0 and m_on > 0.1:
-                        sel_idx.append((ratio * m_on, pi, m_on))
-                if len(sel_idx) < 3:
+                m_on_col = mean_on_mat[:, ci_c]
+                rat_col = ratio_mat[:, ci_c]
+                hit_pi = np.flatnonzero((rat_col >= 2.0) & (m_on_col > 0.1))
+                if hit_pi.size < 3:
                     continue
-                sel_idx.sort(key=lambda z: -z[0])
-                sel_idx = sel_idx[:16]
+                hit_sc = rat_col[hit_pi] * m_on_col[hit_pi]
+                top_ord = hit_pi[np.argsort(-hit_sc)[:16]]
+                sel_idx = [(float(rat_col[pi] * m_on_col[pi]), int(pi), float(m_on_col[pi])) for pi in top_ord.tolist()]
 
-                u_sum = np.zeros(C, dtype=np.float64)
-                u_indiv_list: list[np.ndarray] = []
-                for _, pi, m_on in sel_idx:
-                    kind_p, lp, hp, idxp, sgnp, _, _, wv_p, _ = pool_units[pi]
-                    u_i = _r_write_proj(lp, "mlp" if kind_p == "mlp" else "attn", wv_p).astype(np.float64)
-                    u_indiv_list.append(u_i)
-                    u_sum += m_on * u_i
-                pol_c, tgt_c, ef_c, mean_c = _select_sharp_targets(u_sum, d_model=d, max_targets=4, min_energy_frac=max(0.18, cfg.min_wu_energy_frac))
+                # Sum `w_sum` in `R^d` FIRST, then project ONE vector `W_U @ w_sum` on-device!
+                pis_arr = top_ord
+                m_ons_arr = m_on_col[pis_arr]
+                w_sum = m_ons_arr @ W_r_pool[pis_arr]  # [d]
+                pol_c, tgt_c, ef_c, mean_c = _sharp_from_dvec(
+                    W_U_dt, w_sum, max_targets=4, min_energy_frac=max(0.18, cfg.min_wu_energy_frac)
+                )
                 if pol_c == "none" or not tgt_c:
                     continue
                 k_tgt = len(tgt_c)
-                indiv_same_efs: list[float] = []
-                indiv_topk_efs: list[float] = []
-                for u_i in u_indiv_list:
-                    te_i = float(np.sum(u_i ** 2))
-                    if te_i < 1e-12:
-                        indiv_same_efs.append(0.0)
-                        indiv_topk_efs.append(0.0)
-                    else:
-                        indiv_same_efs.append(min(1.0, float(p_scale_c * np.sum(u_i[tgt_c] ** 2) / te_i)))
-                        top_k_i = np.partition(u_i ** 2, max(0, C - k_tgt))[-k_tgt:]
-                        indiv_topk_efs.append(min(1.0, float(p_scale_c * np.sum(top_k_i) / te_i)))
+                te_sel = te_pool[pis_arr]
+                W_r_sel = W_r_pool[pis_arr]  # [K_sel, d]
+                same_num = np.sum((W_r_sel @ W_U_np[tgt_c].astype(np.float64).T) ** 2, axis=1)
+                U_sel_t = (torch.as_tensor(np.ascontiguousarray(W_r_sel, dtype=np.float32), device=dev, dtype=dt) @ W_U_dt.T).float()
+                topk_num = U_sel_t.square().topk(k_tgt, dim=-1).values.sum(dim=-1).detach().cpu().numpy().astype(np.float64)
+                valid_te = te_sel >= 1e-12
+                indiv_same_efs = np.where(valid_te, np.minimum(1.0, p_scale_c * same_num / np.maximum(te_sel, 1e-12)), 0.0)
+                indiv_topk_efs = np.where(valid_te, np.minimum(1.0, p_scale_c * topk_num / np.maximum(te_sel, 1e-12)), 0.0)
                 mean_indiv = max(float(np.mean(indiv_same_efs)), float(np.mean(indiv_topk_efs)))
                 if ef_c <= 1.25 * mean_indiv:
                     continue
@@ -5512,19 +6727,17 @@ def _lift_dual_lens_pass(
                     lyrs_c.add(lp)
                     b_dof_c += dof_p
                     if kind_p == "mlp":
-                        mt = base_run.layers[lp]["mlp"][:vs, :, idxp]
-                        ov_f = mt[torch.as_tensor(~tr_m, device=mt.device)].mean() if (~tr_m).any() else mt.mean()
-                        ab_bank[f"L{lp} MLP {idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=mt.dtype)
+                        mt = _layer_act_cpu(lp, "mlp")[:vs, :, idxp]
+                        ov_f = float(mt[~tr_m].mean()) if (~tr_m).any() else float(mt.mean())
+                        ab_bank[f"L{lp} MLP {idxp}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
                         u_ids_c.append(f"L{lp} MLP {idxp}{'+' if sgnp > 0 else '-'}")
                     else:
                         u_flat = hp * lst.layers[lp].head_dim + idxp
-                        ot = base_run.layers[lp]["ov"][:vs, :, u_flat]
-                        ov_f = ot[torch.as_tensor(~tr_m, device=ot.device)].mean() if (~tr_m).any() else ot.mean()
-                        ab_bank[f"L{lp} OV {hp}.{idxp}"] = torch.full((1, T), float(ov_f.item()), device=dev, dtype=ot.dtype)
+                        ot = _layer_act_cpu(lp, "ov")[:vs, :, u_flat]
+                        ov_f = float(ot[~tr_m].mean()) if (~tr_m).any() else float(ot.mean())
+                        ab_bank[f"L{lp} OV {hp}.{idxp}"] = torch.full((1, T), ov_f, device=dev, dtype=dt)
                         u_ids_c.append(f"L{lp} OV {hp}.{idxp}{'+' if sgnp > 0 else '-'}")
-                lg_ab = _val_logits(ablate=ab_bank)
-                kl_on, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(va_m, device=dev))
-                kl_off, _ = _kl_and_agree(base_logits_val, lg_ab, torch.as_tensor(~va_m, device=dev))
+                kl_on, kl_off = _val_kl_on_off(va_m, ablate=ab_bank)
                 if kl_on <= max(1e-4, 1.5 * kl_off):
                     continue
 
@@ -5576,7 +6789,7 @@ def _lift_dual_lens_pass(
         l_last = L - 1
         ly_last = lst.layers[l_last]
         m_idxs = [m for _, m, _ in null_temp_units]
-        m_act_all = base_run.layers[l_last]["mlp"][:, :, m_idxs].detach().float().cpu().numpy().astype(np.float64)
+        m_act_all = _layer_act_cpu(l_last, "mlp")[:, :, m_idxs].astype(np.float64)
         rw_last = _bank_readout_w(l_last)
         nt_delta = (m_act_all @ ly_last.mlp[m_idxs, 2].astype(np.float64)) * rw_last
         rho_w_tr = np.sqrt(np.mean(r_out_all[:vs] ** 2, axis=-1) + EPS)
@@ -6492,6 +7705,14 @@ def decompile(
     layer_range: tuple[int, int] | None = None,
     seed_streams: dict[str, LedgerStream] | None = None,
     inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    relp_scores: dict[str, np.ndarray] | None = None,
+    ug_edges: list[dict[str, Any]] | None = None,
+    rs_lenses: lens.RSLenses | None = None,
+    prepared: interp.PreparedListing | None = None,
+    base_run: interp.Run | None = None,
+    base_logits_tr: torch.Tensor | None = None,
+    base_logits_val: torch.Tensor | None = None,
+    shared_io: dict[str, Any] | None = None,
     config: DecompileConfig | None = None,
     simplify_first: bool = False,
     simplify_kwargs: dict[str, Any] | None = None,
@@ -6541,6 +7762,11 @@ def decompile(
         s_res = _simp.simplify(lst, x_cal, **skw)
         lst = s_res.listing
         simp_stats = dict(s_res.report)
+        prepared = None
+        base_run = None
+        base_logits_tr = None
+        base_logits_val = None
+        shared_io = None
 
     B, T = x.shape
     vs = B // 2
@@ -6560,32 +7786,33 @@ def decompile(
         "alpha": cfg.top_k_ctrl_units,
         "beta": cfg.top_k_ctrl_units,
     }
-    ug_edges: list[dict[str, Any]] = []
-    relp_scores: dict[str, np.ndarray] | None = None
-    if cfg.trace_edges and lst.n_layers >= 1:
-        ug_graph, relp_scores = unit_graph.trace_listing(
-            lst,
-            x_relp_dev,
-            scalar=(lst.out == 1),
-            min_edge=cfg.min_relp_edge,
-            unit_budget=unit_budget,
-            pos_mask=pm_relp,
-            dtype=dt,
-            device=dev,
-            return_scores=True,
-            signed=True,
-        )
-        ug_edges = ug_graph["edges"]
+    if relp_scores is None or (cfg.trace_edges and ug_edges is None):
+        ug_edges_eff: list[dict[str, Any]] = []
+        if cfg.trace_edges and lst.n_layers >= 1:
+            ug_graph, relp_scores = unit_graph.trace_listing(
+                lst,
+                x_relp_dev,
+                scalar=(lst.out == 1),
+                min_edge=cfg.min_relp_edge,
+                unit_budget=unit_budget,
+                pos_mask=pm_relp,
+                dtype=dt,
+                device=dev,
+                return_scores=True,
+                signed=True,
+                prepared=prepared,
+            )
+            ug_edges_eff = ug_graph["edges"]
+        ug_edges = ug_edges_eff
     relp_s = time.perf_counter() - t_relp
 
     t_lens = time.perf_counter()
-    rs_lenses: lens.RSLenses | None = None
-    if cfg.fit_rs_lens and lst.n_layers >= 1:
+    if rs_lenses is None and cfg.fit_rs_lens and lst.n_layers >= 1:
         rs_lenses = lens.fit_rs_lenses(
             lst,
             x_tr_dev,
             device=dev,
-            dtype=torch.float32,
+            dtype=dt,
             skip_first=min(4, max(0, T // 8)) if T >= 16 else 0,
             max_docs=min(vs, 16),
             max_seq=min(T, 128),
@@ -6655,6 +7882,11 @@ def decompile(
             simp_stats=simp_stats,
             seed_streams=merged_seeds or None,
             inject_resid=inject_resid,
+            prepared=prepared,
+            base_run=base_run,
+            base_logits_tr=base_logits_tr,
+            base_logits_val=base_logits_val,
+            shared_io=shared_io,
         )
         if ledger_res is None:
             return dual_res
@@ -6790,7 +8022,7 @@ def decompile_prompt(
             lst,
             x_lens,
             device=dev,
-            dtype=torch.float32,
+            dtype=dt,
             skip_first=0 if x_bg is None else min(4, max(0, int(x_lens.shape[1]) // 8)),
             max_docs=min(int(x_lens.shape[0]), 16),
             max_seq=min(int(x_lens.shape[1]), 128),

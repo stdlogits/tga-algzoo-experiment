@@ -22,10 +22,21 @@ Deterministic translation:
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
+
+try:
+    from scipy.linalg import cho_factor as _scipy_cho_factor
+    from scipy.linalg import cho_solve as _scipy_cho_solve
+    from scipy.linalg import eigh as _scipy_eigh
+except ImportError:  # pragma: no cover
+    _scipy_cho_factor = None
+    _scipy_cho_solve = None
+    _scipy_eigh = None
 
 from . import asm, shrdlu
 
@@ -55,12 +66,11 @@ def _simplex_frame(K: int) -> np.ndarray:
     return H * math.sqrt(K / (K - 1))
 
 
-def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
-    """Deterministic Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`).
-
-    Uses Tropp–Dhillon–Heath–Strohmer alternating spectral projection starting from a deterministic
-    DCT-II seed: zero search, zero randomness, near-optimal mutual coherence `μ ≈ sqrt((M-m)/(m(M-1)))`.
-    """
+@lru_cache(maxsize=64)
+def _etf_frame_cached(M: int, m: int, n_iter: int = 60) -> np.ndarray:
+    """Cached Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`)."""
+    if m <= 0:
+        return np.zeros((M, 0), dtype=np.float64)
     if m >= M:
         return np.eye(M, m, dtype=np.float64)
     i_idx = np.arange(M, dtype=np.float64)[:, None]
@@ -68,16 +78,37 @@ def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
     E = np.cos(math.pi * (i_idx + 0.5) * j_idx / M)
     E /= np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
     mu = math.sqrt(max(1e-6, (M - m) / max(1, m * (M - 1))))
+    tol_mu = mu * 1.005
     for _ in range(n_iter):
         G = E @ E.T
         np.fill_diagonal(G, 0.0)
-        G = np.clip(G, -mu, mu)
+        if float(np.abs(G).max()) <= tol_mu:
+            break
+        np.clip(G, -mu, mu, out=G)
         np.fill_diagonal(G, 1.0)
-        vals, vecs = np.linalg.eigh(G)
-        top_vals = np.maximum(vals[-m:], 1e-8)
-        E = vecs[:, -m:] * np.sqrt(top_vals)[None, :]
-        E /= np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-12)
+        if _scipy_eigh is not None:
+            vals, vecs = _scipy_eigh(G, subset_by_index=[M - m, M - 1])
+            top_vals = np.maximum(vals, 1e-8)
+            E_new = vecs * np.sqrt(top_vals)[None, :]
+        else:
+            vals, vecs = np.linalg.eigh(G)
+            top_vals = np.maximum(vals[-m:], 1e-8)
+            E_new = vecs[:, -m:] * np.sqrt(top_vals)[None, :]
+        E_new /= np.maximum(np.linalg.norm(E_new, axis=1, keepdims=True), 1e-12)
+        if float(np.abs(E_new - E).max()) < 1e-6:
+            E = E_new
+            break
+        E = E_new
     return E
+
+
+def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
+    """Deterministic Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`).
+
+    Uses Tropp–Dhillon–Heath–Strohmer alternating spectral projection starting from a deterministic
+    DCT-II seed: zero search, zero randomness, near-optimal mutual coherence `μ ≈ sqrt((M-m)/(m(M-1)))`.
+    """
+    return _etf_frame_cached(M, m, n_iter).copy()
 
 
 def _silu_inv(y: float) -> float:
@@ -218,6 +249,8 @@ class LinearStream:
     # Optional lazy scalar materializer for 0-MLP concave/linear readout streams (`bin`, `reset-count`, `cond`)
     lazy_scalar_fn: Any = None
     _lazy_scalar_cached: LinearStream | None = None
+    # Cached reduced pseudoinverse `pinv(W.T)` of shape `[K, d_0]`
+    _pinv_T: np.ndarray | None = None
 
 
 @dataclass
@@ -285,10 +318,11 @@ def _as_num(x: Any) -> float | None:
 class _Compiler:
     def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4) -> None:
         self.prog = shrdlu.expand_macros(prog)
-        issues = shrdlu.check_program(self.prog)
+        issues = shrdlu.check_program(self.prog, _already_expanded=True)
         if issues:
             raise CompileError("invalid shrdlu program: " + "; ".join(issues))
         self.conv_size = conv_size
+        self._tok_lit_cache: dict[str, int] = {}
         self._usage = _scan_input_usage(self.prog.body)
         self._bias_amp = BIAS_AMP
         self.d = 1  # slot 0 = natural O(1) shared bias direction
@@ -504,19 +538,46 @@ class _Compiler:
             return args, 0
         return [self._materialize_lag(a) for a in args], 0
 
+    def _encode_tok_lit(self, expr: str) -> int:
+        cached = self._tok_lit_cache.get(expr)
+        if cached is not None:
+            return cached
+        if not self.prog.tokenizer:
+            raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
+        ids = shrdlu._encode_hf_token_cached(self.prog.tokenizer, asm.unquote_str(expr))
+        if not ids:
+            if shrdlu._load_hf_tokenizer(self.prog.tokenizer) is None:
+                raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
+            raise CompileError(f"string token literal {expr} encoded to [] (expected 1 token ID)")
+        if len(ids) != 1:
+            raise CompileError(f"string token literal {expr} encoded to {list(ids)} (expected 1 token ID)")
+        tid = int(ids[0])
+        self._tok_lit_cache[expr] = tid
+        return tid
+
+    def _pinv_T_of(self, s: LinearStream) -> np.ndarray:
+        """Return cached reduced pseudoinverse `pinv(s.W.T)` of shape `[K, d_0]`."""
+        if s._pinv_T is None:
+            s._pinv_T = np.linalg.pinv(s.W.T)
+        return s._pinv_T
+
     def _linear_subset_support(self, cond: LinearStream, val: LinearStream) -> list[int] | None:
         """Pure linear algebra: if boolean `cond` equals `Σ_{c ∈ S} val.W[c]` for a strict subset `S`, return `S`."""
         if val.superposed or val.W.shape[0] < 2 or cond.lag != val.lag:
             return None
         w_c = self._vec_of(cond)
-        W_v = self._mat_of(val)
-        alpha, *_ = np.linalg.lstsq(W_v.T, w_c, rcond=None)
-        if not np.allclose(alpha @ W_v, w_c, atol=1e-4):
+        W_orig = val.W
+        d_0 = W_orig.shape[1]
+        if w_c.shape[0] > d_0 and float(np.abs(w_c[d_0:]).max()) > 1e-4 / (1.0 - 1e-5):
+            return None
+        w_head = w_c[:d_0]
+        alpha = self._pinv_T_of(val) @ w_head
+        if not np.allclose(alpha @ W_orig, w_head, atol=1e-4):
             return None
         if not np.all((np.abs(alpha) < 1e-4) | (np.abs(alpha - 1.0) < 1e-4)):
             return None
-        subset = [c for c in range(W_v.shape[0]) if alpha[c] > 0.5]
-        return subset if 0 < len(subset) < W_v.shape[0] else None
+        subset = [c for c in range(W_orig.shape[0]) if alpha[c] > 0.5]
+        return subset if 0 < len(subset) < W_orig.shape[0] else None
 
     def _try_linear_bool_combine(self, op: str, args: list[LinearStream]) -> LinearStream | None:
         """Pure linear algebra: if all boolean `args` are exact `0/1` subset indicators of the same
@@ -529,23 +590,30 @@ class _Compiler:
             return None
         common_lag = next(iter(lags)) if lags else 0
         vecs = [self._vec_of(a) for a in args]
+        tail_tol = 1e-4 / (1.0 - 1e-5)
         for bname in ("in", "pos"):
             bs = self.env.get(bname)
             if bs is None or bs.superposed or bs.W.shape[0] < 2:
                 continue
-            Wb = self._mat_of(bs)
+            W_orig = bs.W
+            d_0 = W_orig.shape[1]
+            # Early-reject if any vector has nonzeros past `d_0`!
+            if any(v.shape[0] > d_0 and float(np.abs(v[d_0:]).max()) > tail_tol for v in vecs):
+                continue
+            P = self._pinv_T_of(bs)
             alphas: list[np.ndarray] = []
             ok = True
             for v in vecs:
-                al, *_ = np.linalg.lstsq(Wb.T, v, rcond=None)
-                if not np.allclose(al @ Wb, v, atol=1e-4) or not np.all((np.abs(al) < 1e-4) | (np.abs(al - 1.0) < 1e-4)):
+                v_head = v[:d_0]
+                al = P @ v_head
+                if not np.allclose(al @ W_orig, v_head, atol=1e-4) or not np.all((np.abs(al) < 1e-4) | (np.abs(al - 1.0) < 1e-4)):
                     ok = False
                     break
                 alphas.append((al > 0.5).astype(np.float64))
             if not ok:
                 continue
             comb = np.clip(np.sum(alphas, axis=0), 0.0, 1.0) if op == "or" else np.prod(alphas, axis=0)
-            w_out = comb @ Wb
+            w_out = _pad_vec(comb @ W_orig, self.d)
             lr, sr = self._join_ready(args)
             return LinearStream(kind="bool", W=w_out[None, :], domain=2, layer_ready=lr, sublayer_ready=sr, lag=common_lag)
         return None
@@ -723,13 +791,7 @@ class _Compiler:
         if shrdlu._is_char(expr):
             return self._const_stream(float(shrdlu._char_code(expr)), kind="enum")
         if asm.is_str_lit(expr):
-            tok_obj = shrdlu._load_hf_tokenizer(self.prog.tokenizer) if self.prog.tokenizer else None
-            if tok_obj is None:
-                raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
-            ids = list(tok_obj.encode(asm.unquote_str(expr), add_special_tokens=False))
-            if len(ids) != 1:
-                raise CompileError(f"string token literal {expr} encoded to {ids} (expected 1 token ID)")
-            return self._const_stream(float(ids[0]), kind="enum")
+            return self._const_stream(float(self._encode_tok_lit(expr)), kind="enum")
         if shrdlu._is_sym(expr):
             code = float(self.sym_table.get(expr, self.prog.out - 1))
             return self._const_stream(code, kind="enum", is_none=(expr == "'none"))
@@ -1188,17 +1250,15 @@ class _Compiler:
 
         if h == "combine":
             C = self.prog.out
-            W = np.zeros((C, self.d), dtype=np.float64)
+            dense_terms: list[tuple[float, np.ndarray]] = []
+            sparse_rows: dict[int, list[tuple[float, np.ndarray]]] = {}
             deps: list[LinearStream] = []
             for rule in expr[1:]:
                 if isinstance(rule, list) and rule and rule[0] == "?":
                     continue
                 if not isinstance(rule, list) or not rule or rule[0] not in ("boost", "suppress", "copy"):
                     src_b = self._compile_expr(rule, env)
-                    sm_b = self._mat_of(src_b)
-                    W = _pad_vec(W, self.d)
-                    Kb = min(C, sm_b.shape[0])
-                    W[:Kb] += sm_b[:Kb]
+                    dense_terms.append((1.0, src_b.W))
                     deps.append(src_b)
                     continue
                 rk = rule[0]
@@ -1209,27 +1269,30 @@ class _Compiler:
                     if _as_num(tgt_expr) is not None:
                         tgt_c = int(_as_num(tgt_expr))
                     elif asm.is_str_lit(tgt_expr):
-                        tok_obj = shrdlu._load_hf_tokenizer(self.prog.tokenizer) if self.prog.tokenizer else None
-                        if tok_obj is None:
-                            raise CompileError(f"string token literal {tgt_expr} requires a loadable (tokenizer ...)")
-                        ids = list(tok_obj.encode(asm.unquote_str(tgt_expr), add_special_tokens=False))
-                        if len(ids) != 1:
-                            raise CompileError(f"string token literal {tgt_expr} encoded to {ids}")
-                        tgt_c = int(ids[0])
+                        tgt_c = self._encode_tok_lit(tgt_expr)
                     else:
                         tgt_c = shrdlu._char_code(tgt_expr)
                     wt = float(_as_num(rule[3])) if len(rule) >= 4 else 1.0
-                    W = _pad_vec(W, self.d)
-                    W[tgt_c] += sign * wt * self._vec_of(cond)
+                    vec_c = self._vec_of(cond)
+                    lst = sparse_rows.get(tgt_c)
+                    if lst is None:
+                        sparse_rows[tgt_c] = [(sign * wt, vec_c)]
+                    else:
+                        lst.append((sign * wt, vec_c))
                     deps.append(cond)
                 elif rk == "copy":
                     src = self._compile_expr(rule[1], env)
                     wt = float(_as_num(rule[2])) if len(rule) >= 3 else 1.0
-                    W = _pad_vec(W, self.d)
-                    sm = self._mat_of(src)
-                    K = min(C, sm.shape[0])
-                    W[:K] += wt * sm[:K]
+                    dense_terms.append((wt, src.W))
                     deps.append(src)
+            W = np.zeros((C, self.d), dtype=np.float64)
+            for wt, sm in dense_terms:
+                K = min(C, sm.shape[0])
+                W[:K, : sm.shape[1]] += wt * sm[:K]
+            for tgt_c, items in sparse_rows.items():
+                row = W[tgt_c]
+                for scale_w, v_c in items:
+                    row[: v_c.shape[0]] += scale_w * v_c
             lr, sr = self._join_ready(deps) if deps else (0, "attn")
             return LinearStream(kind="logits", W=W, domain=C, layer_ready=lr, sublayer_ready=sr)
 
@@ -2589,61 +2652,59 @@ class _Compiler:
                 continue
             is_bgdn = lb.mixer == "bgdn"
             merged: list[_HeadSpec] = []
+            # Pre-padded caches + hash buckets keyed by `(n_q, n_k, n_b, sorted_b_entries)`
+            buckets: dict[tuple[Any, ...], list[tuple[_HeadSpec, list[np.ndarray], list[np.ndarray], np.ndarray | None, np.ndarray | None]]] = {}
+            zero_d = np.zeros(self.d, dtype=np.float64)
             for hd in lb.heads:
+                if is_bgdn:
+                    h_rp = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
+                    if any(r == 100 for r in h_rp):
+                        merged.append(hd)
+                        continue
+                q_pad = [_pad_vec(a, self.d) for a in hd.q_reads]
+                k_pad = [_pad_vec(a, self.d) for a in hd.k_reads]
+                ar_h = (zero_d if hd.a_read is None else _pad_vec(hd.a_read, self.d)) if is_bgdn else None
+                br_h = (zero_d if hd.b_read is None else _pad_vec(hd.b_read, self.d)) if is_bgdn else None
+                b_key = tuple(sorted((qi, ki, round(bv, 6)) for qi, ki, bv in hd.B_entries))
+                sig = (len(q_pad), len(k_pad), len(b_key), b_key)
+                cands = buckets.get(sig)
                 placed = False
-                for tgt in merged:
-                    if len(tgt.q_reads) != len(hd.q_reads) or len(tgt.k_reads) != len(hd.k_reads):
-                        continue
-                    if len(tgt.B_entries) != len(hd.B_entries):
-                        continue
-                    if is_bgdn:
-                        if abs(tgt.A_log - hd.A_log) > 1e-6 or abs(tgt.dt_bias - hd.dt_bias) > 1e-6:
+                if cands is not None:
+                    for tgt, t_qpad, t_kpad, ar_t, br_t in cands:
+                        if is_bgdn:
+                            if abs(tgt.A_log - hd.A_log) > 1e-6 or abs(tgt.dt_bias - hd.dt_bias) > 1e-6:
+                                continue
+                            if not (np.allclose(ar_t, ar_h, atol=1e-6) and np.allclose(br_t, br_h, atol=1e-6)):
+                                continue
+                        else:
+                            if len(tgt.gammas) != len(hd.gammas) or not np.allclose(tgt.gammas, hd.gammas, atol=1e-6):
+                                continue
+                        if not (
+                            all(np.allclose(a, b, atol=1e-6) for a, b in zip(t_qpad, q_pad))
+                            and all(np.allclose(a, b, atol=1e-6) for a, b in zip(t_kpad, k_pad))
+                        ):
                             continue
-                        ar_t = np.zeros(self.d) if tgt.a_read is None else _pad_vec(tgt.a_read, self.d)
-                        ar_h = np.zeros(self.d) if hd.a_read is None else _pad_vec(hd.a_read, self.d)
-                        br_t = np.zeros(self.d) if tgt.b_read is None else _pad_vec(tgt.b_read, self.d)
-                        br_h = np.zeros(self.d) if hd.b_read is None else _pad_vec(hd.b_read, self.d)
-                        if not (np.allclose(ar_t, ar_h, atol=1e-6) and np.allclose(br_t, br_h, atol=1e-6)):
+                        if is_bgdn and not (
+                            all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.q_convs, hd.q_convs))
+                            and all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.k_convs, hd.k_convs))
+                        ):
                             continue
-                        # Never merge two bGDN heads whose OV channels rely on RMSNorm_D normalization
-                        # if either uses a per-head reference channel or 1-hot normalization (changing D rescales RMSNorm_D!)
-                        t_rp = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
-                        h_rp = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
-                        if any(r == 100 for r in t_rp) or any(r == 100 for r in h_rp):
-                            continue
-                    else:
-                        if len(tgt.gammas) != len(hd.gammas) or not np.allclose(tgt.gammas, hd.gammas, atol=1e-6):
-                            continue
-                    qk_ok = all(
-                        np.allclose(_pad_vec(a, self.d), _pad_vec(b, self.d), atol=1e-6)
-                        for a, b in zip(tgt.q_reads, hd.q_reads)
-                    ) and all(
-                        np.allclose(_pad_vec(a, self.d), _pad_vec(b, self.d), atol=1e-6)
-                        for a, b in zip(tgt.k_reads, hd.k_reads)
-                    )
-                    if not qk_ok:
-                        continue
-                    if is_bgdn:
-                        conv_ok = all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.q_convs, hd.q_convs)) and all(
-                            np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.k_convs, hd.k_convs)
-                        )
-                        if not conv_ok:
-                            continue
-                    b_t = sorted((qi, ki, round(bv, 6)) for qi, ki, bv in tgt.B_entries)
-                    b_h = sorted((qi, ki, round(bv, 6)) for qi, ki, bv in hd.B_entries)
-                    if b_t != b_h:
-                        continue
-                    # Exact kernel match: pack OV channels together into `tgt`!
-                    tgt_rhos = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
-                    hd_rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
-                    tgt.ov_units.extend(hd.ov_units)
-                    tgt.ov_rho_pow = list(tgt_rhos) + list(hd_rhos)
-                    if is_bgdn:
-                        tgt.v_convs.extend(hd.v_convs)
-                    placed = True
-                    break
+                        # Exact kernel match: pack OV channels together into `tgt`!
+                        tgt_rhos = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
+                        hd_rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
+                        tgt.ov_units.extend(hd.ov_units)
+                        tgt.ov_rho_pow = list(tgt_rhos) + list(hd_rhos)
+                        if is_bgdn:
+                            tgt.v_convs.extend(hd.v_convs)
+                        placed = True
+                        break
                 if not placed:
                     merged.append(hd)
+                    entry = (hd, q_pad, k_pad, ar_h, br_h)
+                    if cands is None:
+                        buckets[sig] = [entry]
+                    else:
+                        cands.append(entry)
             lb.heads = merged
 
     def _fuse_head_qk(self) -> None:
@@ -2654,63 +2715,81 @@ class _Compiler:
             for hd in lb.heads:
                 if not hd.q_reads and not hd.k_reads:
                     continue
-                # 1. Fuse identical K channels
+                # 1. Fuse identical K channels (pre-padded + quantized hash-bucketed)
                 new_k: list[np.ndarray] = []
                 new_kc: list[np.ndarray] = []
+                k_buckets: dict[Any, list[int]] = {}
                 k_map: dict[int, int] = {}
                 for ki, kr in enumerate(hd.k_reads):
                     kr_p = _pad_vec(kr, self.d)
                     kc = hd.k_convs[ki] if is_bgdn else None
+                    bk = (np.round(kr_p, 4).tobytes(), np.round(kc, 4).tobytes() if (is_bgdn and kc is not None) else None)
                     found = -1
-                    for nk_i, nkr in enumerate(new_k):
-                        if np.allclose(kr_p, nkr, atol=1e-6) and (
-                            (not is_bgdn) or np.allclose(kc, new_kc[nk_i], atol=1e-6)
-                        ):
-                            found = nk_i
-                            break
+                    b_list = k_buckets.get(bk)
+                    if b_list is not None:
+                        for nk_i in b_list:
+                            if np.allclose(kr_p, new_k[nk_i], atol=1e-6) and (
+                                (not is_bgdn) or np.allclose(kc, new_kc[nk_i], atol=1e-6)
+                            ):
+                                found = nk_i
+                                break
                     if found >= 0:
                         k_map[ki] = found
                     else:
-                        k_map[ki] = len(new_k)
+                        nk_idx = len(new_k)
+                        k_map[ki] = nk_idx
                         new_k.append(kr_p)
                         if is_bgdn and kc is not None:
                             new_kc.append(kc)
+                        if b_list is None:
+                            k_buckets[bk] = [nk_idx]
+                        else:
+                            b_list.append(nk_idx)
 
                 # 2. Fuse identical Q channels (on bTGA, absorb `gamma_old / gamma_new` into `B_entries`!)
                 new_q: list[np.ndarray] = []
                 new_qc: list[np.ndarray] = []
                 new_gm: list[float] = []
+                q_buckets: dict[Any, list[int]] = {}
                 q_map: dict[int, tuple[int, float]] = {}
                 for qi, qr in enumerate(hd.q_reads):
                     qr_p = _pad_vec(qr, self.d)
                     qc = hd.q_convs[qi] if is_bgdn else None
                     gm = hd.gammas[qi] if (not is_bgdn and qi < len(hd.gammas)) else 1.0
+                    bq = (np.round(qr_p, 4).tobytes(), np.round(qc, 4).tobytes() if (is_bgdn and qc is not None) else None)
                     found = -1
                     q_sc = 1.0
-                    for nq_i, nqr in enumerate(new_q):
-                        if np.allclose(qr_p, nqr, atol=1e-6):
-                            if is_bgdn:
-                                if np.allclose(qc, new_qc[nq_i], atol=1e-6):
-                                    found = nq_i
-                                    break
-                            else:
-                                ngm = new_gm[nq_i]
-                                if abs(ngm) > 1e-8:
-                                    found = nq_i
-                                    q_sc = gm / ngm
-                                    break
-                                if abs(gm) <= 1e-8:
-                                    found = nq_i
-                                    break
+                    b_list = q_buckets.get(bq)
+                    if b_list is not None:
+                        for nq_i in b_list:
+                            if np.allclose(qr_p, new_q[nq_i], atol=1e-6):
+                                if is_bgdn:
+                                    if np.allclose(qc, new_qc[nq_i], atol=1e-6):
+                                        found = nq_i
+                                        break
+                                else:
+                                    ngm = new_gm[nq_i]
+                                    if abs(ngm) > 1e-8:
+                                        found = nq_i
+                                        q_sc = gm / ngm
+                                        break
+                                    if abs(gm) <= 1e-8:
+                                        found = nq_i
+                                        break
                     if found >= 0:
                         q_map[qi] = (found, q_sc)
                     else:
-                        q_map[qi] = (len(new_q), 1.0)
+                        nq_idx = len(new_q)
+                        q_map[qi] = (nq_idx, 1.0)
                         new_q.append(qr_p)
                         if is_bgdn and qc is not None:
                             new_qc.append(qc)
                         elif not is_bgdn:
                             new_gm.append(gm)
+                        if b_list is None:
+                            q_buckets[bq] = [nq_idx]
+                        else:
+                            b_list.append(nq_idx)
 
                 # 3. Remap and sum B_entries
                 b_acc: dict[tuple[int, int], float] = {}
@@ -2777,8 +2856,9 @@ class _Compiler:
                 _mark_read(g_v, tm)
                 _mark_read(u_v, tm)
                 _mark_write(d_v_w, tm)
-        for c in range(reads_v.shape[0]):
-            _mark_read(reads_v[c], t_ro)
+        if reads_v.shape[0] > 0:
+            for s in np.flatnonzero(np.abs(reads_v).max(axis=0) > 1e-12).tolist():
+                use_sites[s].add(t_ro)
 
         # 2. Drop dead intermediate slots (never read anywhere)
         live: list[bool] = [True] * d_v
@@ -2807,15 +2887,24 @@ class _Compiler:
         is_cls_readout = (not getattr(self, "_scalar_readout", False)) and (self.prog.out >= 2)
         ro_coalesced: list[tuple[int, float, float]] = []  # (virt_slot, amp_bg, w_b)
 
-        def _ro_worst_pert(cand_list: list[tuple[int, float, float]]) -> float:
-            """Exact worst-case class-pair logit perturbation Σ_b |R[c1,b] - R[c2,b]| * (amp_bg / w_b)."""
+        def _ro_worst_pert_le(cand_list: list[tuple[int, float, float]], limit: float) -> bool:
+            """Check exact worst-case class-pair logit perturbation `<= limit` without 3D `[C, C, K]` allocation."""
             if not cand_list:
-                return 0.0
+                return True
             cols = [b for b, _, _ in cand_list]
             eps_v = np.array([bg / wb for _, bg, wb in cand_list], dtype=np.float64)
             R_sub = reads_v[:, cols]
-            diff = np.abs(R_sub[:, None, :] - R_sub[None, :, :])
-            return float((diff @ eps_v).max())
+            # Fast O(C * K) exact upper bound: Σ_k (max_c R[c,k] - min_c R[c,k]) * eps_v[k]
+            if float(np.dot(R_sub.max(axis=0) - R_sub.min(axis=0), eps_v)) <= limit:
+                return True
+            # Deduplicate unique rows of R_sub and check exact pairwise max in O(U * K) memory
+            U = np.unique(R_sub, axis=0)
+            if U.shape[0] <= 1:
+                return True
+            for i in range(U.shape[0] - 1):
+                if float((np.abs(U[i + 1 :] - U[i]) @ eps_v).max()) > limit:
+                    return False
+            return True
 
         # Group live intermediate slots by their allocation group (fallback: singleton)
         in_grp: set[int] = set()
@@ -2862,7 +2951,7 @@ class _Compiler:
                     w_g = min(5.0, max(1.5, max_bg * max_sens / 0.25))
                     trial = [(s, phys_bg_amp[p], w_g) for s, p in zip(gl, chosen_p)]
                     # Exact Cauchy-Schwarz / L1 worst-case class-pair logit perturbation!
-                    if _ro_worst_pert(ro_coalesced + trial) <= 2.4 and (max_bg * max_sens / w_g) <= 1.4:
+                    if (max_bg * max_sens / w_g) <= 1.4 and _ro_worst_pert_le(ro_coalesced + trial, 2.4):
                         for s, p in zip(gl, chosen_p):
                             phys_of[s] = p
                             w_scale_of[s] = w_g
@@ -2931,8 +3020,13 @@ class _Compiler:
             lb.mlps = [(_remap_read(g_v), _remap_read(u_v), _remap_write(d_v_w)) for g_v, u_v, d_v_w in lb.mlps]
 
         reads_new = np.zeros((reads_v.shape[0], d_new), dtype=np.float64)
-        for c in range(reads_v.shape[0]):
-            reads_new[c] = _remap_read(reads_v[c])
+        if reads_v.shape[0] > 0:
+            for s, p in phys_of.items():
+                if s < reads_v.shape[1]:
+                    col = reads_v[:, s]
+                    nz_m = np.abs(col) > 1e-12
+                    if nz_m.any():
+                        reads_new[nz_m, p] += col[nz_m] / w_scale_of[s]
 
         self.d = d_new
         return reads_new, d_new
@@ -2972,8 +3066,6 @@ class _Compiler:
         # Per-slot scales were already applied by `_pack_residual_slots`; track per-layer residual RMS `r_sq`.
         r_sq = float(self._r_sq_embed)
         sqrt_D = math.sqrt(D)
-        ws_w = np.ones(d, dtype=np.float64)
-        ws_r = np.ones(d, dtype=np.float64)
 
         # Build embeddings & pos padded to d
         if self.prog.vocab is not None:
@@ -3009,17 +3101,17 @@ class _Compiler:
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
                     for qi, qr in enumerate(hd.q_reads):
-                        q[h_i, qi] = _pad_vec(qr, d) * ws_r * rho_attn
+                        q[h_i, qi] = _pad_vec(qr, d) * rho_attn
                         gamma[h_i, qi] = hd.gammas[qi] if qi < len(hd.gammas) else 1.0
                     for ki, kr in enumerate(hd.k_reads):
-                        k[h_i, ki] = _pad_vec(kr, d) * ws_r * rho_attn
+                        k[h_i, ki] = _pad_vec(kr, d) * rho_attn
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
                     rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
                     for ci, ((g_v, v_v, w_v), rp) in enumerate(zip(hd.ov_units, rhos)):
-                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * ws_r * rho_attn
-                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * ws_r
-                        ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w * (rho_attn ** rp)
+                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_attn
+                        ov[h_i, ci, 1] = _pad_vec(v_v, d)
+                        ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
                     if hd.ov_units:
                         attn_write_sq += (WRITE_SCALE ** 2) * max(1, len(hd.ov_units) // 4)
                 ly = asm.Layer(mixer="btga", q=q, k=k, B=B_arr, ov=ov, mlp=mlp, gamma=gamma)
@@ -3036,28 +3128,28 @@ class _Compiler:
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
                     if hd.a_read is not None:
-                        a_read[h_i] = _pad_vec(hd.a_read, d) * ws_r * rho_attn
+                        a_read[h_i] = _pad_vec(hd.a_read, d) * rho_attn
                     if hd.b_read is not None:
-                        b_read[h_i] = _pad_vec(hd.b_read, d) * ws_r * rho_attn
+                        b_read[h_i] = _pad_vec(hd.b_read, d) * rho_attn
                     A_log[h_i] = hd.A_log
                     dt_bias[h_i] = hd.dt_bias
                     for qi, (qr, qc) in enumerate(zip(hd.q_reads, hd.q_convs)):
-                        q[h_i, qi] = _pad_vec(qr, d) * ws_r * rho_attn
+                        q[h_i, qi] = _pad_vec(qr, d) * rho_attn
                         q_conv[h_i, qi] = qc
                     for ki, (kr, kc) in enumerate(zip(hd.k_reads, hd.k_convs)):
-                        k[h_i, ki] = _pad_vec(kr, d) * ws_r * rho_attn
+                        k[h_i, ki] = _pad_vec(kr, d) * rho_attn
                         k_conv[h_i, ki] = kc
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
                     rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
                     for ci, ((g_v, v_v, w_v), vc, rp) in enumerate(zip(hd.ov_units, hd.v_convs, rhos)):
-                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * ws_r * rho_attn
-                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * ws_r * rho_attn
+                        ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_attn
+                        ov[h_i, ci, 1] = _pad_vec(v_v, d) * rho_attn
                         if rp == 100:
                             # bGDN 1-hot / RMSNorm_D output has amplitude sqrt(D) -> divide by sqrt(D)
-                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w / sqrt_D
+                            ov[h_i, ci, 2] = _pad_vec(w_v, d) / sqrt_D
                         else:
-                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * ws_w * (rho_attn ** rp)
+                            ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
                         v_conv[h_i, ci] = vc
                     if hd.ov_units:
                         attn_write_sq += (WRITE_SCALE ** 2) * max(1, len(hd.ov_units) // 4)
@@ -3071,14 +3163,14 @@ class _Compiler:
             rho_mlp = math.sqrt(max(1e-6, r_sq_mlp) / d)
             mlp_rhos = getattr(lb, "mlp_rho_pow", [2] * len(lb.mlps))
             for mi, ((g_v, u_v, d_v), rp) in enumerate(zip(lb.mlps, mlp_rhos)):
-                ly.mlp[mi, 0] = _pad_vec(g_v, d) * ws_r
-                ly.mlp[mi, 1] = _pad_vec(u_v, d) * ws_r
-                ly.mlp[mi, 2] = _pad_vec(d_v, d) * ws_w * (rho_mlp ** rp)
+                ly.mlp[mi, 0] = _pad_vec(g_v, d)
+                ly.mlp[mi, 1] = _pad_vec(u_v, d)
+                ly.mlp[mi, 2] = _pad_vec(d_v, d) * (rho_mlp ** rp)
             r_sq = r_sq_mlp + ((WRITE_SCALE ** 2) * max(1, len(lb.mlps) // 4) if lb.mlps else 0.0)
             out_layers.append(ly)
 
         rho_out = math.sqrt(max(1e-6, r_sq) / d)
-        reads_pad = _pad_vec(reads, d) * ws_r * rho_out
+        reads_pad = _pad_vec(reads, d) * rho_out
 
         return asm.Listing(
             arch=self.prog.arch,
@@ -3101,6 +3193,22 @@ class _Compiler:
         )
 
 
+_PROJ_CHOL_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, tuple[float, ...]]] = OrderedDict()
+_PROJ_CHOL_CACHE_MAX = 8
+
+
+def _array_fp(arr: np.ndarray) -> tuple[float, ...]:
+    """O(1) 8-point fingerprint to guard cached Cholesky factors against in-place mutation or address reuse."""
+    n = arr.size
+    if n == 0:
+        return ()
+    flat = arr.ravel()
+    if n <= 8:
+        return tuple(float(flat[i]) for i in range(n))
+    step = (n - 1) / 7.0
+    return tuple(float(flat[int(round(i * step))]) for i in range(8))
+
+
 def project_combine_targets(
     W_U: np.ndarray,
     targets: list[int],
@@ -3111,14 +3219,33 @@ def project_combine_targets(
     """Project a sparse `(boost/suppress cond (out targets) weight)` rule onto a fixed unembedding
     matrix `W_U [C, d]`, returning the minimum-norm residual write direction `u [d]` such that
     `W_U @ u` concentrates `weight` on `targets` (mirroring how trained LMs share fixed `W_U`)."""
-    W64 = W_U.astype(np.float64)
-    d = W64.shape[1]
+    d = W_U.shape[1]
     if not targets:
         return np.zeros(d, dtype=np.float64)
-    # Solve (W_U^T W_U + ridge I) u = W_U[targets]^T * weight (O(C d^2) -> fast even at V=50k!)
-    G = W64.T @ W64 + ridge * np.eye(d, dtype=np.float64)
-    rhs = W64[targets].sum(axis=0) * float(weight)
-    return np.linalg.solve(G, rhs)
+    rhs = W_U[targets].astype(np.float64, copy=False).sum(axis=0) * float(weight)
+    key = (id(W_U), W_U.ctypes.data, W_U.shape, str(W_U.dtype), float(ridge))
+    fp = _array_fp(W_U)
+    cached = _PROJ_CHOL_CACHE.get(key)
+    if cached is not None and cached[1] == fp:
+        _PROJ_CHOL_CACHE.move_to_end(key)
+        fac = cached[0]
+    else:
+        W64 = W_U.astype(np.float64, copy=False)
+        G = W64.T @ W64 + ridge * np.eye(d, dtype=np.float64)
+        try:
+            if _scipy_cho_factor is not None:
+                fac = ("scipy", _scipy_cho_factor(G, lower=True, check_finite=False))
+            else:
+                fac = ("numpy", np.linalg.cholesky(G))
+        except np.linalg.LinAlgError:
+            return np.linalg.solve(G, rhs)
+        _PROJ_CHOL_CACHE[key] = (fac, fp)
+        if len(_PROJ_CHOL_CACHE) > _PROJ_CHOL_CACHE_MAX:
+            _PROJ_CHOL_CACHE.popitem(last=False)
+    if fac[0] == "scipy":
+        return _scipy_cho_solve(fac[1], rhs, check_finite=False)
+    L = fac[1]
+    return np.linalg.solve(L.T, np.linalg.solve(L, rhs))
 
 
 def compile_program(

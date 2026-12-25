@@ -78,12 +78,32 @@ def _is_simple_tok_pred(expr: Any) -> bool:
     return False
 
 
-def _canonical_key(expr: Any) -> str:
-    return shrdlu.format_expr(expr, width=10_000)
+def _canonical_key(expr: Any) -> Any:
+    """Single-pass structural hashable key matching `_fmt_atom` (zero `format_expr` calls)."""
+    if isinstance(expr, str):
+        if expr == "#t":
+            return (0, True)
+        if expr == "#f":
+            return (0, False)
+        return expr
+    if isinstance(expr, bool):
+        return (0, expr)
+    if isinstance(expr, int):
+        return (1, expr)
+    if isinstance(expr, float):
+        if expr.is_integer() and abs(expr) < 1e9:
+            return (1, int(expr))
+        return (2, expr)
+    if isinstance(expr, list):
+        return (3, *(_canonical_key(e) for e in expr))
+    return (4, str(expr))
 
 
 def _rename_expr(expr: Any, mapping: dict[str, str], shadowed: set[str] | None = None) -> Any:
-    """Capture-avoiding alpha-renaming of free identifiers in a `shrdlu` expression."""
+    """Capture-avoiding alpha-renaming of free identifiers in a `shrdlu` expression.
+
+    Returns the exact input object `expr` unchanged when no identifier is renamed.
+    """
     if not mapping:
         return expr
     sh = shadowed or set()
@@ -95,60 +115,126 @@ def _rename_expr(expr: Any, mapping: dict[str, str], shadowed: set[str] | None =
         return expr
     h = expr[0]
     if h == "quote":
-        return copy.deepcopy(expr)
+        return expr
     if h == "?":
+        changed = False
         out = ["?"]
         for cl in expr[1:]:
             if isinstance(cl, list) and cl and cl[0] == "in":
                 renamed = [mapping.get(s, s) if (isinstance(s, str) and s not in sh) else s for s in cl[1:]]
-                out.append(["in", *list(dict.fromkeys(renamed))])
+                deduped = list(dict.fromkeys(renamed))
+                if deduped != cl[1:]:
+                    changed = True
+                out.append(["in", *deduped])
             else:
-                out.append(copy.deepcopy(cl))
-        return out
+                out.append(cl)
+        return out if changed else expr
     if h in ("define", "define-rep") and len(expr) == 3:
-        return [h, expr[1], _rename_expr(expr[2], mapping, sh)]
+        rhs = _rename_expr(expr[2], mapping, sh)
+        return expr if rhs is expr[2] else [h, expr[1], rhs]
     if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
-        new_binds = [[b[0], _rename_expr(b[1], mapping, sh)] for b in expr[1]]
+        changed = False
+        new_binds = []
+        for b in expr[1]:
+            bv = _rename_expr(b[1], mapping, sh)
+            if bv is not b[1]:
+                changed = True
+                new_binds.append([b[0], bv])
+            else:
+                new_binds.append(b)
         sub_sh = sh | {b[0] for b in expr[1]}
-        return ["let", new_binds, *(_rename_expr(e, mapping, sub_sh) for e in expr[2:])]
+        new_body = []
+        for e in expr[2:]:
+            ev = _rename_expr(e, mapping, sub_sh)
+            if ev is not e:
+                changed = True
+            new_body.append(ev)
+        return ["let", new_binds, *new_body] if changed else expr
     if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
+        changed = False
         sub_sh = set(sh)
         new_binds = []
         for b in expr[1]:
-            new_binds.append([b[0], _rename_expr(b[1], mapping, sub_sh)])
+            bv = _rename_expr(b[1], mapping, sub_sh)
+            if bv is not b[1]:
+                changed = True
+                new_binds.append([b[0], bv])
+            else:
+                new_binds.append(b)
             sub_sh.add(b[0])
-        return ["let*", new_binds, *(_rename_expr(e, mapping, sub_sh) for e in expr[2:])]
+        new_body = []
+        for e in expr[2:]:
+            ev = _rename_expr(e, mapping, sub_sh)
+            if ev is not e:
+                changed = True
+            new_body.append(ev)
+        return ["let*", new_binds, *new_body] if changed else expr
     if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list):
         sub_sh = sh | set(expr[1])
-        return ["lambda", list(expr[1]), *(_rename_expr(e, mapping, sub_sh) for e in expr[2:])]
+        changed = False
+        new_body = []
+        for e in expr[2:]:
+            ev = _rename_expr(e, mapping, sub_sh)
+            if ev is not e:
+                changed = True
+            new_body.append(ev)
+        return ["lambda", list(expr[1]), *new_body] if changed else expr
     if h == "cond":
-        return [
-            "cond",
-            *[
-                ["else" if cl[0] == "else" else _rename_expr(cl[0], mapping, sh), _rename_expr(cl[1], mapping, sh)]
-                for cl in expr[1:]
-            ],
-        ]
+        changed = False
+        new_cls = []
+        for cl in expr[1:]:
+            c0 = "else" if cl[0] == "else" else _rename_expr(cl[0], mapping, sh)
+            c1 = _rename_expr(cl[1], mapping, sh)
+            if c0 is not cl[0] or c1 is not cl[1]:
+                changed = True
+                new_cls.append([c0, c1])
+            else:
+                new_cls.append(cl)
+        return ["cond", *new_cls] if changed else expr
     if h == "case" and len(expr) >= 3:
-        return [
-            "case",
-            _rename_expr(expr[1], mapping, sh),
-            *[[copy.deepcopy(cl[0]), _rename_expr(cl[1], mapping, sh)] for cl in expr[2:]],
-        ]
+        s_e = _rename_expr(expr[1], mapping, sh)
+        changed = s_e is not expr[1]
+        new_cls = []
+        for cl in expr[2:]:
+            c1 = _rename_expr(cl[1], mapping, sh)
+            if c1 is not cl[1]:
+                changed = True
+                new_cls.append([copy.deepcopy(cl[0]), c1])
+            else:
+                new_cls.append(cl)
+        return ["case", s_e, *new_cls] if changed else expr
     if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-        return ["in?", _rename_expr(expr[1], mapping, sh), copy.deepcopy(expr[2])]
+        x_r = _rename_expr(expr[1], mapping, sh)
+        return expr if x_r is expr[1] else ["in?", x_r, copy.deepcopy(expr[2])]
     if h == "combine":
+        changed = False
         out_r = ["combine"]
         for r in expr[1:]:
             if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
-                wrapped, inner = _unwrap_out(r[2])
+                _, inner = _unwrap_out(r[2])
                 if _is_target_list(inner):
-                    w_part = [_rename_expr(r[3], mapping, sh)] if len(r) == 4 else []
-                    out_r.append([r[0], _rename_expr(r[1], mapping, sh), copy.deepcopy(r[2]), *w_part])
+                    c_r = _rename_expr(r[1], mapping, sh)
+                    w_r = _rename_expr(r[3], mapping, sh) if len(r) == 4 else None
+                    if c_r is not r[1] or (len(r) == 4 and w_r is not r[3]):
+                        changed = True
+                        w_part = [w_r] if len(r) == 4 else []
+                        out_r.append([r[0], c_r, copy.deepcopy(r[2]), *w_part])
+                    else:
+                        out_r.append(r)
                     continue
-            out_r.append(_rename_expr(r, mapping, sh))
-        return out_r
-    return [h, *(_rename_expr(a, mapping, sh) for a in expr[1:])]
+            rr = _rename_expr(r, mapping, sh)
+            if rr is not r:
+                changed = True
+            out_r.append(rr)
+        return out_r if changed else expr
+    changed = False
+    new_args = []
+    for a in expr[1:]:
+        ar = _rename_expr(a, mapping, sh)
+        if ar is not a:
+            changed = True
+        new_args.append(ar)
+    return [h, *new_args] if changed else expr
 
 
 def _collect_free_refs(expr: Any, out: set[str], shadowed: set[str] | None = None, *, include_holes: bool = True) -> None:
@@ -308,12 +394,15 @@ def _simplify_expr(expr: Any, *, fold_macros: bool = True) -> Any:
             return e[1][1]
     if h == "and":
         args = []
+        seen_k: set[Any] = set()
         for a in e[1:]:
             if a == "#f":
                 return "#f"
             if a == "#t":
                 continue
-            if a not in args:
+            ak = _canonical_key(a)
+            if ak not in seen_k:
+                seen_k.add(ak)
                 args.append(a)
         if not args:
             return "#t"
@@ -322,12 +411,15 @@ def _simplify_expr(expr: Any, *, fold_macros: bool = True) -> Any:
         return ["and", *args]
     if h == "or":
         args = []
+        seen_k = set()
         for a in e[1:]:
             if a == "#t":
                 return "#t"
             if a == "#f":
                 continue
-            if a not in args:
+            ak = _canonical_key(a)
+            if ak not in seen_k:
+                seen_k.add(ak)
                 args.append(a)
         if not args:
             return "#f"
@@ -481,11 +573,11 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
     """Exact simplification of `(combine ...)`: merge duplicate `(cond, target)` weights & dedup holes."""
     base_items: list[Any] = []
     # key: (cond_key, target_key) -> (cond_expr, target_expr, signed_weight)
-    merged_rules: dict[tuple[str, str], list[Any]] = {}
-    order_keys: list[tuple[str, str]] = []
+    merged_rules: dict[tuple[Any, Any], list[Any]] = {}
+    order_keys: list[tuple[Any, Any]] = []
     other_rules: list[Any] = []
     holes: list[Any] = []
-    seen_holes: set[str] = set()
+    seen_holes: set[Any] = set()
 
     for rule in expr[1:]:
         if isinstance(rule, list) and rule and rule[0] == "?":
@@ -542,8 +634,11 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
 
     out_rules: list[Any] = list(base_items)
     out_rules.extend(other_rules)
-    # Collect non-zero merged rules, then merge provably disjoint token predicates sharing `(op, target, weight)`!
+    # O(R) disjoint token-predicate merging keyed by `(op, w_c, tgt_key, s_nm)`, preserving exact rule order
     final_signed: list[list[Any]] = []
+    # bucket -> list of [rule_ref, s_nm, val_list, val_key_set, all_num, dirty]
+    buckets: dict[tuple[str, Any, Any, str], list[list[Any]]] = {}
+    dirty_entries: list[list[Any]] = []
     for key in order_keys:
         cond_e, tgt_e, sw = merged_rules[key]
         if abs(sw) < 1e-9:
@@ -554,22 +649,39 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
         merged_disjoint = False
         if tp is not None:
             s_nm, vals_new = tp
-            tk_new = _canonical_key(tgt_e)
-            for prev_r in final_signed:
-                if prev_r[0] == op and prev_r[3] == w_c and _canonical_key(prev_r[2]) == tk_new:
-                    tp_prev = _tok_pred_set(prev_r[1])
-                    if tp_prev is not None and tp_prev[0] == s_nm:
-                        prev_keys = {_canonical_key(v) for v in tp_prev[1]}
-                        new_keys = {_canonical_key(v) for v in vals_new}
-                        if prev_keys.isdisjoint(new_keys):
-                            comb_vals = list(tp_prev[1]) + list(vals_new)
-                            if all(_is_num(v) for v in comb_vals):
-                                comb_vals = sorted(comb_vals)
-                            prev_r[1] = ["in?", s_nm, comb_vals]
-                            merged_disjoint = True
-                            break
-        if not merged_disjoint:
+            tk_new = key[1]
+            bkey = (op, w_c, tk_new, s_nm)
+            new_keys = {_canonical_key(v) for v in vals_new}
+            bucket = buckets.get(bkey)
+            if bucket is not None:
+                for entry in bucket:
+                    if entry[3].isdisjoint(new_keys):
+                        entry[2].extend(vals_new)
+                        entry[3].update(new_keys)
+                        if entry[4]:
+                            entry[4] = all(_is_num(v) for v in vals_new)
+                        if not entry[5]:
+                            entry[5] = True
+                            dirty_entries.append(entry)
+                        merged_disjoint = True
+                        break
+            if not merged_disjoint:
+                rule_ref = [op, cond_e, tgt_e, w_c]
+                final_signed.append(rule_ref)
+                entry = [rule_ref, s_nm, list(vals_new), new_keys, all(_is_num(v) for v in vals_new), False]
+                if bucket is None:
+                    buckets[bkey] = [entry]
+                else:
+                    bucket.append(entry)
+        else:
             final_signed.append([op, cond_e, tgt_e, w_c])
+
+    for entry in dirty_entries:
+        rule_ref, s_nm, val_list, _, all_num, _ = entry
+        if all_num:
+            val_list.sort()
+        rule_ref[1] = ["in?", s_nm, val_list]
+
     out_rules.extend(final_signed)
     out_rules.extend(holes)
     if not out_rules:
@@ -578,7 +690,10 @@ def _simplify_combine(expr: list[Any], *, fold_macros: bool = True) -> Any:
 
 
 def _inline_expr(expr: Any, inlines: dict[str, Any], shadowed: set[str] | None = None) -> Any:
-    """Substitute inlined single-use bindings in `expr` (removing inlined names from `(? (in ...))`)."""
+    """Substitute inlined single-use bindings in `expr` (removing inlined names from `(? (in ...))`).
+
+    Returns the exact input object `expr` unchanged when no substitution occurred.
+    """
     if not inlines:
         return expr
     sh = shadowed or set()
@@ -590,36 +705,59 @@ def _inline_expr(expr: Any, inlines: dict[str, Any], shadowed: set[str] | None =
         return expr
     h = expr[0]
     if h == "quote":
-        return copy.deepcopy(expr)
+        return expr
     if h == "?":
+        changed = False
         out = ["?"]
         for cl in expr[1:]:
             if isinstance(cl, list) and cl and cl[0] == "in":
                 kept = [s for s in cl[1:] if not (isinstance(s, str) and s in inlines)]
                 if not kept:
                     kept = ["in"]
-                out.append(["in", *list(dict.fromkeys(kept))])
+                deduped = list(dict.fromkeys(kept))
+                if deduped != cl[1:]:
+                    changed = True
+                out.append(["in", *deduped])
             else:
-                out.append(copy.deepcopy(cl))
-        return out
+                out.append(cl)
+        return out if changed else expr
     if h in ("define", "define-rep") and len(expr) == 3:
-        return [h, expr[1], _inline_expr(expr[2], inlines, sh)]
+        rhs = _inline_expr(expr[2], inlines, sh)
+        return expr if rhs is expr[2] else [h, expr[1], rhs]
     if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-        return ["in?", _inline_expr(expr[1], inlines, sh), copy.deepcopy(expr[2])]
+        x_i = _inline_expr(expr[1], inlines, sh)
+        return expr if x_i is expr[1] else ["in?", x_i, copy.deepcopy(expr[2])]
     if h == "out" and len(expr) == 2 and _is_target_list(expr[1]):
-        return copy.deepcopy(expr)
+        return expr
     if h == "combine":
+        changed = False
         out_r = ["combine"]
         for r in expr[1:]:
             if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
                 _, inner = _unwrap_out(r[2])
                 if _is_target_list(inner):
-                    w_part = [_inline_expr(r[3], inlines, sh)] if len(r) == 4 else []
-                    out_r.append([r[0], _inline_expr(r[1], inlines, sh), copy.deepcopy(r[2]), *w_part])
+                    c_i = _inline_expr(r[1], inlines, sh)
+                    w_i = _inline_expr(r[3], inlines, sh) if len(r) == 4 else None
+                    if c_i is not r[1] or (len(r) == 4 and w_i is not r[3]):
+                        changed = True
+                        w_part = [w_i] if len(r) == 4 else []
+                        out_r.append([r[0], c_i, copy.deepcopy(r[2]), *w_part])
+                    else:
+                        out_r.append(r)
                     continue
-            out_r.append(_inline_expr(r, inlines, sh))
-        return out_r
-    return [h, *(_inline_expr(a, inlines, sh) for a in expr[1:])]
+            ri = _inline_expr(r, inlines, sh)
+            if ri is not r:
+                changed = True
+            out_r.append(ri)
+        return out_r if changed else expr
+    changed = False
+    new_args = []
+    for a in expr[1:]:
+        ai = _inline_expr(a, inlines, sh)
+        if ai is not a:
+            changed = True
+        new_args.append(ai)
+    return [h, *new_args] if changed else expr
 
 
 def _count_refs_in_expr(expr: Any, counts: dict[str, int], shadowed: set[str] | None = None) -> None:
@@ -677,27 +815,28 @@ def simplify_shrdlu(
     single-use trivial `(in? in ...)` rule inlining into `(combine ...)`, exact combine-rule
     merging, dead-binding elimination, and canonical macro folding.
     """
-    out = prog.copy()
-    body = [_simplify_expr(e, fold_macros=fold_macros) for e in out.body]
+    body = [_simplify_expr(e, fold_macros=fold_macros) for e in prog.body]
 
     # Exact duplicate top-level binding merging (`define` / `define-rep` with identical RHS)
     if dedup_bindings and len(body) >= 2:
-        expr_to_name: dict[str, str] = {}
+        expr_to_name: dict[Any, str] = {}
         rename_map: dict[str, str] = {}
         new_body: list[Any] = []
+        last_idx = len(body) - 1
         for idx, form in enumerate(body):
-            form_r = _rename_expr(form, rename_map)
-            if idx < len(body) - 1 and isinstance(form_r, list) and len(form_r) == 3 and form_r[0] in ("define", "define-rep"):
+            form_r = _rename_expr(form, rename_map) if rename_map else form
+            changed = form_r is not form
+            if idx < last_idx and isinstance(form_r, list) and len(form_r) == 3 and form_r[0] in ("define", "define-rep"):
                 nm, rhs = form_r[1], form_r[2]
-                rhs_s = _simplify_expr(rhs, fold_macros=fold_macros)
+                rhs_s = _simplify_expr(rhs, fold_macros=fold_macros) if changed else rhs
                 key = _canonical_key(rhs_s)
                 if key in expr_to_name and nm != expr_to_name[key]:
                     rename_map[nm] = expr_to_name[key]
                     continue
                 expr_to_name[key] = nm
-                new_body.append([form_r[0], nm, rhs_s])
+                new_body.append([form_r[0], nm, rhs_s] if rhs_s is not rhs else form_r)
             else:
-                new_body.append(_simplify_expr(form_r, fold_macros=fold_macros))
+                new_body.append(_simplify_expr(form_r, fold_macros=fold_macros) if changed else form_r)
         body = new_body
 
     # Inline single-use trivial `(define-rep nm (in? in ...))` directly into `(combine ...)`
@@ -706,15 +845,20 @@ def simplify_shrdlu(
     if inline_single_use_rules and len(body) >= 2:
         counts_all: dict[str, int] = {}
         counts_combine: dict[str, int] = {}
+        last_idx = len(body) - 1
         for idx, form in enumerate(body):
-            if idx < len(body) - 1 and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-                _count_refs_in_expr(form[2], counts_all)
-                if isinstance(form[2], list) and form[2] and form[2][0] == "combine":
-                    _count_refs_in_expr(form[2], counts_combine)
+            if idx < last_idx and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
+                target = form[2]
             else:
-                _count_refs_in_expr(form, counts_all)
-                if isinstance(form, list) and form and form[0] == "combine":
-                    _count_refs_in_expr(form, counts_combine)
+                target = form
+            if isinstance(target, list) and target and target[0] == "combine":
+                sub_c: dict[str, int] = {}
+                _count_refs_in_expr(target, sub_c)
+                for k_c, v_c in sub_c.items():
+                    counts_all[k_c] = counts_all.get(k_c, 0) + v_c
+                    counts_combine[k_c] = counts_combine.get(k_c, 0) + v_c
+            else:
+                _count_refs_in_expr(target, counts_all)
         inlines: dict[str, Any] = {}
         for form in body[:-1]:
             if isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
@@ -722,11 +866,13 @@ def simplify_shrdlu(
                 if _is_simple_tok_pred(rhs) and counts_all.get(nm, 0) == 1 and counts_combine.get(nm, 0) == 1:
                     inlines[nm] = rhs
         if inlines:
-            body = [
-                _simplify_expr(_inline_expr(form, inlines), fold_macros=fold_macros)
-                for idx, form in enumerate(body)
-                if not (idx < len(body) - 1 and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep") and str(form[1]) in inlines)
-            ]
+            inlined_body: list[Any] = []
+            for idx, form in enumerate(body):
+                if idx < last_idx and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep") and str(form[1]) in inlines:
+                    continue
+                form_i = _inline_expr(form, inlines)
+                inlined_body.append(_simplify_expr(form_i, fold_macros=fold_macros) if form_i is not form else form_i)
+            body = inlined_body
 
     # Exact dead-binding pruning (walk backwards from the final expression)
     if prune_dead and len(body) >= 2:
@@ -744,8 +890,18 @@ def simplify_shrdlu(
                 _collect_free_refs(form, needed)
         body = list(reversed(kept_rev))
 
-    out.body = body
-    return out
+    return shrdlu.Program(
+        arch=prog.arch,
+        n=prog.n,
+        vocab=prog.vocab,
+        out=prog.out,
+        readout=prog.readout,
+        causal=prog.causal,
+        nope=prog.nope,
+        body=body,
+        macros=copy.deepcopy(prog.macros) if prog.macros else {},
+        tokenizer=prog.tokenizer,
+    )
 
 
 def lint_shrdlu(prog: shrdlu.Program, *, max_in_set: int = 12) -> list[dict[str, Any]]:
@@ -756,7 +912,7 @@ def lint_shrdlu(prog: shrdlu.Program, *, max_in_set: int = 12) -> list[dict[str,
 
     defined: dict[str, tuple[int, str]] = {}
     used: set[str] = set()
-    rhs_seen: dict[str, str] = {}
+    rhs_seen: dict[Any, str] = {}
 
     def _walk(e: Any) -> None:
         if isinstance(e, str):

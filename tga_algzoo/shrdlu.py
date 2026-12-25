@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import math
+import weakref
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Callable
@@ -87,6 +88,38 @@ def _load_hf_tokenizer(tokenizer_id: str) -> Any | None:
         return AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=True)
     except Exception:
         return None
+
+
+@lru_cache(maxsize=16384)
+def _encode_hf_token_cached(tokenizer_id: str, text: str) -> tuple[int, ...]:
+    """Bounded module-level cache for HuggingFace tokenizer single-string encodings."""
+    tok_obj = _load_hf_tokenizer(tokenizer_id)
+    if tok_obj is None:
+        return ()
+    return tuple(int(i) for i in tok_obj.encode(text, add_special_tokens=False))
+
+
+_TOK_OBJ_CACHE: weakref.WeakKeyDictionary[Any, dict[str, tuple[int, ...]]] = weakref.WeakKeyDictionary()
+_TOK_OBJ_CACHE_MAX = 16384
+
+
+def _encode_with_tok_obj(tok_obj: Any, text: str) -> tuple[int, ...]:
+    """Bounded weak-keyed cache for encodings on an explicit tokenizer instance."""
+    try:
+        cache = _TOK_OBJ_CACHE.get(tok_obj)
+        if cache is None:
+            cache = {}
+            _TOK_OBJ_CACHE[tok_obj] = cache
+        res = cache.get(text)
+        if res is not None:
+            return res
+        ids = tuple(int(i) for i in tok_obj.encode(text, add_special_tokens=False))
+        if len(cache) >= _TOK_OBJ_CACHE_MAX:
+            cache.clear()
+        cache[text] = ids
+        return ids
+    except TypeError:
+        return tuple(int(i) for i in tok_obj.encode(text, add_special_tokens=False))
 
 
 def token_literal(
@@ -271,22 +304,70 @@ def _fmt_atom(x: Any) -> str:
     return str(x)
 
 
+_MULTILINE_HEADS = ("cond", "case", "combine", "let", "let*")
+
+
+def _ast_min_len(expr: Any, budget: int) -> int:
+    """Fast lower bound on formatted char length, aborting once it exceeds `budget`."""
+    if not isinstance(expr, list):
+        return len(_fmt_atom(expr))
+    if not expr:
+        return 2
+    total = 2 + (len(expr) - 1)
+    if total > budget:
+        return total
+    for e in expr:
+        total += _ast_min_len(e, budget - total)
+        if total > budget:
+            return total
+    return total
+
+
+def _try_format_flat(expr: Any, budget: int, width: int) -> str | None:
+    """Format `expr` flat iff its formatted length is `<= budget`; abort early otherwise."""
+    if budget < 0:
+        return None
+    if not isinstance(expr, list):
+        s = _fmt_atom(expr)
+        return s if len(s) <= budget else None
+    if not expr:
+        return "()" if budget >= 2 else None
+    if expr[0] in _MULTILINE_HEADS:
+        if _ast_min_len(expr, budget) > budget:
+            return None
+        s = format_expr(expr, 0, width)
+        return s if len(s) <= budget else None
+    n = len(expr)
+    if 2 + (n - 1) + n > budget:
+        return None
+    rem = budget - 2 - (n - 1)
+    parts: list[str] = []
+    for i, e in enumerate(expr):
+        s = _try_format_flat(e, rem - (n - 1 - i), width)
+        if s is None:
+            return None
+        parts.append(s)
+        rem -= len(s)
+    return "(" + " ".join(parts) + ")"
+
+
 def format_expr(expr: Any, indent: int = 0, width: int = 104) -> str:
     """Format a shrdlu s-expression cleanly."""
     if not isinstance(expr, list):
         return _fmt_atom(expr)
     if not expr:
         return "()"
-    flat = "(" + " ".join(format_expr(e, 0, width) for e in expr) + ")"
-    if indent + len(flat) <= width and expr[0] not in ("cond", "case", "combine", "let", "let*"):
-        return flat
+    if expr[0] not in _MULTILINE_HEADS:
+        flat = _try_format_flat(expr, width - indent, width)
+        if flat is not None:
+            return flat
     head = format_expr(expr[0], 0, width)
     pad = " " * (indent + 2)
     if expr[0] in ("boost", "suppress") and len(expr) in (3, 4):
         c_s = format_expr(expr[1], 0, width)
-        t_s = format_expr(expr[2], 0, width)
-        w_s = (" " + format_expr(expr[3], 0, width)) if len(expr) == 4 else ""
         if indent + len(head) + 2 + len(c_s) <= width + 16:
+            t_s = format_expr(expr[2], 0, width)
+            w_s = (" " + format_expr(expr[3], 0, width)) if len(expr) == 4 else ""
             return f"({head} {c_s}\n{pad}{t_s}{w_s})"
     if expr[0] in ("define", "define-rep", "lambda") and len(expr) >= 3:
         sig = format_expr(expr[1], 0, width)
@@ -336,8 +417,10 @@ def format_program(prog: Program) -> str:
 class _MacroExpander:
     """Hygienic macro expander with gensym temp names and let-binding to avoid duplicate eval."""
 
-    def __init__(self, n: int) -> None:
+    def __init__(self, n: int, *, keep_in_set: bool = False, keep_combine_targets: bool = False) -> None:
         self.n = n
+        self.keep_in_set = keep_in_set
+        self.keep_combine_targets = keep_combine_targets
         self._gid = 0
 
     def _gen(self, prefix: str) -> str:
@@ -513,6 +596,8 @@ class _MacroExpander:
                 return "#f"
             if len(vals) == 1:
                 return ["=", x, vals[0]]
+            if self.keep_in_set:
+                return ["in?", x, vals]
             if in_score:
                 return ["or", *[["=", copy.deepcopy(x), v] for v in vals]]
             return self._bind_once(x, "in", lambda xb: ["or", *[["=", xb, v] for v in vals]])
@@ -529,9 +614,13 @@ class _MacroExpander:
                     if len(rule) in (3, 4) and _is_target_list(tgt_inner):
                         cond_e = self.expand(rule[1])
                         w_e = self.expand(rule[3]) if len(rule) == 4 else 1.0
-                        for tgt in tgt_inner:
-                            t_exp = self.expand(tgt)
-                            out_rules.append([rk, cond_e, ["out", t_exp] if wrapped_out else t_exp, w_e])
+                        if self.keep_combine_targets:
+                            t_list = [self.expand(tgt) for tgt in tgt_inner]
+                            out_rules.append([rk, cond_e, ["out", t_list] if wrapped_out else t_list, w_e])
+                        else:
+                            for tgt in tgt_inner:
+                                t_exp = self.expand(tgt)
+                                out_rules.append([rk, cond_e, ["out", t_exp] if wrapped_out else t_exp, w_e])
                         continue
                 out_rules.append(self.expand(rule))
             return ["combine", *out_rules]
@@ -555,12 +644,26 @@ class _MacroExpander:
         return [head, *(self.expand(a, in_score=in_score) for a in expr[1:])]
 
 
-def expand_macros(prog: Program) -> Program:
+def expand_macros(
+    prog: Program,
+    *,
+    keep_in_set: bool = False,
+    keep_combine_targets: bool = False,
+) -> Program:
     """Expand all standard macros in `prog`, returning a core `Program`."""
-    out = prog.copy()
-    exp = _MacroExpander(prog.n)
-    out.body = [exp.expand(e) for e in prog.body]
-    return out
+    exp = _MacroExpander(prog.n, keep_in_set=keep_in_set, keep_combine_targets=keep_combine_targets)
+    return Program(
+        arch=prog.arch,
+        n=prog.n,
+        vocab=prog.vocab,
+        out=prog.out,
+        readout=prog.readout,
+        causal=prog.causal,
+        nope=prog.nope,
+        body=[exp.expand(e) for e in prog.body],
+        macros=copy.deepcopy(prog.macros) if prog.macros else {},
+        tokenizer=prog.tokenizer,
+    )
 
 
 # --- Static validation & strict DOF counter ------------------------------------------------------
@@ -608,6 +711,11 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
         if not isinstance(e, list) or not e:
             return
         h = e[0]
+        if h == "in?" and len(e) == 3 and isinstance(e[2], list):
+            walk(e[1], env, in_score=in_score)
+            for v in e[2]:
+                walk(v, env, in_score=in_score)
+            return
         if not isinstance(h, str) or h not in _CORE_HEADS:
             issues.append(f"unknown shrdlu form {h!r}")
             return
@@ -674,13 +782,24 @@ def check_program(prog: Program, *, _already_expanded: bool = False) -> list[str
             for c in e[2]:
                 walk(c, env)
             return
+        if h == "out" and len(e) == 2:
+            if _is_target_list(e[1]):
+                for v in e[1]:
+                    walk(v, env, in_score=in_score)
+            else:
+                walk(e[1], env, in_score=in_score)
+            return
         if h == "combine":
             has_base = len(e) >= 2 and not (isinstance(e[1], list) and e[1] and e[1][0] in ("boost", "suppress", "copy", "?"))
             sub_env = (env | {"out"}) if has_base else env
             for rule in e[1:]:
                 if isinstance(rule, list) and rule and rule[0] in ("boost", "suppress", "copy"):
-                    for a in rule[1:]:
-                        walk(a, sub_env)
+                    for idx_a, a in enumerate(rule[1:]):
+                        if rule[0] in ("boost", "suppress") and idx_a == 1 and len(rule) in (3, 4) and _is_target_list(a):
+                            for v in a:
+                                walk(v, sub_env)
+                        else:
+                            walk(a, sub_env)
                 else:
                     walk(rule, sub_env)
             return
@@ -830,6 +949,164 @@ def _group_table(op: str, dev: torch.device) -> torch.Tensor:
     raise ValueError(f"unknown finite group op {op!r}")
 
 
+_TEMPORAL_HEADS = _KERNEL_HEADS | {
+    "fetch", "gated-pool", "rank~", "shift", "accum", "accum~",
+    "kv-store", "kv-get", "toggle", "scan-group",
+}
+
+
+def _contains_free_ident(expr: Any, target: str, shadowed: frozenset[str] = frozenset()) -> bool:
+    """Return True if identifier `target` appears free anywhere in `expr`."""
+    if isinstance(expr, str):
+        return expr == target and expr not in shadowed
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h in ("quote", "?"):
+        return False
+    if not isinstance(h, str):
+        return any(_contains_free_ident(a, target, shadowed) for a in expr)
+    if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
+        if any(_contains_free_ident(b[1], target, shadowed) for b in expr[1]):
+            return True
+        sub_sh = shadowed | frozenset(b[0] for b in expr[1])
+        return any(_contains_free_ident(e, target, sub_sh) for e in expr[2:])
+    if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
+        sub_sh = shadowed
+        for b in expr[1]:
+            if _contains_free_ident(b[1], target, sub_sh):
+                return True
+            sub_sh = sub_sh | frozenset((b[0],))
+        return any(_contains_free_ident(e, target, sub_sh) for e in expr[2:])
+    if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list):
+        sub_sh = shadowed | frozenset(expr[1])
+        return any(_contains_free_ident(e, target, sub_sh) for e in expr[2:])
+    if h == "out" and len(expr) == 2:
+        if _is_target_list(expr[1]):
+            return any(_contains_free_ident(v, target, shadowed) for v in expr[1])
+        return _contains_free_ident(expr[1], target, shadowed)
+    if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+        return _contains_free_ident(expr[1], target, shadowed) or any(
+            _contains_free_ident(v, target, shadowed) for v in expr[2]
+        )
+    if h == "cond":
+        return any(
+            (cl[0] != "else" and _contains_free_ident(cl[0], target, shadowed))
+            or _contains_free_ident(cl[1], target, shadowed)
+            for cl in expr[1:]
+        )
+    if h == "case" and len(expr) >= 3:
+        return _contains_free_ident(expr[1], target, shadowed) or any(
+            _contains_free_ident(cl[1], target, shadowed) for cl in expr[2:]
+        )
+    return any(_contains_free_ident(a, target, shadowed) for a in expr[1:])
+
+
+def _reads_var_temporally(
+    expr: Any, target: str, shadowed: frozenset[str] = frozenset(), in_temporal: bool = False
+) -> bool:
+    """Return True if identifier `target` is read free inside any temporal/cross-position operator."""
+    if isinstance(expr, str):
+        return in_temporal and expr == target and expr not in shadowed
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h in ("quote", "?"):
+        return False
+    if not isinstance(h, str):
+        return any(_reads_var_temporally(a, target, shadowed, in_temporal) for a in expr)
+    if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
+        if any(_reads_var_temporally(b[1], target, shadowed, in_temporal) for b in expr[1]):
+            return True
+        sub_sh = shadowed | frozenset(b[0] for b in expr[1])
+        return any(_reads_var_temporally(e, target, sub_sh, in_temporal) for e in expr[2:])
+    if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
+        sub_sh = shadowed
+        for b in expr[1]:
+            if _reads_var_temporally(b[1], target, sub_sh, in_temporal):
+                return True
+            sub_sh = sub_sh | frozenset((b[0],))
+        return any(_reads_var_temporally(e, target, sub_sh, in_temporal) for e in expr[2:])
+    if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list):
+        sub_sh = shadowed | frozenset(expr[1])
+        return any(_reads_var_temporally(e, target, sub_sh, in_temporal) for e in expr[2:])
+    next_t = in_temporal or (h in _TEMPORAL_HEADS)
+    if h == "out" and len(expr) == 2:
+        if _is_target_list(expr[1]):
+            return any(_reads_var_temporally(v, target, shadowed, next_t) for v in expr[1])
+        return _reads_var_temporally(expr[1], target, shadowed, next_t)
+    if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+        return _reads_var_temporally(expr[1], target, shadowed, next_t) or any(
+            _reads_var_temporally(v, target, shadowed, next_t) for v in expr[2]
+        )
+    if h == "cond":
+        return any(
+            (cl[0] != "else" and _reads_var_temporally(cl[0], target, shadowed, next_t))
+            or _reads_var_temporally(cl[1], target, shadowed, next_t)
+            for cl in expr[1:]
+        )
+    if h == "case" and len(expr) >= 3:
+        return _reads_var_temporally(expr[1], target, shadowed, next_t) or any(
+            _reads_var_temporally(cl[1], target, shadowed, next_t) for cl in expr[2:]
+        )
+    return any(_reads_var_temporally(a, target, shadowed, next_t) for a in expr[1:])
+
+
+def _contains_key_form(expr: Any) -> bool:
+    """Return True if `expr` contains a `(key ...)` score subform."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr[0] == "key":
+        return True
+    if expr[0] == "quote":
+        return False
+    return any(_contains_key_form(a) for a in expr[1:])
+
+
+def slice_env(env: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+    """Return a batch-sliced view (`[start:end]`) of an evaluated `shrdlu` environment."""
+    out: dict[str, Any] = {}
+    for k, v in env.items():
+        if isinstance(v, StreamVal):
+            out[k] = StreamVal(
+                data=v.data[start:end],
+                kind=v.kind,
+                is_none=None if v.is_none is None else v.is_none[start:end],
+                domain=v.domain,
+                sparse_dist=(
+                    None
+                    if v.sparse_dist is None
+                    else (v.sparse_dist[0][start:end], v.sparse_dist[1][start:end])
+                ),
+            )
+        elif isinstance(v, KernelVal):
+            out[k] = KernelVal(
+                weights=v.weights[start:end],
+                has_match=v.has_match[start:end],
+                anti=v.anti,
+            )
+        elif isinstance(v, StoreVal):
+            sv = v.vals
+            out[k] = StoreVal(
+                keys=v.keys[start:end],
+                vals=StreamVal(
+                    data=sv.data[start:end],
+                    kind=sv.kind,
+                    is_none=None if sv.is_none is None else sv.is_none[start:end],
+                    domain=sv.domain,
+                    sparse_dist=(
+                        None
+                        if sv.sparse_dist is None
+                        else (sv.sparse_dist[0][start:end], sv.sparse_dist[1][start:end])
+                    ),
+                ),
+                decay=v.decay[start:end],
+            )
+        else:
+            out[k] = v
+    return out
+
+
 def eval_program(
     prog: Program,
     x: torch.Tensor,
@@ -841,22 +1118,35 @@ def eval_program(
     soft_temp: float = 1.0,
     rank_tau: float = 0.01,
     dtype: torch.dtype = torch.float64,
+    initial_env: dict[str, Any] | None = None,
+    skip_check: bool = False,
 ) -> EvalResult:
     """Symbolically evaluate a `shrdlu` `Program` on input batch `x` `[B, T]`."""
-    core = expand_macros(prog)
-    issues = check_program(core, _already_expanded=True)
-    if issues:
-        raise ValueError("invalid shrdlu program: " + "; ".join(issues))
+    core = expand_macros(prog, keep_in_set=True, keep_combine_targets=True)
+    if not skip_check:
+        issues = check_program(core, _already_expanded=True)
+        if issues:
+            raise ValueError("invalid shrdlu program: " + "; ".join(issues))
 
     B, T = x.shape
     dev = x.device
     tok_obj = tokenizer
+    hf_tok_id: str | None = None
     if tok_obj is None and encode_token is None and core.tokenizer:
         tok_obj = _load_hf_tokenizer(core.tokenizer)
+        if tok_obj is not None:
+            hf_tok_id = core.tokenizer
+    elif encode_token is None and tok_obj is not None and core.tokenizer:
+        if tok_obj is _load_hf_tokenizer(core.tokenizer):
+            hf_tok_id = core.tokenizer
 
-    enc_fn: Callable[[str], list[int]] | None = encode_token
-    if enc_fn is None and tok_obj is not None:
-        enc_fn = lambda s: list(tok_obj.encode(s, add_special_tokens=False))
+    enc_fn: Callable[[str], list[int] | tuple[int, ...]] | None = encode_token
+    if enc_fn is None and hf_tok_id is not None:
+        _tid = hf_tok_id
+        enc_fn = lambda s: _encode_hf_token_cached(_tid, s)
+    elif enc_fn is None and tok_obj is not None:
+        _tobj = tok_obj
+        enc_fn = lambda s: _encode_with_tok_obj(_tobj, s)
 
     out_dim = int(vocab_size) if vocab_size is not None else int(core.out)
     if out_dim <= 0 and tok_obj is not None:
@@ -875,33 +1165,60 @@ def eval_program(
     tok_lit_cache: dict[str, int] = {}
 
     def _resolve_tok_lit(lit: str) -> int:
-        if lit in tok_lit_cache:
-            return tok_lit_cache[lit]
+        cached = tok_lit_cache.get(lit)
+        if cached is not None:
+            return cached
         if enc_fn is None:
             raise ValueError(f"string token literal {lit} requires a tokenizer or encode_token")
         s = asm.unquote_str(lit)
         ids = enc_fn(s)
         if len(ids) != 1:
-            raise ValueError(f"string token literal {lit} encoded to {ids} (expected 1 token ID)")
+            raise ValueError(f"string token literal {lit} encoded to {list(ids)} (expected 1 token ID)")
         tid = int(ids[0])
         tok_lit_cache[lit] = tid
         return tid
 
+    def _try_const_scalar(expr: Any) -> tuple[float, bool] | None:
+        """If `expr` is a literal constant, return `(float_val, is_none)` without tensor allocation."""
+        if expr == "#t":
+            return (1.0, False)
+        if expr == "#f":
+            return (0.0, False)
+        if _is_num(expr):
+            return (float(expr), False)
+        if _is_char(expr):
+            return (float(_char_code(expr)), False)
+        if _is_tok_lit(expr):
+            return (float(_resolve_tok_lit(expr)), False)
+        if _is_sym(expr):
+            return (float(sym_table.get(expr, out_dim - 1)), expr == "'none")
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "quote":
+            sym = f"'{expr[1]}"
+            return (float(sym_table.get(sym, out_dim - 1)), sym == "'none")
+        return None
+
     cmask = _make_causal_mask(T, dev) if core.causal else None
     has_holes = False
+    _uniform_kernel: KernelVal | None = None
 
-    env: dict[str, Any] = {
-        "n": StreamVal(torch.full((B, T), float(T), dtype=dtype, device=dev), kind="real"),
-        "uniform": KernelVal(
-            weights=(
+    def _get_uniform() -> KernelVal:
+        nonlocal _uniform_kernel
+        if _uniform_kernel is None:
+            w = (
                 (torch.tril(torch.ones(T, T, dtype=dtype, device=dev))
                  / torch.arange(1, T + 1, dtype=dtype, device=dev).unsqueeze(-1))
                 if core.causal
                 else torch.full((T, T), 1.0 / T, dtype=dtype, device=dev)
-            ).unsqueeze(0).expand(B, T, T).clone(),
-            has_match=torch.ones(B, T, dtype=torch.bool, device=dev),
-            anti=False,
-        ),
+            ).unsqueeze(0).expand(B, T, T)
+            _uniform_kernel = KernelVal(
+                weights=w,
+                has_match=torch.ones(B, T, dtype=torch.bool, device=dev),
+                anti=False,
+            )
+        return _uniform_kernel
+
+    env: dict[str, Any] = {
+        "n": StreamVal(torch.full((B, T), float(T), dtype=dtype, device=dev), kind="real"),
     }
     if core.vocab is not None or core.tokenizer is not None:
         env["in"] = StreamVal(x.to(dtype), kind="enum", domain=vocab_dim)
@@ -910,6 +1227,62 @@ def eval_program(
     if not core.nope:
         pos_t = torch.arange(T, dtype=dtype, device=dev).unsqueeze(0).expand(B, T).clone()
         env["pos"] = StreamVal(pos_t, kind="pos", domain=T)
+    if initial_env:
+        env.update(initial_env)
+
+    def _eval_in_set_tensor(
+        data: torch.Tensor,
+        is_none: torch.Tensor | None,
+        is_real: bool,
+        vals_exprs: list[Any],
+        eval_dyn_fn: Callable[[Any], tuple[torch.Tensor, torch.Tensor | None]],
+    ) -> torch.Tensor:
+        const_vals: list[float] = []
+        has_none_lit = False
+        dyn_exprs: list[Any] = []
+        for ve in vals_exprs:
+            cs = _try_const_scalar(ve)
+            if cs is not None:
+                if cs[1]:
+                    has_none_lit = True
+                else:
+                    const_vals.append(cs[0])
+            else:
+                dyn_exprs.append(ve)
+
+        if const_vals:
+            uniq_vals = list(dict.fromkeys(const_vals))
+            if is_real:
+                if len(uniq_vals) <= 8:
+                    c_t = torch.tensor(uniq_vals, dtype=dtype, device=dev)
+                    m = (torch.abs(data.unsqueeze(-1) - c_t) < 1e-6).any(dim=-1)
+                else:
+                    c_sorted = torch.tensor(sorted(uniq_vals), dtype=dtype, device=dev)
+                    idx = torch.searchsorted(c_sorted, data)
+                    hi = c_sorted[idx.clamp_max(c_sorted.numel() - 1)]
+                    lo = c_sorted[(idx - 1).clamp_min(0)]
+                    m = (torch.abs(data - hi) < 1e-6) | (torch.abs(data - lo) < 1e-6)
+            else:
+                c_t = torch.tensor(uniq_vals, dtype=dtype, device=dev)
+                m = torch.isin(data, c_t)
+            if is_none is not None:
+                m = m & (~is_none)
+        else:
+            m = torch.zeros(data.shape, dtype=torch.bool, device=dev)
+
+        if has_none_lit and is_none is not None:
+            m = m | is_none
+
+        for de in dyn_exprs:
+            dv, dn = eval_dyn_fn(de)
+            if is_none is not None or dn is not None:
+                na = torch.zeros_like(m) if is_none is None else is_none
+                nb = torch.zeros_like(m) if dn is None else dn
+                eq = (na & nb) | ((~na) & (~nb) & (torch.abs(data - dv) < 1e-6))
+            else:
+                eq = torch.abs(data - dv) < 1e-6
+            m = m | eq
+        return m
 
     # --- Score expression evaluator: returns (score[B,T,T], valid_mask[B,T,T] | None) ---
     def eval_score_val(expr: Any, loc: dict[str, Any], side: str) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -984,6 +1357,28 @@ def eval_program(
             q_v, _ = eval_score_val(expr[1], loc, side="query")
             k_v, _ = eval_score_val(expr[2], loc, side="key")
             return (q_v > 0.5) & (k_v > 0.5)
+        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+            lhs = expr[1]
+            if isinstance(lhs, list) and len(lhs) == 2 and lhs[0] == "key" and not _contains_key_form(lhs[1]):
+                if not any(_contains_key_form(v) for v in expr[2]):
+                    sv = _to_stream(eval_expr(lhs[1], loc), B, T, dev, dtype)
+                    m_bt = _eval_in_set_tensor(
+                        sv.data, sv.is_none, sv.kind == "real", expr[2],
+                        lambda de: ((_s := _to_stream(eval_expr(de, loc), B, T, dev, dtype)).data, _s.is_none),
+                    )
+                    return m_bt.unsqueeze(1).expand(B, T, T)
+            elif not _contains_key_form(lhs) and not any(_contains_key_form(v) for v in expr[2]):
+                sv = _to_stream(eval_expr(lhs, loc), B, T, dev, dtype)
+                m_bt = _eval_in_set_tensor(
+                    sv.data, sv.is_none, sv.kind == "real", expr[2],
+                    lambda de: ((_s := _to_stream(eval_expr(de, loc), B, T, dev, dtype)).data, _s.is_none),
+                )
+                return m_bt.unsqueeze(2).expand(B, T, T)
+            xv, xn = eval_score_val(lhs, loc, side="query")
+            return _eval_in_set_tensor(
+                xv, xn, True, expr[2],
+                lambda de: eval_score_val(de, loc, side="query"),
+            )
         if h in _CMP_OPS:
             vals = [eval_score_val(a, loc, side="query") for a in expr[1:]]
             m = torch.ones(B, T, T, dtype=torch.bool, device=dev)
@@ -1051,7 +1446,7 @@ def eval_program(
             k_v, _ = eval_score_val(expr[2], loc, side="key")
             w_s = float(expr[3]) if len(expr) >= 4 else 1.0
             return (w_s * q_v * k_v).to(dtype), None
-        if h in _CMP_OPS or h in _BOOL_OPS:
+        if h in _CMP_OPS or h in _BOOL_OPS or h == "in?":
             return eval_score_pred(expr, loc).to(dtype), None
         if h in _SOFT_CMP_OPS:
             va, _ = eval_score_val(expr[1], loc, side="query")
@@ -1150,7 +1545,7 @@ def eval_program(
         return KernelVal(w, has_match, anti=anti)
 
     # --- Main stream expression evaluator ---
-    def eval_expr(expr: Any, loc: dict[str, Any]) -> Any:
+    def eval_expr(expr: Any, loc: dict[str, Any], *, top_last_only: bool = False) -> Any:
         nonlocal has_holes
         if expr == "#t":
             return StreamVal(torch.ones(B, T, dtype=dtype, device=dev), kind="bool", domain=2)
@@ -1167,9 +1562,13 @@ def eval_program(
             is_n = torch.ones(B, T, dtype=torch.bool, device=dev) if expr == "'none" else None
             return StreamVal(torch.full((B, T), float(code), dtype=dtype, device=dev), kind="enum", is_none=is_n)
         if isinstance(expr, str):
-            if expr not in loc:
-                raise KeyError(f"unbound identifier {expr!r}")
-            return loc[expr]
+            if expr in loc:
+                return loc[expr]
+            if expr == "uniform":
+                u = _get_uniform()
+                env["uniform"] = u
+                return u
+            raise KeyError(f"unbound identifier {expr!r}")
         if not isinstance(expr, list) or not expr:
             raise SyntaxError(f"cannot evaluate {expr!r}")
 
@@ -1289,7 +1688,9 @@ def eval_program(
             dom = by.domain if by.domain is not None else int(by.data.max().item()) + 1
             out_data = torch.zeros(B, T, dtype=dtype, device=dev)
             by_i = by.data.long()
-            for c in range(dom):
+            for c in torch.unique(by_i).tolist():
+                if c < 0 or c >= dom:
+                    continue
                 sub = dict(loc)
                 sub[param] = StreamVal(torch.full((B, T), float(c), dtype=dtype, device=dev), kind="enum", domain=dom)
                 vc = _to_stream(eval_expr(fn_body, sub), B, T, dev, dtype)
@@ -1339,15 +1740,50 @@ def eval_program(
             return StreamVal(out_d, kind=val.kind, is_none=out_n, domain=val.domain)
 
         if h in ("accum", "accum~"):
-            dec = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype).data
             val = _to_stream(eval_expr(expr[2], loc), B, T, dev, dtype)
-            out_d = torch.zeros_like(val.data)
-            state = torch.zeros((B, *val.data.shape[2:]), dtype=dtype, device=dev)
-            for t in range(T):
-                dt_t = dec[:, t] if val.data.ndim == 2 else dec[:, t].unsqueeze(-1)
-                state = dt_t * state + val.data[:, t]
-                out_d[:, t] = state
-            return StreamVal(out_d, kind=val.kind if val.kind != "bool" else "real", domain=val.domain)
+            dec_const = _try_const_scalar(expr[1])
+            out_kind = val.kind if val.kind != "bool" else "real"
+            if dec_const is not None and not dec_const[1]:
+                a_scalar: float | None = dec_const[0]
+                dec_t: torch.Tensor | None = None
+            else:
+                dec_t = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype).data
+                if T == 0:
+                    return StreamVal(torch.zeros_like(val.data), kind=out_kind, domain=val.domain)
+                a0 = float(dec_t[0, 0].item())
+                a_scalar = a0 if bool((dec_t == a0).all()) else None
+
+            if a_scalar is not None and a_scalar == 1.0:
+                out_d = val.data.cumsum(dim=1)
+            elif a_scalar is not None and a_scalar == 0.0:
+                out_d = val.data.clone()
+            elif a_scalar is not None and 0.0 < a_scalar < 1.0:
+                idx_t = torch.arange(T, dtype=dtype, device=dev)
+                diff_t = idx_t.unsqueeze(1) - idx_t.unsqueeze(0)
+                W_toep = torch.where(
+                    diff_t >= 0,
+                    torch.pow(torch.tensor(a_scalar, dtype=dtype, device=dev), diff_t.clamp_min(0)),
+                    torch.zeros(1, dtype=dtype, device=dev),
+                )
+                if val.data.ndim == 2:
+                    out_d = torch.matmul(val.data, W_toep.T)
+                else:
+                    out_d = torch.matmul(W_toep, val.data)
+            else:
+                if dec_t is None:
+                    dec_t = torch.full((B, T), float(a_scalar), dtype=dtype, device=dev)
+                a_scan = dec_t.clone() if val.data.ndim == 2 else dec_t.unsqueeze(-1).clone()
+                b_scan = val.data.clone()
+                step = 1
+                while step < T:
+                    a_prev = a_scan[:, :-step].clone()
+                    b_prev = b_scan[:, :-step].clone()
+                    a_cur = a_scan[:, step:]
+                    b_scan[:, step:] = a_cur * b_prev + b_scan[:, step:]
+                    a_scan[:, step:] = a_cur * a_prev
+                    step *= 2
+                out_d = b_scan
+            return StreamVal(out_d, kind=out_kind, domain=val.domain)
 
         if h == "kv-store":
             k_sv = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype)
@@ -1371,38 +1807,45 @@ def eval_program(
             q_l = q_sv.data.long()
             if q_sv.is_none is not None:
                 q_l = torch.where(q_sv.is_none, torch.full_like(q_l, -1), q_l)
-            max_k = int(max(int(st.keys.max().item()), int(q_l.max().item()), 0)) + 1
             v_tail = st.vals.data.shape[2:]
             is_disc_val = st.vals.kind in ("enum", "pos") and st.vals.data.ndim == 2
-            table = torch.zeros((B, max_k, *v_tail), dtype=dtype, device=dev)
-            weight = torch.zeros((B, max_k), dtype=dtype, device=dev)
-            present = torch.zeros((B, max_k), dtype=torch.bool, device=dev)
-            out_d = torch.zeros((B, T, *v_tail), dtype=dtype, device=dev)
-            found = torch.zeros((B, T), dtype=torch.bool, device=dev)
-            rows = torch.arange(B, device=dev)
             val_none = st.vals.is_none
-            for t in range(T):
-                # Decay: for discrete enum/pos values decay the entry's weight (not its integer token ID!),
-                # and clear `present` whenever decay == 0.
-                d_step = st.decay[:, t]
-                if is_disc_val:
-                    weight = weight * d_step.unsqueeze(1)
-                else:
-                    table = table * d_step.view(B, 1, *([1] * len(v_tail)))
-                present = present & (d_step.unsqueeze(1) > 1e-12)
-                kt = st.keys[:, t]
-                wr = kt >= 0
-                if val_none is not None:
-                    wr = wr & (~val_none[:, t])
-                if wr.any():
-                    table[rows[wr], kt[wr]] = st.vals.data[rows[wr], t]
-                    weight[rows[wr], kt[wr]] = 1.0
-                    present[rows[wr], kt[wr]] = True
-                qt = q_l[:, t]
-                rd = (qt >= 0) & present[rows, qt.clamp_min(0)]
-                found[:, t] = rd
-                if rd.any():
-                    out_d[rows[rd], t] = table[rows[rd], qt[rd]]
+
+            wr = st.keys >= 0  # [B, T]
+            if val_none is not None:
+                wr = wr & (~val_none)
+            is_reset = st.decay <= 1e-12  # [B, T]
+            reset_prefix = is_reset.long().cumsum(dim=1)  # [B, T]
+            tril = torch.tril(torch.ones(T, T, dtype=torch.bool, device=dev))
+            # valid[b, t, s]: s <= t, no reset in (s, t], keys[b, s] == q[b, t] >= 0, wr[b, s]
+            valid = (
+                tril.unsqueeze(0)
+                & (reset_prefix.unsqueeze(2) == reset_prefix.unsqueeze(1))
+                & (q_l.unsqueeze(2) == st.keys.unsqueeze(1))
+                & (q_l.unsqueeze(2) >= 0)
+                & wr.unsqueeze(1)
+            )
+            found = valid.any(dim=2)  # [B, T]
+            s_idx = torch.arange(T, device=dev).view(1, 1, T)
+            s_star = torch.where(valid, s_idx, -1).max(dim=2).values  # [B, T]
+            s_safe = s_star.clamp_min(0)
+
+            if st.vals.data.ndim == 2:
+                gathered = st.vals.data.gather(1, s_safe)
+            else:
+                s_exp = s_safe.view(B, T, *([1] * len(v_tail))).expand(B, T, *v_tail)
+                gathered = st.vals.data.gather(1, s_exp)
+
+            if not is_disc_val and bool((st.decay != 1.0).any()):
+                safe_dec = torch.where(is_reset, torch.ones_like(st.decay), st.decay)
+                log_cum = torch.log(safe_dec.to(torch.float64)).cumsum(dim=1)
+                cum_decay = torch.exp(log_cum - log_cum.gather(1, s_safe)).to(dtype)
+                if gathered.ndim > 2:
+                    cum_decay = cum_decay.view(B, T, *([1] * len(v_tail)))
+                gathered = gathered * cum_decay
+
+            found_exp = found if gathered.ndim == 2 else found.view(B, T, *([1] * len(v_tail)))
+            out_d = torch.where(found_exp, gathered, torch.zeros_like(gathered))
             is_none = None
             if default is not None:
                 fe = found if out_d.ndim == 2 else found.unsqueeze(-1)
@@ -1428,12 +1871,16 @@ def eval_program(
             elem = _to_stream(eval_expr(expr[2], loc), B, T, dev, dtype).data.long()
             G = tbl.shape[0]
             init = int(_to_stream(eval_expr(expr[3], loc), B, T, dev, dtype).data[0, 0].item()) if len(expr) >= 4 else 0
-            state = torch.full((B,), init, dtype=torch.long, device=dev)
-            out_d = torch.empty((B, T), dtype=torch.long, device=dev)
-            for t in range(T):
-                state = tbl[state, elem[:, t].clamp(0, G - 1)]
-                out_d[:, t] = state
-            return StreamVal(out_d.to(dtype), kind="enum", domain=G)
+            cur = elem.clamp(0, G - 1).clone()
+            if T > 0:
+                cur[:, 0] = tbl[init, cur[:, 0]]
+                step = 1
+                while step < T:
+                    left = cur[:, :-step].clone()
+                    right = cur[:, step:]
+                    cur[:, step:] = tbl[left, right]
+                    step *= 2
+            return StreamVal(cur.to(dtype), kind="enum", domain=G)
 
         # --- Vector (vec) primitives ---
         if h == "one-hot":
@@ -1485,39 +1932,109 @@ def eval_program(
             sv = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype)
             return StreamVal(sv.data.abs(), kind=sv.kind, domain=sv.domain)
 
+        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
+            sv = _to_stream(eval_expr(expr[1], loc), B, T, dev, dtype)
+            m = _eval_in_set_tensor(
+                sv.data, sv.is_none, sv.kind == "real", expr[2],
+                lambda de: ((_s := _to_stream(eval_expr(de, loc), B, T, dev, dtype)).data, _s.is_none),
+            )
+            return StreamVal(m.to(dtype), kind="bool", domain=2)
+
         if h in _CMP_OPS:
-            args = [_to_stream(eval_expr(a, loc), B, T, dev, dtype) for a in expr[1:]]
-            m = torch.ones(B, T, dtype=torch.bool, device=dev)
-            for a, b in zip(args, args[1:]):
-                if h == "=":
-                    if a.is_none is not None or b.is_none is not None:
-                        na = torch.zeros_like(m) if a.is_none is None else a.is_none
-                        nb = torch.zeros_like(m) if b.is_none is None else b.is_none
-                        eq = (na & nb) | ((~na) & (~nb) & (torch.abs(a.data - b.data) < 1e-6))
+            raw_ops: list[Any] = []
+            for a in expr[1:]:
+                cs = _try_const_scalar(a)
+                if cs is not None:
+                    raw_ops.append(cs)
+                else:
+                    raw_ops.append(_to_stream(eval_expr(a, loc), B, T, dev, dtype))
+            m: torch.Tensor | None = None
+            for a, b in zip(raw_ops, raw_ops[1:]):
+                a_is_c = isinstance(a, tuple)
+                b_is_c = isinstance(b, tuple)
+                if a_is_c and b_is_c:
+                    av, an = a
+                    bv, bn = b
+                    if h == "=":
+                        ok = (an and bn) or ((not an) and (not bn) and abs(av - bv) < 1e-6)
+                    elif h == "<>":
+                        ok = not ((an and bn) or ((not an) and (not bn) and abs(av - bv) < 1e-6))
+                    elif an or bn:
+                        ok = False
+                    elif h == "<":
+                        ok = av < bv - 1e-9
+                    elif h == "<=":
+                        ok = av <= bv + 1e-9
+                    elif h == ">":
+                        ok = av > bv + 1e-9
                     else:
-                        eq = torch.abs(a.data - b.data) < 1e-6
-                    m = m & eq
-                elif h == "<>":
-                    if a.is_none is not None or b.is_none is not None:
-                        na = torch.zeros_like(m) if a.is_none is None else a.is_none
-                        nb = torch.zeros_like(m) if b.is_none is None else b.is_none
-                        eq = (na & nb) | ((~na) & (~nb) & (torch.abs(a.data - b.data) < 1e-6))
-                        m = m & (~eq)
+                        ok = av >= bv - 1e-9
+                    step_m = torch.ones((B, T), dtype=torch.bool, device=dev) if ok else torch.zeros((B, T), dtype=torch.bool, device=dev)
+                elif a_is_c or b_is_c:
+                    if b_is_c:
+                        sv, (cv, cn), flipped = a, b, False
                     else:
-                        m = m & (torch.abs(a.data - b.data) >= 1e-6)
-                elif h == "<":
-                    m = m & (a.data < b.data - 1e-9)
-                elif h == "<=":
-                    m = m & (a.data <= b.data + 1e-9)
-                elif h == ">":
-                    m = m & (a.data > b.data + 1e-9)
-                elif h == ">=":
-                    m = m & (a.data >= b.data - 1e-9)
-                if h not in ("=", "<>"):
-                    if a.is_none is not None:
-                        m = m & (~a.is_none)
-                    if b.is_none is not None:
-                        m = m & (~b.is_none)
+                        sv, (cv, cn), flipped = b, a, True
+                    if h == "=":
+                        if cn:
+                            step_m = sv.is_none if sv.is_none is not None else torch.zeros((B, T), dtype=torch.bool, device=dev)
+                        else:
+                            step_m = torch.abs(sv.data - cv) < 1e-6
+                            if sv.is_none is not None:
+                                step_m = step_m & (~sv.is_none)
+                    elif h == "<>":
+                        if cn:
+                            step_m = (~sv.is_none) if sv.is_none is not None else torch.ones((B, T), dtype=torch.bool, device=dev)
+                        else:
+                            step_m = torch.abs(sv.data - cv) >= 1e-6
+                            if sv.is_none is not None:
+                                step_m = step_m | sv.is_none
+                    elif cn:
+                        step_m = torch.zeros((B, T), dtype=torch.bool, device=dev)
+                    else:
+                        eff_h = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}[h] if flipped else h
+                        if eff_h == "<":
+                            step_m = sv.data < cv - 1e-9
+                        elif eff_h == "<=":
+                            step_m = sv.data <= cv + 1e-9
+                        elif eff_h == ">":
+                            step_m = sv.data > cv + 1e-9
+                        else:
+                            step_m = sv.data >= cv - 1e-9
+                        if sv.is_none is not None:
+                            step_m = step_m & (~sv.is_none)
+                else:
+                    if h == "=":
+                        if a.is_none is not None or b.is_none is not None:
+                            na = torch.zeros((B, T), dtype=torch.bool, device=dev) if a.is_none is None else a.is_none
+                            nb = torch.zeros((B, T), dtype=torch.bool, device=dev) if b.is_none is None else b.is_none
+                            step_m = (na & nb) | ((~na) & (~nb) & (torch.abs(a.data - b.data) < 1e-6))
+                        else:
+                            step_m = torch.abs(a.data - b.data) < 1e-6
+                    elif h == "<>":
+                        if a.is_none is not None or b.is_none is not None:
+                            na = torch.zeros((B, T), dtype=torch.bool, device=dev) if a.is_none is None else a.is_none
+                            nb = torch.zeros((B, T), dtype=torch.bool, device=dev) if b.is_none is None else b.is_none
+                            eq = (na & nb) | ((~na) & (~nb) & (torch.abs(a.data - b.data) < 1e-6))
+                            step_m = ~eq
+                        else:
+                            step_m = torch.abs(a.data - b.data) >= 1e-6
+                    elif h == "<":
+                        step_m = a.data < b.data - 1e-9
+                    elif h == "<=":
+                        step_m = a.data <= b.data + 1e-9
+                    elif h == ">":
+                        step_m = a.data > b.data + 1e-9
+                    else:
+                        step_m = a.data >= b.data - 1e-9
+                    if h not in ("=", "<>"):
+                        if a.is_none is not None:
+                            step_m = step_m & (~a.is_none)
+                        if b.is_none is not None:
+                            step_m = step_m & (~b.is_none)
+                m = step_m if m is None else (m & step_m)
+            if m is None:
+                m = torch.ones((B, T), dtype=torch.bool, device=dev)
             return StreamVal(m.to(dtype), kind="bool", domain=2)
 
         if h in _BOOL_OPS:
@@ -1629,18 +2146,36 @@ def eval_program(
 
         # --- Distributions & temperature ---
         if h == "combine":
-            logits = torch.zeros(B, T, out_dim, dtype=dtype, device=dev)
+            rules = expr[1:]
+            n_rules = len(rules)
+            # Precompute whether `"out"` appears free in any subsequent rule
+            need_out_after = [False] * n_rules
+            any_out_after = False
+            for r_i in range(n_rules - 1, -1, -1):
+                need_out_after[r_i] = any_out_after
+                if not any_out_after and _contains_free_ident(rules[r_i], "out"):
+                    any_out_after = True
+
+            last_only = (
+                top_last_only
+                and core.readout == "last"
+                and (not any_out_after or not any(_reads_var_temporally(r, "out") for r in rules))
+            )
+            T_eff = 1 if last_only else T
+            logits = torch.zeros(B, T_eff, out_dim, dtype=dtype, device=dev)
             comb_loc = loc
-            for rule in expr[1:]:
+            for r_i, rule in enumerate(rules):
                 if isinstance(rule, list) and rule and rule[0] == "?":
                     has_holes = True
                     continue
                 if not isinstance(rule, list):
                     sv_b = eval_expr(rule, comb_loc)
                     if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == out_dim:
-                        logits = logits + sv_b.data
-                        comb_loc = dict(comb_loc)
-                        comb_loc["out"] = StreamVal(logits.argmax(dim=-1).to(dtype), kind="enum", domain=out_dim)
+                        logits.add_(sv_b.data[:, -1:, :] if last_only else sv_b.data)
+                        if need_out_after[r_i]:
+                            comb_loc = dict(comb_loc)
+                            out_id = logits.argmax(dim=-1).to(dtype)
+                            comb_loc["out"] = StreamVal(out_id.expand(B, T) if last_only else out_id, kind="enum", domain=out_dim)
                     continue
                 if not rule:
                     continue
@@ -1648,56 +2183,127 @@ def eval_program(
                 if rk not in ("boost", "suppress", "copy"):
                     sv_b = eval_expr(rule, comb_loc)
                     if sv_b.data.ndim == 3 and sv_b.data.shape[-1] == out_dim:
-                        logits = logits + sv_b.data
-                        comb_loc = dict(comb_loc)
-                        comb_loc["out"] = StreamVal(logits.argmax(dim=-1).to(dtype), kind="enum", domain=out_dim)
+                        logits.add_(sv_b.data[:, -1:, :] if last_only else sv_b.data)
+                        if need_out_after[r_i]:
+                            comb_loc = dict(comb_loc)
+                            out_id = logits.argmax(dim=-1).to(dtype)
+                            comb_loc["out"] = StreamVal(out_id.expand(B, T) if last_only else out_id, kind="enum", domain=out_dim)
                     continue
                 if rk in ("boost", "suppress"):
                     sign = 1.0 if rk == "boost" else -1.0
+                    # Fast path for target lists `(out (c1 ... ck))` or `(c1 ... ck)`
+                    if len(rule) in (3, 4):
+                        tgt_arg = rule[2]
+                        wrapped_out = isinstance(tgt_arg, list) and len(tgt_arg) == 2 and tgt_arg[0] == "out"
+                        tgt_inner = tgt_arg[1] if wrapped_out else tgt_arg
+                        if isinstance(tgt_inner, list) and _is_target_list(tgt_inner):
+                            if not tgt_inner:
+                                continue
+                            cond_full = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype).data
+                            cond_t = cond_full[:, -1:] if last_only else cond_full
+                            if len(rule) == 4:
+                                wc = _try_const_scalar(rule[3])
+                                w = wc[0] if wc is not None else float(_to_stream(eval_expr(rule[3], comb_loc), B, T, dev, dtype).data[0, 0].item())
+                            else:
+                                w = 1.0
+                            delta = (sign * w) * cond_t
+                            const_ids: list[int] | None = []
+                            for te in tgt_inner:
+                                cs = _try_const_scalar(te)
+                                if cs is None:
+                                    const_ids = None
+                                    break
+                                const_ids.append(max(0, min(out_dim - 1, int(cs[0]))))
+                            if const_ids is not None:
+                                if len(const_ids) == 1:
+                                    logits[:, :, const_ids[0]].add_(delta)
+                                else:
+                                    idx_t = torch.tensor(const_ids, dtype=torch.long, device=dev)
+                                    logits.index_add_(2, idx_t, delta.unsqueeze(-1).expand(B, T_eff, len(const_ids)))
+                            else:
+                                dyn_idx = []
+                                for te in tgt_inner:
+                                    td_i = _to_stream(eval_expr(te, comb_loc), B, T, dev, dtype).data
+                                    if last_only:
+                                        td_i = td_i[:, -1:]
+                                    dyn_idx.append(td_i.long().clamp(0, out_dim - 1))
+                                idx_btk = torch.stack(dyn_idx, dim=-1)
+                                logits.scatter_add_(2, idx_btk, delta.unsqueeze(-1).expand(B, T_eff, len(dyn_idx)))
+                            continue
+
                     if len(rule) == 2:
                         # Unconditional 1-arg `(suppress target)` / `(boost target)` (weight 1.0)
-                        cond = torch.ones(B, T, dtype=dtype, device=dev)
-                        tgt = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
+                        cond_t = torch.ones(B, T_eff, dtype=dtype, device=dev)
+                        tgt_expr = rule[1]
                         w = 1.0
+                        tgt = None
                     elif len(rule) == 3:
                         r1 = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
-                        r2 = _to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype)
                         if r1.kind == "bool":
-                            cond, tgt, w = r1.data, r2, 1.0
+                            cond_t = r1.data[:, -1:] if last_only else r1.data
+                            tgt_expr = rule[2]
+                            w = 1.0
+                            tgt = None
                         else:
-                            cond = torch.ones(B, T, dtype=dtype, device=dev)
+                            cond_t = torch.ones(B, T_eff, dtype=dtype, device=dev)
                             tgt = r1
-                            w = float(r2.data[0, 0].item())
+                            tgt_expr = None
+                            wc = _try_const_scalar(rule[2])
+                            w = wc[0] if wc is not None else float(_to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype).data[0, 0].item())
                     else:
-                        cond = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype).data
-                        tgt = _to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype)
-                        w = float(_to_stream(eval_expr(rule[3], comb_loc), B, T, dev, dtype).data[0, 0].item())
+                        cond_full = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype).data
+                        cond_t = cond_full[:, -1:] if last_only else cond_full
+                        tgt_expr = rule[2]
+                        wc = _try_const_scalar(rule[3])
+                        w = wc[0] if wc is not None else float(_to_stream(eval_expr(rule[3], comb_loc), B, T, dev, dtype).data[0, 0].item())
+                        tgt = None
+
+                    if tgt is None and tgt_expr is not None:
+                        unwrapped = tgt_expr[1] if (isinstance(tgt_expr, list) and len(tgt_expr) == 2 and tgt_expr[0] == "out") else tgt_expr
+                        cs_t = _try_const_scalar(unwrapped)
+                        if cs_t is not None:
+                            c_id = max(0, min(out_dim - 1, int(cs_t[0])))
+                            logits[:, :, c_id].add_(cond_t, alpha=sign * w)
+                            continue
+                        tgt = _to_stream(eval_expr(tgt_expr, comb_loc), B, T, dev, dtype)
+
+                    assert tgt is not None
                     if tgt.data.ndim == 2:
-                        # Scatter-add in-place (O(B*T) memory instead of O(B*T*V) one_hot allocation!)
-                        tgt_idx = tgt.data.long().clamp(0, out_dim - 1).unsqueeze(-1)
-                        logits.scatter_add_(2, tgt_idx, (sign * w * cond).to(dtype).unsqueeze(-1))
+                        td = tgt.data[:, -1:] if last_only else tgt.data
+                        tgt_idx = td.long().clamp(0, out_dim - 1).unsqueeze(-1)
+                        logits.scatter_add_(2, tgt_idx, (sign * w * cond_t).to(dtype).unsqueeze(-1))
                     else:
-                        logits = logits + sign * w * cond.unsqueeze(-1) * tgt.data
+                        td = tgt.data[:, -1:, :] if last_only else tgt.data
+                        logits.add_(td * (sign * w * cond_t).unsqueeze(-1))
                 elif rk == "copy":
                     src = _to_stream(eval_expr(rule[1], comb_loc), B, T, dev, dtype)
-                    w = float(_to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype).data[0, 0].item()) if len(rule) >= 3 else 1.0
+                    if len(rule) >= 3:
+                        wc = _try_const_scalar(rule[2])
+                        w = wc[0] if wc is not None else float(_to_stream(eval_expr(rule[2], comb_loc), B, T, dev, dtype).data[0, 0].item())
+                    else:
+                        w = 1.0
                     if src.sparse_dist is not None:
                         sw, sk = src.sparse_dist  # sw: [B, T, T], sk: [B, T]
+                        sw_use = sw[:, -1:, :] if last_only else sw
                         in_rng = (sk >= 0) & (sk < out_dim)
-                        sw_eff = sw.to(dtype) * in_rng.unsqueeze(1).to(dtype)
+                        sw_eff = sw_use.to(dtype) * in_rng.unsqueeze(1).to(dtype)
                         if src.is_none is not None:
-                            sw_eff = torch.where(src.is_none.unsqueeze(-1), torch.zeros_like(sw_eff), sw_eff)
-                        sk_idx = sk.clamp(0, out_dim - 1).unsqueeze(1).expand(B, T, T)
+                            sn = src.is_none[:, -1:] if last_only else src.is_none
+                            sw_eff = torch.where(sn.unsqueeze(-1), torch.zeros_like(sw_eff), sw_eff)
+                        sk_idx = sk.clamp(0, out_dim - 1).unsqueeze(1).expand(B, T_eff, T)
                         logits.scatter_add_(2, sk_idx, w * sw_eff)
                     elif src.data.ndim == 2:
-                        tok_l = src.data.long()
+                        sd = src.data[:, -1:] if last_only else src.data
+                        tok_l = sd.long()
                         in_rng = (tok_l >= 0) & (tok_l < out_dim)
                         w_mask = in_rng.to(dtype) * w
                         if src.is_none is not None:
-                            w_mask = torch.where(src.is_none, torch.zeros_like(w_mask), w_mask)
+                            sn = src.is_none[:, -1:] if last_only else src.is_none
+                            w_mask = torch.where(sn, torch.zeros_like(w_mask), w_mask)
                         logits.scatter_add_(2, tok_l.clamp(0, out_dim - 1).unsqueeze(-1), w_mask.unsqueeze(-1))
                     else:
-                        logits = logits + w * src.data
+                        sd = src.data[:, -1:, :] if last_only else src.data
+                        logits.add_(sd, alpha=w)
             return StreamVal(logits, kind="logits", domain=out_dim)
 
         if h == "scale-temp":
@@ -1709,8 +2315,9 @@ def eval_program(
         raise SyntaxError(f"unknown shrdlu form {h!r}")
 
     last_val = None
-    for form in core.body:
-        last_val = eval_expr(form, env)
+    n_body = len(core.body)
+    for b_idx, form in enumerate(core.body):
+        last_val = eval_expr(form, env, top_last_only=(b_idx == n_body - 1))
     final_sv = _to_stream(last_val, B, T, dev, dtype)
 
     # Slice readout="last" vs "all"

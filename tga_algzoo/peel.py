@@ -21,6 +21,7 @@ import copy
 import json
 import math
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, decompile as dec_mod, interp, shrdlu, shrdlu_opt, simplify as simp_mod, unit_graph
+from . import asm, decompile as dec_mod, interp, lens, shrdlu, shrdlu_opt, simplify as simp_mod, unit_graph
 from .runtime import resolve_eval_device_dtype
 
 
@@ -143,8 +144,13 @@ def _zero_units_in_listing(lst: asm.Listing, units: list[str]) -> asm.Listing:
     return rem
 
 
-def prune_dead_remainder(lst: asm.Listing, *, eps: float = 1e-12) -> dict[str, int]:
-    """Exact lossless dead-unit & dead-head cascade on `ckpt.remainder` (in-place).
+def prune_dead_remainder(
+    lst: asm.Listing,
+    *,
+    eps: float = 1e-12,
+    touched_out: set[int] | None = None,
+) -> dict[str, int]:
+    """Exact lossless dead-unit & dead-head cascade on `ckpt.remainder` (in-place, vectorized).
 
     Once peeled circuits zero out OV/MLP write rows, their upstream `gate`/`v` (and `v_conv`),
     `gate`/`up`, and entire heads whose OV writes are all zero (including `Q`, `K`, `B`, `gamma`,
@@ -154,12 +160,16 @@ def prune_dead_remainder(lst: asm.Listing, *, eps: float = 1e-12) -> dict[str, i
     dead_ov = 0
     dead_mlp = 0
     dead_heads = 0
-    for ly in lst.layers:
+    for l_idx, ly in enumerate(lst.layers):
         H, D = ly.heads, ly.head_dim
-        eye_D = np.eye(D, dtype=np.float32)
-        for h in range(H):
-            w_alive = np.max(np.abs(ly.ov[h, :, 2, :]), axis=-1) > eps
-            if not bool(w_alive.any()):
+        w_alive = np.max(np.abs(ly.ov[:, :, 2, :]), axis=-1) > eps  # [H, D]
+        head_alive = w_alive.any(axis=-1)                           # [H]
+
+        # 1. Dead heads (all OV write rows are zero)
+        dead_h_idx = np.flatnonzero(~head_alive)
+        if dead_h_idx.size > 0:
+            eye_D = np.eye(D, dtype=np.float32)
+            for h in dead_h_idx.tolist():
                 had_any = (
                     bool(np.max(np.abs(ly.ov[h])) > eps)
                     or bool(np.max(np.abs(ly.q[h])) > eps)
@@ -175,22 +185,38 @@ def prune_dead_remainder(lst: asm.Listing, *, eps: float = 1e-12) -> dict[str, i
                 if had_any:
                     simp_mod._zero_head(ly, h)
                     dead_heads += 1
-            else:
-                for c in range(D):
-                    if not bool(w_alive[c]):
-                        had_ov = bool(np.max(np.abs(ly.ov[h, c, :2, :])) > eps) or (
-                            ly.v_conv is not None and bool(np.max(np.abs(ly.v_conv[h, c])) > eps)
-                        )
-                        if had_ov:
-                            ly.ov[h, c, :, :] = 0.0
-                            if ly.v_conv is not None:
-                                ly.v_conv[h, c, :] = 0.0
-                            dead_ov += 1
-        for m in range(ly.mlp.shape[0]):
-            if float(np.max(np.abs(ly.mlp[m, 2, :]))) <= eps:
-                if float(np.max(np.abs(ly.mlp[m, :2, :]))) > eps:
-                    ly.mlp[m, :, :] = 0.0
-                    dead_mlp += 1
+                    if touched_out is not None:
+                        touched_out.add(l_idx)
+
+        # 2. Vectorized dead OV channels inside alive heads
+        dead_c_mask = (~w_alive) & head_alive[:, None]
+        if dead_c_mask.any():
+            had_ov = np.max(np.abs(ly.ov[:, :, :2, :]), axis=(-2, -1)) > eps
+            if ly.v_conv is not None:
+                had_ov = had_ov | (np.max(np.abs(ly.v_conv), axis=-1) > eps)
+            to_zero_ov = dead_c_mask & had_ov
+            n_z_ov = int(to_zero_ov.sum())
+            if n_z_ov > 0:
+                ly.ov[to_zero_ov] = 0.0
+                if ly.v_conv is not None:
+                    ly.v_conv[to_zero_ov] = 0.0
+                dead_ov += n_z_ov
+                if touched_out is not None:
+                    touched_out.add(l_idx)
+
+        # 3. Vectorized dead MLP units
+        if ly.mlp.shape[0] > 0:
+            m_dead = np.max(np.abs(ly.mlp[:, 2, :]), axis=-1) <= eps
+            if m_dead.any():
+                m_had = np.max(np.abs(ly.mlp[:, :2, :]), axis=(-2, -1)) > eps
+                to_zero_m = m_dead & m_had
+                n_z_m = int(to_zero_m.sum())
+                if n_z_m > 0:
+                    ly.mlp[to_zero_m] = 0.0
+                    dead_mlp += n_z_m
+                    if touched_out is not None:
+                        touched_out.add(l_idx)
+
     return {"dead_ov_channels": dead_ov, "dead_mlp_units": dead_mlp, "dead_heads": dead_heads}
 
 
@@ -201,10 +227,8 @@ def _slice_tensor_map(
         return None
     out: dict[Any, torch.Tensor] = {}
     for k, v in m.items():
-        if v.ndim >= 1 and int(v.shape[0]) == B:
-            out[k] = v[s:e].to(device=dev, dtype=dt)
-        else:
-            out[k] = v.to(device=dev, dtype=dt)
+        t = v[s:e] if (v.ndim >= 1 and int(v.shape[0]) == B and (s != 0 or e != B)) else v
+        out[k] = t if (t.device == dev and t.dtype == dt) else t.to(device=dev, dtype=dt)
     return out
 
 
@@ -218,6 +242,7 @@ def _interpret_logits_chunked(
     prepared: interp.PreparedListing | None = None,
     ablate: dict[str, torch.Tensor] | None = None,
     inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    return_hidden: bool = False,
 ) -> torch.Tensor:
     """Memory-safe `interpret(..., logits_only=True)` over arbitrarily large batches `B`."""
     B = int(x.shape[0])
@@ -226,12 +251,15 @@ def _interpret_logits_chunked(
         inj_d = _slice_tensor_map(inject_resid, 0, B, B, device, dtype)
         return interp.interpret(
             lst, x.to(device), dtype=dtype, device=device, logits_only=True,
-            prepared=prepared, ablate=ab_d, inject_resid=inj_d,
+            return_hidden=return_hidden, prepared=prepared, ablate=ab_d, inject_resid=inj_d,
         ).logits
     prep = prepared if prepared is not None else interp.prepare_listing(lst, device=device, dtype=dtype, logits_only=True)
-    elem_bytes = 2 if dtype in (torch.bfloat16, torch.float16) else 4
-    est_bytes = B * int(x.shape[1]) * int(lst.out) * elem_bytes
-    lg_dev = device if (device.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
+    if return_hidden:
+        lg_dev = device
+    else:
+        elem_bytes = 2 if dtype in (torch.bfloat16, torch.float16) else 4
+        est_bytes = B * int(x.shape[1]) * int(lst.out) * elem_bytes
+        lg_dev = device if (device.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
     parts: list[torch.Tensor] = []
     for s in range(0, B, chunk_size):
         e = min(B, s + chunk_size)
@@ -239,9 +267,10 @@ def _interpret_logits_chunked(
         inj_c = _slice_tensor_map(inject_resid, s, e, B, device, dtype)
         lg = interp.interpret(
             lst, x[s:e].to(device), dtype=dtype, device=device, logits_only=True,
-            prepared=prep, ablate=ab_c, inject_resid=inj_c,
+            return_hidden=return_hidden, prepared=prep, ablate=ab_c, inject_resid=inj_c,
         ).logits
-        parts.append(lg.detach().to(lg_dev))
+        lg_d = lg.detach()
+        parts.append(lg_d if lg_d.device == lg_dev else lg_d.to(lg_dev))
     return torch.cat(parts, dim=0)
 
 
@@ -466,26 +495,100 @@ def _fit_bridge(X_tr: np.ndarray, Y_tr: np.ndarray, ridge: float = 1e-4) -> tupl
     return W_aug[:-1].astype(np.float32), W_aug[-1].astype(np.float32)
 
 
+def _precompute_lse_top1(
+    logits: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Precompute `(logsumexp [..., 1], argmax [...])` once on `logits.device` to halve KL cost."""
+    lg = logits.detach()
+    if lg.shape[-1] == 1:
+        return None, None
+    lead_shape = lg.shape[:-1]
+    flat = lg.reshape(-1, lg.shape[-1])
+    n_tok = int(flat.shape[0])
+    calc_dt = torch.float64 if (flat.device.type == "cpu" and flat.shape[-1] < 4096) else torch.float32
+    lse_out = torch.empty((n_tok, 1), dtype=calc_dt, device=lg.device)
+    top1_out = torch.empty(n_tok, dtype=torch.int64, device=lg.device)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        c = flat[s:e].to(calc_dt)
+        lse_out[s:e] = torch.logsumexp(c, dim=-1, keepdim=True)
+        top1_out[s:e] = c.argmax(dim=-1)
+    return lse_out.reshape(*lead_shape, 1), top1_out.reshape(lead_shape)
+
+
+def _kl_vec_and_eq_vec(
+    base_logits: torch.Tensor,
+    alt_logits: torch.Tensor,
+    *,
+    base_lse: torch.Tensor | None = None,
+    base_top1: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-token `(kl_vec, eq_vec)` on-device in ONE chunked pass with ZERO per-chunk syncs."""
+    b_t = base_logits.detach()
+    a_t = alt_logits.detach()
+    if a_t.device != b_t.device:
+        a_t = a_t.to(device=b_t.device)
+    lead_shape = b_t.shape[:-1]
+    b_flat = b_t.reshape(-1, b_t.shape[-1])
+    a_flat = a_t.reshape(-1, a_t.shape[-1])
+    n_tok = int(b_flat.shape[0])
+    calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
+    blse_flat = (
+        base_lse.detach().to(device=b_t.device, dtype=calc_dt).reshape(n_tok, 1)
+        if base_lse is not None
+        else None
+    )
+    btop_flat = (
+        base_top1.detach().to(device=b_t.device).reshape(n_tok)
+        if base_top1 is not None
+        else None
+    )
+    kl_out = torch.empty(n_tok, dtype=torch.float32, device=b_t.device)
+    eq_out = torch.empty(n_tok, dtype=torch.bool, device=b_t.device)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        bc = b_flat[s:e].to(calc_dt)
+        ac = a_flat[s:e].to(calc_dt)
+        lp = (bc - blse_flat[s:e]) if blse_flat is not None else F.log_softmax(bc, dim=-1)
+        lq = F.log_softmax(ac, dim=-1)
+        kl_out[s:e] = (lp.exp() * (lp - lq)).sum(-1).clamp_min(0.0).float()
+        bt = btop_flat[s:e] if btop_flat is not None else bc.argmax(-1)
+        eq_out[s:e] = bt == ac.argmax(-1)
+    return kl_out.reshape(lead_shape), eq_out.reshape(lead_shape)
+
+
 def _kl_tail_agree(
     base_logits: torch.Tensor,
     alt_logits: torch.Tensor,
     pos_mask: torch.Tensor | None = None,
     *,
+    base_lse: torch.Tensor | None = None,
+    base_top1: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> tuple[float, float, float]:
-    """Return `(mean_kl, tail_kl_99, agree)` memory-safely across small and LM vocabularies."""
+    """Return `(mean_kl, tail_kl_99, agree)` memory-safely with ZERO per-chunk GPU syncs."""
     b_t = base_logits.detach()
     a_t = alt_logits.detach()
     if a_t.device != b_t.device:
         a_t = a_t.to(device=b_t.device)
+    use_mask = False
+    m: torch.Tensor | None = None
     if pos_mask is not None and b_t.ndim == 3:
         m = pos_mask.to(device=b_t.device).bool()
         if m.any():
-            b_flat, a_flat = b_t[m], a_t[m]
-        else:
-            b_flat, a_flat = b_t.reshape(-1, b_t.shape[-1]), a_t.reshape(-1, a_t.shape[-1])
+            use_mask = True
+    if use_mask:
+        assert m is not None
+        b_flat, a_flat = b_t[m], a_t[m]
+        blse_sel = base_lse.detach().to(device=b_t.device)[m] if base_lse is not None else None
+        btop_sel = base_top1.detach().to(device=b_t.device)[m] if base_top1 is not None else None
     else:
         b_flat, a_flat = b_t.reshape(-1, b_t.shape[-1]), a_t.reshape(-1, a_t.shape[-1])
+        blse_sel = base_lse.detach().to(device=b_t.device).reshape(-1, 1) if base_lse is not None else None
+        btop_sel = base_top1.detach().to(device=b_t.device).reshape(-1) if base_top1 is not None else None
     n_tok = int(b_flat.shape[0])
     if n_tok == 0:
         return 0.0, 0.0, 1.0
@@ -494,20 +597,136 @@ def _kl_tail_agree(
         err = max(0.0, 1.0 - r2)
         return err, err, r2
     calc_dt = torch.float64 if (b_flat.device.type == "cpu" and b_flat.shape[-1] < 4096) else torch.float32
-    kls: list[torch.Tensor] = []
-    ag_sum = 0.0
+    if blse_sel is not None:
+        blse_sel = blse_sel.to(dtype=calc_dt)
+    kl_all = torch.empty(n_tok, dtype=torch.float32, device=b_flat.device)
+    ag_acc = torch.zeros((), dtype=torch.int64, device=b_flat.device)
     for s in range(0, n_tok, chunk_size):
-        bc = b_flat[s : s + chunk_size].to(calc_dt)
-        ac = a_flat[s : s + chunk_size].to(calc_dt)
-        lp = F.log_softmax(bc, dim=-1)
+        e = min(n_tok, s + chunk_size)
+        bc = b_flat[s:e].to(calc_dt)
+        ac = a_flat[s:e].to(calc_dt)
+        lp = (bc - blse_sel[s:e]) if blse_sel is not None else F.log_softmax(bc, dim=-1)
         lq = F.log_softmax(ac, dim=-1)
-        kls.append((lp.exp() * (lp - lq)).sum(-1).clamp_min(0.0).detach().cpu())
-        ag_sum += float((bc.argmax(-1) == ac.argmax(-1)).sum().item())
-    kl_all = torch.cat(kls, dim=0)
-    mean_kl = float(kl_all.mean().item())
-    k_top = max(1, int(math.ceil(0.01 * len(kl_all))))
-    tail_kl = float(kl_all.topk(k_top).values.mean().item())
-    return mean_kl, tail_kl, ag_sum / n_tok
+        kl_all[s:e] = (lp.exp() * (lp - lq)).sum(-1).clamp_min(0.0).float()
+        bt = btop_sel[s:e] if btop_sel is not None else bc.argmax(-1)
+        ag_acc = ag_acc + (bt == ac.argmax(-1)).sum()
+    k_top = max(1, int(math.ceil(0.01 * n_tok)))
+    stats = torch.stack([
+        kl_all.mean(),
+        kl_all.topk(k_top).values.mean(),
+        ag_acc.float() / float(n_tok),
+    ]).cpu().tolist()
+    return float(stats[0]), float(stats[1]), float(stats[2])
+
+
+def _precompute_hidden_ref_from_hidden(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    W_U_f32: torch.Tensor | None = None,
+    lead_shape: tuple[int, ...] | None = None,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute `(ref_ent, ref_expected_w, ref_top1)` directly from post-norm `hid` without `[B, T, V]` alloc."""
+    return dec_mod._precompute_hidden_kl_ref_from_hidden(
+        hid, W_U_dt, W_U_f32=W_U_f32, lead_shape=lead_shape, chunk_size=chunk_size
+    )
+
+
+def _kl_vec_and_eq_vec_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    ref_top1: torch.Tensor,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-token `(kl_vec, eq_vec)` directly from post-norm `alt_hidden` (zero `[B, T, V]` alloc)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    d = int(W_U_dt.shape[1])
+    lead_shape = ref_ent.shape
+    ent_f = (ref_ent.detach() if ref_ent.device == dev else ref_ent.detach().to(dev)).reshape(-1)
+    expw_f = (ref_expected_w.detach() if ref_expected_w.device == dev else ref_expected_w.detach().to(dev)).reshape(-1, d)
+    t1_f = (ref_top1.detach() if ref_top1.device == dev else ref_top1.detach().to(dev)).reshape(-1)
+    h_t = alt_hidden.detach()
+    if h_t.device != dev or h_t.dtype != dt:
+        h_t = h_t.to(device=dev, dtype=dt)
+    h_f = h_t.reshape(-1, d)
+    n_tok = int(ent_f.shape[0])
+    W_U_T = W_U_dt.T
+    kl_out = torch.empty(n_tok, dtype=torch.float32, device=dev)
+    eq_out = torch.empty(n_tok, dtype=torch.bool, device=dev)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        hc = h_f[s:e]
+        lc = hc @ W_U_T
+        lse, top1 = dec_mod._lse_argmax_f32(lc)
+        dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
+        kl_out[s:e] = (ent_f[s:e] + lse - dot).clamp_min(0.0)
+        eq_out[s:e] = t1_f[s:e] == top1
+    return kl_out.reshape(lead_shape), eq_out.reshape(lead_shape)
+
+
+def _kl_tail_agree_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    ref_top1: torch.Tensor,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    pos_mask: torch.Tensor | None = None,
+    *,
+    chunk_size: int = 256,
+) -> tuple[float, float, float]:
+    """Return `(mean_kl, tail_kl_99, agree)` directly from post-norm `alt_hidden` (1 GPU sync, zero `[B, T, V]`)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    d = int(W_U_dt.shape[1])
+    ent_t = ref_ent.detach() if ref_ent.device == dev else ref_ent.detach().to(dev)
+    expw_t = ref_expected_w.detach() if ref_expected_w.device == dev else ref_expected_w.detach().to(dev)
+    t1_t = ref_top1.detach() if ref_top1.device == dev else ref_top1.detach().to(dev)
+    h_t = alt_hidden.detach()
+    if h_t.device != dev or h_t.dtype != dt:
+        h_t = h_t.to(device=dev, dtype=dt)
+    if pos_mask is not None and ent_t.ndim == 2 and h_t.ndim == 3 and h_t.shape[:2] == ent_t.shape:
+        m = pos_mask.to(device=dev).bool()
+        if m.any():
+            ent_f = ent_t[m]
+            expw_f = expw_t[m]
+            t1_f = t1_t[m]
+            h_f = h_t[m]
+        else:
+            ent_f = ent_t.reshape(-1)
+            expw_f = expw_t.reshape(-1, d)
+            t1_f = t1_t.reshape(-1)
+            h_f = h_t.reshape(-1, d)
+    else:
+        ent_f = ent_t.reshape(-1)
+        expw_f = expw_t.reshape(-1, d)
+        t1_f = t1_t.reshape(-1)
+        h_f = h_t.reshape(-1, d)
+    n_tok = int(ent_f.shape[0])
+    if n_tok == 0:
+        return 0.0, 0.0, 1.0
+    W_U_T = W_U_dt.T
+    kl_all = torch.empty(n_tok, dtype=torch.float32, device=dev)
+    ag_acc = torch.zeros((), dtype=torch.int64, device=dev)
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        hc = h_f[s:e]
+        lc = hc @ W_U_T
+        lse, top1 = dec_mod._lse_argmax_f32(lc)
+        dot = (expw_f[s:e] * hc.float()).sum(dim=-1)
+        kl_all[s:e] = (ent_f[s:e] + lse - dot).clamp_min(0.0)
+        ag_acc = ag_acc + (t1_f[s:e] == top1).sum()
+    k_top = max(1, int(math.ceil(0.01 * n_tok)))
+    stats = torch.stack([
+        kl_all.mean(),
+        kl_all.topk(k_top).values.mean(),
+        ag_acc.float() / float(n_tok),
+    ]).cpu().tolist()
+    return float(stats[0]), float(stats[1]), float(stats[2])
 
 
 # --- Persistent Decompilation Checkpoint ---------------------------------------------------------
@@ -530,7 +749,7 @@ class DecompileCheckpoint:
         tokenizer: str | None = None,
     ) -> None:
         self.orig = orig
-        self.remainder = copy.deepcopy(orig) if (remainder is None or remainder is orig) else remainder
+        self._remainder = copy.deepcopy(orig) if (remainder is None or remainder is orig) else remainder
         self.circuits: list[PeeledCircuit] = list(circuits or [])
         self.combine_rules: list[Any] = list(combine_rules or [])
         self.final_expr: Any | None = final_expr
@@ -540,6 +759,24 @@ class DecompileCheckpoint:
         self.rep_graph: dict[str, Any] = dict(rep_graph or {})
         self.tokenizer: str | None = tokenizer
         self._total_orig_units = max(1, _count_ov_mlp_units(orig))
+        self._remainder_units_cache: int | None = None
+        # Maps (id(x), shape, max_one_hot, dev, dt) -> (weakref(x), n_circuits, last_cid, env_dict, base_inject)
+        self._base_inject_cache: dict[
+            tuple[Any, ...],
+            tuple[weakref.ref[torch.Tensor], int, int, dict[str, Any], dict[tuple[int, str], torch.Tensor]],
+        ] = {}
+
+    @property
+    def remainder(self) -> asm.Listing:
+        return self._remainder
+
+    @remainder.setter
+    def remainder(self, val: asm.Listing) -> None:
+        self._remainder = val
+        self._remainder_units_cache = None
+
+    def invalidate_remainder_units(self) -> None:
+        self._remainder_units_cache = None
 
     @property
     def peeled_units(self) -> set[str]:
@@ -547,7 +784,9 @@ class DecompileCheckpoint:
 
     @property
     def remainder_units(self) -> int:
-        return _count_ov_mlp_units(self.remainder)
+        if self._remainder_units_cache is None:
+            self._remainder_units_cache = _count_ov_mlp_units(self._remainder)
+        return self._remainder_units_cache
 
     @property
     def hole_fraction(self) -> float:
@@ -632,37 +871,203 @@ class DecompileCheckpoint:
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
         logits_only: bool = True,
+        return_hidden: bool = False,
         prepared_rem: interp.PreparedListing | None = None,
         ablate: dict[str, torch.Tensor] | None = None,
         extra_inject: dict[tuple[int, str], torch.Tensor] | None = None,
         max_one_hot: int = 64,
         encode_token: Callable[[str], list[int]] | None = None,
         chunk_size: int | None = None,
+        base_segments: list[tuple[int, int, interp.Run, int, int]] | None = None,
+        max_resume_layer: int | None = None,
     ) -> interp.Run:
         """Execute `P_sym(x) + M_rem(x)` simultaneously in one forward pass via residual injection."""
         dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x.device, work_size=x.numel() * self.orig.d)
         B = int(x.shape[0])
+        T_seq = int(x.shape[1])
         do_chunk = chunk_size is not None and chunk_size > 0 and B > chunk_size
-        inj_dev = torch.device("cpu") if do_chunk else dev
-        inj_dt = torch.float32 if do_chunk else dt
-        inject_resid: dict[tuple[int, str], torch.Tensor] = {}
+        keep_on_dev = (dev.type == "cuda") and (B * T_seq <= 8192)
+        inj_dev = dev if (keep_on_dev or not (do_chunk or base_segments is not None)) else torch.device("cpu")
+        inj_dt = dt if (keep_on_dev or not (do_chunk or base_segments is not None)) else torch.float32
+        base_inject: dict[tuple[int, str], torch.Tensor] = {}
 
         if self.circuits:
-            prog = self.build_program(simplify=False, seq_len=int(x.shape[1]))
-            ev = _eval_bindings_env(prog, x.detach().cpu(), encode_token=encode_token)
-            for c in self.circuits:
-                sv = ev.env.get(c.name)
-                if sv is None or not c.bridges:
-                    continue
-                feats, _, _ = _stream_to_features(sv, self.orig, max_one_hot=max_one_hot)
-                for br in c.bridges:
-                    if feats.shape[-1] != br.W.shape[0]:
+            n_cur = len(self.circuits)
+            last_cid = id(self.circuits[-1])
+            cache_k = (
+                id(x),
+                tuple(x.shape),
+                max_one_hot,
+                str(inj_dev),
+                str(inj_dt),
+            )
+            cached_ent = self._base_inject_cache.get(cache_k)
+            can_hit = (
+                cached_ent is not None
+                and cached_ent[0]() is x
+                and cached_ent[1] == n_cur
+                and cached_ent[2] == last_cid
+            )
+            can_inc = (
+                cached_ent is not None
+                and cached_ent[0]() is x
+                and 0 < cached_ent[1] < n_cur
+                and id(self.circuits[cached_ent[1] - 1]) == cached_ent[2]
+            )
+            if can_hit:
+                assert cached_ent is not None
+                base_inject = cached_ent[4]
+            elif can_inc:
+                assert cached_ent is not None
+                _, n_old, _, env_old, inj_old = cached_ent
+                new_circs = self.circuits[n_old:]
+                inc_body: list[Any] = [[c.def_head, c.name, c.expr] for c in new_circs]
+                inc_body.append(0)
+                p_inc = shrdlu.Program(
+                    arch=self.orig.arch, n=int(x.shape[1]), vocab=self.orig.vocab, out=self.orig.out,
+                    readout=self.orig.readout, causal=self.orig.causal, nope=(not self.orig.pos_embed),
+                    body=inc_body, tokenizer=self.tokenizer,
+                )
+                ev_inc = shrdlu.eval_program(
+                    p_inc, x.detach().cpu(), encode_token=encode_token, vocab_size=self.orig.out,
+                    initial_env=env_old, skip_check=True,
+                )
+                base_inject = dict(inj_old)
+                for c in new_circs:
+                    sv = ev_inc.env.get(c.name)
+                    if sv is None or not c.bridges:
                         continue
-                    delta_np = feats @ br.W.astype(np.float64) + br.b.astype(np.float64)
-                    delta_t = torch.as_tensor(delta_np, device=inj_dev, dtype=inj_dt)
-                    key = (br.layer, br.sublayer)
-                    inject_resid[key] = delta_t if key not in inject_resid else (inject_resid[key] + delta_t)
+                    feats, _, _ = _stream_to_features(sv, self.orig, max_one_hot=max_one_hot)
+                    feats_f32 = feats.astype(np.float32, copy=False)
+                    for br in c.bridges:
+                        if feats_f32.shape[-1] != br.W.shape[0]:
+                            continue
+                        delta_np = feats_f32 @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False)
+                        delta_t = torch.as_tensor(delta_np, device=inj_dev, dtype=inj_dt)
+                        key = (br.layer, br.sublayer)
+                        base_inject[key] = delta_t if key not in base_inject else (base_inject[key] + delta_t)
+                try:
+                    self._base_inject_cache[cache_k] = (weakref.ref(x), n_cur, last_cid, ev_inc.env, base_inject)
+                except TypeError:
+                    pass
+            else:
+                prog = self.build_program(simplify=False, seq_len=int(x.shape[1]))
+                ev = _eval_bindings_env(prog, x.detach().cpu(), encode_token=encode_token)
+                for c in self.circuits:
+                    sv = ev.env.get(c.name)
+                    if sv is None or not c.bridges:
+                        continue
+                    feats, _, _ = _stream_to_features(sv, self.orig, max_one_hot=max_one_hot)
+                    feats_f32 = feats.astype(np.float32, copy=False)
+                    for br in c.bridges:
+                        if feats_f32.shape[-1] != br.W.shape[0]:
+                            continue
+                        delta_np = feats_f32 @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False)
+                        delta_t = torch.as_tensor(delta_np, device=inj_dev, dtype=inj_dt)
+                        key = (br.layer, br.sublayer)
+                        base_inject[key] = delta_t if key not in base_inject else (base_inject[key] + delta_t)
+                if len(self._base_inject_cache) >= 8:
+                    self._base_inject_cache.pop(next(iter(self._base_inject_cache)))
+                try:
+                    self._base_inject_cache[cache_k] = (weakref.ref(x), n_cur, last_cid, ev.env, base_inject)
+                except TypeError:
+                    pass
 
+        # Fast rank-k single-site delta skip or exact start_site resume using cached `base_segments`!
+        if logits_only and base_segments:
+            prep = prepared_rem if prepared_rem is not None else interp.prepare_listing(self.remainder, device=dev, dtype=dt, logits_only=False)
+            spec_d = dec_mod._try_single_site_delta_spec(self.remainder, ablate, extra_inject)
+            cs_seg = int(chunk_size) if (chunk_size is not None and chunk_size > 0) else B
+            order = interp._site_order(self.remainder.n_layers, self.remainder.mlp_dim)
+            site_names = list(order)
+            use_br = self.remainder.routing_block_size > 0
+            max_site_idx = order.get(f"L{max_resume_layer} attn") if max_resume_layer is not None else None
+            if spec_d is not None and max_site_idx is not None:
+                spec_site_idx = order.get(f"L{spec_d[0]} {spec_d[1]}")
+                if spec_site_idx is None or (spec_site_idx + 1) > max_site_idx:
+                    spec_d = None
+            st_site: str | None = None
+            st_idx = 0
+            if spec_d is None:
+                min_idx: int | None = None
+                if ablate:
+                    for k_ab in ablate:
+                        i_s = order.get(interp._site(str(k_ab)))
+                        if i_s is not None and (min_idx is None or i_s < min_idx):
+                            min_idx = i_s
+                if extra_inject:
+                    for (li, ki) in extra_inject:
+                        s_i = f"L{li} mlp" if (ki == "mlp" and self.remainder.mlp_dim > 0) else f"L{li} attn"
+                        i_s = order.get(s_i)
+                        if i_s is not None and (min_idx is None or i_s < min_idx):
+                            min_idx = i_s
+                if max_site_idx is not None:
+                    min_idx = max_site_idx if min_idx is None else min(min_idx, max_site_idx)
+                if min_idx is not None and min_idx > 0:
+                    st_site = site_names[min_idx]
+                    st_idx = min_idx
+
+            if return_hidden:
+                lg_dev = dev
+            else:
+                elem_bytes = 2 if dt in (torch.bfloat16, torch.float16) else 4
+                est_bytes = B * T_seq * int(self.remainder.out) * elem_bytes
+                lg_dev = dev if (dev.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
+            lg_parts_s: list[torch.Tensor] = []
+
+            for x_s, x_e, seg_run, seg_b0, _seg_b1 in base_segments:
+                for s in range(x_s, x_e, cs_seg):
+                    e = min(x_e, s + cs_seg)
+                    rb0 = seg_b0 + (s - x_s)
+                    rb1 = seg_b0 + (e - x_s)
+                    x_c = x[s:e].to(dev)
+                    ab_c = _slice_tensor_map(ablate, s, e, B, dev, dt)
+                    bi_c = _slice_tensor_map(base_inject or None, s, e, B, dev, dt)
+                    ei_c = _slice_tensor_map(extra_inject, s, e, B, dev, dt)
+                    lg_c: torch.Tensor | None = None
+                    if spec_d is not None:
+                        spec_c = dec_mod._try_single_site_delta_spec(self.remainder, ab_c, ei_c)
+                        if spec_c is not None:
+                            ei_t = ei_c.get((spec_c[0], spec_c[1])) if ei_c else None
+                            lg_c = dec_mod._run_single_site_delta_chunk(
+                                self.remainder, prep, x_c, seg_run, rb0, rb1, spec_c,
+                                extra_inj_chunk=ei_t, base_inject_chunk=bi_c, dev=dev, dt=dt,
+                                return_hidden=return_hidden,
+                            )
+                    if lg_c is None:
+                        inj_c: dict[tuple[int, str], torch.Tensor] = dict(bi_c) if bi_c else {}
+                        if ei_c:
+                            for k_e, v_e in ei_c.items():
+                                inj_c[k_e] = v_e if k_e not in inj_c else (inj_c[k_e] + v_e)
+                        if st_site is not None:
+                            down_inj = dec_mod._filter_downstream_inject(self.remainder, inj_c or None, st_idx)
+                            if use_br:
+                                br_st = getattr(seg_run, "br_state", None)
+                                if getattr(seg_run, "br_banks", None) is not None and br_st is not None and st_site in br_st:
+                                    base_c = dec_mod._slice_br_run(seg_run, rb0, rb1, dev, dt, (st_site,))
+                                    lg_c = interp.interpret(
+                                        self.remainder, x_c, dtype=dt, device=dev, logits_only=True,
+                                        return_hidden=return_hidden, prepared=prep, ablate=ab_c,
+                                        inject_resid=down_inj, base=base_c, start_site=st_site,
+                                    ).logits
+                            elif st_site in seg_run.resid:
+                                lg_c = interp.interpret(
+                                    self.remainder, x_c, dtype=dt, device=dev, logits_only=True,
+                                    return_hidden=return_hidden, prepared=prep, ablate=ab_c,
+                                    inject_resid=down_inj, start_site=st_site,
+                                    r_init=seg_run.resid[st_site][rb0:rb1].to(device=dev, dtype=dt),
+                                ).logits
+                        if lg_c is None:
+                            lg_c = interp.interpret(
+                                self.remainder, x_c, dtype=dt, device=dev, logits_only=True,
+                                return_hidden=return_hidden, prepared=prep, ablate=ab_c,
+                                inject_resid=inj_c or None,
+                            ).logits
+                    lg_cd = lg_c.detach()
+                    lg_parts_s.append(lg_cd if lg_cd.device == lg_dev else lg_cd.to(lg_dev))
+            return interp.Run(logits=lg_parts_s[0] if len(lg_parts_s) == 1 else torch.cat(lg_parts_s, dim=0))
+
+        inject_resid: dict[tuple[int, str], torch.Tensor] = dict(base_inject)
         if extra_inject:
             for key, delta_t in extra_inject.items():
                 dt_t = delta_t if (delta_t.device == inj_dev and delta_t.dtype == inj_dt) else delta_t.to(device=inj_dev, dtype=inj_dt)
@@ -674,33 +1079,60 @@ class DecompileCheckpoint:
                 lg_all = _interpret_logits_chunked(
                     self.remainder, x, chunk_size=chunk_size, device=dev, dtype=dt,
                     prepared=prepared_rem, ablate=ablate, inject_resid=inject_resid or None,
+                    return_hidden=return_hidden,
                 )
                 return interp.Run(logits=lg_all)
             prep = prepared_rem if prepared_rem is not None else interp.prepare_listing(self.remainder, device=dev, dtype=dt, logits_only=False)
             elem_bytes = 2 if dt in (torch.bfloat16, torch.float16) else 4
-            est_bytes = B * int(x.shape[1]) * int(self.remainder.out) * elem_bytes
+            est_bytes = B * T_seq * int(self.remainder.out) * elem_bytes
             lg_dev = dev if (dev.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
             lg_parts: list[torch.Tensor] = []
-            layer_parts: list[dict[str, list[torch.Tensor]]] = [{} for _ in range(self.remainder.n_layers)]
-            keep_keys = ("ov", "mlp", "alpha")
+            sub_runs: list[interp.Run] = []
             for s in range(0, B, chunk_size):
                 e = min(B, s + chunk_size)
                 ab_c = _slice_tensor_map(ablate, s, e, B, dev, dt)
                 inj_c = _slice_tensor_map(inject_resid or None, s, e, B, dev, dt)
                 r_c = interp.interpret(
                     self.remainder, x[s:e].to(dev), dtype=dt, device=dev, logits_only=False,
-                    prepared=prep, ablate=ab_c, inject_resid=inj_c,
+                    defer_units=False, prepared=prep, ablate=ab_c, inject_resid=inj_c,
                 )
-                lg_parts.append(r_c.logits.detach().to(lg_dev))
-                for l_i, ld in enumerate(r_c.layers):
-                    for kk in keep_keys:
-                        if kk in ld:
-                            layer_parts[l_i].setdefault(kk, []).append(ld[kk].detach().cpu())
-            layers_cat = [
-                {kk: torch.cat(vs, dim=0) for kk, vs in lp.items()}
-                for lp in layer_parts
-            ]
-            return interp.Run(logits=torch.cat(lg_parts, dim=0), layers=layers_cat)
+                lg_d = r_c.logits.detach()
+                lg_parts.append(lg_d if lg_d.device == lg_dev else lg_d.to(lg_dev))
+                sub_runs.append(r_c)
+            br_dev = dev if dev.type == "cuda" else torch.device("cpu")
+            if keep_on_dev:
+                res_all = {k: torch.cat([r.resid[k].detach() for r in sub_runs], dim=0) for k in sub_runs[0].resid}
+                layers_cat = [
+                    {
+                        kk: (
+                            torch.cat([r.layers[l_i][kk].detach() for r in sub_runs], dim=0)
+                            if isinstance(vv, torch.Tensor)
+                            else vv
+                        )
+                        for kk, vv in sub_runs[0].layers[l_i].items()
+                    }
+                    for l_i in range(self.remainder.n_layers)
+                ]
+            else:
+                res_all = {k: torch.cat([r.resid[k].detach().cpu() for r in sub_runs], dim=0) for k in sub_runs[0].resid}
+                layers_cat = [
+                    {
+                        kk: (
+                            torch.cat([r.layers[l_i][kk].detach().cpu() for r in sub_runs], dim=0)
+                            if isinstance(vv, torch.Tensor)
+                            else vv
+                        )
+                        for kk, vv in sub_runs[0].layers[l_i].items()
+                    }
+                    for l_i in range(self.remainder.n_layers)
+                ]
+            out_run = interp.Run(logits=torch.cat(lg_parts, dim=0), resid=res_all, layers=layers_cat)
+            if self.remainder.routing_block_size > 0:
+                if getattr(sub_runs[0], "br_banks", None) is not None:
+                    out_run.br_banks = dec_mod._concat_br_objs([r.br_banks for r in sub_runs], target_dev=br_dev)
+                if getattr(sub_runs[0], "br_state", None) is not None:
+                    out_run.br_state = dec_mod._concat_br_objs([r.br_state for r in sub_runs], target_dev=br_dev)
+            return out_run
 
         return interp.interpret(
             self.remainder,
@@ -708,6 +1140,8 @@ class DecompileCheckpoint:
             dtype=dt,
             device=dev,
             logits_only=logits_only,
+            return_hidden=return_hidden,
+            defer_units=False,
             prepared=prepared_rem,
             ablate=ablate,
             inject_resid=inject_resid or None,
@@ -718,6 +1152,12 @@ class DecompileCheckpoint:
         x_val: torch.Tensor,
         *,
         orig_logits: torch.Tensor | None = None,
+        orig_lse: torch.Tensor | None = None,
+        orig_top1: torch.Tensor | None = None,
+        orig_ent: torch.Tensor | None = None,
+        orig_expw: torch.Tensor | None = None,
+        hyb_logits: torch.Tensor | None = None,
+        hyb_hidden: torch.Tensor | None = None,
         pos_mask: torch.Tensor | None = None,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
@@ -727,13 +1167,32 @@ class DecompileCheckpoint:
     ) -> dict[str, Any]:
         """Measure simultaneous cumulative fidelity of `P_sym + M_rem` against the original model `orig`."""
         dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x_val.device, work_size=x_val.numel() * self.orig.d)
-        if orig_logits is None:
+        if orig_logits is None and (orig_ent is None or orig_expw is None or orig_top1 is None):
             orig_logits = _interpret_logits_chunked(self.orig, x_val, chunk_size=chunk_size, device=dev, dtype=dt)
-        hyb_logits = self.run_hybrid(
-            x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
-            encode_token=encode_token, chunk_size=chunk_size,
-        ).logits
-        mkl, tkl, ag = _kl_tail_agree(orig_logits, hyb_logits, pos_mask)
+        use_hid = (
+            self.orig.out >= 4096
+            and hyb_logits is None
+            and orig_ent is not None
+            and orig_expw is not None
+            and orig_top1 is not None
+        )
+        if use_hid:
+            assert orig_ent is not None and orig_expw is not None and orig_top1 is not None
+            prep_e = prepared_rem if prepared_rem is not None else interp.prepare_listing(self.remainder, device=dev, dtype=dt, logits_only=True)
+            if hyb_hidden is None:
+                hyb_hidden = self.run_hybrid(
+                    x_val, device=dev, dtype=dt, logits_only=True, return_hidden=True,
+                    prepared_rem=prep_e, encode_token=encode_token, chunk_size=chunk_size,
+                ).logits
+            mkl, tkl, ag = _kl_tail_agree_hidden(orig_ent, orig_expw, orig_top1, hyb_hidden, prep_e.reads, pos_mask)
+        else:
+            assert orig_logits is not None
+            if hyb_logits is None:
+                hyb_logits = self.run_hybrid(
+                    x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
+                    encode_token=encode_token, chunk_size=chunk_size,
+                ).logits
+            mkl, tkl, ag = _kl_tail_agree(orig_logits, hyb_logits, pos_mask, base_lse=orig_lse, base_top1=orig_top1)
         prog = self.build_program(simplify=True)
         return {
             "round": self.round_idx,
@@ -890,18 +1349,18 @@ class DecompileCheckpoint:
 
 # --- Residual RelP Hotspot Discovery -------------------------------------------------------------
 
-def _bank_delta_from_run(
+def _bank_act_and_W_from_run(
     lst: asm.Listing,
     run: interp.Run,
     units: list[str],
     layer: int,
     sublayer: str,
-) -> np.ndarray:
-    """Compute exact residual write `Δ_B [B, Tq, d]` contributed by `units` at `(layer, sublayer)`."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract `(act_k [B, Tq, k], W_k [k, d])` float64 factors for `units` at `(layer, sublayer)`."""
     ly = lst.layers[layer]
     d = lst.d
     if sublayer == "attn":
-        ov_act = run.layers[layer]["ov"].detach().float().cpu().numpy().astype(np.float64)
+        ov_t = run.layers[layer]["ov"]
         D = ly.head_dim
         cols: list[int] = []
         W_rows: list[np.ndarray] = []
@@ -912,9 +1371,10 @@ def _bank_delta_from_run(
                 cols.append(h * D + c)
                 W_rows.append(ly.ov[h, c, 2].astype(np.float64))
         if not cols:
-            return np.zeros((ov_act.shape[0], ov_act.shape[1], d), dtype=np.float64)
-        return ov_act[:, :, cols] @ np.stack(W_rows, axis=0)
-    mlp_act = run.layers[layer]["mlp"].detach().float().cpu().numpy().astype(np.float64)
+            return np.zeros((int(ov_t.shape[0]), int(ov_t.shape[1]), 0), dtype=np.float64), np.zeros((0, d), dtype=np.float64)
+        act_k = ov_t[:, :, cols].detach().float().cpu().numpy().astype(np.float64)
+        return act_k, np.stack(W_rows, axis=0)
+    mlp_t = run.layers[layer]["mlp"]
     m_cols: list[int] = []
     W_m: list[np.ndarray] = []
     for u in units:
@@ -924,8 +1384,61 @@ def _bank_delta_from_run(
             m_cols.append(m)
             W_m.append(ly.mlp[m, 2].astype(np.float64))
     if not m_cols:
-        return np.zeros((mlp_act.shape[0], mlp_act.shape[1], d), dtype=np.float64)
-    return mlp_act[:, :, m_cols] @ np.stack(W_m, axis=0)
+        return np.zeros((int(mlp_t.shape[0]), int(mlp_t.shape[1]), 0), dtype=np.float64), np.zeros((0, d), dtype=np.float64)
+    act_k = mlp_t[:, :, m_cols].detach().float().cpu().numpy().astype(np.float64)
+    return act_k, np.stack(W_m, axis=0)
+
+
+def _bank_delta_from_run(
+    lst: asm.Listing,
+    run: interp.Run,
+    units: list[str],
+    layer: int,
+    sublayer: str,
+    *,
+    prep: interp.PreparedListing | None = None,
+) -> np.ndarray:
+    """Compute exact residual write `Δ_B [B, Tq, d]` contributed by `units` at `(layer, sublayer)`."""
+    ly = lst.layers[layer]
+    d = lst.d
+    act_t = run.layers[layer]["ov"] if sublayer == "attn" else run.layers[layer]["mlp"]
+    if act_t.device.type != "cpu":
+        cols: list[int] = []
+        W_rows: list[np.ndarray] = []
+        if sublayer == "attn":
+            D = ly.head_dim
+            for u in units:
+                parts = str(u).rstrip("+-").split()
+                if len(parts) == 3 and parts[1] == "OV" and "." in parts[2]:
+                    h, c = (int(z) for z in parts[2].split(".", 1))
+                    cols.append(h * D + c)
+                    if prep is None or prep.layers[layer].Wo is None:
+                        W_rows.append(ly.ov[h, c, 2].astype(np.float32))
+        else:
+            for u in units:
+                parts = str(u).rstrip("+-").split()
+                if len(parts) == 3 and parts[1] == "MLP":
+                    m = int(parts[2])
+                    cols.append(m)
+                    if prep is None or prep.layers[layer].W_mlp_d is None:
+                        W_rows.append(ly.mlp[m, 2].astype(np.float32))
+        if not cols:
+            return np.zeros((int(act_t.shape[0]), int(act_t.shape[1]), d), dtype=np.float64)
+        cols_t = torch.as_tensor(cols, device=act_t.device, dtype=torch.long)
+        act_k_t = act_t.index_select(-1, cols_t).detach().float()
+        if prep is not None:
+            W_full = prep.layers[layer].Wo if sublayer == "attn" else prep.layers[layer].W_mlp_d
+        else:
+            W_full = None
+        if W_full is not None and W_full.device == act_t.device:
+            W_k_t = W_full.index_select(0, cols_t).float()
+        else:
+            W_k_t = torch.as_tensor(np.ascontiguousarray(np.stack(W_rows, axis=0), dtype=np.float32), device=act_t.device)
+        return (act_k_t @ W_k_t).cpu().numpy().astype(np.float64)
+    act_k, W_k = _bank_act_and_W_from_run(lst, run, units, layer, sublayer)
+    if W_k.shape[0] == 0:
+        return np.zeros((act_k.shape[0], act_k.shape[1], d), dtype=np.float64)
+    return act_k @ W_k
 
 
 def _units_dof(lst: asm.Listing, units: list[str], eps: float = 1e-4) -> int:
@@ -953,6 +1466,8 @@ def find_hotspots(
     hyb_run_tr: interp.Run | None = None,
     pos_mask: torch.Tensor | None = None,
     layer_range: tuple[int, int] | None = None,
+    relp_scores: dict[str, np.ndarray] | None = None,
+    ug_edges: list[dict[str, Any]] | None = None,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> tuple[list[Hotspot], list[dict[str, Any]]]:
@@ -966,27 +1481,31 @@ def find_hotspots(
     if ckpt.remainder_units == 0:
         return [], []
 
-    unit_budget = {
-        "ov": pcfg.top_k_ov_units,
-        "mlp": pcfg.top_k_mlp_units,
-        "q": 48,
-        "k": 48,
-        "alpha": 16,
-        "beta": 16,
-    }
-    ug, scores = unit_graph.trace_listing(
-        ckpt.remainder,
-        x_relp,
-        scalar=(ckpt.orig.out == 1),
-        min_edge=pcfg.min_relp_edge,
-        unit_budget=unit_budget,
-        pos_mask=pm_relp,
-        dtype=dt,
-        device=dev,
-        return_scores=True,
-        signed=True,
-    )
-    edges = ug["edges"]
+    if relp_scores is not None and ug_edges is not None:
+        scores = relp_scores
+        edges = ug_edges
+    else:
+        unit_budget = {
+            "ov": pcfg.top_k_ov_units,
+            "mlp": pcfg.top_k_mlp_units,
+            "q": 48,
+            "k": 48,
+            "alpha": 16,
+            "beta": 16,
+        }
+        ug, scores = unit_graph.trace_listing(
+            ckpt.remainder,
+            x_relp,
+            scalar=(ckpt.orig.out == 1),
+            min_edge=pcfg.min_relp_edge,
+            unit_budget=unit_budget,
+            pos_mask=pm_relp,
+            dtype=dt,
+            device=dev,
+            return_scores=True,
+            signed=True,
+        )
+        edges = ug["edges"]
 
     # Map every already-peeled unit to its committed circuit name (plus input sources)
     unit_to_parent: dict[str, str] = {"token": "in", "x": "x", "pos": "pos"}
@@ -1001,48 +1520,52 @@ def find_hotspots(
     lo_l = 0 if layer_range is None else max(0, int(layer_range[0]))
     hi_l = ckpt.remainder.n_layers if layer_range is None else min(ckpt.remainder.n_layers, int(layer_range[1]))
 
-    # Collect unexplained active OV and MLP units with positive RelP inside `layer_range`
+    # Collect top-256 unexplained active OV and MLP units per (layer, sublayer) with positive RelP!
     peeled = ckpt.peeled_units
+    default_p = ("in",) if ckpt.orig.vocab is not None else ("x",)
     raw_units: list[tuple[float, int, str, str, tuple[str, ...]]] = []
+    _top_cap = 256
     for l in range(lo_l, hi_l):
         ly = ckpt.remainder.layers[l]
-        for h in range(ly.heads):
-            for c in range(ly.head_dim):
-                if not ly.ov[h, c, 2].any():
-                    continue
-                unm = f"L{l} OV {h}.{c}"
-                if unm in peeled:
-                    continue
-                sc = float(scores["ov"][l, h, c])
-                if sc <= 0:
-                    continue
-                p_scores: dict[str, float] = {}
-                for e in in_by_tgt.get(unm, ()):
-                    pn = unit_to_parent.get(str(e["source"]).rstrip("+-"))
-                    if pn:
-                        p_scores[pn] = p_scores.get(pn, 0.0) + float(e["share"])
-                top_p = tuple(k for k, _ in sorted(p_scores.items(), key=lambda kv: -kv[1])[:3])
-                if not top_p:
-                    top_p = ("in",) if ckpt.orig.vocab is not None else ("x",)
-                raw_units.append((sc, l, "attn", unm, top_p))
-        for m in range(ly.mlp.shape[0]):
-            if not ly.mlp[m, 2].any():
-                continue
-            unm = f"L{l} MLP {m}"
+        ov_alive = ly.ov[:, :, 2].any(axis=-1)
+        ov_sc = scores["ov"][l, : ly.heads, : ly.head_dim]
+        ov_coords = np.argwhere(ov_alive & (ov_sc > 0))
+        if ov_coords.shape[0] > _top_cap:
+            ov_vals = ov_sc[ov_coords[:, 0], ov_coords[:, 1]]
+            top_i = np.argpartition(-ov_vals, _top_cap - 1)[:_top_cap]
+            ov_coords = ov_coords[top_i]
+        for h, c in ov_coords.tolist():
+            unm = f"L{l} OV {h}.{c}"
             if unm in peeled:
                 continue
-            sc = float(scores["mlp"][l, m])
-            if sc <= 0:
-                continue
-            p_scores = {}
+            sc = float(ov_sc[h, c])
+            p_scores: dict[str, float] = {}
             for e in in_by_tgt.get(unm, ()):
                 pn = unit_to_parent.get(str(e["source"]).rstrip("+-"))
                 if pn:
                     p_scores[pn] = p_scores.get(pn, 0.0) + float(e["share"])
-            top_p = tuple(k for k, _ in sorted(p_scores.items(), key=lambda kv: -kv[1])[:3])
-            if not top_p:
-                top_p = ("in",) if ckpt.orig.vocab is not None else ("x",)
-            raw_units.append((sc, l, "mlp", unm, top_p))
+            top_p = tuple(k for k, _ in sorted(p_scores.items(), key=lambda kv: -kv[1])[:3]) or default_p
+            raw_units.append((sc, l, "attn", unm, top_p))
+        if ly.mlp.shape[0] > 0:
+            mlp_alive = ly.mlp[:, 2].any(axis=-1)
+            mlp_sc = scores["mlp"][l, : ly.mlp.shape[0]]
+            mlp_idxs = np.flatnonzero(mlp_alive & (mlp_sc > 0))
+            if mlp_idxs.size > _top_cap:
+                m_vals = mlp_sc[mlp_idxs]
+                top_m = np.argpartition(-m_vals, _top_cap - 1)[:_top_cap]
+                mlp_idxs = mlp_idxs[top_m]
+            for m in mlp_idxs.tolist():
+                unm = f"L{l} MLP {m}"
+                if unm in peeled:
+                    continue
+                sc = float(mlp_sc[m])
+                p_scores = {}
+                for e in in_by_tgt.get(unm, ()):
+                    pn = unit_to_parent.get(str(e["source"]).rstrip("+-"))
+                    if pn:
+                        p_scores[pn] = p_scores.get(pn, 0.0) + float(e["share"])
+                top_p = tuple(k for k, _ in sorted(p_scores.items(), key=lambda kv: -kv[1])[:3]) or default_p
+                raw_units.append((sc, l, "mlp", unm, top_p))
 
     # Group by `(layer, sublayer, parent_tuple)` then sub-cluster by co-firing activation cosine
     # (`>= 0.55`) so distinct monosemantic LM units sharing `tok` don't get mashed into one hotspot!
@@ -1051,19 +1574,47 @@ def find_hotspots(
         grouped.setdefault((l, sub, top_p), []).append((sc, unm))
 
     B_tr_n = int(x_tr.shape[0])
+    # Cache per-layer flattened activations `[N, U]` in float32 once so co-firing avoids fp64 copies!
+    layer_act_cache: dict[tuple[int, str], np.ndarray] = {}
 
-    def _unit_act_flat(l: int, sub: str, unm: str) -> np.ndarray | None:
+    def _get_layer_act_tensor(l: int, sub: str) -> torch.Tensor | None:
         if hyb_run_tr is None or l >= len(hyb_run_tr.layers):
             return None
+        t_key = "ov" if sub == "attn" else "mlp"
+        if t_key not in hyb_run_tr.layers[l]:
+            return None
+        t_mat = hyb_run_tr.layers[l][t_key][:B_tr_n].detach()
+        return t_mat.reshape(-1, t_mat.shape[-1])
+
+    def _get_layer_act(l: int, sub: str) -> np.ndarray | None:
+        key_a = (l, sub)
+        arr = layer_act_cache.get(key_a)
+        if arr is not None:
+            return arr
+        t_mat = _get_layer_act_tensor(l, sub)
+        if t_mat is None:
+            return None
+        arr = t_mat.float().cpu().numpy()
+        layer_act_cache[key_a] = arr
+        return arr
+
+    def _unit_col(l: int, sub: str, unm: str) -> int | None:
         parts = unm.split()
         if sub == "attn" and parts[1] == "OV" and "." in parts[2]:
             h, c = (int(z) for z in parts[2].split(".", 1))
-            D = ckpt.remainder.layers[l].head_dim
-            return hyb_run_tr.layers[l]["ov"][:B_tr_n, :, h * D + c].detach().float().cpu().numpy().reshape(-1).astype(np.float64)
+            return h * ckpt.remainder.layers[l].head_dim + c
         if sub == "mlp" and parts[1] == "MLP":
-            m = int(parts[2])
-            return hyb_run_tr.layers[l]["mlp"][:B_tr_n, :, m].detach().float().cpu().numpy().reshape(-1).astype(np.float64)
+            return int(parts[2])
         return None
+
+    def _unit_act_flat(l: int, sub: str, unm: str) -> np.ndarray | None:
+        mat = _get_layer_act(l, sub)
+        if mat is None:
+            return None
+        col = _unit_col(l, sub, unm)
+        if col is None or col >= mat.shape[1]:
+            return None
+        return mat[:, col]
 
     hotspots: list[Hotspot] = []
     for (l, sub, top_p), items in grouped.items():
@@ -1096,11 +1647,8 @@ def find_hotspots(
 
         for chosen in sub_clusters:
             u_list = [u for _, u in chosen]
-            # Weight clusters sublinearly (`max_sc * sqrt(k)`) so 12-unit diffuse clusters don't
-            # crowd out crisp 1–3 unit monosemantic circuits!
             max_sc = chosen[0][0]
             cluster_sc = max_sc * math.sqrt(len(chosen))
-            # Also pull Q/K parent streams for bTGA attention hotspots via `route` & `B` edges
             q_ps: list[str] = []
             k_ps: list[str] = []
             if sub == "attn" and ckpt.remainder.layers[l].mixer == "btga":
@@ -1138,8 +1686,6 @@ def find_hotspots(
                     note=f"L{l} {sub} ({len(u_list)} units, parents={','.join(top_p)})",
                 )
             )
-            # Also expose the top single unit when a cluster has >= 2 units so a single sharp
-            # monosemantic neuron isn't diluted by noisier co-firing neighbors!
             if len(u_list) >= 2:
                 u0 = u_list[0]
                 hotspots.append(
@@ -1156,22 +1702,36 @@ def find_hotspots(
                     )
                 )
 
-    # Also surface high-sharpness (high excess-kurtosis) monosemantic units across ALL layers
-    # weighted by `relp * log1p(kurtosis)` so diffuse late-layer banks don't hide clean circuits!
+    # Vectorized on-device float32 per-layer excess kurtosis for high-sharpness monosemantic units!
     sharp_hotspots: list[Hotspot] = []
     if hyb_run_tr is not None and raw_units:
         seen_single = {tuple(h.units) for h in hotspots if len(h.units) == 1}
+        layer_kurt_cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray]] = {}
         for sc, l, sub, unm, top_p in raw_units:
             if (unm,) in seen_single:
                 continue
-            vec = _unit_act_flat(l, sub, unm)
-            if vec is None or vec.size < 16:
+            key_k = (l, sub)
+            kv_pair = layer_kurt_cache.get(key_k)
+            if kv_pair is None:
+                t_mat = _get_layer_act_tensor(l, sub)
+                if t_mat is None or int(t_mat.shape[0]) < 16:
+                    layer_kurt_cache[key_k] = (np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32))
+                    continue
+                mf = t_mat.float()
+                mc = mf - mf.mean(dim=0, keepdim=True)
+                v2_t = mc.square().mean(dim=0)
+                k_t = torch.where(
+                    v2_t >= 1e-10,
+                    mc.square().square().mean(dim=0) / v2_t.square().clamp_min(1e-24) - 3.0,
+                    torch.full_like(v2_t, -1e9),
+                )
+                kv_pair = (k_t.cpu().numpy(), v2_t.cpu().numpy())
+                layer_kurt_cache[key_k] = kv_pair
+            kurt_arr, v2_arr = kv_pair
+            col = _unit_col(l, sub, unm)
+            if col is None or col >= kurt_arr.size or v2_arr[col] < 1e-10:
                 continue
-            vc = vec - float(vec.mean())
-            v2 = float(np.mean(vc * vc))
-            if v2 < 1e-10:
-                continue
-            kurt = float(np.mean(vc ** 4) / (v2 * v2) - 3.0)
+            kurt = float(kurt_arr[col])
             if kurt < 8.0:
                 continue
             sharp_sc = sc * math.log1p(kurt)
@@ -1219,6 +1779,8 @@ def _enumerate_bounded_candidates(
     delta_tr: np.ndarray,
     *,
     hyb_run: interp.Run | None = None,
+    act_tr_k: np.ndarray | None = None,
+    W_k: np.ndarray | None = None,
     max_discrete_table: int = 64,
     decode_token: Callable[[int], str] | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
@@ -1243,12 +1805,30 @@ def _enumerate_bounded_candidates(
             seen_keys.add(k)
             cands.append((ex, def_head))
 
-    # Dominant 1D activity profile of `delta_tr` on train `[:vs]` for selecting sharp discrete predicates
+    # Dominant 1D activity profile of `delta_tr = A_tr @ W_k` via rank-k `[k, k]` Gram eigendecomp
+    # (0 ms for k=1, ~0.05 ms for k<=12 vs 7.4 ms for full 384x384 eigh — 100% mathematically exact!)
     B_tr, Tq, d = delta_tr.shape
-    flat_d = delta_tr.reshape(-1, d)
-    flat_c = flat_d - flat_d.mean(axis=0, keepdims=True)
-    _, _, Vt = np.linalg.svd(flat_c, full_matrices=False)
-    pc1 = (flat_c @ Vt[0]).reshape(B_tr, Tq)
+    if act_tr_k is not None and W_k is not None and 1 <= W_k.shape[0] <= d:
+        k_u = int(W_k.shape[0])
+        A_flat = act_tr_k.reshape(-1, k_u).astype(np.float64)
+        A_c = A_flat - A_flat.mean(axis=0, keepdims=True)
+        if k_u == 1:
+            w_norm = float(np.linalg.norm(W_k[0]))
+            pc1 = (A_c[:, 0] * w_norm).reshape(B_tr, Tq)
+        else:
+            G_w = W_k @ W_k.T
+            lam_w, Q_w = np.linalg.eigh(0.5 * (G_w + G_w.T))
+            lam_w = np.maximum(lam_w, 0.0)
+            R_w = np.sqrt(lam_w)[:, None] * Q_w.T  # [k, k], R_w.T @ R_w == W_k @ W_k.T
+            G_a = A_c.T @ A_c
+            M_k = R_w @ G_a @ R_w.T
+            _, z_vecs = np.linalg.eigh(0.5 * (M_k + M_k.T))
+            pc1 = (A_c @ (R_w.T @ z_vecs[:, -1])).reshape(B_tr, Tq)
+    else:
+        flat_d = delta_tr.reshape(-1, d).astype(np.float64)
+        flat_c = flat_d - flat_d.mean(axis=0, keepdims=True)
+        _, eigvecs = np.linalg.eigh(flat_c.T @ flat_c)
+        pc1 = (flat_c @ eigvecs[:, -1]).reshape(B_tr, Tq)
 
     ly = ckpt.orig.layers[hotspot.layer]
     is_bgdn_attn = hotspot.sublayer == "attn" and ly.mixer == "bgdn"
@@ -1454,11 +2034,22 @@ def bounded_circuit_search(
     base_ev: shrdlu.EvalResult | None = None,
     prepared_rem: interp.PreparedListing | None = None,
     orig_logits_val: torch.Tensor | None = None,
+    orig_lse_val: torch.Tensor | None = None,
+    orig_top1_val: torch.Tensor | None = None,
+    orig_ent_val: torch.Tensor | None = None,
+    orig_expw_val: torch.Tensor | None = None,
+    hyb_lse_val: torch.Tensor | None = None,
+    hyb_top1_val: torch.Tensor | None = None,
+    hyb_ent_val: torch.Tensor | None = None,
+    hyb_expw_val: torch.Tensor | None = None,
+    cur_cum_kl: float | None = None,
+    base_val_segments: list[tuple[int, int, interp.Run, int, int]] | None = None,
     pos_mask: torch.Tensor | None = None,
     decode_token: Callable[[int], str] | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
+    _out_metrics: dict[str, Any] | None = None,
 ) -> PeeledCircuit | None:
     """Tier-2 bounded, circuit-aware search over ONE isolated RelP hotspot and its 1–3 RelP parents.
 
@@ -1467,65 +2058,72 @@ def bounded_circuit_search(
       2. Held-out subspace R^2 & local causal patch beating a joint-permuted control in `U_B`
       3. Cumulative fidelity check of the updated hybrid checkpoint against `ckpt.orig`!
     """
+    if hotspot.bank_dof <= 2:
+        return None
     pcfg = cfg or PeelConfig()
     dev, dt = resolve_eval_device_dtype(device or pcfg.device, dtype or pcfg.dtype, fallback_device=x.device, work_size=x.numel() * ckpt.orig.d)
     B, T = x.shape
     vs = B // 2
-    x_dev = x.to(dev)
-    x_val = x_dev[vs:]
     pm_val = None if pos_mask is None else pos_mask[vs:].to(dev)
     rng = np.random.default_rng(pcfg.seed + hotspot.layer * 31 + len(ckpt.circuits))
 
-    # Run (or reuse cached) hybrid checkpoint on `x` to get exact bank write `Δ_B`
+    # Run (or reuse cached) hybrid checkpoint on `x` to get exact bank write `Δ_B = A @ W`
     if hyb_run is None:
         hyb_run = ckpt.run_hybrid(
-            x, device=dev, dtype=dt, logits_only=False, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            x, device=dev, dtype=dt, logits_only=False, prepared_rem=prepared_rem,
+            encode_token=encode_token, chunk_size=pcfg.chunk_size,
         )
-    delta_all = _bank_delta_from_run(ckpt.remainder, hyb_run, hotspot.units, hotspot.layer, hotspot.sublayer)
-    Tq = delta_all.shape[1]
+    act_all_k, W_k = _bank_act_and_W_from_run(ckpt.remainder, hyb_run, hotspot.units, hotspot.layer, hotspot.sublayer)
     d = ckpt.orig.d
+    delta_all = act_all_k @ W_k if W_k.shape[0] > 0 else np.zeros((act_all_k.shape[0], act_all_k.shape[1], d), dtype=np.float64)
+    Tq = delta_all.shape[1]
     delta_tr = delta_all[:vs]
     delta_va = delta_all[vs:]
     if float(np.var(delta_tr)) < 1e-10:
         return None
 
     # Evaluate (or reuse cached) existing committed symbolic program on `x` to obtain parent StreamVals
+    x_cpu = x.detach().cpu()
     if base_ev is None:
         base_prog = ckpt.build_program(simplify=False, seq_len=T)
-        base_ev = _eval_bindings_env(base_prog, x.detach().cpu(), encode_token=encode_token)
+        base_ev = _eval_bindings_env(base_prog, x_cpu, encode_token=encode_token)
     cands = _enumerate_bounded_candidates(
-        ckpt, hotspot, base_ev.env, x[:vs].detach().cpu().numpy(), delta_tr,
-        hyb_run=hyb_run, max_discrete_table=pcfg.max_discrete_table,
+        ckpt, hotspot, base_ev.env, x_cpu[:vs].numpy(), delta_tr,
+        hyb_run=hyb_run, act_tr_k=act_all_k[:vs], W_k=W_k,
+        max_discrete_table=pcfg.max_discrete_table,
         decode_token=decode_token, encode_token=encode_token,
     )
     if not cands:
         return None
 
-    # Score candidates strictly inside TRAIN split `[:vs]` using an internal train/dev split
-    # AND strictly banning dense `embed(d)` / high-`F` bridges so overfitting can never rank #1!
+    # Score candidates strictly inside TRAIN split `[:vs]` ONLY using sliced `base_ev.env` (O(1) per cand!),
+    # banning dense `embed(d)` / high-`F` bridges so overfitting can never rank #1!
+    env_tr = shrdlu.slice_env(base_ev.env, 0, vs)
+    x_tr_cpu = x_cpu[:vs]
     Y_tr = delta_tr.reshape(-1, d)
     Y_va = delta_va.reshape(-1, d)
     N_tr = Y_tr.shape[0]
     dev_cut = max(1, N_tr // 2)
     f_cap = min(pcfg.max_bridge_features, max(2, N_tr // 16))
-    scored: list[tuple[float, int, Any, str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int | None]] = []
-    extra_binds = [(c.name, c.expr) for c in ckpt.circuits]
+    scored: list[tuple[float, int, Any, str, np.ndarray, np.ndarray, np.ndarray, str, int | None]] = []
 
     for ex, def_head in cands:
         e_dof = shrdlu.expr_dof(ex)
         if e_dof >= hotspot.bank_dof:
             continue
-        sv = dec_mod._eval_expr_on_env(ckpt.orig, ex, x.detach().cpu(), extra_binds, tokenizer=ckpt.tokenizer, encode_token=encode_token)
-        if sv is None:
+        sv_tr = dec_mod._eval_expr_on_env(
+            ckpt.orig, ex, x_tr_cpu, [],
+            tokenizer=ckpt.tokenizer, encode_token=encode_token, initial_env=env_tr,
+        )
+        if sv_tr is None:
             continue
-        feats, f_kind, f_dom = _stream_to_features(sv, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
+        feats_tr, f_kind, f_dom = _stream_to_features(sv_tr, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
         # Ban dense `embed(d)` bridges and overly wide bridges in Tier-2 search (Failure-Mode-1 guard!)
-        if f_kind == "embed" or feats.shape[-1] > f_cap:
+        if f_kind == "embed" or feats_tr.shape[-1] > f_cap:
             continue
-        if Tq == 1 and feats.shape[1] > 1:
-            feats = feats[:, -1:]
-        X_tr = feats[:vs].reshape(-1, feats.shape[-1])
-        X_va = feats[vs:].reshape(-1, feats.shape[-1])
+        if Tq == 1 and feats_tr.shape[1] > 1:
+            feats_tr = feats_tr[:, -1:]
+        X_tr = feats_tr.reshape(-1, feats_tr.shape[-1])
         if float(np.var(X_tr)) < 1e-10:
             continue
         # Rank strictly by internal dev R^2 inside `[:vs]` (zero peeking at `[vs:]`!)
@@ -1533,24 +2131,64 @@ def bounded_circuit_search(
         r2_dev = dec_mod._r2_multi(Y_tr[dev_cut:], X_tr[dev_cut:] @ W_dev.astype(np.float64) + b_dev.astype(np.float64))
         if r2_dev >= pcfg.min_subspace_r2 * 0.75:
             W_br, b_br = _fit_bridge(X_tr, Y_tr)
-            scored.append((r2_dev, -e_dof, ex, def_head, X_tr, X_va, W_br, b_br, f_kind, f_dom))
+            scored.append((r2_dev, -e_dof, ex, def_head, X_tr, W_br, b_br, f_kind, f_dom))
 
     if not scored:
         return None
     scored.sort(key=lambda z: (-z[0], -z[1]))
 
-    if orig_logits_val is None:
+    use_hidden_kl = ckpt.orig.out >= 4096
+    prep_rem_eff = prepared_rem
+    if use_hidden_kl and prep_rem_eff is None:
+        prep_rem_eff = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+    W_U_dt = prep_rem_eff.reads if (use_hidden_kl and prep_rem_eff is not None) else None
+
+    if orig_logits_val is None and not (use_hidden_kl and orig_ent_val is not None and orig_expw_val is not None and orig_top1_val is not None):
         orig_logits_val = _interpret_logits_chunked(
             ckpt.orig, x[vs:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
         )
     hyb_logits_val = hyb_run.logits[vs:]
-    cur_cum_kl, _, _ = _kl_tail_agree(orig_logits_val, hyb_logits_val, pm_val)
+    if use_hidden_kl:
+        assert W_U_dt is not None
+        if orig_ent_val is None or orig_expw_val is None or orig_top1_val is None:
+            assert orig_logits_val is not None
+            orig_ent_val, orig_expw_val, orig_top1_val = dec_mod._precompute_hidden_kl_ref(orig_logits_val, W_U_dt)
+        if hyb_ent_val is None or hyb_expw_val is None or hyb_top1_val is None:
+            hyb_ent_val, hyb_expw_val, hyb_top1_val = dec_mod._precompute_hidden_kl_ref(hyb_logits_val, W_U_dt)
+        if cur_cum_kl is None:
+            assert orig_logits_val is not None
+            cur_cum_kl, _, _ = _kl_tail_agree(orig_logits_val, hyb_logits_val, pm_val, base_top1=orig_top1_val)
+    else:
+        assert orig_logits_val is not None
+        if orig_lse_val is None or orig_top1_val is None:
+            orig_lse_val, orig_top1_val = _precompute_lse_top1(orig_logits_val)
+        if hyb_lse_val is None or hyb_top1_val is None:
+            hyb_lse_val, hyb_top1_val = _precompute_lse_top1(hyb_logits_val)
+        if cur_cum_kl is None:
+            cur_cum_kl, _, _ = _kl_tail_agree(
+                orig_logits_val, hyb_logits_val, pm_val, base_lse=orig_lse_val, base_top1=orig_top1_val,
+            )
 
+    env_va = shrdlu.slice_env(base_ev.env, vs, B)
+    x_va_cpu = x_cpu[vs:]
+    val_segs = base_val_segments if base_val_segments is not None else [(0, B - vs, hyb_run, vs, B)]
     used_names = {c.name for c in ckpt.circuits} | {"in", "out", "x", "pos", "n", "lg", "draft", "uniform"}
 
-    # Verify top-3 train candidates on HELD-OUT `[vs:]` (local causal + control + cumulative vs orig!)
-    for _, neg_dof, ex, def_head, X_tr, X_va, W_br, b_br, f_kind, f_dom in scored[:3]:
+    # Evaluate & verify ONLY surviving top-3 train candidates on HELD-OUT `[vs:]`!
+    for _, neg_dof, ex, def_head, X_tr, W_br, b_br, f_kind, f_dom in scored[:3]:
         e_dof = -neg_dof
+        sv_va = dec_mod._eval_expr_on_env(
+            ckpt.orig, ex, x_va_cpu, [],
+            tokenizer=ckpt.tokenizer, encode_token=encode_token, initial_env=env_va,
+        )
+        if sv_va is None:
+            continue
+        feats_va, _, _ = _stream_to_features(sv_va, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
+        if Tq == 1 and feats_va.shape[1] > 1:
+            feats_va = feats_va[:, -1:]
+        if feats_va.shape[-1] != W_br.shape[0]:
+            continue
+        X_va = feats_va.reshape(-1, feats_va.shape[-1])
         Y_va_hat = X_va @ W_br.astype(np.float64) + b_br.astype(np.float64)
         r2_va = dec_mod._r2_multi(Y_va, Y_va_hat)
         if r2_va < pcfg.min_subspace_r2:
@@ -1562,26 +2200,48 @@ def bounded_circuit_search(
         Wp, bp = _fit_bridge(X_tr[perm_tr], Y_tr)
         Yp_va = (X_va[perm_va] @ Wp.astype(np.float64) + bp.astype(np.float64)).reshape(B - vs, Tq, d)
 
-        # Zero `hotspot.units` via fast GPU-resident `ablate` (zero deepcopy / zero weight re-upload!)
+        # Zero `hotspot.units` via fast GPU-resident rank-k delta skip (zero deepcopy!)
         ab_zero = _zero_ablate_map(ckpt.remainder, hotspot.units, T, dev, dt)
         k_h = (hotspot.layer, hotspot.sublayer)
         yh_t = torch.as_tensor(Y_va_hat.reshape(B - vs, Tq, d), device=dev, dtype=dt)
         yp_t = torch.as_tensor(Yp_va, device=dev, dtype=dt)
 
-        lg_cand = ckpt.run_hybrid(
-            x[vs:], device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
-            ablate=ab_zero, extra_inject={k_h: yh_t}, max_one_hot=pcfg.max_discrete_table,
-            encode_token=encode_token, chunk_size=pcfg.chunk_size,
+        out_cand = ckpt.run_hybrid(
+            x[vs:], device=dev, dtype=dt, logits_only=True, return_hidden=use_hidden_kl,
+            prepared_rem=prep_rem_eff, ablate=ab_zero, extra_inject={k_h: yh_t},
+            max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
+            chunk_size=pcfg.chunk_size, base_segments=val_segs,
         ).logits
-        lg_ctrl = ckpt.run_hybrid(
-            x[vs:], device=dev, dtype=dt, logits_only=True, prepared_rem=prepared_rem,
-            ablate=ab_zero, extra_inject={k_h: yp_t}, max_one_hot=pcfg.max_discrete_table,
-            encode_token=encode_token, chunk_size=pcfg.chunk_size,
+        out_ctrl = ckpt.run_hybrid(
+            x[vs:], device=dev, dtype=dt, logits_only=True, return_hidden=use_hidden_kl,
+            prepared_rem=prep_rem_eff, ablate=ab_zero, extra_inject={k_h: yp_t},
+            max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
+            chunk_size=pcfg.chunk_size, base_segments=val_segs,
         ).logits
 
-        local_kl, _, local_ag = _kl_tail_agree(hyb_logits_val, lg_cand, pm_val)
-        ctrl_kl, _, ctrl_ag = _kl_tail_agree(hyb_logits_val, lg_ctrl, pm_val)
-        cum_kl, _, cum_ag = _kl_tail_agree(orig_logits_val, lg_cand, pm_val)
+        if use_hidden_kl:
+            assert W_U_dt is not None and hyb_ent_val is not None and hyb_expw_val is not None and hyb_top1_val is not None
+            assert orig_ent_val is not None and orig_expw_val is not None and orig_top1_val is not None
+            local_kl, _, local_ag = _kl_tail_agree_hidden(
+                hyb_ent_val, hyb_expw_val, hyb_top1_val, out_cand, W_U_dt, pm_val,
+            )
+            ctrl_kl, _, ctrl_ag = _kl_tail_agree_hidden(
+                hyb_ent_val, hyb_expw_val, hyb_top1_val, out_ctrl, W_U_dt, pm_val,
+            )
+            cum_kl, cum_tail_kl, cum_ag = _kl_tail_agree_hidden(
+                orig_ent_val, orig_expw_val, orig_top1_val, out_cand, W_U_dt, pm_val,
+            )
+        else:
+            assert orig_logits_val is not None
+            local_kl, _, local_ag = _kl_tail_agree(
+                hyb_logits_val, out_cand, pm_val, base_lse=hyb_lse_val, base_top1=hyb_top1_val,
+            )
+            ctrl_kl, _, ctrl_ag = _kl_tail_agree(
+                hyb_logits_val, out_ctrl, pm_val, base_lse=hyb_lse_val, base_top1=hyb_top1_val,
+            )
+            cum_kl, cum_tail_kl, cum_ag = _kl_tail_agree(
+                orig_logits_val, out_cand, pm_val, base_lse=orig_lse_val, base_top1=orig_top1_val,
+            )
 
         beats_ctrl = (ctrl_kl > local_kl * 1.4 + 1e-4) or (local_ag > ctrl_ag + 0.015)
         cum_ok = (
@@ -1592,6 +2252,11 @@ def bounded_circuit_search(
         if beats_ctrl and cum_ok:
             nm = dec_mod._slug_name("peel", [], decode_token, used_names)
             br = SiteBridge(layer=hotspot.layer, sublayer=hotspot.sublayer, feat_kind=f_kind, domain=f_dom, W=W_br, b=b_br)
+            if _out_metrics is not None:
+                _out_metrics["cum_kl"] = cum_kl
+                _out_metrics["cum_tail_kl"] = cum_tail_kl
+                _out_metrics["cum_ag"] = cum_ag
+                _out_metrics["sv_va"] = sv_va
             return PeeledCircuit(
                 name=nm, kind="search-circuit", expr=ex, def_head=def_head,
                 units=list(hotspot.units), bridges=[br],
@@ -1617,13 +2282,25 @@ def _commit_circuit_if_cum_ok(
     pos_mask_val: torch.Tensor | None = None,
     prepared_rem: interp.PreparedListing | None = None,
     cand_feats_val: np.ndarray | None = None,
+    ev_val_env: dict[str, Any] | None = None,
+    orig_lse_val: torch.Tensor | None = None,
+    orig_top1_val: torch.Tensor | None = None,
+    orig_ent_val: torch.Tensor | None = None,
+    orig_expw_val: torch.Tensor | None = None,
     hyb_logits_val: torch.Tensor | None = None,
+    hyb_lse_val: torch.Tensor | None = None,
+    hyb_top1_val: torch.Tensor | None = None,
+    hyb_ent_val: torch.Tensor | None = None,
+    hyb_expw_val: torch.Tensor | None = None,
+    base_val_segments: list[tuple[int, int, interp.Run, int, int]] | None = None,
+    max_resume_layer: int | None = None,
     mean_inject: dict[tuple[int, str], torch.Tensor] | None = None,
     active_mask_val: torch.Tensor | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     device: torch.device,
     dtype: torch.dtype,
     cur_cum_kl: float,
+    _out_metrics: dict[str, Any] | None = None,
 ) -> tuple[bool, float, float, str]:
     """Commit `cand` into `ckpt` iff held-out per-unit mean-ablation (when provided) AND
     cumulative fidelity against `orig` stay within budget (0 deepcopy!).
@@ -1633,66 +2310,160 @@ def _commit_circuit_if_cum_ok(
     T_v = int(x_val.shape[1])
     ab_zero = _zero_ablate_map(ckpt.remainder, cand.units, T_v, device, dtype)
     extra_inj: dict[tuple[int, str], torch.Tensor] = {}
+    sv_v: shrdlu.StreamVal | None = None
     if cand_feats_val is None and cand.bridges:
-        extra_b = [(c.name, c.expr) for c in ckpt.circuits]
-        sv_v = dec_mod._eval_expr_on_env(ckpt.orig, cand.expr, x_val.detach().cpu(), extra_b, tokenizer=ckpt.tokenizer, encode_token=encode_token)
+        extra_b = [] if ev_val_env is not None else [(c.name, c.expr) for c in ckpt.circuits]
+        sv_v = dec_mod._eval_expr_on_env(
+            ckpt.orig, cand.expr, x_val.detach().cpu(), extra_b,
+            tokenizer=ckpt.tokenizer, encode_token=encode_token, initial_env=ev_val_env,
+        )
         if sv_v is not None:
             cand_feats_val, _, _ = _stream_to_features(sv_v, ckpt.orig, max_one_hot=pcfg.max_discrete_table)
     if cand_feats_val is not None:
+        cf_f32 = cand_feats_val.astype(np.float32, copy=False)
         for br in cand.bridges:
-            if cand_feats_val.shape[-1] != br.W.shape[0]:
+            if cf_f32.shape[-1] != br.W.shape[0]:
                 continue
             Tq_b = 1 if (ckpt.orig.readout == "last" and br.layer == ckpt.orig.n_layers - 1) else T_v
-            fv = cand_feats_val[:, -1:] if (Tq_b == 1 and cand_feats_val.shape[1] > 1) else cand_feats_val
-            dt_b = torch.as_tensor(fv @ br.W.astype(np.float64) + br.b.astype(np.float64), device=device, dtype=dtype)
+            fv = cf_f32[:, -1:] if (Tq_b == 1 and cf_f32.shape[1] > 1) else cf_f32
+            dt_b = torch.as_tensor(fv @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False), device=device, dtype=dtype)
             kb = (br.layer, br.sublayer)
             extra_inj[kb] = dt_b if kb not in extra_inj else (extra_inj[kb] + dt_b)
 
-    lg = ckpt.run_hybrid(
-        x_val, device=device, dtype=dtype, logits_only=True,
+    use_hidden_kl = (
+        ckpt.orig.out >= 4096
+        and orig_ent_val is not None
+        and orig_expw_val is not None
+        and orig_top1_val is not None
+        and prepared_rem is not None
+    )
+
+    cand_out = ckpt.run_hybrid(
+        x_val, device=device, dtype=dtype, logits_only=True, return_hidden=use_hidden_kl,
         prepared_rem=prepared_rem, ablate=ab_zero, extra_inject=extra_inj or None,
         max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-        chunk_size=pcfg.chunk_size,
+        chunk_size=pcfg.chunk_size, base_segments=base_val_segments,
+        max_resume_layer=max_resume_layer,
     ).logits
+
+    # Check cumulative budget FIRST so rejected candidates skip the second `lg_mean` forward pass!
+    if use_hidden_kl:
+        assert orig_ent_val is not None and orig_expw_val is not None and orig_top1_val is not None and prepared_rem is not None
+        cum_kl, cum_tail_kl, cum_ag = _kl_tail_agree_hidden(
+            orig_ent_val, orig_expw_val, orig_top1_val, cand_out, prepared_rem.reads, pos_mask_val,
+        )
+    else:
+        cum_kl, cum_tail_kl, cum_ag = _kl_tail_agree(
+            orig_logits_val, cand_out, pos_mask_val, base_lse=orig_lse_val, base_top1=orig_top1_val,
+        )
+    if not (cum_kl <= pcfg.max_cum_kl and cum_ag >= pcfg.min_cum_agree and (cum_kl - cur_cum_kl) <= pcfg.max_step_kl_inc):
+        return False, cur_cum_kl, 0.0, "cum_budget"
 
     # Per-unit held-out mean-ablation gate: symbolic bridge must strictly beat replacing
     # `cand.units` by their constant train mean on held-out inputs (globally AND on active tokens)!
-    if mean_inject is not None and hyb_logits_val is not None:
-        lg_mean = ckpt.run_hybrid(
-            x_val, device=device, dtype=dtype, logits_only=True,
+    has_hyb_ref = (
+        (use_hidden_kl and hyb_ent_val is not None and hyb_expw_val is not None and hyb_top1_val is not None)
+        or (not use_hidden_kl and hyb_logits_val is not None)
+    )
+    if mean_inject is not None and has_hyb_ref:
+        mean_out = ckpt.run_hybrid(
+            x_val, device=device, dtype=dtype, logits_only=True, return_hidden=use_hidden_kl,
             prepared_rem=prepared_rem, ablate=ab_zero, extra_inject=mean_inject,
             max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-            chunk_size=pcfg.chunk_size,
+            chunk_size=pcfg.chunk_size, base_segments=base_val_segments,
+            max_resume_layer=max_resume_layer,
         ).logits
-        kl_sym, _, ag_sym = _kl_tail_agree(hyb_logits_val, lg, pos_mask_val)
-        kl_mean, _, ag_mean = _kl_tail_agree(hyb_logits_val, lg_mean, pos_mask_val)
-        cand.local_kl = round(kl_sym, 6)
-        cand.ctrl_kl = round(kl_mean, 6)
-        beats_global = (kl_sym <= kl_mean * 0.95 + 1e-7) or (ag_sym > ag_mean + 1e-3)
-        beats_active = True
-        if active_mask_val is not None and bool(active_mask_val.any()):
-            eff_mask = active_mask_val if pos_mask_val is None else (active_mask_val.to(pos_mask_val.device) & pos_mask_val.bool())
-            if bool(eff_mask.any()):
-                kl_sa, _, ag_sa = _kl_tail_agree(hyb_logits_val, lg, eff_mask)
-                kl_ma, _, ag_ma = _kl_tail_agree(hyb_logits_val, lg_mean, eff_mask)
+        if not use_hidden_kl and hyb_logits_val is not None and hyb_logits_val.shape[-1] == 1:
+            kl_sym, _, ag_sym = _kl_tail_agree(hyb_logits_val, cand_out, pos_mask_val)
+            kl_mean, _, ag_mean = _kl_tail_agree(hyb_logits_val, mean_out, pos_mask_val)
+            cand.local_kl = round(kl_sym, 6)
+            cand.ctrl_kl = round(kl_mean, 6)
+            beats_global = (kl_sym <= kl_mean * 0.95 + 1e-7) or (ag_sym > ag_mean + 1e-3)
+            beats_active = True
+            if active_mask_val is not None and bool(active_mask_val.any()):
+                eff_mask = active_mask_val if pos_mask_val is None else (active_mask_val.to(pos_mask_val.device) & pos_mask_val.bool())
+                if bool(eff_mask.any()):
+                    kl_sa, _, ag_sa = _kl_tail_agree(hyb_logits_val, cand_out, eff_mask)
+                    kl_ma, _, ag_ma = _kl_tail_agree(hyb_logits_val, mean_out, eff_mask)
+                    beats_active = (kl_sa <= kl_ma * 0.90 + 1e-7) or (ag_sa > ag_ma + 2e-3)
+        else:
+            # Compute per-token KL & top-1 match vectors ONCE for `cand_out` and ONCE for `mean_out`!
+            if use_hidden_kl:
+                assert hyb_ent_val is not None and hyb_expw_val is not None and hyb_top1_val is not None and prepared_rem is not None
+                kl_sym_v, eq_sym_v = _kl_vec_and_eq_vec_hidden(
+                    hyb_ent_val, hyb_expw_val, hyb_top1_val, cand_out, prepared_rem.reads,
+                )
+                kl_mean_v, eq_mean_v = _kl_vec_and_eq_vec_hidden(
+                    hyb_ent_val, hyb_expw_val, hyb_top1_val, mean_out, prepared_rem.reads,
+                )
+            else:
+                assert hyb_logits_val is not None
+                kl_sym_v, eq_sym_v = _kl_vec_and_eq_vec(
+                    hyb_logits_val, cand_out, base_lse=hyb_lse_val, base_top1=hyb_top1_val,
+                )
+                kl_mean_v, eq_mean_v = _kl_vec_and_eq_vec(
+                    hyb_logits_val, mean_out, base_lse=hyb_lse_val, base_top1=hyb_top1_val,
+                )
+            pm_d = None
+            if pos_mask_val is not None and kl_sym_v.ndim == 2:
+                pm_c = pos_mask_val.to(device=kl_sym_v.device).bool()
+                if pm_c.any():
+                    pm_d = pm_c
+            eff_d = None
+            if active_mask_val is not None and kl_sym_v.ndim == 2:
+                am_c = active_mask_val.to(device=kl_sym_v.device).bool()
+                eff_c = am_c if pm_d is None else (am_c & pm_d)
+                if eff_c.any():
+                    eff_d = eff_c
+            kl_sym_g = kl_sym_v[pm_d].mean() if pm_d is not None else kl_sym_v.mean()
+            ag_sym_g = eq_sym_v[pm_d].float().mean() if pm_d is not None else eq_sym_v.float().mean()
+            kl_mean_g = kl_mean_v[pm_d].mean() if pm_d is not None else kl_mean_v.mean()
+            ag_mean_g = eq_mean_v[pm_d].float().mean() if pm_d is not None else eq_mean_v.float().mean()
+            if eff_d is not None:
+                vals = torch.stack([
+                    kl_sym_g, ag_sym_g, kl_mean_g, ag_mean_g,
+                    kl_sym_v[eff_d].mean(), eq_sym_v[eff_d].float().mean(),
+                    kl_mean_v[eff_d].mean(), eq_mean_v[eff_d].float().mean(),
+                ]).cpu().tolist()
+                kl_sym, ag_sym, kl_mean, ag_mean, kl_sa, ag_sa, kl_ma, ag_ma = (float(v) for v in vals)
                 beats_active = (kl_sa <= kl_ma * 0.90 + 1e-7) or (ag_sa > ag_ma + 2e-3)
+            else:
+                vals = torch.stack([kl_sym_g, ag_sym_g, kl_mean_g, ag_mean_g]).cpu().tolist()
+                kl_sym, ag_sym, kl_mean, ag_mean = (float(v) for v in vals)
+                beats_active = True
+            cand.local_kl = round(kl_sym, 6)
+            cand.ctrl_kl = round(kl_mean, 6)
+            beats_global = (kl_sym <= kl_mean * 0.95 + 1e-7) or (ag_sym > ag_mean + 1e-3)
         if not (beats_global and beats_active):
             return False, cur_cum_kl, 0.0, "mean_ablate"
 
-    cum_kl, _, cum_ag = _kl_tail_agree(orig_logits_val, lg, pos_mask_val)
-    if cum_kl <= pcfg.max_cum_kl and cum_ag >= pcfg.min_cum_agree and (cum_kl - cur_cum_kl) <= pcfg.max_step_kl_inc:
-        touched = _zero_units_inplace(ckpt.remainder, cand.units)
-        if prepared_rem is not None:
-            for tl in touched:
-                prepared_rem.layers[tl] = interp.prepare_layer(
-                    ckpt.remainder.layers[tl], ckpt.remainder.d, ckpt.remainder.conv_size,
-                    device, dtype, logits_only=False,
-                )
-        ckpt.circuits.append(cand)
-        if cand.gloss:
-            ckpt.glosses[cand.name] = cand.gloss
-        return True, cum_kl, cum_ag, "ok"
-    return False, cur_cum_kl, 0.0, "cum_budget"
+    touched = _zero_units_inplace(ckpt.remainder, cand.units)
+    ckpt.invalidate_remainder_units()
+    if prepared_rem is not None and touched:
+        edit_parts: dict[int, str] = {}
+        for u in cand.units:
+            st_u = _unit_site(u)
+            if st_u is None or st_u[0] not in touched:
+                continue
+            lu, subu = st_u
+            prev_p = edit_parts.get(lu)
+            edit_parts[lu] = subu if prev_p is None else (prev_p if prev_p == subu else "both")
+        for tl in touched:
+            edit_parts.setdefault(tl, "both")
+        new_prep = prepared_rem.with_layers(edit_parts, ckpt.remainder, logits_only=False)
+        for tl in touched:
+            prepared_rem.layers[tl] = new_prep.layers[tl]
+    ckpt.circuits.append(cand)
+    if cand.gloss:
+        ckpt.glosses[cand.name] = cand.gloss
+    if ev_val_env is not None and sv_v is not None:
+        ev_val_env[cand.name] = sv_v
+    if _out_metrics is not None:
+        _out_metrics["cum_kl"] = cum_kl
+        _out_metrics["cum_tail_kl"] = cum_tail_kl
+        _out_metrics["cum_ag"] = cum_ag
+        _out_metrics["cand_out"] = cand_out
+    return True, cum_kl, cum_ag, "ok"
 
 
 def _build_ckpt_seed_streams_and_inject(
@@ -1757,6 +2528,28 @@ def _build_ckpt_seed_streams_and_inject(
     return seed_streams, inject_resid
 
 
+@dataclass
+class _PeelCache:
+    """Cross-band reusable state threaded through `peel_step` by `peel_loop` & `peel_with_probes`."""
+
+    orig_logits_val: torch.Tensor | None = None
+    orig_lse_val: torch.Tensor | None = None
+    orig_top1_val: torch.Tensor | None = None
+    orig_ent_val: torch.Tensor | None = None
+    orig_expw_val: torch.Tensor | None = None
+    prep_rem: interp.PreparedListing | None = None
+    cached_rs_lenses: lens.RSLenses | None = None
+    cached_relp: tuple[dict[str, np.ndarray], list[dict[str, Any]]] | None = None
+    cached_hyb_run: interp.Run | None = None
+    hyb_guard_run: interp.Run | None = None
+    hyb_guard_logits: torch.Tensor | None = None
+    cur_fid: dict[str, Any] | None = None
+    shared_io: dict[str, Any] = field(default_factory=dict)
+    ev_val_env: dict[str, Any] | None = None
+    ev_val_n_circuits: int = -1
+    failed_unit_sets: set[frozenset[str]] = field(default_factory=set)
+
+
 def peel_step(
     ckpt: DecompileCheckpoint,
     x: torch.Tensor,
@@ -1771,6 +2564,7 @@ def peel_step(
     tokenizer: Any | None = None,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
+    _cache: _PeelCache | None = None,
 ) -> dict[str, Any]:
     """Run ONE incremental Ghidra-style peeling round on `ckpt`, committing verified circuits.
 
@@ -1791,44 +2585,187 @@ def peel_step(
     B, T = x.shape
     vs = B // 2
     x_val_local = x[vs:]
+    use_guard = x_eval_guard is not None and x_eval_guard.shape[1] == T
     # Combine local held-out split with optional general-prose guard batch for cumulative checks!
-    if x_eval_guard is not None and x_eval_guard.shape[1] == T:
+    if use_guard:
+        assert x_eval_guard is not None
         x_val = torch.cat([x_val_local, x_eval_guard.to(x_val_local.device)], dim=0)
         pm_val = None
     else:
         x_val = x_val_local
         pm_val = None if pos_mask is None else pos_mask[vs:]
-    orig_logits_val = _interpret_logits_chunked(
-        ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
-    )
-    prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
 
-    cur_fid = ckpt.eval_cumulative_fidelity(
-        x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt,
-        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
-    )
+    cache = _cache if _cache is not None else _PeelCache()
+    if cache.prep_rem is None:
+        cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+    prep_rem = cache.prep_rem
+
+    if cache.orig_logits_val is None:
+        cache.orig_logits_val = _interpret_logits_chunked(
+            ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+        )
+    orig_logits_val = cache.orig_logits_val
+    use_hidden_kl = ckpt.orig.out >= 4096
+    if use_hidden_kl:
+        if cache.orig_ent_val is None or cache.orig_expw_val is None or cache.orig_top1_val is None:
+            cache.orig_ent_val, cache.orig_expw_val, cache.orig_top1_val = dec_mod._precompute_hidden_kl_ref(
+                orig_logits_val, prep_rem.reads,
+            )
+    elif cache.orig_lse_val is None and orig_logits_val.shape[-1] > 1:
+        cache.orig_lse_val, cache.orig_top1_val = _precompute_lse_top1(orig_logits_val)
+    orig_lse_val = cache.orig_lse_val
+    orig_top1_val = cache.orig_top1_val
+    orig_ent_val = cache.orig_ent_val
+    orig_expw_val = cache.orig_expw_val
+
+    def _ensure_hyb_runs() -> tuple[
+        interp.Run,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        list[tuple[int, int, interp.Run, int, int]],
+    ]:
+        if cache.cached_hyb_run is None:
+            cache.cached_hyb_run = ckpt.run_hybrid(
+                x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
+                encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            )
+        hyb_r = cache.cached_hyb_run
+        n_loc = B - vs
+        if use_guard:
+            assert x_eval_guard is not None
+            if cache.hyb_guard_run is None or cache.hyb_guard_logits is None:
+                cache.hyb_guard_run = ckpt.run_hybrid(
+                    x_eval_guard, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
+                    encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                )
+                cache.hyb_guard_logits = cache.hyb_guard_run.logits
+            n_g = int(x_eval_guard.shape[0])
+            hyb_val_lg = torch.cat(
+                [hyb_r.logits[vs:].to(cache.hyb_guard_logits.device), cache.hyb_guard_logits], dim=0
+            )
+            val_segs = [(0, n_loc, hyb_r, vs, B), (n_loc, n_loc + n_g, cache.hyb_guard_run, 0, n_g)]
+        else:
+            hyb_val_lg = hyb_r.logits[vs:]
+            val_segs = [(0, n_loc, hyb_r, vs, B)]
+        if use_hidden_kl:
+            hent, hexpw, htop = dec_mod._precompute_hidden_kl_ref(hyb_val_lg, prep_rem.reads)
+            hlse = None
+        else:
+            hlse, htop = _precompute_lse_top1(hyb_val_lg)
+            hent, hexpw = None, None
+        return hyb_r, hyb_val_lg, hlse, htop, hent, hexpw, val_segs
+
+    def _ensure_ev_val_env() -> dict[str, Any]:
+        if cache.ev_val_env is None or cache.ev_val_n_circuits != len(ckpt.circuits):
+            ev_v = _eval_bindings_env(
+                ckpt.build_program(simplify=False, seq_len=T), x_val.detach().cpu(), encode_token=encode_token
+            )
+            cache.ev_val_env = ev_v.env
+            cache.ev_val_n_circuits = len(ckpt.circuits)
+        return cache.ev_val_env
+
+    hyb_t1: interp.Run | None = None
+    hyb_logits_val_cur: torch.Tensor | None = None
+    hyb_hidden_val_cur: torch.Tensor | None = None
+    hyb_lse_val_cur: torch.Tensor | None = None
+    hyb_top1_val_cur: torch.Tensor | None = None
+    hyb_ent_val_cur: torch.Tensor | None = None
+    hyb_expw_val_cur: torch.Tensor | None = None
+    cur_val_segs: list[tuple[int, int, interp.Run, int, int]] | None = None
+
+    if cache.cur_fid is None:
+        hyb_t1, hyb_logits_val_cur, hyb_lse_val_cur, hyb_top1_val_cur, hyb_ent_val_cur, hyb_expw_val_cur, cur_val_segs = _ensure_hyb_runs()
+        cache.cur_fid = ckpt.eval_cumulative_fidelity(
+            x_val, orig_logits=orig_logits_val, orig_lse=orig_lse_val, orig_top1=orig_top1_val,
+            orig_ent=orig_ent_val, orig_expw=orig_expw_val,
+            hyb_logits=hyb_logits_val_cur, pos_mask=pm_val, device=dev, dtype=dt,
+            prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+        )
+    cur_fid = cache.cur_fid
     cur_kl = float(cur_fid["cum_kl"])
     committed: list[str] = []
+    last_commit_fid: tuple[float, float, float] | None = None
     tier1_rejected_r2 = 0
     tier1_rejected_mean_ablate = 0
     tier1_rejected_budget = 0
 
+    dcfg_base = copy.copy(decompile_cfg) if decompile_cfg is not None else dec_mod.DecompileConfig(device=dev, dtype=dt, chunk_size=pcfg.chunk_size)
+    dcfg_base.chunk_size = pcfg.chunk_size
+    if layer_range is not None or ckpt.round_idx > 0:
+        dcfg_base.verify_subcircuit = False
+        dcfg_base.eval_symbolic = False
+
+    def _ensure_relp(lst_for_relp: asm.Listing) -> tuple[dict[str, np.ndarray], list[dict[str, Any]]]:
+        if cache.cached_relp is None:
+            relp_b = min(vs, max(2, int(pcfg.chunk_size)))
+            x_relp_d = x[:relp_b].to(dev)
+            pm_relp_d = None if pos_mask is None else pos_mask[:relp_b].to(dev)
+            ub = {
+                "ov": max(dcfg_base.top_k_ov_units, pcfg.top_k_ov_units),
+                "mlp": max(dcfg_base.top_k_mlp_units, pcfg.top_k_mlp_units),
+                "q": max(dcfg_base.top_k_qk_units, 48),
+                "k": max(dcfg_base.top_k_qk_units, 48),
+                "alpha": max(dcfg_base.top_k_ctrl_units, 16),
+                "beta": max(dcfg_base.top_k_ctrl_units, 16),
+            }
+            ug_g, r_sc = unit_graph.trace_listing(
+                lst_for_relp,
+                x_relp_d,
+                scalar=(ckpt.orig.out == 1),
+                min_edge=min(dcfg_base.min_relp_edge, pcfg.min_relp_edge),
+                unit_budget=ub,
+                pos_mask=pm_relp_d,
+                dtype=dt,
+                device=dev,
+                return_scores=True,
+                signed=True,
+                prepared=prep_rem,
+                trace_bgdn_route=(not bool(ckpt.rep_graph)),
+            )
+            cache.cached_relp = (r_sc, ug_g["edges"])
+        return cache.cached_relp
+
     # --- Tier 1: Mechanistic lifting on `ckpt.remainder` (runs in Session 1 AND Session 2+!) ---
     if pcfg.use_mechanistic and ckpt.remainder_units > 0:
-        dcfg = decompile_cfg or dec_mod.DecompileConfig(device=dev, dtype=dt, chunk_size=pcfg.chunk_size)
-        if dcfg.chunk_size != pcfg.chunk_size:
-            dcfg = copy.copy(dcfg)
-            dcfg.chunk_size = pcfg.chunk_size
+        dcfg = dcfg_base
         target_lst = ckpt.orig if (ckpt.round_idx == 0 and not ckpt.circuits) else ckpt.remainder
+        relp_sc_t1: dict[str, np.ndarray] | None = None
+        ug_ed_t1: list[dict[str, Any]] | None = None
+        if dcfg.trace_edges and target_lst.n_layers >= 1:
+            relp_sc_t1, ug_ed_t1 = _ensure_relp(target_lst)
+        if dcfg.fit_rs_lens and target_lst.n_layers >= 1 and cache.cached_rs_lenses is None:
+            cache.cached_rs_lenses = lens.fit_rs_lenses(
+                target_lst,
+                x[:vs].to(dev),
+                device=dev,
+                dtype=dt,
+                skip_first=min(4, max(0, T // 8)) if T >= 16 else 0,
+                max_docs=min(vs, 16),
+                max_seq=min(T, 128),
+            )
         seed_streams_t1, inject_t1 = _build_ckpt_seed_streams_and_inject(
             ckpt, x, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
         )
+        # Ensure `cached_hyb_run` ONCE before `decompile()` and thread it directly (0 duplicate forward pass!)
+        if hyb_t1 is None:
+            hyb_t1, hyb_logits_val_cur, hyb_lse_val_cur, hyb_top1_val_cur, hyb_ent_val_cur, hyb_expw_val_cur, cur_val_segs = _ensure_hyb_runs()
         dres = dec_mod.decompile(
             target_lst, x, pos_mask=pos_mask, decode_token=decode_token, encode_token=encode_token,
             tokenizer=(tokenizer if tokenizer is not None else ckpt.tokenizer),
             layer_range=layer_range,
             seed_streams=seed_streams_t1 or None,
             inject_resid=inject_t1 or None,
+            relp_scores=relp_sc_t1,
+            ug_edges=ug_ed_t1,
+            rs_lenses=cache.cached_rs_lenses,
+            prepared=prep_rem,
+            base_run=hyb_t1,
+            base_logits_tr=hyb_t1.logits[:vs],
+            base_logits_val=hyb_t1.logits[vs:],
+            shared_io=cache.shared_io,
             config=dcfg, device=dev, dtype=dt,
         )
         if not ckpt.rep_graph:
@@ -1854,32 +2791,28 @@ def peel_step(
             ckpt.final_expr = copy.deepcopy(dres.program.body[-1])
             ckpt.remainder = _zero_units_in_listing(ckpt.remainder, unit_graph.active_units(ckpt.orig))
             ckpt.round_idx = 1
+            cache.prep_rem = None
+            cache.cached_relp = None
+            cache.cached_hyb_run = None
+            cache.hyb_guard_run = None
+            cache.hyb_guard_logits = None
+            cache.ev_val_env = None
             rec = ckpt.eval_cumulative_fidelity(
-                x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt, chunk_size=pcfg.chunk_size,
+                x_val, orig_logits=orig_logits_val, orig_lse=orig_lse_val, orig_top1=orig_top1_val,
+                pos_mask=pm_val, device=dev, dtype=dt, chunk_size=pcfg.chunk_size,
             )
             rec["cum_agree"] = round(float(dres.eval_agree), 4)
             rec["cum_kl"] = 0.0
             rec["committed"] = committed
             rec["source"] = "mechanistic-full"
             rec["elapsed_s"] = round(time.perf_counter() - t0, 3)
+            cache.cur_fid = rec
             ckpt.history.append(rec)
             return rec
 
         # Partial mechanistic lift on `ckpt.remainder` (Session 1 AND Session 2+!):
         # Bridges named streams (`define`/`define-rep`) AND `mlp-rule`/`coop-rule` conditions,
         # gated by held-out subspace R^2 AND per-unit mean-ablation!
-        hyb_t1 = ckpt.run_hybrid(
-            x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
-            encode_token=encode_token, chunk_size=pcfg.chunk_size,
-        )
-        hyb_logits_val_cur = (
-            hyb_t1.logits[vs:]
-            if x_eval_guard is None
-            else ckpt.run_hybrid(
-                x_val, device=dev, dtype=dt, logits_only=True, prepared_rem=prep_rem,
-                encode_token=encode_token, chunk_size=pcfg.chunk_size,
-            ).logits
-        )
         ev_seed = _eval_bindings_env(
             dres.program, x.detach().cpu(),
             prepend_bindings=[(c.def_head, c.name, c.expr) for c in ckpt.circuits],
@@ -1925,7 +2858,11 @@ def peel_step(
 
         used_nms = {c.name for c in ckpt.circuits} | {"in", "out", "x", "pos", "n", "lg", "draft", "uniform"}
         f_cap_t1 = min(pcfg.max_bridge_features, max(2, (vs * T) // 16))
-        extra_ckpt_binds = [(c.name, c.expr) for c in ckpt.circuits]
+        t1_committed = 0
+        band_dirty_layer: int | None = None
+        hyb_ref_stale = False
+        x_cpu_full = x.detach().cpu()
+        in_only_env = {"in": ev_seed.env["in"]} if "in" in ev_seed.env else None
 
         for pv in dres.provenance:
             if len(committed) >= pcfg.max_commits_per_step:
@@ -1963,9 +2900,10 @@ def peel_step(
                         "in", [int(t) for t in trig_ids],
                         use_str=use_str_p, decode_token=decode_token, encode_token=encode_token,
                     )
+                    # `ex_c` only references `"in"` — pass empty binds (O(1), skips all C committed circuits!)
                     sv = dec_mod._eval_expr_on_env(
-                        ckpt.orig, ex_c, x.detach().cpu(), extra_ckpt_binds,
-                        tokenizer=ckpt.tokenizer, encode_token=encode_token,
+                        ckpt.orig, ex_c, x_cpu_full, [],
+                        tokenizer=ckpt.tokenizer, encode_token=encode_token, initial_env=in_only_env,
                     )
 
             if ex_c is None or sv is None:
@@ -1986,7 +2924,7 @@ def peel_step(
             va_sse = 0.0
             va_sst = 0.0
             for (sl, ssub), s_units in sorted(by_site.items()):
-                delta_s = _bank_delta_from_run(ckpt.remainder, hyb_t1, s_units, sl, ssub)
+                delta_s = _bank_delta_from_run(ckpt.remainder, hyb_t1, s_units, sl, ssub, prep=prep_rem)
                 Tq_s = delta_s.shape[1]
                 f_s = feats[:, -1:] if (Tq_s == 1 and feats.shape[1] > 1) else feats
                 X_tr_s = f_s[:vs].reshape(-1, f_s.shape[-1])
@@ -2019,7 +2957,7 @@ def peel_step(
                 else:
                     mu_f = f_va_0.mean(axis=(0, 1), keepdims=True)
                     m_np = np.linalg.norm(f_va_0 - mu_f, axis=-1) > 0.25
-                if x_eval_guard is not None and int(x_val.shape[0]) > m_np.shape[0]:
+                if use_guard and int(x_val.shape[0]) > m_np.shape[0]:
                     pad_m = np.zeros((int(x_val.shape[0]) - m_np.shape[0], m_np.shape[1]), dtype=bool)
                     m_np = np.concatenate([m_np, pad_m], axis=0)
                 if bool(m_np.any()):
@@ -2059,66 +2997,223 @@ def peel_step(
                 gloss=str(pv.get("gloss") or pv.get("notes", "")),
                 combine_rules=cand_rules,
             )
+            # Keep band's `hyb_t1` & `cur_val_segs` alive inside the Tier-1 commit loop!
+            # Only lazily refresh `hyb_*_val_cur` stats from the previous committed candidate's output.
+            if pcfg.tier1_beat_mean_ablate and hyb_ref_stale:
+                if use_hidden_kl:
+                    assert hyb_hidden_val_cur is not None and orig_ent_val is not None
+                    hyb_ent_val_cur, hyb_expw_val_cur, hyb_top1_val_cur = _precompute_hidden_ref_from_hidden(
+                        hyb_hidden_val_cur, prep_rem.reads, lead_shape=orig_ent_val.shape,
+                    )
+                else:
+                    assert hyb_logits_val_cur is not None
+                    hyb_lse_val_cur, hyb_top1_val_cur = _precompute_lse_top1(hyb_logits_val_cur)
+                hyb_ref_stale = False
+            ev_v_env = _ensure_ev_val_env() if use_guard else None
+            c_met: dict[str, Any] = {}
             ok, cur_kl, _, reason = _commit_circuit_if_cum_ok(
                 ckpt, cand, x_val, orig_logits_val, pcfg,
                 pos_mask_val=pm_val, prepared_rem=prep_rem,
-                cand_feats_val=(feats[vs:] if x_eval_guard is None else None),
-                hyb_logits_val=(hyb_logits_val_cur if pcfg.tier1_beat_mean_ablate else None),
+                cand_feats_val=(feats[vs:] if not use_guard else None),
+                ev_val_env=ev_v_env,
+                orig_lse_val=orig_lse_val, orig_top1_val=orig_top1_val,
+                orig_ent_val=orig_ent_val, orig_expw_val=orig_expw_val,
+                hyb_logits_val=(hyb_logits_val_cur if (pcfg.tier1_beat_mean_ablate and not use_hidden_kl) else None),
+                hyb_lse_val=(hyb_lse_val_cur if (pcfg.tier1_beat_mean_ablate and not use_hidden_kl) else None),
+                hyb_top1_val=(hyb_top1_val_cur if pcfg.tier1_beat_mean_ablate else None),
+                hyb_ent_val=(hyb_ent_val_cur if (pcfg.tier1_beat_mean_ablate and use_hidden_kl) else None),
+                hyb_expw_val=(hyb_expw_val_cur if (pcfg.tier1_beat_mean_ablate and use_hidden_kl) else None),
+                base_val_segments=cur_val_segs,
+                max_resume_layer=band_dirty_layer,
                 mean_inject=(mean_inj_t1 if pcfg.tier1_beat_mean_ablate else None),
                 active_mask_val=act_mask_va,
                 encode_token=encode_token, device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                _out_metrics=c_met,
             )
             if ok:
                 used_nms.add(nm)
                 committed.append(nm)
-                extra_ckpt_binds.append((nm, ex_c))
+                t1_committed += 1
+                last_commit_fid = (float(c_met["cum_kl"]), float(c_met["cum_tail_kl"]), float(c_met["cum_ag"]))
+                if ev_v_env is not None:
+                    cache.ev_val_n_circuits = len(ckpt.circuits)
+                cand_ls = [st[0] for u in cand.units if (st := _unit_site(u)) is not None] + [br.layer for br in cand.bridges]
+                if cand_ls:
+                    min_cl = min(cand_ls)
+                    band_dirty_layer = min_cl if band_dirty_layer is None else min(band_dirty_layer, min_cl)
+                if "cand_out" in c_met:
+                    if use_hidden_kl:
+                        hyb_hidden_val_cur = c_met["cand_out"]
+                    else:
+                        hyb_logits_val_cur = c_met["cand_out"]
+                    hyb_ref_stale = True
+                cache.failed_unit_sets.clear()
             elif reason == "mean_ablate":
                 tier1_rejected_mean_ablate += 1
             else:
                 tier1_rejected_budget += 1
 
+        # Invalidate cached full hybrid runs ONCE after the Tier-1 loop finishes if anything committed!
+        # (So Tier 2 refreshes at most once and ONLY if Tier 2 actually runs.)
+        if t1_committed > 0:
+            cache.cached_hyb_run = None
+            cache.hyb_guard_run = None
+            cache.hyb_guard_logits = None
+            cur_val_segs = None
+
+        # NOTE: Do NOT invalidate `cache.cached_relp` between Tier 1 & Tier 2 of the SAME band!
+        # (`find_hotspots` already excludes `ckpt.peeled_units`, and end-of-band invalidates if committed.)
+
     # --- Tier 2: Residual RelP Hotspot Discovery + Bounded Circuit-Aware Search ---
-    if pcfg.use_search and ckpt.remainder_units > 0 and len(committed) < pcfg.max_commits_per_step:
-        hyb_cached = ckpt.run_hybrid(
-            x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
-            encode_token=encode_token, chunk_size=pcfg.chunk_size,
-        )
+    if (
+        pcfg.use_search
+        and ckpt.remainder_units > 0
+        and len(committed) < pcfg.max_commits_per_step
+        and (pcfg.max_cum_kl - cur_kl) >= 1e-4
+    ):
+        hyb_cached, hyb_logits_val_cur, hyb_lse_val_cur, hyb_top1_val_cur, hyb_ent_val_cur, hyb_expw_val_cur, cur_val_segs = _ensure_hyb_runs()
         ev_cached = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu(), encode_token=encode_token)
+        relp_sc_t2, ug_ed_t2 = _ensure_relp(ckpt.remainder)
         hotspots, _ = find_hotspots(
             ckpt, x[:vs], cfg=pcfg, hyb_run_tr=hyb_cached,
             pos_mask=(None if pos_mask is None else pos_mask[:vs]),
-            layer_range=layer_range, device=dev, dtype=dt,
+            layer_range=layer_range,
+            relp_scores=relp_sc_t2, ug_edges=ug_ed_t2,
+            device=dev, dtype=dt,
         )
+        n_loc = B - vs
+        orig_loc = orig_logits_val[:n_loc] if use_guard else orig_logits_val
+        orig_lse_loc = orig_lse_val[:n_loc] if (use_guard and orig_lse_val is not None) else orig_lse_val
+        orig_top1_loc = orig_top1_val[:n_loc] if (use_guard and orig_top1_val is not None) else orig_top1_val
+        orig_ent_loc = orig_ent_val[:n_loc] if (use_guard and orig_ent_val is not None) else orig_ent_val
+        orig_expw_loc = orig_expw_val[:n_loc] if (use_guard and orig_expw_val is not None) else orig_expw_val
+        cur_cum_kl_loc = (
+            _kl_tail_agree(orig_loc, hyb_cached.logits[vs:], None if pos_mask is None else pos_mask[vs:],
+                           base_lse=orig_lse_loc, base_top1=orig_top1_loc)[0]
+            if use_guard
+            else cur_kl
+        )
+        hyb_lse_loc = hyb_lse_val_cur[:n_loc] if (use_guard and hyb_lse_val_cur is not None) else hyb_lse_val_cur
+        hyb_top1_loc = hyb_top1_val_cur[:n_loc] if (use_guard and hyb_top1_val_cur is not None) else hyb_top1_val_cur
+        hyb_ent_loc = hyb_ent_val_cur[:n_loc] if (use_guard and hyb_ent_val_cur is not None) else hyb_ent_val_cur
+        hyb_expw_loc = hyb_expw_val_cur[:n_loc] if (use_guard and hyb_expw_val_cur is not None) else hyb_expw_val_cur
+
         for hs in hotspots:
-            if len(committed) >= pcfg.max_commits_per_step:
+            if len(committed) >= pcfg.max_commits_per_step or (pcfg.max_cum_kl - cur_kl) < 1e-4:
                 break
-            if any(u in ckpt.peeled_units for u in hs.units):
+            peeled_now = ckpt.peeled_units
+            if any(u in peeled_now for u in hs.units):
                 continue
+            hs_key = frozenset(hs.units)
+            if hs_key in cache.failed_unit_sets:
+                continue
+            s_met: dict[str, Any] = {}
             cand = bounded_circuit_search(
                 ckpt, hs, x, cfg=pcfg, hyb_run=hyb_cached, base_ev=ev_cached, prepared_rem=prep_rem,
-                orig_logits_val=(orig_logits_val[: B - vs] if x_eval_guard is not None else orig_logits_val),
+                orig_logits_val=orig_loc, orig_lse_val=orig_lse_loc, orig_top1_val=orig_top1_loc,
+                orig_ent_val=orig_ent_loc, orig_expw_val=orig_expw_loc,
+                hyb_lse_val=hyb_lse_loc, hyb_top1_val=hyb_top1_loc,
+                hyb_ent_val=hyb_ent_loc, hyb_expw_val=hyb_expw_loc,
+                cur_cum_kl=cur_cum_kl_loc,
+                base_val_segments=[(0, n_loc, hyb_cached, vs, B)],
                 pos_mask=pos_mask,
                 decode_token=decode_token, encode_token=encode_token, device=dev, dtype=dt,
+                _out_metrics=s_met,
             )
-            if cand is not None:
+            if cand is None:
+                cache.failed_unit_sets.add(hs_key)
+                continue
+
+            if not use_guard and "cum_kl" in s_met:
+                # `bounded_circuit_search` ALREADY verified `cum_ok` on exact `x[vs:] == x_val`!
+                touched_t2 = _zero_units_inplace(ckpt.remainder, cand.units)
+                ckpt.invalidate_remainder_units()
+                if touched_t2:
+                    ep_t2: dict[int, str] = {}
+                    for u_t2 in cand.units:
+                        st_u2 = _unit_site(u_t2)
+                        if st_u2 is None or st_u2[0] not in touched_t2:
+                            continue
+                        prev_p2 = ep_t2.get(st_u2[0])
+                        ep_t2[st_u2[0]] = st_u2[1] if prev_p2 is None else (prev_p2 if prev_p2 == st_u2[1] else "both")
+                    for tl in touched_t2:
+                        ep_t2.setdefault(tl, "both")
+                    np_t2 = prep_rem.with_layers(ep_t2, ckpt.remainder, logits_only=False)
+                    for tl in touched_t2:
+                        prep_rem.layers[tl] = np_t2.layers[tl]
+                ckpt.circuits.append(cand)
+                if cand.gloss:
+                    ckpt.glosses[cand.name] = cand.gloss
+                cur_kl = float(s_met["cum_kl"])
+                last_commit_fid = (cur_kl, float(s_met["cum_tail_kl"]), float(s_met["cum_ag"]))
+                ok = True
+            else:
+                ev_v_env = _ensure_ev_val_env()
+                c_met2: dict[str, Any] = {}
                 ok, cur_kl, _, _ = _commit_circuit_if_cum_ok(
                     ckpt, cand, x_val, orig_logits_val, pcfg,
-                    pos_mask_val=pm_val, prepared_rem=prep_rem, encode_token=encode_token,
-                    device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                    pos_mask_val=pm_val, prepared_rem=prep_rem, ev_val_env=ev_v_env,
+                    orig_lse_val=orig_lse_val, orig_top1_val=orig_top1_val,
+                    orig_ent_val=orig_ent_val, orig_expw_val=orig_expw_val,
+                    base_val_segments=cur_val_segs,
+                    encode_token=encode_token, device=dev, dtype=dt, cur_cum_kl=cur_kl,
+                    _out_metrics=c_met2,
                 )
                 if ok:
-                    committed.append(cand.name)
-                    hyb_cached = ckpt.run_hybrid(
-                        x, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem,
-                        encode_token=encode_token, chunk_size=pcfg.chunk_size,
-                    )
+                    cache.ev_val_n_circuits = len(ckpt.circuits)
+                    last_commit_fid = (float(c_met2["cum_kl"]), float(c_met2["cum_tail_kl"]), float(c_met2["cum_ag"]))
+            if ok:
+                committed.append(cand.name)
+                cache.cached_hyb_run = None
+                cache.hyb_guard_run = None
+                cache.hyb_guard_logits = None
+                cache.failed_unit_sets.clear()
+                if len(committed) < pcfg.max_commits_per_step and (pcfg.max_cum_kl - cur_kl) >= 1e-4:
+                    hyb_cached, hyb_logits_val_cur, hyb_lse_val_cur, hyb_top1_val_cur, hyb_ent_val_cur, hyb_expw_val_cur, cur_val_segs = _ensure_hyb_runs()
                     ev_cached = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T), x.detach().cpu(), encode_token=encode_token)
+                    cur_cum_kl_loc = (
+                        _kl_tail_agree(orig_loc, hyb_cached.logits[vs:], None if pos_mask is None else pos_mask[vs:],
+                                       base_lse=orig_lse_loc, base_top1=orig_top1_loc)[0]
+                        if use_guard
+                        else cur_kl
+                    )
+                    hyb_lse_loc = hyb_lse_val_cur[:n_loc] if (use_guard and hyb_lse_val_cur is not None) else hyb_lse_val_cur
+                    hyb_top1_loc = hyb_top1_val_cur[:n_loc] if (use_guard and hyb_top1_val_cur is not None) else hyb_top1_val_cur
+                    hyb_ent_loc = hyb_ent_val_cur[:n_loc] if (use_guard and hyb_ent_val_cur is not None) else hyb_ent_val_cur
+                    hyb_expw_loc = hyb_expw_val_cur[:n_loc] if (use_guard and hyb_expw_val_cur is not None) else hyb_expw_val_cur
+            else:
+                cache.failed_unit_sets.add(hs_key)
 
     ckpt.round_idx += 1
-    rec = ckpt.eval_cumulative_fidelity(
-        x_val, orig_logits=orig_logits_val, pos_mask=pm_val, device=dev, dtype=dt,
-        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
-    )
+    if committed:
+        cache.cached_relp = None
+        if last_commit_fid is not None:
+            mkl_f, tkl_f, ag_f = last_commit_fid
+            prog_f = ckpt.build_program(simplify=True)
+            rec = {
+                "round": ckpt.round_idx,
+                "n_circuits": len(ckpt.circuits),
+                "peeled_units": len(ckpt.peeled_units),
+                "remainder_units": ckpt.remainder_units,
+                "total_units": ckpt._total_orig_units,
+                "hole_fraction": ckpt.hole_fraction,
+                "cum_kl": round(mkl_f, 5),
+                "cum_tail_kl": round(tkl_f, 5),
+                "cum_agree": round(ag_f, 4),
+                "program_dof": shrdlu.program_dof(prog_f),
+            }
+        else:
+            rec = ckpt.eval_cumulative_fidelity(
+                x_val, orig_logits=orig_logits_val, orig_lse=orig_lse_val, orig_top1=orig_top1_val,
+                orig_ent=orig_ent_val, orig_expw=orig_expw_val,
+                pos_mask=pm_val, device=dev, dtype=dt,
+                prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            )
+        cache.cur_fid = dict(rec)
+    else:
+        rec = dict(cur_fid)
+        rec["round"] = ckpt.round_idx
+        cache.cur_fid = dict(rec)
     rec["committed"] = committed
     rec["layer_range"] = list(layer_range) if layer_range is not None else None
     rec["tier1_rejected_r2"] = tier1_rejected_r2
@@ -2155,7 +3250,13 @@ def peel_loop(
     Repeats until an entire bottom-up sweep commits 0 new circuits or the KL budget is reached.
     """
     t0 = time.perf_counter()
+    tok_id_eff, decode_token, encode_token = dec_mod._resolve_tokenizer_io(
+        tokenizer if tokenizer is not None else ckpt.tokenizer, decode_token, encode_token
+    )
+    if tok_id_eff and ckpt.tokenizer is None:
+        ckpt.tokenizer = tok_id_eff
     pcfg = cfg or PeelConfig()
+    dev, dt = resolve_eval_device_dtype(device or pcfg.device, dtype or pcfg.dtype, fallback_device=x.device, work_size=x.numel() * ckpt.orig.d)
     L = ckpt.orig.n_layers
     band = max(1, int(layers_per_band))
     bands = [(lo, min(L, lo + band)) for lo in range(0, L, band)]
@@ -2163,6 +3264,9 @@ def peel_loop(
     tot_dead_ov = 0
     tot_dead_mlp = 0
     tot_dead_heads = 0
+
+    # Thread one cross-band cache across all bands and outer sweeps!
+    loop_cache = _PeelCache()
 
     for outer in range(max(1, int(max_outer_rounds))):
         outer_commits = 0
@@ -2174,9 +3278,17 @@ def peel_loop(
                 ckpt, x, cfg=pcfg, decompile_cfg=decompile_cfg,
                 pos_mask=pos_mask, layer_range=(lo, hi),
                 decode_token=decode_token, encode_token=encode_token,
-                tokenizer=tokenizer, device=device, dtype=dtype,
+                tokenizer=tokenizer, device=dev, dtype=dt,
+                _cache=loop_cache,
             )
-            dead_info = prune_dead_remainder(ckpt.remainder)
+            touched_p: set[int] = set()
+            dead_info = prune_dead_remainder(ckpt.remainder, touched_out=touched_p)
+            if touched_p:
+                ckpt.invalidate_remainder_units()
+            if loop_cache.prep_rem is not None and touched_p:
+                np_p = loop_cache.prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
+                for tl in touched_p:
+                    loop_cache.prep_rem.layers[tl] = np_p.layers[tl]
             tot_dead_ov += dead_info["dead_ov_channels"]
             tot_dead_mlp += dead_info["dead_mlp_units"]
             tot_dead_heads += dead_info["dead_heads"]
@@ -2197,10 +3309,21 @@ def peel_loop(
                 max_tail_kl=max(0.02, pcfg.max_step_kl_inc * 2.0),
                 sigfigs=None,
                 max_rounds=1,
-                device=device or pcfg.device,
-                dtype=dtype or pcfg.dtype,
+                device=dev,
+                dtype=dt,
             )
             ckpt.remainder = s_res.listing
+            # Remainder weights changed globally -> refresh remainder-derived caches (keep orig_logits_val!)
+            loop_cache.prep_rem = None
+            loop_cache.orig_expw_val = None
+            loop_cache.cached_rs_lenses = None
+            loop_cache.cached_relp = None
+            loop_cache.cached_hyb_run = None
+            loop_cache.hyb_guard_run = None
+            loop_cache.hyb_guard_logits = None
+            loop_cache.cur_fid = None
+            loop_cache.shared_io.clear()
+            loop_cache.failed_unit_sets.clear()
             simp_info = {
                 "raw_units": s_res.report["raw"]["units"],
                 "simplified_units": s_res.report["simplified"]["units"],
@@ -2222,11 +3345,18 @@ def peel_loop(
             break
 
     vs = int(x.shape[0]) // 2
-    final_fid = ckpt.eval_cumulative_fidelity(
-        x[vs:], pos_mask=(None if pos_mask is None else pos_mask[vs:]),
-        device=device or pcfg.device, dtype=dtype or pcfg.dtype,
-        encode_token=encode_token, chunk_size=pcfg.chunk_size,
-    )
+    if loop_cache.cur_fid is not None:
+        final_fid = dict(loop_cache.cur_fid)
+        final_fid["round"] = ckpt.round_idx
+    else:
+        final_fid = ckpt.eval_cumulative_fidelity(
+            x[vs:], orig_logits=loop_cache.orig_logits_val,
+            orig_lse=loop_cache.orig_lse_val, orig_top1=loop_cache.orig_top1_val,
+            orig_ent=loop_cache.orig_ent_val, orig_expw=loop_cache.orig_expw_val,
+            pos_mask=(None if pos_mask is None else pos_mask[vs:]),
+            device=dev, dtype=dt, prepared_rem=loop_cache.prep_rem,
+            encode_token=encode_token, chunk_size=pcfg.chunk_size,
+        )
     return {
         "final": final_fid,
         "sweeps": sweep_logs,
@@ -2259,12 +3389,54 @@ def peel_with_probes(
     split AND a held-out guard slice of `x_general` (preventing any regression on general text!).
     """
     t0 = time.perf_counter()
+    tok_id_eff, decode_token, encode_token = dec_mod._resolve_tokenizer_io(
+        tokenizer if tokenizer is not None else ckpt.tokenizer, decode_token, encode_token
+    )
+    if tok_id_eff and ckpt.tokenizer is None:
+        ckpt.tokenizer = tok_id_eff
     pcfg = cfg or PeelConfig()
+    dev, dt = resolve_eval_device_dtype(device or pcfg.device, dtype or pcfg.dtype, fallback_device=x_general.device, work_size=x_general.numel() * ckpt.orig.d)
     L = ckpt.orig.n_layers
     band = max(1, int(layers_per_band))
     bands = [(lo, min(L, lo + band)) for lo in range(0, L, band)]
     vs_gen = int(x_general.shape[0]) // 2
     x_guard = x_general[vs_gen : vs_gen + max(2, int(max_general_guard))]
+
+    # Precompute `x_guard` original logits/refs, `prep_rem`, `shared_io`, `hyb_guard_run`,
+    # and shared `rs_lenses` ONCE across all probe domains & bands!
+    shared_prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+    orig_logits_guard = _interpret_logits_chunked(
+        ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+    )
+    use_hidden_kl_p = ckpt.orig.out >= 4096
+    orig_lse_guard: torch.Tensor | None = None
+    orig_ent_guard: torch.Tensor | None = None
+    orig_expw_guard: torch.Tensor | None = None
+    orig_top1_guard: torch.Tensor | None = None
+    if use_hidden_kl_p:
+        orig_ent_guard, orig_expw_guard, orig_top1_guard = dec_mod._precompute_hidden_kl_ref(
+            orig_logits_guard, shared_prep_rem.reads,
+        )
+    else:
+        orig_lse_guard, orig_top1_guard = _precompute_lse_top1(orig_logits_guard)
+    shared_io: dict[str, Any] = {}
+    shared_hyb_guard_run: interp.Run | None = None
+    shared_hyb_guard_logits: torch.Tensor | None = None
+    shared_rs_lenses: lens.RSLenses | None = None
+    rs_peeled_at_fit = len(ckpt.peeled_units)
+    if ckpt.remainder.n_layers >= 1 and (decompile_cfg is None or decompile_cfg.fit_rs_lens):
+        T_g = int(x_general.shape[1])
+        n_rs = max(1, vs_gen)
+        shared_rs_lenses = lens.fit_rs_lenses(
+            ckpt.remainder,
+            x_general[:n_rs].to(dev),
+            device=dev,
+            dtype=dt,
+            skip_first=min(4, max(0, T_g // 8)) if T_g >= 16 else 0,
+            max_docs=min(n_rs, 16),
+            max_seq=min(T_g, 128),
+        )
+        rs_peeled_at_fit = len(ckpt.peeled_units)
 
     domain_logs: dict[str, Any] = {}
     tot_dead_ov = tot_dead_mlp = tot_dead_heads = 0
@@ -2272,6 +3444,75 @@ def peel_with_probes(
     for dom, x_probe in probe_batches.items():
         if x_probe.ndim != 2 or x_probe.shape[0] < 2:
             continue
+        # Refresh shared `rs_lenses` only if >5% of units have been peeled since last fit!
+        if shared_rs_lenses is not None and (len(ckpt.peeled_units) - rs_peeled_at_fit) > 0.05 * ckpt._total_orig_units:
+            T_g = int(x_general.shape[1])
+            shared_rs_lenses = lens.fit_rs_lenses(
+                ckpt.remainder,
+                x_general[:vs_gen].to(dev),
+                device=dev,
+                dtype=dt,
+                skip_first=min(4, max(0, T_g // 8)) if T_g >= 16 else 0,
+                max_docs=min(vs_gen, 16),
+                max_seq=min(T_g, 128),
+            )
+            rs_peeled_at_fit = len(ckpt.peeled_units)
+
+        vs_p = int(x_probe.shape[0]) // 2
+        orig_probe_val = _interpret_logits_chunked(
+            ckpt.orig, x_probe[vs_p:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+        )
+        orig_lse_p: torch.Tensor | None = None
+        orig_ent_p: torch.Tensor | None = None
+        orig_expw_p: torch.Tensor | None = None
+        orig_top1_p: torch.Tensor | None = None
+        if use_hidden_kl_p:
+            orig_ent_p, orig_expw_p, orig_top1_p = dec_mod._precompute_hidden_kl_ref(
+                orig_probe_val, shared_prep_rem.reads,
+            )
+        else:
+            orig_lse_p, orig_top1_p = _precompute_lse_top1(orig_probe_val)
+        if x_probe.shape[1] == x_guard.shape[1]:
+            dom_orig_val = torch.cat([orig_probe_val.to(orig_logits_guard.device), orig_logits_guard], dim=0)
+            dom_lse_val = (
+                torch.cat([orig_lse_p.to(orig_lse_guard.device), orig_lse_guard], dim=0)
+                if (orig_lse_p is not None and orig_lse_guard is not None)
+                else None
+            )
+            dom_ent_val = (
+                torch.cat([orig_ent_p.to(orig_ent_guard.device), orig_ent_guard], dim=0)
+                if (orig_ent_p is not None and orig_ent_guard is not None)
+                else None
+            )
+            dom_expw_val = (
+                torch.cat([orig_expw_p.to(orig_expw_guard.device), orig_expw_guard], dim=0)
+                if (orig_expw_p is not None and orig_expw_guard is not None)
+                else None
+            )
+            dom_top1_val = (
+                torch.cat([orig_top1_p.to(orig_top1_guard.device), orig_top1_guard], dim=0)
+                if (orig_top1_p is not None and orig_top1_guard is not None)
+                else None
+            )
+        else:
+            dom_orig_val = orig_probe_val
+            dom_lse_val = orig_lse_p
+            dom_ent_val = orig_ent_p
+            dom_expw_val = orig_expw_p
+            dom_top1_val = orig_top1_p
+        dom_cache = _PeelCache(
+            orig_logits_val=dom_orig_val,
+            orig_lse_val=dom_lse_val,
+            orig_top1_val=dom_top1_val,
+            orig_ent_val=dom_ent_val,
+            orig_expw_val=dom_expw_val,
+            prep_rem=shared_prep_rem,
+            cached_rs_lenses=shared_rs_lenses,
+            hyb_guard_run=shared_hyb_guard_run,
+            hyb_guard_logits=shared_hyb_guard_logits,
+            shared_io=shared_io,
+        )
+
         dom_recs: list[dict[str, Any]] = []
         dom_commits: list[str] = []
         for lo, hi in bands:
@@ -2281,9 +3522,22 @@ def peel_with_probes(
                 ckpt, x_probe, cfg=pcfg, decompile_cfg=decompile_cfg,
                 layer_range=(lo, hi), x_eval_guard=x_guard,
                 decode_token=decode_token, encode_token=encode_token,
-                tokenizer=tokenizer, device=device, dtype=dtype,
+                tokenizer=tokenizer, device=dev, dtype=dt,
+                _cache=dom_cache,
             )
-            dead_info = prune_dead_remainder(ckpt.remainder)
+            shared_prep_rem = dom_cache.prep_rem
+            shared_hyb_guard_run = dom_cache.hyb_guard_run
+            shared_hyb_guard_logits = dom_cache.hyb_guard_logits
+            if dom_cache.cached_rs_lenses is not None:
+                shared_rs_lenses = dom_cache.cached_rs_lenses
+            touched_p: set[int] = set()
+            dead_info = prune_dead_remainder(ckpt.remainder, touched_out=touched_p)
+            if touched_p:
+                ckpt.invalidate_remainder_units()
+            if shared_prep_rem is not None and touched_p:
+                np_sp = shared_prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
+                for tl in touched_p:
+                    shared_prep_rem.layers[tl] = np_sp.layers[tl]
             tot_dead_ov += dead_info["dead_ov_channels"]
             tot_dead_mlp += dead_info["dead_mlp_units"]
             tot_dead_heads += dead_info["dead_heads"]
@@ -2294,9 +3548,16 @@ def peel_with_probes(
                 break
         domain_logs[dom] = {"committed": dom_commits, "bands": dom_recs}
 
+    same_gen_guard = int(x_general[vs_gen:].shape[0]) == int(x_guard.shape[0])
     final_gen = ckpt.eval_cumulative_fidelity(
         x_general[vs_gen:],
-        device=device or pcfg.device, dtype=dtype or pcfg.dtype,
+        orig_logits=(orig_logits_guard if same_gen_guard else None),
+        orig_lse=(orig_lse_guard if same_gen_guard else None),
+        orig_top1=(orig_top1_guard if same_gen_guard else None),
+        orig_ent=(orig_ent_guard if same_gen_guard else None),
+        orig_expw=(orig_expw_guard if same_gen_guard else None),
+        hyb_logits=(shared_hyb_guard_logits if same_gen_guard else None),
+        device=dev, dtype=dt, prepared_rem=shared_prep_rem,
         encode_token=encode_token, chunk_size=pcfg.chunk_size,
     )
     return {
@@ -2346,10 +3607,18 @@ def peel_from_prompt(
     x_dev_c = x_corpus.to(dev)
     x_val = x_dev_c[vs:]
     T_c = int(x_corpus.shape[1])
-    prep_rem = interp.prepare_listing(ckpt.remainder, device=dev, dtype=dt)
-    orig_logits_val = interp.interpret(ckpt.orig, x_val, dtype=dt, device=dev, logits_only=True).logits
-    cur_kl = float(ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt, prepared_rem=prep_rem, encode_token=encode_token)["cum_kl"])
-    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem, encode_token=encode_token)
+    prep_rem = interp.prepare_listing(ckpt.remainder, device=dev, dtype=dt, logits_only=False)
+    orig_logits_val = _interpret_logits_chunked(
+        ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+    )
+    cur_kl = float(ckpt.eval_cumulative_fidelity(
+        x_val, orig_logits=orig_logits_val, device=dev, dtype=dt,
+        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+    )["cum_kl"])
+    hyb_c = ckpt.run_hybrid(
+        x_dev_c, device=dev, dtype=dt, logits_only=False,
+        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+    )
     ev_c = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu(), encode_token=encode_token)
 
     promoted: list[str] = []
@@ -2387,11 +3656,17 @@ def peel_from_prompt(
                 )
                 if ok:
                     promoted.append(cand.name)
-                    hyb_c = ckpt.run_hybrid(x_dev_c, device=dev, dtype=dt, logits_only=False, prepared_rem=prep_rem, encode_token=encode_token)
+                    hyb_c = ckpt.run_hybrid(
+                        x_dev_c, device=dev, dtype=dt, logits_only=False,
+                        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                    )
                     ev_c = _eval_bindings_env(ckpt.build_program(simplify=False, seq_len=T_c), x_corpus.detach().cpu(), encode_token=encode_token)
 
     ckpt.round_idx += 1
-    rec = ckpt.eval_cumulative_fidelity(x_val, orig_logits=orig_logits_val, device=dev, dtype=dt, prepared_rem=prep_rem, encode_token=encode_token)
+    rec = ckpt.eval_cumulative_fidelity(
+        x_val, orig_logits=orig_logits_val, device=dev, dtype=dt,
+        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+    )
     rec["promoted_from_prompt"] = promoted
     rec["prompt_zooids"] = pres.stats.get("zooids_traced", 0)
     rec["elapsed_s"] = round(time.perf_counter() - t0, 3)
