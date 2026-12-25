@@ -310,5 +310,26 @@ def test_peel_prune_dead_remainder_mean_ablate_gate_and_bottom_up_loop():
     assert loop_res["final"]["cum_agree"] >= 0.99
 
 
+def test_peel_combine_rules_bound_to_committed_circuits_and_roundtrip(tmp_path):
+    """`combine_rules` live on each committed `PeeledCircuit`, round-trip through save/load, and
+    never appear in `program.shrdlu` unless their owning circuit was actually committed."""
+    lst = compile_program("(hybrid (n 6) (in 4) (out 4) (readout all) causal nope (shift 1 in))")
+    c1 = peel.PeeledCircuit(
+        name="rule-a", kind="mlp-rule", expr=["=", "in", 0], def_head="define-rep",
+        units=["L0 OV 0.0"], bridges=[], bank_dof=16, expr_dof=2, round_added=1, source="mechanistic",
+        combine_rules=[["boost", "rule-a", ["out", 1], 1.5]],
+    )
+    ckpt = peel.DecompileCheckpoint(lst, circuits=[c1])
+    txt = ckpt.format_program(simplify=True)
+    # Single-use trivial `rule-a` inlines directly into `(boost (= in 0) (out 1) 1.5)`!
+    assert "(boost (= in 0) (out 1) 1.5)" in txt
+    sdir = ckpt.save(tmp_path / "bound_rules_ckpt")
+    loaded = peel.DecompileCheckpoint.load(sdir, orig=lst)
+    assert len(loaded.circuits) == 1
+    assert loaded.circuits[0].combine_rules == [["boost", "rule-a", ["out", 1], 1.5]]
+    assert "(boost (= in 0) (out 1) 1.5)" in loaded.format_program(simplify=True)
+
+
+
 
 

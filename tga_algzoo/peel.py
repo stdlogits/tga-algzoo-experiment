@@ -66,6 +66,7 @@ class PeeledCircuit:
     ctrl_kl: float = 0.0
     subspace_r2: float = 1.0
     gloss: str = ""
+    combine_rules: list[Any] = field(default_factory=list)
 
 
 @dataclass
@@ -553,15 +554,20 @@ class DecompileCheckpoint:
 
         rem_live = self.remainder_units
         bound_now = set(names) | {"in", "out", "x", "pos", "n", "uniform"}
+        all_combine_rules = [r for c in self.circuits for r in c.combine_rules] + list(self.combine_rules)
         if self.final_expr is not None and rem_live == 0:
             body.append(copy.deepcopy(self.final_expr))
-        elif self.orig.vocab is not None and self.orig.out > 1 and (self.combine_rules or rem_live > 0):
+        elif self.orig.vocab is not None and self.orig.out > 1 and (all_combine_rules or rem_live > 0):
             rules: list[Any] = []
-            for r in self.combine_rules:
+            seen_rk: set[str] = set()
+            for r in all_combine_rules:
                 refs: set[str] = set()
                 shrdlu_opt._collect_free_refs(r, refs)
                 if refs <= bound_now:
-                    rules.append(copy.deepcopy(r))
+                    rk = shrdlu.format_expr(r, width=10_000)
+                    if rk not in seen_rk:
+                        seen_rk.add(rk)
+                        rules.append(copy.deepcopy(r))
             if rem_live > 0 or not rules:
                 hole_in = names[-8:] if names else ["in"]
                 rules.append(["?", ["in", *hole_in], ["out", self.orig.out]])
@@ -796,6 +802,7 @@ class DecompileCheckpoint:
                 "round_added": c.round_added, "source": c.source,
                 "local_kl": c.local_kl, "ctrl_kl": c.ctrl_kl,
                 "subspace_r2": c.subspace_r2, "gloss": c.gloss,
+                "combine_rules": c.combine_rules,
             })
         if bridge_arrays:
             np.savez(out_dir / "bridges.npz", **bridge_arrays)
@@ -850,6 +857,7 @@ class DecompileCheckpoint:
                         round_added=int(cm["round_added"]), source=str(cm["source"]),
                         local_kl=float(cm.get("local_kl", 0.0)), ctrl_kl=float(cm.get("ctrl_kl", 0.0)),
                         subspace_r2=float(cm.get("subspace_r2", 1.0)), gloss=str(cm.get("gloss", "")),
+                        combine_rules=list(cm.get("combine_rules", [])),
                     )
                 )
         finally:
@@ -1800,14 +1808,24 @@ def peel_step(
             seed_combine_cands.extend(_extract_combine_rules(def_expr_by_name["draft"][1]))
         else:
             seed_combine_cands.extend(_extract_combine_rules(dres.program.body[-1]))
-        existing_rule_keys = {shrdlu.format_expr(r, width=10_000) for r in ckpt.combine_rules}
+
+        def _rename_ref(form_x: Any, old_nm: str, new_nm: str) -> Any:
+            if old_nm == new_nm:
+                return copy.deepcopy(form_x)
+            if isinstance(form_x, str):
+                return new_nm if form_x == old_nm else form_x
+            if isinstance(form_x, list):
+                return [_rename_ref(z, old_nm, new_nm) for z in form_x]
+            return copy.deepcopy(form_x)
+
+        rules_by_ref: dict[str, list[Any]] = {}
         for r in seed_combine_cands:
             refs_r: set[str] = set()
             shrdlu_opt._collect_free_refs(r, refs_r)
-            rk = shrdlu.format_expr(r, width=10_000)
-            if "draft" not in refs_r and rk not in existing_rule_keys:
-                ckpt.combine_rules.append(r)
-                existing_rule_keys.add(rk)
+            if "draft" in refs_r:
+                continue
+            for ref_nm in refs_r - {"in", "out", "x", "pos", "n", "uniform"}:
+                rules_by_ref.setdefault(ref_nm, []).append(r)
 
         used_nms = {c.name for c in ckpt.circuits} | {"in", "out", "x", "pos", "n", "lg", "draft", "uniform"}
         f_cap_t1 = min(pcfg.max_bridge_features, max(2, (vs * T) // 16))
@@ -1915,6 +1933,21 @@ def peel_step(
                     idx_n += 1
                 nm = f"{nm_orig}-r{idx_n}"
 
+            # Bind readout `combine` rules strictly to THIS `PeeledCircuit` so rejected circuits
+            # never leak orphan rules and multi-sweep peeling never emits duplicate rules!
+            cand_rules: list[Any] = []
+            pv_rule = pv.get("combine_rule")
+            if isinstance(pv_rule, list) and pv_rule and pv_rule[0] in ("boost", "suppress", "copy"):
+                r_own = copy.deepcopy(pv_rule)
+                if r_own[0] in ("boost", "suppress") and len(r_own) >= 3:
+                    r_own[1] = nm
+                elif r_own[0] == "copy" and len(r_own) >= 2:
+                    r_own[1] = nm
+                cand_rules.append(r_own)
+            else:
+                for r_ref in rules_by_ref.get(nm_orig, ()):
+                    cand_rules.append(_rename_ref(r_ref, nm_orig, nm))
+
             cand = PeeledCircuit(
                 name=nm, kind=kind_pv, expr=ex_c, def_head=def_h,
                 units=ov_mlp_u, bridges=bridges,
@@ -1925,6 +1958,7 @@ def peel_step(
                 ctrl_kl=float(pv.get("control_kl") or 0.0),
                 subspace_r2=round(float(r2_va_t1), 4),
                 gloss=str(pv.get("gloss") or pv.get("notes", "")),
+                combine_rules=cand_rules,
             )
             ok, cur_kl, _, reason = _commit_circuit_if_cum_ok(
                 ckpt, cand, x_val, orig_logits_val, pcfg,
@@ -1938,12 +1972,6 @@ def peel_step(
                 used_nms.add(nm)
                 committed.append(nm)
                 extra_ckpt_binds.append((nm, ex_c))
-                # Rewrite matching literal condition in `combine_rules` to reference `nm` directly!
-                ex_key = shrdlu.format_expr(ex_c, width=10_000)
-                for cr in ckpt.combine_rules:
-                    if isinstance(cr, list) and len(cr) >= 3 and cr[0] in ("boost", "suppress"):
-                        if shrdlu.format_expr(cr[1], width=10_000) == ex_key:
-                            cr[1] = nm
             elif reason == "mean_ablate":
                 tier1_rejected_mean_ablate += 1
             else:

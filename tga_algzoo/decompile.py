@@ -31,6 +31,7 @@ candidate-menu search, zero head-as-primitive assumptions, and zero secret neura
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import time
@@ -2720,6 +2721,11 @@ class _CircuitEntry:
     head: int | None = None
 
     def to_provenance(self) -> dict[str, Any]:
+        c_rule = (
+            copy.deepcopy(self.expr)
+            if (isinstance(self.expr, list) and self.expr and self.expr[0] in ("boost", "suppress", "copy"))
+            else None
+        )
         return {
             "name": self.name,
             "kind": self.kind,
@@ -2740,6 +2746,7 @@ class _CircuitEntry:
             "relp_score": self.relp_score,
             "notes": self.notes,
             "gloss": self.gloss,
+            "combine_rule": c_rule,
         }
 
 # --- Memory-safe metrics & helpers ---------------------------------------------------------------
