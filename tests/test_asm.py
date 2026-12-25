@@ -188,6 +188,10 @@ def test_the_doc_listing_round_trips():
     "(btga (n 2) (readout all) (layers 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # removed (layers L)
     "(btga (n 2) (readout all) (blocks 1 1) (block-routing 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # removed (block-routing K)
     "(hybrid (n 2) (readout all) (blocks 1 2) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # missing (conv K)
+    "(hybrid (n 2) (readout all) bidirectional (blocks 1 2) (h 1 2) (mlp 0) (conv 4) (in 2) (out 3) (d 2))",  # forbidden on hybrid
+    "(bgdn (n 2) (readout all) ape (blocks 1 1) (h 1 2) (mlp 0) (conv 4) (in 2) (out 3) (d 2))",  # forbidden on bgdn
+    "(btga (n 2) (readout all) causal (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # old flag
+    "(btga (n 2) (readout all) nope (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))",  # old flag
     "(bgdn (n 2) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (conv 4) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # wrong mixer
     "(btga (n 0) (readout all) (blocks 1 1) (h 1 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # n < 1
     "(btga (n 2) (readout all) (blocks 1 1) (h 0 2) (mlp 0) (in 2) (out 3) (d 2))\n(L 0 btga (h 0))",  # H < 1
@@ -309,6 +313,7 @@ def test_dbc_blocks_header_routing_and_2xh_roundtrip(n_blocks, k, perturb_router
     assert f"(blocks {n_blocks} {k})" in text
     assert "(bgdn 4 4) (btga 2 8)" in text
     assert "block-routing" not in text
+    assert "bidirectional" not in text and "ape" not in text and "causal" not in text and "nope" not in text
     if perturb_routers:
         assert "(router " in text
     else:
