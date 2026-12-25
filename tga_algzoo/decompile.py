@@ -546,16 +546,30 @@ class _SubspacePatcher:
                         Yh_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
                     )
 
+        use_br = self.lst.routing_block_size > 0
+        if use_br:
+            site = f"L{l} {sublayer}"
+            next_site = "output" if next_sub == "output" else f"L{next_l} {next_sub}"
+            base_val = _slice_br_run(self.base_run, vs, B, self.device, self.dtype, (site, next_site))
+            x_val = self.x[vs:]
+
+            def _eval_delta(delta_new: torch.Tensor) -> torch.Tensor:
+                ns, br_init = interp.br_state_with_delta(self.lst, base_val, site, delta_new - delta_true_val)
+                return interp.interpret(
+                    self.lst, x_val, start_site=ns, br_init=br_init, logits_only=True, prepared=self.prep
+                ).logits
+        else:
+            def _eval_delta(delta_new: torch.Tensor) -> torch.Tensor:
+                return self.run_from_residual(next_l, next_sub, r_after - delta_true_val + delta_new)
+
         # 1. Symbolic patch in U_B
-        r_sym = r_after - delta_true_val + delta_hat_val
-        lg_sym = self.run_from_residual(next_l, next_sub, r_sym)
+        lg_sym = _eval_delta(delta_hat_val)
         sym_agree, sym_kl = self.metrics(lg_sym)
 
         # 2. Mean-ablation control in U_B (mean over BOTH batch and position so pure-position clocks like step-index aren't no-ops!)
         global_mu = delta_bank[:vs].mean(axis=(0, 1), keepdims=True)
         delta_mean = torch.as_tensor(global_mu, device=self.device, dtype=self.dtype).expand_as(delta_true_val)
-        r_mean = r_after - delta_true_val + delta_mean
-        lg_mean = self.run_from_residual(next_l, next_sub, r_mean)
+        lg_mean = _eval_delta(delta_mean)
         mean_agree, mean_kl = self.metrics(lg_mean)
 
         # 3. Freedom-matched control: joint `(batch, pos)` permutation of identical feature rank in U_B!
@@ -573,8 +587,7 @@ class _SubspacePatcher:
             delta_perm_val = torch.as_tensor(
                 Yp_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
             )
-        r_perm = r_after - delta_true_val + delta_perm_val
-        lg_perm = self.run_from_residual(next_l, next_sub, r_perm)
+        lg_perm = _eval_delta(delta_perm_val)
         perm_agree, perm_kl = self.metrics(lg_perm)
 
         return {
@@ -9813,8 +9826,7 @@ def decompile(
         for ly in lst.layers
     )
     can_run_ledger = (
-        lst.routing_block_size == 0
-        and lst.out <= cfg.max_discrete_table
+        lst.out <= cfg.max_discrete_table
         and len({(ly.heads, ly.head_dim) for ly in lst.layers}) <= 1
         and n_active_ov_mlp <= (cfg.top_k_ov_units + cfg.top_k_mlp_units)
     )

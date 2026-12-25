@@ -53,14 +53,17 @@ def test_unit_graph_and_draw(cfg, tmp_path):
     assert g["arch"] == cfg.arch
     assert g["circuit_agree"] == pytest.approx(1.0)
     assert all(e["drop"] >= 0.01 for e in g["edges"])
-    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.9)
-    assert rep["circuit_agree"] >= 0.85 or len(rep["nodes"]) == rep["n_units"]
+    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.99)
+    assert rep["circuit_agree"] >= 0.90 or len(rep["nodes"]) == rep["n_units"]
     assert "simplify" in rep
     assert "x" in rep["profiles"] and rep["tok_label"].startswith("rank")
     rd = rep["readout"]
-    if cfg.arch in ("btga", "hybrid"):
+    if cfg.arch in ("btga", "hybrid") and any(
+        (n["name"] if isinstance(n, dict) else n).startswith(f"L{cfg.n_layers - 1} OV")
+        for n in rep["nodes"]
+    ):
         assert 0.0 <= rd["pointer"]["attention_on_answer"] <= 1.0
-    else:
+    elif cfg.arch == "bgdn":
         assert "pointer" not in rd
     if cfg.arch == "btga":
         assert 0.0 <= rd["self"]["block_l0_changed"] <= 1.0
@@ -68,6 +71,28 @@ def test_unit_graph_and_draw(cfg, tmp_path):
         assert "self" not in rd
     png = tmp_path / f"{cfg.arch}.png"
     draw_circuit(rep, png, circuit_title(cfg.arch, rep), min_edge=0.01)
+    assert png.exists() and png.stat().st_size > 1000
+
+
+def test_unit_graph_2xh_hybrid_and_block_routing(tmp_path):
+    """Per-layer `(ly.heads, ly.head_dim)` profiles & readout work on 2xH/0.5xD hybrid + block routing."""
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=5,
+        arch="hybrid",
+        d_model=16,
+        n_blocks=2,
+        layers_per_block=2,
+        n_heads=2,
+        mlp_dim=16,
+    )
+    assert cfg.gdn_heads == 4 and cfg.gdn_head_dim == 4
+    lst = disassemble(build_model(cfg, seed=0).eval())
+    rep = circuit_report(lst, cfg, n_samples=128, simplify_samples=128, keep=0.95)
+    assert "L0 ALPHA 3" in rep["profiles"]  # 4 bGDN heads on layer 0
+    assert "L1 K 1.7" in rep["profiles"]    # 2x8 bTGA heads on layer 1
+    png = tmp_path / "hybrid_2xh_br.png"
+    draw_circuit(rep, png, circuit_title("hybrid_2xh_br", rep), min_edge=0.01)
     assert png.exists() and png.stat().st_size > 1000
 
 

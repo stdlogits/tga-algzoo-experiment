@@ -933,7 +933,11 @@ class _FastEval:
         prep = self.ensure_prep(self.cur_lst, logits_only=True)
         banks, partial = br_state
         bank_cache: tuple[list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, int, int]] | None = None
-        if banks and all(b.device == self.device and b.dtype == self.dtype for b in banks):
+        if (
+            banks
+            and all(b.device == self.device and b.dtype == self.dtype for b in banks)
+            and all(b.shape[1] == banks[0].shape[1] for b in banks)
+        ):
             key = tuple(id(b) for b in banks)
             cached = self._br_bank_cache
             if cached is not None and cached[0] == key:

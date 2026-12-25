@@ -97,11 +97,12 @@ def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
 
 
 def test_etaoin_heterogeneous_routed_roundtrip_and_rotation_invariance():
-    """Heterogeneous `(bgdn H1 D1) (btga H2 D2)` (`H*D != d`) + periodic `(block-routing K)` `(L l attn)` round-trips & is Q-invariant."""
+    """Heterogeneous `(bgdn H1 D1) (btga H2 D2)` (`H*D != d`) + periodic `(blocks B K)` `(L l attn)` round-trips & is Q-invariant."""
     lst = _make_heterogeneous_routed_listing(seed=3)
     text = asm.format_listing(lst)
     assert "(bgdn 2 8) (btga 1 16)" in text
-    assert "(block-routing 2)" in text
+    assert "(blocks 2 2)" in text
+    assert "block-routing" not in text
     assert "(L 0 attn" in text and "(L 3 attn" in text
     assert "(geom " not in text
     back = asm.parse(text)
@@ -184,8 +185,8 @@ def test_audit_regressions_etaoin_relp_and_lm_decompile():
     """Regressions for Gate 3 audit: parse/assemble validation, with_layer routers, relp pos_mask, input guards."""
     lst = _make_heterogeneous_routed_listing(seed=7)
 
-    # 1. assemble / config must reject block-routing & heterogeneous listings explicitly
-    with pytest.raises(ValueError, match="block|routing|depth"):
+    # 1. assemble / config must reject listings whose btga H*D != d
+    with pytest.raises(ValueError, match="heads\\*head_dim"):
         asm.config(lst, "prefix_parity")
 
     # 2. PreparedListing.with_layer must preserve readout routers

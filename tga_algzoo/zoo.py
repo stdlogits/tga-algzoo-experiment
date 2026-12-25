@@ -32,7 +32,14 @@ FAMILIES: dict[str, dict] = {
 }
 HYBRID_FAMILIES: tuple[str, ...] = ("2nd_argmax", "argmedian", "median")
 SEEDS = 5
-ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3, "eval_every": 2500, "eval_samples": 4096}
+ZOO_TRAIN = {
+    "steps": 6_000,
+    "batch_size": 2048,
+    "lr": 1.5e-3,
+    "cooldown_z_loss": 1e-5,
+    "eval_every": 1500,
+    "eval_samples": 4096,
+}
 
 
 def arc_params(task: str, h: int, n: int) -> int:
@@ -541,9 +548,13 @@ sequences each ({steps:,} steps × {batch:,}), where ARC's models see 2^30.
 In **bTGA**, queries and keys pass through SiLU and RMSNorm before a per-head bilinear routing
 matrix `B_h` mixes Q into K, and a sigmoid output gate multiplies each head's value output; in
 **bGDN**, depthwise-convolved SiLU + L2-normalized Q/K feed a negative-eigenvalue Gated DeltaNet
-recurrence with `B_h` routing. Because the nonlinearities, norms, and gates act channelwise, Q
-units, K units, OV units, SwiGLU MLP units, and bGDN α/β controls sit in a privileged basis. The
-code is in [stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
+recurrence with `B_h` routing (using `2×H / 0.5×D` head geometry relative to bTGA whenever
+`D_btga ≥ 8`, falling back to equal geometry on smaller widths). Models use Block AttnRes residual
+routing across `(blocks B K)`, `√(2/L)` residual branch scaling with learnable per-sublayer output
+scales, muP width-scaled readouts, and cooldown z-loss (`1e-5`). Because the nonlinearities, norms,
+and gates act channelwise, Q units, K units, OV units, SwiGLU MLP units, and bGDN α/β controls sit
+in a privileged basis. The code is in
+[stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
 
 ![twins beside ARC's models](figures/zoo_vs_arc.png)
 

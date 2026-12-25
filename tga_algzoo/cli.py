@@ -32,12 +32,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--n-heads", type=int, default=2)
     p_train.add_argument("--n-kv-heads", type=int, default=None)
     p_train.add_argument("--mlp-dim", type=int, default=16)
+    p_train.add_argument("--gdn-heads", type=int, default=None)
+    p_train.add_argument("--gdn-head-dim", type=int, default=None)
     p_train.add_argument(
         "--gdn-conv-size",
         type=int,
         default=4,
         help="Depthwise causal conv width for bGDN layers (--arch hybrid or bgdn).",
     )
+    p_train.add_argument("--n-blocks", type=int, default=None)
+    p_train.add_argument("--layers-per-block", type=int, default=None)
     p_train.add_argument("--causal", action="store_true")
     p_train.add_argument("--input-range", type=int, default=None,
                          help="Token vocabulary for discrete tasks (default: the task's own).")
@@ -52,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument("--warmup-frac", type=float, default=0.02)
     p_train.add_argument("--cooldown-frac", type=float, default=0.25)
+    p_train.add_argument("--cooldown-z-loss", type=float, default=1e-5)
     p_train.add_argument("--seed", type=int, default=0)
     p_train.add_argument("--data-seed", type=int, default=0)
     p_train.add_argument("--eval-every", type=int, default=500)
@@ -229,7 +234,11 @@ def main(argv: list[str] | None = None) -> None:
             n_heads=args.n_heads,
             n_kv_heads=args.n_kv_heads,
             mlp_dim=args.mlp_dim,
+            gdn_heads=args.gdn_heads,
+            gdn_head_dim=args.gdn_head_dim,
             gdn_conv_size=args.gdn_conv_size,
+            n_blocks=args.n_blocks,
+            layers_per_block=args.layers_per_block,
             causal=args.causal,
             pos_embed=not args.no_pos_embed,
             input_range=args.input_range,
@@ -240,6 +249,7 @@ def main(argv: list[str] | None = None) -> None:
             lr=args.lr,
             warmup_frac=args.warmup_frac,
             cooldown_frac=args.cooldown_frac,
+            cooldown_z_loss=args.cooldown_z_loss,
             seed=args.seed,
             data_seed=args.data_seed,
             eval_every=args.eval_every,

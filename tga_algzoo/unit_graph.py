@@ -2430,13 +2430,14 @@ def unit_profiles(
     n, last = cfg.seq_len, lst.n_layers - 1
     tg = tok_groups.cpu()
     ag = ans_groups.cpu()
-    H, D, M = lst.heads, lst.head_dim, lst.mlp_dim
+    M = lst.mlp_dim
 
     prof: dict[str, tuple[str, list[float]]] = {}
     if trace is not None:
         zeros_tok = [0.0] * n_tok
         zeros_ans = [0.0] * n_ans
         for li, ly in enumerate(lst.layers):
+            H, D = ly.heads, ly.head_dim
             lt = trace["layers"][li]
             lh: list[int] = lt["lh"]
             lh_map = {h: idx for idx, h in enumerate(lh)}
@@ -2497,6 +2498,7 @@ def unit_profiles(
     if run is None:
         run = interpret(lst, x)
     for li, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
         for h in range(H):
             if ly.mixer == "bgdn":
                 for ctrl in (f"L{li} ALPHA {h}", f"L{li} BETA {h}"):
@@ -2674,7 +2676,7 @@ def readout_report(
         dt = logits.dtype
         A_raw = run.layers[-1]["A"]
         if A_raw is not None:
-            lh = [h for h in range(lst.heads) if lst.layers[-1].ov[h, :, 2].any()]
+            lh = [h for h in range(lst.layers[-1].heads) if lst.layers[-1].ov[h, :, 2].any()]
             last_A = A_raw[:, lh] if lh else A_raw
         else:
             last_A = None

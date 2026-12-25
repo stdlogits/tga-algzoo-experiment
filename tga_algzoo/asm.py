@@ -203,8 +203,26 @@ class Listing:
     reads: np.ndarray           # [out, d]: the readout
     conv_size: int = 0          # bGDN conv width (> 0 for hybrid/bgdn, 0 for btga)
     val_bias: np.ndarray | None = None  # [d] learned constant token vector for continuous NoPE models
-    routing_block_size: int = 0         # > 0 enables banked depth-routed residuals every K layers
+    routing_block_size: int = 0         # block period K (defaults to n_layers = 1 block)
     readout_router: tuple[np.ndarray, np.ndarray] | None = None  # (query [d], bias [N_banks])
+
+    def __post_init__(self) -> None:
+        L = len(self.layers)
+        if L > 0 and self.routing_block_size <= 0:
+            self.routing_block_size = L
+        K = self.routing_block_size
+        if L > 0 and K > 0:
+            d = self.d
+            for l, ly in enumerate(self.layers):
+                n_banks = 1 + (l // K)
+                n_src_a = n_banks if (l % K == 0) else (n_banks + 1)
+                if n_src_a >= 2 and ly.attn_router is None:
+                    ly.attn_router = (np.zeros(d, dtype=np.float32), np.zeros(n_src_a, dtype=np.float32))
+                if self.mlp_dim > 0 and ly.mlp_router is None:
+                    ly.mlp_router = (np.zeros(d, dtype=np.float32), np.zeros(n_banks + 1, dtype=np.float32))
+            if self.readout_router is None:
+                n_ro = 1 + (L + K - 1) // K
+                self.readout_router = (np.zeros(d, dtype=np.float32), np.zeros(n_ro, dtype=np.float32))
 
     @property
     def n_layers(self) -> int:
@@ -340,7 +358,9 @@ def _parse_conv(form, K: int) -> np.ndarray:
     return np.array([_float(v, "conv weight") for v in form[1:]], dtype=np.float64)
 
 
-def _expected_mixers(arch: str, L: int, routing_block_size: int = 0) -> list[MixerType]:
+def _expected_mixers(
+    arch: str, L: int, routing_block_size: int = 0, block_size: int = 0
+) -> list[MixerType]:
     if L < 1:
         raise SyntaxError(f"{arch} listing needs at least 1 layer")
     if arch == "btga":
@@ -350,8 +370,11 @@ def _expected_mixers(arch: str, L: int, routing_block_size: int = 0) -> list[Mix
     if arch == "hybrid":
         if L < 2:
             raise SyntaxError(f"hybrid requires at least 2 layers, got {L}")
-        if routing_block_size > 0:
-            return ["btga" if (l + 1) % routing_block_size == 0 else "bgdn" for l in range(L)]
+        period = block_size if block_size > 0 else routing_block_size
+        if period > 0:
+            if period < 2:
+                raise SyntaxError(f"hybrid block size must be >= 2, got {period}")
+            return ["btga" if (l + 1) % period == 0 else "bgdn" for l in range(L)]
         return ["bgdn"] * (L - 1) + ["btga"]
     raise SyntaxError(f"unknown architecture {arch!r}")
 
@@ -393,7 +416,8 @@ def parse(text: str) -> Listing:
     arch = forms[0][0]
     _HEADER_ARITY = {
         "n": 2, "readout": 2, "h": 3, "bgdn": 3, "btga": 3,
-        "mlp": 2, "out": 2, "d": 2, "in": 2, "conv": 2, "block-routing": 2,
+        "mlp": 2, "out": 2, "d": 2, "in": 2, "conv": 2,
+        "blocks": 3,
     }
     _HEADER_FLAGS = {"val", "causal", "nope"}
     head = {}
@@ -411,7 +435,7 @@ def parse(text: str) -> Listing:
             head[key] = f
         else:
             raise SyntaxError(f"unexpected {arch} header item {f!r}")
-    for key in ("n", "readout", "mlp", "out", "d"):
+    for key in ("n", "readout", "blocks", "mlp", "out", "d"):
         if key not in head:
             raise SyntaxError(f"the {arch} form needs ({key} ...)")
     if not any(k in head for k in ("h", "bgdn", "btga")):
@@ -449,7 +473,14 @@ def parse(text: str) -> Listing:
     d = _int(head["d"][1], "d")
     if d < 1:
         raise SyntaxError(f"d must be >= 1, got {d}")
-    routing_block_size = _int(head["block-routing"][1], "block-routing") if "block-routing" in head else 0
+
+    blocks_b = _int(head["blocks"][1], "blocks count")
+    blocks_k = _int(head["blocks"][2], "layers per block")
+    if blocks_b < 1 or blocks_k < 1:
+        raise SyntaxError(f"(blocks B K) needs B >= 1 and K >= 1, got {blocks_b} {blocks_k}")
+    if arch == "hybrid" and blocks_k < 2:
+        raise SyntaxError(f"hybrid (blocks B K) requires K >= 2, got {blocks_k}")
+    routing_block_size = blocks_k
 
     has_bgdn = arch in ("hybrid", "bgdn")
     if has_bgdn:
@@ -468,8 +499,11 @@ def parse(text: str) -> Listing:
     vec = _Vectors(d, "d")
 
     layer_forms = [f for f in forms[1:] if isinstance(f, list) and f[:1] == ["L"]]
-    L = 1 + max((_int(f[1], "layer") for f in layer_forms), default=-1)
-    mixers = _expected_mixers(arch, L, routing_block_size)
+    max_layer_l = 1 + max((_int(f[1], "layer") for f in layer_forms), default=-1)
+    L = blocks_b * blocks_k
+    if max_layer_l > L:
+        raise SyntaxError(f"layer index {max_layer_l - 1} out of range for (blocks {blocks_b} {blocks_k})")
+    mixers = _expected_mixers(arch, L, routing_block_size, blocks_k)
     # First resolve any explicit per-layer mixer tags (for custom non-periodic hybrid schedules)
     for f in layer_forms:
         if len(f) >= 3 and f[2] in ("btga", "bgdn"):
@@ -496,6 +530,29 @@ def parse(text: str) -> Listing:
     layers = [_empty_layer(mx, lH, lD, M, d, K) for mx, (lH, lD) in zip(mixers, layer_hd)]
     readout_router: tuple[np.ndarray, np.ndarray] | None = None
 
+    def _expected_router_sources(l: int, sub: str) -> int | None:
+        if routing_block_size <= 0:
+            return None
+        n_banks = 1 + (l // routing_block_size)
+        if sub == "attn":
+            return n_banks if (l % routing_block_size == 0) else (n_banks + 1)
+        if sub == "mlp":
+            return n_banks + 1
+        return 1 + (L + routing_block_size - 1) // routing_block_size if L > 0 else 1
+
+    if routing_block_size > 0:
+        for l, ly in enumerate(layers):
+            n_src_a = _expected_router_sources(l, "attn")
+            if n_src_a is not None and n_src_a >= 2:
+                ly.attn_router = (np.zeros(d, dtype=np.float64), np.zeros(n_src_a, dtype=np.float64))
+            if M > 0:
+                n_src_m = _expected_router_sources(l, "mlp")
+                if n_src_m is not None and n_src_m >= 2:
+                    ly.mlp_router = (np.zeros(d, dtype=np.float64), np.zeros(n_src_m, dtype=np.float64))
+        n_src_ro = _expected_router_sources(L, "readout")
+        if n_src_ro is not None and n_src_ro >= 2:
+            readout_router = (np.zeros(d, dtype=np.float64), np.zeros(n_src_ro, dtype=np.float64))
+
     def _parse_router(form, expected_sources: int | None = None) -> tuple[np.ndarray, np.ndarray]:
         if not isinstance(form, list) or len(form) != 3 or form[0] != "router":
             raise SyntaxError(f"expected (router query (bias ...)), got {form!r}")
@@ -507,16 +564,6 @@ def parse(text: str) -> Listing:
         if expected_sources is not None and len(b_r) != expected_sources:
             raise SyntaxError(f"router bias expects {expected_sources} sources, got {len(b_r)}")
         return q_r, b_r
-
-    def _expected_router_sources(l: int, sub: str) -> int | None:
-        if routing_block_size <= 0:
-            return None
-        n_banks = 1 + (l // routing_block_size)
-        if sub == "attn":
-            return n_banks if (l % routing_block_size == 0) else (n_banks + 1)
-        if sub == "mlp":
-            return n_banks + 1
-        return 1 + (L + routing_block_size - 1) // routing_block_size if L > 0 else 1
 
     embed = np.zeros((vocab or 1, d))
     pos = np.zeros((n, d))
@@ -747,15 +794,32 @@ def format_listing(lst: Listing) -> str:
         bs = "(bias " + " ".join(num(c) for c in b_r.tolist()) + ")"
         return _form("router", [V(q_r), bs], 2)
 
-    br_part = f" (block-routing {lst.routing_block_size})" if lst.routing_block_size else ""
-    # Declare per-mixer-kind geometry once in the header when mixers differ (e.g. `(bgdn 4 128) (btga 2 256)`),
+    def _router_nondefault(rt: tuple[np.ndarray, np.ndarray] | None) -> bool:
+        return rt is not None and (bool(rt[0].any()) or bool(rt[1].any()))
+
+    K_u = lst.routing_block_size or lst.n_layers
+    if K_u < 1 or lst.n_layers % K_u != 0:
+        raise ValueError(f"routing_block_size ({K_u}) must divide n_layers ({lst.n_layers})")
+    B_u = lst.n_layers // K_u
+    blocks_part = f" (blocks {B_u} {K_u})"
+    periodic_attn = (
+        lst.arch == "hybrid"
+        and K_u >= 2
+        and [ly.mixer for ly in lst.layers] == (["bgdn"] * (K_u - 1) + ["btga"]) * B_u
+    )
+
+    # Declare per-mixer-kind geometry once in the header when mixers differ (e.g. `(bgdn 4 4) (btga 2 8)`),
     # otherwise keep compact `(h H D)` for uniform listings!
     all_hds = {(ly.heads, ly.head_dim) for ly in lst.layers}
     mixer_hd_hdr: dict[str, tuple[int, int]] = {}
     if len(all_hds) <= 1:
-        hd_part = f"(h {H} {D})"
+        if all_hds:
+            H0, D0 = next(iter(all_hds))
+        else:
+            H0, D0 = H, D
+        hd_part = f"(h {H0} {D0})"
         for mx in ("bgdn", "btga"):
-            mixer_hd_hdr[mx] = (H, D)
+            mixer_hd_hdr[mx] = (H0, D0)
     else:
         parts = []
         for mx in ("bgdn", "btga"):
@@ -767,20 +831,9 @@ def format_listing(lst: Listing) -> str:
                 parts.append(f"({mx} {dom_hd[0]} {dom_hd[1]})")
         hd_part = " ".join(parts) if parts else f"(h {H} {D})"
 
-    # When `block-routing` is enabled on `hybrid` and layer mixers follow the standard block period
-    # (`K-1` bgdn then `1` btga), omit redundant per-layer mixer tags and print `(L l attn ...)`!
-    periodic_attn = (
-        lst.routing_block_size > 0
-        and lst.arch == "hybrid"
-        and all(
-            ly.mixer == ("btga" if (l + 1) % lst.routing_block_size == 0 else "bgdn")
-            for l, ly in enumerate(lst.layers)
-        )
-    )
-
     lines = [
-        flags,
-        f"{indent_hdr}{hd_part} (mlp {lst.mlp_dim}){conv_part}{br_part} {inp} (out {lst.out})",
+        flags + blocks_part,
+        f"{indent_hdr}{hd_part} (mlp {lst.mlp_dim}){conv_part} {inp} (out {lst.out})",
         f"{indent_hdr}(d {lst.d}))",
         "",
     ]
@@ -804,7 +857,7 @@ def format_listing(lst: Listing) -> str:
         heads = []
         if (lH, lD) != mixer_hd_hdr.get(ly.mixer, (H, D)):
             heads.append(f"  (geom {lH} {lD})")
-        if ly.attn_router is not None:
+        if _router_nondefault(ly.attn_router):
             heads.append(_router_str(ly.attn_router))
         for h in range(lH):
             units = []
@@ -854,14 +907,14 @@ def format_listing(lst: Listing) -> str:
         lines += _nest(f"(L {l} {layer_tag}", heads) + [""]
         if lst.mlp_dim:
             units = []
-            if ly.mlp_router is not None:
+            if _router_nondefault(ly.mlp_router):
                 units.append(_router_str(ly.mlp_router))
             units += [_form(f"mlp {c}", [V(e) for e in ly.mlp[c]], 2)
                       for c in range(lst.mlp_dim) if ly.mlp[c].any()]
             lines += _nest(f"(L {l} mlp", units) + [""]
 
     rows = []
-    if lst.readout_router is not None:
+    if _router_nondefault(lst.readout_router):
         rows.append(_router_str(lst.readout_router))
     rows += [_form(f"out {c}", [V(e)], 2) for c, e in enumerate(lst.reads) if e.any()]
     lines += _nest("(readout", rows)
@@ -872,18 +925,40 @@ def format_listing(lst: Listing) -> str:
 
 def config(lst: Listing, task: str) -> ModelConfig:
     """The ModelConfig a listing describes, checked against `task`."""
-    if lst.routing_block_size > 0 or lst.readout_router is not None or any(
-        ly.attn_router is not None or ly.mlp_router is not None for ly in lst.layers
-    ):
-        raise ValueError("listings with banked depth routing cannot be assembled into standard ModelConfig")
-    if lst.heads * lst.head_dim != lst.d:
-        raise ValueError(f"standard ModelConfig requires heads*head_dim == d ({lst.heads}*{lst.head_dim} != {lst.d})")
-    for l, ly in enumerate(lst.layers):
-        if (ly.heads, ly.head_dim) != (lst.heads, lst.head_dim):
+    L = lst.n_layers
+    if lst.routing_block_size < 1 or L % lst.routing_block_size != 0:
+        raise ValueError(
+            f"block size {lst.routing_block_size} must be >= 1 and divide n_layers ({L})"
+        )
+    layers_per_block = lst.routing_block_size
+    n_blocks = L // layers_per_block
+
+    btga_hds = {(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == "btga"}
+    bgdn_hds = {(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == "bgdn"}
+    if len(btga_hds) > 1:
+        raise ValueError(f"ModelConfig requires uniform btga head geometry, got {sorted(btga_hds)}")
+    if len(bgdn_hds) > 1:
+        raise ValueError(f"ModelConfig requires uniform bgdn head geometry, got {sorted(bgdn_hds)}")
+
+    if btga_hds:
+        n_heads, d_btga = next(iter(btga_hds))
+        if n_heads * d_btga != lst.d:
             raise ValueError(
-                f"layer {l} has heterogeneous geometry ({ly.heads}, {ly.head_dim}) != ({lst.heads}, {lst.head_dim})"
+                f"ModelConfig requires btga heads*head_dim == d ({n_heads}*{d_btga} != {lst.d})"
             )
-    exp_mix = _expected_mixers(lst.arch, lst.n_layers)
+    else:
+        n_heads, d_btga = next(iter(bgdn_hds)) if bgdn_hds else (lst.heads, lst.head_dim)
+        if n_heads * d_btga != lst.d:
+            raise ValueError(
+                f"ModelConfig requires heads*head_dim == d ({n_heads}*{d_btga} != {lst.d})"
+            )
+
+    gdn_heads: int | None = None
+    gdn_head_dim: int | None = None
+    if bgdn_hds:
+        gdn_heads, gdn_head_dim = next(iter(bgdn_hds))
+
+    exp_mix = _expected_mixers(lst.arch, L, lst.routing_block_size, layers_per_block)
     got_mix = [ly.mixer for ly in lst.layers]
     if got_mix != exp_mix:
         raise ValueError(f"standard {lst.arch} ModelConfig expects mixers {exp_mix}, got {got_mix}")
@@ -892,10 +967,16 @@ def config(lst: Listing, task: str) -> ModelConfig:
         seq_len=lst.n,
         arch=lst.arch,
         d_model=lst.d,
-        n_layers=lst.n_layers,
-        n_heads=lst.heads,
+        n_layers=L,
+        n_heads=n_heads,
         mlp_dim=lst.mlp_dim,
+        gdn_heads=gdn_heads,
+        gdn_head_dim=gdn_head_dim,
         gdn_conv_size=lst.conv_size if lst.conv_size else 4,
+        n_blocks=n_blocks,
+        layers_per_block=layers_per_block,
+        branch_scale=1.0,
+        mup_base_dim=lst.d,
         causal=lst.causal,
         pos_embed=lst.pos_embed,
         readout=lst.readout,
@@ -913,7 +994,7 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
     """Build the exact model a listing describes, slot j at coordinate j and folded norm gains = 1."""
     model = build_model(config(lst, task))
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32)
-    H, D, d = lst.heads, lst.head_dim, lst.d
+    d = lst.d
     with torch.no_grad():
         if model.embed is not None:
             model.embed.weight.copy_(T(lst.embed))
@@ -925,32 +1006,45 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
         if model.pos_embed is not None:
             model.pos_embed.weight.copy_(T(lst.pos))
         for ly, blk in zip(lst.layers, model.blocks):
+            lH, lD = ly.heads, ly.head_dim
+            lHD = lH * lD
             a = blk.attn
             blk.pre_attn_norm.weight.fill_(1.0)
-            a.q_proj.weight.copy_(T(ly.q.reshape(H * D, d)))
-            a.k_proj.weight.copy_(T(ly.k.reshape(H * D, d)))
-            a.v_proj.weight.copy_(T(ly.ov[:, :, 1].reshape(H * D, d)))
-            a.o_proj.weight.copy_(T(ly.ov[:, :, 2].reshape(H * D, d)).T)
-            for h in range(H):
+            blk.attn_scale.fill_(1.0)
+            a.q_proj.weight.copy_(T(ly.q.reshape(lHD, d)))
+            a.k_proj.weight.copy_(T(ly.k.reshape(lHD, d)))
+            a.v_proj.weight.copy_(T(ly.ov[:, :, 1].reshape(lHD, d)))
+            a.o_proj.weight.copy_(T(ly.ov[:, :, 2].reshape(lHD, d)).T)
+            for h in range(lH):
                 a.qk_bilinear[h].copy_(T(ly.B[h]))
             if ly.mixer == "btga":
                 a.q_norm.copy_(T(ly.gamma))
-                a.gate_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(H * D, d)))
+                a.gate_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(lHD, d)))
             else:
-                a.g_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(H * D, d)))
-                a.q_conv.weight.copy_(T(ly.q_conv.reshape(H * D, 1, lst.conv_size)))
-                a.k_conv.weight.copy_(T(ly.k_conv.reshape(H * D, 1, lst.conv_size)))
-                a.v_conv.weight.copy_(T(ly.v_conv.reshape(H * D, 1, lst.conv_size)))
+                a.g_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(lHD, d)))
+                a.q_conv.weight.copy_(T(ly.q_conv.reshape(lHD, 1, lst.conv_size)))
+                a.k_conv.weight.copy_(T(ly.k_conv.reshape(lHD, 1, lst.conv_size)))
+                a.v_conv.weight.copy_(T(ly.v_conv.reshape(lHD, 1, lst.conv_size)))
                 a.a_proj.weight.copy_(T(ly.a_read))
                 a.b_proj.weight.copy_(T(ly.b_read))
                 a.A_log.copy_(T(ly.A_log))
                 a.dt_bias.copy_(T(ly.dt_bias))
                 a.output_norm.fill_(1.0)
+            if blk.attn_router is not None and ly.attn_router is not None:
+                blk.attn_router.query.copy_(T(ly.attn_router[0]))
+                blk.attn_router.bias.copy_(T(ly.attn_router[1]))
             if blk.mlp is not None:
                 blk.pre_mlp_norm.weight.fill_(1.0)
+                blk.mlp_scale.fill_(1.0)
                 blk.mlp.gate_proj.weight.copy_(T(ly.mlp[:, 0]))
                 blk.mlp.up_proj.weight.copy_(T(ly.mlp[:, 1]))
                 blk.mlp.down_proj.weight.copy_(T(ly.mlp[:, 2]).T)
+                if blk.mlp_router is not None and ly.mlp_router is not None:
+                    blk.mlp_router.query.copy_(T(ly.mlp_router[0]))
+                    blk.mlp_router.bias.copy_(T(ly.mlp_router[1]))
+        if model.readout_router is not None and lst.readout_router is not None:
+            model.readout_router.query.copy_(T(lst.readout_router[0]))
+            model.readout_router.bias.copy_(T(lst.readout_router[1]))
         model.final_norm.weight.fill_(1.0)
         model.unembed.weight.copy_(T(lst.reads))
     return model.eval()
@@ -1019,30 +1113,50 @@ def _listing(model, Q: np.ndarray) -> Listing:
     has_bgdn = cfg.arch in ("hybrid", "bgdn")
     K = cfg.gdn_conv_size if has_bgdn else 0
 
+    def rot_router(rt) -> tuple[np.ndarray, np.ndarray] | None:
+        if rt is None:
+            return None
+        return (f32(rot(W(rt.query)[None, :])[0]), f32(W(rt.bias)))
+
     layers: list[Layer] = []
     for blk in model.blocks:
         a, g = blk.attn, W(blk.pre_attn_norm.weight)
-        q_w = rot(W(a.q_proj.weight) * g).reshape(H, D, d)
-        k_w = rot(W(a.k_proj.weight) * g).reshape(H, D, d)
+        lH, lD = a.n_heads, a.head_dim
+        lHD = lH * lD
+        a_scale = float(getattr(blk, "branch_scale", 1.0)) * float(
+            blk.attn_scale.detach().cpu().double().item() if hasattr(blk, "attn_scale") else 1.0
+        )
+        q_w = rot(W(a.q_proj.weight) * g).reshape(lH, lD, d)
+        k_w = rot(W(a.k_proj.weight) * g).reshape(lH, lD, d)
         B_w = np.stack([W(p) for p in a.qk_bilinear], axis=0)
-        ov = np.zeros((H, D, 3, d))
+        ov = np.zeros((lH, lD, 3, d))
         if blk.mixer == "btga":
-            ov[:, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(H, D, d)
-            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(H, D, d)
-            ov[:, :, 2] = rot(W(a.o_proj.weight).T).reshape(H, D, d)
+            ov[:, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(lH, lD, d)
+            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(lH, lD, d)
+            ov[:, :, 2] = rot(W(a.o_proj.weight).T * a_scale).reshape(lH, lD, d)
         else:
-            ov[:, :, 0] = rot(W(a.g_proj.weight) * g).reshape(H, D, d)
-            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(H, D, d)
-            # Fold bGDN's per-channel output_norm [D] directly into OV writes.
-            o_rows = W(a.o_proj.weight).T.reshape(H, D, d) * W(a.output_norm)[None, :, None]
-            ov[:, :, 2] = rot(o_rows.reshape(H * D, d)).reshape(H, D, d)
+            ov[:, :, 0] = rot(W(a.g_proj.weight) * g).reshape(lH, lD, d)
+            ov[:, :, 1] = rot(W(a.v_proj.weight) * g).reshape(lH, lD, d)
+            # Fold bGDN's per-channel output_norm [D] and branch_scale * attn_scale into OV writes.
+            o_rows = (
+                W(a.o_proj.weight).T.reshape(lH, lD, d)
+                * W(a.output_norm)[None, :, None]
+                * a_scale
+            )
+            ov[:, :, 2] = rot(o_rows.reshape(lHD, d)).reshape(lH, lD, d)
 
         mlp = np.zeros((M, 3, d))
         if blk.mlp is not None:
             gm = W(blk.pre_mlp_norm.weight)
+            m_scale = float(getattr(blk, "branch_scale", 1.0)) * float(
+                blk.mlp_scale.detach().cpu().double().item() if getattr(blk, "mlp_scale", None) is not None else 1.0
+            )
             mlp[:, 0] = rot(W(blk.mlp.gate_proj.weight) * gm)
             mlp[:, 1] = rot(W(blk.mlp.up_proj.weight) * gm)
-            mlp[:, 2] = rot(W(blk.mlp.down_proj.weight).T)
+            mlp[:, 2] = rot(W(blk.mlp.down_proj.weight).T * m_scale)
+
+        attn_rt = rot_router(getattr(blk, "attn_router", None))
+        mlp_rt = rot_router(getattr(blk, "mlp_router", None))
 
         if blk.mixer == "btga":
             layers.append(
@@ -1054,6 +1168,8 @@ def _listing(model, Q: np.ndarray) -> Listing:
                     ov=f32(ov),
                     mlp=f32(mlp),
                     gamma=f32(W(a.q_norm)),
+                    attn_router=attn_rt,
+                    mlp_router=mlp_rt,
                 )
             )
         else:
@@ -1065,17 +1181,20 @@ def _listing(model, Q: np.ndarray) -> Listing:
                     B=f32(B_w),
                     ov=f32(ov),
                     mlp=f32(mlp),
-                    q_conv=f32(W(a.q_conv.weight).reshape(H, D, K)),
-                    k_conv=f32(W(a.k_conv.weight).reshape(H, D, K)),
-                    v_conv=f32(W(a.v_conv.weight).reshape(H, D, K)),
+                    q_conv=f32(W(a.q_conv.weight).reshape(lH, lD, K)),
+                    k_conv=f32(W(a.k_conv.weight).reshape(lH, lD, K)),
+                    v_conv=f32(W(a.v_conv.weight).reshape(lH, lD, K)),
                     a_read=f32(rot(W(a.a_proj.weight) * g)),
                     b_read=f32(rot(W(a.b_proj.weight) * g)),
                     A_log=f32(W(a.A_log)),
                     dt_bias=f32(W(a.dt_bias)),
+                    attn_router=attn_rt,
+                    mlp_router=mlp_rt,
                 )
             )
 
-    reads = rot(W(model.unembed.weight) * W(model.final_norm.weight))
+    mup_r = float(getattr(cfg, "mup_ratio", 1.0))
+    reads = rot(W(model.unembed.weight) * W(model.final_norm.weight) * mup_r)
     return Listing(
         arch=cfg.arch,
         n=cfg.seq_len,
@@ -1094,6 +1213,8 @@ def _listing(model, Q: np.ndarray) -> Listing:
         reads=f32(reads),
         conv_size=K,
         val_bias=val_bias,
+        routing_block_size=cfg.routing_block_size,
+        readout_router=rot_router(getattr(model, "readout_router", None)),
     )
 
 
