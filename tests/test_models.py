@@ -358,7 +358,7 @@ def test_runtime_helpers_and_bf16_eval_smoke():
     model = build_model(cfg, seed=0).eval()
     lst = asm.disassemble(model)
     x, _ = sample_batch(cfg.task, cfg.seq_len, 32, generator=step_generator(0, 0))
-    simp = simplify.simplify(lst, x, keep=0.8, max_kl=None, max_tail_kl=None, dtype=torch.bfloat16, device="cpu", max_rounds=1)
+    simp = simplify.simplify(lst, x, max_kl=0.2, max_tail_kl=0.5, dtype=torch.bfloat16, device="cpu", max_rounds=1)
     assert simp.report["simplified"]["units"] <= simp.report["raw"]["units"]
     g = unit_graph.circuit_report(simp, cfg, n_samples=32, raw_listing=lst, dtype=torch.bfloat16, device="cpu")
     assert len(g["nodes"]) >= simp.report["simplified"]["units"]
@@ -460,3 +460,72 @@ def test_hybrid_and_bgdn_bilinear_routing_and_cache_parity(arch, n_layers, reado
             b_mat = torch.stack(tuple(blk.attn.qk_bilinear), dim=0)
             expected_qr = torch.matmul(lc.q.transpose(1, 2), b_mat).transpose(1, 2)
             assert torch.allclose(lc.q_routed, expected_qr, atol=1e-6)
+
+
+def test_dbc_2xh_geometry_and_fallback():
+    # D_btga = 16 // 2 = 8 >= 8 -> 2xH / 0.5xD: gdn_heads=4, gdn_head_dim=4
+    cfg16 = ModelConfig(task="2nd_argmax", seq_len=6, arch="hybrid", d_model=16, n_layers=2, n_heads=2, mlp_dim=32)
+    assert cfg16.gdn_heads == 4 and cfg16.gdn_head_dim == 4
+    m16 = build_model(cfg16, seed=0).eval()
+    assert m16.blocks[0].attn.n_heads == 4 and m16.blocks[0].attn.head_dim == 4
+    assert m16.blocks[1].attn.n_heads == 2 and m16.blocks[1].attn.head_dim == 8
+
+    # D_btga = 32 // 2 = 16 >= 8 -> gdn_heads=4, gdn_head_dim=8
+    cfg32 = ModelConfig(task="2nd_argmax", seq_len=6, arch="hybrid", d_model=32, n_layers=2, n_heads=2, mlp_dim=64)
+    assert cfg32.gdn_heads == 4 and cfg32.gdn_head_dim == 8
+
+    # D_btga = 8 // 2 = 4 < 8 -> fallback to equal geometry (2, 4)
+    cfg8 = ModelConfig(task="2nd_argmax", seq_len=6, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
+    assert cfg8.gdn_heads == 2 and cfg8.gdn_head_dim == 4
+
+
+@pytest.mark.parametrize("readout", ["last", "all"])
+@pytest.mark.parametrize("n_blocks,k", [(1, 2), (2, 2), (2, 4)])
+def test_dbc_multiblock_and_block_routing_cache_and_batched_parity(readout, n_blocks, k):
+    from tga_algzoo.batched import BatchedModel
+
+    task = "hist" if readout == "all" else "2nd_argmax"
+    cfg = ModelConfig(
+        task=task,
+        seq_len=5,
+        arch="hybrid",
+        d_model=16,
+        n_blocks=n_blocks,
+        layers_per_block=k,
+        n_heads=2,
+        mlp_dim=16,
+    )
+    assert cfg.n_layers == n_blocks * k
+    expected_mixers = (["bgdn"] * (k - 1) + ["btga"]) * n_blocks
+    assert [b.mixer for b in build_model(cfg, seed=0).blocks] == expected_mixers
+
+    models = [build_model(cfg, seed=s).eval() for s in (0, 1)]
+    # Perturb router weights and branch scales so routing & scaling paths are non-trivial.
+    gen = torch.Generator().manual_seed(42)
+    with torch.no_grad():
+        for m in models:
+            for blk in m.blocks:
+                blk.attn_scale.fill_(1.3)
+                if blk.mlp_scale is not None:
+                    blk.mlp_scale.fill_(0.7)
+                if blk.attn_router is not None:
+                    blk.attn_router.query.normal_(0, 0.5, generator=gen)
+                    blk.attn_router.bias.normal_(0, 0.5, generator=gen)
+                if blk.mlp_router is not None:
+                    blk.mlp_router.query.normal_(0, 0.5, generator=gen)
+                    blk.mlp_router.bias.normal_(0, 0.5, generator=gen)
+            assert m.readout_router is not None
+            m.readout_router.query.normal_(0, 0.5, generator=gen)
+            m.readout_router.bias.normal_(0, 0.5, generator=gen)
+
+    x, _ = sample_batch(task, 5, 12, generator=step_generator(7, 0))
+    out0 = models[0](x)
+    out0_c, cache0 = models[0].forward_with_cache(x)
+    assert torch.allclose(out0, out0_c, atol=1e-5)
+    assert len(cache0.layers) == cfg.n_layers
+
+    bm = BatchedModel(cfg, models).eval()
+    x_s = torch.stack([x, x], dim=0)
+    out_b = bm(x_s)
+    assert torch.allclose(out_b[0], out0, atol=1e-5)
+    assert torch.allclose(out_b[1], models[1](x), atol=1e-5)

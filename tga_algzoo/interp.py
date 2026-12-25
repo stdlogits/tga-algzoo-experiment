@@ -8,8 +8,8 @@ causal conv on CUDA, MPS, and CPU) and Flash SDPA on CUDA when running in BF16/F
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -20,10 +20,12 @@ import torch.nn.functional as F
 from .gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
+    fla_gdn_recurrence,
     fused_qkv_conv_silu_l2norm,
     gdn_decay,
     gdn_recurrence,
     l2norm,
+    should_use_fla_gdn,
 )
 from .models import MixerType
 from .runtime import configure_cuda_backend
@@ -52,7 +54,7 @@ def unit_names(lst: Listing) -> list[str]:
     """Every privileged unit in layer order: K, ALPHA/BETA (bGDN), Q, OV, MLP."""
     out: list[str] = []
     for l, ly in enumerate(lst.layers):
-        k_n, q_n, a_n, b_n, ov_n, m_n = _layer_names(l, ly.mixer, lst.heads, lst.head_dim, lst.mlp_dim)
+        k_n, q_n, a_n, b_n, ov_n, m_n = _layer_names(l, ly.mixer, ly.heads, ly.head_dim, ly.mlp.shape[0])
         out.extend(k_n)
         out.extend(a_n)
         out.extend(b_n)
@@ -60,6 +62,96 @@ def unit_names(lst: Listing) -> list[str]:
         out.extend(ov_n)
         out.extend(m_n)
     return out
+
+
+def _route_bank(
+    sources: list[torch.Tensor],
+    query: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float = EPS,
+    *,
+    cached: (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, int, int]
+        | None
+    ) = None,
+    extra: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-head softmax routing over a banked list of `[B, T, d]` residual sources.
+
+    Fast path: `cached=(vals_btnd, normed_btnd, B, T)` with contiguous `[B*T, N_bank, d]` bank
+    tensors (plus pre-cast `query`/`bias` in `acc_dt`) runs contiguous `matmul` + `bmm` with zero
+    `einsum`, zero `permute`, and zero `.to(acc_dt)` on `query`/`bias`.
+    """
+    if cached is not None:
+        if len(cached) == 4:
+            vals_btnd, normed_btnd, B_c, T_c = cached
+            acc_dt = normed_btnd.dtype
+            q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
+            b_acc = bias if bias.dtype == acc_dt else bias.to(acc_dt)
+            logits_bank = torch.matmul(normed_btnd, q_acc)  # [B*T, N_bank]
+            if extra is not None:
+                e_flat = extra.reshape(B_c * T_c, -1)
+                e_acc = e_flat if e_flat.dtype == acc_dt else e_flat.to(acc_dt)
+                e_inv = torch.rsqrt(e_acc.square().mean(dim=-1) + eps)
+                e_logit = torch.matmul(e_acc, q_acc) * e_inv  # [B*T]
+                logits = torch.cat((logits_bank, e_logit.unsqueeze(-1)), dim=-1)
+                w = (logits + b_acc).softmax(dim=-1)
+                if w.dtype != vals_btnd.dtype:
+                    w = w.to(vals_btnd.dtype)
+                out = torch.bmm(w[:, :-1].unsqueeze(1), vals_btnd).squeeze(1)
+                out.addcmul_(w[:, -1:], e_flat)
+                return out.view(B_c, T_c, -1)
+            w = (logits_bank + b_acc).softmax(dim=-1)
+            if w.dtype != vals_btnd.dtype:
+                w = w.to(vals_btnd.dtype)
+            return torch.bmm(w.unsqueeze(1), vals_btnd).squeeze(1).view(B_c, T_c, -1)
+
+        if len(cached) == 2:
+            vals_st, normed_st = cached
+            acc_dt = normed_st.dtype
+            q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
+            logits_bank = torch.matmul(normed_st, q_acc)  # [N_bank, B, T]
+        else:
+            vals_st, acc_st, inv_st = cached
+            acc_dt = acc_st.dtype
+            q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
+            logits_bank = torch.matmul(acc_st, q_acc) * inv_st  # [N_bank, B, T]
+        b_acc = bias if bias.dtype == acc_dt else bias.to(acc_dt)
+        N_b, B_c, T_c, d_c = vals_st.shape
+        vals_btnd = vals_st.permute(1, 2, 0, 3).contiguous().view(B_c * T_c, N_b, d_c)
+        if extra is not None:
+            e_acc = extra if extra.dtype == acc_dt else extra.to(acc_dt)
+            e_inv = torch.rsqrt(e_acc.square().mean(dim=-1) + eps)
+            e_logit = torch.matmul(e_acc, q_acc) * e_inv
+            logits = torch.cat((logits_bank, e_logit.unsqueeze(0)), dim=0)
+            w_nbt = (logits + b_acc[:, None, None]).softmax(dim=0)
+            if w_nbt.dtype != vals_st.dtype:
+                w_nbt = w_nbt.to(vals_st.dtype)
+            w_bt = w_nbt[:-1].permute(1, 2, 0).reshape(B_c * T_c, 1, N_b)
+            out = torch.bmm(w_bt, vals_btnd).squeeze(1).view(B_c, T_c, d_c)
+            out.addcmul_(w_nbt[-1].unsqueeze(-1), extra)
+            return out
+        w_nbt = (logits_bank + b_acc[:, None, None]).softmax(dim=0)
+        if w_nbt.dtype != vals_st.dtype:
+            w_nbt = w_nbt.to(vals_st.dtype)
+        w_bt = w_nbt.permute(1, 2, 0).reshape(B_c * T_c, 1, N_b)
+        return torch.bmm(w_bt, vals_btnd).squeeze(1).view(B_c, T_c, d_c)
+
+    values = torch.stack(sources, dim=-2)  # [B, T, N, d]
+    B_s, T_s, N_s, d_s = values.shape
+    vals_btnd = values.reshape(B_s * T_s, N_s, d_s)
+    acc_dt = torch.float32 if values.dtype in (torch.float16, torch.bfloat16) else values.dtype
+    v_acc = vals_btnd if vals_btnd.dtype == acc_dt else vals_btnd.to(acc_dt)
+    q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
+    b_acc = bias if bias.dtype == acc_dt else bias.to(acc_dt)
+    dots = torch.matmul(v_acc, q_acc)  # [B*T, N]
+    inv_rms = torch.rsqrt(v_acc.square().mean(dim=-1) + eps)
+    w = (dots * inv_rms + b_acc).softmax(dim=-1)
+    if w.dtype != vals_btnd.dtype:
+        w = w.to(vals_btnd.dtype)
+    return torch.bmm(w.unsqueeze(1), vals_btnd).squeeze(1).view(B_s, T_s, d_s)
 
 
 @cache
@@ -131,6 +223,8 @@ class Run:
     layers: list[dict] = field(default_factory=list)
     resid: dict[str, torch.Tensor] = field(default_factory=dict)
     setup: tuple = ()
+    br_banks: dict[int, torch.Tensor] = field(default_factory=dict)
+    br_state: dict[str, tuple[int, torch.Tensor | None]] = field(default_factory=dict)
 
 
 def _same(a, b) -> bool:
@@ -151,10 +245,11 @@ def _resume(
     block: dict,
     patch_B: dict,
     patch_route: dict,
+    inject_resid: dict,
     base: Run,
 ) -> int:
     """The first site whose interventions differ from base's run."""
-    blst, bx, bdtype, bdev, bablate, bpatch, bblock, bpatch_B, bpatch_route = base.setup
+    blst, bx, bdtype, bdev, bablate, bpatch, bblock, bpatch_B, bpatch_route, binject = base.setup
     if blst is not lst or bx is not x or bdtype != dtype or bdev != device:
         raise ValueError("base must be a run of the same listing on the same inputs")
     order = _site_order(lst.n_layers, lst.mlp_dim)
@@ -170,6 +265,11 @@ def _resume(
         for key in new.keys() | old.keys():
             if not _same(new.get(key), old.get(key)):
                 first = min(first, order[f"L{key[0]} attn"])
+    for key in inject_resid.keys() | binject.keys():
+        if not _same(inject_resid.get(key), binject.get(key)):
+            l_i, kind_i = key
+            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and lst.mlp_dim > 0) else f"L{l_i} attn"
+            first = min(first, order[site_i])
     return first
 
 
@@ -187,6 +287,10 @@ def _column(t: torch.Tensor, u: int) -> torch.Tensor:
 
 def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
     return act[..., u, None] * W[u]
+
+
+def _zero_tensor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    return torch.zeros(shape, dtype=dtype, device=device)
 
 
 # --- prepared device-resident listing cache ------------------------------------------------------
@@ -214,6 +318,7 @@ class PreparedLayer:
     Wo: torch.Tensor | None = None         # [HD, d]
     # Compacted live-only tensors (used by logits_only fast path)
     all_uniform: bool = False              # btga: all live heads have zero Q or zero K
+    B_is_eye: bool = False                 # True when B_sub equals per-head identity [Hl, D, D]
     live_k_cols: tuple[int, ...] = ()
     live_q_cols: tuple[int, ...] = ()
     live_ov_cols: tuple[int, ...] = ()
@@ -235,6 +340,12 @@ class PreparedLayer:
     W_mlp_d: torch.Tensor | None = None       # [M, d]
     W_mlp_gu_sub: torch.Tensor | None = None  # [2*Ml, d]
     W_mlp_d_sub: torch.Tensor | None = None   # [Ml, d]
+    attn_router_q: torch.Tensor | None = None
+    attn_router_q_acc: torch.Tensor | None = None
+    attn_router_b: torch.Tensor | None = None
+    mlp_router_q: torch.Tensor | None = None
+    mlp_router_q_acc: torch.Tensor | None = None
+    mlp_router_b: torch.Tensor | None = None
 
 
 @dataclass
@@ -248,6 +359,9 @@ class PreparedListing:
     pos: torch.Tensor | None
     reads: torch.Tensor
     layers: list[PreparedLayer]
+    readout_router_q: torch.Tensor | None = None
+    readout_router_q_acc: torch.Tensor | None = None
+    readout_router_b: torch.Tensor | None = None
 
     def with_layer(
         self,
@@ -257,6 +371,7 @@ class PreparedListing:
         *,
         part: str = "both",
         logits_only: bool = False,
+        slim_prep: bool = False,
     ) -> PreparedListing:
         """Return a shallow copy with only layer `l` (or its `attn`/`mlp` half) re-prepared."""
         new_layers = list(self.layers)
@@ -268,6 +383,7 @@ class PreparedListing:
             self.device,
             self.dtype,
             logits_only=logits_only,
+            slim_prep=slim_prep,
             reuse_attn=old_pl if part == "mlp" else None,
             reuse_mlp=old_pl if part == "attn" else None,
         )
@@ -279,6 +395,135 @@ class PreparedListing:
             pos=self.pos,
             reads=self.reads,
             layers=new_layers,
+            readout_router_q=self.readout_router_q,
+            readout_router_q_acc=self.readout_router_q_acc,
+            readout_router_b=self.readout_router_b,
+        )
+
+    def with_layers(
+        self,
+        edit_layers: Mapping[int, str] | Iterable[int],
+        lst: Listing,
+        *,
+        logits_only: bool = False,
+        slim_prep: bool = False,
+    ) -> PreparedListing:
+        """Return a shallow copy with multiple layers re-prepared (preserving IO and untouched layers).
+
+        `edit_layers` may be a mapping `{layer_idx: part}` (`"attn"`, `"mlp"`, or `"both"`) or an
+        iterable of layer indices (re-preparing `"both"` halves of each).
+        """
+        new_layers = list(self.layers)
+        items = edit_layers.items() if isinstance(edit_layers, Mapping) else ((l, "both") for l in edit_layers)
+        for l, part in items:
+            old_pl = self.layers[l]
+            new_layers[l] = prepare_layer(
+                lst.layers[l],
+                lst.d,
+                lst.conv_size,
+                self.device,
+                self.dtype,
+                logits_only=logits_only,
+                slim_prep=slim_prep,
+                reuse_attn=old_pl if part == "mlp" else None,
+                reuse_mlp=old_pl if part == "attn" else None,
+            )
+        return PreparedListing(
+            device=self.device,
+            dtype=self.dtype,
+            embed=self.embed,
+            val_bias=self.val_bias,
+            pos=self.pos,
+            reads=self.reads,
+            layers=new_layers,
+            readout_router_q=self.readout_router_q,
+            readout_router_q_acc=self.readout_router_q_acc,
+            readout_router_b=self.readout_router_b,
+        )
+
+    def with_router(
+        self,
+        layer_idx: int,
+        kind: str,
+        router: tuple[np.ndarray, np.ndarray] | None,
+    ) -> PreparedListing:
+        """Return a shallow copy replacing ONLY layer `layer_idx`'s `attn` or `mlp` router tensors
+        (4 KB upload, zero layer weight copies)."""
+        if kind not in ("attn", "mlp"):
+            raise ValueError(f"kind must be 'attn' or 'mlp', got {kind!r}")
+        if router is None:
+            rt_q, rt_q_acc, rt_b = None, None, None
+        else:
+            rt_b_dt = torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
+            rt_q = _to_tensor(router[0], self.device, self.dtype)
+            rt_q_acc = rt_q if self.dtype == rt_b_dt else rt_q.to(rt_b_dt)
+            rt_b = _to_tensor(router[1], self.device, rt_b_dt)
+        new_layers = list(self.layers)
+        old_pl = self.layers[layer_idx]
+        if kind == "attn":
+            new_layers[layer_idx] = replace(
+                old_pl, attn_router_q=rt_q, attn_router_q_acc=rt_q_acc, attn_router_b=rt_b
+            )
+        else:
+            new_layers[layer_idx] = replace(
+                old_pl, mlp_router_q=rt_q, mlp_router_q_acc=rt_q_acc, mlp_router_b=rt_b
+            )
+        return PreparedListing(
+            device=self.device,
+            dtype=self.dtype,
+            embed=self.embed,
+            val_bias=self.val_bias,
+            pos=self.pos,
+            reads=self.reads,
+            layers=new_layers,
+            readout_router_q=self.readout_router_q,
+            readout_router_q_acc=self.readout_router_q_acc,
+            readout_router_b=self.readout_router_b,
+        )
+
+    def with_readout_router(self, rt: tuple[np.ndarray, np.ndarray] | None) -> PreparedListing:
+        """Return a shallow copy with only readout router tensors replaced (zero layer re-uploads)."""
+        if rt is None:
+            rr_q, rr_q_acc, rr_b = None, None, None
+        else:
+            rt_b_dt = torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
+            rr_q = _to_tensor(rt[0], self.device, self.dtype)
+            rr_q_acc = rr_q if self.dtype == rt_b_dt else rr_q.to(rt_b_dt)
+            rr_b = _to_tensor(rt[1], self.device, rt_b_dt)
+        return PreparedListing(
+            device=self.device,
+            dtype=self.dtype,
+            embed=self.embed,
+            val_bias=self.val_bias,
+            pos=self.pos,
+            reads=self.reads,
+            layers=self.layers,
+            readout_router_q=rr_q,
+            readout_router_q_acc=rr_q_acc,
+            readout_router_b=rr_b,
+        )
+
+    def with_reads(self, reads: np.ndarray | torch.Tensor) -> PreparedListing:
+        """Return a shallow copy with only the readout matrix `reads` replaced (zero layer re-uploads)."""
+        if isinstance(reads, torch.Tensor):
+            reads_t = (
+                reads
+                if (reads.device == self.device and reads.dtype == self.dtype)
+                else reads.to(device=self.device, dtype=self.dtype)
+            )
+        else:
+            reads_t = _to_tensor(reads, self.device, self.dtype)
+        return PreparedListing(
+            device=self.device,
+            dtype=self.dtype,
+            embed=self.embed,
+            val_bias=self.val_bias,
+            pos=self.pos,
+            reads=reads_t,
+            layers=self.layers,
+            readout_router_q=self.readout_router_q,
+            readout_router_q_acc=self.readout_router_q_acc,
+            readout_router_b=self.readout_router_b,
         )
 
 
@@ -297,6 +542,7 @@ def prepare_layer(
     dtype: torch.dtype,
     *,
     logits_only: bool = False,
+    slim_prep: bool = False,
     reuse_attn: PreparedLayer | None = None,
     reuse_mlp: PreparedLayer | None = None,
 ) -> PreparedLayer:
@@ -304,6 +550,7 @@ def prepare_layer(
     M = ly.mlp.shape[0]
     HD = H * D
     T_ = lambda a: _to_tensor(a, device, dtype)
+    skip_full = logits_only or slim_prep
 
     if reuse_attn is not None:
         pl = PreparedLayer(
@@ -324,6 +571,7 @@ def prepare_layer(
             dt_bias_1d=reuse_attn.dt_bias_1d,
             Wo=reuse_attn.Wo,
             all_uniform=reuse_attn.all_uniform,
+            B_is_eye=reuse_attn.B_is_eye,
             live_k_cols=reuse_attn.live_k_cols,
             live_q_cols=reuse_attn.live_q_cols,
             live_ov_cols=reuse_attn.live_ov_cols,
@@ -343,49 +591,115 @@ def prepare_layer(
         ov_w_any = ly.ov[:, :, 2].any(axis=-1)  # [H, D]
         live_heads = tuple(int(h) for h in np.flatnonzero(ov_w_any.any(axis=-1)).tolist())
         mixer_alive = len(live_heads) > 0
-        B_t = None if logits_only else T_(ly.B)
+        B_t = None if skip_full else T_(ly.B)
 
         pl = PreparedLayer(mixer=ly.mixer, mixer_alive=mixer_alive, live_heads=live_heads, B=B_t)
         if mixer_alive:
             lh = list(live_heads)
             Hl = len(lh)
-            if not logits_only:
-                pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+            all_h = Hl == H
             if ly.mixer == "btga":
-                if not logits_only:
-                    pl.W_qg = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
-                    pl.W_kv = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
-                    pl.gamma = T_(ly.gamma)
-
-                live_ov = tuple(int(c) for c in np.flatnonzero(ov_w_any[lh].any(axis=0)).tolist())
+                live_ov = tuple(
+                    int(c) for c in np.flatnonzero((ov_w_any if all_h else ov_w_any[lh]).any(axis=0)).tolist()
+                )
                 pl.live_ov_cols = live_ov
-                q_lh_any = ly.q[lh].any(axis=-1)  # [Hl, D]
-                k_lh_any = ly.k[lh].any(axis=-1)  # [Hl, D]
+                Ol = len(live_ov)
+                all_ov = all_h and (Ol == D)
+
+                q_lh = ly.q if all_h else ly.q[lh]
+                k_lh = ly.k if all_h else ly.k[lh]
+                q_lh_any = q_lh.any(axis=-1)  # [Hl, D]
+                k_lh_any = k_lh.any(axis=-1)  # [Hl, D]
                 all_uniform = bool(np.all((~q_lh_any.any(axis=-1)) | (~k_lh_any.any(axis=-1))))
                 pl.all_uniform = all_uniform
 
-                ov_l = ly.ov[lh][:, list(live_ov)]  # [Hl, Ol, 3, d]
-                Ol = len(live_ov)
-                pl.W_g_sub = T_(ov_l[:, :, 0].reshape(Hl * Ol, d))
-                pl.W_v_sub = T_(ov_l[:, :, 1].reshape(Hl * Ol, d))
-                pl.Wo_sub = T_(ov_l[:, :, 2].reshape(Hl * Ol, d))
-                if not all_uniform:
-                    live_q = tuple(int(c) for c in np.flatnonzero(q_lh_any.any(axis=0)).tolist())
-                    live_k = tuple(int(c) for c in np.flatnonzero(k_lh_any.any(axis=0)).tolist())
-                    pl.live_q_cols = live_q
-                    pl.live_k_cols = live_k
-                    if live_q and live_k:
-                        Ql, Kl = len(live_q), len(live_k)
-                        pl.W_q_sub = T_(ly.q[lh][:, list(live_q)].reshape(Hl * Ql, d))
-                        pl.W_k_sub = T_(ly.k[lh][:, list(live_k)].reshape(Hl * Kl, d))
-                        pl.gamma_sub = T_(ly.gamma[lh][:, list(live_q)])
-                        pl.B_sub = T_(ly.B[lh][:, list(live_q)][:, :, list(live_k)])
+                live_q = () if all_uniform else tuple(int(c) for c in np.flatnonzero(q_lh_any.any(axis=0)).tolist())
+                live_k = () if all_uniform else tuple(int(c) for c in np.flatnonzero(k_lh_any.any(axis=0)).tolist())
+                if (not all_uniform) and (not live_q or not live_k):
+                    pl.all_uniform = True
+                    all_uniform = True
+                pl.live_q_cols = live_q
+                pl.live_k_cols = live_k
+                Ql, Kl = len(live_q), len(live_k)
+                all_full_btga = (not all_uniform) and all_ov and Ql == D and Kl == D
+
+                if all_full_btga:
+                    # Single fused upload; when slim_prep=True keep only `_sub` views (full attrs stay None).
+                    W_qg_t = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
+                    W_kv_t = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
+                    Wo_t = T_(ly.ov[:, :, 2].reshape(HD, d))
+                    gamma_t = T_(ly.gamma)
+                    eye_D = np.eye(D, dtype=ly.B.dtype)
+                    pl.B_is_eye = bool(np.array_equal(ly.B, np.broadcast_to(eye_D, (H, D, D))))
+                    B_full_t = pl.B if pl.B is not None else T_(ly.B)
+                    pl.W_q_sub = W_qg_t[:HD]
+                    pl.W_g_sub = W_qg_t[HD:]
+                    pl.W_k_sub = W_kv_t[:HD]
+                    pl.W_v_sub = W_kv_t[HD:]
+                    pl.Wo_sub = Wo_t
+                    pl.gamma_sub = gamma_t
+                    pl.B_sub = B_full_t
+                    if not slim_prep:
+                        pl.W_qg = W_qg_t
+                        pl.W_kv = W_kv_t
+                        pl.Wo = Wo_t
+                        pl.gamma = gamma_t
+                        pl.B = B_full_t
+                else:
+                    if not skip_full:
+                        pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+                        pl.W_qg = T_(np.concatenate([ly.q.reshape(HD, d), ly.ov[:, :, 0].reshape(HD, d)], axis=0))
+                        pl.W_kv = T_(np.concatenate([ly.k.reshape(HD, d), ly.ov[:, :, 1].reshape(HD, d)], axis=0))
+                        pl.gamma = T_(ly.gamma)
+                    if all_ov:
+                        if pl.W_qg is not None and pl.W_kv is not None and pl.Wo is not None:
+                            pl.W_g_sub = pl.W_qg[HD:]
+                            pl.W_v_sub = pl.W_kv[HD:]
+                            pl.Wo_sub = pl.Wo
+                        else:
+                            pl.W_g_sub = T_(ly.ov[:, :, 0].reshape(HD, d))
+                            pl.W_v_sub = T_(ly.ov[:, :, 1].reshape(HD, d))
+                            pl.Wo_sub = T_(ly.ov[:, :, 2].reshape(HD, d))
+                            if not slim_prep:
+                                pl.Wo = pl.Wo_sub
                     else:
-                        pl.all_uniform = True
+                        ov_l = ly.ov[:, list(live_ov)] if all_h else ly.ov[lh][:, list(live_ov)]
+                        pl.W_g_sub = T_(ov_l[:, :, 0].reshape(Hl * Ol, d))
+                        pl.W_v_sub = T_(ov_l[:, :, 1].reshape(Hl * Ol, d))
+                        pl.Wo_sub = T_(ov_l[:, :, 2].reshape(Hl * Ol, d))
+                    if not all_uniform:
+                        if all_h and Ql == D:
+                            pl.W_q_sub = pl.W_qg[:HD] if pl.W_qg is not None else T_(ly.q.reshape(HD, d))
+                            pl.gamma_sub = pl.gamma if pl.gamma is not None else T_(ly.gamma)
+                            if (not slim_prep) and pl.gamma is None:
+                                pl.gamma = pl.gamma_sub
+                        else:
+                            pl.W_q_sub = T_(q_lh[:, list(live_q)].reshape(Hl * Ql, d))
+                            pl.gamma_sub = T_((ly.gamma if all_h else ly.gamma[lh])[:, list(live_q)])
+                        if all_h and Kl == D:
+                            pl.W_k_sub = pl.W_kv[:HD] if pl.W_kv is not None else T_(ly.k.reshape(HD, d))
+                        else:
+                            pl.W_k_sub = T_(k_lh[:, list(live_k)].reshape(Hl * Kl, d))
+                        B_lh = ly.B if all_h else ly.B[lh]
+                        if Ql == D and Kl == D:
+                            eye_D = np.eye(D, dtype=ly.B.dtype)
+                            pl.B_is_eye = bool(np.array_equal(B_lh, np.broadcast_to(eye_D, (Hl, D, D))))
+                            if all_h and pl.B is not None:
+                                pl.B_sub = pl.B
+                            else:
+                                pl.B_sub = T_(B_lh)
+                                if (not slim_prep) and all_h:
+                                    pl.B = pl.B_sub
+                        else:
+                            pl.B_sub = T_(B_lh[:, list(live_q)][:, :, list(live_k)])
             else:  # bgdn
                 gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-                if not logits_only:
-                    pl.W_all = T_(
+                eye_D = np.eye(D, dtype=ly.B.dtype)
+                B_lh = ly.B if all_h else ly.B[lh]
+                pl.B_is_eye = bool(np.array_equal(B_lh, np.broadcast_to(eye_D, (Hl, D, D))))
+                if all_h:
+                    # Single upload; when slim_prep=True keep only `_sub` tensors (full attrs stay None).
+                    W_all_t = T_(
                         np.concatenate(
                             [
                                 ly.q.reshape(HD, d),
@@ -397,15 +711,64 @@ def prepare_layer(
                             axis=0,
                         )
                     )
-                    pl.W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
-                    pl.q_conv = T_(ly.q_conv.reshape(HD, conv_size))
-                    pl.k_conv = T_(ly.k_conv.reshape(HD, conv_size))
-                    pl.v_conv = T_(ly.v_conv.reshape(HD, conv_size))
-                    pl.qkv_conv = torch.cat((pl.q_conv, pl.k_conv, pl.v_conv), dim=0)
-                    pl.A_log = _to_tensor(ly.A_log, device, gate_dt)
-                    pl.dt_bias_1d = _to_tensor(ly.dt_bias, device, gate_dt)
-
-                if Hl < H or logits_only:
+                    W_g_t = T_(ly.ov[:, :, 0].reshape(HD, d))
+                    Wo_t = T_(ly.ov[:, :, 2].reshape(HD, d))
+                    B_full_t = pl.B if pl.B is not None else T_(ly.B)
+                    qkv_conv_t = T_(
+                        np.concatenate(
+                            [
+                                ly.q_conv.reshape(HD, conv_size),
+                                ly.k_conv.reshape(HD, conv_size),
+                                ly.v_conv.reshape(HD, conv_size),
+                            ],
+                            axis=0,
+                        )
+                    )
+                    A_log_t = _to_tensor(ly.A_log, device, gate_dt)
+                    dt_bias_t = _to_tensor(ly.dt_bias, device, gate_dt)
+                    pl.W_all_sub = W_all_t
+                    pl.W_g_sub = W_g_t
+                    pl.Wo_sub = Wo_t
+                    pl.B_sub = B_full_t
+                    pl.qkv_conv_sub = qkv_conv_t
+                    pl.A_log_sub = A_log_t
+                    pl.dt_bias_sub = dt_bias_t
+                    if not slim_prep:
+                        pl.W_all = W_all_t
+                        pl.W_g = W_g_t
+                        pl.Wo = Wo_t
+                        pl.B = B_full_t
+                        pl.qkv_conv = qkv_conv_t
+                        pl.A_log = A_log_t
+                        pl.dt_bias_1d = dt_bias_t
+                else:
+                    if not skip_full:
+                        pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
+                        pl.W_all = T_(
+                            np.concatenate(
+                                [
+                                    ly.q.reshape(HD, d),
+                                    ly.k.reshape(HD, d),
+                                    ly.ov[:, :, 1].reshape(HD, d),
+                                    ly.a_read,
+                                    ly.b_read,
+                                ],
+                                axis=0,
+                            )
+                        )
+                        pl.W_g = T_(ly.ov[:, :, 0].reshape(HD, d))
+                        pl.qkv_conv = T_(
+                            np.concatenate(
+                                [
+                                    ly.q_conv.reshape(HD, conv_size),
+                                    ly.k_conv.reshape(HD, conv_size),
+                                    ly.v_conv.reshape(HD, conv_size),
+                                ],
+                                axis=0,
+                            )
+                        )
+                        pl.A_log = _to_tensor(ly.A_log, device, gate_dt)
+                        pl.dt_bias_1d = _to_tensor(ly.dt_bias, device, gate_dt)
                     HlD = Hl * D
                     pl.W_all_sub = T_(
                         np.concatenate(
@@ -421,7 +784,7 @@ def prepare_layer(
                     )
                     pl.W_g_sub = T_(ly.ov[lh, :, 0].reshape(HlD, d))
                     pl.Wo_sub = T_(ly.ov[lh, :, 2].reshape(HlD, d))
-                    pl.B_sub = T_(ly.B[lh])
+                    pl.B_sub = T_(B_lh)
                     pl.qkv_conv_sub = T_(
                         np.concatenate(
                             [
@@ -434,14 +797,6 @@ def prepare_layer(
                     )
                     pl.A_log_sub = _to_tensor(ly.A_log[lh], device, gate_dt)
                     pl.dt_bias_sub = _to_tensor(ly.dt_bias[lh], device, gate_dt)
-                else:
-                    pl.W_all_sub = pl.W_all
-                    pl.W_g_sub = pl.W_g
-                    pl.Wo_sub = pl.Wo
-                    pl.B_sub = pl.B
-                    pl.qkv_conv_sub = pl.qkv_conv
-                    pl.A_log_sub = pl.A_log
-                    pl.dt_bias_sub = pl.dt_bias_1d
 
     if reuse_mlp is not None:
         pl.mlp_alive = reuse_mlp.mlp_alive
@@ -455,16 +810,48 @@ def prepare_layer(
         pl.live_mlp = live_mlp
         pl.mlp_alive = len(live_mlp) > 0
         if pl.mlp_alive:
-            if not logits_only:
-                pl.W_mlp_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
-                pl.W_mlp_d = T_(ly.mlp[:, 2])
-            if len(live_mlp) < M or logits_only:
+            if len(live_mlp) == M:
+                W_gu_t = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
+                W_d_t = T_(ly.mlp[:, 2])
+                pl.W_mlp_gu_sub = W_gu_t
+                pl.W_mlp_d_sub = W_d_t
+                if not slim_prep:
+                    pl.W_mlp_gu = W_gu_t
+                    pl.W_mlp_d = W_d_t
+            else:
+                if not skip_full:
+                    pl.W_mlp_gu = T_(ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d))
+                    pl.W_mlp_d = T_(ly.mlp[:, 2])
                 lm = list(live_mlp)
                 pl.W_mlp_gu_sub = T_(ly.mlp[lm, :2].transpose(1, 0, 2).reshape(2 * len(lm), d))
                 pl.W_mlp_d_sub = T_(ly.mlp[lm, 2])
-            else:
-                pl.W_mlp_gu_sub = pl.W_mlp_gu
-                pl.W_mlp_d_sub = pl.W_mlp_d
+    rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if ly.attn_router is not None:
+        if reuse_attn is not None and reuse_attn.attn_router_q is not None and reuse_attn.attn_router_b is not None:
+            pl.attn_router_q = reuse_attn.attn_router_q
+            pl.attn_router_q_acc = (
+                reuse_attn.attn_router_q_acc
+                if reuse_attn.attn_router_q_acc is not None
+                else (reuse_attn.attn_router_q if dtype == rt_b_dt else reuse_attn.attn_router_q.to(rt_b_dt))
+            )
+            pl.attn_router_b = reuse_attn.attn_router_b
+        else:
+            pl.attn_router_q = _to_tensor(ly.attn_router[0], device, dtype)
+            pl.attn_router_q_acc = pl.attn_router_q if dtype == rt_b_dt else pl.attn_router_q.to(rt_b_dt)
+            pl.attn_router_b = _to_tensor(ly.attn_router[1], device, rt_b_dt)
+    if ly.mlp_router is not None:
+        if reuse_mlp is not None and reuse_mlp.mlp_router_q is not None and reuse_mlp.mlp_router_b is not None:
+            pl.mlp_router_q = reuse_mlp.mlp_router_q
+            pl.mlp_router_q_acc = (
+                reuse_mlp.mlp_router_q_acc
+                if reuse_mlp.mlp_router_q_acc is not None
+                else (reuse_mlp.mlp_router_q if dtype == rt_b_dt else reuse_mlp.mlp_router_q.to(rt_b_dt))
+            )
+            pl.mlp_router_b = reuse_mlp.mlp_router_b
+        else:
+            pl.mlp_router_q = _to_tensor(ly.mlp_router[0], device, dtype)
+            pl.mlp_router_q_acc = pl.mlp_router_q if dtype == rt_b_dt else pl.mlp_router_q.to(rt_b_dt)
+            pl.mlp_router_b = _to_tensor(ly.mlp_router[1], device, rt_b_dt)
     return pl
 
 
@@ -474,6 +861,8 @@ def prepare_listing(
     dtype: torch.dtype = torch.float64,
     *,
     logits_only: bool = False,
+    slim_prep: bool = False,
+    reuse_io: tuple[Listing, PreparedListing] | None = None,
 ) -> PreparedListing:
     """Pre-upload all listing arrays to `(device, dtype)` once for fast repeated `interpret` calls."""
     dev = torch.device(device)
@@ -482,14 +871,51 @@ def prepare_listing(
     if dev.type == "mps" and dtype == torch.float64:
         dtype = torch.float32
     T_ = lambda a: _to_tensor(a, dev, dtype)
+    rt_b_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+    prev_lst, prev_prep = (None, None)
+    if reuse_io is not None and reuse_io[1].device == dev and reuse_io[1].dtype == dtype:
+        prev_lst, prev_prep = reuse_io
+
+    embed_t = prev_prep.embed if (prev_lst is not None and prev_prep is not None and lst.embed is prev_lst.embed) else T_(lst.embed)
+    if lst.val_bias is None:
+        vb_t = None
+    elif prev_lst is not None and prev_prep is not None and lst.val_bias is prev_lst.val_bias:
+        vb_t = prev_prep.val_bias
+    else:
+        vb_t = T_(lst.val_bias)
+    if not lst.pos_embed:
+        pos_t = None
+    elif prev_lst is not None and prev_prep is not None and prev_lst.pos_embed and lst.pos is prev_lst.pos:
+        pos_t = prev_prep.pos
+    else:
+        pos_t = T_(lst.pos)
+    reads_t = prev_prep.reads if (prev_lst is not None and prev_prep is not None and lst.reads is prev_lst.reads) else T_(lst.reads)
+    if lst.readout_router is None:
+        rr_q, rr_q_acc, rr_b = None, None, None
+    elif prev_lst is not None and prev_prep is not None and lst.readout_router is prev_lst.readout_router:
+        rr_q, rr_q_acc, rr_b = prev_prep.readout_router_q, prev_prep.readout_router_q_acc, prev_prep.readout_router_b
+        if rr_q_acc is None and rr_q is not None:
+            rr_q_acc = rr_q if dtype == rt_b_dt else rr_q.to(rt_b_dt)
+    else:
+        rr_q = T_(lst.readout_router[0])
+        rr_q_acc = rr_q if dtype == rt_b_dt else rr_q.to(rt_b_dt)
+        rr_b = _to_tensor(lst.readout_router[1], dev, rt_b_dt)
+
     return PreparedListing(
         device=dev,
         dtype=dtype,
-        embed=T_(lst.embed),
-        val_bias=None if lst.val_bias is None else T_(lst.val_bias),
-        pos=T_(lst.pos) if lst.pos_embed else None,
-        reads=T_(lst.reads),
-        layers=[prepare_layer(ly, lst.d, lst.conv_size, dev, dtype, logits_only=logits_only) for ly in lst.layers],
+        embed=embed_t,
+        val_bias=vb_t,
+        pos=pos_t,
+        reads=reads_t,
+        layers=[
+            prepare_layer(ly, lst.d, lst.conv_size, dev, dtype, logits_only=logits_only, slim_prep=slim_prep)
+            for ly in lst.layers
+        ],
+        readout_router_q=rr_q,
+        readout_router_q_acc=rr_q_acc,
+        readout_router_b=rr_b,
     )
 
 
@@ -507,10 +933,16 @@ def interpret(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     logits_only: bool = False,
+    return_hidden: bool = False,
+    defer_units: bool = True,
+    slim_cache: bool = False,
     start_site: str | None = None,
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
+    br_init: tuple[list[torch.Tensor], torch.Tensor | None] | None = None,
+    br_bank_cache: tuple[list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, int, int]] | None = None,
     slot_mask: torch.Tensor | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
 ) -> Run:
     """Run a listing on inputs x [B, n], unit by unit.
 
@@ -535,6 +967,13 @@ def interpret(
         `start_site` when explicitly provided for suffix evaluation after editing a layer).
       - `r_init`: explicit starting residual at `start_site` (used by `unit_graph` rank-1 deltas).
       - `logits_only=True`: fast path skipping Lazy unit/write deferral and dead sublayers/heads.
+      - `return_hidden=True`: when combined with `logits_only=True`, returns post-final-norm
+        `nr_out` (`[B, Tq, d]`) in `Run.logits`, skipping the `[B, Tq, V]` readout projection.
+      - `defer_units=False`: skip per-unit `run.units`/`run.writes` deferral while preserving
+        `run.resid`, `run.layers`, and top-level source writes (`token`/`x`/`bias`/`pos`).
+      - `slim_cache=True`: when `not logits_only`, omit `"q"`, `"q_routed"`, and `"k"` from
+        `run.layers[l]`, and on `bgdn` layers store `"out_raw_e2"` (`[B, Tq, H]` float32 squared
+        norm of `out_raw`) instead of full `"out_raw"`.
       - `prepared`: optional `PreparedListing` with tensors already resident on `(device, dtype)`.
     """
     ablate = ablate or {}
@@ -542,6 +981,7 @@ def interpret(
     block = block or {}
     patch_B = patch_B or {}
     patch_route = patch_route or {}
+    inject_resid = inject_resid or {}
 
     if prepared is not None:
         dev = prepared.device
@@ -560,21 +1000,55 @@ def interpret(
 
     T_ = lambda a: _to_tensor(a, dev, dtype)
     B, T = x.shape
-    H, D, d, M, L = lst.heads, lst.head_dim, lst.d, lst.mlp_dim, lst.n_layers
-    HD, last = H * D, lst.readout == "last"
+    d, M, L = lst.d, lst.mlp_dim, lst.n_layers
+    last = lst.readout == "last"
+    use_br = lst.routing_block_size > 0
+    K_br = lst.routing_block_size
     order = _site_order(L, M)
-    if r_init is not None:
-        if start_site is None:
-            raise ValueError("r_init requires start_site")
-        start = order[start_site]
-    elif base is None:
-        start = 0
-    elif start_site is not None:
-        start = order[start_site]
+    sites_list = list(order)
+    start = 0
+    if use_br:
+        if r_init is not None:
+            raise ValueError("r_init is unsupported for listings with block-routing")
+        if br_init is not None:
+            if start_site is None:
+                raise ValueError("br_init requires start_site")
+            start = order[start_site]
+        elif base is None:
+            start = 0
+        elif start_site is not None:
+            start = order[start_site]
+            if inject_resid:
+                binject = base.setup[9] if len(base.setup) >= 10 else {}
+                for key in inject_resid.keys() | binject.keys():
+                    if not _same(inject_resid.get(key), binject.get(key)):
+                        l_i, kind_i = key
+                        site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                        start = min(start, order[site_i])
+        else:
+            start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base)
     else:
-        start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, base)
+        if br_init is not None:
+            raise ValueError("br_init is only supported for listings with block-routing")
+        if r_init is not None:
+            if start_site is None:
+                raise ValueError("r_init requires start_site")
+            start = order[start_site]
+        elif base is None:
+            start = 0
+        elif start_site is not None:
+            start = order[start_site]
+            if inject_resid:
+                binject = base.setup[9] if len(base.setup) >= 10 else {}
+                for key in inject_resid.keys() | binject.keys():
+                    if not _same(inject_resid.get(key), binject.get(key)):
+                        l_i, kind_i = key
+                        site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                        start = min(start, order[site_i])
+        else:
+            start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base)
 
-    run = Run(setup=(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route))
+    run = Run(setup=(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid))
 
     inp = "token" if lst.vocab is not None else "x"
     src_keys = [inp]
@@ -583,14 +1057,18 @@ def interpret(
     if lst.pos_embed:
         src_keys.append("pos")
 
-    if r_init is not None:
+    r: torch.Tensor | None = None
+    if use_br and (br_init is not None or start > 0):
+        if not logits_only and base is not None:
+            run.writes.take(base.writes, src_keys)
+    elif r_init is not None:
         r = r_init if (r_init.device == dev and r_init.dtype == dtype) else r_init.to(device=dev, dtype=dtype)
         if not logits_only and base is not None:
             run.writes.take(base.writes, src_keys)
     elif start:
         if not logits_only:
             run.writes.take(base.writes, src_keys)
-        r = base.resid[list(order)[start]]
+        r = base.resid[sites_list[start]]
         if r.device != dev or r.dtype != dtype:
             r = r.to(device=dev, dtype=dtype)
     else:
@@ -627,67 +1105,236 @@ def interpret(
         src = base.writes if (logits_only and base is not None and s in base.writes) else run.writes
         return src.peek(s)[:, at] if logits_only else src[s][:, at]
 
+    # Pre-bucket interventions by (layer, kind) once before the layer loop for O(|iv_l|) dispatch.
+    iv_attn_layers: set[int] = set()
+    iv_mlp_layers: set[int] = set()
+    ablate_buckets: dict[tuple[int, str], list] = {}
+    patch_buckets: dict[tuple[int, str, str], list[tuple[int, dict]]] = {}
+    patch_B_by_l: dict[int, list[tuple[int, int, int, float]]] = {}
+    patch_route_by_l: dict[int, list[tuple[int, int, object]]] = {}
+
+    if ablate:
+        for name in ablate:
+            parts = name.split()
+            li = int(parts[0][1:])
+            kind = parts[1]
+            if kind == "MLP":
+                iv_mlp_layers.add(li)
+                ablate_buckets.setdefault((li, kind), []).append((int(parts[2]), name))
+            elif kind in ("ALPHA", "BETA"):
+                iv_attn_layers.add(li)
+                ablate_buckets.setdefault((li, kind), []).append((int(parts[2]), name))
+            else:
+                iv_attn_layers.add(li)
+                hi, ci = map(int, parts[2].split("."))
+                ablate_buckets.setdefault((li, kind), []).append((hi, ci, name))
+
+    if patch:
+        for (uname, side), swap in patch.items():
+            if not swap or uname == "output":
+                continue
+            parts = uname.split()
+            li = int(parts[0][1:])
+            kind = parts[1]
+            if kind == "MLP":
+                iv_mlp_layers.add(li)
+                idx = int(parts[2])
+            elif kind in ("ALPHA", "BETA"):
+                iv_attn_layers.add(li)
+                idx = int(parts[2])
+            else:
+                iv_attn_layers.add(li)
+                hi, ci = map(int, parts[2].split("."))
+                idx = hi * lst.layers[li].head_dim + ci
+            patch_buckets.setdefault((li, kind, side), []).append((idx, swap))
+
+    if block:
+        iv_attn_layers.update(block.keys())
+
+    if patch_B:
+        for (li, ph, pi, pj), val in patch_B.items():
+            iv_attn_layers.add(li)
+            patch_B_by_l.setdefault(li, []).append((ph, pi, pj, float(val)))
+
+    if patch_route:
+        for (li, ph, pc), val in patch_route.items():
+            iv_attn_layers.add(li)
+            patch_route_by_l.setdefault(li, []).append((ph, pc, val))
+
     def reads(
         r_: torch.Tensor,
         nr: torch.Tensor,
         W: torch.Tensor,
-        sides: list[tuple[list[str], str]],
+        l_idx: int,
+        specs: list[tuple[str, str, int]],
         at: slice,
     ) -> torch.Tensor:
         out = nr[:, at] @ W.T
-        if patch:
-            col = 0
-            for names, side in sides:
-                for u, name in enumerate(names):
-                    swap = patch.get((name, side))
-                    if swap:
+        if patch_buckets:
+            for kind, side, col_off in specs:
+                entries = patch_buckets.get((l_idx, kind, side))
+                if entries:
+                    for u, swap in entries:
                         rp = r_[:, at] - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
-                        out[..., col + u] = norm(rp) @ W[col + u]
-                col += len(names)
+                        out[..., col_off + u] = norm(rp) @ W[col_off + u]
         return out
 
-    def ablated(name: str, shape: tuple) -> torch.Tensor:
+    def ablated(name: str, shape: tuple, target_dtype: torch.dtype | None = None) -> torch.Tensor:
+        tdt = dtype if target_dtype is None else target_dtype
         v = ablate[name]
-        vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=dtype, device=dev)
-        if vt.device != dev or vt.dtype != dtype:
-            vt = vt.to(device=dev, dtype=dtype)
+        vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=tdt, device=dev)
+        if vt.device != dev or vt.dtype != tdt:
+            vt = vt.to(device=dev, dtype=tdt)
         return vt.expand(shape).clone()
 
     cmask = causal_mask(T, dev) if lst.causal else None
     every = slice(None)
-    iv_attn_layers: set[int] = set()
-    iv_mlp_layers: set[int] = set()
-    if ablate or patch or block or patch_B or patch_route:
-        for name in ablate:
-            s = _site(name)
-            if s != "output":
-                li = int(s.split()[0][1:])
-                (iv_mlp_layers if s.endswith("mlp") else iv_attn_layers).add(li)
-        for key in patch:
-            s = _site(key[0])
-            if s != "output":
-                li = int(s.split()[0][1:])
-                (iv_mlp_layers if s.endswith("mlp") else iv_attn_layers).add(li)
-        iv_attn_layers.update(block.keys())
-        for key in patch_B:
-            iv_attn_layers.add(key[0])
-        for key in patch_route:
-            iv_attn_layers.add(key[0])
+    br_acc_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+
+    bank_sources: list[torch.Tensor] = []
+    bank_normed: list[torch.Tensor] = []
+    bank_stacked: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
+    cell_partial: torch.Tensor | None = None
+
+    def _append_bank(s: torch.Tensor) -> None:
+        nonlocal bank_stacked
+        s_acc = s if s.dtype == br_acc_dt else s.to(br_acc_dt)
+        s_inv = torch.rsqrt(s_acc.square().mean(dim=-1) + EPS)
+        bank_sources.append(s)
+        bank_normed.append(s_acc * s_inv.unsqueeze(-1))
+        if not logits_only:
+            run.br_banks[len(bank_sources) - 1] = s
+        bank_stacked = None
+
+    def _get_bank_cached(at_s: slice) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        nonlocal bank_stacked
+        if at_s == every:
+            if bank_stacked is None:
+                vals_btnd = torch.stack(bank_sources, dim=-2)
+                B_b, T_b, N_b, d_b = vals_btnd.shape
+                norm_btnd = torch.stack(bank_normed, dim=-2)
+                bank_stacked = (
+                    vals_btnd.reshape(B_b * T_b, N_b, d_b),
+                    norm_btnd.reshape(B_b * T_b, N_b, d_b),
+                    B_b,
+                    T_b,
+                )
+            return bank_stacked
+        s_sl = [s[:, at_s] if s.shape[1] > 1 else s for s in bank_sources]
+        n_sl = [n[:, at_s] if n.shape[1] > 1 else n for n in bank_normed]
+        vals_btnd = torch.stack(s_sl, dim=-2)
+        B_b, T_b, N_b, d_b = vals_btnd.shape
+        norm_btnd = torch.stack(n_sl, dim=-2)
+        return (
+            vals_btnd.reshape(B_b * T_b, N_b, d_b),
+            norm_btnd.reshape(B_b * T_b, N_b, d_b),
+            B_b,
+            T_b,
+        )
+
+    if use_br:
+        if br_init is not None:
+            init_banks, init_partial = br_init
+            if br_bank_cache is not None:
+                cached_normed, cached_stacked = br_bank_cache
+                bank_sources.extend(init_banks)
+                bank_normed.extend(cached_normed)
+                bank_stacked = cached_stacked
+                if not logits_only:
+                    for k_b, b_t in enumerate(init_banks):
+                        run.br_banks[k_b] = b_t
+            else:
+                for b_t in init_banks:
+                    if b_t.device != dev or b_t.dtype != dtype:
+                        b_t = b_t.to(device=dev, dtype=dtype)
+                    _append_bank(b_t)
+            if init_partial is not None:
+                cell_partial = (
+                    init_partial
+                    if (init_partial.device == dev and init_partial.dtype == dtype)
+                    else init_partial.to(device=dev, dtype=dtype)
+                )
+        elif start > 0:
+            assert base is not None
+            n_fin, cp_base = base.br_state[sites_list[start]]
+            for k_b in range(n_fin):
+                b_t = base.br_banks[k_b]
+                if b_t.device != dev or b_t.dtype != dtype:
+                    b_t = b_t.to(device=dev, dtype=dtype)
+                _append_bank(b_t)
+            if cp_base is not None:
+                cell_partial = (
+                    cp_base
+                    if (cp_base.device == dev and cp_base.dtype == dtype)
+                    else cp_base.to(device=dev, dtype=dtype)
+                )
+        else:
+            assert r is not None
+            _append_bank(r)
 
     for l, ly in enumerate(lst.layers):
+        H, D = ly.heads, ly.head_dim
+        HD = H * D
+        M_l = ly.mlp.shape[0]
         pl = prepared.layers[l] if prepared is not None else None
-        k_names, q_names, a_names, b_names, ov_names, mlp_names = _layer_names(l, ly.mixer, H, D, M)
         at = slice(-1, None) if last and l == L - 1 else every
         Tq = 1 if at != every else T
         is_last_only = last and l == L - 1
 
-        if order[f"L{l} attn"] < start:
+        opens = use_br and (l % K_br == 0)
+        rt_b_dt = br_acc_dt
+        attn_write_br: torch.Tensor | None = None
+        attn_site_idx = order[f"L{l} attn"]
+
+        if attn_site_idx < start:
             if not logits_only:
-                run.resid[f"L{l} attn"] = base.resid[f"L{l} attn"]
-                run.units.take(base.units, k_names + a_names + b_names + q_names + ov_names)
-                run.writes.take(base.writes, ov_names)
-                run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
+                if base is not None:
+                    run.resid[f"L{l} attn"] = base.resid[f"L{l} attn"]
+                    if use_br and f"L{l} attn" in base.br_state:
+                        run.br_state[f"L{l} attn"] = base.br_state[f"L{l} attn"]
+                    if defer_units:
+                        k_names, q_names, a_names, b_names, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                        if not k_names or k_names[0] in base.units:
+                            run.units.take(base.units, k_names + a_names + b_names + q_names + ov_names)
+                        if not ov_names or ov_names[0] in base.writes:
+                            run.writes.take(base.writes, ov_names)
+                    if slim_cache:
+                        drop = ("q", "q_routed", "k", "out_raw", "o") if ly.mixer == "btga" else ("q", "q_routed", "k", "out_raw")
+                        copied = {
+                            k: v
+                            for k, v in base.layers[l].items()
+                            if not k.startswith("mlp") and k not in drop
+                        }
+                        if "out_raw_e2" not in copied and "out_raw" in base.layers[l]:
+                            copied["out_raw_e2"] = base.layers[l]["out_raw"].float().square().sum(dim=-1)
+                        run.layers.append(copied)
+                    else:
+                        run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
+                else:
+                    run.layers.append({})
         else:
+            if use_br:
+                if not logits_only:
+                    run.br_state[f"L{l} attn"] = (len(bank_sources), cell_partial)
+                if ly.attn_router is not None:
+                    if pl is not None and pl.attn_router_q_acc is not None:
+                        rq = pl.attn_router_q_acc
+                    elif pl is not None and pl.attn_router_q is not None:
+                        rq = pl.attn_router_q
+                    else:
+                        rq = _to_tensor(ly.attn_router[0], dev, rt_b_dt)
+                    rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, rt_b_dt)
+                    r = _route_bank(
+                        bank_sources,
+                        rq,
+                        rb,
+                        cached=_get_bank_cached(every),
+                        extra=None if opens else cell_partial,
+                    )
+                else:
+                    attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
+                    r = sum(attn_srcs[1:], attn_srcs[0])
+            r_attn_in = r
             if not logits_only:
                 run.resid[f"L{l} attn"] = r
             mixer_alive = pl.mixer_alive if pl is not None else bool(ly.ov[:, :, 2].any())
@@ -720,7 +1367,7 @@ def interpret(
                             k = F.rms_norm(k_act, (D,), None, EPS)
                         else:
                             k = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)
-                        q_h = torch.matmul(q.transpose(1, 2), pl_eff.B_sub)
+                        q_h = q.transpose(1, 2) if pl_eff.B_is_eye else torch.matmul(q.transpose(1, 2), pl_eff.B_sub)
                         if (
                             dev.type == "cuda"
                             and dtype in (torch.bfloat16, torch.float16)
@@ -742,7 +1389,10 @@ def interpret(
                             A = scores.softmax(-1)
                             o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, Hl * Ol)
-                    r = r[:, at] + act @ pl_eff.Wo_sub
+                    attn_write_br = act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        attn_write_br = attn_write_br * slot_mask
+                    r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
                 else:  # bgdn
@@ -753,41 +1403,337 @@ def interpret(
                     q_full, k, v_act = fused_qkv_conv_silu_l2norm(
                         qkv_lin, pl_eff.qkv_conv_sub, n_heads=Hl, head_dim=D, eps=EPS
                     )
-                    q = q_full[:, at]
-                    decay = gdn_decay(raw_a, pl_eff.A_log_sub, pl_eff.dt_bias_sub)
-                    beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
-                    q_h = torch.matmul(q.transpose(1, 2), pl_eff.B_sub.to(q.dtype)) * (D**-0.5)
-                    out_raw, _ = gdn_recurrence(
-                        q_h,
-                        k.transpose(1, 2),
-                        v_act.transpose(1, 2),
-                        None,
-                        beta.transpose(1, 2),
-                        decay_h=decay.transpose(1, 2),
-                        b_logits=raw_b,
-                        raw_decay=raw_a,
-                        A_log=pl_eff.A_log_sub,
-                        dt_bias=pl_eff.dt_bias_sub,
-                        last_only=is_last_only,
-                    )
-                    o = F.rms_norm(out_raw, (D,), None, EPS).to(dtype)
+                    if (not is_last_only) and dtype != torch.float64 and should_use_fla_gdn(dev, T, D):
+                        if pl_eff.B_is_eye:
+                            q_routed = q_full
+                        else:
+                            B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q_full.dtype else pl_eff.B_sub.to(q_full.dtype)
+                            q_routed = torch.matmul(q_full.transpose(1, 2), B_q).transpose(1, 2)
+                        out_raw, _ = fla_gdn_recurrence(
+                            q=q_routed,
+                            k=k,
+                            v=v_act,
+                            scale=D**-0.5,
+                            b_logits=raw_b,
+                            raw_decay=raw_a,
+                            A_log=pl_eff.A_log_sub,
+                            dt_bias=pl_eff.dt_bias_sub,
+                            need_state=False,
+                        )
+                    else:
+                        q = q_full[:, at]
+                        decay = gdn_decay(raw_a, pl_eff.A_log_sub, pl_eff.dt_bias_sub)
+                        beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
+                        q_t = q.transpose(1, 2)
+                        if pl_eff.B_is_eye:
+                            q_h = q_t * (D**-0.5)
+                        else:
+                            B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q.dtype else pl_eff.B_sub.to(q.dtype)
+                            q_h = torch.matmul(q_t, B_q) * (D**-0.5)
+                        out_raw, _ = gdn_recurrence(
+                            q_h,
+                            k.transpose(1, 2),
+                            v_act.transpose(1, 2),
+                            None,
+                            beta.transpose(1, 2),
+                            decay_h=decay.transpose(1, 2),
+                            b_logits=raw_b,
+                            raw_decay=raw_a,
+                            A_log=pl_eff.A_log_sub,
+                            dt_bias=pl_eff.dt_bias_sub,
+                            last_only=is_last_only,
+                        )
+                    o = F.rms_norm(out_raw, (D,), None, EPS)
+                    if o.dtype != dtype:
+                        o = o.to(dtype)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HlD)
-                    r = r[:, at] + act @ pl_eff.Wo_sub
+                    attn_write_br = act @ pl_eff.Wo_sub
+                    if slot_mask is not None:
+                        attn_write_br = attn_write_br * slot_mask
+                    r = r[:, at] + attn_write_br
                     if slot_mask is not None:
                         r = r * slot_mask
+            elif (
+                slim_cache
+                and (not logits_only)
+                and (l not in iv_attn_layers)
+                and (pl is not None)
+                and ((ly.mixer == "btga" and pl.W_qg is None) or (ly.mixer == "bgdn" and pl.W_all is None))
+            ):
+                if not pl.mixer_alive:
+                    write = torch.zeros_like(r[:, at])
+                    act = torch.zeros((B, Tq, HD), dtype=dtype, device=dev)
+                    if ly.mixer == "btga":
+                        if lst.causal:
+                            A_base = torch.tril(torch.ones((T, T), dtype=dtype, device=dev))
+                            A_base = A_base / A_base.sum(dim=-1, keepdim=True)
+                            A = A_base[at].view(1, 1, Tq, T).expand(B, H, Tq, T)
+                        else:
+                            A = torch.full((B, H, Tq, T), 1.0 / float(T), dtype=dtype, device=dev)
+                        if defer_units:
+                            k_names, q_names, _, _, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            for name in k_names:
+                                run.units.defer(name, _zero_tensor, (B, T), dtype, dev)
+                            for name in q_names:
+                                run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                            for name in ov_names:
+                                run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+                        run.layers.append({
+                            "mixer": "btga",
+                            "A": A,
+                            "ov": act,
+                            "attn write": write,
+                        })
+                    else:  # bgdn
+                        gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+                        alpha = torch.zeros((B, T, H), dtype=gate_dt, device=dev)
+                        beta = torch.zeros((B, T, H), dtype=gate_dt, device=dev)
+                        o = torch.zeros((B, Tq, H, D), dtype=dtype, device=dev)
+                        out_raw_e2 = torch.zeros((B, Tq, H), dtype=torch.float32, device=dev)
+                        if defer_units:
+                            k_names, q_names, a_names, b_names, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            for name in k_names:
+                                run.units.defer(name, _zero_tensor, (B, T), dtype, dev)
+                            for name in q_names:
+                                run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                            for name in a_names:
+                                run.units.defer(name, _zero_tensor, (B, T), gate_dt, dev)
+                            for name in b_names:
+                                run.units.defer(name, _zero_tensor, (B, T), gate_dt, dev)
+                            for name in ov_names:
+                                run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+                        run.layers.append({
+                            "mixer": "bgdn",
+                            "A": None,
+                            "alpha": alpha,
+                            "beta": beta,
+                            "o": o,
+                            "out_raw_e2": out_raw_e2,
+                            "ov": act,
+                            "attn write": write,
+                        })
+                    attn_write_br = write
+                    r = r[:, at]
+                else:
+                    nr = norm(r)
+                    Hl = len(pl.live_heads)
+                    all_h = Hl == H
+                    if ly.mixer == "btga":
+                        Ol = len(pl.live_ov_cols)
+                        g_pre = nr[:, at] @ pl.W_g_sub.T
+                        v = (nr @ pl.W_v_sub.T).reshape(B, T, Hl, Ol)
+                        if pl.all_uniform:
+                            if lst.causal:
+                                A_base = torch.tril(torch.ones((T, T), dtype=dtype, device=dev))
+                                A_base = A_base / A_base.sum(dim=-1, keepdim=True)
+                                A_sub = A_base[at].view(1, 1, Tq, T).expand(B, Hl, Tq, T)
+                                if is_last_only:
+                                    o_sub = v.mean(dim=1, keepdim=True)
+                                else:
+                                    denom = torch.arange(1, T + 1, device=dev, dtype=dtype).view(1, T, 1, 1)
+                                    o_sub = v.cumsum(dim=1) / denom
+                            else:
+                                A_sub = torch.full((B, Hl, Tq, T), 1.0 / float(T), dtype=dtype, device=dev)
+                                o_sub = v.mean(dim=1, keepdim=True).expand(B, Tq, Hl, Ol)
+                            q_sub = k_sub = None
+                        else:
+                            Ql, Kl = len(pl.live_q_cols), len(pl.live_k_cols)
+                            q_act = F.silu((nr[:, at] @ pl.W_q_sub.T).reshape(B, Tq, Hl, Ql))
+                            if Ql == D:
+                                q_sub = F.rms_norm(q_act, (D,), None, EPS) * pl.gamma_sub
+                            else:
+                                q_sub = q_act * torch.rsqrt(q_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS) * pl.gamma_sub
+                            k_act = F.silu((nr @ pl.W_k_sub.T).reshape(B, T, Hl, Kl))
+                            if Kl == D:
+                                k_sub = F.rms_norm(k_act, (D,), None, EPS)
+                            else:
+                                k_sub = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)
+                            q_h = q_sub.transpose(1, 2) if pl.B_is_eye else torch.matmul(q_sub.transpose(1, 2), pl.B_sub)
+                            scores = torch.matmul(q_h, k_sub.permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
+                            if lst.causal:
+                                scores = scores.masked_fill(cmask[at], float("-inf"))
+                            A_sub = scores.softmax(-1)
+                            o_sub = torch.matmul(A_sub, v.transpose(1, 2)).transpose(1, 2)
+
+                        act_sub = torch.sigmoid(g_pre) * o_sub.reshape(B, Tq, Hl * Ol)
+                        write = act_sub @ pl.Wo_sub
+
+                        if all_h:
+                            A = A_sub
+                        else:
+                            if lst.causal:
+                                A_base = torch.tril(torch.ones((T, T), dtype=dtype, device=dev))
+                                A_base = A_base / A_base.sum(dim=-1, keepdim=True)
+                                A = A_base[at].view(1, 1, Tq, T).expand(B, H, Tq, T).clone()
+                            else:
+                                A = torch.full((B, H, Tq, T), 1.0 / float(T), dtype=dtype, device=dev)
+                            A[:, list(pl.live_heads)] = A_sub
+
+                        if all_h and Ol == D:
+                            act = act_sub
+                        else:
+                            act_hd = torch.zeros((B, Tq, H, D), dtype=dtype, device=dev)
+                            lh_idx = torch.as_tensor(pl.live_heads, dtype=torch.long, device=dev)
+                            ov_idx = torch.as_tensor(pl.live_ov_cols, dtype=torch.long, device=dev)
+                            act_hd[:, :, lh_idx[:, None], ov_idx[None, :]] = act_sub.reshape(B, Tq, Hl, Ol)
+                            act = act_hd.reshape(B, Tq, HD)
+
+                        if defer_units:
+                            k_names, q_names, _, _, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            h_map = {h: hi for hi, h in enumerate(pl.live_heads)}
+                            k_map = {c: ci for ci, c in enumerate(pl.live_k_cols)}
+                            q_map = {c: ci for ci, c in enumerate(pl.live_q_cols)}
+                            ov_map = {c: ci for ci, c in enumerate(pl.live_ov_cols)}
+                            for u, name in enumerate(k_names):
+                                h, c = divmod(u, D)
+                                if k_sub is not None and h in h_map and c in k_map:
+                                    run.units.defer(name, _head_ch, k_sub, h_map[h], k_map[c])
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, T), dtype, dev)
+                            for u, name in enumerate(q_names):
+                                h, c = divmod(u, D)
+                                if q_sub is not None and h in h_map and c in q_map:
+                                    run.units.defer(name, _head_ch, q_sub, h_map[h], q_map[c])
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                            for u, name in enumerate(ov_names):
+                                h, c = divmod(u, D)
+                                if h in h_map and c in ov_map:
+                                    sub_u = h_map[h] * Ol + ov_map[c]
+                                    run.units.defer(name, _column, act_sub, sub_u)
+                                    run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                    run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+
+                        run.layers.append({
+                            "mixer": "btga",
+                            "A": A,
+                            "ov": act,
+                            "attn write": write,
+                        })
+                        attn_write_br = write
+                        r = r[:, at] + write
+                    else:  # bgdn
+                        HlD = Hl * D
+                        all_lin = nr @ pl.W_all_sub.T
+                        qkv_lin, raw_a, raw_b = all_lin.split((3 * HlD, Hl, Hl), dim=-1)
+                        g_pre = nr[:, at] @ pl.W_g_sub.T
+                        q_full, k_sub, v_act = fused_qkv_conv_silu_l2norm(
+                            qkv_lin, pl.qkv_conv_sub, n_heads=Hl, head_dim=D, eps=EPS
+                        )
+                        q_sub = q_full[:, at]
+                        decay = gdn_decay(raw_a, pl.A_log_sub, pl.dt_bias_sub)
+                        alpha_sub = decay.exp()
+                        beta_sub = 2.0 * torch.sigmoid(
+                            raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
+                        )
+                        q_t = q_sub.transpose(1, 2)
+                        if pl.B_is_eye:
+                            q_h = q_t * (D**-0.5)
+                        else:
+                            B_q = pl.B_sub if pl.B_sub.dtype == q_sub.dtype else pl.B_sub.to(q_sub.dtype)
+                            q_h = torch.matmul(q_t, B_q) * (D**-0.5)
+                        out_raw_sub, _ = gdn_recurrence(
+                            q_h,
+                            k_sub.transpose(1, 2),
+                            v_act.transpose(1, 2),
+                            alpha_sub.transpose(1, 2),
+                            beta_sub.transpose(1, 2),
+                            decay_h=decay.transpose(1, 2),
+                            b_logits=raw_b,
+                            raw_decay=raw_a,
+                            A_log=pl.A_log_sub,
+                            dt_bias=pl.dt_bias_sub,
+                            last_only=is_last_only,
+                        )
+                        o_sub = F.rms_norm(out_raw_sub, (D,), None, EPS)
+                        if o_sub.dtype != dtype:
+                            o_sub = o_sub.to(dtype)
+                        act_sub = torch.sigmoid(g_pre) * o_sub.reshape(B, Tq, HlD)
+                        write = act_sub @ pl.Wo_sub
+                        out_raw_e2_sub = out_raw_sub.float().square().sum(dim=-1)
+
+                        if all_h:
+                            alpha, beta, o, out_raw_e2, act = alpha_sub, beta_sub, o_sub, out_raw_e2_sub, act_sub
+                        else:
+                            lh_idx = torch.as_tensor(pl.live_heads, dtype=torch.long, device=dev)
+                            alpha = torch.zeros((B, T, H), dtype=alpha_sub.dtype, device=dev)
+                            alpha[:, :, lh_idx] = alpha_sub
+                            beta = torch.zeros((B, T, H), dtype=beta_sub.dtype, device=dev)
+                            beta[:, :, lh_idx] = beta_sub
+                            o = torch.zeros((B, Tq, H, D), dtype=dtype, device=dev)
+                            o[:, :, lh_idx] = o_sub
+                            out_raw_e2 = torch.zeros((B, Tq, H), dtype=torch.float32, device=dev)
+                            out_raw_e2[:, :, lh_idx] = out_raw_e2_sub
+                            act_hd = torch.zeros((B, Tq, H, D), dtype=dtype, device=dev)
+                            act_hd[:, :, lh_idx] = act_sub.reshape(B, Tq, Hl, D)
+                            act = act_hd.reshape(B, Tq, HD)
+
+                        if defer_units:
+                            k_names, q_names, a_names, b_names, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            h_map = {h: hi for hi, h in enumerate(pl.live_heads)}
+                            for u, name in enumerate(k_names):
+                                h, c = divmod(u, D)
+                                if h in h_map:
+                                    run.units.defer(name, _head_ch, k_sub, h_map[h], c)
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, T), dtype, dev)
+                            for u, name in enumerate(q_names):
+                                h, c = divmod(u, D)
+                                if h in h_map:
+                                    run.units.defer(name, _head_ch, q_sub, h_map[h], c)
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                            for h, name in enumerate(a_names):
+                                if h in h_map:
+                                    run.units.defer(name, _head_scalar, alpha_sub, h_map[h])
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, T), alpha_sub.dtype, dev)
+                            for h, name in enumerate(b_names):
+                                if h in h_map:
+                                    run.units.defer(name, _head_scalar, beta_sub, h_map[h])
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, T), beta_sub.dtype, dev)
+                            for u, name in enumerate(ov_names):
+                                h, c = divmod(u, D)
+                                if h in h_map:
+                                    sub_u = h_map[h] * D + c
+                                    run.units.defer(name, _column, act_sub, sub_u)
+                                    run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
+                                else:
+                                    run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                    run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+
+                        run.layers.append({
+                            "mixer": "bgdn",
+                            "A": None,
+                            "alpha": alpha,
+                            "beta": beta,
+                            "o": o,
+                            "out_raw_e2": out_raw_e2,
+                            "ov": act,
+                            "attn write": write,
+                        })
+                        attn_write_br = write
+                        r = r[:, at] + write
             else:
                 nr = norm(r)
+                l_patch_B = patch_B_by_l.get(l)
                 B_mat = (
                     pl.B.clone()
-                    if (pl is not None and pl.B is not None and patch_B)
+                    if (pl is not None and pl.B is not None and l_patch_B)
                     else (pl.B if (pl is not None and pl.B is not None) else T_(ly.B))
                 )
-                if patch_B:
+                if l_patch_B:
                     if pl is None or pl.B is None:
                         B_mat = B_mat.clone()
-                    for (pl_i, ph, pi, pj), val in patch_B.items():
-                        if pl_i == l:
-                            B_mat[ph, pi, pj] = float(val)
+                    for ph, pi, pj, val in l_patch_B:
+                        B_mat[ph, pi, pj] = val
+
+                l_patch_route = patch_route_by_l.get(l)
 
                 if ly.mixer == "btga":
                     W_qg = pl.W_qg if (pl is not None and pl.W_qg is not None) else T_(
@@ -799,23 +1745,18 @@ def interpret(
                     gamma_t = pl.gamma if (pl is not None and pl.gamma is not None) else T_(ly.gamma)
                     Wo = pl.Wo if (pl is not None and pl.Wo is not None) else T_(ly.ov[:, :, 2].reshape(HD, d))
 
-                    q_pre, g_pre = reads(r, nr, W_qg, [(q_names, "q"), (ov_names, "gate")], at).split(HD, -1)
-                    k_pre, v = reads(r, nr, W_kv, [(k_names, "k"), (ov_names, "v")], every).split(HD, -1)
+                    q_pre, g_pre = reads(r, nr, W_qg, l, [("Q", "q", 0), ("OV", "gate", HD)], at).split(HD, -1)
+                    k_pre, v = reads(r, nr, W_kv, l, [("K", "k", 0), ("OV", "v", HD)], every).split(HD, -1)
 
                     q_act = F.silu(q_pre.reshape(B, Tq, H, D))
                     q = F.rms_norm(q_act, (D,), None, EPS) * gamma_t
                     k_act = F.silu(k_pre.reshape(B, T, H, D))
                     k = F.rms_norm(k_act, (D,), None, EPS)
 
-                    if ablate:
-                        for u, name in enumerate(k_names):
-                            if name in ablate:
-                                h, c = divmod(u, D)
-                                k[:, :, h, c] = ablated(name, (B, T))
-                        for u, name in enumerate(q_names):
-                            if name in ablate:
-                                h, c = divmod(u, D)
-                                q[:, :, h, c] = ablated(name, (B, Tq))
+                    for hi, ci, name in ablate_buckets.get((l, "K"), ()):
+                        k[:, :, hi, ci] = ablated(name, (B, T))
+                    for hi, ci, name in ablate_buckets.get((l, "Q"), ()):
+                        q[:, :, hi, ci] = ablated(name, (B, Tq))
 
                     q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
                     q_routed = q_routed_h.transpose(1, 2)
@@ -829,41 +1770,49 @@ def interpret(
                         scores = scores.masked_fill(blk_m[at], float("-inf"))
                     A = scores.softmax(-1)
                     o = torch.matmul(A, v.reshape(B, T, H, D).transpose(1, 2)).transpose(1, 2)
-                    if patch_route:
+                    if l_patch_route:
                         o = o.clone()
-                        for (pl_i, ph, pc), val in patch_route.items():
-                            if pl_i == l:
-                                vt = val if isinstance(val, torch.Tensor) else torch.as_tensor(val, dtype=dtype, device=dev)
-                                if vt.device != dev or vt.dtype != dtype:
-                                    vt = vt.to(device=dev, dtype=dtype)
-                                o[:, :, ph, pc] = vt
+                        for ph, pc, val in l_patch_route:
+                            vt = val if isinstance(val, torch.Tensor) else torch.as_tensor(val, dtype=dtype, device=dev)
+                            if vt.device != dev or vt.dtype != dtype:
+                                vt = vt.to(device=dev, dtype=dtype)
+                            o[:, :, ph, pc] = vt
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HD)
-                    if ablate:
-                        for u, name in enumerate(ov_names):
-                            if name in ablate:
-                                act[..., u] = ablated(name, (B, Tq))
+                    for hi, ci, name in ablate_buckets.get((l, "OV"), ()):
+                        act[..., hi * D + ci] = ablated(name, (B, Tq))
 
                     write = act @ Wo
                     if not logits_only:
-                        for u, name in enumerate(k_names):
-                            h, c = divmod(u, D)
-                            run.units.defer(name, _head_ch, k, h, c)
-                        for u, name in enumerate(q_names):
-                            h, c = divmod(u, D)
-                            run.units.defer(name, _head_ch, q, h, c)
-                        for u, name in enumerate(ov_names):
-                            run.units.defer(name, _column, act, u)
-                            run.writes.defer(name, _write, act, Wo, u)
-                        run.layers.append({
-                            "mixer": "btga",
-                            "A": A,
-                            "q": q,
-                            "q_routed": q_routed,
-                            "k": k,
-                            "o": o,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if defer_units:
+                            k_names, q_names, _, _, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            for u, name in enumerate(k_names):
+                                h, c = divmod(u, D)
+                                run.units.defer(name, _head_ch, k, h, c)
+                            for u, name in enumerate(q_names):
+                                h, c = divmod(u, D)
+                                run.units.defer(name, _head_ch, q, h, c)
+                            for u, name in enumerate(ov_names):
+                                run.units.defer(name, _column, act, u)
+                                run.writes.defer(name, _write, act, Wo, u)
+                        if slim_cache:
+                            run.layers.append({
+                                "mixer": "btga",
+                                "A": A,
+                                "ov": act,
+                                "attn write": write,
+                            })
+                        else:
+                            run.layers.append({
+                                "mixer": "btga",
+                                "A": A,
+                                "q": q,
+                                "q_routed": q_routed,
+                                "k": k,
+                                "o": o,
+                                "ov": act,
+                                "attn write": write,
+                            })
+                    attn_write_br = write
                     r = r[:, at] + write
                 else:  # bgdn
                     W_all = pl.W_all if (pl is not None and pl.W_all is not None) else T_(
@@ -882,13 +1831,15 @@ def interpret(
                     qkv_conv_t = (
                         pl.qkv_conv
                         if (pl is not None and pl.qkv_conv is not None)
-                        else torch.cat(
-                            (
-                                T_(ly.q_conv.reshape(HD, lst.conv_size)),
-                                T_(ly.k_conv.reshape(HD, lst.conv_size)),
-                                T_(ly.v_conv.reshape(HD, lst.conv_size)),
-                            ),
-                            dim=0,
+                        else T_(
+                            np.concatenate(
+                                [
+                                    ly.q_conv.reshape(HD, lst.conv_size),
+                                    ly.k_conv.reshape(HD, lst.conv_size),
+                                    ly.v_conv.reshape(HD, lst.conv_size),
+                                ],
+                                axis=0,
+                            )
                         )
                     )
                     gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
@@ -900,17 +1851,22 @@ def interpret(
                         r,
                         nr,
                         W_all,
-                        [(q_names, "q"), (k_names, "k"), (ov_names, "v"), (a_names, "a"), (b_names, "b")],
+                        l,
+                        [("Q", "q", 0), ("K", "k", HD), ("OV", "v", 2 * HD), ("ALPHA", "a", 3 * HD), ("BETA", "b", 3 * HD + H)],
                         every,
                     )
                     qkv_lin, raw_a, raw_b = all_lin.split((3 * HD, H, H), dim=-1)
-                    g_pre = reads(r, nr, W_g, [(ov_names, "gate")], at)
+                    g_pre = reads(r, nr, W_g, l, [("OV", "gate", 0)], at)
 
                     q_full, k, v_act = fused_qkv_conv_silu_l2norm(
                         qkv_lin, qkv_conv_t, n_heads=H, head_dim=D, eps=EPS
                     )
-                    q = q_full[:, at].clone() if ablate else q_full[:, at]
-                    if ablate:
+                    ab_q = ablate_buckets.get((l, "Q"))
+                    ab_k = ablate_buckets.get((l, "K"))
+                    ab_a = ablate_buckets.get((l, "ALPHA"))
+                    ab_b = ablate_buckets.get((l, "BETA"))
+                    q = q_full[:, at].clone() if ab_q else q_full[:, at]
+                    if ab_k:
                         k = k.clone()
 
                     decay = gdn_decay(raw_a, A_log_t, dt_b_t)
@@ -919,25 +1875,23 @@ def interpret(
 
                     alpha_ablated = False
                     beta_ablated = False
-                    if ablate:
-                        for u, name in enumerate(k_names):
-                            if name in ablate:
-                                h, c = divmod(u, D)
-                                k[:, :, h, c] = ablated(name, (B, T))
-                        for u, name in enumerate(q_names):
-                            if name in ablate:
-                                h, c = divmod(u, D)
-                                q[:, :, h, c] = ablated(name, (B, Tq))
-                        for h, name in enumerate(a_names):
-                            if name in ablate:
-                                alpha[:, :, h] = ablated(name, (B, T))
-                                alpha_ablated = True
-                        for h, name in enumerate(b_names):
-                            if name in ablate:
-                                beta[:, :, h] = ablated(name, (B, T))
-                                beta_ablated = True
+                    if ab_k:
+                        for hi, ci, name in ab_k:
+                            k[:, :, hi, ci] = ablated(name, (B, T))
+                    if ab_q:
+                        for hi, ci, name in ab_q:
+                            q[:, :, hi, ci] = ablated(name, (B, Tq))
+                    if ab_a:
+                        for hi, name in ab_a:
+                            alpha[:, :, hi] = ablated(name, (B, T), target_dtype=alpha.dtype)
+                        alpha_ablated = True
+                    if ab_b:
+                        for hi, name in ab_b:
+                            beta[:, :, hi] = ablated(name, (B, T), target_dtype=beta.dtype)
+                        beta_ablated = True
 
-                    q_routed_h = torch.matmul(q.transpose(1, 2), B_mat.to(q.dtype))
+                    B_q = B_mat if B_mat.dtype == q.dtype else B_mat.to(q.dtype)
+                    q_routed_h = torch.matmul(q.transpose(1, 2), B_q)
                     q_routed = q_routed_h.transpose(1, 2)
                     q_h = q_routed_h * (D**-0.5)
                     out_raw, _ = gdn_recurrence(
@@ -953,89 +1907,259 @@ def interpret(
                         dt_bias=None if alpha_ablated else dt_b_t,
                         last_only=is_last_only,
                     )
-                    o = F.rms_norm(out_raw, (D,), None, EPS).to(dtype)
-                    if patch_route:
+                    o = F.rms_norm(out_raw, (D,), None, EPS)
+                    if o.dtype != dtype:
+                        o = o.to(dtype)
+                    if l_patch_route:
                         o = o.clone()
-                        for (pl_i, ph, pc), val in patch_route.items():
-                            if pl_i == l:
-                                vt = val if isinstance(val, torch.Tensor) else torch.as_tensor(val, dtype=dtype, device=dev)
-                                if vt.device != dev or vt.dtype != dtype:
-                                    vt = vt.to(device=dev, dtype=dtype)
-                                o[:, :, ph, pc] = vt
+                        for ph, pc, val in l_patch_route:
+                            vt = val if isinstance(val, torch.Tensor) else torch.as_tensor(val, dtype=dtype, device=dev)
+                            if vt.device != dev or vt.dtype != dtype:
+                                vt = vt.to(device=dev, dtype=dtype)
+                            o[:, :, ph, pc] = vt
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HD)
-                    if ablate:
-                        for u, name in enumerate(ov_names):
-                            if name in ablate:
-                                act[..., u] = ablated(name, (B, Tq))
+                    for hi, ci, name in ablate_buckets.get((l, "OV"), ()):
+                        act[..., hi * D + ci] = ablated(name, (B, Tq))
 
                     write = act @ Wo
                     if not logits_only:
-                        for u, name in enumerate(k_names):
-                            h, c = divmod(u, D)
-                            run.units.defer(name, _head_ch, k, h, c)
-                        for u, name in enumerate(q_names):
-                            h, c = divmod(u, D)
-                            run.units.defer(name, _head_ch, q, h, c)
-                        for h, name in enumerate(a_names):
-                            run.units.defer(name, _head_scalar, alpha, h)
-                        for h, name in enumerate(b_names):
-                            run.units.defer(name, _head_scalar, beta, h)
-                        for u, name in enumerate(ov_names):
-                            run.units.defer(name, _column, act, u)
-                            run.writes.defer(name, _write, act, Wo, u)
-                        run.layers.append({
-                            "mixer": "bgdn",
-                            "A": None,
-                            "q": q,
-                            "q_routed": q_routed,
-                            "k": k,
-                            "alpha": alpha,
-                            "beta": beta,
-                            "o": o,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if defer_units:
+                            k_names, q_names, a_names, b_names, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
+                            for u, name in enumerate(k_names):
+                                h, c = divmod(u, D)
+                                run.units.defer(name, _head_ch, k, h, c)
+                            for u, name in enumerate(q_names):
+                                h, c = divmod(u, D)
+                                run.units.defer(name, _head_ch, q, h, c)
+                            for h, name in enumerate(a_names):
+                                run.units.defer(name, _head_scalar, alpha, h)
+                            for h, name in enumerate(b_names):
+                                run.units.defer(name, _head_scalar, beta, h)
+                            for u, name in enumerate(ov_names):
+                                run.units.defer(name, _column, act, u)
+                                run.writes.defer(name, _write, act, Wo, u)
+                        if slim_cache:
+                            run.layers.append({
+                                "mixer": "bgdn",
+                                "A": None,
+                                "alpha": alpha,
+                                "beta": beta,
+                                "o": o,
+                                "out_raw_e2": out_raw.float().square().sum(dim=-1),
+                                "ov": act,
+                                "attn write": write,
+                            })
+                        else:
+                            run.layers.append({
+                                "mixer": "bgdn",
+                                "A": None,
+                                "q": q,
+                                "q_routed": q_routed,
+                                "k": k,
+                                "alpha": alpha,
+                                "beta": beta,
+                                "o": o,
+                                "out_raw": out_raw,
+                                "ov": act,
+                                "attn write": write,
+                            })
+                    attn_write_br = write
                     r = r[:, at] + write
 
-        if not M:
-            continue
-        if order[f"L{l} mlp"] < start:
-            if not logits_only:
-                run.resid[f"L{l} mlp"] = base.resid[f"L{l} mlp"]
-                run.units.take(base.units, mlp_names)
-                run.writes.take(base.writes, mlp_names)
-                run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
-        else:
-            if not logits_only:
-                run.resid[f"L{l} mlp"] = r
-            mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
-            if logits_only and not mlp_alive:
-                continue
-            if logits_only and l not in iv_mlp_layers:
-                pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
-                Ml = len(pl_eff.live_mlp)
-                gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
-                r = r + (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
-                if slot_mask is not None:
-                    r = r * slot_mask
+        if attn_site_idx >= start:
+            if inject_resid and (l, "attn") in inject_resid:
+                inj_a = inject_resid[(l, "attn")]
+                if inj_a.device != dev or inj_a.dtype != dtype:
+                    inj_a = inj_a.to(device=dev, dtype=dtype)
+                if inj_a.shape[1] != Tq and Tq == 1:
+                    inj_a = inj_a[:, -1:]
+                attn_write_br = inj_a if attn_write_br is None else (attn_write_br + inj_a)
+                if not use_br:
+                    r = r + inj_a
+
+            if use_br:
+                aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r_attn_in[:, at])
+                cell_partial = aw if opens else cell_partial[:, at] + aw
+
+        mlp_write_br: torch.Tensor | None = None
+        mlp_site_idx = order[f"L{l} mlp"] if M_l else attn_site_idx
+        if M_l:
+            if mlp_site_idx < start:
+                if not logits_only and base is not None:
+                    run.resid[f"L{l} mlp"] = base.resid[f"L{l} mlp"]
+                    if use_br and f"L{l} mlp" in base.br_state:
+                        run.br_state[f"L{l} mlp"] = base.br_state[f"L{l} mlp"]
+                    if defer_units:
+                        _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
+                        if not mlp_names or mlp_names[0] in base.units:
+                            run.units.take(base.units, mlp_names)
+                        if not mlp_names or mlp_names[0] in base.writes:
+                            run.writes.take(base.writes, mlp_names)
+                    if slim_cache:
+                        mlp_copied = {
+                            k: v for k, v in base.layers[l].items() if k.startswith("mlp") and k != "mlp"
+                        }
+                        if "mlp_mu" not in mlp_copied and "mlp" in base.layers[l]:
+                            m_f = base.layers[l]["mlp"].float()
+                            mlp_copied["mlp_mu"] = m_f.mean(dim=(0, 1))
+                            mlp_copied["mlp_sd"] = m_f.std(dim=(0, 1), unbiased=False)
+                        run.layers[l].update(mlp_copied)
+                    else:
+                        run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
             else:
-                W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
-                    ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M, d)
-                )
-                Wd = pl.W_mlp_d if (pl is not None and pl.W_mlp_d is not None) else T_(ly.mlp[:, 2])
-                gate, up = reads(r, norm(r), W, [(mlp_names, "gate"), (mlp_names, "up")], at).split(M, -1)
-                act = F.silu(gate) * up
-                if ablate:
-                    for u, name in enumerate(mlp_names):
-                        if name in ablate:
-                            act[..., u] = ablated(name, (B, Tq))
-                write = act @ Wd
+                if use_br:
+                    if not logits_only:
+                        run.br_state[f"L{l} mlp"] = (len(bank_sources), cell_partial)
+                    if ly.mlp_router is not None:
+                        if pl is not None and pl.mlp_router_q_acc is not None:
+                            rq = pl.mlp_router_q_acc
+                        elif pl is not None and pl.mlp_router_q is not None:
+                            rq = pl.mlp_router_q
+                        else:
+                            rq = _to_tensor(ly.mlp_router[0], dev, rt_b_dt)
+                        rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, rt_b_dt)
+                        r = _route_bank(
+                            bank_sources,
+                            rq,
+                            rb,
+                            cached=_get_bank_cached(at),
+                            extra=cell_partial,
+                        )
+                    else:
+                        mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
+                        r = sum(mlp_srcs[1:], mlp_srcs[0])
                 if not logits_only:
-                    for u, name in enumerate(mlp_names):
-                        run.units.defer(name, _column, act, u)
-                        run.writes.defer(name, _write, act, Wd, u)
-                    run.layers[l].update({"mlp": act, "mlp write": write})
-                r = r + write
+                    run.resid[f"L{l} mlp"] = r
+                mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
+                if not (logits_only and not mlp_alive):
+                    if logits_only and l not in iv_mlp_layers:
+                        pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
+                        Ml = len(pl_eff.live_mlp)
+                        gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
+                        mlp_write_br = (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
+                        if slot_mask is not None:
+                            mlp_write_br = mlp_write_br * slot_mask
+                        r = r + mlp_write_br
+                        if slot_mask is not None:
+                            r = r * slot_mask
+                    elif (
+                        slim_cache
+                        and (not logits_only)
+                        and (l not in iv_mlp_layers)
+                        and (pl is not None)
+                        and (pl.W_mlp_gu is None)
+                    ):
+                        if not pl.mlp_alive:
+                            write = torch.zeros_like(r)
+                            mlp_write_br = write
+                            mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                            mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                            if defer_units:
+                                _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
+                                for name in mlp_names:
+                                    run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                    run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+                            run.layers[l].update({
+                                "mlp_mu": mlp_mu,
+                                "mlp_sd": mlp_sd,
+                                "mlp write": write,
+                            })
+                        else:
+                            Ml = len(pl.live_mlp)
+                            gate, up = (norm(r) @ pl.W_mlp_gu_sub.T).split(Ml, -1)
+                            act_sub = F.silu(gate) * up
+                            write = act_sub @ pl.W_mlp_d_sub
+                            mlp_write_br = write
+                            m_f = act_sub.float()
+                            if Ml == M_l:
+                                mlp_mu = m_f.mean(dim=(0, 1))
+                                mlp_sd = m_f.std(dim=(0, 1), unbiased=False)
+                            else:
+                                mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
+                                mlp_mu[idx_m] = m_f.mean(dim=(0, 1))
+                                mlp_sd[idx_m] = m_f.std(dim=(0, 1), unbiased=False)
+                            if defer_units:
+                                _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
+                                m_map = {u: ui for ui, u in enumerate(pl.live_mlp)}
+                                for u, name in enumerate(mlp_names):
+                                    if u in m_map:
+                                        sub_u = m_map[u]
+                                        run.units.defer(name, _column, act_sub, sub_u)
+                                        run.writes.defer(name, _write, act_sub, pl.W_mlp_d_sub, sub_u)
+                                    else:
+                                        run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
+                                        run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
+                            run.layers[l].update({
+                                "mlp_mu": mlp_mu,
+                                "mlp_sd": mlp_sd,
+                                "mlp write": write,
+                            })
+                            r = r + write
+                    else:
+                        W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
+                            ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M_l, d)
+                        )
+                        Wd = pl.W_mlp_d if (pl is not None and pl.W_mlp_d is not None) else T_(ly.mlp[:, 2])
+                        gate, up = reads(r, norm(r), W, l, [("MLP", "gate", 0), ("MLP", "up", M_l)], at).split(M_l, -1)
+                        act = F.silu(gate) * up
+                        for ui, name in ablate_buckets.get((l, "MLP"), ()):
+                            act[..., ui] = ablated(name, (B, Tq))
+                        write = act @ Wd
+                        mlp_write_br = write
+                        if not logits_only:
+                            if defer_units:
+                                _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
+                                for u, name in enumerate(mlp_names):
+                                    run.units.defer(name, _column, act, u)
+                                    run.writes.defer(name, _write, act, Wd, u)
+                            if slim_cache:
+                                m_f = act.float()
+                                run.layers[l].update({
+                                    "mlp_mu": m_f.mean(dim=(0, 1)),
+                                    "mlp_sd": m_f.std(dim=(0, 1), unbiased=False),
+                                    "mlp write": write,
+                                })
+                            else:
+                                run.layers[l].update({"mlp": act, "mlp write": write})
+                        r = r + write
+
+        if mlp_site_idx >= start:
+            if inject_resid and (l, "mlp") in inject_resid:
+                inj_m = inject_resid[(l, "mlp")]
+                if inj_m.device != dev or inj_m.dtype != dtype:
+                    inj_m = inj_m.to(device=dev, dtype=dtype)
+                if inj_m.shape[1] != Tq and Tq == 1:
+                    inj_m = inj_m[:, -1:]
+                mlp_write_br = inj_m if mlp_write_br is None else (mlp_write_br + inj_m)
+                if not use_br:
+                    r = r + inj_m
+
+            if use_br:
+                if mlp_write_br is not None:
+                    cell_partial = cell_partial + mlp_write_br
+                if (l + 1) % K_br == 0 or l == L - 1:
+                    _append_bank(cell_partial)
+                    cell_partial = None
+
+    if use_br:
+        if not logits_only:
+            run.br_state["output"] = (len(bank_sources), cell_partial)
+        at_f = slice(-1, None) if last else every
+        if lst.readout_router is not None:
+            rt_b_dt = br_acc_dt
+            if prepared is not None and prepared.readout_router_q_acc is not None:
+                rq = prepared.readout_router_q_acc
+            elif prepared is not None and prepared.readout_router_q is not None:
+                rq = prepared.readout_router_q
+            else:
+                rq = _to_tensor(lst.readout_router[0], dev, rt_b_dt)
+            rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, rt_b_dt)
+            r = _route_bank(bank_sources, rq, rb, cached=_get_bank_cached(at_f))
+        else:
+            final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
+            r = sum(final_srcs[1:], final_srcs[0])
 
     if not logits_only:
         run.resid["output"] = r
@@ -1043,10 +2167,61 @@ def interpret(
     if swap:
         at = slice(-1, None) if last else every
         r = r - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+    nr_out = norm(r)
+    if return_hidden:
+        run.logits = nr_out if lst.readout == "all" else nr_out[:, -1:]
+        return run
     reads_t = prepared.reads if prepared is not None else T_(lst.reads)
-    logits = norm(r) @ reads_t.T
+    logits = nr_out @ reads_t.T
     run.logits = logits if lst.readout == "all" else logits[:, -1]
     return run
+
+
+def br_state_with_delta(
+    lst: Listing,
+    base_run: Run,
+    site: str,
+    delta: torch.Tensor,
+) -> tuple[str, tuple[list[torch.Tensor], torch.Tensor | None]]:
+    """Compute the exact block-routing state `(next_site, (banks_at_next, partial_at_next))`
+    resulting from adding a single-site residual perturbation `+delta` to `site` (`"L{l} attn"`
+    or `"L{l} mlp"`), ready to pass as `start_site=next_site, br_init=(banks_at_next, partial_at_next)`
+    into `interpret(...)`.
+
+    Handles interior sites, block-closing boundaries (`(l + 1) % K_br == 0`), the final layer
+    (`next_site == "output"`), `mlp_dim == 0`, and `readout == "last"`.
+    """
+    K_br = lst.routing_block_size
+    if K_br <= 0:
+        raise ValueError("br_state_with_delta requires a listing with routing_block_size > 0")
+    L, M = lst.n_layers, lst.mlp_dim
+    order = _site_order(L, M)
+    if site not in order or site == "output":
+        raise ValueError(f"site must be a layer sublayer site ('L{{l}} attn' or 'L{{l}} mlp'), got {site!r}")
+    parts = site.split()
+    l = int(parts[0][1:])
+    kind = parts[1]
+    sites_list = list(order)
+    next_site = sites_list[order[site] + 1]
+    n_fin, cp_next = base_run.br_state[next_site]
+
+    def _align_delta(target: torch.Tensor) -> torch.Tensor:
+        dt = delta
+        if dt.device != target.device or dt.dtype != target.dtype:
+            dt = dt.to(device=target.device, dtype=target.dtype)
+        if dt.shape[1] != target.shape[1] and target.shape[1] == 1:
+            dt = dt[:, -1:]
+        return dt
+
+    closes = (kind == "mlp" or M == 0) and (((l + 1) % K_br == 0) or (l == L - 1))
+    if closes:
+        last_bank = base_run.br_banks[n_fin - 1]
+        banks_at_next = [base_run.br_banks[k] for k in range(n_fin - 1)] + [last_bank + _align_delta(last_bank)]
+        return next_site, (banks_at_next, None)
+
+    assert cp_next is not None
+    banks_at_next = [base_run.br_banks[k] for k in range(n_fin)]
+    return next_site, (banks_at_next, cp_next + _align_delta(cp_next))
 
 
 def unit_means(run: Run) -> dict[str, torch.Tensor]:
@@ -1061,11 +2236,11 @@ def write_means(lst: Listing, run: Run, *, units: list[str] | set[str] | None = 
     for s in ("token", "x", "bias", "pos"):
         if s in run.writes:
             out[s] = run.writes[s].mean(0)
-    H, D, M = lst.heads, lst.head_dim, lst.mlp_dim
     unit_set = set(units) if units is not None else None
     dev = run.logits.device if run.logits is not None else torch.device("cpu")
     dtype = run.logits.dtype if run.logits is not None else torch.float64
     for l, ly in enumerate(lst.layers):
+        H, D, M = ly.heads, ly.head_dim, ly.mlp.shape[0]
         ov_act = run.layers[l]["ov"]
         ov_mu = ov_act.mean(0)
         Wo = None

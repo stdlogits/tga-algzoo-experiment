@@ -107,13 +107,13 @@ The tracer runs on etaoin listings (below), so it also takes a listing: `tga-alg
 lc5.etaoin --task longest_cycle --out circuit.png`.
 
 Disassemble a `btga`, `hybrid`, or `bgdn` model into etaoin, an assembly language that writes the
-model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it, and
-assemble a listing back into a checkpoint. The disassembler writes the residual in a RelP-weighted
-canonical frame and comments each slot with the units that write and read it.
-[docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the circuit language above etaoin, and
-[docs/decompiler.md](docs/decompiler.md) sketches the decompiler (neither is built yet).
-`etaoin shrdlu` is the first two columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI
-program, took its name from them:
+model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it
+([docs/simplifier.md](docs/simplifier.md)), and assemble a listing back into a checkpoint. The
+disassembler writes the residual in a RelP-weighted canonical frame and comments each slot with the
+units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the circuit
+language above etaoin, and [docs/decompiler.md](docs/decompiler.md) sketches the decompiler
+(neither is built on `main` yet). `etaoin shrdlu` is the first two columns of a Linotype keyboard,
+and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
 ```bash
 tga-algzoo disasm runs/lc5_btga_d8/checkpoint.pt --out lc5.etaoin
@@ -192,16 +192,17 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 - `tga_algzoo/interp.py`: unit-by-unit etaoin interpreter (`interpret`,
   `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation,
   patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
-- `tga_algzoo/relp.py`: single-pass RelP attribution scoring every K, Q, `B_h`
-  wire, bGDN α/β control, OV unit, and MLP unit with `CVaR_99` tail aggregation.
+- `tga_algzoo/relp.py`: single-pass (auto-microbatched) RelP attribution scoring every K, Q, `B_h`
+  wire, bGDN α/β control, depthwise conv tap, OV unit, and MLP unit with `CVaR_99` tail aggregation.
 - `tga_algzoo/frame.py`: the disassembler's canonical frame (RelP-weighted
-  writer/reader joint diagonalization, numba JIT with vectorized NumPy fallback)
-  and slot comments naming each slot's writers and readers.
-- `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (exact gauge
-  normalization, `neuron-lens` RelP attribution with exact final-norm and `CVaR_99` tail scoring,
-  RelP-ordered coarse & unit pruning, constant/dead unit snapping, kurtosis-guarded constant-open
-  OV & MLP subset realignment, generalized TV twin-head merging, activation-space OV/QK/MLP
-  merging, active-subspace re-framing, weight sparsification, and rounding).
+  writer/reader joint diagonalization, streaming rank-32 GPU compression, parallel Numba FP32
+  Jacobi on CPU/MPS and Triton Jacobi on CUDA) and slot comments naming each slot's writers and readers.
+- `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (strict 0-KL
+  gauge canonicalization, RelP attribution with exact per-tap conv & ballast scoring, bottom-up
+  coarse/router/unit/wire/conv pruning & mean-write absorption, constant/collinear/single-tap
+  snapping, kurtosis-guarded constant-open OV & MLP realignment, `btga`/`bgdn` head & unit merging,
+  active-subspace re-framing, downstream-nullspace write pruning, streaming weight sparsification,
+  compaction, and minimal-width `d -> k` pruning).
 - `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
   closest TGA config per cell, training, best-seed selection, circuits, and the
   Hugging Face export and card).

@@ -32,12 +32,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--n-heads", type=int, default=2)
     p_train.add_argument("--n-kv-heads", type=int, default=None)
     p_train.add_argument("--mlp-dim", type=int, default=16)
+    p_train.add_argument("--gdn-heads", type=int, default=None)
+    p_train.add_argument("--gdn-head-dim", type=int, default=None)
     p_train.add_argument(
         "--gdn-conv-size",
         type=int,
         default=4,
         help="Depthwise causal conv width for bGDN layers (--arch hybrid or bgdn).",
     )
+    p_train.add_argument("--n-blocks", type=int, default=None)
+    p_train.add_argument("--layers-per-block", type=int, default=None)
     p_train.add_argument("--causal", action="store_true")
     p_train.add_argument("--input-range", type=int, default=None,
                          help="Token vocabulary for discrete tasks (default: the task's own).")
@@ -52,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument("--warmup-frac", type=float, default=0.02)
     p_train.add_argument("--cooldown-frac", type=float, default=0.25)
+    p_train.add_argument("--cooldown-z-loss", type=float, default=1e-5)
     p_train.add_argument("--seed", type=int, default=0)
     p_train.add_argument("--data-seed", type=int, default=0)
     p_train.add_argument("--eval-every", type=int, default=500)
@@ -142,7 +147,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--out", type=str, required=True, help="PNG path for the diagram.")
     p_circ.add_argument("--json", type=str, default=None, help="Optional JSON path for the graph.")
     p_circ.add_argument("--n-samples", type=int, default=8192)
-    p_circ.add_argument("--keep", type=float, default=0.97, help="Agreement the circuit must keep.")
+    p_circ.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL(p_ref || p_new) in nats (<= 0 disables).")
+    p_circ.add_argument("--max-tail-kl", type=float, default=-1.0, help="Maximum worst-1%% mean KL (CVaR_99) in nats (< 0 auto-scales 20x max-kl; 0 disables).")
+    p_circ.add_argument("--min-score", type=float, default=0.985, help="Minimum 1 - RMSE/sd score for scalar tasks (<= 0 disables).")
     p_circ.add_argument("--min-edge", type=float, default=0.05, help="Smallest edge drawn.")
     p_circ.add_argument("--title", type=str, default=None)
     p_circ.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
@@ -167,10 +174,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_simp.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="The task, for a listing.")
     p_simp.add_argument("--n-samples", type=int, default=0,
                         help="Calibration inputs for simplification (0 = 4096 for readout=last, 2048 for readout=all).")
-    p_simp.add_argument("--keep", type=float, default=0.985, help="Agreement floor (<= 0 disables argmax floor, using KL only).")
     p_simp.add_argument("--max-kl", type=float, default=0.05, help="Maximum mean KL(p_ref || p_new) in nats (<= 0 disables).")
-    p_simp.add_argument("--max-tail-kl", type=float, default=0.25, help="Maximum worst-1%% mean KL (CVaR_99) in nats (<= 0 disables).")
-    p_simp.add_argument("--sigfigs", type=int, default=2, help="Decimal significant figures (0 disables rounding).")
+    p_simp.add_argument("--max-tail-kl", type=float, default=-1.0, help="Maximum worst-1%% mean KL (CVaR_99) in nats (< 0 auto-scales 20x max-kl; 0 disables).")
+    p_simp.add_argument("--min-score", type=float, default=0.985, help="Minimum 1 - RMSE/sd score for scalar tasks (<= 0 disables).")
     p_simp.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
     p_simp.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
     p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
@@ -192,7 +198,11 @@ def main(argv: list[str] | None = None) -> None:
             n_heads=args.n_heads,
             n_kv_heads=args.n_kv_heads,
             mlp_dim=args.mlp_dim,
+            gdn_heads=args.gdn_heads,
+            gdn_head_dim=args.gdn_head_dim,
             gdn_conv_size=args.gdn_conv_size,
+            n_blocks=args.n_blocks,
+            layers_per_block=args.layers_per_block,
             causal=args.causal,
             pos_embed=not args.no_pos_embed,
             input_range=args.input_range,
@@ -203,6 +213,7 @@ def main(argv: list[str] | None = None) -> None:
             lr=args.lr,
             warmup_frac=args.warmup_frac,
             cooldown_frac=args.cooldown_frac,
+            cooldown_z_loss=args.cooldown_z_loss,
             seed=args.seed,
             data_seed=args.data_seed,
             eval_every=args.eval_every,
@@ -276,18 +287,27 @@ def main(argv: list[str] | None = None) -> None:
             lst = parse(Path(args.checkpoint).read_text())
             cfg, title = config(lst, args.task), Path(args.checkpoint).stem
         title = args.title or title
+        max_kl = None if args.max_kl <= 0 else args.max_kl
+        max_tail_kl = "auto" if args.max_tail_kl < 0 else (None if args.max_tail_kl == 0 else args.max_tail_kl)
+        min_score = None if args.min_score <= 0 else args.min_score
         g = circuit_report(
             lst,
             cfg,
             n_samples=args.n_samples,
-            keep=args.keep,
+            max_kl=max_kl,
+            max_tail_kl=max_tail_kl,
+            min_score=min_score,
             device=args.device,
             dtype=parse_eval_dtype(args.dtype),
         )
         draw_circuit(g, Path(args.out), circuit_title(title, g), min_edge=args.min_edge)
         if args.json:
             Path(args.json).write_text(json.dumps(g, indent=2) + "\n")
-        print(f"{title}: {len(g['nodes'])} of {g['n_units']} units, circuit {g['circuit_agree']:.4f}; drew {args.out}")
+        if g.get("metric") == "1 - RMSE/sd":
+            fid_s = f"score {g['circuit_score']:.4f}"
+        else:
+            fid_s = f"KL {g['circuit_kl']:.4f} (tail {g['circuit_tail_kl']:.4f})"
+        print(f"{title}: {len(g['nodes'])} of {g['n_units']} units, circuit {fid_s}; drew {args.out}")
         return
 
     if args.command == "disasm":
@@ -330,18 +350,16 @@ def main(argv: list[str] | None = None) -> None:
             cfg = config(lst, args.task)
         n_cal = default_cal_samples(cfg) if args.n_samples <= 0 else args.n_samples
         x = inputs(cfg, n_cal)
-        sf = None if args.sigfigs <= 0 else args.sigfigs
-        keep = None if args.keep <= 0 else args.keep
         max_kl = None if args.max_kl <= 0 else args.max_kl
-        max_tail_kl = None if args.max_tail_kl <= 0 else args.max_tail_kl
+        max_tail_kl = "auto" if args.max_tail_kl < 0 else (None if args.max_tail_kl == 0 else args.max_tail_kl)
+        min_score = None if args.min_score <= 0 else args.min_score
         res = simplify(
             lst,
             x,
-            keep=keep,
             max_kl=max_kl,
             max_tail_kl=max_tail_kl,
+            min_score=min_score,
             scalar=(cfg.task_type == "scalar"),
-            sigfigs=sf,
             device=args.device,
             dtype=parse_eval_dtype(args.dtype),
         )
@@ -353,11 +371,14 @@ def main(argv: list[str] | None = None) -> None:
             Path(args.out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.out).write_text(text)
             r0, r1 = res.report["raw"], res.report["simplified"]
-            kl_s = f", kl {res.report['kl']:.4f}" if res.report["kl"] is not None else ""
+            if res.report["score"] is not None:
+                fid_s = f"{res.report['metric']} {res.report['score']:.4f}"
+            else:
+                fid_s = f"kl {res.report['kl']:.4f} (tail {res.report['tail_kl']:.4f})"
             print(f"simplified {args.source}: units {r0['units']} -> {r1['units']} "
                   f"(k {r1['k']}, q {r1['q']}, B {r1['b_nnz']}, ov {r1['ov']}, mlp {r1['mlp']}), "
                   f"nnz {r0['nnz']} -> {r1['nnz']}, slots {r1['slots']}/{lst.d}, "
-                  f"{res.report['metric']} {res.report['agree']:.4f}{kl_s}; wrote {args.out}")
+                  f"{fid_s}; wrote {args.out}")
         else:
             print(text, end="")
         return

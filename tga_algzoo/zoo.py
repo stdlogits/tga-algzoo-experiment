@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing as mp
+import traceback
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
-from .batched import train_batched
+from .batched import BatchedModel, evaluate_batched, train_batched
 from .models import ModelConfig, build_model, count_parameters
-from .runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
+from .runtime import ETAOIN_DOC, configure_cuda_backend, parse_eval_dtype, resolve_device, run_device_pool, worker_device
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
 FAMILIES: dict[str, dict] = {
@@ -32,7 +36,14 @@ FAMILIES: dict[str, dict] = {
 }
 HYBRID_FAMILIES: tuple[str, ...] = ("2nd_argmax", "argmedian", "median")
 SEEDS = 5
-ZOO_TRAIN = {"steps": 10_000, "batch_size": 2048, "lr": 1e-3, "eval_every": 2500, "eval_samples": 4096}
+ZOO_TRAIN = {
+    "steps": 6_000,
+    "batch_size": 2048,
+    "lr": 1.5e-3,
+    "cooldown_z_loss": 1e-5,
+    "eval_every": 1500,
+    "eval_samples": 4096,
+}
 
 
 def arc_params(task: str, h: int, n: int) -> int:
@@ -126,8 +137,103 @@ def plan(tasks=None, *, arch: str = "auto") -> list[dict]:
     return rows
 
 
+def _deque_worker(
+    worker_fn: Callable[[Any], Any],
+    device: str,
+    threads: int,
+    jobs: Sequence[Any],
+    lock,
+    head,
+    tail,
+    result_queue,
+) -> None:
+    from . import runtime as _rt
+
+    _rt._WORKER_DEVICE = device
+    torch.set_num_threads(threads)
+    if device.startswith("cuda"):
+        configure_cuda_backend(device)
+    is_gpu = device.startswith(("cuda", "mps"))
+    while True:
+        with lock:
+            if head.value >= tail.value:
+                return
+            if is_gpu:
+                idx = head.value
+                head.value += 1
+            else:
+                tail.value -= 1
+                idx = tail.value
+        try:
+            res = worker_fn(jobs[idx])
+        except Exception:
+            result_queue.put((False, traceback.format_exc()))
+            return
+        result_queue.put((True, res))
+
+
+def run_heterogeneous_pool(
+    worker_fn: Callable[[Any], Any],
+    jobs: Sequence[Any],
+    *,
+    devices: list[str] | None = None,
+    workers: int = 1,
+    threads: int = 1,
+    on_result: Callable[[int, int, Any], None] | None = None,
+) -> list[Any]:
+    """Run sorted-heaviest-first `jobs` across heterogeneous workers using a double-ended queue.
+
+    GPU (`cuda`/`mps`) workers pull from the front (heaviest cells) while CPU workers pull from
+    the back (lightest cells), meeting in the middle without leaving CPU workers stranded on
+    large models. Falls back to `run_device_pool` when all workers share the same device tier.
+    """
+    if not jobs:
+        return []
+    has_gpu = bool(devices) and any(d.startswith(("cuda", "mps")) for d in devices)
+    has_cpu = bool(devices) and any(not d.startswith(("cuda", "mps")) for d in devices)
+    if not (has_gpu and has_cpu):
+        return run_device_pool(
+            worker_fn,
+            jobs,
+            devices=devices,
+            workers=workers,
+            threads=threads,
+            on_result=on_result,
+        )
+    assert devices is not None
+    ctx = mp.get_context("spawn")
+    n_total = len(jobs)
+    lock = ctx.Lock()
+    head = ctx.Value("i", 0)
+    tail = ctx.Value("i", n_total)
+    result_queue = ctx.Queue()
+    job_tuple = tuple(jobs)
+    procs = [
+        ctx.Process(
+            target=_deque_worker,
+            args=(worker_fn, dev, threads, job_tuple, lock, head, tail, result_queue),
+        )
+        for dev in devices
+    ]
+    for p in procs:
+        p.start()
+    results: list[Any] = []
+    try:
+        for i in range(1, n_total + 1):
+            ok, payload = result_queue.get()
+            if not ok:
+                raise RuntimeError(f"Worker failed:\n{payload}")
+            results.append(payload)
+            if on_result is not None:
+                on_result(i, n_total, payload)
+    finally:
+        for p in procs:
+            p.join()
+    return results
+
+
 def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, int, str, bool, str, str]) -> str:
-    """Train all missing seeds for one cell config (batched on MPS/CUDA, sequential on CPU)."""
+    """Train all missing seeds for one cell config (batched on MPS/CUDA and small CPU widths)."""
     task, h, n, seeds, runs_dir, device, threads, steps, arch, compile_flag, compile_mode, amp_dtype = job
     if device is not None:
         torch.set_num_threads(threads)
@@ -150,15 +256,16 @@ def train_one(job: tuple[str, int, int, tuple[int, ...], str, str | None, int, i
         "compile_mode": compile_mode,
         "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and dev in ("mps", "cuda"):
+    cfg = c.config
+    if len(missing) > 1 and (dev in ("mps", "cuda") or cfg.d_model <= 16):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
-        train_batched(c.config, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        train_batched(cfg, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
         return f"{c.run(m_seeds[0], steps)[:-3]} x{len(m_seeds)} [{dev}, batched]"
     for s, rd in missing:
         tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
-        train(c.config, tc, rd, verbose=False)
+        train(cfg, tc, rd, verbose=False)
     return f"{c.run(missing[0][0], steps)[:-3]} x{len(missing)} [{dev}]"
 
 
@@ -193,7 +300,7 @@ def train_grid(
             )
     jobs.sort(key=lambda j: -tga_params(twin_config(j[0], j[1], j[2], arch=j[8])))  # big ones first
     devices = (["cuda"] * cuda + ["mps"] * mps + [device] * workers) if heterogeneous else None
-    run_device_pool(
+    run_heterogeneous_pool(
         train_one,
         jobs,
         devices=devices,
@@ -205,20 +312,32 @@ def train_grid(
 
 @torch.no_grad()
 def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_TRAIN["steps"], seeds: int = SEEDS,
-                runs_dir: str = "runs", n_eval: int = 200_000) -> list[dict]:
+                runs_dir: str = "runs", n_eval: int = 200_000, device: str = "auto") -> list[dict]:
     """Evaluate every seed of every cell on one fixed set; the best (accuracy, or lowest RMSE) is the twin."""
+    dev = resolve_device(device)
     rows = []
     for c in cells(tasks, names, arch=arch):
-        evals = []
+        loaded_seeds: list[int] = []
+        loaded_models: list[torch.nn.Module] = []
+        cfg = None
         for s in range(seeds):
             ck = Path(runs_dir) / c.run(s, steps) / "checkpoint.pt"
             if not ck.exists():
                 continue
             model, cfg, _ = load_checkpoint(str(ck), device="cpu")
-            torch.manual_seed(12345)
-            evals.append((s, evaluate(model, cfg, n_samples=n_eval)))
-        if not evals:
+            loaded_seeds.append(s)
+            loaded_models.append(model)
+        if not loaded_models or cfg is None:
             continue
+        if len(loaded_models) > 1 and cfg.arch in ("btga", "hybrid", "bgdn"):
+            batched = BatchedModel(cfg, loaded_models).to(dev)
+            evs = evaluate_batched(batched, cfg, n_samples=n_eval, device=dev)
+            evals = list(zip(loaded_seeds, evs))
+        else:
+            evals = [
+                (s, evaluate(m.to(dev), cfg, n_samples=n_eval, device=dev))
+                for s, m in zip(loaded_seeds, loaded_models)
+            ]
         scalar = "rmse" in evals[0][1]
         key = (lambda e: e[1]["rmse"]) if scalar else (lambda e: -e[1]["accuracy"])
         best = min(evals, key=key)
@@ -324,9 +443,12 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
             "circuit_units": len(g["nodes"]),
             "units": sr.get("raw", {}).get("units", g["n_units"]),
             "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
-            "circuit_agree": g["circuit_agree"],
+            "circuit_kl": g.get("circuit_kl"),
+            "circuit_tail_kl": g.get("circuit_tail_kl"),
+            "circuit_score": g.get("circuit_score"),
             "kl": sr.get("kl", g.get("kl")),
             "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+            "score": sr.get("score", g.get("score")),
             "path": f"{rel_path}/seed{seed}",
             "cached": True,
         }
@@ -382,9 +504,12 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
         "circuit_units": len(g["nodes"]),
         "units": sr.get("raw", {}).get("units", g["n_units"]),
         "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
-        "circuit_agree": g["circuit_agree"],
+        "circuit_kl": g.get("circuit_kl"),
+        "circuit_tail_kl": g.get("circuit_tail_kl"),
+        "circuit_score": g.get("circuit_score"),
         "kl": sr.get("kl", g.get("kl")),
         "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+        "score": sr.get("score", g.get("score")),
         "path": f"{rel_path}/seed{seed}",
         "cached": False,
     }
@@ -433,6 +558,17 @@ def export(
     # Heaviest models (largest hidden size and seq_len) first for smooth parallel load balancing.
     jobs.sort(key=lambda j: (-j[2], -j[3], j[5]))
 
+    def _fmt_seed(r: dict) -> str:
+        if r["cached"]:
+            return "cached"
+        if r.get("circuit_score") is not None:
+            fid = f"score={r['circuit_score']:.3f}"
+        elif r.get("circuit_kl") is not None:
+            fid = f"kl={r['circuit_kl']:.4f}"
+        else:
+            fid = ""
+        return f"{r['units']}->{r['simplified_units']}u" + (f", {fid}" if fid else "")
+
     devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
     seed_results = run_device_pool(
         _export_zoo_seed_one,
@@ -441,8 +577,7 @@ def export(
         workers=workers,
         threads=threads,
         on_result=lambda i, n, r: print(
-            f"[{i}/{n}] {r['path']} "
-            f"({'cached' if r['cached'] else f'{r['units']}->{r['simplified_units']}u, agree={r['circuit_agree']:.3f}'})",
+            f"[{i}/{n}] {r['path']} ({_fmt_seed(r)})",
             flush=True,
         ),
     )
@@ -541,9 +676,13 @@ sequences each ({steps:,} steps × {batch:,}), where ARC's models see 2^30.
 In **bTGA**, queries and keys pass through SiLU and RMSNorm before a per-head bilinear routing
 matrix `B_h` mixes Q into K, and a sigmoid output gate multiplies each head's value output; in
 **bGDN**, depthwise-convolved SiLU + L2-normalized Q/K feed a negative-eigenvalue Gated DeltaNet
-recurrence with `B_h` routing. Because the nonlinearities, norms, and gates act channelwise, Q
-units, K units, OV units, SwiGLU MLP units, and bGDN α/β controls sit in a privileged basis. The
-code is in [stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
+recurrence with `B_h` routing (using `2×H / 0.5×D` head geometry relative to bTGA whenever
+`D_btga ≥ 8`, falling back to equal geometry on smaller widths). Models use Block AttnRes residual
+routing across `(blocks B K)`, `√(2/L)` residual branch scaling with learnable per-sublayer output
+scales, muP width-scaled readouts, and cooldown z-loss (`1e-5`). Because the nonlinearities, norms,
+and gates act channelwise, Q units, K units, OV units, SwiGLU MLP units, and bGDN α/β controls sit
+in a privileged basis. The code is in
+[stdlogits/tga-algzoo-experiment](https://github.com/stdlogits/tga-algzoo-experiment).
 
 ![twins beside ARC's models](figures/zoo_vs_arc.png)
 
@@ -555,9 +694,10 @@ for `median`, rounded as they show it).
 ## Simplification and circuits
 
 Each seed is mechanistically simplified (`simplify.py`) into `simplified.etaoin` using deterministic
-RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, and rounding while
-preserving fidelity on calibration inputs (default ≥ {keep:.1%} agreement, mean KL ≤ 0.05 nats,
-worst-1% tail KL ≤ 0.25 nats). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
+RelP-ordered pruning, snapping, head/unit merging, canonical slot reframing, downstream-nullspace
+cleanup, weight sparsification, and minimal-width `d -> k` pruning while
+preserving fidelity on calibration inputs (default mean KL ≤ {max_kl} nats,
+worst-1% tail KL ≤ {max_tail_kl} nats; or 1 − RMSE/sd ≥ {min_score:.1%} for scalar tasks). Its unit circuit (`circuit.json`, `circuit.png`) is then traced
 directly on the simplified listing using `neuron-lens`-style single-pass RelP attribution: direct
 residual read pushes (`w_write · w_read` weighted by RelP pre-activation gradients), bilinear
 `K -> Q` (`B_h`) routing attribution, and first-order intra-head `Q / α / β -> OV` routing shares.
@@ -696,9 +836,13 @@ def card(rows: list[dict], out: str | Path) -> str:
         )
     import inspect
 
+    from .simplify import resolve_tail_kl
     from .unit_graph import circuit_report
 
-    keep = inspect.signature(circuit_report).parameters["keep"].default
+    params = inspect.signature(circuit_report).parameters
+    max_kl = params["max_kl"].default
+    max_tail_kl = resolve_tail_kl(max_kl, params["max_tail_kl"].default)
+    min_score = params["min_score"].default
     text = CARD_HEAD.format(
         glance=_glance(rows),
         n_cells=len(rows),
@@ -706,7 +850,9 @@ def card(rows: list[dict], out: str | Path) -> str:
         n_seq=f"{ZOO_TRAIN['steps'] * ZOO_TRAIN['batch_size'] / 1e6:.1f}M",
         steps=ZOO_TRAIN["steps"],
         batch=ZOO_TRAIN["batch_size"],
-        keep=keep,
+        max_kl=max_kl,
+        max_tail_kl=max_tail_kl,
+        min_score=min_score,
     )
     text += "\n".join(lines) + "\n\nSeeds: the range of the metric over the cell's seeds.\n"
     text += _census_section(out) + CARD_TAIL

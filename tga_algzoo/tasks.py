@@ -528,16 +528,15 @@ def step_generator(data_seed: int, step: int) -> torch.Generator:
     return seed_step_generator(torch.Generator(device="cpu"), data_seed, step)
 
 
-def sample_batch(
+def sample_inputs(
     task_name: str,
     seq_len: int,
     batch_size: int,
     *,
     generator: torch.Generator | None = None,
-    device: torch.device | str = "cpu",
     input_range: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample inputs on CPU (for cross-device determinism) and compute targets."""
+) -> tuple[torch.Tensor, TaskSpec, int]:
+    """Sample CPU inputs deterministically without computing targets yet."""
     spec = get_task(task_name)
     high = input_vocab(task_name, seq_len, input_range)
     if spec.sampler is not None:
@@ -552,6 +551,22 @@ def sample_batch(
             dtype=torch.long,
             generator=generator,
         )
+    return x, spec, high
+
+
+def sample_batch(
+    task_name: str,
+    seq_len: int,
+    batch_size: int,
+    *,
+    generator: torch.Generator | None = None,
+    device: torch.device | str = "cpu",
+    input_range: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample inputs on CPU (for cross-device determinism) and compute targets."""
+    x, spec, high = sample_inputs(
+        task_name, seq_len, batch_size, generator=generator, input_range=input_range
+    )
     targets = task_targets(spec, x, high)
     dev = device if isinstance(device, torch.device) else torch.device(device)
     if dev.type == "cpu":

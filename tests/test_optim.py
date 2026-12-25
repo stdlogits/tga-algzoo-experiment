@@ -48,9 +48,19 @@ def test_parameter_partitioning_complete_and_disjoint():
         elif name == "unembed.weight":
             assert assigned == "nadam"
         elif name in ("embed.weight", "pos_embed.weight") or name.endswith(
-            (".pre_attn_norm.weight", ".pre_mlp_norm.weight", "final_norm.weight", ".attn.q_norm")
+            (
+                ".pre_attn_norm.weight",
+                ".pre_mlp_norm.weight",
+                "final_norm.weight",
+                ".attn.q_norm",
+                ".attn_scale",
+                ".mlp_scale",
+                "_router.bias",
+            )
         ):
             assert assigned == "nadam_gain"
+        elif name.endswith("_router.query"):
+            assert assigned == "nadam_router"
         else:
             assert assigned == "normuonh", f"Unexpected group {assigned} for {name}"
 
@@ -247,9 +257,14 @@ def test_hybrid_and_bgdn_parameter_partitioning_rates_and_hyperball(arch):
                 ".attn.q_conv.weight",
                 ".attn.k_conv.weight",
                 ".attn.v_conv.weight",
+                ".attn_scale",
+                ".mlp_scale",
+                "_router.bias",
             )
         ):
             assert assigned == "nadam_gain", f"{name} -> {assigned}"
+        elif name.endswith("_router.query"):
+            assert assigned == "nadam_router", f"{name} -> {assigned}"
         else:
             assert assigned == "normuonh", f"Unexpected group {assigned} for {name}"
 

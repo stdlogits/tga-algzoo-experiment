@@ -27,8 +27,10 @@ from .tasks import (
     enumerate_discrete,
     get_task,
     sample_batch,
+    sample_inputs,
     seed_step_generator,
     step_generator,
+    task_targets,
 )
 
 
@@ -39,6 +41,7 @@ class TrainConfig:
     lr: float = DEFAULT_LR
     warmup_frac: float = 0.02
     cooldown_frac: float = 0.25
+    cooldown_z_loss: float = 1e-5
     seed: int = 0
     data_seed: int = 0
     eval_every: int = 500
@@ -55,8 +58,7 @@ class TrainConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> TrainConfig:
-        valid = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in data.items() if k in valid})
+        return cls(**data)
 
 
 def _flat(out: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -69,27 +71,41 @@ def _flat(out: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch
 
 
 def compute_loss(
-    out: torch.Tensor, targets: torch.Tensor, task_type: str
+    out: torch.Tensor,
+    targets: torch.Tensor,
+    task_type: str,
+    *,
+    z_loss_coef: float = 0.0,
 ) -> torch.Tensor:
     """Compute scalar loss tensor without forcing a device-to-host sync."""
     out, targets = _flat(out, targets)
     if task_type == "dist":
-        return F.cross_entropy(out, targets)
+        loss = F.cross_entropy(out, targets)
+        if z_loss_coef > 0.0:
+            lse = torch.logsumexp(out, dim=-1)
+            loss = loss + z_loss_coef * lse.square().mean()
+        return loss
     return F.mse_loss(out.squeeze(-1), targets.float())
 
 
 def compute_loss_and_metric(
-    out: torch.Tensor, targets: torch.Tensor, task_type: str
-) -> tuple[torch.Tensor, float]:
+    out: torch.Tensor,
+    targets: torch.Tensor,
+    task_type: str,
+    *,
+    z_loss_coef: float = 0.0,
+) -> tuple[torch.Tensor, float, float]:
     out, targets = _flat(out, targets)
     if task_type == "dist":
-        loss = F.cross_entropy(out, targets)
+        ce = F.cross_entropy(out, targets)
         acc = (out.argmax(dim=-1) == targets).float().mean().item()
-        return loss, acc
+        loss = ce + z_loss_coef * torch.logsumexp(out, dim=-1).square().mean() if z_loss_coef > 0.0 else ce
+        return loss, ce.item(), acc
     preds = out.squeeze(-1)
     loss = F.mse_loss(preds, targets.float())
-    rmse = math.sqrt(max(loss.item(), 0.0))
-    return loss, rmse
+    loss_val = loss.item()
+    rmse = math.sqrt(max(loss_val, 0.0))
+    return loss, loss_val, rmse
 
 
 @torch.inference_mode()
@@ -341,10 +357,12 @@ def train(
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
             )
         elif model_cfg.arch == "hybrid":
+            blk_s = f"{model_cfg.n_blocks}x{model_cfg.layers_per_block}"
             arch_desc = (
-                f"hybrid (d={model_cfg.d_model}, L={model_cfg.n_layers} "
-                f"[{model_cfg.n_layers - 1} bGDN + 1 bTGA NoPE], "
-                f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
+                f"hybrid (d={model_cfg.d_model}, blocks={blk_s}, "
+                f"bgdn={model_cfg.gdn_heads}x{model_cfg.gdn_head_dim}, "
+                f"btga={model_cfg.n_heads}x{model_cfg.head_dim}, "
+                f"mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
             )
         elif model_cfg.arch == "bgdn":
             arch_desc = (
@@ -367,17 +385,20 @@ def train(
 
     def _next_batch(step_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         seed_step_generator(batch_gen, train_cfg.data_seed, step_idx)
-        xb, yb = sample_batch(
+        xb, spec, high = sample_inputs(
             model_cfg.task,
             model_cfg.seq_len,
             train_cfg.batch_size,
             generator=batch_gen,
-            device="cpu" if dev.type == "cuda" else dev,
             input_range=model_cfg.input_range,
         )
+        if dev.type == "mps":
+            x_dev = xb.to(dev, non_blocking=True)
+            return x_dev, task_targets(spec, x_dev, high)
         if dev.type == "cuda":
-            return to_device_async(xb, dev), to_device_async(yb, dev)
-        return xb, yb
+            x_dev = to_device_async(xb, dev)
+            return x_dev, task_targets(spec, x_dev, high)
+        return xb, task_targets(spec, xb, high)
 
     raw_model.train()
     rates: dict[str, float] = {}
@@ -408,10 +429,18 @@ def train(
                 or step == train_cfg.steps
                 or (train_cfg.eval_every > 0 and step % train_cfg.eval_every == 0)
             )
+            z_coef = (
+                train_cfg.cooldown_z_loss
+                if (train_cfg.cooldown_z_loss > 0.0 and schedule.phase(step) == "cooldown")
+                else 0.0
+            )
             if is_eval:
-                loss, batch_metric = compute_loss_and_metric(out_f, targets, model_cfg.task_type)
+                loss, train_loss_val, batch_metric = compute_loss_and_metric(
+                    out_f, targets, model_cfg.task_type, z_loss_coef=z_coef
+                )
             else:
-                loss = compute_loss(out_f, targets, model_cfg.task_type)
+                loss = compute_loss(out_f, targets, model_cfg.task_type, z_loss_coef=z_coef)
+                train_loss_val = 0.0
                 batch_metric = 0.0
 
             for p in trainable_params:
@@ -436,7 +465,6 @@ def train(
                 raw_model.train()
                 last_eval = ev
                 elapsed = time.perf_counter() - start_time
-                train_loss_val = loss.item()
                 record = {
                     "step": step,
                     "phase": schedule.phase(step),

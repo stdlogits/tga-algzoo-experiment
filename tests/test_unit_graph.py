@@ -51,16 +51,24 @@ def test_unit_graph_and_draw(cfg, tmp_path):
     lst = disassemble(build_model(cfg, seed=1).eval())
     g = unit_graph(lst, cfg, n_samples=256)
     assert g["arch"] == cfg.arch
-    assert g["circuit_agree"] == pytest.approx(1.0)
+    assert "circuit_agree" not in g
+    assert g["metric"] == "kl"
+    assert g["circuit_kl"] == pytest.approx(0.0)
+    assert g["circuit_tail_kl"] == pytest.approx(0.0)
     assert all(e["drop"] >= 0.01 for e in g["edges"])
-    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.9)
-    assert rep["circuit_agree"] >= 0.85 or len(rep["nodes"]) == rep["n_units"]
+    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, max_kl=0.05, max_tail_kl=0.25)
+    assert "circuit_agree" not in rep and "agree" not in rep["simplify"]
+    assert rep["circuit_kl"] <= 0.15 or len(rep["nodes"]) == rep["n_units"]
+    assert rep["kl"] <= 0.05 and rep["tail_kl"] <= 0.25
     assert "simplify" in rep
     assert "x" in rep["profiles"] and rep["tok_label"].startswith("rank")
     rd = rep["readout"]
-    if cfg.arch in ("btga", "hybrid"):
+    if cfg.arch in ("btga", "hybrid") and any(
+        (n["name"] if isinstance(n, dict) else n).startswith(f"L{cfg.n_layers - 1} OV")
+        for n in rep["nodes"]
+    ):
         assert 0.0 <= rd["pointer"]["attention_on_answer"] <= 1.0
-    else:
+    elif cfg.arch == "bgdn":
         assert "pointer" not in rd
     if cfg.arch == "btga":
         assert 0.0 <= rd["self"]["block_l0_changed"] <= 1.0
@@ -71,11 +79,34 @@ def test_unit_graph_and_draw(cfg, tmp_path):
     assert png.exists() and png.stat().st_size > 1000
 
 
+def test_unit_graph_2xh_hybrid_and_block_routing(tmp_path):
+    """Per-layer `(ly.heads, ly.head_dim)` profiles & readout work on 2xH/0.5xD hybrid + block routing."""
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=5,
+        arch="hybrid",
+        d_model=16,
+        n_blocks=2,
+        layers_per_block=2,
+        n_heads=2,
+        mlp_dim=16,
+    )
+    assert cfg.gdn_heads == 4 and cfg.gdn_head_dim == 4
+    lst = disassemble(build_model(cfg, seed=0).eval())
+    rep = circuit_report(lst, cfg, n_samples=128, simplify_samples=128, max_kl=0.1, max_tail_kl=0.5)
+    assert "L0 ALPHA 3" in rep["profiles"]  # 4 bGDN heads on layer 0
+    assert "L1 K 1.7" in rep["profiles"]    # 2x8 bTGA heads on layer 1
+    png = tmp_path / "hybrid_2xh_br.png"
+    draw_circuit(rep, png, circuit_title("hybrid_2xh_br", rep), min_edge=0.01)
+    assert png.exists() and png.stat().st_size > 1000
+
+
 def test_unit_graph_judges_every_token_with_readout_all():
     cfg = ModelConfig(task="hist", seq_len=4, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4)
     lst = disassemble(build_model(cfg, seed=0).eval())
-    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, keep=0.9)
-    assert rep["circuit_agree"] >= 0.85 or len(rep["nodes"]) == rep["n_units"]
+    rep = circuit_report(lst, cfg, n_samples=256, simplify_samples=256, max_kl=0.1, max_tail_kl=0.5)
+    assert "circuit_agree" not in rep
+    assert rep["circuit_kl"] <= 0.2 or len(rep["nodes"]) == rep["n_units"]
     assert rep["ans_label"] == "network answer"
 
 
@@ -203,3 +234,33 @@ def test_unit_graph_attributes_constant_query_key_only_head():
     route_edges = [(e["source"], e["target"]) for e in g["edges"] if e["side"] == "route"]
     assert ("L0 K 0.0", "L0 Q 0.0") in b_edges
     assert any(src == "L0 Q 0.0" and tgt.startswith("L0 OV 0.") for src, tgt in route_edges)
+
+
+def test_trace_listing_signed_and_single_prompt_and_zooid():
+    """`trace_listing` supports signed edges (`pos_frac`, `sign`), `B == 1` prompt tracing, and zooid `target_site`."""
+    import numpy as np
+    from tga_algzoo import asm
+    from tga_algzoo.unit_graph import trace_listing
+
+    cfg = ModelConfig(
+        task="induction", seq_len=8, arch="hybrid", d_model=8, n_layers=2,
+        n_heads=2, mlp_dim=16, causal=True, pos_embed=False, input_range=6, readout="all",
+    )
+    model = build_model(cfg, seed=7)
+    lst = asm.disassemble(model, np.eye(cfg.d_model, dtype=np.float32))
+    x_batch = torch.tensor([[1, 3, 2, 1, 4, 2, 5, 1], [2, 4, 1, 2, 3, 5, 1, 2]])
+    g_signed = trace_listing(lst, x_batch, min_edge=0.01, signed=True)
+    res_edges = [e for e in g_signed["edges"] if e["side"] not in ("B", "route")]
+    assert res_edges and all("pos_frac" in e and "sign" in e for e in res_edges)
+
+    # Single-prompt `B == 1` tracing must NOT collapse to zero via batch-mean centering!
+    x_one = x_batch[:1]
+    g_one = trace_listing(lst, x_one, min_edge=0.01, signed=True, target_tokens=(3, 0))
+    assert len(g_one["edges"]) > 0
+    assert any(e["target"] == "output" for e in g_one["edges"])
+
+    # Siphonophore zooid trace targeting an intermediate layer direction
+    z_dir = torch.as_tensor(lst.reads[3], dtype=torch.float32)
+    g_z = trace_listing(lst, x_one, min_edge=0.01, signed=True, target_site=(0, 3, z_dir))
+    assert any(nd["relp"] > 0 for nd in g_z["nodes"])
+

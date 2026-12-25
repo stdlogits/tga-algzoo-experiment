@@ -19,7 +19,15 @@ from .train import TrainConfig, train
 
 WIDTHS = {"s": {"d_model": 8, "n_heads": 2, "mlp_dim": 16}, "l": {"d_model": 32, "n_heads": 2, "mlp_dim": 64}}
 SEEDS = 3
-TRAIN = {"steps": 10_000, "batch_size": 1024, "eval_every": 2000, "eval_samples": 8192}
+BATCH_SIZE_BY_READOUT = {"last": 2048, "all": 1024}
+TRAIN = {
+    "steps": 6_000,
+    "batch_size": 1024,
+    "lr": 1.5e-3,
+    "cooldown_z_loss": 1e-5,
+    "eval_every": 1500,
+    "eval_samples": 8192,
+}
 
 
 @dataclass(frozen=True)
@@ -144,18 +152,20 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
             missing.append((s, rd))
     if not missing:
         return f"{entry_name}_{width} (all {len(seeds)} exist)"
+    cfg = e.config(width)
     base_kwargs = {
         **TRAIN,
+        "batch_size": BATCH_SIZE_BY_READOUT.get(cfg.readout, TRAIN["batch_size"]),
         "device": dev,
         "compile": compile_flag,
         "compile_mode": compile_mode,
         "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and dev in ("mps", "cuda"):
+    if len(missing) > 1 and (dev in ("mps", "cuda") or cfg.d_model <= 16):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)
-        outs = train_batched(e.config(width), m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
+        outs = train_batched(cfg, m_seeds, tc, m_dirs, compile_mode=compile_mode, verbose=False)
         ms = [o["eval_metrics"] for o in outs]
         key = "accuracy" if "accuracy" in ms[0] else "rmse"
         vals = "/".join(f"{m[key]:.3f}" for m in ms)
@@ -163,7 +173,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
     outs = []
     for s, rd in missing:
         tc = TrainConfig(**base_kwargs, seed=s, data_seed=s)
-        outs.append(train(e.config(width), tc, rd, verbose=False))
+        outs.append(train(cfg, tc, rd, verbose=False))
     ms = [o["eval_metrics"] for o in outs]
     key = "accuracy" if "accuracy" in ms[0] else "rmse"
     vals = "/".join(f"{m[key]:.3f}" for m in ms)
@@ -181,17 +191,28 @@ def train_batches(
     compile: bool = False,
     compile_mode: str = "default",
     amp_dtype: str = "none",
+    skip_zoo_overlaps: bool = False,
 ) -> None:
     """Train every run of the given batches (grouped by entry+width so GPU workers batch all seeds)."""
+    from .zoo import cells as zoo_cells, run_heterogeneous_pool
+
+    zoo_paths = {f"{c.task}/h{c.hidden}_n{c.seq_len}" for c in zoo_cells()} if skip_zoo_overlaps else set()
     seed_tuple = tuple(range(SEEDS))
     jobs = [
         (e.name, w, seed_tuple, runs_dir, compile, compile_mode, amp_dtype)
         for e in entries(batches)
         for w in WIDTHS
+        if e.export_path(w) not in zoo_paths
     ]
-    jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
+    # Sort heaviest first (d=32 hybrid longest sequences -> d=32 btga -> d=8 hybrid -> d=8 btga)
+    # so GPU workers pull from the heavy front and CPU workers pull from the light back.
+    def _job_weight(j: tuple) -> tuple:
+        e = find_entry(f"{j[0]}_{j[1]}_s0")
+        return (j[1] != "l", e.arch != "hybrid", -e.layers, -e.n)
+
+    jobs.sort(key=_job_weight)
     devices = ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu
-    run_device_pool(
+    run_heterogeneous_pool(
         train_one,
         jobs,
         devices=devices,
@@ -248,9 +269,12 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
             "raw_units": sr.get("raw", {}).get("units", g["n_units"]),
             "simplified_units": sr.get("simplified", {}).get("units", len(g["nodes"])),
             "circuit_units": len(g["nodes"]),
-            "circuit_agree": g["circuit_agree"],
+            "circuit_kl": g.get("circuit_kl"),
+            "circuit_tail_kl": g.get("circuit_tail_kl"),
+            "circuit_score": g.get("circuit_score"),
             "kl": sr.get("kl", g.get("kl")),
             "tail_kl": sr.get("tail_kl", g.get("tail_kl")),
+            "score": sr.get("score", g.get("score")),
             "path": f"{rel_path}/seed{seed}",
             "cached": True,
         }
@@ -312,9 +336,12 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
         "raw_units": simp.report["raw"]["units"],
         "simplified_units": simp.report["simplified"]["units"],
         "circuit_units": len(g["nodes"]),
-        "circuit_agree": g["circuit_agree"],
+        "circuit_kl": g.get("circuit_kl"),
+        "circuit_tail_kl": g.get("circuit_tail_kl"),
+        "circuit_score": g.get("circuit_score"),
         "kl": simp.report.get("kl"),
         "tail_kl": simp.report.get("tail_kl"),
+        "score": simp.report.get("score"),
         "path": f"{rel_path}/seed{seed}",
         "cached": False,
     }
@@ -354,6 +381,17 @@ def export(
     # Run heaviest (d=32, L=3) first so parallel workers balance cleanly.
     jobs.sort(key=lambda j: (j[1] != "l", -find_entry(f"{j[0]}_{j[1]}_s0").layers))
 
+    def _fmt_row(row: dict) -> str:
+        if row["cached"]:
+            return "cached"
+        if row.get("circuit_score") is not None:
+            fid = f"score={row['circuit_score']:.3f}"
+        elif row.get("circuit_kl") is not None:
+            fid = f"kl={row['circuit_kl']:.4f}"
+        else:
+            fid = ""
+        return f"{row['raw_units']}->{row['simplified_units']}u" + (f", {fid}" if fid else "")
+
     devices = (["cuda"] * cuda + ["mps"] * mps + ["cpu"] * workers) if (cuda > 0 or mps > 0) else None
     seed_rows = run_device_pool(
         _export_seed_one,
@@ -362,8 +400,7 @@ def export(
         workers=workers,
         threads=threads,
         on_result=lambda i, n, row: print(
-            f"[{i}/{n}] {row['path']} "
-            f"({'cached' if row['cached'] else f'{row['raw_units']}->{row['simplified_units']}u, agree={row['circuit_agree']:.3f}'})",
+            f"[{i}/{n}] {row['path']} ({_fmt_row(row)})",
             flush=True,
         ),
     )
