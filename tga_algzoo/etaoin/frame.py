@@ -56,9 +56,9 @@ except ImportError:  # pragma: no cover
     _HAS_TRITON = False
 
 from .asm import EPS, Listing, PreparedListing, Run, disassemble, format_listing, interpret
-from .models import ModelConfig
-from .relp import relp_attribution
-from .tasks import sample_batch, step_generator
+from tga_algzoo.models.arch import ModelConfig
+from tga_algzoo.analysis.relp import relp_attribution
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def default_frame_samples(cfg: ModelConfig) -> int:

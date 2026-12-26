@@ -1,11 +1,11 @@
 import pytest
 import torch
 
-from tga_algzoo.asm import disassemble, interpret
-from tga_algzoo.figures import circuit_title, draw_circuit
+from tga_algzoo.etaoin.asm import disassemble, interpret
+from tga_algzoo.models.figures import circuit_title, draw_circuit
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.tasks import sample_batch, step_generator
-from tga_algzoo.unit_graph import circuit_report, unit_graph, unit_key, unit_kind
+from tga_algzoo.models.tasks import sample_batch, step_generator
+from tga_algzoo.analysis.unit_graph import circuit_report, unit_graph, unit_key, unit_kind
 
 
 @pytest.mark.parametrize(
@@ -124,7 +124,7 @@ def test_blocking_attention():
 
 
 def test_cycle_reached():
-    from tga_algzoo.unit_graph import cycle_reached
+    from tga_algzoo.analysis.unit_graph import cycle_reached
 
     x = torch.tensor([[1, 0, 2, 2], [1, 2, 3, 0]])
     assert cycle_reached(x).tolist() == [[1, 1, 0, 0], [3, 3, 3, 3]]
@@ -144,7 +144,7 @@ def test_unit_graph_relp_edges_rotation_invariant_and_normalized(cfg):
     """Neuron-lens-style RelP + residual push + routing edges are strictly invariant to orthogonal
     residual reframing and sum to 1.0 per target/group."""
     import numpy as np
-    from tga_algzoo.asm import reframe
+    from tga_algzoo.etaoin.asm import reframe
 
     model = build_model(cfg, seed=2).eval()
     rng = torch.Generator().manual_seed(11)
@@ -192,7 +192,7 @@ def test_unit_graph_attributes_constant_query_key_only_head():
     # variance), K 0.0 reads x, and OV copies position tags. Zero-ablation fallback for constant
     # Q ensures L0 Q 0.0 gets strong inside importance and connects K -> Q -> OV in the graph.
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
 
     n, d, H, D = 4, 6, 1, 4
     embed = np.zeros((1, d), dtype=np.float32)
@@ -239,8 +239,8 @@ def test_unit_graph_attributes_constant_query_key_only_head():
 def test_trace_listing_signed_and_single_prompt_and_zooid():
     """`trace_listing` supports signed edges (`pos_frac`, `sign`), `B == 1` prompt tracing, and zooid `target_site`."""
     import numpy as np
-    from tga_algzoo import asm
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin import asm
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     cfg = ModelConfig(
         task="induction", seq_len=8, arch="hybrid", d_model=8, n_layers=2,
@@ -269,8 +269,8 @@ def test_signed_unit_edge_per_position_non_cancellation():
     """P0-1: `_sparse_unit_signed_scores` splits positive/negative flow per position BEFORE
     summing over sequence positions so bimodal `+10 / -9.5` edges keep `pos_frac ~ 0.5`, NOT `1.0`."""
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     n, d, H, D, M = 2, 4, 1, 2, 1
     embed = np.zeros((2, d), dtype=np.float32)
@@ -325,8 +325,8 @@ def test_block_attnres_router_mps_outgoing_edges_and_bt1():
     emits connected outgoing `route_bank` edges with `include_routers=True`, stays nonzero at `B=1, T=1`,
     and captures `target_site` through the routed residual bank."""
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     rng = np.random.default_rng(123)
     n, d, H, D, M, V = 4, 8, 2, 4, 4, 6
@@ -404,8 +404,8 @@ def test_uncentered_positional_l0_writers_and_b1_unrouted_bgdn_key():
     """P0-3: Positional `L0+` writers (zero batch variance) and `B==1` / constant unrouted bGDN keys
     are NOT zeroed out by `mean(dim=0)` centering, and `val_bias` is tracked as `"bias"`."""
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     # Part A: Positional L0 MLP writer (identical across batch elements, varies across positions)
     n, d, H, D, M = 4, 4, 1, 2, 1
@@ -514,8 +514,8 @@ def test_exact_rmsnorm_readout_temperature_neuron_and_gate_radial_cancellation()
     """P1-4A/4B: Exact RMSNorm radial-projection Jacobian gives nonzero `'output'` edge to a
     `W_U`-nullspace temperature neuron AND cancels radial ballast edges into `g_pre`."""
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     # Part A: W_U-nullspace temperature neuron gets nonzero "output" edge
     n, d, H, D, M, V = 2, 4, 1, 2, 2, 2
@@ -617,9 +617,9 @@ def test_bgdn_out_raw_grad_and_no_denominator_inflation():
     denominator-ballast OV channels); noise-only `Q -> OV`, budgeted residual edges, and
     `inject_resid` bridges do NOT inflate to `share = 1.0`; 1D `inject_resid` never slices `d`."""
     import numpy as np
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.relp import relp_attribution
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.relp import relp_attribution
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     # Part A: bGDN denominator-ballast OV channel gets nonzero route edge via exact `out_raw_grad`
     n, d, H, D, K_c, V = 4, 4, 1, 2, 2, 4
@@ -763,9 +763,9 @@ def test_simplify_threads_inject_resid_and_streaming_tail_agg_tiny_fp64(monkeypa
     """P2-8, P2-10, P2-11: `simplify.simplify` threads `ev.inject_resid` into every `relp_attribution`
     call (including 1D bridges under Block AttnRes), and `_StreamingTailAgg` has zero `1e-30` bias."""
     import numpy as np
-    from tga_algzoo import simplify as simplify_mod
-    from tga_algzoo.asm import Layer, Listing
-    from tga_algzoo.relp import _StreamingTailAgg, _tail_agg
+    from tga_algzoo.etaoin import simplify as simplify_mod
+    from tga_algzoo.etaoin.asm import Layer, Listing
+    from tga_algzoo.analysis.relp import _StreamingTailAgg, _tail_agg
 
     # 1. Verify `_StreamingTailAgg` matches `_tail_agg` at tiny fp64 values (`1e-50`)
     tiny = torch.tensor([1e-50, 2e-50, 3e-50, 4e-50, 5e-50, 6e-50], dtype=torch.float64).unsqueeze(-1)
@@ -828,9 +828,9 @@ def test_route_bank_exact_mechanistic_edges_and_trace_trim():
     """P1-1 & P2-2: Outgoing `route_bank` edges use exact centered `Δr_router` push (not `r_imp * t_frac`)
     and `relp_trace` drops full `[N_src, B, T, d]` `rv_bank` tensors in favor of compact `dr_router`/`rv_dot_g`."""
     import numpy as np
-    from tga_algzoo.asm import EPS, Layer, Listing, reframe
-    from tga_algzoo.relp import _tail_agg
-    from tga_algzoo.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import EPS, Layer, Listing, reframe
+    from tga_algzoo.analysis.relp import _tail_agg
+    from tga_algzoo.analysis.unit_graph import trace_listing
 
     n, d, H, D, M, V = 4, 4, 1, 2, 2, 4
     # Constant-norm token embeddings so bank 0 and bank 1 agree identically on dim 0
@@ -993,9 +993,9 @@ def test_bgdn_qk_l2_norm_denominator_ballast_relp():
     """P1-2: `bGDN` Q/K L2-norm denominator-ballast channels (`B_0 = I`, partner key/query zero)
     get exact pre-norm RelP `|a_0 * dL/da_0|` in both single-batch and microbatched `relp_attribution`."""
     import numpy as np
-    from tga_algzoo.asm import EPS, Layer, Listing
-    from tga_algzoo.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
-    from tga_algzoo.relp import _exact_norm, _relp_silu, _tail_agg, relp_attribution
+    from tga_algzoo.etaoin.asm import EPS, Layer, Listing
+    from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
+    from tga_algzoo.analysis.relp import _exact_norm, _relp_silu, _tail_agg, relp_attribution
 
     d, H, D, K_c, V = 4, 1, 2, 2, 4
     embed = np.array(

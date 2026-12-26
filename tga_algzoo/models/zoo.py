@@ -24,8 +24,8 @@ from typing import Any
 import torch
 
 from .batched import BatchedModel, evaluate_batched, train_batched
-from .models import ModelConfig, build_model, count_parameters
-from .runtime import ETAOIN_DOC, configure_cuda_backend, parse_eval_dtype, resolve_device, run_device_pool, worker_device
+from .arch import ModelConfig, build_model, count_parameters
+from tga_algzoo.runtime import ETAOIN_DOC, configure_cuda_backend, parse_eval_dtype, resolve_device, run_device_pool, worker_device
 from .train import TrainConfig, evaluate, load_checkpoint, train
 
 FAMILIES: dict[str, dict] = {
@@ -147,7 +147,7 @@ def _deque_worker(
     tail,
     result_queue,
 ) -> None:
-    from . import runtime as _rt
+    from tga_algzoo import runtime as _rt
 
     _rt._WORKER_DEVICE = device
     torch.set_num_threads(threads)
@@ -365,9 +365,9 @@ def circuit_one(job: tuple[str, str, int, str, str]) -> str:
         return str(out)
     import numpy as np
 
-    from . import frame, simplify
-    from .asm import disassemble
-    from .unit_graph import circuit_report
+    from tga_algzoo.etaoin import frame, simplify
+    from tga_algzoo.etaoin.asm import disassemble
+    from tga_algzoo.analysis.unit_graph import circuit_report
 
     model, cfg, _ = load_checkpoint(str(Path(runs_dir) / run / "checkpoint.pt"), device="cpu")
     raw_lst = disassemble(model, np.eye(cfg.d_model))
@@ -416,7 +416,9 @@ def _export_zoo_seed_one(job: tuple[str, str, int, int, str, int, bool, str, flo
     import numpy as np
     from safetensors.torch import save_file
 
-    from . import asm, figures, frame, simplify, unit_graph
+    from tga_algzoo.etaoin import asm, frame, simplify
+    from . import figures
+    from tga_algzoo.analysis import unit_graph
 
     cell, task, hidden, seq_len, arch, seed, is_best, metric, value, run, runs_dir, out_dir, threads, eval_dtype_str = job
     torch.set_num_threads(threads)
@@ -798,13 +800,13 @@ pip install git+https://github.com/stdlogits/tga-algzoo-experiment
 
 ```python
 from huggingface_hub import snapshot_download
-from tga_algzoo.zoo import load_twin
+from tga_algzoo.models.zoo import load_twin
 
 path = snapshot_download("stdlogits/tga-algzoo", allow_patterns="2nd_argmax/h16_n10/*")
 model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10")          # the best seed
 model, cfg = load_twin(f"{path}/2nd_argmax/h16_n10", seed=2)  # any other
 
-from tga_algzoo.asm import assemble, parse
+from tga_algzoo.etaoin.asm import assemble, parse
 
 text = open(f"{path}/2nd_argmax/h16_n10/seed2/simplified.etaoin").read()
 model = assemble(parse(text), "2nd_argmax")                    # simplified circuit, runnable in PyTorch
@@ -836,8 +838,8 @@ def card(rows: list[dict], out: str | Path) -> str:
         )
     import inspect
 
-    from .simplify import resolve_tail_kl
-    from .unit_graph import circuit_report
+    from tga_algzoo.etaoin.simplify import resolve_tail_kl
+    from tga_algzoo.analysis.unit_graph import circuit_report
 
     params = inspect.signature(circuit_report).parameters
     max_kl = params["max_kl"].default

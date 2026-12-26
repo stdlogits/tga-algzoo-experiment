@@ -12,9 +12,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .models import ModelConfig, build_model, count_parameters
+from .arch import ModelConfig, build_model, count_parameters
 from .optim import DEFAULT_LR, WSDSchedule, apply_schedule, build_optimizers
-from .runtime import (
+from tga_algzoo.runtime import (
     autocast_ctx,
     configure_cuda_backend,
     parse_amp_dtype,

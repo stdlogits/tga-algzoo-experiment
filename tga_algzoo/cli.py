@@ -8,12 +8,12 @@ from pathlib import Path
 
 import numpy as np
 
-from .inspect import format_report, inspect_model
+from .analysis.inspect import format_report, inspect_model
 from .models import ModelConfig
-from .optim import DEFAULT_LR
+from .models.optim import DEFAULT_LR
 from .runtime import parse_eval_dtype
-from .tasks import TASK_REGISTRY
-from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
+from .models.tasks import TASK_REGISTRY
+from .models.train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -274,9 +274,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "circuit":
-        from .asm import config, disassemble, parse
-        from .figures import circuit_title, draw_circuit
-        from .unit_graph import circuit_report
+        from .etaoin.asm import config, disassemble, parse
+        from .models.figures import circuit_title, draw_circuit
+        from .analysis.unit_graph import circuit_report
 
         if args.checkpoint.endswith(".pt"):
             model, cfg, _ = load_checkpoint(args.checkpoint, device="cpu")
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "disasm":
-        from .frame import disassembly
+        from .etaoin.frame import disassembly
 
         model, _, _ = load_checkpoint(args.checkpoint, device="cpu")
         text = disassembly(model, n_samples=args.n_samples, device=args.device, dtype=parse_eval_dtype(args.dtype))
@@ -325,7 +325,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "asm":
         import torch
 
-        from .asm import assemble, parse
+        from .etaoin.asm import assemble, parse
 
         model = assemble(parse(Path(args.listing).read_text()), args.task)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -336,9 +336,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "simplify":
-        from .asm import config, disassemble, parse
-        from .frame import inputs
-        from .simplify import default_cal_samples, simplify
+        from .etaoin.asm import config, disassemble, parse
+        from .etaoin.frame import inputs
+        from .etaoin.simplify import default_cal_samples, simplify
 
         if args.source.endswith(".pt"):
             model, cfg, _ = load_checkpoint(args.source, device="cpu")
@@ -384,7 +384,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "census":
-        from . import census
+        from .models import census
 
         if args.action == "export":
             rows = census.export(
@@ -412,7 +412,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "zoo":
-        from . import zoo
+        from .models import zoo
 
         if args.action == "train":
             zoo.train_grid(

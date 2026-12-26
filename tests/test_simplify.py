@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, simplify as simp
+from tga_algzoo.etaoin import asm, simplify as simp
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def _batch(cfg: ModelConfig, n: int = 128, seed: int = 0) -> torch.Tensor:
@@ -322,11 +322,11 @@ def test_simplify_preserves_rare_branch_unit():
 def test_simplify_kurtosis_guards_realign_heads():
     g = torch.Generator().manual_seed(0)
     gauss = torch.randn(512, 6, dtype=torch.float64, generator=g)
-    assert simp._ov_basis_is_unprivileged(gauss)
+    assert simp._basis_is_unprivileged(gauss)
 
     idx = torch.randint(0, 6, (512,), generator=g)
     onehot = torch.nn.functional.one_hot(idx, 6).double()
-    assert not simp._ov_basis_is_unprivileged(onehot)
+    assert not simp._basis_is_unprivileged(onehot)
 
     n, d, H, D = 4, 6, 1, 4
     embed = np.zeros((1, d), dtype=np.float32)

@@ -52,13 +52,13 @@ by search is a useful second opinion on one that was read or built.
 
 ## The languages
 
-- `asm.py` & `interp.py`: etaoin's reader, listing, assembler, disassembler (exact inverses up to float32
+- `etaoin/asm.py` & `etaoin/interp.py`: etaoin's reader, listing, assembler, disassembler (exact inverses up to float32
   rounding, in any orthonormal frame), and unit-by-unit interpreter (`interpret`, `PreparedListing`),
   which can ablate units, patch reads / `B_h` wires / routing, and reuse an earlier run's unchanged sites.
-- `relp.py` & `frame.py`: shared RelP attribution (aligned to `neuron-lens` rules) and the disassembler's
+- `analysis/relp.py` & `etaoin/frame.py`: shared RelP attribution (aligned to `neuron-lens` rules) and the disassembler's
   canonical frame, a RelP-weighted joint diagonalization of what is written and what is read.
-- `simplify.py`: mechanistic `etaoin -> etaoin` simplifier across `btga`, `hybrid`, and `bgdn`.
-- `unit_graph.py`: the units a model's answers need, by greedy mean ablation on the simplified listing, and
+- `etaoin/simplify/`: modular mechanistic `etaoin -> etaoin` simplifier across `btga`, `hybrid`, and `bgdn` (`eval`, `gauge`, `drop`, `bgdn_drop`, `snap`, `merge`, `compact`).
+- `analysis/unit_graph.py`: the units a model's answers need, by greedy mean ablation on the simplified listing, and
   the causal edges between them by path patching (`k -> q -> ov -> mlp`, plus `alpha`/`beta` on `bgdn`).
 
 The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings are `.etaoin` files, programs
@@ -66,7 +66,7 @@ The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings a
 
 ## Models
 
-`tga_algzoo/models.py` has four paths, chosen by `ModelConfig.arch`:
+`tga_algzoo/models/arch.py` has four paths, chosen by `ModelConfig.arch`:
 
 - `btga` (default): Bilinear Triply Gated Attention (`pretrain-experiment`
   condition `DB`). Queries are SiLU then a per-head RMSNorm with gain, keys SiLU
@@ -92,12 +92,12 @@ separate readout token. `forward_with_cache` exposes Q/K before and after their
 nonlinearities, attention weights, gates, OV units and MLP units, and returns
 the same logits as `forward`.
 
-`tga_algzoo/optim.py` mirrors `pretrain-experiment`'s stack: NorMuonH
+`tga_algzoo/models/optim.py` mirrors `pretrain-experiment`'s stack: NorMuonH
 (Hyperball retraction on hidden matrices, free norm on gates and GDN/RNN
 controls) with constant-momentum NAdam on embeddings, gains and the readout, no
 weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
-`tga_algzoo/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
+`tga_algzoo/models/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
 sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
 `induction`, `argsort`) and the census's (`position_of`, `nearest_smaller`, the
 `hop` pointer chases, `modadd`, prefix counts and parity, `majority`,
@@ -108,13 +108,13 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
 
 ## Training and other analysis
 
-- `census.py`: trains small `btga` and `hybrid` models on tasks chosen to show how they compute each kind of
+- `models/census.py`: trains small `btga` and `hybrid` models on tasks chosen to show how they compute each kind of
   thing shrdlu can say, at d 8 and d 32 with three seeds each. Entries ending in `_c` are trained under the
   causal mask.
-- `zoo.py`: parameter-matched `hybrid` / `btga` twins of ARC's 116 AlgZoo models, 5 seeds each, published
-  with every seed's simplified listing and circuit at `stdlogits/tga-algzoo` on Hugging Face. `figures.py`
+- `models/zoo.py`: parameter-matched `hybrid` / `btga` twins of ARC's 116 AlgZoo models, 5 seeds each, published
+  with every seed's simplified listing and circuit at `stdlogits/tga-algzoo` on Hugging Face. `models/figures.py`
   draws the circuits and the twins-beside-ARC grid.
-- `inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot concentration, gate
+- `analysis/inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot concentration, gate
   sparsity, and top-activating inputs).
 
 ## Data

@@ -1,6 +1,6 @@
 import torch
 
-from tga_algzoo.tasks import (
+from tga_algzoo.models.tasks import (
     enumerate_discrete,
     get_task,
     sample_batch,
@@ -139,7 +139,7 @@ def test_new_samplers_in_range():
 
 
 def test_dyck2_samples_mostly_balance():
-    from tga_algzoo.tasks import sample_dyck2
+    from tga_algzoo.models.tasks import sample_dyck2
 
     x = sample_dyck2(4096, 8, step_generator(0, 0))
     assert torch.equal(x, sample_dyck2(4096, 8, step_generator(0, 0)))
@@ -150,7 +150,7 @@ def test_dyck2_samples_mostly_balance():
 
 
 def test_census_tasks_sample_in_range():
-    from tga_algzoo.census import entries
+    from tga_algzoo.models.census import entries
 
     for e in entries():
         cfg = e.config("s")

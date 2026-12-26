@@ -1,29 +1,38 @@
-from .batched import BatchedModel, train_batched
-from .inspect import format_report, inspect_model
+"""tga-algzoo: mechanistic model organisms, etaoin assembly, simplifier, and unit graphs."""
+
+from .analysis.inspect import format_report, inspect_model
 from .models import (
+    DEFAULT_LR,
+    NORMUONH_LR_RATIO,
+    TASK_REGISTRY,
     AlgZooRNN,
     BGDNTransformer,
     BTGAAttention,
     BTGATransformer,
+    BatchedModel,
     GatedDeltaNet,
     HybridTransformer,
     ModelConfig,
-    build_model,
-    count_parameters,
-    fla_gdn_available,
-)
-from .optim import (
-    DEFAULT_LR,
-    NORMUONH_LR_RATIO,
     NAdam,
     NorMuonH,
+    TaskSpec,
+    TrainConfig,
     WSDSchedule,
     apply_schedule,
+    build_model,
     build_optimizers,
+    count_parameters,
+    enumerate_discrete,
+    evaluate,
+    evaluate_weight_noise,
+    fla_gdn_available,
+    get_task,
+    load_checkpoint,
+    sample_batch,
     split_parameters,
+    train,
+    train_batched,
 )
-from .tasks import TASK_REGISTRY, TaskSpec, enumerate_discrete, get_task, sample_batch
-from .train import TrainConfig, evaluate, evaluate_weight_noise, load_checkpoint, train
 
 __all__ = [
     "DEFAULT_LR",

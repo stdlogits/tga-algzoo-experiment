@@ -15,7 +15,7 @@ import math
 import torch
 from torch import nn
 
-from .models import (
+from tga_algzoo.models.arch import (
     AlgZooRNN,
     BGDNTransformer,
     BTGATransformer,
@@ -23,7 +23,7 @@ from .models import (
     ModelConfig,
     count_parameters,
 )
-from .tasks import (
+from tga_algzoo.models.tasks import (
     can_enumerate_discrete,
     enumerate_discrete,
     sample_batch,

@@ -13,8 +13,8 @@ from pathlib import Path
 import torch
 
 from .batched import train_batched
-from .models import ModelConfig
-from .runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
+from .arch import ModelConfig
+from tga_algzoo.runtime import ETAOIN_DOC, parse_eval_dtype, run_device_pool, worker_device
 from .train import TrainConfig, train
 
 WIDTHS = {"s": {"d_model": 8, "n_heads": 2, "mlp_dim": 16}, "l": {"d_model": 32, "n_heads": 2, "mlp_dim": 64}}
@@ -230,8 +230,10 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     import numpy as np
     from safetensors.torch import save_file
 
-    from . import asm, figures, frame, simplify, unit_graph
-    from .models import count_parameters
+    from tga_algzoo.etaoin import asm, frame, simplify
+    from . import figures
+    from tga_algzoo.analysis import unit_graph
+    from .arch import count_parameters
     from .train import load_checkpoint
 
     entry_name, width, seed, runs_dir, out_dir, threads, eval_dtype_str = job
