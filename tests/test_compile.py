@@ -117,7 +117,7 @@ BENCHMARK_TASKS: list[tuple[str, int, int | None, str, float]] = [
     (
         "2nd_argmax", 8, None,
         "(btga (n 8) val (out 8) (readout last) bidirectional ape (kth-largest 2 x))",
-        0.98,
+        0.99,
     ),
     (
         "window_argmax", 8, None,
@@ -162,7 +162,7 @@ BENCHMARK_TASKS: list[tuple[str, int, int | None, str, float]] = [
     (
         "rank", 6, None,
         "(btga (n 6) val (out 6) (readout all) bidirectional ape (rank x))",
-        0.98,
+        0.99,
     ),
     (
         "prev_same", 6, 4,
@@ -220,35 +220,61 @@ def test_dbc_hardware_optimizations():
     # 2. Equivalence-class quotient + 0-MLP concave readout on `since_zero`
     lst_sz = compile_program("(hybrid (n 8) (in 4) (out 9) (readout all) (since (= in 0)))")
     st_sz = simplify.listing_stats(lst_sz)
-    assert lst_sz.d <= 4 and st_sz["mlp"] == 0 and st_sz["ov"] == 2
+    assert lst_sz.d == 4 and st_sz["mlp"] == 0 and st_sz["ov"] == 2
 
-    # 3. Direct Fourier circle embedding on `modadd` (p = 17 -> d = 10, 1 layer, 4 OV units!)
+    # 3. Direct single-harmonic Fourier circle + 4-MLP high-bias Karatsuba + rank-1 gather on `modadd`
     lst_mod = compile_program("(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape (% (+ (gather in 0) in) 17))")
     st_mod = simplify.listing_stats(lst_mod)
-    assert lst_mod.d <= 10 and st_mod["layers"] == 1 and st_mod["ov"] == 4
+    assert lst_mod.d == 6 and st_mod["layers"] == 1 and st_mod["ov"] == 2 and st_mod["mlp"] == 4 and st_mod["units"] == 8
 
-    # 4. Binary hypercube + static overwrite routers on `reverse`, `hop4`, `hop8` (constant d = 10 across depth!)
+    # 4. 2D circle `pos` + high-gain dead `bank_0` reuse + static overwrite routers on `reverse`, `hop2/4/8` (constant `d = 6`!)
     lst_rev = compile_program("(btga (n 6) (in 6) (out 6) (readout all) bidirectional ape (gather in (- (- n 1) pos)))")
+    st_rev = simplify.listing_stats(lst_rev)
     assert lst_rev.readout_router is not None and float(lst_rev.readout_router[1][-1]) > 10.0
-    assert simplify.listing_stats(lst_rev)["ov"] == 3
+    assert lst_rev.d == 5 and st_rev["ov"] == 3 and st_rev["units"] == 7
 
+    lst_h2 = compile_program("(btga (n 8) (in 8) (out 8) (readout all) bidirectional ape (ptr-hop 2 pos in))")
     lst_h4 = compile_program("(btga (n 8) (in 8) (out 8) (readout all) bidirectional ape (ptr-hop 4 pos in))")
     lst_h8 = compile_program("(btga (n 8) (in 8) (out 8) (readout all) bidirectional ape (ptr-hop 8 pos in))")
-    assert lst_h4.d == 10 and lst_h8.d == 10
+    assert lst_h2.d == 6 and simplify.listing_stats(lst_h2)["units"] == 9
+    assert lst_h4.d == 6 and simplify.listing_stats(lst_h4)["units"] == 18
+    assert lst_h8.d == 6 and simplify.listing_stats(lst_h8)["units"] == 27
     assert lst_h8.routing_block_size == 1
     assert lst_h8.layers[2].attn_router is not None and float(lst_h8.layers[2].attn_router[1][1]) < -10.0
     assert lst_h8.readout_router is not None and float(lst_h8.readout_router[1][-1]) > 10.0
 
-    # 5. 0-QK gated OV + 0-MLP `hist` and 1-unit `majority`
+    # 5. Integer-margin coalescing + 0-MLP dynamic `(bin x cs)` + 2D circle value-only `pos` + 0-MLP `prev_same`
     lst_hist = compile_program("(btga (n 6) (in 4) (out 7) (readout all) bidirectional ape (count-of in))")
     st_hist = simplify.listing_stats(lst_hist)
-    assert st_hist["q"] == 0 and st_hist["k"] == 0 and st_hist["mlp"] == 0 and st_hist["ov"] == 4
+    assert lst_hist.d == 4 and st_hist["q"] == 0 and st_hist["k"] == 0 and st_hist["mlp"] == 0 and st_hist["ov"] == 4
+
+    lst_cp = compile_program("(btga (n 6) (in 4) (out 6) (readout all) ape (- (count-of in) 1))")
+    st_cp = simplify.listing_stats(lst_cp)
+    assert lst_cp.d == 5 and st_cp["units"] == 4 and st_cp["mlp"] == 0
 
     lst_maj = compile_program("(btga (n 7) (in 2) (out 2) (readout last) bidirectional ape (> (* (count (= in 1)) 2) n))")
     st_maj = simplify.listing_stats(lst_maj)
-    assert st_maj["units"] == 1 and st_maj["mlp"] == 0 and lst_maj.d <= 3
+    assert st_maj["units"] == 1 and st_maj["mlp"] == 0 and lst_maj.d == 3
 
-    # 6. 0-MLP `bGDN` `prefix-any?` + 0-MLP `cond` on `dyck`, and 0-MLP monotonic clock on `kv_overflow`
+    lst_mode = compile_program("(hybrid (n 6) (in 4) (out 4) (readout last) (mode in))")
+    st_mode = simplify.listing_stats(lst_mode)
+    assert lst_mode.d == 4 and st_mode["ov"] == 3 and st_mode["units"] == 3 and st_mode["mlp"] == 0
+
+    lst_sort = compile_program("(btga (n 6) (in 4) (out 4) (readout all) bidirectional ape (bin pos (* (cdf in) n)))")
+    st_sort = simplify.listing_stats(lst_sort)
+    assert lst_sort.d == 5 and st_sort["units"] == 3 and st_sort["ov"] == 3 and st_sort["mlp"] == 0
+
+    lst_ao = compile_program("(btga (n 6) val (out 6) (readout last) bidirectional ape (-> x (- (mean x)) (abs) (argmax-of pos)))")
+    st_ao = simplify.listing_stats(lst_ao)
+    assert lst_ao.d == 5 and st_ao["units"] == 7 and st_ao["mlp"] == 0
+
+    lst_ps = compile_program("(btga (n 6) (in 4) (out 6 none) (readout all) bidirectional ape (prev-same in pos 'none))")
+    st_ps = simplify.listing_stats(lst_ps)
+    assert lst_ps.n_layers == 1 and lst_ps.d == 7 and st_ps["units"] == 18 and st_ps["mlp"] == 0 and st_ps["b_nnz"] == 17
+
+    # 6. Round 2 DBC benchmarks: 0-MLP causal bTGA `prefix-any?` (`dyck`), 2D circle `S^1` + Z-transform merged L0
+    #    (`kv_overflow`), hypercube `{-0.25,+0.25}^b` `scan-dict` (`kv_overwrite`, `induction`), 1-head 2D circle `argmax`,
+    #    2D circle `pos` peeling `2nd_argmax`, B=8 partial-bank-dropping `rank`, and idle-bTGA step-OV `s3_compose`
     lst_dyck = compile_program("""
         (hybrid (n 8) (in 2) (out (broken open balanced)) (readout all)
           (define d (prefix-sum (if (= in 0) 1 -1)))
@@ -257,11 +283,39 @@ def test_dbc_hardware_optimizations():
                 (else 'open)))
     """)
     st_dyck = simplify.listing_stats(lst_dyck)
-    assert lst_dyck.n_layers == 3 and st_dyck["mlp"] == 6
+    assert lst_dyck.n_layers == 2 and lst_dyck.d == 4 and st_dyck["units"] == 9 and st_dyck["mlp"] == 1
 
     lst_kvo = compile_program("(hybrid (n 21) (in 20) (out 10) (readout last) (- (lookup-last (prev in) in in) 10))")
     st_kvo = simplify.listing_stats(lst_kvo)
-    assert lst_kvo.d <= 12 and st_kvo["mlp"] == 0
+    assert lst_kvo.n_layers == 2 and lst_kvo.d == 6 and st_kvo["heads"] == 2 and st_kvo["units"] == 14 and st_kvo["mlp"] == 0
+
+    lst_kvw = compile_program("""(hybrid (n 13) (in 8) (out 4) (readout last)
+      (define k (prev in 2)) (define v (prev in 1))
+      (ref (scan-dict 1 (if (< k 4) k 'none) (- v 4)) in))""")
+    st_kvw = simplify.listing_stats(lst_kvw)
+    assert lst_kvw.d == 4 and st_kvw["units"] == 10 and st_kvw["ov"] == 2 and st_kvw["mlp"] == 0
+
+    lst_ind = compile_program("(hybrid (n 6) (in 4) (out 4 none) (readout all) (dict-lookup (prev in) in in 'none))")
+    st_ind = simplify.listing_stats(lst_ind)
+    assert lst_ind.d == 5 and st_ind["units"] == 10 and st_ind["ov"] == 2 and st_ind["mlp"] == 0
+
+    lst_am = compile_program("(hybrid (n 8) val (out 8) (readout last) (argmax-of x (step-index)))")
+    st_am = simplify.listing_stats(lst_am)
+    assert lst_am.n_layers == 2 and lst_am.d == 4 and st_am["heads"] == 2 and st_am["units"] == 9 and st_am["mlp"] == 0
+
+    lst_2nd = compile_program("(btga (n 8) val (out 8) (readout last) bidirectional ape (kth-largest 2 x))")
+    st_2nd = simplify.listing_stats(lst_2nd)
+    assert lst_2nd.n_layers == 2 and lst_2nd.d == 5 and st_2nd["units"] == 10 and st_2nd["mlp"] == 0
+
+    lst_rk = compile_program("(btga (n 6) val (out 6) (readout all) bidirectional ape (rank x))")
+    st_rk = simplify.listing_stats(lst_rk)
+    assert lst_rk.n_layers == 2 and lst_rk.d == 9 and st_rk["units"] == 44 and st_rk["mlp"] == 4
+    assert lst_rk.layers[1].mlp_router is not None and float(lst_rk.layers[1].mlp_router[1][1]) < -10.0
+    assert lst_rk.readout_router is not None and float(lst_rk.readout_router[1][1]) < -10.0
+
+    lst_s3 = compile_program("(hybrid (n 8) (in 6) (out 6) (readout all) (scan-group s3-mul in))")
+    st_s3 = simplify.listing_stats(lst_s3)
+    assert lst_s3.n_layers == 3 and lst_s3.d <= 7 and st_s3["units"] == 14 and st_s3["mlp"] == 1
 
     # 7. Multi-block `(blocks B K)` scheduling on `hybrid` (bGDN after bTGA!)
     src_mb = """(hybrid (n 6) val (out real) (readout all)
@@ -339,6 +393,51 @@ def test_lm_score_algebra_fragment_and_rho_modulation():
     assert np.isclose(logits_p[2], 2.5, atol=1e-3) and np.isclose(logits_p[7], 2.5, atol=1e-3)
     assert np.isclose(logits_p[0], 0.0, atol=1e-3)
 
+    # Compact `O(d)` residual-basis `_emit_bgdn_shift` on wide vocab `V = 64` (2 OVs instead of 64!)
+    src_od = """(hybrid (n 8) (in 64) (out 64) (readout all)
+      (define v (vote (= in 0) (vec 3 7 15) 1.0))
+      (prev v))"""
+    lst_od = compile_program(src_od)
+    st_od = simplify.listing_stats(lst_od)
+    assert lst_od.d <= 4 and st_od["ov"] <= 4 and st_od["mlp"] == 0
+    v_od = verify_compiled(src_od, lst_od, n_samples=128)
+    assert v_od["max_logit_diff"] < 0.01
+
+
+def test_large_batch_numerical_accuracy():
+    """High-sample (`n = 1024`/`4096`) float32 numerical accuracy & PyTorch equivalence checks."""
+    checks = [
+        ("argoutlier", 6, "(btga (n 6) val (out 6) (readout last) bidirectional ape (-> x (- (mean x)) (abs) (argmax-of pos)))", 0.999, 1024),
+        ("2nd_argmax", 8, "(btga (n 8) val (out 8) (readout last) bidirectional ape (kth-largest 2 x))", 0.997, 4096),
+        ("window_argmax", 8, "(btga (n 8) val (out 8) (readout all) bidirectional ape (window-argmax 3 x))", 0.9995, 4096),
+        ("argmax", 8, "(hybrid (n 8) val (out 8) (readout last) (argmax-of x (step-index)))", 0.999, 4096),
+        ("running_max", 8, "(hybrid (n 8) val (out real) (readout all) (max-of x))", 0.9999, 4096),
+        ("rank", 6, "(btga (n 6) val (out 6) (readout all) bidirectional ape (rank x))", 0.993, 4096),
+        ("argmedian", 5, "(btga (n 5) val (out 5) (readout last) bidirectional ape (kth-largest 3 x))", 0.995, 4096),
+        ("median", 5, "(btga (n 5) val (out real) (readout last) bidirectional ape (attend (j) (if (= (at j (rank (- x))) 2) 0 -inf) (at j x)))", 0.993, 4096),
+    ]
+    for name, seq_len, src, min_sc, n_samples in checks:
+        prog = shrdlu.parse_program(src)
+        lst = compile_program(prog)
+        back = asm.parse(asm.format_listing(lst))
+        model = asm.assemble(back, name).eval()
+        g = tasks.step_generator(3, 0)
+        x = torch.randn(n_samples, seq_len, generator=g)
+        ev = shrdlu.eval_program(prog, x)
+        run = asm.interpret(back, x, dtype=torch.float32)
+        with torch.no_grad():
+            y_m = model(x)
+        assert torch.allclose(y_m, run.logits, atol=2e-2, rtol=1e-3), f"{name}: float32 PyTorch vs interpret drift"
+        if prog.out_kind == "real":
+            yv = ev.preds.float().reshape(-1)
+            mv = run.logits.float().reshape(-1)
+            r2 = float(1.0 - ((yv - mv) ** 2).sum().item() / (((yv - yv.mean()) ** 2).sum().item() + 1e-12))
+            assert r2 >= min_sc, f"{name}: R2={r2:.4f} < {min_sc}"
+        else:
+            assert torch.equal(y_m.argmax(-1), run.logits.argmax(-1)), f"{name}: PyTorch vs interpret argmax diff"
+            acc = float((run.logits.argmax(-1) == ev.preds).float().mean().item())
+            assert acc >= min_sc, f"{name}: acc={acc:.4f} < {min_sc}"
+
 
 # --- 4. Extended v4 primitives: `'flip`, reset, `paired?`, `case`, `if~`, `attend~`, `div` -------
 
@@ -405,6 +504,18 @@ def test_extended_v4_primitives():
     assert verify_compiled(src_m5, compile_program(src_m5))["agree"] == 1.0
 
 
+    # 8. 2D circle `rotate` and 3-layer 0-MLP `kth-largest 3`
+    src_rot = "(btga (n 6) (in 6) (out 6) (readout all) bidirectional ape (gather in (% (+ pos 2) n)))"
+    lst_rot = compile_program(src_rot)
+    assert lst_rot.d == 5 and simplify.listing_stats(lst_rot)["units"] == 7
+    assert verify_compiled(src_rot, lst_rot)["agree"] == 1.0
+
+    src_k3 = "(btga (n 8) val (out 8) (readout last) bidirectional ape (kth-largest 3 x))"
+    lst_k3 = compile_program(src_k3)
+    assert lst_k3.n_layers == 3 and simplify.listing_stats(lst_k3)["mlp"] == 0
+    assert verify_compiled(src_k3, lst_k3, n_samples=256)["agree"] >= 0.97
+
+
 # --- 5. Error handling & file helper -------------------------------------------------------------
 
 def test_compile_errors_and_compile_file(tmp_path):
@@ -415,7 +526,7 @@ def test_compile_errors_and_compile_file(tmp_path):
     with pytest.raises(CompileError):
         compile_program("(btga (n 4) val (out 4) (readout all) (prev x))")
     with pytest.raises(CompileError):
-        compile_program("(hybrid (n 8) (in 2) (out 2) (readout all) (blocks 1 2) (define d (prefix-sum (if (= in 0) 1 -1))) (prefix-any? (< d 0)))")
+        compile_program("(hybrid (n 8) (in 2) (out 2) (readout all) (blocks 1 2) (define d (prefix-sum (if (= in 0) 1 -1))) (prefix-parity (< d 0)))")
 
     p = tmp_path / "parity.shrdlu"
     p.write_text("(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))\n")
