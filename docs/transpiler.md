@@ -1,6 +1,6 @@
-# Transpiler & Detranspiler (`python ↔ shrdlu`)
+# Transpiler & Detranspiler (`python ↔ shrdlu v4`)
 
-*Status: Python direction implemented and verified (`tga_algzoo/transpile.py`, `tga_algzoo/detranspile.py`, `tests/test_transpile.py`); Rust target planned.*
+*Status: Python direction implemented and verified for **shrdlu v4** (`tga_algzoo/transpile.py`, `tga_algzoo/detranspile.py`, `tests/test_transpile.py`); Rust target planned.*
 
 [shrdlu](shrdlu.md) is the circuit-level intermediate representation sitting between human programming languages and neural-network assembly ([etaoin](etaoin.md)). The **transpiler** and **detranspiler** complete the two-way tower:
 
@@ -9,135 +9,115 @@ python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  wei
 python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
-- **Detranspiler (`shrdlu → python/rust`, `detranspile.py`):** turns a decompiled (or hand-written) `.shrdlu` circuit program into idiomatic, runnable, human-readable Python (and later Rust) source code — separating stateful/algorithmic control flow from declarative soft-evidence rule tables and marking unlifted holes cleanly.
-- **Transpiler (`python/rust → shrdlu`, `transpile.py`):** lowers a clean, statically analyzable subset of Python (and later Rust) into `.shrdlu`, which `compile.py` and `asm.assemble` turn directly into a working `btga`, `hybrid`, or `bgdn` checkpoint.
+- **Detranspiler (`shrdlu v4 → python`, `detranspile.py`):** turns a checked `shrdlu.Program` (after `shrdlu_opt.simplify_shrdlu`) into clean, standalone Python 3 code with **zero runtime dependency on `tga_algzoo`, `torch`, `etaoin`, or hidden weights** (Python stdlib only).
+- **Transpiler (`python → shrdlu v4`, `transpile.py`):** lowers a bounded, statically analyzable subset of Python (via `ast`) into validated **shrdlu v4** (pure core forms + standard macros, zero legacy v3 forms), which `compile.compile_program` and `asm.assemble` turn directly into `btga`, `hybrid`, or `bgdn` weights.
 
-Keeping `shrdlu` as the typed circuit IR rather than compiling Python directly to `etaoin` (or decompiling `etaoin` directly to Python) gives both directions one clean, architecture-aware boundary where exact optimizations (`shrdlu_opt.py`), causal verification (`decompile.py`, `peel.py`), and structural lowering (`compile.py`) live once.
+Keeping `shrdlu` as the typed circuit IR gives both directions one architecture-aware boundary where exact optimizations (`shrdlu_opt.py`), causal verification (`decompile.py`, `peel.py`), and mechanistic compilation (`compile.py`) live once.
 
 ---
 
-## 1. Detranspiler (`shrdlu → python/rust`)
+## 1. Detranspiler (`shrdlu v4 → python`)
 
-The detranspiler takes a simplified, checked `shrdlu.Program` (after `shrdlu_opt.simplify_shrdlu`) and emits standalone, executable code with **zero dependency on `etaoin` or hidden tensor weights**.
+The detranspiler lowers every shrdlu v4 core form and standard macro while preserving idiomatic control flow:
 
-### Mapping `shrdlu` primitives to Python (and Rust)
+- **Single-pass streaming loop fusion:** causal programs without `attend*` (`bgdn` and `bGDN`-spine `hybrid` circuits like `prefix_parity`, `flip_flop`, `since_zero`, `dyck`, `dyck2`, `kv_overwrite`, `induction`, `s3_compose`, `count_distinct`) fuse into one `for t, tok in enumerate(tokens):` loop with $O(1)$ per-token state.
+- **Sequence-array SSA:** programs using `attend` / `attend~` (including `btga` bidirectional/APE algorithms and `hybrid` LM circuits) emit clean per-stream loops and comprehensions, hoisting independent non-local subexpressions inside `(at j ...)` and supporting lexically nested `attend`.
+- **Exact v4 semantics:**
+  - All architectures default to causal + NoPE; `btga` emits `bidirectional=True` and/or `ape=True` only when set.
+  - All five `<output>` forms: `(out C)`, `(out C none)` (`out=(C, 'none')`), `(out (sym0 ...))` (hoisted uppercase constants `BROKEN = 0`, ...), `(out real)` (`out='real'`), and `(tokenizer "ID")` (sparse `dict[str, float]` score vectors over tokens so standalone Python executes without hardcoding vocabulary size).
+  - Exact `'none` sentinel rules: `None` comparisons (`<`, `<=`, `>`, `>=`) return `False`, `(= 'none 'none)` returns `True`, and arithmetic propagates `None`.
+  - Exact `scan-dict` / `scan-dict~` semantics: retention/reset (`decay = 0` clears before step `t`'s write), composite tuple keys skipping writes whenever any element is `None`, and all three modes (`'overwrite`, `'add`, `'flip`).
+  - Exact hard `attend` tie-breaking: smallest `j` on discrete types (`int`, `bool`, `vec` of `int`/`bool`) vs. uniform average of tied winners on `real` / `vec` of `real`; unit-temperature softmax for `attend~`.
+  - Honest holes `(? (from s1 ...) (type T))` lower to an explicit `opaque_hole(inputs=(...), out_type=...)` stub — never hidden weights.
 
-| `shrdlu` form | Idiomatic Python | Idiomatic Rust (future) |
-|---|---|---|
-| `(define-rep p (in? in (" of" " for")))` | Named set constant `OF_FOR = {" of", " for"}` + `p = [t in OF_FOR for t in toks]` | `const OF_FOR: &[&str] = &[" of", " for"];` |
-| `(shift k x)` | `x[t - k] if t >= k else pad` | `if t >= k { x[t - k] } else { pad }` |
-| `(accum 1 v)` / `(accum~ d v)` | `s = 0.0; for t in range(n): s = d * s + v[t]` | `let mut s = 0.0; for t in 0..n { s = d * s + v[t]; }` |
-| `(latch w v init)` | `state = init; ... if w[t]: state = v[t]` | `let mut state = init; if w[t] { state = v[t]; }` |
-| `(toggle flip? init)` | `parity ^= flip[t]` | `parity ^= flip[t]` |
-| `(scan-group op x)` | `state = op(state, x[t])` | `state = op(state, x[t])` |
-| `(kv-store k v)` + `(kv-get st q d)` | `mem = {}; ... pred = mem.get(q[t], d); if k[t] is not None: mem[k[t]] = v[t]` | `HashMap<Tok, Val>` lookup + overwrite |
-| `(fetch (select (where pred score)) val d)` | Explicit argmax scan over `j <= t` (causal) or `0..n` (bidirectional) matching `pred(t, j)` | `Iterator::max_by` over valid `j` |
-| `(fetch (select~ score) val)` | Softmax-weighted helper `soft_fetch(scores, val)` | `soft_fetch(&scores, &val)` |
-| `(gated-pool uniform by fn)` / `(mean ...)` | Group-conditional average / running prefix mean | Typed helper over slice `0..=t` |
-| `(cond ...)` / `(bin x cuts)` / `(% x p)` | Native `if / elif / else`, `bisect_right(cuts, x)`, `x % p` | Native `match`, `partition_point`, `x % p` |
-| `(combine [base] (boost/suppress/copy ...))` | **Declarative weighted rule table** `RULES = [Rule(pred, targets, weight), ...]` + `apply_rules(logits, ...)` | Static `&[Rule]` table + `apply_rules(&mut logits)` |
-| `(scale-temp logits T)` | `logits /= T[t]` | `for v in &mut logits { *v /= t_val; }` |
-| `(? (in s1 ...) (out type))` | Explicit `opaque_hole(inputs=(s1, ...), out_type=...)` (honest placeholder — never hidden weights) | `opaque_hole!((s1, ...), OutType)` |
+### Mapping `shrdlu v4` forms to Python
 
-### Handling `combine` without turning code into spaghetti
+| `shrdlu v4` form | Standalone Python |
+|---|---|
+| `(prev x [k] [pad])` | `x[t - k] if t >= k else pad` |
+| `(window k x)` / `(ngram? pat x)` | `[x[t - i] if t >= i else pad for i in range(k)]` / `t >= k - 1 and x[t - k + 1 : t + 1] == pat` |
+| `(scan d v [init])` / `(scan~ d v [init])` | `s = init; ... s = d * s + v` (scalar or `vec`) |
+| `(prefix-sum x)` / `(prefix-count p)` / `(prefix-any? p)` / `(prefix-parity p)` | `s += x` / `if p: cnt += 1` / `if p: seen = True` / `if p: parity = not parity` |
+| `(since rst)` / `(latch w v [init])` / `(latch~ g v)` / `(ema d v)` | `cnt = 0 if rst else cnt + 1` / `if w: state = v` / affine blend recurrences |
+| `(scan-dict[~] d k v [mode])` + `(ref mem q [def])` | `dict` with decay/reset, `None`/tuple-`None` skip, `'overwrite`/`'add`/`'flip`, and `.get(q, def)` |
+| `(scan-group (mod+ p)\|s3-mul\|d4-mul elem)` | `state = (state + elem) % p` / `s3_mul(state, elem)` ($A_3$-first table) / `d4_mul(state, elem)` |
+| `(attend[~] (j) score val [def])` + `(at j e)` | Explicit `for j in range(n)` (or `range(t + 1)`) scoring loop with exact tie-breaking / softmax |
+| `(gather arr idx [def])` / `(ptr-hop k ptr nxt)` | `arr[idx]` (with bounds/default) / `for _ in range(k): cur = [nxt[i] for i in cur]` |
+| `(lookup k v q [def])` / `(lookup-last k v q [def])` / `(prev-same s v [def])` | `next((v[j] for j in [reversed(]range(...)[)] if ...), def)` |
+| `(argmax-of sc v)` / `(max-of x)` / `(rank x)` / `(kth-largest k x)` / `(window-argmax k x)` | `max(..., key=...)`, `sum(1 for j in ... if x[j] < x[t])`, window argmax |
+| `(vec ...)` / `(vec-of (i C) body)` / `(ref v i)` / `(argmax v)` / `(cumsum v)` / `(dot u v)` / `(bin x cuts)` | Native lists, comprehensions, indexing, `max(range(len(v)), key=...)`, `sum(...)` |
+| `(one-hot tok [C])` / `(vote cond targets [w])` | Dense 0/1 list (finite `out`) or sparse `dict[Tok, float]` (tokenizer LM) |
+| `(paired? ks vs a b)` / `(in? x vals)` / `(between? lo x hi)` | `(a, b) in zip(ks, vs)` / `x in vals` / `lo <= x <= hi` |
+| `(if c a b)` / `(if~ g a b)` / `(cond ...)` / `(case ...)` | `a if c else b` / convex blend / `if`/`elif`/`else` |
+| `(? (from s1 ...) (type T))` | `opaque_hole(inputs=(s1, ...), out_type=...)` |
 
-For algorithmic tasks (AlgZoo, census, code/math subcircuits), detranspiled code is pure control flow, loops, counters, hash maps, and arithmetic. For language models, a substantial share of the model is genuinely an additive soft-evidence ensemble over token classes. Rather than emitting hundreds of nested `if` branches:
+---
 
-1. **Hoist token classes** into readable top-level constants (`PREPOSITIONS = {" of", " for", ...}`, `PLURAL_PRONOUNS = {" they", " you", " we", ...}`).
-2. **Emit `(combine ...)` as a declarative rule table** grouped cleanly into *Stage 1: input & state rules (`in -> out`)* and *Stage 2: draft refinement (`out -> out`)*, evaluated by a 10-line `score_next_token(...)` driver.
-3. **Optional deterministic hardening pass (`harden=True`):** when a group of mutually exclusive rules has a dominant margin over competing rules (e.g., deterministic syntax completions), optionally lower that group into an explicit `if / elif` or `match` block while keeping genuinely probabilistic evidence in the rule table.
-4. **Loop fusion for causal `hybrid`/`bgdn` programs:** adjacent causal recurrences (`shift`, `accum`, `latch`, `toggle`, `kv-store`/`kv-get`) fuse cleanly into a single streaming `for t, tok in enumerate(tokens):` step function — turning a `hybrid` LM's `bGDN` spine into an actual $O(1)$-per-token stateful Python/Rust state machine!
+## 2. Transpiler (`python → shrdlu v4`)
 
-### Illustrative detranspiled Python output
+A Python function specifies its v4 architecture header via `@shrdlu_program(...)` (defaulting to causal + NoPE on all three architectures):
 
 ```python
-# Detranspiled from shrdlu (hybrid, causal, nope, tokenizer="EleutherAI/gpt-neox-20b")
-PAST_VERBS = frozenset({" was", " did", " had", " said", " would", " been", " read"})
-PLURAL_SUBJ = frozenset({" they", " you", " we", " people", " would"})
-SINGULAR_VERBS = (" was", " is", "'m", " am", " speaks", " isn")
-
-def step_stream(tokens: list[str]) -> list[dict[str, float]]:
-    ctx_was_did = 0.0
-    bigram_mem: dict[str, str] = {}
-    prev_tok: str | None = None
-    outputs: list[dict[str, float]] = []
-
-    for tok in tokens:
-        ctx_was_did = 0.579 * ctx_was_did + (1.0 if tok in PAST_VERBS else 0.0)
-        mem_pred = bigram_mem.get(tok)
-        if prev_tok is not None:
-            bigram_mem[prev_tok] = tok
-
-        logits: dict[str, float] = {}
-        if mem_pred is not None:
-            logits[mem_pred] = logits.get(mem_pred, 0.0) + 1.5
-        if tok in PLURAL_SUBJ:
-            for tgt in SINGULAR_VERBS:
-                logits[tgt] = logits.get(tgt, 0.0) - 1.284
-        # Remaining unpeeled capacity stays explicit:
-        # opaque_hole(inputs=(tok, ctx_was_did), out_type="vocab")
-        outputs.append(logits)
-        prev_tok = tok
-    return outputs
+@shrdlu_program(
+    arch="hybrid",              # "btga" | "hybrid" | "bgdn"
+    n=8,                        # sequence length
+    vocab=None,                 # int V for (in V); omit with val=True for continuous `val`
+    out=2,                      # int C, (C, "none"), ("lbl0", ...), "real", or None (with tokenizer)
+    out_none=False,             # shorthand for (out C none) when out=C
+    readout="all",              # "all" | "last"
+    bidirectional=False,        # btga only
+    ape=False,                  # btga only
+    blocks=None,                # optional (B, K)
+    tokenizer=None,             # optional tokenizer ID string
+    val=False,                  # True for continuous scalar input `val`
+)
 ```
 
----
+### Supported Python subset
 
-## 2. Transpiler (`python/rust → shrdlu`)
+1. **Local math, vectors & control flow:** binary arithmetic (`+`, `-`, `*`, `/`, `//` → `div`, `%` → `%`, integer `**`, `abs`, `min`, `max`), strictly binary comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), chained `lo <= x <= hi` → `(between? lo x hi)`, membership `x in (...)` → `(in? x (vec ...))`, `(a, b) in zip(ks, vs)` → `(paired? ks vs a b)`, `if`/`elif`/`else` → `if`/`cond`, Python 3.10+ `match`/`case` → `case`, list/tuple literals → `vec`, `[body for i in range(C)]` → `vec-of`, `[f(v) for v in vec]` → elementwise `vec-of`, `sum(v)`/`math.prod(v)`/`all(v)`/`any(v)` → 1-arg `vec` folds.
+2. **Causal streaming loops (`for tok in tokens:` / `for t, tok in enumerate(tokens):`):**
+   - Lookback registers (`prev2 = prev1; prev1 = tok`) and lag indexing (`tokens[t - k] if t >= k else pad`) → `(prev ...)`.
+   - Window / n-gram checks → `(window k x)`, `(ngram? pat x)`.
+   - Linear affine recurrences (`s = d * s + v`) → `(prefix-sum ...)`, `(prefix-count ...)`, `(ema ...)`, `(latch~ ...)`, `(scan ...)`, `(scan~ ...)`.
+   - Boolean parity (`p = not p` / `p ^= cond`) → `(prefix-parity cond)`, OR (`if c: seen = True`) → `(prefix-any? c)`, resetting counters → `(since rst)`, conditional latches → `(latch w v [init])`.
+   - Group scans (`s3_mul`, `d4_mul`, `(s + elem) % p`) → `(scan-group ...)`.
+   - Associative dicts (`mem = {}`) with overwrite, add (`mem[k] = mem.get(k, 0) + v`), flip (`2 * v - mem.get(k, 0.0)`), composite tuple keys `mem[(k1, k2)]`, resets (`mem.clear()`), decays, and both read-after-write and read-before-write → `(scan-dict[~] ...)` + `(ref ...)`.
+   - LM score dictionaries (`logits = {}`, `logits[tgt] = logits.get(tgt, 0.0) + w`, `for tgt in targets: ...`, `{k: v * scale for k, v in logits.items()}`) → pure v4 `vec` score algebra using `(one-hot ...)`, `(vote ...)`, `+`, `-`, `*`, `/`.
+3. **Attention & sequence reductions (`[... for t in range(n)]` and `for t in range(n):`):**
+   - `arr[idx]` → `(gather arr idx [def])`; `for _ in range(K): cur = [nxt[p] for p in cur]` → `(ptr-hop K cur nxt)`.
+   - `sum(...) / n`, `sum(1 for j in ... if pred)`, `any(...)`, `max(...)`, `max(rng, key=lambda j: ...)`, `next((... for j in [reversed(]rng[)] if ...), def)` → `(attend ...)` and standard attention macros.
+   - Explicit nested `for j in range(...):` scoring loops and `_attend_hard` / `_attend_soft` → `(attend ...)` / `(attend~ ...)`.
 
-The forward transpiler lowers a **bounded, sequence-parallel / streaming subset** of Python (via `ast`, later Rust via `syn` or tree-sitter) into valid `.shrdlu` so you can write readable Python/Rust algorithms and compile them directly into `btga` / `hybrid` / `bgdn` weights.
+### Explicit rejections (`TranspileError` with `.lineno` and `.reason`)
 
-### Supported Python subset (v1 target)
-
-A program specifies its architecture metadata via a decorator or signature (e.g. `@shrdlu_program(arch="hybrid", n=16, vocab=8, out=4, readout="all", causal=True, nope=True)`):
-
-1. **Elementwise operations & local control flow:** arithmetic (`+`, `-`, `*`, `/`, `%`, `abs`, `min`, `max`), chained comparisons (`lo < x < hi`), booleans (`not`, `and`, `or`, `^`), `if`/`elif`/`else` expressions and statements (lowered via SSA phi-merging into `if`/`cond`), set membership (`tok in {0, 1}` → `(in? in (0 1))`).
-2. **Causal streaming loops (`for t, tok in enumerate(tokens):`):**
-   - Bounded lookback `tokens[t - k]` (`k < conv_size`) → `(shift k in)`.
-   - Linear recurrence `s = alpha * s + val` → `(accum alpha val)` / `(accum~ alpha val)`.
-   - Conditional latch `if write_cond: state = val` → `(latch write_cond val init)`.
-   - Boolean flip `if cond: flag = not flag` → `(toggle cond init)`.
-   - Bounded dictionary `mem[key] = val; x = mem.get(query, None)` → `(kv-store key val)` + `(kv-get mem query 'none)`.
-3. **Sequence reductions & attention comprehensions:**
-   - `sum(f(x[j]) for j in ...) / len(...)` → `(mean ...)`.
-   - `any(pred(j) for j in range(t + 1))` → `(prefix-or ...)`.
-   - `max((score(t, j), val[j]) for j in ... if pred(t, j))` → `(fetch (select (where pred score)) val)`.
-   - `tokens[addr[t]]` → `(gather addr in)`.
-4. **Probabilistic scoring:** helper `Rule` tables / `logits[tgt] += w` blocks → `(combine (boost ...) (suppress ...) (copy ...))` + `logits /= temp` → `(scale-temp logits temp)`.
-
-### Explicit non-goals (rejected cleanly at transpile time)
-
-To keep the compiler honest and prevent hidden Turing-machine bloat:
-- No unbounded `while` loops, arbitrary recursion, dynamic list growth, or pointer aliasing.
-- No nested dictionaries of unbounded depth or dynamic float-by-float division (`a / b` with two runtime continuous streams).
-- Any unsupported Python construct fails fast with a clear diagnostic pointing to the line and explaining why it does not map to a bounded-depth `bTGA` / `bGDN` circuit.
+- Unbounded loops (`while`), recursion, dynamic list mutation (`pop`, `clear`, `extend`, `insert`, `remove`, `sort`, `reverse`, conditional or repeated `append`), nested dicts (`d[k] = {}`, `d[k1][k2] = v`), non-constant `//` or `%` divisors, unsupported statements (`try`/`except`, `class`, `yield`, `with`, `async`), removed v3 flags (`causal`, `nope`), and illegal architecture combinations (`bidirectional`/`ape` on `hybrid`/`bgdn`).
+- Every transpiled program is statically validated with `shrdlu.check_program(prog) == []` and never emits variadic ops, variadic comparisons, or legacy v3 forms.
 
 ---
 
-## 3. Verification & round-trip invariants
+## 3. Verification & API
 
-Every transpiled or detranspiled program can be checked mechanically without human guesswork:
-
-1. **Detranspiler exactness (`shrdlu → python`):** For any hole-free `shrdlu.Program`, `detranspile.verify_detranspiled(prog, x)` verifies that executing the generated standalone Python on batches `x` matches `shrdlu.eval_program(prog, x)` **bit-for-bit** (exact integer/argmax agreement and `< 1e-5` float tolerance).
-2. **End-to-end forward compilation (`python → shrdlu → etaoin → weights`):** `transpile.compile_python(src_or_fn)` lowers Python to `shrdlu`, compiles to `etaoin`, and assembles into PyTorch weights matching direct Python execution, `shrdlu.eval_program`, and `asm.interpret`.
-3. **Full loop (`weights → ... → python → shrdlu → etaoin → weights`):** For hole-free programs (including all 20 standalone programs in `docs/shrdlu.md`), detranspiling to Python and re-transpiling back to `shrdlu` preserves exact behavior while remaining readable at every layer.
+1. **Detranspiler exactness (`shrdlu v4 → python`):** `detranspile.verify_detranspiled(prog, x)` executes the standalone Python in a clean namespace and verifies bit-for-bit / `< 1e-5` agreement against `shrdlu.eval_program(prog, x)`.
+2. **Transpiler exactness (`python → shrdlu v4`):** `transpile.transpile(fn_or_src)` lowers Python to checked shrdlu v4 matching direct Python execution under `shrdlu.eval_program`.
+3. **Full round-trip (`shrdlu v4 → python → shrdlu v4`):** detranspiling any hole-free (or hole-annotated) v4 program and re-transpiling back preserves exact `shrdlu.eval_program` semantics across algorithmic tasks and LM score-algebra circuits.
 
 ### CLI & Python API
 
 ```bash
-# Detranspile a .shrdlu program to standalone Python
-tga-algzoo detranspile program.shrdlu -o program.py [--harden] [--no-simplify]
+# Detranspile a .shrdlu v4 program to standalone Python
+tga-algzoo detranspile program.shrdlu -o program.py [--no-simplify]
 
-# Transpile a @shrdlu_program Python file to .shrdlu (and optionally compile to .etaoin)
+# Transpile a @shrdlu_program Python file to .shrdlu v4 (and optionally compile to .etaoin)
 tga-algzoo transpile algo.py -o algo.shrdlu [--compile algo.etaoin]
 ```
 
 ```python
 from tga_algzoo import detranspile, transpile
 
-py_src = detranspile.detranspile(prog, func_name="run", harden=False)
+py_src = detranspile.detranspile(prog, func_name="run")
 report = detranspile.verify_detranspiled(prog, x)
 
 prog2 = transpile.transpile(py_src)
-prog3, listing, model = transpile.compile_python(py_src)
+prog3, listing = transpile.compile_python(py_src)
 ```

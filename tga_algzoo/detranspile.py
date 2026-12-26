@@ -1,19 +1,20 @@
-"""Idiomatic, standalone `shrdlu -> Python` detranspiler (docs/transpiler.md).
+"""Idiomatic, standalone `shrdlu v4 -> Python` detranspiler (`docs/transpiler.md`).
 
 Turns a `shrdlu.Program` (or `.shrdlu` source string) into clean, self-contained,
-executable Python 3 code with zero runtime dependency on `tga_algzoo`, `etaoin`, or
-hidden tensor weights — using only the Python standard library.
+executable Python 3 code with zero runtime dependency on `tga_algzoo`, `torch`,
+`etaoin`, or hidden weights — using only the Python standard library.
 
 Public API:
-  - `detranspile(prog, *, simplify=True, func_name="run", include_decorator=True, glosses=None, harden=False) -> str`
+  - `detranspile(prog, *, simplify=True, func_name="run", include_decorator=True, glosses=None, harden=False, vocab_size=None) -> str`
   - `exec_detranspiled(code, func_name="run") -> Callable`
-  - `verify_detranspiled(prog, x, *, decode_token=None, encode_token=None, atol=1e-5, ...) -> dict[str, Any]`
+  - `verify_detranspiled(prog, x, *, decode_token=None, encode_token=None, atol=1e-5, simplify=True, harden=False, vocab_size=None) -> dict[str, Any]`
 """
 
 from __future__ import annotations
 
 import copy
 import keyword
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -22,671 +23,142 @@ import torch
 
 from . import asm, shrdlu, shrdlu_opt
 
-# --- Group tables & constants --------------------------------------------------------------------
-
-_S3_PERMS = ((0, 1, 2), (1, 2, 0), (2, 0, 1), (1, 0, 2), (2, 1, 0), (0, 2, 1))
-_S3_TABLE_PY: tuple[tuple[int, ...], ...] = tuple(
-    tuple(_S3_PERMS.index(tuple(a[b[i]] for i in range(3))) for b in _S3_PERMS)
-    for a in _S3_PERMS
-)
-
-
-def _build_d4_table() -> tuple[tuple[int, ...], ...]:
-    rows: list[tuple[int, ...]] = []
-    for a in range(8):
-        ra, fa = a % 4, a // 4
-        row: list[int] = []
-        for b in range(8):
-            rb, fb = b % 4, b // 4
-            if fb == 0:
-                rc, fc = (ra + rb) % 4, fa
-            else:
-                rc, fc = (rb - ra) % 4, 1 - fa
-            row.append(fc * 4 + rc)
-        rows.append(tuple(row))
-    return tuple(rows)
-
-
-_D4_TABLE_PY: tuple[tuple[int, ...], ...] = _build_d4_table()
-
-_DEFAULT_SYM_CONSTS: dict[str, tuple[str, int]] = {
-    "'broken": ("BROKEN", 0),
-    "'open": ("OPEN", 1),
-    "'balanced": ("BALANCED", 2),
-}
+# --- Constants & reserved identifiers ------------------------------------------------------------
 
 _RESERVED_IDENTS: frozenset[str] = frozenset(keyword.kwlist) | frozenset(
     {
         "None", "True", "False", "match", "case", "type",
         "int", "float", "str", "bool", "list", "dict", "set", "tuple", "frozenset",
         "min", "max", "abs", "sum", "len", "range", "round", "all", "any", "enumerate", "zip",
-        "math", "bisect_right", "dataclass", "Any", "Callable",
-        "shrdlu_program", "Rule", "opaque_hole",
-        "tokens", "xs", "outputs", "t", "n",
+        "math", "Any", "Callable", "shrdlu_program", "opaque_hole",
+        "s3_mul", "d4_mul", "tokens", "xs", "outputs", "t", "n",
     }
 )
 
-_BIN_ARITH = shrdlu._BIN_ARITH
-_CMP_OPS = shrdlu._CMP_OPS
-_SOFT_CMP_OPS = shrdlu._SOFT_CMP_OPS
-_BOOL_OPS = shrdlu._BOOL_OPS
-_KERNEL_HEADS = shrdlu._KERNEL_HEADS
+_ATTEND_MACROS = frozenset(
+    {
+        "mean", "sum", "frac", "count", "exists?", "gather", "lookup", "lookup-last",
+        "argmax-of", "max-of", "rank", "kth-largest", "prev-same", "window-argmax",
+        "ptr-hop", "hist", "count-of", "mode", "cdf",
+    }
+)
+
+_SCAN_FORMS = frozenset(
+    {
+        "scan", "scan~", "scan-dict", "scan-dict~", "scan-group",
+        "prefix-sum", "prefix-count", "prefix-any?", "prefix-parity",
+        "step-index", "since", "latch", "latch~", "ema", "dict-lookup",
+    }
+)
+
+_NONLOCAL_FORMS = _ATTEND_MACROS | _SCAN_FORMS | frozenset({"attend", "attend~", "prev", "window", "ngram?"})
 
 
-# --- Targeted macro expansion (preserves idiomatic high-level macros) ----------------------------
+# --- Type + nullability + sparse-vector tracking -------------------------------------------------
 
-class _SelectiveMacroExpander(shrdlu._MacroExpander):
-    """Expand only macros that lack a cleaner direct Python lowering."""
-
-    def __init__(self, n: int, causal: bool) -> None:
-        super().__init__(n, keep_in_set=True, keep_combine_targets=True)
-        self.causal = causal
-
-    def expand(self, expr: Any, *, in_score: bool = False) -> Any:
-        if not isinstance(expr, list) or not expr:
-            return expr
-        head = expr[0]
-        if not isinstance(head, str):
-            return [self.expand(e, in_score=in_score) for e in expr]
-
-        # Keep idiomatic forms directly for clean Python emission
-        if head in ("quote", "?"):
-            return copy.deepcopy(expr)
-        if head in ("even?", "odd?", "sq", "quantize", "prefix-sum", "step-index", "reset-count", "latch~", "mean", "hist-of"):
-            if head == "quantize" and len(expr) == 3:
-                return ["quantize", self.expand(expr[1], in_score=in_score), shrdlu._as_int(expr[2], "quantize kmax")]
-            return [head, *(self.expand(a, in_score=in_score) for a in expr[1:])]
-        if head == "latch" and self.causal and len(expr) in (3, 4):
-            return [head, *(self.expand(a, in_score=in_score) for a in expr[1:])]
-        if head in ("exists?", "prefix-or") and len(expr) == 2:
-            return [head, self.expand(expr[1], in_score=in_score)]
-        if head == "prefix-or~" and self.causal and len(expr) == 2:
-            return [head, self.expand(expr[1], in_score=in_score)]
-        if head == "gather" and len(expr) == 3:
-            return [head, self.expand(expr[1], in_score=in_score), self.expand(expr[2], in_score=in_score)]
-        if head == "max-of" and self.causal and len(expr) == 2:
-            return [head, self.expand(expr[1], in_score=in_score)]
-        if head == "frac" and len(expr) == 2:
-            return ["mean", ["if", self.expand(expr[1], in_score=in_score), 1.0, 0.0]]
-        if head == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-            x = self.expand(expr[1], in_score=in_score)
-            vals = [self.expand(v, in_score=in_score) for v in expr[2]]
-            if not vals:
-                return "#f"
-            if len(vals) == 1:
-                return ["=", x, vals[0]]
-            return ["in?", x, vals]
-
-        return super().expand(expr, in_score=in_score)
-
-
-def _normalize_combine_arities(prog: shrdlu.Program) -> shrdlu.Program:
-    """Canonicalize 1-arg `(boost/suppress tgt)` and 2-arg `(boost/suppress tgt w)` into 3-arg form.
-
-    Prevents downstream simplifiers from misreading `(suppress 0 5.0)` as `(suppress cond=0 tgt=5.0 w=1)`.
-    """
-    base_env: dict[str, _TypeInfo] = {"n": _TypeInfo(kind="real", is_int=True)}
-    if prog.vocab is not None or prog.tokenizer is not None:
-        base_env["in"] = _TypeInfo(kind="enum", domain=prog.vocab, is_tok_str=prog.tokenizer is not None, is_int=prog.tokenizer is None)
-    else:
-        base_env["x"] = _TypeInfo(kind="real")
-    if not prog.nope:
-        base_env["pos"] = _TypeInfo(kind="pos", domain=prog.n, is_int=True)
-
-    def _walk(expr: Any, env: dict[str, _TypeInfo]) -> Any:
-        if not isinstance(expr, list) or not expr:
-            return expr
-        h = expr[0]
-        if not isinstance(h, str):
-            return [_walk(a, env) for a in expr]
-        if h in ("quote", "?"):
-            return expr
-        if h in ("define", "define-rep") and len(expr) == 3:
-            rhs = _walk(expr[2], env)
-            env[str(expr[1])] = _infer_type(rhs, env, prog)
-            return [h, expr[1], rhs]
-        if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
-            binds = [[b[0], _walk(b[1], env)] for b in expr[1]]
-            sub = dict(env)
-            for b in binds:
-                sub[str(b[0])] = _infer_type(b[1], env, prog)
-            return [h, binds, *(_walk(e, sub) for e in expr[2:])]
-        if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
-            sub = dict(env)
-            binds = []
-            for b in expr[1]:
-                bv = _walk(b[1], sub)
-                sub[str(b[0])] = _infer_type(bv, sub, prog)
-                binds.append([b[0], bv])
-            return [h, binds, *(_walk(e, sub) for e in expr[2:])]
-        if h == "combine":
-            sub = dict(env)
-            sub["out"] = _TypeInfo(kind="enum", domain=prog.out or None, is_tok_str=prog.tokenizer is not None, is_int=prog.tokenizer is None)
-            out_r: list[Any] = ["combine"]
-            for rule in expr[1:]:
-                if isinstance(rule, list) and rule and rule[0] in ("boost", "suppress"):
-                    rk = rule[0]
-                    if len(rule) == 2:
-                        out_r.append([rk, "#t", _walk(rule[1], sub), 1.0])
-                        continue
-                    if len(rule) == 3:
-                        _, inner2 = _unwrap_out(rule[2])
-                        if not (isinstance(inner2, list) and shrdlu._is_target_list(inner2)):
-                            r1_ti = _infer_type(rule[1], sub, prog)
-                            if r1_ti.kind != "bool":
-                                out_r.append([rk, "#t", _walk(rule[1], sub), _walk(rule[2], sub)])
-                                continue
-                    out_r.append([rk, *(_walk(a, sub) for a in rule[1:])])
-                else:
-                    out_r.append(_walk(rule, sub))
-            return out_r
-        if h == "cond":
-            return [h, *[["else" if cl[0] == "else" else _walk(cl[0], env), _walk(cl[1], env)] for cl in expr[1:]]]
-        if h == "case":
-            return [h, _walk(expr[1], env), *[[cl[0], _walk(cl[1], env)] for cl in expr[2:]]]
-        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-            return [h, _walk(expr[1], env), [_walk(v, env) for v in expr[2]]]
-        return [h, *(_walk(a, env) for a in expr[1:])]
-
-    env = dict(base_env)
-    return shrdlu.Program(
-        arch=prog.arch,
-        n=prog.n,
-        vocab=prog.vocab,
-        out=prog.out,
-        readout=prog.readout,
-        causal=prog.causal,
-        nope=prog.nope,
-        body=[_walk(e, env) for e in prog.body],
-        macros=copy.deepcopy(prog.macros) if prog.macros else {},
-        tokenizer=prog.tokenizer,
-    )
-
-
-def _prepare_program(prog: shrdlu.Program, *, simplify: bool) -> shrdlu.Program:
-    """Optionally simplify and selectively expand macros while keeping idiomatic constructs."""
-    p = _normalize_combine_arities(prog)
-    if simplify:
-        p = shrdlu_opt.simplify_shrdlu(
-            p,
-            fold_macros=True,
-            dedup_bindings=True,
-            prune_dead=True,
-            inline_single_use_rules=True,
-        )
-    exp = _SelectiveMacroExpander(p.n, p.causal)
-    return shrdlu.Program(
-        arch=p.arch,
-        n=p.n,
-        vocab=p.vocab,
-        out=p.out,
-        readout=p.readout,
-        causal=p.causal,
-        nope=p.nope,
-        body=[exp.expand(e) for e in p.body],
-        macros=copy.deepcopy(p.macros) if p.macros else {},
-        tokenizer=p.tokenizer,
-    )
-
-
-# --- Type, nullability, and copy-source analysis -------------------------------------------------
-
-@dataclass
-class _TypeInfo:
-    kind: str = "real"        # real | bool | enum | pos | vec | logits | kernel | store
+@dataclass(frozen=True)
+class _VType:
+    kind: str                       # "real" | "bool" | "int" | "vec" | "dict"
     domain: int | None = None
-    nullable: bool = False
-    is_tok_str: bool = False
-    is_int: bool = False      # statically integer-valued (safe for exact == / < without 1e-9 tol)
-    anti_kernel: bool = False
-    val_info: _TypeInfo | None = None  # for store: type of stored values
-    has_sparse_dist: bool = False
+    length: int | None = None
+    elem: str | None = None         # "real" | "bool" | "int" for vec
+    nullable: bool = False          # True if scalar (or vec int element) can be None
+    sparse: bool = False            # True for tokenizer-backed vec of symbolic length `out`
+    dict_key_is_vec: bool = False
+    dict_val: _VType | None = None
+    dict_mode: str = "overwrite"
+
+    def is_real_like(self) -> bool:
+        return self.kind == "real" or (self.kind == "vec" and self.elem == "real")
+
+    def is_discrete(self) -> bool:
+        return self.kind in ("int", "bool") or (self.kind == "vec" and self.elem in ("int", "bool"))
+
+
+_VT_REAL = _VType("real")
+_VT_BOOL = _VType("bool", domain=2)
+
+
+def _vt_int(domain: int | None = None, *, nullable: bool = False) -> _VType:
+    return _VType("int", domain=domain, nullable=nullable)
+
+
+def _vt_vec(
+    length: int | None,
+    elem: str = "real",
+    *,
+    nullable: bool = False,
+    sparse: bool = False,
+) -> _VType:
+    return _VType("vec", length=length, elem=elem, nullable=nullable, sparse=sparse)
+
+
+def _vt_dict(
+    key_is_vec: bool,
+    val_type: _VType,
+    mode: str = "overwrite",
+) -> _VType:
+    return _VType("dict", dict_key_is_vec=key_is_vec, dict_val=val_type, dict_mode=mode)
+
+
+# --- Pipe-only preprocessor (keeps all idiomatic v4 macros intact) -------------------------------
+
+def _expand_pipes(expr: Any) -> Any:
+    """Expand only `(-> x step ...)` pipes; keep all other v4 macros for idiomatic emission."""
+    if not isinstance(expr, list) or not expr:
+        return expr
+    h = expr[0]
+    if h == "?":
+        return copy.deepcopy(expr)
+    if h == "->":
+        acc = expr[1]
+        for step in expr[2:]:
+            if isinstance(step, list) and step:
+                acc = [step[0], acc, *step[1:]]
+            else:
+                acc = [step, acc]
+        return _expand_pipes(acc)
+    if h == "define" and len(expr) == 3:
+        return ["define", expr[1], _expand_pipes(expr[2])]
+    if h in ("let", "let*") and len(expr) >= 3:
+        return [h, [[b[0], _expand_pipes(b[1])] for b in expr[1]], *(_expand_pipes(e) for e in expr[2:])]
+    if h == "vec-of" and len(expr) == 3:
+        return ["vec-of", [expr[1][0], _expand_pipes(expr[1][1])], _expand_pipes(expr[2])]
+    if h in ("attend", "attend~") and len(expr) in (4, 5):
+        out = [h, list(expr[1]), _expand_pipes(expr[2]), _expand_pipes(expr[3])]
+        if len(expr) == 5:
+            out.append(_expand_pipes(expr[4]))
+        return out
+    if h == "cond":
+        return ["cond", *(["else", _expand_pipes(c[1])] if c[0] == "else" else [_expand_pipes(c[0]), _expand_pipes(c[1])] for c in expr[1:])]
+    if h == "case":
+        return ["case", _expand_pipes(expr[1]), *(["else", _expand_pipes(c[1])] if c[0] == "else" else [_expand_pipes(c[0]), _expand_pipes(c[1])] for c in expr[2:])]
+    return [h, *(_expand_pipes(a) for a in expr[1:])]
+
+
+# --- Static type & expression analyzers ----------------------------------------------------------
+
+def _is_bool_lit(x: Any) -> bool:
+    return isinstance(x, bool) or x in ("#t", "#f")
 
 
 def _is_num(x: Any) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return shrdlu._is_num(x)
 
 
 def _is_int_lit(x: Any) -> bool:
-    return _is_num(x) and float(x).is_integer() and abs(float(x)) < 1e9
+    return shrdlu._is_int_val(x)
 
 
 def _fmt_num(x: int | float) -> str:
     if isinstance(x, int) and not isinstance(x, bool):
         return str(x)
     fx = float(x)
+    if math.isinf(fx):
+        return "float('-inf')" if fx < 0 else "float('inf')"
     if fx.is_integer() and abs(fx) < 1e9:
-        return str(int(fx))
+        return f"{int(fx)}.0"
     return repr(fx)
-
-
-def _unquote_tok(x: str) -> str:
-    return asm.unquote_str(x)
-
-
-def _is_const_atom(x: Any) -> bool:
-    return (
-        _is_num(x)
-        or isinstance(x, bool)
-        or x in ("#t", "#f")
-        or shrdlu._is_sym(x)
-        or shrdlu._is_char(x)
-        or asm.is_str_lit(x)
-        or (isinstance(x, list) and len(x) == 2 and x[0] == "quote")
-    )
-
-
-def _unwrap_out(tgt: Any) -> tuple[bool, Any]:
-    if isinstance(tgt, list) and len(tgt) == 2 and tgt[0] == "out":
-        return True, tgt[1]
-    return False, tgt
-
-
-def _find_copy_ident_sources(body: list[Any]) -> set[str]:
-    """Find identifiers that flow into `(copy ...)` inside `(combine ...)`."""
-    sources: set[str] = set()
-    # Map binding name -> RHS for backward propagation through `if`/`at`/`let`
-    defs: dict[str, Any] = {}
-    for form in body:
-        if isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-            defs[str(form[1])] = form[2]
-
-    def _mark(expr: Any) -> None:
-        if isinstance(expr, str):
-            if expr not in sources:
-                sources.add(expr)
-                if expr in defs:
-                    _mark(defs[expr])
-            return
-        if not isinstance(expr, list) or not expr:
-            return
-        h = expr[0]
-        if h == "if" and len(expr) == 4:
-            _mark(expr[2])
-            _mark(expr[3])
-        elif h == "at" and len(expr) == 3:
-            _mark(expr[2])
-        elif h in ("let", "let*") and len(expr) >= 3:
-            _mark(expr[-1])
-
-    def _walk(expr: Any) -> None:
-        if not isinstance(expr, list) or not expr:
-            return
-        h = expr[0]
-        if h == "copy" and len(expr) >= 2:
-            _mark(expr[1])
-            return
-        for a in expr[1:]:
-            _walk(a)
-
-    for form in body:
-        _walk(form)
-    return sources
-
-
-def _infer_type(expr: Any, env: dict[str, _TypeInfo], prog: shrdlu.Program) -> _TypeInfo:
-    """Infer static `_TypeInfo` matching `shrdlu.eval_program` semantics."""
-    is_tok = prog.tokenizer is not None
-    out_dim = prog.out if prog.out > 0 else None
-
-    if expr in ("#t", "#f") or isinstance(expr, bool):
-        return _TypeInfo(kind="bool", domain=2, is_int=True)
-    if _is_num(expr):
-        return _TypeInfo(kind="real", is_int=_is_int_lit(expr))
-    if shrdlu._is_char(expr):
-        return _TypeInfo(kind="enum", is_int=True)
-    if asm.is_str_lit(expr):
-        return _TypeInfo(kind="enum", domain=prog.vocab, is_tok_str=True, is_int=False)
-    if shrdlu._is_sym(expr):
-        if expr == "'none":
-            return _TypeInfo(kind="enum", nullable=True, is_tok_str=is_tok, is_int=not is_tok)
-        return _TypeInfo(kind="enum", is_int=True)
-    if isinstance(expr, str):
-        if expr in env:
-            return env[expr]
-        if expr == "uniform":
-            return _TypeInfo(kind="kernel", anti_kernel=False)
-        return _TypeInfo(kind="real")
-    if not isinstance(expr, list) or not expr:
-        return _TypeInfo(kind="real")
-
-    h = expr[0]
-    if h == "quote":
-        sym = f"'{expr[1]}"
-        return _infer_type(sym, env, prog)
-    if h == "?":
-        out_t = "real"
-        for cl in expr[1:]:
-            if isinstance(cl, list) and len(cl) >= 2 and cl[0] == "out":
-                out_t = str(cl[1])
-        if out_t == "logits":
-            return _TypeInfo(kind="logits", domain=out_dim)
-        if out_t == "bool":
-            return _TypeInfo(kind="bool", domain=2, is_int=True)
-        return _TypeInfo(kind="real")
-    if h in ("define", "define-rep"):
-        ti = _infer_type(expr[2], env, prog)
-        env[str(expr[1])] = ti
-        return ti
-    if h == "let":
-        sub = dict(env)
-        for b in expr[1]:
-            sub[str(b[0])] = _infer_type(b[1], env, prog)
-        res = _TypeInfo()
-        for e in expr[2:]:
-            res = _infer_type(e, sub, prog)
-        return res
-    if h == "let*":
-        sub = dict(env)
-        for b in expr[1]:
-            sub[str(b[0])] = _infer_type(b[1], sub, prog)
-        res = _TypeInfo()
-        for e in expr[2:]:
-            res = _infer_type(e, sub, prog)
-        return res
-    if h in _KERNEL_HEADS:
-        return _TypeInfo(kind="kernel", anti_kernel=h.startswith("-"))
-    if h == "fetch":
-        kt = _infer_type(expr[1], env, prog)
-        vt = _infer_type(expr[2], env, prog)
-        dt = _infer_type(expr[3], env, prog) if len(expr) >= 4 else None
-        nullable = False
-        if dt is not None and dt.nullable:
-            nullable = True
-        elif dt is None and vt.nullable:
-            nullable = True
-        has_sd = (
-            not kt.anti_kernel
-            and vt.kind == "enum"
-            and (dt is None or dt.nullable)
-        )
-        is_int = vt.is_int if (vt.kind == "enum" or (kt.anti_kernel and vt.kind == "pos")) else False
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=vt.domain,
-            nullable=nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=is_int,
-            has_sparse_dist=has_sd,
-        )
-    if h == "gather":
-        vt = _infer_type(expr[2], env, prog)
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=vt.domain,
-            nullable=vt.nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int,
-        )
-    if h == "gated-pool" or h == "hist-of" or h == "rank~":
-        return _TypeInfo(kind="real")
-    if h == "mean":
-        vt = _infer_type(expr[1], env, prog)
-        if vt.kind == "vec":
-            return _TypeInfo(kind="vec", domain=vt.domain)
-        return _TypeInfo(kind="real")
-    if h == "max-of":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(kind=vt.kind, domain=vt.domain, is_int=vt.is_int)
-    if h == "shift":
-        vt = _infer_type(expr[2], env, prog)
-        pt = _infer_type(expr[3], env, prog) if len(expr) >= 4 else None
-        nullable = vt.nullable or (pt.nullable if pt is not None else (vt.kind in ("enum", "pos")))
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=vt.domain,
-            nullable=nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int,
-        )
-    if h in ("accum", "accum~"):
-        dt = _infer_type(expr[1], env, prog)
-        vt = _infer_type(expr[2], env, prog)
-        out_kind = vt.kind if vt.kind != "bool" else "real"
-        is_int = (h == "accum") and dt.is_int and vt.is_int and out_kind != "vec"
-        return _TypeInfo(kind=out_kind, domain=vt.domain, is_int=is_int)
-    if h == "prefix-sum":
-        vt = _infer_type(expr[1], env, prog)
-        out_kind = vt.kind if vt.kind != "bool" else "real"
-        return _TypeInfo(kind=out_kind, domain=vt.domain, is_int=vt.is_int and out_kind != "vec")
-    if h == "step-index":
-        return _TypeInfo(kind="pos", is_int=True)
-    if h == "reset-count":
-        return _TypeInfo(kind="real", is_int=True)
-    if h == "latch":
-        vt = _infer_type(expr[2], env, prog)
-        it = _infer_type(expr[3], env, prog) if len(expr) >= 4 else None
-        nullable = vt.nullable or (it.nullable if it is not None else False)
-        return _TypeInfo(
-            kind=vt.kind if vt.kind != "bool" else "real",
-            domain=vt.domain,
-            nullable=nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int and (it is None or it.is_int or it.nullable),
-        )
-    if h == "latch~":
-        vt = _infer_type(expr[2], env, prog)
-        return _TypeInfo(kind=vt.kind if vt.kind != "bool" else "real", domain=vt.domain)
-    if h == "kv-store":
-        vt = _infer_type(expr[2], env, prog)
-        return _TypeInfo(kind="store", val_info=vt)
-    if h == "kv-get":
-        st = _infer_type(expr[1], env, prog)
-        vt = st.val_info or _TypeInfo(kind="real")
-        dt = _infer_type(expr[3], env, prog) if len(expr) >= 4 else None
-        nullable = (dt is None) or dt.nullable
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=vt.domain,
-            nullable=nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int and (dt is None or dt.is_int or dt.nullable),
-        )
-    if h in ("toggle", "exists?", "prefix-or", "prefix-or~", "even?", "odd?", "in?"):
-        return _TypeInfo(kind="bool", domain=2, is_int=True)
-    if h == "scan-group":
-        op = str(expr[1])
-        g_dim = 6 if op == "s3-mul" else (8 if op == "d4-mul" else int(op[1:-4]))
-        return _TypeInfo(kind="enum", domain=g_dim, is_int=True)
-    if h == "one-hot":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(kind="vec", domain=vt.domain)
-    if h == "cumsum-vec":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(kind="vec", domain=vt.domain)
-    if h == "vec-ref":
-        return _TypeInfo(kind="real")
-    if h in ("argmax-vec", "argmin-vec"):
-        vt = _infer_type(expr[1], env, prog)
-        if vt.kind == "logits" and is_tok:
-            return _TypeInfo(kind="enum", domain=vt.domain, nullable=True, is_tok_str=True, is_int=False)
-        return _TypeInfo(kind="enum", domain=vt.domain, is_int=True)
-    if h in _BIN_ARITH or h == "sq":
-        args = [_infer_type(a, env, prog) for a in expr[1:]]
-        for a in args:
-            if a.kind == "vec":
-                return _TypeInfo(kind="vec", domain=a.domain)
-        if h == "-" and len(args) == 1:
-            return _TypeInfo(kind=args[0].kind, domain=args[0].domain, is_int=args[0].is_int)
-        all_int = h != "/" and all(a.is_int for a in args)
-        return _TypeInfo(kind="real", is_int=all_int)
-    if h == "abs":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(kind=vt.kind, domain=vt.domain, is_int=vt.is_int)
-    if h in _CMP_OPS or h in _BOOL_OPS:
-        return _TypeInfo(kind="bool", domain=2, is_int=True)
-    if h in ("bin", "quantize"):
-        n_bins = (len(expr[2]) + 1) if h == "bin" else (int(expr[2]) + 1)
-        return _TypeInfo(kind="enum", domain=n_bins, is_int=True)
-    if h == "if":
-        tt = _infer_type(expr[2], env, prog)
-        ft = _infer_type(expr[3], env, prog)
-        dom = tt.domain if tt.domain is not None else ft.domain
-        is_tok_str = tt.is_tok_str or ft.is_tok_str
-        is_int = (tt.is_int or tt.nullable) and (ft.is_int or ft.nullable) and not is_tok_str
-        has_sd = (tt.has_sparse_dist and ft.nullable) or (ft.has_sparse_dist and tt.nullable)
-        kind = tt.kind if not tt.nullable else ft.kind
-        return _TypeInfo(
-            kind=kind,
-            domain=dom,
-            nullable=tt.nullable or ft.nullable,
-            is_tok_str=is_tok_str,
-            is_int=is_int,
-            has_sparse_dist=has_sd,
-        )
-    if h == "cond":
-        cts = [_infer_type(cl[1], env, prog) for cl in expr[1:]]
-        first = cts[0]
-        dom = next((c.domain for c in cts if c.domain is not None), None)
-        nullable = any(c.nullable for c in cts)
-        is_tok_str = any(c.is_tok_str for c in cts)
-        is_int = all(c.is_int or c.nullable for c in cts) and not is_tok_str
-        return _TypeInfo(kind=first.kind, domain=dom, nullable=nullable, is_tok_str=is_tok_str, is_int=is_int)
-    if h == "case":
-        cts = [_infer_type(cl[1], env, prog) for cl in expr[2:]]
-        first = cts[0]
-        dom = next((c.domain for c in cts if c.domain is not None), None)
-        nullable = any(c.nullable for c in cts)
-        is_tok_str = any(c.is_tok_str for c in cts)
-        is_int = all(c.is_int or c.nullable for c in cts) and not is_tok_str
-        return _TypeInfo(kind=first.kind, domain=dom, nullable=nullable, is_tok_str=is_tok_str, is_int=is_int)
-    if h == "at":
-        vt = _infer_type(expr[2], env, prog)
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=vt.domain,
-            nullable=False,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int,
-            has_sparse_dist=vt.has_sparse_dist,
-        )
-    if h == "out":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(
-            kind=vt.kind,
-            domain=out_dim,
-            nullable=vt.nullable,
-            is_tok_str=vt.is_tok_str,
-            is_int=vt.is_int,
-            has_sparse_dist=vt.has_sparse_dist,
-        )
-    if h == "combine":
-        return _TypeInfo(kind="logits", domain=out_dim)
-    if h == "scale-temp":
-        vt = _infer_type(expr[1], env, prog)
-        return _TypeInfo(kind=vt.kind, domain=vt.domain)
-    return _TypeInfo(kind="real")
-
-
-def _is_streamable_expr(expr: Any, prog: shrdlu.Program, available: set[str]) -> bool:
-    """Return True if `expr` can execute in a single causal streaming loop with O(1) state."""
-    if not prog.causal:
-        return False
-    if _is_const_atom(expr):
-        return True
-    if isinstance(expr, str):
-        return expr in available or shrdlu._is_group_op(expr)
-    if not isinstance(expr, list) or not expr:
-        return True
-    h = expr[0]
-    if not isinstance(h, str):
-        return False
-    if h in ("quote", "?"):
-        return True
-    if h in _KERNEL_HEADS or h in ("fetch", "gated-pool", "rank~", "hist-of", "gather", "lambda"):
-        return False
-    if h in ("define", "define-rep"):
-        return _is_streamable_expr(expr[2], prog, available)
-    if h == "let":
-        if not all(_is_streamable_expr(b[1], prog, available) for b in expr[1]):
-            return False
-        sub = available | {str(b[0]) for b in expr[1]}
-        return all(_is_streamable_expr(e, prog, sub) for e in expr[2:])
-    if h == "let*":
-        sub = set(available)
-        for b in expr[1]:
-            if not _is_streamable_expr(b[1], prog, sub):
-                return False
-            sub.add(str(b[0]))
-        return all(_is_streamable_expr(e, prog, sub) for e in expr[2:])
-    if h == "cond":
-        return all(
-            (cl[0] == "else" or _is_streamable_expr(cl[0], prog, available))
-            and _is_streamable_expr(cl[1], prog, available)
-            for cl in expr[1:]
-        )
-    if h == "case":
-        return _is_streamable_expr(expr[1], prog, available) and all(
-            _is_streamable_expr(cl[1], prog, available) for cl in expr[2:]
-        )
-    if h == "shift":
-        if not _is_int_lit(expr[1]):
-            return False
-        return all(_is_streamable_expr(a, prog, available) for a in expr[2:])
-    if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-        return _is_streamable_expr(expr[1], prog, available) and all(
-            _is_streamable_expr(v, prog, available) for v in expr[2]
-        )
-    if h == "bin" and len(expr) == 3 and isinstance(expr[2], list):
-        return _is_streamable_expr(expr[1], prog, available) and all(
-            _is_streamable_expr(c, prog, available) for c in expr[2]
-        )
-    if h == "out" and len(expr) == 2:
-        if shrdlu._is_target_list(expr[1]):
-            return all(_is_streamable_expr(v, prog, available) for v in expr[1])
-        return _is_streamable_expr(expr[1], prog, available)
-    if h == "combine":
-        sub = set(available) | {"out"}
-        for r in expr[1:]:
-            if isinstance(r, list) and r and r[0] == "?":
-                continue
-            if isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
-                if not _is_streamable_expr(r[1], prog, sub):
-                    return False
-                _, inner = _unwrap_out(r[2])
-                if shrdlu._is_target_list(inner):
-                    if not all(_is_streamable_expr(v, prog, sub) for v in inner):
-                        return False
-                elif not _is_streamable_expr(r[2], prog, sub):
-                    return False
-                if len(r) == 4 and not _is_streamable_expr(r[3], prog, sub):
-                    return False
-                continue
-            if not _is_streamable_expr(r, prog, sub):
-                return False
-        return True
-    if h == "scan-group":
-        return all(_is_streamable_expr(a, prog, available) for a in expr[2:])
-    return all(_is_streamable_expr(a, prog, available) for a in expr[1:])
-
-
-# --- Name & constant hoisting registry -----------------------------------------------------------
-
-def _strip_outer_parens(s: str) -> str:
-    """Remove redundant balanced outer parentheses around a single expression."""
-    s = s.strip()
-    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        depth = 0
-        balanced = True
-        for i, ch in enumerate(s):
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and i < len(s) - 1:
-                    balanced = False
-                    break
-        if not balanced or depth != 0:
-            break
-        s = s[1:-1].strip()
-    return s
-
-
-def _fmt_signed_add(val: float) -> str:
-    """Format `+ w` or `- |w|` cleanly without `+ -w`."""
-    if val < 0:
-        return f"- {repr(abs(float(val)))}"
-    return f"+ {repr(float(val))}"
 
 
 def _raw_sanitize(name: str) -> str:
@@ -703,571 +175,764 @@ def _raw_sanitize(name: str) -> str:
     return s
 
 
-def _const_slug(vals: list[Any], prefix: str) -> str:
-    parts: list[str] = []
-    for v in vals[:3]:
-        if isinstance(v, str):
-            w = re.sub(r"[^0-9a-zA-Z]+", "_", v).strip("_").upper()
-            if not w:
-                w = f"U{ord(v[0])}" if len(v) == 1 else "SYM"
-            parts.append(w[:12])
-        elif v is None:
-            parts.append("NONE")
-        else:
-            parts.append(str(v).replace("-", "M").replace(".", "P"))
-    if len(vals) > 3:
-        parts.append(f"N{len(vals)}")
-    slug = "_".join(parts) if parts else "EMPTY"
-    return f"{prefix}_{slug}"
+def _has_any_form(expr: Any, forms: frozenset[str]) -> bool:
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h == "?":
+        return False
+    if isinstance(h, str) and h in forms:
+        return True
+    return any(_has_any_form(e, forms) for e in expr[1:])
 
 
-class _CodeCtx:
-    """Tracks hoisted constants, helper functions, imports, and identifier allocation."""
+def _mentions_any(expr: Any, names: set[str], *, shadowed: frozenset[str] = frozenset()) -> bool:
+    if isinstance(expr, str):
+        return expr in names and expr not in shadowed
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h == "?":
+        return any(_mentions_any(a, names, shadowed=shadowed) for a in expr[1][1:])
+    if h == "at" and len(expr) == 3:
+        if expr[1] in names and expr[1] not in shadowed:
+            return True
+        return _mentions_any(expr[2], names, shadowed=shadowed)
+    if h in ("attend", "attend~") and len(expr) in (4, 5):
+        jv = expr[1][0]
+        sub = shadowed | {jv}
+        if _mentions_any(expr[2], names, shadowed=sub) or _mentions_any(expr[3], names, shadowed=sub):
+            return True
+        return len(expr) == 5 and _mentions_any(expr[4], names, shadowed=shadowed)
+    if h == "vec-of" and len(expr) == 3:
+        iv, bnd = expr[1]
+        return _mentions_any(bnd, names, shadowed=shadowed) or _mentions_any(expr[2], names, shadowed=shadowed | {iv})
+    if h in ("let", "let*") and len(expr) >= 3:
+        cur = shadowed
+        for b in expr[1]:
+            if _mentions_any(b[1], names, shadowed=(cur if h == "let*" else shadowed)):
+                return True
+            cur = cur | {b[0]}
+        return any(_mentions_any(e, names, shadowed=cur) for e in expr[2:])
+    return any(_mentions_any(e, names, shadowed=shadowed) for e in expr[1:])
+
+
+def _has_bare_stream_ref(expr: Any, env_streams: set[str], *, shadowed: frozenset[str] = frozenset()) -> bool:
+    """Return True if `expr` accesses a stream value outside `(at ...)`."""
+    if isinstance(expr, str):
+        return expr in env_streams and expr not in shadowed
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h == "at":
+        return False
+    if h == "?":
+        return any(_has_bare_stream_ref(a, env_streams, shadowed=shadowed) for a in expr[1][1:])
+    if h in ("attend", "attend~") and len(expr) in (4, 5):
+        if _has_bare_stream_ref(expr[2], env_streams, shadowed=shadowed):
+            return True
+        if _has_bare_stream_ref(expr[3], env_streams, shadowed=shadowed):
+            return True
+        return len(expr) == 5 and _has_bare_stream_ref(expr[4], env_streams, shadowed=shadowed)
+    if h == "vec-of" and len(expr) == 3:
+        iv, bnd = expr[1]
+        return _has_bare_stream_ref(bnd, env_streams, shadowed=shadowed) or _has_bare_stream_ref(
+            expr[2], env_streams, shadowed=shadowed | {iv}
+        )
+    if h in ("let", "let*") and len(expr) >= 3:
+        cur = shadowed
+        for b in expr[1]:
+            if _has_bare_stream_ref(b[1], env_streams, shadowed=(cur if h == "let*" else shadowed)):
+                return True
+            cur = cur | {b[0]}
+        return any(_has_bare_stream_ref(e, env_streams, shadowed=cur) for e in expr[2:])
+    if h in ("cur-pos", "cur-len", "step-index"):
+        return True
+    return any(_has_bare_stream_ref(e, env_streams, shadowed=shadowed) for e in expr[1:])
+
+
+class _TypeInferer:
+    """Infer `_VType` (including nullability and sparse tokenizer-vec flag) over unexpanded v4 AST."""
 
     def __init__(self, prog: shrdlu.Program) -> None:
         self.prog = prog
-        self.imports: set[str] = set()
-        self.constants: list[tuple[str, str]] = []          # (NAME, "NAME = ...")
-        self._const_by_key: dict[tuple[Any, ...], str] = {}
-        self.used_consts: set[str] = set()
-        self.used_locals: set[str] = set(_RESERVED_IDENTS)
-        self.helpers: list[str] = []
-        self._helper_set: set[str] = set()
-        self.rule_tables: list[str] = []
-        self._tmp_id = 0
-        self._rule_tbl_id = 0
-        self.out_dim = prog.out if prog.out > 0 else 0
-        self.is_tok = prog.tokenizer is not None
+        self.use_sparse_out = (prog.tokenizer is not None) and (prog.out is None)
+        self.base_env: dict[str, _VType] = {"n": _vt_int(prog.n + 1)}
+        self.base_sints: dict[str, int] = {"n": prog.n}
+        if prog.out is not None:
+            self.base_env["out"] = _vt_int(prog.out + 1)
+            self.base_sints["out"] = prog.out
+        if prog.vocab is not None or prog.tokenizer is not None:
+            self.base_env["in"] = _vt_int(prog.vocab)
+        else:
+            self.base_env["x"] = _VT_REAL
+        if prog.ape:
+            self.base_env["pos"] = _vt_int(prog.n)
 
-    def alloc_local(self, raw: str, *, prefer_exact: bool = False) -> str:
-        base = raw if prefer_exact and raw.isidentifier() and raw not in _RESERVED_IDENTS else _raw_sanitize(raw)
-        if base in _RESERVED_IDENTS:
-            base = base + "_"
-        cand = base
-        idx = 2
-        while cand in self.used_locals or cand in self.used_consts:
-            cand = f"{base}_{idx}"
-            idx += 1
-        self.used_locals.add(cand)
-        return cand
+    def static_int(self, expr: Any, env: dict[str, _VType], sints: dict[str, int]) -> int | None:
+        if _is_int_lit(expr):
+            return int(expr)
+        if isinstance(expr, str) and expr in sints:
+            return sints[expr]
+        if isinstance(expr, list) and expr:
+            h = expr[0]
+            if h == "+" and len(expr) == 3:
+                a, b = self.static_int(expr[1], env, sints), self.static_int(expr[2], env, sints)
+                return None if a is None or b is None else a + b
+            if h == "-" and len(expr) == 3:
+                a, b = self.static_int(expr[1], env, sints), self.static_int(expr[2], env, sints)
+                return None if a is None or b is None else a - b
+            if h == "-" and len(expr) == 2:
+                a = self.static_int(expr[1], env, sints)
+                return None if a is None else -a
+            if h == "div" and len(expr) == 3:
+                a, b = self.static_int(expr[1], env, sints), self.static_int(expr[2], env, sints)
+                return None if a is None or b is None or b == 0 else a // b
+            if h == "len" and len(expr) == 2:
+                vt = self.infer(expr[1], env, sints)
+                return vt.length if vt.kind == "vec" else None
+            if h == "domain" and len(expr) == 2:
+                st = self.infer(expr[1], env, sints)
+                return st.domain if st.kind == "int" else None
+        return None
 
-    def fresh_tmp(self, prefix: str = "_v") -> str:
-        while True:
-            self._tmp_id += 1
-            cand = f"{prefix}{self._tmp_id}"
-            if cand not in self.used_locals and cand not in self.used_consts:
-                self.used_locals.add(cand)
-                return cand
+    def default_type_for(self, t: _VType) -> _VType:
+        if t.kind == "int":
+            return _vt_int(t.domain, nullable=True)
+        if t.kind == "bool":
+            return _VT_BOOL
+        if t.kind == "vec":
+            if t.sparse:
+                return _vt_vec(None, "real", sparse=True)
+            return _vt_vec(t.length, t.elem or "real", nullable=(t.elem == "int"))
+        return _VT_REAL
 
-    def _alloc_const(self, preferred: str) -> str:
-        cand = preferred
-        idx = 2
-        while cand in self.used_consts or cand in self.used_locals or cand in _RESERVED_IDENTS:
-            cand = f"{preferred}_{idx}"
-            idx += 1
-        self.used_consts.add(cand)
-        return cand
-
-    def hoist_sym(self, sym: str) -> str:
-        if sym == "'none":
-            return "None"
-        if sym in _DEFAULT_SYM_CONSTS:
-            cname, val = _DEFAULT_SYM_CONSTS[sym]
-            key = ("sym", sym)
-            if key not in self._const_by_key:
-                actual = self._alloc_const(cname)
-                self._const_by_key[key] = actual
-                self.constants.append((actual, f"{actual} = {val}"))
-            return self._const_by_key[key]
-        val = max(0, self.out_dim - 1) if self.out_dim > 0 else 0
-        return str(val)
-
-    def py_const_val(self, expr: Any) -> Any:
-        if expr == "#t" or expr is True:
-            return True
-        if expr == "#f" or expr is False:
-            return False
-        if _is_num(expr):
-            return int(expr) if _is_int_lit(expr) else float(expr)
-        if shrdlu._is_char(expr):
-            return shrdlu._char_code(expr)
+    def infer(self, expr: Any, env: dict[str, _VType], sints: dict[str, int]) -> _VType:
+        if _is_bool_lit(expr):
+            return _VT_BOOL
+        if shrdlu._is_neg_inf(expr):
+            return _VT_REAL
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return _vt_int()
+        if isinstance(expr, float):
+            return _VT_REAL
         if asm.is_str_lit(expr):
-            return _unquote_tok(expr)
+            return _vt_int(self.prog.vocab)
         if shrdlu._is_sym(expr):
             if expr == "'none":
-                return None
-            if expr in _DEFAULT_SYM_CONSTS:
-                return _DEFAULT_SYM_CONSTS[expr][1]
-            return max(0, self.out_dim - 1) if self.out_dim > 0 else 0
-        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "quote":
-            return self.py_const_val(f"'{expr[1]}")
-        raise ValueError(f"not a constant atom: {expr!r}")
+                return _vt_int(nullable=True)
+            return _vt_int(self.prog.out)
+        if isinstance(expr, str):
+            return env.get(expr, _VT_REAL)
+        if not isinstance(expr, list) or not expr:
+            return _VT_REAL
 
-    def hoist_frozenset(self, vals: list[Any]) -> str:
-        py_vals = list(dict.fromkeys(vals))
-        key = ("frozenset", tuple((type(v).__name__, v) for v in py_vals))
-        if key in self._const_by_key:
-            return self._const_by_key[key]
-        is_str = any(isinstance(v, str) for v in py_vals)
-        cname = self._alloc_const(_const_slug(py_vals, "TOK" if is_str else "SET"))
-        items = ", ".join(repr(v) for v in py_vals)
-        self._const_by_key[key] = cname
-        self.constants.append((cname, f"{cname} = frozenset({{{items}}})"))
-        return cname
+        h = expr[0]
+        if h == "define" and len(expr) == 3:
+            vt = self.infer(expr[2], env, sints)
+            env[expr[1]] = vt
+            si = self.static_int(expr[2], env, sints)
+            if si is not None:
+                sints[expr[1]] = si
+            return vt
 
-    def hoist_targets(self, vals: list[Any]) -> str:
-        key = ("targets", tuple((type(v).__name__, v) for v in vals))
-        if key in self._const_by_key:
-            return self._const_by_key[key]
-        cname = self._alloc_const(_const_slug(vals, "TGT"))
-        if len(vals) == 1:
-            lit = f"({repr(vals[0])},)"
-        else:
-            lit = "(" + ", ".join(repr(v) for v in vals) + ")"
-        self._const_by_key[key] = cname
-        self.constants.append((cname, f"{cname} = {lit}"))
-        return cname
+        if h in ("let", "let*") and len(expr) >= 3:
+            loc_env = dict(env)
+            loc_s = dict(sints)
+            if h == "let":
+                vals = [self.infer(b[1], env, sints) for b in expr[1]]
+                for b, vt in zip(expr[1], vals):
+                    loc_env[b[0]] = vt
+                    si = self.static_int(b[1], env, sints)
+                    if si is not None:
+                        loc_s[b[0]] = si
+            else:
+                for b in expr[1]:
+                    vt = self.infer(b[1], loc_env, loc_s)
+                    loc_env[b[0]] = vt
+                    si = self.static_int(b[1], loc_env, loc_s)
+                    if si is not None:
+                        loc_s[b[0]] = si
+            res = _VT_REAL
+            for e in expr[2:]:
+                res = self.infer(e, loc_env, loc_s)
+            return res
 
-    def hoist_cuts(self, cuts: list[float]) -> str:
-        key = ("cuts", tuple(cuts))
-        if key in self._const_by_key:
-            return self._const_by_key[key]
-        cname = self._alloc_const("CUTS")
-        if len(cuts) == 1:
-            lit = f"({_fmt_num(cuts[0])},)"
-        else:
-            lit = "(" + ", ".join(_fmt_num(c) for c in cuts) + ")"
-        self._const_by_key[key] = cname
-        self.constants.append((cname, f"{cname} = {lit}"))
-        return cname
+        if h == "?" and len(expr) == 3:
+            tp = expr[2][1]
+            if tp == "real":
+                return _VT_REAL
+            if tp == "bool":
+                return _VT_BOOL
+            if tp == "dict":
+                return _vt_dict(False, _VT_REAL)
+            if tp == "int":
+                return _vt_int(nullable=True)
+            if isinstance(tp, list) and len(tp) == 2 and tp[0] == "int":
+                return _vt_int(self.static_int(tp[1], env, sints), nullable=True)
+            if isinstance(tp, list) and len(tp) == 2 and tp[0] == "vec":
+                if tp[1] == "out" and self.use_sparse_out:
+                    return _vt_vec(None, "real", sparse=True)
+                return _vt_vec(self.static_int(tp[1], env, sints), "real")
+            return _VT_REAL
 
-    def hoist_group_table(self, op: str) -> str:
-        key = ("group", op)
-        if key in self._const_by_key:
-            return self._const_by_key[key]
-        if op == "s3-mul":
-            cname = self._alloc_const("S3_MUL")
-            rows = ",\n".join(f"    {row!r}" for row in _S3_TABLE_PY)
-            self._const_by_key[key] = cname
-            self.constants.append((cname, f"{cname}: tuple[tuple[int, ...], ...] = (\n{rows},\n)"))
-            return cname
-        if op == "d4-mul":
-            cname = self._alloc_const("D4_MUL")
-            rows = ",\n".join(f"    {row!r}" for row in _D4_TABLE_PY)
-            self._const_by_key[key] = cname
-            self.constants.append((cname, f"{cname}: tuple[tuple[int, ...], ...] = (\n{rows},\n)"))
-            return cname
-        raise ValueError(f"unsupported table group op: {op!r}")
+        if h in ("len", "domain", "cur-pos", "cur-len", "step-index"):
+            dom = self.prog.n if h in ("cur-pos", "step-index") else None
+            return _vt_int(dom)
 
-    def need_helper(self, name: str) -> None:
-        if name in self._helper_set:
-            return
-        self._helper_set.add(name)
-        if name == "sigmoid":
-            self.imports.add("import math")
-            self.helpers.append(
-                "def _sigmoid(x: float) -> float:\n"
-                "    if x >= 0.0:\n"
-                "        return 1.0 / (1.0 + math.exp(-x))\n"
-                "    ex = math.exp(x)\n"
-                "    return ex / (1.0 + ex)"
-            )
-        elif name == "soft_rank":
-            self.need_helper("sigmoid")
-            self.helpers.append(
-                "def _soft_rank(vals: list[float], causal: bool, tau: float = 0.01) -> list[float]:\n"
-                "    n = len(vals)\n"
-                "    out: list[float] = []\n"
-                "    for i, vi in enumerate(vals):\n"
-                "        stop = i if causal else n\n"
-                "        s = 0.0\n"
-                "        for j in range(stop):\n"
-                "            if j != i:\n"
-                "                s += _sigmoid((vals[j] - vi) / tau)\n"
-                "        out.append(s)\n"
-                "    return out"
-            )
-        elif name == "hist_of":
-            self.helpers.append(
-                "def _hist_of(vals: list[Any], causal: bool) -> list[float]:\n"
-                "    n = len(vals)\n"
-                "    if causal:\n"
-                "        counts: dict[Any, int] = {}\n"
-                "        out: list[float] = []\n"
-                "        for i, v in enumerate(vals):\n"
-                "            c = counts.get(v, 0) + 1\n"
-                "            counts[v] = c\n"
-                "            out.append(c / (i + 1))\n"
-                "        return out\n"
-                "    counts = {}\n"
-                "    for v in vals:\n"
-                "        counts[v] = counts.get(v, 0) + 1\n"
-                "    return [counts[v] / n for v in vals]"
-            )
-        elif name == "uniform_weights":
-            self.helpers.append(
-                "def _uniform_weights(n: int, causal: bool) -> tuple[list[list[float]], list[bool]]:\n"
-                "    if causal:\n"
-                "        w = [[1.0 / (i + 1) if j <= i else 0.0 for j in range(n)] for i in range(n)]\n"
-                "    else:\n"
-                "        inv = 1.0 / n if n > 0 else 0.0\n"
-                "        w = [[inv] * n for _ in range(n)]\n"
-                "    return w, [True] * n"
-            )
-        elif name == "ema_weights":
-            self.imports.add("import math")
-            self.helpers.append(
-                "def _ema_weights(n: int, lam: float) -> tuple[list[list[float]], list[bool]]:\n"
-                "    weights: list[list[float]] = []\n"
-                "    for i in range(n):\n"
-                "        scores = [-lam * (i - j) for j in range(i + 1)]\n"
-                "        mx = max(scores)\n"
-                "        exps = [math.exp(s - mx) for s in scores]\n"
-                "        denom = sum(exps)\n"
-                "        row = [e / denom for e in exps] + [0.0] * (n - i - 1)\n"
-                "        weights.append(row)\n"
-                "    return weights, [True] * n"
-            )
-        elif name == "hard_select":
-            self.helpers.append(
-                "def _hard_select(\n"
-                "    n: int,\n"
-                "    causal: bool,\n"
-                "    score_fn: Callable[[int, int], float],\n"
-                "    valid_fn: Callable[[int, int], bool] | None = None,\n"
-                ") -> tuple[list[list[float]], list[bool]]:\n"
-                "    weights: list[list[float]] = []\n"
-                "    has_match: list[bool] = []\n"
-                "    for i in range(n):\n"
-                "        stop = i + 1 if causal else n\n"
-                "        valid = [j for j in range(stop) if valid_fn is None or valid_fn(i, j)]\n"
-                "        if not valid:\n"
-                "            weights.append([0.0] * n)\n"
-                "            has_match.append(False)\n"
-                "            continue\n"
-                "        scs = {j: score_fn(i, j) for j in valid}\n"
-                "        mx = max(scs.values())\n"
-                "        top = [j for j in valid if scs[j] >= mx - 1e-7]\n"
-                "        w_val = 1.0 / len(top)\n"
-                "        row = [0.0] * n\n"
-                "        for j in top:\n"
-                "            row[j] = w_val\n"
-                "        weights.append(row)\n"
-                "        has_match.append(True)\n"
-                "    return weights, has_match"
-            )
-        elif name == "anti_select":
-            self.helpers.append(
-                "def _anti_select(\n"
-                "    n: int,\n"
-                "    causal: bool,\n"
-                "    score_fn: Callable[[int, int], float],\n"
-                "    valid_fn: Callable[[int, int], bool] | None = None,\n"
-                ") -> tuple[list[list[float]], list[bool]]:\n"
-                "    weights: list[list[float]] = []\n"
-                "    has_match: list[bool] = []\n"
-                "    for i in range(n):\n"
-                "        stop = i + 1 if causal else n\n"
-                "        valid = [j for j in range(stop) if valid_fn is None or valid_fn(i, j)]\n"
-                "        if not valid:\n"
-                "            weights.append([0.0] * n)\n"
-                "            has_match.append(False)\n"
-                "            continue\n"
-                "        scs = {j: score_fn(i, j) for j in valid}\n"
-                "        mx = max(scs.values())\n"
-                "        top = {j for j in valid if scs[j] >= mx - 1e-7}\n"
-                "        other = [j for j in valid if j not in top]\n"
-                "        chosen = other if other else valid\n"
-                "        w_val = 1.0 / len(chosen)\n"
-                "        row = [0.0] * n\n"
-                "        for j in chosen:\n"
-                "            row[j] = w_val\n"
-                "        weights.append(row)\n"
-                "        has_match.append(True)\n"
-                "    return weights, has_match"
-            )
-        elif name == "soft_select":
-            self.imports.add("import math")
-            self.helpers.append(
-                "def _soft_select(\n"
-                "    n: int,\n"
-                "    causal: bool,\n"
-                "    score_fn: Callable[[int, int], float],\n"
-                "    valid_fn: Callable[[int, int], bool] | None = None,\n"
-                "    temp: float = 1.0,\n"
-                "    anti: bool = False,\n"
-                ") -> tuple[list[list[float]], list[bool]]:\n"
-                "    t_eff = max(1e-6, float(temp))\n"
-                "    sign = -1.0 if anti else 1.0\n"
-                "    weights: list[list[float]] = []\n"
-                "    has_match: list[bool] = []\n"
-                "    for i in range(n):\n"
-                "        stop = i + 1 if causal else n\n"
-                "        valid = [j for j in range(stop) if valid_fn is None or valid_fn(i, j)]\n"
-                "        if not valid:\n"
-                "            weights.append([0.0] * n)\n"
-                "            has_match.append(False)\n"
-                "            continue\n"
-                "        scs = [sign * score_fn(i, j) / t_eff for j in valid]\n"
-                "        mx = max(scs)\n"
-                "        exps = [math.exp(s - mx) for s in scs]\n"
-                "        denom = sum(exps)\n"
-                "        row = [0.0] * n\n"
-                "        for j, e in zip(valid, exps):\n"
-                "            row[j] = e / denom\n"
-                "        weights.append(row)\n"
-                "        has_match.append(True)\n"
-                "    return weights, has_match"
-            )
-        elif name == "lex_select":
-            self.helpers.append(
-                "def _lex_select(\n"
-                "    n: int,\n"
-                "    causal: bool,\n"
-                "    stages: list[tuple[Callable[[int, int], float], Callable[[int, int], bool] | None]],\n"
-                ") -> tuple[list[list[float]], list[bool]]:\n"
-                "    weights: list[list[float]] = []\n"
-                "    has_match: list[bool] = []\n"
-                "    for i in range(n):\n"
-                "        cur = list(range(i + 1 if causal else n))\n"
-                "        for score_fn, valid_fn in stages:\n"
-                "            if valid_fn is not None:\n"
-                "                cur = [j for j in cur if valid_fn(i, j)]\n"
-                "            if not cur:\n"
-                "                break\n"
-                "            scs = {j: score_fn(i, j) for j in cur}\n"
-                "            mx = max(scs.values())\n"
-                "            cur = [j for j in cur if scs[j] >= mx - 1e-7]\n"
-                "        if not cur:\n"
-                "            weights.append([0.0] * n)\n"
-                "            has_match.append(False)\n"
-                "        else:\n"
-                "            w_val = 1.0 / len(cur)\n"
-                "            row = [0.0] * n\n"
-                "            for j in cur:\n"
-                "                row[j] = w_val\n"
-                "            weights.append(row)\n"
-                "            has_match.append(True)\n"
-                "    return weights, has_match"
-            )
-        elif name == "fetch_scalar":
-            self.helpers.append(
-                "def _fetch_scalar(\n"
-                "    weights: list[list[float]],\n"
-                "    has_match: list[bool],\n"
-                "    vals: list[Any],\n"
-                "    default: list[Any] | None = None,\n"
-                "    anti: bool = False,\n"
-                ") -> list[Any]:\n"
-                "    sign = -1.0 if anti else 1.0\n"
-                "    out: list[Any] = []\n"
-                "    for i, row in enumerate(weights):\n"
-                "        if not has_match[i] and default is not None:\n"
-                "            out.append(default[i])\n"
-                "            continue\n"
-                "        none_mass = sum(w for w, v in zip(row, vals) if v is None)\n"
-                "        if none_mass > 0.5 and (default is None or default[i] is not None):\n"
-                "            out.append(None)\n"
-                "            continue\n"
-                "        acc = sum(w * (0.0 if v is None else float(v)) for w, v in zip(row, vals))\n"
-                "        out.append(sign * acc)\n"
-                "    return out"
-            )
-        elif name == "fetch_vec":
-            self.helpers.append(
-                "def _fetch_vec(\n"
-                "    weights: list[list[float]],\n"
-                "    has_match: list[bool],\n"
-                "    vals: list[list[float]],\n"
-                "    default: list[Any] | None = None,\n"
-                "    anti: bool = False,\n"
-                ") -> list[list[float]]:\n"
-                "    sign = -1.0 if anti else 1.0\n"
-                "    dim = len(vals[0]) if vals else 0\n"
-                "    out: list[list[float]] = []\n"
-                "    for i, row in enumerate(weights):\n"
-                "        if not has_match[i] and default is not None:\n"
-                "            dv = default[i]\n"
-                "            out.append(list(dv) if isinstance(dv, list) else [float(dv)] * dim)\n"
-                "            continue\n"
-                "        acc = [0.0] * dim\n"
-                "        for w, vj in zip(row, vals):\n"
-                "            if w:\n"
-                "                sw = sign * w\n"
-                "                for k in range(dim):\n"
-                "                    acc[k] += sw * vj[k]\n"
-                "        out.append(acc)\n"
-                "    return out"
-            )
-        elif name == "fetch_enum":
-            self.helpers.append(
-                "def _fetch_enum(\n"
-                "    weights: list[list[float]],\n"
-                "    has_match: list[bool],\n"
-                "    vals: list[Any],\n"
-                "    default: list[Any] | None = None,\n"
-                ") -> list[Any]:\n"
-                "    out: list[Any] = []\n"
-                "    for i, row in enumerate(weights):\n"
-                "        if not has_match[i] and default is not None:\n"
-                "            out.append(default[i])\n"
-                "            continue\n"
-                "        best_j = 0\n"
-                "        best_s = -1.0\n"
-                "        for j, (w, v) in enumerate(zip(row, vals)):\n"
-                "            s = (0.0 if v is None else w) + j * 1e-12\n"
-                "            if s > best_s:\n"
-                "                best_s = s\n"
-                "                best_j = j\n"
-                "        out.append(vals[best_j])\n"
-                "    return out"
-            )
-        elif name == "fetch_enum_dist":
-            self.helpers.append(
-                "def _fetch_enum_dist(\n"
-                "    weights: list[list[float]],\n"
-                "    has_match: list[bool],\n"
-                "    vals: list[Any],\n"
-                "    default_is_none: bool = True,\n"
-                ") -> list[dict[Any, float]]:\n"
-                "    dists: list[dict[Any, float]] = []\n"
-                "    for i, row in enumerate(weights):\n"
-                "        d: dict[Any, float] = {}\n"
-                "        if has_match[i] or not default_is_none:\n"
-                "            for w, v in zip(row, vals):\n"
-                "                if w and v is not None:\n"
-                "                    d[v] = d.get(v, 0.0) + w\n"
-                "        dists.append(d)\n"
-                "    return dists"
-            )
-        elif name == "anti_fetch_enum":
-            self.helpers.append(
-                "def _anti_fetch_enum(\n"
-                "    weights: list[list[float]],\n"
-                "    has_match: list[bool],\n"
-                "    vals: list[Any],\n"
-                "    domain: int | None,\n"
-                "    default: list[Any] | None = None,\n"
-                ") -> list[Any]:\n"
-                "    out: list[Any] = []\n"
-                "    for i, row in enumerate(weights):\n"
-                "        if not has_match[i] and default is not None:\n"
-                "            out.append(default[i])\n"
-                "            continue\n"
-                "        if domain is not None and domain <= 1024:\n"
-                "            scores = [0.0] * domain\n"
-                "            for w, v in zip(row, vals):\n"
-                "                idx = max(0, min(domain - 1, int(v)))\n"
-                "                scores[idx] -= w\n"
-                "            out.append(max(range(domain), key=scores.__getitem__))\n"
-                "        else:\n"
-                "            best_j = min(range(len(row)), key=lambda j: row[j] - j * 1e-12)\n"
-                "            out.append(vals[best_j])\n"
-                "    return out"
-            )
-        elif name == "cumsum_vec":
-            self.helpers.append(
-                "def _cumsum_vec(vec: list[float]) -> list[float]:\n"
-                "    acc = 0.0\n"
-                "    out: list[float] = []\n"
-                "    for v in vec:\n"
-                "        acc += v\n"
-                "        out.append(acc)\n"
-                "    return out"
-            )
-        elif name == "argmax_logits":
-            self.helpers.append(
-                "def _argmax_logits(logits: dict[Any, float]) -> Any:\n"
-                "    best_k: Any = None\n"
-                "    best_v = 0.0\n"
-                "    for k, v in logits.items():\n"
-                "        if v > best_v:\n"
-                "            best_v = v\n"
-                "            best_k = k\n"
-                "    return best_k"
-            )
-        elif name == "rule_dict":
-            self.imports.add("from dataclasses import dataclass")
-            self.imports.add("from typing import Any, Callable")
-            self.helpers.append(
-                "@dataclass(frozen=True)\n"
-                "class Rule:\n"
-                "    when: Callable[..., bool | float]\n"
-                "    targets: tuple[Any, ...]\n"
-                "    weight: float\n\n"
-                "def _apply_rules(logits: dict[Any, float], rules: tuple[Rule, ...], *args: Any) -> None:\n"
-                "    for r in rules:\n"
-                "        c = r.when(*args)\n"
-                "        if not c:\n"
-                "            continue\n"
-                "        delta = r.weight if c is True else r.weight * float(c)\n"
-                "        for tgt in r.targets:\n"
-                "            logits[tgt] = logits.get(tgt, 0.0) + delta"
-            )
-        elif name == "rule_list":
-            self.imports.add("from dataclasses import dataclass")
-            self.imports.add("from typing import Any, Callable")
-            self.helpers.append(
-                "@dataclass(frozen=True)\n"
-                "class Rule:\n"
-                "    when: Callable[..., bool | float]\n"
-                "    targets: tuple[int, ...]\n"
-                "    weight: float\n\n"
-                "def _apply_rules(logits: list[float], rules: tuple[Rule, ...], *args: Any) -> None:\n"
-                "    for r in rules:\n"
-                "        c = r.when(*args)\n"
-                "        if not c:\n"
-                "            continue\n"
-                "        delta = r.weight if c is True else r.weight * float(c)\n"
-                "        for tgt in r.targets:\n"
-                "            logits[tgt] += delta"
-            )
-        elif name == "opaque_hole":
-            self.imports.add("from typing import Any")
-            self.helpers.append(
-                "def opaque_hole(*, inputs: tuple[Any, ...], out_type: str = \"real\") -> Any:\n"
-                "    \"\"\"Honest placeholder for unlifted shrdlu `(?)` capacity (zero hidden weights).\"\"\"\n"
-                "    if out_type == \"logits\":\n"
-                "        return {}\n"
-                "    return 0.0"
+        if h == "real":
+            xt = self.infer(expr[1], env, sints)
+            if xt.kind == "vec":
+                return _vt_vec(xt.length, "real", sparse=xt.sparse)
+            return _VType("real", nullable=xt.nullable)
+
+        if h == "int":
+            xt = self.infer(expr[1], env, sints)
+            return _vt_int(xt.domain, nullable=xt.nullable)
+
+        if h == "at":
+            return self.infer(expr[2], env, sints)
+
+        if h == "prev":
+            xt = self.infer(expr[1], env, sints)
+            k = self.static_int(expr[2], env, sints) if len(expr) >= 3 else 1
+            if k == 0:
+                return xt
+            if len(expr) == 4:
+                pt = self.infer(expr[3], env, sints)
+                return _VType(
+                    xt.kind, domain=xt.domain, length=xt.length, elem=xt.elem,
+                    nullable=xt.nullable or pt.nullable, sparse=xt.sparse,
+                )
+            dt = self.default_type_for(xt)
+            return _VType(
+                xt.kind, domain=xt.domain, length=xt.length, elem=xt.elem,
+                nullable=xt.nullable or dt.nullable, sparse=xt.sparse,
             )
 
+        if h == "window":
+            k = self.static_int(expr[1], env, sints)
+            xt = self.infer(expr[2], env, sints)
+            return _vt_vec(k, xt.kind if xt.kind in ("real", "bool", "int") else "real", nullable=(xt.kind == "int"))
 
-# --- Scalar / elementwise expression emitter (shared by streaming & sequence modes) --------------
+        if h in ("ngram?", "prefix-any?", "prefix-parity", "exists?", "in?", "between?", "none?", "paired?", "not", "and", "or", "=", "<>", "<", "<=", ">", ">="):
+            return _VT_BOOL
 
-def _format_type_annotation(ti: _TypeInfo, is_tok: bool) -> str:
-    if ti.kind == "store":
-        return "dict[Any, Any]"
-    if ti.kind == "logits":
-        return "dict[Any, float]" if is_tok else "list[float]"
-    if ti.kind == "vec":
-        return "list[float]"
-    if ti.kind == "bool":
-        return "bool | None" if ti.nullable else "bool"
-    if ti.is_tok_str:
-        return "str | None" if ti.nullable else "str"
-    if ti.is_int or ti.kind in ("enum", "pos"):
-        return "int | None" if ti.nullable else "int"
-    return "float | None" if ti.nullable else "float"
+        if h in ("=~", "<~", "frac", "dot"):
+            return _VT_REAL
+
+        if h in ("prefix-count", "since", "count", "count-of", "rank", "bin"):
+            return _vt_int()
+
+        if h == "prefix-sum":
+            vt = self.infer(expr[1], env, sints)
+            if vt.kind == "vec":
+                return _vt_vec(vt.length, "real" if vt.elem == "real" else "int", sparse=vt.sparse)
+            return _vt_int() if vt.kind in ("int", "bool") else _VT_REAL
+
+        if h in ("scan", "scan~"):
+            dt = self.infer(expr[1], env, sints)
+            vt = self.infer(expr[2], env, sints)
+            if h == "scan~":
+                return _vt_vec(vt.length, "real", sparse=vt.sparse) if vt.kind == "vec" else _VT_REAL
+            if vt.kind == "vec":
+                return _vt_vec(vt.length, "real" if vt.elem == "real" else "int", sparse=vt.sparse)
+            return _vt_int() if vt.kind in ("int", "bool") and dt.kind in ("int", "bool") else _VT_REAL
+
+        if h in ("ema", "latch~"):
+            vt = self.infer(expr[2], env, sints)
+            return _vt_vec(vt.length, "real", sparse=vt.sparse) if vt.kind == "vec" else _VT_REAL
+
+        if h == "latch":
+            vt = self.infer(expr[2], env, sints)
+            it = self.infer(expr[3], env, sints) if len(expr) == 4 else self.default_type_for(vt)
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or it.nullable, sparse=vt.sparse,
+            )
+
+        if h in ("scan-dict", "scan-dict~"):
+            kt = self.infer(expr[2], env, sints)
+            vt = self.infer(expr[3], env, sints)
+            mode = expr[4].lstrip("'") if len(expr) == 5 else "overwrite"
+            if h == "scan-dict~" or mode == "flip":
+                out_vt = _vt_vec(vt.length, "real", sparse=vt.sparse) if vt.kind == "vec" else _VT_REAL
+            else:
+                out_vt = vt
+            return _vt_dict(kt.kind == "vec", out_vt, mode)
+
+        if h == "dict-lookup":
+            vt = self.infer(expr[2], env, sints)
+            dt = self.infer(expr[4], env, sints) if len(expr) == 5 else self.default_type_for(vt)
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+            )
+
+        if h == "scan-group":
+            grp = expr[1]
+            if grp == "s3-mul":
+                return _vt_int(6)
+            if grp == "d4-mul":
+                return _vt_int(8)
+            if isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
+                return _vt_int(self.static_int(grp[1], env, sints))
+            return _vt_int()
+
+        if h in ("attend", "attend~"):
+            vt = self.infer(expr[3], env, sints)
+            dt = self.infer(expr[4], env, sints) if len(expr) == 5 else self.default_type_for(vt)
+            if h == "attend~":
+                return _vt_vec(vt.length, "real", sparse=vt.sparse) if vt.kind == "vec" else _VT_REAL
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+            )
+
+        if h in ("mean", "sum"):
+            vt = self.infer(expr[1], env, sints)
+            if vt.kind == "vec":
+                return _vt_vec(vt.length, "real", sparse=vt.sparse)
+            return _VT_REAL
+
+        if h == "gather":
+            vt = self.infer(expr[1], env, sints)
+            dt = self.infer(expr[3], env, sints) if len(expr) == 4 else self.default_type_for(vt)
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+            )
+
+        if h in ("lookup", "lookup-last"):
+            vt = self.infer(expr[2], env, sints)
+            dt = self.infer(expr[4], env, sints) if len(expr) == 5 else self.default_type_for(vt)
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+            )
+
+        if h == "argmax-of":
+            return self.infer(expr[2], env, sints)
+
+        if h == "max-of":
+            return self.infer(expr[1], env, sints)
+
+        if h in ("kth-largest", "window-argmax"):
+            return _vt_int(self.prog.n, nullable=(h == "kth-largest"))
+
+        if h == "prev-same":
+            vt = self.infer(expr[2], env, sints)
+            dt = self.infer(expr[3], env, sints) if len(expr) == 4 else self.default_type_for(vt)
+            return _VType(
+                vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+            )
+
+        if h == "ptr-hop":
+            return self.infer(expr[2], env, sints)
+
+        if h in ("hist", "cdf"):
+            st = self.infer(expr[1], env, sints)
+            return _vt_vec(st.domain, "real")
+
+        if h == "mode":
+            st = self.infer(expr[1], env, sints)
+            return _vt_int(st.domain)
+
+        if h == "one-hot":
+            if len(expr) == 2 or expr[2] == "out":
+                if self.use_sparse_out:
+                    return _vt_vec(None, "real", sparse=True)
+                return _vt_vec(self.prog.out, "real")
+            c_len = self.static_int(expr[2], env, sints)
+            return _vt_vec(c_len, "real")
+
+        if h == "vote":
+            if self.use_sparse_out:
+                return _vt_vec(None, "real", sparse=True)
+            return _vt_vec(self.prog.out, "real")
+
+        if h == "cumsum":
+            vt = self.infer(expr[1], env, sints)
+            return _vt_vec(vt.length, vt.elem or "real")
+
+        if h == "vec":
+            elems = expr[1:]
+            if not elems:
+                return _vt_vec(0, "real")
+            ets = [self.infer(e, env, sints) for e in elems]
+            kinds = {e.kind for e in ets}
+            el = "real" if "real" in kinds else ("int" if "int" in kinds else "bool")
+            return _vt_vec(len(elems), el, nullable=any(e.nullable for e in ets))
+
+        if h == "vec-of":
+            iv, bnd = expr[1]
+            if bnd == "out" and self.use_sparse_out:
+                return _vt_vec(None, "real", sparse=True)
+            c_val = self.static_int(bnd, env, sints)
+            loc_e = dict(env)
+            loc_e[iv] = _vt_int(c_val)
+            loc_s = dict(sints)
+            loc_s[iv] = 0
+            bt = self.infer(expr[2], loc_e, loc_s)
+            return _vt_vec(c_val, bt.kind if bt.kind in ("real", "bool", "int") else "real", nullable=bt.nullable)
+
+        if h == "ref":
+            ct = self.infer(expr[1], env, sints)
+            kt = self.infer(expr[2], env, sints)
+            if ct.kind == "vec":
+                return _VType(ct.elem or "real", nullable=ct.nullable or kt.nullable)
+            if ct.kind == "dict":
+                vt = ct.dict_val or _VT_REAL
+                if ct.dict_mode in ("add", "flip"):
+                    if vt.kind == "vec":
+                        return _vt_vec(vt.length, "real", sparse=vt.sparse)
+                    return _VT_REAL
+                dt = self.infer(expr[3], env, sints) if len(expr) == 4 else self.default_type_for(vt)
+                return _VType(
+                    vt.kind, domain=vt.domain, length=vt.length, elem=vt.elem,
+                    nullable=vt.nullable or dt.nullable, sparse=vt.sparse,
+                )
+            return _VT_REAL
+
+        if h in ("argmax", "argmin"):
+            vt = self.infer(expr[1], env, sints)
+            return _vt_int(vt.length, nullable=vt.sparse)
+
+        if h in ("+", "*", "max", "min"):
+            if len(expr) == 2:
+                vt = self.infer(expr[1], env, sints)
+                if vt.elem == "real":
+                    return _VT_REAL
+                return _vt_int(nullable=vt.nullable)
+            a = self.infer(expr[1], env, sints)
+            b = self.infer(expr[2], env, sints)
+            return self._bin_arith_type(a, b)
+
+        if h == "-":
+            if len(expr) == 2:
+                a = self.infer(expr[1], env, sints)
+                if a.kind == "vec":
+                    return _vt_vec(a.length, "real" if a.elem == "real" else "int", nullable=a.nullable, sparse=a.sparse)
+                return _VType("real" if a.kind == "real" else "int", nullable=a.nullable)
+            return self._bin_arith_type(self.infer(expr[1], env, sints), self.infer(expr[2], env, sints))
+
+        if h == "/":
+            a = self.infer(expr[1], env, sints)
+            b = self.infer(expr[2], env, sints)
+            if a.kind == "vec":
+                return _vt_vec(a.length, "real", sparse=a.sparse)
+            if b.kind == "vec":
+                return _vt_vec(b.length, "real", sparse=b.sparse)
+            return _VType("real", nullable=a.nullable or b.nullable)
+
+        if h in ("div", "%"):
+            a = self.infer(expr[1], env, sints)
+            p = self.static_int(expr[2], env, sints)
+            return _vt_int(p if h == "%" else None, nullable=a.nullable)
+
+        if h == "abs":
+            a = self.infer(expr[1], env, sints)
+            return _VType(a.kind, domain=a.domain, length=a.length, elem=a.elem, nullable=a.nullable, sparse=a.sparse)
+
+        if h in ("if", "if~"):
+            at = self.infer(expr[2], env, sints)
+            bt = self.infer(expr[3], env, sints)
+            if h == "if~":
+                if at.kind == "vec":
+                    return _vt_vec(at.length, "real", sparse=at.sparse or bt.sparse)
+                return _VT_REAL
+            return self._merge_branch_types([at, bt])
+
+        if h == "cond":
+            return self._merge_branch_types([self.infer(cl[1], env, sints) for cl in expr[1:]])
+
+        if h == "case":
+            return self._merge_branch_types([self.infer(cl[1], env, sints) for cl in expr[2:]])
+
+        return _VT_REAL
+
+    def _bin_arith_type(self, a: _VType, b: _VType) -> _VType:
+        if a.kind == "vec" and b.kind == "vec":
+            el = "real" if "real" in (a.elem, b.elem) else "int"
+            return _vt_vec(a.length or b.length, el, nullable=a.nullable or b.nullable, sparse=a.sparse or b.sparse)
+        if a.kind == "vec":
+            el = "real" if (a.elem == "real" or b.kind == "real") else "int"
+            return _vt_vec(a.length, el, nullable=a.nullable or b.nullable, sparse=a.sparse)
+        if b.kind == "vec":
+            el = "real" if (b.elem == "real" or a.kind == "real") else "int"
+            return _vt_vec(b.length, el, nullable=a.nullable or b.nullable, sparse=b.sparse)
+        if a.kind == "real" or b.kind == "real":
+            return _VType("real", nullable=a.nullable or b.nullable)
+        return _vt_int(nullable=a.nullable or b.nullable)
+
+    def _merge_branch_types(self, ts: list[_VType]) -> _VType:
+        if any(t.kind == "vec" for t in ts):
+            ln = next((t.length for t in ts if t.length is not None), None)
+            el = "real" if any(t.elem == "real" for t in ts) else next((t.elem for t in ts if t.elem), "real")
+            return _vt_vec(ln, el, nullable=any(t.nullable for t in ts), sparse=any(t.sparse for t in ts))
+        if all(t.kind == "bool" for t in ts):
+            return _VT_BOOL
+        if any(t.kind == "real" for t in ts):
+            return _VType("real", nullable=any(t.nullable for t in ts))
+        doms = [t.domain for t in ts if t.domain is not None]
+        return _vt_int(max(doms) if doms else None, nullable=any(t.nullable for t in ts))
 
 
-def _tok_pred_info(expr: Any) -> tuple[str, list[Any]] | None:
-    """If `expr` is `(= v c)` or `(in? v (c1 ...))` with constant atoms on identifier `v`, return `(v, vals)`."""
-    if not isinstance(expr, list) or len(expr) != 3:
-        return None
-    h, lhs, rhs = expr[0], expr[1], expr[2]
-    if not isinstance(lhs, str) or _is_const_atom(lhs):
-        return None
-    if h == "=" and _is_const_atom(rhs):
-        return (lhs, [rhs])
-    if h == "in?" and isinstance(rhs, list) and rhs and all(_is_const_atom(v) for v in rhs):
-        return (lhs, list(rhs))
-    return None
+# --- Runtime helper library snippets (emitted on demand only!) -----------------------------------
 
+_HELPER_DEFS: dict[str, str] = {
+    "s3_mul": (
+        "_S3_TABLE = (\n"
+        "    (0, 1, 2, 3, 4, 5),\n"
+        "    (1, 2, 0, 4, 5, 3),\n"
+        "    (2, 0, 1, 5, 3, 4),\n"
+        "    (3, 5, 4, 0, 2, 1),\n"
+        "    (4, 3, 5, 1, 0, 2),\n"
+        "    (5, 4, 3, 2, 1, 0),\n"
+        ")\n\n"
+        "def s3_mul(a: int, b: int) -> int:\n"
+        "    return _S3_TABLE[a % 6][b % 6]"
+    ),
+    "d4_mul": (
+        "def d4_mul(a: int, b: int) -> int:\n"
+        "    ra, fa = (a % 8) % 4, (a % 8) // 4\n"
+        "    rb, fb = (b % 8) % 4, (b % 8) // 4\n"
+        "    if fb == 0:\n"
+        "        return fa * 4 + (ra + rb) % 4\n"
+        "    return (1 - fa) * 4 + (rb - ra) % 4"
+    ),
+    "opaque_hole": (
+        "def opaque_hole(*, inputs=(), out_type='real'):\n"
+        "    if out_type == 'bool':\n"
+        "        return False\n"
+        "    if out_type == 'int':\n"
+        "        return None\n"
+        "    if out_type == 'vec_out':\n"
+        "        return {}\n"
+        "    if isinstance(out_type, tuple) and out_type[0] == 'vec':\n"
+        "        return [0.0] * out_type[1]\n"
+        "    return 0.0"
+    ),
+    "_eq": (
+        "def _eq(a, b) -> bool:\n"
+        "    if a is None or b is None:\n"
+        "        return a is None and b is None\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return len(a) == len(b) and all(_eq(x, y) for x, y in zip(a, b))\n"
+        "    if isinstance(a, float) or isinstance(b, float):\n"
+        "        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-7)\n"
+        "    return a == b"
+    ),
+    "_lt": (
+        "def _lt(a, b) -> bool:\n"
+        "    return a is not None and b is not None and a < b"
+    ),
+    "_le": (
+        "def _le(a, b) -> bool:\n"
+        "    return a is not None and b is not None and a <= b"
+    ),
+    "_gt": (
+        "def _gt(a, b) -> bool:\n"
+        "    return a is not None and b is not None and a > b"
+    ),
+    "_ge": (
+        "def _ge(a, b) -> bool:\n"
+        "    return a is not None and b is not None and a >= b"
+    ),
+    "_soft_eq": (
+        "def _soft_eq(a, b, w: float = 1.0) -> float:\n"
+        "    d = (float(a) - float(b)) / float(w)\n"
+        "    return math.exp(-(d * d))"
+    ),
+    "_soft_lt": (
+        "def _soft_lt(a, b, w: float = 1.0) -> float:\n"
+        "    z = (float(b) - float(a)) / float(w)\n"
+        "    return 1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, z))))"
+    ),
+    "_vadd": (
+        "def _vadd(a, b):\n"
+        "    if isinstance(a, dict) or isinstance(b, dict):\n"
+        "        out = dict(a) if isinstance(a, dict) else {}\n"
+        "        if isinstance(b, dict):\n"
+        "            for k, v in b.items():\n"
+        "                out[k] = out.get(k, 0.0) + v\n"
+        "        else:\n"
+        "            for k in out:\n"
+        "                out[k] += b\n"
+        "        return out\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [None if (x is None or y is None) else x + y for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if (x is None or b is None) else x + b for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [None if (a is None or y is None) else a + y for y in b]\n"
+        "    return None if (a is None or b is None) else a + b"
+    ),
+    "_vsub": (
+        "def _vsub(a, b):\n"
+        "    if isinstance(a, dict) or isinstance(b, dict):\n"
+        "        out = dict(a) if isinstance(a, dict) else {}\n"
+        "        if isinstance(b, dict):\n"
+        "            for k, v in b.items():\n"
+        "                out[k] = out.get(k, 0.0) - v\n"
+        "        else:\n"
+        "            for k in out:\n"
+        "                out[k] -= b\n"
+        "        return out\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [None if (x is None or y is None) else x - y for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if (x is None or b is None) else x - b for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [None if (a is None or y is None) else a - y for y in b]\n"
+        "    return None if (a is None or b is None) else a - b"
+    ),
+    "_vmul": (
+        "def _vmul(a, b):\n"
+        "    if isinstance(a, dict) and isinstance(b, dict):\n"
+        "        return {k: a[k] * b[k] for k in a if k in b}\n"
+        "    if isinstance(a, dict):\n"
+        "        return {k: v * b for k, v in a.items()}\n"
+        "    if isinstance(b, dict):\n"
+        "        return {k: a * v for k, v in b.items()}\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [None if (x is None or y is None) else x * y for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if (x is None or b is None) else x * b for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [None if (a is None or y is None) else a * y for y in b]\n"
+        "    return None if (a is None or b is None) else a * b"
+    ),
+    "_vdiv": (
+        "def _vdiv(a, b):\n"
+        "    if isinstance(a, dict):\n"
+        "        return {k: v / b for k, v in a.items()}\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [x / y for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [x / b for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [a / y for y in b]\n"
+        "    return None if (a is None or b is None) else a / b"
+    ),
+    "_vneg": (
+        "def _vneg(a):\n"
+        "    if isinstance(a, dict):\n"
+        "        return {k: -v for k, v in a.items()}\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if x is None else -x for x in a]\n"
+        "    return None if a is None else -a"
+    ),
+    "_vmax": (
+        "def _vmax(a, b):\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [None if (x is None or y is None) else max(x, y) for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if (x is None or b is None) else max(x, b) for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [None if (a is None or y is None) else max(a, y) for y in b]\n"
+        "    return None if (a is None or b is None) else max(a, b)"
+    ),
+    "_vmin": (
+        "def _vmin(a, b):\n"
+        "    if isinstance(a, list) and isinstance(b, list):\n"
+        "        return [None if (x is None or y is None) else min(x, y) for x, y in zip(a, b)]\n"
+        "    if isinstance(a, list):\n"
+        "        return [None if (x is None or b is None) else min(x, b) for x in a]\n"
+        "    if isinstance(b, list):\n"
+        "        return [None if (a is None or y is None) else min(a, y) for y in b]\n"
+        "    return None if (a is None or b is None) else min(a, b)"
+    ),
+    "_soft_if": (
+        "def _soft_if(g, a, b):\n"
+        "    gc = max(0.0, min(1.0, float(g)))\n"
+        "    return _vadd(_vmul(a, gc), _vmul(b, 1.0 - gc))"
+    ),
+    "_cumsum": (
+        "def _cumsum(v):\n"
+        "    out = []\n"
+        "    acc = 0.0\n"
+        "    for x in v:\n"
+        "        acc += x\n"
+        "        out.append(acc)\n"
+        "    return out"
+    ),
+    "_svec_argmax": (
+        "def _svec_argmax(d):\n"
+        "    if not d:\n"
+        "        return None\n"
+        "    best_k = max(d, key=d.__getitem__)\n"
+        "    return best_k if d[best_k] > 0.0 else None"
+    ),
+    "_attend_hard": (
+        "def _attend_hard(scores, vals, default, *, discrete: bool):\n"
+        "    best = float('-inf')\n"
+        "    for s in scores:\n"
+        "        if math.isfinite(s) and s > best:\n"
+        "            best = s\n"
+        "    if not math.isfinite(best):\n"
+        "        return default\n"
+        "    if discrete:\n"
+        "        for s, v in zip(scores, vals):\n"
+        "            if math.isfinite(s) and s >= best - 1e-9:\n"
+        "                return v\n"
+        "        return default\n"
+        "    wins = [v for s, v in zip(scores, vals) if math.isfinite(s) and s >= best - 1e-9]\n"
+        "    if not wins:\n"
+        "        return default\n"
+        "    k = float(len(wins))\n"
+        "    first = wins[0]\n"
+        "    if isinstance(first, dict):\n"
+        "        acc = {}\n"
+        "        for w in wins:\n"
+        "            for kk, vv in w.items():\n"
+        "                acc[kk] = acc.get(kk, 0.0) + vv / k\n"
+        "        return acc\n"
+        "    if isinstance(first, list):\n"
+        "        return [sum(w[i] for w in wins) / k for i in range(len(first))]\n"
+        "    return sum(wins) / k"
+    ),
+    "_attend_soft": (
+        "def _attend_soft(scores, vals, default):\n"
+        "    valid = [(s, v) for s, v in zip(scores, vals) if math.isfinite(s)]\n"
+        "    if not valid:\n"
+        "        return default\n"
+        "    m = max(s for s, _ in valid)\n"
+        "    ws = [math.exp(s - m) for s, _ in valid]\n"
+        "    z = sum(ws)\n"
+        "    first = valid[0][1]\n"
+        "    if isinstance(first, dict):\n"
+        "        acc = {}\n"
+        "        for w, (_, v) in zip(ws, valid):\n"
+        "            p = w / z\n"
+        "            for kk, vv in v.items():\n"
+        "                acc[kk] = acc.get(kk, 0.0) + p * vv\n"
+        "        return acc\n"
+        "    if isinstance(first, list):\n"
+        "        return [sum((w / z) * v[i] for w, (_, v) in zip(ws, valid)) for i in range(len(first))]\n"
+        "    return sum((w / z) * v for w, (_, v) in zip(ws, valid))"
+    ),
+    "_mean_vals": (
+        "def _mean_vals(vals):\n"
+        "    k = float(len(vals))\n"
+        "    first = vals[0]\n"
+        "    if isinstance(first, dict):\n"
+        "        acc = {}\n"
+        "        for v in vals:\n"
+        "            for kk, vv in v.items():\n"
+        "                acc[kk] = acc.get(kk, 0.0) + vv / k\n"
+        "        return acc\n"
+        "    if isinstance(first, list):\n"
+        "        return [sum(v[i] for v in vals) / k for i in range(len(first))]\n"
+        "    return sum(vals) / k"
+    ),
+}
+
+
+# --- Core detranspiler ---------------------------------------------------------------------------
 
 class _Detranspiler:
-    """Lowers a prepared `shrdlu.Program` into clean, standalone Python 3 source."""
-
     def __init__(
         self,
         prog: shrdlu.Program,
@@ -1282,2257 +947,1825 @@ class _Detranspiler:
         self.include_decorator = include_decorator
         self.glosses = glosses or {}
         self.harden = harden
-        self.ctx = _CodeCtx(prog)
-        self.copy_sources = _find_copy_ident_sources(prog.body)
-        self.base_types: dict[str, _TypeInfo] = {
-            "n": _TypeInfo(kind="real", is_int=True),
-        }
-        if prog.vocab is not None or prog.tokenizer is not None:
-            self.base_types["in"] = _TypeInfo(
-                kind="enum",
-                domain=prog.vocab,
-                is_tok_str=prog.tokenizer is not None,
-                is_int=prog.tokenizer is None,
-            )
-        else:
-            self.base_types["x"] = _TypeInfo(kind="real", is_int=False)
-        if not prog.nope:
-            self.base_types["pos"] = _TypeInfo(kind="pos", domain=prog.n, is_int=True)
+        self.ti = _TypeInferer(prog)
+        self.use_sparse_out = self.ti.use_sparse_out
 
-    # --- Literal & scalar expression emission (evaluated at one timestep) ---
+        self.imports: set[str] = set()
+        self.helpers: list[str] = []
+        self._helper_seen: set[str] = set()
+        self.constants: list[tuple[str, str]] = []
+        self._const_by_key: dict[Any, str] = {}
+        self.used_names: set[str] = set(_RESERVED_IDENTS)
+        self._tmp_id = 0
 
-    def _emit_const(self, expr: Any) -> tuple[str, _TypeInfo]:
-        if expr == "#t" or expr is True:
-            return "True", _TypeInfo(kind="bool", domain=2, is_int=True)
-        if expr == "#f" or expr is False:
-            return "False", _TypeInfo(kind="bool", domain=2, is_int=True)
-        if _is_num(expr):
-            return _fmt_num(expr), _TypeInfo(kind="real", is_int=_is_int_lit(expr))
-        if shrdlu._is_char(expr):
-            return str(shrdlu._char_code(expr)), _TypeInfo(kind="enum", is_int=True)
-        if asm.is_str_lit(expr):
-            return repr(_unquote_tok(expr)), _TypeInfo(kind="enum", domain=self.prog.vocab, is_tok_str=True)
-        if shrdlu._is_sym(expr):
-            if expr == "'none":
-                return "None", _TypeInfo(kind="enum", nullable=True, is_tok_str=self.ctx.is_tok, is_int=not self.ctx.is_tok)
-            return self.ctx.hoist_sym(expr), _TypeInfo(kind="enum", is_int=True)
-        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "quote":
-            return self._emit_const(f"'{expr[1]}")
-        raise ValueError(f"expected constant, got {expr!r}")
+        self.in_param = "tokens" if (prog.vocab is not None or prog.tokenizer is not None) else "xs"
+        self.used_names.add(self.in_param)
 
-    def _emit_cmp_pair(
-        self,
-        op: str,
-        ae: str,
-        at: _TypeInfo,
-        be: str,
-        bt: _TypeInfo,
-    ) -> str:
-        """Emit one comparison pair matching `shrdlu.eval_program` nullability & float tolerances."""
-        exact_eq = (at.is_int and bt.is_int) or at.is_tok_str or bt.is_tok_str or at.kind == "bool" or bt.kind == "bool"
-        a_none_lit = ae == "None"
-        b_none_lit = be == "None"
-        if op == "=":
-            if a_none_lit and b_none_lit:
-                return "True"
-            if a_none_lit:
-                return f"({be} is None)"
-            if b_none_lit:
-                return f"({ae} is None)"
-            if exact_eq:
-                return f"({ae} == {be})"
-            if at.nullable or bt.nullable:
-                return f"(({ae} is None and {be} is None) or ({ae} is not None and {be} is not None and abs({ae} - {be}) < 1e-6))"
-            return f"(abs({ae} - {be}) < 1e-6)"
-        if op == "<>":
-            if a_none_lit and b_none_lit:
-                return "False"
-            if a_none_lit:
-                return f"({be} is not None)"
-            if b_none_lit:
-                return f"({ae} is not None)"
-            if exact_eq:
-                return f"({ae} != {be})"
-            if at.nullable or bt.nullable:
-                return f"(({ae} is None) != ({be} is None) or ({ae} is not None and {be} is not None and abs({ae} - {be}) >= 1e-6))"
-            return f"(abs({ae} - {be}) >= 1e-6)"
-        # Ordering comparisons: None always returns False
-        if a_none_lit or b_none_lit:
+        # Register declared output labels as clean uppercase constants
+        self.label_consts: dict[str, str] = {}
+        for sym, idx in prog.label_map.items():
+            cname = self._alloc_const(sym.lstrip("'").upper())
+            self.label_consts[sym] = cname
+            self.constants.append((cname, f"{cname} = {idx}"))
+
+    def _use_helper(self, name: str) -> str:
+        if name not in self._helper_seen:
+            self._helper_seen.add(name)
+            if name in ("_eq", "_soft_eq", "_soft_lt", "_attend_hard", "_attend_soft"):
+                self.imports.add("math")
+            if name == "_soft_if":
+                self._use_helper("_vadd")
+                self._use_helper("_vmul")
+            self.helpers.append(_HELPER_DEFS[name])
+        return name
+
+    def _alloc_const(self, base: str) -> str:
+        clean = re.sub(r"[^0-9A-Za-z_]", "_", base).strip("_") or "C"
+        if clean[0].isdigit():
+            clean = "_" + clean
+        cand = clean
+        i = 2
+        while cand in self.used_names:
+            cand = f"{clean}_{i}"
+            i += 1
+        self.used_names.add(cand)
+        return cand
+
+    def _alloc_local(self, raw: str) -> str:
+        base = _raw_sanitize(raw)
+        if base in _RESERVED_IDENTS:
+            base = base + "_"
+        cand = base
+        i = 2
+        while cand in self.used_names:
+            cand = f"{base}_{i}"
+            i += 1
+        self.used_names.add(cand)
+        return cand
+
+    def _fresh_tmp(self, prefix: str = "_v") -> str:
+        while True:
+            self._tmp_id += 1
+            cand = f"{prefix}{self._tmp_id}"
+            if cand not in self.used_names:
+                self.used_names.add(cand)
+                return cand
+
+    def _default_py_expr(self, vt: _VType) -> str:
+        if vt.kind == "int":
+            return "None"
+        if vt.kind == "bool":
             return "False"
-        exact_ord = at.is_int and bt.is_int
-        if exact_ord:
-            cmp_s = f"{ae} {op} {be}"
-        elif op == "<":
-            cmp_s = f"{ae} < {be} - 1e-9"
-        elif op == "<=":
-            cmp_s = f"{ae} <= {be} + 1e-9"
-        elif op == ">":
-            cmp_s = f"{ae} > {be} + 1e-9"
-        else:
-            cmp_s = f"{ae} >= {be} - 1e-9"
-        guards: list[str] = []
-        if at.nullable:
-            guards.append(f"{ae} is not None")
-        if bt.nullable:
-            guards.append(f"{be} is not None")
-        if guards:
-            return "(" + " and ".join(guards + [cmp_s]) + ")"
-        return f"({cmp_s})"
-
-    def _safe_num(self, expr_s: str, ti: _TypeInfo) -> str:
-        if ti.nullable:
-            return f"(0 if {expr_s} is None else {expr_s})"
-        return expr_s
-
-    def _as_bool_expr(self, expr_s: str, ti: _TypeInfo) -> str:
-        if ti.kind == "bool" and not ti.nullable:
-            return expr_s
-        if ti.nullable:
-            return f"({expr_s} is not None and {expr_s} > 0.5)"
-        return f"({expr_s} > 0.5)"
-
-    def _emit_step_expr(
-        self,
-        expr: Any,
-        vmap: dict[str, str],
-        tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-        state_inits: list[str] | None = None,
-        post_updates: list[str] | None = None,
-        store_map: dict[str, tuple[str, _TypeInfo]] | None = None,
-        dist_map: dict[str, str] | None = None,
-        *,
-        in_loop: bool = True,
-        target_var: str | None = None,
-    ) -> tuple[str, _TypeInfo]:
-        """Emit Python statements+expression for a single timestep (inside a loop)."""
-        if _is_const_atom(expr):
-            return self._emit_const(expr)
-        if isinstance(expr, str):
-            return vmap[expr], tmap[expr]
-        if not isinstance(expr, list) or not expr:
-            return "0.0", _TypeInfo(kind="real")
-
-        h = expr[0]
-        if h == "quote":
-            return self._emit_const(expr)
-
-        if h == "?":
-            self.ctx.need_helper("opaque_hole")
-            in_names: list[str] = []
-            out_t = "real"
-            for cl in expr[1:]:
-                if isinstance(cl, list) and cl:
-                    if cl[0] == "in":
-                        in_names.extend(vmap[str(s)] for s in cl[1:] if str(s) in vmap)
-                    elif cl[0] == "out" and len(cl) >= 2:
-                        out_t = str(cl[1])
-            inp_tup = f"({in_names[0]},)" if len(in_names) == 1 else f"({', '.join(in_names)})"
-            ti = _infer_type(expr, tmap, self.prog)
-            return f"opaque_hole(inputs={inp_tup}, out_type={out_t!r})", ti
-
-        if h == "let":
-            sub_v = dict(vmap)
-            sub_t = dict(tmap)
-            bound: list[tuple[str, str, _TypeInfo]] = []
-            for b in expr[1]:
-                b_raw = str(b[0])
-                b_var = self.ctx.alloc_local(b_raw)
-                rhs_s, rhs_t = self._emit_step_expr(
-                    b[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                stmts.append(f"{b_var} = {rhs_s}")
-                bound.append((b_raw, b_var, rhs_t))
-            for b_raw, b_var, rhs_t in bound:
-                sub_v[b_raw] = b_var
-                sub_t[b_raw] = rhs_t
-            res_s, res_t = "0.0", _TypeInfo()
-            for e in expr[2:]:
-                res_s, res_t = self._emit_step_expr(
-                    e, sub_v, sub_t, stmts, state_inits, post_updates, store_map, dist_map,
-                    in_loop=in_loop, target_var=target_var,
-                )
-            return res_s, res_t
-
-        if h == "let*":
-            sub_v = dict(vmap)
-            sub_t = dict(tmap)
-            for b in expr[1]:
-                b_raw = str(b[0])
-                b_var = self.ctx.alloc_local(b_raw)
-                rhs_s, rhs_t = self._emit_step_expr(
-                    b[1], sub_v, sub_t, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                stmts.append(f"{b_var} = {rhs_s}")
-                sub_v[b_raw] = b_var
-                sub_t[b_raw] = rhs_t
-            res_s, res_t = "0.0", _TypeInfo()
-            for e in expr[2:]:
-                res_s, res_t = self._emit_step_expr(
-                    e, sub_v, sub_t, stmts, state_inits, post_updates, store_map, dist_map,
-                    in_loop=in_loop, target_var=target_var,
-                )
-            return res_s, res_t
-
-        # --- Causal streaming recurrences ---
-        if h == "step-index":
-            return "t", _TypeInfo(kind="pos", is_int=True)
-
-        if h == "shift":
-            assert state_inits is not None and post_updates is not None
-            k = int(float(expr[1]))
-            if k <= 0:
-                return self._emit_step_expr(
-                    expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-            has_pad = len(expr) >= 4
-            # Fast idiomatic direct indexing on input sequence (`tokens[t - k] if t >= k else ...`)
-            if isinstance(expr[2], str) and expr[2] in ("in", "x") and expr[2] in vmap:
-                seq_name = "tokens" if expr[2] == "in" else "xs"
-                vt = tmap[expr[2]]
-                if has_pad:
-                    pad_s, pad_t = self._emit_step_expr(
-                        expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                    )
-                    res_t = _TypeInfo(
-                        kind=vt.kind, domain=vt.domain, nullable=vt.nullable or pad_t.nullable,
-                        is_tok_str=vt.is_tok_str, is_int=vt.is_int and (pad_t.is_int or pad_t.nullable),
-                    )
-                else:
-                    pad_s = "None" if vt.kind in ("enum", "pos") else "0.0"
-                    res_t = _TypeInfo(
-                        kind=vt.kind, domain=vt.domain, nullable=vt.nullable or (vt.kind in ("enum", "pos")),
-                        is_tok_str=vt.is_tok_str, is_int=vt.is_int,
-                    )
-                return f"({seq_name}[t - {k}] if t >= {k} else {pad_s})", res_t
-
-            val_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            default_pad = "None" if vt.kind in ("enum", "pos") else ("False" if vt.kind == "bool" else "0.0")
-            if has_pad:
-                pad_s, pad_t = self._emit_step_expr(
-                    expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                nullable = vt.nullable or pad_t.nullable
-            else:
-                pad_s = default_pad
-                nullable = vt.nullable or (vt.kind in ("enum", "pos"))
-            res_t = _TypeInfo(kind=vt.kind, domain=vt.domain, nullable=nullable, is_tok_str=vt.is_tok_str, is_int=vt.is_int)
-            if k == 1:
-                buf = self.ctx.alloc_local("prev")
-                state_inits.append(f"{buf}: {_format_type_annotation(res_t, self.ctx.is_tok)} = {default_pad}")
-                out_v = self.ctx.fresh_tmp("_sh")
-                stmts.append(f"{out_v} = {pad_s} if t < 1 else {buf}")
-                post_updates.append(f"{buf} = {val_s}")
-                return out_v, res_t
-            buf = self.ctx.alloc_local(f"hist_{k}")
-            state_inits.append(f"{buf} = [{default_pad}] * {k}")
-            out_v = self.ctx.fresh_tmp("_sh")
-            stmts.append(f"{out_v} = {pad_s} if t < {k} else {buf}[0]")
-            post_updates.append(f"{buf}.pop(0)")
-            post_updates.append(f"{buf}.append({val_s})")
-            return out_v, res_t
-
-        if h == "prefix-sum":
-            assert state_inits is not None
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            st = target_var or self.ctx.alloc_local("acc")
-            if vt.kind == "vec":
-                dom = vt.domain or self.ctx.out_dim or 1
-                state_inits.append(f"{st} = [0.0] * {dom}")
-                stmts.append(f"{st} = [_a + _b for _a, _b in zip({st}, {val_s})]")
-                return st, _TypeInfo(kind="vec", domain=vt.domain)
-            val_n = self._safe_num(val_s, vt)
-            if vt.is_int:
-                state_inits.append(f"{st} = 0")
-                stmts.append(f"{st} += {val_n}")
-                return st, _TypeInfo(kind="real", is_int=True)
-            state_inits.append(f"{st} = 0.0")
-            stmts.append(f"{st} += {val_n}")
-            return st, _TypeInfo(kind="real")
-
-        if h in ("accum", "accum~"):
-            assert state_inits is not None
-            dec_s, dt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            val_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            st = target_var or self.ctx.alloc_local("state")
-            is_one = _is_num(expr[1]) and float(expr[1]) == 1.0
-            is_zero = _is_num(expr[1]) and float(expr[1]) == 0.0
-            if vt.kind == "vec":
-                dom = vt.domain or self.ctx.out_dim or 1
-                state_inits.append(f"{st} = [0.0] * {dom}")
-                if is_one:
-                    stmts.append(f"{st} = [_a + _b for _a, _b in zip({st}, {val_s})]")
-                elif is_zero:
-                    stmts.append(f"{st} = list({val_s})")
-                else:
-                    dec_n = self._safe_num(dec_s, dt)
-                    stmts.append(f"{st} = [{dec_n} * _a + _b for _a, _b in zip({st}, {val_s})]")
-                return st, _TypeInfo(kind="vec", domain=vt.domain)
-            val_n = self._safe_num(val_s, vt)
-            if vt.kind == "bool":
-                val_n = f"(1.0 if {val_n} else 0.0)" if h == "accum~" or not dt.is_int else f"(1 if {val_n} else 0)"
-            is_int = (h == "accum") and dt.is_int and vt.is_int
-            init_lit = "0" if is_int else "0.0"
-            state_inits.append(f"{st} = {init_lit}")
-            if is_one:
-                stmts.append(f"{st} += {val_n}")
-            elif is_zero:
-                stmts.append(f"{st} = {val_n}")
-            else:
-                dec_n = self._safe_num(dec_s, dt)
-                stmts.append(f"{st} = {dec_n} * {st} + {val_n}")
-            return st, _TypeInfo(kind=vt.kind if vt.kind != "bool" else "real", domain=vt.domain, is_int=is_int)
-
-        if h == "reset-count":
-            assert state_inits is not None
-            rst_s, rt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            rst_b = self._as_bool_expr(rst_s, rt)
-            st = target_var or self.ctx.alloc_local("count")
-            state_inits.append(f"{st} = 0")
-            stmts.append(f"{st} = 0 if {rst_b} else {st} + 1")
-            return st, _TypeInfo(kind="real", is_int=True)
-
-        if h == "latch":
-            assert state_inits is not None
-            w_s, wt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            w_b = self._as_bool_expr(w_s, wt)
-            val_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            has_init = len(expr) >= 4
-            st = target_var or self.ctx.alloc_local("latched")
-            if not has_init:
-                init_lit = "0" if vt.is_int else "0.0"
-                res_t = _TypeInfo(kind=vt.kind if vt.kind != "bool" else "real", domain=vt.domain, is_int=vt.is_int)
-                state_inits.append(f"{st} = {init_lit}")
-                stmts.append(f"if {_strip_outer_parens(w_b)}:")
-                stmts.append(f"    {st} = {val_s}")
-                return st, res_t
-            if _is_const_atom(expr[3]):
-                init_s, it = self._emit_const(expr[3])
-                res_t = _TypeInfo(
-                    kind=vt.kind if vt.kind != "bool" else "real",
-                    domain=vt.domain,
-                    nullable=vt.nullable or it.nullable,
-                    is_tok_str=vt.is_tok_str,
-                    is_int=vt.is_int and (it.is_int or it.nullable),
-                )
-                state_inits.append(f"{st}: {_format_type_annotation(res_t, self.ctx.is_tok)} = {init_s}")
-                stmts.append(f"if {_strip_outer_parens(w_b)}:")
-                stmts.append(f"    {st} = {val_s}")
-                return st, res_t
-            init_s, it = self._emit_step_expr(
-                expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            res_t = _TypeInfo(
-                kind=vt.kind if vt.kind != "bool" else "real",
-                domain=vt.domain,
-                nullable=vt.nullable or it.nullable,
-                is_tok_str=vt.is_tok_str,
-                is_int=vt.is_int and (it.is_int or it.nullable),
-            )
-            flag = self.ctx.alloc_local("has_latch")
-            raw_st = self.ctx.alloc_local("latch_val")
-            state_inits.append(f"{flag} = False")
-            state_inits.append(f"{raw_st}: Any = None")
-            self.ctx.imports.add("from typing import Any")
-            stmts.append(f"if {_strip_outer_parens(w_b)}:")
-            stmts.append(f"    {raw_st} = {val_s}")
-            stmts.append(f"    {flag} = True")
-            return f"({raw_st} if {flag} else {init_s})", res_t
-
-        if h == "latch~":
-            assert state_inits is not None
-            g_s, gt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            val_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            st = target_var or self.ctx.alloc_local("soft_latch")
-            gn = self._safe_num(g_s, gt)
-            vn = self._safe_num(val_s, vt)
-            state_inits.append(f"{st} = 0.0")
-            stmts.append(f"{st} = (1.0 - {gn}) * {st} + {gn} * {vn}")
-            return st, _TypeInfo(kind="real")
-
-        if h == "toggle":
-            assert state_inits is not None
-            fl_s, ft = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            fl_b = self._as_bool_expr(fl_s, ft)
-            init_b = False
-            if len(expr) >= 3:
-                if _is_const_atom(expr[2]):
-                    cv = self.ctx.py_const_val(expr[2])
-                    init_b = bool(cv > 0.5) if isinstance(cv, (int, float)) else bool(cv)
-            st = target_var or self.ctx.alloc_local("parity")
-            state_inits.append(f"{st} = {init_b!r}")
-            stmts.append(f"if {_strip_outer_parens(fl_b)}:")
-            stmts.append(f"    {st} = not {st}")
-            return st, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "scan-group":
-            assert state_inits is not None
-            op = str(expr[1])
-            el_s, et = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            init_v = int(float(self.ctx.py_const_val(expr[3]))) if len(expr) >= 4 else 0
-            st = target_var or self.ctx.alloc_local("state")
-            state_inits.append(f"{st} = {init_v}")
-            el_n = self._safe_num(el_s, et)
-            if op in ("s3-mul", "d4-mul"):
-                g_dim = 6 if op == "s3-mul" else 8
-                tbl = self.ctx.hoist_group_table(op)
-                stmts.append(f"{st} = {tbl}[{st}][max(0, min({g_dim - 1}, int({el_n})))]")
-                return st, _TypeInfo(kind="enum", domain=g_dim, is_int=True)
-            p = int(op[1:-4])
-            stmts.append(f"{st} = ({st} + max(0, min({p - 1}, int({el_n})))) % {p}")
-            return st, _TypeInfo(kind="enum", domain=p, is_int=True)
-
-        if h == "kv-store":
-            assert state_inits is not None and store_map is not None
-            mem = target_var or self.ctx.alloc_local("kv_mem")
-            k_s, kt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            v_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            k_ty = "str" if kt.is_tok_str else "int"
-            v_ty = _format_type_annotation(
-                _TypeInfo(kind=vt.kind, domain=vt.domain, is_tok_str=vt.is_tok_str, is_int=vt.is_int),
-                self.ctx.is_tok,
-            )
-            state_inits.append(f"{mem}: dict[{k_ty}, {v_ty}] = {{}}")
-            is_disc_val = vt.kind in ("enum", "pos")
-            if len(expr) >= 4 and not (_is_num(expr[3]) and float(expr[3]) == 1.0):
-                dec_s, dt = self._emit_step_expr(
-                    expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                dec_n = self._safe_num(dec_s, dt)
-                stmts.append(f"if {dec_n} <= 1e-12:")
-                stmts.append(f"    {mem}.clear()")
-                if not is_disc_val:
-                    stmts.append(f"elif {dec_n} != 1.0:")
-                    if vt.kind == "vec":
-                        stmts.append(f"    for _mk in {mem}:")
-                        stmts.append(f"        {mem}[_mk] = [_mv * {dec_n} for _mv in {mem}[_mk]]")
-                    else:
-                        stmts.append(f"    for _mk in {mem}:")
-                        stmts.append(f"        {mem}[_mk] *= {dec_n}")
-            k_var = k_s if k_s.isidentifier() else self.ctx.fresh_tmp("_k")
-            if k_var != k_s:
-                stmts.append(f"{k_var} = {k_s}")
-            conds: list[str] = []
-            if kt.nullable:
-                conds.append(f"{k_var} is not None")
-            if not kt.is_tok_str:
-                conds.append(f"{k_var} >= 0")
-            if vt.nullable:
-                v_var = v_s if v_s.isidentifier() else self.ctx.fresh_tmp("_kv")
-                if v_var != v_s:
-                    stmts.append(f"{v_var} = {v_s}")
-                conds.append(f"{v_var} is not None")
-            else:
-                v_var = v_s
-            key_expr = k_var if (kt.is_tok_str or kt.is_int) else f"int({k_var})"
-            write_rhs = f"list({v_var})" if vt.kind == "vec" else v_var
-            if conds:
-                stmts.append(f"if {' and '.join(conds)}:")
-                stmts.append(f"    {mem}[{key_expr}] = {write_rhs}")
-            else:
-                stmts.append(f"{mem}[{key_expr}] = {write_rhs}")
-            st_ti = _TypeInfo(kind="store", val_info=vt)
-            store_map[mem] = (mem, vt)
-            return mem, st_ti
-
-        if h == "kv-get":
-            assert store_map is not None
-            st_s, st_t = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            vt = st_t.val_info or _TypeInfo(kind="real")
-            q_s, qt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            has_def = len(expr) >= 4
-            if has_def:
-                def_s, dt = self._emit_step_expr(
-                    expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-            else:
-                def_s, dt = "None", _TypeInfo(kind=vt.kind, nullable=True)
-            res_t = _TypeInfo(
-                kind=vt.kind,
-                domain=vt.domain,
-                nullable=(not has_def) or dt.nullable,
-                is_tok_str=vt.is_tok_str,
-                is_int=vt.is_int and (not has_def or dt.is_int or dt.nullable),
-            )
-            q_key = q_s if (qt.is_tok_str or qt.is_int) else f"int({q_s})"
-            if not qt.nullable and (qt.is_tok_str or qt.is_int):
-                return f"{st_s}.get({q_key}, {def_s})", res_t
-            q_var = q_s if q_s.isidentifier() else self.ctx.fresh_tmp("_q")
-            if q_var != q_s:
-                stmts.append(f"{q_var} = {q_s}")
-            q_k2 = q_var if (qt.is_tok_str or qt.is_int) else f"int({q_var})"
-            if qt.nullable:
-                return f"({st_s}.get({q_k2}, {def_s}) if {q_var} is not None else {def_s})", res_t
-            return f"{st_s}.get({q_k2}, {def_s})", res_t
-
-        if h in ("exists?", "prefix-or", "prefix-or~"):
-            assert state_inits is not None
-            p_s, pt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            p_b = self._as_bool_expr(p_s, pt)
-            st = target_var or self.ctx.alloc_local("seen")
-            state_inits.append(f"{st} = False")
-            stmts.append(f"{st} = {st} or {p_b}")
-            return st, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "mean":
-            assert state_inits is not None
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            acc = self.ctx.alloc_local("mean_sum")
-            if vt.kind == "vec":
-                dom = vt.domain or self.ctx.out_dim or 1
-                state_inits.append(f"{acc} = [0.0] * {dom}")
-                stmts.append(f"{acc} = [_a + _b for _a, _b in zip({acc}, {val_s})]")
-                return f"[_a / (t + 1) for _a in {acc}]", _TypeInfo(kind="vec", domain=vt.domain)
-            val_n = self._safe_num(val_s, vt)
-            state_inits.append(f"{acc} = 0.0")
-            stmts.append(f"{acc} += {val_n}")
-            return f"({acc} / (t + 1))", _TypeInfo(kind="real")
-
-        if h == "max-of":
-            assert state_inits is not None
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            val_n = self._safe_num(val_s, vt)
-            st = target_var or self.ctx.alloc_local("run_max")
-            state_inits.append(f"{st} = float('-inf')")
-            stmts.append(f"if {val_n} > {st}:")
-            stmts.append(f"    {st} = {val_n}")
-            return st, _TypeInfo(kind=vt.kind, domain=vt.domain, is_int=vt.is_int)
-
-        # --- Vector ops ---
-        if h == "one-hot":
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            dom = vt.domain or self.prog.vocab or self.ctx.out_dim or 1
-            vn = self._safe_num(val_s, vt)
-            return f"[1.0 if _k == max(0, min({dom - 1}, int({vn}))) else 0.0 for _k in range({dom})]", _TypeInfo(kind="vec", domain=dom)
-
-        if h == "cumsum-vec":
-            self.ctx.need_helper("cumsum_vec")
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            return f"_cumsum_vec({val_s})", _TypeInfo(kind="vec", domain=vt.domain)
-
-        if h == "vec-ref":
-            v_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            i_s, it = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            if vt.kind == "logits" and self.ctx.is_tok:
-                return f"{v_s}.get({i_s}, 0.0)", _TypeInfo(kind="real")
-            idx_e = i_s if it.is_int else f"int({i_s})"
-            return f"{v_s}[{idx_e}]", _TypeInfo(kind="real")
-
-        if h == "argmax-vec":
-            v_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            if vt.kind == "logits" and self.ctx.is_tok:
-                self.ctx.need_helper("argmax_logits")
-                return f"_argmax_logits({v_s})", _TypeInfo(kind="enum", domain=vt.domain, nullable=True, is_tok_str=True)
-            return f"max(range(len({v_s})), key={v_s}.__getitem__)", _TypeInfo(kind="enum", domain=vt.domain, is_int=True)
-
-        if h == "argmin-vec":
-            v_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            return f"min(range(len({v_s})), key={v_s}.__getitem__)", _TypeInfo(kind="enum", domain=vt.domain, is_int=True)
-
-        # --- Arithmetic & helpers ---
-        if h == "sq":
-            a_s, at = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            if at.kind == "vec":
-                return f"[_v * _v for _v in {a_s}]", at
-            an = self._safe_num(a_s, at)
-            if not an.isidentifier():
-                tmp = self.ctx.fresh_tmp("_sq")
-                stmts.append(f"{tmp} = {an}")
-                an = tmp
-            return f"({an} * {an})", _TypeInfo(kind="real", is_int=at.is_int)
-
-        if h == "even?":
-            a_s, at = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            an = self._safe_num(a_s, at)
-            return f"({an} % 2 == 0)", _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "odd?":
-            a_s, at = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            an = self._safe_num(a_s, at)
-            return f"({an} % 2 == 1)", _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "abs":
-            a_s, at = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            if at.kind == "vec":
-                return f"[abs(_v) for _v in {a_s}]", at
-            return f"abs({self._safe_num(a_s, at)})", _TypeInfo(kind=at.kind, domain=at.domain, is_int=at.is_int)
-
-        if h in _BIN_ARITH:
-            ev_args = [
-                self._emit_step_expr(a, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop)
-                for a in expr[1:]
-            ]
-            if h == "-" and len(ev_args) == 1:
-                a_s, at = ev_args[0]
-                if at.kind == "vec":
-                    return f"[-_v for _v in {a_s}]", at
-                return f"(-{self._safe_num(a_s, at)})", _TypeInfo(kind=at.kind, domain=at.domain, is_int=at.is_int)
-            has_vec = any(t.kind == "vec" for _, t in ev_args)
-            py_op = "%" if h == "modulo" else h
-            if not has_vec:
-                if h in ("min", "max"):
-                    args_s = ", ".join(self._safe_num(s, t) for s, t in ev_args)
-                    return f"{h}({args_s})", _TypeInfo(kind="real", is_int=all(t.is_int for _, t in ev_args))
-                acc_s = self._safe_num(ev_args[0][0], ev_args[0][1])
-                for s, t in ev_args[1:]:
-                    acc_s = f"({acc_s} {py_op} {self._safe_num(s, t)})"
-                all_int = h != "/" and all(t.is_int for _, t in ev_args)
-                return acc_s, _TypeInfo(kind="real", is_int=all_int)
-            # Vector broadcasting arithmetic
-            cur_s, cur_t = ev_args[0]
-            dom = next((t.domain for _, t in ev_args if t.kind == "vec"), None)
-            for s, t in ev_args[1:]:
-                if cur_t.kind == "vec" and t.kind == "vec":
-                    if h in ("min", "max"):
-                        cur_s = f"[{h}(_a, _b) for _a, _b in zip({cur_s}, {s})]"
-                    else:
-                        cur_s = f"[_a {py_op} _b for _a, _b in zip({cur_s}, {s})]"
-                elif cur_t.kind == "vec":
-                    sn = self._safe_num(s, t)
-                    if h in ("min", "max"):
-                        cur_s = f"[{h}(_a, {sn}) for _a in {cur_s}]"
-                    else:
-                        cur_s = f"[_a {py_op} {sn} for _a in {cur_s}]"
-                else:
-                    cn = self._safe_num(cur_s, cur_t)
-                    if h in ("min", "max"):
-                        cur_s = f"[{h}({cn}, _b) for _b in {s}]"
-                    else:
-                        cur_s = f"[{cn} {py_op} _b for _b in {s}]"
-                cur_t = _TypeInfo(kind="vec", domain=dom)
-            return cur_s, cur_t
-
-        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-            lhs_s, lt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            vals = expr[2]
-            const_vals: list[Any] = []
-            dyn_exprs: list[Any] = []
-            for v in vals:
-                if _is_const_atom(v):
-                    const_vals.append(self.ctx.py_const_val(v))
-                else:
-                    dyn_exprs.append(v)
-            parts: list[str] = []
-            if const_vals:
-                if lt.kind == "real" and not lt.is_int:
-                    non_none = [c for c in const_vals if c is not None]
-                    has_none = any(c is None for c in const_vals)
-                    if non_none:
-                        cname = self.ctx.hoist_frozenset(non_none)
-                        guard = f"{lhs_s} is not None and " if lt.nullable else ""
-                        parts.append(f"({guard}any(abs({lhs_s} - _c) < 1e-6 for _c in {cname}))")
-                    if has_none:
-                        parts.append(f"({lhs_s} is None)")
-                else:
-                    cname = self.ctx.hoist_frozenset(const_vals)
-                    parts.append(f"({lhs_s} in {cname})")
-            for de in dyn_exprs:
-                ds, dt = self._emit_step_expr(
-                    de, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                parts.append(self._emit_cmp_pair("=", lhs_s, lt, ds, dt))
-            if not parts:
-                return "False", _TypeInfo(kind="bool", domain=2, is_int=True)
-            res = parts[0] if len(parts) == 1 else "(" + " or ".join(parts) + ")"
-            return res, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h in _CMP_OPS:
-            ev_ops = [
-                self._emit_step_expr(a, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop)
-                for a in expr[1:]
-            ]
-            if len(ev_ops) < 2:
-                return "True", _TypeInfo(kind="bool", domain=2, is_int=True)
-            pairs = [
-                self._emit_cmp_pair(h, a_s, a_t, b_s, b_t)
-                for (a_s, a_t), (b_s, b_t) in zip(ev_ops, ev_ops[1:])
-            ]
-            res = pairs[0] if len(pairs) == 1 else "(" + " and ".join(pairs) + ")"
-            return res, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h in _BOOL_OPS:
-            ev_ops = [
-                self._emit_step_expr(a, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop)
-                for a in expr[1:]
-            ]
-            b_ops = [self._as_bool_expr(s, t) for s, t in ev_ops]
-            if h == "not":
-                return f"(not {b_ops[0]})", _TypeInfo(kind="bool", domain=2, is_int=True)
-            if h == "and":
-                return "(" + " and ".join(b_ops) + ")", _TypeInfo(kind="bool", domain=2, is_int=True)
-            if h == "or":
-                return "(" + " or ".join(b_ops) + ")", _TypeInfo(kind="bool", domain=2, is_int=True)
-            # xor
-            acc = f"bool({b_ops[0]})"
-            for b in b_ops[1:]:
-                acc = f"({acc} ^ bool({b}))"
-            return acc, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "quantize":
-            self.ctx.imports.add("from bisect import bisect_right")
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            kmax = int(expr[2])
-            cuts = [i + 0.5 for i in range(kmax)]
-            cname = self.ctx.hoist_cuts(cuts)
-            return f"bisect_right({cname}, {self._safe_num(val_s, vt)})", _TypeInfo(kind="enum", domain=kmax + 1, is_int=True)
-
-        if h == "bin":
-            val_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            cuts_exprs = expr[2]
-            vn = self._safe_num(val_s, vt)
-            if all(_is_num(c) for c in cuts_exprs):
-                c_vals = [float(c) for c in cuts_exprs]
-                if all(c_vals[i] <= c_vals[i + 1] for i in range(len(c_vals) - 1)):
-                    self.ctx.imports.add("from bisect import bisect_right")
-                    cname = self.ctx.hoist_cuts(c_vals)
-                    return f"bisect_right({cname}, {vn})", _TypeInfo(kind="enum", domain=len(c_vals) + 1, is_int=True)
-            cut_strs = [
-                self._safe_num(
-                    *self._emit_step_expr(c, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop)
-                )
-                for c in cuts_exprs
-            ]
-            tup = f"({cut_strs[0]},)" if len(cut_strs) == 1 else f"({', '.join(cut_strs)})"
-            return f"sum(1 for _c in {tup} if {vn} >= _c)", _TypeInfo(kind="enum", domain=len(cuts_exprs) + 1, is_int=True)
-
-        if h == "if":
-            c_s, ct = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            c_b = self._as_bool_expr(c_s, ct)
-            t_s, tt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            f_s, ft = self._emit_step_expr(
-                expr[3], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            dom = tt.domain if tt.domain is not None else ft.domain
-            is_tok_str = tt.is_tok_str or ft.is_tok_str
-            is_int = (tt.is_int or tt.nullable) and (ft.is_int or ft.nullable) and not is_tok_str
-            kind = tt.kind if not tt.nullable else ft.kind
-            res_t = _TypeInfo(kind=kind, domain=dom, nullable=tt.nullable or ft.nullable, is_tok_str=is_tok_str, is_int=is_int)
-            return f"({t_s} if {c_b} else {f_s})", res_t
-
-        if h == "cond":
-            # Emit clean native if / elif / else into `dest`
-            dest = target_var or self.ctx.fresh_tmp("_cond")
-            clauses = expr[1:]
-            # Pre-evaluate any stateful subexpressions unconditionally to match tensor semantics!
-            cond_parts: list[tuple[str | None, str, _TypeInfo]] = []
-            for cl in clauses:
-                c_b: str | None = None
-                if cl[0] != "else":
-                    cs, ct = self._emit_step_expr(
-                        cl[0], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                    )
-                    c_b = self._as_bool_expr(cs, ct)
-                vs, vt = self._emit_step_expr(
-                    cl[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                cond_parts.append((c_b, vs, vt))
-            has_else = any(c is None for c, _, _ in cond_parts)
-            first_t = cond_parts[0][2]
-            dom = next((vt.domain for _, _, vt in cond_parts if vt.domain is not None), None)
-            nullable = any(vt.nullable for _, _, vt in cond_parts)
-            is_tok_str = any(vt.is_tok_str for _, _, vt in cond_parts)
-            is_int = all(vt.is_int or vt.nullable for _, _, vt in cond_parts) and not is_tok_str
-            res_t = _TypeInfo(kind=first_t.kind, domain=dom, nullable=nullable, is_tok_str=is_tok_str, is_int=is_int)
-            for idx, (c_b, vs, _) in enumerate(cond_parts):
-                if c_b is None:
-                    stmts.append("else:")
-                elif idx == 0:
-                    stmts.append(f"if {_strip_outer_parens(c_b)}:")
-                else:
-                    stmts.append(f"elif {_strip_outer_parens(c_b)}:")
-                stmts.append(f"    {dest} = {vs}")
-            if not has_else:
-                zero = f"[0.0] * {dom or 1}" if res_t.kind == "vec" else ("0" if is_int else "0.0")
-                stmts.append("else:")
-                stmts.append(f"    {dest} = {zero}")
-            return dest, res_t
-
-        if h == "case":
-            dest = target_var or self.ctx.fresh_tmp("_case")
-            k_s, kt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            k_var = k_s if k_s.isidentifier() else self.ctx.fresh_tmp("_ck")
-            if k_var != k_s:
-                stmts.append(f"{k_var} = {k_s}")
-            clauses = expr[2:]
-            case_parts: list[tuple[str | None, str, _TypeInfo]] = []
-            for cl in clauses:
-                vs, vt = self._emit_step_expr(
-                    cl[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                if cl[0] == "else":
-                    case_parts.append((None, vs, vt))
-                else:
-                    pats = cl[0] if isinstance(cl[0], list) else [cl[0]]
-                    if len(pats) > 1 and all(_is_const_atom(p) for p in pats) and (kt.is_int or kt.is_tok_str):
-                        cname = self.ctx.hoist_frozenset([self.ctx.py_const_val(p) for p in pats])
-                        cond_s = f"{k_var} in {cname}"
-                    else:
-                        ps = []
-                        for p in pats:
-                            p_s, pt = self._emit_step_expr(
-                                p, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                            )
-                            ps.append(self._emit_cmp_pair("=", k_var, kt, p_s, pt))
-                        cond_s = ps[0] if len(ps) == 1 else "(" + " or ".join(ps) + ")"
-                    case_parts.append((cond_s, vs, vt))
-            has_else = any(c is None for c, _, _ in case_parts)
-            first_t = case_parts[0][2]
-            dom = next((vt.domain for _, _, vt in case_parts if vt.domain is not None), None)
-            is_tok_str = any(vt.is_tok_str for _, _, vt in case_parts)
-            is_int = all(vt.is_int or vt.nullable for _, _, vt in case_parts) and not is_tok_str
-            res_t = _TypeInfo(kind=first_t.kind, domain=dom, is_tok_str=is_tok_str, is_int=is_int)
-            for idx, (c_s, vs, _) in enumerate(case_parts):
-                if c_s is None:
-                    stmts.append("else:")
-                elif idx == 0:
-                    stmts.append(f"if {_strip_outer_parens(c_s)}:")
-                else:
-                    stmts.append(f"elif {_strip_outer_parens(c_s)}:")
-                stmts.append(f"    {dest} = {vs}")
-            if not has_else:
-                zero = f"[0.0] * {dom or 1}" if res_t.kind == "vec" else ("0" if is_int else "0.0")
-                stmts.append("else:")
-                stmts.append(f"    {dest} = {zero}")
-            return dest, res_t
-
-        if h == "at":
-            p_s, pt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            v_s, vt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            p_b = self._as_bool_expr(p_s, pt)
-            zero = f"[0.0] * {vt.domain or 1}" if vt.kind == "vec" else ("0" if vt.is_int else "0.0")
-            return f"({v_s} if {p_b} else {zero})", _TypeInfo(kind=vt.kind, domain=vt.domain, is_tok_str=vt.is_tok_str, is_int=vt.is_int)
-
-        if h == "out" and len(expr) == 2:
-            v_s, vt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            return v_s, _TypeInfo(kind=vt.kind, domain=self.ctx.out_dim or vt.domain, nullable=vt.nullable, is_tok_str=vt.is_tok_str, is_int=vt.is_int)
-
-        if h == "combine":
-            dest = target_var or self.ctx.alloc_local("logits")
-            self._emit_combine_step(
-                expr, dest, vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            return dest, _TypeInfo(kind="logits", domain=self.ctx.out_dim or None)
-
-        if h == "scale-temp":
-            lg_s, lt = self._emit_step_expr(
-                expr[1], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            tp_s, tt = self._emit_step_expr(
-                expr[2], vmap, tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            tp_n = self._safe_num(tp_s, tt)
-            tp_v = self.ctx.fresh_tmp("_temp")
-            stmts.append(f"{tp_v} = max(1e-6, float({tp_n}))")
-            if lt.kind == "logits" and self.ctx.is_tok:
-                return f"{{_k: _v / {tp_v} for _k, _v in {lg_s}.items()}}", lt
-            if lt.kind in ("logits", "vec"):
-                return f"[_v / {tp_v} for _v in {lg_s}]", lt
-            return f"({self._safe_num(lg_s, lt)} / {tp_v})", lt
-
-        raise ValueError(f"unsupported shrdlu form in step emitter: {h!r}")
-
-    # --- Declarative `combine` emitter (with Stage-1 / Stage-2 + optional `harden=True`) ---
-
-    def _emit_combine_step(
-        self,
-        expr: list[Any],
-        dest: str,
-        vmap: dict[str, str],
-        tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-        state_inits: list[str] | None,
-        post_updates: list[str] | None,
-        store_map: dict[str, tuple[str, _TypeInfo]] | None,
-        dist_map: dict[str, str] | None,
-        *,
-        in_loop: bool,
-    ) -> None:
-        is_tok = self.ctx.is_tok
-        out_dim = self.ctx.out_dim
-        rules = expr[1:]
-        n_rules = len(rules)
-
-        # Precompute whether `out` appears free in any subsequent rule
-        need_out_after = [False] * n_rules
-        any_out_after = False
-        for r_i in range(n_rules - 1, -1, -1):
-            need_out_after[r_i] = any_out_after
-            if not any_out_after and shrdlu._contains_free_ident(rules[r_i], "out"):
-                any_out_after = True
-
-        # Initialize logits container
-        if is_tok:
-            stmts.append(f"{dest}: dict[Any, float] = {{}}")
-            self.ctx.imports.add("from typing import Any")
-        else:
-            stmts.append(f"{dest}: list[float] = [0.0] * {out_dim}")
-
-        comb_vmap = dict(vmap)
-        comb_tmap = dict(tmap)
-        out_py_var: str | None = None
-
-        # Accumulate consecutive static boost/suppress rules into a declarative RULES table
-        # (or hardened if/elif groups when harden=True)
-        pending_rules: list[dict[str, Any]] = []
-
-        def _flush_pending(stage_label: str) -> None:
-            nonlocal pending_rules
-            if not pending_rules:
-                return
-            remaining = pending_rules
-            pending_rules = []
-
-            # Optional deterministic hardening: lower mutually exclusive disjoint token-set groups to if/elif
-            if self.harden:
-                remaining = self._emit_hardened_groups(dest, remaining, comb_vmap, comb_tmap, stmts)
-            if not remaining:
-                return
-
-            self.ctx.need_helper("rule_dict" if is_tok else "rule_list")
-            # Collect free Python expressions referenced by these rules (in stable order)
-            arg_vars: list[str] = []
-            seen_args: set[str] = set()
-            for r in remaining:
-                for av in r["arg_vars"]:
-                    if av not in seen_args:
-                        seen_args.add(av)
-                        arg_vars.append(av)
-            param_names: list[str] = []
-            used_params: set[str] = set()
-            param_map: dict[str, str] = {}
-            for av in arg_vars:
-                if av.isidentifier() and av not in used_params:
-                    pname = av
-                else:
-                    base = _raw_sanitize(av.split("[", 1)[0]) or "arg"
-                    pname = base
-                    k_idx = 2
-                    while pname in used_params:
-                        pname = f"{base}_{k_idx}"
-                        k_idx += 1
-                used_params.add(pname)
-                param_names.append(pname)
-                param_map[av] = pname
-            lam_params = ", ".join(param_names)
-            replace_order = sorted(
-                ((av, pn) for av, pn in param_map.items() if av != pn),
-                key=lambda kv: -len(kv[0]),
-            )
-            rule_lines: list[str] = []
-            for r in remaining:
-                tgt_s = r["targets_expr"]
-                w_s = repr(float(r["weight"]))
-                cond_s = _strip_outer_parens(r["cond_expr"])
-                for av, pn in replace_order:
-                    cond_s = cond_s.replace(av, pn)
-                rule_lines.append(f"    Rule(lambda {lam_params}: {cond_s}, {tgt_s}, {w_s}),")
-            self.ctx._rule_tbl_id += 1
-            base_tbl = "REFINE_RULES" if stage_label == "refine" else ("DRAFT_RULES" if stage_label == "draft" else "RULES")
-            tbl_name = self.ctx._alloc_const(base_tbl)
-            tbl_src = f"{tbl_name}: tuple[Rule, ...] = (\n" + "\n".join(rule_lines) + "\n)"
-            self.ctx.rule_tables.append(tbl_src)
-            call_args = (", " + ", ".join(arg_vars)) if arg_vars else ""
-            stmts.append(f"_apply_rules({dest}, {tbl_name}{call_args})")
-
-        stage_tag = "draft" if dest == "draft" else "main"
-
-        for r_i, rule in enumerate(rules):
-            # Hole inside combine
-            if isinstance(rule, list) and rule and rule[0] == "?":
-                _flush_pending(stage_tag)
-                self.ctx.need_helper("opaque_hole")
-                in_names: list[str] = []
-                for cl in rule[1:]:
-                    if isinstance(cl, list) and cl and cl[0] == "in":
-                        in_names.extend(comb_vmap[str(s)] for s in cl[1:] if str(s) in comb_vmap)
-                inp_tup = f"({in_names[0]},)" if len(in_names) == 1 else f"({', '.join(in_names)})"
-                stmts.append(f"opaque_hole(inputs={inp_tup}, out_type='logits')")
-                continue
-
-            # Base logits stream (not boost/suppress/copy)
-            is_rule_form = isinstance(rule, list) and rule and rule[0] in ("boost", "suppress", "copy")
-            if not is_rule_form:
-                _flush_pending(stage_tag)
-                b_s, b_t = self._emit_step_expr(
-                    rule, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                if b_t.kind in ("logits", "vec"):
-                    if is_tok:
-                        stmts.append(f"for _k, _v in {b_s}.items():")
-                        stmts.append(f"    {dest}[_k] = {dest}.get(_k, 0.0) + _v")
-                    else:
-                        stmts.append(f"for _k, _v in enumerate({b_s}):")
-                        stmts.append(f"    {dest}[_k] += _v")
-                    if need_out_after[r_i]:
-                        if out_py_var is None:
-                            out_py_var = self.ctx.alloc_local("out")
-                        if is_tok:
-                            self.ctx.need_helper("argmax_logits")
-                            stmts.append(f"{out_py_var} = _argmax_logits({dest})")
-                            comb_tmap["out"] = _TypeInfo(kind="enum", domain=out_dim or None, nullable=True, is_tok_str=True)
-                        else:
-                            stmts.append(f"{out_py_var} = max(range(len({dest})), key={dest}.__getitem__)")
-                            comb_tmap["out"] = _TypeInfo(kind="enum", domain=out_dim or None, is_int=True)
-                        comb_vmap["out"] = out_py_var
-                        stage_tag = "refine"
-                continue
-
-            rk = rule[0]
-            if rk == "copy":
-                _flush_pending(stage_tag)
-                src_expr = rule[1]
-                if len(rule) >= 3:
-                    w_s, w_t = self._emit_step_expr(
-                        rule[2], comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                    )
-                    w_expr = self._safe_num(w_s, w_t)
-                else:
-                    w_expr = "1.0"
-                # Check if src has a sparse_dist attached!
-                sd_var: str | None = None
-                if dist_map is not None and isinstance(src_expr, str) and src_expr in dist_map:
-                    sd_var = dist_map[src_expr]
-                if sd_var is not None:
-                    stmts.append(f"for _k, _p in {sd_var}.items():")
-                    if is_tok:
-                        stmts.append(f"    {dest}[_k] = {dest}.get(_k, 0.0) + {w_expr} * _p")
-                    else:
-                        stmts.append(f"    if 0 <= _k < {out_dim}:")
-                        stmts.append(f"        {dest}[_k] += {w_expr} * _p")
-                else:
-                    src_s, src_t = self._emit_step_expr(
-                        src_expr, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                    )
-                    if src_t.kind in ("logits", "vec"):
-                        if is_tok and src_t.kind == "logits":
-                            stmts.append(f"for _k, _v in {src_s}.items():")
-                            stmts.append(f"    {dest}[_k] = {dest}.get(_k, 0.0) + {w_expr} * _v")
-                        else:
-                            stmts.append(f"for _k, _v in enumerate({src_s}):")
-                            stmts.append(f"    {dest}[_k] += {w_expr} * _v")
-                    else:
-                        sv = src_s if src_s.isidentifier() else self.ctx.fresh_tmp("_cp")
-                        if sv != src_s:
-                            stmts.append(f"{sv} = {src_s}")
-                        if is_tok:
-                            stmts.append(f"if {sv} is not None:")
-                            stmts.append(f"    {dest}[{sv}] = {dest}.get({sv}, 0.0) + {w_expr}")
-                        else:
-                            if src_t.nullable:
-                                stmts.append(f"if {sv} is not None and 0 <= int({sv}) < {out_dim}:")
-                                stmts.append(f"    {dest}[int({sv})] += {w_expr}")
-                            else:
-                                stmts.append(f"if 0 <= int({sv}) < {out_dim}:")
-                                stmts.append(f"    {dest}[int({sv})] += {w_expr}")
-                continue
-
-            # --- boost / suppress ---
-            sign = 1.0 if rk == "boost" else -1.0
-            cond_expr: Any
-            tgt_expr: Any
-            w_expr_ast: Any
-
-            # Determine arity matching shrdlu.py lines 2195-2260
-            if len(rule) == 2:
-                cond_expr = "#t"
-                tgt_expr = rule[1]
-                w_expr_ast = 1.0
-            elif len(rule) == 3:
-                _, inner2 = _unwrap_out(rule[2])
-                if isinstance(inner2, list) and shrdlu._is_target_list(inner2):
-                    cond_expr = rule[1]
-                    tgt_expr = rule[2]
-                    w_expr_ast = 1.0
-                else:
-                    r1_ti = _infer_type(rule[1], comb_tmap, self.prog)
-                    if r1_ti.kind == "bool":
-                        cond_expr = rule[1]
-                        tgt_expr = rule[2]
-                        w_expr_ast = 1.0
-                    else:
-                        cond_expr = "#t"
-                        tgt_expr = rule[1]
-                        w_expr_ast = rule[2]
-            else:
-                cond_expr = rule[1]
-                tgt_expr = rule[2]
-                w_expr_ast = rule[3]
-
-            # Unwrap `(out ...)`
-            _, tgt_inner = _unwrap_out(tgt_expr)
-            is_const_w = _is_num(w_expr_ast)
-            const_targets: list[Any] | None = None
-            if isinstance(tgt_inner, list) and shrdlu._is_target_list(tgt_inner):
-                if not tgt_inner:
-                    continue
-                if all(_is_const_atom(te) for te in tgt_inner):
-                    const_targets = [self.ctx.py_const_val(te) for te in tgt_inner]
-            elif _is_const_atom(tgt_inner):
-                const_targets = [self.ctx.py_const_val(tgt_inner)]
-
-            # Clamp constant integer targets to [0, out_dim - 1] when non-tokenizer
-            if const_targets is not None and not is_tok:
-                const_targets = [max(0, min(out_dim - 1, int(v))) for v in const_targets]
-
-            # Check if condition can be evaluated as a pure single-expression lambda for RULES table
-            if const_targets is not None and is_const_w:
-                c_stmts: list[str] = []
-                c_s, c_t = self._emit_step_expr(
-                    cond_expr, comb_vmap, comb_tmap, c_stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                if c_stmts:
-                    # Emit any prerequisite statements before flushing, bind condition to a temp var
-                    stmts.extend(c_stmts)
-                    c_tmp = self.ctx.fresh_tmp("_rc")
-                    stmts.append(f"{c_tmp} = {c_s}")
-                    c_s = c_tmp
-                    arg_vars = [c_tmp]
-                else:
-                    # Collect free shrdlu vars mapped to Python local names
-                    raw_refs: set[str] = set()
-                    shrdlu_opt._collect_free_refs(cond_expr, raw_refs, include_holes=False)
-                    arg_vars = []
-                    for rn in sorted(raw_refs):
-                        if rn in comb_vmap and comb_vmap[rn] not in arg_vars:
-                            arg_vars.append(comb_vmap[rn])
-                if len(const_targets) >= 2:
-                    tgt_ref = self.ctx.hoist_targets(const_targets)
-                else:
-                    tgt_ref = f"({const_targets[0]!r},)"
-                pending_rules.append(
-                    {
-                        "cond_ast": cond_expr,
-                        "cond_expr": c_s,
-                        "arg_vars": arg_vars,
-                        "targets_vals": const_targets,
-                        "targets_expr": tgt_ref,
-                        "weight": sign * float(w_expr_ast),
-                    }
-                )
-                continue
-
-            # Dynamic target or dynamic weight -> emit directly
-            _flush_pending(stage_tag)
-            c_s, c_t = self._emit_step_expr(
-                cond_expr, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            w_s, w_t = self._emit_step_expr(
-                w_expr_ast, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-            )
-            w_num = self._safe_num(w_s, w_t)
-            sign_s = "" if sign > 0 else "-"
-            delta_expr = (
-                f"({sign_s}{w_num})"
-                if cond_expr == "#t"
-                else (f"({sign_s}{w_num} * (1.0 if {c_s} else 0.0))" if c_t.kind == "bool" else f"({sign_s}{w_num} * {self._safe_num(c_s, c_t)})")
-            )
-            if isinstance(tgt_inner, list) and shrdlu._is_target_list(tgt_inner):
-                d_v = self.ctx.fresh_tmp("_d")
-                stmts.append(f"{d_v} = {delta_expr}")
-                for te in tgt_inner:
-                    ts, tt = self._emit_step_expr(
-                        te, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                    )
-                    if is_tok:
-                        stmts.append(f"{dest}[{ts}] = {dest}.get({ts}, 0.0) + {d_v}")
-                    else:
-                        stmts.append(f"{dest}[max(0, min({out_dim - 1}, int({self._safe_num(ts, tt)})))] += {d_v}")
-            else:
-                ts, tt = self._emit_step_expr(
-                    tgt_inner, comb_vmap, comb_tmap, stmts, state_inits, post_updates, store_map, dist_map, in_loop=in_loop
-                )
-                d_v = self.ctx.fresh_tmp("_d")
-                stmts.append(f"{d_v} = {delta_expr}")
-                if tt.kind in ("vec", "logits"):
-                    stmts.append(f"for _k, _v in enumerate({ts}):")
-                    stmts.append(f"    {dest}[_k] += {d_v} * _v")
-                elif is_tok:
-                    stmts.append(f"{dest}[{ts}] = {dest}.get({ts}, 0.0) + {d_v}")
-                else:
-                    stmts.append(f"{dest}[max(0, min({out_dim - 1}, int({self._safe_num(ts, tt)})))] += {d_v}")
-
-        _flush_pending(stage_tag)
-
-    def _emit_hardened_groups(
-        self,
-        dest: str,
-        rules: list[dict[str, Any]],
-        comb_vmap: dict[str, str],
-        comb_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-    ) -> list[dict[str, Any]]:
-        """Lower provably mutually-exclusive token-predicate rule groups into explicit `if / elif`."""
-        is_tok = self.ctx.is_tok
-        # Group rules by predicate stream variable
-        by_var: dict[str, list[tuple[int, frozenset[Any], dict[str, Any]]]] = {}
-        for idx, r in enumerate(rules):
-            info = _tok_pred_info(r["cond_ast"])
-            if info is None:
-                continue
-            var_name, raw_vals = info
-            if var_name not in comb_vmap:
-                continue
-            py_vals = frozenset(self.ctx.py_const_val(v) for v in raw_vals)
-            by_var.setdefault(var_name, []).append((idx, py_vals, r))
-
-        hardened_indices: set[int] = set()
-        for var_name, entries in by_var.items():
-            # Group entries with identical condition set first
-            by_set: dict[frozenset[Any], list[tuple[int, dict[str, Any]]]] = {}
-            for idx, pset, r in entries:
-                by_set.setdefault(pset, []).append((idx, r))
-            # Greedily select maximal pairwise-disjoint collection of condition sets
-            # (preferring larger |weight| first)
-            ordered_sets = sorted(
-                by_set.items(),
-                key=lambda kv: max(abs(r["weight"]) for _, r in kv[1]),
-                reverse=True,
-            )
-            chosen: list[tuple[frozenset[Any], list[tuple[int, dict[str, Any]]]]] = []
-            used_vals: set[Any] = set()
-            for pset, grp in ordered_sets:
-                if used_vals.isdisjoint(pset):
-                    chosen.append((pset, grp))
-                    used_vals.update(pset)
-            # Emit an explicit if/elif chain when >= 2 rules are hardened together
-            total_rules = sum(len(grp) for _, grp in chosen)
-            if total_rules < 2:
-                continue
-            py_var = comb_vmap[var_name]
-            for b_i, (pset, grp) in enumerate(chosen):
-                kw = "if" if b_i == 0 else "elif"
-                if len(pset) == 1:
-                    val = next(iter(pset))
-                    cond_s = f"{py_var} is None" if val is None else f"{py_var} == {val!r}"
-                else:
-                    # Reuse original hoisted set expression from first rule
-                    cond_s = grp[0][1]["cond_expr"].strip("()")
-                stmts.append(f"{kw} {cond_s}:")
-                for idx, r in grp:
-                    hardened_indices.add(idx)
-                    signed_op = _fmt_signed_add(r["weight"])
-                    t_vals = r["targets_vals"]
-                    if len(t_vals) == 1:
-                        t0 = repr(t_vals[0])
-                        if is_tok:
-                            stmts.append(f"    {dest}[{t0}] = {dest}.get({t0}, 0.0) {signed_op}")
-                        else:
-                            op_ch, mag = signed_op.split(" ", 1)
-                            stmts.append(f"    {dest}[{t0}] {op_ch}= {mag}")
-                    else:
-                        stmts.append(f"    for _tgt in {r['targets_expr']}:")
-                        if is_tok:
-                            stmts.append(f"        {dest}[_tgt] = {dest}.get(_tgt, 0.0) {signed_op}")
-                        else:
-                            op_ch, mag = signed_op.split(" ", 1)
-                            stmts.append(f"        {dest}[_tgt] {op_ch}= {mag}")
-
-        return [r for idx, r in enumerate(rules) if idx not in hardened_indices]
-
-    # --- Attention score & kernel emission (sequence mode) ---
-
-    def _emit_score_val_expr(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        side: str,
-        stmts: list[str],
-    ) -> tuple[str, _TypeInfo]:
-        """Emit a Python expression of `(i, j)` for a score operand."""
-        idx_var = "i" if side == "query" else "j"
-        if _is_const_atom(expr):
-            return self._emit_const(expr)
-        if isinstance(expr, str):
-            if expr == "n":
-                return "n", _TypeInfo(kind="real", is_int=True)
-            if expr == "pos" and "pos" not in seq_vmap:
-                return idx_var, _TypeInfo(kind="pos", is_int=True)
-            sv = seq_vmap[expr]
-            st = seq_tmap[expr]
-            return f"{sv}[{idx_var}]", st
-        if not isinstance(expr, list) or not expr:
-            return "0.0", _TypeInfo(kind="real")
-        h = expr[0]
-        if h == "key":
-            return self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "key", stmts)
-        if h in ("+", "-", "*", "/", "%", "modulo"):
-            ev = [self._emit_score_val_expr(a, seq_vmap, seq_tmap, side, stmts) for a in expr[1:]]
-            if h == "-" and len(ev) == 1:
-                return f"(-{self._safe_num(ev[0][0], ev[0][1])})", ev[0][1]
-            py_op = "%" if h == "modulo" else h
-            acc = self._safe_num(ev[0][0], ev[0][1])
-            for s, t in ev[1:]:
-                acc = f"({acc} {py_op} {self._safe_num(s, t)})"
-            all_int = h != "/" and all(t.is_int for _, t in ev)
-            return acc, _TypeInfo(kind="real", is_int=all_int)
-        # Complex subexpression (e.g. `(shift 1 in)` inside score): materialize as a sequence!
-        seq_name, st = self._emit_seq_expr(expr, seq_vmap, seq_tmap, stmts)
-        return f"{seq_name}[{idx_var}]", st
-
-    def _emit_score_pred_expr(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-    ) -> str:
-        """Emit a boolean Python expression of `(i, j)` for a score predicate."""
-        if not isinstance(expr, list) or not expr:
-            vs, vt = self._emit_score_val_expr(expr, seq_vmap, seq_tmap, "query", stmts)
-            return self._as_bool_expr(vs, vt)
-        h = expr[0]
-        if h == "key":
-            vs, vt = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "key", stmts)
-            return self._as_bool_expr(vs, vt)
-        if h == "not":
-            return f"(not {self._emit_score_pred_expr(expr[1], seq_vmap, seq_tmap, stmts)})"
-        if h == "and":
-            return "(" + " and ".join(self._emit_score_pred_expr(a, seq_vmap, seq_tmap, stmts) for a in expr[1:]) + ")"
-        if h == "or":
-            return "(" + " or ".join(self._emit_score_pred_expr(a, seq_vmap, seq_tmap, stmts) for a in expr[1:]) + ")"
-        if h == "xor":
-            parts = [f"bool({self._emit_score_pred_expr(a, seq_vmap, seq_tmap, stmts)})" for a in expr[1:]]
-            acc = parts[0]
-            for p in parts[1:]:
-                acc = f"({acc} ^ {p})"
-            return acc
-        if h == "when":
-            a = self._emit_score_pred_expr(expr[1], seq_vmap, seq_tmap, stmts)
-            b = self._emit_score_pred_expr(expr[2], seq_vmap, seq_tmap, stmts)
-            return f"({a} and {b})"
-        if h == "steer":
-            qs, qt = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "query", stmts)
-            ks, kt = self._emit_score_val_expr(expr[2], seq_vmap, seq_tmap, "key", stmts)
-            return f"({self._as_bool_expr(qs, qt)} and {self._as_bool_expr(ks, kt)})"
-        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-            lhs_s, lt = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "query", stmts)
-            const_vals: list[Any] = []
-            dyn_exprs: list[Any] = []
-            for v in expr[2]:
-                if _is_const_atom(v):
-                    const_vals.append(self.ctx.py_const_val(v))
-                else:
-                    dyn_exprs.append(v)
-            parts: list[str] = []
-            if const_vals:
-                if lt.kind == "real" and not lt.is_int:
-                    non_none = [c for c in const_vals if c is not None]
-                    has_none = any(c is None for c in const_vals)
-                    if non_none:
-                        cname = self.ctx.hoist_frozenset(non_none)
-                        guard = f"{lhs_s} is not None and " if lt.nullable else ""
-                        parts.append(f"({guard}any(abs({lhs_s} - _c) < 1e-6 for _c in {cname}))")
-                    if has_none:
-                        parts.append(f"({lhs_s} is None)")
-                else:
-                    cname = self.ctx.hoist_frozenset(const_vals)
-                    parts.append(f"({lhs_s} in {cname})")
-            for de in dyn_exprs:
-                ds, dt = self._emit_score_val_expr(de, seq_vmap, seq_tmap, "query", stmts)
-                parts.append(self._emit_cmp_pair("=", lhs_s, lt, ds, dt))
-            if not parts:
-                return "False"
-            return parts[0] if len(parts) == 1 else "(" + " or ".join(parts) + ")"
-        if h in _CMP_OPS:
-            ev = [self._emit_score_val_expr(a, seq_vmap, seq_tmap, "query", stmts) for a in expr[1:]]
-            pairs = [
-                self._emit_cmp_pair(h, a_s, a_t, b_s, b_t)
-                for (a_s, a_t), (b_s, b_t) in zip(ev, ev[1:])
-            ]
-            return pairs[0] if len(pairs) == 1 else "(" + " and ".join(pairs) + ")"
-        vs, vt = self._emit_score_val_expr(expr, seq_vmap, seq_tmap, "query", stmts)
-        return self._as_bool_expr(vs, vt)
-
-    def _emit_score_expr(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-    ) -> tuple[str, str | None]:
-        """Return `(score_float_expr(i, j), valid_bool_expr(i, j) | None)`."""
-        if _is_num(expr):
-            return _fmt_num(float(expr)), None
-        if not isinstance(expr, list) or not expr:
-            vs, vt = self._emit_score_val_expr(expr, seq_vmap, seq_tmap, "query", stmts)
-            return f"float({self._safe_num(vs, vt)})", None
-        h = expr[0]
-        if h == "where":
-            pred_s = self._emit_score_pred_expr(expr[1], seq_vmap, seq_tmap, stmts)
-            sc_s, sub_m = self._emit_score_expr(expr[2], seq_vmap, seq_tmap, stmts)
-            mask = pred_s if sub_m is None else f"({pred_s} and {sub_m})"
-            return sc_s, mask
-        if h == "when":
-            a = self._emit_score_pred_expr(expr[1], seq_vmap, seq_tmap, stmts)
-            b = self._emit_score_pred_expr(expr[2], seq_vmap, seq_tmap, stmts)
-            return f"(1.0 if ({a} and {b}) else 0.0)", None
-        if h == "steer":
-            qs, qt = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "query", stmts)
-            ks, kt = self._emit_score_val_expr(expr[2], seq_vmap, seq_tmap, "key", stmts)
-            w_s = float(expr[3]) if len(expr) >= 4 else 1.0
-            qn = self._safe_num(qs, qt)
-            kn = self._safe_num(ks, kt)
-            if w_s == 1.0:
-                return f"(float({qn}) * float({kn}))", None
-            return f"({_fmt_num(w_s)} * float({qn}) * float({kn}))", None
-        if h in _CMP_OPS or h in _BOOL_OPS or h == "in?":
-            ps = self._emit_score_pred_expr(expr, seq_vmap, seq_tmap, stmts)
-            return f"(1.0 if {ps} else 0.0)", None
-        if h in _SOFT_CMP_OPS:
-            as_, at = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "query", stmts)
-            bs_, bt = self._emit_score_val_expr(expr[2], seq_vmap, seq_tmap, "query", stmts)
-            w = float(expr[3]) if len(expr) >= 4 else 1.0
-            an = self._safe_num(as_, at)
-            bn = self._safe_num(bs_, bt)
-            if h == "=~":
-                return f"(-((({an} - {bn}) / {_fmt_num(w)}) ** 2))", None
-            if h == "<>~":
-                return f"(((({an} - {bn}) / {_fmt_num(w)}) ** 2))", None
-            self.ctx.need_helper("sigmoid")
-            if h == "<~":
-                return f"_sigmoid(({bn} - {an}) / {_fmt_num(w)})", None
-            return f"_sigmoid(({an} - {bn}) / {_fmt_num(w)})", None
-        if h in ("+", "-", "*"):
-            if h == "-" and len(expr) == 2:
-                s, m = self._emit_score_expr(expr[1], seq_vmap, seq_tmap, stmts)
-                return f"(-({s}))", m
-            s0, m0 = self._emit_score_expr(expr[1], seq_vmap, seq_tmap, stmts)
-            for sub in expr[2:]:
-                si, mi = self._emit_score_expr(sub, seq_vmap, seq_tmap, stmts)
-                s0 = f"({s0} {h} {si})"
-                if mi is not None:
-                    m0 = mi if m0 is None else f"({m0} and {mi})"
-            return s0, m0
-        if h == "key":
-            vs, vt = self._emit_score_val_expr(expr[1], seq_vmap, seq_tmap, "key", stmts)
-            return f"float({self._safe_num(vs, vt)})", None
-        vs, vt = self._emit_score_val_expr(expr, seq_vmap, seq_tmap, "query", stmts)
-        return f"float({self._safe_num(vs, vt)})", None
-
-    def _emit_kernel(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-    ) -> tuple[str, str, bool]:
-        """Emit attention kernel, returning `(weights_var, has_match_var, anti)`."""
-        if expr == "uniform":
-            self.ctx.need_helper("uniform_weights")
-            wv, hv = self.ctx.fresh_tmp("_uw"), self.ctx.fresh_tmp("_uh")
-            stmts.append(f"{wv}, {hv} = _uniform_weights(n, {self.prog.causal!r})")
-            return wv, hv, False
-        if isinstance(expr, str) and expr in seq_vmap:
-            # Kernel bound to a variable (stored as tuple `(w, hm)`)
-            kv = seq_vmap[expr]
-            anti = seq_tmap[expr].anti_kernel
-            return f"{kv}[0]", f"{kv}[1]", anti
-        assert isinstance(expr, list) and expr
-        h = expr[0]
-        if h == "ema~":
-            self.ctx.need_helper("ema_weights")
-            lam = float(expr[1])
-            wv, hv = self.ctx.fresh_tmp("_ew"), self.ctx.fresh_tmp("_eh")
-            stmts.append(f"{wv}, {hv} = _ema_weights(n, {_fmt_num(lam)})")
-            return wv, hv, False
-
-        anti = h.startswith("-")
-        soft = h.endswith("~")
-        self.ctx.imports.add("from typing import Callable")
-
-        # Hard lex tie-narrowing
-        if not soft and not anti and isinstance(expr[1], list) and expr[1] and expr[1][0] == "lex":
-            self.ctx.need_helper("lex_select")
-            stage_items: list[str] = []
-            for sub in expr[1][1:]:
-                sc_s, m_s = self._emit_score_expr(sub, seq_vmap, seq_tmap, stmts)
-                m_lam = f"lambda i, j: {m_s}" if m_s is not None else "None"
-                stage_items.append(f"(lambda i, j: {sc_s}, {m_lam})")
-            wv, hv = self.ctx.fresh_tmp("_lw"), self.ctx.fresh_tmp("_lh")
-            stmts.append(f"{wv}, {hv} = _lex_select(n, {self.prog.causal!r}, [{', '.join(stage_items)}])")
-            return wv, hv, False
-
-        sc_s, m_s = self._emit_score_expr(expr[1], seq_vmap, seq_tmap, stmts)
-        m_lam = f"lambda i, j: {m_s}" if m_s is not None else "None"
-        wv, hv = self.ctx.fresh_tmp("_kw"), self.ctx.fresh_tmp("_kh")
-        if soft:
-            self.ctx.need_helper("soft_select")
-            if len(expr) >= 3:
-                if _is_num(expr[2]):
-                    t_arg = _fmt_num(float(expr[2]))
-                else:
-                    t_seq, _ = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts)
-                    t_arg = f"{t_seq}[0]"
-            else:
-                t_arg = "1.0"
-            stmts.append(
-                f"{wv}, {hv} = _soft_select(n, {self.prog.causal!r}, lambda i, j: {sc_s}, {m_lam}, temp={t_arg}, anti={anti!r})"
-            )
-        elif anti:
-            self.ctx.need_helper("anti_select")
-            stmts.append(f"{wv}, {hv} = _anti_select(n, {self.prog.causal!r}, lambda i, j: {sc_s}, {m_lam})")
-        else:
-            self.ctx.need_helper("hard_select")
-            stmts.append(f"{wv}, {hv} = _hard_select(n, {self.prog.causal!r}, lambda i, j: {sc_s}, {m_lam})")
-        return wv, hv, anti
-
-    # --- Sequence-level expression emitter (bidirectional / attention mode) ---
-
-    def _emit_seq_expr(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-        *,
-        target_var: str | None = None,
-        seq_dist_map: dict[str, str] | None = None,
-        need_dist: bool = False,
-    ) -> tuple[str, _TypeInfo]:
-        """Emit statements producing a length-`n` sequence variable, returning `(seq_var, type_info)`."""
-        if seq_dist_map is None:
-            seq_dist_map = {}
-
-        # Reference to an already-materialized sequence variable
-        if isinstance(expr, str) and expr in seq_vmap:
-            if target_var is not None and target_var != seq_vmap[expr]:
-                stmts.append(f"{target_var} = {seq_vmap[expr]}")
-                return target_var, seq_tmap[expr]
-            return seq_vmap[expr], seq_tmap[expr]
-
-        if _is_const_atom(expr):
-            cs, ct = self._emit_const(expr)
-            dest = target_var or self.ctx.fresh_tmp("_cseq")
-            stmts.append(f"{dest} = [{cs}] * n")
-            return dest, ct
-
-        if not isinstance(expr, list) or not expr:
-            dest = target_var or self.ctx.fresh_tmp("_z")
-            stmts.append(f"{dest} = [0.0] * n")
-            return dest, _TypeInfo(kind="real")
-
-        h = expr[0]
-        if h == "quote":
-            return self._emit_seq_expr(f"'{expr[1]}", seq_vmap, seq_tmap, stmts, target_var=target_var, seq_dist_map=seq_dist_map)
-
-        if h in _KERNEL_HEADS:
-            wv, hv, anti = self._emit_kernel(expr, seq_vmap, seq_tmap, stmts)
-            dest = target_var or self.ctx.fresh_tmp("_ker")
-            stmts.append(f"{dest} = ({wv}, {hv})")
-            return dest, _TypeInfo(kind="kernel", anti_kernel=anti)
-
-        if h == "rank~":
-            self.ctx.need_helper("soft_rank")
-            vs, _ = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("rk")
-            stmts.append(f"{dest} = _soft_rank({vs}, {self.prog.causal!r})")
-            return dest, _TypeInfo(kind="real")
-
-        if h == "hist-of":
-            self.ctx.need_helper("hist_of")
-            vs, _ = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("freq")
-            stmts.append(f"{dest} = _hist_of({vs}, {self.prog.causal!r})")
-            return dest, _TypeInfo(kind="real")
-
-        if h == "mean" and not self.prog.causal:
-            vs, vt = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("mu")
-            if vt.kind == "vec":
-                dom = vt.domain or self.ctx.out_dim or 1
-                m_var = self.ctx.fresh_tmp("_mvec")
-                stmts.append(f"{m_var} = [sum(_row[_k] for _row in {vs}) / n for _k in range({dom})]")
-                stmts.append(f"{dest} = [list({m_var}) for _ in range(n)]")
-                return dest, _TypeInfo(kind="vec", domain=dom)
-            m_var = self.ctx.fresh_tmp("_m")
-            stmts.append(f"{m_var} = sum({vs}) / n")
-            stmts.append(f"{dest} = [{m_var}] * n")
-            return dest, _TypeInfo(kind="real")
-
-        if h == "exists?" and not self.prog.causal:
-            ps, pt = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("has_match")
-            if pt.kind == "bool" and not pt.nullable:
-                stmts.append(f"{dest} = [any({ps})] * n")
-            else:
-                stmts.append(f"{dest} = [any(_v > 0.5 for _v in {ps})] * n")
-            return dest, _TypeInfo(kind="bool", domain=2, is_int=True)
-
-        if h == "gather":
-            addr_s, at = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            val_s, vt = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("gathered")
-            if not self.prog.causal:
-                stmts.append(
-                    f"{dest} = [{val_s}[int(_a)] if 0 <= int(_a) < n else 0 for _a in {addr_s}]"
-                )
-            else:
-                stmts.append(
-                    f"{dest} = [{val_s}[int(_a)] if 0 <= int(_a) <= _i else 0 for _i, _a in enumerate({addr_s})]"
-                )
-            return dest, _TypeInfo(kind=vt.kind, domain=vt.domain, nullable=vt.nullable, is_tok_str=vt.is_tok_str, is_int=vt.is_int)
-
-        if h == "fetch":
-            wv, hv, anti = self._emit_kernel(expr[1], seq_vmap, seq_tmap, stmts)
-            val_s, vt = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            has_def = len(expr) >= 4
-            def_s = "None"
-            dt: _TypeInfo | None = None
-            if has_def:
-                def_s, dt = self._emit_seq_expr(expr[3], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            dest = target_var or self.ctx.alloc_local("fetched")
-            nullable = (dt is not None and dt.nullable) or (not has_def and vt.nullable)
-
-            if anti and vt.kind in ("enum", "pos"):
-                self.ctx.need_helper("anti_fetch_enum")
-                dom_s = "n" if vt.kind == "pos" else (repr(vt.domain) if vt.domain is not None else "None")
-                stmts.append(f"{dest} = _anti_fetch_enum({wv}, {hv}, {val_s}, {dom_s}, {def_s})")
-                return dest, _TypeInfo(
-                    kind=vt.kind, domain=vt.domain, nullable=nullable, is_tok_str=vt.is_tok_str, is_int=not vt.is_tok_str
-                )
-            if not anti and vt.kind == "enum":
-                self.ctx.need_helper("fetch_enum")
-                stmts.append(f"{dest} = _fetch_enum({wv}, {hv}, {val_s}, {def_s})")
-                has_sd = (not has_def) or (dt is not None and dt.nullable)
-                if need_dist and has_sd:
-                    self.ctx.need_helper("fetch_enum_dist")
-                    sd_v = self.ctx.fresh_tmp("_dist")
-                    def_is_none = dt is not None and dt.nullable
-                    stmts.append(f"{sd_v} = _fetch_enum_dist({wv}, {hv}, {val_s}, {def_is_none!r})")
-                    seq_dist_map[dest] = sd_v
-                return dest, _TypeInfo(
-                    kind=vt.kind, domain=vt.domain, nullable=nullable, is_tok_str=vt.is_tok_str,
-                    is_int=vt.is_int, has_sparse_dist=has_sd,
-                )
-            if vt.kind == "vec":
-                self.ctx.need_helper("fetch_vec")
-                stmts.append(f"{dest} = _fetch_vec({wv}, {hv}, {val_s}, {def_s}, anti={anti!r})")
-                return dest, _TypeInfo(kind="vec", domain=vt.domain)
-            self.ctx.need_helper("fetch_scalar")
-            stmts.append(f"{dest} = _fetch_scalar({wv}, {hv}, {val_s}, {def_s}, anti={anti!r})")
-            return dest, _TypeInfo(kind=vt.kind, domain=vt.domain, nullable=nullable, is_int=False)
-
-        if h == "gated-pool":
-            wv, hv, anti = self._emit_kernel(expr[1], seq_vmap, seq_tmap, stmts)
-            by_s, by_t = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            fn = expr[3]
-            param, fn_body = str(fn[1][0]), fn[2]
-            dest = target_var or self.ctx.alloc_local("pooled")
-            c_var = self.ctx.alloc_local(param)
-            dom_s = repr(by_t.domain) if by_t.domain is not None else f"(max({by_s}) + 1 if {by_s} else 0)"
-            stmts.append(f"{dest} = [0.0] * n")
-            stmts.append(f"for {c_var} in sorted(set({by_s})):")
-            stmts.append(f"    if {c_var} < 0 or {c_var} >= {dom_s}:")
-            stmts.append("        continue")
-            sub_stmts: list[str] = []
-            c_seq = self.ctx.fresh_tmp("_cseq")
-            sub_stmts.append(f"{c_seq} = [{c_var}] * n")
-            sub_vmap = dict(seq_vmap)
-            sub_tmap = dict(seq_tmap)
-            sub_vmap[param] = c_seq
-            sub_tmap[param] = _TypeInfo(kind="enum", domain=by_t.domain, is_int=True)
-            vc_s, _ = self._emit_seq_expr(fn_body, sub_vmap, sub_tmap, sub_stmts, seq_dist_map=seq_dist_map)
-            sign_s = "-" if anti else ""
-            sub_stmts.append(f"for _i in range(n):")
-            sub_stmts.append(f"    if {by_s}[_i] == {c_var}:")
-            sub_stmts.append(f"        {dest}[_i] = {sign_s}sum(_w * _v for _w, _v in zip({wv}[_i], {vc_s}))")
-            for sl in sub_stmts:
-                stmts.append("    " + sl)
-            return dest, _TypeInfo(kind="real")
-
-        if h in ("let", "let*"):
-            sub_v = dict(seq_vmap)
-            sub_t = dict(seq_tmap)
-            if h == "let":
-                bound = []
-                for b in expr[1]:
-                    b_raw = str(b[0])
-                    b_var = self.ctx.alloc_local(b_raw)
-                    bs, bt = self._emit_seq_expr(b[1], seq_vmap, seq_tmap, stmts, target_var=b_var, seq_dist_map=seq_dist_map)
-                    bound.append((b_raw, bs, bt))
-                for b_raw, bs, bt in bound:
-                    sub_v[b_raw] = bs
-                    sub_t[b_raw] = bt
-            else:
-                for b in expr[1]:
-                    b_raw = str(b[0])
-                    b_var = self.ctx.alloc_local(b_raw)
-                    bs, bt = self._emit_seq_expr(b[1], sub_v, sub_t, stmts, target_var=b_var, seq_dist_map=seq_dist_map)
-                    sub_v[b_raw] = bs
-                    sub_t[b_raw] = bt
-            res_s, res_t = "", _TypeInfo()
-            for idx, e in enumerate(expr[2:]):
-                tv = target_var if idx == len(expr[2:]) - 1 else None
-                res_s, res_t = self._emit_seq_expr(
-                    e, sub_v, sub_t, stmts, target_var=tv, seq_dist_map=seq_dist_map, need_dist=need_dist
-                )
-            return res_s, res_t
-
-        # Propagate `sparse_dist` through `if` and `at` when needed by downstream `copy`!
-        if need_dist and h == "if":
-            c_seq, ct = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            t_seq, tt = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map, need_dist=True)
-            f_seq, ft = self._emit_seq_expr(expr[3], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map, need_dist=True)
-            dest = target_var or self.ctx.fresh_tmp("_if")
-            stmts.append(f"{dest} = [{t_seq}[_i] if {c_seq}[_i] else {f_seq}[_i] for _i in range(n)]")
-            if t_seq in seq_dist_map and expr[3] == "'none":
-                sd_v = self.ctx.fresh_tmp("_dist")
-                stmts.append(f"{sd_v} = [{seq_dist_map[t_seq]}[_i] if {c_seq}[_i] else {{}} for _i in range(n)]")
-                seq_dist_map[dest] = sd_v
-            elif f_seq in seq_dist_map and expr[2] == "'none":
-                sd_v = self.ctx.fresh_tmp("_dist")
-                stmts.append(f"{sd_v} = [{{}} if {c_seq}[_i] else {seq_dist_map[f_seq]}[_i] for _i in range(n)]")
-                seq_dist_map[dest] = sd_v
-            dom = tt.domain if tt.domain is not None else ft.domain
-            return dest, _TypeInfo(
-                kind=tt.kind if not tt.nullable else ft.kind,
-                domain=dom,
-                nullable=tt.nullable or ft.nullable,
-                is_tok_str=tt.is_tok_str or ft.is_tok_str,
-                is_int=(tt.is_int or tt.nullable) and (ft.is_int or ft.nullable),
-                has_sparse_dist=dest in seq_dist_map,
-            )
-
-        if need_dist and h == "at":
-            p_seq, _ = self._emit_seq_expr(expr[1], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map)
-            v_seq, vt = self._emit_seq_expr(expr[2], seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map, need_dist=True)
-            dest = target_var or self.ctx.fresh_tmp("_at")
-            zero = f"[0.0] * {vt.domain or 1}" if vt.kind == "vec" else ("0" if vt.is_int else "0.0")
-            stmts.append(f"{dest} = [{v_seq}[_i] if {p_seq}[_i] else {zero} for _i in range(n)]")
-            if v_seq in seq_dist_map:
-                sd_v = self.ctx.fresh_tmp("_dist")
-                stmts.append(f"{sd_v} = [{seq_dist_map[v_seq]}[_i] if {p_seq}[_i] else {{}} for _i in range(n)]")
-                seq_dist_map[dest] = sd_v
-            return dest, _TypeInfo(kind=vt.kind, domain=vt.domain, is_tok_str=vt.is_tok_str, is_int=vt.is_int, has_sparse_dist=dest in seq_dist_map)
-
-        # General elementwise / causal-subform / combine sequence pass!
-        # First materialize any non-streamable subexpressions (e.g. `fetch` inside `(+ p1 (fetch ...))`)
-        mat_expr, sub_vmap, sub_tmap = self._materialize_non_step_subexprs(expr, seq_vmap, seq_tmap, stmts, seq_dist_map)
-
-        dest = target_var or self.ctx.fresh_tmp("_seq")
-        step_vmap: dict[str, str] = {}
-        step_dist_map: dict[str, str] = {}
-        for k, sv in sub_vmap.items():
-            if k == "n":
-                step_vmap[k] = "n"
-            elif k == "pos" and sv == "pos":
-                step_vmap[k] = "t"
-            else:
-                step_vmap[k] = f"{sv}[t]"
-                if sv in seq_dist_map:
-                    step_dist_map[k] = f"{seq_dist_map[sv]}[t]"
-
-        state_inits: list[str] = []
-        post_updates: list[str] = []
-        loop_stmts: list[str] = []
-        store_map: dict[str, tuple[str, _TypeInfo]] = {}
-        res_s, res_t = self._emit_step_expr(
-            mat_expr,
-            step_vmap,
-            sub_tmap,
-            loop_stmts,
-            state_inits,
-            post_updates,
-            store_map,
-            step_dist_map,
-            in_loop=True,
-        )
-        stmts.extend(state_inits)
-        if not loop_stmts and not post_updates and not state_inits:
-            stmts.append(f"{dest} = [{res_s} for t in range(n)]")
-        else:
-            stmts.append(f"{dest} = []")
-            stmts.append("for t in range(n):")
-            for ls in loop_stmts:
-                stmts.append("    " + ls)
-            stmts.append(f"    {dest}.append({res_s})")
-            for pu in post_updates:
-                stmts.append("    " + pu)
-        return dest, res_t
-
-    def _materialize_non_step_subexprs(
-        self,
-        expr: Any,
-        seq_vmap: dict[str, str],
-        seq_tmap: dict[str, _TypeInfo],
-        stmts: list[str],
-        seq_dist_map: dict[str, str],
-    ) -> tuple[Any, dict[str, str], dict[str, _TypeInfo]]:
-        """Replace any attention/sequence-only subexpressions inside `expr` with materialized sequence vars."""
-        sub_v = dict(seq_vmap)
-        sub_t = dict(seq_tmap)
-        non_step_heads = _KERNEL_HEADS | {"fetch", "gated-pool", "rank~", "hist-of", "gather"}
-
-        def _walk(e: Any, *, under_copy: bool = False) -> Any:
-            if not isinstance(e, list) or not e:
-                return e
-            h = e[0]
-            if not isinstance(h, str):
-                return [_walk(a, under_copy=under_copy) for a in e]
-            if h in ("quote", "?"):
-                return e
-            if h == "bin" and len(e) == 3 and isinstance(e[2], list):
-                return [h, _walk(e[1]), [_walk(c) for c in e[2]]]
-            if h in non_step_heads or (h in ("mean", "exists?") and not self.prog.causal):
-                tmp_key = self.ctx.fresh_tmp("_mat")
-                sv, st = self._emit_seq_expr(
-                    e, sub_v, sub_t, stmts, target_var=tmp_key, seq_dist_map=seq_dist_map, need_dist=under_copy
-                )
-                sub_v[tmp_key] = sv
-                sub_t[tmp_key] = st
-                return tmp_key
-            if h == "copy" and len(e) >= 2:
-                return [h, _walk(e[1], under_copy=True), *(_walk(a) for a in e[2:])]
-            if h == "in?" and len(e) == 3 and isinstance(e[2], list):
-                return [h, _walk(e[1]), [_walk(v) for v in e[2]]]
-            if h == "cond":
-                return [h, *[["else" if cl[0] == "else" else _walk(cl[0]), _walk(cl[1])] for cl in e[1:]]]
-            if h == "case":
-                return [h, _walk(e[1]), *[[cl[0], _walk(cl[1])] for cl in e[2:]]]
-            if h in ("let", "let*"):
-                binds = [[b[0], _walk(b[1])] for b in e[1]]
-                return [h, binds, *(_walk(x) for x in e[2:])]
-            if h == "combine":
-                out_r = [h]
-                for r in e[1:]:
-                    if isinstance(r, list) and r and r[0] == "copy":
-                        out_r.append(_walk(r))
-                    elif isinstance(r, list) and len(r) in (3, 4) and r[0] in ("boost", "suppress"):
-                        _, inner = _unwrap_out(r[2])
-                        if shrdlu._is_target_list(inner):
-                            w_part = [_walk(r[3])] if len(r) == 4 else []
-                            out_r.append([r[0], _walk(r[1]), r[2], *w_part])
-                        else:
-                            out_r.append([r[0], *(_walk(a) for a in r[1:])])
-                    else:
-                        out_r.append(_walk(r))
-                return out_r
-            return [h, *(_walk(a) for a in e[1:])]
-
-        return _walk(expr), sub_v, sub_t
-
-    # --- Top-level assembly: pure streaming vs hybrid vs sequence ---
-
-    def _emit_pure_streaming(self) -> tuple[list[str], _TypeInfo]:
-        """Emit a single fused `for t, tok in enumerate(tokens):` streaming loop!"""
-        is_disc = self.prog.vocab is not None or self.prog.tokenizer is not None
-        seq_param = "tokens" if is_disc else "xs"
-        elem_var = "tok" if is_disc else "x_val"
-
-        vmap: dict[str, str] = {"n": "n"}
-        tmap: dict[str, _TypeInfo] = dict(self.base_types)
-        if is_disc:
-            vmap["in"] = elem_var
-        else:
-            vmap["x"] = elem_var
-        if not self.prog.nope:
-            vmap["pos"] = "t"
-
-        state_inits: list[str] = []
-        loop_stmts: list[str] = []
-        post_updates: list[str] = []
-        store_map: dict[str, tuple[str, _TypeInfo]] = {}
-
-        body = self.prog.body
-        n_forms = len(body)
-        final_s = "0"
-        final_t = _TypeInfo()
-
-        for idx, form in enumerate(body):
-            is_last = idx == n_forms - 1
-            if not is_last and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-                raw_name = str(form[1])
-                py_name = self.ctx.alloc_local(raw_name, prefer_exact=True)
-                rhs = form[2]
-                gloss = self.glosses.get(raw_name)
-                before_len = len(loop_stmts)
-                val_s, val_t = self._emit_step_expr(
-                    rhs, vmap, tmap, loop_stmts, state_inits, post_updates, store_map,
-                    in_loop=True, target_var=py_name,
-                )
-                if val_s != py_name:
-                    comment = f"  # {gloss}" if gloss else ""
-                    loop_stmts.append(f"{py_name} = {val_s}{comment}")
-                elif gloss and len(loop_stmts) > before_len:
-                    loop_stmts[before_len] = f"{loop_stmts[before_len]}  # {gloss}"
-                vmap[raw_name] = py_name
-                tmap[raw_name] = val_t
-            else:
-                final_s, final_t = self._emit_step_expr(
-                    form, vmap, tmap, loop_stmts, state_inits, post_updates, store_map,
-                    in_loop=True,
-                )
-
-        # Check if `t` or `n` is actually referenced in the generated code
-        all_inner = "\n".join(state_inits + loop_stmts + post_updates + [final_s])
-        uses_t = bool(re.search(r"\bt\b", all_inner))
-        uses_n = bool(re.search(r"\bn\b", all_inner))
-
-        fn_lines: list[str] = []
-        if uses_n:
-            fn_lines.append(f"n = len({seq_param})")
-        fn_lines.extend(state_inits)
-
-        elem_ty = _format_type_annotation(final_t, self.ctx.is_tok)
-        if self.prog.readout == "all":
-            fn_lines.append(f"outputs: list[{elem_ty}] = []")
-        else:
-            default_res = "{}" if (final_t.kind == "logits" and self.ctx.is_tok) else (
-                f"[0.0] * {self.ctx.out_dim}" if final_t.kind == "logits" else "None"
-            )
-            res_var = self.ctx.alloc_local("result")
-            fn_lines.append(f"{res_var}: Any = {default_res}")
-            self.ctx.imports.add("from typing import Any")
-
-        if uses_t:
-            fn_lines.append(f"for t, {elem_var} in enumerate({seq_param}):")
-        else:
-            fn_lines.append(f"for {elem_var} in {seq_param}:")
-
-        for ls in loop_stmts:
-            fn_lines.append("    " + ls)
-        if self.prog.readout == "all":
-            fn_lines.append(f"    outputs.append({final_s})")
-        else:
-            fn_lines.append(f"    {res_var} = {final_s}")
-        for pu in post_updates:
-            fn_lines.append("    " + pu)
-
-        if self.prog.readout == "all":
-            fn_lines.append("return outputs")
-        else:
-            fn_lines.append(f"return {res_var}")
-        return fn_lines, final_t
-
-    def _emit_hybrid_or_sequence(self) -> tuple[list[str], _TypeInfo]:
-        """Emit hybrid (causal streaming prefix + sequence passes) or full sequence-level code."""
-        is_disc = self.prog.vocab is not None or self.prog.tokenizer is not None
-        seq_param = "tokens" if is_disc else "xs"
-        elem_var = "tok" if is_disc else "x_val"
-
-        seq_vmap: dict[str, str] = {"n": "n"}
-        seq_tmap: dict[str, _TypeInfo] = dict(self.base_types)
-        seq_dist_map: dict[str, str] = {}
-        if is_disc:
-            seq_vmap["in"] = seq_param
-        else:
-            seq_vmap["x"] = seq_param
-
-        stmts: list[str] = [f"n = len({seq_param})"]
-        if not self.prog.nope:
-            stmts.append("pos = list(range(n))")
-            seq_vmap["pos"] = "pos"
-
-        body = self.prog.body
-        n_forms = len(body)
-
-        # Identify maximal streamable causal prefix (at least 1 non-trivial binding before first attention form)
-        prefix_end = 0
-        if self.prog.causal:
-            avail = set(seq_vmap.keys())
-            for idx in range(n_forms - 1):
-                form = body[idx]
-                if isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-                    if _is_streamable_expr(form[2], self.prog, avail):
-                        avail.add(str(form[1]))
-                        prefix_end = idx + 1
-                        continue
-                break
-
-        # Emit fused causal prefix if prefix_end > 0
-        if prefix_end > 0:
-            # Determine which prefix bindings are read by the remainder of the program
-            needed_after: set[str] = set()
-            for form in body[prefix_end:]:
-                shrdlu_opt._collect_free_refs(form, needed_after, include_holes=True)
-
-            step_vmap: dict[str, str] = {"n": "n"}
-            step_tmap: dict[str, _TypeInfo] = dict(self.base_types)
-            if is_disc:
-                step_vmap["in"] = elem_var
-            else:
-                step_vmap["x"] = elem_var
-            if not self.prog.nope:
-                step_vmap["pos"] = "t"
-
-            state_inits: list[str] = []
-            loop_stmts: list[str] = []
-            post_updates: list[str] = []
-            store_map: dict[str, tuple[str, _TypeInfo]] = {}
-            rec_lists: list[tuple[str, str, str, _TypeInfo]] = []  # (raw_name, list_var, step_var, ti)
-
-            for idx in range(prefix_end):
-                form = body[idx]
-                raw_name = str(form[1])
-                rhs = form[2]
-                gloss = self.glosses.get(raw_name)
-                if raw_name in needed_after:
-                    list_var = self.ctx.alloc_local(raw_name, prefer_exact=True)
-                    step_var = self.ctx.alloc_local(f"{raw_name}_t")
-                else:
-                    list_var = ""
-                    step_var = self.ctx.alloc_local(raw_name, prefer_exact=True)
-                before_len = len(loop_stmts)
-                val_s, val_t = self._emit_step_expr(
-                    rhs, step_vmap, step_tmap, loop_stmts, state_inits, post_updates, store_map,
-                    in_loop=True, target_var=step_var,
-                )
-                if val_s != step_var:
-                    comment = f"  # {gloss}" if gloss else ""
-                    loop_stmts.append(f"{step_var} = {val_s}{comment}")
-                elif gloss and len(loop_stmts) > before_len:
-                    loop_stmts[before_len] = f"{loop_stmts[before_len]}  # {gloss}"
-                step_vmap[raw_name] = step_var
-                step_tmap[raw_name] = val_t
-                if list_var:
-                    rec_lists.append((raw_name, list_var, step_var, val_t))
-
-            stmts.extend(state_inits)
-            for raw_name, list_var, _, val_t in rec_lists:
-                if val_t.kind == "store":
-                    self.ctx.imports.add("from typing import Any")
-                ty = _format_type_annotation(val_t, self.ctx.is_tok)
-                stmts.append(f"{list_var}: list[{ty}] = []")
-            all_inner = "\n".join(state_inits + loop_stmts + post_updates)
-            uses_t = bool(re.search(r"\bt\b", all_inner))
-            stmts.append(f"for t, {elem_var} in enumerate({seq_param}):" if uses_t else f"for {elem_var} in {seq_param}:")
-            for ls in loop_stmts:
-                stmts.append("    " + ls)
-            for _, list_var, step_var, val_t in rec_lists:
-                if val_t.kind == "store":
-                    if val_t.val_info is not None and val_t.val_info.kind == "vec":
-                        stmts.append(f"    {list_var}.append({{_k: list(_v) for _k, _v in {step_var}.items()}})")
-                    else:
-                        stmts.append(f"    {list_var}.append(dict({step_var}))")
-                elif val_t.kind == "vec":
-                    stmts.append(f"    {list_var}.append(list({step_var}))")
-                else:
-                    stmts.append(f"    {list_var}.append({step_var})")
-            for pu in post_updates:
-                stmts.append("    " + pu)
-            for raw_name, list_var, _, val_t in rec_lists:
-                seq_vmap[raw_name] = list_var
-                seq_tmap[raw_name] = val_t
-
-        # Emit remaining sequence-level bindings and final expression
-        final_seq = ""
-        final_t = _TypeInfo()
-        for idx in range(prefix_end, n_forms):
-            form = body[idx]
-            is_last = idx == n_forms - 1
-            if not is_last and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-                raw_name = str(form[1])
-                py_name = self.ctx.alloc_local(raw_name, prefer_exact=True)
-                gloss = self.glosses.get(raw_name)
-                before_len = len(stmts)
-                need_d = raw_name in self.copy_sources
-                sv, st = self._emit_seq_expr(
-                    form[2], seq_vmap, seq_tmap, stmts,
-                    target_var=py_name, seq_dist_map=seq_dist_map, need_dist=need_d,
-                )
-                if gloss and len(stmts) > before_len:
-                    stmts[before_len] = f"{stmts[before_len]}  # {gloss}"
-                seq_vmap[raw_name] = sv
-                seq_tmap[raw_name] = st
-            else:
-                final_seq, final_t = self._emit_seq_expr(
-                    form, seq_vmap, seq_tmap, stmts, seq_dist_map=seq_dist_map
-                )
-
-        # Round `pos` float outputs on classification readouts (`out > 1`)
-        round_pos = final_t.kind == "pos" and not final_t.is_int and self.ctx.out_dim != 1
-        if self.prog.readout == "last":
-            if round_pos:
-                stmts.append(f"return int(round({final_seq}[-1]))")
-            else:
-                stmts.append(f"return {final_seq}[-1]")
-        else:
-            if round_pos:
-                stmts.append(f"return [int(round(_v)) for _v in {final_seq}]")
-            else:
-                stmts.append(f"return {final_seq}")
-        return stmts, final_t
+        if vt.kind == "vec":
+            if vt.sparse:
+                return "{}"
+            ln = vt.length or 0
+            if vt.elem == "bool":
+                return f"[False] * {ln}"
+            if vt.elem == "int":
+                return f"[None] * {ln}"
+            return f"[0.0] * {ln}"
+        return "0.0"
+
+    def _can_stream(self) -> bool:
+        """Return True if the entire program fuses cleanly into one causal streaming loop."""
+        if not self.prog.causal:
+            return False
+        for stmt in self.prog.body:
+            if _has_any_form(stmt, _ATTEND_MACROS | frozenset({"attend", "attend~"})):
+                return False
+        return True
+
+    # --- Top-level emit --------------------------------------------------------------------------
 
     def emit(self) -> str:
-        # Decide pure streaming vs hybrid/sequence
-        avail = set(self.base_types.keys())
-        pure_stream = self.prog.causal
-        if pure_stream:
-            for idx, form in enumerate(self.prog.body):
-                is_last = idx == len(self.prog.body) - 1
-                if not is_last and isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep"):
-                    if not _is_streamable_expr(form[2], self.prog, avail):
-                        pure_stream = False
-                        break
-                    avail.add(str(form[1]))
-                else:
-                    if not _is_streamable_expr(form, self.prog, avail):
-                        pure_stream = False
-                        break
-
-        if pure_stream:
-            body_lines, final_t = self._emit_pure_streaming()
+        if self._can_stream():
+            fn_lines = self._emit_streaming()
         else:
-            body_lines, final_t = self._emit_hybrid_or_sequence()
+            fn_lines = self._emit_array_ssa()
 
-        # Check if `Any` or `Callable` is needed in annotations/helpers
-        body_blob = "\n".join(body_lines + self.ctx.helpers + self.ctx.rule_tables)
-        if re.search(r"\bAny\b", body_blob):
-            self.ctx.imports.add("from typing import Any")
-        if re.search(r"\bCallable\b", body_blob):
-            self.ctx.imports.add("from typing import Callable")
-        # Consolidate typing imports cleanly
-        typing_names = sorted(
-            nm
-            for imp in list(self.ctx.imports)
-            if imp.startswith("from typing import ")
-            for nm in [s.strip() for s in imp[len("from typing import "):].split(",")]
-        )
-        other_imports = sorted(imp for imp in self.ctx.imports if not imp.startswith("from typing import "))
-        import_lines = ["from __future__ import annotations"]
-        if other_imports:
-            import_lines.append("")
-            import_lines.extend(other_imports)
-        if typing_names:
-            if not other_imports:
-                import_lines.append("")
-            import_lines.append(f"from typing import {', '.join(dict.fromkeys(typing_names))}")
-
-        # Header comment
-        hdr_parts = [self.prog.arch, f"n={self.prog.n}"]
+        parts: list[str] = []
+        hdr_tags = [self.prog.arch, f"n={self.prog.n}"]
         if self.prog.tokenizer:
-            hdr_parts.append(f"tokenizer={self.prog.tokenizer!r}")
+            hdr_tags.append(f"tokenizer={self.prog.tokenizer!r}")
         elif self.prog.vocab is not None:
-            hdr_parts.append(f"vocab={self.prog.vocab}")
+            hdr_tags.append(f"in={self.prog.vocab}")
         else:
-            hdr_parts.append("val")
-        hdr_parts.append(f"out={self.prog.out}")
-        hdr_parts.append(f"readout={self.prog.readout}")
-        if self.prog.causal:
-            hdr_parts.append("causal")
-        if self.prog.nope:
-            hdr_parts.append("nope")
-        header_comment = f"# Detranspiled from shrdlu ({', '.join(hdr_parts)})"
+            hdr_tags.append("val")
+        if self.prog.bidirectional:
+            hdr_tags.append("bidirectional")
+        if self.prog.ape:
+            hdr_tags.append("ape")
+        hdr_tags.append(f"readout={self.prog.readout}")
+        parts.append(f"# Detranspiled from shrdlu v4 ({', '.join(hdr_tags)})")
 
-        sections: list[str] = [header_comment + "\n" + "\n".join(import_lines)]
+        if self.imports:
+            for mod in sorted(self.imports):
+                parts.append(f"import {mod}")
+            parts.append("")
 
-        if self.ctx.constants:
-            sections.append("\n".join(defn for _, defn in self.ctx.constants))
-
-        if self.ctx.helpers:
-            sections.append("\n\n".join(self.ctx.helpers))
-
-        if self.ctx.rule_tables:
-            sections.append("\n\n".join(self.ctx.rule_tables))
-
-        # Decorator fallback + function signature
-        dec_block: list[str] = []
         if self.include_decorator:
-            dec_block.append("def shrdlu_program(**_):")
-            dec_block.append("    return lambda fn: fn")
-            dec_block.append("")
-            dec_args = [f"arch={self.prog.arch!r}", f"n={self.prog.n}"]
-            if self.prog.tokenizer is not None:
-                dec_args.append(f"tokenizer={self.prog.tokenizer!r}")
-            elif self.prog.vocab is not None:
-                dec_args.append(f"vocab={self.prog.vocab}")
-            else:
-                dec_args.append("val=True")
-            dec_args.append(f"out={self.prog.out}")
-            dec_args.append(f"readout={self.prog.readout!r}")
-            dec_args.append(f"causal={self.prog.causal!r}")
-            dec_args.append(f"nope={self.prog.nope!r}")
-            dec_block.append(f"@shrdlu_program({', '.join(dec_args)})")
+            parts.append("def shrdlu_program(**_kwargs):")
+            parts.append("    return lambda fn: fn")
+            parts.append("")
 
-        if self.prog.tokenizer is not None:
-            in_sig = "tokens: list[str]"
-        elif self.prog.vocab is not None:
-            in_sig = "tokens: list[int]"
+        if self.constants:
+            for _, line in self.constants:
+                parts.append(line)
+            parts.append("")
+
+        if self.helpers:
+            for h_def in self.helpers:
+                parts.append(h_def)
+                parts.append("")
+
+        if self.include_decorator:
+            parts.append(self._format_decorator())
+
+        parts.extend(fn_lines)
+        return "\n".join(parts).rstrip() + "\n"
+
+    def _format_decorator(self) -> str:
+        p = self.prog
+        args = [f"arch={p.arch!r}", f"n={p.n}"]
+        if p.tokenizer is not None:
+            args.append(f"tokenizer={p.tokenizer!r}")
+        elif p.vocab is not None:
+            args.append(f"vocab={p.vocab}")
         else:
-            in_sig = "xs: list[float]"
-        elem_ty = _format_type_annotation(final_t, self.ctx.is_tok)
-        ret_ty = f"list[{elem_ty}]" if self.prog.readout == "all" else elem_ty
+            args.append("val=True")
 
-        fn_block = dec_block + [f"def {self.func_name}({in_sig}) -> {ret_ty}:"]
-        fn_block.extend("    " + line for line in body_lines)
-        sections.append("\n".join(fn_block))
+        if p.out_kind == "real":
+            args.append("out='real'")
+        elif p.out_kind == "labels":
+            lbls = tuple(s.lstrip("'") for s in p.out_labels)
+            args.append(f"out={lbls!r}")
+        elif p.out_kind == "int_none" and p.out is not None:
+            args.append(f"out=({p.out - 1}, 'none')")
+        elif p.out_kind == "int" and p.out is not None:
+            args.append(f"out={p.out}")
+        elif p.out_kind == "tokenizer":
+            args.append("out=None")
 
-        return "\n\n".join(sections) + "\n"
+        args.append(f"readout={p.readout!r}")
+        if p.arch == "btga":
+            if p.bidirectional:
+                args.append("bidirectional=True")
+            if p.ape:
+                args.append("ape=True")
+        if p.blocks is not None:
+            args.append(f"blocks={p.blocks!r}")
+        return f"@shrdlu_program({', '.join(args)})"
+
+    # --- Mode A: Single-pass causal streaming loop -----------------------------------------------
+
+    def _emit_streaming(self) -> list[str]:
+        p = self.prog
+        env_t = dict(self.ti.base_env)
+        sints = dict(self.ti.base_sints)
+        env_py: dict[str, str] = {"n": "n"}
+        if p.out is not None:
+            env_py["out"] = str(p.out)
+        tok_var = "tok" if self.in_param == "tokens" else "x_t"
+        self.used_names.add(tok_var)
+        if p.vocab is not None or p.tokenizer is not None:
+            env_py["in"] = tok_var
+        else:
+            env_py["x"] = tok_var
+        if p.ape:
+            env_py["pos"] = "t"
+
+        init_lines: list[str] = []
+        step_lines: list[str] = []
+        # Map stream-id -> history list var name (when `prev` reads a computed expression)
+        hist_vars: dict[str, str] = {}
+        # Map shrdlu dict name -> (py_dict_var, dict_vtype)
+        dict_vars: dict[str, tuple[str, _VType]] = {}
+
+        def _get_hist_for_expr(target_expr: Any, cur_py: dict[str, str], cur_t: dict[str, _VType], cur_s: dict[str, int]) -> tuple[str, _VType]:
+            # Fast path: `in` or `x` directly uses the input sequence!
+            if target_expr == "in" and self.in_param == "tokens":
+                return "tokens", cur_t["in"]
+            if target_expr == "x" and self.in_param == "xs":
+                return "xs", cur_t["x"]
+            key = shrdlu.format_expr(target_expr)
+            vt = self.ti.infer(target_expr, cur_t, cur_s)
+            if key not in hist_vars:
+                hv = self._fresh_tmp("_hist_")
+                init_lines.append(f"{hv} = []")
+                val_py = emit_step_expr(target_expr, cur_py, cur_t, cur_s)
+                step_lines.append(f"{hv}.append({val_py})")
+                hist_vars[key] = hv
+            return hist_vars[key], vt
+
+        def emit_step_expr(
+            expr: Any,
+            cur_py: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            # Atoms
+            if expr is True or expr == "#t":
+                return "True"
+            if expr is False or expr == "#f":
+                return "False"
+            if shrdlu._is_neg_inf(expr):
+                return "float('-inf')"
+            if _is_num(expr):
+                return _fmt_num(expr)
+            if asm.is_str_lit(expr):
+                return repr(asm.unquote_str(expr))
+            if shrdlu._is_sym(expr):
+                if expr == "'none":
+                    return "None"
+                if expr in self.label_consts:
+                    return self.label_consts[expr]
+                return repr(expr)
+            if isinstance(expr, str):
+                return cur_py.get(expr, expr)
+            if not isinstance(expr, list) or not expr:
+                return "None"
+
+            h = expr[0]
+
+            # Bindings
+            if h in ("let", "let*"):
+                loc_py = dict(cur_py)
+                loc_t = dict(cur_t)
+                loc_s = dict(cur_s)
+                if h == "let":
+                    rhs_vals = [emit_step_expr(b[1], cur_py, cur_t, cur_s, prefer_name=b[0]) for b in expr[1]]
+                    rhs_ts = [self.ti.infer(b[1], cur_t, cur_s) for b in expr[1]]
+                    for b, rv, rt in zip(expr[1], rhs_vals, rhs_ts):
+                        if rt.kind == "dict" and rv in dict_vars:
+                            loc_py[b[0]] = rv
+                        else:
+                            vn = self._alloc_local(b[0])
+                            step_lines.append(f"{vn} = {rv}")
+                            loc_py[b[0]] = vn
+                        loc_t[b[0]] = rt
+                        si = self.ti.static_int(b[1], cur_t, cur_s)
+                        if si is not None:
+                            loc_s[b[0]] = si
+                else:
+                    for b in expr[1]:
+                        rt = self.ti.infer(b[1], loc_t, loc_s)
+                        rv = emit_step_expr(b[1], loc_py, loc_t, loc_s, prefer_name=b[0])
+                        if rt.kind == "dict" and rv in dict_vars:
+                            loc_py[b[0]] = rv
+                        else:
+                            vn = self._alloc_local(b[0])
+                            step_lines.append(f"{vn} = {rv}")
+                            loc_py[b[0]] = vn
+                        loc_t[b[0]] = rt
+                        si = self.ti.static_int(b[1], loc_t, loc_s)
+                        if si is not None:
+                            loc_s[b[0]] = si
+                res = "None"
+                for e in expr[2:]:
+                    res = emit_step_expr(e, loc_py, loc_t, loc_s)
+                return res
+
+            # Local history
+            if h == "prev":
+                k = self.ti.static_int(expr[2], cur_t, cur_s) if len(expr) >= 3 else 1
+                assert k is not None
+                if k == 0:
+                    return emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                hlist, src_t = _get_hist_for_expr(expr[1], cur_py, cur_t, cur_s)
+                pad_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else self._default_py_expr(src_t)
+                return f"({hlist}[t - {k}] if t >= {k} else {pad_py})"
+
+            if h == "window":
+                k = self.ti.static_int(expr[1], cur_t, cur_s)
+                assert k is not None
+                hlist, src_t = _get_hist_for_expr(expr[2], cur_py, cur_t, cur_s)
+                pad_py = self._default_py_expr(src_t)
+                return f"[{hlist}[t - _i] if t >= _i else {pad_py} for _i in range({k})]"
+
+            if h == "ngram?":
+                pat_e = expr[1]
+                hlist, _ = _get_hist_for_expr(expr[2], cur_py, cur_t, cur_s)
+                pat_py = emit_step_expr(pat_e, cur_py, cur_t, cur_s)
+                pat_t = self.ti.infer(pat_e, cur_t, cur_s)
+                k = pat_t.length
+                if k is not None:
+                    return f"(t >= {k - 1} and {hlist}[t - {k - 1} : t + 1] == {pat_py})"
+                pv = self._fresh_tmp("_pat_")
+                step_lines.append(f"{pv} = {pat_py}")
+                return f"(t >= len({pv}) - 1 and {hlist}[t - len({pv}) + 1 : t + 1] == {pv})"
+
+            # Causal scans
+            if h in ("cur-pos", "step-index"):
+                return "t"
+            if h == "cur-len":
+                return "(t + 1)"
+
+            if h == "prefix-sum":
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                v_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "acc")
+                if vt.kind == "vec":
+                    init_lines.append(f"{sv} = {self._default_py_expr(_vt_vec(vt.length, 'real', sparse=vt.sparse))}")
+                    self._use_helper("_vadd")
+                    step_lines.append(f"{sv} = _vadd({sv}, {v_py})")
+                else:
+                    init_lines.append(f"{sv} = 0" if vt.kind in ("int", "bool") else f"{sv} = 0.0")
+                    step_lines.append(f"{sv} += {v_py}")
+                return sv
+
+            if h == "prefix-count":
+                pred_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "cnt")
+                init_lines.append(f"{sv} = 0")
+                step_lines.append(f"if {pred_py}:")
+                step_lines.append(f"    {sv} += 1")
+                return sv
+
+            if h == "prefix-any?":
+                pred_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "seen")
+                init_lines.append(f"{sv} = False")
+                step_lines.append(f"if {pred_py}:")
+                step_lines.append(f"    {sv} = True")
+                return sv
+
+            if h == "prefix-parity":
+                pred_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "parity")
+                init_lines.append(f"{sv} = False")
+                step_lines.append(f"if {pred_py}:")
+                step_lines.append(f"    {sv} = not {sv}")
+                return sv
+
+            if h == "since":
+                rst_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "steps")
+                init_lines.append(f"{sv} = 0")
+                step_lines.append(f"{sv} = 0 if {rst_py} else {sv} + 1")
+                return sv
+
+            if h == "latch":
+                w_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                v_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                init_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else self._default_py_expr(vt)
+                sv = self._alloc_local(prefer_name or "state")
+                init_lines.append(f"{sv} = {init_py}")
+                step_lines.append(f"if {w_py}:")
+                step_lines.append(f"    {sv} = {v_py}")
+                return sv
+
+            if h in ("latch~", "ema"):
+                g_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                v_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or ("ema" if h == "ema" else "state"))
+                if vt.kind == "vec":
+                    init_lines.append(f"{sv} = {self._default_py_expr(_vt_vec(vt.length, 'real', sparse=vt.sparse))}")
+                    self._use_helper("_vadd")
+                    self._use_helper("_vmul")
+                    if h == "ema":
+                        step_lines.append(f"{sv} = _vadd(_vmul({sv}, {g_py}), _vmul({v_py}, 1.0 - {g_py}))")
+                    else:
+                        step_lines.append(f"{sv} = _vadd(_vmul({sv}, 1.0 - {g_py}), _vmul({v_py}, {g_py}))")
+                else:
+                    init_lines.append(f"{sv} = 0.0")
+                    if h == "ema":
+                        step_lines.append(f"{sv} = {g_py} * {sv} + (1.0 - {g_py}) * {v_py}")
+                    else:
+                        step_lines.append(f"{sv} = (1.0 - {g_py}) * {sv} + {g_py} * {v_py}")
+                return sv
+
+            if h in ("scan", "scan~"):
+                d_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                v_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                res_t = self.ti.infer(expr, cur_t, cur_s)
+                sv = self._alloc_local(prefer_name or "scan_s")
+                if len(expr) == 4:
+                    init_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s)
+                elif res_t.kind == "vec":
+                    init_py = self._default_py_expr(_vt_vec(res_t.length, "real", sparse=res_t.sparse))
+                elif res_t.kind == "int":
+                    init_py = "0"
+                else:
+                    init_py = "0.0"
+                init_lines.append(f"{sv} = {init_py}")
+                if vt.kind == "vec":
+                    self._use_helper("_vadd")
+                    self._use_helper("_vmul")
+                    step_lines.append(f"{sv} = _vadd(_vmul({sv}, {d_py}), {v_py})")
+                else:
+                    step_lines.append(f"{sv} = {d_py} * {sv} + {v_py}")
+                return sv
+
+            if h == "scan-group":
+                grp = expr[1]
+                e_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                init_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else "0"
+                sv = self._alloc_local(prefer_name or "g_state")
+                if grp == "s3-mul":
+                    self._use_helper("s3_mul")
+                    init_lines.append(f"{sv} = {init_py}")
+                    step_lines.append(f"{sv} = s3_mul({sv}, {e_py})")
+                elif grp == "d4-mul":
+                    self._use_helper("d4_mul")
+                    init_lines.append(f"{sv} = {init_py}")
+                    step_lines.append(f"{sv} = d4_mul({sv}, {e_py})")
+                elif isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
+                    mod_p = self.ti.static_int(grp[1], cur_t, cur_s)
+                    init_lines.append(f"{sv} = ({init_py}) % {mod_p}")
+                    step_lines.append(f"{sv} = ({sv} + {e_py}) % {mod_p}")
+                return sv
+
+            if h in ("scan-dict", "scan-dict~"):
+                dt = self.ti.infer(expr, cur_t, cur_s)
+                dec_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                kt = self.ti.infer(expr[2], cur_t, cur_s)
+                k_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[3], cur_t, cur_s)
+                v_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s)
+                mode = dt.dict_mode
+                dv = self._alloc_local(prefer_name or "mem")
+                init_lines.append(f"{dv} = {{}}")
+                dict_vars[dv] = (dv, dt)
+                self._emit_dict_update_lines(
+                    step_lines, dv, dec_py, k_py, kt, v_py, vt, mode, indent=""
+                )
+                return dv
+
+            if h == "dict-lookup":
+                kt = self.ti.infer(expr[1], cur_t, cur_s)
+                k_py = emit_step_expr(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                v_py = emit_step_expr(expr[2], cur_py, cur_t, cur_s)
+                qt = self.ti.infer(expr[3], cur_t, cur_s)
+                q_py = emit_step_expr(expr[3], cur_py, cur_t, cur_s)
+                def_py = emit_step_expr(expr[4], cur_py, cur_t, cur_s) if len(expr) == 5 else self._default_py_expr(vt)
+                dv = self._alloc_local("mem")
+                init_lines.append(f"{dv} = {{}}")
+                self._emit_dict_update_lines(step_lines, dv, "1", k_py, kt, v_py, vt, "overwrite", indent="")
+                return self._emit_dict_read_expr(dv, q_py, qt, def_py, vt, "overwrite")
+
+            # Local scalar/vector/control ops
+            return self._emit_local_expr(expr, cur_py, cur_t, cur_s, emit_step_expr, step_lines, indent="")
+
+        # Lower body statements
+        last_py = "None"
+        for i, stmt in enumerate(p.body):
+            if isinstance(stmt, list) and stmt[:1] == ["define"] and len(stmt) == 3:
+                name, rhs = stmt[1], stmt[2]
+                rt = self.ti.infer(rhs, env_t, sints)
+                val_py = emit_step_expr(rhs, env_py, env_t, sints, prefer_name=name)
+                if rt.kind == "dict" and val_py in dict_vars:
+                    env_py[name] = val_py
+                elif val_py == _raw_sanitize(name) and val_py in self.used_names:
+                    env_py[name] = val_py
+                else:
+                    vn = self._alloc_local(name)
+                    gloss = f"  # {self.glosses[name]}" if name in self.glosses else ""
+                    step_lines.append(f"{vn} = {val_py}{gloss}")
+                    env_py[name] = vn
+                env_t[name] = rt
+                si = self.ti.static_int(rhs, env_t, sints)
+                if si is not None:
+                    sints[name] = si
+            else:
+                last_py = emit_step_expr(stmt, env_py, env_t, sints)
+
+        lines: list[str] = [f"def {self.func_name}({self.in_param}):"]
+        lines.append(f"    n = len({self.in_param})")
+        for il in init_lines:
+            lines.append(f"    {il}")
+        if p.readout == "all":
+            lines.append("    outputs = []")
+        else:
+            lines.append("    result = None")
+        lines.append(f"    for t, {tok_var} in enumerate({self.in_param}):")
+        for sl in step_lines:
+            lines.append(f"        {sl}")
+        if p.readout == "all":
+            lines.append(f"        outputs.append({last_py})")
+            lines.append("    return outputs")
+        else:
+            lines.append(f"        result = {last_py}")
+            lines.append("    return result")
+        return lines
+
+    # --- Mode B: Sequence-array SSA (supports attend, nested attend, hybrid, bidirectional) --------
+
+    def _emit_array_ssa(self) -> list[str]:
+        p = self.prog
+        env_t = dict(self.ti.base_env)
+        sints = dict(self.ti.base_sints)
+        env_streams: dict[str, str] = {}
+        if p.vocab is not None or p.tokenizer is not None:
+            env_streams["in"] = "tokens"
+        else:
+            env_streams["x"] = "xs"
+
+        body_lines: list[str] = [f"def {self.func_name}({self.in_param}):", f"    n = len({self.in_param})"]
+        if p.ape:
+            env_streams["pos"] = "_pos"
+            body_lines.append("    _pos = list(range(n))")
+
+        def emit_stream(
+            expr: Any,
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            """Emit statements producing a length-`n` list (stream) for `expr`, returning its var name."""
+            # Already a bound stream identifier?
+            if isinstance(expr, str) and expr in cur_streams:
+                return cur_streams[expr]
+
+            # Top-level bindings `let` / `let*`
+            if isinstance(expr, list) and expr and expr[0] in ("let", "let*"):
+                loc_st = dict(cur_streams)
+                loc_t = dict(cur_t)
+                loc_s = dict(cur_s)
+                if expr[0] == "let":
+                    snames = [emit_stream(b[1], cur_streams, cur_t, cur_s, prefer_name=b[0]) for b in expr[1]]
+                    sts = [self.ti.infer(b[1], cur_t, cur_s) for b in expr[1]]
+                    for b, sn, st in zip(expr[1], snames, sts):
+                        loc_st[b[0]] = sn
+                        loc_t[b[0]] = st
+                        si = self.ti.static_int(b[1], cur_t, cur_s)
+                        if si is not None:
+                            loc_s[b[0]] = si
+                else:
+                    for b in expr[1]:
+                        st = self.ti.infer(b[1], loc_t, loc_s)
+                        sn = emit_stream(b[1], loc_st, loc_t, loc_s, prefer_name=b[0])
+                        loc_st[b[0]] = sn
+                        loc_t[b[0]] = st
+                        si = self.ti.static_int(b[1], loc_t, loc_s)
+                        if si is not None:
+                            loc_s[b[0]] = si
+                res = ""
+                for e in expr[2:]:
+                    res = emit_stream(e, loc_st, loc_t, loc_s, prefer_name=prefer_name)
+                return res
+
+            # Dedicated clean stream lowerings for high-level sequence macros & core forms
+            if isinstance(expr, list) and expr:
+                h = expr[0]
+
+                if h == "prev":
+                    k = self.ti.static_int(expr[2], cur_t, cur_s) if len(expr) >= 3 else 1
+                    assert k is not None
+                    src_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                    if k == 0:
+                        return src_s
+                    src_t = self.ti.infer(expr[1], cur_t, cur_s)
+                    out_v = self._alloc_local(prefer_name or "prev_v")
+                    if len(expr) == 4:
+                        pad_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+                        body_lines.append(f"    {out_v} = [{src_s}[t - {k}] if t >= {k} else {pad_s}[t] for t in range(n)]")
+                    else:
+                        pad_py = self._default_py_expr(src_t)
+                        body_lines.append(f"    {out_v} = [{src_s}[t - {k}] if t >= {k} else {pad_py} for t in range(n)]")
+                    return out_v
+
+                if h == "window":
+                    k = self.ti.static_int(expr[1], cur_t, cur_s)
+                    assert k is not None
+                    src_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                    src_t = self.ti.infer(expr[2], cur_t, cur_s)
+                    pad_py = self._default_py_expr(src_t)
+                    out_v = self._alloc_local(prefer_name or "win")
+                    body_lines.append(
+                        f"    {out_v} = [[{src_s}[t - _i] if t >= _i else {pad_py} for _i in range({k})] for t in range(n)]"
+                    )
+                    return out_v
+
+                if h == "ngram?":
+                    pat_t = self.ti.infer(expr[1], cur_t, cur_s)
+                    src_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                    out_v = self._alloc_local(prefer_name or "ngram_q")
+                    k = pat_t.length
+                    if isinstance(expr[1], list) and expr[1][:1] == ["vec"] and all(
+                        _is_num(e) or _is_bool_lit(e) or asm.is_str_lit(e) for e in expr[1][1:]
+                    ):
+                        pat_lit = emit_scalar_at(expr[1], "t", {}, cur_streams, cur_t, cur_s, [])
+                        body_lines.append(
+                            f"    {out_v} = [(t >= {len(expr[1]) - 2} and {src_s}[t - {len(expr[1]) - 2} : t + 1] == {pat_lit}) for t in range(n)]"
+                        )
+                        return out_v
+                    pat_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                    if k is not None:
+                        body_lines.append(
+                            f"    {out_v} = [(t >= {k - 1} and {src_s}[t - {k - 1} : t + 1] == {pat_s}[t]) for t in range(n)]"
+                        )
+                    else:
+                        body_lines.append(
+                            f"    {out_v} = [(t >= len({pat_s}[t]) - 1 and {src_s}[t - len({pat_s}[t]) + 1 : t + 1] == {pat_s}[t]) for t in range(n)]"
+                        )
+                    return out_v
+
+                if h in ("cur-pos", "step-index"):
+                    out_v = self._alloc_local(prefer_name or "pos_s")
+                    body_lines.append(f"    {out_v} = list(range(n))")
+                    return out_v
+
+                if h == "ptr-hop":
+                    k = self.ti.static_int(expr[1], cur_t, cur_s)
+                    assert k is not None
+                    ptr_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                    nxt_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+                    out_v = self._alloc_local(prefer_name or "hop")
+                    body_lines.append(f"    {out_v} = list({ptr_s})")
+                    if k > 0:
+                        body_lines.append(f"    for _ in range({k}):")
+                        if p.bidirectional:
+                            body_lines.append(
+                                f"        {out_v} = [{nxt_s}[idx] if (idx is not None and 0 <= idx < n) else None for idx in {out_v}]"
+                            )
+                        else:
+                            body_lines.append(
+                                f"        {out_v} = [{nxt_s}[idx] if (idx is not None and 0 <= idx <= t) else None for t, idx in enumerate({out_v})]"
+                            )
+                    return out_v
+
+                if h in ("scan", "scan~", "prefix-sum", "prefix-count", "prefix-any?", "prefix-parity", "since", "latch", "latch~", "ema", "scan-group"):
+                    return emit_scan_stream(expr, cur_streams, cur_t, cur_s, prefer_name=prefer_name)
+
+                if h in ("scan-dict", "scan-dict~"):
+                    return emit_scan_dict_stream(expr, cur_streams, cur_t, cur_s, prefer_name=prefer_name)
+
+                if h == "dict-lookup":
+                    d_s = emit_scan_dict_stream(["scan-dict", 1, expr[1], expr[2]], cur_streams, cur_t, cur_s)
+                    dt = self.ti.infer(["scan-dict", 1, expr[1], expr[2]], cur_t, cur_s)
+                    q_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+                    qt = self.ti.infer(expr[3], cur_t, cur_s)
+                    vt = dt.dict_val or _VT_REAL
+                    def_s = emit_stream(expr[4], cur_streams, cur_t, cur_s) if len(expr) == 5 else None
+                    out_v = self._alloc_local(prefer_name or "dlookup")
+                    def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+                    read_e = self._emit_dict_read_expr(f"{d_s}[t]", f"{q_s}[t]", qt, def_at, vt, "overwrite")
+                    body_lines.append(f"    {out_v} = [{read_e} for t in range(n)]")
+                    return out_v
+
+                if h in _ATTEND_MACROS:
+                    return emit_attend_macro_stream(expr, cur_streams, cur_t, cur_s, prefer_name=prefer_name)
+
+                if h in ("attend", "attend~"):
+                    return emit_attend_core_stream(expr, cur_streams, cur_t, cur_s, prefer_name=prefer_name)
+
+            # General expression: hoist any non-local subexpressions into streams, then evaluate per `t`!
+            out_v = self._alloc_local(prefer_name or "s")
+            sub_lines: list[str] = []
+            val_e = emit_scalar_at(expr, "t", {}, cur_streams, cur_t, cur_s, sub_lines)
+            if not sub_lines:
+                body_lines.append(f"    {out_v} = [{val_e} for t in range(n)]")
+            else:
+                body_lines.append(f"    {out_v} = []")
+                body_lines.append("    for t in range(n):")
+                for sl in sub_lines:
+                    body_lines.append(f"        {sl}")
+                body_lines.append(f"        {out_v}.append({val_e})")
+            return out_v
+
+        def emit_scan_stream(
+            expr: list[Any],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            h = expr[0]
+            out_v = self._alloc_local(prefer_name or _raw_sanitize(h))
+            st_v = self._fresh_tmp("_st_")
+            if h == "prefix-sum":
+                v_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                body_lines.append(f"    {out_v} = []")
+                if vt.kind == "vec":
+                    body_lines.append(f"    {st_v} = {self._default_py_expr(_vt_vec(vt.length, 'real', sparse=vt.sparse))}")
+                    self._use_helper("_vadd")
+                    body_lines.append("    for t in range(n):")
+                    body_lines.append(f"        {st_v} = _vadd({st_v}, {v_s}[t])")
+                    body_lines.append(f"        {out_v}.append({st_v})")
+                else:
+                    body_lines.append(f"    {st_v} = 0" if vt.kind in ("int", "bool") else f"    {st_v} = 0.0")
+                    body_lines.append("    for t in range(n):")
+                    body_lines.append(f"        {st_v} += {v_s}[t]")
+                    body_lines.append(f"        {out_v}.append({st_v})")
+                return out_v
+
+            if h == "prefix-count":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.extend([
+                    f"    {out_v} = []",
+                    f"    {st_v} = 0",
+                    "    for t in range(n):",
+                    f"        if {p_s}[t]:",
+                    f"            {st_v} += 1",
+                    f"        {out_v}.append({st_v})",
+                ])
+                return out_v
+
+            if h == "prefix-any?":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.extend([
+                    f"    {out_v} = []",
+                    f"    {st_v} = False",
+                    "    for t in range(n):",
+                    f"        if {p_s}[t]:",
+                    f"            {st_v} = True",
+                    f"        {out_v}.append({st_v})",
+                ])
+                return out_v
+
+            if h == "prefix-parity":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.extend([
+                    f"    {out_v} = []",
+                    f"    {st_v} = False",
+                    "    for t in range(n):",
+                    f"        if {p_s}[t]:",
+                    f"            {st_v} = not {st_v}",
+                    f"        {out_v}.append({st_v})",
+                ])
+                return out_v
+
+            if h == "since":
+                r_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.extend([
+                    f"    {out_v} = []",
+                    f"    {st_v} = 0",
+                    "    for t in range(n):",
+                    f"        {st_v} = 0 if {r_s}[t] else {st_v} + 1",
+                    f"        {out_v}.append({st_v})",
+                ])
+                return out_v
+
+            if h == "latch":
+                w_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                init_s = emit_stream(expr[3], cur_streams, cur_t, cur_s) if len(expr) == 4 else None
+                init_py = f"{init_s}[0]" if init_s is not None else self._default_py_expr(vt)
+                body_lines.extend([
+                    f"    {out_v} = []",
+                    f"    {st_v} = {init_py}",
+                    "    for t in range(n):",
+                    f"        if {w_s}[t]:",
+                    f"            {st_v} = {v_s}[t]",
+                    f"        {out_v}.append({st_v})",
+                ])
+                return out_v
+
+            if h in ("latch~", "ema"):
+                g_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                body_lines.append(f"    {out_v} = []")
+                if vt.kind == "vec":
+                    body_lines.append(f"    {st_v} = {self._default_py_expr(_vt_vec(vt.length, 'real', sparse=vt.sparse))}")
+                    self._use_helper("_vadd")
+                    self._use_helper("_vmul")
+                    body_lines.append("    for t in range(n):")
+                    if h == "ema":
+                        body_lines.append(f"        {st_v} = _vadd(_vmul({st_v}, {g_s}[t]), _vmul({v_s}[t], 1.0 - {g_s}[t]))")
+                    else:
+                        body_lines.append(f"        {st_v} = _vadd(_vmul({st_v}, 1.0 - {g_s}[t]), _vmul({v_s}[t], {g_s}[t]))")
+                    body_lines.append(f"        {out_v}.append({st_v})")
+                else:
+                    body_lines.append(f"    {st_v} = 0.0")
+                    body_lines.append("    for t in range(n):")
+                    if h == "ema":
+                        body_lines.append(f"        {st_v} = {g_s}[t] * {st_v} + (1.0 - {g_s}[t]) * {v_s}[t]")
+                    else:
+                        body_lines.append(f"        {st_v} = (1.0 - {g_s}[t]) * {st_v} + {g_s}[t] * {v_s}[t]")
+                    body_lines.append(f"        {out_v}.append({st_v})")
+                return out_v
+
+            if h in ("scan", "scan~"):
+                d_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                res_t = self.ti.infer(expr, cur_t, cur_s)
+                init_s = emit_stream(expr[3], cur_streams, cur_t, cur_s) if len(expr) == 4 else None
+                if init_s is not None:
+                    init_py = f"{init_s}[0]"
+                elif res_t.kind == "vec":
+                    init_py = self._default_py_expr(_vt_vec(res_t.length, "real", sparse=res_t.sparse))
+                elif res_t.kind == "int":
+                    init_py = "0"
+                else:
+                    init_py = "0.0"
+                body_lines.append(f"    {out_v} = []")
+                body_lines.append(f"    {st_v} = {init_py}")
+                body_lines.append("    for t in range(n):")
+                if vt.kind == "vec":
+                    self._use_helper("_vadd")
+                    self._use_helper("_vmul")
+                    body_lines.append(f"        {st_v} = _vadd(_vmul({st_v}, {d_s}[t]), {v_s}[t])")
+                else:
+                    body_lines.append(f"        {st_v} = {d_s}[t] * {st_v} + {v_s}[t]")
+                body_lines.append(f"        {out_v}.append({st_v})")
+                return out_v
+
+            # scan-group
+            grp = expr[1]
+            e_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+            init_s = emit_stream(expr[3], cur_streams, cur_t, cur_s) if len(expr) == 4 else None
+            init_py = f"{init_s}[0]" if init_s is not None else "0"
+            body_lines.append(f"    {out_v} = []")
+            if grp == "s3-mul":
+                self._use_helper("s3_mul")
+                body_lines.append(f"    {st_v} = {init_py}")
+                body_lines.append("    for t in range(n):")
+                body_lines.append(f"        {st_v} = s3_mul({st_v}, {e_s}[t])")
+            elif grp == "d4-mul":
+                self._use_helper("d4_mul")
+                body_lines.append(f"    {st_v} = {init_py}")
+                body_lines.append("    for t in range(n):")
+                body_lines.append(f"        {st_v} = d4_mul({st_v}, {e_s}[t])")
+            else:
+                mod_p = self.ti.static_int(grp[1], cur_t, cur_s)
+                body_lines.append(f"    {st_v} = ({init_py}) % {mod_p}")
+                body_lines.append("    for t in range(n):")
+                body_lines.append(f"        {st_v} = ({st_v} + {e_s}[t]) % {mod_p}")
+            body_lines.append(f"        {out_v}.append({st_v})")
+            return out_v
+
+        def emit_scan_dict_stream(
+            expr: list[Any],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            dt = self.ti.infer(expr, cur_t, cur_s)
+            d_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+            k_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+            kt = self.ti.infer(expr[2], cur_t, cur_s)
+            v_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+            vt = self.ti.infer(expr[3], cur_t, cur_s)
+            out_v = self._alloc_local(prefer_name or "mem_hist")
+            dv = self._fresh_tmp("_mem_")
+            body_lines.append(f"    {out_v} = []")
+            body_lines.append(f"    {dv} = {{}}")
+            body_lines.append("    for t in range(n):")
+            self._emit_dict_update_lines(
+                body_lines, dv, f"{d_s}[t]", f"{k_s}[t]", kt, f"{v_s}[t]", vt, dt.dict_mode, indent="        "
+            )
+            body_lines.append(f"        {out_v}.append(dict({dv}))")
+            return out_v
+
+        def emit_attend_macro_stream(
+            expr: list[Any],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            h = expr[0]
+            rng = "range(n)" if p.bidirectional else "range(t + 1)"
+            ln_e = "n" if p.bidirectional else "(t + 1)"
+            out_v = self._alloc_local(prefer_name or _raw_sanitize(h))
+
+            if h == "mean":
+                x_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                xt = self.ti.infer(expr[1], cur_t, cur_s)
+                if xt.kind == "vec":
+                    self._use_helper("_mean_vals")
+                    body_lines.append(f"    {out_v} = [_mean_vals([{x_s}[j] for j in {rng}]) for t in range(n)]")
+                else:
+                    body_lines.append(f"    {out_v} = [sum(float({x_s}[j]) for j in {rng}) / {ln_e} for t in range(n)]")
+                return out_v
+
+            if h == "sum":
+                x_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                xt = self.ti.infer(expr[1], cur_t, cur_s)
+                if xt.kind == "vec":
+                    self._use_helper("_mean_vals")
+                    self._use_helper("_vmul")
+                    body_lines.append(f"    {out_v} = [_vmul(_mean_vals([{x_s}[j] for j in {rng}]), {ln_e}) for t in range(n)]")
+                else:
+                    body_lines.append(f"    {out_v} = [sum(float({x_s}[j]) for j in {rng}) for t in range(n)]")
+                return out_v
+
+            if h == "frac":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.append(f"    {out_v} = [sum(1.0 for j in {rng} if {p_s}[j]) / {ln_e} for t in range(n)]")
+                return out_v
+
+            if h == "count":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.append(f"    {out_v} = [sum(1 for j in {rng} if {p_s}[j]) for t in range(n)]")
+                return out_v
+
+            if h == "exists?":
+                p_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.append(f"    {out_v} = [any({p_s}[j] for j in {rng}) for t in range(n)]")
+                return out_v
+
+            if h == "gather":
+                arr_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                idx_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                def_s = emit_stream(expr[3], cur_streams, cur_t, cur_s) if len(expr) == 4 else None
+                def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+                hi = "n" if p.bidirectional else "(t + 1)"
+                body_lines.append(
+                    f"    {out_v} = [{arr_s}[{idx_s}[t]] if ({idx_s}[t] is not None and 0 <= {idx_s}[t] < {hi}) else {def_at} for t in range(n)]"
+                )
+                return out_v
+
+            if h == "lookup":
+                k_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                q_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                kt = self.ti.infer(expr[1], cur_t, cur_s)
+                qt = self.ti.infer(expr[3], cur_t, cur_s)
+                def_s = emit_stream(expr[4], cur_streams, cur_t, cur_s) if len(expr) == 5 else None
+                def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+                eq_e = self._eq_expr(f"{q_s}[t]", f"{k_s}[j]", qt, kt)
+                if vt.is_discrete():
+                    body_lines.append(
+                        f"    {out_v} = [next(({v_s}[j] for j in {rng} if {eq_e}), {def_at}) for t in range(n)]"
+                    )
+                else:
+                    self._use_helper("_mean_vals")
+                    body_lines.extend([
+                        f"    {out_v} = []",
+                        "    for t in range(n):",
+                        f"        _m = [{v_s}[j] for j in {rng} if {eq_e}]",
+                        f"        {out_v}.append(_mean_vals(_m) if _m else {def_at})",
+                    ])
+                return out_v
+
+            if h == "lookup-last":
+                k_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                q_s = emit_stream(expr[3], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                kt = self.ti.infer(expr[1], cur_t, cur_s)
+                qt = self.ti.infer(expr[3], cur_t, cur_s)
+                def_s = emit_stream(expr[4], cur_streams, cur_t, cur_s) if len(expr) == 5 else None
+                def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+                eq_e = self._eq_expr(f"{q_s}[t]", f"{k_s}[j]", qt, kt)
+                body_lines.append(
+                    f"    {out_v} = [next(({v_s}[j] for j in reversed({rng}) if {eq_e}), {def_at}) for t in range(n)]"
+                )
+                return out_v
+
+            if h == "argmax-of":
+                sc_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                if vt.is_discrete():
+                    body_lines.append(
+                        f"    {out_v} = [{v_s}[max({rng}, key=lambda j: {sc_s}[j])] for t in range(n)]"
+                    )
+                else:
+                    self._use_helper("_attend_hard")
+                    body_lines.append(
+                        f"    {out_v} = [_attend_hard([{sc_s}[j] for j in {rng}], [{v_s}[j] for j in {rng}], {self._default_py_expr(vt)}, discrete=False) for t in range(n)]"
+                    )
+                return out_v
+
+            if h == "max-of":
+                x_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                body_lines.append(f"    {out_v} = [max({x_s}[j] for j in {rng}) for t in range(n)]")
+                return out_v
+
+            if h == "rank":
+                x_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                xt = self.ti.infer(expr[1], cur_t, cur_s)
+                lt_e = self._cmp_expr("<", f"{x_s}[j]", f"{x_s}[t]", xt, xt)
+                body_lines.append(f"    {out_v} = [sum(1 for j in {rng} if {lt_e}) for t in range(n)]")
+                return out_v
+
+            if h == "kth-largest":
+                k_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                x_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                rk_v = self._fresh_tmp("_rk_desc_")
+                body_lines.append(f"    {rk_v} = [sum(1 for m in range(n) if {x_s}[m] > {x_s}[j]) for j in range(n)]")
+                body_lines.append(f"    {out_v} = [next((j for j in range(n) if {rk_v}[j] == {k_s}[t] - 1), None) for t in range(n)]")
+                return out_v
+
+            if h == "prev-same":
+                s_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                v_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                st = self.ti.infer(expr[1], cur_t, cur_s)
+                vt = self.ti.infer(expr[2], cur_t, cur_s)
+                def_s = emit_stream(expr[3], cur_streams, cur_t, cur_s) if len(expr) == 4 else None
+                def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+                eq_e = self._eq_expr(f"{s_s}[t]", f"{s_s}[j]", st, st)
+                body_lines.append(
+                    f"    {out_v} = [next(({v_s}[j] for j in reversed(range(t)) if {eq_e}), {def_at}) for t in range(n)]"
+                )
+                return out_v
+
+            if h == "window-argmax":
+                k_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                x_s = emit_stream(expr[2], cur_streams, cur_t, cur_s)
+                body_lines.append(
+                    f"    {out_v} = [max(range(max(0, t - ({k_s}[t] - 1)), t + 1), key=lambda j: {x_s}[j]) for t in range(n)]"
+                )
+                return out_v
+
+            if h == "count-of":
+                s_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                st = self.ti.infer(expr[1], cur_t, cur_s)
+                eq_e = self._eq_expr(f"{s_s}[t]", f"{s_s}[j]", st, st)
+                body_lines.append(f"    {out_v} = [sum(1 for j in {rng} if {eq_e}) for t in range(n)]")
+                return out_v
+
+            if h == "hist":
+                s_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                st = self.ti.infer(expr[1], cur_t, cur_s)
+                dom = st.domain
+                assert dom is not None
+                body_lines.append(
+                    f"    {out_v} = [[sum(1.0 for j in {rng} if {s_s}[j] == c) / {ln_e} for c in range({dom})] for t in range(n)]"
+                )
+                return out_v
+
+            if h == "mode":
+                s_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                st = self.ti.infer(expr[1], cur_t, cur_s)
+                dom = st.domain
+                assert dom is not None
+                body_lines.append(
+                    f"    {out_v} = [max(range({dom}), key=lambda c: sum(1 for j in {rng} if {s_s}[j] == c)) for t in range(n)]"
+                )
+                return out_v
+
+            if h == "cdf":
+                s_s = emit_stream(expr[1], cur_streams, cur_t, cur_s)
+                st = self.ti.infer(expr[1], cur_t, cur_s)
+                dom = st.domain
+                assert dom is not None
+                self._use_helper("_cumsum")
+                body_lines.append(
+                    f"    {out_v} = [_cumsum([sum(1.0 for j in {rng} if {s_s}[j] == c) / {ln_e} for c in range({dom})]) for t in range(n)]"
+                )
+                return out_v
+
+            return emit_attend_core_stream(expr, cur_streams, cur_t, cur_s, prefer_name=prefer_name)
+
+        def emit_attend_core_stream(
+            expr: list[Any],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            *,
+            prefer_name: str | None = None,
+        ) -> str:
+            h = expr[0]
+            j_handle = expr[1][0]
+            score_e, val_e = expr[2], expr[3]
+            def_e = expr[4] if len(expr) == 5 else None
+            vt = self.ti.infer(val_e, cur_t, cur_s)
+
+            # Hoist any independent non-local subexpressions inside `score` and `val` before the loop!
+            pre_map: dict[int, str] = {}
+            _hoist_nonlocal(score_e, {j_handle}, cur_streams, cur_t, cur_s, pre_map)
+            _hoist_nonlocal(val_e, {j_handle}, cur_streams, cur_t, cur_s, pre_map)
+            def_s = emit_stream(def_e, cur_streams, cur_t, cur_s) if def_e is not None else None
+
+            out_v = self._alloc_local(prefer_name or "attn")
+            j_py = self._alloc_local(j_handle)
+            rng = "range(n)" if p.bidirectional else "range(t + 1)"
+            if h == "attend":
+                self._use_helper("_attend_hard")
+            else:
+                self._use_helper("_attend_soft")
+
+            body_lines.append(f"    {out_v} = []")
+            body_lines.append("    for t in range(n):")
+            body_lines.append("        _scores = []")
+            body_lines.append("        _vals = []")
+            body_lines.append(f"        for {j_py} in {rng}:")
+            j_lines: list[str] = []
+            sc_py = emit_scalar_at(score_e, "t", {j_handle: j_py}, cur_streams, cur_t, cur_s, j_lines, pre_map=pre_map)
+            vl_py = emit_scalar_at(val_e, "t", {j_handle: j_py}, cur_streams, cur_t, cur_s, j_lines, pre_map=pre_map)
+            for jl in j_lines:
+                body_lines.append(f"            {jl}")
+            body_lines.append(f"            _scores.append(float({sc_py}))")
+            body_lines.append(f"            _vals.append({vl_py})")
+            def_at = f"{def_s}[t]" if def_s is not None else self._default_py_expr(vt)
+            if h == "attend":
+                body_lines.append(
+                    f"        {out_v}.append(_attend_hard(_scores, _vals, {def_at}, discrete={vt.is_discrete()}))"
+                )
+            else:
+                body_lines.append(f"        {out_v}.append(_attend_soft(_scores, _vals, {def_at}))")
+            return out_v
+
+        def _hoist_nonlocal(
+            expr: Any,
+            j_handles: set[str],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            pre_map: dict[int, str],
+        ) -> None:
+            if not isinstance(expr, list) or not expr:
+                return
+            h = expr[0]
+            if h == "at" and len(expr) == 3:
+                inner = expr[2]
+                # If `inner` is a non-local stream expression not referencing outer handles, hoist it once!
+                if isinstance(inner, list) and inner and inner[0] in _NONLOCAL_FORMS:
+                    if not _mentions_any(inner, j_handles):
+                        pre_map[id(inner)] = emit_stream(inner, cur_streams, cur_t, cur_s)
+                        return
+                _hoist_nonlocal(inner, j_handles, cur_streams, cur_t, cur_s, pre_map)
+                return
+            if h in ("attend", "attend~") and len(expr) in (4, 5):
+                # Nested attend: if it doesn't mention outer j_handles AND has no bare stream refs, hoist!
+                if not _mentions_any(expr, j_handles):
+                    pre_map[id(expr)] = emit_stream(expr, cur_streams, cur_t, cur_s)
+                    return
+                sub_j = j_handles | {expr[1][0]}
+                _hoist_nonlocal(expr[2], sub_j, cur_streams, cur_t, cur_s, pre_map)
+                _hoist_nonlocal(expr[3], sub_j, cur_streams, cur_t, cur_s, pre_map)
+                if len(expr) == 5:
+                    _hoist_nonlocal(expr[4], j_handles, cur_streams, cur_t, cur_s, pre_map)
+                return
+            if h in _NONLOCAL_FORMS and not _mentions_any(expr, j_handles):
+                pre_map[id(expr)] = emit_stream(expr, cur_streams, cur_t, cur_s)
+                return
+            if h == "vec-of" and len(expr) == 3:
+                return
+            if h == "?":
+                return
+            for a in expr[1:]:
+                _hoist_nonlocal(a, j_handles, cur_streams, cur_t, cur_s, pre_map)
+
+        def emit_scalar_at(
+            expr: Any,
+            idx_var: str,
+            j_map: dict[str, str],
+            cur_streams: dict[str, str],
+            cur_t: dict[str, _VType],
+            cur_s: dict[str, int],
+            out_lines: list[str],
+            *,
+            pre_map: dict[int, str] | None = None,
+            local_py: dict[str, str] | None = None,
+        ) -> str:
+            loc = local_py or {}
+            if pre_map is not None and id(expr) in pre_map:
+                return f"{pre_map[id(expr)]}[{idx_var}]"
+
+            # Atoms
+            if expr is True or expr == "#t":
+                return "True"
+            if expr is False or expr == "#f":
+                return "False"
+            if shrdlu._is_neg_inf(expr):
+                return "float('-inf')"
+            if _is_num(expr):
+                return _fmt_num(expr)
+            if asm.is_str_lit(expr):
+                return repr(asm.unquote_str(expr))
+            if shrdlu._is_sym(expr):
+                if expr == "'none":
+                    return "None"
+                if expr in self.label_consts:
+                    return self.label_consts[expr]
+                return repr(expr)
+            if isinstance(expr, str):
+                if expr in loc:
+                    return loc[expr]
+                if expr == "n":
+                    return "n"
+                if expr == "out" and p.out is not None:
+                    return str(p.out)
+                if expr == "pos" and p.ape:
+                    return idx_var
+                if expr in cur_streams:
+                    return f"{cur_streams[expr]}[{idx_var}]"
+                return expr
+            if not isinstance(expr, list) or not expr:
+                return "None"
+
+            h = expr[0]
+
+            if h == "at":
+                target_idx = j_map[expr[1]]
+                return emit_scalar_at(expr[2], target_idx, j_map, cur_streams, cur_t, cur_s, out_lines, pre_map=pre_map, local_py=loc)
+
+            if h in ("cur-pos", "step-index"):
+                return idx_var
+            if h == "cur-len":
+                return "n" if p.bidirectional else f"({idx_var} + 1)"
+
+            # Nested attend inside an outer attend!
+            if h in ("attend", "attend~"):
+                j2_handle = expr[1][0]
+                j2_py = self._alloc_local(j2_handle)
+                sc_var = self._fresh_tmp("_sc_")
+                vl_var = self._fresh_tmp("_vl_")
+                rng2 = "range(n)" if p.bidirectional else f"range({idx_var} + 1)"
+                vt2 = self.ti.infer(expr[3], cur_t, cur_s)
+                out_lines.append(f"{sc_var} = []")
+                out_lines.append(f"{vl_var} = []")
+                out_lines.append(f"for {j2_py} in {rng2}:")
+                inner_lines: list[str] = []
+                sub_jmap = dict(j_map)
+                sub_jmap[j2_handle] = j2_py
+                s2_py = emit_scalar_at(expr[2], idx_var, sub_jmap, cur_streams, cur_t, cur_s, inner_lines, pre_map=pre_map, local_py=loc)
+                v2_py = emit_scalar_at(expr[3], idx_var, sub_jmap, cur_streams, cur_t, cur_s, inner_lines, pre_map=pre_map, local_py=loc)
+                for il in inner_lines:
+                    out_lines.append(f"    {il}")
+                out_lines.append(f"    {sc_var}.append(float({s2_py}))")
+                out_lines.append(f"    {vl_var}.append({v2_py})")
+                def2_py = (
+                    emit_scalar_at(expr[4], idx_var, j_map, cur_streams, cur_t, cur_s, out_lines, pre_map=pre_map, local_py=loc)
+                    if len(expr) == 5
+                    else self._default_py_expr(vt2)
+                )
+                if h == "attend":
+                    self._use_helper("_attend_hard")
+                    return f"_attend_hard({sc_var}, {vl_var}, {def2_py}, discrete={vt2.is_discrete()})"
+                self._use_helper("_attend_soft")
+                return f"_attend_soft({sc_var}, {vl_var}, {def2_py})"
+
+            # Any other non-local form not yet hoisted: hoist it cleanly to a top-level stream!
+            if h in _NONLOCAL_FORMS:
+                sname = emit_stream(expr, cur_streams, cur_t, cur_s)
+                return f"{sname}[{idx_var}]"
+
+            if h in ("let", "let*"):
+                loc2 = dict(loc)
+                loc_t = dict(cur_t)
+                loc_s = dict(cur_s)
+                if h == "let":
+                    rvs = [emit_scalar_at(b[1], idx_var, j_map, cur_streams, cur_t, cur_s, out_lines, pre_map=pre_map, local_py=loc) for b in expr[1]]
+                    rts = [self.ti.infer(b[1], cur_t, cur_s) for b in expr[1]]
+                    for b, rv, rt in zip(expr[1], rvs, rts):
+                        vn = self._alloc_local(b[0])
+                        out_lines.append(f"{vn} = {rv}")
+                        loc2[b[0]] = vn
+                        loc_t[b[0]] = rt
+                else:
+                    for b in expr[1]:
+                        rt = self.ti.infer(b[1], loc_t, loc_s)
+                        rv = emit_scalar_at(b[1], idx_var, j_map, cur_streams, loc_t, loc_s, out_lines, pre_map=pre_map, local_py=loc2)
+                        vn = self._alloc_local(b[0])
+                        out_lines.append(f"{vn} = {rv}")
+                        loc2[b[0]] = vn
+                        loc_t[b[0]] = rt
+                res = "None"
+                for e in expr[2:]:
+                    res = emit_scalar_at(e, idx_var, j_map, cur_streams, loc_t, loc_s, out_lines, pre_map=pre_map, local_py=loc2)
+                return res
+
+            def _rec(sub_e: Any, sub_py: dict[str, str], sub_t: dict[str, _VType], sub_s: dict[str, int]) -> str:
+                return emit_scalar_at(sub_e, idx_var, j_map, cur_streams, sub_t, sub_s, out_lines, pre_map=pre_map, local_py=sub_py)
+
+            return self._emit_local_expr(expr, loc, cur_t, cur_s, _rec, out_lines, indent="")
+
+        # Emit top-level body statements
+        last_stream = ""
+        for stmt in p.body:
+            if isinstance(stmt, list) and stmt[:1] == ["define"] and len(stmt) == 3:
+                name, rhs = stmt[1], stmt[2]
+                rt = self.ti.infer(rhs, env_t, sints)
+                sname = emit_stream(rhs, env_streams, env_t, sints, prefer_name=name)
+                if name in self.glosses and body_lines:
+                    body_lines[-1] += f"  # {self.glosses[name]}"
+                env_streams[name] = sname
+                env_t[name] = rt
+                si = self.ti.static_int(rhs, env_t, sints)
+                if si is not None:
+                    sints[name] = si
+            else:
+                last_stream = emit_stream(stmt, env_streams, env_t, sints, prefer_name="result")
+
+        if p.readout == "last":
+            body_lines.append(f"    return {last_stream}[-1]")
+        else:
+            body_lines.append(f"    return {last_stream}")
+        return body_lines
+
+    # --- Shared local expression lowerer ---------------------------------------------------------
+
+    def _emit_dict_update_lines(
+        self,
+        lines: list[str],
+        dv: str,
+        dec_py: str,
+        k_py: str,
+        kt: _VType,
+        v_py: str,
+        vt: _VType,
+        mode: str,
+        *,
+        indent: str,
+    ) -> None:
+        # 1. Retention / reset BEFORE write
+        if dec_py not in ("1", "1.0"):
+            dvar = self._fresh_tmp("_dec_")
+            lines.append(f"{indent}{dvar} = {dec_py}")
+            lines.append(f"{indent}if {dvar} == 0:")
+            lines.append(f"{indent}    {dv}.clear()")
+            lines.append(f"{indent}elif {dvar} != 1:")
+            if vt.kind == "vec":
+                self._use_helper("_vmul")
+                lines.append(f"{indent}    {dv} = {{_k: _vmul(_v, {dvar}) for _k, _v in {dv}.items()}}")
+            else:
+                lines.append(f"{indent}    {dv} = {{_k: _v * {dvar} for _k, _v in {dv}.items()}}")
+
+        # 2. Key validity (skip if None or composite vec containing None)
+        kvar = self._fresh_tmp("_k_")
+        if kt.kind == "vec":
+            lines.append(f"{indent}{kvar} = tuple({k_py})")
+            cond = f"all(_e is not None for _e in {kvar})"
+        else:
+            lines.append(f"{indent}{kvar} = {k_py}")
+            cond = f"{kvar} is not None"
+
+        lines.append(f"{indent}if {cond}:")
+        vvar = self._fresh_tmp("_v_")
+        lines.append(f"{indent}    {vvar} = {v_py}")
+        if mode == "overwrite":
+            if vt.kind == "int" and vt.nullable:
+                lines.append(f"{indent}    if {vvar} is None:")
+                lines.append(f"{indent}        {dv}.pop({kvar}, None)")
+                lines.append(f"{indent}    else:")
+                lines.append(f"{indent}        {dv}[{kvar}] = {vvar}")
+            else:
+                lines.append(f"{indent}    {dv}[{kvar}] = {vvar}")
+        elif mode == "add":
+            if vt.kind == "vec":
+                self._use_helper("_vadd")
+                lines.append(f"{indent}    {dv}[{kvar}] = _vadd({dv}[{kvar}], {vvar}) if {kvar} in {dv} else {vvar}")
+            else:
+                lines.append(f"{indent}    {dv}[{kvar}] = {dv}[{kvar}] + {vvar} if {kvar} in {dv} else {vvar}")
+        elif mode == "flip":
+            if vt.kind == "vec":
+                self._use_helper("_vmul")
+                self._use_helper("_vsub")
+                lines.append(
+                    f"{indent}    {dv}[{kvar}] = _vsub(_vmul({vvar}, 2.0), {dv}[{kvar}]) if {kvar} in {dv} else _vmul({vvar}, 2.0)"
+                )
+            else:
+                lines.append(
+                    f"{indent}    {dv}[{kvar}] = 2.0 * {vvar} - {dv}[{kvar}] if {kvar} in {dv} else 2.0 * {vvar}"
+                )
+
+    def _emit_dict_read_expr(
+        self,
+        dict_py: str,
+        q_py: str,
+        qt: _VType,
+        def_py: str,
+        vt: _VType,
+        mode: str,
+    ) -> str:
+        eff_def = self._default_py_expr(_vt_vec(vt.length, "real", sparse=vt.sparse) if vt.kind == "vec" else _VT_REAL) if mode in ("add", "flip") else def_py
+        if qt.kind == "vec":
+            return f"({dict_py}.get(tuple({q_py}), {eff_def}) if all(_e is not None for _e in {q_py}) else {eff_def})"
+        if qt.nullable:
+            return f"({dict_py}.get({q_py}, {eff_def}) if {q_py} is not None else {eff_def})"
+        return f"{dict_py}.get({q_py}, {eff_def})"
+
+    def _eq_expr(self, a_py: str, b_py: str, at: _VType, bt: _VType) -> str:
+        if at.kind == "real" or bt.kind == "real" or at.kind == "vec" or bt.kind == "vec":
+            self._use_helper("_eq")
+            return f"_eq({a_py}, {b_py})"
+        return f"({a_py} == {b_py})"
+
+    def _cmp_expr(self, op: str, a_py: str, b_py: str, at: _VType, bt: _VType) -> str:
+        if at.nullable or bt.nullable:
+            hmap = {"<": "_lt", "<=": "_le", ">": "_gt", ">=": "_ge"}
+            self._use_helper(hmap[op])
+            return f"{hmap[op]}({a_py}, {b_py})"
+        return f"({a_py} {op} {b_py})"
+
+    def _nullable_binop(self, a_py: str, b_py: str, at: _VType, bt: _VType, op_str: str) -> str:
+        checks = []
+        if at.nullable:
+            checks.append(f"{a_py} is None")
+        if bt.nullable:
+            checks.append(f"{b_py} is None")
+        cond = " or ".join(checks)
+        return f"(None if ({cond}) else ({a_py} {op_str} {b_py}))"
+
+    def _emit_local_expr(
+        self,
+        expr: list[Any],
+        cur_py: dict[str, str],
+        cur_t: dict[str, _VType],
+        cur_s: dict[str, int],
+        rec: Callable[[Any, dict[str, str], dict[str, _VType], dict[str, int]], str],
+        out_lines: list[str],
+        *,
+        indent: str,
+    ) -> str:
+        h = expr[0]
+
+        if h == "?":
+            self._use_helper("opaque_hole")
+            in_args = [rec(a, cur_py, cur_t, cur_s) for a in expr[1][1:]]
+            tp = expr[2][1]
+            if tp == "real":
+                ot = "'real'"
+            elif tp == "bool":
+                ot = "'bool'"
+            elif tp == "int" or (isinstance(tp, list) and tp[:1] == ["int"]):
+                ot = "'int'"
+            elif isinstance(tp, list) and tp[:1] == ["vec"]:
+                if tp[1] == "out" and self.use_sparse_out:
+                    ot = "'vec_out'"
+                else:
+                    ln = self.ti.static_int(tp[1], cur_t, cur_s)
+                    ot = f"('vec', {ln})"
+            else:
+                ot = "'real'"
+            tup = "(" + ", ".join(in_args) + ("," if len(in_args) == 1 else "") + ")"
+            return f"opaque_hole(inputs={tup}, out_type={ot})"
+
+        if h == "len":
+            return f"len({rec(expr[1], cur_py, cur_t, cur_s)})"
+
+        if h == "domain":
+            st = self.ti.infer(expr[1], cur_t, cur_s)
+            return str(st.domain)
+
+        if h == "real":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            if at.kind == "vec":
+                if at.sparse:
+                    return a_py
+                return f"[float(_x) for _x in {a_py}]"
+            if at.nullable:
+                return f"(None if {a_py} is None else float({a_py}))"
+            return f"float({a_py})"
+
+        if h == "int":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            if at.kind == "int":
+                return a_py
+            if at.kind == "bool":
+                return f"int({a_py})"
+            if at.nullable:
+                return f"(None if {a_py} is None else int(round({a_py})))"
+            return f"int(round({a_py}))"
+
+        if h == "vec":
+            elems = [rec(e, cur_py, cur_t, cur_s) for e in expr[1:]]
+            return "[" + ", ".join(elems) + "]"
+
+        if h == "vec-of":
+            iv, bnd = expr[1]
+            c_val = self.ti.static_int(bnd, cur_t, cur_s)
+            # If body contains non-local ops depending on static loop index `iv` (e.g. `ptr-hop`, `prev`), unroll!
+            if c_val is not None and c_val <= 64 and _has_any_form(expr[2], _NONLOCAL_FORMS) and _mentions_any(expr[2], {iv}):
+                elems = [
+                    rec(shrdlu._subst_var(expr[2], iv, ci), cur_py, cur_t, cur_s)
+                    for ci in range(c_val)
+                ]
+                return "[" + ", ".join(elems) + "]"
+            iv_py = self._alloc_local(iv)
+            loc_py = dict(cur_py)
+            loc_py[iv] = iv_py
+            loc_t = dict(cur_t)
+            loc_t[iv] = _vt_int(c_val)
+            loc_s = dict(cur_s)
+            loc_s[iv] = 0
+            b_py = rec(expr[2], loc_py, loc_t, loc_s)
+            bnd_py = str(c_val) if c_val is not None else rec(bnd, cur_py, cur_t, cur_s)
+            return f"[{b_py} for {iv_py} in range({bnd_py})]"
+
+        if h == "one-hot":
+            tok_py = rec(expr[1], cur_py, cur_t, cur_s)
+            tt = self.ti.infer(expr[1], cur_t, cur_s)
+            if (len(expr) == 2 or expr[2] == "out") and self.use_sparse_out:
+                if tt.nullable:
+                    tv = self._fresh_tmp("_tok_")
+                    out_lines.append(f"{indent}{tv} = {tok_py}")
+                    return f"({{{tv}: 1.0}} if {tv} is not None else {{}})"
+                return f"{{{tok_py}: 1.0}}"
+            c_py = str(self.prog.out) if len(expr) == 2 else rec(expr[2], cur_py, cur_t, cur_s)
+            return f"[1.0 if _c == {tok_py} else 0.0 for _c in range({c_py})]"
+
+        if h == "vote":
+            cond_py = rec(expr[1], cur_py, cur_t, cur_s)
+            tgts_py = rec(expr[2], cur_py, cur_t, cur_s)
+            w_py = rec(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else "1.0"
+            if self.use_sparse_out:
+                return f"({{_k: float({w_py}) for _k in {tgts_py}}} if {cond_py} else {{}})"
+            c_py = str(self.prog.out)
+            return f"[(float({w_py}) if (_c in {tgts_py} and {cond_py}) else 0.0) for _c in range({c_py})]"
+
+        if h == "cumsum":
+            self._use_helper("_cumsum")
+            return f"_cumsum({rec(expr[1], cur_py, cur_t, cur_s)})"
+
+        if h == "dot":
+            u_py = rec(expr[1], cur_py, cur_t, cur_s)
+            v_py = rec(expr[2], cur_py, cur_t, cur_s)
+            return f"sum(_a * _b for _a, _b in zip({u_py}, {v_py}))"
+
+        if h == "bin":
+            x_py = rec(expr[1], cur_py, cur_t, cur_s)
+            xt = self.ti.infer(expr[1], cur_t, cur_s)
+            cuts_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if xt.nullable:
+                self._use_helper("_ge")
+                return f"sum(1 for _c in {cuts_py} if _ge({x_py}, _c))"
+            return f"sum(1 for _c in {cuts_py} if {x_py} >= _c)"
+
+        if h == "ref":
+            ct = self.ti.infer(expr[1], cur_t, cur_s)
+            c_py = rec(expr[1], cur_py, cur_t, cur_s)
+            kt = self.ti.infer(expr[2], cur_t, cur_s)
+            k_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if ct.kind == "vec":
+                if kt.nullable:
+                    return f"(None if {k_py} is None else {c_py}[{k_py}])"
+                return f"{c_py}[{k_py}]"
+            if ct.kind == "dict":
+                vt = ct.dict_val or _VT_REAL
+                def_py = rec(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else self._default_py_expr(vt)
+                return self._emit_dict_read_expr(c_py, k_py, kt, def_py, vt, ct.dict_mode)
+            return f"{c_py}[{k_py}]"
+
+        if h in ("argmax", "argmin"):
+            vt = self.ti.infer(expr[1], cur_t, cur_s)
+            v_py = rec(expr[1], cur_py, cur_t, cur_s)
+            if vt.sparse:
+                self._use_helper("_svec_argmax")
+                return f"_svec_argmax({v_py})"
+            fn_name = "max" if h == "argmax" else "min"
+            return f"{fn_name}(range(len({v_py})), key={v_py}.__getitem__)"
+
+        # Boolean ops & comparisons
+        if h == "not":
+            return f"(not {rec(expr[1], cur_py, cur_t, cur_s)})"
+
+        if h == "none?":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            if at.kind != "int":
+                return "False"
+            return f"({rec(expr[1], cur_py, cur_t, cur_s)} is None)"
+
+        if h in ("and", "or"):
+            if len(expr) == 2:
+                fn_name = "all" if h == "and" else "any"
+                return f"{fn_name}({rec(expr[1], cur_py, cur_t, cur_s)})"
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            return f"({a_py} {h} {b_py})"
+
+        if h == "=":
+            if expr[2] == "'none":
+                at = self.ti.infer(expr[1], cur_t, cur_s)
+                return "False" if at.kind != "int" else f"({rec(expr[1], cur_py, cur_t, cur_s)} is None)"
+            if expr[1] == "'none":
+                bt = self.ti.infer(expr[2], cur_t, cur_s)
+                return "False" if bt.kind != "int" else f"({rec(expr[2], cur_py, cur_t, cur_s)} is None)"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            return self._eq_expr(rec(expr[1], cur_py, cur_t, cur_s), rec(expr[2], cur_py, cur_t, cur_s), at, bt)
+
+        if h == "<>":
+            if expr[2] == "'none":
+                at = self.ti.infer(expr[1], cur_t, cur_s)
+                return "True" if at.kind != "int" else f"({rec(expr[1], cur_py, cur_t, cur_s)} is not None)"
+            if expr[1] == "'none":
+                bt = self.ti.infer(expr[2], cur_t, cur_s)
+                return "True" if bt.kind != "int" else f"({rec(expr[2], cur_py, cur_t, cur_s)} is not None)"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            if at.kind == "real" or bt.kind == "real" or at.kind == "vec" or bt.kind == "vec":
+                self._use_helper("_eq")
+                return f"(not _eq({rec(expr[1], cur_py, cur_t, cur_s)}, {rec(expr[2], cur_py, cur_t, cur_s)}))"
+            return f"({rec(expr[1], cur_py, cur_t, cur_s)} != {rec(expr[2], cur_py, cur_t, cur_s)})"
+
+        if h in ("<", "<=", ">", ">="):
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            return self._cmp_expr(h, rec(expr[1], cur_py, cur_t, cur_s), rec(expr[2], cur_py, cur_t, cur_s), at, bt)
+
+        if h == "between?":
+            lt = self.ti.infer(expr[1], cur_t, cur_s)
+            xt = self.ti.infer(expr[2], cur_t, cur_s)
+            ht = self.ti.infer(expr[3], cur_t, cur_s)
+            l_py = rec(expr[1], cur_py, cur_t, cur_s)
+            x_py = rec(expr[2], cur_py, cur_t, cur_s)
+            h_py = rec(expr[3], cur_py, cur_t, cur_s)
+            if lt.nullable or xt.nullable or ht.nullable:
+                self._use_helper("_le")
+                return f"(_le({l_py}, {x_py}) and _le({x_py}, {h_py}))"
+            return f"({l_py} <= {x_py} <= {h_py})"
+
+        if h == "in?":
+            x_py = rec(expr[1], cur_py, cur_t, cur_s)
+            vs_py = rec(expr[2], cur_py, cur_t, cur_s)
+            return f"({x_py} in {vs_py})"
+
+        if h == "=~":
+            self._use_helper("_soft_eq")
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if len(expr) == 4:
+                return f"_soft_eq({a_py}, {b_py}, {rec(expr[3], cur_py, cur_t, cur_s)})"
+            return f"_soft_eq({a_py}, {b_py})"
+
+        if h == "<~":
+            self._use_helper("_soft_lt")
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if len(expr) == 4:
+                return f"_soft_lt({a_py}, {b_py}, {rec(expr[3], cur_py, cur_t, cur_s)})"
+            return f"_soft_lt({a_py}, {b_py})"
+
+        if h == "paired?":
+            ks_py = rec(expr[1], cur_py, cur_t, cur_s)
+            vs_py = rec(expr[2], cur_py, cur_t, cur_s)
+            a_py = rec(expr[3], cur_py, cur_t, cur_s)
+            b_py = rec(expr[4], cur_py, cur_t, cur_s)
+            return f"({a_py} is not None and {b_py} is not None and ({a_py}, {b_py}) in zip({ks_py}, {vs_py}))"
+
+        # Arithmetic & folds
+        if h == "+":
+            if len(expr) == 2:
+                v_py = rec(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                if vt.nullable:
+                    return f"(None if any(_e is None for _e in {v_py}) else sum({v_py}))"
+                return f"sum({v_py})"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.kind == "vec" or bt.kind == "vec":
+                self._use_helper("_vadd")
+                return f"_vadd({a_py}, {b_py})"
+            if at.nullable or bt.nullable:
+                return self._nullable_binop(a_py, b_py, at, bt, "+")
+            return f"({a_py} + {b_py})"
+
+        if h == "-":
+            if len(expr) == 2:
+                at = self.ti.infer(expr[1], cur_t, cur_s)
+                a_py = rec(expr[1], cur_py, cur_t, cur_s)
+                if at.kind == "vec":
+                    self._use_helper("_vneg")
+                    return f"_vneg({a_py})"
+                if at.nullable:
+                    return f"(None if {a_py} is None else (-{a_py}))"
+                return f"(-{a_py})"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.kind == "vec" or bt.kind == "vec":
+                self._use_helper("_vsub")
+                return f"_vsub({a_py}, {b_py})"
+            if at.nullable or bt.nullable:
+                return self._nullable_binop(a_py, b_py, at, bt, "-")
+            return f"({a_py} - {b_py})"
+
+        if h == "*":
+            if len(expr) == 2:
+                self.imports.add("math")
+                v_py = rec(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                if vt.nullable:
+                    return f"(None if any(_e is None for _e in {v_py}) else math.prod({v_py}))"
+                return f"math.prod({v_py})"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.kind == "vec" or bt.kind == "vec":
+                self._use_helper("_vmul")
+                return f"_vmul({a_py}, {b_py})"
+            if at.nullable or bt.nullable:
+                return self._nullable_binop(a_py, b_py, at, bt, "*")
+            return f"({a_py} * {b_py})"
+
+        if h == "/":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.kind == "vec" or bt.kind == "vec":
+                self._use_helper("_vdiv")
+                return f"_vdiv({a_py}, {b_py})"
+            if at.nullable or bt.nullable:
+                return self._nullable_binop(a_py, b_py, at, bt, "/")
+            return f"({a_py} / {b_py})"
+
+        if h == "div":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.nullable:
+                return f"(None if {a_py} is None else {a_py} // {b_py})"
+            return f"({a_py} // {b_py})"
+
+        if h == "%":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.nullable:
+                return f"(None if {a_py} is None else {a_py} % {b_py})"
+            return f"({a_py} % {b_py})"
+
+        if h in ("max", "min"):
+            if len(expr) == 2:
+                v_py = rec(expr[1], cur_py, cur_t, cur_s)
+                vt = self.ti.infer(expr[1], cur_t, cur_s)
+                if vt.nullable:
+                    return f"(None if any(_e is None for _e in {v_py}) else {h}({v_py}))"
+                return f"{h}({v_py})"
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            bt = self.ti.infer(expr[2], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            b_py = rec(expr[2], cur_py, cur_t, cur_s)
+            if at.kind == "vec" or bt.kind == "vec" or at.nullable or bt.nullable:
+                h_fn = "_vmax" if h == "max" else "_vmin"
+                self._use_helper(h_fn)
+                return f"{h_fn}({a_py}, {b_py})"
+            return f"{h}({a_py}, {b_py})"
+
+        if h == "abs":
+            at = self.ti.infer(expr[1], cur_t, cur_s)
+            a_py = rec(expr[1], cur_py, cur_t, cur_s)
+            if at.kind == "vec":
+                return f"[None if _x is None else abs(_x) for _x in {a_py}]"
+            if at.nullable:
+                return f"(None if {a_py} is None else abs({a_py}))"
+            return f"abs({a_py})"
+
+        # Control flow
+        if h == "if":
+            c_py = rec(expr[1], cur_py, cur_t, cur_s)
+            a_py = rec(expr[2], cur_py, cur_t, cur_s)
+            b_py = rec(expr[3], cur_py, cur_t, cur_s)
+            return f"({a_py} if {c_py} else {b_py})"
+
+        if h == "if~":
+            self._use_helper("_soft_if")
+            g_py = rec(expr[1], cur_py, cur_t, cur_s)
+            a_py = rec(expr[2], cur_py, cur_t, cur_s)
+            b_py = rec(expr[3], cur_py, cur_t, cur_s)
+            return f"_soft_if({g_py}, {a_py}, {b_py})"
+
+        if h == "cond":
+            res_v = self._fresh_tmp("_cond_")
+            for i, cl in enumerate(expr[1:]):
+                if cl[0] == "else":
+                    out_lines.append(f"{indent}else:")
+                    b_py = rec(cl[1], cur_py, cur_t, cur_s)
+                    out_lines.append(f"{indent}    {res_v} = {b_py}")
+                else:
+                    kw = "if" if i == 0 else "elif"
+                    c_py = rec(cl[0], cur_py, cur_t, cur_s)
+                    out_lines.append(f"{indent}{kw} {c_py}:")
+                    b_py = rec(cl[1], cur_py, cur_t, cur_s)
+                    out_lines.append(f"{indent}    {res_v} = {b_py}")
+            return res_v
+
+        if h == "case":
+            val_py = rec(expr[1], cur_py, cur_t, cur_s)
+            cv = self._fresh_tmp("_case_")
+            res_v = self._fresh_tmp("_res_")
+            out_lines.append(f"{indent}{cv} = {val_py}")
+            for i, cl in enumerate(expr[2:]):
+                if cl[0] == "else":
+                    out_lines.append(f"{indent}else:")
+                    b_py = rec(cl[1], cur_py, cur_t, cur_s)
+                    out_lines.append(f"{indent}    {res_v} = {b_py}")
+                else:
+                    kw = "if" if i == 0 else "elif"
+                    pat = cl[0]
+                    if isinstance(pat, list) and pat[:1] == ["vec"]:
+                        p_py = rec(pat, cur_py, cur_t, cur_s)
+                        out_lines.append(f"{indent}{kw} {cv} in {p_py}:")
+                    else:
+                        p_py = rec(pat, cur_py, cur_t, cur_s)
+                        out_lines.append(f"{indent}{kw} {cv} == {p_py}:")
+                    b_py = rec(cl[1], cur_py, cur_t, cur_s)
+                    out_lines.append(f"{indent}    {res_v} = {b_py}")
+            return res_v
+
+        raise ValueError(f"unsupported shrdlu v4 form in detranspiler: {h!r}")
 
 
 # --- Public API ----------------------------------------------------------------------------------
@@ -3545,24 +2778,19 @@ def detranspile(
     include_decorator: bool = True,
     glosses: dict[str, str] | None = None,
     harden: bool = False,
+    vocab_size: int | None = None,
 ) -> str:
-    """Detranspile a `shrdlu.Program` (or `.shrdlu` string) into standalone Python 3 source code.
-
-    Args:
-        prog: Parsed `shrdlu.Program` or `.shrdlu` source text.
-        simplify: Run exact `shrdlu_opt.simplify_shrdlu` before lowering (preserves `(?)` holes).
-        func_name: Name of the emitted Python entry-point function.
-        include_decorator: Emit inline `@shrdlu_program(...)` metadata decorator + standalone fallback.
-        glosses: Optional `{binding_name: comment}` inline glosses.
-        harden: Lower provably mutually-exclusive token-set rules in `(combine ...)` into `if / elif`.
-    """
+    """Detranspile a shrdlu v4 `Program` (or `.shrdlu` text) into standalone Python 3 source."""
     p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
-    issues = shrdlu.check_program(p)
+    issues = shrdlu.check_program(p, vocab_size=vocab_size)
     if issues:
         raise ValueError("invalid shrdlu program: " + "; ".join(issues))
-    prepared = _prepare_program(p, simplify=simplify)
+    if simplify:
+        p = shrdlu_opt.simplify_shrdlu(p)
+    prep = p.copy()
+    prep.body = [_expand_pipes(s) for s in prep.body]
     return _Detranspiler(
-        prepared,
+        prep,
         func_name=func_name,
         include_decorator=include_decorator,
         glosses=glosses,
@@ -3572,10 +2800,7 @@ def detranspile(
 
 def exec_detranspiled(code: str, func_name: str = "run") -> Callable[..., Any]:
     """Compile and execute detranspiled Python source in a clean namespace; return `func_name`."""
-    ns: dict[str, Any] = {
-        "__builtins__": __builtins__,
-        "shrdlu_program": lambda **_: (lambda fn: fn),
-    }
+    ns: dict[str, Any] = {"__builtins__": __builtins__}
     exec(compile(code, "<detranspiled>", "exec"), ns)
     fn = ns.get(func_name)
     if not callable(fn):
@@ -3585,7 +2810,7 @@ def exec_detranspiled(code: str, func_name: str = "run") -> Callable[..., Any]:
 
 def _collect_str_lits(expr: Any, out: set[str]) -> None:
     if asm.is_str_lit(expr):
-        out.add(_unquote_tok(expr))
+        out.add(asm.unquote_str(expr))
         return
     if isinstance(expr, list):
         for a in expr:
@@ -3597,17 +2822,16 @@ def verify_detranspiled(
     x: torch.Tensor,
     *,
     decode_token: Callable[[int], str] | None = None,
-    encode_token: Callable[[str], list[int]] | None = None,
+    encode_token: Callable[[str], list[int] | tuple[int, ...] | int] | None = None,
     atol: float = 1e-5,
     simplify: bool = True,
     harden: bool = False,
     vocab_size: int | None = None,
 ) -> dict[str, Any]:
-    """Verify detranspiled Python matches `shrdlu.eval_program` on batch `x` (strictly on CPU)."""
+    """Verify detranspiled standalone Python matches `shrdlu.eval_program` on batch `x`."""
     p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
     x_cpu = x.detach().cpu()
 
-    # Resolve tokenizer helpers when `p.tokenizer` is declared
     dec_fn = decode_token
     enc_fn = encode_token
     hf_tok = None
@@ -3619,17 +2843,18 @@ def verify_detranspiled(
             if enc_fn is None:
                 enc_fn = lambda s, _t=hf_tok: [int(i) for i in _t.encode(s, add_special_tokens=False)]
 
-    # Infer `vocab_size` cleanly for mock tokenizers where `p.out == 0`
     eff_vocab = vocab_size
-    if eff_vocab is None and p.out <= 0:
+    if eff_vocab is None and p.out is None and p.out_kind == "tokenizer":
         max_id = int(x_cpu.max().item()) if x_cpu.numel() else 0
         if enc_fn is not None:
             lits: set[str] = set()
             _collect_str_lits(p.body, lits)
             for s in lits:
-                ids = enc_fn(s)
-                if len(ids) == 1 and ids[0] > max_id:
-                    max_id = int(ids[0])
+                res = enc_fn(s)
+                if isinstance(res, int) and res > max_id:
+                    max_id = res
+                elif isinstance(res, (list, tuple)) and len(res) == 1 and int(res[0]) > max_id:
+                    max_id = int(res[0])
         eff_vocab = max(1, max_id + 1)
 
     ev = shrdlu.eval_program(
@@ -3639,18 +2864,14 @@ def verify_detranspiled(
         tokenizer=hf_tok,
         vocab_size=eff_vocab,
     )
-    code = detranspile(p, simplify=simplify, harden=harden)
+    code = detranspile(p, simplify=simplify, harden=harden, vocab_size=eff_vocab)
     fn = exec_detranspiled(code)
 
     B, T = x_cpu.shape
-    out_dim = int(ev.value.data.shape[-1]) if ev.value.data.ndim == 3 else (
-        int(eff_vocab) if eff_vocab is not None else int(p.out)
-    )
-    if out_dim <= 0:
-        out_dim = max(1, int(x_cpu.max().item()) + 1 if x_cpu.numel() else 1)
-
-    is_logits = ev.value.kind == "logits" or ev.value.data.ndim == 3
-    is_scalar_reg = (not is_logits) and out_dim == 1
+    is_logits = ev.logits is not None
+    is_real = (not is_logits) and (p.out_kind == "real" or ev.value.kind == "real")
+    out_dim = int(ev.logits.shape[-1]) if is_logits else (int(p.out) if p.out is not None else (eff_vocab or 1))
+    none_idx = p.none_class_index
 
     total = 0
     matched = 0
@@ -3675,7 +2896,8 @@ def verify_detranspiled(
             t_idx = (T - 1) if p.readout == "last" else s_idx
 
             if is_logits:
-                ref_vec = ev.value.data[b, -1] if p.readout == "last" else ev.value.data[b, t_idx]
+                assert ev.logits is not None
+                ref_vec = ev.logits[b] if p.readout == "last" else ev.logits[b, t_idx]
                 ref_list = ref_vec.tolist()
                 if isinstance(py_step, dict):
                     py_vec = [0.0] * out_dim
@@ -3685,10 +2907,8 @@ def verify_detranspiled(
                         else:
                             if enc_fn is None:
                                 raise ValueError(f"cannot encode string logit key {k!r} without encode_token")
-                            ids = enc_fn(str(k))
-                            if len(ids) != 1:
-                                raise ValueError(f"string logit key {k!r} encoded to {ids!r}")
-                            ki = int(ids[0])
+                            enc = enc_fn(str(k))
+                            ki = enc if isinstance(enc, int) else int(enc[0])
                         if 0 <= ki < out_dim:
                             py_vec[ki] = float(v)
                 else:
@@ -3700,32 +2920,36 @@ def verify_detranspiled(
                 ref_pred = int(ev.preds[b].item()) if p.readout == "last" else int(ev.preds[b, t_idx].item())
                 if py_pred == ref_pred and step_err <= atol:
                     matched += 1
-            elif is_scalar_reg:
-                ref_raw = float(ev.value.data[b, t_idx].item())
+            elif is_real:
+                ref_f = float(ev.preds[b].item()) if p.readout == "last" else float(ev.preds[b, t_idx].item())
                 py_f = float(py_step)
-                step_err = abs(py_f - ref_raw)
+                step_err = abs(py_f - ref_f)
                 if step_err > max_abs_err:
                     max_abs_err = step_err
                 if step_err <= atol:
                     matched += 1
             else:
                 ref_pred = int(ev.preds[b].item()) if p.readout == "last" else int(ev.preds[b, t_idx].item())
+                ref_is_none = (
+                    ev.value.is_none is not None
+                    and ev.value.is_none.ndim == 2
+                    and bool(ev.value.is_none[b, t_idx].item())
+                )
+                if py_step is None and ref_is_none and none_idx is None:
+                    matched += 1
+                    continue
                 if py_step is None:
-                    py_int = out_dim - 1
-                    step_err = float(abs(py_int - ref_pred))
+                    py_int = none_idx if none_idx is not None else 0
                 elif isinstance(py_step, bool):
                     py_int = int(py_step)
-                    step_err = float(abs(py_int - ref_pred))
                 elif isinstance(py_step, int):
                     py_int = py_step
-                    step_err = float(abs(py_int - ref_pred))
                 elif isinstance(py_step, str) and enc_fn is not None:
-                    ids = enc_fn(py_step)
-                    py_int = int(ids[0]) if len(ids) == 1 else -1
-                    step_err = float(abs(py_int - ref_pred))
+                    enc = enc_fn(py_step)
+                    py_int = enc if isinstance(enc, int) else int(enc[0])
                 else:
                     py_int = int(round(float(py_step)))
-                    step_err = float(abs(py_int - ref_pred))
+                step_err = float(abs(py_int - ref_pred))
                 if step_err > max_abs_err:
                     max_abs_err = step_err
                 if py_int == ref_pred:

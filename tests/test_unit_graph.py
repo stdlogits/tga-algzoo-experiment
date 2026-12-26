@@ -242,8 +242,8 @@ def test_trace_listing_signed_and_single_prompt_and_zooid():
     from tga_algzoo.unit_graph import trace_listing
 
     src = """
-    (hybrid (n 8) (in 6) (out 7) (readout all) causal nope
-      (kv-get (kv-store (shift 1 in) in) in 'none))
+    (hybrid (n 8) (in 6) (out 6 none) (readout all)
+      (dict-lookup (prev in) in in 'none))
     """
     lst = compile_program(src)
     x_batch = torch.tensor([[1, 3, 2, 1, 4, 2, 5, 1], [2, 4, 1, 2, 3, 5, 1, 2]])

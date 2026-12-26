@@ -1,12 +1,12 @@
-"""Python -> shrdlu AST transpiler (`docs/transpiler.md`).
+"""Python -> `shrdlu` v4 AST transpiler (`docs/transpiler.md`).
 
 Lowers a bounded, statically analyzable subset of Python (via `ast`) into a validated
-`shrdlu.Program`, which `compile.compile_program` and `asm.assemble` turn directly into
-working `btga`, `hybrid`, or `bgdn` weights.
+shrdlu v4 `shrdlu.Program` (zero legacy v3 forms), which `compile.compile_program` and
+`asm.assemble` turn directly into working `btga`, `hybrid`, or `bgdn` weights.
 
 Unsupported unbounded constructs (`while`, recursion, dynamic list mutation, nested dicts,
-dynamic runtime division, `try`/`class`/`yield`/etc.) fail fast with `TranspileError`
-carrying `.lineno` and a crisp explanation.
+non-constant `//`/`%` divisors, `try`/`class`/`yield`/etc.) fail fast with `TranspileError`
+carrying `.lineno` and `.reason`.
 """
 
 from __future__ import annotations
@@ -17,14 +17,13 @@ import inspect
 import math
 import re
 import textwrap
-from bisect import bisect_right as _bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from . import asm, compile as compile_mod, shrdlu, shrdlu_opt
 from .tasks import _S3_TABLE
 
-# --- Public exception, decorator, and runtime helpers --------------------------------------------
+# --- Public exception, decorator, and runnable Python helpers ------------------------------------
 
 
 class TranspileError(ValueError):
@@ -37,13 +36,37 @@ class TranspileError(ValueError):
         super().__init__(full)
 
 
-@dataclass(frozen=True)
-class Rule:
-    """Declarative soft-evidence scoring rule for `(combine ...)`."""
-
-    pred: Any
-    targets: Any
-    weight: float = 1.0
+def _normalize_out_spec(
+    out: int | str | tuple[Any, ...] | list[Any] | None,
+    out_none: bool,
+    tokenizer: str | None,
+) -> tuple[int | None, str, tuple[str, ...]]:
+    """Normalize `@shrdlu_program` output specification to `(out, out_kind, out_labels)`."""
+    if out is None:
+        if tokenizer is None:
+            raise ValueError("`out=None` requires `tokenizer='...'`")
+        return None, "tokenizer", ()
+    if isinstance(out, str):
+        if out == "real":
+            return None, "real", ()
+        raise ValueError(f"unsupported string out={out!r}; expected 'real'")
+    if isinstance(out, (tuple, list)):
+        if len(out) == 2 and isinstance(out[0], int) and not isinstance(out[0], bool) and out[1] == "none":
+            c = int(out[0])
+            if c < 1:
+                raise ValueError(f"out class count must be >= 1, got {c}")
+            return c + 1, "int_none", ()
+        if out and all(isinstance(s, str) for s in out):
+            lbls = tuple(s if s.startswith("'") else f"'{s}" for s in out)
+            return len(lbls), "labels", lbls
+        raise ValueError(f"malformed tuple out={out!r}; expected (C, 'none') or (lbl0, lbl1, ...)")
+    if isinstance(out, int) and not isinstance(out, bool):
+        if out < 1:
+            raise ValueError(f"out must be >= 1, got {out}")
+        if out_none:
+            return out + 1, "int_none", ()
+        return out, "int", ()
+    raise ValueError(f"unsupported out={out!r}")
 
 
 def shrdlu_program(
@@ -51,33 +74,46 @@ def shrdlu_program(
     arch: str = "hybrid",
     n: int = 8,
     vocab: int | None = None,
-    out: int = 2,
+    out: int | str | tuple[Any, ...] | list[Any] | None = 2,
+    out_none: bool = False,
     readout: str = "all",
-    causal: bool | None = None,
-    nope: bool | None = None,
+    bidirectional: bool = False,
+    ape: bool = False,
+    blocks: tuple[int, int] | None = None,
     tokenizer: str | None = None,
     val: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator attaching shrdlu compilation metadata to a runnable Python function."""
+    """Decorator attaching shrdlu v4 compilation metadata to a runnable Python function."""
     if arch not in shrdlu.ARCHES:
         raise ValueError(f"arch must be one of {shrdlu.ARCHES}, got {arch!r}")
     if readout not in ("all", "last"):
         raise ValueError(f"readout must be 'all' or 'last', got {readout!r}")
-    eff_causal = (arch in ("hybrid", "bgdn")) if causal is None else bool(causal)
-    eff_nope = (arch in ("hybrid", "bgdn")) if nope is None else bool(nope)
-    if arch in ("hybrid", "bgdn"):
-        eff_causal = True
-        eff_nope = True
+    if arch != "btga" and (bidirectional or ape):
+        raise ValueError(f"`bidirectional` and `ape` are only allowed on btga, not {arch!r}")
+    if blocks is not None:
+        if not (isinstance(blocks, (tuple, list)) and len(blocks) == 2):
+            raise ValueError(f"blocks must be a (B, K) pair, got {blocks!r}")
+        B, K = int(blocks[0]), int(blocks[1])
+        if B < 1 or K < 1 or (arch == "hybrid" and K < 2):
+            raise ValueError(f"invalid blocks={(B, K)} for arch={arch!r}")
+        blocks = (B, K)
+
+    eff_out = None if (tokenizer is not None and out == 2 and not out_none) else out
+    out_dim, out_kind, out_labels = _normalize_out_spec(eff_out, out_none, tokenizer)
 
     spec = {
         "arch": arch,
         "n": int(n),
-        "vocab": None if val else vocab,
-        "out": int(out),
+        "vocab": None if (val or tokenizer is not None) else vocab,
+        "out": out_dim,
+        "out_kind": out_kind,
+        "out_labels": out_labels,
         "readout": readout,
-        "causal": eff_causal,
-        "nope": eff_nope,
+        "bidirectional": bool(bidirectional),
+        "ape": bool(ape),
+        "blocks": blocks,
         "tokenizer": tokenizer,
+        "val": bool(val),
     }
 
     def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -87,219 +123,177 @@ def shrdlu_program(
     return _decorator
 
 
-# --- Directly runnable Python helpers matching shrdlu primitives ---------------------------------
+# --- Directly runnable Python helpers matching shrdlu v4 primitives & macros ---------------------
 
 _S3_LIST = _S3_TABLE.tolist()
 
 
 def s3_mul(a: int, b: int) -> int:
-    """Composition in the symmetric group S_3 (indices 0..5)."""
-    return int(_S3_LIST[int(a)][int(b)])
+    """Composition in S_3 ($A_3$-first convention, indices 0..5)."""
+    return int(_S3_LIST[int(a) % 6][int(b) % 6])
 
 
 def d4_mul(a: int, b: int) -> int:
-    """Composition in the dihedral group D_4 (indices 0..7)."""
-    ra, fa = int(a) % 4, int(a) // 4
-    rb, fb = int(b) % 4, int(b) // 4
+    """Composition in D_4 (0..3 = r^k, 4..7 = s*r^k)."""
+    ra, fa = (int(a) % 8) % 4, (int(a) % 8) // 4
+    rb, fb = (int(b) % 8) % 4, (int(b) % 8) // 4
     if fb == 0:
         return fa * 4 + (ra + rb) % 4
     return (1 - fa) * 4 + (rb - ra) % 4
 
 
-def z2_add(a: int, b: int) -> int:
-    """Addition modulo 2."""
-    return (int(a) + int(b)) % 2
-
-
-def opaque_hole(*args: Any, **kwargs: Any) -> float:
-    """Honest placeholder for an unlifted sub-circuit `(?)`."""
+def opaque_hole(*args: Any, inputs: tuple[Any, ...] = (), out_type: Any = "real", **kwargs: Any) -> Any:
+    """Honest placeholder for an unlifted shrdlu v4 hole `(? (from ...) (type T))`."""
+    if out_type == "bool":
+        return False
+    if out_type == "int":
+        return None
+    if out_type == "vec_out":
+        return {}
+    if isinstance(out_type, tuple) and len(out_type) == 2 and out_type[0] == "vec":
+        return [0.0] * int(out_type[1])
     return 0.0
 
 
-def apply_rules(
-    logits: dict[Any, float],
-    rules: Sequence[Rule],
-    tok: Any = None,
-) -> dict[Any, float]:
-    """Apply declarative `Rule(pred, targets, weight)` entries to a `logits` dict."""
-    for rule in rules:
-        pred = rule.pred
-        if callable(pred):
-            active = bool(pred(tok))
-        elif isinstance(pred, (set, frozenset, list, tuple)):
-            active = tok in pred
-        elif isinstance(pred, bool):
-            active = pred
-        else:
-            active = tok == pred
-        if not active:
-            continue
-        tgts = rule.targets if isinstance(rule.targets, (list, tuple, set, frozenset)) else (rule.targets,)
-        for tgt in tgts:
-            logits[tgt] = logits.get(tgt, 0.0) + float(rule.weight)
-    return logits
+def one_hot(tok: Any, domain: int | None = None) -> Any:
+    """One-hot real vector (dense list when `domain` given, sparse dict otherwise)."""
+    if domain is None:
+        return {} if tok is None else {tok: 1.0}
+    return [1.0 if (tok is not None and c == tok) else 0.0 for c in range(int(domain))]
 
 
-def scale_temp(logits: dict[Any, float], temp: float) -> dict[Any, float]:
-    """Divide all entries of a `logits` dict by positive temperature `temp`."""
-    t = max(float(temp), 1e-6)
-    return {k: v / t for k, v in logits.items()}
+def vote(cond: bool, targets: Sequence[Any], weight: float = 1.0, domain: int | None = None) -> Any:
+    """Sparse/dense output score contribution on `targets` when `cond` holds."""
+    if domain is None:
+        return {k: float(weight) for k in targets} if cond else {}
+    tset = set(targets)
+    return [(float(weight) if (cond and c in tset) else 0.0) for c in range(int(domain))]
 
 
-def hist_of(seq: Sequence[Any], *, causal: bool = False) -> list[float]:
-    """Per-position fraction of positions matching `seq[t]`."""
-    n = len(seq)
-    if causal:
-        return [sum(1 for j in range(t + 1) if seq[j] == seq[t]) / (t + 1) for t in range(n)]
-    return [sum(1 for j in range(n) if seq[j] == seq[t]) / n for t in range(n)]
+def cumsum(v: Sequence[float]) -> list[float]:
+    out: list[float] = []
+    acc = 0.0
+    for x in v:
+        acc += float(x)
+        out.append(acc)
+    return out
 
 
-def one_hot(seq: Sequence[int], domain: int | None = None) -> list[list[float]]:
-    """One-hot lift of a discrete integer sequence."""
-    k = int(domain) if domain is not None else (max((int(v) for v in seq), default=0) + 1)
-    return [[1.0 if i == int(v) else 0.0 for i in range(k)] for v in seq]
+def dot(u: Sequence[float], v: Sequence[float]) -> float:
+    return sum(float(a) * float(b) for a, b in zip(u, v))
 
 
-def mean(seq: Sequence[Any], *, causal: bool = False) -> list[Any]:
-    """Uniform mean over the sequence (or causal prefix when `causal=True`)."""
+def argmax(v: Sequence[float] | dict[Any, float]) -> Any:
+    if isinstance(v, dict):
+        if not v:
+            return None
+        best_k = max(v, key=v.__getitem__)
+        return best_k if v[best_k] > 0.0 else None
+    return max(range(len(v)), key=v.__getitem__)
+
+
+def argmin(v: Sequence[float]) -> int:
+    return min(range(len(v)), key=v.__getitem__)
+
+
+def bin_of(x: float, cutpoints: Sequence[float]) -> int:
+    return sum(1 for c in cutpoints if x >= c)
+
+
+def paired(ks: Sequence[Any], vs: Sequence[Any], a: Any, b: Any) -> bool:
+    return a is not None and b is not None and (a, b) in zip(ks, vs)
+
+
+def soft_eq(a: float, b: float, w: float = 1.0) -> float:
+    d = (float(a) - float(b)) / float(w)
+    return math.exp(-(d * d))
+
+
+def soft_lt(a: float, b: float, w: float = 1.0) -> float:
+    z = (float(b) - float(a)) / float(w)
+    return 1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, z))))
+
+
+def soft_if(g: float, a: Any, b: Any) -> Any:
+    gc = max(0.0, min(1.0, float(g)))
+    if isinstance(a, list) and isinstance(b, list):
+        return [gc * float(x) + (1.0 - gc) * float(y) for x, y in zip(a, b)]
+    return gc * float(a) + (1.0 - gc) * float(b)
+
+
+def mean(seq: Sequence[Any], *, bidirectional: bool = True) -> list[Any]:
     n = len(seq)
     if n == 0:
         return []
     is_vec = isinstance(seq[0], (list, tuple))
-    if causal:
-        out: list[Any] = []
+    out: list[Any] = []
+    for t in range(n):
+        hi = n if bidirectional else t + 1
         if is_vec:
-            k = len(seq[0])
-            acc = [0.0] * k
-            for t, v in enumerate(seq):
-                for c in range(k):
-                    acc[c] += float(v[c])
-                out.append([a / (t + 1) for a in acc])
+            L = len(seq[0])
+            out.append([sum(float(seq[j][c]) for j in range(hi)) / hi for c in range(L)])
         else:
-            acc_s = 0.0
-            for t, v in enumerate(seq):
-                acc_s += float(v)
-                out.append(acc_s / (t + 1))
-        return out
-    if is_vec:
-        k = len(seq[0])
-        avg = [sum(float(v[c]) for v in seq) / n for c in range(k)]
-        return [list(avg) for _ in range(n)]
-    avg_s = sum(float(v) for v in seq) / n
-    return [avg_s for _ in range(n)]
-
-
-def cumsum_vec(vecs: Sequence[Sequence[float]]) -> list[list[float]]:
-    """Cumulative sum along vector coordinates at each position."""
-    out: list[list[float]] = []
-    for v in vecs:
-        acc = 0.0
-        row = []
-        for x in v:
-            acc += float(x)
-            row.append(acc)
-        out.append(row)
+            out.append(sum(float(seq[j]) for j in range(hi)) / hi)
     return out
 
 
-def argmax_vec(vecs: Sequence[Sequence[float]]) -> list[int]:
-    """Index of the largest coordinate at each position."""
-    return [max(range(len(v)), key=lambda i: v[i]) for v in vecs]
+def hist(seq: Sequence[int], domain: int, *, bidirectional: bool = True) -> list[list[float]]:
+    n = len(seq)
+    return [
+        [sum(1.0 for j in range(n if bidirectional else t + 1) if seq[j] == c) / (n if bidirectional else t + 1) for c in range(domain)]
+        for t in range(n)
+    ]
 
 
-def argmin_vec(vecs: Sequence[Sequence[float]]) -> list[int]:
-    """Index of the smallest coordinate at each position."""
-    return [min(range(len(v)), key=lambda i: v[i]) for v in vecs]
+def count_of(seq: Sequence[Any], *, bidirectional: bool = True) -> list[int]:
+    n = len(seq)
+    return [sum(1 for j in range(n if bidirectional else t + 1) if seq[j] == seq[t]) for t in range(n)]
 
 
-def quantize(val: float, kmax: int) -> int:
-    """Discretize `val` into `0..kmax` at half-integer cutpoints `0.5, 1.5, ..., kmax - 0.5`."""
-    return _bisect_right([i + 0.5 for i in range(int(kmax))], float(val))
+def mode(seq: Sequence[int], domain: int, *, bidirectional: bool = False) -> list[int]:
+    n = len(seq)
+    return [
+        max(range(domain), key=lambda c: sum(1 for j in range(n if bidirectional else t + 1) if seq[j] == c))
+        for t in range(n)
+    ]
 
 
-def prefix_or(flags: Sequence[Any]) -> list[bool]:
-    """Causal prefix OR over boolean flags."""
-    seen = False
-    out: list[bool] = []
-    for f in flags:
-        seen = seen or bool(f)
-        out.append(seen)
-    return out
+def cdf(seq: Sequence[int], domain: int, *, bidirectional: bool = True) -> list[list[float]]:
+    return [cumsum(row) for row in hist(seq, domain, bidirectional=bidirectional)]
 
 
-def gather(addrs: Sequence[int], seq: Sequence[Any]) -> list[Any]:
-    """Gather `seq[addrs[t]]` at each position `t`."""
-    return [seq[int(a)] for a in addrs]
-
-
-def rank_soft(xs: Sequence[float], *, causal: bool = False, tau: float = 0.01) -> list[float]:
-    """Soft rank estimate (0 = largest, 1 = 2nd largest, ...)."""
+def rank(xs: Sequence[float], *, bidirectional: bool = True) -> list[int]:
     n = len(xs)
-    out: list[float] = []
-    for i in range(n):
-        hi = i + 1 if causal else n
-        s = 0.0
-        for j in range(hi):
-            if j == i:
-                continue
-            d = (float(xs[j]) - float(xs[i])) / tau
-            if d >= 0:
-                s += 1.0 / (1.0 + math.exp(-min(d, 500.0)))
-            else:
-                e = math.exp(max(d, -500.0))
-                s += e / (1.0 + e)
-        out.append(s)
-    return out
+    return [sum(1 for j in range(n if bidirectional else t + 1) if xs[j] < xs[t]) for t in range(n)]
 
 
-def last_where(
-    preds: Sequence[Any], vals: Sequence[Any], default: Any = None, *, causal: bool = True
-) -> list[Any]:
-    """Fetch `vals[j]` at the largest `j` (with `j <= t` if causal) where `preds[j]` holds."""
-    n = len(preds)
-    out: list[Any] = []
-    for t in range(n):
-        hi = t + 1 if causal else n
-        found = default
-        for j in range(hi):
-            if preds[j]:
-                found = vals[j]
-        out.append(found)
-    return out
+def kth_largest(k: int, xs: Sequence[float]) -> list[int | None]:
+    n = len(xs)
+    rk = [sum(1 for m in range(n) if xs[m] > xs[j]) for j in range(n)]
+    pos = next((j for j in range(n) if rk[j] == k - 1), None)
+    return [pos for _ in range(n)]
 
 
-def first_where(
-    preds: Sequence[Any], vals: Sequence[Any], default: Any = None, *, causal: bool = True
-) -> list[Any]:
-    """Fetch `vals[j]` at the smallest `j` (with `j <= t` if causal) where `preds[j]` holds."""
-    n = len(preds)
-    out: list[Any] = []
-    for t in range(n):
-        hi = t + 1 if causal else n
-        found = default
-        for j in range(hi):
-            if preds[j]:
-                found = vals[j]
-                break
-        out.append(found)
-    return out
+def gather(arr: Sequence[Any], idxs: Sequence[int | None], default: Any = None, *, bidirectional: bool = True) -> list[Any]:
+    n = len(arr)
+    return [
+        arr[idx] if (idx is not None and 0 <= idx < (n if bidirectional else t + 1)) else default
+        for t, idx in enumerate(idxs)
+    ]
 
 
-# --- Internal symbolic representations -----------------------------------------------------------
+def ptr_hop(k: int, ptr: Sequence[int], next_ptr: Sequence[int]) -> list[int]:
+    cur = list(ptr)
+    for _ in range(int(k)):
+        cur = [next_ptr[p] for p in cur]
+    return cur
 
-_FORBIDDEN_LIST_METHODS = frozenset({"extend", "pop", "insert", "remove", "sort", "reverse"})
-_GROUP_OP_RE = re.compile(r"^(s3|d4)_mul$|^z(\d+)_add$")
-_GROUP_TBL_RE = re.compile(r"^(S3|D4)_MUL$|^Z(\d+)_ADD$")
-_HW_NAME_RE = re.compile(r"^(?:L\d+|OV|MLP|ALPHA|BETA)$")
-_SYM_NAMES = frozenset({"broken", "open", "balanced", "none"})
-_RESERVED_SHRDLU = frozenset(shrdlu._CORE_HEADS) | {
-    "in", "x", "n", "pos", "uniform", "else", "out",
-    "even?", "odd?", "sq", "diff", "quantize", "prefix-sum", "step-index",
-    "reset-count", "latch", "latch~", "mean", "frac", "hist-of", "causal-count",
-    "high-pass~", "cov~", "exclude-self", "<>~", "exists?", "prefix-or",
-    "prefix-or~", "in?", "attend", "attend~", "-attend", "-attend~",
-    "gather", "argmax-of", "argmin-of", "max-of", "max~", "first-where",
-    "last-where", "scan",
+
+# --- Internal AST & symbolic helpers -------------------------------------------------------------
+
+_FORBIDDEN_LIST_METHODS = frozenset({"extend", "pop", "insert", "remove", "sort", "reverse", "clear"})
+_RESERVED_SHRDLU = frozenset(shrdlu._CORE_FORMS) | frozenset(shrdlu._MACRO_FORMS) | {
+    "in", "x", "n", "pos", "out", "else", "from", "type", "mod+", "s3-mul", "d4-mul",
 }
 
 
@@ -310,75 +304,82 @@ class _NotConst(Exception):
 @dataclass(frozen=True)
 class _Prev:
     """Symbolic placeholder for the pre-iteration value `s_{t-1}` of a loop-carried variable."""
-
     name: str
 
 
-@dataclass(frozen=True)
-class _StreamVar:
-    """Wrapper noting that a shrdlu expression represents a stream with optional metadata."""
-
-    expr: Any
-    is_vec: bool = False
-    is_logits: bool = False
-    is_bool: bool = False
-
-
 @dataclass
-class _KvWrite:
-    cond: Any  # shrdlu bool expr (or "#t")
+class _DictWrite:
+    cond: Any
     key: Any
     val: Any
+    mode: str = "overwrite"  # "overwrite" | "add" | "flip"
     lineno: int | None = None
 
 
 @dataclass
-class _KvRead:
+class _DictRead:
     placeholder: str
     query: Any
-    default: Any  # None -> no 4th arg; "'none" -> explicit 'none; other -> expr
+    default: Any  # None -> omitted default; other -> shrdlu expr
     read_before_write: bool
     lineno: int | None = None
 
 
 @dataclass
-class _KvState:
+class _DictState:
     name: str
-    decay: float = 1.0
-    writes: list[_KvWrite] = field(default_factory=list)
-    reads: list[_KvRead] = field(default_factory=list)
+    decay: Any = 1
+    writes: list[_DictWrite] = field(default_factory=list)
+    reads: list[_DictRead] = field(default_factory=list)
     has_written_so_far: bool = False
 
 
 @dataclass
-class _LogitsState:
-    base: Any | None = None
-    rules: list[Any] = field(default_factory=list)
-    temp: Any | None = None
-    out_var: str | None = None
+class _ScoreAcc:
+    """Symbolic accumulator for LM `dict[Tok, float]` score vectors lowered to v4 `vec` algebra."""
+    terms: list[Any] = field(default_factory=list)
+    scale: Any | None = None
 
-    def copy(self) -> _LogitsState:
-        return _LogitsState(
-            base=copy.deepcopy(self.base),
-            rules=copy.deepcopy(self.rules),
-            temp=copy.deepcopy(self.temp),
-            out_var=self.out_var,
-        )
+    def copy(self) -> _ScoreAcc:
+        return _ScoreAcc(terms=copy.deepcopy(self.terms), scale=copy.deepcopy(self.scale))
 
     def to_expr(self) -> Any:
-        items: list[Any] = []
-        if self.base is not None:
-            items.append(self.base)
-        items.extend(self.rules)
-        if not items:
-            items.append(["?", ["in", "in"], ["out", "logits"]])
-        expr: Any = ["combine", *items]
-        if self.temp is not None:
-            expr = ["scale-temp", expr, self.temp]
-        return expr
+        if not self.terms:
+            base: Any = ["vec-of", ["_c", "out"], 0.0]
+        else:
+            base = self.terms[0]
+            for term in self.terms[1:]:
+                if isinstance(term, list) and len(term) == 2 and term[0] == "-":
+                    base = ["-", base, term[1]]
+                else:
+                    base = ["+", base, term]
+        if self.scale is not None:
+            base = ["*", base, self.scale]
+        return base
 
 
-# --- Constant evaluator --------------------------------------------------------------------------
+def _call_name(func: ast.AST) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        base = _call_name(func.value)
+        return f"{base}.{func.attr}" if base is not None else func.attr
+    return None
+
+
+def _is_const_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _clean_num(val: float | int) -> int | float:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    f = float(val)
+    if math.isinf(f):
+        return f
+    if f.is_integer() and abs(f) < 1e9:
+        return int(f)
+    return f
 
 
 def _eval_const(node: ast.AST, consts: dict[str, Any]) -> Any:
@@ -403,8 +404,6 @@ def _eval_const(node: ast.AST, consts: dict[str, Any]) -> Any:
             return +v
         if isinstance(node.op, ast.Not):
             return not v
-        if isinstance(node.op, ast.Invert):
-            return ~v
         raise _NotConst("unary")
     if isinstance(node, ast.BinOp):
         a = _eval_const(node.left, consts)
@@ -438,72 +437,33 @@ def _eval_const(node: ast.AST, consts: dict[str, Any]) -> Any:
             out_d[_eval_const(k, consts)] = _eval_const(v, consts)
         return out_d
     if isinstance(node, ast.Subscript):
-        base = _eval_const(node.value, consts)
-        idx = _eval_const(node.slice, consts)
-        return base[idx]
-    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
-        gen = node.generators[0]
-        if gen.is_async or not isinstance(gen.target, ast.Name):
-            raise _NotConst("comp")
-        it = _eval_const(gen.iter, consts)
-        res = []
-        for item in it:
-            sub = dict(consts)
-            sub[gen.target.id] = item
-            if all(_eval_const(cond, sub) for cond in gen.ifs):
-                res.append(_eval_const(node.elt, sub))
-        return res
+        return _eval_const(node.value, consts)[_eval_const(node.slice, consts)]
     if isinstance(node, ast.Call):
-        fn_name = _call_name(node.func)
-        if fn_name in ("frozenset", "set", "tuple", "list"):
-            if not node.args and not node.keywords:
-                return {"frozenset": frozenset, "set": set, "tuple": tuple, "list": list}[fn_name]()
-            if len(node.args) == 1 and not node.keywords:
-                arg = _eval_const(node.args[0], consts)
-                return {"frozenset": frozenset, "set": set, "tuple": tuple, "list": list}[fn_name](arg)
-            raise _NotConst(fn_name)
-        if fn_name == "range" and not node.keywords:
-            r_args = [int(_eval_const(a, consts)) for a in node.args]
-            return tuple(range(*r_args))
-        if fn_name == "Rule":
-            args = [_eval_const(a, consts) for a in node.args]
-            kw = {k.arg: _eval_const(k.value, consts) for k in node.keywords if k.arg is not None}
-            return Rule(*args, **kw)
-        if fn_name in ("abs", "min", "max", "len", "int", "float", "bool") and not node.keywords:
-            c_args = [_eval_const(a, consts) for a in node.args]
-            builtins_map = {
-                "abs": abs, "min": min, "max": max, "len": len,
-                "int": int, "float": float, "bool": bool,
-            }
-            return builtins_map[fn_name](*c_args)
+        fn = _call_name(node.func)
+        if fn in ("frozenset", "set", "tuple", "list") and not node.keywords:
+            ctor = {"frozenset": frozenset, "set": set, "tuple": tuple, "list": list}[fn]
+            if not node.args:
+                return ctor()
+            if len(node.args) == 1:
+                return ctor(_eval_const(node.args[0], consts))
+        if fn == "float" and len(node.args) == 1 and not node.keywords:
+            return float(_eval_const(node.args[0], consts))
+        if fn in ("int", "abs", "min", "max", "len", "bool") and not node.keywords:
+            bmap = {"int": int, "abs": abs, "min": min, "max": max, "len": len, "bool": bool}
+            return bmap[fn](*(_eval_const(a, consts) for a in node.args))
+        if fn == "range" and not node.keywords:
+            return tuple(range(*(int(_eval_const(a, consts)) for a in node.args)))
     raise _NotConst(type(node).__name__)
 
 
-def _call_name(func: ast.AST) -> str | None:
-    if isinstance(func, ast.Name):
-        return func.id
-    if isinstance(func, ast.Attribute):
-        base = _call_name(func.value)
-        if base is not None:
-            return f"{base}.{func.attr}"
-        return func.attr
-    return None
-
-
-def _is_const_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _clean_num(val: float | int) -> int | float:
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
-    f = float(val)
-    if abs(f - round(f)) < 1e-9 and abs(f) < 1e9:
-        return int(round(f))
-    return round(f, 6)
-
-
-# --- AST & shrdlu expression helpers -------------------------------------------------------------
+def _bin_fold(op: str, items: list[Any], *, empty: Any = None) -> Any:
+    """Fold associative binary operator left-to-right (NEVER variadic)."""
+    if not items:
+        return empty
+    acc = items[0]
+    for it in items[1:]:
+        acc = [op, acc, it]
+    return acc
 
 
 def _contains_prev(expr: Any, name: str | None = None) -> bool:
@@ -526,9 +486,7 @@ def _prev_names(expr: Any) -> set[str]:
 
 def _replace_prev(expr: Any, mapping: dict[str, Any]) -> Any:
     if isinstance(expr, _Prev):
-        if expr.name in mapping:
-            return copy.deepcopy(mapping[expr.name])
-        return expr
+        return copy.deepcopy(mapping[expr.name]) if expr.name in mapping else expr
     if isinstance(expr, list):
         return [_replace_prev(e, mapping) for e in expr]
     return expr
@@ -536,56 +494,44 @@ def _replace_prev(expr: Any, mapping: dict[str, Any]) -> Any:
 
 def _replace_ident(expr: Any, mapping: dict[str, Any]) -> Any:
     if isinstance(expr, str):
-        if expr in mapping:
-            return copy.deepcopy(mapping[expr])
-        return expr
-    if isinstance(expr, list):
-        if not expr:
-            return expr
+        return copy.deepcopy(mapping[expr]) if expr in mapping else expr
+    if isinstance(expr, list) and expr:
         h = expr[0]
-        if h == "quote":
-            return expr
-        if h == "in?" and len(expr) == 3 and isinstance(expr[2], list):
-            return ["in?", _replace_ident(expr[1], mapping), copy.deepcopy(expr[2])]
-        if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list):
-            sub = {k: v for k, v in mapping.items() if k not in expr[1]}
-            return ["lambda", list(expr[1]), *(_replace_ident(b, sub) for b in expr[2:])]
+        if h == "?":
+            return ["?", ["from", *(_replace_ident(a, mapping) for a in expr[1][1:])], copy.deepcopy(expr[2])]
+        if h == "vec-of" and len(expr) == 3 and isinstance(expr[1], list):
+            iv, bnd = expr[1]
+            sub = {k: v for k, v in mapping.items() if k != iv}
+            return ["vec-of", [iv, _replace_ident(bnd, mapping)], _replace_ident(expr[2], sub)]
+        if h in ("attend", "attend~") and len(expr) in (4, 5) and isinstance(expr[1], list):
+            jv = expr[1][0]
+            sub = {k: v for k, v in mapping.items() if k != jv}
+            out = [h, [jv], _replace_ident(expr[2], sub), _replace_ident(expr[3], sub)]
+            if len(expr) == 5:
+                out.append(_replace_ident(expr[4], mapping))
+            return out
+        if h == "at" and len(expr) == 3:
+            return ["at", expr[1], _replace_ident(expr[2], mapping)]
+        if h in ("let", "let*") and len(expr) >= 3:
+            sub = dict(mapping)
+            binds = []
+            for b in expr[1]:
+                binds.append([b[0], _replace_ident(b[1], sub if h == "let*" else mapping)])
+                sub.pop(b[0], None)
+            return [h, binds, *(_replace_ident(e, sub) for e in expr[2:])]
         return [h, *(_replace_ident(e, mapping) for e in expr[1:])]
     return expr
 
 
-def _uses_ident(expr: Any, target: str) -> bool:
-    if isinstance(expr, str):
-        return expr == target
-    if isinstance(expr, list):
-        if not expr:
-            return False
-        h = expr[0]
-        if h == "quote":
-            return False
-        if h == "lambda" and len(expr) >= 3 and isinstance(expr[1], list) and target in expr[1]:
-            return False
-        return any(_uses_ident(e, target) for e in expr[1:])
-    return False
-
-
-def _make_shift(k: int, expr: Any, pad: Any = None) -> Any:
-    """Build `(shift k expr [pad])`, folding nested shifts when pads are default."""
+def _make_prev(expr: Any, k: int, pad: Any = None) -> Any:
     if k <= 0:
         return expr
-    if (
-        pad is None
-        and isinstance(expr, list)
-        and len(expr) == 3
-        and expr[0] == "shift"
-        and _is_const_num(expr[1])
-    ):
-        return ["shift", int(expr[1]) + k, expr[2]]
+    if pad is None and isinstance(expr, list) and expr[:1] == ["prev"] and len(expr) in (2, 3):
+        prev_k = int(expr[2]) if len(expr) == 3 and _is_const_num(expr[2]) else 1
+        return ["prev", expr[1], prev_k + k]
     if pad is None or pad == "'none":
-        return ["shift", k, expr]
-    if pad == 0 or pad == 0.0:
-        return ["shift", k, expr]
-    return ["shift", k, expr, pad]
+        return ["prev", expr] if k == 1 else ["prev", expr, k]
+    return ["prev", expr, k, pad]
 
 
 def _negate_bool(expr: Any) -> Any:
@@ -596,9 +542,10 @@ def _negate_bool(expr: Any) -> Any:
     if isinstance(expr, list) and len(expr) == 2 and expr[0] == "not":
         return expr[1]
     if isinstance(expr, list) and len(expr) == 3:
-        flip = {"=": "<>", "<>": "=", "<": ">=", "<=": ">", ">": "<=", ">=": "<"}
-        if expr[0] in flip:
-            return [flip[expr[0]], expr[1], expr[2]]
+        if expr[0] == "=":
+            return ["<>", expr[1], expr[2]]
+        if expr[0] == "<>":
+            return ["=", expr[1], expr[2]]
     return ["not", expr]
 
 
@@ -609,18 +556,13 @@ def _conjoin(conds: list[Any]) -> Any:
             continue
         if c == "#f":
             return "#f"
-        if isinstance(c, list) and c and c[0] == "and":
-            flat.extend(c[1:])
-        else:
-            flat.append(c)
+        flat.append(c)
     if not flat:
         return "#t"
-    if len(flat) == 1:
-        return flat[0]
-    return ["and", *flat]
+    return _bin_fold("and", flat)
 
 
-def _simplify_add(a: Any, b: Any) -> Any:
+def _simp_add(a: Any, b: Any) -> Any:
     if _is_const_num(a) and _is_const_num(b):
         return _clean_num(a + b)
     if a == 0 or a == 0.0:
@@ -630,7 +572,7 @@ def _simplify_add(a: Any, b: Any) -> Any:
     return ["+", a, b]
 
 
-def _simplify_sub(a: Any, b: Any) -> Any:
+def _simp_sub(a: Any, b: Any) -> Any:
     if _is_const_num(a) and _is_const_num(b):
         return _clean_num(a - b)
     if b == 0 or b == 0.0:
@@ -640,7 +582,7 @@ def _simplify_sub(a: Any, b: Any) -> Any:
     return ["-", a, b]
 
 
-def _simplify_mul(a: Any, b: Any) -> Any:
+def _simp_mul(a: Any, b: Any) -> Any:
     if _is_const_num(a) and _is_const_num(b):
         return _clean_num(a * b)
     if a == 0 or a == 0.0 or b == 0 or b == 0.0:
@@ -649,74 +591,51 @@ def _simplify_mul(a: Any, b: Any) -> Any:
         return b
     if b == 1 or b == 1.0:
         return a
-    if _is_const_num(a) and not _is_const_num(b):
-        return ["*", b, _clean_num(a)]
     return ["*", a, b]
 
 
 def _extract_affine(expr: Any, var_name: str) -> tuple[Any, Any] | None:
-    """Decompose `expr` as `decay * _Prev(var_name) + addend`, or return None if nonlinear."""
+    """Decompose `expr` as `decay * _Prev(var_name) + addend`, or None if nonlinear."""
     if isinstance(expr, _Prev):
-        if expr.name == var_name:
-            return (1, 0)
-        return (0, expr)
+        return (1, 0) if expr.name == var_name else (0, expr)
     if not _contains_prev(expr, var_name):
         return (0, expr)
     if not isinstance(expr, list) or not expr:
         return None
     h = expr[0]
-    if h == "+":
-        d_acc: Any = 0
-        b_acc: Any = 0
-        for arg in expr[1:]:
-            sub = _extract_affine(arg, var_name)
-            if sub is None:
-                return None
-            d_acc = _simplify_add(d_acc, sub[0])
-            b_acc = _simplify_add(b_acc, sub[1])
-        return (d_acc, b_acc)
+    if h == "+" and len(expr) == 3:
+        s1, s2 = _extract_affine(expr[1], var_name), _extract_affine(expr[2], var_name)
+        if s1 is None or s2 is None:
+            return None
+        return (_simp_add(s1[0], s2[0]), _simp_add(s1[1], s2[1]))
     if h == "-":
         if len(expr) == 2:
-            sub = _extract_affine(expr[1], var_name)
-            if sub is None:
-                return None
-            return (_simplify_sub(0, sub[0]), _simplify_sub(0, sub[1]))
+            s = _extract_affine(expr[1], var_name)
+            return None if s is None else (_simp_sub(0, s[0]), _simp_sub(0, s[1]))
         if len(expr) == 3:
-            s1 = _extract_affine(expr[1], var_name)
-            s2 = _extract_affine(expr[2], var_name)
+            s1, s2 = _extract_affine(expr[1], var_name), _extract_affine(expr[2], var_name)
             if s1 is None or s2 is None:
                 return None
-            return (_simplify_sub(s1[0], s2[0]), _simplify_sub(s1[1], s2[1]))
+            return (_simp_sub(s1[0], s2[0]), _simp_sub(s1[1], s2[1]))
         return None
-    if h == "*" and len(expr) >= 3:
-        # Fold left-to-right; at most one factor may contain _Prev(var_name).
-        d_cur: Any = 0
-        b_cur: Any = 1
-        for arg in expr[1:]:
-            has_arg = _contains_prev(arg, var_name)
-            has_cur = d_cur != 0
-            if has_arg and has_cur:
-                return None
-            if has_arg:
-                sub = _extract_affine(arg, var_name)
-                if sub is None:
-                    return None
-                d_cur = _simplify_mul(b_cur, sub[0])
-                b_cur = _simplify_mul(b_cur, sub[1])
-            else:
-                d_cur = _simplify_mul(d_cur, arg)
-                b_cur = _simplify_mul(b_cur, arg)
-        return (d_cur, b_cur)
-    if h == "/" and len(expr) == 3 and not _contains_prev(expr[2], var_name):
-        sub = _extract_affine(expr[1], var_name)
-        if sub is None:
+    if h == "*" and len(expr) == 3:
+        h1, h2 = _contains_prev(expr[1], var_name), _contains_prev(expr[2], var_name)
+        if h1 and h2:
             return None
-        d_out = 0 if sub[0] == 0 else ["/", sub[0], expr[2]]
-        b_out = 0 if sub[1] == 0 else ["/", sub[1], expr[2]]
+        if h1:
+            s = _extract_affine(expr[1], var_name)
+            return None if s is None else (_simp_mul(s[0], expr[2]), _simp_mul(s[1], expr[2]))
+        s = _extract_affine(expr[2], var_name)
+        return None if s is None else (_simp_mul(expr[1], s[0]), _simp_mul(expr[1], s[1]))
+    if h == "/" and len(expr) == 3 and not _contains_prev(expr[2], var_name):
+        s = _extract_affine(expr[1], var_name)
+        if s is None:
+            return None
+        d_out = 0 if s[0] == 0 else ["/", s[0], expr[2]]
+        b_out = 0 if s[1] == 0 else ["/", s[1], expr[2]]
         return (d_out, b_out)
     if h == "if" and len(expr) == 4 and not _contains_prev(expr[1], var_name):
-        st = _extract_affine(expr[2], var_name)
-        sf = _extract_affine(expr[3], var_name)
+        st, sf = _extract_affine(expr[2], var_name), _extract_affine(expr[3], var_name)
         if st is None or sf is None:
             return None
         c = expr[1]
@@ -724,8 +643,7 @@ def _extract_affine(expr: Any, var_name: str) -> tuple[Any, Any] | None:
         b_out = st[1] if st[1] == sf[1] else ["if", c, st[1], sf[1]]
         return (d_out, b_out)
     if h == "cond" and len(expr) >= 2:
-        d_cls: list[Any] = []
-        b_cls: list[Any] = []
+        d_cls, b_cls = [], []
         for cl in expr[1:]:
             if cl[0] != "else" and _contains_prev(cl[0], var_name):
                 return None
@@ -742,3145 +660,2658 @@ def _extract_affine(expr: Any, var_name: str) -> tuple[Any, Any] | None:
     return None
 
 
-def _strip_not_none_guard(cond: Any, target_expr: Any) -> Any:
-    """Strip redundant `(<> target 'none)` and `(>= target 0)` conjuncts when target is none-safe discrete."""
-    def _is_redundant(c: Any) -> bool:
-        if c == ["<>", target_expr, "'none"] or c == ["<>", "'none", target_expr]:
-            return True
-        if c == [">=", target_expr, 0] or c == ["<=", 0, target_expr]:
-            return True
-        return False
-
-    if _is_redundant(cond):
-        return "#t"
-    if isinstance(cond, list) and cond and cond[0] == "and":
-        kept = [c for c in cond[1:] if not _is_redundant(c)]
-        if not kept:
-            return "#t"
-        if len(kept) == 1:
-            return kept[0]
-        return ["and", *kept]
-    return cond
+def _is_soft_decay(expr: Any) -> bool:
+    if _is_const_num(expr):
+        f = float(expr)
+        return f not in (-1.0, 0.0, 1.0)
+    if isinstance(expr, list) and expr:
+        if expr[0] == "if" and len(expr) == 4:
+            return _is_soft_decay(expr[2]) or _is_soft_decay(expr[3])
+        if expr[0] == "cond":
+            return any(_is_soft_decay(cl[1]) for cl in expr[1:])
+        return True
+    return True
 
 
-def _unwrap_clamp_expr(expr: Any) -> Any:
-    """Unwrap `max(0, min(K, e))` or `min(K, max(0, e))` clamps emitted on bounded discrete tokens."""
-    if isinstance(expr, list) and len(expr) == 3 and expr[0] == "max":
-        other = expr[2] if expr[1] == 0 else (expr[1] if expr[2] == 0 else None)
-        if isinstance(other, list) and len(other) == 3 and other[0] == "min":
-            if _is_const_num(other[1]):
-                return other[2]
-            if _is_const_num(other[2]):
-                return other[1]
-    if isinstance(expr, list) and len(expr) == 3 and expr[0] == "min":
-        other = expr[2] if _is_const_num(expr[1]) else (expr[1] if _is_const_num(expr[2]) else None)
-        if isinstance(other, list) and len(other) == 3 and other[0] == "max":
-            if other[1] == 0:
-                return other[2]
-            if other[2] == 0:
-                return other[1]
-    return expr
-
-
-def _is_zero_vec_literal(val: Any) -> bool:
-    return (
-        isinstance(val, list)
-        and len(val) >= 2
-        and all(_is_const_num(v) and float(v) == 0.0 for v in val)
-    )
-
-
-def _is_soft_decay(decay_expr: Any) -> bool:
-    if _is_const_num(decay_expr):
-        f = float(decay_expr)
-        return 0.0 < f < 1.0
-    if isinstance(decay_expr, list) and decay_expr:
-        h = decay_expr[0]
-        if h == "if" and len(decay_expr) == 4:
-            return _is_soft_decay(decay_expr[2]) or _is_soft_decay(decay_expr[3])
-        if h == "-" and len(decay_expr) == 3 and decay_expr[1] == 1:
-            return True
+def _is_zero_literal(expr: Any) -> bool:
+    if _is_const_num(expr) and float(expr) == 0.0:
+        return True
+    if isinstance(expr, list) and expr[:1] == ["vec"] and all(_is_const_num(e) and float(e) == 0.0 for e in expr[1:]):
+        return True
+    if isinstance(expr, list) and expr[:1] == ["vec-of"] and len(expr) == 3 and _is_const_num(expr[2]) and float(expr[2]) == 0.0:
+        return True
     return False
 
 
-# --- Core AST Transpiler -------------------------------------------------------------------------
-
+# --- Core Python -> shrdlu v4 AST Transpiler -----------------------------------------------------
 
 class _Transpiler:
-    """Lowers a single Python `ast.FunctionDef` into a `shrdlu.Program`."""
-
     def __init__(
         self,
         fn_node: ast.FunctionDef,
         *,
         consts: dict[str, Any],
-        ast_consts: dict[str, ast.AST] | None = None,
         arch: str,
         n: int,
         vocab: int | None,
-        out: int,
+        out: int | None,
+        out_kind: str,
+        out_labels: tuple[str, ...],
         readout: str,
-        causal: bool,
-        nope: bool,
+        bidirectional: bool,
+        ape: bool,
+        blocks: tuple[int, int] | None,
         tokenizer: str | None,
     ) -> None:
-        self.fn_node = fn_node
-        self.fn_name = fn_node.name
+        self.fn = fn_node
         self.consts = dict(consts)
-        self.ast_consts = dict(ast_consts or {})
         self.arch = arch
         self.n = n
         self.vocab = vocab
         self.out = out
+        self.out_kind = out_kind
+        self.out_labels = out_labels
         self.readout = readout
-        self.causal = causal
-        self.nope = nope
+        self.bidirectional = bidirectional
+        self.ape = ape
+        self.blocks = blocks
         self.tokenizer = tokenizer
-        self.input_stream = "in" if (vocab is not None or tokenizer is not None) else "x"
 
-        # Sequence input parameter name (e.g. `tokens`, `x`, `seq`)
         args = fn_node.args.args
         if len(args) != 1:
             raise TranspileError(
-                f"shrdlu function must take exactly 1 sequence argument, got {len(args)}",
+                f"shrdlu function must take exactly 1 sequence parameter, got {len(args)}",
                 lineno=fn_node.lineno,
             )
         self.seq_param = args[0].arg
+        self.in_sym = "in" if (vocab is not None or tokenizer is not None) else "x"
 
-        # Top-level emitted shrdlu `define` bindings
+        # Label name lookup: BROKEN -> "'broken" when out_kind == "labels"
+        self.label_var_map: dict[str, str] = {}
+        for lbl in out_labels:
+            bare = lbl.lstrip("'")
+            self.label_var_map[bare.upper()] = lbl
+
         self.defines: list[list[Any]] = []
-        self._defined_names: set[str] = set()
-        self._gen_id = 0
+        self.used_shrdlu_names: set[str] = set(_RESERVED_SHRDLU)
+        self._tmp_id = 0
 
-        # Active environments:
-        self.streams: dict[str, Any] = {self.seq_param: self.input_stream}
-        self.vec_vars: set[str] = set()
-        self.kernels: dict[str, Any] = {}
-        self.store_vars: dict[str, str] = {}
-        self.logits_stream_vars: set[str] = set()
-        self.logits_vars: dict[str, _LogitsState] = {}
-        self.init_scalars: dict[str, Any] = {}
-        self.empty_lists: set[str] = set()
-        self.empty_dicts: set[str] = set()
-        self.len_vars: set[str] = set()
+        # Top-level stream bindings: py_name -> shrdlu expr (usually a defined name or "in"/"x")
+        self.streams: dict[str, Any] = {self.seq_param: self.in_sym}
+        self.scalar_inits: dict[str, Any] = {}
+        self.list_inits: set[str] = set()
+        self.dict_inits: set[str] = set()
+        # Local `n = len(tokens)` aliases
+        self.len_aliases: set[str] = {"n"}
+        self.pos_aliases: set[str] = set()
 
-        # Loop context (set while lowering a streaming `for` loop)
-        self._in_loop = False
-        self._loop_idx_var: str | None = None
-        self._loop_tok_var: str | None = None
-        self._loop_collectors: dict[str, Any] = {}
-        self._loop_kv_snapshots: dict[str, str] = {}
-        self._loop_kv_states: dict[str, _KvState] = {}
-        self._loop_logits_states: dict[str, _LogitsState] = {}
-        self._loop_carried_inits: dict[str, Any] = {}
-        self._loop_branch_depth: int = 0
+    def _cur_pos(self) -> Any:
+        return "pos" if self.ape else ["step-index"]
+
+    def _cur_len(self) -> Any:
+        return "n" if self.bidirectional else ["cur-len"]
 
     def _fresh_name(self, base: str) -> str:
-        clean = re.sub(r"[^a-zA-Z0-9_-]", "_", base).lstrip("_-").replace("_", "-")
-        if not clean or clean[0].isdigit():
-            clean = f"s-{clean}"
-        if _HW_NAME_RE.match(clean):
-            clean = f"v-{clean.lower()}"
-        cand = clean
-        while cand in self._defined_names or cand in _RESERVED_SHRDLU:
-            self._gen_id += 1
-            cand = f"{clean}-{self._gen_id}"
-        self._defined_names.add(cand)
+        s = re.sub(r"[^0-9a-zA-Z_]", "-", base.strip("_")).replace("_", "-").strip("-") or "v"
+        if s[0].isdigit():
+            s = "v-" + s
+        cand = s
+        i = 2
+        while cand in self.used_shrdlu_names:
+            cand = f"{s}-{i}"
+            i += 1
+        self.used_shrdlu_names.add(cand)
         return cand
 
-    def _emit_define(self, py_name: str, expr: Any, *, rep: bool = False) -> str:
-        if isinstance(expr, str) and expr in (self.input_stream, "pos", "n"):
+    def _emit_define(self, py_name: str, expr: Any) -> str:
+        # Avoid trivial re-defines of bare atoms
+        if isinstance(expr, str) and expr in ("in", "x", "pos", "n"):
             return expr
-        sh_name = self._fresh_name(py_name)
-        head = "define-rep" if rep else "define"
-        self.defines.append([head, sh_name, expr])
-        return sh_name
+        nm = self._fresh_name(py_name)
+        self.defines.append(["define", nm, expr])
+        return nm
 
-    # --- Static forbidden-construct scan ---
-
-    def _precheck_ast(self, node: ast.AST) -> None:
-        """Fail fast on inherently unbounded / unsupported Python syntax."""
-        for child in ast.walk(node):
-            if isinstance(child, ast.While):
-                raise TranspileError(
-                    "unbounded `while` loops cannot be lowered to a bounded-depth bTGA/bGDN circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.Try, getattr(ast, "TryStar", ast.Try))):
-                raise TranspileError(
-                    "`try`/`except` blocks cannot be lowered to a bTGA/bGDN circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, ast.ClassDef):
-                raise TranspileError(
-                    "`class` definitions inside a shrdlu function are not supported",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.Yield, ast.YieldFrom)):
-                raise TranspileError(
-                    "generator `yield` cannot be lowered to a bTGA/bGDN circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.AsyncFor, ast.AsyncWith, ast.AsyncFunctionDef, ast.Await)):
-                raise TranspileError(
-                    "`async`/`await` constructs cannot be lowered to a bTGA/bGDN circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.Import, ast.ImportFrom)):
-                raise TranspileError(
-                    "`import` statements inside a shrdlu function are not supported",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.With, ast.Global, ast.Nonlocal, ast.Delete, ast.Raise)):
-                raise TranspileError(
-                    f"`{type(child).__name__}` statements cannot be lowered to a bTGA/bGDN circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, (ast.Break, ast.Continue)):
-                raise TranspileError(
-                    f"`{type(child).__name__.lower()}` inside loops breaks fixed-depth sequence execution",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, ast.FunctionDef) and child is not self.fn_node:
-                raise TranspileError(
-                    "nested `def` functions are not supported inside a shrdlu circuit",
-                    lineno=child.lineno,
-                )
-            if isinstance(child, ast.Call):
-                cname = _call_name(child.func)
-                if cname == self.fn_name:
-                    raise TranspileError(
-                        f"recursive call to `{self.fn_name}` cannot be lowered to a bounded-depth circuit",
-                        lineno=child.lineno,
-                    )
-                if isinstance(child.func, ast.Attribute) and child.func.attr in _FORBIDDEN_LIST_METHODS:
-                    raise TranspileError(
-                        f"dynamic list mutation `.{child.func.attr}()` cannot be lowered to a fixed-length stream",
-                        lineno=child.lineno,
-                    )
-
-    # --- Literal / constant conversion ---
-
-    def _const_to_shrdlu(self, val: Any, *, lineno: int | None = None) -> Any:
+    def _py_const_to_shrdlu(self, val: Any, lineno: int | None = None) -> Any:
         if val is None:
             return "'none"
         if isinstance(val, bool):
             return "#t" if val else "#f"
-        if _is_const_num(val):
-            return _clean_num(val)
+        if isinstance(val, int):
+            return int(val)
+        if isinstance(val, float):
+            if math.isinf(val) and val < 0:
+                return float("-inf")
+            return float(val)
         if isinstance(val, str):
-            if val.startswith("'") and len(val) > 1:
-                return val
-            if self.tokenizer is None and val in _SYM_NAMES:
-                return f"'{val}"
-            return asm.quote_str(val)
-        raise TranspileError(f"unsupported constant literal {val!r}", lineno=lineno)
-
-    def _const_collection_to_shrdlu(self, val: Any, *, lineno: int | None = None) -> list[Any]:
-        if isinstance(val, (set, frozenset)):
-            items = list(val)
-            if all(_is_const_num(x) for x in items):
-                items.sort()
-            elif all(isinstance(x, str) for x in items):
-                items.sort()
-            return [self._const_to_shrdlu(x, lineno=lineno) for x in items]
+            if self.tokenizer is not None:
+                return asm.quote_str(val)
+            sym = f"'{val}"
+            if sym in self.out_labels:
+                return sym
+            raise TranspileError(
+                f"string literal {val!r} requires tokenizer='...' (or declared output label)",
+                lineno=lineno,
+            )
         if isinstance(val, (list, tuple)):
-            return [self._const_to_shrdlu(x, lineno=lineno) for x in val]
-        raise TranspileError(f"expected constant collection, got {type(val).__name__}", lineno=lineno)
+            return ["vec", *(self._py_const_to_shrdlu(e, lineno) for e in val)]
+        if isinstance(val, (set, frozenset)):
+            ordered = sorted(val, key=lambda z: (str(type(z)), str(z)))
+            return ["vec", *(self._py_const_to_shrdlu(e, lineno) for e in ordered)]
+        raise TranspileError(f"unsupported constant value {val!r}", lineno=lineno)
 
-    # --- Top-level function lowering ---
+    # --- Top-level function body lowering --------------------------------------------------------
 
     def transpile(self) -> shrdlu.Program:
-        self._precheck_ast(self.fn_node)
-        ret_expr: Any = None
-        body_stmts = list(self.fn_node.body)
+        self._check_forbidden_nodes(self.fn)
+        body = list(self.fn.body)
         # Skip docstring
-        if (
-            body_stmts
-            and isinstance(body_stmts[0], ast.Expr)
-            and isinstance(body_stmts[0].value, ast.Constant)
-            and isinstance(body_stmts[0].value.value, str)
-        ):
-            body_stmts = body_stmts[1:]
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body = body[1:]
 
-        for stmt in body_stmts:
+        ret_expr: Any | None = None
+        i = 0
+        while i < len(body):
+            stmt = body[i]
+
             if isinstance(stmt, ast.Return):
                 if stmt.value is None:
-                    raise TranspileError("shrdlu function must return a stream expression", lineno=stmt.lineno)
+                    raise TranspileError("function must return a value", lineno=stmt.lineno)
                 ret_expr = self._lower_return(stmt.value)
+                i += 1
                 break
-            self._lower_top_stmt(stmt)
+
+            if isinstance(stmt, ast.Assign):
+                if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                    raise TranspileError("top-level assignment target must be a simple variable name", lineno=stmt.lineno)
+                self._lower_top_assign(stmt.targets[0].id, stmt.value, stmt.lineno)
+                i += 1
+                continue
+
+            if isinstance(stmt, ast.AnnAssign):
+                if not isinstance(stmt.target, ast.Name):
+                    raise TranspileError("top-level annotated assignment must target a simple name", lineno=stmt.lineno)
+                if stmt.value is not None:
+                    self._lower_top_assign(stmt.target.id, stmt.value, stmt.lineno)
+                i += 1
+                continue
+
+            if isinstance(stmt, ast.For):
+                self._lower_top_for(stmt)
+                i += 1
+                continue
+
+            if isinstance(stmt, ast.Expr):
+                # Allow standalone opaque_hole(...) call (ignored unless assigned)
+                if isinstance(stmt.value, ast.Call) and _call_name(stmt.value.func) == "opaque_hole":
+                    i += 1
+                    continue
+                raise TranspileError(f"unsupported standalone expression statement", lineno=stmt.lineno)
+
+            raise TranspileError(
+                f"unsupported statement `{type(stmt).__name__}` in shrdlu function body",
+                lineno=stmt.lineno,
+            )
 
         if ret_expr is None:
-            raise TranspileError("shrdlu function must end with a `return` statement", lineno=self.fn_node.lineno)
+            raise TranspileError("function is missing a `return` statement", lineno=self.fn.lineno)
 
-        body: list[Any] = list(self.defines) + [ret_expr]
-        # Collapse trivial tail `(define tmp expr) tmp` when `tmp` is only used as the return value.
-        if (
-            len(body) >= 2
-            and isinstance(body[-1], str)
-            and isinstance(body[-2], list)
-            and len(body[-2]) == 3
-            and body[-2][0] == "define"
-            and body[-2][1] == body[-1]
-        ):
-            body = [*body[:-2], body[-2][2]]
-        # Auto-synthesize `(define pos (step-index))` if `nope=True` and `pos` is used unbound!
-        uses_pos = any(_uses_ident(form, "pos") for form in body)
-        defines_pos = any(
-            isinstance(form, list) and len(form) == 3 and form[0] in ("define", "define-rep") and form[1] == "pos"
-            for form in self.defines
-        )
-        if uses_pos and self.nope and not defines_pos:
-            if self.arch == "btga":
-                raise TranspileError(
-                    "position index `pos` cannot be synthesized on NoPE `btga` (set nope=False or arch='hybrid')",
-                    lineno=self.fn_node.lineno,
-                )
-            body = [["define", "pos", ["step-index"]], *body]
-
+        prog_body: list[Any] = [*self.defines, ret_expr]
         return shrdlu.Program(
             arch=self.arch,
             n=self.n,
             vocab=self.vocab,
             out=self.out,
             readout=self.readout,
-            causal=self.causal,
-            nope=self.nope,
-            body=body,
+            body=prog_body,
+            bidirectional=self.bidirectional,
+            ape=self.ape,
+            out_kind=self.out_kind,
+            out_labels=self.out_labels,
+            blocks=self.blocks,
             tokenizer=self.tokenizer,
         )
 
-    def _lower_top_stmt(self, stmt: ast.stmt) -> None:
-        if isinstance(stmt, ast.Pass):
-            return
-        if isinstance(stmt, ast.Expr):
-            # Allow standalone `opaque_hole(...)` or `apply_rules(logits, ...)`
-            if isinstance(stmt.value, ast.Call):
-                cname = _call_name(stmt.value.func)
-                if cname == "apply_rules":
-                    self._handle_apply_rules_call(stmt.value, self.streams, self.logits_vars, ["#t"])
-                    return
-                if cname == "opaque_hole":
-                    return
-                if isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr in ("append", "clear"):
-                    raise TranspileError(
-                        f"`.{stmt.value.func.attr}()` outside a sequence loop cannot be lowered to a fixed-length stream",
-                        lineno=stmt.lineno,
-                    )
-            return
-
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            if isinstance(stmt, ast.Assign):
-                if len(stmt.targets) != 1:
-                    raise TranspileError("chained multi-target assignments are not supported", lineno=stmt.lineno)
-                target = stmt.targets[0]
-                value = stmt.value
-            else:
-                target = stmt.target
-                value = stmt.value
-                if value is None:
-                    return
-
-            # Kernel tuple unpacking: `_kw, _kh = _hard_select(...)` / `_anti_select(...)` / `_soft_select(...)` / `_lex_select(...)` / `_ema_weights(...)`
-            if isinstance(target, ast.Tuple) and len(target.elts) == 2 and all(isinstance(e, ast.Name) for e in target.elts):
-                ker = self._try_lower_kernel_call(value)
-                if ker is not None:
-                    self.kernels[target.elts[0].id] = ker
-                    return
-                raise TranspileError(
-                    "tuple unpacking at function top level is only supported for attention kernel helpers",
-                    lineno=stmt.lineno,
-                )
-
-            # Nested dict or top-level subscript mutation check
-            if isinstance(target, ast.Subscript):
-                self._lower_top_subscript_assign(target, value, stmt.lineno)
-                return
-
-            if not isinstance(target, ast.Name):
-                raise TranspileError(
-                    "only simple variable assignments are supported at function top level",
-                    lineno=stmt.lineno,
-                )
-            var = target.id
-
-            # `n = len(tokens)`
-            if self._is_len_seq(value):
-                self.len_vars.add(var)
-                self.consts[var] = self.n
-                self.streams[var] = "n"
-                return
-
-            # `pos = list(range(n))`
-            if (
-                isinstance(value, ast.Call)
-                and _call_name(value.func) == "list"
-                and len(value.args) == 1
-                and isinstance(value.args[0], ast.Call)
-                and _call_name(value.args[0].func) == "range"
-                and len(value.args[0].args) == 1
-                and self._is_denom_n(value.args[0].args[0])
-            ):
-                self.streams[var] = "pos"
-                return
-
-            # Broadcast `[expr] * n` (e.g. `mu = [_m1] * n`, `_mat = [any(_seq)] * n`, `_cseq = [None] * n`)
-            if (
-                isinstance(value, ast.BinOp)
-                and isinstance(value.op, ast.Mult)
-                and isinstance(value.left, ast.List)
-                and len(value.left.elts) == 1
-                and self._is_denom_n(value.right)
-            ):
-                elem_e = self._lower_expr(value.left.elts[0], self.streams, in_score=False)
-                sh_nm = self._emit_define(var, elem_e) if isinstance(elem_e, list) else elem_e
-                self.streams[var] = sh_nm
-                return
-
-            # Empty list `outputs = []`
-            if isinstance(value, ast.List) and not value.elts:
-                self.empty_lists.add(var)
-                self.streams.pop(var, None)
-                return
-
-            # Empty dict `mem = {}` or `logits = {}`
-            if isinstance(value, ast.Dict) and not value.keys:
-                self.empty_dicts.add(var)
-                self.logits_vars[var] = _LogitsState()
-                self.streams.pop(var, None)
-                return
-
-            # `defaultdict(float)`
-            if isinstance(value, ast.Call) and _call_name(value.func) in ("defaultdict", "collections.defaultdict"):
-                self.empty_dicts.add(var)
-                self.logits_vars[var] = _LogitsState()
-                self.streams.pop(var, None)
-                return
-
-            # `logits = dict(draft)` / `draft.copy()`
-            if isinstance(value, ast.Call) and _call_name(value.func) == "dict" and len(value.args) == 1:
-                arg = value.args[0]
-                if isinstance(arg, ast.Name) and (arg.id in self.logits_vars or arg.id in self.streams):
-                    base_e = self.logits_vars[arg.id].to_expr() if arg.id in self.logits_vars else self.streams[arg.id]
-                    base_name = self._emit_define(arg.id, base_e) if isinstance(base_e, list) else base_e
-                    self.logits_vars[var] = _LogitsState(base=base_name)
-                    return
-
-            # Dict comprehension for temperature scaling `{k: v / T for k, v in logits.items()}`
-            if isinstance(value, ast.DictComp):
-                st = self._try_lower_dictcomp_temp(value, self.streams, self.logits_vars)
-                if st is not None:
-                    self.logits_vars[var] = st
-                    self.streams[var] = st.to_expr()
-                    return
-                raise TranspileError("unsupported dict comprehension", lineno=stmt.lineno)
-
-            # Check for compile-time constant literal (skip ListComp so `[t for t in range(n)]` stays a stream!)
-            if not isinstance(value, ast.ListComp):
-                try:
-                    cval = _eval_const(value, self.consts)
-                    if _is_zero_vec_literal(cval):
-                        self.init_scalars[var] = 0.0
-                        self.vec_vars.add(var)
-                        self.streams[var] = 0
-                        return
-                    if isinstance(cval, (set, frozenset, tuple, list, Rule, dict)):
-                        self.consts[var] = cval
-                        return
-                    self.init_scalars[var] = cval
-                    self.consts[var] = cval
-                    self.streams[var] = self._const_to_shrdlu(cval, lineno=stmt.lineno)
-                    return
-                except _NotConst:
-                    pass
-
-            # Otherwise it is a whole-sequence stream expression!
-            expr, is_vec = self._lower_whole_seq_expr(value)
-            if isinstance(expr, _LogitsState):
-                self.logits_vars[var] = expr
-                sh_nm = self._emit_define(var, expr.to_expr())
-                self.streams[var] = sh_nm
-                return
-            sh_nm = self._emit_define(var, expr) if isinstance(expr, list) else expr
-            self.streams[var] = sh_nm
-            if is_vec:
-                self.vec_vars.add(var)
-            else:
-                self.vec_vars.discard(var)
-            self.empty_lists.discard(var)
-            self.empty_dicts.discard(var)
-            self.init_scalars.pop(var, None)
-            self.consts.pop(var, None)
-            return
-
-        if isinstance(stmt, ast.For):
-            self._lower_sequence_for(stmt)
-            return
-
-        if isinstance(stmt, ast.If):
-            # Top-level `if` operating on `logits` or streams (e.g., non-loop rule scoring or SSA branch)
-            self._lower_top_if(stmt, ["#t"])
-            return
-
-        raise TranspileError(
-            f"unsupported top-level statement `{type(stmt).__name__}` in shrdlu function",
-            lineno=stmt.lineno,
-        )
-
-    def _lower_top_subscript_assign(self, target: ast.Subscript, value: ast.AST, lineno: int | None) -> None:
-        if isinstance(target.value, ast.Subscript):
-            raise TranspileError(
-                "nested dicts of unbounded depth cannot be lowered to a bGDN kv-store",
-                lineno=lineno,
-            )
-        if isinstance(value, ast.Dict):
-            raise TranspileError(
-                "nested dicts of unbounded depth cannot be lowered to a bGDN kv-store",
-                lineno=lineno,
-            )
-        if isinstance(target.value, ast.Name) and target.value.id in self.logits_vars:
-            self._lower_logits_assign(
-                target.value.id, target.slice, value, None, self.streams, self.logits_vars, ["#t"], lineno
-            )
-            return
-        raise TranspileError(
-            "arbitrary subscript assignment outside a causal loop cannot be lowered",
-            lineno=lineno,
-        )
-
-    def _lower_top_if(self, stmt: ast.If, path_cond: list[Any]) -> None:
-        cond = self._lower_expr(stmt.test, self.streams, in_score=False)
-        true_path = [*path_cond, cond]
-        false_path = [*path_cond, _negate_bool(cond)]
-
-        # Check if this `if` updates a logits dict
-        if self._stmt_touches_logits(stmt, self.logits_vars):
-            for s in stmt.body:
-                self._lower_logits_stmt(s, self.streams, self.logits_vars, true_path)
-            for s in stmt.orelse:
-                self._lower_logits_stmt(s, self.streams, self.logits_vars, false_path)
-            return
-
-        # Otherwise SSA phi-merge assigned stream variables
-        env_before = dict(self.streams)
-        env_t = dict(env_before)
-        for s in stmt.body:
-            self._lower_ssa_stmt(s, env_t)
-        env_f = dict(env_before)
-        for s in stmt.orelse:
-            self._lower_ssa_stmt(s, env_f)
-        changed = {k for k in (set(env_t) | set(env_f)) if env_t.get(k) != env_before.get(k) or env_f.get(k) != env_before.get(k)}
-        for k in changed:
-            vt = env_t.get(k)
-            vf = env_f.get(k)
-            if vt is None or vf is None:
-                raise TranspileError(
-                    f"variable `{k}` must be defined on both branches of `if`/`else`",
-                    lineno=stmt.lineno,
-                )
-            self.streams[k] = self._merge_if_expr(cond, vt, vf)
-
-    def _lower_ssa_stmt(self, stmt: ast.stmt, env: dict[str, Any]) -> None:
-        if isinstance(stmt, ast.Pass):
-            return
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
-            val_node = stmt.value
-            if val_node is None or not isinstance(target, ast.Name):
-                raise TranspileError("unsupported assignment inside branch", lineno=stmt.lineno)
-            env[target.id] = self._lower_expr(val_node, env, in_score=False)
-            return
-        if isinstance(stmt, ast.If):
-            c = self._lower_expr(stmt.test, env, in_score=False)
-            et = dict(env)
-            for s in stmt.body:
-                self._lower_ssa_stmt(s, et)
-            ef = dict(env)
-            for s in stmt.orelse:
-                self._lower_ssa_stmt(s, ef)
-            for k in (set(et) | set(ef)):
-                if et.get(k) != env.get(k) or ef.get(k) != env.get(k):
-                    if k not in et or k not in ef:
-                        raise TranspileError(f"variable `{k}` must be assigned on all branches", lineno=stmt.lineno)
-                    env[k] = self._merge_if_expr(c, et[k], ef[k])
-            return
-        raise TranspileError(f"unsupported statement `{type(stmt).__name__}` in branch", lineno=stmt.lineno)
-
-    @staticmethod
-    def _merge_if_expr(cond: Any, t_val: Any, f_val: Any) -> Any:
-        if t_val == f_val:
-            return t_val
-        if isinstance(f_val, list) and f_val and f_val[0] == "cond":
-            return ["cond", [cond, t_val], *f_val[1:]]
-        if isinstance(f_val, list) and len(f_val) == 4 and f_val[0] == "if":
-            return ["cond", [cond, t_val], [f_val[1], f_val[2]], ["else", f_val[3]]]
-        return ["if", cond, t_val, f_val]
-
-    # --- Return lowering ---
-
-    def _lower_return(self, node: ast.AST) -> Any:
-        # Unwrap `int(round(expr))` / `int(expr)` / `float(expr)` on return
-        while (
-            isinstance(node, ast.Call)
-            and _call_name(node.func) in ("int", "float", "round")
-            and len(node.args) == 1
-            and not node.keywords
-        ):
-            node = node.args[0]
-        # `return outputs[-1]`
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in self.streams
-        ):
-            try:
-                idx = _eval_const(node.slice, self.consts)
-                if idx == -1 or idx == self.n - 1:
-                    return self.streams[node.value.id]
-            except _NotConst:
-                pass
-        # `return [expr for ...][-1]`
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.ListComp):
-            try:
-                idx = _eval_const(node.slice, self.consts)
-                if idx == -1 or idx == self.n - 1:
-                    expr, _ = self._lower_whole_seq_expr(node.value)
-                    return expr.to_expr() if isinstance(expr, _LogitsState) else expr
-            except _NotConst:
-                pass
-        if isinstance(node, ast.Name):
-            if node.id in self.logits_vars and node.id not in self.streams:
-                return self.logits_vars[node.id].to_expr()
-            if node.id in self.streams:
-                return self.streams[node.id]
-        expr, _ = self._lower_whole_seq_expr(node)
-        if isinstance(expr, _LogitsState):
-            return expr.to_expr()
-        return expr
-
-    # --- Sequence `for` loop lowering (causal streaming + SSA + recurrence lifting) ---
-
-    def _parse_seq_for_header(self, stmt: ast.For) -> tuple[str | None, str | None]:
-        """Match `for t, tok in enumerate(tokens):`, `for tok in tokens:`, or `for t in range(len(tokens)):`."""
-        it = stmt.iter
-        tgt = stmt.target
-        # `for t, tok in enumerate(tokens):`
-        if isinstance(it, ast.Call) and _call_name(it.func) == "enumerate" and len(it.args) == 1:
-            if isinstance(it.args[0], ast.Name) and it.args[0].id == self.seq_param:
-                if isinstance(tgt, ast.Tuple) and len(tgt.elts) == 2 and all(isinstance(e, ast.Name) for e in tgt.elts):
-                    return (tgt.elts[0].id, tgt.elts[1].id)
-                raise TranspileError("`enumerate(tokens)` target must unpack `(t, tok)`", lineno=stmt.lineno)
-        # `for tok in tokens:`
-        if isinstance(it, ast.Name) and it.id == self.seq_param:
-            if isinstance(tgt, ast.Name):
-                return (None, tgt.id)
-        # `for t in range(len(tokens)):` or `for t in range(n):`
-        if isinstance(it, ast.Call) and _call_name(it.func) == "range" and len(it.args) == 1:
-            arg = it.args[0]
-            if self._is_len_seq(arg) or (isinstance(arg, ast.Name) and arg.id in self.len_vars):
-                if isinstance(tgt, ast.Name):
-                    return (tgt.id, None)
-            try:
-                r_end = _eval_const(arg, self.consts)
-                if r_end == self.n and isinstance(tgt, ast.Name):
-                    return (tgt.id, None)
-            except _NotConst:
-                pass
-        raise TranspileError(
-            "sequence `for` loop must iterate over `tokens`, `enumerate(tokens)`, or `range(len(tokens))`",
-            lineno=stmt.lineno,
-        )
-
-    def _lower_sequence_for(self, stmt: ast.For) -> None:
-        if stmt.orelse:
-            raise TranspileError("`for ... else` is not supported", lineno=stmt.lineno)
-        idx_var, tok_var = self._parse_seq_for_header(stmt)
-
-        # Detect which outer variables are written (mutated) inside the loop body -> loop-carried state!
-        assigned_vars = self._collect_assigned_names(stmt.body)
-        sub_written_dicts = self._collect_subscript_assigned_names(stmt.body)
-
-        # Loop-carried scalar variables: initialized BEFORE the loop and assigned INSIDE the loop
-        carried_inits: dict[str, Any] = {}
-        for v in assigned_vars:
-            if v in self.init_scalars:
-                carried_inits[v] = self.init_scalars[v]
-
-        # Loop-carried KV dicts: initialized to `{}` BEFORE the loop and subscript-assigned INSIDE the loop
-        kv_states: dict[str, _KvState] = {}
-        for d in sub_written_dicts:
-            if d in self.empty_dicts:
-                kv_states[d] = _KvState(name=d)
-
-        # Prepare loop symbolic environment
-        loop_env: dict[str, Any] = dict(self.streams)
-        if idx_var is not None:
-            loop_env[idx_var] = "pos"
-        if tok_var is not None:
-            loop_env[tok_var] = self.input_stream
-        for v in carried_inits:
-            loop_env[v] = _Prev(v)
-
-        # Enter loop context
-        self._in_loop = True
-        self._loop_idx_var = idx_var
-        self._loop_tok_var = tok_var
-        self._loop_collectors = {}
-        self._loop_kv_snapshots = {}
-        self._loop_kv_states = kv_states
-        self._loop_logits_states = {}
-        self._loop_carried_inits = carried_inits
-        self._loop_branch_depth = 0
-
-        try:
-            self._exec_loop_stmts(stmt.body, loop_env, ["#t"])
-        finally:
-            self._in_loop = False
-
-        # --- Phase 1: Solve loop-carried scalar recurrences in topological order ---
-        resolved_before: dict[str, Any] = {}
-        resolved_after: dict[str, Any] = {}
-        raw_recurrence_eqs: list[tuple[Any, Any]] = []
-        prefix_sum_sources: dict[str, Any] = {}
-        pending = {v: loop_env[v] for v in carried_inits}
-
-        def _apply_raw_recs(e: Any) -> Any:
-            for req, snm in raw_recurrence_eqs:
-                if e == req:
-                    return snm
-            if isinstance(e, list):
-                return [_apply_raw_recs(sub) for sub in e]
-            return e
-
-        progressed = True
-        while pending and progressed:
-            progressed = False
-            for v in list(pending):
-                raw_eq = pending[v]
-                eq = _replace_prev(_apply_raw_recs(raw_eq), resolved_before)
-                other_deps = _prev_names(eq) - {v}
-                if other_deps:
-                    continue
-                after_e, before_e = self._solve_recurrence(v, eq, carried_inits[v], stmt.lineno)
-                # Bind recurrent state if nontrivial and reused
-                if isinstance(after_e, list) and after_e[0] in (
-                    "accum", "accum~", "prefix-sum", "prefix-or", "reset-count", "latch", "latch~", "toggle", "scan-group"
-                ):
-                    sh_nm = self._emit_define(v, after_e)
-                    resolved_after[v] = sh_nm
-                    resolved_before[v] = _make_shift(1, sh_nm, pad=self._const_to_shrdlu(carried_inits[v]))
-                    if after_e[0] == "prefix-sum" and len(after_e) == 2:
-                        prefix_sum_sources[sh_nm] = after_e[1]
-                    if _contains_prev(raw_eq, v):
-                        raw_recurrence_eqs.append((raw_eq, sh_nm))
-                else:
-                    resolved_after[v] = after_e
-                    resolved_before[v] = before_e
-                del pending[v]
-                progressed = True
-
-        if pending:
-            stuck = ", ".join(sorted(pending))
-            raise TranspileError(
-                f"coupled or cyclic recurrence on ({stuck}) cannot be lowered to a bounded-depth bGDN circuit",
-                lineno=stmt.lineno,
-            )
-
-        def _replace_raw_rec(e: Any) -> Any:
-            for raw_eq, sh_nm in raw_recurrence_eqs:
-                if e == raw_eq:
-                    return sh_nm
-            if isinstance(e, list):
-                return [_replace_raw_rec(sub) for sub in e]
-            return e
-
-        # --- Phase 2: Resolve loop-carried KV stores (`kv-store` + `kv-get`) ---
-        kv_repl: dict[str, Any] = {}
-        for dname, kvs in kv_states.items():
-            if not kvs.writes:
-                # Never written -> every lookup returns its default!
-                for rd in kvs.reads:
-                    kv_repl[rd.placeholder] = rd.default if rd.default is not None else "'none"
-                continue
-
-            # Build merged (k_expr, v_expr) from all conditional writes
-            k_e: Any = "'none"
-            v_e: Any = 0
-            for w in reversed(kvs.writes):
-                w_cond = _replace_prev(_replace_raw_rec(w.cond), resolved_before)
-                w_key = _replace_prev(_replace_raw_rec(w.key), resolved_before)
-                w_val = _replace_prev(_replace_raw_rec(w.val), resolved_before)
-                eff_cond = _strip_not_none_guard(w_cond, w_key)
-                if eff_cond == "#t":
-                    k_e = w_key
-                    v_e = w_val
-                else:
-                    k_e = w_key if k_e == "'none" and eff_cond == "#t" else ["if", eff_cond, w_key, k_e]
-                    v_e = w_val if v_e == 0 else ["if", eff_cond, w_val, v_e]
-
-            # Emit current-step store (for write-before-read), snapshotted store, and/or past-step store
-            cur_store_name: str | None = None
-            past_store_name: str | None = None
-            is_snapshotted = dname in self._loop_kv_snapshots.values()
-            if is_snapshotted:
-                st_form = ["kv-store", k_e, v_e]
-                if abs(kvs.decay - 1.0) > 1e-9:
-                    st_form.append(_clean_num(kvs.decay))
-                cur_store_name = self._emit_define(dname, st_form)
-            for rd in kvs.reads:
-                q_e = _replace_prev(_replace_raw_rec(rd.query), resolved_before)
-                d_e = _replace_prev(_replace_raw_rec(rd.default), resolved_before) if rd.default is not None else None
-                if rd.read_before_write:
-                    if past_store_name is None:
-                        st_form = ["kv-store", _make_shift(1, k_e), _make_shift(1, v_e)]
-                        if abs(kvs.decay - 1.0) > 1e-9:
-                            st_form.append(_clean_num(kvs.decay))
-                        past_store_name = self._emit_define(dname, st_form)
-                    st_ref = past_store_name
-                else:
-                    if cur_store_name is None:
-                        st_form = ["kv-store", k_e, v_e]
-                        if abs(kvs.decay - 1.0) > 1e-9:
-                            st_form.append(_clean_num(kvs.decay))
-                        cur_store_name = self._emit_define(dname, st_form)
-                    st_ref = cur_store_name
-                get_form = ["kv-get", st_ref, q_e] if d_e is None else ["kv-get", st_ref, q_e, d_e]
-                kv_repl[rd.placeholder] = get_form
-
-            for snap_col, snap_kv in self._loop_kv_snapshots.items():
-                if snap_kv == dname and cur_store_name is not None:
-                    self.store_vars[snap_col] = cur_store_name
-                    self.streams[snap_col] = cur_store_name
-                    self.empty_lists.discard(snap_col)
-
-        def _fold_prefix_mean(e: Any) -> Any:
-            if not isinstance(e, list) or not e:
-                return e
-            if e[0] == "__div_t1__" and len(e) == 2:
-                inner = _fold_prefix_mean(e[1])
-                if isinstance(inner, str) and inner in prefix_sum_sources:
-                    return ["mean", copy.deepcopy(prefix_sum_sources[inner])]
-                if isinstance(inner, list) and len(inner) == 2 and inner[0] == "prefix-sum":
-                    return ["mean", inner[1]]
-                raise TranspileError("division by `(t + 1)` is only supported on a causal prefix sum", lineno=stmt.lineno)
-            return [e[0], *(_fold_prefix_mean(sub) for sub in e[1:])]
-
-        # --- Phase 3: Finalize collected output stream & post-loop state bindings ---
-        def _finalize(e: Any) -> Any:
-            e = _replace_raw_rec(e)
-            e = _replace_prev(e, resolved_before)
-            if kv_repl:
-                e = _replace_ident(e, kv_repl)
-            return _fold_prefix_mean(e)
-
-        for v, after_e in resolved_after.items():
-            self.streams[v] = _finalize(after_e)
-            self.init_scalars.pop(v, None)
-            self.consts.pop(v, None)
-
-        # Also export non-carried loop-local variables (e.g. `ans` assigned each step and returned after loop)
-        for v in assigned_vars:
-            if v in resolved_after or v == idx_var or v == tok_var:
-                continue
-            if v in self._loop_logits_states:
-                lg_e = _finalize(self._loop_logits_states[v].to_expr())
-                self.streams[v] = lg_e
-                self.logits_vars[v] = self._loop_logits_states[v]
-            elif v in loop_env:
-                self.streams[v] = _finalize(loop_env[v])
-
-        for col_name, raw_col_expr in self._loop_collectors.items():
-            col_expr = _finalize(raw_col_expr)
-            is_lg_col = isinstance(col_expr, list) and bool(col_expr) and col_expr[0] in ("combine", "scale-temp")
-            sh_nm = self._emit_define(col_name, col_expr) if isinstance(col_expr, list) else col_expr
-            self.streams[col_name] = sh_nm
-            if is_lg_col:
-                self.logits_stream_vars.add(col_name)
-            self.empty_lists.discard(col_name)
-
-        for dname in kv_states:
-            self.empty_dicts.discard(dname)
-            self.logits_vars.pop(dname, None)
-
-    def _solve_recurrence(
-        self, name: str, eq: Any, init_val: Any, lineno: int | None
-    ) -> tuple[Any, Any]:
-        """Lower `s_t = eq(_Prev(s))` into `(s_after_expr, s_before_expr)`."""
-        init_sh = self._const_to_shrdlu(init_val, lineno=lineno)
-
-        # 1. Pure shift register (no dependency on _Prev(name))
-        if not _contains_prev(eq, name):
-            pad = None if init_val in (None, 0, 0.0, False) else init_sh
-            return (eq, _make_shift(1, eq, pad=pad))
-
-        # 2. Group scan: `s = s3_mul(s, elem)` / `d4_mul` / `z<P>_add`
-        if isinstance(eq, list) and len(eq) == 4 and eq[0] == "__group_op__":
-            op_name, lhs, rhs = eq[1], eq[2], eq[3]
-            if lhs == _Prev(name) and not _contains_prev(rhs, name):
-                rhs_c = _unwrap_clamp_expr(rhs)
-                res = ["scan-group", op_name, rhs_c] if init_val in (0, None) else ["scan-group", op_name, rhs_c, init_sh]
-                return (res, _make_shift(1, res, pad=init_sh))
-
-        # 2b. Causal prefix-OR: `brk = brk or cond` / `cond or brk`
-        if isinstance(eq, list) and len(eq) == 3 and eq[0] == "or" and init_val in (False, 0):
-            if eq[1] == _Prev(name) and not _contains_prev(eq[2], name):
-                res = ["prefix-or", eq[2]]
-                return (res, _make_shift(1, res, pad="#f"))
-            if eq[2] == _Prev(name) and not _contains_prev(eq[1], name):
-                res = ["prefix-or", eq[1]]
-                return (res, _make_shift(1, res, pad="#f"))
-
-        # 3. Boolean toggle: xor / conditional not / `(s + flip) % 2`
-        toggle_flip = self._match_toggle(eq, name)
-        if toggle_flip is not None:
-            init_b = "#t" if bool(init_val) else "#f"
-            res = ["toggle", toggle_flip, init_b]
-            return (res, _make_shift(1, res, pad=init_b))
-
-        # 4. Conditional latch: `if w: s = val` / `cond ... else s`
-        latch_parts = self._match_latch(eq, name)
-        if latch_parts is not None:
-            w_cond, val_e = latch_parts
-            if init_val is None:
-                res = ["latch", w_cond, val_e, "'none"]
-            elif init_val in (0, 0.0, False):
-                res = ["latch", w_cond, val_e]
-            else:
-                res = ["latch", w_cond, val_e, init_sh]
-            return (res, _make_shift(1, res, pad=init_sh))
-
-        # 5. Affine / gated linear recurrence: `s_t = decay * s_{t-1} + addend`
-        aff = _extract_affine(eq, name)
-        if aff is not None:
-            decay, addend = aff
-            # Special case: `reset-count`: `decay = (if rst 0 1)` and `addend = (if rst 0 1)` with init 0
-            if (
-                init_val in (0, 0.0)
-                and isinstance(decay, list) and len(decay) == 4 and decay[0] == "if"
-                and decay[2] == 0 and decay[3] == 1
-                and addend == decay
-            ):
-                res = ["reset-count", decay[1]]
-                return (res, _make_shift(1, res))
-            # Special case: `reset-count` with inverted cond `(if (not rst) 1 0)`
-            if (
-                init_val in (0, 0.0)
-                and isinstance(decay, list) and len(decay) == 4 and decay[0] == "if"
-                and decay[2] == 1 and decay[3] == 0
-                and addend == decay
-            ):
-                res = ["reset-count", _negate_bool(decay[1])]
-                return (res, _make_shift(1, res))
-            # Special case: `prefix-sum` (`decay == 1`)
-            if decay == 1 or decay == 1.0:
-                ps = ["prefix-sum", addend]
-                res = ps if init_val in (0, 0.0) else ["+", init_sh, ps]
-                return (res, _make_shift(1, res, pad=init_sh))
-            # Soft vs hard `accum`
-            head = "accum~" if _is_soft_decay(decay) else "accum"
-            res = [head, decay, addend]
-            if init_val not in (0, 0.0, None):
-                raise TranspileError(
-                    f"non-zero initial value {init_val!r} on decaying accumulator `{name}` is not supported",
-                    lineno=lineno,
-                )
-            return (res, _make_shift(1, res))
-
-        raise TranspileError(
-            f"nonlinear or unsupported recurrence on loop variable `{name}` cannot lower to a bGDN primitive",
-            lineno=lineno,
-        )
-
-    @staticmethod
-    def _match_toggle(eq: Any, name: str) -> Any | None:
-        p = _Prev(name)
-        if not isinstance(eq, list) or not eq:
-            return None
-        h = eq[0]
-        if h == "xor" and len(eq) == 3:
-            if eq[1] == p and not _contains_prev(eq[2], name):
-                return eq[2]
-            if eq[2] == p and not _contains_prev(eq[1], name):
-                return eq[1]
-        if h == "if" and len(eq) == 4 and not _contains_prev(eq[1], name):
-            c, t_e, f_e = eq[1], eq[2], eq[3]
-            if f_e == p and (t_e == ["not", p] or t_e == ["-", 1, p]):
-                return c
-            if t_e == p and (f_e == ["not", p] or f_e == ["-", 1, p]):
-                return _negate_bool(c)
-        if h == "%" and len(eq) == 3 and eq[2] == 2:
-            inner = eq[1]
-            if isinstance(inner, list) and len(inner) == 3 and inner[0] == "+":
-                other = None
-                if inner[1] == p and not _contains_prev(inner[2], name):
-                    other = inner[2]
-                elif inner[2] == p and not _contains_prev(inner[1], name):
-                    other = inner[1]
-                if other is not None:
-                    if isinstance(other, list) and len(other) == 4 and other[0] == "if" and other[2] == 1 and other[3] == 0:
-                        return other[1]
-                    return other
-        return None
-
-    @staticmethod
-    def _match_latch(eq: Any, name: str) -> tuple[Any, Any] | None:
-        p = _Prev(name)
-        if not isinstance(eq, list) or not eq:
-            return None
-        if eq[0] == "if" and len(eq) == 4 and not _contains_prev(eq[1], name):
-            c, t_e, f_e = eq[1], eq[2], eq[3]
-            if f_e == p and not _contains_prev(t_e, name):
-                return (c, t_e)
-            if t_e == p and not _contains_prev(f_e, name):
-                return (_negate_bool(c), f_e)
-        if eq[0] == "cond" and len(eq) >= 3:
-            last = eq[-1]
-            if last[0] == "else" and last[1] == p:
-                clauses = eq[1:-1]
-                if all(not _contains_prev(cl[0], name) and not _contains_prev(cl[1], name) for cl in clauses):
-                    w_cond = ["or", *(cl[0] for cl in clauses)] if len(clauses) > 1 else clauses[0][0]
-                    if len(clauses) == 1:
-                        val_e = clauses[0][1]
-                    else:
-                        val_e = ["cond", *clauses[:-1], ["else", clauses[-1][1]]]
-                    return (w_cond, val_e)
-        return None
-
-    # --- Loop body symbolic execution ---
-
-    def _exec_loop_stmts(
-        self, stmts: list[ast.stmt], env: dict[str, Any], path_cond: list[Any]
-    ) -> None:
-        for stmt in stmts:
-            self._exec_loop_stmt(stmt, env, path_cond)
-
-    def _exec_loop_stmt(
-        self, stmt: ast.stmt, env: dict[str, Any], path_cond: list[Any]
-    ) -> None:
-        if isinstance(stmt, ast.Pass):
-            return
-
-        if isinstance(stmt, ast.Expr):
-            if isinstance(stmt.value, ast.Call):
-                call = stmt.value
-                # Reject arbitrary `.clear()` inside loop (allowed only via kv-store decay guard in `If`)
-                if isinstance(call.func, ast.Attribute) and call.func.attr == "clear":
-                    raise TranspileError(
-                        "dynamic `.clear()` mutation cannot be lowered to a fixed-length stream",
-                        lineno=stmt.lineno,
-                    )
-
-                # `outputs.append(expr)` (each distinct collector may append at most once unconditionally per step)
-                if isinstance(call.func, ast.Attribute) and call.func.attr == "append":
-                    if not isinstance(call.func.value, ast.Name):
-                        raise TranspileError("dynamic list.append target is not supported", lineno=stmt.lineno)
-                    col_name = call.func.value.id
-                    if col_name not in self.empty_lists:
+    def _check_forbidden_nodes(self, fn: ast.FunctionDef) -> None:
+        """Fail fast with exact line numbers on unbounded or unsupported Python constructs."""
+        fn_name = fn.name
+        for node in ast.walk(fn):
+            if isinstance(node, ast.While):
+                raise TranspileError("`while` loops are unbounded and cannot lower to a fixed-depth circuit", lineno=node.lineno)
+            if isinstance(node, ast.Try):
+                raise TranspileError("`try`/`except` blocks are unsupported in shrdlu circuits", lineno=node.lineno)
+            if isinstance(node, ast.ClassDef):
+                raise TranspileError("`class` definitions are unsupported inside shrdlu functions", lineno=node.lineno)
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                raise TranspileError("generators (`yield`) are unsupported in shrdlu circuits", lineno=node.lineno)
+            if isinstance(node, (ast.AsyncFor, ast.AsyncWith, ast.AsyncFunctionDef, ast.Await)):
+                raise TranspileError("async constructs are unsupported in shrdlu circuits", lineno=node.lineno)
+            if isinstance(node, ast.With):
+                raise TranspileError("`with` statements are unsupported in shrdlu circuits", lineno=node.lineno)
+            if isinstance(node, (ast.Global, ast.Nonlocal, ast.Raise, ast.Delete, ast.Import, ast.ImportFrom)):
+                raise TranspileError(f"`{type(node).__name__}` is unsupported inside shrdlu functions", lineno=node.lineno)
+            if isinstance(node, ast.FunctionDef) and node is not fn:
+                raise TranspileError("nested `def` functions are unsupported in shrdlu circuits", lineno=node.lineno)
+            if isinstance(node, ast.Call):
+                cname = _call_name(node.func)
+                if cname == fn_name:
+                    raise TranspileError(f"recursive call to `{fn_name}` is unbounded and unsupported", lineno=node.lineno)
+                if isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_LIST_METHODS:
+                    # `.clear()` and `.pop(k, None)` on dicts are validated in loop lowering;
+                    # reject all other mutating list methods immediately.
+                    if node.func.attr not in ("clear", "pop"):
                         raise TranspileError(
-                            f"dynamic list mutation `{col_name}.append(...)` cannot be lowered to a fixed-length stream",
-                            lineno=stmt.lineno,
+                            f"dynamic list method `.{node.func.attr}()` is unsupported in bounded circuits",
+                            lineno=node.lineno,
                         )
-                    if self._loop_branch_depth > 0:
-                        raise TranspileError(
-                            f"conditional `{col_name}.append(...)` inside an `if` branch produces variable-length output",
-                            lineno=stmt.lineno,
-                        )
-                    if col_name in self._loop_collectors or col_name in self._loop_kv_snapshots:
-                        raise TranspileError(
-                            f"multiple `{col_name}.append(...)` calls per iteration produce variable-length output",
-                            lineno=stmt.lineno,
-                        )
-                    if len(call.args) != 1 or call.keywords:
-                        raise TranspileError("`.append()` expects exactly 1 argument", lineno=stmt.lineno)
-                    arg = call.args[0]
-                    # Snapshot of loop-carried KV map: `past_mem.append(dict(past_mem_t))`
-                    if (
-                        isinstance(arg, ast.Call)
-                        and _call_name(arg.func) == "dict"
-                        and len(arg.args) == 1
-                        and isinstance(arg.args[0], ast.Name)
-                        and arg.args[0].id in self._loop_kv_states
-                    ):
-                        self._loop_kv_snapshots[col_name] = arg.args[0].id
-                        return
-                    # Inline dict comprehension temperature scaling: `_seq.append({_k: _v / _temp for _k, _v in logits[t].items()})`
-                    if isinstance(arg, ast.DictComp):
-                        dc_e = self._try_lower_loop_dictcomp_temp(arg, env)
-                        if dc_e is not None:
-                            self._loop_collectors[col_name] = dc_e
-                            return
-                        raise TranspileError("unsupported dict comprehension in `.append()`", lineno=stmt.lineno)
-                    if isinstance(arg, ast.Name) and arg.id in self._loop_logits_states:
-                        self._loop_collectors[col_name] = self._loop_logits_states[arg.id].to_expr()
-                    else:
-                        self._loop_collectors[col_name] = self._lower_expr(arg, env, in_score=False)
-                    return
 
-                cname = _call_name(call.func)
-                if cname in ("apply_rules", "_apply_rules"):
-                    self._handle_apply_rules_call(call, env, self._loop_logits_states, path_cond)
-                    return
-                if cname == "opaque_hole":
-                    hole = self._lower_opaque_hole(call, env)
-                    if len(self._loop_logits_states) == 1:
-                        only_lg = next(iter(self._loop_logits_states.values()))
-                        only_lg.rules.append(hole)
-                    return
-            return
-
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            if isinstance(stmt, ast.Assign):
-                if len(stmt.targets) != 1:
-                    raise TranspileError("chained multi-target assignments are not supported", lineno=stmt.lineno)
-                target = stmt.targets[0]
-                value = stmt.value
-            else:
-                target = stmt.target
-                value = stmt.value
-                if value is None:
-                    return
-
-            if isinstance(target, ast.Subscript):
-                self._exec_loop_subscript_assign(target, value, None, env, path_cond, stmt.lineno)
-                return
-
-            if not isinstance(target, ast.Name):
-                raise TranspileError("only simple variable assignments are supported in loop body", lineno=stmt.lineno)
-            var = target.id
-
-            # Fresh per-step `logits = {}` / `defaultdict(float)`
-            if (isinstance(value, ast.Dict) and not value.keys) or (
-                isinstance(value, ast.Call) and _call_name(value.func) in ("defaultdict", "collections.defaultdict")
-            ):
-                if var in self._loop_kv_states:
-                    raise TranspileError(
-                        f"cannot overwrite KV map `{var}` with a new dict inside loop", lineno=stmt.lineno
-                    )
-                self._loop_logits_states[var] = _LogitsState()
-                return
-
-            # `logits = dict(draft)` / `draft.copy()`
-            if isinstance(value, ast.Call) and _call_name(value.func) == "dict" and len(value.args) == 1:
-                a0 = value.args[0]
-                if isinstance(a0, ast.Name) and a0.id in self._loop_logits_states:
-                    base_e = self._loop_logits_states[a0.id].to_expr()
-                    base_nm = self._emit_define(a0.id, base_e)
-                    self._loop_logits_states[var] = _LogitsState(base=base_nm)
-                    return
-
-            # Dict comprehension temperature scaling `{k: v / T for k, v in logits.items()}`
-            if isinstance(value, ast.DictComp):
-                st = self._try_lower_dictcomp_temp(value, env, self._loop_logits_states)
-                if st is not None:
-                    self._loop_logits_states[var] = st
-                    return
-                raise TranspileError("unsupported dict comprehension inside loop", lineno=stmt.lineno)
-
-            # `logits = scale_temp(logits, T)`
-            if isinstance(value, ast.Call) and _call_name(value.func) == "scale_temp" and len(value.args) == 2:
-                a0 = value.args[0]
-                if isinstance(a0, ast.Name) and a0.id in self._loop_logits_states:
-                    st = self._loop_logits_states[a0.id].copy()
-                    st.temp = self._lower_expr(value.args[1], env, in_score=False)
-                    self._loop_logits_states[var] = st
-                    return
-
-            if isinstance(value, ast.Dict):
-                raise TranspileError("non-empty dict literals inside loop are not supported", lineno=stmt.lineno)
-
-            val_e = self._lower_expr(value, env, in_score=False)
-            env[var] = val_e
-            return
-
-        if isinstance(stmt, ast.AugAssign):
-            if isinstance(stmt.target, ast.Subscript):
-                self._exec_loop_subscript_assign(stmt.target, stmt.value, stmt.op, env, path_cond, stmt.lineno)
-                return
-            if not isinstance(stmt.target, ast.Name):
-                raise TranspileError("unsupported augmented assignment target", lineno=stmt.lineno)
-            var = stmt.target.id
-            if var not in env:
-                raise TranspileError(f"augmented assignment to undefined variable `{var}`", lineno=stmt.lineno)
-            rhs = self._lower_expr(stmt.value, env, in_score=False)
-            env[var] = self._lower_binop_op(stmt.op, env[var], rhs, stmt.lineno)
-            return
-
-        if isinstance(stmt, ast.For):
-            # Inside a token loop, allow `for tgt in CONST_TARGETS: logits[tgt] ...` or `for k in logits: logits[k] /= T`
-            self._exec_inner_logits_for(stmt, env, self._loop_logits_states, path_cond)
-            return
-
-        if isinstance(stmt, ast.If):
-            # Special case: detranspiled kv-store decay guard `if <decay_const> <= 1e-12: kv_mem.clear()`
-            if (
-                not stmt.orelse
-                and len(stmt.body) == 1
-                and isinstance(stmt.body[0], ast.Expr)
-                and isinstance(stmt.body[0].value, ast.Call)
-                and isinstance(stmt.body[0].value.func, ast.Attribute)
-                and stmt.body[0].value.func.attr == "clear"
-                and isinstance(stmt.body[0].value.func.value, ast.Name)
-                and stmt.body[0].value.func.value.id in self._loop_kv_states
-                and isinstance(stmt.test, ast.Compare)
-                and len(stmt.test.ops) == 1
-                and isinstance(stmt.test.ops[0], ast.LtE)
-            ):
-                try:
-                    dec_v = float(_eval_const(stmt.test.left, self.consts))
-                    eps_v = float(_eval_const(stmt.test.comparators[0], self.consts))
-                    if eps_v <= 1e-9 and dec_v > eps_v:
-                        self._loop_kv_states[stmt.body[0].value.func.value.id].decay = dec_v
-                        return
-                except _NotConst:
-                    pass
-
-            cond = self._lower_expr(stmt.test, env, in_score=False)
-            true_path = [*path_cond, cond]
-            false_path = [*path_cond, _negate_bool(cond)]
-
-            # Snapshot env for both branches; KV writes and logits rules use `path_cond` directly!
-            env_before = dict(env)
-            env_t = dict(env_before)
-            self._loop_branch_depth += 1
-            try:
-                self._exec_loop_stmts(stmt.body, env_t, true_path)
-                env_f = dict(env_before)
-                self._exec_loop_stmts(stmt.orelse, env_f, false_path)
-            finally:
-                self._loop_branch_depth -= 1
-
-            # Phi-merge any scalar variables modified in either branch
-            all_keys = set(env_t) | set(env_f)
-            for k in all_keys:
-                vt = env_t.get(k)
-                vf = env_f.get(k)
-                vb = env_before.get(k)
-                if vt != vb or vf != vb:
-                    if k not in env_t or k not in env_f:
-                        raise TranspileError(
-                            f"variable `{k}` is assigned in one branch of `if` without an initial value or `else` branch",
-                            lineno=stmt.lineno,
-                        )
-                    env[k] = self._merge_if_expr(cond, vt, vf)
-            return
-
-        raise TranspileError(
-            f"unsupported statement `{type(stmt).__name__}` inside sequence loop",
-            lineno=stmt.lineno,
-        )
-
-    def _exec_loop_subscript_assign(
-        self,
-        target: ast.Subscript,
-        value: ast.AST,
-        aug_op: ast.operator | None,
-        env: dict[str, Any],
-        path_cond: list[Any],
-        lineno: int | None,
-    ) -> None:
-        if isinstance(target.value, ast.Subscript):
-            raise TranspileError(
-                "nested dicts of unbounded depth cannot be lowered to a bGDN kv-store",
-                lineno=lineno,
-            )
-        if isinstance(value, ast.Dict):
-            raise TranspileError(
-                "nested dicts of unbounded depth cannot be lowered to a bGDN kv-store",
-                lineno=lineno,
-            )
-        if not isinstance(target.value, ast.Name):
-            raise TranspileError("unsupported subscript assignment target", lineno=lineno)
-        dname = target.value.id
-
-        # Case 1: Associative KV map write `mem[k] = v`
-        if dname in self._loop_kv_states:
-            if aug_op is not None:
-                raise TranspileError(
-                    f"augmented assignment on KV store `{dname}` is not supported; use overwrite `mem[k] = v`",
-                    lineno=lineno,
-                )
-            if isinstance(value, ast.Name) and (value.id in self._loop_kv_states or value.id in self._loop_logits_states):
-                raise TranspileError(
-                    "nested dicts cannot be stored as values inside a bGDN kv-store",
-                    lineno=lineno,
-                )
-            k_e = self._lower_expr(target.slice, env, in_score=False)
-            v_e = self._lower_expr(value, env, in_score=False)
-            kvs = self._loop_kv_states[dname]
-            kvs.writes.append(_KvWrite(cond=_conjoin(path_cond), key=k_e, val=v_e, lineno=lineno))
-            kvs.has_written_so_far = True
-            return
-
-        # Case 2: Logits scoring dict `logits[tgt] = logits.get(tgt, 0.0) + w` / `logits[tgt] += w`
-        if dname in self._loop_logits_states:
-            self._lower_logits_assign(
-                dname, target.slice, value, aug_op, env, self._loop_logits_states, path_cond, lineno
-            )
-            return
-
-        raise TranspileError(
-            f"subscript assignment to `{dname}` is only supported on KV maps or logits dicts",
-            lineno=lineno,
-        )
-
-    # --- Logits / `combine` / `scale-temp` helpers ---
-
-    def _stmt_touches_logits(self, node: ast.AST, logits_map: dict[str, _LogitsState]) -> bool:
-        if not logits_map:
-            return False
-        for child in ast.walk(node):
-            if isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name) and child.value.id in logits_map:
-                return True
-            if isinstance(child, ast.Call) and _call_name(child.func) == "apply_rules":
-                return True
-        return False
-
-    def _lower_logits_stmt(
-        self,
-        stmt: ast.stmt,
-        env: dict[str, Any],
-        logits_map: dict[str, _LogitsState],
-        path_cond: list[Any],
-    ) -> None:
-        if isinstance(stmt, ast.Pass):
-            return
-        if isinstance(stmt, ast.If):
-            c = self._lower_expr(stmt.test, env, in_score=False)
-            for s in stmt.body:
-                self._lower_logits_stmt(s, env, logits_map, [*path_cond, c])
-            for s in stmt.orelse:
-                self._lower_logits_stmt(s, env, logits_map, [*path_cond, _negate_bool(c)])
-            return
-        if isinstance(stmt, ast.For):
-            self._exec_inner_logits_for(stmt, env, logits_map, path_cond)
-            return
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Subscript):
-            t = stmt.targets[0]
-            if isinstance(t.value, ast.Name) and t.value.id in logits_map:
-                self._lower_logits_assign(t.value.id, t.slice, stmt.value, None, env, logits_map, path_cond, stmt.lineno)
-                return
-        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Subscript):
-            t = stmt.target
-            if isinstance(t.value, ast.Name) and t.value.id in logits_map:
-                self._lower_logits_assign(t.value.id, t.slice, stmt.value, stmt.op, env, logits_map, path_cond, stmt.lineno)
-                return
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
-            if _call_name(stmt.value.func) == "apply_rules":
-                self._handle_apply_rules_call(stmt.value, env, logits_map, path_cond)
-                return
-        raise TranspileError(
-            f"unsupported statement `{type(stmt).__name__}` inside logits scoring block",
-            lineno=stmt.lineno,
-        )
-
-    def _exec_inner_logits_for(
-        self,
-        stmt: ast.For,
-        env: dict[str, Any],
-        logits_map: dict[str, _LogitsState],
-        path_cond: list[Any],
-    ) -> None:
-        # Pattern A2: `for _k, _p in _dist[t].items(): logits[_k] = logits.get(_k, 0.0) + w * _p`
+    def _lower_top_assign(self, name: str, value: ast.AST, lineno: int) -> None:
+        # 1. `n = len(tokens)`
         if (
-            isinstance(stmt.target, ast.Tuple)
-            and len(stmt.target.elts) == 2
-            and all(isinstance(e, ast.Name) for e in stmt.target.elts)
-            and isinstance(stmt.iter, ast.Call)
-            and isinstance(stmt.iter.func, ast.Attribute)
-            and stmt.iter.func.attr == "items"
-            and isinstance(stmt.iter.func.value, ast.Subscript)
-            and isinstance(stmt.iter.func.value.value, ast.Name)
-            and stmt.iter.func.value.value.id in env
-            and self._is_loop_idx(stmt.iter.func.value.slice)
-            and len(stmt.body) == 1
+            isinstance(value, ast.Call)
+            and _call_name(value.func) == "len"
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Name)
+            and value.args[0].id == self.seq_param
         ):
-            k_nm, p_nm = stmt.target.elts[0].id, stmt.target.elts[1].id
-            b0 = stmt.body[0]
-            if (
-                isinstance(b0, ast.Assign)
-                and len(b0.targets) == 1
-                and isinstance(b0.targets[0], ast.Subscript)
-                and isinstance(b0.targets[0].value, ast.Name)
-                and b0.targets[0].value.id in logits_map
-                and isinstance(b0.targets[0].slice, ast.Name)
-                and b0.targets[0].slice.id == k_nm
-                and isinstance(b0.value, ast.BinOp)
-                and isinstance(b0.value.op, (ast.Add, ast.Sub))
-            ):
-                rhs = b0.value.right
-                w_val: float | None = None
-                if isinstance(rhs, ast.Name) and rhs.id == p_nm:
-                    w_val = 1.0
-                elif isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Mult):
-                    if isinstance(rhs.right, ast.Name) and rhs.right.id == p_nm:
-                        try:
-                            w_val = float(_eval_const(rhs.left, self.consts))
-                        except _NotConst:
-                            pass
-                    elif isinstance(rhs.left, ast.Name) and rhs.left.id == p_nm:
-                        try:
-                            w_val = float(_eval_const(rhs.right, self.consts))
-                        except _NotConst:
-                            pass
-                if w_val is not None:
-                    if isinstance(b0.value.op, ast.Sub):
-                        w_val = -w_val
-                    src_e = copy.deepcopy(env[stmt.iter.func.value.value.id])
-                    eff_cond = _conjoin(path_cond)
-                    if eff_cond != "#t":
-                        src_e = ["if", eff_cond, src_e, "'none"]
-                    logits_map[b0.targets[0].value.id].rules.append(["copy", src_e, _clean_num(w_val)])
+            self.len_aliases.add(name)
+            return
+
+        # 2. `_pos = list(range(n))`
+        if (
+            isinstance(value, ast.Call)
+            and _call_name(value.func) == "list"
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Call)
+            and _call_name(value.args[0].func) == "range"
+            and len(value.args[0].args) == 1
+            and self._is_len_expr(value.args[0].args[0])
+        ):
+            self.pos_aliases.add(name)
+            self.streams[name] = self._cur_pos()
+            return
+
+        # 3. `var = list(other_stream)` (e.g. before ptr-hop loop)
+        if (
+            isinstance(value, ast.Call)
+            and _call_name(value.func) == "list"
+            and len(value.args) == 1
+            and isinstance(value.args[0], ast.Name)
+            and value.args[0].id in self.streams
+        ):
+            self.streams[name] = self.streams[value.args[0].id]
+            return
+
+        # 4. Empty list / empty dict init before a loop
+        if isinstance(value, ast.List) and not value.elts:
+            self.list_inits.add(name)
+            return
+        if isinstance(value, ast.Dict) and not value.keys:
+            self.dict_inits.add(name)
+            return
+
+        # 5. List comprehension over sequence positions: `[expr for t in range(n)]` or `[expr for tok in tokens]`
+        if isinstance(value, ast.ListComp) and len(value.generators) == 1:
+            gen = value.generators[0]
+            if not gen.ifs:
+                t_var, tok_var = self._match_seq_iter(gen.target, gen.iter)
+                if t_var is not None or tok_var is not None:
+                    e = self._lower_pos_expr(value.elt, t_var=t_var, tok_var=tok_var, local_env={})
+                    self.streams[name] = self._emit_define(name, e)
                     return
 
-        if stmt.orelse or not isinstance(stmt.target, ast.Name):
-            raise TranspileError("unsupported nested `for` loop", lineno=stmt.lineno)
-        loop_var = stmt.target.id
-
-        # Pattern A: `for k in logits: logits[k] /= T` (temperature scaling!)
-        if (
-            isinstance(stmt.iter, ast.Name)
-            and stmt.iter.id in logits_map
-            and len(stmt.body) == 1
-            and isinstance(stmt.body[0], ast.AugAssign)
-            and isinstance(stmt.body[0].op, ast.Div)
-            and isinstance(stmt.body[0].target, ast.Subscript)
-            and isinstance(stmt.body[0].target.value, ast.Name)
-            and stmt.body[0].target.value.id == stmt.iter.id
-            and isinstance(stmt.body[0].target.slice, ast.Name)
-            and stmt.body[0].target.slice.id == loop_var
-        ):
-            t_expr = self._lower_expr(stmt.body[0].value, env, in_score=False)
-            logits_map[stmt.iter.id].temp = t_expr
-            return
-
-        # Pattern B: `for tgt in CONST_TARGETS: logits[tgt] = logits.get(tgt, 0.0) + w`
-        try:
-            items = _eval_const(stmt.iter, self.consts)
-        except _NotConst:
-            raise TranspileError(
-                "nested `for` loop must iterate over a constant target collection or `logits` keys",
-                lineno=stmt.lineno,
-            )
-        if not isinstance(items, (list, tuple, set, frozenset)):
-            raise TranspileError("nested `for` loop iterator must be a constant collection", lineno=stmt.lineno)
-        targets = self._const_collection_to_shrdlu(items, lineno=stmt.lineno)
-
-        for body_stmt in stmt.body:
-            if isinstance(body_stmt, ast.Assign) and len(body_stmt.targets) == 1 and isinstance(body_stmt.targets[0], ast.Subscript):
-                sub = body_stmt.targets[0]
-                if isinstance(sub.value, ast.Name) and sub.value.id in logits_map and isinstance(sub.slice, ast.Name) and sub.slice.id == loop_var:
-                    w_val = self._extract_logits_delta(sub.value.id, sub.slice, body_stmt.value, None, body_stmt.lineno, env)
-                    self._add_const_target_rule(logits_map[sub.value.id], path_cond, targets, w_val)
-                    continue
-            if isinstance(body_stmt, ast.AugAssign) and isinstance(body_stmt.target, ast.Subscript):
-                sub = body_stmt.target
-                if isinstance(sub.value, ast.Name) and sub.value.id in logits_map and isinstance(sub.slice, ast.Name) and sub.slice.id == loop_var:
-                    w_val = self._extract_logits_delta(sub.value.id, sub.slice, body_stmt.value, body_stmt.op, body_stmt.lineno, env)
-                    self._add_const_target_rule(logits_map[sub.value.id], path_cond, targets, w_val)
-                    continue
-            raise TranspileError(
-                "nested `for` loop body must update `logits[tgt]` additively with a constant weight",
-                lineno=body_stmt.lineno,
-            )
-
-    def _extract_logits_delta(
-        self,
-        dname: str,
-        key_node: ast.AST,
-        value_node: ast.AST,
-        aug_op: ast.operator | None,
-        lineno: int | None,
-        env: dict[str, Any] | None = None,
-    ) -> float:
-        def _eval_weight(nd: ast.AST) -> float:
-            if isinstance(nd, ast.Name) and env is not None and nd.id in env and _is_const_num(env[nd.id]):
-                return float(env[nd.id])
-            return float(_eval_const(nd, self.consts))
-
-        if aug_op is not None:
-            try:
-                w = _eval_weight(value_node)
-            except _NotConst:
-                raise TranspileError("logits rule weight must be a compile-time constant", lineno=lineno)
-            if isinstance(aug_op, ast.Add):
-                return w
-            if isinstance(aug_op, ast.Sub):
-                return -w
-            raise TranspileError("logits dict only supports additive `+=` / `-=` updates", lineno=lineno)
-
-        # Match `logits.get(key, 0.0) + w` or `logits.get(key, 0.0) - w` or `logits[key] + w`
-        if isinstance(value_node, ast.BinOp) and isinstance(value_node.op, (ast.Add, ast.Sub)):
-            lhs, rhs = value_node.left, value_node.right
-            is_get = (
-                isinstance(lhs, ast.Call)
-                and isinstance(lhs.func, ast.Attribute)
-                and lhs.func.attr == "get"
-                and isinstance(lhs.func.value, ast.Name)
-                and lhs.func.value.id == dname
-            )
-            is_sub = (
-                isinstance(lhs, ast.Subscript)
-                and isinstance(lhs.value, ast.Name)
-                and lhs.value.id == dname
-            )
-            if is_get or is_sub:
-                try:
-                    w = _eval_weight(rhs)
-                except _NotConst:
-                    raise TranspileError("logits rule weight must be a compile-time constant", lineno=lineno)
-                return w if isinstance(value_node.op, ast.Add) else -w
-        raise TranspileError(
-            f"logits update must have form `{dname}[k] = {dname}.get(k, 0.0) +/- w` or `+= w`",
-            lineno=lineno,
-        )
-
-    def _add_const_target_rule(
-        self, st: _LogitsState, path_cond: list[Any], targets: list[Any], weight: float
-    ) -> None:
-        if abs(weight) < 1e-12 or not targets:
-            return
-        cond = _conjoin(path_cond)
-        rk = "boost" if weight > 0 else "suppress"
-        w_abs = _clean_num(abs(weight))
-        tgt_arg: Any = ["out", targets[0]] if len(targets) == 1 else ["out", targets]
-        st.rules.append([rk, cond, tgt_arg, w_abs])
-
-    def _lower_logits_assign(
-        self,
-        dname: str,
-        key_node: ast.AST,
-        value_node: ast.AST,
-        aug_op: ast.operator | None,
-        env: dict[str, Any],
-        logits_map: dict[str, _LogitsState],
-        path_cond: list[Any],
-        lineno: int | None,
-    ) -> None:
-        w = self._extract_logits_delta(dname, key_node, value_node, aug_op, lineno, env)
-        if abs(w) < 1e-12:
-            return
-        st = logits_map[dname]
-
-        # Constant target -> `boost` / `suppress`
-        try:
-            c_tgt = _eval_const(key_node, self.consts)
-            if not (isinstance(key_node, ast.Name) and key_node.id in env and key_node.id not in self.consts):
-                self._add_const_target_rule(st, path_cond, [self._const_to_shrdlu(c_tgt, lineno=lineno)], w)
-                return
-        except _NotConst:
-            pass
-
-        # Dynamic stream target -> `copy` (or `suppress` when weight < 0!)
-        src_e = self._lower_expr(key_node, env, in_score=False)
-        eff_cond = _strip_not_none_guard(_conjoin(path_cond), src_e)
-        if w < 0:
-            w_abs = _clean_num(abs(w))
-            if eff_cond == "#t":
-                st.rules.append(["suppress", src_e] if w_abs == 1 else ["suppress", "#t", src_e, w_abs])
-            else:
-                st.rules.append(["suppress", eff_cond, src_e, w_abs])
-            return
-        if eff_cond != "#t":
-            src_e = ["if", eff_cond, src_e, "'none"]
-        st.rules.append(["copy", src_e, _clean_num(w)])
-
-    def _try_lower_loop_dictcomp_temp(self, node: ast.DictComp, env: dict[str, Any]) -> Any | None:
-        """Match `{_k: _v / _temp for _k, _v in logits[t].items()}` -> `(scale-temp logits _temp)`."""
-        if len(node.generators) != 1:
-            return None
-        gen = node.generators[0]
-        if gen.ifs or gen.is_async:
-            return None
-        if not (
-            isinstance(gen.iter, ast.Call)
-            and isinstance(gen.iter.func, ast.Attribute)
-            and gen.iter.func.attr == "items"
-            and isinstance(gen.iter.func.value, ast.Subscript)
-            and isinstance(gen.iter.func.value.value, ast.Name)
-            and gen.iter.func.value.value.id in env
-            and self._is_loop_idx(gen.iter.func.value.slice)
-            and isinstance(gen.target, ast.Tuple)
-            and len(gen.target.elts) == 2
-            and all(isinstance(e, ast.Name) for e in gen.target.elts)
-        ):
-            return None
-        k_nm, v_nm = gen.target.elts[0].id, gen.target.elts[1].id
-        if not (isinstance(node.key, ast.Name) and node.key.id == k_nm):
-            return None
-        if not (
-            isinstance(node.value, ast.BinOp)
-            and isinstance(node.value.op, ast.Div)
-            and isinstance(node.value.left, ast.Name)
-            and node.value.left.id == v_nm
-        ):
-            return None
-        lg_e = copy.deepcopy(env[gen.iter.func.value.value.id])
-        t_e = self._lower_expr(node.value.right, env, in_score=False)
-        # Unwrap `max(1e-6, T)` safety clamp emitted by detranspile.py
-        if isinstance(t_e, list) and len(t_e) == 3 and t_e[0] == "max":
-            if _is_const_num(t_e[1]) and float(t_e[1]) <= 1e-5:
-                t_e = t_e[2]
-            elif _is_const_num(t_e[2]) and float(t_e[2]) <= 1e-5:
-                t_e = t_e[1]
-        return ["scale-temp", lg_e, t_e]
-
-    def _try_lower_dictcomp_temp(
-        self,
-        node: ast.DictComp,
-        env: dict[str, Any],
-        logits_map: dict[str, _LogitsState],
-    ) -> _LogitsState | None:
-        if len(node.generators) != 1:
-            return None
-        gen = node.generators[0]
-        if gen.ifs or gen.is_async:
-            return None
-        if not (
-            isinstance(gen.iter, ast.Call)
-            and isinstance(gen.iter.func, ast.Attribute)
-            and gen.iter.func.attr == "items"
-            and isinstance(gen.iter.func.value, ast.Name)
-            and gen.iter.func.value.id in logits_map
-            and isinstance(gen.target, ast.Tuple)
-            and len(gen.target.elts) == 2
-            and all(isinstance(e, ast.Name) for e in gen.target.elts)
-        ):
-            return None
-        k_nm, v_nm = gen.target.elts[0].id, gen.target.elts[1].id
-        if not (isinstance(node.key, ast.Name) and node.key.id == k_nm):
-            return None
-        if not (
-            isinstance(node.value, ast.BinOp)
-            and isinstance(node.value.op, ast.Div)
-            and isinstance(node.value.left, ast.Name)
-            and node.value.left.id == v_nm
-        ):
-            return None
-        st = logits_map[gen.iter.func.value.id].copy()
-        st.temp = self._lower_expr(node.value.right, env, in_score=False)
-        return st
-
-    def _handle_apply_rules_call(
-        self,
-        call: ast.Call,
-        env: dict[str, Any],
-        logits_map: dict[str, _LogitsState],
-        path_cond: list[Any],
-    ) -> None:
-        if len(call.args) < 2:
-            raise TranspileError("`apply_rules` requires `(logits, rules[, stream, ...])`", lineno=call.lineno)
-        lg_arg = call.args[0]
-        if not isinstance(lg_arg, ast.Name) or lg_arg.id not in logits_map:
-            raise TranspileError("first argument of `apply_rules` must be a `logits` dict", lineno=call.lineno)
-        st = logits_map[lg_arg.id]
-        extra_args = [self._lower_expr(a, env, in_score=False) for a in call.args[2:]]
-        stream_e = extra_args[0] if extra_args else self.input_stream
-
-        # Rules may be a constant list of `Rule(...)`, an inline AST list/tuple, or an AST constant `RULES = (Rule(lambda ...), ...)`
-        rules_node = call.args[1]
-        ast_rules_seq: list[ast.AST] | None = None
-        if isinstance(rules_node, (ast.List, ast.Tuple)):
-            ast_rules_seq = list(rules_node.elts)
-        elif isinstance(rules_node, ast.Name) and rules_node.id in self.ast_consts:
-            raw_ast = self.ast_consts[rules_node.id]
-            if isinstance(raw_ast, (ast.List, ast.Tuple)):
-                ast_rules_seq = list(raw_ast.elts)
-
-        if ast_rules_seq is not None:
-            for elt in ast_rules_seq:
-                if not (isinstance(elt, ast.Call) and _call_name(elt.func) == "Rule" and len(elt.args) >= 2):
-                    raise TranspileError("entries in `apply_rules` must be `Rule(pred, targets, weight)`", lineno=elt.lineno)
-                pred_node = elt.args[0]
-                if isinstance(pred_node, ast.Lambda):
-                    sub_env = dict(env)
-                    for idx_p, p_arg in enumerate(pred_node.args.args):
-                        if idx_p < len(extra_args):
-                            sub_env[p_arg.arg] = extra_args[idx_p]
-                        else:
-                            sub_env[p_arg.arg] = self.input_stream
-                    pred_e = self._lower_expr(pred_node.body, sub_env, in_score=False)
-                else:
-                    pred_e = self._lower_rule_pred_node(pred_node, stream_e, env)
-                tgts_val = _eval_const(elt.args[1], self.consts)
-                tgts = (
-                    self._const_collection_to_shrdlu(tgts_val, lineno=elt.lineno)
-                    if isinstance(tgts_val, (list, tuple, set, frozenset))
-                    else [self._const_to_shrdlu(tgts_val, lineno=elt.lineno)]
-                )
-                w = float(_eval_const(elt.args[2], self.consts)) if len(elt.args) >= 3 else 1.0
-                self._add_const_target_rule(st, [*path_cond, pred_e], tgts, w)
-            return
-
-        try:
-            rules_val = _eval_const(rules_node, self.consts)
-        except _NotConst:
-            raise TranspileError("`apply_rules` rules argument must be a constant `RULES` list", lineno=call.lineno)
-        if not isinstance(rules_val, (list, tuple)):
-            raise TranspileError("`RULES` must be a list or tuple of `Rule` objects", lineno=call.lineno)
-        for rule in rules_val:
-            if not isinstance(rule, Rule):
-                raise TranspileError(f"expected `Rule` in `RULES`, got {type(rule).__name__}", lineno=call.lineno)
-            pred_e = self._lower_const_rule_pred(rule.pred, stream_e, call.lineno)
-            tgts = (
-                self._const_collection_to_shrdlu(rule.targets, lineno=call.lineno)
-                if isinstance(rule.targets, (list, tuple, set, frozenset))
-                else [self._const_to_shrdlu(rule.targets, lineno=call.lineno)]
-            )
-            self._add_const_target_rule(st, [*path_cond, pred_e], tgts, float(rule.weight))
-
-    def _lower_rule_pred_node(self, node: ast.AST, stream_e: Any, env: dict[str, Any]) -> Any:
-        try:
-            cval = _eval_const(node, self.consts)
-            if not (isinstance(node, ast.Name) and node.id in env and node.id not in self.consts):
-                return self._lower_const_rule_pred(cval, stream_e, getattr(node, "lineno", None))
-        except _NotConst:
-            pass
-        return self._lower_expr(node, env, in_score=False)
-
-    def _lower_const_rule_pred(self, pred: Any, stream_e: Any, lineno: int | None) -> Any:
-        if isinstance(pred, bool):
-            return "#t" if pred else "#f"
-        if isinstance(pred, (set, frozenset, list, tuple)):
-            vals = self._const_collection_to_shrdlu(pred, lineno=lineno)
-            if not vals:
-                return "#f"
-            if len(vals) == 1:
-                return ["=", stream_e, vals[0]]
-            return ["in?", stream_e, vals]
-        return ["=", stream_e, self._const_to_shrdlu(pred, lineno=lineno)]
-
-    def _lower_opaque_hole(self, call: ast.Call, env: dict[str, Any]) -> list[Any]:
-        inputs: list[str] = []
-        out_type: Any = "real"
-        for a in call.args:
-            e = self._lower_expr(a, env, in_score=False)
-            if isinstance(e, str):
-                inputs.append(e)
-        for kw in call.keywords:
-            if kw.arg == "inputs":
-                if isinstance(kw.value, (ast.Tuple, ast.List)):
-                    for elt in kw.value.elts:
-                        e = self._lower_expr(elt, env, in_score=False)
-                        if isinstance(e, str):
-                            inputs.append(e)
-                else:
-                    e = self._lower_expr(kw.value, env, in_score=False)
-                    if isinstance(e, str):
-                        inputs.append(e)
-            elif kw.arg == "out_type":
-                try:
-                    ot = _eval_const(kw.value, self.consts)
-                    out_type = "logits" if ot == "vocab" else ot
-                except _NotConst:
-                    out_type = "real"
-        if not inputs:
-            inputs = [self.input_stream]
-        return ["?", ["in", *inputs], ["out", out_type]]
-
-    # --- Kernel & fetch helper lowerings (matching detranspile.py) ---
-
-    def _lower_score_lambda(self, lam: ast.Lambda) -> Any:
-        if len(lam.args.args) != 2:
-            raise TranspileError("attention score/valid lambda must take 2 args `(i, j)`", lineno=lam.lineno)
-        i_var, j_var = lam.args.args[0].arg, lam.args.args[1].arg
-
-        def _walk(nd: ast.AST) -> Any:
-            if isinstance(nd, ast.Constant):
-                return self._const_to_shrdlu(nd.value, lineno=nd.lineno)
-            if isinstance(nd, ast.Name):
-                if nd.id == i_var:
-                    return "pos"
-                if nd.id == j_var:
-                    return ["key", "pos"]
-                if nd.id in self.streams:
-                    return copy.deepcopy(self.streams[nd.id])
-                if nd.id in self.consts:
-                    v = self.consts[nd.id]
-                    if isinstance(v, (set, frozenset, list, tuple)):
-                        return self._const_collection_to_shrdlu(v, lineno=nd.lineno)
-                    return self._const_to_shrdlu(v, lineno=nd.lineno)
-                raise TranspileError(f"unbound variable `{nd.id}` in attention score lambda", lineno=nd.lineno)
-            if isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id in self.streams:
-                se = copy.deepcopy(self.streams[nd.value.id])
-                if isinstance(nd.slice, ast.Name) and nd.slice.id == i_var:
-                    return se
-                if isinstance(nd.slice, ast.Name) and nd.slice.id == j_var:
-                    return ["key", se]
-            if isinstance(nd, ast.UnaryOp):
-                v = _walk(nd.operand)
-                if isinstance(nd.op, ast.USub):
-                    return _clean_num(-v) if _is_const_num(v) else ["-", v]
-                if isinstance(nd.op, ast.UAdd):
-                    return v
-                if isinstance(nd.op, ast.Not):
-                    return _negate_bool(v)
-            if isinstance(nd, ast.BinOp):
-                return self._lower_binop_op(nd.op, _walk(nd.left), _walk(nd.right), nd.lineno)
-            if isinstance(nd, ast.BoolOp):
-                op = "and" if isinstance(nd.op, ast.And) else "or"
-                vals = [_walk(v) for v in nd.values]
-                # Fold `(and (<= a b) (<= b c))` -> `(<= a b c)` cleanly
-                if op == "and" and len(vals) == 2 and all(isinstance(v, list) and len(v) == 3 for v in vals):
-                    if vals[0][0] == vals[1][0] and vals[0][0] in ("<", "<=", ">", ">=") and vals[0][2] == vals[1][1]:
-                        return [vals[0][0], vals[0][1], vals[0][2], vals[1][2]]
-                return [op, *vals]
-            if isinstance(nd, ast.Compare):
-                if len(nd.ops) == 1 and isinstance(nd.ops[0], (ast.In, ast.NotIn)):
-                    lhs = _walk(nd.left)
-                    cset = _eval_const(nd.comparators[0], self.consts)
-                    vals = self._const_collection_to_shrdlu(cset, lineno=nd.lineno)
-                    res: Any = "#f" if not vals else (["=", lhs, vals[0]] if len(vals) == 1 else ["in?", lhs, vals])
-                    return _negate_bool(res) if isinstance(nd.ops[0], ast.NotIn) else res
-                op_map = {ast.Eq: "=", ast.NotEq: "<>", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
-                ops = [op_map[type(o)] for o in nd.ops]
-                vals = [_walk(nd.left), *(_walk(c) for c in nd.comparators)]
-                if len(set(ops)) == 1:
-                    return [ops[0], *vals]
-                return ["and", *([ops[k], vals[k], vals[k + 1]] for k in range(len(ops)))]
-            if isinstance(nd, ast.IfExp):
-                # `1.0 if pred else 0.0` indicator inside score -> `pred`
-                if (
-                    isinstance(nd.body, ast.Constant) and nd.body.value in (1, 1.0)
-                    and isinstance(nd.orelse, ast.Constant) and nd.orelse.value in (0, 0.0)
-                ):
-                    return _walk(nd.test)
-                return ["if", _walk(nd.test), _walk(nd.body), _walk(nd.orelse)]
-            if isinstance(nd, ast.Call):
-                cn = _call_name(nd.func)
-                if cn in ("float", "int", "bool") and len(nd.args) == 1:
-                    return _walk(nd.args[0])
-                if cn == "abs" and len(nd.args) == 1:
-                    return ["abs", _walk(nd.args[0])]
-                if cn in ("min", "max") and len(nd.args) == 2:
-                    return [cn, _walk(nd.args[0]), _walk(nd.args[1])]
-                if cn == "math.exp":
-                    raise TranspileError("raw math.exp in score lambda is not supported", lineno=nd.lineno)
-            raise TranspileError(f"unsupported expression `{type(nd).__name__}` in attention score lambda", lineno=getattr(nd, "lineno", None))
-
-        return _walk(lam.body)
-
-    def _try_lower_kernel_call(self, node: ast.AST) -> Any | None:
-        if not isinstance(node, ast.Call):
-            return None
-        cname = _call_name(node.func)
-        if cname == "_ema_weights" and len(node.args) == 2:
-            lam = _eval_const(node.args[1], self.consts)
-            return ["ema~", _clean_num(float(lam))]
-        if cname in ("_hard_select", "_anti_select", "_soft_select") and len(node.args) >= 3:
-            score_arg = node.args[2]
-            if not isinstance(score_arg, ast.Lambda):
-                raise TranspileError(f"`{cname}` score_fn must be a lambda", lineno=node.lineno)
-            score_e = self._lower_score_lambda(score_arg)
-            valid_arg = node.args[3] if len(node.args) >= 4 else None
-            if isinstance(valid_arg, ast.Lambda):
-                valid_e = self._lower_score_lambda(valid_arg)
-                score_e = ["where", valid_e, score_e]
-            if cname == "_hard_select":
-                return ["select", score_e]
-            if cname == "_anti_select":
-                return ["-select", score_e]
-            # `_soft_select(..., temp=1.0, anti=False)`
-            temp = 1.0
-            anti = False
-            if len(node.args) >= 5:
-                temp = float(_eval_const(node.args[4], self.consts))
-            if len(node.args) >= 6:
-                anti = bool(_eval_const(node.args[5], self.consts))
-            for kw in node.keywords:
-                if kw.arg == "temp":
-                    temp = float(_eval_const(kw.value, self.consts))
-                elif kw.arg == "anti":
-                    anti = bool(_eval_const(kw.value, self.consts))
-            hd = "-select~" if anti else "select~"
-            return [hd, score_e] if abs(temp - 1.0) < 1e-9 else [hd, score_e, _clean_num(temp)]
-        if cname == "_lex_select" and len(node.args) == 3 and isinstance(node.args[2], (ast.List, ast.Tuple)):
-            stages: list[Any] = []
-            for st in node.args[2].elts:
-                if not isinstance(st, ast.Tuple) or len(st.elts) != 2 or not isinstance(st.elts[0], ast.Lambda):
-                    raise TranspileError("`_lex_select` stages must be `(score_lambda, valid_lambda_or_None)`", lineno=node.lineno)
-                sc = self._lower_score_lambda(st.elts[0])
-                if isinstance(st.elts[1], ast.Lambda):
-                    sc = ["where", self._lower_score_lambda(st.elts[1]), sc]
-                stages.append(sc)
-            return ["select", ["lex", *stages]]
-        return None
-
-    # --- Whole-sequence expression & comprehension lowering ---
-
-    def _lower_whole_seq_expr(self, node: ast.AST) -> tuple[Any, bool]:
-        """Lower a top-level expression evaluating to a per-position stream. Returns `(expr, is_vec)`."""
-        # List comprehension: `[body_expr for t in range(n)]` / `[body_expr for tok in tokens]` / `[body for t, tok in enumerate(tokens)]`
-        if isinstance(node, ast.ListComp) and len(node.generators) == 1:
-            gen = node.generators[0]
-            if gen.ifs:
-                raise TranspileError(
-                    "filtered list comprehension produces variable-length output and cannot lower to a stream",
-                    lineno=node.lineno,
-                )
-            # Special case: vector mean `[sum(_row[_k] for _row in _seq) / n for _k in range(K)]` -> `(mean _seq)`
-            if (
-                isinstance(gen.target, ast.Name)
-                and isinstance(gen.iter, ast.Call)
-                and _call_name(gen.iter.func) == "range"
-                and isinstance(node.elt, ast.BinOp)
-                and isinstance(node.elt.op, ast.Div)
-                and self._is_denom_n(node.elt.right)
-                and isinstance(node.elt.left, ast.Call)
-                and _call_name(node.elt.left.func) == "sum"
-                and len(node.elt.left.args) == 1
-                and isinstance(node.elt.left.args[0], ast.GeneratorExp)
-                and len(node.elt.left.args[0].generators) == 1
-            ):
-                inner_g = node.elt.left.args[0].generators[0]
-                if (
-                    isinstance(inner_g.iter, ast.Name)
-                    and inner_g.iter.id in self.streams
-                    and isinstance(inner_g.target, ast.Name)
-                    and isinstance(node.elt.left.args[0].elt, ast.Subscript)
-                    and isinstance(node.elt.left.args[0].elt.value, ast.Name)
-                    and node.elt.left.args[0].elt.value.id == inner_g.target.id
-                    and isinstance(node.elt.left.args[0].elt.slice, ast.Name)
-                    and node.elt.left.args[0].elt.slice.id == gen.target.id
-                ):
-                    return (["mean", copy.deepcopy(self.streams[inner_g.iter.id])], True)
-
-            # Special case: `[list(_mvec) for _ in range(n)]` -> broadcast vec stream `_mvec`!
-            if (
-                isinstance(node.elt, ast.Call)
-                and _call_name(node.elt.func) == "list"
-                and len(node.elt.args) == 1
-                and isinstance(node.elt.args[0], ast.Name)
-                and node.elt.args[0].id in self.streams
-            ):
-                src_nm = node.elt.args[0].id
-                return (copy.deepcopy(self.streams[src_nm]), src_nm in self.vec_vars)
-
-            # Special case: `[tokens[int(a)] if 0 <= int(a) < n else 0 for a in addr_seq]` -> `(gather addr_seq in)`
-            if (
-                isinstance(gen.target, ast.Name)
-                and isinstance(gen.iter, ast.Name)
-                and gen.iter.id in self.streams
-                and isinstance(node.elt, ast.IfExp)
-                and isinstance(node.elt.body, ast.Subscript)
-                and isinstance(node.elt.body.value, ast.Name)
-                and node.elt.body.value.id in self.streams
-            ):
-                addr_e = self.streams[gen.iter.id]
-                seq_e = self.streams[node.elt.body.value.id]
-                return (["gather", addr_e, seq_e], False)
-            # Special case: `[int(round(_v)) for _v in seq]` -> `seq`
-            if (
-                isinstance(gen.target, ast.Name)
-                and isinstance(gen.iter, ast.Name)
-                and gen.iter.id in self.streams
-                and isinstance(node.elt, ast.Call)
-                and _call_name(node.elt.func) == "int"
-                and len(node.elt.args) == 1
-                and isinstance(node.elt.args[0], ast.Call)
-                and _call_name(node.elt.args[0].func) == "round"
-                and len(node.elt.args[0].args) == 1
-                and isinstance(node.elt.args[0].args[0], ast.Name)
-                and node.elt.args[0].args[0].id == gen.target.id
-            ):
-                return (self.streams[gen.iter.id], False)
-
-            idx_var, tok_var, src_stream = self._parse_seq_comp_gen(gen, node.lineno)
-            sub_env = dict(self.streams)
-            if idx_var is not None:
-                sub_env[idx_var] = "pos"
-            if tok_var is not None:
-                sub_env[tok_var] = src_stream
-            old_idx, old_tok = self._loop_idx_var, self._loop_tok_var
-            self._loop_idx_var, self._loop_tok_var = idx_var, tok_var
-            try:
-                expr = self._lower_expr(node.elt, sub_env, in_score=False)
-            finally:
-                self._loop_idx_var, self._loop_tok_var = old_idx, old_tok
-            is_vec = isinstance(expr, list) and bool(expr) and expr[0] in ("one-hot", "cumsum-vec")
-            return (expr, is_vec)
-
-        # Whole-sequence helper calls: `one_hot`, `cumsum_vec`, `mean`, `hist_of`, `argmax_vec`, `_fetch_*`, etc.
-        if isinstance(node, ast.Call):
-            cname = _call_name(node.func)
-            if cname in ("one_hot", "cumsum_vec", "_fetch_vec"):
-                return (self._lower_expr(node, self.streams, in_score=False), True)
-            if cname == "mean" and len(node.args) >= 1:
-                inner, is_vec = self._lower_whole_seq_expr(node.args[0])
-                return (["mean", inner], is_vec)
-
-        expr = self._lower_expr(node, self.streams, in_score=False)
-        is_vec = isinstance(node, ast.Name) and node.id in self.vec_vars
-        return (expr, is_vec)
-
-    def _parse_seq_comp_gen(
-        self, gen: ast.comprehension, lineno: int | None
-    ) -> tuple[str | None, str | None, Any]:
-        it = gen.iter
-        tgt = gen.target
-        if isinstance(it, ast.Call) and _call_name(it.func) == "enumerate" and len(it.args) == 1:
-            src = self._lower_expr(it.args[0], self.streams, in_score=False)
-            if isinstance(tgt, ast.Tuple) and len(tgt.elts) == 2 and all(isinstance(e, ast.Name) for e in tgt.elts):
-                return (tgt.elts[0].id, tgt.elts[1].id, src)
-        if isinstance(it, ast.Name) and it.id in self.streams:
-            if isinstance(tgt, ast.Name):
-                return (None, tgt.id, self.streams[it.id])
-        if isinstance(it, ast.Call) and _call_name(it.func) == "range" and len(it.args) == 1:
-            arg = it.args[0]
-            if self._is_len_seq(arg) or (isinstance(arg, ast.Name) and arg.id in self.len_vars):
-                if isinstance(tgt, ast.Name):
-                    return (tgt.id, None, self.input_stream)
-            try:
-                if _eval_const(arg, self.consts) == self.n and isinstance(tgt, ast.Name):
-                    return (tgt.id, None, self.input_stream)
-            except _NotConst:
-                pass
-        raise TranspileError("unsupported sequence comprehension iterator", lineno=lineno)
-
-    # --- General expression lowering ---
-
-    def _lower_expr(self, node: ast.AST, env: dict[str, Any], *, in_score: bool) -> Any:
-        # 1. Constants
-        if isinstance(node, ast.Constant):
-            return self._const_to_shrdlu(node.value, lineno=node.lineno)
-
-        # 2. Names
-        if isinstance(node, ast.Name):
-            nm = node.id
-            if nm in env:
-                return copy.deepcopy(env[nm])
-            if nm in self.consts:
-                val = self.consts[nm]
-                if isinstance(val, (set, frozenset, list, tuple)):
-                    return self._const_collection_to_shrdlu(val, lineno=node.lineno)
-                return self._const_to_shrdlu(val, lineno=node.lineno)
-            if nm == "uniform":
-                return "uniform"
-            if nm == "pos":
-                return "pos"
-            if nm == "n":
-                return "n"
-            if nm == "out":
-                return "out"
-            raise TranspileError(f"unbound variable `{nm}`", lineno=node.lineno)
-
-        # 3. Unary ops
-        if isinstance(node, ast.UnaryOp):
-            v = self._lower_expr(node.operand, env, in_score=in_score)
-            if isinstance(node.op, ast.UAdd):
-                return v
-            if isinstance(node.op, ast.USub):
-                if _is_const_num(v):
-                    return _clean_num(-v)
-                return ["-", v]
-            if isinstance(node.op, ast.Not):
-                return _negate_bool(v)
-            raise TranspileError(f"unsupported unary operator `{type(node.op).__name__}`", lineno=node.lineno)
-
-        # 4. Binary ops
-        if isinstance(node, ast.BinOp):
-            # Special case: `sum(expr for j in range(...)) / denom` -> `(mean expr)` / `(frac pred)` / `(hist-of in)`
-            if isinstance(node.op, ast.Div):
-                mean_e = self._try_lower_sum_div(node.left, node.right, env, node.lineno)
-                if mean_e is not None:
-                    return mean_e
-            left = self._lower_expr(node.left, env, in_score=in_score)
-            right = self._lower_expr(node.right, env, in_score=in_score)
-            return self._lower_binop_op(node.op, left, right, node.lineno, right_node=node.right, env=env)
-
-        # 5. Boolean ops (`and`, `or`)
-        if isinstance(node, ast.BoolOp):
-            op = "and" if isinstance(node.op, ast.And) else "or"
-            vals = [self._lower_expr(v, env, in_score=in_score) for v in node.values]
-            return [op, *vals]
-
-        # 6. Comparisons (including chained `lo < x < hi`, `in`, `not in`, `is None`, `is not None`)
-        if isinstance(node, ast.Compare):
-            return self._lower_compare(node, env, in_score=in_score)
-
-        # 7. Ternary `a if cond else b`
-        if isinstance(node, ast.IfExp):
-            # Special case: bounded lookback `tokens[t - k] if t >= k else pad` (or `t - k >= 0`)!
-            shift_e = self._try_lower_shift_ifexp(node, env)
-            if shift_e is not None:
-                return shift_e
-            c = self._lower_expr(node.test, env, in_score=in_score)
-            t_e = self._lower_expr(node.body, env, in_score=in_score)
-            f_e = self._lower_expr(node.orelse, env, in_score=in_score)
-            # Clean detranspiled `None if t < 1 else prev_2` on a shift register -> `_Prev("prev_2")`
-            if t_e == "'none" and isinstance(f_e, _Prev) and c == ["<", "pos", 1]:
-                return f_e
-            # Clean detranspiled `0 if v is None else v` on a shift stream -> `v`
-            if t_e == 0 and (c == ["=", f_e, "'none"] or c == ["=", "'none", f_e]):
-                return f_e
-            # Clean `k if (k is not None and pred) else None` -> `(if pred k 'none)`
-            if f_e == "'none":
-                c_clean = _strip_not_none_guard(c, t_e)
-                if c_clean == "#t":
-                    return t_e
-                return ["if", c_clean, t_e, "'none"]
-            return ["if", c, t_e, f_e]
-
-        # 7b. Vector comprehensions (`one-hot`, elementwise vec `+`, causal vec `/ (t + 1)`)
-        if isinstance(node, ast.ListComp):
-            vec_e = self._try_lower_vec_listcomp(node, env)
-            if vec_e is not None:
-                return vec_e
-            raise TranspileError("unsupported list comprehension inside expression", lineno=node.lineno)
-
-        # 8. Subscript (`tokens[t]`, `tokens[t - k]`, `tokens[addr]`, `cdf[t][0]`, `max((sc, val) ...)[1]`, `mem[q]`)
-        if isinstance(node, ast.Subscript):
-            return self._lower_subscript(node, env, in_score=in_score)
-
-        # 9. Calls (builtins, reductions, attention comprehensions, helpers, `mem.get(...)`)
-        if isinstance(node, ast.Call):
-            return self._lower_call(node, env, in_score=in_score)
-
-        raise TranspileError(
-            f"unsupported Python expression `{type(node).__name__}`",
-            lineno=getattr(node, "lineno", None),
-        )
-
-    def _lower_binop_op(
-        self,
-        op: ast.operator,
-        left: Any,
-        right: Any,
-        lineno: int | None,
-        *,
-        right_node: ast.AST | None = None,
-        env: dict[str, Any] | None = None,
-    ) -> Any:
-        if isinstance(op, ast.Add):
-            return _simplify_add(left, right)
-        if isinstance(op, ast.Sub):
-            return _simplify_sub(left, right)
-        if isinstance(op, ast.Mult):
-            if left == right and not _is_const_num(left) and not _contains_prev(left):
-                return ["sq", left]
-            return _simplify_mul(left, right)
-        if isinstance(op, ast.BitXor):
-            return ["xor", left, right]
-        if isinstance(op, ast.Mod):
-            if not _is_const_num(right):
-                raise TranspileError("modulo `%` requires a constant integer modulus", lineno=lineno)
-            return ["%", left, int(right)]
-        if isinstance(op, ast.Pow):
-            if not _is_const_num(right) or not float(right).is_integer() or int(right) < 0:
-                raise TranspileError(
-                    "exponentiation `**` only supports small non-negative integer constant powers",
-                    lineno=lineno,
-                )
-            p = int(right)
-            if p == 0:
-                return 1
-            if p == 1:
-                return left
-            if p == 2:
-                return ["sq", left]
-            acc = left
-            for _ in range(p - 1):
-                acc = ["*", acc, copy.deepcopy(left)]
-            return acc
-        if isinstance(op, ast.Div):
-            # Constant denominator or sequence length `n` is allowed; runtime continuous division is rejected!
-            if _is_const_num(right):
-                if float(right) == 0.0:
-                    raise TranspileError("division by zero", lineno=lineno)
-                return ["/", left, _clean_num(right)]
-            if right == "n":
-                return ["/", left, "n"]
-            raise TranspileError(
-                "dynamic float-by-float division by a runtime stream is not a bTGA/bGDN primitive",
-                lineno=lineno,
-            )
-        if isinstance(op, ast.FloorDiv):
-            if _is_const_num(left) and _is_const_num(right) and float(right) != 0.0:
-                return int(left // right)
-            raise TranspileError(
-                "dynamic floor division `//` is not a bTGA/bGDN primitive",
-                lineno=lineno,
-            )
-        raise TranspileError(f"unsupported binary operator `{type(op).__name__}`", lineno=lineno)
-
-    def _lower_compare(self, node: ast.Compare, env: dict[str, Any], *, in_score: bool) -> Any:
-        # Membership `x in S` / `x not in S`
-        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
-            lhs = self._lower_expr(node.left, env, in_score=in_score)
-            rhs_node = node.comparators[0]
-            try:
-                cset = _eval_const(rhs_node, self.consts)
-            except _NotConst:
-                raise TranspileError("membership `in` requires a compile-time constant set/tuple/list", lineno=node.lineno)
-            vals = self._const_collection_to_shrdlu(cset, lineno=node.lineno)
-            if not vals:
-                res: Any = "#f"
-            elif len(vals) == 1:
-                res = ["=", lhs, vals[0]]
-            else:
-                res = ["in?", lhs, vals]
-            return _negate_bool(res) if isinstance(node.ops[0], ast.NotIn) else res
-
-        # `x is None` / `x is not None`
-        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-            lhs = self._lower_expr(node.left, env, in_score=in_score)
-            rhs = self._lower_expr(node.comparators[0], env, in_score=in_score)
-            if rhs != "'none" and lhs != "'none":
-                raise TranspileError("`is` / `is not` is only supported for `None` checks", lineno=node.lineno)
-            op_s = "=" if isinstance(node.ops[0], ast.Is) else "<>"
-            return [op_s, lhs, rhs]
-
-        op_map = {
-            ast.Eq: "=",
-            ast.NotEq: "<>",
-            ast.Lt: "<",
-            ast.LtE: "<=",
-            ast.Gt: ">",
-            ast.GtE: ">=",
-        }
-        ops_str: list[str] = []
-        for op in node.ops:
-            if type(op) not in op_map:
-                raise TranspileError(f"unsupported comparison operator `{type(op).__name__}`", lineno=node.lineno)
-            ops_str.append(op_map[type(op)])
-
-        operands = [self._lower_expr(node.left, env, in_score=in_score)] + [
-            self._lower_expr(c, env, in_score=in_score) for c in node.comparators
-        ]
-
-        # Strip detranspiled `1e-9` float comparison guard (`a < b - 1e-9` -> `(< a b)`)
-        if len(ops_str) == 1 and len(operands) == 2:
-            op0 = ops_str[0]
-            rhs = operands[1]
-            if op0 in ("<", ">=") and isinstance(rhs, list) and len(rhs) == 3 and rhs[0] == "-" and _is_const_num(rhs[2]) and abs(float(rhs[2]) - 1e-9) < 1e-12:
-                operands[1] = rhs[1]
-            elif op0 in ("<=", ">") and isinstance(rhs, list) and len(rhs) == 3 and rhs[0] == "+" and _is_const_num(rhs[2]) and abs(float(rhs[2]) - 1e-9) < 1e-12:
-                operands[1] = rhs[1]
-
-        # Chained uniform comparison `lo < x < hi` -> `(< lo x hi)`
-        if len(ops_str) == 1 or len(set(ops_str)) == 1:
-            return [ops_str[0], *operands]
-
-        # Mixed chained comparison `lo <= x < hi` -> `(and (<= lo x) (< x hi))`
-        parts = [[op_s, operands[i], operands[i + 1]] for i, op_s in enumerate(ops_str)]
-        return ["and", *parts]
-
-    # --- Bounded lookback shift detection ---
-
-    def _try_lower_shift_ifexp(self, node: ast.IfExp, env: dict[str, Any]) -> Any | None:
-        """Recognize `seq[t - k] if t >= k else pad` (or `t - k >= 0`, `t > k - 1`, or flipped `if t < k`)."""
-        cond = node.test
-        body = node.body
-        orelse = node.orelse
-        # Check if condition is `t < k` -> swap body/orelse
-        flipped = False
-        k_cond = self._extract_ge_k(cond)
-        if k_cond is None:
-            k_lt = self._extract_lt_k(cond)
-            if k_lt is not None:
-                k_cond = k_lt
-                flipped = True
-        if k_cond is None:
-            return None
-
-        sub_node = orelse if flipped else body
-        pad_node = body if flipped else orelse
-        shift_match = self._match_seq_t_minus_k(sub_node, env)
-        if shift_match is None:
-            return None
-        stream_e, k_sub = shift_match
-        if k_sub != k_cond:
-            return None
-        pad_e = self._lower_expr(pad_node, env, in_score=False)
-        return _make_shift(k_sub, stream_e, pad=pad_e)
-
-    def _extract_ge_k(self, node: ast.AST) -> int | None:
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
-            return None
-        op = node.ops[0]
-        lhs, rhs = node.left, node.comparators[0]
-        # `t >= k`
-        if isinstance(op, ast.GtE) and self._is_loop_idx(lhs):
-            try:
-                k = _eval_const(rhs, self.consts)
-                if _is_const_num(k) and int(k) >= 1:
-                    return int(k)
-            except _NotConst:
-                pass
-        # `t > k - 1`
-        if isinstance(op, ast.Gt) and self._is_loop_idx(lhs):
-            try:
-                k = _eval_const(rhs, self.consts)
-                if _is_const_num(k) and int(k) >= 0:
-                    return int(k) + 1
-            except _NotConst:
-                pass
-        # `t - k >= 0`
-        if isinstance(op, ast.GtE) and isinstance(lhs, ast.BinOp) and isinstance(lhs.op, ast.Sub) and self._is_loop_idx(lhs.left):
-            try:
-                k = _eval_const(lhs.right, self.consts)
-                r = _eval_const(rhs, self.consts)
-                if _is_const_num(k) and int(k) >= 1 and _is_const_num(r) and int(r) == 0:
-                    return int(k)
-            except _NotConst:
-                pass
-        return None
-
-    def _extract_lt_k(self, node: ast.AST) -> int | None:
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
-            return None
-        op = node.ops[0]
-        lhs, rhs = node.left, node.comparators[0]
-        if isinstance(op, ast.Lt) and self._is_loop_idx(lhs):
-            try:
-                k = _eval_const(rhs, self.consts)
-                if _is_const_num(k) and int(k) >= 1:
-                    return int(k)
-            except _NotConst:
-                pass
-        if isinstance(op, ast.LtE) and self._is_loop_idx(lhs):
-            try:
-                k = _eval_const(rhs, self.consts)
-                if _is_const_num(k) and int(k) >= 0:
-                    return int(k) + 1
-            except _NotConst:
-                pass
-        return None
-
-    def _is_loop_idx(self, node: ast.AST) -> bool:
-        return isinstance(node, ast.Name) and (
-            (self._loop_idx_var is not None and node.id == self._loop_idx_var) or node.id == "pos"
-        )
-
-    def _match_seq_t_minus_k(self, node: ast.AST, env: dict[str, Any]) -> tuple[Any, int] | None:
-        if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
-            return None
-        if node.value.id not in env:
-            return None
-        sl = node.slice
-        if isinstance(sl, ast.BinOp) and isinstance(sl.op, ast.Sub) and self._is_loop_idx(sl.left):
-            try:
-                k = _eval_const(sl.right, self.consts)
-                if _is_const_num(k) and float(k).is_integer() and int(k) >= 1:
-                    return (env[node.value.id], int(k))
-            except _NotConst:
-                pass
-        return None
-
-    def _try_lower_vec_listcomp(self, node: ast.ListComp, env: dict[str, Any]) -> Any | None:
-        """Recognize vector comprehensions for `one-hot`, vec `+`, and causal vec `/ (t + 1)`."""
-        if len(node.generators) != 1 or node.generators[0].ifs:
-            return None
-        gen = node.generators[0]
-
-        # 1. One-hot: `[1.0 if k == expr else 0.0 for k in range(K)]`
-        if (
-            isinstance(gen.target, ast.Name)
-            and isinstance(gen.iter, ast.Call)
-            and _call_name(gen.iter.func) == "range"
-            and len(gen.iter.args) == 1
-            and isinstance(node.elt, ast.IfExp)
-            and isinstance(node.elt.test, ast.Compare)
-            and len(node.elt.test.ops) == 1
-            and isinstance(node.elt.test.ops[0], ast.Eq)
-        ):
-            k_nm = gen.target.id
-            t_lit = isinstance(node.elt.body, ast.Constant) and node.elt.body.value in (1, 1.0)
-            f_lit = isinstance(node.elt.orelse, ast.Constant) and node.elt.orelse.value in (0, 0.0)
-            if t_lit and f_lit:
-                lhs, rhs = node.elt.test.left, node.elt.test.comparators[0]
-                if isinstance(lhs, ast.Name) and lhs.id == k_nm:
-                    val_e = _unwrap_clamp_expr(self._lower_expr(rhs, env, in_score=False))
-                    return ["one-hot", val_e]
-                if isinstance(rhs, ast.Name) and rhs.id == k_nm:
-                    val_e = _unwrap_clamp_expr(self._lower_expr(lhs, env, in_score=False))
-                    return ["one-hot", val_e]
-
-        # 2. Vector elementwise add/sub: `[a + b for a, b in zip(va, vb)]`
-        if (
-            isinstance(gen.target, ast.Tuple)
-            and len(gen.target.elts) == 2
-            and all(isinstance(e, ast.Name) for e in gen.target.elts)
-            and isinstance(gen.iter, ast.Call)
-            and _call_name(gen.iter.func) == "zip"
-            and len(gen.iter.args) == 2
-            and isinstance(node.elt, ast.BinOp)
-            and isinstance(node.elt.op, (ast.Add, ast.Sub))
-        ):
-            an, bn = gen.target.elts[0].id, gen.target.elts[1].id
-            if (
-                isinstance(node.elt.left, ast.Name) and node.elt.left.id == an
-                and isinstance(node.elt.right, ast.Name) and node.elt.right.id == bn
-            ):
-                va = self._lower_expr(gen.iter.args[0], env, in_score=False)
-                vb = self._lower_expr(gen.iter.args[1], env, in_score=False)
-                op_s = "+" if isinstance(node.elt.op, ast.Add) else "-"
-                return [op_s, va, vb]
-
-        # 3. Causal prefix-sum / (t + 1) mean: `[a / (t + 1) for a in vec_sum]`
-        if (
-            isinstance(gen.target, ast.Name)
-            and isinstance(node.elt, ast.BinOp)
-            and isinstance(node.elt.op, ast.Div)
-            and isinstance(node.elt.left, ast.Name)
-            and node.elt.left.id == gen.target.id
-            and self._is_denom_t_plus_1(node.elt.right)
-        ):
-            vec_e = self._lower_expr(gen.iter, env, in_score=False)
-            return ["__div_t1__", vec_e]
-
-        return None
-
-    # --- Subscript lowering ---
-
-    def _lower_subscript(self, node: ast.Subscript, env: dict[str, Any], *, in_score: bool) -> Any:
-        # 0. Finite group table lookup `S3_MUL[state][elem]` / `D4_MUL[...][...]` / `Z<P>_ADD[...][...]`
-        if (
-            isinstance(node.value, ast.Subscript)
-            and isinstance(node.value.value, ast.Name)
-            and _GROUP_TBL_RE.match(node.value.value.id)
-        ):
-            op_sh = node.value.value.id.lower().replace("_", "-")
-            a_e = self._lower_expr(node.value.slice, env, in_score=False)
-            b_e = _unwrap_clamp_expr(self._lower_expr(node.slice, env, in_score=False))
-            return ["__group_op__", op_sh, a_e, b_e]
-
-        # 1. `max((score, val) for j in ... [if pred])[1]` or `min(...)[1]`
-        if isinstance(node.value, ast.Call) and _call_name(node.value.func) in ("max", "min"):
-            try:
-                idx = _eval_const(node.slice, self.consts)
-            except _NotConst:
-                idx = None
-            if idx == 1:
-                fetch_e = self._try_lower_max_tuple_gen(node.value, env)
-                if fetch_e is not None:
-                    return fetch_e
-
-        # 2. Vector coordinate lookup `cdf[t][c]` -> `(vec-ref cdf c)`
-        if (
-            isinstance(node.value, ast.Subscript)
-            and isinstance(node.value.value, ast.Name)
-            and node.value.value.id in self.vec_vars
-            and self._is_loop_idx(node.value.slice)
-        ):
-            idx_e = self._lower_expr(node.slice, env, in_score=in_score)
-            return ["vec-ref", env[node.value.value.id], idx_e]
-
-        # 3. Direct vec indexing `v[c]` when `v` is a vec stream
-        if isinstance(node.value, ast.Name) and node.value.id in self.vec_vars:
-            if self._is_loop_idx(node.slice):
-                return env[node.value.id]
-            idx_e = self._lower_expr(node.slice, env, in_score=in_score)
-            return ["vec-ref", env[node.value.id], idx_e]
-
-        # 4. Dynamic list read inside loop (forbidden!)
-        if isinstance(node.value, ast.Name) and node.value.id in self.empty_lists:
-            raise TranspileError(
-                f"dynamic list indexing `{node.value.id}[...]` inside loop cannot be lowered",
-                lineno=node.lineno,
-            )
-
-        # 5. Associative KV lookup `mem[q]`
-        if isinstance(node.value, ast.Name) and node.value.id in self._loop_kv_states:
-            q_e = self._lower_expr(node.slice, env, in_score=False)
-            return self._record_kv_read(node.value.id, q_e, default=None, lineno=node.lineno)
-
-        # 6. Sequence stream indexing: `seq[t]`, `seq[t - k]`, `seq[j]` (in score), or `seq[addr]` -> `gather`!
-        if isinstance(node.value, ast.Name) and node.value.id in env:
-            stream_e = env[node.value.id]
-            # `seq[t]` -> current position stream
-            if self._is_loop_idx(node.slice):
-                return copy.deepcopy(stream_e)
-            # `seq[t - k]` -> `(shift k stream_e)`
-            sh = self._match_seq_t_minus_k(node, env)
+        # 6. Helper function call returning a stream (e.g. `hist(tokens, 4)`, `rank(xs)`, `ptr_hop(8, ...)`)
+        if isinstance(value, ast.Call):
+            sh = self._try_lower_stream_call(value)
             if sh is not None:
-                return _make_shift(sh[1], sh[0])
-            # `seq[addr]` -> `(gather addr stream_e)`
-            addr_e = self._lower_expr(node.slice, env, in_score=in_score)
-            return ["gather", addr_e, copy.deepcopy(stream_e)]
+                self.streams[name] = self._emit_define(name, sh)
+                return
 
-        raise TranspileError("unsupported subscript expression", lineno=node.lineno)
+        # 7. Compile-time constant / loop-state initialization (e.g. `parity = False`, `state = None`, `d = 0`, `v = [0.0] * 4`)
+        try:
+            cv = _eval_const(value, self.consts)
+            self.scalar_inits[name] = self._py_const_to_shrdlu(cv, lineno)
+            return
+        except _NotConst:
+            pass
 
-    def _record_kv_read(
-        self, dname: str, q_expr: Any, *, default: Any, lineno: int | None
-    ) -> str:
-        kvs = self._loop_kv_states[dname]
-        self._gen_id += 1
-        ph = f"__kv_read_{self._gen_id}__"
-        kvs.reads.append(
-            _KvRead(
-                placeholder=ph,
-                query=q_expr,
-                default=default,
-                read_before_write=not kvs.has_written_so_far,
-                lineno=lineno,
-            )
-        )
-        return ph
-
-    # --- Call & reduction lowering ---
-
-    def _lower_call(self, call: ast.Call, env: dict[str, Any], *, in_score: bool) -> Any:
-        # 1. `mem.get(q[, default])` (loop-carried KV map) OR `past_mem[t].get(q[, default])` (exported kv-store stream!)
-        if isinstance(call.func, ast.Attribute) and call.func.attr == "get":
-            if isinstance(call.func.value, ast.Name) and call.func.value.id in self._loop_kv_states:
-                if not (1 <= len(call.args) <= 2):
-                    raise TranspileError("`mem.get` expects 1 or 2 arguments", lineno=call.lineno)
-                q_e = self._lower_expr(call.args[0], env, in_score=False)
-                def_e = self._lower_expr(call.args[1], env, in_score=False) if len(call.args) == 2 else "'none"
-                return self._record_kv_read(call.func.value.id, q_e, default=def_e, lineno=call.lineno)
-            if (
-                isinstance(call.func.value, ast.Subscript)
-                and isinstance(call.func.value.value, ast.Name)
-                and call.func.value.value.id in self.store_vars
-                and self._is_loop_idx(call.func.value.slice)
-            ):
-                if not (1 <= len(call.args) <= 2):
-                    raise TranspileError("`store[t].get` expects 1 or 2 arguments", lineno=call.lineno)
-                st_nm = self.store_vars[call.func.value.value.id]
-                q_e = self._lower_expr(call.args[0], env, in_score=False)
-                def_e = self._lower_expr(call.args[1], env, in_score=False) if len(call.args) == 2 else "'none"
-                return ["kv-get", st_nm, q_e, def_e]
-
-        # 1b. Detranspiled fetch helpers: `_fetch_scalar`, `_fetch_vec`, `_fetch_enum`, `_anti_fetch_enum`, `_fetch_enum_dist`
-        cname = _call_name(call.func)
-        if cname in ("_fetch_scalar", "_fetch_vec", "_fetch_enum", "_anti_fetch_enum", "_fetch_enum_dist"):
-            if len(call.args) < 3 or not isinstance(call.args[0], ast.Name) or call.args[0].id not in self.kernels:
-                raise TranspileError(f"`{cname}` requires a kernel variable from `_hard_select`/`_soft_select`/`_anti_select`/`_ema_weights`", lineno=call.lineno)
-            ker_e = copy.deepcopy(self.kernels[call.args[0].id])
-            val_e = self._lower_expr(call.args[2], env, in_score=False)
-            if cname == "_fetch_enum_dist":
-                drop_none = True
-                if len(call.args) >= 4:
-                    drop_none = bool(_eval_const(call.args[3], self.consts))
-                return ["fetch", ker_e, val_e, "'none"] if drop_none else ["fetch", ker_e, val_e]
-            def_idx = 4 if cname == "_anti_fetch_enum" else 3
-            def_node = call.args[def_idx] if len(call.args) > def_idx else None
-            if def_node is None or (isinstance(def_node, ast.Constant) and def_node.value is None):
-                return ["fetch", ker_e, val_e]
-            return ["fetch", ker_e, val_e, self._lower_expr(def_node, env, in_score=False)]
-
-        if cname is None:
-            raise TranspileError("dynamic callable invocation is not supported", lineno=call.lineno)
-
-        # 2. `len(tokens)` -> `n`; `len(buf)` on growing list -> error!
-        if cname == "len" and len(call.args) == 1:
-            if self._is_len_seq(call):
-                return "n"
-            if isinstance(call.args[0], ast.Name) and call.args[0].id in self.empty_lists:
-                raise TranspileError(
-                    f"dynamic `len({call.args[0].id})` inside loop cannot be lowered to a bounded-depth circuit",
-                    lineno=call.lineno,
-                )
+        # 8. `[0.0] * C` or `st = s[0]` initialization before a scan loop
+        if (
+            isinstance(value, ast.BinOp)
+            and isinstance(value.op, ast.Mult)
+            and isinstance(value.left, ast.List)
+            and len(value.left.elts) == 1
+        ):
             try:
-                return int(_eval_const(call, self.consts))
-            except _NotConst:
-                raise TranspileError("`len(...)` is only supported on the input sequence or constants", lineno=call.lineno)
-
-        # 3. Transparent numeric/bool casts `int(x)`, `float(x)`, `bool(x)`
-        if cname in ("int", "float", "bool") and len(call.args) == 1 and not call.keywords:
-            return self._lower_expr(call.args[0], env, in_score=in_score)
-
-        # 4. Elementwise math builtins
-        if cname == "abs" and len(call.args) == 1:
-            return ["abs", self._lower_expr(call.args[0], env, in_score=in_score)]
-        if cname in ("min", "max"):
-            # Generator expression `max(expr for j in ...)` / `max(range(...), key=...)`
-            if len(call.args) == 1 and isinstance(call.args[0], ast.GeneratorExp):
-                return self._lower_extrema_gen(cname, call.args[0], env, call.lineno)
-            if len(call.args) == 1 and any(k.arg == "key" for k in call.keywords):
-                return self._lower_argmax_key_call(cname, call, env)
-            if len(call.args) == 2 and not call.keywords:
-                return [
-                    cname,
-                    self._lower_expr(call.args[0], env, in_score=in_score),
-                    self._lower_expr(call.args[1], env, in_score=in_score),
-                ]
-            if len(call.args) > 2 and not call.keywords:
-                acc = self._lower_expr(call.args[0], env, in_score=in_score)
-                for a in call.args[1:]:
-                    acc = [cname, acc, self._lower_expr(a, env, in_score=in_score)]
-                return acc
-
-        # 5. Sequence reductions `sum(...)`, `any(...)`, `all(...)`
-        if cname == "sum" and len(call.args) == 1:
-            return self._lower_sum_call(call.args[0], env, call.lineno)
-        if cname == "any" and len(call.args) == 1:
-            return self._lower_any_all_call(call.args[0], env, is_all=False, lineno=call.lineno)
-        if cname == "all" and len(call.args) == 1:
-            return self._lower_any_all_call(call.args[0], env, is_all=True, lineno=call.lineno)
-
-        # 6. `bisect_right(cuts, x)` -> `(bin x cuts)`
-        if cname in ("bisect_right", "bisect.bisect_right") and len(call.args) == 2:
-            try:
-                cuts_raw = _eval_const(call.args[0], self.consts)
-            except _NotConst:
-                raise TranspileError("`bisect_right` cutpoints must be compile-time constants", lineno=call.lineno)
-            cuts = self._const_collection_to_shrdlu(cuts_raw, lineno=call.lineno)
-            x_e = self._lower_expr(call.args[1], env, in_score=in_score)
-            return ["bin", x_e, cuts]
-
-        # 7. Finite group ops (`s3_mul`, `d4_mul`, `z2_add`, `z<P>_add`)
-        gm = _GROUP_OP_RE.match(cname)
-        if gm and len(call.args) == 2:
-            op_sh = cname.replace("_", "-")
-            return [
-                "__group_op__",
-                op_sh,
-                self._lower_expr(call.args[0], env, in_score=False),
-                self._lower_expr(call.args[1], env, in_score=False),
-            ]
-
-        # 8. `opaque_hole(...)`
-        if cname == "opaque_hole":
-            return self._lower_opaque_hole(call, env)
-
-        # 9. Direct shrdlu primitive / macro helper calls (for both user Python & detranspiler round-trips!)
-        return self._lower_helper_call(cname, call, env, in_score=in_score)
-
-    def _lower_helper_call(
-        self, cname: str, call: ast.Call, env: dict[str, Any], *, in_score: bool
-    ) -> Any:
-        # Strip optional `shrdlu.` / `transpile.` module prefix and leading `_` from detranspiler helpers
-        short = cname.split(".")[-1].lstrip("_")
-        a_lower = lambda node, sc=in_score: self._lower_expr(node, env, in_score=sc)
-
-        # Direct 1-to-1 helper map
-        simple_1 = {
-            "mean": "mean",
-            "frac": "frac",
-            "hist_of": "hist-of",
-            "one_hot": "one-hot",
-            "cumsum_vec": "cumsum-vec",
-            "argmax_vec": "argmax-vec",
-            "argmin_vec": "argmin-vec",
-            "prefix_or": "prefix-or",
-            "prefix_or_soft": "prefix-or~",
-            "exists": "exists?",
-            "exists_": "exists?",
-            "prefix_sum": "prefix-sum",
-            "reset_count": "reset-count",
-            "rank_soft": "rank~",
-            "rank_tilde": "rank~",
-            "soft_rank": "rank~",
-            "max_of": "max-of",
-            "max_soft": "max~",
-            "sq": "sq",
-            "even": "even?",
-            "odd": "odd?",
-            "exclude_self": "exclude-self",
-        }
-        if short in simple_1 and len(call.args) >= 1:
-            return [simple_1[short], a_lower(call.args[0])]
-
-        if short == "step_index" and not call.args:
-            return ["step-index"]
-
-        if short == "quantize" and len(call.args) == 2:
-            kmax = int(_eval_const(call.args[1], self.consts))
-            return ["quantize", a_lower(call.args[0]), kmax]
-
-        if short == "gather" and len(call.args) == 2:
-            return ["gather", a_lower(call.args[0]), a_lower(call.args[1])]
-
-        if short == "vec_ref" and len(call.args) == 2:
-            return ["vec-ref", a_lower(call.args[0]), a_lower(call.args[1])]
-
-        if short == "shift" and len(call.args) in (2, 3):
-            k = int(_eval_const(call.args[0], self.consts))
-            src = a_lower(call.args[1])
-            pad = a_lower(call.args[2]) if len(call.args) == 3 else None
-            return _make_shift(k, src, pad=pad)
-
-        if short == "diff" and len(call.args) in (1, 2):
-            return ["diff", *(a_lower(a) for a in call.args)]
-
-        if short in ("accum", "accum_soft", "latch_soft", "high_pass_soft", "cov_soft", "scale_temp", "at") and len(call.args) == 2:
-            mp = {
-                "accum": "accum",
-                "accum_soft": "accum~",
-                "latch_soft": "latch~",
-                "high_pass_soft": "high-pass~",
-                "cov_soft": "cov~",
-                "scale_temp": "scale-temp",
-                "at": "at",
-            }
-            return [mp[short], a_lower(call.args[0]), a_lower(call.args[1])]
-
-        if short == "latch" and len(call.args) in (2, 3):
-            return ["latch", *(a_lower(a) for a in call.args)]
-
-        if short == "toggle" and len(call.args) in (1, 2):
-            return ["toggle", *(a_lower(a) for a in call.args)]
-
-        if short == "scan_group" and len(call.args) in (2, 3):
-            op_v = _eval_const(call.args[0], self.consts) if isinstance(call.args[0], ast.Constant) else _call_name(call.args[0])
-            if not isinstance(op_v, str):
-                raise TranspileError("`scan_group` first argument must be a group op name", lineno=call.lineno)
-            op_sh = op_v.replace("_", "-")
-            rest = [a_lower(a) for a in call.args[1:]]
-            return ["scan-group", op_sh, *rest]
-
-        if short == "kv_store" and len(call.args) in (2, 3):
-            return ["kv-store", *(a_lower(a) for a in call.args)]
-
-        if short == "kv_get" and len(call.args) in (2, 3):
-            return ["kv-get", *(a_lower(a) for a in call.args)]
-
-        if short in ("last_where", "first_where") and len(call.args) in (2, 3):
-            hd = "last-where" if short == "last_where" else "first-where"
-            pred = a_lower(call.args[0])
-            val = a_lower(call.args[1])
-            default = a_lower(call.args[2]) if len(call.args) == 3 else "'none"
-            return [hd, pred, val, default]
-
-        # Attention kernel & score helpers
-        if short == "fetch" and len(call.args) in (2, 3):
-            return ["fetch", a_lower(call.args[0]), a_lower(call.args[1]), *(a_lower(a) for a in call.args[2:])]
-        if short in ("select", "select_soft", "anti_select", "neg_select", "anti_select_soft"):
-            kmap = {
-                "select": "select",
-                "select_soft": "select~",
-                "anti_select": "-select",
-                "neg_select": "-select",
-                "anti_select_soft": "-select~",
-            }
-            return [kmap[short], *(a_lower(a, True) for a in call.args)]
-        if short == "ema_soft" and len(call.args) == 1:
-            return ["ema~", a_lower(call.args[0])]
-        if short == "where" and len(call.args) == 2:
-            return ["where", a_lower(call.args[0], True), a_lower(call.args[1], True)]
-        if short == "lex" and len(call.args) >= 1:
-            return ["lex", *(a_lower(a, True) for a in call.args)]
-        if short == "key" and len(call.args) == 1:
-            return ["key", a_lower(call.args[0], True)]
-        if short == "when" and len(call.args) == 2:
-            return ["when", a_lower(call.args[0], True), a_lower(call.args[1], True)]
-        if short == "steer" and len(call.args) in (2, 3):
-            return ["steer", *(a_lower(a, True) for a in call.args)]
-        if short in ("argmax_of", "argmin_of") and len(call.args) == 2:
-            return [short.replace("_", "-"), a_lower(call.args[0]), a_lower(call.args[1])]
-
-        if short == "gated_pool" and len(call.args) == 3:
-            ker = a_lower(call.args[0])
-            by = a_lower(call.args[1])
-            lam = call.args[2]
-            if not isinstance(lam, ast.Lambda) or len(lam.args.args) != 1:
-                raise TranspileError("`gated_pool` 3rd argument must be a 1-arg `lambda c: ...`", lineno=call.lineno)
-            pname = lam.args.args[0].arg
-            sub_env = dict(env)
-            sub_env[pname] = pname
-            body_e = self._lower_expr(lam.body, sub_env, in_score=False)
-            return ["gated-pool", ker, by, ["lambda", [pname], body_e]]
-
-        raise TranspileError(
-            f"unsupported function call `{cname}(...)` cannot be lowered to a shrdlu primitive",
-            lineno=call.lineno,
-        )
-
-    # --- Reduction & attention comprehension lowerings ---
-
-    def _parse_range_scope(self, iter_node: ast.AST, lineno: int | None) -> tuple[str, Any | None]:
-        """Parse `range(...)` inside a generator comprehension.
-
-        Returns `(scope_kind, extra_where_pred)` where `scope_kind` is `"all"` or `"causal"`
-        and `extra_where_pred` is an optional score predicate over `(key pos)` and `pos`.
-        """
-        if not isinstance(iter_node, ast.Call) or _call_name(iter_node.func) != "range":
-            raise TranspileError("reduction comprehension must iterate over `range(...)`", lineno=lineno)
-        rargs = iter_node.args
-        if len(rargs) == 1:
-            hi = rargs[0]
-            # `range(n)` or `range(len(tokens))`
-            if self._is_len_seq(hi) or (isinstance(hi, ast.Name) and hi.id in self.len_vars):
-                return ("all", None)
-            try:
-                if _eval_const(hi, self.consts) == self.n:
-                    return ("all", None)
+                elem_c = _eval_const(value.left.elts[0], self.consts)
+                cnt = int(_eval_const(value.right, self.consts))
+                self.scalar_inits[name] = ["vec-of", ["_c", cnt], self._py_const_to_shrdlu(elem_c, lineno)]
+                return
             except _NotConst:
                 pass
-            # `range(t + 1)`
-            if (
-                isinstance(hi, ast.BinOp)
-                and isinstance(hi.op, ast.Add)
-                and self._is_loop_idx(hi.left)
-                and isinstance(hi.right, ast.Constant)
-                and hi.right.value == 1
-            ):
-                if self.causal:
-                    return ("causal", None)
-                return ("causal", ["<=", ["key", "pos"], "pos"])
-            # `range(t)` (strictly earlier)
-            if self._is_loop_idx(hi):
-                return ("causal", ["<", ["key", "pos"], "pos"])
-        elif len(rargs) == 2:
-            lo_node, hi_node = rargs[0], rargs[1]
-            # Handle `range(max(0, t - w), t + 1)` -> `(<= (- pos w) (key pos) pos)`
-            lo_e = self._lower_range_bound(lo_node)
-            hi_inc = self._lower_range_hi_inclusive(hi_node)
-            if lo_e is not None and hi_inc is not None:
-                return ("window", ["<=", lo_e, ["key", "pos"], hi_inc])
-        raise TranspileError("unsupported `range(...)` bounds in sequence comprehension", lineno=lineno)
 
-    def _lower_range_bound(self, node: ast.AST) -> Any | None:
-        if isinstance(node, ast.Call) and _call_name(node.func) == "max" and len(node.args) == 2:
-            if isinstance(node.args[0], ast.Constant) and node.args[0].value == 0:
-                return self._lower_expr(node.args[1], {self._loop_idx_var or "pos": "pos", **self.streams}, in_score=False)
-            if isinstance(node.args[1], ast.Constant) and node.args[1].value == 0:
-                return self._lower_expr(node.args[0], {self._loop_idx_var or "pos": "pos", **self.streams}, in_score=False)
-        return self._lower_expr(node, {self._loop_idx_var or "pos": "pos", **self.streams}, in_score=False)
-
-    def _lower_range_hi_inclusive(self, node: ast.AST) -> Any | None:
         if (
-            isinstance(node, ast.BinOp)
-            and isinstance(node.op, ast.Add)
-            and isinstance(node.right, ast.Constant)
-            and node.right.value == 1
+            isinstance(value, ast.Subscript)
+            and isinstance(value.value, ast.Name)
+            and value.value.id in self.streams
+            and isinstance(value.slice, ast.Constant)
+            and value.slice.value == 0
         ):
-            return self._lower_expr(node.left, {self._loop_idx_var or "pos": "pos", **self.streams}, in_score=False)
-        hi_e = self._lower_expr(node, {self._loop_idx_var or "pos": "pos", **self.streams}, in_score=False)
-        return _simplify_sub(hi_e, 1)
+            self.scalar_inits[name] = ["gather", self.streams[value.value.id], 0]
+            return
 
-    def _lower_key_side_expr(self, node: ast.AST, j_var: str, env: dict[str, Any], *, wrap_key: bool) -> Any:
-        """Lower an expression inside a `for j in range(...)` comprehension.
+        # 9. General scalar expression (could be `s = ...`)
+        e = self._lower_pos_expr(value, t_var=None, tok_var=None, local_env={})
+        self.streams[name] = self._emit_define(name, e)
 
-        When `wrap_key=True` (inside an attention score), references to `j` or `seq[j]` are wrapped
-        in `(key ...)`, while references to `t` / `seq[t]` stay on the query side!
-        When `wrap_key=False` (e.g. value expression of `fetch` / `mean`), `j` -> `pos` and `seq[j]` -> `seq`.
-        """
-        def _walk(nd: ast.AST) -> Any:
-            if isinstance(nd, ast.Name):
-                if nd.id == j_var:
-                    return ["key", "pos"] if wrap_key else "pos"
-                if self._loop_idx_var is not None and nd.id == self._loop_idx_var:
-                    return "pos"
-                if nd.id in env:
-                    return copy.deepcopy(env[nd.id])
-                if nd.id in self.consts:
-                    v = self.consts[nd.id]
-                    if isinstance(v, (set, frozenset, list, tuple)):
-                        return self._const_collection_to_shrdlu(v, lineno=nd.lineno)
-                    return self._const_to_shrdlu(v, lineno=nd.lineno)
-                raise TranspileError(f"unbound variable `{nd.id}` in comprehension", lineno=nd.lineno)
-            if isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id in env:
-                if isinstance(nd.slice, ast.Name) and nd.slice.id == j_var:
-                    se = copy.deepcopy(env[nd.value.id])
-                    return ["key", se] if wrap_key else se
-                if self._is_loop_idx(nd.slice):
-                    return copy.deepcopy(env[nd.value.id])
-            if isinstance(nd, ast.Constant):
-                return self._const_to_shrdlu(nd.value, lineno=nd.lineno)
-            if isinstance(nd, ast.UnaryOp):
-                v = _walk(nd.operand)
-                if isinstance(nd.op, ast.USub):
-                    return _clean_num(-v) if _is_const_num(v) else ["-", v]
-                if isinstance(nd.op, ast.UAdd):
-                    return v
-                if isinstance(nd.op, ast.Not):
-                    return _negate_bool(v)
-            if isinstance(nd, ast.BinOp):
-                l_v, r_v = _walk(nd.left), _walk(nd.right)
-                return self._lower_binop_op(nd.op, l_v, r_v, nd.lineno)
-            if isinstance(nd, ast.BoolOp):
-                op = "and" if isinstance(nd.op, ast.And) else "or"
-                return [op, *(_walk(v) for v in nd.values)]
-            if isinstance(nd, ast.Compare):
-                # Re-use _lower_compare logic with `_walk`
-                if len(nd.ops) == 1 and isinstance(nd.ops[0], (ast.In, ast.NotIn)):
-                    lhs = _walk(nd.left)
-                    cset = _eval_const(nd.comparators[0], self.consts)
-                    vals = self._const_collection_to_shrdlu(cset, lineno=nd.lineno)
-                    res: Any = "#f" if not vals else (["=", lhs, vals[0]] if len(vals) == 1 else ["in?", lhs, vals])
-                    return _negate_bool(res) if isinstance(nd.ops[0], ast.NotIn) else res
-                op_map = {ast.Eq: "=", ast.NotEq: "<>", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
-                ops = [op_map[type(o)] for o in nd.ops]
-                vals = [_walk(nd.left), *(_walk(c) for c in nd.comparators)]
-                if len(set(ops)) == 1:
-                    return [ops[0], *vals]
-                return ["and", *([ops[i], vals[i], vals[i + 1]] for i in range(len(ops)))]
-            if isinstance(nd, ast.IfExp):
-                return ["if", _walk(nd.test), _walk(nd.body), _walk(nd.orelse)]
-            if isinstance(nd, ast.Call):
-                cn = _call_name(nd.func)
-                if cn == "abs" and len(nd.args) == 1:
-                    return ["abs", _walk(nd.args[0])]
-                if cn in ("min", "max") and len(nd.args) == 2:
-                    return [cn, _walk(nd.args[0]), _walk(nd.args[1])]
-                if cn in ("int", "float", "bool") and len(nd.args) == 1:
-                    return _walk(nd.args[0])
-            return self._lower_expr(nd, env, in_score=wrap_key)
+    def _lower_return(self, value: ast.AST) -> Any:
+        # `return arr[-1]`
+        if isinstance(value, ast.Subscript):
+            is_last = (
+                (isinstance(value.slice, ast.UnaryOp) and isinstance(value.slice.op, ast.USub)
+                 and isinstance(value.slice.operand, ast.Constant) and value.slice.operand.value == 1)
+                or (isinstance(value.slice, ast.Constant) and value.slice.value == -1)
+            )
+            if is_last:
+                return self._lower_return(value.value)
+        if isinstance(value, ast.Name) and value.id in self.streams:
+            return self.streams[value.id]
+        if isinstance(value, ast.ListComp) and len(value.generators) == 1 and not value.generators[0].ifs:
+            gen = value.generators[0]
+            t_var, tok_var = self._match_seq_iter(gen.target, gen.iter)
+            if t_var is not None or tok_var is not None:
+                return self._lower_pos_expr(value.elt, t_var=t_var, tok_var=tok_var, local_env={})
+        if isinstance(value, ast.Call):
+            sh = self._try_lower_stream_call(value)
+            if sh is not None:
+                return sh
+        return self._lower_pos_expr(value, t_var=None, tok_var=None, local_env={})
 
-        return _walk(node)
-
-    def _try_lower_sum_div(
-        self, left: ast.AST, right: ast.AST, env: dict[str, Any], lineno: int | None
-    ) -> Any | None:
-        """Match `sum(expr for j in range(n)) / n`, `sum(expr for j in range(t+1)) / (t+1)`, `sum(x) / len(x)`."""
-        if not (isinstance(left, ast.Call) and _call_name(left.func) == "sum" and len(left.args) == 1):
-            return None
-        arg = left.args[0]
-
-        # `sum(tokens) / len(tokens)` or `sum(x) / n`
-        if isinstance(arg, ast.Name) and arg.id in env:
-            if self._is_denom_n(right):
-                return ["mean", copy.deepcopy(env[arg.id])]
-            return None
-
-        if not isinstance(arg, ast.GeneratorExp) or len(arg.generators) != 1:
-            return None
-        gen = arg.generators[0]
-        if not isinstance(gen.target, ast.Name):
-            return None
-        j_var = gen.target.id
-        scope, extra_w = self._parse_range_scope(gen.iter, lineno)
-        if extra_w is not None:
-            return None
-
-        # Validate denominator matches range scope
-        if scope == "all" and not self._is_denom_n(right):
-            return None
-        if scope == "causal" and not self._is_denom_t_plus_1(right):
-            return None
-
-        # Filtered `sum(1 for j in range(...) if pred) / denom`
-        if gen.ifs:
-            if isinstance(arg.elt, ast.Constant) and arg.elt.value in (1, 1.0, True):
-                # Special case: `tokens[j] == tokens[t]` -> `(hist-of in)`!
-                hist_e = self._try_match_hist_pred(gen.ifs, j_var, env)
-                if hist_e is not None:
-                    return hist_e
-                pred_e = _conjoin([self._lower_key_side_expr(c, j_var, env, wrap_key=False) for c in gen.ifs])
-                return ["frac", pred_e]
-            val_e = self._lower_key_side_expr(arg.elt, j_var, env, wrap_key=False)
-            pred_e = _conjoin([self._lower_key_side_expr(c, j_var, env, wrap_key=False) for c in gen.ifs])
-            return ["mean", ["if", pred_e, val_e, 0]]
-
-        val_e = self._lower_key_side_expr(arg.elt, j_var, env, wrap_key=False)
-        return ["mean", val_e]
-
-    def _try_match_hist_pred(self, ifs: list[ast.expr], j_var: str, env: dict[str, Any]) -> Any | None:
-        if len(ifs) != 1:
-            return None
-        cmp = ifs[0]
-        if not (isinstance(cmp, ast.Compare) and len(cmp.ops) == 1 and isinstance(cmp.ops[0], ast.Eq)):
-            return None
-        a, b = cmp.left, cmp.comparators[0]
-
-        def _is_seq_j(nd: ast.AST) -> str | None:
-            if isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id in env:
-                if isinstance(nd.slice, ast.Name) and nd.slice.id == j_var:
-                    return nd.value.id
-            return None
-
-        def _is_seq_t(nd: ast.AST, seq_nm: str) -> bool:
-            if isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id == seq_nm:
-                return self._is_loop_idx(nd.slice)
-            if isinstance(nd, ast.Name) and self._loop_tok_var is not None and nd.id == self._loop_tok_var and seq_nm == self.seq_param:
-                return True
-            return False
-
-        sj = _is_seq_j(a)
-        if sj is not None and _is_seq_t(b, sj):
-            return ["hist-of", copy.deepcopy(env[sj])]
-        sj = _is_seq_j(b)
-        if sj is not None and _is_seq_t(a, sj):
-            return ["hist-of", copy.deepcopy(env[sj])]
-        return None
-
-    def _lower_sum_call(self, arg: ast.AST, env: dict[str, Any], lineno: int | None) -> Any:
-        if isinstance(arg, ast.Name) and arg.id in env:
-            return ["*", ["mean", copy.deepcopy(env[arg.id])], "n"]
-        if not isinstance(arg, ast.GeneratorExp) or len(arg.generators) != 1:
-            raise TranspileError("`sum(...)` expects a generator over `range(...)` or a sequence stream", lineno=lineno)
-        gen = arg.generators[0]
-        if not isinstance(gen.target, ast.Name):
-            raise TranspileError("`sum(...)` comprehension target must be a variable name", lineno=lineno)
-        j_var = gen.target.id
-        scope, extra_w = self._parse_range_scope(gen.iter, lineno)
-        if extra_w is not None:
-            raise TranspileError("windowed `sum(...)` is not directly supported", lineno=lineno)
-
-        if gen.ifs and isinstance(arg.elt, ast.Constant) and arg.elt.value in (1, 1.0, True):
-            hist_e = self._try_match_hist_pred(gen.ifs, j_var, env)
-            if hist_e is not None:
-                return ["*", hist_e, "n"] if scope == "all" else ["*", hist_e, ["+", "pos", 1]]
-            pred_e = _conjoin([self._lower_key_side_expr(c, j_var, env, wrap_key=False) for c in gen.ifs])
-            if scope == "causal" and self.arch in ("hybrid", "bgdn"):
-                return ["prefix-sum", ["if", pred_e, 1, 0]]
-            return ["*", ["frac", pred_e], "n" if scope == "all" else ["+", "pos", 1]]
-
-        val_e = self._lower_key_side_expr(arg.elt, j_var, env, wrap_key=False)
-        if gen.ifs:
-            pred_e = _conjoin([self._lower_key_side_expr(c, j_var, env, wrap_key=False) for c in gen.ifs])
-            val_e = ["if", pred_e, val_e, 0]
-        if scope == "causal" and self.arch in ("hybrid", "bgdn"):
-            return ["prefix-sum", val_e]
-        return ["*", ["mean", val_e], "n" if scope == "all" else ["+", "pos", 1]]
-
-    def _lower_any_all_call(
-        self, arg: ast.AST, env: dict[str, Any], *, is_all: bool, lineno: int | None
-    ) -> Any:
-        if isinstance(arg, ast.GeneratorExp) and len(arg.generators) == 1:
-            gen = arg.generators[0]
-            if not isinstance(gen.target, ast.Name) or gen.ifs:
-                raise TranspileError("unsupported `any`/`all` comprehension", lineno=lineno)
-            j_var = gen.target.id
-            scope, extra_w = self._parse_range_scope(gen.iter, lineno)
-            if extra_w is not None:
-                raise TranspileError("unsupported range in `any`/`all` comprehension", lineno=lineno)
-            pred_e = self._lower_key_side_expr(arg.elt, j_var, env, wrap_key=False)
-            if is_all:
-                pred_e = _negate_bool(pred_e)
-            head = "prefix-or" if scope == "causal" else "exists?"
-            res: Any = [head, pred_e]
-            return _negate_bool(res) if is_all else res
-        if isinstance(arg, ast.Name) and arg.id in env:
-            pred_e = copy.deepcopy(env[arg.id])
-            if is_all:
-                return _negate_bool(["exists?", _negate_bool(pred_e)])
-            return ["exists?", pred_e]
-        raise TranspileError("`any`/`all` expects a generator over `range(...)` or a stream", lineno=lineno)
-
-    def _try_lower_max_tuple_gen(self, call: ast.Call, env: dict[str, Any]) -> Any | None:
-        """Lower `max((score_expr, val_expr) for j in range(...) [if pred])[1]` -> `(fetch (select ...) val [default])`."""
-        if len(call.args) != 1 or not isinstance(call.args[0], ast.GeneratorExp):
-            return None
-        gen_exp = call.args[0]
-        if len(gen_exp.generators) != 1 or not isinstance(gen_exp.elt, ast.Tuple) or len(gen_exp.elt.elts) != 2:
-            return None
-        gen = gen_exp.generators[0]
-        if not isinstance(gen.target, ast.Name):
-            return None
-        j_var = gen.target.id
-        _, extra_w = self._parse_range_scope(gen.iter, call.lineno)
-        score_e = self._lower_key_side_expr(gen_exp.elt.elts[0], j_var, env, wrap_key=True)
-        if _call_name(call.func) == "min":
-            score_e = ["-", score_e]
-        val_e = self._lower_key_side_expr(gen_exp.elt.elts[1], j_var, env, wrap_key=False)
-
-        preds: list[Any] = []
-        if extra_w is not None:
-            preds.append(extra_w)
-        for cond_node in gen.ifs:
-            preds.append(self._lower_key_side_expr(cond_node, j_var, env, wrap_key=True))
-        if preds:
-            score_e = ["where", _conjoin(preds), score_e]
-
-        default_e = None
-        for kw in call.keywords:
-            if kw.arg == "default":
-                if isinstance(kw.value, ast.Tuple) and len(kw.value.elts) == 2:
-                    default_e = self._lower_expr(kw.value.elts[1], env, in_score=False)
-                else:
-                    default_e = self._lower_expr(kw.value, env, in_score=False)
-
-        if default_e is not None:
-            return ["fetch", ["select", score_e], val_e, default_e]
-        return ["fetch", ["select", score_e], val_e]
-
-    def _lower_extrema_gen(
-        self, kind: str, gen_exp: ast.GeneratorExp, env: dict[str, Any], lineno: int | None
-    ) -> Any:
-        if len(gen_exp.generators) != 1 or not isinstance(gen_exp.generators[0].target, ast.Name):
-            raise TranspileError(f"unsupported `{kind}` generator expression", lineno=lineno)
-        gen = gen_exp.generators[0]
-        j_var = gen.target.id
-        _, extra_w = self._parse_range_scope(gen.iter, lineno)
-        val_e = self._lower_key_side_expr(gen_exp.elt, j_var, env, wrap_key=False)
-        score_e: Any = ["key", copy.deepcopy(val_e)]
-        if kind == "min":
-            score_e = ["-", score_e]
-        preds = [extra_w] if extra_w is not None else []
-        for c in gen.ifs:
-            preds.append(self._lower_key_side_expr(c, j_var, env, wrap_key=True))
-        if preds:
-            score_e = ["where", _conjoin(preds), score_e]
-        return ["fetch", ["select", score_e], val_e]
-
-    def _lower_argmax_key_call(self, kind: str, call: ast.Call, env: dict[str, Any]) -> Any:
-        key_kw = next((k.value for k in call.keywords if k.arg == "key"), None)
-        # Pattern: `max(range(len(vec_e)), key=vec_e.__getitem__)` -> `(argmax-vec vec_e)`
+    def _is_len_expr(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id in self.len_aliases:
+            return True
+        if isinstance(node, ast.Constant) and node.value == self.n:
+            return True
         if (
-            isinstance(key_kw, ast.Attribute)
-            and key_kw.attr == "__getitem__"
-            and isinstance(call.args[0], ast.Call)
-            and _call_name(call.args[0].func) == "range"
-            and len(call.args[0].args) == 1
-            and isinstance(call.args[0].args[0], ast.Call)
-            and _call_name(call.args[0].args[0].func) == "len"
-        ):
-            vec_e = self._lower_expr(key_kw.value, env, in_score=False)
-            return ["argmax-vec" if kind == "max" else "argmin-vec", vec_e]
-
-        _, extra_w = self._parse_range_scope(call.args[0], call.lineno)
-        if not isinstance(key_kw, ast.Lambda) or len(key_kw.args.args) != 1:
-            raise TranspileError(f"`{kind}(..., key=...)` requires a 1-arg lambda", lineno=call.lineno)
-        j_var = key_kw.args.args[0].arg
-        score_e = self._lower_key_side_expr(key_kw.body, j_var, env, wrap_key=True)
-        if kind == "min":
-            score_e = ["-", score_e]
-        if extra_w is not None:
-            score_e = ["where", extra_w, score_e]
-        return ["fetch", ["select", score_e], "pos"]
-
-    # --- Small AST utility checks ---
-
-    def _is_len_seq(self, node: ast.AST) -> bool:
-        return (
             isinstance(node, ast.Call)
             and _call_name(node.func) == "len"
             and len(node.args) == 1
             and isinstance(node.args[0], ast.Name)
             and node.args[0].id == self.seq_param
-        )
+        ):
+            return True
+        return False
 
-    def _is_denom_n(self, node: ast.AST) -> bool:
-        if self._is_len_seq(node):
-            return True
-        if isinstance(node, ast.Name) and node.id in self.len_vars:
-            return True
+    def _match_seq_iter(self, target: ast.AST, iter_node: ast.AST) -> tuple[str | None, str | None]:
+        """Match `t in range(n)`, `tok in tokens`, `t, tok in enumerate(tokens)` -> `(t_var, tok_var)`."""
+        if isinstance(target, ast.Name):
+            if isinstance(iter_node, ast.Name) and iter_node.id == self.seq_param:
+                return None, target.id
+            if (
+                isinstance(iter_node, ast.Call)
+                and _call_name(iter_node.func) == "range"
+                and len(iter_node.args) == 1
+                and self._is_len_expr(iter_node.args[0])
+            ):
+                return target.id, None
+        if (
+            isinstance(target, ast.Tuple)
+            and len(target.elts) == 2
+            and isinstance(target.elts[0], ast.Name)
+            and isinstance(target.elts[1], ast.Name)
+            and isinstance(iter_node, ast.Call)
+            and _call_name(iter_node.func) == "enumerate"
+            and len(iter_node.args) == 1
+            and isinstance(iter_node.args[0], ast.Name)
+            and iter_node.args[0].id == self.seq_param
+        ):
+            return target.elts[0].id, target.elts[1].id
+        return None, None
+
+    # --- Top-level `for` loops: ptr-hop, attention loops, or causal streaming loops --------------
+
+    def _lower_top_for(self, loop: ast.For) -> None:
+        # Pattern 1: Fixed-count pointer-hop loop `for _ in range(K): cur = [nxt[idx] ... for idx in cur]`
+        if self._try_lower_ptr_hop_loop(loop):
+            return
+
+        t_var, tok_var = self._match_seq_iter(loop.target, loop.iter)
+        if t_var is None and tok_var is None:
+            raise TranspileError(
+                "top-level `for` loop must iterate over `tokens`, `enumerate(tokens)`, `range(n)`, or fixed `range(K)` pointer hops",
+                lineno=loop.lineno,
+            )
+
+        # Pattern 2: Attention loop (`for t in range(n): ... for j in range(...): ... out.append(...)`)
+        if t_var is not None and self._try_lower_attention_loop(loop, t_var, tok_var):
+            return
+
+        # Pattern 3: Causal streaming / scan / dict / LM-score loop!
+        self._lower_streaming_loop(loop, t_var=t_var, tok_var=tok_var)
+
+    def _try_lower_ptr_hop_loop(self, loop: ast.For) -> bool:
+        if not (
+            isinstance(loop.iter, ast.Call)
+            and _call_name(loop.iter.func) == "range"
+            and len(loop.iter.args) == 1
+            and len(loop.body) == 1
+            and isinstance(loop.body[0], ast.Assign)
+            and len(loop.body[0].targets) == 1
+            and isinstance(loop.body[0].targets[0], ast.Name)
+            and isinstance(loop.body[0].value, ast.ListComp)
+        ):
+            return False
         try:
-            return _eval_const(node, self.consts) == self.n
+            k = int(_eval_const(loop.iter.args[0], self.consts))
         except _NotConst:
             return False
+        cur_name = loop.body[0].targets[0].id
+        if cur_name not in self.streams:
+            return False
+        lc = loop.body[0].value
+        if len(lc.generators) != 1 or lc.generators[0].ifs:
+            return False
+        gen = lc.generators[0]
+        idx_var = None
+        if isinstance(gen.target, ast.Name) and isinstance(gen.iter, ast.Name) and gen.iter.id == cur_name:
+            idx_var = gen.target.id
+        elif (
+            isinstance(gen.target, ast.Tuple)
+            and len(gen.target.elts) == 2
+            and isinstance(gen.target.elts[1], ast.Name)
+            and isinstance(gen.iter, ast.Call)
+            and _call_name(gen.iter.func) == "enumerate"
+            and len(gen.iter.args) == 1
+            and isinstance(gen.iter.args[0], ast.Name)
+            and gen.iter.args[0].id == cur_name
+        ):
+            idx_var = gen.target.elts[1].id
+        if idx_var is None:
+            return False
+        elt = lc.elt
+        # Unwrap `nxt[idx] if (...) else None`
+        if isinstance(elt, ast.IfExp):
+            elt = elt.body
+        if (
+            isinstance(elt, ast.Subscript)
+            and isinstance(elt.value, ast.Name)
+            and elt.value.id in self.streams
+            and isinstance(elt.slice, ast.Name)
+            and elt.slice.id == idx_var
+        ):
+            nxt_expr = self.streams[elt.value.id]
+            ptr_expr = self.streams[cur_name]
+            self.streams[cur_name] = self._emit_define(cur_name, ["ptr-hop", k, ptr_expr, nxt_expr])
+            return True
+        return False
 
-    def _is_denom_t_plus_1(self, node: ast.AST) -> bool:
-        return (
-            isinstance(node, ast.BinOp)
-            and isinstance(node.op, ast.Add)
-            and self._is_loop_idx(node.left)
-            and isinstance(node.right, ast.Constant)
-            and node.right.value == 1
+    def _try_lower_attention_loop(self, loop: ast.For, t_var: str, tok_var: str | None) -> bool:
+        """Recognize `for t in range(n):` loops containing explicit `for j in ...` attention or list-comp pooling."""
+        has_inner_for = any(isinstance(s, ast.For) for s in loop.body)
+        has_attend_call = any(
+            isinstance(n, ast.Call) and _call_name(n.func) in ("_attend_hard", "_attend_soft")
+            for n in ast.walk(loop)
+        )
+        if not (has_inner_for or has_attend_call):
+            return False
+
+        # Walk the per-`t` body sequentially, binding inner attend loops into local_env!
+        local_env: dict[str, Any] = {}
+        score_lists: dict[str, str] = {}   # py_list_name -> kind ("scores" | "vals")
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] = {}  # (sc_list, vl_list) -> (j_var, sc_expr, vl_expr)
+        appended: dict[str, Any] = {}
+
+        def _walk_t_stmts(stmts: list[ast.stmt], cur_j_map: dict[str, str], cur_loc: dict[str, Any]) -> None:
+            for st in stmts:
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    nm = st.targets[0].id
+                    if isinstance(st.value, ast.List) and not st.value.elts:
+                        score_lists[nm] = "list"
+                        continue
+                    cur_loc[nm] = self._lower_pos_expr(
+                        st.value, t_var=t_var, tok_var=tok_var, local_env=cur_loc,
+                        j_map=cur_j_map, attend_pairs=attend_pairs,
+                    )
+                elif isinstance(st, ast.For):
+                    # Inner attention loop `for j in range(n)` or `for j in range(t + 1)`
+                    if not isinstance(st.target, ast.Name):
+                        raise TranspileError("inner attention loop target must be a simple variable", lineno=st.lineno)
+                    j_py = st.target.id
+                    self._validate_j_range(st.iter, t_var, st.lineno)
+                    j_handle = self._fresh_name(j_py)
+                    sub_jmap = dict(cur_j_map)
+                    sub_jmap[j_py] = j_handle
+                    sub_loc = dict(cur_loc)
+                    j_appends: list[tuple[str, Any]] = []
+                    # Support nested inner loops inside `st.body`!
+                    for ist in st.body:
+                        if isinstance(ist, ast.For):
+                            _walk_t_stmts([ist], sub_jmap, sub_loc)
+                        elif isinstance(ist, ast.Assign) and len(ist.targets) == 1 and isinstance(ist.targets[0], ast.Name):
+                            nm2 = ist.targets[0].id
+                            if isinstance(ist.value, ast.List) and not ist.value.elts:
+                                score_lists[nm2] = "list"
+                            else:
+                                sub_loc[nm2] = self._lower_pos_expr(
+                                    ist.value, t_var=t_var, tok_var=tok_var, local_env=sub_loc,
+                                    j_map=sub_jmap, attend_pairs=attend_pairs,
+                                )
+                        elif (
+                            isinstance(ist, ast.Expr)
+                            and isinstance(ist.value, ast.Call)
+                            and isinstance(ist.value.func, ast.Attribute)
+                            and ist.value.func.attr == "append"
+                            and isinstance(ist.value.func.value, ast.Name)
+                            and len(ist.value.args) == 1
+                        ):
+                            lname = ist.value.func.value.id
+                            val_e = self._lower_pos_expr(
+                                ist.value.args[0], t_var=t_var, tok_var=tok_var, local_env=sub_loc,
+                                j_map=sub_jmap, attend_pairs=attend_pairs,
+                            )
+                            j_appends.append((lname, val_e))
+                        else:
+                            raise TranspileError("unsupported statement inside inner attention loop", lineno=ist.lineno)
+                    if len(j_appends) == 2:
+                        (sc_name, sc_e), (vl_name, vl_e) = j_appends
+                        # Unwrap `float(score)` emitted by detranspiler
+                        if isinstance(sc_e, list) and len(sc_e) == 2 and sc_e[0] == "real":
+                            sc_e = sc_e[1]
+                        attend_pairs[(sc_name, vl_name)] = (j_handle, sc_e, vl_e)
+                    else:
+                        raise TranspileError("inner attention loop must append (scores, vals)", lineno=st.lineno)
+                elif (
+                    isinstance(st, ast.Expr)
+                    and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Attribute)
+                    and st.value.func.attr == "append"
+                    and isinstance(st.value.func.value, ast.Name)
+                    and len(st.value.args) == 1
+                ):
+                    out_nm = st.value.func.value.id
+                    if out_nm in appended:
+                        raise TranspileError(f"multiple `.append()` calls to `{out_nm}` in one iteration", lineno=st.lineno)
+                    appended[out_nm] = self._lower_pos_expr(
+                        st.value.args[0], t_var=t_var, tok_var=tok_var, local_env=cur_loc,
+                        j_map=cur_j_map, attend_pairs=attend_pairs,
+                    )
+                else:
+                    raise TranspileError(f"unsupported statement `{type(st).__name__}` in attention loop", lineno=st.lineno)
+
+        _walk_t_stmts(loop.body, {}, local_env)
+        for out_nm, expr in appended.items():
+            self.streams[out_nm] = self._emit_define(out_nm, expr)
+        return True
+
+    def _validate_j_range(self, iter_node: ast.AST, t_var: str, lineno: int) -> None:
+        if isinstance(iter_node, ast.Call) and _call_name(iter_node.func) == "range" and len(iter_node.args) == 1:
+            arg = iter_node.args[0]
+            if self._is_len_expr(arg):
+                return
+            if (
+                isinstance(arg, ast.BinOp)
+                and isinstance(arg.op, ast.Add)
+                and isinstance(arg.left, ast.Name)
+                and arg.left.id == t_var
+                and isinstance(arg.right, ast.Constant)
+                and arg.right.value == 1
+            ):
+                return
+        raise TranspileError("attention loop must iterate over `range(n)` or `range(t + 1)`", lineno=lineno)
+
+    # --- Causal streaming loop lowering (`for tok in tokens:` / `for t, tok in enumerate(tokens):`) ---
+
+    def _lower_streaming_loop(self, loop: ast.For, *, t_var: str | None, tok_var: str | None) -> None:
+        # Loop-carried state variables initialized prior to this loop.
+        # Empty `{}` inits that are updated via reassignment (e.g. sparse vector `ema`/`scan~`)
+        # rather than subscript/get/clear are carried vector states initialized to zero vec!
+        dict_ops_used: set[str] = set()
+        for sub in ast.walk(loop):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name):
+                dict_ops_used.add(sub.value.id)
+            elif (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in ("get", "clear", "pop", "items")
+                and isinstance(sub.func.value, ast.Name)
+            ):
+                dict_ops_used.add(sub.func.value.id)
+
+        # Only carry pre-initialized scalars/dicts that are actually referenced inside THIS loop!
+        loop_names = {sub.id for sub in ast.walk(loop) if isinstance(sub, ast.Name)}
+        carried_scalars = {nm for nm in self.scalar_inits if nm in loop_names}
+        carried_dicts: set[str] = set()
+        for nm in list(self.dict_inits):
+            if nm not in loop_names:
+                continue
+            if nm in dict_ops_used:
+                carried_dicts.add(nm)
+            else:
+                carried_scalars.add(nm)
+                self.scalar_inits[nm] = ["vec-of", ["_c", "out"], 0.0]
+
+        # Initialize symbolic env: carried scalars map to `_Prev(name)`
+        env: dict[str, Any] = {nm: _Prev(nm) for nm in carried_scalars}
+        if tok_var is not None:
+            env[tok_var] = self.in_sym
+        if t_var is not None:
+            env[t_var] = self._cur_pos()
+        # Any already-defined streams can be indexed by `[t]` or `[t - k]`
+        dict_states: dict[str, _DictState] = {nm: _DictState(name=nm) for nm in carried_dicts}
+        score_accs: dict[str, _ScoreAcc] = {}
+        appended_lists: dict[str, Any] = {}
+        hist_lists: dict[str, Any] = {}  # history lists appended before read
+        # Track dict snapshot lists (e.g. `past_mem.append(dict(_mem_1))` in array-SSA detranspiled code)
+        dict_snapshot_lists: dict[str, str] = {}  # list_name -> dict_name
+
+        # Detect which pre-initialized lists are `outputs` vs `hist` vs `dict_snapshot`
+        def _exec_block(
+            stmts: list[ast.stmt],
+            cur_env: dict[str, Any],
+            cur_scores: dict[str, _ScoreAcc],
+            path_cond: Any,
+            in_branch: bool,
+        ) -> tuple[dict[str, Any], dict[str, _ScoreAcc]]:
+            env_c = dict(cur_env)
+            sc_c = {k: v.copy() for k, v in cur_scores.items()}
+
+            for st in stmts:
+                # 1. `if` / `elif` / `else`
+                if isinstance(st, ast.If):
+                    # Special-case: detranspiled dict decay guard `if _dec == 0: d.clear() elif _dec != 1: d = {...}`
+                    if self._try_handle_dict_decay_if(st, env_c, dict_states, t_var, tok_var):
+                        continue
+                    # Special-case: `if _v is None: d.pop(k, None) else: d[k] = _v`
+                    if self._try_handle_dict_pop_or_set_if(st, env_c, dict_states, path_cond, t_var, tok_var):
+                        continue
+                    # Special-case: `if cond: for tgt in targets: logits[tgt] = ...`
+                    cond_e = self._lower_stream_expr(st.test, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                    # Check if guard is `x is not None` or `all(_e is not None for _e in k)` (redundant for scan-dict!)
+                    t_cond = _conjoin([path_cond, cond_e])
+                    f_cond = _conjoin([path_cond, _negate_bool(cond_e)])
+
+                    env_t, sc_t = _exec_block(st.body, env_c, sc_c, t_cond, True)
+                    env_f, sc_f = _exec_block(st.orelse, env_c, sc_c, f_cond, True)
+
+                    # Merge SSA scalars
+                    all_keys = set(env_t.keys()) | set(env_f.keys())
+                    merged: dict[str, Any] = {}
+                    for k in all_keys:
+                        vt = env_t.get(k, env_c.get(k, "'none"))
+                        vf = env_f.get(k, env_c.get(k, "'none"))
+                        if vt == vf:
+                            merged[k] = vt
+                        else:
+                            merged[k] = ["if", cond_e, vt, vf]
+                    env_c = merged
+
+                    # Merge score accumulators
+                    for sk in set(sc_t.keys()) | set(sc_f.keys()):
+                        base_s = sc_c.get(sk)
+                        at, af = sc_t.get(sk), sc_f.get(sk)
+                        if base_s is not None and at is not None and af is not None:
+                            n0 = len(base_s.terms)
+                            new_t = at.terms[n0:]
+                            new_f = af.terms[n0:]
+                            out_acc = base_s.copy()
+                            for nt in new_t:
+                                out_acc.terms.append(self._guard_score_term(cond_e, nt))
+                            for nf in new_f:
+                                out_acc.terms.append(self._guard_score_term(_negate_bool(cond_e), nf))
+                            if at.scale != af.scale:
+                                out_acc.scale = ["if", cond_e, at.scale or 1, af.scale or 1]
+                            sc_c[sk] = out_acc
+                        elif at is not None:
+                            sc_c[sk] = at
+                        elif af is not None:
+                            sc_c[sk] = af
+                    continue
+
+                # 2. `match` / `case` (Python 3.10+)
+                if isinstance(st, ast.Match):
+                    subj_e = self._lower_stream_expr(st.subject, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                    branch_envs: list[tuple[Any, dict[str, Any]]] = []
+                    has_else = False
+                    for mc in st.cases:
+                        pat = mc.pattern
+                        if isinstance(pat, ast.MatchAs) and pat.name is None and pat.pattern is None:
+                            pat_sh: Any = "else"
+                            has_else = True
+                        else:
+                            pat_sh = self._lower_match_pattern(pat, mc.body[0].lineno if mc.body else st.lineno)
+                        b_env, _ = _exec_block(mc.body, env_c, sc_c, path_cond, True)
+                        branch_envs.append((pat_sh, b_env))
+                    if not has_else:
+                        branch_envs.append(("else", env_c))
+                    all_keys = set(env_c.keys())
+                    for _, be in branch_envs:
+                        all_keys.update(be.keys())
+                    for k in all_keys:
+                        vals = [be.get(k, env_c.get(k, "'none")) for _, be in branch_envs]
+                        if all(v == vals[0] for v in vals):
+                            env_c[k] = vals[0]
+                        else:
+                            env_c[k] = ["case", subj_e, *([p, v] for (p, _), v in zip(branch_envs, vals))]
+                    continue
+
+                # 3. Inner `for tgt in CONST_TARGETS:` updating a score dict (`logits[tgt] = ...`)
+                if isinstance(st, ast.For):
+                    if self._try_handle_score_for(st, env_c, dict_states, sc_c, hist_lists, t_var, tok_var):
+                        continue
+                    raise TranspileError("unsupported nested `for` loop inside streaming loop", lineno=st.lineno)
+
+                # 4. Assignment (`x = ...`, `mem[k] = v`, `logits = {}`)
+                if isinstance(st, ast.Assign):
+                    if len(st.targets) != 1:
+                        raise TranspileError("chained assignment targets are unsupported", lineno=st.lineno)
+                    tgt = st.targets[0]
+                    if isinstance(tgt, ast.Name):
+                        nm = tgt.id
+                        # Local score dict `logits = {}`
+                        if isinstance(st.value, ast.Dict) and not st.value.keys:
+                            if nm not in dict_states:
+                                sc_c[nm] = _ScoreAcc()
+                                continue
+                        # Dict comprehension scaling a score dict: `logits = {k: v * s for k, v in logits.items()}`
+                        if self._try_handle_score_dictcomp(nm, st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var):
+                            continue
+                        val_e = self._lower_stream_expr(st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                        env_c[nm] = val_e
+                        continue
+                    if isinstance(tgt, ast.Subscript):
+                        self._handle_subscript_assign(tgt, st.value, env_c, dict_states, sc_c, hist_lists, path_cond, t_var, tok_var, st.lineno)
+                        continue
+                    raise TranspileError("unsupported assignment target in streaming loop", lineno=st.lineno)
+
+                # 5. Annotated assignment
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                    nm = st.target.id
+                    if isinstance(st.value, ast.Dict) and not st.value.keys and nm not in dict_states:
+                        sc_c[nm] = _ScoreAcc()
+                        continue
+                    env_c[nm] = self._lower_stream_expr(st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                    continue
+
+                # 6. Augmented assignment (`s += v`, `p ^= cond`, `mem[k] += v`)
+                if isinstance(st, ast.AugAssign):
+                    if isinstance(st.target, ast.Name):
+                        nm = st.target.id
+                        cur_v = env_c.get(nm)
+                        if cur_v is None:
+                            raise TranspileError(f"augmented assignment to unbound `{nm}`", lineno=st.lineno)
+                        rhs = self._lower_stream_expr(st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                        env_c[nm] = self._apply_binop(st.op, cur_v, rhs, st.lineno)
+                        continue
+                    if isinstance(st.target, ast.Subscript):
+                        if isinstance(st.target.value, ast.Name) and st.target.value.id in dict_states:
+                            if not isinstance(st.op, ast.Add):
+                                raise TranspileError("only `+=` augmented assignment is supported on associative dicts", lineno=st.lineno)
+                            ds = dict_states[st.target.value.id]
+                            k_e = self._lower_stream_expr(st.target.slice, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                            v_e = self._lower_stream_expr(st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                            ds.writes.append(_DictWrite(cond=path_cond, key=k_e, val=v_e, mode="add", lineno=st.lineno))
+                            ds.has_written_so_far = True
+                            continue
+                        if isinstance(st.target.value, ast.Name) and st.target.value.id in sc_c:
+                            if not isinstance(st.op, (ast.Add, ast.Sub)):
+                                raise TranspileError("only `+=`/`-=` supported on score dicts", lineno=st.lineno)
+                            k_e = self._lower_stream_expr(st.target.slice, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                            v_e = self._lower_stream_expr(st.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                            if isinstance(st.op, ast.Sub):
+                                v_e = ["-", v_e]
+                            sc_c[st.target.value.id].terms.append(self._make_score_term(k_e, v_e))
+                            continue
+                        raise TranspileError("nested dict or unsupported subscript augmented assignment", lineno=st.lineno)
+                    raise TranspileError("unsupported augmented assignment target", lineno=st.lineno)
+
+                # 7. Expression statement (`outputs.append(...)`, `mem.clear()`, `opaque_hole(...)`)
+                if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                    call = st.value
+                    # `list.append(x)`
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == "append" and isinstance(call.func.value, ast.Name):
+                        lname = call.func.value.id
+                        if in_branch:
+                            raise TranspileError(
+                                f"conditional `.append()` to `{lname}` is dynamic list growth and unsupported",
+                                lineno=st.lineno,
+                            )
+                        if len(call.args) != 1:
+                            raise TranspileError("`.append()` expects 1 argument", lineno=st.lineno)
+                        if lname in appended_lists or lname in dict_snapshot_lists:
+                            raise TranspileError(
+                                f"multiple `.append()` calls to `{lname}` per step are unsupported",
+                                lineno=st.lineno,
+                            )
+                        # Check for `mem_hist.append(dict(_mem))` snapshot!
+                        a0 = call.args[0]
+                        if (
+                            isinstance(a0, ast.Call)
+                            and _call_name(a0.func) == "dict"
+                            and len(a0.args) == 1
+                            and isinstance(a0.args[0], ast.Name)
+                            and a0.args[0].id in dict_states
+                        ):
+                            dict_snapshot_lists[lname] = a0.args[0].id
+                            continue
+                        val_e = self._lower_stream_expr(a0, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                        appended_lists[lname] = val_e
+                        hist_lists[lname] = val_e
+                        continue
+                    # `mem.clear()` inside a branch or top-level
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == "clear" and isinstance(call.func.value, ast.Name):
+                        cname = call.func.value.id
+                        if cname in dict_states:
+                            ds = dict_states[cname]
+                            ds.decay = 0 if path_cond == "#t" else ["if", path_cond, 0, ds.decay]
+                            continue
+                        raise TranspileError(f"dynamic list `.clear()` on `{cname}` is unsupported", lineno=st.lineno)
+                    # Reject `.pop()` on lists (dict `.pop(k, None)` is handled in `_try_handle_dict_pop_or_set_if`)
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == "pop":
+                        raise TranspileError("dynamic list method `.pop()` is unsupported in bounded circuits", lineno=st.lineno)
+                    # Standalone `opaque_hole(...)`
+                    if _call_name(call.func) == "opaque_hole":
+                        continue
+                    raise TranspileError(f"unsupported call statement `{_call_name(call.func)}`", lineno=st.lineno)
+
+                raise TranspileError(f"unsupported statement `{type(st).__name__}` in streaming loop", lineno=st.lineno)
+
+            return env_c, sc_c
+
+        end_env, end_scores = _exec_block(loop.body, env, score_accs, "#t", False)
+
+        # Solve loop-carried scalar/vector recurrences!
+        resolved: dict[str, Any] = {}
+
+        # Pass 1: Shift registers (`prev2 = prev1; prev1 = tok`)
+        changed = True
+        while changed:
+            changed = False
+            for nm in list(carried_scalars):
+                if nm in resolved:
+                    continue
+                rhs = _replace_prev(end_env.get(nm, _Prev(nm)), resolved)
+                if not _contains_prev(rhs):
+                    init_v = self.scalar_inits.get(nm)
+                    resolved[nm] = _make_prev(rhs, 1, None if init_v == "'none" else init_v)
+                    changed = True
+
+        # Pass 2: Solve remaining loop-carried scalar/vec recurrences in topological order
+        remaining = [nm for nm in carried_scalars if nm not in resolved]
+        # Track resolved post-iteration values (s_t) vs pre-iteration values (s_{t-1}),
+        # and raw pre-substitution RHS -> def_name so downstream reads of updated `s` reuse `def_nm` directly!
+        post_vals: dict[str, Any] = {}
+        post_expr_subs: list[tuple[Any, Any]] = []
+        for nm, pre_e in resolved.items():
+            post_vals[nm] = _replace_prev(end_env.get(nm, pre_e), resolved)
+
+        progress = True
+        while remaining and progress:
+            progress = False
+            for nm in list(remaining):
+                raw_rhs = end_env.get(nm, _Prev(nm))
+                rhs = self._sub_post_and_prev(raw_rhs, post_expr_subs, resolved)
+                other_prevs = _prev_names(rhs) - {nm}
+                if other_prevs:
+                    continue
+                init_v = self.scalar_inits.get(nm, 0)
+                if not _contains_prev(rhs, nm):
+                    # Pure per-step assignment (e.g. `result = ...`)
+                    post_vals[nm] = rhs
+                    resolved[nm] = _make_prev(rhs, 1, None if init_v == "'none" else init_v)
+                else:
+                    scan_expr = self._solve_recurrence(nm, rhs, init_v, loop.lineno)
+                    def_nm = self._emit_define(nm, scan_expr)
+                    post_vals[nm] = def_nm
+                    post_expr_subs.append((raw_rhs, def_nm))
+                    resolved[nm] = _make_prev(def_nm, 1, None if init_v == "'none" else init_v)
+                remaining.remove(nm)
+                progress = True
+
+        if remaining:
+            raise TranspileError(
+                f"mutually recursive or non-affine loop state {remaining} cannot lower to scalar scans",
+                lineno=loop.lineno,
+            )
+
+        # Pass 3: Emit `scan-dict` / `scan-dict~` for each dict state and substitute read placeholders!
+        dict_def_map: dict[str, str] = {}
+        placeholder_subs: dict[str, Any] = {}
+        for dname, ds in dict_states.items():
+            if not ds.writes:
+                continue
+            if len(ds.writes) > 1:
+                modes = {w.mode for w in ds.writes}
+                if len(modes) > 1:
+                    raise TranspileError(f"mixed write modes {modes} on dict `{dname}`", lineno=loop.lineno)
+                mode = next(iter(modes))
+                w_key: Any = "'none"
+                w_val: Any = self._replace_all(ds.writes[-1].val, post_expr_subs, resolved, placeholder_subs)
+                for w in reversed(ds.writes):
+                    wc = self._replace_all(w.cond, post_expr_subs, resolved, placeholder_subs)
+                    wk = self._replace_all(w.key, post_expr_subs, resolved, placeholder_subs)
+                    wv = self._replace_all(w.val, post_expr_subs, resolved, placeholder_subs)
+                    w_key = wk if wc == "#t" else ["if", wc, wk, w_key]
+                    w_val = wv if wc == "#t" else ["if", wc, wv, w_val]
+            else:
+                w = ds.writes[0]
+                mode = w.mode
+                wc = self._replace_all(w.cond, post_expr_subs, resolved, placeholder_subs)
+                wk = self._replace_all(w.key, post_expr_subs, resolved, placeholder_subs)
+                wv = self._replace_all(w.val, post_expr_subs, resolved, placeholder_subs)
+                w_key = self._guard_dict_key(wc, wk)
+                w_val = wv
+
+            dec_e = self._replace_all(ds.decay, post_expr_subs, resolved, placeholder_subs)
+            is_soft = _is_soft_decay(dec_e)
+            head = "scan-dict~" if is_soft else "scan-dict"
+
+            has_raw = any(not r.read_before_write for r in ds.reads) or (dname in dict_snapshot_lists.values())
+            has_rbw = any(r.read_before_write for r in ds.reads)
+
+            raw_def: str | None = None
+            rbw_def: str | None = None
+            if has_raw:
+                form: list[Any] = [head, dec_e, w_key, w_val]
+                if mode != "overwrite":
+                    form.append(f"'{mode}")
+                raw_def = self._emit_define(dname, form)
+                dict_def_map[dname] = raw_def
+            if has_rbw:
+                form_b: list[Any] = [head, dec_e, _make_prev(w_key, 1), _make_prev(w_val, 1)]
+                if mode != "overwrite":
+                    form_b.append(f"'{mode}")
+                rbw_def = self._emit_define(f"{dname}_prev", form_b)
+                if raw_def is None:
+                    dict_def_map[dname] = rbw_def
+
+            for rd in ds.reads:
+                q_e = self._replace_all(rd.query, post_expr_subs, resolved, placeholder_subs)
+                target_d = rbw_def if rd.read_before_write else raw_def
+                assert target_d is not None
+                if rd.default is not None and mode == "overwrite":
+                    d_e = self._replace_all(rd.default, post_expr_subs, resolved, placeholder_subs)
+                    placeholder_subs[rd.placeholder] = ["ref", target_d, q_e, d_e]
+                else:
+                    placeholder_subs[rd.placeholder] = ["ref", target_d, q_e]
+
+        # Substitute placeholders in all previously emitted defines, then topologically sort defines!
+        if placeholder_subs:
+            for d in self.defines:
+                d[2] = _replace_ident(d[2], placeholder_subs)
+        self._toposort_defines()
+
+        # Clear consumed loop-local state inits so subsequent loops in the same function start clean
+        for nm in carried_scalars:
+            self.scalar_inits.pop(nm, None)
+        for nm in carried_dicts:
+            self.dict_inits.discard(nm)
+        for nm in list(self.dict_inits):
+            if nm in carried_scalars:
+                self.dict_inits.discard(nm)
+
+        # Register dict snapshot lists (`mem_hist`) in `self.streams`
+        for lname, dname in dict_snapshot_lists.items():
+            if dname in dict_def_map:
+                self.streams[lname] = dict_def_map[dname]
+
+        # Register appended output streams & carried scalar post-values in `self.streams`
+        for lname, expr in appended_lists.items():
+            final_e = self._replace_all(expr, post_expr_subs, resolved, placeholder_subs)
+            self.streams[lname] = self._emit_define(lname, final_e)
+        for nm, pval in post_vals.items():
+            final_e = self._replace_all(pval, post_expr_subs, resolved, placeholder_subs)
+            self.streams[nm] = final_e
+
+    def _sub_post_and_prev(
+        self,
+        expr: Any,
+        post_expr_subs: list[tuple[Any, Any]],
+        resolved: dict[str, Any],
+    ) -> Any:
+        def _walk(e: Any) -> Any:
+            for pat, rep in post_expr_subs:
+                if e == pat:
+                    return rep
+            if isinstance(e, list):
+                return [_walk(x) for x in e]
+            return e
+
+        return _replace_prev(_walk(expr), resolved)
+
+    def _replace_all(
+        self,
+        expr: Any,
+        post_expr_subs: list[tuple[Any, Any]],
+        resolved: dict[str, Any],
+        placeholder_subs: dict[str, Any],
+    ) -> Any:
+        out = self._sub_post_and_prev(expr, post_expr_subs, resolved)
+        if placeholder_subs:
+            out = _replace_ident(out, placeholder_subs)
+        return out
+
+    def _toposort_defines(self) -> None:
+        """Order `self.defines` so every binding appears after all bindings it references."""
+        by_name = {d[1]: d for d in self.defines}
+        order: list[list[Any]] = []
+        visited: set[str] = set()
+        visiting: set[str] = set()
+
+        def _visit(nm: str) -> None:
+            if nm in visited or nm in visiting:
+                return
+            visiting.add(nm)
+            d = by_name[nm]
+            refs: set[str] = set()
+            shrdlu_opt._collect_free_refs(d[2], refs, include_holes=True)
+            for r in sorted(refs):
+                if r in by_name and r != nm:
+                    _visit(r)
+            visiting.remove(nm)
+            visited.add(nm)
+            order.append(d)
+
+        for d in self.defines:
+            _visit(d[1])
+        self.defines = order
+
+    def _solve_recurrence(self, name: str, rhs: Any, init_v: Any, lineno: int) -> Any:
+        """Lower a loop-carried recurrence `s_t = F(s_{t-1})` into a shrdlu v4 `scan*` / macro."""
+        prev_tok = _Prev(name)
+
+        # 1. Group scan: s3_mul / d4_mul / (s + e) % p
+        if isinstance(rhs, list) and len(rhs) == 3:
+            if rhs[0] == "_s3_mul" and rhs[1] == prev_tok and not _contains_prev(rhs[2], name):
+                return ["scan-group", "s3-mul", rhs[2]] if init_v == 0 else ["scan-group", "s3-mul", rhs[2], init_v]
+            if rhs[0] == "_d4_mul" and rhs[1] == prev_tok and not _contains_prev(rhs[2], name):
+                return ["scan-group", "d4-mul", rhs[2]] if init_v == 0 else ["scan-group", "d4-mul", rhs[2], init_v]
+            if rhs[0] == "%" and isinstance(rhs[1], list) and len(rhs[1]) == 3 and rhs[1][0] == "+":
+                a, b = rhs[1][1], rhs[1][2]
+                if a == prev_tok and not _contains_prev(b, name):
+                    return ["scan-group", ["mod+", rhs[2]], b] if init_v == 0 else ["scan-group", ["mod+", rhs[2]], b, init_v]
+                if b == prev_tok and not _contains_prev(a, name):
+                    return ["scan-group", ["mod+", rhs[2]], a] if init_v == 0 else ["scan-group", ["mod+", rhs[2]], a, init_v]
+
+        # 2. Parity toggle: `(if cond (not _Prev(s)) _Prev(s))` or `(<> _Prev(s) cond)`
+        if isinstance(rhs, list) and len(rhs) == 4 and rhs[0] == "if" and not _contains_prev(rhs[1], name):
+            cond, t_br, f_br = rhs[1], rhs[2], rhs[3]
+            if t_br == ["not", prev_tok] and f_br == prev_tok:
+                res: Any = ["prefix-parity", cond]
+                return ["not", res] if init_v == "#t" else res
+            if f_br == ["not", prev_tok] and t_br == prev_tok:
+                res = ["prefix-parity", _negate_bool(cond)]
+                return ["not", res] if init_v == "#t" else res
+            # 3. Prefix-any: `(if cond #t _Prev(s))`
+            if t_br == "#t" and f_br == prev_tok and init_v == "#f":
+                return ["prefix-any?", cond]
+            if f_br == "#t" and t_br == prev_tok and init_v == "#f":
+                return ["prefix-any?", _negate_bool(cond)]
+            # 4. Conditional latch: `(if write val _Prev(s))`
+            if f_br == prev_tok and not _contains_prev(t_br, name):
+                return ["latch", cond, t_br] if init_v == "'none" else ["latch", cond, t_br, init_v]
+            if t_br == prev_tok and not _contains_prev(f_br, name):
+                return ["latch", _negate_bool(cond), f_br] if init_v == "'none" else ["latch", _negate_bool(cond), f_br, init_v]
+            # 5. Resetting counter `since`: `(if rst 0 (+ _Prev(s) 1))`
+            if init_v == 0:
+                if t_br == 0 and (f_br == ["+", prev_tok, 1] or f_br == ["+", 1, prev_tok]):
+                    return ["since", cond]
+                if f_br == 0 and (t_br == ["+", prev_tok, 1] or t_br == ["+", 1, prev_tok]):
+                    return ["since", _negate_bool(cond)]
+
+        # Also handle `s = s or cond` and `s = s ^ cond`
+        if isinstance(rhs, list) and len(rhs) == 3:
+            if rhs[0] == "or" and init_v == "#f":
+                if rhs[1] == prev_tok and not _contains_prev(rhs[2], name):
+                    return ["prefix-any?", rhs[2]]
+                if rhs[2] == prev_tok and not _contains_prev(rhs[1], name):
+                    return ["prefix-any?", rhs[1]]
+            if rhs[0] == "<>":
+                if rhs[1] == prev_tok and not _contains_prev(rhs[2], name):
+                    res = ["prefix-parity", rhs[2]]
+                    return ["not", res] if init_v == "#t" else res
+                if rhs[2] == prev_tok and not _contains_prev(rhs[1], name):
+                    res = ["prefix-parity", rhs[1]]
+                    return ["not", res] if init_v == "#t" else res
+
+        # 6. Linear affine recurrence `s = decay * _Prev(s) + addend`
+        aff = _extract_affine(rhs, name)
+        if aff is not None:
+            decay, addend = aff
+            is_zero_init = _is_zero_literal(init_v)
+            if decay == 1 and is_zero_init:
+                # Recognize `prefix-count` vs `prefix-sum`
+                if isinstance(addend, list) and len(addend) == 4 and addend[0] == "if" and addend[2] == 1 and addend[3] == 0:
+                    return ["prefix-count", addend[1]]
+                return ["prefix-sum", addend]
+            if _is_soft_decay(decay):
+                return ["scan~", decay, addend] if is_zero_init else ["scan~", decay, addend, init_v]
+            return ["scan", decay, addend] if is_zero_init else ["scan", decay, addend, init_v]
+
+        raise TranspileError(
+            f"loop recurrence on `{name}` is nonlinear and cannot lower to `scan`/`scan~`/`latch`/`scan-group`",
+            lineno=lineno,
         )
 
-    @staticmethod
-    def _collect_assigned_names(stmts: list[ast.stmt]) -> set[str]:
-        names: set[str] = set()
-        for s in stmts:
-            for child in ast.walk(s):
-                if isinstance(child, ast.Assign):
-                    for t in child.targets:
-                        if isinstance(t, ast.Name):
-                            names.add(t.id)
-                elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
-                    names.add(child.target.id)
-                elif isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Name):
-                    names.add(child.target.id)
-        return names
+    # --- Helpers for streaming dict & score patterns ---------------------------------------------
 
-    @staticmethod
-    def _collect_subscript_assigned_names(stmts: list[ast.stmt]) -> set[str]:
-        names: set[str] = set()
-        for s in stmts:
-            for child in ast.walk(s):
-                if isinstance(child, ast.Assign):
-                    for t in child.targets:
-                        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
-                            names.add(t.value.id)
-                elif isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Subscript):
-                    if isinstance(child.target.value, ast.Name):
-                        names.add(child.target.value.id)
-        return names
+    def _try_handle_dict_decay_if(
+        self,
+        st: ast.If,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> bool:
+        """Recognize `if dec == 0: d.clear() elif dec != 1: d = {k: v * dec for ...}` emitted by detranspiler."""
+        if not (
+            len(st.body) == 1
+            and isinstance(st.body[0], ast.Expr)
+            and isinstance(st.body[0].value, ast.Call)
+            and isinstance(st.body[0].value.func, ast.Attribute)
+            and st.body[0].value.func.attr == "clear"
+            and isinstance(st.body[0].value.func.value, ast.Name)
+            and st.body[0].value.func.value.id in dict_states
+        ):
+            return False
+        dname = st.body[0].value.func.value.id
+        if (
+            isinstance(st.test, ast.Compare)
+            and len(st.test.ops) == 1
+            and isinstance(st.test.ops[0], ast.Eq)
+            and isinstance(st.test.comparators[0], ast.Constant)
+            and st.test.comparators[0].value == 0
+        ):
+            dec_e = self._lower_stream_expr(st.test.left, env_c, dict_states, {}, {}, t_var, tok_var)
+            dict_states[dname].decay = dec_e
+            return True
+        return False
+
+    def _try_handle_dict_pop_or_set_if(
+        self,
+        st: ast.If,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        path_cond: Any,
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> bool:
+        """Recognize `if _v is None: mem.pop(_k, None) else: mem[_k] = _v` emitted by detranspiler."""
+        if (
+            len(st.body) == 1
+            and len(st.orelse) == 1
+            and isinstance(st.body[0], ast.Expr)
+            and isinstance(st.body[0].value, ast.Call)
+            and isinstance(st.body[0].value.func, ast.Attribute)
+            and st.body[0].value.func.attr == "pop"
+            and isinstance(st.body[0].value.func.value, ast.Name)
+            and st.body[0].value.func.value.id in dict_states
+            and isinstance(st.orelse[0], ast.Assign)
+            and len(st.orelse[0].targets) == 1
+            and isinstance(st.orelse[0].targets[0], ast.Subscript)
+            and isinstance(st.orelse[0].targets[0].value, ast.Name)
+            and st.orelse[0].targets[0].value.id == st.body[0].value.func.value.id
+        ):
+            dname = st.body[0].value.func.value.id
+            ds = dict_states[dname]
+            k_e = self._lower_stream_expr(st.orelse[0].targets[0].slice, env_c, dict_states, {}, {}, t_var, tok_var)
+            v_e = self._lower_stream_expr(st.orelse[0].value, env_c, dict_states, {}, {}, t_var, tok_var)
+            ds.writes.append(_DictWrite(cond=self._strip_none_guard(path_cond, k_e), key=k_e, val=v_e, mode="overwrite", lineno=st.lineno))
+            ds.has_written_so_far = True
+            return True
+        return False
+
+    def _guard_dict_key(self, cond: Any, key_e: Any) -> Any:
+        """Guard a `scan-dict` key with `cond`, preserving `vec` type when `key_e` is a composite `vec`."""
+        cond = self._strip_none_guard(cond, key_e)
+        if cond == "#t":
+            return key_e
+        if isinstance(key_e, list) and key_e[:1] == ["vec"] and len(key_e) >= 2:
+            # Strip conjuncts already implied by `vec` element `'none`-skipping!
+            for elem in key_e[1:]:
+                cond = self._strip_none_guard(cond, elem)
+            if cond == "#t":
+                return key_e
+            return ["vec", ["if", cond, key_e[1], "'none"], *key_e[2:]]
+        return ["if", cond, key_e, "'none"]
+
+    def _strip_none_guard(self, cond: Any, key_e: Any) -> Any:
+        """Strip redundant `(<> key 'none)` / `(and (vec ...))` non-None guard already enforced by `scan-dict`."""
+        if cond == ["<>", key_e, "'none"] or cond == ["<>", "'none", key_e]:
+            return "#t"
+        if cond == ["not", ["=", key_e, "'none"]] or cond == ["not", ["=", "'none", key_e]]:
+            return "#t"
+        if isinstance(cond, list) and len(cond) == 2 and cond[0] == "and" and isinstance(cond[1], list) and cond[1][:1] == ["vec-of"]:
+            return "#t"
+        if isinstance(cond, list) and len(cond) == 3 and cond[0] == "and":
+            a = self._strip_none_guard(cond[1], key_e)
+            b = self._strip_none_guard(cond[2], key_e)
+            if a == "#t":
+                return b
+            if b == "#t":
+                return a
+            return ["and", a, b]
+        return cond
+
+    def _handle_subscript_assign(
+        self,
+        tgt: ast.Subscript,
+        value: ast.AST,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        path_cond: Any,
+        t_var: str | None,
+        tok_var: str | None,
+        lineno: int,
+    ) -> None:
+        # Reject nested dict writes `mem[k][j] = v` or `mem[k] = {}`
+        if isinstance(tgt.value, ast.Subscript):
+            raise TranspileError("nested dicts (`d[k1][k2] = v`) are unsupported in bounded circuits", lineno=lineno)
+        if not isinstance(tgt.value, ast.Name):
+            raise TranspileError("unsupported subscript assignment target", lineno=lineno)
+        dname = tgt.value.id
+        if isinstance(value, ast.Dict):
+            raise TranspileError("nested dicts (`d[k] = {}`) are unsupported in bounded circuits", lineno=lineno)
+
+        # Case 1: Associative dict (`scan-dict`)
+        if dname in dict_states:
+            ds = dict_states[dname]
+            k_e = self._lower_stream_expr(tgt.slice, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            # Detect `'add` or `'flip` update patterns on `value`!
+            mode, v_e = self._classify_dict_write_rhs(dname, tgt.slice, value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            clean_c = self._strip_none_guard(path_cond, k_e)
+            ds.writes.append(_DictWrite(cond=clean_c, key=k_e, val=v_e, mode=mode, lineno=lineno))
+            ds.has_written_so_far = True
+            return
+
+        # Case 2: Score vector dict (`logits[tgt] = logits.get(tgt, 0.0) + w`)
+        if dname in sc_c:
+            k_e = self._lower_stream_expr(tgt.slice, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            delta = self._extract_score_delta(dname, value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            if delta is None:
+                raise TranspileError(f"unsupported score-dict update on `{dname}`", lineno=lineno)
+            sc_c[dname].terms.append(self._make_score_term(k_e, delta))
+            return
+
+        raise TranspileError(f"subscript assignment to unknown container `{dname}`", lineno=lineno)
+
+    def _classify_dict_write_rhs(
+        self,
+        dname: str,
+        key_node: ast.AST,
+        val_node: ast.AST,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> tuple[str, Any]:
+        """Detect `'add` (`d[k] + v if k in d else v`) and `'flip` (`2*v - d[k] if k in d else 2*v`) patterns."""
+        # Pattern A: detranspiled `IfExp`: `... if k in d else ...`
+        if (
+            isinstance(val_node, ast.IfExp)
+            and isinstance(val_node.test, ast.Compare)
+            and len(val_node.test.ops) == 1
+            and isinstance(val_node.test.ops[0], ast.In)
+            and isinstance(val_node.test.comparators[0], ast.Name)
+            and val_node.test.comparators[0].id == dname
+        ):
+            # Flip: `2.0 * v - d[k] if k in d else 2.0 * v` or `_vsub(_vmul(v, 2.0), d[k])`
+            if self._is_dict_sub_flip(val_node.body, dname):
+                v_node = self._extract_flip_val_node(val_node.orelse)
+                if v_node is not None:
+                    return "flip", self._lower_stream_expr(v_node, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            # Add: `d[k] + v if k in d else v` or `_vadd(d[k], v) if k in d else v`
+            return "add", self._lower_stream_expr(val_node.orelse, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+
+        # Pattern B: `d.get(k, 0) + v` -> `'add`
+        if isinstance(val_node, ast.BinOp) and isinstance(val_node.op, ast.Add):
+            if self._is_dict_get_call(val_node.left, dname):
+                return "add", self._lower_stream_expr(val_node.right, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            if self._is_dict_get_call(val_node.right, dname):
+                return "add", self._lower_stream_expr(val_node.left, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+
+        # Pattern C: `2 * v - d.get(k, 0.0)` -> `'flip`
+        if isinstance(val_node, ast.BinOp) and isinstance(val_node.op, ast.Sub) and self._is_dict_get_call(val_node.right, dname):
+            v_node = self._extract_flip_val_node(val_node.left)
+            if v_node is not None:
+                return "flip", self._lower_stream_expr(v_node, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+
+        return "overwrite", self._lower_stream_expr(val_node, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+
+    def _is_dict_get_call(self, node: ast.AST, dname: str) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == dname
+        )
+
+    def _is_dict_sub_flip(self, node: ast.AST, dname: str) -> bool:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+            return isinstance(node.right, ast.Subscript) and isinstance(node.right.value, ast.Name) and node.right.value.id == dname
+        if isinstance(node, ast.Call) and _call_name(node.func) == "_vsub" and len(node.args) == 2:
+            r = node.args[1]
+            return isinstance(r, ast.Subscript) and isinstance(r.value, ast.Name) and r.value.id == dname
+        return False
+
+    def _extract_flip_val_node(self, node: ast.AST) -> ast.AST | None:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            if isinstance(node.left, ast.Constant) and node.left.value in (2, 2.0):
+                return node.right
+            if isinstance(node.right, ast.Constant) and node.right.value in (2, 2.0):
+                return node.left
+        if isinstance(node, ast.Call) and _call_name(node.func) == "_vmul" and len(node.args) == 2:
+            if isinstance(node.args[1], ast.Constant) and node.args[1].value in (2, 2.0):
+                return node.args[0]
+            if isinstance(node.args[0], ast.Constant) and node.args[0].value in (2, 2.0):
+                return node.args[1]
+        return None
+
+    def _extract_score_delta(
+        self,
+        dname: str,
+        value: ast.AST,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> Any | None:
+        if isinstance(value, ast.BinOp) and isinstance(value.op, (ast.Add, ast.Sub)):
+            if self._is_dict_get_call(value.left, dname):
+                rhs = self._lower_stream_expr(value.right, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                return ["-", rhs] if isinstance(value.op, ast.Sub) else rhs
+            if isinstance(value.op, ast.Add) and self._is_dict_get_call(value.right, dname):
+                return self._lower_stream_expr(value.left, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+        return None
+
+    def _make_score_term(self, key_e: Any, delta_e: Any) -> Any:
+        # Constant key -> `(vote #t (vec key) delta)`; dynamic stream key -> `(* (one-hot key) delta)`
+        if _is_const_num(key_e) or asm.is_str_lit(key_e):
+            return ["vote", "#t", ["vec", key_e], delta_e]
+        if delta_e == 1 or delta_e == 1.0:
+            return ["one-hot", key_e]
+        return ["*", ["one-hot", key_e], delta_e]
+
+    def _guard_score_term(self, cond_e: Any, term: Any) -> Any:
+        if cond_e == "#t":
+            return term
+        if isinstance(term, list) and term[:1] == ["vote"] and len(term) in (3, 4):
+            w = term[3] if len(term) == 4 else 1.0
+            c_new = cond_e if term[1] == "#t" else ["and", cond_e, term[1]]
+            return ["vote", c_new, term[2], w]
+        # Dynamic `(one-hot k)` term: `(* (one-hot k) (if cond w 0.0))`
+        if isinstance(term, list) and term[:1] == ["one-hot"]:
+            return ["*", term, ["if", cond_e, 1.0, 0.0]]
+        if isinstance(term, list) and len(term) == 3 and term[0] == "*" and isinstance(term[1], list) and term[1][:1] == ["one-hot"]:
+            return ["*", term[1], ["if", cond_e, term[2], 0.0]]
+        return ["*", term, ["if", cond_e, 1.0, 0.0]]
+
+    def _try_handle_score_for(
+        self,
+        st: ast.For,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> bool:
+        """Recognize `for tgt in TARGETS: logits[tgt] = logits.get(tgt, 0.0) + w`."""
+        if not (isinstance(st.target, ast.Name) and len(st.body) == 1):
+            return False
+        tgt_var = st.target.id
+        try:
+            targets_c = _eval_const(st.iter, self.consts)
+        except _NotConst:
+            return False
+        if not isinstance(targets_c, (list, tuple, set, frozenset)):
+            return False
+        tvec = self._py_const_to_shrdlu(list(targets_c), st.lineno)
+        b0 = st.body[0]
+        if (
+            isinstance(b0, ast.Assign)
+            and len(b0.targets) == 1
+            and isinstance(b0.targets[0], ast.Subscript)
+            and isinstance(b0.targets[0].value, ast.Name)
+            and b0.targets[0].value.id in sc_c
+            and isinstance(b0.targets[0].slice, ast.Name)
+            and b0.targets[0].slice.id == tgt_var
+        ):
+            dname = b0.targets[0].value.id
+            delta = self._extract_score_delta(dname, b0.value, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+            if delta is not None:
+                sc_c[dname].terms.append(["vote", "#t", tvec, delta])
+                return True
+        return False
+
+    def _try_handle_score_dictcomp(
+        self,
+        nm: str,
+        value: ast.AST,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> bool:
+        """Recognize `logits = {k: v * scale for k, v in logits.items()}` or `v / temp`."""
+        if not (isinstance(value, ast.DictComp) and len(value.generators) == 1):
+            return False
+        gen = value.generators[0]
+        if not (
+            isinstance(gen.target, ast.Tuple)
+            and len(gen.target.elts) == 2
+            and isinstance(gen.target.elts[1], ast.Name)
+            and isinstance(gen.iter, ast.Call)
+            and isinstance(gen.iter.func, ast.Attribute)
+            and gen.iter.func.attr == "items"
+            and isinstance(gen.iter.func.value, ast.Name)
+            and gen.iter.func.value.id in sc_c
+        ):
+            return False
+        src_d = gen.iter.func.value.id
+        v_var = gen.target.elts[1].id
+        if isinstance(value.value, ast.BinOp) and isinstance(value.value.op, (ast.Mult, ast.Div)):
+            if isinstance(value.value.left, ast.Name) and value.value.left.id == v_var:
+                fac = self._lower_stream_expr(value.value.right, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+                acc = sc_c[src_d].copy()
+                if isinstance(value.value.op, ast.Div):
+                    fac = ["/", 1.0, fac]
+                acc.scale = fac if acc.scale is None else ["*", acc.scale, fac]
+                sc_c[nm] = acc
+                return True
+        return False
+
+    def _lower_match_pattern(self, pat: ast.pattern, lineno: int) -> Any:
+        if isinstance(pat, ast.MatchValue):
+            try:
+                return self._py_const_to_shrdlu(_eval_const(pat.value, self.consts), lineno)
+            except _NotConst:
+                raise TranspileError("`case` pattern must be a compile-time constant literal", lineno=lineno)
+        if isinstance(pat, ast.MatchSingleton):
+            return self._py_const_to_shrdlu(pat.value, lineno)
+        if isinstance(pat, ast.MatchOr):
+            lits = [self._lower_match_pattern(p, lineno) for p in pat.patterns]
+            return ["vec", *lits]
+        raise TranspileError(f"unsupported `match`/`case` pattern `{type(pat).__name__}`", lineno=lineno)
+
+    # --- Expression lowerers (streaming mode & position-indexed array mode) ----------------------
+
+    def _lower_stream_expr(
+        self,
+        node: ast.AST,
+        env_c: dict[str, Any],
+        dict_states: dict[str, _DictState],
+        sc_c: dict[str, _ScoreAcc],
+        hist_lists: dict[str, Any],
+        t_var: str | None,
+        tok_var: str | None,
+    ) -> Any:
+        def _rec(sub: ast.AST) -> Any:
+            return self._lower_stream_expr(sub, env_c, dict_states, sc_c, hist_lists, t_var, tok_var)
+
+        # Constants & names
+        if isinstance(node, ast.Constant):
+            return self._py_const_to_shrdlu(node.value, node.lineno)
+        if isinstance(node, ast.Name):
+            if node.id in sc_c:
+                return sc_c[node.id].to_expr()
+            if node.id in env_c:
+                return copy.deepcopy(env_c[node.id])
+            if node.id in self.len_aliases:
+                return "n"
+            if node.id == "out":
+                return "out"
+            if node.id in self.label_var_map:
+                return self.label_var_map[node.id]
+            if node.id in self.consts:
+                return self._py_const_to_shrdlu(self.consts[node.id], node.lineno)
+            if node.id in self.streams:
+                return self.streams[node.id]
+            raise TranspileError(f"unbound variable `{node.id}`", lineno=node.lineno)
+
+        # `mem.get(q, default)` on an associative dict!
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in dict_states
+        ):
+            ds = dict_states[node.func.value.id]
+            if len(node.args) not in (1, 2):
+                raise TranspileError("`dict.get` expects 1 or 2 arguments", lineno=node.lineno)
+            q_e = _rec(node.args[0])
+            def_e = _rec(node.args[1]) if len(node.args) == 2 else None
+            ph = self._fresh_name(f"_dread_{ds.name}")
+            ds.reads.append(_DictRead(
+                placeholder=ph,
+                query=q_e,
+                default=def_e,
+                read_before_write=not ds.has_written_so_far,
+                lineno=node.lineno,
+            ))
+            return ph
+
+        # `mem_hist[t].get(q, default)` on an already-defined dict stream from an earlier loop!
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Subscript)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id in self.streams
+        ):
+            d_stream = self.streams[node.func.value.value.id]
+            q_e = _rec(node.args[0])
+            if len(node.args) == 2 and not (isinstance(node.args[1], ast.Dict) and not node.args[1].keys):
+                return ["ref", d_stream, q_e, _rec(node.args[1])]
+            return ["ref", d_stream, q_e]
+
+        # `stream[t]` or `stream[t - k]` reading an already-defined stream inside a streaming loop!
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.streams
+        ):
+            src = self.streams[node.value.id]
+            if t_var is not None and isinstance(node.slice, ast.Name) and node.slice.id == t_var:
+                return src
+            lag = self._match_t_minus_k(node.slice, t_var)
+            if lag is not None:
+                return _make_prev(src, lag)
+
+        # Guarded dict read emitted by detranspiler: `mem.get(q, d) if q is not None else d` or `mem.get(tuple(q), d) if all(...) else d`
+        if isinstance(node, ast.IfExp):
+            # Guarded `prev`: `tokens[t - k] if t >= k else pad` or `hist[t - k] if t >= k else pad`
+            prev_e = self._try_lower_lag_ifexp(node, t_var, _rec, hist_lists=hist_lists)
+            if prev_e is not None:
+                return prev_e
+            # Guarded nullable arithmetic `(None if (a is None or b is None) else (a op b))` -> just `a op b` (shrdlu propagates `'none`!)
+            unwrapped = self._try_unwrap_none_guard_ifexp(node, _rec)
+            if unwrapped is not None:
+                return unwrapped
+            # Guarded `one-hot`: `{tok: 1.0} if tok is not None else {}`
+            if isinstance(node.body, ast.Dict) and len(node.body.keys) == 1 and isinstance(node.orelse, ast.Dict) and not node.orelse.keys:
+                k0 = node.body.keys[0]
+                v0 = node.body.values[0]
+                if k0 is not None and isinstance(v0, ast.Constant) and v0.value in (1, 1.0):
+                    return ["one-hot", _rec(k0)]
+            # Guarded `vote`: `{k: float(w) for k in targets} if cond else {}`
+            vote_e = self._try_lower_vote_ifexp(node, _rec)
+            if vote_e is not None:
+                return vote_e
+
+        # `tokens[t - k : t + 1] == pat` inside `t >= k - 1 and ...` -> `(ngram? pat in)`
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            ng = self._try_lower_ngram_and(node, t_var, _rec, hist_lists=hist_lists)
+            if ng is not None:
+                return ng
+
+        # `tuple(vec_expr)` -> `vec_expr` (shrdlu `scan-dict` accepts `vec` keys directly)
+        if isinstance(node, ast.Call) and _call_name(node.func) == "tuple" and len(node.args) == 1:
+            return _rec(node.args[0])
+
+        # `{tok: 1.0}` dict literal -> `(one-hot tok)`
+        if isinstance(node, ast.Dict) and len(node.keys) == 1 and node.keys[0] is not None:
+            v0 = node.values[0]
+            if isinstance(v0, ast.Constant) and v0.value in (1, 1.0):
+                return ["one-hot", _rec(node.keys[0])]
+
+        # `s3_mul` / `d4_mul` inside streaming loop -> preserve marker for `_solve_recurrence`
+        if isinstance(node, ast.Call) and _call_name(node.func) == "s3_mul" and len(node.args) == 2:
+            return ["_s3_mul", _rec(node.args[0]), _rec(node.args[1])]
+        if isinstance(node, ast.Call) and _call_name(node.func) == "d4_mul" and len(node.args) == 2:
+            return ["_d4_mul", _rec(node.args[0]), _rec(node.args[1])]
+
+        return self._lower_common_expr(node, _rec, t_var=t_var, hist_lists=hist_lists)
+
+    def _lower_pos_expr(
+        self,
+        node: ast.AST,
+        *,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str] | None = None,
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None = None,
+    ) -> Any:
+        jmap = j_map or {}
+        apairs = attend_pairs or {}
+
+        def _rec(sub: ast.AST) -> Any:
+            return self._lower_pos_expr(
+                sub, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs,
+            )
+
+        if isinstance(node, ast.Constant):
+            return self._py_const_to_shrdlu(node.value, node.lineno)
+
+        if isinstance(node, ast.Name):
+            if node.id in local_env:
+                return copy.deepcopy(local_env[node.id])
+            if t_var is not None and node.id == t_var:
+                return self._cur_pos()
+            if tok_var is not None and node.id == tok_var:
+                return self.in_sym
+            if node.id in jmap:
+                return ["at", jmap[node.id], self._cur_pos()]
+            if node.id in self.len_aliases:
+                return "n"
+            if node.id == "out":
+                return "out"
+            if node.id in self.label_var_map:
+                return self.label_var_map[node.id]
+            if node.id in self.consts:
+                return self._py_const_to_shrdlu(self.consts[node.id], node.lineno)
+            if node.id in self.streams:
+                return self.streams[node.id]
+            raise TranspileError(f"unbound variable `{node.id}`", lineno=node.lineno)
+
+        # Subscripts: `stream[t]`, `stream[j]`, `stream[t - k]`, `stream[idx]` -> stream / `(at j stream)` / `(prev ...)` / `(gather ...)`
+        if isinstance(node, ast.Subscript):
+            # Case 1: `stream[idx]` where `node.value` is a known stream!
+            if isinstance(node.value, ast.Name) and node.value.id in self.streams:
+                src = self.streams[node.value.id]
+                sl = node.slice
+                if t_var is not None and isinstance(sl, ast.Name) and sl.id == t_var:
+                    return src
+                if isinstance(sl, ast.Name) and sl.id in jmap:
+                    return ["at", jmap[sl.id], src]
+                # `stream[t - k]` without guard
+                lag = self._match_t_minus_k(sl, t_var)
+                if lag is not None:
+                    return _make_prev(src, lag)
+                # General dynamic or constant index `stream[idx]` -> `(gather stream idx)`
+                idx_e = _rec(sl)
+                return ["gather", src, idx_e]
+            # Case 2: `vec_expr[i]` -> `(ref vec_expr i)`
+            return ["ref", _rec(node.value), _rec(node.slice)]
+
+        # `IfExp` special forms: lag `prev`, nullable arithmetic unwrap, `gather` bounds guard, `vote`, `one-hot`
+        if isinstance(node, ast.IfExp):
+            prev_e = self._try_lower_lag_ifexp(node, t_var, _rec)
+            if prev_e is not None:
+                return prev_e
+            unwrapped = self._try_unwrap_none_guard_ifexp(node, _rec)
+            if unwrapped is not None:
+                return unwrapped
+            # Guarded `gather`: `arr[idx] if (idx is not None and 0 <= idx < n) else default`
+            gath_e = self._try_lower_guarded_gather(node, _rec)
+            if gath_e is not None:
+                return gath_e
+            # Guarded `one-hot`: `{tok: 1.0} if tok is not None else {}`
+            if isinstance(node.body, ast.Dict) and len(node.body.keys) == 1 and isinstance(node.orelse, ast.Dict) and not node.orelse.keys:
+                k0, v0 = node.body.keys[0], node.body.values[0]
+                if k0 is not None and isinstance(v0, ast.Constant) and v0.value in (1, 1.0):
+                    return ["one-hot", _rec(k0)]
+            vote_e = self._try_lower_vote_ifexp(node, _rec)
+            if vote_e is not None:
+                return vote_e
+
+        # `t >= k - 1 and arr[t - (k-1) : t + 1] == pat` -> `(ngram? pat arr)`
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            ng = self._try_lower_ngram_and(node, t_var, _rec)
+            if ng is not None:
+                return ng
+
+        # `_attend_hard(_scores, _vals, default, discrete=...)` / `_attend_soft(...)`
+        if isinstance(node, ast.Call) and _call_name(node.func) in ("_attend_hard", "_attend_soft"):
+            fn_nm = _call_name(node.func)
+            if len(node.args) >= 3 and isinstance(node.args[0], ast.Name) and isinstance(node.args[1], ast.Name):
+                key = (node.args[0].id, node.args[1].id)
+                if key in apairs:
+                    jh, sc_e, vl_e = apairs[key]
+                    def_e = _rec(node.args[2])
+                    head = "attend" if fn_nm == "_attend_hard" else "attend~"
+                    return [head, [jh], sc_e, vl_e, def_e]
+            # Inline list-comp args `_attend_hard([sc for j in rng], [val for j in rng], def)`
+            if len(node.args) >= 3 and isinstance(node.args[0], ast.ListComp) and isinstance(node.args[1], ast.ListComp):
+                g1, g2 = node.args[0].generators[0], node.args[1].generators[0]
+                if isinstance(g1.target, ast.Name) and isinstance(g2.target, ast.Name):
+                    jh = self._fresh_name(g1.target.id)
+                    sc_e = self._lower_pos_expr(node.args[0].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map={**jmap, g1.target.id: jh}, attend_pairs=apairs)
+                    vl_e = self._lower_pos_expr(node.args[1].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map={**jmap, g2.target.id: jh}, attend_pairs=apairs)
+                    def_e = _rec(node.args[2])
+                    head = "attend" if fn_nm == "_attend_hard" else "attend~"
+                    return [head, [jh], sc_e, vl_e, def_e]
+
+        # `mem_hist[t].get(q, def)` on a dict-history stream -> `(ref mem_hist q [def])`
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Subscript)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id in self.streams
+        ):
+            d_stream = self.streams[node.func.value.value.id]
+            q_e = _rec(node.args[0])
+            if len(node.args) == 2:
+                return ["ref", d_stream, q_e, _rec(node.args[1])]
+            return ["ref", d_stream, q_e]
+
+        # Sequence comprehensions over `j` (`sum(...)`, `any(...)`, `max(...)`, `next(...)`, `_mean_vals(...)`)
+        comp_e = self._try_lower_j_comprehension(node, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs)
+        if comp_e is not None:
+            return comp_e
+
+        # `sum(x[j] for j in rng) / n` or `/ (t + 1)` -> `(mean ...)`
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            mean_e = self._try_lower_mean_div(node, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs)
+            if mean_e is not None:
+                return mean_e
+
+        # `{tok: 1.0}` -> `(one-hot tok)`
+        if isinstance(node, ast.Dict) and len(node.keys) == 1 and node.keys[0] is not None:
+            v0 = node.values[0]
+            if isinstance(v0, ast.Constant) and v0.value in (1, 1.0):
+                return ["one-hot", _rec(node.keys[0])]
+
+        return self._lower_common_expr(node, _rec, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs)
+
+    def _lower_common_expr(
+        self,
+        node: ast.AST,
+        _rec: Callable[[ast.AST], Any],
+        *,
+        t_var: str | None = None,
+        tok_var: str | None = None,
+        local_env: dict[str, Any] | None = None,
+        j_map: dict[str, str] | None = None,
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None = None,
+        hist_lists: dict[str, Any] | None = None,
+    ) -> Any:
+        # Unary ops
+        if isinstance(node, ast.UnaryOp):
+            v = _rec(node.operand)
+            if isinstance(node.op, ast.USub):
+                return -v if _is_const_num(v) else ["-", v]
+            if isinstance(node.op, ast.UAdd):
+                return v
+            if isinstance(node.op, ast.Not):
+                return _negate_bool(v)
+            raise TranspileError(f"unsupported unary operator `{type(node.op).__name__}`", lineno=node.lineno)
+
+        # Binary ops
+        if isinstance(node, ast.BinOp):
+            a = _rec(node.left)
+            b = _rec(node.right)
+            return self._apply_binop(node.op, a, b, node.lineno)
+
+        # Boolean ops (`and`, `or`) -> strictly binary fold!
+        if isinstance(node, ast.BoolOp):
+            op = "and" if isinstance(node.op, ast.And) else "or"
+            return _bin_fold(op, [_rec(v) for v in node.values])
+
+        # Comparisons (strictly binary + `between?` + `in?` + `paired?`!)
+        if isinstance(node, ast.Compare):
+            return self._lower_compare(node, _rec)
+
+        # Ternary `a if cond else b`
+        if isinstance(node, ast.IfExp):
+            return ["if", _rec(node.test), _rec(node.body), _rec(node.orelse)]
+
+        # List / Tuple literals -> `(vec ...)`
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return ["vec", *(_rec(e) for e in node.elts)]
+
+        # Static `vec-of`: `[body for i in range(C)]` OR elementwise map `[body(v) for v in vec_expr]`
+        if isinstance(node, ast.ListComp) and len(node.generators) == 1 and not node.generators[0].ifs:
+            gen = node.generators[0]
+            if isinstance(gen.target, ast.Name):
+                iv = gen.target.id
+                if (
+                    isinstance(gen.iter, ast.Call)
+                    and _call_name(gen.iter.func) == "range"
+                    and len(gen.iter.args) == 1
+                ):
+                    bnd_e = _rec(gen.iter.args[0])
+                    # Check for `(window k x)`: `[arr[t - i] if t >= i else pad for i in range(k)]`
+                    if (
+                        isinstance(node.elt, ast.IfExp)
+                        and isinstance(node.elt.body, ast.Subscript)
+                        and isinstance(node.elt.body.value, ast.Name)
+                        and isinstance(node.elt.body.slice, ast.BinOp)
+                        and isinstance(node.elt.body.slice.op, ast.Sub)
+                        and isinstance(node.elt.body.slice.right, ast.Name)
+                        and node.elt.body.slice.right.id == iv
+                    ):
+                        src_name = node.elt.body.value.id
+                        if src_name in self.streams:
+                            return ["window", bnd_e, self.streams[src_name]]
+                        if hist_lists and src_name in hist_lists:
+                            return ["window", bnd_e, hist_lists[src_name]]
+                    # General `(vec-of (i C) body)`
+                    iv_sh = self._fresh_name(iv)
+                    loc2 = dict(local_env or {})
+                    loc2[iv] = iv_sh
+                    body_e = self._lower_pos_expr(
+                        node.elt, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs
+                    )
+                    return ["vec-of", [iv_sh, bnd_e], body_e]
+                # Elementwise vector map: `[expr(v) for v in vec_expr]` -> `(vec-of (_i (len vec)) expr((ref vec _i)))`
+                vec_e = _rec(gen.iter)
+                iv_sh = self._fresh_name("i")
+                loc2 = dict(local_env or {})
+                loc2[iv] = ["ref", vec_e, iv_sh]
+                body_e = self._lower_pos_expr(
+                    node.elt, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs
+                )
+                return ["vec-of", [iv_sh, ["len", vec_e]], body_e]
+
+        # Calls (builtins, math, detranspiler helpers, user shrdlu helpers)
+        if isinstance(node, ast.Call):
+            return self._lower_call(node, _rec, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
+
+        # Subscript fallback -> `(ref container key)`
+        if isinstance(node, ast.Subscript):
+            return ["ref", _rec(node.value), _rec(node.slice)]
+
+        raise TranspileError(f"unsupported Python expression `{type(node).__name__}`", lineno=node.lineno)
+
+    def _apply_binop(self, op: ast.operator, a: Any, b: Any, lineno: int) -> Any:
+        if isinstance(op, ast.Add):
+            return ["+", a, b]
+        if isinstance(op, ast.Sub):
+            return ["-", a, b]
+        if isinstance(op, ast.Mult):
+            return ["*", a, b]
+        if isinstance(op, ast.Div):
+            return ["/", a, b]
+        if isinstance(op, ast.FloorDiv):
+            if not (_is_const_num(b) and int(b) > 0 and float(b).is_integer()) and b not in ("n", "out"):
+                raise TranspileError("`//` (`div`) requires a positive compile-time integer divisor", lineno=lineno)
+            return ["div", a, int(b) if _is_const_num(b) else b]
+        if isinstance(op, ast.Mod):
+            if not (_is_const_num(b) and int(b) > 0 and float(b).is_integer()) and b not in ("n", "out"):
+                raise TranspileError("`%` requires a positive compile-time integer modulus", lineno=lineno)
+            return ["%", a, int(b) if _is_const_num(b) else b]
+        if isinstance(op, ast.BitXor):
+            return ["<>", a, b]
+        if isinstance(op, ast.Pow):
+            if _is_const_num(b) and float(b).is_integer() and int(b) >= 0:
+                k = int(b)
+                if k == 0:
+                    return 1
+                acc = a
+                for _ in range(k - 1):
+                    acc = ["*", acc, a]
+                return acc
+            raise TranspileError("`**` exponent must be a non-negative integer constant", lineno=lineno)
+        raise TranspileError(f"unsupported binary operator `{type(op).__name__}`", lineno=lineno)
+
+    def _lower_compare(self, node: ast.Compare, _rec: Callable[[ast.AST], Any]) -> Any:
+        # Special case: `(a, b) in zip(ks, vs)` -> `(paired? ks vs a b)`
+        if (
+            len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.In, ast.NotIn))
+            and isinstance(node.left, ast.Tuple)
+            and len(node.left.elts) == 2
+            and isinstance(node.comparators[0], ast.Call)
+            and _call_name(node.comparators[0].func) == "zip"
+            and len(node.comparators[0].args) == 2
+        ):
+            ks = _rec(node.comparators[0].args[0])
+            vs = _rec(node.comparators[0].args[1])
+            a = _rec(node.left.elts[0])
+            b = _rec(node.left.elts[1])
+            expr: Any = ["paired?", ks, vs, a, b]
+            return ["not", expr] if isinstance(node.ops[0], ast.NotIn) else expr
+
+        # Special case: `lo <= x <= hi` -> `(between? lo x hi)`
+        if (
+            len(node.ops) == 2
+            and isinstance(node.ops[0], ast.LtE)
+            and isinstance(node.ops[1], ast.LtE)
+        ):
+            return ["between?", _rec(node.left), _rec(node.comparators[0]), _rec(node.comparators[1])]
+
+        parts: list[Any] = []
+        lhs_node = node.left
+        for op, rhs_node in zip(node.ops, node.comparators):
+            lhs = _rec(lhs_node)
+            if isinstance(op, ast.Is):
+                rhs = _rec(rhs_node)
+                parts.append(["=", lhs, rhs])
+            elif isinstance(op, ast.IsNot):
+                rhs = _rec(rhs_node)
+                parts.append(["<>", lhs, rhs])
+            elif isinstance(op, (ast.In, ast.NotIn)):
+                rhs_v = self._lower_in_collection(rhs_node, _rec)
+                in_e: Any = ["in?", lhs, rhs_v]
+                parts.append(["not", in_e] if isinstance(op, ast.NotIn) else in_e)
+            else:
+                op_map = {
+                    ast.Eq: "=", ast.NotEq: "<>", ast.Lt: "<",
+                    ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=",
+                }
+                sh_op = op_map.get(type(op))
+                if sh_op is None:
+                    raise TranspileError(f"unsupported comparison `{type(op).__name__}`", lineno=node.lineno)
+                parts.append([sh_op, lhs, _rec(rhs_node)])
+            lhs_node = rhs_node
+        return _bin_fold("and", parts)
+
+    def _lower_in_collection(self, node: ast.AST, _rec: Callable[[ast.AST], Any]) -> Any:
+        if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
+            return ["vec", *(_rec(e) for e in node.elts)]
+        return _rec(node)
+
+    def _lower_call(
+        self,
+        node: ast.Call,
+        _rec: Callable[[ast.AST], Any],
+        *,
+        t_var: str | None = None,
+        tok_var: str | None = None,
+        local_env: dict[str, Any] | None = None,
+        j_map: dict[str, str] | None = None,
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None = None,
+    ) -> Any:
+        fn = _call_name(node.func)
+        if fn is None:
+            raise TranspileError("dynamic callable expressions are unsupported", lineno=node.lineno)
+        # Strip optional `transpile.` or `math.` prefix
+        short = fn.split(".")[-1]
+
+        # 1. `float('-inf')` / `float(x)` / `int(round(x))` / `int(x)` / `bool(x)`
+        if fn == "float" and len(node.args) == 1:
+            if isinstance(node.args[0], ast.Constant) and node.args[0].value == "-inf":
+                return float("-inf")
+            return ["real", _rec(node.args[0])]
+        if fn == "int" and len(node.args) == 1:
+            inner = node.args[0]
+            if isinstance(inner, ast.Call) and _call_name(inner.func) == "round" and len(inner.args) == 1:
+                return ["int", _rec(inner.args[0])]
+            return ["int", _rec(inner)]
+        if fn == "round" and len(node.args) == 1:
+            return ["int", _rec(node.args[0])]
+        if fn == "abs" and len(node.args) == 1:
+            return ["abs", _rec(node.args[0])]
+        if fn == "len" and len(node.args) == 1:
+            if isinstance(node.args[0], ast.Name) and node.args[0].id == self.seq_param:
+                return "n"
+            return ["len", _rec(node.args[0])]
+
+        # 2. `max` / `min`: argmax/argmin on vec, 1-arg vec fold, or multi-arg binary fold!
+        if fn in ("max", "min"):
+            # `max(range(len(v)), key=v.__getitem__)` or `key=lambda i: v[i]` -> `(argmax v)` / `(argmin v)`
+            kw_key = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if kw_key is not None and len(node.args) == 1:
+                if isinstance(kw_key, ast.Attribute) and kw_key.attr == "__getitem__":
+                    return ["argmax" if fn == "max" else "argmin", _rec(kw_key.value)]
+                if isinstance(kw_key, ast.Lambda) and len(kw_key.args.args) == 1:
+                    lv = kw_key.args.args[0].arg
+                    if (
+                        isinstance(kw_key.body, ast.Subscript)
+                        and isinstance(kw_key.body.slice, ast.Name)
+                        and kw_key.body.slice.id == lv
+                    ):
+                        # Distinguish vec argmax `max(range(len(v)), key=lambda i: v[i])` vs sequence argmax!
+                        if (
+                            isinstance(node.args[0], ast.Call)
+                            and _call_name(node.args[0].func) == "range"
+                            and len(node.args[0].args) == 1
+                            and isinstance(node.args[0].args[0], ast.Call)
+                            and _call_name(node.args[0].args[0].func) == "len"
+                        ):
+                            return ["argmax" if fn == "max" else "argmin", _rec(kw_key.body.value)]
+                # `max(d, key=d.get)` on a sparse score dict -> `(argmax d)`
+                if isinstance(node.args[0], ast.Name):
+                    return ["argmax" if fn == "max" else "argmin", _rec(node.args[0])]
+            if len(node.args) == 1:
+                return [fn, _rec(node.args[0])]
+            return _bin_fold(fn, [_rec(a) for a in node.args])
+
+        # 3. `sum` / `prod` / `all` / `any` on a `vec` or generator!
+        if fn == "sum" and len(node.args) == 1:
+            a0 = node.args[0]
+            if isinstance(a0, ast.GeneratorExp) and len(a0.generators) == 1:
+                gen = a0.generators[0]
+                # `sum(1 for _c in cuts if x >= _c)` -> `(bin x cuts)`!
+                if (
+                    isinstance(a0.elt, ast.Constant)
+                    and a0.elt.value == 1
+                    and len(gen.ifs) == 1
+                    and isinstance(gen.target, ast.Name)
+                ):
+                    cv = gen.target.id
+                    cuts_e = _rec(gen.iter)
+                    cond0 = gen.ifs[0]
+                    # `x >= _c` or `_ge(x, _c)`
+                    if (
+                        isinstance(cond0, ast.Compare)
+                        and len(cond0.ops) == 1
+                        and isinstance(cond0.ops[0], ast.GtE)
+                        and isinstance(cond0.comparators[0], ast.Name)
+                        and cond0.comparators[0].id == cv
+                    ):
+                        return ["bin", _rec(cond0.left), cuts_e]
+                    if (
+                        isinstance(cond0, ast.Call)
+                        and _call_name(cond0.func) == "_ge"
+                        and len(cond0.args) == 2
+                        and isinstance(cond0.args[1], ast.Name)
+                        and cond0.args[1].id == cv
+                    ):
+                        return ["bin", _rec(cond0.args[0]), cuts_e]
+                # `sum(a * b for a, b in zip(u, v))` -> `(dot u v)`!
+                if (
+                    not gen.ifs
+                    and isinstance(gen.target, ast.Tuple)
+                    and len(gen.target.elts) == 2
+                    and isinstance(gen.iter, ast.Call)
+                    and _call_name(gen.iter.func) == "zip"
+                    and len(gen.iter.args) == 2
+                ):
+                    return ["dot", _rec(gen.iter.args[0]), _rec(gen.iter.args[1])]
+            return ["+", _rec(a0)]
+
+        if short == "prod" and len(node.args) == 1:
+            return ["*", _rec(node.args[0])]
+        if fn == "all" and len(node.args) == 1:
+            a0 = node.args[0]
+            if isinstance(a0, ast.GeneratorExp) and len(a0.generators) == 1:
+                # `all(_e is not None for _e in k)` -> handled as non-None guard; emit `#t` if called standalone
+                return "#t"
+            return ["and", _rec(a0)]
+        if fn == "any" and len(node.args) == 1:
+            return ["or", _rec(node.args[0])]
+
+        # 4. Detranspiler & user helper functions (exact 1-to-1 v4 lowering!)
+        if short == "_eq" and len(node.args) == 2:
+            return ["=", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_lt" and len(node.args) == 2:
+            return ["<", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_le" and len(node.args) == 2:
+            return ["<=", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_gt" and len(node.args) == 2:
+            return [">", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_ge" and len(node.args) == 2:
+            return [">=", _rec(node.args[0]), _rec(node.args[1])]
+        if short in ("_soft_eq", "soft_eq") and len(node.args) in (2, 3):
+            return ["=~", *(_rec(a) for a in node.args)]
+        if short in ("_soft_lt", "soft_lt") and len(node.args) in (2, 3):
+            return ["<~", *(_rec(a) for a in node.args)]
+        if short in ("_soft_if", "soft_if") and len(node.args) == 3:
+            return ["if~", _rec(node.args[0]), _rec(node.args[1]), _rec(node.args[2])]
+        if short == "_vadd" and len(node.args) == 2:
+            return ["+", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_vsub" and len(node.args) == 2:
+            return ["-", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_vmul" and len(node.args) == 2:
+            return ["*", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_vdiv" and len(node.args) == 2:
+            return ["/", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_vneg" and len(node.args) == 1:
+            return ["-", _rec(node.args[0])]
+        if short == "_vmax" and len(node.args) == 2:
+            return ["max", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "_vmin" and len(node.args) == 2:
+            return ["min", _rec(node.args[0]), _rec(node.args[1])]
+        if short in ("_cumsum", "cumsum") and len(node.args) == 1:
+            return ["cumsum", _rec(node.args[0])]
+        if short in ("_svec_argmax", "argmax") and len(node.args) == 1:
+            return ["argmax", _rec(node.args[0])]
+        if short == "argmin" and len(node.args) == 1:
+            return ["argmin", _rec(node.args[0])]
+        if short == "dot" and len(node.args) == 2:
+            return ["dot", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "bin_of" and len(node.args) == 2:
+            return ["bin", _rec(node.args[0]), _rec(node.args[1])]
+        if short == "one_hot" and len(node.args) in (1, 2):
+            return ["one-hot", *(_rec(a) for a in node.args)]
+        if short == "vote" and len(node.args) in (2, 3):
+            return ["vote", *(_rec(a) for a in node.args)]
+        if short == "paired" and len(node.args) == 4:
+            return ["paired?", *(_rec(a) for a in node.args)]
+        if short == "opaque_hole":
+            in_arg = next((kw.value for kw in node.keywords if kw.arg == "inputs"), None)
+            ot_arg = next((kw.value for kw in node.keywords if kw.arg == "out_type"), None)
+            if in_arg is not None and isinstance(in_arg, (ast.Tuple, ast.List)):
+                in_sh = [_rec(e) for e in in_arg.elts]
+            else:
+                in_sh = [_rec(a) for a in node.args]
+            ot_val = _eval_const(ot_arg, self.consts) if ot_arg is not None else "real"
+            if ot_val == "vec_out":
+                tp_sh: Any = ["vec", "out"]
+            elif isinstance(ot_val, tuple) and len(ot_val) == 2 and ot_val[0] == "vec":
+                tp_sh = ["vec", int(ot_val[1])]
+            elif ot_val in ("real", "bool", "int", "dict"):
+                tp_sh = ot_val
+            else:
+                tp_sh = "real"
+            return ["?", ["from", *in_sh], ["type", tp_sh]]
+
+        raise TranspileError(f"unsupported function call `{fn}(...)`", lineno=node.lineno)
+
+    def _try_lower_stream_call(self, node: ast.Call) -> Any | None:
+        """Lower top-level stream helper calls (`hist(tokens, 4)`, `count_of(tokens)`, `rank(xs)`, etc.)."""
+        fn = _call_name(node.func)
+        if fn is None:
+            return None
+        short = fn.split(".")[-1]
+        def _arg(i: int) -> Any:
+            return self._lower_pos_expr(node.args[i], t_var=None, tok_var=None, local_env={})
+
+        if short == "mean" and len(node.args) == 1:
+            return ["mean", _arg(0)]
+        if short == "count_of" and len(node.args) == 1:
+            return ["count-of", _arg(0)]
+        if short == "hist" and len(node.args) in (1, 2):
+            return ["hist", _arg(0)]
+        if short == "mode" and len(node.args) in (1, 2):
+            return ["mode", _arg(0)]
+        if short == "cdf" and len(node.args) in (1, 2):
+            return ["cdf", _arg(0)]
+        if short == "rank" and len(node.args) == 1:
+            return ["rank", _arg(0)]
+        if short == "kth_largest" and len(node.args) == 2:
+            return ["kth-largest", _arg(0), _arg(1)]
+        if short == "gather" and len(node.args) in (2, 3):
+            return ["gather", *(_arg(i) for i in range(len(node.args)))]
+        if short == "ptr_hop" and len(node.args) == 3:
+            return ["ptr-hop", _arg(0), _arg(1), _arg(2)]
+        return None
+
+    # --- Pattern recognizers for comprehensions & detranspiled idioms ----------------------------
+
+    def _match_t_minus_k(self, node: ast.AST, t_var: str | None) -> int | None:
+        if t_var is None:
+            return None
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Sub)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == t_var
+        ):
+            try:
+                k = int(_eval_const(node.right, self.consts))
+                if k >= 0:
+                    return k
+            except _NotConst:
+                pass
+        return None
+
+    def _try_lower_lag_ifexp(
+        self,
+        node: ast.IfExp,
+        t_var: str | None,
+        _rec: Callable[[ast.AST], Any],
+        *,
+        hist_lists: dict[str, Any] | None = None,
+    ) -> Any | None:
+        """Recognize `arr[t - k] if t >= k else pad` -> `(prev arr k [pad])`."""
+        if t_var is None:
+            return None
+        if not (
+            isinstance(node.test, ast.Compare)
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.GtE)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == t_var
+            and isinstance(node.body, ast.Subscript)
+            and isinstance(node.body.value, ast.Name)
+        ):
+            return None
+        lag = self._match_t_minus_k(node.body.slice, t_var)
+        if lag is None:
+            return None
+        try:
+            k_cmp = int(_eval_const(node.test.comparators[0], self.consts))
+        except _NotConst:
+            return None
+        if k_cmp != lag:
+            return None
+        arr_name = node.body.value.id
+        if arr_name in self.streams:
+            src = self.streams[arr_name]
+        elif hist_lists and arr_name in hist_lists:
+            src = hist_lists[arr_name]
+        else:
+            return None
+        pad_e = _rec(node.orelse)
+        return _make_prev(src, lag, None if pad_e == "'none" else pad_e)
+
+    def _try_unwrap_none_guard_ifexp(self, node: ast.IfExp, _rec: Callable[[ast.AST], Any]) -> Any | None:
+        """Unwrap `(None if (a is None or b is None) else expr)` emitted for nullable scalar arithmetic."""
+        if isinstance(node.body, ast.Constant) and node.body.value is None:
+            if self._is_none_check(node.test):
+                return _rec(node.orelse)
+        # Also unwrap `dict.get(q, d) if q is not None else d` / `dict.get(tuple(q), d) if all(...) else d`
+        if isinstance(node.body, ast.Call) and isinstance(node.body.func, ast.Attribute) and node.body.func.attr == "get":
+            if self._is_not_none_check(node.test):
+                return _rec(node.body)
+        return None
+
+    def _is_none_check(self, test: ast.AST) -> bool:
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Is):
+            return isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+            return all(self._is_none_check(v) for v in test.values)
+        if isinstance(test, ast.Call) and _call_name(test.func) == "any":
+            return True
+        return False
+
+    def _is_not_none_check(self, test: ast.AST) -> bool:
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot):
+            return isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+        if isinstance(test, ast.Call) and _call_name(test.func) == "all":
+            return True
+        return False
+
+    def _try_lower_guarded_gather(self, node: ast.IfExp, _rec: Callable[[ast.AST], Any]) -> Any | None:
+        """Recognize `arr[idx] if (idx is not None and 0 <= idx < hi) else default` -> `(gather arr idx [default])`."""
+        if not (
+            isinstance(node.body, ast.Subscript)
+            and isinstance(node.body.value, ast.Name)
+            and node.body.value.id in self.streams
+            and isinstance(node.test, ast.BoolOp)
+            and isinstance(node.test.op, ast.And)
+            and len(node.test.values) == 2
+            and self._is_not_none_check(node.test.values[0])
+        ):
+            return None
+        arr = self.streams[node.body.value.id]
+        idx = _rec(node.body.slice)
+        def_e = _rec(node.orelse)
+        return ["gather", arr, idx] if def_e == "'none" else ["gather", arr, idx, def_e]
+
+    def _try_lower_vote_ifexp(self, node: ast.IfExp, _rec: Callable[[ast.AST], Any]) -> Any | None:
+        """Recognize `{_k: float(w) for _k in targets} if cond else {}` -> `(vote cond targets w)`."""
+        if not (
+            isinstance(node.body, ast.DictComp)
+            and len(node.body.generators) == 1
+            and isinstance(node.orelse, ast.Dict)
+            and not node.orelse.keys
+        ):
+            return None
+        gen = node.body.generators[0]
+        cond_e = _rec(node.test)
+        tgts_e = _rec(gen.iter)
+        w_e = _rec(node.body.value)
+        if isinstance(w_e, list) and len(w_e) == 2 and w_e[0] == "real":
+            w_e = w_e[1]
+        return ["vote", cond_e, tgts_e, w_e]
+
+    def _try_lower_ngram_and(
+        self,
+        node: ast.BoolOp,
+        t_var: str | None,
+        _rec: Callable[[ast.AST], Any],
+        *,
+        hist_lists: dict[str, Any] | None = None,
+    ) -> Any | None:
+        """Recognize `t >= k - 1 and arr[t - (k-1) : t + 1] == pat` -> `(ngram? pat arr)`."""
+        if t_var is None or len(node.values) != 2:
+            return None
+        c1, c2 = node.values
+        if not (
+            isinstance(c1, ast.Compare)
+            and len(c1.ops) == 1
+            and isinstance(c1.ops[0], ast.GtE)
+            and isinstance(c1.left, ast.Name)
+            and c1.left.id == t_var
+            and isinstance(c2, ast.Compare)
+            and len(c2.ops) == 1
+            and isinstance(c2.ops[0], ast.Eq)
+            and isinstance(c2.left, ast.Subscript)
+            and isinstance(c2.left.slice, ast.Slice)
+            and isinstance(c2.left.value, ast.Name)
+        ):
+            return None
+        arr_name = c2.left.value.id
+        if arr_name in self.streams:
+            src = self.streams[arr_name]
+        elif hist_lists and arr_name in hist_lists:
+            src = hist_lists[arr_name]
+        else:
+            return None
+        pat_e = _rec(c2.comparators[0])
+        # Inline constant `(vec ...)` define so `shrdlu.py` resolves `(len pat)` statically!
+        if isinstance(pat_e, str):
+            for d in self.defines:
+                if d[1] == pat_e and isinstance(d[2], list) and d[2][:1] == ["vec"]:
+                    pat_e = copy.deepcopy(d[2])
+                    break
+        return ["ngram?", pat_e, src]
+
+    def _match_j_iter(self, iter_node: ast.AST, t_var: str | None) -> tuple[str, Any | None]:
+        """Match `range(n)`, `range(t + 1)`, `range(t)`, `range(max(0, t - k + 1), t + 1)`, `reversed(...)`.
+
+        Returns `(kind, extra)`:
+          - `("full", None)`: standard valid range (`range(n)` if bidir, `range(t + 1)` if causal)
+          - `("strict_past", None)`: `range(t)` (`j < t`)
+          - `("full_rev", None)`: `reversed(range(n))` or `reversed(range(t + 1))`
+          - `("strict_past_rev", None)`: `reversed(range(t))`
+          - `("window", lo_ast)`: `range(max(0, lo), t + 1)`
+          - `("none", None)`: not a sequence-position range
+        """
+        rev = False
+        inner = iter_node
+        if isinstance(inner, ast.Call) and _call_name(inner.func) == "reversed" and len(inner.args) == 1:
+            rev = True
+            inner = inner.args[0]
+        if not (isinstance(inner, ast.Call) and _call_name(inner.func) == "range"):
+            return "none", None
+        if len(inner.args) == 1:
+            a0 = inner.args[0]
+            if self._is_len_expr(a0):
+                return ("full_rev" if rev else "full"), None
+            if (
+                t_var is not None
+                and isinstance(a0, ast.BinOp)
+                and isinstance(a0.op, ast.Add)
+                and isinstance(a0.left, ast.Name)
+                and a0.left.id == t_var
+                and isinstance(a0.right, ast.Constant)
+                and a0.right.value == 1
+            ):
+                return ("full_rev" if rev else "full"), None
+            if t_var is not None and isinstance(a0, ast.Name) and a0.id == t_var:
+                return ("strict_past_rev" if rev else "strict_past"), None
+        if len(inner.args) == 2 and not rev and t_var is not None:
+            lo_arg, hi_arg = inner.args
+            if (
+                isinstance(hi_arg, ast.BinOp)
+                and isinstance(hi_arg.op, ast.Add)
+                and isinstance(hi_arg.left, ast.Name)
+                and hi_arg.left.id == t_var
+                and isinstance(hi_arg.right, ast.Constant)
+                and hi_arg.right.value == 1
+            ):
+                # Unwrap `max(0, lo)`
+                if (
+                    isinstance(lo_arg, ast.Call)
+                    and _call_name(lo_arg.func) == "max"
+                    and len(lo_arg.args) == 2
+                    and isinstance(lo_arg.args[0], ast.Constant)
+                    and lo_arg.args[0].value == 0
+                ):
+                    return "window", lo_arg.args[1]
+                return "window", lo_arg
+        return "none", None
+
+    def _try_lower_mean_div(
+        self,
+        node: ast.BinOp,
+        *,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str],
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]],
+    ) -> Any | None:
+        """Recognize `sum(f(j) for j in rng [if pred]) / (n or t+1)` -> `(mean ...)` / `(frac ...)`."""
+        if not (
+            isinstance(node.left, ast.Call)
+            and _call_name(node.left.func) == "sum"
+            and len(node.left.args) == 1
+            and isinstance(node.left.args[0], ast.GeneratorExp)
+            and len(node.left.args[0].generators) == 1
+        ):
+            return None
+        gen = node.left.args[0].generators[0]
+        if not isinstance(gen.target, ast.Name):
+            return None
+        kind, _ = self._match_j_iter(gen.iter, t_var)
+        if kind != "full":
+            return None
+        # Check denominator is `n` or `t + 1`
+        den = node.right
+        den_ok = self._is_len_expr(den) or (
+            t_var is not None
+            and isinstance(den, ast.BinOp)
+            and isinstance(den.op, ast.Add)
+            and isinstance(den.left, ast.Name)
+            and den.left.id == t_var
+            and isinstance(den.right, ast.Constant)
+            and den.right.value == 1
+        )
+        if not den_ok:
+            return None
+        j_py = gen.target.id
+        jh = self._fresh_name(j_py)
+        sub_j = {**j_map, j_py: jh}
+        elt_e = self._lower_pos_expr(
+            node.left.args[0].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs
+        )
+        if gen.ifs:
+            pred_e = _bin_fold(
+                "and",
+                [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+            )
+            return ["attend", [jh], 0, ["if", pred_e, ["real", elt_e], 0.0]]
+        return ["attend", [jh], 0, ["real", elt_e]]
+
+    def _try_lower_j_comprehension(
+        self,
+        node: ast.AST,
+        *,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str],
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]],
+    ) -> Any | None:
+        """Lower sequence-range comprehensions (`sum`, `any`, `max`, `next`, `_mean_vals`, `arr[max(...)]`)."""
+        # Pattern 1: `arr[max(rng, key=lambda j: score(j))]` -> `(attend (j) score (at j arr))`
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in self.streams
+            and isinstance(node.slice, ast.Call)
+            and _call_name(node.slice.func) == "max"
+            and len(node.slice.args) == 1
+        ):
+            kw_key = next((kw.value for kw in node.slice.keywords if kw.arg == "key"), None)
+            if isinstance(kw_key, ast.Lambda) and len(kw_key.args.args) == 1:
+                kind, lo_ast = self._match_j_iter(node.slice.args[0], t_var)
+                if kind in ("full", "strict_past", "window"):
+                    j_py = kw_key.args.args[0].arg
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    sc_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    val_e = ["at", jh, self.streams[node.value.id]]
+                    return self._build_ranged_attend(kind, lo_ast, jh, sc_e, val_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
+
+        # Pattern 2: `max((score(j), val(j)) for j in rng [if pred])[1]`
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == 1
+            and isinstance(node.value, ast.Call)
+            and _call_name(node.value.func) == "max"
+            and len(node.value.args) == 1
+            and isinstance(node.value.args[0], ast.GeneratorExp)
+            and len(node.value.args[0].generators) == 1
+            and isinstance(node.value.args[0].elt, ast.Tuple)
+            and len(node.value.args[0].elt.elts) == 2
+        ):
+            ge = node.value.args[0]
+            gen = ge.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, lo_ast = self._match_j_iter(gen.iter, t_var)
+                if kind != "none":
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    sc_e = self._lower_pos_expr(ge.elt.elts[0], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    vl_e = self._lower_pos_expr(ge.elt.elts[1], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    if gen.ifs:
+                        pred_e = _bin_fold(
+                            "and",
+                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                        )
+                        sc_e = ["if", pred_e, sc_e, float("-inf")]
+                    return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
+
+        if not isinstance(node, ast.Call):
+            return None
+        fn = _call_name(node.func)
+
+        # Pattern 3: `max(rng, key=lambda j: score(j))` -> `(attend (j) score (at j (cur-pos)))`
+        if fn == "max" and len(node.args) == 1:
+            kw_key = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if isinstance(kw_key, ast.Lambda) and len(kw_key.args.args) == 1:
+                kind, lo_ast = self._match_j_iter(node.args[0], t_var)
+                if kind in ("full", "strict_past", "window"):
+                    j_py = kw_key.args.args[0].arg
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    sc_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    vl_e = ["at", jh, self._cur_pos()]
+                    return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
+
+        # Pattern 4: `max(x[j] for j in rng [if pred])` -> `(attend (j) sc val)`
+        if fn == "max" and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp) and len(node.args[0].generators) == 1:
+            ge = node.args[0]
+            gen = ge.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, lo_ast = self._match_j_iter(gen.iter, t_var)
+                if kind != "none":
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    vl_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    sc_e: Any = vl_e
+                    if gen.ifs:
+                        pred_e = _bin_fold(
+                            "and",
+                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                        )
+                        sc_e = ["if", pred_e, sc_e, float("-inf")]
+                    return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
+
+        # Pattern 5: `next((val(j) for j in [reversed(]rng[)] if pred(j)), default)` -> `(attend (j) (if pred 0/-pos -inf) val default)`
+        if fn == "next" and len(node.args) in (1, 2) and isinstance(node.args[0], ast.GeneratorExp) and len(node.args[0].generators) == 1:
+            ge = node.args[0]
+            gen = ge.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, lo_ast = self._match_j_iter(gen.iter, t_var)
+                if kind != "none":
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    vl_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    def_e = (
+                        self._lower_pos_expr(node.args[1], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
+                        if len(node.args) == 2
+                        else None
+                    )
+                    base_sc: Any = ["at", jh, self._cur_pos()] if kind in ("full_rev", "strict_past_rev") else 0
+                    if gen.ifs:
+                        pred_e = _bin_fold(
+                            "and",
+                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                        )
+                        sc_e: Any = ["if", pred_e, base_sc, float("-inf")]
+                    else:
+                        sc_e = base_sc
+                    eff_kind = "strict_past" if kind == "strict_past_rev" else ("full" if kind == "full_rev" else kind)
+                    return self._build_ranged_attend(eff_kind, lo_ast, jh, sc_e, vl_e, def_e, t_var, tok_var, local_env, j_map, attend_pairs)
+
+        # Pattern 6: `any(pred(j) for j in rng)` -> `(attend (j) (if pred 0 -inf) #t #f)`
+        if fn == "any" and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp) and len(node.args[0].generators) == 1:
+            ge = node.args[0]
+            gen = ge.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, lo_ast = self._match_j_iter(gen.iter, t_var)
+                if kind in ("full", "strict_past", "window"):
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    pred_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    sc_e = ["if", pred_e, 0, float("-inf")]
+                    return self._build_ranged_attend(kind, lo_ast, jh, sc_e, "#t", "#f", t_var, tok_var, local_env, j_map, attend_pairs)
+
+        # Pattern 7: `sum(1 for j in rng if pred)` / `sum(f(j) for j in rng)`
+        if fn == "sum" and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp) and len(node.args[0].generators) == 1:
+            ge = node.args[0]
+            gen = ge.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, lo_ast = self._match_j_iter(gen.iter, t_var)
+                if kind == "full":
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    elt_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    is_int_count = isinstance(ge.elt, ast.Constant) and isinstance(ge.elt.value, int) and not isinstance(ge.elt.value, bool)
+                    if gen.ifs:
+                        pred_e = _bin_fold(
+                            "and",
+                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                        )
+                        avg = ["attend", [jh], 0, ["if", pred_e, ["real", elt_e], 0.0]]
+                    else:
+                        avg = ["attend", [jh], 0, ["real", elt_e]]
+                    tot = ["*", avg, self._cur_len()]
+                    return ["int", tot] if is_int_count else tot
+
+        # Pattern 8: `_mean_vals([v[j] for j in rng])` -> `(attend (j) 0 (real (at j v)))`
+        if fn == "_mean_vals" and len(node.args) == 1 and isinstance(node.args[0], ast.ListComp) and len(node.args[0].generators) == 1:
+            lc = node.args[0]
+            gen = lc.generators[0]
+            if isinstance(gen.target, ast.Name):
+                kind, _ = self._match_j_iter(gen.iter, t_var)
+                if kind == "full":
+                    j_py = gen.target.id
+                    jh = self._fresh_name(j_py)
+                    sub_j = {**j_map, j_py: jh}
+                    elt_e = self._lower_pos_expr(lc.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    return ["attend", [jh], 0, ["real", elt_e]]
+
+        # Pattern 9: `max(range(C), key=lambda c: sum(1 for j in rng if s[j] == c))` -> `(mode s)`
+        if fn == "max" and len(node.args) == 1:
+            kw_key = next((kw.value for kw in node.keywords if kw.arg == "key"), None)
+            if (
+                isinstance(node.args[0], ast.Call)
+                and _call_name(node.args[0].func) == "range"
+                and len(node.args[0].args) == 1
+                and isinstance(kw_key, ast.Lambda)
+                and len(kw_key.args.args) == 1
+            ):
+                cv = kw_key.args.args[0].arg
+                c_bound = self._lower_pos_expr(node.args[0].args[0], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
+                cv_sh = self._fresh_name(cv)
+                loc2 = {**local_env, cv: cv_sh}
+                body_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs)
+                return ["argmax", ["vec-of", [cv_sh, c_bound], body_e]]
+
+        return None
+
+    def _build_ranged_attend(
+        self,
+        kind: str,
+        lo_ast: ast.AST | None,
+        jh: str,
+        sc_e: Any,
+        vl_e: Any,
+        def_e: Any | None,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str],
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]],
+    ) -> Any:
+        cp = self._cur_pos()
+        if kind == "strict_past":
+            sc_e = ["if", ["<", ["at", jh, cp], cp], sc_e, float("-inf")]
+        elif kind == "window":
+            assert lo_ast is not None
+            lo_e = self._lower_pos_expr(lo_ast, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
+            sc_e = ["if", ["between?", lo_e, ["at", jh, cp], cp], sc_e, float("-inf")]
+        out: list[Any] = ["attend", [jh], sc_e, vl_e]
+        if def_e is not None:
+            out.append(def_e)
+        return out
 
 
 # --- Source / Decorator extraction & Public entry points -----------------------------------------
@@ -3907,12 +3338,10 @@ def _select_target_function(mod: ast.Module) -> ast.FunctionDef:
     funcs = [node for node in mod.body if isinstance(node, ast.FunctionDef)]
     if not funcs:
         raise TranspileError("no top-level `def` function found to transpile")
-    # Prefer a function decorated with `@shrdlu_program`
     for fn in funcs:
         for dec in fn.decorator_list:
             if isinstance(dec, ast.Call) and _call_name(dec.func) in ("shrdlu_program", "transpile.shrdlu_program"):
                 return fn
-    # Next prefer canonical detranspiler entry names (`run`, `step_stream`)
     for preferred in ("run", "step_stream"):
         for fn in funcs:
             if fn.name == preferred:
@@ -3926,14 +3355,18 @@ def transpile(
     arch: str | None = None,
     n: int | None = None,
     vocab: int | None = None,
-    out: int | None = None,
+    out: int | str | tuple[Any, ...] | list[Any] | None = None,
+    out_none: bool | None = None,
     readout: str | None = None,
-    causal: bool | None = None,
-    nope: bool | None = None,
+    bidirectional: bool | None = None,
+    ape: bool | None = None,
+    blocks: tuple[int, int] | None = None,
     tokenizer: str | None = None,
+    val: bool | None = None,
     simplify: bool = True,
+    vocab_size: int | None = None,
 ) -> shrdlu.Program:
-    """Lower a Python function or source string into a checked `shrdlu.Program`."""
+    """Lower a Python function or source string into a validated shrdlu v4 `shrdlu.Program`."""
     runtime_spec: dict[str, Any] = {}
     consts: dict[str, Any] = {}
 
@@ -3942,7 +3375,7 @@ def transpile(
         try:
             cv = inspect.getclosurevars(source)
             for k, v in {**cv.globals, **cv.nonlocals}.items():
-                if isinstance(v, (int, float, bool, str, type(None), tuple, list, set, frozenset, dict, Rule)):
+                if isinstance(v, (int, float, bool, str, type(None), tuple, list, set, frozenset, dict)):
                     consts[k] = v
         except Exception:
             pass
@@ -3964,21 +3397,18 @@ def transpile(
     except SyntaxError as exc:
         raise TranspileError(f"Python syntax error: {exc.msg}", lineno=exc.lineno) from exc
 
-    # Evaluate module-level constant bindings (keeping AST fallback for lambda-based `RULES`)
-    ast_consts: dict[str, ast.AST] = {}
+    # Evaluate module-level constant bindings
     for stmt in mod.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            nm = stmt.targets[0].id
             try:
-                consts[nm] = _eval_const(stmt.value, consts)
+                consts[stmt.targets[0].id] = _eval_const(stmt.value, consts)
             except _NotConst:
-                ast_consts[nm] = stmt.value
+                pass
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            nm = stmt.target.id
             try:
-                consts[nm] = _eval_const(stmt.value, consts)
+                consts[stmt.target.id] = _eval_const(stmt.value, consts)
             except _NotConst:
-                ast_consts[nm] = stmt.value
+                pass
 
     fn_node = _select_target_function(mod)
     ast_spec = _extract_decorator_spec(fn_node, consts)
@@ -3989,67 +3419,103 @@ def transpile(
         "n": 8,
         "vocab": None,
         "out": 2,
+        "out_none": False,
         "readout": "all",
-        "causal": None,
-        "nope": None,
+        "bidirectional": False,
+        "ape": False,
+        "blocks": None,
         "tokenizer": None,
+        "val": False,
     }
     spec.update(ast_spec)
     spec.update(runtime_spec)
-    for key, val in (
+    for k, v in (
         ("arch", arch),
         ("n", n),
         ("vocab", vocab),
-        ("out", out),
+        ("out_none", out_none),
         ("readout", readout),
-        ("causal", causal),
-        ("nope", nope),
+        ("bidirectional", bidirectional),
+        ("ape", ape),
+        ("blocks", blocks),
         ("tokenizer", tokenizer),
+        ("val", val),
     ):
-        if val is not None:
-            spec[key] = val
+        if v is not None:
+            spec[k] = v
+    if out is not None:
+        spec["out"] = out
+        spec.pop("out_kind", None)
+        spec.pop("out_labels", None)
+
+    # Reject removed v3 flags cleanly
+    for legacy_flag in ("causal", "nope"):
+        if legacy_flag in spec:
+            raise TranspileError(
+                f"flag `{legacy_flag}` was removed in shrdlu v4 (all arches default to causal NoPE; use `bidirectional`/`ape` on btga)",
+                lineno=fn_node.lineno,
+            )
 
     eff_arch = str(spec["arch"])
     if eff_arch not in shrdlu.ARCHES:
         raise TranspileError(f"unsupported arch {eff_arch!r}; expected one of {shrdlu.ARCHES}", lineno=fn_node.lineno)
-    eff_causal = (eff_arch in ("hybrid", "bgdn")) if spec["causal"] is None else bool(spec["causal"])
-    eff_nope = (eff_arch in ("hybrid", "bgdn")) if spec["nope"] is None else bool(spec["nope"])
-    if eff_arch in ("hybrid", "bgdn"):
-        eff_causal = True
-        eff_nope = True
-
+    eff_bidir = bool(spec.get("bidirectional", False))
+    eff_ape = bool(spec.get("ape", False))
+    if eff_arch != "btga" and (eff_bidir or eff_ape):
+        raise TranspileError(
+            f"`bidirectional` and `ape` are only allowed on btga, not {eff_arch!r}",
+            lineno=fn_node.lineno,
+        )
     eff_readout = str(spec["readout"])
     if eff_readout not in ("all", "last"):
         raise TranspileError(f"readout must be 'all' or 'last', got {eff_readout!r}", lineno=fn_node.lineno)
 
+    eff_tok = spec.get("tokenizer")
+    eff_vocab = None if (spec.get("val") or eff_tok is not None or spec.get("vocab") is None) else int(spec["vocab"])
+    eff_blocks = tuple(int(z) for z in spec["blocks"]) if spec.get("blocks") is not None else None
+
+    if "out_kind" in spec and "out_labels" in spec and out is None:
+        out_dim = spec["out"]
+        out_kind = spec["out_kind"]
+        out_labels = tuple(spec["out_labels"])
+    else:
+        raw_out = None if (eff_tok is not None and "out" not in ast_spec and "out" not in runtime_spec and out is None) else spec["out"]
+        try:
+            out_dim, out_kind, out_labels = _normalize_out_spec(raw_out, bool(spec.get("out_none", False)), eff_tok)
+        except ValueError as exc:
+            raise TranspileError(str(exc), lineno=fn_node.lineno) from exc
+
     tp = _Transpiler(
         fn_node,
         consts=consts,
-        ast_consts=ast_consts,
         arch=eff_arch,
         n=int(spec["n"]),
-        vocab=None if spec["vocab"] is None else int(spec["vocab"]),
-        out=int(spec["out"]),
+        vocab=eff_vocab,
+        out=out_dim,
+        out_kind=out_kind,
+        out_labels=out_labels,
         readout=eff_readout,
-        causal=eff_causal,
-        nope=eff_nope,
-        tokenizer=spec["tokenizer"],
+        bidirectional=eff_bidir,
+        ape=eff_ape,
+        blocks=eff_blocks,
+        tokenizer=eff_tok,
     )
     prog = tp.transpile()
-    issues = shrdlu.check_program(prog)
+    check_v = vocab_size if vocab_size is not None else (1024 if eff_tok else None)
+    issues = shrdlu.check_program(prog, vocab_size=check_v)
     if issues:
-        raise TranspileError("transpiled shrdlu failed validation: " + "; ".join(issues), lineno=fn_node.lineno)
+        raise TranspileError("transpiled shrdlu v4 failed validation: " + "; ".join(issues), lineno=fn_node.lineno)
 
     if simplify:
         prog = shrdlu_opt.simplify_shrdlu(prog)
-        issues2 = shrdlu.check_program(prog)
+        issues2 = shrdlu.check_program(prog, vocab_size=check_v)
         if issues2:
-            raise TranspileError("simplified shrdlu failed validation: " + "; ".join(issues2), lineno=fn_node.lineno)
+            raise TranspileError("simplified shrdlu v4 failed validation: " + "; ".join(issues2), lineno=fn_node.lineno)
     return prog
 
 
 def transpile_to_text(source: str | Callable[..., Any], **kwargs: Any) -> str:
-    """Transpile Python to a prettified `.shrdlu` source string."""
+    """Transpile Python to a prettified shrdlu v4 `.shrdlu` source string."""
     prog = transpile(source, **kwargs)
     return shrdlu_opt.prettify_shrdlu(prog)
 

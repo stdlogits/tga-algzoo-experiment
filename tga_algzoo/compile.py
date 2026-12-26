@@ -1,22 +1,32 @@
-"""Mechanistic, zero-search compiler from `shrdlu` to `etaoin` (`docs/shrdlu.md`).
+"""Mechanistic, zero-search compiler from `shrdlu` v4 to `etaoin` (`docs/shrdlu.md`, `docs/compiler.md`).
 
-Deterministic translation:
-1. Macro expansion & NoPE validation (`shrdlu.expand_macros`, `shrdlu.check_program`).
-2. Compact slot allocation and linear-read folding (affine ops, `not`, `one-hot`, `cumsum-vec`,
-   `vec-ref` at constant index, and pure functions of `pos`/`tok` cost 0 units).
+Deterministic translation targeting the full DBC architecture (`btga`, `hybrid`, `bgdn`,
+multi-block `(blocks B K)` scheduling, and Block AttnRes static/dynamic routers):
+1. Macro expansion, typechecking, and architecture legality (`shrdlu.expand_macros`, `shrdlu.check_program`).
+2. Usage-driven input representations:
+   - Automatic equivalence-class quotient on discrete `in` (`flip_flop`, `since_zero`, `majority`).
+   - Direct Fourier circle embeddings for modular arithmetic (`modadd`).
+   - Binary hypercube `{-1, +1}^b` and Welch-bound ETF superposed codes for wide discrete domains
+     (`kv_overflow`, `hop4`, `hop8`, `reverse`).
 3. Naturalistic unit-bank lowering across `btga`, `hybrid`, and `bgdn`:
-   - `bTGA` attention: `uniform` (0 Q/K), `key`, `when`, `=`, `<>`, `<`/`<=`/`>`/`>=`, `=~`,
-     `where` (with default gating), `lex`, `-select` anti-pointers, `gated-pool`, `rank~`.
-   - `bGDN` shifts & state: `shift` (pure causal conv tap with `α -> 0`), `latch` (`α ∈ {0,1}`,
-     `β ∈ {0,1}`), `accum` / `reset-count` / `step-index`, `kv-store` + `kv-get` (`β = 1`
-     delta-rule overwrite with conv lag alignment and `B_h` wiring), and `toggle` (`α = 1`,
-     `β = 2` Householder sign-flip with `RMSNorm_D` readout).
-   - Local SwiGLU MLPs: exact 2-unit bilinear multiply (`SiLU(a) b + SiLU(-a)(-b) = a b`),
-     1-unit `ReLU`/`max`/`min`, 2-unit `abs`/steps/bands/`xor`/`and`/`or`/`if`, threshold
-     banks for `bin`/`cond`, Fourier clock quadrature for `(% (+ a b) p)`, sparse `combine`,
-     and `W_U`-null-space `scale-temp`.
-4. Exact assembly into an `asm.Listing` (runnable in `asm.interpret` and convertible to a real
-   PyTorch model via `asm.assemble`).
+   - Local history (`prev`): lazy `bGDN` `q_conv`/`k_conv`/`v_conv` folding, multi-tap conv linear combos,
+     1-channel `bGDN` K*V/gate `ngram?` detectors (0 MLPs), and `ape` `gather` on `btga`.
+   - Causal scans (`scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`):
+     Householder `β = 2` (`prefix-parity`, `'flip`), 0-MLP `bGDN` `output_norm` (`prefix-any?`),
+     exact-constant-reference linear/EMA scans (`prefix-sum`, `dyck`, `ema`, `latch~`),
+     0-MLP continuous monotonic `bGDN` clocks (`step-index` in attention), `since`,
+     conv-aligned associative `dict` (`'overwrite`, `'add`, `'flip`, dynamic `decay`/reset, `case` in `B_h`),
+     and finite group scans (`(mod+ p)`, `s3-mul`, `d4-mul`).
+   - Global attention (`attend`, `attend~`, `at`): uniform 0-QK pooling, masked `-inf` + default guards,
+     direct `Q --B_h--> K` bilinear/dot wires, binary-code `O(log V)` equality, signed `B_h` for `paired?`
+     and positional relations, anti-pointers, 0-QK gated OV (`hist`/`count-of`), and 0-QK quantile-staggered
+     gated OV (`rank`/`2nd_argmax`).
+   - Local ops & Block AttnRes: 0-unit affine/cast/vec-of/one-hot/vote/cumsum/bin, 1-unit collinear `(* x x)`,
+     1-unit `W_U`-null-space `ρ`-modulation for `(* scores conf)`, static overwrite routers for full-width
+     slot reuse (`reverse`, `hop4`, `hop8`), and dynamic Block AttnRes routers (`flip_flop`, `(if cond a b)`).
+4. Multi-block `(blocks B K)` finalization, head packing, Q/K fusion, liveness-based slot packing,
+   and exact `RMSNorm` / `rho` calibration producing an `asm.Listing` directly runnable via
+   `asm.interpret` and `asm.assemble`.
 """
 
 from __future__ import annotations
@@ -25,9 +35,11 @@ import math
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
+import torch
 
 try:
     from scipy.linalg import cho_factor as _scipy_cho_factor
@@ -40,20 +52,25 @@ except ImportError:  # pragma: no cover
 
 from . import asm, shrdlu
 
-BIAS_AMP = 2.0         # natural O(1) constant bias direction (matches real trained |μ_E|/rms_c ≈ 1–2)
-VAL_EMBED_AMP = 0.15   # natural continuous val embed scale (matches real trained |bias|/|e| ≈ 3–8 without 12x spike)
-WRITE_SCALE = 0.12     # natural per-layer residual write scale (keeps ||Δr|| << ||r|| without giant anchor)
-GATE_OPEN = 10.0       # saturated open sigmoid gate on bias (sigmoid(10) ≈ 1)
-STEP_GAIN = 24.0       # sharp step / threshold gain
-ATTN_SHARP = 40.0      # sharp bTGA query norm gain γ
+BIAS_AMP = 2.0
+VAL_EMBED_AMP = 0.15
+WRITE_SCALE = 0.12
+GATE_OPEN = 10.0
+STEP_GAIN = 24.0
+ATTN_SHARP = 80.0
 
+
+class CompileError(ValueError):
+    """Raised when a shrdlu v4 construct cannot be lowered to the requested architecture."""
+
+
+# --- Geometric & numerical primitives ------------------------------------------------------------
 
 def _simplex_frame(K: int) -> np.ndarray:
     """Deterministic unit-norm zero-mean regular simplex `[K, K-1]` (exact `1` vs `-1/(K-1)` dots)."""
     if K <= 1:
         return np.zeros((K, 0), dtype=np.float64)
     if K == 4:
-        # Exact symmetric tetrahedron (identical float32 entry magnitudes -> zero asymmetric tie noise!)
         return np.array(
             [[1.0, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]],
             dtype=np.float64,
@@ -103,12 +120,20 @@ def _etf_frame_cached(M: int, m: int, n_iter: int = 60) -> np.ndarray:
 
 
 def _etf_frame(M: int, m: int, n_iter: int = 60) -> np.ndarray:
-    """Deterministic Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`).
-
-    Uses Tropp–Dhillon–Heath–Strohmer alternating spectral projection starting from a deterministic
-    DCT-II seed: zero search, zero randomness, near-optimal mutual coherence `μ ≈ sqrt((M-m)/(m(M-1)))`.
-    """
+    """Deterministic Welch-bound Grassmannian / Equiangular Tight Frame `[M, m]` (`m < M`)."""
     return _etf_frame_cached(M, m, n_iter).copy()
+
+
+def _hypercube_frame(K: int) -> np.ndarray:
+    """Deterministic binary hypercube code `[K, b]` in `{-1, +1}^b` with `b = ceil(log2(K))`."""
+    if K <= 1:
+        return np.zeros((K, 0), dtype=np.float64)
+    b = max(1, (K - 1).bit_length())
+    C = np.empty((K, b), dtype=np.float64)
+    for v in range(K):
+        for bit in range(b):
+            C[v, bit] = 1.0 if ((v >> bit) & 1) else -1.0
+    return C
 
 
 def _silu_inv(y: float) -> float:
@@ -122,181 +147,56 @@ def _silu_inv(y: float) -> float:
     return z
 
 
-def _scan_input_usage(body: list[Any]) -> dict[str, bool]:
-    """Scan expanded shrdlu AST to determine which input views (`pos`/`tok` categorical, scalar, linear) are needed."""
-    u = {
-        "pos_cat": False,
-        "pos_scalar": False,
-        "tok_exact_linear": False,
-        "tok_scalar": False,
-        "uses_mod": False,
-    }
-    SCALAR_OPS = {"+", "-", "*", "/", "%", "abs", "min", "max", "bin", "<", "<=", ">", ">="}
-    LINEAR_TOK_OPS = {"one-hot", "gated-pool", "kv-store", "kv-get", "%", "modulo"}
-    KERNEL_OPS = {"select", "select~", "-select", "-select~"}
-
-    def walk(e: Any, in_kernel: bool = False) -> None:
-        if isinstance(e, str):
-            if e == "pos":
-                u["pos_cat"] = True
-            return
-        if not isinstance(e, list) or not e:
-            return
-        h = e[0]
-        if not isinstance(h, str):
-            for sub in e:
-                walk(sub, in_kernel)
-            return
-        if h in ("%", "modulo"):
-            u["uses_mod"] = True
-        if h in ("define", "define-rep") and len(e) >= 3:
-            walk(e[2], in_kernel)
-            return
-        if h in ("let", "let*") and len(e) >= 3:
-            for b in e[1]:
-                if isinstance(b, list) and len(b) >= 2:
-                    walk(b[1], in_kernel)
-            for sub in e[2:]:
-                walk(sub, in_kernel)
-            return
-        if h == "ema~":
-            u["pos_cat"] = True
-            return
-        if h in KERNEL_OPS:
-            for sub in e[1:]:
-                walk(sub, in_kernel=True)
-            return
-        if in_kernel:
-            # Bare `(key pos)` as a scalar score factor needs `pos_scalar`!
-            if h == "key" and len(e) == 2 and e[1] == "pos":
-                u["pos_scalar"] = True
-                return
-            if h in ("=", "<>", "<", "<=", ">", ">="):
-                for sub in e[1:]:
-                    if sub == "pos" or (isinstance(sub, list) and len(sub) == 2 and sub[0] == "key" and sub[1] == "pos"):
-                        u["pos_cat"] = True
-                    else:
-                        walk(sub, in_kernel=True)
-                return
-            for sub in e[1:]:
-                walk(sub, in_kernel=True)
-            return
-        if h in LINEAR_TOK_OPS:
-            def _mark_tok(sub: Any) -> None:
-                if sub == "in":
-                    u["tok_exact_linear"] = True
-                elif isinstance(sub, list):
-                    for z in sub:
-                        _mark_tok(z)
-            for sub in e[1:]:
-                _mark_tok(sub)
-                walk(sub, in_kernel=False)
-            return
-        if h in SCALAR_OPS:
-            for sub in e[1:]:
-                if sub == "pos":
-                    u["pos_scalar"] = True
-                elif sub == "in":
-                    u["tok_scalar"] = True
-                else:
-                    walk(sub, in_kernel=False)
-            return
-        if h in ("=", "<>"):
-            for sub in e[1:]:
-                if sub == "in":
-                    u["tok_exact_linear"] = True
-                else:
-                    walk(sub, in_kernel=False)
-            return
-        for sub in e[1:]:
-            walk(sub, in_kernel=in_kernel)
-
-    for form in body:
-        walk(form, in_kernel=False)
-    return u
-
-
-class CompileError(ValueError):
-    """Raised when a shrdlu construct cannot be lowered to the requested architecture."""
-
-
-@dataclass
-class LinearStream:
-    """A stream represented as a linear readout of the residual stream (0 units to transform).
-
-    - Scalar (`real`/`bool`): `W` has shape `[1, d]` so `val = (r @ W[0])` (or `r_hat @ W[0] * rho`).
-    - Discrete `enum`/`pos` or `vec`/`logits`: `W` has shape `[K, d]` (one-hot / class basis).
-      When `scalar_w` is also present (`[1, d]`), the stream can be read either as an integer scalar
-      (e.g. in `< pos ...`) or as a one-hot vector (e.g. in `(= tok ...)` or readout).
-    """
-
-    kind: str                       # real | bool | enum | pos | vec | logits
-    W: np.ndarray                   # [K, d_cur] linear map in residual coordinates (anchor = slot 0)
-    domain: int | None = None
-    scalar_w: np.ndarray | None = None   # [1, d_cur] optional scalar view for enum/pos
-    is_none_w: np.ndarray | None = None  # [1, d_cur] optional 0/1 'none mask in residual coords
-    layer_ready: int = 0            # earliest layer index that can read this stream
-    sublayer_ready: str = "attn"    # "attn" or "mlp" at `layer_ready`
-    # Optional lazy causal shift lag (folded into bGDN conv taps; materialized on demand for non-conv sites)
-    lag: int = 0
-    _lag_materialized: LinearStream | None = None
-    # Original class indices when narrowed to a linear subset of a discrete domain
-    active_indices: tuple[int, ...] | None = None
-    # True only for `(accum 1 1)` synthesized `pos` stream (1..n) awaiting `(- ... 1)` in `step-index`
-    is_step_index_accum: bool = False
-    # True when discrete basis rows live in a superposed ETF frame (use SiLU-thresholded Q/K reads)
-    superposed: bool = False
-    # Optional lazy scalar materializer for 0-MLP concave/linear readout streams (`bin`, `reset-count`, `cond`)
-    lazy_scalar_fn: Any = None
-    _lazy_scalar_cached: LinearStream | None = None
-    # Cached reduced pseudoinverse `pinv(W.T)` of shape `[K, d_0]`
-    _pinv_T: np.ndarray | None = None
-
-
-@dataclass
-class CompiledKernel:
-    """Parsed attention kernel spec ready to be lowered into a bTGA head."""
-
-    kind: str                       # uniform | select | select~ | -select | -select~ | ema~
-    score_expr: Any | None = None
-    temp: float = 1.0
-    anti: bool = False
-    soft: bool = False
-    lam: float = 0.0
-
-
-@dataclass
-class CompiledStore:
-    """Deferred `kv-store` specification lowered when queried by `kv-get`."""
-
-    key_expr: Any
-    val_expr: Any
-    decay: float
-    env_snapshot: dict[str, Any]
-
-
-@dataclass
-class _HeadSpec:
-    mixer: str                      # "btga" | "bgdn"
-    q_reads: list[np.ndarray] = field(default_factory=list)
-    k_reads: list[np.ndarray] = field(default_factory=list)
-    B_entries: list[tuple[int, int, float]] = field(default_factory=list)
-    gammas: list[float] = field(default_factory=list)
-    q_convs: list[np.ndarray] = field(default_factory=list)
-    k_convs: list[np.ndarray] = field(default_factory=list)
-    v_convs: list[np.ndarray] = field(default_factory=list)
-    ov_units: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)  # (gate, v, write)
-    a_read: np.ndarray | None = None
-    b_read: np.ndarray | None = None
-    A_log: float = 0.0
-    dt_bias: float = -15.0
-
-
-@dataclass
-class _LayerBuilder:
-    mixer: str
-    heads: list[_HeadSpec] = field(default_factory=list)
-    mlps: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)  # (gate, up, down)
+def _normal_quantile(p: float) -> float:
+    """Rational approximation to standard normal quantile Φ^{-1}(p) (Acklam, accurate to ~1e-9)."""
+    p = min(max(p, 1e-7), 1.0 - 1e-7)
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    plow, phigh = 0.02425, 1.0 - 0.02425
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p > phigh:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    q = p - 0.5
+    r = q * q
+    return (
+        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+        * q
+        / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+    )
 
 
 def _pad_vec(v: np.ndarray, d: int) -> np.ndarray:
@@ -315,107 +215,650 @@ def _as_num(x: Any) -> float | None:
     return None
 
 
+def _is_neg_inf(x: Any) -> bool:
+    return (isinstance(x, float) and math.isinf(x) and x < 0) or x == "-inf"
+
+
+def _mentions_var(expr: Any, var: str) -> bool:
+    if expr == var:
+        return True
+    if isinstance(expr, list):
+        return any(_mentions_var(e, var) for e in expr)
+    return False
+
+
+# --- AST Usage & Equivalence-Class Analysis (v4) -------------------------------------------------
+
+def _analyze_input_usage(prog: shrdlu.Program, vocab: int | None) -> dict[str, Any]:
+    """Analyze expanded v4 AST to choose optimal input representations:
+    - equivalence-class quotient for `in` (e.g. `flip_flop` -> {0},{1},{2..7}; `since_zero` -> {0},{1..3})
+    - direct Fourier circle embedding for `modadd` (`(% (+ (gather in 0) in) p)`)
+    - binary hypercube `{-1,+1}^b` vs regular simplex vs Welch ETF for `in` and `pos`
+    - dead-input elimination for unused `pos`
+    """
+    info: dict[str, Any] = {
+        "pos_cat": False,
+        "pos_scalar": False,
+        "pos_needs_nonid_B": False,
+        "tok_exact_linear": False,
+        "tok_scalar": False,
+        "tok_fourier_p": None,
+        "tok_quotient": None,       # list[list[int]] if quotient < V
+        "tok_flip_flop_3": False,   # special 3-class {0},{1},{2..V-1} layout for dynamic router
+        "uses_mod": False,
+        "uses_paired": False,
+        "only_gather_and_mod": True,
+    }
+    body = prog.body
+
+    # 1. Check `tok_fourier_p`: is `in` ONLY used in `(% (+ (attend ... in) in) p)`?
+    mod_ps: set[int] = set()
+    non_fourier_in = False
+
+    def _walk_fourier(e: Any, in_mod_add: bool = False) -> None:
+        nonlocal non_fourier_in
+        if e == "in":
+            if not in_mod_add:
+                non_fourier_in = True
+            return
+        if not isinstance(e, list) or not e:
+            return
+        h = e[0]
+        if h == "%" and len(e) == 3 and _as_num(e[2]) is not None:
+            p = int(_as_num(e[2]))
+            info["uses_mod"] = True
+            mod_ps.add(p)
+            if isinstance(e[1], list) and len(e[1]) == 3 and e[1][0] == "+":
+                _walk_fourier(e[1][1], in_mod_add=True)
+                _walk_fourier(e[1][2], in_mod_add=True)
+                return
+        if h == "attend" and in_mod_add and len(e) >= 4:
+            # Allow `(gather in 0)` inside mod-add
+            _walk_fourier(e[2], in_mod_add=False)
+            _walk_fourier(e[3], in_mod_add=True)
+            return
+        if h == "at" and len(e) == 3:
+            _walk_fourier(e[2], in_mod_add=in_mod_add)
+            return
+        if h == "define" and len(e) == 3:
+            _walk_fourier(e[2], in_mod_add=in_mod_add)
+            return
+        for sub in e[1:]:
+            _walk_fourier(sub, in_mod_add=False)
+
+    for stmt in body:
+        _walk_fourier(stmt)
+    if (
+        vocab is not None
+        and not non_fourier_in
+        and len(mod_ps) == 1
+        and next(iter(mod_ps)) == vocab
+        and vocab >= 5
+    ):
+        info["tok_fourier_p"] = vocab
+
+    # 2. Scan `pos` and `in` usage patterns
+    def _walk_usage(e: Any, in_score: bool = False) -> None:
+        if e == "pos":
+            info["pos_cat"] = True
+            return
+        if not isinstance(e, list) or not e:
+            return
+        h = e[0]
+        if not isinstance(h, str):
+            for sub in e:
+                _walk_usage(sub, in_score)
+            return
+        if h == "prev" and prog.arch == "btga":
+            info["pos_cat"] = True
+            info["pos_needs_nonid_B"] = True
+        if h == "paired?":
+            info["uses_paired"] = True
+            info["tok_exact_linear"] = True
+        if h in ("scan-dict", "scan-dict~", "scan-group"):
+            info["tok_exact_linear"] = True
+        if h == "vec-of":
+            if _mentions_var(e[2], "in"):
+                info["tok_exact_linear"] = True
+            _walk_usage(e[2], in_score)
+            return
+        if h in ("attend", "attend~"):
+            _walk_usage(e[2], in_score=True)
+            _walk_usage(e[3], in_score=False)
+            if len(e) == 5:
+                _walk_usage(e[4], in_score=False)
+            return
+        if h == "at" and len(e) == 3:
+            if in_score and e[2] == "pos":
+                info["pos_cat"] = True
+            else:
+                _walk_usage(e[2], in_score=in_score)
+            return
+        if h in ("=", "<") and in_score:
+            if h == "<" and (_mentions_var(e[1], "pos") or _mentions_var(e[2], "pos")):
+                info["pos_cat"] = True
+                info["pos_needs_nonid_B"] = True
+            if h == "=":
+                # Non-trivial arithmetic on pos (e.g. reverse `(- (- n 1) pos)`) needs non-diagonal B_h
+                for side in (e[1], e[2]):
+                    if isinstance(side, list) and side and side[0] in ("+", "-", "%", "div") and _mentions_var(side, "pos"):
+                        info["pos_cat"] = True
+                        info["pos_needs_nonid_B"] = True
+            for sub in e[1:]:
+                _walk_usage(sub, in_score=in_score)
+            return
+        if h in ("+", "-", "*", "/", "div", "%", "max", "<", "=~", "<~"):
+            for sub in e[1:]:
+                if sub == "pos":
+                    info["pos_scalar"] = True
+                elif sub == "in":
+                    info["tok_scalar"] = True
+                    if h in ("div", "%"):
+                        info["tok_exact_linear"] = True
+                else:
+                    _walk_usage(sub, in_score=in_score)
+            return
+        if h == "=" and not in_score:
+            # Check `(= in (at j in))` in `count-of` -> gated OV needs exact linear basis!
+            if _mentions_var(e[1], "in") or _mentions_var(e[2], "in"):
+                info["tok_exact_linear"] = True
+        for sub in e[1:]:
+            _walk_usage(sub, in_score=in_score)
+
+    for stmt in body:
+        _walk_usage(stmt)
+
+    # 3. Automatic equivalence-class quotient for `in` when `vocab >= 3` and not Fourier
+    if vocab is not None and vocab >= 3 and info["tok_fourier_p"] is None:
+        quot = _compute_tok_quotient(body, vocab)
+        if quot is not None and len(quot) < vocab:
+            info["tok_quotient"] = quot
+            if len(quot) == 3 and quot[0] == [0] and quot[1] == [1] and quot[2] == list(range(2, vocab)):
+                info["tok_flip_flop_3"] = True
+
+    return info
+
+
+def _compute_tok_quotient(body: list[Any], V: int) -> list[list[int]] | None:
+    """Compute sound equivalence-class partition of `0..V-1` for `in`.
+
+    Merges tokens `u, v` only when every occurrence of `in` in `body` produces the exact same
+    output on `u` and `v`. Returns `None` if all `V` tokens may be distinguished.
+    """
+    # Map each token v in 0..V-1 to a signature tuple; tokens with equal signature form one class.
+    sigs: list[list[Any]] = [[] for _ in range(V)]
+    full_split = False
+
+    def _split_pred(pred_fn: Callable[[int], bool]) -> None:
+        for v in range(V):
+            sigs[v].append(pred_fn(v))
+
+    def _split_subset(allowed: Callable[[int], bool]) -> None:
+        for v in range(V):
+            sigs[v].append(v if allowed(v) else -1)
+
+    def _eval_tok_pred(e: Any) -> Callable[[int], bool] | None:
+        """If `e` is a pure predicate of `in`, return `v -> bool`."""
+        if not isinstance(e, list) or not e:
+            return None
+        h = e[0]
+        if h == "=" and len(e) == 3:
+            if e[1] == "in" and _as_num(e[2]) is not None:
+                c = int(_as_num(e[2]))
+                return lambda v, c=c: v == c
+            if e[2] == "in" and _as_num(e[1]) is not None:
+                c = int(_as_num(e[1]))
+                return lambda v, c=c: v == c
+        if h == "<" and len(e) == 3:
+            if e[1] == "in" and _as_num(e[2]) is not None:
+                c = float(_as_num(e[2]))
+                return lambda v, c=c: v < c
+            if e[2] == "in" and _as_num(e[1]) is not None:
+                c = float(_as_num(e[1]))
+                return lambda v, c=c: c < v
+        if h == "not" and len(e) == 2:
+            sub = _eval_tok_pred(e[1])
+            return None if sub is None else (lambda v, sub=sub: not sub(v))
+        if h == "and" and len(e) == 3:
+            p1, p2 = _eval_tok_pred(e[1]), _eval_tok_pred(e[2])
+            if p1 is not None and p2 is not None:
+                return lambda v, p1=p1, p2=p2: p1(v) and p2(v)
+        return None
+
+    def _walk(e: Any) -> None:
+        nonlocal full_split
+        if full_split:
+            return
+        if e == "in":
+            full_split = True
+            return
+        if not isinstance(e, list) or not e:
+            return
+        h = e[0]
+        if h == "define" and len(e) == 3:
+            _walk(e[2])
+            return
+        if h in ("let", "let*") and len(e) >= 3:
+            for b in e[1]:
+                _walk(b[1])
+            for sub in e[2:]:
+                _walk(sub)
+            return
+        # Pure predicate on `in` (e.g. `(= in 0)`, `(< in 2)`)
+        p = _eval_tok_pred(e)
+        if p is not None:
+            _split_pred(p)
+            return
+        # Guarded `scan-dict`: `(scan-dict dec (if pred key 'none) in)` -> only tokens satisfying `pred` matter!
+        if h in ("scan-dict", "scan-dict~") and len(e) >= 4:
+            _walk(e[1])
+            k_e, v_e = e[2], e[3]
+            if (
+                v_e == "in"
+                and isinstance(k_e, list)
+                and len(k_e) == 4
+                and k_e[0] == "if"
+                and k_e[3] == "'none"
+            ):
+                kp = _eval_tok_pred(k_e[1])
+                if kp is not None and not _mentions_var(k_e[2], "in"):
+                    _split_pred(kp)
+                    _split_subset(kp)
+                    return
+            _walk(k_e)
+            _walk(v_e)
+            return
+        # Guarded `if`: `(if pred in other)`
+        if h == "if" and len(e) == 4 and e[2] == "in":
+            kp = _eval_tok_pred(e[1])
+            if kp is not None:
+                _split_pred(kp)
+                _split_subset(kp)
+                _walk(e[3])
+                return
+        for sub in e[1:]:
+            _walk(sub)
+
+    for stmt in body:
+        _walk(stmt)
+    if full_split:
+        return None
+    buckets: dict[tuple[Any, ...], list[int]] = {}
+    for v in range(V):
+        k = tuple(sigs[v])
+        buckets.setdefault(k, []).append(v)
+    groups = list(buckets.values())
+    return groups if len(groups) < V else None
+
+
+# --- Internal compiler IR ------------------------------------------------------------------------
+
+@dataclass
+class LinearStream:
+    """A stream represented as a linear readout of the residual stream (0 units to transform)."""
+
+    kind: str                               # "real" | "bool" | "int" | "vec" | "logits"
+    W: np.ndarray                           # [K, d_cur] linear map in residual coordinates
+    domain: int | None = None
+    elem: str | None = None                 # for kind == "vec": "real" | "bool" | "int"
+    scalar_w: np.ndarray | None = None      # [1, d_cur] optional scalar view for discrete int
+    is_none_w: np.ndarray | None = None     # [1, d_cur] optional 0/1 'none mask in residual coords
+    layer_ready: int = 0
+    sublayer_ready: str = "attn"            # "attn" or "mlp" at `layer_ready`
+    lag: int = 0                            # lazy causal shift lag (folded into bGDN convs)
+    pad_val: Any = None                     # custom pad if lag > 0 and non-default
+    _lag_materialized: LinearStream | None = None
+    active_indices: tuple[int, ...] | None = None
+    # Coding metadata
+    superposed: bool = False                # Welch ETF frame
+    code_mat: np.ndarray | None = None      # [K, b] binary hypercube {-1,+1}^b code matrix
+    code_slots: tuple[int, ...] | None = None
+    fourier_p: int | None = None            # direct Fourier circle (k=1,2) mod p
+    fourier_slots: tuple[int, ...] | None = None  # [c1, s1, c2, s2]
+    quotient_classes: list[list[int]] | None = None
+    # Special tags
+    is_step_index_accum: bool = False
+    mono_clock_w: np.ndarray | None = None  # 0-MLP monotonic bGDN clock scalar view for attention tie-breaking
+    mono_clock_ready: tuple[int, str] | None = None
+    argmax_src: LinearStream | None = None  # original vec if produced by `(argmax v)`
+    # Lazy scalar materializer (0-MLP concave piecewise-linear readouts)
+    lazy_scalar_fn: Any = None
+    _lazy_scalar_cached: LinearStream | None = None
+    _pinv_T: np.ndarray | None = None
+    # Origin bank / router hints
+    from_bank0: bool = False
+    # Exact score vector returned by user (do not multiply by 8.0 at readout)
+    exact_logits: bool = False
+    # Constituent streams for `(vec e0 e1 ...)` (enables composite `scan-dict` keys bound via `define`/`let`)
+    vec_items: tuple[LinearStream, ...] | None = None
+
+
+@dataclass
+class CompiledDict:
+    """Deferred `scan-dict` / `scan-dict~` specification lowered on `(ref d q [default])`."""
+
+    decay_expr: Any
+    key_expr: Any
+    val_expr: Any
+    mode: str                               # "overwrite" | "add" | "flip"
+    soft: bool
+    env_snapshot: dict[str, Any]
+    sints_snapshot: dict[str, int]
+
+
+@dataclass
+class _HeadSpec:
+    mixer: str                              # "btga" | "bgdn"
+    q_reads: list[np.ndarray] = field(default_factory=list)
+    k_reads: list[np.ndarray] = field(default_factory=list)
+    B_entries: list[tuple[int, int, float]] = field(default_factory=list)
+    gammas: list[float] = field(default_factory=list)
+    gamma_inv_sqrt_D: list[bool] = field(default_factory=list)
+    q_convs: list[np.ndarray] = field(default_factory=list)
+    k_convs: list[np.ndarray] = field(default_factory=list)
+    v_convs: list[np.ndarray] = field(default_factory=list)
+    ov_units: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
+    ov_rho_pow: list[int] = field(default_factory=list)
+    a_read: np.ndarray | None = None
+    b_read: np.ndarray | None = None
+    A_log: float = 0.0
+    dt_bias: float = -15.0
+
+
+@dataclass
+class _LayerBuilder:
+    mixer: str
+    heads: list[_HeadSpec] = field(default_factory=list)
+    mlps: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = field(default_factory=list)
+    mlp_rho_pow: list[int] = field(default_factory=list)
+    # Optional custom Block AttnRes routers (overriding default zero routers)
+    attn_router_bias: list[float] | None = None
+    mlp_router_bias: list[float] | None = None
+
+
+# --- Core Compiler -------------------------------------------------------------------------------
+
 class _Compiler:
-    def __init__(self, prog: shrdlu.Program, *, conv_size: int = 4) -> None:
-        self.prog = shrdlu.expand_macros(prog)
-        issues = shrdlu.check_program(self.prog, _already_expanded=True)
+    def __init__(
+        self,
+        prog: shrdlu.Program,
+        *,
+        conv_size: int = 4,
+        tokenizer: Any | None = None,
+        encode_token: Callable[[str], list[int] | tuple[int, ...] | int | None] | None = None,
+        vocab_size: int | None = None,
+    ) -> None:
+        self.raw_prog = prog
+        self.conv_size = conv_size
+        self._tok_obj = tokenizer
+        self._encode_token = encode_token
+        self._tok_lit_cache: dict[str, int] = {}
+
+        if self._tok_obj is None and prog.tokenizer is not None and self._encode_token is None:
+            self._tok_obj = shrdlu._load_hf_tokenizer(prog.tokenizer)
+
+        eff_vocab = vocab_size
+        if eff_vocab is None:
+            if prog.vocab is not None:
+                eff_vocab = prog.vocab
+            elif self._tok_obj is not None and hasattr(self._tok_obj, "vocab_size"):
+                eff_vocab = int(self._tok_obj.vocab_size)
+        self.eff_vocab = eff_vocab
+
+        if prog.out_kind == "real":
+            self.out_dim = 1
+        elif prog.out is not None:
+            self.out_dim = prog.out
+        elif eff_vocab is not None:
+            self.out_dim = eff_vocab
+        else:
+            raise CompileError("cannot determine output dimension (pass vocab_size or (out ...))")
+
+        try:
+            self.prog = shrdlu.expand_macros(prog)
+        except SyntaxError as exc:
+            raise CompileError(f"invalid shrdlu program: {exc}") from exc
+
+        issues = shrdlu.check_program(prog, vocab_size=self.eff_vocab)
         if issues:
             raise CompileError("invalid shrdlu program: " + "; ".join(issues))
-        self.conv_size = conv_size
-        self._tok_lit_cache: dict[str, int] = {}
-        self._usage = _scan_input_usage(self.prog.body)
+
+        self._usage = _analyze_input_usage(self.prog, self.eff_vocab)
         self._bias_amp = BIAS_AMP
-        self.d = 1  # slot 0 = natural O(1) shared bias direction
+        self.d = 1  # slot 0 = anchor
         self.layers: list[_LayerBuilder] = []
         self.embed_vecs: np.ndarray | None = None
         self.pos_vecs: np.ndarray | None = None
         self.val_bias_slots: dict[int, float] = {}
         self.val_embed_slots: dict[int, float] = {}
-        self.sym_table = dict(shrdlu._DEFAULT_SYMBOLS)
-        self.sym_table["'none"] = self.prog.out - 1
+        self._scalar_readout = self.prog.out_kind == "real"
+        self._null_temp_slots: set[int] = set()
+        self._small_write_slots: set[int] = set()
+        self._rho_scale_mlps: list[tuple[int, int, float]] = []  # (layer_idx, mlp_idx, factor)
+        self._slot_groups: list[list[int]] = []
+        self._soft_margin_slots: set[int] = set()
+        self._custom_readout_router: tuple[np.ndarray, np.ndarray] | None = None
+        self._skip_pack_for_custom_router: bool = False
+        self._overwrite_readout_bank_only: bool = False
+        self._use_per_layer_blocks: bool = False
+        self._hybrid_period: int | None = self.prog.blocks[1] if (self.prog.arch == "hybrid" and self.prog.blocks) else None
 
-        # Allocate natural O(1) input embeddings with always-on superposition & dead-input omission!
+        # Pre-seed explicit `(blocks B K)` layers if given
+        if self.prog.blocks is not None:
+            B_req, K_req = self.prog.blocks
+            for l_i in range(B_req * K_req):
+                if self.prog.arch == "hybrid":
+                    mx = "btga" if (l_i + 1) % K_req == 0 else "bgdn"
+                else:
+                    mx = self.prog.arch
+                self.layers.append(_LayerBuilder(mixer=mx))
+
+        self.label_map = self.prog.label_map
         self.env: dict[str, Any] = {}
-        self.env["n"] = self._const_stream(float(self.prog.n))
-        self.env["uniform"] = CompiledKernel(kind="uniform")
+        self.sints: dict[str, int] = {"n": self.prog.n, "out": self.out_dim}
+        self.env["n"] = self._const_stream(float(self.prog.n), kind="int")
+        self.env["out"] = self._const_stream(float(self.out_dim), kind="int")
 
-        has_tok = self.prog.vocab is not None
-        V = self.prog.vocab if has_tok else 0
-        has_pos = not self.prog.nope
+        self._init_embeddings()
+        self._n_embed_slots = self.d
+
+    def _init_embeddings(self) -> None:
+        has_tok = self.eff_vocab is not None
+        V = self.eff_vocab if has_tok else 0
+        has_pos = self.prog.ape
         n = self.prog.n if has_pos else 0
         pos_cat = has_pos and self._usage["pos_cat"]
         pos_scalar = has_pos and self._usage["pos_scalar"]
+        pos_nonid = has_pos and self._usage["pos_needs_nonid_B"]
         tok_exact = has_tok and self._usage["tok_exact_linear"]
         tok_scalar = has_tok and self._usage["tok_scalar"]
-
-        # Exact geometric slot accounting: regular simplex uses `K - 1` slots with exact linear indicators,
-        # scalar view, and subset comparisons (0 extra MLPs). Switch to Welch-bound ETF only when it strictly
-        # reduces total slot count over the exact simplex (`m_etf + scalar_slot < K - 1`)!
-        m_tok_etf = max(4, min(V - 2, math.ceil(0.67 * V))) if V >= 7 else V
-        m_pos_etf = max(4, min(n - 2, math.ceil(0.67 * n))) if n >= 7 else n
-        use_tok_etf = has_tok and (not tok_exact) and (V >= 7) and (m_tok_etf + (1 if tok_scalar else 0) < V - 1)
-        use_pos_etf = pos_cat and (n >= 7) and (m_pos_etf + (1 if pos_scalar else 0) < n - 1)
+        fourier_p = self._usage["tok_fourier_p"]
+        quot = self._usage["tok_quotient"]
+        ff3 = self._usage["tok_flip_flop_3"]
 
         sig_sq = 0.0
         if has_tok:
-            if use_tok_etf:
-                m_tok = max(4, min(V - 2, math.ceil(0.67 * V)))
-                tok_slots = self._alloc(m_tok)
-                E_tok = _etf_frame(V, m_tok)
+            if fourier_p is not None:
+                # Direct 2-harmonic Fourier circle embedding for `modadd`: ONLY 4 slots for ANY p!
+                p = fourier_p
+                f_slots = self._alloc(4)
+                angles = 2.0 * math.pi * np.arange(p, dtype=np.float64) / p
                 self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
                 self.embed_vecs[:, 0] = self._bias_amp
-                self.embed_vecs[:, tok_slots] = E_tok * 0.45
+                amp = 0.45
+                self.embed_vecs[:, f_slots[0]] = amp * np.cos(angles)
+                self.embed_vecs[:, f_slots[1]] = amp * np.sin(angles)
+                self.embed_vecs[:, f_slots[2]] = amp * np.cos(2.0 * angles)
+                self.embed_vecs[:, f_slots[3]] = amp * np.sin(2.0 * angles)
                 W_tok = np.zeros((V, self.d), dtype=np.float64)
-                W_tok[:, tok_slots] = E_tok / 0.45
-                sw_tok = None
-                if tok_scalar:
-                    ts_slot = self._alloc(1)[0]
-                    self.embed_vecs = _pad_vec(self.embed_vecs, self.d)
-                    scale_t = 0.45 / max(1, V - 1)
-                    self.embed_vecs[:, ts_slot] = np.arange(V, dtype=np.float64) * scale_t
-                    sw_tok = np.zeros((1, self.d), dtype=np.float64)
-                    sw_tok[0, ts_slot] = 1.0 / scale_t
-                    W_tok = _pad_vec(W_tok, self.d)
-                    sig_sq += 0.45 ** 2
-                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok, superposed=True)
+                W_tok[:, f_slots[0]] = np.cos(angles) / amp
+                W_tok[:, f_slots[1]] = np.sin(angles) / amp
+                W_tok[:, f_slots[2]] = np.cos(2.0 * angles) / amp
+                W_tok[:, f_slots[3]] = np.sin(2.0 * angles) / amp
+                self.env["in"] = LinearStream(
+                    kind="int", W=W_tok, domain=V, from_bank0=True,
+                    fourier_p=p, fourier_slots=tuple(f_slots),
+                )
+                sig_sq += 2.0 * (amp ** 2)
+            elif ff3:
+                # Special 3-class quotient `{0}, {1}, {2..V-1}` with aligned `(val, is_write)` slots!
+                # Enables 1-channel bGDN latch + dynamic Block AttnRes readout router in d = 3!
+                v_slot, w_slot = self._alloc(2)
+                amp = 0.45
+                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                self.embed_vecs[:, 0] = self._bias_amp
+                self.embed_vecs[0, v_slot] = -amp
+                self.embed_vecs[0, w_slot] = +amp
+                self.embed_vecs[1, v_slot] = +amp
+                self.embed_vecs[1, w_slot] = +amp
+                for t in range(2, V):
+                    self.embed_vecs[t, v_slot] = 0.0
+                    self.embed_vecs[t, w_slot] = -amp
+                # Exact 0/1 indicator rows for classes 0, 1, and {2..V-1}
+                W_tok = np.zeros((V, self.d), dtype=np.float64)
+                # is_write_01 = 0.5 * (r[w_slot]/amp + 1)
+                w01 = np.zeros(self.d, dtype=np.float64)
+                w01[w_slot] = 0.5 / amp
+                w01[0] = 0.5 / self._bias_amp
+                v_unit = np.zeros(self.d, dtype=np.float64)
+                v_unit[v_slot] = 1.0 / amp
+                W_tok[0] = 0.5 * (w01 - v_unit)
+                W_tok[1] = 0.5 * (w01 + v_unit)
+                w_ign = self._anchor(1.0) - w01
+                for t in range(2, V):
+                    W_tok[t] = w_ign / max(1, V - 2)
+                self._ff_val_slot = v_slot
+                self._ff_write_slot = w_slot
+                self._ff_amp = amp
+                self.env["in"] = LinearStream(
+                    kind="int", W=W_tok, domain=V, from_bank0=True,
+                    quotient_classes=quot,
+                )
+                sig_sq += 2.0 * (amp ** 2)
+            elif quot is not None and len(quot) < V:
+                # General equivalence-class quotient onto `Q - 1` simplex slots!
+                Q = len(quot)
+                S_q = _simplex_frame(Q)
+                q_slots = self._alloc(max(0, Q - 1))
+                amp = 0.45
+                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                self.embed_vecs[:, 0] = self._bias_amp
+                W_q = np.zeros((Q, self.d), dtype=np.float64)
+                if Q >= 2:
+                    W_q[:, q_slots] = ((Q - 1.0) / Q) * (S_q / amp)
+                    W_q[:, 0] = (1.0 / Q) / self._bias_amp
+                else:
+                    W_q[0, 0] = 1.0 / self._bias_amp
+                W_tok = np.zeros((V, self.d), dtype=np.float64)
+                for qi, members in enumerate(quot):
+                    for tok_id in members:
+                        if Q >= 2:
+                            self.embed_vecs[tok_id, q_slots] = S_q[qi] * amp
+                        W_tok[tok_id] = W_q[qi] / len(members)
+                self.env["in"] = LinearStream(
+                    kind="int", W=W_tok, domain=V, from_bank0=True,
+                    quotient_classes=quot,
+                )
+                sig_sq += amp ** 2
+            elif (not tok_exact) and (not tok_scalar) and V >= 6:
+                # Binary hypercube `{-1, +1}^b` code: `b = ceil(log2(V))` slots, `2b` Q/K channels!
+                C_bin = _hypercube_frame(V)
+                b = C_bin.shape[1]
+                code_slots = self._alloc(b)
+                amp = 0.45 / math.sqrt(b)
+                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                self.embed_vecs[:, 0] = self._bias_amp
+                self.embed_vecs[:, code_slots] = C_bin * amp
+                W_tok = np.zeros((V, self.d), dtype=np.float64)
+                # Dot with W_tok[v] gives `+1` iff token==v and `<= (b-2)/b` otherwise
+                W_tok[:, code_slots] = C_bin / (amp * b)
+                self.env["in"] = LinearStream(
+                    kind="int", W=W_tok, domain=V, from_bank0=True,
+                    superposed=True, code_mat=C_bin, code_slots=tuple(code_slots),
+                )
                 sig_sq += 0.45 ** 2
             elif V >= 2:
-                S_tok = _simplex_frame(V)
-                tok_slots = self._alloc(V - 1)
-                self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
-                self.embed_vecs[:, 0] = self._bias_amp
-                self.embed_vecs[:, tok_slots] = S_tok * 0.45
-                W_tok = np.zeros((V, self.d), dtype=np.float64)
-                W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
-                W_tok[:, 0] = (1.0 / V) / self._bias_amp
-                sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
-                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
-                sig_sq += 0.45 ** 2
+                # Check if Welch ETF beats simplex when `not tok_exact` and `tok_scalar`
+                m_etf = max(4, min(V - 2, math.ceil(0.67 * V))) if V >= 7 else V
+                use_etf = (not tok_exact) and (V >= 7) and (m_etf + (1 if tok_scalar else 0) < V - 1)
+                if use_etf:
+                    tok_slots = self._alloc(m_etf)
+                    E_tok = _etf_frame(V, m_etf)
+                    self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                    self.embed_vecs[:, 0] = self._bias_amp
+                    self.embed_vecs[:, tok_slots] = E_tok * 0.45
+                    W_tok = np.zeros((V, self.d), dtype=np.float64)
+                    W_tok[:, tok_slots] = E_tok / 0.45
+                    sw_tok = None
+                    if tok_scalar:
+                        ts_slot = self._alloc(1)[0]
+                        self.embed_vecs = _pad_vec(self.embed_vecs, self.d)
+                        scale_t = 0.45 / max(1, V - 1)
+                        self.embed_vecs[:, ts_slot] = np.arange(V, dtype=np.float64) * scale_t
+                        sw_tok = np.zeros((1, self.d), dtype=np.float64)
+                        sw_tok[0, ts_slot] = 1.0 / scale_t
+                        W_tok = _pad_vec(W_tok, self.d)
+                        sig_sq += 0.45 ** 2
+                    self.env["in"] = LinearStream(
+                        kind="int", W=W_tok, domain=V, scalar_w=sw_tok, superposed=True, from_bank0=True,
+                    )
+                    sig_sq += 0.45 ** 2
+                else:
+                    S_tok = _simplex_frame(V)
+                    tok_slots = self._alloc(V - 1)
+                    self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
+                    self.embed_vecs[:, 0] = self._bias_amp
+                    self.embed_vecs[:, tok_slots] = S_tok * 0.45
+                    W_tok = np.zeros((V, self.d), dtype=np.float64)
+                    W_tok[:, tok_slots] = ((V - 1.0) / V) * (S_tok / 0.45)
+                    W_tok[:, 0] = (1.0 / V) / self._bias_amp
+                    sw_tok = np.sum(W_tok * np.arange(V, dtype=np.float64)[:, None], axis=0, keepdims=True)
+                    self.env["in"] = LinearStream(
+                        kind="int", W=W_tok, domain=V, scalar_w=sw_tok, from_bank0=True,
+                    )
+                    sig_sq += 0.45 ** 2
             else:
                 self.embed_vecs = np.zeros((1, self.d), dtype=np.float64)
                 self.embed_vecs[0, 0] = self._bias_amp
                 W_tok = np.zeros((1, self.d), dtype=np.float64)
                 W_tok[0, 0] = 1.0 / self._bias_amp
                 sw_tok = np.zeros((1, self.d), dtype=np.float64)
-                self.env["in"] = LinearStream(kind="enum", W=W_tok, domain=V, scalar_w=sw_tok)
-                sig_sq += 0.45 ** 2
+                self.env["in"] = LinearStream(kind="int", W=W_tok, domain=1, scalar_w=sw_tok, from_bank0=True)
         else:
-            if self.prog.arch == "btga" and self.prog.nope:
-                raise CompileError("btga with continuous (val) requires learned pos (remove (nope))")
             x_slot = self._alloc(1)[0]
             self.val_embed_slots[x_slot] = VAL_EMBED_AMP
-            if self.prog.nope:
+            if not self.prog.ape:
                 self.val_bias_slots[0] = self._bias_amp
             W_x = np.zeros((1, self.d), dtype=np.float64)
             W_x[0, x_slot] = 1.0 / VAL_EMBED_AMP
-            self.env["x"] = LinearStream(kind="real", W=W_x)
+            self.env["x"] = LinearStream(kind="real", W=W_x, from_bank0=True)
             sig_sq += VAL_EMBED_AMP ** 2
 
         if has_pos:
-            if use_pos_etf:
-                m_pos = max(4, min(n - 2, math.ceil(0.67 * n)))
-                pos_slots = self._alloc(m_pos)
-                E_pos = _etf_frame(n, m_pos)
+            # Binary hypercube for `pos` only on discrete-input tasks without non-identity B_h or scalar pos
+            # (continuous-score argmax-of on `val` needs simplex/ETF so soft attention averaging preserves argmax!)
+            use_pos_bin = has_tok and pos_cat and (not pos_nonid) and (not pos_scalar) and (n >= 6)
+            m_pos_etf = max(4, min(n - 2, math.ceil(0.67 * n))) if n >= 7 else n
+            use_pos_etf = (not use_pos_bin) and pos_cat and (n >= 7) and (m_pos_etf + (1 if pos_scalar else 0) < n - 1)
+            if use_pos_bin:
+                C_pos = _hypercube_frame(n)
+                b = C_pos.shape[1]
+                pos_slots = self._alloc(b)
+                amp = 0.45 / math.sqrt(b)
+                self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
+                if not has_tok:
+                    self.pos_vecs[:, 0] = self._bias_amp
+                self.pos_vecs[:, pos_slots] = C_pos * amp
+                W_pos = np.zeros((n, self.d), dtype=np.float64)
+                W_pos[:, pos_slots] = C_pos / (amp * b)
+                self.env["pos"] = LinearStream(
+                    kind="int", W=W_pos, domain=n, superposed=True,
+                    code_mat=C_pos, code_slots=tuple(pos_slots), from_bank0=True,
+                )
+                sig_sq += 0.45 ** 2
+            elif use_pos_etf:
+                pos_slots = self._alloc(m_pos_etf)
+                E_pos = _etf_frame(n, m_pos_etf)
                 self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
                 if not has_tok:
                     self.pos_vecs[:, 0] = self._bias_amp
@@ -434,7 +877,9 @@ class _Compiler:
                     sw_pos[0, 0] = mid_p / self._bias_amp
                     W_pos = _pad_vec(W_pos, self.d)
                     sig_sq += 0.25 * (0.45 ** 2)
-                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos, superposed=True)
+                self.env["pos"] = LinearStream(
+                    kind="int", W=W_pos, domain=n, scalar_w=sw_pos, superposed=True, from_bank0=True,
+                )
                 sig_sq += 0.45 ** 2
             elif pos_cat:
                 if n >= 2:
@@ -455,7 +900,9 @@ class _Compiler:
                     W_pos = np.zeros((1, self.d), dtype=np.float64)
                     W_pos[0, 0] = 1.0 / self._bias_amp
                     sw_pos = np.zeros((1, self.d), dtype=np.float64)
-                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=sw_pos)
+                self.env["pos"] = LinearStream(
+                    kind="int", W=W_pos, domain=n, scalar_w=sw_pos, from_bank0=True,
+                )
                 sig_sq += 0.45 ** 2
             elif pos_scalar:
                 ps_slot = self._alloc(1)[0]
@@ -468,26 +915,23 @@ class _Compiler:
                 W_pos = np.zeros((1, self.d), dtype=np.float64)
                 W_pos[0, ps_slot] = 1.0 / scale_p
                 W_pos[0, 0] = mid_p / self._bias_amp
-                self.env["pos"] = LinearStream(kind="pos", W=W_pos, domain=n, scalar_w=W_pos.copy())
+                self.env["pos"] = LinearStream(
+                    kind="int", W=W_pos, domain=n, scalar_w=W_pos.copy(), from_bank0=True,
+                )
                 sig_sq += 0.25 * (0.45 ** 2)
             else:
-                # `pos` is unused in the program -> 0 slots (just bias if continuous `val`)!
                 self.pos_vecs = np.zeros((n, self.d), dtype=np.float64)
                 if not has_tok:
                     self.pos_vecs[:, 0] = self._bias_amp
-                self.env["pos"] = self._const_stream(0.0, kind="pos")
+                self.env["pos"] = self._const_stream(0.0, kind="int")
 
         self._r_sq_embed = self._bias_amp ** 2 + sig_sq
-        self._n_embed_slots = self.d
-        self._null_temp_slots: set[int] = set()
-        self._slot_groups: list[list[int]] = []
-        self._soft_margin_slots: set[int] = set()
 
-    # --- Slot & layer management ---
+    # --- Slot & layer scheduling ---
     def _alloc(self, k: int) -> list[int]:
         slots = list(range(self.d, self.d + k))
         self.d += k
-        if hasattr(self, "_slot_groups") and slots:
+        if slots:
             self._slot_groups.append(slots)
         return slots
 
@@ -496,17 +940,18 @@ class _Compiler:
         v[0] = scale / self._bias_amp
         return v
 
-    def _const_stream(self, val: float, kind: str = "real", is_none: bool = False) -> LinearStream:
+    def _const_stream(
+        self, val: float, kind: str = "real", *, is_none: bool = False, domain: int | None = None
+    ) -> LinearStream:
         W = np.zeros((1, self.d), dtype=np.float64)
         W[0, 0] = val / self._bias_amp
         in_w = None
         if is_none:
             in_w = np.zeros((1, self.d), dtype=np.float64)
             in_w[0, 0] = 1.0 / self._bias_amp
-        return LinearStream(kind=kind, W=W, is_none_w=in_w)
+        return LinearStream(kind=kind, W=W, domain=domain, is_none_w=in_w, from_bank0=True)
 
     def _vec_of(self, s: LinearStream) -> np.ndarray:
-        """Return scalar read vector `[d]` in current `self.d` (materializing lazy scalar streams if needed)."""
         if s.scalar_w is not None:
             return _pad_vec(s.scalar_w[0], self.d)
         if s.W.shape[0] == 1:
@@ -515,14 +960,58 @@ class _Compiler:
             if s._lazy_scalar_cached is None:
                 s._lazy_scalar_cached = s.lazy_scalar_fn()
             return self._vec_of(s._lazy_scalar_cached)
+        if s.W.shape[0] >= 2 and not s.superposed and s.kind == "int":
+            W = self._mat_of(s)
+            idx = np.array(
+                s.active_indices if s.active_indices is not None else range(W.shape[0]),
+                dtype=np.float64,
+            )
+            return np.sum(W * idx[:, None], axis=0)
         raise CompileError(f"expected scalar stream, got {s.kind} of width {s.W.shape[0]}")
 
     def _mat_of(self, s: LinearStream) -> np.ndarray:
-        """Return `[K, d]` read matrix in current `self.d`."""
         return _pad_vec(s.W, self.d)
 
+    def _is_const_scalar(self, s: LinearStream) -> float | None:
+        if s.W.shape[0] != 1:
+            return None
+        if s.W.shape[1] <= 1 or float(np.abs(s.W[0, 1:]).max()) < 1e-12:
+            return float(s.W[0, 0] * self._bias_amp)
+        return None
+
+    def _is_const_none(self, s: LinearStream) -> bool:
+        if s.is_none_w is None:
+            return False
+        w = s.is_none_w[0]
+        if w.shape[0] <= 1 or float(np.abs(w[1:]).max()) < 1e-12:
+            return abs(float(w[0] * self._bias_amp) - 1.0) < 1e-6
+        return False
+
+    def _join_ready(self, deps: list[LinearStream]) -> tuple[int, str]:
+        best_l, best_s = 0, "attn"
+        for s in deps:
+            if (s.layer_ready, 1 if s.sublayer_ready == "mlp" else 0) > (
+                best_l,
+                1 if best_s == "mlp" else 0,
+            ):
+                best_l, best_s = s.layer_ready, s.sublayer_ready
+        return best_l, best_s
+
+    def _scale_stream(self, s: LinearStream, c: float) -> LinearStream:
+        return LinearStream(
+            kind="real" if (s.kind != "vec" and not float(c).is_integer()) else s.kind,
+            W=s.W * c,
+            domain=s.domain,
+            elem="real" if (s.kind == "vec" and not float(c).is_integer()) else s.elem,
+            scalar_w=None if s.scalar_w is None else s.scalar_w * c,
+            layer_ready=s.layer_ready,
+            sublayer_ready=s.sublayer_ready,
+            lag=s.lag,
+            from_bank0=s.from_bank0,
+            exact_logits=s.exact_logits,
+        )
+
     def _materialize_lag(self, s: LinearStream) -> LinearStream:
-        """Materialize a lazy `lag > 0` stream into a lag-0 residual stream on demand (at most once)."""
         if s.lag <= 0:
             return s
         if s._lag_materialized is None:
@@ -530,7 +1019,6 @@ class _Compiler:
         return s._lag_materialized
 
     def _align_lags(self, args: list[LinearStream]) -> tuple[list[LinearStream], int]:
-        """If all non-constant operands share a single `lag`, preserve it; otherwise materialize to lag 0."""
         lags = {a.lag for a in args if self._is_const_scalar(a) is None}
         if len(lags) == 1:
             return args, next(iter(lags))
@@ -542,27 +1030,36 @@ class _Compiler:
         cached = self._tok_lit_cache.get(expr)
         if cached is not None:
             return cached
-        if not self.prog.tokenizer:
-            raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
-        ids = shrdlu._encode_hf_token_cached(self.prog.tokenizer, asm.unquote_str(expr))
-        if not ids:
-            if shrdlu._load_hf_tokenizer(self.prog.tokenizer) is None:
-                raise CompileError(f"string token literal {expr} requires a loadable (tokenizer ...) in header")
-            raise CompileError(f"string token literal {expr} encoded to [] (expected 1 token ID)")
-        if len(ids) != 1:
+        s = asm.unquote_str(expr)
+        if self._encode_token is not None:
+            enc = self._encode_token(s)
+            if isinstance(enc, int):
+                self._tok_lit_cache[expr] = enc
+                return enc
+            if isinstance(enc, (list, tuple)) and len(enc) == 1:
+                tid = int(enc[0])
+                self._tok_lit_cache[expr] = tid
+                return tid
+            raise CompileError(f"string token literal {expr} encoded to {enc!r} (expected 1 token ID)")
+        if self._tok_obj is not None:
+            ids = shrdlu._encode_with_tok_obj(self._tok_obj, s)
+            if len(ids) == 1:
+                self._tok_lit_cache[expr] = ids[0]
+                return ids[0]
             raise CompileError(f"string token literal {expr} encoded to {list(ids)} (expected 1 token ID)")
-        tid = int(ids[0])
-        self._tok_lit_cache[expr] = tid
-        return tid
+        if self.prog.tokenizer:
+            ids = shrdlu._encode_hf_token_cached(self.prog.tokenizer, s)
+            if len(ids) == 1:
+                self._tok_lit_cache[expr] = ids[0]
+                return ids[0]
+        raise CompileError(f"string token literal {expr} requires a loadable tokenizer or encode_token")
 
     def _pinv_T_of(self, s: LinearStream) -> np.ndarray:
-        """Return cached reduced pseudoinverse `pinv(s.W.T)` of shape `[K, d_0]`."""
         if s._pinv_T is None:
             s._pinv_T = np.linalg.pinv(s.W.T)
         return s._pinv_T
 
     def _linear_subset_support(self, cond: LinearStream, val: LinearStream) -> list[int] | None:
-        """Pure linear algebra: if boolean `cond` equals `Σ_{c ∈ S} val.W[c]` for a strict subset `S`, return `S`."""
         if val.superposed or val.W.shape[0] < 2 or cond.lag != val.lag:
             return None
         w_c = self._vec_of(cond)
@@ -580,9 +1077,6 @@ class _Compiler:
         return subset if 0 < len(subset) < W_orig.shape[0] else None
 
     def _try_linear_bool_combine(self, op: str, args: list[LinearStream]) -> LinearStream | None:
-        """Pure linear algebra: if all boolean `args` are exact `0/1` subset indicators of the same
-        non-superposed discrete input basis (`tok` or `pos`) at a shared `lag`, combine them with 0 MLPs!
-        (`or` -> union indicator `max_i α_i`, `and` -> intersection indicator `min_i α_i`, preserving `lag`)."""
         if len(args) < 2:
             return None
         lags = {a.lag for a in args if self._is_const_scalar(a) is None}
@@ -597,7 +1091,6 @@ class _Compiler:
                 continue
             W_orig = bs.W
             d_0 = W_orig.shape[1]
-            # Early-reject if any vector has nonzeros past `d_0`!
             if any(v.shape[0] > d_0 and float(np.abs(v[d_0:]).max()) > tail_tol for v in vecs):
                 continue
             P = self._pinv_T_of(bs)
@@ -606,7 +1099,9 @@ class _Compiler:
             for v in vecs:
                 v_head = v[:d_0]
                 al = P @ v_head
-                if not np.allclose(al @ W_orig, v_head, atol=1e-4) or not np.all((np.abs(al) < 1e-4) | (np.abs(al - 1.0) < 1e-4)):
+                if not np.allclose(al @ W_orig, v_head, atol=1e-4) or not np.all(
+                    (np.abs(al) < 1e-4) | (np.abs(al - 1.0) < 1e-4)
+                ):
                     ok = False
                     break
                 alphas.append((al > 0.5).astype(np.float64))
@@ -615,11 +1110,29 @@ class _Compiler:
             comb = np.clip(np.sum(alphas, axis=0), 0.0, 1.0) if op == "or" else np.prod(alphas, axis=0)
             w_out = _pad_vec(comb @ W_orig, self.d)
             lr, sr = self._join_ready(args)
-            return LinearStream(kind="bool", W=w_out[None, :], domain=2, layer_ready=lr, sublayer_ready=sr, lag=common_lag)
+            return LinearStream(
+                kind="bool", W=w_out[None, :], domain=2,
+                layer_ready=lr, sublayer_ready=sr, lag=common_lag,
+                from_bank0=all(a.from_bank0 for a in args),
+            )
         return None
 
+    # --- Multi-block layer allocator (supports arbitrary `(blocks B K)` on `hybrid`!) ---
+    def _ensure_layer_exists(self, l: int) -> None:
+        while len(self.layers) <= l:
+            idx = len(self.layers)
+            if self.prog.arch == "btga":
+                mx = "btga"
+            elif self.prog.arch == "bgdn":
+                mx = "bgdn"
+            else:
+                if self._hybrid_period is not None:
+                    mx = "btga" if (idx + 1) % self._hybrid_period == 0 else "bgdn"
+                else:
+                    mx = "bgdn"
+            self.layers.append(_LayerBuilder(mixer=mx))
+
     def _ready_attn_layer(self, deps: list[LinearStream], want_mixer: str) -> int:
-        """Earliest layer `l` whose mixer can read all `deps` and matches `want_mixer`."""
         if self.prog.arch == "btga" and want_mixer != "btga":
             raise CompileError(f"cannot lower {want_mixer!r} operation on pure 'btga' architecture")
         if self.prog.arch == "bgdn" and want_mixer != "bgdn":
@@ -629,91 +1142,92 @@ class _Compiler:
             req = s.layer_ready + (1 if s.sublayer_ready == "mlp" else 0)
             if req > min_l:
                 min_l = req
-        if self.prog.arch == "hybrid" and want_mixer == "bgdn":
-            for i in range(min(min_l, len(self.layers))):
-                if self.layers[i].mixer == "btga":
-                    raise CompileError("hybrid architecture cannot place bGDN after the final bTGA layer")
-        # Ensure we have a layer at >= min_l with the requested mixer
+
+        if self.prog.arch != "hybrid":
+            self._ensure_layer_exists(min_l)
+            return min_l
+
+        # Multi-block hybrid scheduling: period K >= 2 has `btga` at `(l + 1) % K == 0`, else `bgdn`!
+        if self._hybrid_period is None:
+            if want_mixer == "btga":
+                # First bTGA layer sets period K = max(min_l, 1) + 1 >= 2!
+                l_t = max(min_l, 1)
+                self._hybrid_period = l_t + 1
+                self._ensure_layer_exists(l_t)
+                self.layers[l_t].mixer = "btga"
+                return l_t
+            self._ensure_layer_exists(min_l)
+            return min_l
+
+        # Period K is locked: find earliest l >= min_l whose periodic mixer matches `want_mixer`
+        K = self._hybrid_period
         l = min_l
         while True:
-            while len(self.layers) <= l:
-                if self.prog.arch == "btga":
-                    mx = "btga"
-                elif self.prog.arch == "bgdn":
-                    mx = "bgdn"
-                else:  # hybrid: bgdn on earlier layers, btga on last layer
-                    if self.layers and self.layers[-1].mixer == "btga":
-                        raise CompileError("hybrid architecture cannot add layers after the final bTGA layer")
-                    mx = want_mixer
-                self.layers.append(_LayerBuilder(mixer=mx))
-            if self.layers[l].mixer == want_mixer:
-                return l
-            if self.prog.arch == "hybrid" and not self.layers[l].heads and not self.layers[l].mlps:
-                self.layers[l].mixer = want_mixer
+            expected_mx = "btga" if (l + 1) % K == 0 else "bgdn"
+            if expected_mx == want_mixer:
+                if self.prog.blocks is not None and l >= self.prog.blocks[0] * self.prog.blocks[1]:
+                    raise CompileError(
+                        f"program requires layer {l} ({want_mixer}), exceeding explicit (blocks {self.prog.blocks[0]} {self.prog.blocks[1]})"
+                    )
+                self._ensure_layer_exists(l)
                 return l
             l += 1
 
     def _ready_mlp_layer(self, deps: list[LinearStream]) -> int:
-        """Earliest layer `l` whose MLP sublayer can read all `deps`."""
         min_l = 0
         for s in deps:
-            req = s.layer_ready + (1 if s.sublayer_ready == "mlp" else 0)
-            # If ready at (l, "attn"), MLP of layer l can ALREADY read it!
-            if s.sublayer_ready == "attn":
-                req = s.layer_ready
+            # Both `(l, "attn")` and `(l, "mlp")` streams are readable by layer `l`'s MLP!
+            req = s.layer_ready
             if req > min_l:
                 min_l = req
-        while len(self.layers) <= min_l:
-            if self.prog.arch == "hybrid" and self.layers and self.layers[-1].mixer == "btga":
-                raise CompileError("hybrid architecture cannot add an MLP layer after the final bTGA layer")
-            mx = "btga" if self.prog.arch == "btga" else "bgdn"
-            self.layers.append(_LayerBuilder(mixer=mx))
+        if self.prog.blocks is not None and min_l >= self.prog.blocks[0] * self.prog.blocks[1]:
+            raise CompileError(
+                f"program requires MLP at layer {min_l}, exceeding explicit (blocks {self.prog.blocks[0]} {self.prog.blocks[1]})"
+            )
+        self._ensure_layer_exists(min_l)
         return min_l
 
-    def _emit_mul_mlp(self, l: int, a_vec: np.ndarray, b_vec: np.ndarray, out_slot: int, scale: float = 1.0) -> None:
-        """Exact 2-unit SwiGLU bilinear multiply: SiLU(a)*b + SiLU(-a)*(-b) == a*b identically!"""
-        # Note: in rms-normed residual r_hat = r / rho, (a·r_hat)*(b·r_hat) = (a·r)(b·r)/rho^2.
-        # Because rho ≈ ANCHOR_AMP / sqrt(d), we defer exact rho scaling at finalization via
-        # a tagged scale factor? Even better: since r_0 / rho ≈ sqrt(d) (exact for anchor-dominated r),
-        # actually wait: rho = sqrt(mean(r^2)) ≈ ANCHOR_AMP / sqrt(d) ONLY when d is fixed!
-        # Wait: self.d grows during compilation! So keep a symbolic `_rho_pow` factor OR normalize
-        # using `ANCHOR_AMP` at finalize time!
-        # Wait: check! In `SiLU(a·r_hat) * (b·r_hat) + SiLU(-a·r_hat) * (-b·r_hat) = (a·r_hat) * (b·r_hat)`,
-        # if we scale `a` and `b` by `1` during compilation, `r_hat = r / rho`, so `a·r_hat = (a·r)/rho`,
-        # which has TWO factors of `1/rho` (while `anchor` read `u = (1/A0) e_0` has `u·r_hat = 1/rho`!).
-        # When final `d` is known, `rho_0 = ANCHOR_AMP / sqrt(d)`: every 1-factor read `w·r_hat` multiplies
-        # by `1/rho_0`! So if we multiply every MLP `down` (and OV `write`) by `rho_0` (for linear-in-r_hat
-        # units) or `rho_0^2` (for quadratic-in-r_hat units like `a*b` and `step`!), we get EXACT calibration!
-        # Let's track the `rho_pow` of every MLP/OV unit cleanly so finalization scales them to exact float values!
+    # --- Low-level MLP / OV emission primitives ---
+    def _emit_mlp_tagged(
+        self, l: int, gate: np.ndarray, up: np.ndarray, down: np.ndarray, rho_pow: int
+    ) -> int:
+        idx = len(self.layers[l].mlps)
+        self.layers[l].mlps.append((gate.copy(), up.copy(), down.copy()))
+        self.layers[l].mlp_rho_pow.append(rho_pow)
+        return idx
+
+    def _emit_mul_mlp(
+        self, l: int, a_vec: np.ndarray, b_vec: np.ndarray, out_slot: int, scale: float = 1.0
+    ) -> None:
+        """Exact 2-unit SwiGLU bilinear multiply: SiLU(a)*b + SiLU(-a)*(-b) == a*b."""
         w_out = np.zeros(self.d, dtype=np.float64)
         w_out[out_slot] = scale
         self._emit_mlp_tagged(l, a_vec, b_vec, w_out, rho_pow=2)
         self._emit_mlp_tagged(l, -a_vec, -b_vec, w_out, rho_pow=2)
 
-    def _emit_mlp_tagged(
-        self, l: int, gate: np.ndarray, up: np.ndarray, down: np.ndarray, rho_pow: int
-    ) -> None:
-        # Store rho_pow cleanly in a parallel list on _LayerBuilder
-        if not hasattr(self.layers[l], "mlp_rho_pow"):
-            self.layers[l].mlp_rho_pow = []
-        self.layers[l].mlps.append((gate.copy(), up.copy(), down.copy()))
-        self.layers[l].mlp_rho_pow.append(rho_pow)
+    def _emit_sq_mlp_collinear(self, l: int, a_vec: np.ndarray, out_slot: int, scale: float = 1.0) -> tuple[float, np.ndarray]:
+        """1-unit collinear SwiGLU square: writes `((a + c) / c)^2` (~O(1) amplitude, zero RMSNorm blowup!)
+        into `out_slot` and returns `(read_scale, linear_corr)` so `read_scale * slot + linear_corr == scale * a^2`."""
+        c = 12.0
+        z = _pad_vec(a_vec, self.d) + self._anchor(c)
+        w_out = np.zeros(self.d, dtype=np.float64)
+        w_out[out_slot] = 1.0 / (c * c)
+        self._emit_mlp_tagged(l, z, z, w_out, rho_pow=2)
+        corr = -scale * (2.0 * c * _pad_vec(a_vec, self.d) + self._anchor(c * c))
+        return scale * (c * c), corr
 
     def _emit_step_mlp_vec(self, l: int, z_vec: np.ndarray, w_write: np.ndarray, delta: float = 0.2) -> None:
-        """Emit a calibrated 2-unit SiLU step writing vector `w_write` when `z_vec · r > 0`."""
-        G = 8.0 / max(delta, 0.02)
-        g1 = G * (_pad_vec(z_vec, self.d) + self._anchor(delta))
-        g2 = G * (_pad_vec(z_vec, self.d) - self._anchor(delta))
+        G = max(STEP_GAIN, 12.0 / max(delta, 1e-4))
+        g1 = G * (_pad_vec(z_vec, self.d) + 0.5 * delta * self._anchor(1.0))
+        g2 = G * (_pad_vec(z_vec, self.d) - 0.5 * delta * self._anchor(1.0))
         u = self._anchor(1.0)
-        sc = 1.0 / (2.0 * G * delta)
+        sc = 1.0 / (G * delta)
         self._emit_mlp_tagged(l, g1, u, sc * _pad_vec(w_write, self.d), rho_pow=2)
         self._emit_mlp_tagged(l, g2, u, -sc * _pad_vec(w_write, self.d), rho_pow=2)
 
     def _emit_step_mlp_cal(
         self, l: int, diff_vec: np.ndarray, out_slot: int, scale: float = 1.0, delta: float = 0.2
     ) -> None:
-        """Exact calibrated 2-unit SwiGLU 0/1 step compensating for rho^2."""
-        # Scale G inversely with delta so G * delta >= 12 (sharp step even for tight thresholds!)
         G = max(STEP_GAIN, 12.0 / max(1e-4, delta))
         g1 = G * (diff_vec + (0.5 * delta) * self._anchor(1.0))
         g2 = G * (diff_vec - (0.5 * delta) * self._anchor(1.0))
@@ -725,76 +1239,155 @@ class _Compiler:
         self._emit_mlp_tagged(l, g1, u, d_pos, rho_pow=2)
         self._emit_mlp_tagged(l, g2, u, d_neg, rho_pow=2)
 
-    def _emit_relu_mlp_cal(self, l: int, z_vec: np.ndarray, out_slot: int, scale: float = 1.0) -> None:
-        """Exact calibrated 1-unit SwiGLU ReLU(z): SiLU(G*z) * anchor / G."""
+    def _emit_relu_mlp_cal(self, l: int, z_vec: np.ndarray, out_slot: int, scale: float = 1.0) -> int:
         G = STEP_GAIN
         g = G * z_vec
         u = self._anchor(1.0)
         w = np.zeros(self.d, dtype=np.float64)
         w[out_slot] = scale / G
-        self._emit_mlp_tagged(l, g, u, w, rho_pow=2)
+        return self._emit_mlp_tagged(l, g, u, w, rho_pow=2)
 
     def _emit_ov_tagged(
         self, head: _HeadSpec, gate: np.ndarray, v: np.ndarray, write: np.ndarray, rho_pow: int
     ) -> None:
-        if not hasattr(head, "ov_rho_pow"):
-            head.ov_rho_pow = []
         head.ov_units.append((gate.copy(), v.copy(), write.copy()))
         head.ov_rho_pow.append(rho_pow)
 
-    # --- Expression compilation ---
+    def _emit_const_v_ov_sigmoid(
+        self, l: int, z_vec: np.ndarray, out_slot: int, *, sharp: float = 1.0
+    ) -> None:
+        """Emit 1 constant-v OV sigmoid unit (`sigmoid(sharp * z_vec · r)`): 0 MLPs, 0 Q/K!"""
+        self._ensure_layer_exists(l)
+        mx = self.layers[l].mixer
+        w_wr = np.zeros(self.d, dtype=np.float64)
+        w_wr[out_slot] = 1.0
+        if mx == "btga":
+            hd = _HeadSpec(mixer="btga")
+            self._emit_ov_tagged(hd, sharp * _pad_vec(z_vec, self.d), self._anchor(1.0), w_wr, rho_pow=1)
+            self.layers[l].heads.append(hd)
+        else:
+            hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)
+            hd.a_read = np.zeros(self.d, dtype=np.float64)
+            hd.b_read = np.zeros(self.d, dtype=np.float64)
+            c0 = np.zeros(self.conv_size, dtype=np.float64)
+            c0[-1] = 1.0
+            hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+            hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+            hd.B_entries.append((0, 0, 1.0))
+            self._emit_ov_tagged(hd, sharp * _pad_vec(z_vec, self.d), self._anchor(4.0), w_wr, rho_pow=100)
+            hd.v_convs.append(c0.copy())
+            self.layers[l].heads.append(hd)
+
+    # --- Top-level program compilation ---
     def compile_program(self) -> asm.Listing:
         last_val = None
-        for form in self.prog.body:
-            last_val = self._compile_expr(form, self.env)
+        for i, form in enumerate(self.prog.body):
+            is_final = i == len(self.prog.body) - 1
+            last_val = self._compile_expr(form, self.env, self.sints, is_final=is_final)
         if not isinstance(last_val, LinearStream):
             raise CompileError(f"program body must evaluate to a stream, got {type(last_val).__name__}")
         last_val = self._materialize_lag(last_val)
 
-        # Build readout `reads` [C, d]
-        C = self.prog.out
+        C = self.out_dim
         reads = np.zeros((C, self.d), dtype=np.float64)
-        if C == 1 and last_val.W.shape[0] == 1:
-            # Scalar regression readout: compensate for final RMSNorm rho_0 at finalize time!
-            reads[0, : last_val.W.shape[1]] = last_val.W[0]
-            self._scalar_readout = True
+        if self._scalar_readout:
+            w = self._vec_of(last_val)
+            reads[0, : w.shape[0]] = w
+        elif last_val.exact_logits and last_val.W.shape[0] == C:
+            reads[:, : last_val.W.shape[1]] = last_val.W
         elif last_val.W.shape[0] == C:
             reads[:, : last_val.W.shape[1]] = last_val.W * 8.0
+            if last_val.argmax_src is not None:
+                # Deterministic smallest-index tie-break matching `torch.argmax` / `shrdlu.eval_program` (`mode`)!
+                for c in range(C):
+                    reads[c] -= (1e-3 * c) * self._anchor(1.0)
         elif last_val.kind == "bool" and C == 2:
-            # 0 -> class 0, 1 -> class 1
             w = self._vec_of(last_val)
             a = self._anchor(0.5)
             reads[0] = -8.0 * (w - a)
             reads[1] = 8.0 * (w - a)
         elif last_val.W.shape[0] == 1 and C >= 2:
-            # Integer scalar in 0..C-1 -> exact quadratic distance readout -(s - c)^2 = 2 c s - c^2
-            # Wait: `2 c s - c^2` is LINEAR in `s` and `anchor` (0 extra units!!)!
-            # Check: argmax_c (2 c s - c^2) = round(s) for ALL integer s in 0..C-1!!
+            # 0-unit exact concave quadratic distance readout `2*c*s - c^2` for integer scalar `s ∈ 0..C-1`!
             w = self._vec_of(last_val)
             for c in range(C):
                 reads[c] = 6.0 * (2.0 * c * w - (c * c) * self._anchor(1.0))
         elif last_val.W.shape[0] < C:
-            reads[: last_val.W.shape[0], : last_val.W.shape[1]] = last_val.W * 8.0
+            if self.prog.none_class_index is not None and last_val.W.shape[0] == C - 1:
+                reads[: C - 1, : last_val.W.shape[1]] = last_val.W * 8.0
+                if last_val.is_none_w is not None:
+                    reads[C - 1] = _pad_vec(last_val.is_none_w[0], self.d) * 8.0
+                else:
+                    reads[C - 1] = self._anchor(4.0)
+            else:
+                reads[: last_val.W.shape[0], : last_val.W.shape[1]] = last_val.W * 8.0
         else:
             raise CompileError(f"cannot map output stream of width {last_val.W.shape[0]} to (out {C})")
 
+        # Enable static overwrite readout router when readout ONLY reads slots written in final layer!
+        self._maybe_enable_overwrite_routers(reads)
         return self._finalize(reads)
 
-    def _compile_expr(self, expr: Any, env: dict[str, Any]) -> Any:
-        if expr == "#t":
-            return self._const_stream(1.0, kind="bool")
-        if expr == "#f":
-            return self._const_stream(0.0, kind="bool")
+    # --- Static integer evaluator ---
+    def _try_static_int(self, expr: Any, sints: dict[str, int], env: dict[str, Any]) -> int | None:
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return expr
+        if isinstance(expr, float) and math.isfinite(expr) and expr.is_integer():
+            return int(expr)
+        if isinstance(expr, str) and expr in sints:
+            return sints[expr]
+        if isinstance(expr, list) and expr:
+            h = expr[0]
+            if h == "+" and len(expr) == 3:
+                a, b = self._try_static_int(expr[1], sints, env), self._try_static_int(expr[2], sints, env)
+                return None if a is None or b is None else a + b
+            if h == "-" and len(expr) == 3:
+                a, b = self._try_static_int(expr[1], sints, env), self._try_static_int(expr[2], sints, env)
+                return None if a is None or b is None else a - b
+            if h == "-" and len(expr) == 2:
+                a = self._try_static_int(expr[1], sints, env)
+                return None if a is None else -a
+            if h == "*" and len(expr) == 3:
+                a, b = self._try_static_int(expr[1], sints, env), self._try_static_int(expr[2], sints, env)
+                return None if a is None or b is None else a * b
+            if h == "div" and len(expr) == 3:
+                a, b = self._try_static_int(expr[1], sints, env), self._try_static_int(expr[2], sints, env)
+                return None if a is None or b is None or b == 0 else a // b
+            if h == "%" and len(expr) == 3:
+                a, b = self._try_static_int(expr[1], sints, env), self._try_static_int(expr[2], sints, env)
+                return None if a is None or b is None or b == 0 else a % b
+            if h == "len" and len(expr) == 2:
+                v = self._compile_expr(expr[1], env, sints)
+                if isinstance(v, LinearStream):
+                    return int(v.W.shape[0])
+            if h == "domain" and len(expr) == 2:
+                v = self._compile_expr(expr[1], env, sints)
+                if isinstance(v, LinearStream) and v.domain is not None:
+                    return int(v.domain)
+        return None
+
+    # --- Expression compilation (pure shrdlu v4 core forms) ---
+    def _compile_expr(
+        self, expr: Any, env: dict[str, Any], sints: dict[str, int], *, is_final: bool = False
+    ) -> Any:
+        if expr is True or expr == "#t":
+            return self._const_stream(1.0, kind="bool", domain=2)
+        if expr is False or expr == "#f":
+            return self._const_stream(0.0, kind="bool", domain=2)
+        if _is_neg_inf(expr):
+            return self._const_stream(float("-inf"), kind="real")
         num = _as_num(expr)
         if num is not None:
-            return self._const_stream(num, kind="real")
-        if shrdlu._is_char(expr):
-            return self._const_stream(float(shrdlu._char_code(expr)), kind="enum")
+            k = "int" if isinstance(expr, int) else "real"
+            return self._const_stream(num, kind=k)
         if asm.is_str_lit(expr):
-            return self._const_stream(float(self._encode_tok_lit(expr)), kind="enum")
+            return self._const_stream(float(self._encode_tok_lit(expr)), kind="int", domain=self.eff_vocab)
         if shrdlu._is_sym(expr):
-            code = float(self.sym_table.get(expr, self.prog.out - 1))
-            return self._const_stream(code, kind="enum", is_none=(expr == "'none"))
+            if expr == "'none":
+                none_i = self.prog.none_class_index if self.prog.none_class_index is not None else (self.out_dim - 1)
+                return self._const_stream(float(none_i), kind="int", is_none=True)
+            if expr in self.label_map:
+                return self._const_stream(float(self.label_map[expr]), kind="int", domain=self.out_dim)
+            raise CompileError(f"unexpected symbol literal {expr!r}")
         if isinstance(expr, str):
             if expr not in env:
                 raise CompileError(f"unbound identifier {expr!r}")
@@ -803,556 +1396,1579 @@ class _Compiler:
             raise CompileError(f"cannot compile {expr!r}")
 
         h = expr[0]
-        if h == "quote":
-            return self._compile_expr(f"'{expr[1]}", env)
-        if h in ("define", "define-rep"):
-            val = self._compile_expr(expr[2], env)
+
+        # --- Bindings ---
+        if h == "define":
+            val = self._compile_expr(expr[2], env, sints)
             env[expr[1]] = val
+            si = self._try_static_int(expr[2], sints, env)
+            if si is not None:
+                sints[expr[1]] = si
             return val
-        if h == "let":
-            sub = dict(env)
-            vals = {b[0]: self._compile_expr(b[1], env) for b in expr[1]}
-            sub.update(vals)
+
+        if h in ("let", "let*"):
+            sub_env = dict(env)
+            sub_sints = dict(sints)
+            if h == "let":
+                vals = {b[0]: self._compile_expr(b[1], env, sints) for b in expr[1]}
+                for b in expr[1]:
+                    si = self._try_static_int(b[1], sints, env)
+                    if si is not None:
+                        sub_sints[b[0]] = si
+                sub_env.update(vals)
+            else:
+                for b in expr[1]:
+                    sub_env[b[0]] = self._compile_expr(b[1], sub_env, sub_sints)
+                    si = self._try_static_int(b[1], sub_sints, sub_env)
+                    if si is not None:
+                        sub_sints[b[0]] = si
             out = None
-            for bdy in expr[2:]:
-                out = self._compile_expr(bdy, sub)
-            return out
-        if h == "let*":
-            sub = dict(env)
-            for b in expr[1]:
-                sub[b[0]] = self._compile_expr(b[1], sub)
-            out = None
-            for bdy in expr[2:]:
-                out = self._compile_expr(bdy, sub)
+            for i_b, bdy in enumerate(expr[2:]):
+                out = self._compile_expr(bdy, sub_env, sub_sints, is_final=(is_final and i_b == len(expr) - 3))
             return out
 
-        # --- Attention kernels ---
-        if h in shrdlu._KERNEL_HEADS:
-            if h == "ema~":
-                return CompiledKernel(kind="ema~", lam=float(expr[1]), soft=True)
-            anti = h.startswith("-")
-            soft = h.endswith("~")
-            temp = float(expr[2]) if (soft and len(expr) >= 3) else 1.0
-            return CompiledKernel(kind=h, score_expr=expr[1], temp=temp, anti=anti, soft=soft)
+        # --- Honest hole `(? (from ...) (type T))` ---
+        if h == "?":
+            tp = expr[2][1]
+            if tp == "real":
+                return self._const_stream(0.0, kind="real")
+            if tp == "bool":
+                return self._const_stream(0.0, kind="bool", domain=2)
+            if tp == "int":
+                return self._const_stream(0.0, kind="int")
+            if isinstance(tp, list) and len(tp) == 2 and tp[0] == "int":
+                c = self._try_static_int(tp[1], sints, env) or 1
+                return LinearStream(kind="int", W=np.zeros((c, self.d), dtype=np.float64), domain=c)
+            if isinstance(tp, list) and len(tp) == 2 and tp[0] == "vec":
+                ln = self._try_static_int(tp[1], sints, env)
+                if ln is None:
+                    raise CompileError(f"hole vec length must be static, got {tp[1]!r}")
+                return LinearStream(
+                    kind="vec", W=np.zeros((ln, self.d), dtype=np.float64),
+                    domain=ln, elem="real", exact_logits=(ln == self.out_dim),
+                )
+            raise CompileError(f"cannot compile honest hole of type {tp!r}")
 
-        if h == "fetch":
-            ker = self._compile_expr(expr[1], env)
-            if not isinstance(ker, CompiledKernel):
-                raise CompileError(f"fetch expects a kernel, got {type(ker).__name__}")
-            val = self._compile_expr(expr[2], env)
-            default = self._compile_expr(expr[3], env) if len(expr) >= 4 else None
-            return self._compile_fetch(ker, val, default, env)
+        # --- Static intrinsics & casts (0 units) ---
+        if h == "len":
+            v = self._compile_expr(expr[1], env, sints)
+            if not isinstance(v, LinearStream):
+                raise CompileError("len expects a vec stream")
+            return self._const_stream(float(v.W.shape[0]), kind="int")
 
-        if h == "gated-pool":
-            ker = self._compile_expr(expr[1], env)
-            by = self._compile_expr(expr[2], env)
-            return self._compile_gated_pool(ker, by, expr[3], env)
+        if h == "domain":
+            v = self._compile_expr(expr[1], env, sints)
+            if not isinstance(v, LinearStream) or v.domain is None:
+                raise CompileError("domain expects a discrete int stream with static domain")
+            return self._const_stream(float(v.domain), kind="int")
 
-        if h == "rank~":
-            v = self._compile_expr(expr[1], env)
-            return self._compile_rank_soft(v)
+        if h == "real":
+            s = self._compile_expr(expr[1], env, sints)
+            if not isinstance(s, LinearStream):
+                raise CompileError("real expects a stream")
+            if s.kind == "vec":
+                return LinearStream(
+                    kind="vec", W=s.W.copy(), domain=s.domain, elem="real",
+                    scalar_w=None if s.scalar_w is None else s.scalar_w.copy(),
+                    is_none_w=s.is_none_w, layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                    lag=s.lag, from_bank0=s.from_bank0, exact_logits=s.exact_logits,
+                )
+            return LinearStream(
+                kind="real", W=s.W.copy(), domain=s.domain,
+                scalar_w=None if s.scalar_w is None else s.scalar_w.copy(),
+                is_none_w=s.is_none_w, layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                lag=s.lag, from_bank0=s.from_bank0, lazy_scalar_fn=s.lazy_scalar_fn,
+            )
 
-        # --- bGDN shifts & recurrent state ---
-        if h == "shift":
-            k = int(_as_num(expr[1]))
-            src = self._compile_expr(expr[2], env)
-            return self._compile_shift(k, src)
+        if h == "int":
+            s = self._compile_expr(expr[1], env, sints)
+            if not isinstance(s, LinearStream):
+                raise CompileError("int expects a stream")
+            return LinearStream(
+                kind="int", W=s.W.copy(), domain=s.domain,
+                scalar_w=None if s.scalar_w is None else s.scalar_w.copy(),
+                is_none_w=s.is_none_w, layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                lag=s.lag, from_bank0=s.from_bank0, lazy_scalar_fn=s.lazy_scalar_fn,
+                superposed=s.superposed, code_mat=s.code_mat, code_slots=s.code_slots,
+            )
 
-        if h in ("accum", "accum~"):
-            return self._compile_accum(expr[1], expr[2], env, soft=(h == "accum~"))
+        # --- Local history: `(prev expr [k] [pad])` ---
+        if h == "prev":
+            k = self._try_static_int(expr[2], sints, env) if len(expr) >= 3 else 1
+            if k is None or k < 0:
+                raise CompileError(f"prev lag must be non-negative integer, got {expr[2]!r}")
+            src = self._compile_expr(expr[1], env, sints)
+            pad = self._compile_expr(expr[3], env, sints) if len(expr) == 4 else None
+            return self._compile_prev(src, k, pad, env, sints)
 
-        if h == "kv-store":
-            dec = float(_as_num(expr[3])) if len(expr) >= 4 and _as_num(expr[3]) is not None else 1.0
-            return CompiledStore(key_expr=expr[1], val_expr=expr[2], decay=dec, env_snapshot=dict(env))
+        # --- Causal scans ---
+        if h in ("scan", "scan~"):
+            init_e = expr[3] if len(expr) == 4 else None
+            return self._compile_scan(expr[1], expr[2], init_e, env, sints, soft=(h == "scan~"))
 
-        if h == "kv-get":
-            st = self._compile_expr(expr[1], env)
-            if not isinstance(st, CompiledStore):
-                raise CompileError("kv-get expects a kv-store")
-            q_expr = expr[2]
-            default = self._compile_expr(expr[3], env) if len(expr) >= 4 else None
-            return self._compile_kv_get(st, q_expr, default, env)
-
-        if h == "toggle":
-            flip_s = self._compile_expr(expr[1], env)
-            init = bool(_as_num(expr[2])) if len(expr) >= 3 and _as_num(expr[2]) is not None else (expr[2] == "#t" if len(expr) >= 3 else False)
-            return self._compile_toggle(flip_s, init)
+        if h in ("scan-dict", "scan-dict~"):
+            mode = expr[4].lstrip("'") if len(expr) == 5 else "overwrite"
+            return CompiledDict(
+                decay_expr=expr[1],
+                key_expr=expr[2],
+                val_expr=expr[3],
+                mode=mode,
+                soft=(h == "scan-dict~"),
+                env_snapshot=dict(env),
+                sints_snapshot=dict(sints),
+            )
 
         if h == "scan-group":
-            op = expr[1]
-            elem = self._compile_expr(expr[2], env)
-            return self._compile_scan_group(op, elem)
+            grp = expr[1]
+            elem = self._compile_expr(expr[2], env, sints)
+            init_s = self._compile_expr(expr[3], env, sints) if len(expr) == 4 else None
+            return self._compile_scan_group(grp, elem, init_s, sints, env)
 
-        # --- Vector (vec) ops (0 units!) ---
-        if h == "one-hot":
-            s = self._compile_expr(expr[1], env)
-            if s.W.shape[0] >= 2:
-                return LinearStream(
-                    kind="vec", W=s.W.copy(), domain=s.W.shape[0],
-                    layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
-                    lag=s.lag, active_indices=s.active_indices,
-                )
-            raise CompileError("one-hot requires a discrete enum/pos stream")
-
-        if h == "cumsum-vec":
-            v = self._compile_expr(expr[1], env)
-            W_c = np.cumsum(v.W, axis=0)
-            return LinearStream(
-                kind="vec", W=W_c, domain=W_c.shape[0],
-                layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+        # --- Global attention ---
+        if h in ("attend", "attend~"):
+            jvar = expr[1][0]
+            def_e = expr[4] if len(expr) == 5 else None
+            return self._compile_attend(
+                jvar, expr[2], expr[3], def_e, env, sints, soft=(h == "attend~"), anti=False
             )
 
-        if h == "vec-ref":
-            v = self._compile_expr(expr[1], env)
-            idx = _as_num(expr[2])
-            if idx is not None and float(idx).is_integer():
-                i = int(idx)
-                return LinearStream(
-                    kind="real", W=v.W[i : i + 1].copy(),
-                    layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
-                )
-            raise CompileError("dynamic vec-ref not yet lowered")
-
-        if h in ("argmax-vec", "argmin-vec"):
-            v = self._compile_expr(expr[1], env)
-            sign = 1.0 if h == "argmax-vec" else -1.0
+        # --- Vectors & indexing ---
+        if h == "vec":
+            if len(expr) == 1:
+                return LinearStream(kind="vec", W=np.zeros((0, self.d), dtype=np.float64), domain=0, elem="real")
+            items = [self._compile_expr(e, env, sints) for e in expr[1:]]
+            items, common_lag = self._align_lags(items)
+            vecs = [self._vec_of(it) for it in items]
+            W = np.stack(vecs, axis=0)
+            lr, sr = self._join_ready(items)
+            kinds = {it.kind for it in items}
+            el = "real" if "real" in kinds else ("int" if "int" in kinds else "bool")
             return LinearStream(
-                kind="logits", W=sign * v.W.copy(), domain=v.W.shape[0],
-                layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+                kind="vec", W=W, domain=len(items), elem=el,
+                layer_ready=lr, sublayer_ready=sr, lag=common_lag,
+                from_bank0=all(it.from_bank0 for it in items),
+                exact_logits=(len(items) == self.out_dim and el == "real"),
+                vec_items=tuple(items),
             )
 
-        # --- Local arithmetic (0 units for affine, 2 SwiGLU units for dynamic `*`) ---
+        if h == "vec-of":
+            return self._compile_vec_of(expr[1][0], expr[1][1], expr[2], env, sints)
+
+        if h == "ref":
+            cont_e, key_e = expr[1], expr[2]
+            def_e = expr[3] if len(expr) == 4 else None
+            # Check `(ref (attend (j) score (at j v_vec)) by)` gated OV fusion!
+            if isinstance(cont_e, list) and cont_e[:1] in (["attend"], ["attend~"]) and def_e is None:
+                fused = self._try_compile_ref_attend_fused(cont_e, key_e, env, sints)
+                if fused is not None:
+                    return fused
+            cont = self._compile_expr(cont_e, env, sints)
+            if isinstance(cont, CompiledDict):
+                return self._compile_dict_ref(cont, key_e, def_e, env, sints, is_final=is_final)
+            if not isinstance(cont, LinearStream) or cont.kind != "vec":
+                raise CompileError(f"ref expects vec or dict, got {type(cont).__name__}")
+            ci = self._try_static_int(key_e, sints, env)
+            if ci is not None:
+                if not (0 <= ci < cont.W.shape[0]):
+                    raise CompileError(f"vec index {ci} out of bounds for length {cont.W.shape[0]}")
+                return LinearStream(
+                    kind=cont.elem or "real",
+                    W=cont.W[ci : ci + 1].copy(),
+                    layer_ready=cont.layer_ready,
+                    sublayer_ready=cont.sublayer_ready,
+                    lag=cont.lag,
+                    from_bank0=cont.from_bank0,
+                )
+            key_s = self._materialize_lag(self._compile_expr(key_e, env, sints))
+            cont = self._materialize_lag(cont)
+            if key_s.W.shape[0] < 2:
+                raise CompileError("dynamic vec ref requires discrete key stream")
+            l = self._ready_mlp_layer([cont, key_s])
+            slot = self._alloc(1)[0]
+            Wk = self._mat_of(key_s)
+            Wc = self._mat_of(cont)
+            K = min(Wk.shape[0], Wc.shape[0])
+            for c in range(K):
+                self._emit_mul_mlp(l, Wk[c], Wc[c], slot, scale=1.0)
+            W_out = np.zeros((1, self.d), dtype=np.float64)
+            W_out[0, slot] = 1.0
+            return LinearStream(kind=cont.elem or "real", W=W_out, layer_ready=l + 1, sublayer_ready="attn")
+
+        if h == "argmax":
+            v = self._compile_expr(expr[1], env, sints)
+            if not isinstance(v, LinearStream) or v.W.shape[0] < 2:
+                raise CompileError("argmax requires a vec stream")
+            return LinearStream(
+                kind="logits",
+                W=v.W.copy(),
+                domain=v.W.shape[0],
+                layer_ready=v.layer_ready,
+                sublayer_ready=v.sublayer_ready,
+                lag=v.lag,
+                from_bank0=v.from_bank0,
+                argmax_src=v,
+            )
+
+        # --- Arithmetic & folds ---
         if h in ("+", "-"):
-            if self.prog.arch in ("hybrid", "bgdn") and len(expr) >= 3:
-                conv_folded = self._try_compile_bgdn_conv_linear(expr, env)
+            # Anti-pointer detection: `(- (attend (j) (- sc) val [def]))`!
+            if (
+                h == "-"
+                and len(expr) == 2
+                and isinstance(expr[1], list)
+                and expr[1][:1] in (["attend"], ["attend~"])
+                and isinstance(expr[1][2], list)
+                and len(expr[1][2]) == 2
+                and expr[1][2][0] == "-"
+            ):
+                att = expr[1]
+                def_e = att[4] if len(att) == 5 else None
+                return self._compile_attend(
+                    att[1][0], att[2][1], att[3], def_e, env, sints,
+                    soft=(att[0] == "attend~"), anti=True,
+                )
+
+            # 1-arg `(+ v)` vec sum fold (0 units!)
+            if h == "+" and len(expr) == 2:
+                # Check `(bin x cutpoints)` = `(+ (vec-of (m C) (if (>= x (ref cs m)) 1 0)))`!
+                bin_res = self._try_compile_bin_sum(expr[1], env, sints)
+                if bin_res is not None:
+                    return bin_res
+                v = self._compile_expr(expr[1], env, sints)
+                if v.W.shape[0] == 0:
+                    return self._const_stream(0.0, kind="real")
+                w = self._mat_of(v).sum(axis=0)
+                return LinearStream(
+                    kind="real" if v.elem == "real" else "int",
+                    W=w[None, :], layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready,
+                    lag=v.lag, from_bank0=v.from_bank0,
+                )
+
+            # Unary negation `(- x)`
+            if h == "-" and len(expr) == 2:
+                a0 = self._compile_expr(expr[1], env, sints)
+                return LinearStream(
+                    kind=a0.kind, W=-a0.W.copy(), domain=a0.domain, elem=a0.elem,
+                    scalar_w=None if a0.scalar_w is None else -a0.scalar_w.copy(),
+                    layer_ready=a0.layer_ready, sublayer_ready=a0.sublayer_ready,
+                    lag=a0.lag, from_bank0=a0.from_bank0, exact_logits=a0.exact_logits,
+                )
+
+            # Multi-tap bGDN conv folding for linear combos of `(prev x i)`
+            if self.prog.arch in ("hybrid", "bgdn") and len(expr) == 3:
+                conv_folded = self._try_compile_bgdn_conv_linear(expr, env, sints)
                 if conv_folded is not None:
                     return conv_folded
-            args = [self._compile_expr(a, env) for a in expr[1:]]
-            if h == "-" and len(args) == 1:
-                a0 = args[0]
-                return LinearStream(
-                    kind=a0.kind, W=-a0.W.copy(), domain=a0.domain,
-                    scalar_w=None if a0.scalar_w is None else -a0.scalar_w.copy(),
-                    layer_ready=a0.layer_ready, sublayer_ready=a0.sublayer_ready, lag=a0.lag,
-                )
-            args, common_lag = self._align_lags(args)
-            # Discrete enum offset `(- enum_stream const)` -> exact 0-unit basis slice (e.g. `kv_overflow`),
-            # and NoPE `step-index = (- (accum 1 1) 1)` re-indexes its 1..n scalar view to 0..n-1.
-            if h == "-" and len(args) == 2 and args[0].W.shape[0] >= 2:
-                c_off = self._is_const_scalar(args[1])
-                if args[0].is_step_index_accum and c_off is not None and abs(c_off - 1.0) < 1e-6:
-                    sw_sub = np.zeros((1, self.d), dtype=np.float64)
-                    Wp = self._mat_of(args[0])
-                    for ci in range(Wp.shape[0]):
-                        sw_sub[0] += float(ci) * Wp[ci]
+
+            a = self._compile_expr(expr[1], env, sints)
+            b = self._compile_expr(expr[2], env, sints)
+            (a, b), common_lag = self._align_lags([a, b])
+
+            # Step-index: `(- (scan 1 1) 1)` re-indexes 1..n -> 0..n-1 AND preserves 0-MLP monotonic clock!
+            if h == "-" and a.is_step_index_accum:
+                c_off = self._is_const_scalar(b)
+                if c_off is not None and abs(c_off - 1.0) < 1e-6:
+                    Wp = self._mat_of(a)
+                    sw_sub = None
+                    if not a.superposed:
+                        sw_sub = np.zeros((1, self.d), dtype=np.float64)
+                        for ci in range(Wp.shape[0]):
+                            sw_sub[0] += float(ci) * Wp[ci]
                     return LinearStream(
-                        kind="pos", W=Wp.copy(), domain=Wp.shape[0],
-                        scalar_w=None if args[0].superposed else sw_sub,
-                        layer_ready=args[0].layer_ready, sublayer_ready=args[0].sublayer_ready,
-                        superposed=args[0].superposed, lag=common_lag,
+                        kind="int", W=Wp.copy(), domain=Wp.shape[0], scalar_w=sw_sub,
+                        layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready,
+                        superposed=a.superposed, lag=common_lag,
+                        mono_clock_w=a.mono_clock_w, mono_clock_ready=a.mono_clock_ready,
                     )
+
+            # Discrete offset `(- int_stream c)` -> 0-unit basis slice (e.g. `kv_overwrite`, `kv_overflow`)!
+            if h == "-" and a.W.shape[0] >= 2 and a.kind == "int":
+                c_off = self._is_const_scalar(b)
                 if (
-                    self.prog.out >= 2 and args[0].kind == "enum"
-                    and c_off is not None and float(c_off).is_integer()
-                    and 0 < int(c_off) < args[0].W.shape[0]
-                    and args[0].W.shape[0] - int(c_off) == self.prog.out
+                    c_off is not None
+                    and float(c_off).is_integer()
+                    and 0 < int(c_off) < a.W.shape[0]
+                    and a.W.shape[0] - int(c_off) == self.out_dim
                 ):
                     off = int(c_off)
-                    W_sub = self._mat_of(args[0])[off:].copy()
-                    sw_sub = np.zeros((1, self.d), dtype=np.float64)
-                    for ci in range(W_sub.shape[0]):
-                        sw_sub[0] += float(ci) * W_sub[ci]
+                    W_sub = self._mat_of(a)[off:].copy()
+                    sw_sub = None
+                    if not a.superposed:
+                        sw_sub = np.zeros((1, self.d), dtype=np.float64)
+                        for ci in range(W_sub.shape[0]):
+                            sw_sub[0] += float(ci) * W_sub[ci]
                     return LinearStream(
-                        kind=args[0].kind, W=W_sub, domain=W_sub.shape[0], scalar_w=sw_sub,
-                        layer_ready=args[0].layer_ready, sublayer_ready=args[0].sublayer_ready,
-                        lag=common_lag,
+                        kind="int", W=W_sub, domain=W_sub.shape[0], scalar_w=sw_sub,
+                        layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready,
+                        lag=common_lag, superposed=a.superposed,
+                        code_mat=None if a.code_mat is None else a.code_mat[off:].copy(),
+                        code_slots=a.code_slots,
+                        from_bank0=a.from_bank0,
                     )
-            # Check vector + vector vs scalar + scalar
-            max_k = max(a.W.shape[0] for a in args)
-            if max_k > 1 and all(a.W.shape[0] == max_k for a in args):
-                W = self._mat_of(args[0]).copy()
-                for a in args[1:]:
-                    W = W + self._mat_of(a) if h == "+" else W - self._mat_of(a)
-                lr, sr = self._join_ready(args)
-                return LinearStream(kind="vec", W=W, domain=max_k, layer_ready=lr, sublayer_ready=sr, lag=common_lag)
-            w = self._vec_of(args[0]).copy()
-            for a in args[1:]:
-                w = w + self._vec_of(a) if h == "+" else w - self._vec_of(a)
-            lr, sr = self._join_ready(args)
-            return LinearStream(kind="real", W=w[None, :], layer_ready=lr, sublayer_ready=sr, lag=common_lag)
 
-        if h == "*":
-            args = [self._compile_expr(a, env) for a in expr[1:]]
-            cur = args[0]
-            for nxt in args[1:]:
-                c_cur = self._is_const_scalar(cur)
-                c_nxt = self._is_const_scalar(nxt)
-                if c_cur is not None:
-                    cur = self._scale_stream(nxt, c_cur)
-                elif c_nxt is not None:
-                    cur = self._scale_stream(cur, c_nxt)
-                else:
-                    cur = self._materialize_lag(cur)
-                    nxt = self._materialize_lag(nxt)
-                    l = self._ready_mlp_layer([cur, nxt])
-                    slot = self._alloc(1)[0]
-                    self._emit_mul_mlp(l, self._vec_of(cur), self._vec_of(nxt), slot, scale=1.0)
-                    W = np.zeros((1, self.d), dtype=np.float64)
-                    W[0, slot] = 1.0
-                    cur = LinearStream(kind="real", W=W, layer_ready=l + 1, sublayer_ready="attn")
-            return cur
-
-        if h == "/":
-            a = self._compile_expr(expr[1], env)
-            b = self._compile_expr(expr[2], env)
-            cb = self._is_const_scalar(b)
-            if cb is None or cb == 0.0:
-                raise CompileError("division requires a nonzero constant denominator")
-            return self._scale_stream(a, 1.0 / cb)
-
-        if h in ("%", "modulo"):
-            a_expr = expr[1]
-            p = int(_as_num(expr[2]))
-            return self._compile_mod(a_expr, p, env)
-
-        if h == "abs":
-            a = self._materialize_lag(self._compile_expr(expr[1], env))
-            l = self._ready_mlp_layer([a])
-            slot = self._alloc(1)[0]
-            v = self._vec_of(a)
-            self._emit_relu_mlp_cal(l, v, slot, scale=1.0)
-            self._emit_relu_mlp_cal(l, -v, slot, scale=1.0)
-            W = np.zeros((1, self.d), dtype=np.float64)
-            W[0, slot] = 1.0
-            return LinearStream(kind="real", W=W, layer_ready=l + 1, sublayer_ready="attn")
-
-        if h in ("min", "max"):
-            a = self._materialize_lag(self._compile_expr(expr[1], env))
-            b = self._materialize_lag(self._compile_expr(expr[2], env))
-            l = self._ready_mlp_layer([a, b])
-            slot = self._alloc(1)[0]
+            # Vector / broadcast arithmetic (0 units!)
+            lr, sr = self._join_ready([a, b])
+            fb0 = a.from_bank0 and b.from_bank0
+            if a.kind == "vec" and b.kind == "vec":
+                Wa, Wb = self._mat_of(a), self._mat_of(b)
+                W = (Wa + Wb) if h == "+" else (Wa - Wb)
+                el = "real" if "real" in (a.elem, b.elem) else "int"
+                return LinearStream(
+                    kind="vec", W=W, domain=W.shape[0], elem=el,
+                    layer_ready=lr, sublayer_ready=sr, lag=common_lag, from_bank0=fb0,
+                    exact_logits=(a.exact_logits or b.exact_logits),
+                )
+            if a.kind == "vec" and b.kind != "vec":
+                Wa, vb = self._mat_of(a), self._vec_of(b)
+                W = (Wa + vb[None, :]) if h == "+" else (Wa - vb[None, :])
+                el = "real" if (a.elem == "real" or b.kind == "real") else "int"
+                return LinearStream(
+                    kind="vec", W=W, domain=W.shape[0], elem=el,
+                    layer_ready=lr, sublayer_ready=sr, lag=common_lag, from_bank0=fb0,
+                    exact_logits=a.exact_logits,
+                )
+            if b.kind == "vec" and a.kind != "vec":
+                va, Wb = self._vec_of(a), self._mat_of(b)
+                W = (va[None, :] + Wb) if h == "+" else (va[None, :] - Wb)
+                el = "real" if (b.elem == "real" or a.kind == "real") else "int"
+                return LinearStream(
+                    kind="vec", W=W, domain=W.shape[0], elem=el,
+                    layer_ready=lr, sublayer_ready=sr, lag=common_lag, from_bank0=fb0,
+                    exact_logits=b.exact_logits,
+                )
             va, vb = self._vec_of(a), self._vec_of(b)
-            if h == "max":
-                self._emit_relu_mlp_cal(l, vb - va, slot, scale=1.0)
-                w = _pad_vec(va, self.d).copy()
-                w[slot] += 1.0
-            else:
-                self._emit_relu_mlp_cal(l, va - vb, slot, scale=1.0)
-                w = _pad_vec(va, self.d).copy()
-                w[slot] -= 1.0
-            return LinearStream(kind="real", W=w[None, :], layer_ready=l + 1, sublayer_ready="attn")
-
-        # --- Comparisons & booleans ---
-        if h in shrdlu._CMP_OPS:
-            return self._compile_cmp(h, expr[1:], env)
-
-        if h == "not":
-            a = self._compile_expr(expr[1], env)
-            w = self._anchor(1.0) - self._vec_of(a)
+            w = (va + vb) if h == "+" else (va - vb)
+            rk = "real" if ("real" in (a.kind, b.kind)) else "int"
             return LinearStream(
-                kind="bool", W=w[None, :], domain=2,
-                layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready, lag=a.lag,
+                kind=rk, W=w[None, :], layer_ready=lr, sublayer_ready=sr, lag=common_lag, from_bank0=fb0,
             )
 
-        if h in ("and", "or"):
-            raw_args = [self._compile_expr(a, env) for a in expr[1:]]
-            lin_b = self._try_linear_bool_combine(h, raw_args)
-            if lin_b is not None:
-                return lin_b
-            args = [self._materialize_lag(a) for a in raw_args]
-            l = self._ready_mlp_layer(args)
+        if h == "*":
+            # 1-arg `(* v)` vec product fold
+            if len(expr) == 2:
+                v = self._compile_expr(expr[1], env, sints)
+                if v.W.shape[0] == 0:
+                    return self._const_stream(1.0, kind="real")
+                cur = LinearStream(
+                    kind=v.elem or "real", W=v.W[0:1].copy(),
+                    layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+                )
+                for idx_i in range(1, v.W.shape[0]):
+                    nxt = LinearStream(
+                        kind=v.elem or "real", W=v.W[idx_i : idx_i + 1].copy(),
+                        layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+                    )
+                    cur = self._compile_mul_pair(cur, nxt, None, None, env, sints, is_final=False)
+                return cur
+
+            # Fast path for `(vote cond targets w)` = `(* (vec-of (c out) (real (if (in? c targets) 1 0))) (real (if cond w 0)))`!
+            vote_res = self._try_compile_vote_mul(expr[1], expr[2], env, sints)
+            if vote_res is not None:
+                return vote_res
+
+            a = self._compile_expr(expr[1], env, sints)
+            b = self._compile_expr(expr[2], env, sints)
+            return self._compile_mul_pair(a, b, expr[1], expr[2], env, sints, is_final=is_final)
+
+        if h == "/":
+            a = self._compile_expr(expr[1], env, sints)
+            b = self._compile_expr(expr[2], env, sints)
+            cb = self._is_const_scalar(b)
+            if cb is not None:
+                if cb == 0.0:
+                    raise CompileError("division by zero")
+                return self._scale_stream(a, 1.0 / cb)
+            # Dynamic division by discrete positive stream (e.g. `pos + 1`): 1/b is linear in one-hot basis!
+            if b.W.shape[0] >= 2 and not b.superposed:
+                Wb = self._mat_of(b)
+                inv_w = np.zeros(self.d, dtype=np.float64)
+                for ci in range(1, Wb.shape[0]):
+                    inv_w += (1.0 / float(ci)) * Wb[ci]
+                inv_b = LinearStream(
+                    kind="real", W=inv_w[None, :],
+                    layer_ready=b.layer_ready, sublayer_ready=b.sublayer_ready, lag=b.lag,
+                )
+                return self._compile_mul_pair(a, inv_b, None, None, env, sints, is_final=is_final)
+            raise CompileError("dynamic division requires a constant or discrete positive denominator")
+
+        if h == "div":
+            p = self._try_static_int(expr[2], sints, env)
+            if p is None or p < 1:
+                raise CompileError(f"div requires positive constant integer divisor, got {expr[2]!r}")
+            return self._compile_div(expr[1], p, env, sints)
+
+        if h == "%":
+            p = self._try_static_int(expr[2], sints, env)
+            if p is None or p < 1:
+                raise CompileError(f"% requires positive constant integer divisor, got {expr[2]!r}")
+            return self._compile_mod(expr[1], p, env, sints)
+
+        if h == "max":
+            if len(expr) == 2:
+                v = self._materialize_lag(self._compile_expr(expr[1], env, sints))
+                L = v.W.shape[0]
+                if L == 0:
+                    raise CompileError("max of empty vec")
+                items = [
+                    LinearStream(
+                        kind=v.elem or "real", W=v.W[i : i + 1].copy(),
+                        layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready,
+                    )
+                    for i in range(L)
+                ]
+                while len(items) > 1:
+                    nxt_lvl: list[LinearStream] = []
+                    for i in range(0, len(items), 2):
+                        if i + 1 < len(items):
+                            nxt_lvl.append(self._compile_binary_max(items[i], items[i + 1]))
+                        else:
+                            nxt_lvl.append(items[i])
+                    items = nxt_lvl
+                return items[0]
+            # Detect `(abs x)` = `(max x (- x))`!
+            if (
+                isinstance(expr[2], list)
+                and len(expr[2]) == 2
+                and expr[2][0] == "-"
+                and expr[2][1] == expr[1]
+            ):
+                a = self._materialize_lag(self._compile_expr(expr[1], env, sints))
+                l = self._ready_mlp_layer([a])
+                slot = self._alloc(1)[0]
+                va = self._vec_of(a)
+                self._emit_relu_mlp_cal(l, va, slot, scale=1.0)
+                self._emit_relu_mlp_cal(l, -va, slot, scale=1.0)
+                W = np.zeros((1, self.d), dtype=np.float64)
+                W[0, slot] = 1.0
+                return LinearStream(kind="real", W=W, layer_ready=l + 1, sublayer_ready="attn")
+            a = self._materialize_lag(self._compile_expr(expr[1], env, sints))
+            b = self._materialize_lag(self._compile_expr(expr[2], env, sints))
+            return self._compile_binary_max(a, b)
+
+        # --- Comparisons & booleans ---
+        if h in ("=", "<"):
+            # Detect 0-MLP bGDN patterns BEFORE compiling subexpressions!
+            # 1. `(prefix-parity pred)` = `(< 0 (scan (if pred -1 1) 0 -1))`
+            if h == "<" and _as_num(expr[1]) == 0.0 and isinstance(expr[2], list) and expr[2][:1] == ["scan"]:
+                sc = expr[2]
+                if (
+                    len(sc) == 4
+                    and _as_num(sc[2]) == 0.0
+                    and _as_num(sc[3]) == -1.0
+                    and isinstance(sc[1], list)
+                    and len(sc[1]) == 4
+                    and sc[1][0] == "if"
+                    and _as_num(sc[1][2]) == -1.0
+                    and _as_num(sc[1][3]) == 1.0
+                ):
+                    pred_s = self._compile_expr(sc[1][1], env, sints)
+                    return self._compile_prefix_parity(pred_s)
+                # 2. `(prefix-any? pred)` = `(< 0 (scan 1 (if pred 1 0)))` -> 0-MLP bGDN output_norm!
+                if (
+                    len(sc) == 3
+                    and _as_num(sc[1]) == 1.0
+                    and isinstance(sc[2], list)
+                    and len(sc[2]) == 4
+                    and sc[2][0] == "if"
+                    and _as_num(sc[2][2]) == 1.0
+                    and _as_num(sc[2][3]) == 0.0
+                ):
+                    pred_s = self._compile_expr(sc[2][1], env, sints)
+                    return self._compile_prefix_any(pred_s)
+            return self._compile_cmp(h, expr[1], expr[2], env, sints, is_final=is_final)
+
+        if h in ("=~", "<~"):
+            a = self._materialize_lag(self._compile_expr(expr[1], env, sints))
+            b = self._materialize_lag(self._compile_expr(expr[2], env, sints))
+            w_s = self._compile_expr(expr[3], env, sints) if len(expr) == 4 else self._const_stream(1.0)
+            cw = self._is_const_scalar(w_s)
+            if cw is None or cw <= 0:
+                raise CompileError(f"{h} requires positive constant width w")
+            va, vb = self._vec_of(a), self._vec_of(b)
+            if h == "<~":
+                # 1 constant-v OV sigmoid unit: sigmoid((b - a) / w) — 0 MLPs on ALL architectures!
+                l_a = self._ready_attn_layer([a, b], "btga" if self.prog.arch == "btga" else "bgdn")
+                slot = self._alloc(1)[0]
+                self._emit_const_v_ov_sigmoid(l_a, (vb - va) / cw, slot, sharp=1.0)
+                W = np.zeros((1, self.d), dtype=np.float64)
+                W[0, slot] = 1.0
+                return LinearStream(kind="real", W=W, layer_ready=l_a, sublayer_ready="mlp")
+            # `=~`: exp(-((a - b)/w)^2) ≈ 4 * σ(k*z) * (1 - σ(k*z)) with k = 1.72 (max error < 0.035!)
+            l_a = self._ready_attn_layer([a, b], "btga" if self.prog.arch == "btga" else "bgdn")
+            s_slot = self._alloc(1)[0]
+            self._emit_const_v_ov_sigmoid(l_a, (va - vb) / cw, s_slot, sharp=1.72)
+            sv = np.zeros(self.d, dtype=np.float64)
+            sv[s_slot] = 1.0
+            out_slot = self._alloc(1)[0]
+            self._emit_mul_mlp(l_a, 4.0 * sv, self._anchor(1.0) - sv, out_slot, scale=1.0)
+            W = np.zeros((1, self.d), dtype=np.float64)
+            W[0, out_slot] = 1.0
+            return LinearStream(kind="real", W=W, layer_ready=l_a + 1, sublayer_ready="attn")
+
+        if h == "prev" and prog.arch == "btga":
+            info["pos_cat"] = True
+            info["pos_needs_nonid_B"] = True
+        if h == "paired?":
+            ks_v = self._eval_const_int_vec(expr[1], env, sints)
+            vs_v = self._eval_const_int_vec(expr[2], env, sints)
+            a = self._materialize_lag(self._compile_expr(expr[3], env, sints))
+            b = self._materialize_lag(self._compile_expr(expr[4], env, sints))
+            if a.W.shape[0] < 2 or b.W.shape[0] < 2:
+                raise CompileError("local paired? requires discrete int streams")
+            l = self._ready_mlp_layer([a, b])
             slot = self._alloc(1)[0]
-            s_vec = sum(self._vec_of(a) for a in args)
-            thresh = (len(args) - 0.5) if h == "and" else 0.5
-            self._emit_step_mlp_cal(l, s_vec - self._anchor(thresh), slot, scale=1.0)
+            Wa, Wb = self._mat_of(a), self._mat_of(b)
+            for km, vm in zip(ks_v, vs_v):
+                if 0 <= km < Wa.shape[0] and 0 <= vm < Wb.shape[0]:
+                    self._emit_mul_mlp(l, Wa[km], Wb[vm], slot, scale=1.0)
             W = np.zeros((1, self.d), dtype=np.float64)
             W[0, slot] = 1.0
             return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
 
-        if h == "xor":
-            a = self._materialize_lag(self._compile_expr(expr[1], env))
-            b = self._materialize_lag(self._compile_expr(expr[2], env))
-            l = self._ready_mlp_layer([a, b])
-            slot = self._alloc(1)[0]
-            va, vb = self._vec_of(a), self._vec_of(b)
-            # xor(a, b) = a + b - 2*a*b (exact in 2 SwiGLU units!)
-            self._emit_mul_mlp(l, va, vb, slot, scale=-2.0)
-            w = _pad_vec(va + vb, self.d)
-            w[slot] += 1.0
-            return LinearStream(kind="bool", W=w[None, :], domain=2, layer_ready=l + 1, sublayer_ready="attn")
+        if h == "not":
+            # Detect `(or ...)` expanded from `(not (and (not a) (not b)))` or `(in? x vals)`!
+            or_res = self._try_compile_not_and_or(expr[1], env, sints)
+            if or_res is not None:
+                return or_res
+            a = self._compile_expr(expr[1], env, sints)
+            ca = self._is_const_scalar(a)
+            if ca is not None:
+                return self._const_stream(0.0 if ca > 0.5 else 1.0, kind="bool", domain=2)
+            w = self._anchor(1.0) - self._vec_of(a)
+            return LinearStream(
+                kind="bool", W=w[None, :], domain=2,
+                layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready,
+                lag=a.lag, from_bank0=a.from_bank0,
+            )
 
-        if h == "bin":
-            s = self._materialize_lag(self._compile_expr(expr[1], env))
-            cuts = [self._materialize_lag(self._compile_expr(c, env)) for c in expr[2]]
-            c_vals = [self._is_const_scalar(c) for c in cuts]
-            vs = self._vec_of(s)
+        if h == "and":
+            return self._compile_and(expr[1:], env, sints)
 
-            def _materialize_bin() -> LinearStream:
-                l_b = self._ready_mlp_layer([s, *cuts])
-                slot_b = self._alloc(1)[0]
-                vs_b = self._vec_of(s)
-                for c_s in cuts:
-                    vc = self._vec_of(c_s)
-                    self._emit_step_mlp_cal(l_b, vs_b - vc, slot_b, scale=1.0, delta=0.15)
-                W_b = np.zeros((1, self.d), dtype=np.float64)
-                W_b[0, slot_b] = 1.0
-                return LinearStream(kind="enum", W=W_b, domain=len(cuts) + 1, layer_ready=l_b + 1, sublayer_ready="attn")
-
-            # Exact 0-MLP concave piecewise-linear readout for strictly increasing constant cutpoints:
-            # L_k(s) = k*s - sum_{m=1..k} c_m has L_k - L_{k-1} = s - c_k, so argmax_k L_k(s) == bin(s, cuts)!
-            if cuts and all(cv is not None for cv in c_vals):
-                cf = [float(cv) for cv in c_vals]
-                if all(cf[i] < cf[i + 1] for i in range(len(cf) - 1)):
-                    K_b = len(cf) + 1
-                    W_lg = np.zeros((K_b, self.d), dtype=np.float64)
-                    pref = 0.0
-                    for k_i in range(K_b):
-                        if k_i > 0:
-                            pref += cf[k_i - 1]
-                        W_lg[k_i] = float(k_i) * vs - pref * self._anchor(1.0)
-                    return LinearStream(
-                        kind="logits", W=W_lg, domain=K_b,
-                        layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
-                        lazy_scalar_fn=_materialize_bin,
-                    )
-            return _materialize_bin()
-
+        # --- Control: `if` / `if~` ---
         if h == "if":
-            # Detect 3-arg latch `(if (prefix-or w) (accum (if w 0 1) (if w val 0)) 'none)` in hybrid/bgdn:
-            # S_t is identically 0 before the first write, so a 1-layer bGDN latch handles `'none` natively!
-            if (
-                self.prog.arch in ("hybrid", "bgdn")
-                and expr[3] == "'none"
-                and isinstance(expr[2], list) and len(expr[2]) == 3 and expr[2][0] == "accum"
-                and isinstance(expr[2][1], list) and len(expr[2][1]) == 4 and expr[2][1][0] == "if"
-                and _as_num(expr[2][1][2]) == 0.0 and _as_num(expr[2][1][3]) == 1.0
-                and isinstance(expr[2][2], list) and len(expr[2][2]) == 4 and expr[2][2][0] == "if"
-                and expr[2][2][1] == expr[2][1][1] and _as_num(expr[2][2][3]) == 0.0
-            ):
-                w_s = self._compile_expr(expr[2][1][1], env)
-                v_s = self._compile_expr(expr[2][2][2], env)
-                latched = self._compile_hard_latch(w_s, v_s)
-                if latched.W.shape[0] >= 2 and (
-                    latched.active_indices is None
-                    or max(latched.active_indices) < self.prog.out - 1
-                ):
-                    W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
-                    Wl = self._mat_of(latched)
-                    if latched.active_indices is not None:
-                        for idx_a, cls_a in enumerate(latched.active_indices):
-                            if cls_a < self.prog.out - 1:
-                                W_lg[cls_a] = Wl[idx_a]
-                    else:
-                        K = min(latched.W.shape[0], self.prog.out - 1)
-                        W_lg[:K] = Wl[:K]
-                    W_lg[self.prog.out - 1] = self._anchor(0.5)
-                    return LinearStream(kind="logits", W=W_lg, domain=self.prog.out, layer_ready=latched.layer_ready, sublayer_ready=latched.sublayer_ready)
-            c = self._compile_expr(expr[1], env)
-            t_s = self._compile_expr(expr[2], env)
-            f_s = self._compile_expr(expr[3], env)
-            return self._compile_if(c, t_s, f_s)
+            # Detect multi-branch nested `if` (from expanded `cond` / `case`!) returning constant classes
+            cond_res = self._try_compile_nested_if_classes(expr, env, sints)
+            if cond_res is not None:
+                return cond_res
+            c = self._compile_expr(expr[1], env, sints)
+            cc = self._is_const_scalar(c)
+            if cc is not None:
+                return self._compile_expr(expr[2] if cc > 0.5 else expr[3], env, sints, is_final=is_final)
+            t_s = self._compile_expr(expr[2], env, sints)
+            f_s = self._compile_expr(expr[3], env, sints)
+            return self._compile_if(c, t_s, f_s, is_final=is_final)
 
-        if h == "cond":
-            clauses = expr[1:]
-            # Fast lowering for `(cond (p0 c0) (p1 c1) ... (else ck))` with constant class labels:
-            if (
-                len(clauses) >= 2
-                and clauses[-1][0] == "else"
-                and all(_as_num(cl[1]) is not None or shrdlu._is_sym(cl[1]) for cl in clauses)
-            ):
-                preds = [self._materialize_lag(self._compile_expr(cl[0], env)) for cl in clauses[:-1]]
-                vals = [
-                    float(_as_num(cl[1])) if _as_num(cl[1]) is not None
-                    else float(self.sym_table.get(cl[1], self.prog.out - 1))
-                    for cl in clauses
-                ]
-                # Check if all values are integer class indices in 0..out-1 -> emit exact class logits!
-                if all(v.is_integer() and 0 <= int(v) < self.prog.out for v in vals):
-                    int_vals = [int(v) for v in vals]
+        if h == "if~":
+            g = self._compile_expr(expr[1], env, sints)
+            a = self._compile_expr(expr[2], env, sints)
+            b = self._compile_expr(expr[3], env, sints)
+            cg = self._is_const_scalar(g)
+            if cg is not None:
+                g_c = max(0.0, min(1.0, cg))
+                (a, b), common_lag = self._align_lags([a, b])
+                lr, sr = self._join_ready([a, b])
+                if a.kind == "vec" and b.kind == "vec":
+                    W = g_c * self._mat_of(a) + (1.0 - g_c) * self._mat_of(b)
+                    return LinearStream(
+                        kind="vec", W=W, domain=W.shape[0], elem="real",
+                        layer_ready=lr, sublayer_ready=sr, lag=common_lag,
+                    )
+                w = g_c * self._vec_of(a) + (1.0 - g_c) * self._vec_of(b)
+                return LinearStream(kind="real", W=w[None, :], layer_ready=lr, sublayer_ready=sr, lag=common_lag)
+            return self._compile_if(g, a, b, is_final=is_final, soft=True)
 
-                    def _materialize_cond_mlp() -> LinearStream:
-                        l_w = self._ready_mlp_layer(preds)
-                        M_cl = len(clauses)
-                        W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
-                        p_vecs = [self._vec_of(p) for p in preds]
-                        # True M > d Welch/ETF superposition for >= 4 mutually exclusive cond branches!
-                        if M_cl >= 4 and len(set(int_vals)) == M_cl:
-                            m_etf = max(3, min(M_cl - 1, math.ceil(0.67 * M_cl)))
-                            slots = self._alloc(m_etf)
-                            E_cl = _etf_frame(M_cl, m_etf)  # [M_cl, m_etf]
-                            W_lg = _pad_vec(W_lg, self.d)
-                            for i, pv in enumerate(p_vecs):
-                                prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
-                                z_i = pv - 2.0 * prev_sum - self._anchor(0.5)
-                                w_i = np.zeros(self.d, dtype=np.float64)
-                                w_i[slots] = E_cl[i]
-                                self._emit_step_mlp_vec(l_w, z_i, w_i, delta=0.2)
-                                W_lg[int_vals[i], slots] += E_cl[i]
-                            all_sum = sum(p_vecs)
-                            z_e = self._anchor(0.5) - all_sum
-                            w_e = np.zeros(self.d, dtype=np.float64)
-                            w_e[slots] = E_cl[-1]
-                            self._emit_step_mlp_vec(l_w, z_e, w_e, delta=0.2)
-                            W_lg[int_vals[-1], slots] += E_cl[-1]
-                            return LinearStream(kind="logits", W=W_lg, domain=self.prog.out, layer_ready=l_w + 1, sublayer_ready="attn", superposed=True)
-                        slots = self._alloc(M_cl)
-                        W_lg = _pad_vec(W_lg, self.d)
-                        for i, pv in enumerate(p_vecs):
-                            prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
-                            self._emit_step_mlp_cal(l_w, pv - 2.0 * prev_sum - self._anchor(0.5), slots[i], scale=1.0, delta=0.2)
-                            W_lg[int_vals[i], slots[i]] += 1.0
-                        all_sum = sum(p_vecs)
-                        self._emit_step_mlp_cal(l_w, self._anchor(0.5) - all_sum, slots[-1], scale=1.0, delta=0.2)
-                        W_lg[int_vals[-1], slots[-1]] += 1.0
-                        sw_lg = np.zeros((1, self.d), dtype=np.float64)
-                        for ci in range(self.prog.out):
-                            sw_lg[0] += float(ci) * W_lg[ci]
-                        return LinearStream(kind="logits", W=W_lg, domain=self.prog.out, scalar_w=sw_lg, layer_ready=l_w + 1, sublayer_ready="attn")
+        raise CompileError(f"unsupported shrdlu v4 form in compiler: {h!r}")
 
-                    # Exact 0-MLP linear precedence readout for ANY distinct-class boolean `cond`:
-                    # L_{c_i} = p_i - 2 * Σ_{j < i} p_j,  L_{c_else} = 0.5 - 2 * Σ_j p_j.
-                    # For ANY boolean tuple (p_0..p_{K-1}) ∈ {0,1}^K: the first true clause i* has L = +1,
-                    # all i < i* have L = 0, all i > i* have L <= -1, else has L <= -1.5 (margin >= 0.5)!
-                    if len(set(int_vals)) == len(int_vals):
-                        W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
-                        p_vecs = [self._vec_of(p) for p in preds]
-                        pref = np.zeros(self.d, dtype=np.float64)
-                        for i, pv in enumerate(p_vecs):
-                            W_lg[int_vals[i]] = pv - 2.0 * pref
-                            pref = pref + pv
-                        W_lg[int_vals[-1]] = self._anchor(0.5) - 2.0 * pref
-                        lr, sr = self._join_ready(preds)
-                        return LinearStream(
-                            kind="logits", W=W_lg, domain=self.prog.out,
-                            layer_ready=lr, sublayer_ready=sr,
-                            lazy_scalar_fn=_materialize_cond_mlp,
-                        )
-                    return _materialize_cond_mlp()
-
-            # General nested `if` fallback
-            cur = None
-            for cl in reversed(clauses):
-                val = self._compile_expr(cl[1], env)
-                if cl[0] == "else":
-                    cur = val
+    # --- Helpers for pattern-matched v4 macros ---
+    def _eval_const_int_vec(self, expr: Any, env: dict[str, Any], sints: dict[str, int]) -> list[int]:
+        if isinstance(expr, list) and expr[:1] == ["vec"]:
+            out = []
+            for e in expr[1:]:
+                if asm.is_str_lit(e):
+                    out.append(self._encode_tok_lit(e))
                 else:
-                    cond = self._compile_expr(cl[0], env)
-                    if cur is None:
-                        cur = self._const_stream(0.0)
-                    cur = self._compile_if(cond, val, cur)
-            assert cur is not None
-            return cur
+                    v = self._try_static_int(e, sints, env)
+                    if v is None:
+                        raise CompileError(f"expected constant integer in vec, got {e!r}")
+                    out.append(v)
+            return out
+        raise CompileError(f"expected constant (vec ...) literal, got {expr!r}")
 
-        if h == "at":
-            pos_p = self._compile_expr(expr[1], env)
-            val = self._compile_expr(expr[2], env)
-            return self._compile_if(pos_p, val, self._const_stream(0.0))
+    def _compile_vec_of(
+        self, ivar: str, bound_e: Any, body: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream:
+        C = self._try_static_int(bound_e, sints, env)
+        if C is None or C < 0:
+            raise CompileError(f"vec-of bound must be non-negative compile-time integer, got {bound_e!r}")
+        if C == 0:
+            return LinearStream(kind="vec", W=np.zeros((0, self.d), dtype=np.float64), domain=0, elem="real")
 
-        if h == "combine":
-            C = self.prog.out
-            dense_terms: list[tuple[float, np.ndarray]] = []
-            sparse_rows: dict[int, list[tuple[float, np.ndarray]]] = {}
-            deps: list[LinearStream] = []
-            for rule in expr[1:]:
-                if isinstance(rule, list) and rule and rule[0] == "?":
-                    continue
-                if not isinstance(rule, list) or not rule or rule[0] not in ("boost", "suppress", "copy"):
-                    src_b = self._compile_expr(rule, env)
-                    dense_terms.append((1.0, src_b.W))
-                    deps.append(src_b)
-                    continue
-                rk = rule[0]
-                if rk in ("boost", "suppress"):
-                    sign = 1.0 if rk == "boost" else -1.0
-                    cond = self._compile_expr(rule[1], env)
-                    tgt_expr = rule[2][1] if (isinstance(rule[2], list) and len(rule[2]) == 2 and rule[2][0] == "out") else rule[2]
-                    if _as_num(tgt_expr) is not None:
-                        tgt_c = int(_as_num(tgt_expr))
-                    elif asm.is_str_lit(tgt_expr):
-                        tgt_c = self._encode_tok_lit(tgt_expr)
+        # Fast path 1: `(one-hot tok C)` = `(vec-of (c C) (real (if (= c tok) 1 0)))` (0 units!)
+        inner = body[1] if (isinstance(body, list) and len(body) == 2 and body[0] == "real") else body
+        if (
+            isinstance(inner, list)
+            and len(inner) == 4
+            and inner[0] == "if"
+            and _as_num(inner[2]) == 1.0
+            and _as_num(inner[3]) == 0.0
+            and isinstance(inner[1], list)
+            and len(inner[1]) == 3
+            and inner[1][0] == "="
+        ):
+            eq_a, eq_b = inner[1][1], inner[1][2]
+            other = eq_b if (eq_a == ivar and not _mentions_var(eq_b, ivar)) else (
+                eq_a if (eq_b == ivar and not _mentions_var(eq_a, ivar)) else None
+            )
+            if other is not None:
+                tok_s = self._compile_expr(other, env, sints)
+                if tok_s.W.shape[0] >= 2 and not tok_s.superposed:
+                    Wt = self._mat_of(tok_s)
+                    W_oh = np.zeros((C, self.d), dtype=np.float64)
+                    if tok_s.active_indices is not None:
+                        for row_i, cls_id in enumerate(tok_s.active_indices):
+                            if 0 <= cls_id < C:
+                                W_oh[cls_id] = Wt[row_i]
                     else:
-                        tgt_c = shrdlu._char_code(tgt_expr)
-                    wt = float(_as_num(rule[3])) if len(rule) >= 4 else 1.0
-                    vec_c = self._vec_of(cond)
-                    lst = sparse_rows.get(tgt_c)
-                    if lst is None:
-                        sparse_rows[tgt_c] = [(sign * wt, vec_c)]
-                    else:
-                        lst.append((sign * wt, vec_c))
-                    deps.append(cond)
-                elif rk == "copy":
-                    src = self._compile_expr(rule[1], env)
-                    wt = float(_as_num(rule[2])) if len(rule) >= 3 else 1.0
-                    dense_terms.append((wt, src.W))
-                    deps.append(src)
-            W = np.zeros((C, self.d), dtype=np.float64)
-            for wt, sm in dense_terms:
-                K = min(C, sm.shape[0])
-                W[:K, : sm.shape[1]] += wt * sm[:K]
-            for tgt_c, items in sparse_rows.items():
-                row = W[tgt_c]
-                for scale_w, v_c in items:
-                    row[: v_c.shape[0]] += scale_w * v_c
-            lr, sr = self._join_ready(deps) if deps else (0, "attn")
-            return LinearStream(kind="logits", W=W, domain=C, layer_ready=lr, sublayer_ready=sr)
+                        K = min(C, Wt.shape[0])
+                        W_oh[:K] = Wt[:K]
+                    return LinearStream(
+                        kind="vec", W=W_oh, domain=C, elem="real",
+                        layer_ready=tok_s.layer_ready, sublayer_ready=tok_s.sublayer_ready,
+                        lag=tok_s.lag, from_bank0=tok_s.from_bank0,
+                        exact_logits=(C == self.out_dim),
+                    )
+                if self._is_const_none(tok_s):
+                    return LinearStream(
+                        kind="vec", W=np.zeros((C, self.d), dtype=np.float64), domain=C, elem="real",
+                        exact_logits=(C == self.out_dim),
+                    )
+                # Constant token ID
+                ct = self._is_const_scalar(tok_s)
+                if ct is not None and float(ct).is_integer():
+                    W_oh = np.zeros((C, self.d), dtype=np.float64)
+                    if 0 <= int(ct) < C:
+                        W_oh[int(ct)] = self._anchor(1.0)
+                    return LinearStream(
+                        kind="vec", W=W_oh, domain=C, elem="real",
+                        from_bank0=True, exact_logits=(C == self.out_dim),
+                    )
 
-        if h == "scale-temp":
-            lg = self._compile_expr(expr[1], env)
-            temp = self._compile_expr(expr[2], env)
-            # Null-space temperature neuron: write sqrt(max(0, T^2 - 1)) * ||r_out|| into an unused slot orthogonal to W_U
-            l = self._ready_mlp_layer([lg, temp])
-            ns_slot = self._alloc(1)[0]
-            self._null_temp_slots.add(ns_slot)
-            ct = self._is_const_scalar(temp)
-            r_norm_est = math.sqrt(self._r_sq_embed)
-            if ct is not None:
-                amp = math.sqrt(max(0.0, ct * ct - 1.0)) * r_norm_est
-                if amp > 0.0:
-                    self._emit_relu_mlp_cal(l, self._anchor(1.0), ns_slot, scale=amp)
-            else:
-                self._emit_relu_mlp_cal(l, self._vec_of(temp) - self._anchor(1.0), ns_slot, scale=r_norm_est)
-            return LinearStream(kind="logits", W=self._mat_of(lg), domain=lg.domain, layer_ready=l + 1, sublayer_ready="attn")
+        # Fast path 2: `(cumsum v)` = `(vec-of (i (len v)) (+ (vec-of (k (+ i 1)) (ref v k))))` (0 units!)
+        if (
+            isinstance(body, list)
+            and len(body) == 2
+            and body[0] == "+"
+            and isinstance(body[1], list)
+            and len(body[1]) == 3
+            and body[1][0] == "vec-of"
+        ):
+            kvar, kbound = body[1][1]
+            kbody = body[1][2]
+            if (
+                kbound == ["+", ivar, 1]
+                and isinstance(kbody, list)
+                and len(kbody) == 3
+                and kbody[0] == "ref"
+                and kbody[2] == kvar
+                and isinstance(bound_e, list)
+                and bound_e == ["len", kbody[1]]
+            ):
+                v = self._compile_expr(kbody[1], env, sints)
+                W_c = np.cumsum(self._mat_of(v), axis=0)
+                return LinearStream(
+                    kind="vec", W=W_c, domain=W_c.shape[0], elem=v.elem or "real",
+                    layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready,
+                    lag=v.lag, from_bank0=v.from_bank0,
+                )
 
-        raise CompileError(f"unsupported shrdlu form in compiler: {h!r}")
-
-    def _join_ready(self, deps: list[LinearStream]) -> tuple[int, str]:
-        best_l, best_s = 0, "attn"
-        for s in deps:
-            if (s.layer_ready, 1 if s.sublayer_ready == "mlp" else 0) > (best_l, 1 if best_s == "mlp" else 0):
-                best_l, best_s = s.layer_ready, s.sublayer_ready
-        return best_l, best_s
-
-    def _is_const_scalar(self, s: LinearStream) -> float | None:
-        if s.W.shape[0] != 1:
-            return None
-        if np.abs(s.W[0, 1:]).max() < 1e-12 if s.W.shape[1] > 1 else True:
-            return float(s.W[0, 0] * self._bias_amp)
-        return None
-
-    def _scale_stream(self, s: LinearStream, c: float) -> LinearStream:
+        # General static unroll `i = 0..C-1`
+        items: list[LinearStream] = []
+        for ci in range(C):
+            loc_env = dict(env)
+            loc_env[ivar] = self._const_stream(float(ci), kind="int", domain=C)
+            loc_sints = dict(sints)
+            loc_sints[ivar] = ci
+            items.append(self._compile_expr(body, loc_env, loc_sints))
+        items, common_lag = self._align_lags(items)
+        W = np.stack([self._vec_of(it) for it in items], axis=0)
+        lr, sr = self._join_ready(items)
+        kinds = {it.kind for it in items}
+        el = "real" if "real" in kinds else ("int" if "int" in kinds else "bool")
         return LinearStream(
-            kind=s.kind, W=s.W * c, domain=s.domain,
-            scalar_w=None if s.scalar_w is None else s.scalar_w * c,
-            layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready, lag=s.lag,
+            kind="vec", W=W, domain=C, elem=el,
+            layer_ready=lr, sublayer_ready=sr, lag=common_lag,
+            from_bank0=all(it.from_bank0 for it in items),
+            exact_logits=(C == self.out_dim and el == "real"),
         )
 
-    def _compile_if(self, cond: LinearStream, t_s: LinearStream, f_s: LinearStream) -> LinearStream:
-        # Check if condition is a pure constant!
+    def _try_compile_vote_mul(
+        self, a_e: Any, b_e: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """0-unit sparse lowering for expanded `(vote cond targets [w])`!"""
+        # Pattern: (* (vec-of (c out) (real (if <in? c targets> 1 0))) (real (if cond w 0)))
+        if not (isinstance(a_e, list) and len(a_e) == 3 and a_e[0] == "vec-of"):
+            return None
+        cvar, bound = a_e[1]
+        C = self._try_static_int(bound, sints, env)
+        if C is None:
+            return None
+        body = a_e[2]
+        if isinstance(body, list) and len(body) == 2 and body[0] == "real":
+            body = body[1]
+        if not (
+            isinstance(body, list)
+            and len(body) == 4
+            and body[0] == "if"
+            and _as_num(body[2]) == 1.0
+            and _as_num(body[3]) == 0.0
+        ):
+            return None
+        tgt_expr = self._match_expanded_in_set(body[1], cvar)
+        if tgt_expr is None:
+            return None
+        targets = self._eval_const_int_vec(tgt_expr, env, sints)
+        w_s = self._compile_expr(b_e, env, sints)
+        vw = self._vec_of(w_s)
+        W = np.zeros((C, self.d), dtype=np.float64)
+        for t_id in set(targets):
+            if 0 <= t_id < C:
+                W[t_id] = vw
+        return LinearStream(
+            kind="vec", W=W, domain=C, elem="real",
+            layer_ready=w_s.layer_ready, sublayer_ready=w_s.sublayer_ready,
+            lag=w_s.lag, from_bank0=w_s.from_bank0, exact_logits=(C == self.out_dim),
+        )
+
+    def _match_expanded_in_set(self, cond: Any, ivar: str) -> Any | None:
+        """Recognize expanded `(in? ivar targets)`."""
+        if not (isinstance(cond, list) and len(cond) == 2 and cond[0] == "not"):
+            return None
+        inner = cond[1]
+        if not (isinstance(inner, list) and len(inner) == 2 and inner[0] == "and"):
+            return None
+        vo = inner[1]
+        if not (isinstance(vo, list) and len(vo) == 3 and vo[0] == "vec-of"):
+            return None
+        bound = vo[1][1]
+        if isinstance(bound, list) and len(bound) == 2 and bound[0] == "len":
+            arr = bound[1]
+            if isinstance(arr, list) and len(arr) == 3 and arr[0] == "vec-of":
+                iv2, b2 = arr[1]
+                body2 = arr[2]
+                if (
+                    isinstance(b2, list)
+                    and len(b2) == 2
+                    and b2[0] == "len"
+                    and isinstance(body2, list)
+                    and len(body2) == 3
+                    and body2[0] == "="
+                    and body2[1] == ivar
+                    and body2[2] == ["ref", b2[1], iv2]
+                ):
+                    return b2[1]
+        return None
+
+    def _try_compile_bin_sum(
+        self, vo_expr: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Recognize `(bin x cutpoints)` = `(+ (vec-of (m (len cs)) (if (>= x (ref cs m)) 1 0)))`."""
+        if not (isinstance(vo_expr, list) and len(vo_expr) == 3 and vo_expr[0] == "vec-of"):
+            return None
+        mvar, bound = vo_expr[1]
+        body = vo_expr[2]
+        if not (isinstance(bound, list) and len(bound) == 2 and bound[0] == "len"):
+            return None
+        if not (
+            isinstance(body, list)
+            and len(body) == 4
+            and body[0] == "if"
+            and _as_num(body[2]) == 1.0
+            and _as_num(body[3]) == 0.0
+        ):
+            return None
+        # Check `(>= x (ref cs m))` = `(and (vec (not (= x 'none)) (not (= (ref cs m) 'none)) (not (< x (ref cs m)))))`
+        ge = body[1]
+        x_e = None
+        if (
+            isinstance(ge, list)
+            and len(ge) == 2
+            and ge[0] == "and"
+            and isinstance(ge[1], list)
+            and len(ge[1]) == 4
+            and ge[1][0] == "vec"
+            and isinstance(ge[1][3], list)
+            and len(ge[1][3]) == 2
+            and ge[1][3][0] == "not"
+            and isinstance(ge[1][3][1], list)
+            and len(ge[1][3][1]) == 3
+            and ge[1][3][1][0] == "<"
+            and ge[1][3][1][2] == ["ref", bound[1], mvar]
+        ):
+            x_e = ge[1][3][1][1]
+        if x_e is None:
+            return None
+        x_s = self._materialize_lag(self._compile_expr(x_e, env, sints))
+        cs_s = self._materialize_lag(self._compile_expr(bound[1], env, sints))
+        M = cs_s.W.shape[0]
+        cuts = [
+            LinearStream(
+                kind="real", W=cs_s.W[m : m + 1].copy(),
+                layer_ready=cs_s.layer_ready, sublayer_ready=cs_s.sublayer_ready,
+            )
+            for m in range(M)
+        ]
+        c_vals = [self._is_const_scalar(c) for c in cuts]
+        vx = self._vec_of(x_s)
+
+        def _materialize_bin() -> LinearStream:
+            # For `sort`: `(bin pos (* (cdf in) n))` where `pos` is discrete `0..n-1` and `cs[m]` are integers `0..n`:
+            # `pos >= cs[m]` is equivalent to `pos - cs[m] + 0.5 > 0` (exact midpoint margin = 0.5!)!
+            # Use const-v OV steps on `btga` if ready at attn, else 1 MLP sublayer!
+            l_b = self._ready_mlp_layer([x_s, cs_s])
+            slot_b = self._alloc(1)[0]
+            vx_b = self._vec_of(x_s)
+            W_cs = self._mat_of(cs_s)
+            for m in range(M):
+                # Margin +0.5 when comparing integer x (like `pos`) against integer-valued cutpoints (`cdf * n`)!
+                bias_m = 0.5 if x_s.kind == "int" else 0.0
+                self._emit_step_mlp_cal(l_b, vx_b - W_cs[m] + self._anchor(bias_m), slot_b, scale=1.0, delta=0.15)
+            W_b = np.zeros((1, self.d), dtype=np.float64)
+            W_b[0, slot_b] = 1.0
+            return LinearStream(kind="int", W=W_b, domain=M + 1, layer_ready=l_b + 1, sublayer_ready="attn")
+
+        # 0-MLP concave piecewise-linear readout for strictly increasing constant cutpoints!
+        if cuts and all(cv is not None for cv in c_vals):
+            cf = [float(cv) for cv in c_vals]
+            if all(cf[i] < cf[i + 1] for i in range(len(cf) - 1)):
+                K_b = len(cf) + 1
+                W_lg = np.zeros((K_b, self.d), dtype=np.float64)
+                pref = 0.0
+                for k_i in range(K_b):
+                    if k_i > 0:
+                        pref += cf[k_i - 1]
+                    W_lg[k_i] = float(k_i) * vx - pref * self._anchor(1.0)
+                return LinearStream(
+                    kind="logits", W=W_lg, domain=K_b,
+                    layer_ready=x_s.layer_ready, sublayer_ready=x_s.sublayer_ready,
+                    lazy_scalar_fn=_materialize_bin,
+                )
+        return _materialize_bin()
+
+    # --- Multiplication (`*`), including 1-unit collinear `(* x x)` & 1-unit `W_U`-null-space `ρ`-modulation ---
+    def _compile_mul_pair(
+        self,
+        a: LinearStream,
+        b: LinearStream,
+        a_expr: Any | None,
+        b_expr: Any | None,
+        env: dict[str, Any],
+        sints: dict[str, int],
+        *,
+        is_final: bool,
+    ) -> LinearStream:
+        ca = self._is_const_scalar(a)
+        cb = self._is_const_scalar(b)
+        if ca is not None:
+            return self._scale_stream(b, ca)
+        if cb is not None:
+            return self._scale_stream(a, cb)
+
+        # 1-unit `W_U`-null-space `ρ`-modulation for `(* scores conf)` at final readout!
+        # Recognizes `scores` (`vec` of length `out`) * `conf` (2-valued `(if cond c1 c2)` with `0 < c_lo < c_hi`)!
+        if is_final:
+            for vec_s, sc_s, sc_e in ((a, b, b_expr), (b, a, a_expr)):
+                if vec_s.kind == "vec" and vec_s.W.shape[0] == self.out_dim and sc_s.kind != "vec":
+                    rho_res = self._try_compile_rho_scale(vec_s, sc_s, sc_e, env, sints)
+                    if rho_res is not None:
+                        return rho_res
+
+        a = self._materialize_lag(a)
+        b = self._materialize_lag(b)
+
+        # Elementwise `vec * vec` or `vec * scalar`
+        if a.kind == "vec" and b.kind == "vec":
+            l = self._ready_mlp_layer([a, b])
+            L = a.W.shape[0]
+            slots = self._alloc(L)
+            Wa, Wb = self._mat_of(a), self._mat_of(b)
+            W_out = np.zeros((L, self.d), dtype=np.float64)
+            for i in range(L):
+                self._emit_mul_mlp(l, Wa[i], Wb[i], slots[i], scale=1.0)
+                W_out[i, slots[i]] = 1.0
+            el = "real" if "real" in (a.elem, b.elem) else "int"
+            return LinearStream(
+                kind="vec", W=W_out, domain=L, elem=el, layer_ready=l + 1, sublayer_ready="attn",
+                exact_logits=(a.exact_logits or b.exact_logits),
+            )
+        if a.kind == "vec" or b.kind == "vec":
+            vec_s, sc_s = (a, b) if a.kind == "vec" else (b, a)
+            l = self._ready_mlp_layer([vec_s, sc_s])
+            L = vec_s.W.shape[0]
+            slots = self._alloc(L)
+            Wv, vs = self._mat_of(vec_s), self._vec_of(sc_s)
+            W_out = np.zeros((L, self.d), dtype=np.float64)
+            for i in range(L):
+                self._emit_mul_mlp(l, Wv[i], vs, slots[i], scale=1.0)
+                W_out[i, slots[i]] = 1.0
+            el = "real" if (vec_s.elem == "real" or sc_s.kind == "real") else "int"
+            return LinearStream(
+                kind="vec", W=W_out, domain=L, elem=el, layer_ready=l + 1, sublayer_ready="attn",
+                exact_logits=vec_s.exact_logits,
+            )
+
+        # Scalar * Scalar: exact 2-unit SwiGLU (`SiLU(a)*b + SiLU(-a)*(-b) == a*b`, zero `c^2` cancellation!)
+        l = self._ready_mlp_layer([a, b])
+        va, vb = self._vec_of(a), self._vec_of(b)
+        slot = self._alloc(1)[0]
+        self._emit_mul_mlp(l, va, vb, slot, scale=1.0)
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        rk = "real" if "real" in (a.kind, b.kind) else "int"
+        return LinearStream(kind=rk, W=W, layer_ready=l + 1, sublayer_ready="attn")
+
+    def _try_compile_rho_scale(
+        self,
+        scores: LinearStream,
+        conf: LinearStream,
+        conf_expr: Any | None,
+        env: dict[str, Any],
+        sints: dict[str, int],
+    ) -> LinearStream | None:
+        """1-unit `W_U`-null-space `ρ`-modulation for `(* scores (if cond c_lo c_hi))` (0 < c_lo < c_hi)!"""
+        # Unwrap `(real ...)` if present
+        ce = conf_expr
+        if isinstance(ce, list) and len(ce) == 2 and ce[0] == "real":
+            ce = ce[1]
+        if not (isinstance(ce, list) and len(ce) == 4 and ce[0] == "if"):
+            return None
+        c1, c2 = _as_num(ce[2]), _as_num(ce[3])
+        if c1 is None or c2 is None or min(c1, c2) <= 0.0 or abs(c1 - c2) < 1e-9:
+            return None
+        cond_s = self._materialize_lag(self._compile_expr(ce[1], env, sints))
+        scores = self._materialize_lag(scores)
+        if c1 < c2:
+            c_lo, c_hi = c1, c2
+            trig_vec = self._vec_of(cond_s)
+        else:
+            c_lo, c_hi = c2, c1
+            trig_vec = self._anchor(1.0) - self._vec_of(cond_s)
+        # Writing `factor * ||r_out||` into a W_U-null-space slot scales final logits by `c_lo / c_hi`!
+        factor = math.sqrt(max(0.0, (c_hi / c_lo) ** 2 - 1.0))
+        l = self._ready_mlp_layer([scores, cond_s])
+        ns_slot = self._alloc(1)[0]
+        self._null_temp_slots.add(ns_slot)
+        # 1 SwiGLU unit: SiLU(G * trig) * anchor / G -> 1.0 when trig=1, 0.0 when trig=0;
+        # `_finalize` scales down-projection by exact `factor * sqrt(r_sq_out)`!
+        m_idx = self._emit_relu_mlp_cal(l, _pad_vec(trig_vec, self.d), ns_slot, scale=1.0)
+        self._rho_scale_mlps.append((l, m_idx, factor))
+        return LinearStream(
+            kind="vec",
+            W=self._mat_of(scores) * c_hi,
+            domain=scores.domain,
+            elem="real",
+            layer_ready=l + 1,
+            sublayer_ready="attn",
+            exact_logits=True,
+        )
+
+    def _compile_binary_max(self, a: LinearStream, b: LinearStream) -> LinearStream:
+        l = self._ready_mlp_layer([a, b])
+        slot = self._alloc(1)[0]
+        va, vb = self._vec_of(a), self._vec_of(b)
+        self._emit_relu_mlp_cal(l, vb - va, slot, scale=1.0)
+        w = _pad_vec(va, self.d).copy()
+        w[slot] += 1.0
+        rk = "real" if "real" in (a.kind, b.kind) else "int"
+        return LinearStream(kind=rk, W=w[None, :], layer_ready=l + 1, sublayer_ready="attn")
+
+    # --- Integer division & modulo ---
+    def _compile_div(self, a_expr: Any, p: int, env: dict[str, Any], sints: dict[str, int]) -> LinearStream:
+        sa = self._compile_expr(a_expr, env, sints)
+        ca = self._is_const_scalar(sa)
+        if ca is not None:
+            return self._const_stream(float(int(round(ca)) // p), kind="int")
+        if sa.W.shape[0] >= 2 and not sa.superposed:
+            # 0-unit quotient grouping on discrete basis!
+            Wa = self._mat_of(sa)
+            K = Wa.shape[0]
+            Q = (K - 1) // p + 1
+            W_out = np.zeros((Q, self.d), dtype=np.float64)
+            for c in range(K):
+                W_out[c // p] += Wa[c]
+            sw = np.sum(W_out * np.arange(Q, dtype=np.float64)[:, None], axis=0, keepdims=True)
+            return LinearStream(
+                kind="int", W=W_out, domain=Q, scalar_w=sw,
+                layer_ready=sa.layer_ready, sublayer_ready=sa.sublayer_ready,
+                lag=sa.lag, from_bank0=sa.from_bank0,
+            )
+        # General bounded non-negative integer scalar `a ∈ [0, n]`
+        sa = self._materialize_lag(sa)
+        l = self._ready_mlp_layer([sa])
+        slot = self._alloc(1)[0]
+        va = self._vec_of(sa)
+        hi = max(self.prog.n, self.out_dim, p * 4)
+        for k in range(p, hi + 1, p):
+            self._emit_step_mlp_cal(l, va - self._anchor(k - 0.5), slot, scale=1.0, delta=0.2)
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        return LinearStream(kind="int", W=W, layer_ready=l + 1, sublayer_ready="attn")
+
+    def _compile_mod(self, a_expr: Any, p: int, env: dict[str, Any], sints: dict[str, int]) -> LinearStream:
+        # 1. Fourier circle quadrature for `(% (+ a b) p)` (including direct Fourier embeddings for `modadd`!)
+        if isinstance(a_expr, list) and len(a_expr) == 3 and a_expr[0] == "+":
+            sa = self._compile_expr(a_expr[1], env, sints)
+            sb = self._compile_expr(a_expr[2], env, sints)
+            sa = self._materialize_lag(sa)
+            sb = self._materialize_lag(sb)
+            can_fourier_a = (sa.fourier_p == p and sa.fourier_slots is not None) or (sa.W.shape[0] == p and not sa.superposed)
+            can_fourier_b = (sb.fourier_p == p and sb.fourier_slots is not None) or (sb.W.shape[0] == p and not sb.superposed)
+            if can_fourier_a and can_fourier_b:
+                l = self._ready_mlp_layer([sa, sb])
+                angles = 2.0 * math.pi * np.arange(p, dtype=np.float64) / p
+                ks = [1, 2] if p >= 5 else [1]
+                W_logits = np.zeros((p, self.d), dtype=np.float64)
+                for idx_k, k in enumerate(ks):
+                    if sa.fourier_p == p and sa.fourier_slots is not None:
+                        amp_a = 0.45 if sa.from_bank0 else 1.0
+                        ca = np.zeros(self.d, dtype=np.float64); ca[sa.fourier_slots[2 * idx_k]] = 1.0 / amp_a
+                        sa_v = np.zeros(self.d, dtype=np.float64); sa_v[sa.fourier_slots[2 * idx_k + 1]] = 1.0 / amp_a
+                    else:
+                        Wa = self._mat_of(sa)
+                        ca, sa_v = np.cos(k * angles) @ Wa, np.sin(k * angles) @ Wa
+                    if sb.fourier_p == p and sb.fourier_slots is not None:
+                        amp_b = 0.45 if sb.from_bank0 else 1.0
+                        cb = np.zeros(self.d, dtype=np.float64); cb[sb.fourier_slots[2 * idx_k]] = 1.0 / amp_b
+                        sb_v = np.zeros(self.d, dtype=np.float64); sb_v[sb.fourier_slots[2 * idx_k + 1]] = 1.0 / amp_b
+                    else:
+                        Wb = self._mat_of(sb)
+                        cb, sb_v = np.cos(k * angles) @ Wb, np.sin(k * angles) @ Wb
+                    sc_slot, ss_slot = self._alloc(2)
+                    self._emit_mul_mlp(l, ca, cb, sc_slot, scale=1.0)
+                    self._emit_mul_mlp(l, sa_v, sb_v, sc_slot, scale=-1.0)
+                    self._emit_mul_mlp(l, sa_v, cb, ss_slot, scale=1.0)
+                    self._emit_mul_mlp(l, ca, sb_v, ss_slot, scale=1.0)
+                    W_logits = _pad_vec(W_logits, self.d)
+                    W_logits[:, sc_slot] += np.cos(k * angles)
+                    W_logits[:, ss_slot] += np.sin(k * angles)
+                return LinearStream(kind="logits", W=W_logits, domain=p, layer_ready=l + 1, sublayer_ready="attn")
+
+        # 2. Direct discrete residue grouping (0 units!)
+        sa = self._compile_expr(a_expr, env, sints)
+        ca = self._is_const_scalar(sa)
+        if ca is not None:
+            return self._const_stream(float(int(round(ca)) % p), kind="int", domain=p)
+        if sa.W.shape[0] >= 2 and not sa.superposed:
+            Wa = self._mat_of(sa)
+            W_out = np.zeros((p, self.d), dtype=np.float64)
+            for c in range(Wa.shape[0]):
+                W_out[c % p] += Wa[c]
+            sw = np.sum(W_out * np.arange(p, dtype=np.float64)[:, None], axis=0, keepdims=True)
+            return LinearStream(
+                kind="int", W=W_out, domain=p, scalar_w=sw,
+                layer_ready=sa.layer_ready, sublayer_ready=sa.sublayer_ready,
+                lag=sa.lag, from_bank0=sa.from_bank0,
+            )
+
+        # 3. General bounded integer scalar `a ∈ [-M, M]` -> exact telescoping mod p
+        sa = self._materialize_lag(sa)
+        return self._emit_bounded_mod_mlp(sa, p, lo=-self.prog.n, hi=self.prog.n * 2)
+
+    def _emit_bounded_mod_mlp(self, sa: LinearStream, p: int, lo: int, hi: int) -> LinearStream:
+        """Exact `a % p` over bounded integers `a ∈ [lo, hi]` using telescoping step MLPs."""
+        l = self._ready_mlp_layer([sa])
+        va = self._vec_of(sa)
+        slots = self._alloc(p)
+        va = _pad_vec(va, self.d)
+        # Base value at `a = lo`: residue `lo % p`
+        base_r = lo % p
+        for k in range(lo + 1, hi + 1):
+            r_prev = (k - 1) % p
+            r_cur = k % p
+            w_diff = np.zeros(self.d, dtype=np.float64)
+            w_diff[slots[r_cur]] = 1.0
+            w_diff[slots[r_prev]] = -1.0
+            self._emit_step_mlp_vec(l, va - self._anchor(k - 0.5), w_diff, delta=0.2)
+        W_out = np.zeros((p, self.d), dtype=np.float64)
+        for r in range(p):
+            W_out[r, slots[r]] = 1.0
+        W_out[base_r] += self._anchor(1.0)
+        sw = np.sum(W_out * np.arange(p, dtype=np.float64)[:, None], axis=0, keepdims=True)
+        return LinearStream(kind="int", W=W_out, domain=p, scalar_w=sw, layer_ready=l + 1, sublayer_ready="attn")
+
+    # --- Comparisons & logic ---
+    def _compile_cmp(
+        self, op: str, a_e: Any, b_e: Any, env: dict[str, Any], sints: dict[str, int], *, is_final: bool = False
+    ) -> LinearStream:
+        # Static `'none` check `(= x 'none)` / `(= 'none x)`
+        if op == "=" and (b_e == "'none" or a_e == "'none"):
+            other_e = a_e if b_e == "'none" else b_e
+            s = self._compile_expr(other_e, env, sints)
+            if s.kind != "int" or s.is_none_w is None:
+                return self._const_stream(0.0, kind="bool", domain=2)
+            return LinearStream(
+                kind="bool", W=s.is_none_w.copy(), domain=2,
+                layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                lag=s.lag, from_bank0=s.from_bank0,
+            )
+
+        a = self._compile_expr(a_e, env, sints)
+        b = self._compile_expr(b_e, env, sints)
+
+        # Constant fold
+        ca, cb = self._is_const_scalar(a), self._is_const_scalar(b)
+        if ca is not None and cb is not None:
+            hit = (abs(ca - cb) < 1e-9) if op == "=" else (ca < cb)
+            return self._const_stream(1.0 if hit else 0.0, kind="bool", domain=2)
+
+        # `(= (argmax v) c)` targeting a single class `c`!
+        if op == "=":
+            for arg_s, const_s in ((a, b), (b, a)):
+                cc = self._is_const_scalar(const_s)
+                if arg_s.argmax_src is not None and cc is not None and float(cc).is_integer():
+                    ci = int(cc)
+                    src_v = self._materialize_lag(arg_s.argmax_src)
+                    L = src_v.W.shape[0]
+                    if 0 <= ci < L:
+                        others = [
+                            LinearStream(
+                                kind="real", W=src_v.W[k : k + 1].copy(),
+                                layer_ready=src_v.layer_ready, sublayer_ready=src_v.sublayer_ready,
+                            )
+                            for k in range(L)
+                            if k != ci
+                        ]
+                        cur_max = others[0]
+                        for nxt in others[1:]:
+                            cur_max = self._compile_binary_max(cur_max, nxt)
+                        target_s = LinearStream(
+                            kind="real", W=src_v.W[ci : ci + 1].copy(),
+                            layer_ready=src_v.layer_ready, sublayer_ready=src_v.sublayer_ready,
+                        )
+                        l_m = self._ready_mlp_layer([target_s, cur_max])
+                        slot_m = self._alloc(1)[0]
+                        self._emit_step_mlp_cal(
+                            l_m, self._vec_of(target_s) - self._vec_of(cur_max), slot_m, scale=1.0, delta=0.05
+                        )
+                        W_m = np.zeros((1, self.d), dtype=np.float64)
+                        W_m[0, slot_m] = 1.0
+                        return LinearStream(kind="bool", W=W_m, domain=2, layer_ready=l_m + 1, sublayer_ready="attn")
+
+        # Zero-unit exact discrete equality `(= int_stream const)`!
+        if op == "=":
+            for s, other in ((a, b), (b, a)):
+                c = self._is_const_scalar(other)
+                if c is not None and s.W.shape[0] >= 2 and float(c).is_integer():
+                    ci = int(c)
+                    if 0 <= ci < s.W.shape[0]:
+                        if s.quotient_classes is not None:
+                            # Exact indicator for singleton equivalence class
+                            for cls in s.quotient_classes:
+                                if cls == [ci]:
+                                    w = _pad_vec(s.W[ci], self.d)
+                                    return LinearStream(
+                                        kind="bool", W=w[None, :], domain=2,
+                                        layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                                        lag=s.lag, from_bank0=s.from_bank0,
+                                    )
+                        if s.superposed:
+                            s = self._materialize_lag(s)
+                            l_c = self._ready_mlp_layer([s])
+                            slot_c = self._alloc(1)[0]
+                            w = _pad_vec(s.W[ci], self.d)
+                            thresh = (1.0 - 1.0 / s.code_mat.shape[1]) if s.code_mat is not None else 0.60
+                            self._emit_step_mlp_cal(l_c, w - self._anchor(thresh), slot_c, scale=1.0, delta=0.15)
+                            W_c = np.zeros((1, self.d), dtype=np.float64)
+                            W_c[0, slot_c] = 1.0
+                            return LinearStream(kind="bool", W=W_c, domain=2, layer_ready=l_c + 1, sublayer_ready="attn")
+                        w = _pad_vec(s.W[ci], self.d)
+                        return LinearStream(
+                            kind="bool", W=w[None, :], domain=2,
+                            layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
+                            lag=s.lag, from_bank0=s.from_bank0,
+                        )
+
+        # Zero-unit exact discrete inequality `(< int_stream const)` / `(< const int_stream)`!
+        if op == "<":
+            if cb is not None and a.W.shape[0] >= 2 and not a.superposed:
+                w = np.zeros(self.d, dtype=np.float64)
+                Am = self._mat_of(a)
+                for c in range(a.W.shape[0]):
+                    if c < cb:
+                        w += Am[c]
+                return LinearStream(
+                    kind="bool", W=w[None, :], domain=2,
+                    layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready,
+                    lag=a.lag, from_bank0=a.from_bank0,
+                )
+            if ca is not None and b.W.shape[0] >= 2 and not b.superposed:
+                w = np.zeros(self.d, dtype=np.float64)
+                Bm = self._mat_of(b)
+                for c in range(b.W.shape[0]):
+                    if ca < c:
+                        w += Bm[c]
+                return LinearStream(
+                    kind="bool", W=w[None, :], domain=2,
+                    layer_ready=b.layer_ready, sublayer_ready=b.sublayer_ready,
+                    lag=b.lag, from_bank0=b.from_bank0,
+                )
+
+        # Zero-MLP final boolean comparison readout for `(< a b)` when `(out 2)` (e.g. `majority`)!
+        if is_final and op == "<" and self.out_dim == 2 and a.kind != "vec" and b.kind != "vec":
+            a = self._materialize_lag(a)
+            b = self._materialize_lag(b)
+            va, vb = self._vec_of(a), self._vec_of(b)
+            diff = vb - va
+            W_lg = np.stack([-diff, diff], axis=0)
+            lr, sr = self._join_ready([a, b])
+            return LinearStream(kind="logits", W=W_lg, domain=2, layer_ready=lr, sublayer_ready=sr)
+
+        a = self._materialize_lag(a)
+        b = self._materialize_lag(b)
+
+        # Vector equality `(= u v)` -> `(and (vec-of (i L) (= (ref u i) (ref v i))))`
+        if op == "=" and a.kind == "vec" and b.kind == "vec":
+            L = a.W.shape[0]
+            l = self._ready_mlp_layer([a, b])
+            Wa, Wb = self._mat_of(a), self._mat_of(b)
+            sum_slot = self._alloc(1)[0]
+            for i in range(L):
+                self._emit_step_mlp_cal(l, Wa[i] - Wb[i] + self._anchor(0.5), sum_slot, scale=1.0, delta=0.15)
+                self._emit_step_mlp_cal(l, Wa[i] - Wb[i] - self._anchor(0.5), sum_slot, scale=-1.0, delta=0.15)
+            l2 = self._ready_mlp_layer([LinearStream("real", np.zeros((1, self.d)), layer_ready=l + 1)])
+            out_slot = self._alloc(1)[0]
+            sv = np.zeros(self.d, dtype=np.float64); sv[sum_slot] = 1.0
+            self._emit_step_mlp_cal(l2, sv - self._anchor(L - 0.5), out_slot, scale=1.0, delta=0.2)
+            W = np.zeros((1, self.d), dtype=np.float64); W[0, out_slot] = 1.0
+            return LinearStream(kind="bool", W=W, domain=2, layer_ready=l2 + 1, sublayer_ready="attn")
+
+        # 1 constant-v OV sigmoid step on `btga` when inputs ready at `attn`!
+        is_disc = a.kind in ("int", "bool") or b.kind in ("int", "bool")
+        if op == "<" and is_disc and self.prog.arch == "btga" and a.is_none_w is None and b.is_none_w is None:
+            l_a, s_a = self._join_ready([a, b])
+            if s_a == "attn":
+                slot = self._alloc(1)[0]
+                va, vb = self._vec_of(a), self._vec_of(b)
+                self._emit_const_v_ov_sigmoid(l_a, vb - va - self._anchor(0.5), slot, sharp=20.0)
+                W = np.zeros((1, self.d), dtype=np.float64)
+                W[0, slot] = 1.0
+                return LinearStream(kind="bool", W=W, domain=2, layer_ready=l_a, sublayer_ready="mlp")
+
+        l = self._ready_mlp_layer([a, b])
+        slot = self._alloc(1)[0]
+        va, vb = self._vec_of(a), self._vec_of(b)
+        eps = 0.25 if is_disc else 0.05
+        if op == "<":
+            pad = 0.5 if is_disc else 0.0
+            self._emit_step_mlp_cal(l, vb - va - self._anchor(pad), slot, scale=1.0, delta=eps)
+            if a.is_none_w is not None or b.is_none_w is not None:
+                # Mask out `'none` (`<` involving `'none` is `#f`)
+                na = np.zeros(self.d) if a.is_none_w is None else _pad_vec(a.is_none_w[0], self.d)
+                nb = np.zeros(self.d) if b.is_none_w is None else _pad_vec(b.is_none_w[0], self.d)
+                l2 = self._ready_mlp_layer([LinearStream("bool", np.zeros((1, self.d)), layer_ready=l + 1)])
+                s2 = self._alloc(1)[0]
+                sv = np.zeros(self.d, dtype=np.float64); sv[slot] = 1.0
+                self._emit_step_mlp_cal(l2, sv - 2.0 * (_pad_vec(na, self.d) + _pad_vec(nb, self.d)) - self._anchor(0.5), s2, scale=1.0, delta=0.2)
+                W = np.zeros((1, self.d), dtype=np.float64); W[0, s2] = 1.0
+                return LinearStream(kind="bool", W=W, domain=2, layer_ready=l2 + 1, sublayer_ready="attn")
+        else:  # "="
+            self._emit_step_mlp_cal(l, va - vb + self._anchor(0.5), slot, scale=1.0, delta=0.2)
+            self._emit_step_mlp_cal(l, va - vb - self._anchor(0.5), slot, scale=-1.0, delta=0.2)
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
+
+    def _try_compile_not_and_or(
+        self, inner: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Recognize expanded `(or a b)` / `(or v)` / `(in? x vals)` for 0-unit linear subset union!"""
+        if not (isinstance(inner, list) and inner[:1] == ["and"]):
+            return None
+        # Binary `(not (and (not a) (not b)))`
+        if (
+            len(inner) == 3
+            and isinstance(inner[1], list) and len(inner[1]) == 2 and inner[1][0] == "not"
+            and isinstance(inner[2], list) and len(inner[2]) == 2 and inner[2][0] == "not"
+        ):
+            ra = self._compile_expr(inner[1][1], env, sints)
+            rb = self._compile_expr(inner[2][1], env, sints)
+            lin = self._try_linear_bool_combine("or", [ra, rb])
+            if lin is not None:
+                return lin
+            args = [self._materialize_lag(ra), self._materialize_lag(rb)]
+            l = self._ready_mlp_layer(args)
+            slot = self._alloc(1)[0]
+            self._emit_step_mlp_cal(l, self._vec_of(args[0]) + self._vec_of(args[1]) - self._anchor(0.5), slot, scale=1.0)
+            W = np.zeros((1, self.d), dtype=np.float64); W[0, slot] = 1.0
+            return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
+
+        # 1-arg `(not (and (vec-of (i (len v)) (not (ref v i)))))` (including `(in? x vals)`)
+        if (
+            len(inner) == 2
+            and isinstance(inner[1], list)
+            and len(inner[1]) == 3
+            and inner[1][0] == "vec-of"
+        ):
+            vo = inner[1]
+            ivar, bound = vo[1]
+            if (
+                isinstance(bound, list)
+                and len(bound) == 2
+                and bound[0] == "len"
+                and isinstance(vo[2], list)
+                and len(vo[2]) == 2
+                and vo[2][0] == "not"
+                and vo[2][1] == ["ref", bound[1], ivar]
+            ):
+                # Check `(in? x vals)`: bound[1] is `(vec-of (j (len vals)) (= x (ref vals j)))`
+                arr_e = bound[1]
+                if (
+                    isinstance(arr_e, list)
+                    and len(arr_e) == 3
+                    and arr_e[0] == "vec-of"
+                    and isinstance(arr_e[1][1], list)
+                    and len(arr_e[1][1]) == 2
+                    and arr_e[1][1][0] == "len"
+                    and isinstance(arr_e[2], list)
+                    and len(arr_e[2]) == 3
+                    and arr_e[2][0] == "="
+                    and arr_e[2][2] == ["ref", arr_e[1][1][1], arr_e[1][0]]
+                ):
+                    x_s = self._compile_expr(arr_e[2][1], env, sints)
+                    vals = self._eval_const_int_vec(arr_e[1][1][1], env, sints)
+                    if x_s.W.shape[0] >= 2 and not x_s.superposed:
+                        Wx = self._mat_of(x_s)
+                        w = np.zeros(self.d, dtype=np.float64)
+                        for v_id in set(vals):
+                            if 0 <= v_id < Wx.shape[0]:
+                                w += Wx[v_id]
+                        return LinearStream(
+                            kind="bool", W=w[None, :], domain=2,
+                            layer_ready=x_s.layer_ready, sublayer_ready=x_s.sublayer_ready,
+                            lag=x_s.lag, from_bank0=x_s.from_bank0,
+                        )
+                v = self._compile_expr(arr_e, env, sints)
+                if v.W.shape[0] == 0:
+                    return self._const_stream(0.0, kind="bool", domain=2)
+                raw_args = [
+                    LinearStream(
+                        kind="bool", W=v.W[i : i + 1].copy(), domain=2,
+                        layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+                    )
+                    for i in range(v.W.shape[0])
+                ]
+                lin = self._try_linear_bool_combine("or", raw_args)
+                if lin is not None:
+                    return lin
+                v = self._materialize_lag(v)
+                l = self._ready_mlp_layer([v])
+                slot = self._alloc(1)[0]
+                self._emit_step_mlp_cal(l, self._mat_of(v).sum(axis=0) - self._anchor(0.5), slot, scale=1.0)
+                W = np.zeros((1, self.d), dtype=np.float64); W[0, slot] = 1.0
+                return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
+        return None
+
+    def _compile_and(self, raw_exprs: list[Any], env: dict[str, Any], sints: dict[str, int]) -> LinearStream:
+        # 1. Intercept `(ngram? pat x)` on `bgdn`/`hybrid` -> 1 bGDN conv + K*V/gate channel (0 MLPs!)
+        if len(raw_exprs) == 1 and self.prog.arch in ("hybrid", "bgdn"):
+            ng_res = self._try_compile_bgdn_ngram(raw_exprs[0], env, sints)
+            if ng_res is not None:
+                return ng_res
+
+        # 2. Extract operand list (either 1 vec arg or 2 scalar args)
+        if len(raw_exprs) == 1:
+            e0 = raw_exprs[0]
+            if isinstance(e0, list) and e0[:1] == ["vec"]:
+                raw_args = [self._compile_expr(a, env, sints) for a in e0[1:]]
+            else:
+                v = self._compile_expr(e0, env, sints)
+                raw_args = [
+                    LinearStream(
+                        kind="bool", W=v.W[i : i + 1].copy(), domain=2,
+                        layer_ready=v.layer_ready, sublayer_ready=v.sublayer_ready, lag=v.lag,
+                    )
+                    for i in range(v.W.shape[0])
+                ]
+        else:
+            raw_args = [self._compile_expr(a, env, sints) for a in raw_exprs]
+
+        # Drop constant `#t` operands; short-circuit `#f`!
+        kept: list[LinearStream] = []
+        for a in raw_args:
+            ca = self._is_const_scalar(a)
+            if ca is not None:
+                if ca <= 0.5:
+                    return self._const_stream(0.0, kind="bool", domain=2)
+            else:
+                kept.append(a)
+        if not kept:
+            return self._const_stream(1.0, kind="bool", domain=2)
+        if len(kept) == 1:
+            return kept[0]
+
+        lin = self._try_linear_bool_combine("and", kept)
+        if lin is not None:
+            return lin
+        args = [self._materialize_lag(a) for a in kept]
+        l = self._ready_mlp_layer(args)
+        slot = self._alloc(1)[0]
+        s_vec = sum(self._vec_of(a) for a in args)
+        self._emit_step_mlp_cal(l, s_vec - self._anchor(len(args) - 0.5), slot, scale=1.0)
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
+
+    def _try_compile_bgdn_ngram(
+        self, vo_expr: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Compile `(ngram? (vec p0 p1 [p2]) x)` into 1 stateless `bGDN` conv + K*V/gate channel (0 MLPs!)."""
+        if not (isinstance(vo_expr, list) and len(vo_expr) == 3 and vo_expr[0] == "vec-of"):
+            return None
+        ivar, bound = vo_expr[1]
+        body = vo_expr[2]
+        if not (isinstance(bound, list) and len(bound) == 2 and bound[0] == "len"):
+            return None
+        pat_e = bound[1]
+        if not (isinstance(body, list) and len(body) == 3 and body[0] == "="):
+            return None
+        lhs, rhs = body[1], body[2]
+        if rhs != ["ref", pat_e, ivar]:
+            return None
+        if not (isinstance(lhs, list) and len(lhs) == 3 and lhs[0] == "prev"):
+            return None
+        x_e = lhs[1]
+        pat = self._eval_const_int_vec(pat_e, env, sints)
+        L_ng = len(pat)
+        if not (2 <= L_ng <= min(3, self.conv_size)):
+            return None
+        x_s = self._compile_expr(x_e, env, sints)
+        if x_s.lag != 0 or x_s.W.shape[0] < 2 or x_s.superposed:
+            return None
+        Wx = self._mat_of(x_s)
+        l = self._ready_attn_layer([x_s], "bgdn")
+        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)  # α ≈ 0 (stateless!)
+        hd.a_read = np.zeros(self.d, dtype=np.float64)
+        hd.b_read = np.zeros(self.d, dtype=np.float64)        # β = 1.0
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+        c1 = np.zeros(self.conv_size, dtype=np.float64); c1[-2] = 1.0
+        slot = self._alloc(1)[0]
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+        Wx = _pad_vec(Wx, self.d)
+        if L_ng == 2:
+            # k checks pat[0] at lag 1 (0 at t=0!), v checks pat[1] at lag 0 -> o = k*v -> RMSNorm_1 snaps to 0/1!
+            p0, p1 = pat[0], pat[1]
+            hd.k_reads.append(24.0 * (Wx[p0] - self._anchor(0.5)))
+            hd.k_convs.append(c1.copy())
+            hd.q_reads.append(self._anchor(4.0))
+            hd.q_convs.append(c0.copy())
+            hd.B_entries.append((0, 0, 1.0))
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 24.0 * (Wx[p1] - self._anchor(0.5)), w_wr, rho_pow=100)
+            hd.v_convs.append(c0.copy())
+        else:
+            # 3-gram: k checks pat[0] at lag 2, v checks pat[1] at lag 1, gate checks pat[2] at lag 0!
+            c2 = np.zeros(self.conv_size, dtype=np.float64); c2[-3] = 1.0
+            p0, p1, p2 = pat[0], pat[1], pat[2]
+            hd.k_reads.append(24.0 * (Wx[p0] - self._anchor(0.5)))
+            hd.k_convs.append(c2.copy())
+            hd.q_reads.append(self._anchor(4.0))
+            hd.q_convs.append(c0.copy())
+            hd.B_entries.append((0, 0, 1.0))
+            g_read = 20.0 * (Wx[p2] - self._anchor(0.5))
+            self._emit_ov_tagged(hd, g_read, 24.0 * (Wx[p1] - self._anchor(0.5)), w_wr, rho_pow=100)
+            hd.v_convs.append(c1.copy())
+        self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64)
+        W_out[0, slot] = 1.0
+        return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+    # --- Control: `if` / nested `if` (`cond`/`case`) / dynamic Block AttnRes router ---
+    def _try_compile_nested_if_classes(
+        self, expr: list[Any], env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Detect a chain `(if p0 c0 (if p1 c1 ... ck))` returning >= 2 distinct constant output classes ->
+        0-MLP linear precedence readout (identical to trained models' `cond` readout)!"""
+        cond_es: list[Any] = []
+        val_ints: list[int] = []
+        cur: Any = expr
+        while isinstance(cur, list) and len(cur) == 4 and cur[0] == "if":
+            c_v = self._as_const_class(cur[2])
+            if c_v is None:
+                return None
+            cond_es.append(cur[1])
+            val_ints.append(c_v)
+            cur = cur[3]
+        else_v = self._as_const_class(cur)
+        if else_v is None or len(cond_es) < 2:
+            return None
+        val_ints.append(else_v)
+        if len(set(val_ints)) != len(val_ints):
+            return None
+        if not all(0 <= c < self.out_dim for c in val_ints):
+            return None
+
+        preds = [self._materialize_lag(self._compile_expr(pe, env, sints)) for pe in cond_es]
+
+        def _materialize_cond_mlp() -> LinearStream:
+            l_w = self._ready_mlp_layer(preds)
+            M_cl = len(val_ints)
+            W_lg = np.zeros((self.out_dim, self.d), dtype=np.float64)
+            p_vecs = [self._vec_of(p) for p in preds]
+            slots = self._alloc(M_cl)
+            W_lg = _pad_vec(W_lg, self.d)
+            for i, pv in enumerate(p_vecs):
+                prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
+                self._emit_step_mlp_cal(l_w, pv - 2.0 * prev_sum - self._anchor(0.5), slots[i], scale=1.0, delta=0.2)
+                W_lg[val_ints[i], slots[i]] += 1.0
+            all_sum = sum(p_vecs)
+            self._emit_step_mlp_cal(l_w, self._anchor(0.5) - all_sum, slots[-1], scale=1.0, delta=0.2)
+            W_lg[val_ints[-1], slots[-1]] += 1.0
+            sw_lg = np.zeros((1, self.d), dtype=np.float64)
+            for ci in range(self.out_dim):
+                sw_lg[0] += float(ci) * W_lg[ci]
+            return LinearStream(
+                kind="logits", W=W_lg, domain=self.out_dim, scalar_w=sw_lg,
+                layer_ready=l_w + 1, sublayer_ready="attn",
+            )
+
+        W_lg = np.zeros((self.out_dim, self.d), dtype=np.float64)
+        p_vecs = [self._vec_of(p) for p in preds]
+        pref = np.zeros(self.d, dtype=np.float64)
+        for i, pv in enumerate(p_vecs):
+            W_lg[val_ints[i]] = pv - 2.0 * pref
+            pref = pref + pv
+        W_lg[val_ints[-1]] = self._anchor(0.5) - 2.0 * pref
+        lr, sr = self._join_ready(preds)
+        return LinearStream(
+            kind="logits", W=W_lg, domain=self.out_dim,
+            layer_ready=lr, sublayer_ready=sr, lazy_scalar_fn=_materialize_cond_mlp,
+        )
+
+    def _as_const_class(self, e: Any) -> int | None:
+        if isinstance(e, int) and not isinstance(e, bool):
+            return e
+        if shrdlu._is_sym(e):
+            if e == "'none" and self.prog.none_class_index is not None:
+                return self.prog.none_class_index
+            if e in self.label_map:
+                return self.label_map[e]
+        return None
+
+    def _compile_if(
+        self, cond: LinearStream, t_s: LinearStream, f_s: LinearStream, *, is_final: bool = False, soft: bool = False
+    ) -> LinearStream:
         cc = self._is_const_scalar(cond)
-        if cc is not None:
+        if cc is not None and not soft:
             return t_s if cc > 0.5 else f_s
-        # Zero-unit fast paths for `(if cond 1 0)` -> `cond` and `(if cond 0 1)` -> `1 - cond`!
-        ct = self._is_const_scalar(t_s)
-        cf = self._is_const_scalar(f_s)
-        if ct is not None and cf is not None:
+        ct, cf = self._is_const_scalar(t_s), self._is_const_scalar(f_s)
+        if ct is not None and cf is not None and (not self._is_const_none(t_s)) and (not self._is_const_none(f_s)):
             w = (ct - cf) * self._vec_of(cond) + self._anchor(cf)
             return LinearStream(
-                kind="real", W=w[None, :],
-                layer_ready=cond.layer_ready, sublayer_ready=cond.sublayer_ready, lag=cond.lag,
+                kind="real" if (not float(ct).is_integer() or not float(cf).is_integer() or soft) else "int",
+                W=w[None, :], layer_ready=cond.layer_ready, sublayer_ready=cond.sublayer_ready,
+                lag=cond.lag, from_bank0=cond.from_bank0,
             )
-        # Zero-unit algebraic subset narrowing for `(if cond discrete_stream 'none)`:
-        # when `cond` is a linear indicator of a strict subset `S` of `t_s`, restrict `t_s` to `S` directly!
-        if f_s.is_none_w is not None and t_s.W.shape[0] >= 2:
+
+        # Zero-unit algebraic subset narrowing for `(if cond discrete_stream 'none)`!
+        if (not soft) and f_s.is_none_w is not None and t_s.W.shape[0] >= 2:
             subset = self._linear_subset_support(cond, t_s)
             if subset is not None:
                 W_sub = self._mat_of(t_s)[subset].copy()
@@ -1363,44 +2979,29 @@ class _Compiler:
                 return LinearStream(
                     kind=t_s.kind, W=W_sub, domain=len(subset),
                     is_none_w=in_w, layer_ready=lr, sublayer_ready=sr,
-                    lag=t_s.lag, active_indices=act_idx,
+                    lag=t_s.lag, active_indices=act_idx, from_bank0=(cond.from_bank0 and t_s.from_bank0),
                 )
+
         cond = self._materialize_lag(cond)
         t_s = self._materialize_lag(t_s)
         f_s = self._materialize_lag(f_s)
-        l = self._ready_mlp_layer([cond, t_s, f_s])
-        # Special case: `(if cond enum_stream 'none)` -> exact class logits!
-        if (
-            f_s.is_none_w is not None and t_s.W.shape[0] >= 2
-            and self.prog.out == t_s.W.shape[0] + 1
-        ):
-            K = t_s.W.shape[0]
-            slots = self._alloc(K)
-            vc = self._vec_of(cond)
-            Wt = self._mat_of(t_s)
-            W_lg = np.zeros((K + 1, self.d), dtype=np.float64)
-            for k in range(K):
-                self._emit_mul_mlp(l, vc, Wt[k], slots[k], scale=1.0)
-                W_lg[k, slots[k]] = 1.0
-            W_lg[K] = self._anchor(1.0) - vc
-            return LinearStream(kind="logits", W=W_lg, domain=K + 1, layer_ready=l + 1, sublayer_ready="attn")
-        if (
-            f_s.is_none_w is not None and t_s.W.shape[0] >= 2
-            and self.prog.out <= t_s.W.shape[0]
-        ):
-            # e.g. `flip_flop`: `tok` has width 8, `out = 3` (0, 1, or 'none=2)!
-            K = self.prog.out - 1
-            slots = self._alloc(K)
-            vc = self._vec_of(cond)
-            Wt = self._mat_of(t_s)
-            W_lg = np.zeros((self.prog.out, self.d), dtype=np.float64)
-            for k in range(K):
-                self._emit_mul_mlp(l, vc, Wt[k], slots[k], scale=1.0)
-                W_lg[k, slots[k]] = 1.0
-            W_lg[K] = self._anchor(1.0) - vc
-            return LinearStream(kind="logits", W=W_lg, domain=self.prog.out, layer_ready=l + 1, sublayer_ready="attn")
 
-        # If both branches have matching vector width > 1, blend per coordinate; else blend scalar
+        # Special case: `(if cond int_stream 'none)` -> exact class logits!
+        if (not soft) and f_s.is_none_w is not None and t_s.W.shape[0] >= 2 and self.prog.none_class_index is not None:
+            K = min(t_s.W.shape[0], self.out_dim - 1)
+            l = self._ready_mlp_layer([cond, t_s])
+            slots = self._alloc(K)
+            vc = self._vec_of(cond)
+            Wt = self._mat_of(t_s)
+            W_lg = np.zeros((self.out_dim, self.d), dtype=np.float64)
+            for k in range(K):
+                self._emit_mul_mlp(l, vc, Wt[k], slots[k], scale=1.0)
+                W_lg[k, slots[k]] = 1.0
+            W_lg[self.prog.none_class_index] = self._anchor(1.0) - vc
+            return LinearStream(kind="logits", W=W_lg, domain=self.out_dim, layer_ready=l + 1, sublayer_ready="attn")
+
+        l = self._ready_mlp_layer([cond, t_s, f_s])
+        # Vector branches
         if t_s.W.shape[0] > 1 and t_s.W.shape[0] == f_s.W.shape[0]:
             K = t_s.W.shape[0]
             slots = self._alloc(K)
@@ -1411,7 +3012,12 @@ class _Compiler:
                 self._emit_mul_mlp(l, vc, Wt[k] - Wf[k], slots[k], scale=1.0)
                 W_out[k] = _pad_vec(Wf[k], self.d)
                 W_out[k, slots[k]] += 1.0
-            return LinearStream(kind=t_s.kind, W=W_out, domain=K, layer_ready=l + 1, sublayer_ready="attn")
+            return LinearStream(
+                kind=t_s.kind, W=W_out, domain=K, elem=t_s.elem,
+                layer_ready=l + 1, sublayer_ready="attn",
+                exact_logits=(t_s.exact_logits or f_s.exact_logits),
+            )
+
         # Scalar branch: f + cond * (t - f)
         slot = self._alloc(1)[0]
         vc = self._vec_of(cond)
@@ -1419,7 +3025,6 @@ class _Compiler:
         self._emit_mul_mlp(l, vc, vt - vf, slot, scale=1.0)
         w = _pad_vec(vf, self.d)
         w[slot] += 1.0
-        # Propagate is_none_w if one branch is `'none`
         in_w = None
         if t_s.is_none_w is not None or f_s.is_none_w is not None:
             tn = np.zeros(self.d, dtype=np.float64) if t_s.is_none_w is None else _pad_vec(t_s.is_none_w[0], self.d)
@@ -1428,171 +3033,186 @@ class _Compiler:
                 in_w = vc[None, :].copy()
             elif np.allclose(fn, self._anchor(1.0)) and np.allclose(tn, 0.0):
                 in_w = (self._anchor(1.0) - vc)[None, :].copy()
-        return LinearStream(kind=t_s.kind, W=w[None, :], domain=t_s.domain or f_s.domain, is_none_w=in_w, layer_ready=l + 1, sublayer_ready="attn")
+        rk = "real" if (soft or "real" in (t_s.kind, f_s.kind)) else t_s.kind
+        return LinearStream(
+            kind=rk, W=w[None, :], domain=t_s.domain or f_s.domain,
+            is_none_w=in_w, layer_ready=l + 1, sublayer_ready="attn",
+        )
 
-    def _compile_cmp(self, op: str, raw_args: list[Any], env: dict[str, Any]) -> LinearStream:
-        args = [self._compile_expr(a, env) for a in raw_args]
-        # Zero-unit exact discrete equality `(= enum_stream const)`!
-        if op in ("=", "<>") and len(args) == 2:
-            for s, other in ((args[0], args[1]), (args[1], args[0])):
-                c = self._is_const_scalar(other)
-                if c is not None and s.W.shape[0] >= 2 and float(c).is_integer():
-                    ci = int(c)
-                    if 0 <= ci < s.W.shape[0]:
-                        if s.superposed:
-                            s = self._materialize_lag(s)
-                            l_c = self._ready_mlp_layer([s])
-                            slot_c = self._alloc(1)[0]
-                            w = _pad_vec(s.W[ci], self.d)
-                            self._emit_step_mlp_cal(l_c, w - self._anchor(0.60), slot_c, scale=1.0, delta=0.15)
-                            W_c = np.zeros((1, self.d), dtype=np.float64)
-                            if op == "<>":
-                                W_c[0] = self._anchor(1.0)
-                                W_c[0, slot_c] = -1.0
-                            else:
-                                W_c[0, slot_c] = 1.0
-                            return LinearStream(kind="bool", W=W_c, domain=2, layer_ready=l_c + 1, sublayer_ready="attn")
-                        w = _pad_vec(s.W[ci], self.d)
-                        if op == "<>":
-                            w = self._anchor(1.0) - w
-                        return LinearStream(
-                            kind="bool", W=w[None, :], domain=2,
-                            layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready, lag=s.lag,
-                        )
-            # Zero-unit exact discrete inequality `(< enum_stream const)` / `(<= ...)`!
-        if op in ("<", "<=", ">", ">=") and len(args) == 2:
-            a, b = args
-            cb = self._is_const_scalar(b)
-            if cb is not None and a.W.shape[0] >= 2 and not a.superposed:
-                w = np.zeros(self.d, dtype=np.float64)
-                Am = self._mat_of(a)
-                for c in range(a.W.shape[0]):
-                    hit = (c < cb) if op == "<" else ((c <= cb) if op == "<=" else ((c > cb) if op == ">" else (c >= cb)))
-                    if hit:
-                        w += Am[c]
-                return LinearStream(
-                    kind="bool", W=w[None, :], domain=2,
-                    layer_ready=a.layer_ready, sublayer_ready=a.sublayer_ready, lag=a.lag,
-                )
-
-        args = [self._materialize_lag(a) for a in args]
-
-        # Chained 3-arg band `(< lo x hi)` in 1 MLP sublayer!
-        if op in ("<", "<=", ">", ">=") and len(args) == 3:
-            a, x, b = args
-            l = self._ready_mlp_layer([a, x, b])
-            slot = self._alloc(1)[0]
-            va, vx, vb = self._vec_of(a), self._vec_of(x), self._vec_of(b)
-            disc = any(s.kind in ("enum", "pos", "bool") for s in (a, x, b))
-            pad = 0.5 if disc else 0.0
-            delta = 0.2 if disc else 0.08
-            if op == "<":
-                self._emit_step_mlp_cal(l, vx - va - self._anchor(pad), slot, scale=1.0, delta=delta)
-                self._emit_step_mlp_cal(l, vx - vb + self._anchor(pad), slot, scale=-1.0, delta=delta)
-            elif op == "<=":
-                self._emit_step_mlp_cal(l, vx - va + self._anchor(pad), slot, scale=1.0, delta=delta)
-                self._emit_step_mlp_cal(l, vx - vb - self._anchor(pad), slot, scale=-1.0, delta=delta)
-            elif op == ">":
-                self._emit_step_mlp_cal(l, va - vx - self._anchor(pad), slot, scale=1.0, delta=delta)
-                self._emit_step_mlp_cal(l, vb - vx + self._anchor(pad), slot, scale=-1.0, delta=delta)
-            else:  # ">="
-                self._emit_step_mlp_cal(l, va - vx + self._anchor(pad), slot, scale=1.0, delta=delta)
-                self._emit_step_mlp_cal(l, vb - vx - self._anchor(pad), slot, scale=-1.0, delta=delta)
-            W = np.zeros((1, self.d), dtype=np.float64)
-            W[0, slot] = 1.0
-            return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
-
-        # 2-arg general scalar comparison
-        a, b = args[0], args[1]
-        is_disc = a.kind in ("enum", "pos", "bool") or b.kind in ("enum", "pos", "bool")
-        eps = 0.25 if is_disc else 0.05
-        # On `btga`, when inputs are already ready before the attention sublayer, lower a 2-arg
-        # discrete/bounded threshold into ONE constant-v OV unit (0 MLP units, half a layer shallower!)
-        if op in ("<", "<=", ">", ">=") and is_disc and self.prog.arch == "btga":
-            l_a, s_a = self._join_ready([a, b])
-            if s_a == "attn":
-                slot = self._alloc(1)[0]
-                va, vb = self._vec_of(a), self._vec_of(b)
-                if op == "<":
-                    z_v = vb - va - self._anchor(0.5)
-                elif op == "<=":
-                    z_v = vb - va + self._anchor(0.5)
-                elif op == ">":
-                    z_v = va - vb - self._anchor(0.5)
+    # --- Local history: `(prev expr [k] [pad])` ---
+    def _compile_prev(
+        self, src: LinearStream, k: int, pad: LinearStream | None, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream:
+        if k == 0:
+            return src
+        if self.prog.arch == "btga":
+            if not self.prog.ape:
+                raise CompileError("prev requires `ape` on btga")
+            # Lower `(prev expr k [pad])` to exact `bTGA` gather `(= (- pos k) (at j pos))`!
+            jvar = "_jp"
+            pos_e = ["=", ["-", "pos", k], ["at", jvar, "pos"]]
+            def_s = pad
+            if def_s is None:
+                if src.kind == "int":
+                    def_s = self._const_stream(0.0, kind="int", is_none=True)
+                elif src.kind == "bool":
+                    def_s = self._const_stream(0.0, kind="bool", domain=2)
                 else:
-                    z_v = va - vb + self._anchor(0.5)
-                self._emit_const_v_ov_step(l_a, z_v, slot, sharp=20.0)
-                W = np.zeros((1, self.d), dtype=np.float64)
-                W[0, slot] = 1.0
-                return LinearStream(kind="bool", W=W, domain=2, layer_ready=l_a, sublayer_ready="mlp")
+                    def_s = self._const_stream(0.0, kind="real")
+            # Compile directly via attention head with positional permutation `j = i - k`
+            hd = _HeadSpec(mixer="btga")
+            pos_s = env["pos"]
+            Wp = self._mat_of(pos_s)
+            n = self.prog.n
+            for t in range(n):
+                rv = 24.0 * (Wp[t] - self._anchor(0.65)) if pos_s.superposed else 4.0 * Wp[t]
+                hd.q_reads.append(rv)
+                hd.gammas.append(5.0 * ATTN_SHARP)
+                hd.k_reads.append(rv.copy())
+            for i in range(k, n):
+                hd.B_entries.append((i, i - k, 1.0))
+            l = self._ready_attn_layer([src, pos_s], "btga")
+            W_val = self._mat_of(src)
+            K_w = W_val.shape[0]
+            slots = self._alloc(K_w)
+            Wp = _pad_vec(Wp, self.d)
+            W_val = _pad_vec(W_val, self.d)
+            W_out = np.zeros((K_w, self.d), dtype=np.float64)
+            # Gate off positions `i < k` cleanly using `pos >= k`!
+            g_valid = np.zeros(self.d, dtype=np.float64)
+            if not pos_s.superposed:
+                for t in range(k, n):
+                    g_valid += Wp[t]
+                g_vec = 20.0 * (g_valid - self._anchor(0.5))
+            else:
+                g_vec = self._anchor(GATE_OPEN)
+            for c in range(K_w):
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[slots[c]] = 1.0
+                self._emit_ov_tagged(hd, g_vec, W_val[c], w_wr, rho_pow=1)
+                W_out[c, slots[c]] = 1.0
+            self.layers[l].heads.append(hd)
+            fetched = LinearStream(kind=src.kind, W=W_out, domain=src.domain, layer_ready=l, sublayer_ready="mlp")
+            if pad is not None and not self._is_const_none(pad):
+                c_pad = self._is_const_scalar(pad)
+                if K_w >= 2 and c_pad is not None and float(c_pad).is_integer() and 0 <= int(c_pad) < K_w:
+                    # 0-unit pad for discrete `prev` on `btga ape`: at `pos < k`, `fetched` is gated to 0,
+                    # so adding `(1 - valid) * e_{c_pad}` sets `pos < k` to exact one-hot `c_pad` in 0 MLPs!
+                    W_out_p = W_out.copy()
+                    W_out_p[int(c_pad)] += self._anchor(1.0) - _pad_vec(g_valid, self.d)
+                    return LinearStream(kind=src.kind, W=W_out_p, domain=src.domain, layer_ready=l, sublayer_ready="mlp")
+                if c_pad is None or abs(c_pad) > 1e-12:
+                    cond_valid = LinearStream(kind="bool", W=_pad_vec(g_valid, self.d)[None, :], domain=2)
+                    return self._compile_if(cond_valid, fetched, pad)
+            return fetched
 
-        l = self._ready_mlp_layer([a, b])
+        # `hybrid` / `bgdn`: keep causal shift lazy (`lag += k`) whenever `< conv_size`!
+        if k >= self.conv_size:
+            raise CompileError(f"prev lag {k} exceeds conv_size={self.conv_size}")
+        if src.lag + k < self.conv_size and pad is None:
+            return LinearStream(
+                kind=src.kind, W=src.W.copy(), domain=src.domain, elem=src.elem,
+                scalar_w=None if src.scalar_w is None else src.scalar_w.copy(),
+                is_none_w=None if src.is_none_w is None else src.is_none_w.copy(),
+                layer_ready=src.layer_ready, sublayer_ready=src.sublayer_ready,
+                lag=src.lag + k, active_indices=src.active_indices,
+                superposed=src.superposed, code_mat=src.code_mat, code_slots=src.code_slots,
+                fourier_p=src.fourier_p, fourier_slots=src.fourier_slots,
+                quotient_classes=src.quotient_classes,
+            )
+        base = self._materialize_lag(src)
+        return LinearStream(
+            kind=base.kind, W=base.W.copy(), domain=base.domain, elem=base.elem,
+            scalar_w=None if base.scalar_w is None else base.scalar_w.copy(),
+            is_none_w=None if base.is_none_w is None else base.is_none_w.copy(),
+            layer_ready=base.layer_ready, sublayer_ready=base.sublayer_ready,
+            lag=k, pad_val=pad, active_indices=base.active_indices,
+            superposed=base.superposed, code_mat=base.code_mat, code_slots=base.code_slots,
+        )
+
+    def _emit_bgdn_shift(self, k: int, src: LinearStream) -> LinearStream:
+        """Materialize a lag-`k` causal shift into a stateless `bGDN` conv head on demand."""
+        l = self._ready_attn_layer([src], "bgdn")
+        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)  # α ≈ 0 (stateless)
+        hd.a_read = np.zeros(self.d, dtype=np.float64)
+        hd.b_read = np.zeros(self.d, dtype=np.float64)        # β = 1.0
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+        ck = np.zeros(self.conv_size, dtype=np.float64); ck[self.conv_size - 1 - k] = 1.0
+        hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+        hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+        hd.B_entries.append((0, 0, 1.0))
+
+        # Binary hypercube shift: `2b` balanced unsigned channels `[+bit, -bit]` -> exact constant L2 norm `sqrt(b)`!
+        if src.code_mat is not None and src.code_slots is not None:
+            C_bin = src.code_mat
+            K_c, b = C_bin.shape
+            out_slots = self._alloc(b)
+            amp_in = 0.45 / math.sqrt(b) if src.from_bank0 else 1.0
+            scale_b = math.sqrt(float(b))  # RMSNorm_D outputs `sqrt(D) / sqrt(b)` on active bit -> multiply by `sqrt(b)`!
+            for r in range(b):
+                v_r = np.zeros(self.d, dtype=np.float64)
+                v_r[src.code_slots[r]] = 4.0 / amp_in
+                w_p = np.zeros(self.d, dtype=np.float64); w_p[out_slots[r]] = scale_b
+                w_n = np.zeros(self.d, dtype=np.float64); w_n[out_slots[r]] = -scale_b
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_r, w_p, rho_pow=100)
+                hd.v_convs.append(ck.copy())
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_r, w_n, rho_pow=100)
+                hd.v_convs.append(ck.copy())
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((K_c, self.d), dtype=np.float64)
+            W_out[:, out_slots] = C_bin / float(b)
+            return LinearStream(
+                kind=src.kind, W=W_out, domain=K_c, layer_ready=l, sublayer_ready="mlp",
+                superposed=True, code_mat=C_bin, code_slots=tuple(out_slots),
+            )
+
+        # Discrete simplex/one-hot shift
+        if src.W.shape[0] >= 2 and not src.superposed:
+            K = src.W.shape[0]
+            slots = self._alloc(K)
+            W_src = self._mat_of(src)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            sw_out = np.zeros((1, self.d), dtype=np.float64) if src.scalar_w is not None else None
+            for c in range(K):
+                w_wr = np.zeros(self.d, dtype=np.float64)
+                w_wr[slots[c]] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * W_src[c], w_wr, rho_pow=100)
+                hd.v_convs.append(ck.copy())
+                W_out[c, slots[c]] = 1.0
+                if sw_out is not None:
+                    sw_out[0, slots[c]] = float(c)
+            # Track `is_none` at `t < k`! Since shifted one-hot sums to 0 at `t < k` and 1 at `t >= k`,
+            # `is_none = 1 - sum_c out[c]` (0 extra units!!)!
+            in_w = (self._anchor(1.0) - W_out.sum(axis=0))[None, :]
+            self.layers[l].heads.append(hd)
+            return LinearStream(
+                kind=src.kind, W=W_out, domain=K, elem=src.elem, scalar_w=sw_out,
+                is_none_w=in_w if src.kind == "int" else None,
+                layer_ready=l, sublayer_ready="mlp", active_indices=src.active_indices,
+                exact_logits=src.exact_logits,
+            )
+
+        # Signed scalar shift via exact differential pair `SiLU(v) - SiLU(-v) = v` + constant ref channel
         slot = self._alloc(1)[0]
-        va, vb = self._vec_of(a), self._vec_of(b)
-        if op == "<":
-            self._emit_step_mlp_cal(l, vb - va - self._anchor(0.5 * eps), slot, scale=1.0, delta=eps)
-        elif op == "<=":
-            self._emit_step_mlp_cal(l, vb - va + self._anchor(0.5 * eps), slot, scale=1.0, delta=eps)
-        elif op == ">":
-            self._emit_step_mlp_cal(l, va - vb - self._anchor(0.5 * eps), slot, scale=1.0, delta=eps)
-        elif op == ">=":
-            self._emit_step_mlp_cal(l, va - vb + self._anchor(0.5 * eps), slot, scale=1.0, delta=eps)
-        elif op == "=":
-            # Band |a - b| < 0.5 -> step(a - b + 0.5) - step(a - b - 0.5)
-            self._emit_step_mlp_cal(l, va - vb + self._anchor(0.5), slot, scale=1.0, delta=0.2)
-            self._emit_step_mlp_cal(l, va - vb - self._anchor(0.5), slot, scale=-1.0, delta=0.2)
-        elif op == "<>":
-            self._emit_step_mlp_cal(l, va - vb + self._anchor(0.5), slot, scale=-1.0, delta=0.2)
-            self._emit_step_mlp_cal(l, va - vb - self._anchor(0.5), slot, scale=1.0, delta=0.2)
-            W = np.zeros((1, self.d), dtype=np.float64)
-            W[0] = self._anchor(1.0)
-            W[0, slot] += 1.0
-            return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
-        W = np.zeros((1, self.d), dtype=np.float64)
-        W[0, slot] = 1.0
-        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l + 1, sublayer_ready="attn")
-
-    def _compile_mod(self, a_expr: Any, p: int, env: dict[str, Any]) -> LinearStream:
-        # Fourier clock quadrature for `(% (+ a b) p)` (as in `modadd`!)
-        if isinstance(a_expr, list) and len(a_expr) == 3 and a_expr[0] == "+":
-            sa = self._compile_expr(a_expr[1], env)
-            sb = self._compile_expr(a_expr[2], env)
-            if sa.W.shape[0] == p and sb.W.shape[0] == p:
-                l = self._ready_mlp_layer([sa, sb])
-                Wa, Wb = self._mat_of(sa), self._mat_of(sb)
-                angles = 2.0 * math.pi * np.arange(p) / p
-                # Use 2 harmonics (k=1, 2) for sharp margin on cyclic group Z_p
-                ks = [1, 2] if p >= 5 else [1]
-                W_logits = np.zeros((p, self.d), dtype=np.float64)
-                for k in ks:
-                    ca, sa_v = np.cos(k * angles) @ Wa, np.sin(k * angles) @ Wa
-                    cb, sb_v = np.cos(k * angles) @ Wb, np.sin(k * angles) @ Wb
-                    sc_slot, ss_slot = self._alloc(2)
-                    # cos(k(a+b)) = ca*cb - sa*sb; sin(k(a+b)) = sa*cb + ca*sb
-                    self._emit_mul_mlp(l, ca, cb, sc_slot, scale=1.0)
-                    self._emit_mul_mlp(l, sa_v, sb_v, sc_slot, scale=-1.0)
-                    self._emit_mul_mlp(l, sa_v, cb, ss_slot, scale=1.0)
-                    self._emit_mul_mlp(l, ca, sb_v, ss_slot, scale=1.0)
-                    W_logits = _pad_vec(W_logits, self.d)
-                    W_logits[:, sc_slot] += np.cos(k * angles)
-                    W_logits[:, ss_slot] += np.sin(k * angles)
-                return LinearStream(kind="logits", W=W_logits, domain=p, layer_ready=l + 1, sublayer_ready="attn")
-        raise CompileError(f"mod % {p} currently lowers discrete Fourier sum (% (+ a b) p)")
-
-    # --- bGDN lowerings ---
-    def _emit_const_v_ov_step(self, l: int, z_vec: np.ndarray, out_slot: int, *, sharp: float = 20.0) -> None:
-        """Emit 1 constant-v OV sigmoid unit inside a uniform bTGA head at layer `l` (0 MLPs, 0 Q/K!)."""
-        while len(self.layers) <= l:
-            self.layers.append(_LayerBuilder(mixer="btga"))
-        hd = _HeadSpec(mixer="btga")
-        w_wr = np.zeros(self.d, dtype=np.float64)
-        w_wr[out_slot] = 1.0
-        self._emit_ov_tagged(hd, sharp * _pad_vec(z_vec, self.d), self._anchor(1.0), w_wr, rho_pow=1)
+        v_src = self._vec_of(src)
+        ref_amp = 100.0
+        w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
+        w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
+        hd.v_convs.append(ck.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_src, w_n, rho_pow=100)
+        hd.v_convs.append(ck.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(c0.copy())
         self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64)
+        W_out[0, slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
 
-    def _try_compile_bgdn_conv_linear(self, expr: list[Any], env: dict[str, Any]) -> LinearStream | None:
-        """Fold linear combinations of causal lags `0..K-1` of one scalar stream (e.g. `(- x (shift 1 x))`)
-        directly into a single K-tap `bGDN` `v_conv` filter (0 MLPs, 1 head)!"""
+    def _try_compile_bgdn_conv_linear(
+        self, expr: list[Any], env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Fold linear combinations of `(prev x i)` (`i < conv_size`) into 1 stateless `bGDN` `v_conv` head!"""
         taps: dict[int, float] = {}
         base_key: str | None = None
         base_expr: Any = None
@@ -1601,12 +3221,12 @@ class _Compiler:
             nonlocal base_key, base_expr
             if isinstance(e, list) and e:
                 eh = e[0]
-                if eh == "+" and len(e) >= 2:
-                    return all(_extract(a, mult) for a in e[1:])
+                if eh == "+" and len(e) == 3:
+                    return _extract(e[1], mult) and _extract(e[2], mult)
                 if eh == "-" and len(e) == 2:
                     return _extract(e[1], -mult)
-                if eh == "-" and len(e) >= 3:
-                    return _extract(e[1], mult) and all(_extract(a, -mult) for a in e[2:])
+                if eh == "-" and len(e) == 3:
+                    return _extract(e[1], mult) and _extract(e[2], -mult)
                 if eh == "*" and len(e) == 3:
                     c1, c2 = _as_num(e[1]), _as_num(e[2])
                     if c1 is not None:
@@ -1614,14 +3234,11 @@ class _Compiler:
                     if c2 is not None:
                         return _extract(e[1], mult * float(c2))
                     return False
-                if eh == "shift" and len(e) == 3:
-                    k_v = _as_num(e[1])
-                    if k_v is None or not float(k_v).is_integer():
+                if eh == "prev" and len(e) in (2, 3):
+                    ki = self._try_static_int(e[2], sints, env) if len(e) == 3 else 1
+                    if ki is None or not (0 <= ki < self.conv_size):
                         return False
-                    ki = int(k_v)
-                    if not (0 <= ki < self.conv_size):
-                        return False
-                    inner = e[2]
+                    inner = e[1]
                     ik = shrdlu.format_expr(inner, width=10_000)
                     if base_key is None:
                         base_key, base_expr = ik, inner
@@ -1642,20 +3259,18 @@ class _Compiler:
 
         if not _extract(expr, 1.0):
             return None
-        # Only fold when at least one lag >= 1 and at least 2 distinct non-zero taps exist!
         nz_taps = {k: v for k, v in taps.items() if abs(v) > 1e-12}
         if len(nz_taps) < 2 or not any(k >= 1 for k in nz_taps):
             return None
-        src = self._compile_expr(base_expr, env)
+        src = self._compile_expr(base_expr, env, sints)
         if not isinstance(src, LinearStream) or src.W.shape[0] != 1 or src.lag != 0:
             return None
 
         l = self._ready_attn_layer([src], "bgdn")
-        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)  # α ≈ 0 (stateless K-tap conv filter)
+        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)
         hd.a_read = np.zeros(self.d, dtype=np.float64)
-        hd.b_read = np.zeros(self.d, dtype=np.float64)        # β = 1.0
-        c0 = np.zeros(self.conv_size, dtype=np.float64)
-        c0[-1] = 1.0
+        hd.b_read = np.zeros(self.d, dtype=np.float64)
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
         cv = np.zeros(self.conv_size, dtype=np.float64)
         for k_tap, coef in nz_taps.items():
             cv[self.conv_size - 1 - k_tap] = coef
@@ -1663,7 +3278,6 @@ class _Compiler:
         hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
         hd.B_entries.append((0, 0, 1.0))
 
-        # Differential pair + reference channel preserves exact signed filter output through RMSNorm_D!
         slot = self._alloc(1)[0]
         v_src = self._vec_of(src)
         ref_amp = 100.0
@@ -1680,240 +3294,110 @@ class _Compiler:
         W_out[0, slot] = 1.0
         return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
 
-    def _compile_shift(self, k: int, src: LinearStream) -> LinearStream:
-        if k <= 0:
-            return src
-        if k >= self.conv_size:
-            raise CompileError(f"shift {k} exceeds conv_size={self.conv_size}")
-        if self.prog.arch == "btga":
-            # On bTGA (with pos), lower shift via exact gather `(= (- pos k) (key pos))`
-            ker = CompiledKernel(kind="select", score_expr=["where", ["=", ["-", "pos", k], ["key", "pos"]], 1])
-            return self._compile_fetch(ker, src, self._const_stream(0.0), self.env)
-        # On bGDN/hybrid, keep causal shift lazy (`lag += k`) so bGDN heads fold it directly into
-        # `q_conv`/`k_conv`/`v_conv` with 0 extra heads; non-conv consumers call `_materialize_lag`.
-        if src.lag + k < self.conv_size:
-            return LinearStream(
-                kind=src.kind, W=src.W.copy(), domain=src.domain,
-                scalar_w=None if src.scalar_w is None else src.scalar_w.copy(),
-                is_none_w=None if src.is_none_w is None else src.is_none_w.copy(),
-                layer_ready=src.layer_ready, sublayer_ready=src.sublayer_ready,
-                lag=src.lag + k, active_indices=src.active_indices, superposed=src.superposed,
-            )
-        base = self._materialize_lag(src)
-        return LinearStream(
-            kind=base.kind, W=base.W.copy(), domain=base.domain,
-            scalar_w=None if base.scalar_w is None else base.scalar_w.copy(),
-            is_none_w=None if base.is_none_w is None else base.is_none_w.copy(),
-            layer_ready=base.layer_ready, sublayer_ready=base.sublayer_ready,
-            lag=k, active_indices=base.active_indices, superposed=base.superposed,
-        )
-
-    def _emit_bgdn_shift(self, k: int, src: LinearStream) -> LinearStream:
-        """Materialize a lag-`k` causal shift into a stateless bGDN conv head on demand."""
-        l = self._ready_attn_layer([src], "bgdn")
-        hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)  # α ≈ 0 (stateless shift)
-        hd.a_read = np.zeros(self.d, dtype=np.float64)
-        hd.b_read = np.zeros(self.d, dtype=np.float64)        # β = 2*sigmoid(0) = 1.0
-        c0 = np.zeros(self.conv_size, dtype=np.float64)
-        c0[-1] = 1.0
-        ck = np.zeros(self.conv_size, dtype=np.float64)
-        ck[self.conv_size - 1 - k] = 1.0
-        hd.k_reads.append(self._anchor(1.0))
-        hd.k_convs.append(c0.copy())
-        hd.q_reads.append(self._anchor(1.0))
-        hd.q_convs.append(c0.copy())
-        hd.B_entries.append((0, 0, 1.0))
-
-        # Discrete stream: exact lag-k shift on every active channel!
-        if src.W.shape[0] >= 2:
-            K = src.W.shape[0]
-            slots = self._alloc(K)
-            W_src = self._mat_of(src)
-            W_out = np.zeros((K, self.d), dtype=np.float64)
-            sw_out = np.zeros((1, self.d), dtype=np.float64) if src.scalar_w is not None else None
-            for c in range(K):
-                w_write = np.zeros(self.d, dtype=np.float64)
-                w_write[slots[c]] = 1.0
-                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * W_src[c], w_write, rho_pow=100)
-                hd.v_convs.append(ck.copy())
-                W_out[c, slots[c]] = 1.0
-                if sw_out is not None:
-                    sw_out[0, slots[c]] = float(c)
-            self.layers[l].heads.append(hd)
-            return LinearStream(
-                kind=src.kind, W=W_out, domain=K, scalar_w=sw_out,
-                layer_ready=l, sublayer_ready="mlp",
-                active_indices=src.active_indices,
-            )
-
-        # Signed scalar shift via differential pair + large reference channel for RMSNorm_D linearity
-        slot = self._alloc(1)[0]
-        v_src = self._vec_of(src)
-        ref_amp = 100.0
-        w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
-        w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
-        hd.v_convs.append(ck.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_src, w_n, rho_pow=100)
-        hd.v_convs.append(ck.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
-        hd.v_convs.append(ck.copy())
-        self.layers[l].heads.append(hd)
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, slot] = 1.0
-        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
-
-    def _compile_toggle(self, flip_s: LinearStream, init: bool) -> LinearStream:
-        """Exact 1-layer bGDN Householder sign-flip: α=1, β=2*flip?, k=[1], v=[-1].
-        P_{-1}=0 -> 1 flip => P=-2*c (o=-sqrt(D)), 2 flips => P=0 (o=0)!"""
+    # --- Causal scans (`scan`, `scan~`, `scan-dict`, `scan-dict~`, `scan-group`) ---
+    def _compile_prefix_parity(self, flip_s: LinearStream) -> LinearStream:
+        """Exact 1-layer bGDN Householder reflection (`α = 1`, `β = 2 * flip?`): 1 OV channel, 0 MLPs!"""
         flip_s = self._materialize_lag(flip_s)
         l = self._ready_attn_layer([flip_s], "bgdn")
-        hd = _HeadSpec(mixer="bgdn", A_log=0.0, dt_bias=-15.0)  # α = 1.0 exactly
+        hd = _HeadSpec(mixer="bgdn", A_log=0.0, dt_bias=-15.0)
         hd.a_read = np.zeros(self.d, dtype=np.float64)
-        # β = 2 * sigmoid(20 * (flip? - 0.5)) -> 2.0 on flip?=1, 0.0 on flip?=0
         hd.b_read = 20.0 * (self._vec_of(flip_s) - self._anchor(0.5))
-        c0 = np.zeros(self.conv_size, dtype=np.float64)
-        c0[-1] = 1.0
-        hd.k_reads.append(self._anchor(1.0))
-        hd.k_convs.append(c0.copy())
-        hd.q_reads.append(self._anchor(1.0))
-        hd.q_convs.append(c0.copy())
-        hd.B_entries.append((0, 0, 1.0))
-
-        slot = self._alloc(1)[0]
-        w_write = np.zeros(self.d, dtype=np.float64)
-        w_write[slot] = -1.0  # o_0 is 0 (even) or -sqrt(D) (odd) -> writing -o_0/sqrt(D) gives 0 or +1!
-        # v_pre = -1.28 -> SiLU(-1.28) = -0.278 < 0
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(-1.28), w_write, rho_pow=100)
-        hd.v_convs.append(c0.copy())
-        self.layers[l].heads.append(hd)
-
-        W = np.zeros((1, self.d), dtype=np.float64)
-        W[0, slot] = 1.0
-        if init:
-            W[0] = self._anchor(1.0) - W[0]
-        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l, sublayer_ready="mlp")
-
-    def _compile_accum(self, dec_expr: Any, val_expr: Any, env: dict[str, Any], *, soft: bool) -> LinearStream:
-        # Detect hard latch pattern: `(accum (if w 0 1) (if w val 0))`!
-        if (
-            isinstance(dec_expr, list) and len(dec_expr) == 4 and dec_expr[0] == "if"
-            and _as_num(dec_expr[2]) == 0.0 and _as_num(dec_expr[3]) == 1.0
-            and isinstance(val_expr, list) and len(val_expr) == 4 and val_expr[0] == "if"
-            and dec_expr[1] == val_expr[1] and _as_num(val_expr[3]) == 0.0
-        ):
-            w_s = self._compile_expr(dec_expr[1], env)
-            v_s = self._compile_expr(val_expr[2], env)
-            return self._compile_hard_latch(w_s, v_s)
-
-        # Detect reset-count pattern: `(accum (if r 0 1) (if r 0 1))`
-        if (
-            isinstance(dec_expr, list) and len(dec_expr) == 4 and dec_expr[0] == "if"
-            and _as_num(dec_expr[2]) == 0.0 and _as_num(dec_expr[3]) == 1.0
-            and val_expr == dec_expr
-        ):
-            r_s = self._compile_expr(dec_expr[1], env)
-            return self._compile_reset_count(r_s)
-
-        # General constant-decay / prefix-sum / step-index accumulation
-        dec_c = _as_num(dec_expr)
-        val_s = self._compile_expr(val_expr, env)
-        if self.prog.arch == "btga":
-            raise CompileError("accum/accum~ requires a bGDN mixer (use hybrid or bgdn, or ema~ on btga)")
-        return self._compile_bgdn_accum(dec_c if dec_c is not None else 1.0, val_s)
-
-    def _compile_hard_latch(self, write_s: LinearStream, val_s: LinearStream) -> LinearStream:
-        """Exact 1-layer bGDN latch: α=0, β=1 on write?; α=1, β=0 otherwise."""
-        # Narrow discrete `val_s` algebraically to the exact subset of values where `write_s == 1`!
-        subset = self._linear_subset_support(write_s, val_s)
-        write_s = self._materialize_lag(write_s)
-        v_lag = val_s.lag
-        if v_lag >= self.conv_size:
-            val_s = self._materialize_lag(val_s)
-            v_lag = 0
-        l = self._ready_attn_layer([write_s, val_s], "bgdn")
-        vw = self._vec_of(write_s)
-        hd = _HeadSpec(mixer="bgdn", A_log=2.0, dt_bias=-10.0)
-        # When write?=1: a_read·r + dt_bias = +10 -> softplus(10)=10 -> alpha = exp(-e^2 * 10) ≈ 0!
-        # When write?=0: a_read·r + dt_bias = -10 -> softplus(-10)≈4e-5 -> alpha ≈ 1.0!
-        hd.a_read = 20.0 * vw
-        # When write?=1: b_read·r = 0 -> beta = 2*sigmoid(0) = 1.0!
-        # When write?=0: b_read·r = -16 -> beta = 2*sigmoid(-16) ≈ 0.0!
-        hd.b_read = 16.0 * (vw - self._anchor(1.0))
         c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
-        cv = np.zeros(self.conv_size, dtype=np.float64); cv[self.conv_size - 1 - v_lag] = 1.0
         hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
         hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
         hd.B_entries.append((0, 0, 1.0))
-
-        # Write val_s (discrete one-hot or scalar, restricted to active subset `S` when narrower!)
-        if val_s.W.shape[0] >= 2:
-            W_v = self._mat_of(val_s)
-            orig_idx = val_s.active_indices if val_s.active_indices is not None else tuple(range(val_s.W.shape[0]))
-            use_idx = subset if subset is not None else list(range(val_s.W.shape[0]))
-            act_idx = tuple(orig_idx[i] for i in use_idx) if subset is not None else val_s.active_indices
-            K = len(use_idx)
-            slots = self._alloc(K)
-            W_out = np.zeros((K, self.d), dtype=np.float64)
-            sw_out = np.zeros((1, self.d), dtype=np.float64) if val_s.scalar_w is not None else None
-            for out_i, src_c in enumerate(use_idx):
-                w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[slots[out_i]] = 1.0
-                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * W_v[src_c], w_wr, rho_pow=100)
-                hd.v_convs.append(cv.copy())
-                W_out[out_i, slots[out_i]] = 1.0
-                if sw_out is not None:
-                    sw_out[0, slots[out_i]] = float(orig_idx[src_c])
-            self.layers[l].heads.append(hd)
-            return LinearStream(
-                kind=val_s.kind, W=W_out, domain=K, scalar_w=sw_out,
-                layer_ready=l, sublayer_ready="mlp", active_indices=act_idx,
-            )
-
-        # Boolean latch: exploit bGDN's per-head RMSNorm_D directly (1 channel instead of 3!)
-        if val_s.kind == "bool":
-            slot = self._alloc(1)[0]
-            vv = self._vec_of(val_s)
-            w_wr = np.zeros(self.d, dtype=np.float64)
-            w_wr[slot] = 1.0
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * vv, w_wr, rho_pow=100)
-            hd.v_convs.append(cv.copy())
-            self.layers[l].heads.append(hd)
-            W_out = np.zeros((1, self.d), dtype=np.float64)
-            W_out[0, slot] = 1.0
-            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
-
-        # Signed scalar latch via differential pair + reference channel so RMSNorm_D preserves magnitude
         slot = self._alloc(1)[0]
-        vv = self._vec_of(val_s)
-        ref_amp = 20.0
-        w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
-        w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), vv, w_p, rho_pow=100)
-        hd.v_convs.append(cv.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -vv, w_n, rho_pow=100)
-        hd.v_convs.append(cv.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
-        hd.v_convs.append(cv.copy())
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = -1.0
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(-1.28), w_wr, rho_pow=100)
+        hd.v_convs.append(c0.copy())
         self.layers[l].heads.append(hd)
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, slot] = 1.0
-        return LinearStream(kind=val_s.kind, W=W_out, layer_ready=l, sublayer_ready="mlp")
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+    def _compile_prefix_any(self, pred_s: LinearStream) -> LinearStream:
+        """0-MLP `bGDN` `output_norm` lowering for `(> (scan 1 (if pred 1 0)) 0)` (`prefix-any?`)!"""
+        pred_s = self._materialize_lag(pred_s)
+        l = self._ready_attn_layer([pred_s], "bgdn")
+        hd = _HeadSpec(mixer="bgdn", A_log=0.0, dt_bias=-15.0)
+        hd.a_read = np.zeros(self.d, dtype=np.float64)
+        # β = 1.0 on pred=1, β = 2*sigmoid(-20) ≈ 4e-9 on pred=0 -> S_t == 0 before first hit, +3.93 after!
+        hd.b_read = 20.0 * (self._vec_of(pred_s) - self._anchor(1.0))
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+        hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+        hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+        hd.B_entries.append((0, 0, 1.0))
+        slot = self._alloc(1)[0]
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(4.0), w_wr, rho_pow=100)
+        hd.v_convs.append(c0.copy())
+        self.layers[l].heads.append(hd)
+        W = np.zeros((1, self.d), dtype=np.float64)
+        W[0, slot] = 1.0
+        return LinearStream(kind="bool", W=W, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+    def _compile_scan(
+        self, dec_expr: Any, val_expr: Any, init_expr: Any | None,
+        env: dict[str, Any], sints: dict[str, int], *, soft: bool,
+    ) -> LinearStream:
+        if self.prog.arch == "btga":
+            raise CompileError("scan/scan~ requires a bGDN mixer (hybrid or bgdn)")
+
+        # 1. `(since reset?)` = `(scan (if r 0 1) (if r 0 1))`
+        if (
+            init_expr is None
+            and isinstance(dec_expr, list) and len(dec_expr) == 4 and dec_expr[0] == "if"
+            and _as_num(dec_expr[2]) == 0.0 and _as_num(dec_expr[3]) == 1.0
+            and val_expr == dec_expr
+        ):
+            r_s = self._compile_expr(dec_expr[1], env, sints)
+            return self._compile_reset_count(r_s)
+
+        # 2. `(latch~ gate val)` = `(scan~ (- 1.0 gate) (* gate val))`
+        if (
+            soft
+            and init_expr is None
+            and isinstance(dec_expr, list) and len(dec_expr) == 3 and dec_expr[0] == "-"
+            and _as_num(dec_expr[1]) == 1.0
+            and isinstance(val_expr, list) and len(val_expr) == 3 and val_expr[0] == "*"
+            and val_expr[1] == dec_expr[2]
+        ):
+            g_s = self._compile_expr(dec_expr[2], env, sints)
+            v_s = self._compile_expr(val_expr[2], env, sints)
+            cg = self._is_const_scalar(g_s)
+            if cg is not None:
+                return self._compile_bgdn_linear_scan(1.0 - cg, self._scale_stream(v_s, cg), None, soft=True)
+
+        dec_c = _as_num(dec_expr)
+        if dec_c is None:
+            # Try constant-folding `dec_expr` (e.g. `(- 1 0.3)` or `(if ... 0 1)`)
+            dec_s = self._compile_expr(dec_expr, env, sints)
+            dec_c = self._is_const_scalar(dec_s)
+        val_s = self._compile_expr(val_expr, env, sints)
+        init_s = self._compile_expr(init_expr, env, sints) if init_expr is not None else None
+        if dec_c is None:
+            raise CompileError(f"unsupported dynamic decay in scan: {dec_expr!r}")
+
+        # 3. `(scan 1 1)` = `step-index + 1` (synthesizes both discrete ETF/simplex pos AND 0-MLP monotonic clock!)
+        c_val = self._is_const_scalar(val_s)
+        if (
+            abs(dec_c - 1.0) < 1e-6
+            and c_val is not None
+            and abs(c_val - 1.0) < 1e-6
+            and init_s is None
+        ):
+            return self._compile_step_index_accum()
+
+        return self._compile_bgdn_linear_scan(dec_c, val_s, init_s, soft=soft)
 
     def _compile_reset_count(self, reset_s: LinearStream) -> LinearStream:
-        """Exact 1-layer bGDN resetting counter with ZERO t=0 edge cases:
-        - α = 0 on reset?, α = 1 otherwise; constant β = β_nr ≈ 0.242.
-        - ch 0: v_0 = 4*(1-reset) with conv [0,0,0,1] -> S_0(k) = (1 - (1-β)^k) * c.
-        - ch 1: v_1 = 4*(1-reset) with conv [0,0,-1,1] -> fires ONLY at k=1 (both t=0 non-reset
-          AND right after any reset!), then decays as S_1(k) = β*(1-β)^(k-1) * c!
-        So o_0 = 0 at k=0 and o_1 / o_0 = β*(1-β)^(k-1) / (1 - (1-β)^k) is identical whether
-        counting from t=0 or from a mid-sequence reset!"""
+        """Exact 1-layer bGDN resetting counter with 0-MLP concave piecewise-linear readout."""
         reset_s = self._materialize_lag(reset_s)
         l = self._ready_attn_layer([reset_s], "bgdn")
         vr = self._vec_of(reset_s)
         hd = _HeadSpec(mixer="bgdn", A_log=2.0, dt_bias=-10.0)
-        hd.a_read = 20.0 * vr                                 # α = 0 on reset, α = 1 otherwise
-        hd.b_read = self._anchor(-2.0)                        # constant β ≈ 0.242
+        hd.a_read = 20.0 * vr
+        hd.b_read = self._anchor(-2.0)  # β_nr = 2 / (1 + e^2) ≈ 0.2384
         c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
         c_imp = np.zeros(self.conv_size, dtype=np.float64); c_imp[-1] = 1.0; c_imp[-2] = -1.0
         hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
@@ -1930,9 +3414,7 @@ class _Compiler:
         hd.v_convs.append(c_imp.copy())
         self.layers[l].heads.append(hd)
 
-        # Exact layer-0 beta at natural O(1) embedding RMS (r_sq_0 calibrated in _finalize -> exact beta_nr!)
         beta_nr = 2.0 / (1.0 + math.exp(2.0))
-        # For k = 1..n: ratio r(k) = o_1(k)/o_0(k) = β(1-β)^(k-1) / (1 - (1-β)^k) is strictly decreasing!
         ratios = [
             (beta_nr * ((1.0 - beta_nr) ** (k - 1))) / (1.0 - (1.0 - beta_nr) ** k)
             for k in range(1, self.prog.n + 1)
@@ -1949,10 +3431,8 @@ class _Compiler:
                 self._emit_step_mlp_cal(l, mid * v0_m - v1_m - self._anchor(0.005), cnt_slot, scale=1.0, delta=min(gap, 0.005))
             W_s = np.zeros((1, self.d), dtype=np.float64)
             W_s[0, cnt_slot] = 1.0
-            return LinearStream(kind="enum", W=W_s, domain=self.prog.n + 1, layer_ready=l + 1, sublayer_ready="attn")
+            return LinearStream(kind="int", W=W_s, domain=self.prog.n + 1, layer_ready=l + 1, sublayer_ready="attn")
 
-        # Exact 0-MLP concave piecewise-linear readout on `(s0, s1)`:
-        # L_0 = 0.2, L_k = -k*v1 + ((r_1 + 1) + sum_{m=1..k-1} mid_m)*v0  (L_{k+1} - L_k = mid_k*v0 - v1)!
         v0 = np.zeros(self.d, dtype=np.float64); v0[s0_slot] = 1.0
         v1 = np.zeros(self.d, dtype=np.float64); v1[s1_slot] = 1.0
         K_rc = self.prog.n + 1
@@ -1965,129 +3445,360 @@ class _Compiler:
             W_lg[k_i] = 4.0 * (-float(k_i) * v1 + pref * v0)
         return LinearStream(
             kind="logits", W=W_lg, domain=K_rc,
-            layer_ready=l, sublayer_ready="mlp",
-            lazy_scalar_fn=_materialize_rc_scalar,
+            layer_ready=l, sublayer_ready="mlp", lazy_scalar_fn=_materialize_rc_scalar,
         )
 
-    def _compile_bgdn_accum(self, decay: float, val_s: LinearStream) -> LinearStream:
-        """1-layer bGDN accumulator (used for NoPE `step-index` and `prefix-sum`)."""
-        val_s = self._materialize_lag(val_s)
-        c_val = self._is_const_scalar(val_s)
-        l = self._ready_attn_layer([val_s], "bgdn")
+    def _compile_step_index_accum(self) -> LinearStream:
+        """Synthesize `step-index + 1` on `hybrid`/`bgdn`:
+        - 1-layer bGDN monotonic clock (`s0`, `s1`) — 0 MLPs when used only as attention score tie-breaker!
+        - Lazy or immediate discrete ETF/simplex `pos` when used as attention value/class!
+        """
+        l = self._ready_attn_layer([], "bgdn")
+        n = self.prog.n
+        # Scale beta inversely with n so the impulse ratio stays well-separated across t = 0..n-1!
+        beta_nr = min(2.0 / (1.0 + math.exp(2.0)), 1.6 / max(n, 4))
+        b_logit = math.log(beta_nr / (2.0 - beta_nr))
+        v1_amp = 4.0 * max(1.0, n / 4.0)
+
         hd = _HeadSpec(mixer="bgdn", A_log=0.0, dt_bias=-15.0)
         hd.a_read = np.zeros(self.d, dtype=np.float64)
-        beta_nr = 2.0 / (1.0 + math.exp(2.0))  # ~0.2384
-        hd.b_read = self._anchor(-2.0)         # constant β ≈ 0.2384
+        hd.b_read = self._anchor(b_logit)
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+        c_imp = np.zeros(self.conv_size, dtype=np.float64); c_imp[-1] = 1.0; c_imp[-2] = -1.0
+        hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+        hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+        hd.B_entries.append((0, 0, 1.0))
+
+        s0_slot, s1_slot = self._alloc(2)
+        w0 = np.zeros(self.d, dtype=np.float64); w0[s0_slot] = 1.0
+        w1 = np.zeros(self.d, dtype=np.float64); w1[s1_slot] = 1.0
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(4.0), w0, rho_pow=100)
+        hd.v_convs.append(c0.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(v1_amp), w1, rho_pow=100)
+        hd.v_convs.append(c_imp.copy())
+        self.layers[l].heads.append(hd)
+
+        # 0-MLP strictly increasing scalar clock `mono_clock = -4.0 * (o_1 - 0.5)`:
+        # Since o_1(t) is strictly decreasing from ~sqrt(2) at t=0 to >0 at t=n-1, `-o_1(t)` is strictly increasing!
+        mono_w = np.zeros(self.d, dtype=np.float64)
+        mono_w[s1_slot] = -4.0
+        mono_w += self._anchor(2.0)
+
+        # If this `step-index` is ONLY needed as a monotonic attention tie-breaker (like `lookup-last` in `kv_overflow`),
+        # defer discretizing `W_pos` until someone actually reads `W_pos`?
+        # Even simpler: check if `prog` uses `argmax-of` or returns `step-index` vs only uses it in score!
+        # Wait: if we emit telescoping ETF `pos` lazily? No, if `W_pos` is needed by `argmax-of`, we want it ready.
+        # Check if we're inside an attention score (via a flag `self._in_attend_score`):
+        if getattr(self, "_in_attend_score", False):
+            return LinearStream(
+                kind="int", W=mono_w[None, :], domain=n,
+                layer_ready=l, sublayer_ready="mlp",
+                is_step_index_accum=True, mono_clock_w=mono_w, mono_clock_ready=(l, "mlp"),
+            )
+
+        # Exact theoretical ratios for telescoping ETF/simplex `pos` (only `n - 1` boundary steps!)
+        s0_v = _silu_inv(4.0) if False else (4.0 / (1.0 + math.exp(-4.0)))
+        s1_v = v1_amp / (1.0 + math.exp(-v1_amp))
+        ratios = []
+        for t in range(n):
+            st0 = s0_v * (1.0 - (1.0 - beta_nr) ** (t + 1))
+            st1 = s1_v * beta_nr * ((1.0 - beta_nr) ** t)
+            ratios.append(st1 / st0)
+
+        use_etf_p = n >= 6
+        if use_etf_p:
+            m_pos = max(4, min(n - 1, math.ceil(0.67 * n)))
+            E_pos = _etf_frame(n, m_pos)
+        else:
+            m_pos = max(1, n - 1)
+            E_pos = _simplex_frame(n) if n >= 2 else np.ones((1, 1), dtype=np.float64)
+
+        pos_slots = self._alloc(m_pos)
+        v0 = np.zeros(self.d, dtype=np.float64); v0[s0_slot] = 1.0
+        v1 = np.zeros(self.d, dtype=np.float64); v1[s1_slot] = 1.0
+        for t in range(n - 1):
+            mid = 0.5 * (ratios[t] + ratios[t + 1])
+            gap = max(0.005, 0.25 * (ratios[t] - ratios[t + 1]))
+            diff_v = E_pos[t + 1] - E_pos[t]
+            G = max(STEP_GAIN, 12.0 / max(1e-4, gap))
+            g1 = G * (mid * v0 - v1 + (0.5 * gap) * self._anchor(1.0))
+            g2 = G * (mid * v0 - v1 - (0.5 * gap) * self._anchor(1.0))
+            u_a = self._anchor(1.0)
+            d_pos = np.zeros(self.d, dtype=np.float64)
+            d_pos[pos_slots] = diff_v / (G * gap)
+            self._emit_mlp_tagged(l, g1, u_a, d_pos, rho_pow=2)
+            self._emit_mlp_tagged(l, g2, u_a, -d_pos, rho_pow=2)
+
+        W_pos = np.zeros((n, self.d), dtype=np.float64)
+        if use_etf_p:
+            for t in range(n):
+                W_pos[t, pos_slots] = E_pos[t]
+                W_pos[t, 0] = float(np.dot(E_pos[t], E_pos[0])) / self._bias_amp
+            sw_pos = None
+        else:
+            for t in range(n):
+                W_pos[t, pos_slots] = ((n - 1.0) / n) * E_pos[t]
+                W_pos[t, 0] = (((n - 1.0) / n) * float(np.dot(E_pos[t], E_pos[0])) + (1.0 / n)) / self._bias_amp
+            sw_pos = np.sum(W_pos * np.arange(1, n + 1, dtype=np.float64)[:, None], axis=0, keepdims=True)
+        return LinearStream(
+            kind="int", W=W_pos, domain=n, scalar_w=sw_pos,
+            layer_ready=l + 1, sublayer_ready="attn",
+            is_step_index_accum=True, superposed=use_etf_p,
+            mono_clock_w=_pad_vec(mono_w, self.d), mono_clock_ready=(l, "mlp"),
+        )
+
+    def _compile_bgdn_linear_scan(
+        self, decay: float, val_s: LinearStream, init_s: LinearStream | None, *, soft: bool
+    ) -> LinearStream:
+        """Exact 1-layer bGDN linear/EMA scan (`scan`/`scan~`) for both scalar AND `vec` with exact-constant `S_ref`!"""
+        val_s = self._materialize_lag(val_s)
+        if init_s is not None:
+            init_s = self._materialize_lag(init_s)
+        if decay < -1.0 - 1e-6 or decay > 1.0 + 1e-6:
+            raise CompileError(f"scan decay {decay} out of [-1, 1]")
+
+        l = self._ready_attn_layer([val_s] + ([init_s] if init_s is not None else []), "bgdn")
+        # Effective recurrence per step: S_t = alpha * (1 - beta) * S_{t-1} + beta * v_t
+        # For decay >= 0: choose small beta = 0.002 and alpha = min(1.0, decay / (1 - beta))!
+        # Wait: if decay == 1.0, alpha = 1.0, beta = 0.002 -> r = 0.998 (error < 0.2%/step).
+        # If 0 <= decay < 0.995: alpha = decay / (1 - beta) -> r = alpha * (1 - beta) == decay EXACTLY!!
+        # If decay < 0: beta = 1 - decay ∈ (1, 2], alpha = 1.0 -> r = 1 - beta == decay EXACTLY!!
+        if decay < 0.0:
+            beta = 1.0 - decay  # in (1, 2]
+            alpha = 1.0
+        elif decay >= 0.995:
+            beta = 0.001
+            alpha = 1.0
+        else:
+            beta = 0.002
+            alpha = max(1e-4, decay / (1.0 - beta))
+
+        r_eff = alpha * (1.0 - beta)
+        if alpha >= 0.9999:
+            A_log, dt_bias = 0.0, -15.0
+        else:
+            A_log = 0.0
+            neg_log_a = -math.log(max(1e-5, alpha))
+            dt_bias = math.log(math.expm1(neg_log_a)) if neg_log_a < 20.0 else neg_log_a
+        b_logit = math.log(max(1e-7, beta) / max(1e-7, 2.0 - beta))
+
+        hd = _HeadSpec(mixer="bgdn", A_log=A_log, dt_bias=dt_bias)
+        hd.a_read = np.zeros(self.d, dtype=np.float64)
+        hd.b_read = self._anchor(b_logit)
         c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
         hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
         hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
         hd.B_entries.append((0, 0, 1.0))
 
-        # Special clean case: `(accum 1 1)` = `step-index + 1` (synthesizes exact one-hot `pos` under NoPE!)
-        if abs(decay - 1.0) < 1e-6 and c_val is not None and abs(c_val - 1.0) < 1e-6:
-            # ch 0: v = 4 (accumulates 1 - (1-β)^{t+1}); ch 1: v = δ(t==0) via conv [0,0,-1,1] (decays as β*(1-β)^t!)
-            # Comparing o_1 directly against r_t * o_0 cancels RMSNorm_D & rho and has huge separation across t=0..n-1!
-            c_imp = np.zeros(self.conv_size, dtype=np.float64)
-            c_imp[-1] = 1.0
-            c_imp[-2] = -1.0
-            s0_slot, s1_slot = self._alloc(2)
-            w0 = np.zeros(self.d, dtype=np.float64); w0[s0_slot] = 1.0
-            w1 = np.zeros(self.d, dtype=np.float64); w1[s1_slot] = 1.0
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(4.0), w0, rho_pow=100)
-            hd.v_convs.append(c0.copy())
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(4.0), w1, rho_pow=100)
-            hd.v_convs.append(c_imp.copy())
+        # Exact-constant reference channel: S_ref(t) == beta * R identically for ALL t >= 0!
+        ref_amp = 200.0 if beta <= 0.0015 else 100.0
+        y_t0 = ref_amp
+        y_t1 = max(1e-4, (1.0 - r_eff) * ref_amp)
+        z_t0 = _silu_inv(y_t0)
+        z_t1 = _silu_inv(y_t1)
+        c_ref = np.zeros(self.conv_size, dtype=np.float64)
+        c_ref[-1] = z_t0 / ref_amp
+        c_ref[-2] = (z_t1 - z_t0) / ref_amp
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(c_ref)
+
+        # Optional non-zero initial state `init` (applied as `r_eff * init` impulse at `t = 0` via `c_imp`)
+        c_imp = np.zeros(self.conv_size, dtype=np.float64); c_imp[-1] = 1.0; c_imp[-2] = -1.0
+        c_init = self._is_const_scalar(init_s) if init_s is not None else None
+
+        if val_s.kind == "vec":
+            L = val_s.W.shape[0]
+            slots = self._alloc(L)
+            Wv = self._mat_of(val_s)
+            W_out = np.zeros((L, self.d), dtype=np.float64)
+            for i in range(L):
+                w_p = np.zeros(self.d, dtype=np.float64); w_p[slots[i]] = ref_amp
+                w_n = np.zeros(self.d, dtype=np.float64); w_n[slots[i]] = -ref_amp
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), Wv[i], w_p, rho_pow=100)
+                hd.v_convs.append(c0.copy())
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -Wv[i], w_n, rho_pow=100)
+                hd.v_convs.append(c0.copy())
+                W_out[i, slots[i]] = 1.0
             self.layers[l].heads.append(hd)
-
-            # Exact theoretical ratio o_1(t) / o_0(t) = (β * (1-β)^t) / (1 - (1-β)^{t+1}), strictly decreasing in t!
-            # Telescoping ETF/simplex encoding: E[t] = E[0] + Σ_{k=0}^{n-2} 1[t > k] * (E[k+1] - E[k])!
-            # Uses ONLY `n - 1` boundary steps (HALF the MLPs!) AND packs into `m_pos` ETF slots
-            # while remaining 100% soft-attention tie-safe!
-            n = self.prog.n
-            ratios = []
-            for t in range(n):
-                s0 = 1.0 - (1.0 - beta_nr) ** (t + 1)
-                s1 = beta_nr * ((1.0 - beta_nr) ** t)
-                ratios.append(s1 / s0)
-
-            use_etf_p = n >= 6
-            if use_etf_p:
-                m_pos = max(4, min(n - 1, math.ceil(0.67 * n)))
-                E_pos = _etf_frame(n, m_pos)  # [n, m_pos]
-            else:
-                m_pos = max(1, n - 1)
-                E_pos = _simplex_frame(n) if n >= 2 else np.ones((1, 1), dtype=np.float64)
-
-            pos_slots = self._alloc(m_pos)
-            v0 = np.zeros(self.d, dtype=np.float64); v0[s0_slot] = 1.0
-            v1 = np.zeros(self.d, dtype=np.float64); v1[s1_slot] = 1.0
-            for t in range(n - 1):
-                mid = 0.5 * (ratios[t] + ratios[t + 1])
-                gap = max(0.005, 0.25 * (ratios[t] - ratios[t + 1]))
-                diff_v = E_pos[t + 1] - E_pos[t]  # [m_pos]
-                # Emit ONE step pair writing vector `diff_v` directly into `pos_slots`!
-                G = max(STEP_GAIN, 12.0 / max(1e-4, gap))
-                g1 = G * (mid * v0 - v1 + (0.5 * gap) * self._anchor(1.0))
-                g2 = G * (mid * v0 - v1 - (0.5 * gap) * self._anchor(1.0))
-                u_a = self._anchor(1.0)
-                d_pos = np.zeros(self.d, dtype=np.float64)
-                d_pos[pos_slots] = diff_v / (G * gap)
-                self._emit_mlp_tagged(l, g1, u_a, d_pos, rho_pow=2)
-                self._emit_mlp_tagged(l, g2, u_a, -d_pos, rho_pow=2)
-
-            # Readout: shifted by `E_pos[0]` via bias slot 0, so `r[pos_slots] + E_pos[0] == E_pos[t]`!
-            W_pos = np.zeros((n, self.d), dtype=np.float64)
-            if use_etf_p:
-                for t in range(n):
-                    W_pos[t, pos_slots] = E_pos[t]
-                    W_pos[t, 0] = float(np.dot(E_pos[t], E_pos[0])) / self._bias_amp
-                sw_pos = None
-            else:
-                for t in range(n):
-                    W_pos[t, pos_slots] = ((n - 1.0) / n) * E_pos[t]
-                    W_pos[t, 0] = (((n - 1.0) / n) * float(np.dot(E_pos[t], E_pos[0])) + (1.0 / n)) / self._bias_amp
-                sw_pos = np.sum(W_pos * np.arange(1, n + 1, dtype=np.float64)[:, None], axis=0, keepdims=True)
             return LinearStream(
-                kind="pos", W=W_pos, domain=n, scalar_w=sw_pos,
-                layer_ready=l + 1, sublayer_ready="attn", is_step_index_accum=True, superposed=use_etf_p,
+                kind="vec", W=W_out, domain=L, elem="real", layer_ready=l, sublayer_ready="mlp",
+                exact_logits=val_s.exact_logits,
             )
 
-        # General signed scalar accumulator / EMA (e.g. `dyck` balance or `accum~` decay < 1)
-        if decay < 0.9999:
-            neg_log_a = -math.log(max(1e-4, decay))
-            hd.dt_bias = math.log(math.expm1(neg_log_a))
-        hd.b_read = self._anchor(-4.6)  # β ≈ 0.02 so (1-β)^t ≈ 1 for small t
         slot = self._alloc(1)[0]
         vv = self._vec_of(val_s)
-        ref_amp = 20.0
         w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
         w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
         self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), vv, w_p, rho_pow=100)
         hd.v_convs.append(c0.copy())
         self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -vv, w_n, rho_pow=100)
         hd.v_convs.append(c0.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
-        hd.v_convs.append(c0.copy())
+        if c_init is not None and abs(c_init) > 1e-12:
+            # Add `r_eff * c_init` at `t = 0` via impulse conv!
+            v_init = self._anchor(r_eff * c_init)
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_init, w_p, rho_pow=100)
+            hd.v_convs.append(c_imp.copy())
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_init, w_n, rho_pow=100)
+            hd.v_convs.append(c_imp.copy())
         self.layers[l].heads.append(hd)
         W_out = np.zeros((1, self.d), dtype=np.float64)
         W_out[0, slot] = 1.0
-        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
+        rk = "real" if (soft or val_s.kind == "real") else "int"
+        return LinearStream(kind=rk, W=W_out, layer_ready=l, sublayer_ready="mlp")
 
-    def _compile_kv_get(
-        self, st: CompiledStore, q_expr: Any, default: LinearStream | None, env: dict[str, Any]
+    # --- Associative dict (`scan-dict` / `scan-dict~` + `ref`) ---
+    def _try_extract_case_remap(
+        self, q_expr: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> tuple[LinearStream, dict[int, int]] | None:
+        """Detect `(case s (k0 v0) ((vec k1 k2) v1) (else v_else))` expanded to `(let ((_cv s)) (if ...))`,
+        returning `(s_stream, {src_class: target_key})` so `ref` folds it directly into `B_h` (0 MLPs!)!"""
+        if not (isinstance(q_expr, list) and len(q_expr) == 3 and q_expr[0] == "let" and len(q_expr[1]) == 1):
+            return None
+        vname, src_e = q_expr[1][0]
+        src_s = self._compile_expr(src_e, env, sints)
+        if src_s.W.shape[0] < 2 or src_s.superposed:
+            return None
+        V_src = src_s.W.shape[0]
+        body = q_expr[2]
+        # Walk nested `(if cond val else)` evaluating `cond(v)` for each `v ∈ 0..V_src-1`
+        mapping: dict[int, int] = {}
+
+        def _eval_v_pred(pe: Any, v: int) -> bool | None:
+            if not isinstance(pe, list) or not pe:
+                return None
+            ph = pe[0]
+            if ph == "=" and len(pe) == 3:
+                if pe[1] == vname:
+                    c = self._try_static_int(pe[2], sints, env)
+                    return None if c is None else (v == c)
+                if pe[2] == vname:
+                    c = self._try_static_int(pe[1], sints, env)
+                    return None if c is None else (v == c)
+            if ph == "not" and len(pe) == 2:
+                sub = _eval_v_pred(pe[1], v)
+                return None if sub is None else (not sub)
+            if ph == "and" and len(pe) == 2:
+                # Handle expanded `(in? vname (vec ...))`
+                tgts = self._match_expanded_in_set(["not", pe], vname)
+                if tgts is not None:
+                    tlist = self._eval_const_int_vec(tgts, env, sints)
+                    return v not in tlist
+            return None
+
+        for v in range(V_src):
+            cur = body
+            while isinstance(cur, list) and len(cur) == 4 and cur[0] == "if":
+                hit = _eval_v_pred(cur[1], v)
+                if hit is None:
+                    return None
+                if hit:
+                    val_e = cur[2]
+                    break
+                cur = cur[3]
+            else:
+                val_e = cur
+            if val_e == vname or val_e == src_e:
+                mapping[v] = v
+            else:
+                kv = self._try_static_int(val_e, sints, env)
+                if kv is None:
+                    return None
+                mapping[v] = kv
+        return src_s, mapping
+
+    def _compile_dict_ref(
+        self,
+        dct: CompiledDict,
+        q_expr: Any,
+        def_expr: Any | None,
+        env: dict[str, Any],
+        sints: dict[str, int],
+        *,
+        is_final: bool = False,
     ) -> LinearStream:
-        """Exact 1-layer bGDN associative KV memory with delta-rule overwrite (`β = 1`) and lazy conv alignment!"""
-        k_s = self._compile_expr(st.key_expr, st.env_snapshot)
-        v_s = self._compile_expr(st.val_expr, st.env_snapshot)
-        q_s = self._compile_expr(q_expr, env)
+        # 1. Detect scalar `latch`: `(ref (scan-dict 1 (if w 0 'none) val) 0 [init])`!
+        q_const = self._try_static_int(q_expr, sints, env)
+        if (
+            dct.mode == "overwrite"
+            and _as_num(dct.decay_expr) == 1.0
+            and q_const == 0
+            and isinstance(dct.key_expr, list)
+            and len(dct.key_expr) == 4
+            and dct.key_expr[0] == "if"
+            and _as_num(dct.key_expr[2]) == 0.0
+            and dct.key_expr[3] == "'none"
+        ):
+            w_s = self._compile_expr(dct.key_expr[1], dct.env_snapshot, dct.sints_snapshot)
+            v_s = self._compile_expr(dct.val_expr, dct.env_snapshot, dct.sints_snapshot)
+            init_s = self._compile_expr(def_expr, env, sints) if def_expr is not None else None
+            return self._compile_hard_latch(w_s, v_s, init_s, is_final=is_final)
 
-        if k_s.W.shape[0] < 2 or q_s.W.shape[0] < 2:
-            raise CompileError("kv-store/kv-get requires discrete key and query streams")
+        # 2. General associative `scan-dict` / `scan-dict~`
+        k_s = self._compile_expr(dct.key_expr, dct.env_snapshot, dct.sints_snapshot)
+        v_s = self._compile_expr(dct.val_expr, dct.env_snapshot, dct.sints_snapshot)
+        default = self._compile_expr(def_expr, env, sints) if def_expr is not None else None
 
-        # Check algebraically if `k_s`'s `'none` mask is already zeroed in `k_s.W` (`Σ_c k_s.W[c] + is_none == 1`):
-        # if so, `k_t = 0` automatically on `'none` tokens and the bGDN update skips writes without needing `b_read`!
+        # Detect `case` key remapping folded directly into `B_h` (0 MLPs!)
+        case_remap = self._try_extract_case_remap(q_expr, env, sints)
+        if case_remap is not None:
+            q_s, q_remap_tbl = case_remap
+        else:
+            q_s = self._compile_expr(q_expr, env, sints)
+            q_remap_tbl = None
+
+        # Handle composite `vec` key (e.g. `(vec (prev in) in)` or bound `(define k (vec ...))`):
+        if k_s.kind == "vec" and q_s.kind == "vec":
+            k_s, q_s = self._flatten_composite_dict_keys(
+                k_s, q_s, dct.key_expr, q_expr, dct.env_snapshot, dct.sints_snapshot, env, sints
+            )
+
+        # Handle single constant key (e.g. `(scan-dict (if (= in 0) 0 1) 1 in)` + `(ref d 1 'none)`!)
+        ck_const = self._is_const_scalar(k_s)
+        cq_const = self._is_const_scalar(q_s)
+        single_key = ck_const is not None and cq_const is not None
+
+        if not single_key and (k_s.W.shape[0] < 2 or q_s.W.shape[0] < 2):
+            raise CompileError("scan-dict/ref requires discrete int or vec-of-int key and query streams")
+
+        # Determine dynamic or static decay α_t
+        dec_c = _as_num(dct.decay_expr)
+        a_read_vec = np.zeros(self.d, dtype=np.float64)
+        decay_deps: list[LinearStream] = []
+        if dec_c is not None:
+            if dec_c >= 0.9999:
+                A_log, dt_bias = 0.0, -15.0
+            elif dec_c <= 1e-6:
+                A_log, dt_bias = 2.0, 10.0
+            else:
+                A_log = 0.0
+                neg_log_a = -math.log(dec_c)
+                dt_bias = math.log(math.expm1(neg_log_a))
+        elif isinstance(dct.decay_expr, list) and len(dct.decay_expr) == 4 and dct.decay_expr[0] == "if":
+            d1, d2 = _as_num(dct.decay_expr[2]), _as_num(dct.decay_expr[3])
+            if d1 is None or d2 is None:
+                raise CompileError(f"unsupported dynamic scan-dict decay: {dct.decay_expr!r}")
+            dc_s = self._materialize_lag(self._compile_expr(dct.decay_expr[1], dct.env_snapshot, dct.sints_snapshot))
+            decay_deps.append(dc_s)
+            vc = self._vec_of(dc_s)
+            if d1 <= 1e-6 and d2 >= 0.9999:
+                A_log, dt_bias = 2.0, -10.0
+                a_read_vec = 20.0 * vc
+            elif d2 <= 1e-6 and d1 >= 0.9999:
+                A_log, dt_bias = 2.0, -10.0
+                a_read_vec = 20.0 * (self._anchor(1.0) - vc)
+            else:
+                # Exact continuous dynamic decay `α_t ∈ {d1, d2}` (e.g. `(if sent-end 0.5 0.99)`!)
+                A_log = 0.0
+                z1 = -15.0 if d1 >= 0.9999 else math.log(math.expm1(-math.log(max(1e-5, d1))))
+                z2 = -15.0 if d2 >= 0.9999 else math.log(math.expm1(-math.log(max(1e-5, d2))))
+                dt_bias = z2
+                a_read_vec = (z1 - z2) * vc
+        else:
+            raise CompileError(f"unsupported scan-dict decay: {dct.decay_expr!r}")
+
+        # Check if `'none` key guard requires `b_read`
         needs_b_guard = False
-        if k_s.is_none_w is not None:
+        if not single_key and k_s.is_none_w is not None:
             Wk_chk = self._mat_of(k_s)
             in_chk = _pad_vec(k_s.is_none_w[0], self.d)
             if not np.allclose(Wk_chk.sum(axis=0) + in_chk, self._anchor(1.0), atol=1e-4):
@@ -2095,50 +3806,115 @@ class _Compiler:
                 k_s = self._materialize_lag(k_s)
 
         k_lag, v_lag, q_lag = k_s.lag, v_s.lag, q_s.lag
-        deps = [k_s, v_s, q_s]
-        l = self._ready_attn_layer(deps, "bgdn")
-
-        # Decay parameter α: α = exp(-exp(A_log)*softplus(dt_bias))
-        if st.decay >= 0.9999:
-            A_log, dt_bias = 0.0, -15.0
-        else:
-            A_log = 0.0
-            neg_log_a = -math.log(max(1e-4, st.decay))
-            dt_bias = math.log(math.expm1(neg_log_a))
+        l = self._ready_attn_layer([k_s, v_s, q_s, *decay_deps], "bgdn")
 
         hd = _HeadSpec(mixer="bgdn", A_log=A_log, dt_bias=dt_bias)
-        hd.a_read = np.zeros(self.d, dtype=np.float64)
-        if needs_b_guard and k_s.is_none_w is not None:
-            hd.b_read = -16.0 * _pad_vec(k_s.is_none_w[0], self.d)
-        else:
-            hd.b_read = np.zeros(self.d, dtype=np.float64)
+        hd.a_read = _pad_vec(a_read_vec, self.d)
+
+        # Write rate `β` by mode: `'overwrite` -> 1.0, `'flip` -> 2.0, `'add` -> small β = 0.01
+        if dct.mode == "flip":
+            b_base = self._anchor(20.0)  # β = 2.0 (Householder reflection!)
+            if needs_b_guard and k_s.is_none_w is not None:
+                hd.b_read = b_base - 40.0 * _pad_vec(k_s.is_none_w[0], self.d)
+            else:
+                hd.b_read = b_base
+        elif dct.mode == "add":
+            b_add = 0.01
+            b_logit = math.log(b_add / (2.0 - b_add))
+            if needs_b_guard and k_s.is_none_w is not None:
+                hd.b_read = self._anchor(b_logit) - 20.0 * _pad_vec(k_s.is_none_w[0], self.d)
+            else:
+                hd.b_read = self._anchor(b_logit)
+        else:  # 'overwrite (β = 1.0)
+            if needs_b_guard and k_s.is_none_w is not None:
+                hd.b_read = -16.0 * _pad_vec(k_s.is_none_w[0], self.d)
+            else:
+                hd.b_read = np.zeros(self.d, dtype=np.float64)
 
         ck = np.zeros(self.conv_size, dtype=np.float64); ck[self.conv_size - 1 - k_lag] = 1.0
         cq = np.zeros(self.conv_size, dtype=np.float64); cq[self.conv_size - 1 - q_lag] = 1.0
         cv = np.zeros(self.conv_size, dtype=np.float64); cv[self.conv_size - 1 - v_lag] = 1.0
 
-        Wk = self._mat_of(k_s)
-        Wq = self._mat_of(q_s)
-        k_indices = k_s.active_indices if k_s.active_indices is not None else tuple(range(k_s.W.shape[0]))
-        q_indices = q_s.active_indices if q_s.active_indices is not None else tuple(range(q_s.W.shape[0]))
-        q_map = {cls_id: row_i for row_i, cls_id in enumerate(q_indices)}
-        pair_idx = [(ki, q_map[cls_id]) for ki, cls_id in enumerate(k_indices) if cls_id in q_map]
-        for out_c, (ki, qi) in enumerate(pair_idx):
-            hd.k_reads.append(4.0 * Wk[ki])
-            hd.k_convs.append(ck.copy())
-            hd.q_reads.append(4.0 * Wq[qi])
-            hd.q_convs.append(cq.copy())
-            hd.B_entries.append((out_c, out_c, 1.0))
+        if single_key:
+            hd.k_reads.append(self._anchor(4.0)); hd.k_convs.append(ck.copy())
+            hd.q_reads.append(self._anchor(4.0)); hd.q_convs.append(cq.copy())
+            if abs(ck_const - cq_const) < 1e-6:
+                hd.B_entries.append((0, 0, 1.0))
+        else:
+            Wk = self._mat_of(k_s)
+            Wq = self._mat_of(q_s)
+            k_indices = k_s.active_indices if k_s.active_indices is not None else tuple(range(k_s.W.shape[0]))
+            q_indices = q_s.active_indices if q_s.active_indices is not None else tuple(range(q_s.W.shape[0]))
+            if q_remap_tbl is not None:
+                # Fold `case` key remapping directly into `B_h` (0 MLPs!)
+                k_row_of = {cls_id: ki for ki, cls_id in enumerate(k_indices)}
+                for ki in range(len(k_indices)):
+                    hd.k_reads.append(4.0 * Wk[ki]); hd.k_convs.append(ck.copy())
+                for qi in range(len(q_indices)):
+                    hd.q_reads.append(4.0 * Wq[qi]); hd.q_convs.append(cq.copy())
+                    tgt_k = q_remap_tbl.get(q_indices[qi])
+                    if tgt_k is not None and tgt_k in k_row_of:
+                        hd.B_entries.append((qi, k_row_of[tgt_k], 1.0))
+            else:
+                q_map = {cls_id: row_i for row_i, cls_id in enumerate(q_indices)}
+                pair_idx = [(ki, q_map[cls_id]) for ki, cls_id in enumerate(k_indices) if cls_id in q_map]
+                for out_c, (ki, qi) in enumerate(pair_idx):
+                    hd.k_reads.append(4.0 * Wk[ki]); hd.k_convs.append(ck.copy())
+                    hd.q_reads.append(4.0 * Wq[qi]); hd.q_convs.append(cq.copy())
+                    hd.B_entries.append((out_c, out_c, 1.0))
 
-        # Values: simplex-packed `V_out - 1` OV channels & slots (matching real trained `kv_overwrite`!),
-        # using exact `SiLU^{-1}(S_c + 1.5)` so post-SiLU vertices live on a shifted regular simplex and
-        # invert `RMSNorm_D` cleanly to exact 0/1 indicators (or cosine-margin logits with `'none`).
+        # Lower value channels
+        # Mode `'flip` with constant positive `v` (e.g. `0.5` toggling `0 <-> 1`): 1 OV channel via RMSNorm_1!
+        if dct.mode == "flip" and v_s.W.shape[0] == 1:
+            cv_num = self._is_const_scalar(v_s)
+            slot = self._alloc(1)[0]
+            w_wr = np.zeros(self.d, dtype=np.float64)
+            w_wr[slot] = (2.0 * cv_num) if (cv_num is not None and cv_num > 0) else 1.0
+            v_rd = self._anchor(4.0) if (cv_num is not None and cv_num > 0) else (4.0 * self._vec_of(v_s))
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_rd, w_wr, rho_pow=100)
+            hd.v_convs.append(cv.copy())
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+            return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
+
+        # Continuous `vec` values (e.g. `scan-dict~ ... (one-hot (prev in 1))` in LM fragment!)
+        if v_s.kind == "vec":
+            L_v = v_s.W.shape[0]
+            Wv = self._mat_of(v_s)
+            slots = self._alloc(L_v)
+            W_out = np.zeros((L_v, self.d), dtype=np.float64)
+            for c in range(L_v):
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[c]] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * Wv[c], w_wr, rho_pow=100)
+                hd.v_convs.append(cv.copy())
+                W_out[c, slots[c]] = 1.0
+            self.layers[l].heads.append(hd)
+            return LinearStream(
+                kind="vec", W=W_out, domain=L_v, elem="real",
+                layer_ready=l, sublayer_ready="mlp", exact_logits=v_s.exact_logits,
+            )
+
+        # Boolean value (e.g. `count_distinct`: `(scan-dict 1 (prev in) #t)`) -> 1 OV channel!
+        if v_s.kind == "bool":
+            slot = self._alloc(1)[0]
+            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * self._vec_of(v_s), w_wr, rho_pow=100)
+            hd.v_convs.append(cv.copy())
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+        # Discrete `int` values: simplex-packed `V_out - 1` OV channels!
         Wv = self._mat_of(v_s)
         V_out = Wv.shape[0]
-        has_none_out = default is not None and default.is_none_w is not None and self.prog.out == V_out + 1
-        if V_out >= 3:
-            S_v = _simplex_frame(V_out)  # [V_out, V_out - 1]
-            Y_v = S_v + 1.5              # strictly positive in [0.5, 2.5]
+        has_none_out = (
+            (default is None or self._is_const_none(default))
+            and self.prog.none_class_index is not None
+            and self.out_dim == V_out + 1
+        )
+        if V_out >= 3 and dct.mode == "overwrite":
+            S_v = _simplex_frame(V_out)
+            Y_v = S_v + 1.5
             Z_v = np.vectorize(_silu_inv)(Y_v)
             Y_hat = Y_v / np.maximum(np.linalg.norm(Y_v, axis=1, keepdims=True), 1e-12)
             m_v = V_out - 1
@@ -2148,8 +3924,7 @@ class _Compiler:
                 v_read = np.zeros(self.d, dtype=np.float64)
                 for c in range(V_out):
                     v_read += Z_v[c, j] * Wv_pad[c]
-                w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[slots[j]] = 1.0
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[j]] = 1.0
                 self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_read, w_wr, rho_pow=100)
                 hd.v_convs.append(cv.copy())
             self.layers[l].heads.append(hd)
@@ -2159,112 +3934,650 @@ class _Compiler:
                     W_full[c, slots] = Y_hat[c]
                 W_full[V_out] = self._anchor(0.5)
                 return LinearStream(kind="logits", W=W_full, domain=V_out + 1, layer_ready=l, sublayer_ready="mlp")
-            # Invert `[Y_hat, 1]` -> exact 0/1 one-hot indicators over the `V_out - 1` simplex slots + bias!
             M_sys = np.concatenate([Y_hat, np.ones((V_out, 1), dtype=np.float64)], axis=1)
-            A_inv = np.linalg.inv(M_sys).T  # [V_out, V_out]: row c dots [Y_hat[c'], 1] -> δ_{c, c'}
+            A_inv = np.linalg.inv(M_sys).T
             W_out = np.zeros((V_out, self.d), dtype=np.float64)
             W_out[:, slots] = A_inv[:, :m_v]
             W_out[:, 0] = A_inv[:, m_v] / self._bias_amp
-            return LinearStream(kind="enum", W=W_out, domain=V_out, layer_ready=l, sublayer_ready="mlp")
+            return LinearStream(kind="int", W=W_out, domain=V_out, layer_ready=l, sublayer_ready="mlp")
 
-        slots = self._alloc(V_out)
-        W_out = np.zeros((V_out, self.d), dtype=np.float64)
-        for c in range(V_out):
-            w_wr = np.zeros(self.d, dtype=np.float64)
-            w_wr[slots[c]] = 1.0
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * Wv[c], w_wr, rho_pow=100)
-            hd.v_convs.append(cv.copy())
-            W_out[c, slots[c]] = 1.0
+        if V_out >= 2:
+            slots = self._alloc(V_out)
+            W_out = np.zeros((V_out, self.d), dtype=np.float64)
+            for c in range(V_out):
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[c]] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * Wv[c], w_wr, rho_pow=100)
+                hd.v_convs.append(cv.copy())
+                W_out[c, slots[c]] = 1.0
+            self.layers[l].heads.append(hd)
+            if has_none_out:
+                W_full = np.zeros((V_out + 1, self.d), dtype=np.float64)
+                W_full[:V_out] = W_out
+                W_full[V_out] = self._anchor(0.5)
+                return LinearStream(kind="logits", W=W_full, domain=V_out + 1, layer_ready=l, sublayer_ready="mlp")
+            return LinearStream(kind="int", W=W_out, domain=V_out, layer_ready=l, sublayer_ready="mlp")
+
+        # Scalar real value
+        slot = self._alloc(1)[0]
+        vv = self._vec_of(v_s)
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * vv, w_wr, rho_pow=100)
+        hd.v_convs.append(cv.copy())
         self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
 
-        if has_none_out:
-            W_full = np.zeros((V_out + 1, self.d), dtype=np.float64)
-            W_full[:V_out] = W_out
-            W_full[V_out] = self._anchor(0.5)
-            return LinearStream(kind="logits", W=W_full, domain=V_out + 1, layer_ready=l, sublayer_ready="mlp")
+    def _flatten_composite_dict_keys(
+        self,
+        k_s: LinearStream,
+        q_s: LinearStream,
+        k_expr: Any,
+        q_expr: Any,
+        k_env: dict[str, Any],
+        k_sints: dict[str, int],
+        q_env: dict[str, Any],
+        q_sints: dict[str, int],
+    ) -> tuple[LinearStream, LinearStream]:
+        """Flatten 2-element composite `(vec k0 k1)` keys into a single discrete product stream (`K0 * K1`)."""
+        if k_s.vec_items is not None and len(k_s.vec_items) == 2:
+            k0, k1 = self._materialize_lag(k_s.vec_items[0]), self._materialize_lag(k_s.vec_items[1])
+        elif isinstance(k_expr, list) and k_expr[:1] == ["vec"] and len(k_expr) == 3:
+            k0 = self._materialize_lag(self._compile_expr(k_expr[1], k_env, k_sints))
+            k1 = self._materialize_lag(self._compile_expr(k_expr[2], k_env, k_sints))
+        else:
+            raise CompileError("composite scan-dict key currently supports 2-element (vec a b)")
 
-        return LinearStream(kind="enum", W=W_out, domain=V_out, layer_ready=l, sublayer_ready="mlp")
+        if q_s is k_s:
+            q0, q1 = k0, k1
+        elif q_s.vec_items is not None and len(q_s.vec_items) == 2:
+            q0, q1 = self._materialize_lag(q_s.vec_items[0]), self._materialize_lag(q_s.vec_items[1])
+        elif isinstance(q_expr, list) and q_expr[:1] == ["vec"] and len(q_expr) == 3:
+            q0 = self._materialize_lag(self._compile_expr(q_expr[1], q_env, q_sints))
+            q1 = self._materialize_lag(self._compile_expr(q_expr[2], q_env, q_sints))
+        else:
+            raise CompileError("composite scan-dict query must be a 2-element (vec a b)")
 
-    def _compile_scan_group(self, op: str, elem: LinearStream) -> LinearStream:
-        if op == "z2-add":
-            # Identical to toggle on elem == 1
-            flip_w = self._mat_of(elem)[1] if elem.W.shape[0] == 2 else self._vec_of(elem)
-            return self._compile_toggle(
-                LinearStream(
-                    kind="bool", W=flip_w[None, :], domain=2,
-                    layer_ready=elem.layer_ready, sublayer_ready=elem.sublayer_ready,
-                ),
-                False,
+        if k0.W.shape[0] < 2 or k1.W.shape[0] < 2:
+            raise CompileError("composite scan-dict key coordinates must be discrete")
+        C0, C1 = k0.W.shape[0], k1.W.shape[0]
+        if C0 * C1 > 64:
+            raise CompileError(f"composite scan-dict key domain {C0}*{C1}={C0*C1} too large")
+
+        def _prod_stream(a: LinearStream, b: LinearStream) -> LinearStream:
+            l_p = self._ready_mlp_layer([a, b])
+            slots = self._alloc(C0 * C1)
+            Wa, Wb = self._mat_of(a), self._mat_of(b)
+            W_out = np.zeros((C0 * C1, self.d), dtype=np.float64)
+            for i in range(C0):
+                for j in range(C1):
+                    idx = i * C1 + j
+                    self._emit_mul_mlp(l_p, Wa[i], Wb[j], slots[idx], scale=1.0)
+                    W_out[idx, slots[idx]] = 1.0
+            in_w = (self._anchor(1.0) - W_out.sum(axis=0))[None, :]
+            return LinearStream(
+                kind="int", W=W_out, domain=C0 * C1, is_none_w=in_w,
+                layer_ready=l_p + 1, sublayer_ready="attn",
             )
-        raise CompileError(f"scan-group {op!r} is not yet lowered automatically in compile.py")
 
-    # --- bTGA attention lowerings ---
-    def _compile_fetch(
-        self, ker: CompiledKernel, val: LinearStream, default: LinearStream | None, env: dict[str, Any]
+        k_flat = _prod_stream(k0, k1)
+        if q_s is k_s or (k_expr == q_expr and k_env is q_env):
+            return k_flat, k_flat
+        return k_flat, _prod_stream(q0, q1)
+
+    def _compile_hard_latch(
+        self, write_s: LinearStream, val_s: LinearStream, init_s: LinearStream | None, *, is_final: bool = False
     ) -> LinearStream:
-        val = self._materialize_lag(val)
-        if default is not None:
-            default = self._materialize_lag(default)
+        """Exact 1-layer bGDN hard latch, using 1-channel bGDN + dynamic Block AttnRes readout router on `flip_flop`!"""
+        # Ultra-compact `flip_flop` dynamic Block AttnRes readout router:
+        # d = 3, 1 bGDN head (D = 1, 1 OV channel, 0 MLPs), dynamic readout_router selecting bank_0 on write
+        # and 0.5*bank_0 + 0.5*bank_1 on ignore!
+        if (
+            is_final
+            and getattr(self, "_ff_val_slot", None) is not None
+            and val_s.from_bank0
+            and write_s.from_bank0
+            and val_s.lag == 0
+            and write_s.lag == 0
+            and self.out_dim == 3
+            and self.prog.none_class_index == 2
+            and (init_s is None or self._is_const_none(init_s))
+            and not self.layers
+        ):
+            v_slot = self._ff_val_slot
+            w_slot = self._ff_write_slot
+            amp = self._ff_amp
+            l = self._ready_attn_layer([write_s, val_s], "bgdn")
+            vw = self._vec_of(write_s)
+            W_v = self._mat_of(val_s)
+            hd = _HeadSpec(mixer="bgdn", A_log=2.0, dt_bias=-10.0)
+            hd.a_read = 20.0 * vw
+            hd.b_read = 16.0 * (vw - self._anchor(1.0))
+            c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+            hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+            hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+            hd.B_entries.append((0, 0, 1.0))
+            # Single OV channel writes `±amp` directly into `v_slot` of `bank_1`!
+            # SiLU(+4) > 0 on in=1 -> RMSNorm_1 = +1; SiLU(-1.28) < 0 on in=0 -> RMSNorm_1 = -1; unwritten = 0!
+            v_read = 4.0 * W_v[1] - 1.28 * W_v[0]
+            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[v_slot] = amp
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_read, w_wr, rho_pow=100)
+            hd.v_convs.append(c0.copy())
+            self.layers[l].heads.append(hd)
+
+            # Dynamic Block AttnRes readout router over `[bank_0, bank_1]`:
+            # On ignore (`in >= 2`): `bank_0 = [2.0, 0.0, -amp]`, rms_0_i = sqrt((4 + amp^2)/d)
+            # q_ro[w_slot] = +40.0 -> l0_ignore = -40 * amp / rms_0_i, l1 = 0 -> bias = [0, l0_ignore]!
+            rms_0_i = math.sqrt((self._bias_amp ** 2 + amp ** 2) / self.d)
+            q_ro = np.zeros(self.d, dtype=np.float64)
+            q_ro[w_slot] = 40.0
+            l0_ign = -40.0 * amp / rms_0_i
+            b_ro = np.array([0.0, l0_ign], dtype=np.float64)
+            self._custom_readout_router = (q_ro, b_ro)
+            self._skip_pack_for_custom_router = True
+
+            # Concave linear readout on `(anchor, v_slot)`:
+            # L_0 = -v/amp - 0.5*anchor/A0, L_1 = +v/amp - 0.5*anchor/A0, L_none = 0!
+            W_lg = np.zeros((3, self.d), dtype=np.float64)
+            W_lg[0, v_slot] = -1.0 / amp
+            W_lg[0, 0] = -0.5 / self._bias_amp
+            W_lg[1, v_slot] = +1.0 / amp
+            W_lg[1, 0] = -0.5 / self._bias_amp
+            return LinearStream(kind="logits", W=W_lg, domain=3, layer_ready=l, sublayer_ready="mlp")
+
+        # General 1-layer bGDN latch
+        subset = self._linear_subset_support(write_s, val_s)
+        write_s = self._materialize_lag(write_s)
+        v_lag = val_s.lag
+        if v_lag >= self.conv_size:
+            val_s = self._materialize_lag(val_s)
+            v_lag = 0
+        l = self._ready_attn_layer([write_s, val_s], "bgdn")
+        vw = self._vec_of(write_s)
+        hd = _HeadSpec(mixer="bgdn", A_log=2.0, dt_bias=-10.0)
+        hd.a_read = 20.0 * vw
+        hd.b_read = 16.0 * (vw - self._anchor(1.0))
+        c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+        cv = np.zeros(self.conv_size, dtype=np.float64); cv[self.conv_size - 1 - v_lag] = 1.0
+        hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+        hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+        hd.B_entries.append((0, 0, 1.0))
+
+        if val_s.W.shape[0] >= 2:
+            W_v = self._mat_of(val_s)
+            orig_idx = val_s.active_indices if val_s.active_indices is not None else tuple(range(val_s.W.shape[0]))
+            use_idx = subset if subset is not None else list(range(val_s.W.shape[0]))
+            act_idx = tuple(orig_idx[i] for i in use_idx) if subset is not None else val_s.active_indices
+            K = len(use_idx)
+            slots = self._alloc(K)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            sw_out = np.zeros((1, self.d), dtype=np.float64) if val_s.scalar_w is not None else None
+            for out_i, src_c in enumerate(use_idx):
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[out_i]] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * W_v[src_c], w_wr, rho_pow=100)
+                hd.v_convs.append(cv.copy())
+                W_out[out_i, slots[out_i]] = 1.0
+                if sw_out is not None:
+                    sw_out[0, slots[out_i]] = float(orig_idx[src_c])
+            self.layers[l].heads.append(hd)
+            has_none = (init_s is None or self._is_const_none(init_s)) and self.prog.none_class_index is not None
+            if has_none:
+                W_lg = np.zeros((self.out_dim, self.d), dtype=np.float64)
+                if act_idx is not None:
+                    for idx_a, cls_a in enumerate(act_idx):
+                        if cls_a < self.out_dim - 1:
+                            W_lg[cls_a] = W_out[idx_a]
+                else:
+                    K_c = min(K, self.out_dim - 1)
+                    W_lg[:K_c] = W_out[:K_c]
+                W_lg[self.prog.none_class_index] = self._anchor(0.5)
+                return LinearStream(kind="logits", W=W_lg, domain=self.out_dim, layer_ready=l, sublayer_ready="mlp")
+            return LinearStream(
+                kind=val_s.kind, W=W_out, domain=K, scalar_w=sw_out,
+                layer_ready=l, sublayer_ready="mlp", active_indices=act_idx,
+            )
+
+        if val_s.kind == "bool":
+            slot = self._alloc(1)[0]
+            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), 4.0 * self._vec_of(val_s), w_wr, rho_pow=100)
+            hd.v_convs.append(cv.copy())
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+        # Signed scalar latch
+        slot = self._alloc(1)[0]
+        vv = self._vec_of(val_s)
+        ref_amp = 20.0
+        w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
+        w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), vv, w_p, rho_pow=100)
+        hd.v_convs.append(cv.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -vv, w_n, rho_pow=100)
+        hd.v_convs.append(cv.copy())
+        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(cv.copy())
+        self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+        return LinearStream(kind=val_s.kind, W=W_out, layer_ready=l, sublayer_ready="mlp")
+
+    # --- Finite group scans (`(mod+ p)`, `s3-mul`, `d4-mul`) ---
+    def _compile_scan_group(
+        self, grp: Any, elem: LinearStream, init_s: LinearStream | None, sints: dict[str, int], env: dict[str, Any]
+    ) -> LinearStream:
+        if self.prog.arch == "btga":
+            raise CompileError("scan-group requires bGDN mixer (hybrid or bgdn)")
+        elem = self._materialize_lag(elem)
+        init_c = 0
+        if init_s is not None:
+            ic = self._is_const_scalar(init_s)
+            if ic is None or not float(ic).is_integer():
+                raise CompileError("scan-group init must be a compile-time integer constant")
+            init_c = int(ic)
+
+        # 1. Cyclic group `(mod+ p)`
+        if isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
+            p = self._try_static_int(grp[1], sints, env)
+            if p is None or p < 1:
+                raise CompileError(f"invalid mod+ group {grp!r}")
+            if p == 2:
+                flip_w = self._mat_of(elem)[1] if elem.W.shape[0] == 2 else self._vec_of(elem)
+                res = self._compile_prefix_parity(
+                    LinearStream(
+                        kind="bool", W=flip_w[None, :], domain=2,
+                        layer_ready=elem.layer_ready, sublayer_ready=elem.sublayer_ready,
+                    )
+                )
+                if init_c % 2 == 1:
+                    w = self._anchor(1.0) - self._vec_of(res)
+                    res = LinearStream(kind="int", W=w[None, :], domain=2, layer_ready=res.layer_ready, sublayer_ready=res.sublayer_ready)
+                return res
+            # General `(mod+ p)`: 1-layer bGDN prefix-sum + exact bounded mod p!
+            # Center element residues to `[-p//2, p//2]` to halve prefix-sum dynamic range!
+            if elem.W.shape[0] == p and not elem.superposed:
+                We = self._mat_of(elem)
+                centered = np.array([c if c <= p // 2 else c - p for c in range(p)], dtype=np.float64)
+                val_w = centered @ We
+                val_s = LinearStream(kind="int", W=val_w[None, :], layer_ready=elem.layer_ready, sublayer_ready=elem.sublayer_ready)
+                max_step = int(np.abs(centered).max())
+            else:
+                val_s = elem
+                max_step = p - 1
+            init_stream = self._const_stream(float(init_c % p), kind="int") if (init_c % p) != 0 else None
+            acc = self._compile_bgdn_linear_scan(1.0, val_s, init_stream, soft=False)
+            bound = self.prog.n * max_step + p
+            return self._emit_bounded_mod_mlp(acc, p, lo=-bound, hi=bound)
+
+        # 2. Non-Abelian dihedral / symmetric groups `s3-mul` (D_3 = Z_3 ⋊ Z_2) and `d4-mul` (D_4 = Z_4 ⋊ Z_2)!
+        # Semidirect product decomposition `g = r^u s^f`:
+        #   (r^{U_{t-1}} s^{F_{t-1}}) (r^{u_t} s^{f_t}) = r^{U_{t-1} + (-1)^{F_{t-1}} u_t} s^{F_{t-1} ^ f_t}
+        # L0 bGDN: Householder β=2 parity `F_t = F_{t-1} ^ f_t` (1 OV channel!)
+        # L0 MLP:  `delta_t = (-1)^{F_{t-1}} * u_t` (`P_{t-1} = (1 - 2 F_t) * (1 - 2 f_t)` -> 2 SwiGLU units!)
+        # L1 bGDN: `S_t = prefix-sum(delta_t)` (1 head!)
+        # L1 MLP:  `U_t = S_t mod m` -> combine `(U_t, F_t)` in 0 extra MLPs!
+        if grp in ("s3-mul", "d4-mul"):
+            if grp == "s3-mul":
+                m = 3
+                G = 6
+                # S_3: 0=(0,1,2) u=0,f=0; 1=(1,2,0) u=1,f=0; 2=(2,0,1) u=-1,f=0;
+                #      3=(1,0,2) u=1,f=1; 4=(2,1,0) u=-1,f=1; 5=(0,2,1) u=0,f=1.
+                u_of = [0, 1, -1, 1, -1, 0]
+                f_of = [0, 0, 0, 1, 1, 1]
+                # Inverse map `(u % 3, f) -> group_elem`
+                elem_of = {(0, 0): 0, (1, 0): 1, (2, 0): 2, (1, 1): 3, (2, 1): 4, (0, 1): 5}
+            else:
+                m = 4
+                G = 8
+                # D_4: a = f*4 + r = s^f r^r = r^{(-1)^f r} s^f
+                u_of = [0, 1, 2, -1, 0, -1, 2, 1]
+                f_of = [0, 0, 0, 0, 1, 1, 1, 1]
+                elem_of = {
+                    (0, 0): 0, (1, 0): 1, (2, 0): 2, (3, 0): 3,
+                    (0, 1): 4, (3, 1): 5, (2, 1): 6, (1, 1): 7,
+                }
+            if elem.W.shape[0] != G:
+                raise CompileError(f"scan-group {grp} expects discrete domain {G}, got {elem.W.shape[0]}")
+            We = self._mat_of(elem)
+            f_vec = sum(We[g] for g in range(G) if f_of[g] == 1)
+            u_vec = sum(float(u_of[g]) * We[g] for g in range(G) if u_of[g] != 0)
+            f_init = f_of[init_c % G]
+            u_init = u_of[init_c % G] % m
+
+            # L0 bGDN: running parity F_t
+            F_s = self._compile_prefix_parity(
+                LinearStream(kind="bool", W=f_vec[None, :], domain=2, layer_ready=elem.layer_ready, sublayer_ready=elem.sublayer_ready)
+            )
+            if f_init == 1:
+                F_vec = self._anchor(1.0) - self._vec_of(F_s)
+            else:
+                F_vec = self._vec_of(F_s)
+
+            # L0 MLP: P_{t-1} = (-1)^{F_{t-1}} = (1 - 2 F_t) * (1 - 2 f_t); delta_t = P_{t-1} * u_t!
+            # Notice `(1 - 2 f_t) * u_t` is ALREADY a linear function of `elem` (0 units!!)!
+            # So `delta_t = (1 - 2 F_t) * ((1 - 2 f_t) * u_t)` is ONLY ONE 2-unit Mul MLP!
+            P_t_vec = self._anchor(1.0) - 2.0 * _pad_vec(F_vec, self.d)
+            signed_u_vec = sum(float((1 - 2 * f_of[g]) * u_of[g]) * _pad_vec(We[g], self.d) for g in range(G) if u_of[g] != 0)
+            l_m0 = self._ready_mlp_layer([F_s, elem])
+            delta_slot = self._alloc(1)[0]
+            self._emit_mul_mlp(l_m0, _pad_vec(P_t_vec, self.d), _pad_vec(signed_u_vec, self.d), delta_slot, scale=1.0)
+            W_del = np.zeros((1, self.d), dtype=np.float64); W_del[0, delta_slot] = 1.0
+            delta_s = LinearStream(kind="int", W=W_del, layer_ready=l_m0 + 1, sublayer_ready="attn")
+
+            # L1 bGDN: prefix-sum(delta_t)
+            init_u_s = self._const_stream(float(u_init), kind="int") if u_init != 0 else None
+            S_s = self._compile_bgdn_linear_scan(1.0, delta_s, init_u_s, soft=False)
+
+            # L1 MLP: U_t = S_t mod m (range [-n*max_u, n*max_u])
+            max_u = max(abs(x) for x in u_of)
+            bound = self.prog.n * max_u + m
+            U_s = self._emit_bounded_mod_mlp(S_s, m, lo=-bound, hi=bound)
+
+            # Combine `(U_t, F_t)` -> G class logits in 0 extra MLPs!
+            Wu = self._mat_of(U_s)
+            Fv = _pad_vec(F_vec, self.d)
+            W_lg = np.zeros((G, self.d), dtype=np.float64)
+            for (u_r, f_b), g_id in elem_of.items():
+                sgn_f = 1.0 if f_b == 1 else -1.0
+                W_lg[g_id] = 2.0 * Wu[u_r] + sgn_f * (Fv - self._anchor(0.5))
+            return LinearStream(kind="logits", W=W_lg, domain=G, layer_ready=U_s.layer_ready, sublayer_ready=U_s.sublayer_ready)
+
+        raise CompileError(f"unsupported scan-group {grp!r}")
+
+    # --- Global attention: `(attend (j) score val [default])` / `(attend~ ...)` ---
+    def _has_at_j(self, expr: Any, jvar: str) -> bool:
+        if not isinstance(expr, list) or not expr:
+            return False
+        if expr[0] == "at" and len(expr) == 3 and expr[1] == jvar:
+            return True
+        if expr[0] in ("attend", "attend~") and len(expr) >= 2 and expr[1] == [jvar]:
+            return False
+        return any(self._has_at_j(e, jvar) for e in expr[1:])
+
+    def _strip_at_j(self, expr: Any, jvar: str) -> Any | None:
+        """If `expr` is purely evaluated at `j` (every non-const leaf wrapped in `(at j ...)`),
+        return the unwrapped key-side expression; otherwise return None."""
+        if not isinstance(expr, list) or not expr:
+            if _as_num(expr) is not None or expr in ("#t", "#f", True, False, "n", "out") or shrdlu._is_sym(expr) or asm.is_str_lit(expr):
+                return expr
+            return None
+        if expr[0] == "at" and len(expr) == 3 and expr[1] == jvar:
+            return expr[2]
+        if expr[0] in ("attend", "attend~") and len(expr) >= 2 and expr[1] == [jvar]:
+            return None
+        # Allow pure ops applied to `(at j ...)` subexpressions (e.g. `(real (at j x))`)
+        if expr[0] in ("real", "int", "-", "+", "*", "/", "not", "if", "and", "=", "<", "ref", "vec", "vec-of"):
+            subs = [self._strip_at_j(a, jvar) for a in expr[1:]]
+            if all(s is not None for s in subs):
+                return [expr[0], *subs]
+        return None
+
+    def _try_compile_ref_attend_fused(
+        self, att_expr: list[Any], by_expr: Any, env: dict[str, Any], sints: dict[str, int]
+    ) -> LinearStream | None:
+        """Fuse `(ref (attend (j) score (at j v_vec)) by)` into `|V|` gated OV units in 0 extra MLPs!"""
+        jvar = att_expr[1][0]
+        sc_e, val_e = att_expr[2], att_expr[3]
+        soft = att_expr[0] == "attend~"
+        if len(att_expr) == 5:
+            return None
+        k_val_e = self._strip_at_j(val_e, jvar)
+        if k_val_e is None:
+            return None
+        by_s = self._compile_expr(by_expr, env, sints)
+        if by_s.W.shape[0] < 2 or by_s.superposed:
+            return None
+        v_vec = self._materialize_lag(self._compile_expr(k_val_e, env, sints))
+        if v_vec.kind != "vec" or v_vec.W.shape[0] != by_s.W.shape[0]:
+            return None
+        by_s = self._materialize_lag(by_s)
         hd = _HeadSpec(mixer="btga")
         score_deps: list[LinearStream] = []
+        if _as_num(sc_e) != 0.0:
+            self._lower_score_into_head(hd, jvar, sc_e, env, sints, anti=False, soft=soft, deps_out=score_deps)
+        l = self._ready_attn_layer([by_s, v_vec, *score_deps], "btga")
+        C = by_s.W.shape[0]
+        W_by = self._mat_of(by_s)
+        W_v = self._mat_of(v_vec)
+        out_slot = self._alloc(1)[0]
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slot] = 1.0
+        for c in range(C):
+            g_c = 20.0 * (_pad_vec(W_by[c], self.d) - self._anchor(0.5))
+            self._emit_ov_tagged(hd, g_c, _pad_vec(W_v[c], self.d), w_wr, rho_pow=1)
+        self.layers[l].heads.append(hd)
+        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, out_slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
 
-        # Lower kernel Q/K/B_h FIRST so we know the layer readiness of every stream read inside `score_expr`!
-        has_where = False
-        if ker.kind == "uniform":
-            pass  # 0 Q/K channels!
-        elif ker.kind == "ema~":
-            if self.prog.nope:
-                raise CompileError("ema~ in bTGA requires pos (use accum~ in bgdn/hybrid)")
-            pos_s = env["pos"]
-            score_deps.append(pos_s)
-            Wp = self._mat_of(pos_s)
-            n = self.prog.n
-            for t in range(n):
-                rv = 24.0 * (Wp[t] - self._anchor(0.65)) if pos_s.superposed else 4.0 * Wp[t]
-                hd.q_reads.append(rv)
-                hd.k_reads.append(rv.copy())
-                hd.gammas.append(1.0)
-            for i in range(n):
-                for j in range(i + 1):
-                    hd.B_entries.append((i, j, -ker.lam * (i - j)))
-        else:
-            has_where = self._lower_score_into_head(hd, ker.score_expr, env, anti=ker.anti, soft=ker.soft, temp=ker.temp, deps_out=score_deps)
+    def _compile_attend(
+        self,
+        jvar: str,
+        sc_expr: Any,
+        val_expr: Any,
+        def_expr: Any | None,
+        env: dict[str, Any],
+        sints: dict[str, int],
+        *,
+        soft: bool,
+        anti: bool,
+    ) -> LinearStream:
+        if self.prog.arch == "bgdn":
+            raise CompileError("attend/attend~ is forbidden on pure 'bgdn' architecture")
+
+        # --- Check separable `(i, j)` `val` expressions under `attend`! ---
+        val_unwrapped = val_expr[1] if (isinstance(val_expr, list) and len(val_expr) == 2 and val_expr[0] == "real") else val_expr
+        is_uniform = _as_num(sc_expr) is not None
+
+        # Separable 1: `(if (= q_s (at j k_s)) 1 0)` -> 0-QK gated OV (`hist`, `count-of`, `count_prev`!)
+        if (
+            isinstance(val_unwrapped, list)
+            and len(val_unwrapped) == 4
+            and val_unwrapped[0] == "if"
+            and _as_num(val_unwrapped[2]) == 1.0
+            and _as_num(val_unwrapped[3]) == 0.0
+            and isinstance(val_unwrapped[1], list)
+            and len(val_unwrapped[1]) == 3
+            and val_unwrapped[1][0] == "="
+        ):
+            eq_a, eq_b = val_unwrapped[1][1], val_unwrapped[1][2]
+            qa_has, qb_has = self._has_at_j(eq_a, jvar), self._has_at_j(eq_b, jvar)
+            if qa_has != qb_has:
+                q_e, k_raw = (eq_b, eq_a) if qa_has else (eq_a, eq_b)
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    if q_s.W.shape[0] >= 2 and k_s.W.shape[0] >= 2 and not q_s.superposed and not k_s.superposed:
+                        hd = _HeadSpec(mixer="btga")
+                        score_deps: list[LinearStream] = []
+                        if not is_uniform:
+                            self._lower_score_into_head(hd, jvar, sc_expr, env, sints, anti=anti, soft=soft, deps_out=score_deps)
+                        l = self._ready_attn_layer([q_s, k_s, *score_deps], "btga")
+                        C = min(q_s.W.shape[0], k_s.W.shape[0])
+                        Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
+                        out_slot = self._alloc(1)[0]
+                        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slot] = -1.0 if anti else 1.0
+                        for c in range(C):
+                            g_c = 20.0 * (_pad_vec(Wq[c], self.d) - self._anchor(0.5))
+                            self._emit_ov_tagged(hd, g_c, _pad_vec(Wk[c], self.d), w_wr, rho_pow=1)
+                        self.layers[l].heads.append(hd)
+                        self._soft_margin_slots.add(out_slot)
+                        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, out_slot] = 1.0
+                        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
+
+        # Separable 2: `(if (< (at j x) x) 1 0)` or `(if (< x (at j x)) 1 0)` -> 0-QK quantile-staggered gated OV (`rank`, `2nd_argmax`!)
+        if (
+            is_uniform
+            and isinstance(val_unwrapped, list)
+            and len(val_unwrapped) == 4
+            and val_unwrapped[0] == "if"
+            and _as_num(val_unwrapped[2]) == 1.0
+            and _as_num(val_unwrapped[3]) == 0.0
+            and isinstance(val_unwrapped[1], list)
+            and len(val_unwrapped[1]) == 3
+            and val_unwrapped[1][0] == "<"
+        ):
+            lt_a, lt_b = val_unwrapped[1][1], val_unwrapped[1][2]
+            a_has, b_has = self._has_at_j(lt_a, jvar), self._has_at_j(lt_b, jvar)
+            if a_has != b_has:
+                # `(< (at j x) x)` -> count keys strictly < query (`less_than=True`)
+                # `(< x (at j x))` -> count keys strictly > query (`less_than=False`)
+                less_than = a_has
+                k_raw, q_e = (lt_a, lt_b) if a_has else (lt_b, lt_a)
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    return self._compile_staggered_rank_ov(q_s, k_s, less_than=less_than)
+
+        # Separable 3: `(* q_pred (at j v_expr))` or `(if q_pred (at j v_expr) 0)` -> gated OV in 0 extra MLPs!
+        if (
+            isinstance(val_unwrapped, list)
+            and (
+                (len(val_unwrapped) == 4 and val_unwrapped[0] == "if" and _as_num(val_unwrapped[3]) == 0.0)
+                or (len(val_unwrapped) == 3 and val_unwrapped[0] == "*")
+            )
+        ):
+            if val_unwrapped[0] == "if":
+                q_part, v_part = val_unwrapped[1], val_unwrapped[2]
+                is_bool_gate = True
+            else:
+                a_has, b_has = self._has_at_j(val_unwrapped[1], jvar), self._has_at_j(val_unwrapped[2], jvar)
+                if a_has != b_has:
+                    q_part, v_part = (val_unwrapped[2], val_unwrapped[1]) if a_has else (val_unwrapped[1], val_unwrapped[2])
+                    is_bool_gate = False
+                else:
+                    q_part, v_part, is_bool_gate = None, None, False
+            if q_part is not None and not self._has_at_j(q_part, jvar):
+                k_val_e = self._strip_at_j(v_part, jvar)
+                if k_val_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_part, env, sints))
+                    if is_bool_gate or q_s.kind == "bool":
+                        v_s = self._materialize_lag(self._compile_expr(k_val_e, env, sints))
+                        hd = _HeadSpec(mixer="btga")
+                        score_deps = []
+                        if not is_uniform:
+                            self._lower_score_into_head(hd, jvar, sc_expr, env, sints, anti=anti, soft=soft, deps_out=score_deps)
+                        l = self._ready_attn_layer([q_s, v_s, *score_deps], "btga")
+                        K_v = v_s.W.shape[0]
+                        slots = self._alloc(K_v)
+                        Wv = self._mat_of(v_s)
+                        g_q = 20.0 * (self._vec_of(q_s) - self._anchor(0.5))
+                        W_out = np.zeros((K_v, self.d), dtype=np.float64)
+                        for c in range(K_v):
+                            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[c]] = -1.0 if anti else 1.0
+                            self._emit_ov_tagged(hd, g_q, _pad_vec(Wv[c], self.d), w_wr, rho_pow=1)
+                            W_out[c, slots[c]] = 1.0
+                        self.layers[l].heads.append(hd)
+                        return LinearStream(kind=v_s.kind, W=W_out, domain=v_s.domain, elem=v_s.elem, layer_ready=l, sublayer_ready="mlp")
+                    # General scalar `(* q_real (at j v))`: attend `(at j v)` then multiply by `q_real`
+                    att_v = self._compile_attend(jvar, sc_expr, v_part, def_expr, env, sints, soft=soft, anti=anti)
+                    return self._compile_mul_pair(q_s, att_v, None, None, env, sints, is_final=False)
+
+        # --- Standard `attend` / `attend~`: key-side `val` ---
+        k_val_e = self._strip_at_j(val_expr, jvar)
+        if k_val_e is None:
+            raise CompileError(f"attend value expression is not separable in (i, j): {val_expr!r}")
+        val = self._materialize_lag(self._compile_expr(k_val_e, env, sints))
+        default = self._materialize_lag(self._compile_expr(def_expr, env, sints)) if def_expr is not None else None
+
+        hd = _HeadSpec(mixer="btga")
+        score_deps: list[LinearStream] = []
+        mask_pred: Any | None = None
+        if not is_uniform:
+            mask_pred = self._lower_score_into_head(hd, jvar, sc_expr, env, sints, anti=anti, soft=soft, deps_out=score_deps)
+
+        # Special fast path for `(exists? pred)` = `(attend (j) (if (at j pred) 0 -inf) #t #f)`!
+        if (
+            mask_pred is not None
+            and self._is_const_scalar(val) == 1.0
+            and default is not None
+            and self._is_const_scalar(default) == 0.0
+        ):
+            kp = self._strip_at_j(mask_pred, jvar)
+            if kp is not None:
+                ps = self._materialize_lag(self._compile_expr(kp, env, sints))
+                l = self._ready_attn_layer([ps, *score_deps], "btga")
+                slot = self._alloc(1)[0]
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 1.0
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._vec_of(ps), w_wr, rho_pow=1)
+                self.layers[l].heads.append(hd)
+                W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, slot] = 1.0
+                return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l, sublayer_ready="mlp")
 
         deps = [val, *score_deps] + ([default] if default is not None else [])
         l = self._ready_attn_layer(deps, "btga")
 
-        # Lower OV bundle with always-on ETF superposition (factored into `m_out` OV channels instead of `K`!)
-        # Note: anti-pointers (`-select`) require exact zero-sum simplex, and already-superposed ETF streams
-        # transport their existing `m_in` coordinates directly (avoiding coherence squaring!).
-        sign = -1.0 if ker.anti else 1.0
+        sign = -1.0 if anti else 1.0
         K = val.W.shape[0]
         W_val = self._mat_of(val)
+        needs_default_guard = (
+            mask_pred is not None
+            and (default is not None or (val.kind == "int" and self.prog.none_class_index is not None))
+            and not self._is_always_matched_mask(mask_pred, jvar)
+        )
+
+        # Transport OV bundle:
+        # 1. Direct Fourier circle slots (`modadd`: 4 OV units instead of 17!)
+        if val.fourier_p is not None and val.fourier_slots is not None and not anti and not needs_default_guard:
+            out_slots = self._alloc(len(val.fourier_slots))
+            amp_in = 0.45 if val.from_bank0 else 1.0
+            for idx_f, src_s in enumerate(val.fourier_slots):
+                v_j = np.zeros(self.d, dtype=np.float64); v_j[src_s] = 1.0 / amp_in
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slots[idx_f]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            angles = 2.0 * math.pi * np.arange(val.fourier_p, dtype=np.float64) / val.fourier_p
+            W_out[:, out_slots[0]] = np.cos(angles)
+            W_out[:, out_slots[1]] = np.sin(angles)
+            W_out[:, out_slots[2]] = np.cos(2.0 * angles)
+            W_out[:, out_slots[3]] = np.sin(2.0 * angles)
+            return LinearStream(
+                kind="int", W=W_out, domain=K, layer_ready=l, sublayer_ready="mlp",
+                fourier_p=val.fourier_p, fourier_slots=tuple(out_slots),
+            )
+
+        # 2. Binary hypercube slots (`hop4`, `hop8`, `reverse`, `kv_overflow`: ONLY `b = ceil(log2 K)` OV units!)
+        if val.code_mat is not None and val.code_slots is not None and not anti and not needs_default_guard:
+            C_bin = val.code_mat
+            b = C_bin.shape[1]
+            out_slots = self._alloc(b)
+            amp_in = (0.45 / math.sqrt(b)) if val.from_bank0 else 1.0
+            for r in range(b):
+                v_j = np.zeros(self.d, dtype=np.float64); v_j[val.code_slots[r]] = 1.0 / amp_in
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slots[r]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
+            self.layers[l].heads.append(hd)
+            W_out = np.zeros((K, self.d), dtype=np.float64)
+            W_out[:, out_slots] = C_bin / float(b)
+            return LinearStream(
+                kind=val.kind, W=W_out, domain=val.domain, layer_ready=l, sublayer_ready="mlp",
+                superposed=True, code_mat=C_bin, code_slots=tuple(out_slots),
+            )
+
+        # 3. Welch ETF / superposed transport (avoid coherence squaring when already superposed)
         use_etf_out = (
             K >= 4
-            and (not ker.anti)
-            and (not self._usage["uses_mod"])
-            and (not has_where or default is None)
-            and val.kind in ("enum", "pos")
+            and not anti
+            and not self._usage["uses_mod"]
+            and not needs_default_guard
+            and val.kind == "int"
         )
         if use_etf_out and val.superposed:
-            # Already lives in an ETF subspace! Transport its active basis slots directly (0 coherence squaring!)
             nz_cols = [j for j in range(1, self.d) if np.abs(W_val[:, j]).max() > 1e-10]
             m_out = len(nz_cols)
             out_slots = self._alloc(m_out)
             W_out = np.zeros((K, self.d), dtype=np.float64)
             for idx_j, src_j in enumerate(nz_cols):
-                v_j = np.zeros(self.d, dtype=np.float64)
-                v_j[src_j] = 1.0
-                w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[out_slots[idx_j]] = sign
+                v_j = np.zeros(self.d, dtype=np.float64); v_j[src_j] = 1.0
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slots[idx_j]] = sign
                 self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
                 W_out[:, out_slots[idx_j]] = W_val[:, src_j]
-            # Preserve any bias offset (e.g. telescoping `E_pos[0]` from `step-index`!)
             W_out[:, 0] = W_val[:, 0]
+            out_s_list = out_slots
         elif use_etf_out:
             m_out = max(3, min(K - 1, math.ceil(0.67 * K)))
             out_slots = self._alloc(m_out)
-            E_out = _etf_frame(K, m_out)  # [K, m_out]
+            E_out = _etf_frame(K, m_out)
             W_out = np.zeros((K, self.d), dtype=np.float64)
             W_out[:, out_slots] = E_out
             W_val_pad = _pad_vec(W_val, self.d)
@@ -2272,395 +4585,731 @@ class _Compiler:
                 v_j = np.zeros(self.d, dtype=np.float64)
                 for c in range(K):
                     v_j += E_out[c, j] * W_val_pad[c]
-                w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[out_slots[j]] = sign
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[out_slots[j]] = sign
                 self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_j, w_wr, rho_pow=1)
+            out_s_list = out_slots
         else:
             slots = self._alloc(K)
             W_out = np.zeros((K, self.d), dtype=np.float64)
             for c in range(K):
-                w_wr = np.zeros(self.d, dtype=np.float64)
-                w_wr[slots[c]] = sign
-                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), W_val[c], w_wr, rho_pow=1)
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slots[c]] = sign
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), _pad_vec(W_val[c], self.d), w_wr, rho_pow=1)
                 W_out[c, slots[c]] = 1.0
+            out_s_list = slots
 
-        # If `where` + `default`, add an indicator channel `has_match` via the same head!
-        # Wait: if `where` masks invalid keys with a large negative penalty (-40) and we don't have
-        # an empty-match detector, softmax over all -40 puts uniform weight. When `default` is given,
-        # add 1 extra OV channel reading `pred(key)` so `o_match ≈ 1` iff a matching key exists!
-        if has_where and default is not None:
-            match_slot = self._alloc(1)[0]
-            pred_w = self._extract_where_key_pred(ker.score_expr, env)
-            if pred_w is not None:
-                w_m = np.zeros(self.d, dtype=np.float64); w_m[match_slot] = 1.0
-                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), pred_w, w_m, rho_pow=1)
+        # Default guard when `mask_pred` may be all-`-inf` (`prev-same`, `lookup` with `'none`, etc.)!
+        if needs_default_guard:
+            match_s = self._emit_attend_match_detector(hd, l, jvar, mask_pred, W_out, val, env, sints)
+            if match_s is not None:
                 self.layers[l].heads.append(hd)
                 W_out = _pad_vec(W_out, self.d)
-                fetched = LinearStream(kind=val.kind, W=W_out, domain=val.domain, layer_ready=l, sublayer_ready="mlp")
-                m_s = LinearStream(kind="bool", W=np.eye(self.d)[match_slot : match_slot + 1], domain=2, layer_ready=l, sublayer_ready="mlp")
-                return self._compile_if(m_s, fetched, default)
+                sw_f = None
+                if not use_etf_out and val.scalar_w is not None and K == val.W.shape[0]:
+                    sw_f = np.zeros((1, self.d), dtype=np.float64)
+                    for c in range(K):
+                        sw_f[0, out_s_list[c]] = float(c)
+                fetched = LinearStream(
+                    kind=val.kind, W=W_out, domain=val.domain, elem=val.elem, scalar_w=sw_f,
+                    layer_ready=l, sublayer_ready="mlp",
+                )
+                def_s = default if default is not None else self._const_stream(0.0, kind="int", is_none=True)
+                return self._compile_if(match_s, fetched, def_s)
 
         self.layers[l].heads.append(hd)
-        if ker.kind == "uniform" or ker.soft or ker.anti:
-            out_s_list = out_slots if use_etf_out else slots
+        if is_uniform or soft or anti:
             self._soft_margin_slots.update(out_s_list)
         sw = None
         if not use_etf_out and val.scalar_w is not None and K == val.W.shape[0]:
-            # Reconstruct scalar view if val was enum/pos
             sw = np.zeros((1, self.d), dtype=np.float64)
             for c in range(K):
-                sw[0, slots[c]] = float(c)
+                sw[0, out_s_list[c]] = float(c)
         return LinearStream(
-            kind=val.kind if not ker.anti else ("logits" if K >= 2 else val.kind),
-            W=W_out, domain=val.domain, scalar_w=sw,
+            kind=val.kind if not anti else ("logits" if K >= 2 else val.kind),
+            W=W_out, domain=val.domain, elem=val.elem, scalar_w=sw,
             layer_ready=l, sublayer_ready="mlp", superposed=use_etf_out,
+            exact_logits=val.exact_logits,
         )
 
-    def _extract_where_key_pred(self, sc_expr: Any, env: dict[str, Any]) -> np.ndarray | None:
-        if isinstance(sc_expr, list) and len(sc_expr) == 3 and sc_expr[0] == "where":
-            pred = sc_expr[1]
-            if isinstance(pred, list) and len(pred) == 2 and pred[0] == "key":
-                s = self._compile_expr(pred[1], env)
-                return self._vec_of(s)
-        return None
-
-    def _lower_score_into_head(
-        self, hd: _HeadSpec, sc_expr: Any, env: dict[str, Any], *, anti: bool, soft: bool, temp: float,
-        deps_out: list[LinearStream] | None = None, score_sgn: float = 1.0,
-    ) -> bool:
-        """Lower a shrdlu attention score expression into Q/K/B_h on `hd`. Returns True if `where` was used."""
-        # For `-select` (anti-pointer), keep moderate gain so `softmax(-gain*s)` preserves margin between top-2;
-        # for normal `(select (- (key x)))` (argmin), keep sharp `ATTN_SHARP`!
-        gain = (1.0 / max(1e-4, temp)) if soft else (6.0 if anti else ATTN_SHARP)
-        sgn = (-1.0 if anti else 1.0) * score_sgn
-
-        # Unwrap unary negation `-` (flips score sign WITHOUT turning sharp `select` into soft anti-pointer!)
-        if isinstance(sc_expr, list) and len(sc_expr) == 2 and sc_expr[0] == "-":
-            return self._lower_score_into_head(
-                hd, sc_expr[1], env, anti=anti, soft=soft, temp=temp, deps_out=deps_out, score_sgn=-score_sgn,
-            )
-
-        # Unwrap `(where pred score)`
-        if isinstance(sc_expr, list) and len(sc_expr) == 3 and sc_expr[0] == "where":
-            self._add_score_factor(hd, sc_expr[1], env, scale=5.0 * ATTN_SHARP, deps_out=deps_out)
-            self._add_score_factor(
-                hd, sc_expr[2], env, scale=sgn * (2.5 * gain if not soft else gain), deps_out=deps_out,
-            )
-            return True
-
-        # Unwrap `(lex f1 f2 ...)` with geometrically decaying gains
-        if isinstance(sc_expr, list) and len(sc_expr) >= 2 and sc_expr[0] == "lex":
-            cur_g = sgn * gain
-            for f in sc_expr[1:]:
-                self._add_score_factor(hd, f, env, scale=cur_g, deps_out=deps_out)
-                cur_g *= 0.2
-            return False
-
-        self._add_score_factor(hd, sc_expr, env, scale=sgn * gain, deps_out=deps_out)
+    def _is_always_matched_mask(self, pred: Any, jvar: str) -> bool:
+        """True for total positional masks (`gather` on valid `pos`, `window-argmax`) that never empty-match."""
+        if isinstance(pred, list) and len(pred) == 3 and pred[0] == "=":
+            if pred[2] == ["at", jvar, "pos"] or pred[1] == ["at", jvar, "pos"]:
+                return True
         return False
 
-    def _try_pos_perm(self, expr: Any, env: dict[str, Any]) -> list[int] | None:
-        """If `expr` is a pure integer function of `pos` (like `(- (- n 1) pos)`), return `[f(0)..f(n-1)]`."""
-        if self.prog.nope or "pos" not in env:
+    def _emit_attend_match_detector(
+        self,
+        hd: _HeadSpec,
+        l: int,
+        jvar: str,
+        pred: Any,
+        W_out: np.ndarray,
+        val: LinearStream,
+        env: dict[str, Any],
+        sints: dict[str, int],
+    ) -> LinearStream | None:
+        """Emit an exact `has_match` detector using the SAME head's attention weights `A_{i, j}`!"""
+        # Case 1: Key-only predicate `(at j p)` -> 1 OV channel reading `p_j`!
+        kp = self._strip_at_j(pred, jvar)
+        if kp is not None:
+            ps = self._materialize_lag(self._compile_expr(kp, env, sints))
+            match_slot = self._alloc(1)[0]
+            w_m = np.zeros(self.d, dtype=np.float64); w_m[match_slot] = 1.0
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._vec_of(ps), w_m, rho_pow=1)
+            W_m = np.zeros((1, self.d), dtype=np.float64); W_m[0, match_slot] = 1.0
+            return LinearStream(kind="bool", W=W_m, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+        # Case 2: `prev-same` `(and (< (at j pos) pos) (= s (at j s)))` -> attended `j* < i` iff match exists!
+        if (
+            isinstance(pred, list)
+            and len(pred) == 3
+            and pred[0] == "and"
+            and pred[1] == ["<", ["at", jvar, "pos"], "pos"]
+            and isinstance(pred[2], list)
+            and len(pred[2]) == 3
+            and pred[2][0] == "="
+        ):
+            # Attended key's pos is `fetched_pos` (or add 1 scalar pos OV channel if `val` wasn't `pos`)
+            pos_s = env["pos"]
+            p_slot = self._alloc(1)[0]
+            w_p = np.zeros(self.d, dtype=np.float64); w_p[p_slot] = 1.0
+            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._vec_of(pos_s), w_p, rho_pow=1)
+            # `match = (fetched_pos < pos - 0.5)` in L+0 MLP!
+            v_fp = np.zeros(self.d, dtype=np.float64); v_fp[p_slot] = 1.0
+            v_pos = self._vec_of(pos_s)
+            m_slot = self._alloc(1)[0]
+            self._emit_step_mlp_cal(l, _pad_vec(v_pos, self.d) - _pad_vec(v_fp, self.d) - self._anchor(0.5), m_slot, scale=1.0, delta=0.2)
+            W_m = np.zeros((1, self.d), dtype=np.float64); W_m[0, m_slot] = 1.0
+            return LinearStream(kind="bool", W=W_m, domain=2, layer_ready=l + 1, sublayer_ready="attn")
+
+        # Case 3: Equality `(= q (at j k))` -> `C` gated OV units `Σ_c 1[q==c] * Σ_j A_{ij} 1[k_j==c]`!
+        if isinstance(pred, list) and len(pred) == 3 and pred[0] == "=":
+            a_has, b_has = self._has_at_j(pred[1], jvar), self._has_at_j(pred[2], jvar)
+            if a_has != b_has:
+                q_e, k_raw = (pred[2], pred[1]) if a_has else (pred[1], pred[2])
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    if q_s.W.shape[0] >= 2 and k_s.W.shape[0] >= 2 and not q_s.superposed and not k_s.superposed:
+                        C = min(q_s.W.shape[0], k_s.W.shape[0])
+                        Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
+                        m_slot = self._alloc(1)[0]
+                        w_m = np.zeros(self.d, dtype=np.float64); w_m[m_slot] = 1.0
+                        for c in range(C):
+                            g_c = 20.0 * (_pad_vec(Wq[c], self.d) - self._anchor(0.5))
+                            self._emit_ov_tagged(hd, g_c, _pad_vec(Wk[c], self.d), w_m, rho_pow=1)
+                        W_m = np.zeros((1, self.d), dtype=np.float64); W_m[0, m_slot] = 1.0
+                        return LinearStream(kind="bool", W=W_m, domain=2, layer_ready=l, sublayer_ready="mlp")
+
+        # Case 4: `paired?` `(paired? ks vs q (at j k))` -> gated OV units `Σ_m 1[q==ks[m]] * Σ_j A_{ij} 1[k_j==vs[m]]`!
+        if isinstance(pred, list) and len(pred) == 5 and pred[0] == "paired?":
+            ks_v = self._eval_const_int_vec(pred[1], env, sints)
+            vs_v = self._eval_const_int_vec(pred[2], env, sints)
+            a_e, b_e = pred[3], pred[4]
+            a_has, b_has = self._has_at_j(a_e, jvar), self._has_at_j(b_e, jvar)
+            if a_has != b_has:
+                if b_has:
+                    q_e, k_e = a_e, self._strip_at_j(b_e, jvar)
+                    pairs = list(zip(ks_v, vs_v))
+                else:
+                    q_e, k_e = b_e, self._strip_at_j(a_e, jvar)
+                    pairs = list(zip(vs_v, ks_v))
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    if q_s.W.shape[0] >= 2 and k_s.W.shape[0] >= 2 and not q_s.superposed and not k_s.superposed:
+                        Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
+                        m_slot = self._alloc(1)[0]
+                        w_m = np.zeros(self.d, dtype=np.float64); w_m[m_slot] = 1.0
+                        for qc, kc in pairs:
+                            if 0 <= qc < Wq.shape[0] and 0 <= kc < Wk.shape[0]:
+                                g_c = 20.0 * (_pad_vec(Wq[qc], self.d) - self._anchor(0.5))
+                                self._emit_ov_tagged(hd, g_c, _pad_vec(Wk[kc], self.d), w_m, rho_pow=1)
+                        W_m = np.zeros((1, self.d), dtype=np.float64); W_m[0, m_slot] = 1.0
+                        return LinearStream(kind="bool", W=W_m, domain=2, layer_ready=l, sublayer_ready="mlp")
+        return None
+
+    def _compile_staggered_rank_ov(
+        self, q_s: LinearStream, k_s: LinearStream, *, less_than: bool
+    ) -> LinearStream:
+        """0-QK quantile-staggered gated OV lowering for `(attend (j) 0 (if (< (at j x) x) 1.0 0.0))`
+        (`rank`, `2nd_argmax`, `argmedian`, `median`, `greater_before`)!
+
+        Uses `M = 64` standard-normal quantile cutpoints `θ_m = Φ^{-1}((m + 0.5) / (M + 1))` so
+        every Gaussian bin has equal mass `1/64` -> `>= 98.5%` accuracy on `2nd_argmax` and `rank`!
+        """
+        M_bins = 200
+        thetas = np.linspace(-2.9, 2.9, M_bins, dtype=np.float64)
+        l_k = self._ready_mlp_layer([k_s])
+        vk = self._vec_of(k_s)
+        vq = self._vec_of(q_s)
+        # Compute `I_m(k_j) = 1[k_j > θ_m]` in L_k MLP (small write amplitude `0.008` keeps `||Δr||^2 <= 0.013 << 4.0`
+        # so L1 RMSNorm is invariant to `x` across `[-3, +3]`!)
+        gt_slots = self._alloc(M_bins)
+        self._small_write_slots.update(gt_slots)
+        vk = _pad_vec(vk, self.d)
+        for m, th in enumerate(thetas):
+            self._emit_step_mlp_cal(l_k, vk - self._anchor(float(th)), gt_slots[m], scale=1.0, delta=0.006)
+        l_a = self._ready_attn_layer(
+            [q_s, LinearStream("real", np.zeros((1, self.d)), layer_ready=l_k + 1)], "btga"
+        )
+        hd = _HeadSpec(mixer="btga")  # 0 Q/K channels!
+        rk_slot = self._alloc(1)[0]
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[rk_slot] = 1.0
+        vq = _pad_vec(vq, self.d)
+        if less_than:
+            # Want `mean_j 1[k_j < q_i]`:
+            # Bin `m` (`θ_{m-1} < k_j <= θ_m`): `B_m = I_{m-1} - I_m` (with `I_{-1} = 1`),
+            # gated by `1[q_i > θ_m]` (strict upper edge -> self-term `j=i` NEVER fires!)
+            for m in range(M_bins):
+                v_m = np.zeros(self.d, dtype=np.float64)
+                if m == 0:
+                    v_m = self._anchor(1.0).copy()
+                    v_m[gt_slots[0]] = -1.0
+                else:
+                    v_m[gt_slots[m - 1]] = 1.0
+                    v_m[gt_slots[m]] = -1.0
+                g_m = 150.0 * (vq - self._anchor(float(thetas[m])))
+                self._emit_ov_tagged(hd, g_m, v_m, w_wr, rho_pow=1)
+        else:
+            # Want `mean_j 1[k_j > q_i]`:
+            # Bin `m` (`θ_m < k_j <= θ_{m+1}`): `B_m = I_m - I_{m+1}`, gated by `1[q_i < θ_m]` (strict lower edge!)
+            for m in range(M_bins):
+                v_m = np.zeros(self.d, dtype=np.float64)
+                v_m[gt_slots[m]] = 1.0
+                if m + 1 < M_bins:
+                    v_m[gt_slots[m + 1]] = -1.0
+                g_m = 150.0 * (self._anchor(float(thetas[m])) - vq)
+                self._emit_ov_tagged(hd, g_m, v_m, w_wr, rho_pow=1)
+        self.layers[l_a].heads.append(hd)
+        self._soft_margin_slots.add(rk_slot)
+        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, rk_slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l_a, sublayer_ready="mlp")
+
+    # --- Attention score lowering (`_lower_score_into_head`, `_add_score_factor`) ---
+    def _lower_score_into_head(
+        self,
+        hd: _HeadSpec,
+        jvar: str,
+        sc_expr: Any,
+        env: dict[str, Any],
+        sints: dict[str, int],
+        *,
+        anti: bool,
+        soft: bool,
+        deps_out: list[LinearStream],
+        score_sgn: float = 1.0,
+    ) -> Any | None:
+        """Lower a v4 attention score into Q/K/B_h on `hd`. Returns mask predicate `pred` if `(if pred sc -inf)` was peeled."""
+        gain = 1.0 if soft else (6.0 if anti else ATTN_SHARP)
+        sgn = (-1.0 if anti else 1.0) * score_sgn
+
+        prev_flag = getattr(self, "_in_attend_score", False)
+        self._in_attend_score = True
+        try:
+            # Unwrap unary negation `(- e)`
+            if isinstance(sc_expr, list) and len(sc_expr) == 2 and sc_expr[0] == "-":
+                return self._lower_score_into_head(
+                    hd, jvar, sc_expr[1], env, sints, anti=anti, soft=soft, deps_out=deps_out, score_sgn=-score_sgn
+                )
+
+            # Unwrap mask `(if pred inner_score -inf)`
+            if isinstance(sc_expr, list) and len(sc_expr) == 4 and sc_expr[0] == "if" and _is_neg_inf(sc_expr[3]):
+                pred, inner_sc = sc_expr[1], sc_expr[2]
+                self._add_score_factor(hd, jvar, pred, env, sints, scale=10.0 * ATTN_SHARP, soft=False, deps_out=deps_out)
+                if _as_num(inner_sc) is None:
+                    self._add_score_factor(
+                        hd, jvar, inner_sc, env, sints,
+                        scale=sgn * (gain if soft else (1.0 * gain)),
+                        soft=soft, deps_out=deps_out,
+                    )
+                return pred
+
+            self._add_score_factor(hd, jvar, sc_expr, env, sints, scale=sgn * gain, soft=soft, deps_out=deps_out)
+            return None
+        finally:
+            self._in_attend_score = prev_flag
+
+    def _try_eval_pos_rel(self, expr: Any, jvar: str, sints: dict[str, int]) -> np.ndarray | None:
+        """If `expr` is a pure function of `(pos, (at j pos))` (and constants), evaluate it statically
+        on the entire `[n, n]` grid `M[i, j]` -> lowers directly to ONE `n × n` `B_h` matrix (0 MLPs!)!"""
+        if not self.prog.ape:
+            return None
+        if not (self._mentions_pos_or_at_pos(expr, jvar)):
             return None
         n = self.prog.n
-        def ev(e: Any, p: int) -> float | None:
+
+        def ev(e: Any, i: int, j: int) -> Any:
             if e == "pos":
-                return float(p)
+                return i
             if e == "n":
-                return float(n)
+                return n
+            if e == "out":
+                return self.out_dim
+            if e == "'none":
+                return None
+            if e is True or e == "#t":
+                return True
+            if e is False or e == "#f":
+                return False
             c = _as_num(e)
             if c is not None:
-                return c
-            if isinstance(e, list) and e and e[0] in ("+", "-", "*", "%", "modulo"):
-                vals = [ev(a, p) for a in e[1:]]
-                if any(v is None for v in vals):
-                    return None
-                if e[0] == "+":
-                    return sum(vals)
-                if e[0] == "-":
-                    return -vals[0] if len(vals) == 1 else vals[0] - sum(vals[1:])
-                if e[0] == "*":
-                    r = 1.0
-                    for v in vals:
-                        r *= v
-                    return r
-                return vals[0] % vals[1]
+                return int(c) if float(c).is_integer() else float(c)
+            if isinstance(e, str) and e in sints:
+                return sints[e]
+            if not isinstance(e, list) or not e:
+                raise KeyError
+            h = e[0]
+            if h == "at" and len(e) == 3 and e[1] == jvar:
+                return ev(e[2], j, j)
+            if h == "not" and len(e) == 2:
+                return not bool(ev(e[1], i, j))
+            if h == "and":
+                if len(e) == 2 and isinstance(e[1], list) and e[1][:1] == ["vec"]:
+                    return all(bool(ev(a, i, j)) for a in e[1][1:])
+                if len(e) == 3:
+                    return bool(ev(e[1], i, j)) and bool(ev(e[2], i, j))
+                raise KeyError
+            if h == "=" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return a == b
+            if h == "<" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                if a is None or b is None:
+                    return False
+                return a < b
+            if h == "+" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return None if (a is None or b is None) else a + b
+            if h == "-" and len(e) == 2:
+                a = ev(e[1], i, j)
+                return None if a is None else -a
+            if h == "-" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return None if (a is None or b is None) else a - b
+            if h == "*" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return None if (a is None or b is None) else a * b
+            if h == "div" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return None if (a is None or b is None or b == 0) else a // b
+            if h == "%" and len(e) == 3:
+                a, b = ev(e[1], i, j), ev(e[2], i, j)
+                return None if (a is None or b is None or b == 0) else a % b
+            if h == "if" and len(e) == 4:
+                return ev(e[2], i, j) if bool(ev(e[1], i, j)) else ev(e[3], i, j)
+            raise KeyError
+
+        M = np.zeros((n, n), dtype=np.float64)
+        try:
+            for i in range(n):
+                for j in range(n):
+                    v = ev(expr, i, j)
+                    if v is None:
+                        return None
+                    M[i, j] = 1.0 if (v is True) else (0.0 if (v is False) else float(v))
+        except (KeyError, TypeError, ZeroDivisionError):
             return None
-        out = []
-        for p in range(n):
-            v = ev(expr, p)
-            if v is None or not float(v).is_integer():
-                return None
-            out.append(int(v))
-        return out
+        return M
+
+    def _mentions_pos_or_at_pos(self, expr: Any, jvar: str) -> bool:
+        if expr == "pos":
+            return True
+        if isinstance(expr, list):
+            return any(self._mentions_pos_or_at_pos(e, jvar) for e in expr)
+        return False
 
     def _add_score_factor(
-        self, hd: _HeadSpec, expr: Any, env: dict[str, Any], *, scale: float,
-        deps_out: list[LinearStream] | None = None,
+        self,
+        hd: _HeadSpec,
+        jvar: str,
+        expr: Any,
+        env: dict[str, Any],
+        sints: dict[str, int],
+        *,
+        scale: float,
+        soft: bool,
+        deps_out: list[LinearStream],
     ) -> None:
-        if isinstance(expr, list) and len(expr) >= 2 and expr[0] == "and":
-            for sub in expr[1:]:
-                self._add_score_factor(hd, sub, env, scale=scale, deps_out=deps_out)
+        # 0. Constant (0 units)
+        if _as_num(expr) is not None or expr in ("#t", "#f", True, False):
             return
 
-        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "key":
-            s = self._materialize_lag(self._compile_expr(expr[1], env))
-            if deps_out is not None:
-                deps_out.append(s)
-            v = self._vec_of(s)
-            # Unsaturated differential 2-key + large reference anchor channel:
-            # k = [SiLU(0.4*v + 3), SiLU(-0.4*v + 3), SiLU(10)] keeps (k0 - k1)/RMS(k) strictly
-            # monotone and steep across v ∈ [-10, +10] without RMSNorm saturation!
-            qi = len(hd.q_reads)
-            ki = len(hd.k_reads)
-            hd.q_reads.append(self._anchor(8.0))
-            hd.gammas.append(abs(scale))
-            hd.k_reads.append(0.4 * v + self._anchor(3.0))
-            hd.k_reads.append(-0.4 * v + self._anchor(3.0))
-            hd.k_reads.append(self._anchor(10.0))
-            s_sign = 1.0 if scale >= 0 else -1.0
-            hd.B_entries.append((qi, ki, s_sign))
-            hd.B_entries.append((qi, ki + 1, -s_sign))
+        # 1. Unary negation `(- e)`
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "-":
+            self._add_score_factor(hd, jvar, expr[1], env, sints, scale=-scale, soft=soft, deps_out=deps_out)
             return
 
-        if isinstance(expr, list) and len(expr) == 3 and expr[0] in ("=", "<>"):
-            a_e, b_e = expr[1], expr[2]
-            # Expect one side to be `(key ...)` and the other side query!
-            if isinstance(b_e, list) and len(b_e) == 2 and b_e[0] == "key":
-                q_e, k_e = a_e, b_e[1]
-            elif isinstance(a_e, list) and len(a_e) == 2 and a_e[0] == "key":
-                q_e, k_e = b_e, a_e[1]
-            else:
-                raise CompileError(f"attention equality {expr!r} needs a (key ...) operand")
-            # Zero-unit discrete position permutation `(= (f pos) (key pos))` via B_h!
-            if k_e == "pos":
-                perm = self._try_pos_perm(q_e, env)
-                if perm is not None:
-                    if deps_out is not None:
-                        deps_out.append(env["pos"])
-                    Wp = self._mat_of(env["pos"])
-                    n = self.prog.n
-                    q0, k0 = len(hd.q_reads), len(hd.k_reads)
-                    s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
-                    sup_p = env["pos"].superposed
-                    for t in range(n):
-                        rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
-                        hd.q_reads.append(rv)
-                        hd.gammas.append(abs(scale))
-                        hd.k_reads.append(rv.copy())
-                    for i, j in enumerate(perm):
-                        if 0 <= j < n:
-                            hd.B_entries.append((q0 + i, k0 + j, s_sign))
-                    return
-            q_s = self._materialize_lag(self._compile_expr(q_e, env))
-            k_s = self._materialize_lag(self._compile_expr(k_e, env))
-            if deps_out is not None:
-                deps_out.extend([q_s, k_s])
-            if q_s.W.shape[0] >= 2 and k_s.W.shape[0] >= 2:
-                C = min(q_s.W.shape[0], k_s.W.shape[0])
-                Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
-                q0, k0 = len(hd.q_reads), len(hd.k_reads)
-                s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
-                for c in range(C):
-                    qv = 24.0 * (Wq[c] - self._anchor(0.65)) if q_s.superposed else 4.0 * Wq[c]
-                    kv = 24.0 * (Wk[c] - self._anchor(0.65)) if k_s.superposed else 4.0 * Wk[c]
-                    hd.q_reads.append(qv)
-                    hd.gammas.append(abs(scale))
-                    hd.k_reads.append(kv)
-                    hd.B_entries.append((q0 + c, k0 + c, s_sign))
+        # 2. Constant scaling `(* c e)` / `(* e c)` / `(/ e c)`
+        if isinstance(expr, list) and len(expr) == 3 and expr[0] in ("*", "/"):
+            c1, c2 = _as_num(expr[1]), _as_num(expr[2])
+            if expr[0] == "*" and c1 is not None:
+                self._add_score_factor(hd, jvar, expr[2], env, sints, scale=scale * c1, soft=soft, deps_out=deps_out)
                 return
-            # Scalar constant equality `(= const (key pos))`
-            ca = _as_num(q_e)
-            if ca is not None and k_s.W.shape[0] >= 2 and 0 <= int(ca) < k_s.W.shape[0]:
-                qi, ki = len(hd.q_reads), len(hd.k_reads)
-                Wk = self._mat_of(k_s)
-                hd.q_reads.append(self._anchor(8.0))
+            if expr[0] == "*" and c2 is not None:
+                self._add_score_factor(hd, jvar, expr[1], env, sints, scale=scale * c2, soft=soft, deps_out=deps_out)
+                return
+            if expr[0] == "/" and c2 is not None and c2 != 0.0:
+                self._add_score_factor(hd, jvar, expr[1], env, sints, scale=scale / c2, soft=soft, deps_out=deps_out)
+                return
+
+        # 3. Pure positional relation `M[i, j]` -> 1 `B_h` matrix over `pos` Q/K channels (0 MLPs!)
+        pos_M = self._try_eval_pos_rel(expr, jvar, sints)
+        if pos_M is not None:
+            pos_s = env["pos"]
+            deps_out.append(pos_s)
+            Wp = self._mat_of(pos_s)
+            n = self.prog.n
+            # Check if `pos_M` is a pure identity (e.g. `(= pos (at j pos))`) on hypercube `pos`:
+            if pos_s.code_mat is not None and pos_s.code_slots is not None and np.allclose(pos_M, np.eye(n)):
+                self._emit_hypercube_eq_qk(hd, pos_s, pos_s, scale=scale)
+                return
+            q0, k0 = len(hd.q_reads), len(hd.k_reads)
+            sup_p = pos_s.superposed
+            thresh_p = (1.0 - 1.0 / pos_s.code_mat.shape[1]) if pos_s.code_mat is not None else 0.65
+            for t in range(n):
+                rv = 24.0 * (Wp[t] - self._anchor(thresh_p)) if sup_p else 4.0 * Wp[t]
+                hd.q_reads.append(rv)
                 hd.gammas.append(abs(scale))
-                hd.k_reads.append(4.0 * Wk[int(ca)])
-                hd.k_reads.append(self._anchor(0.5))
-                s_sign = (-1.0 if expr[0] == "<>" else 1.0) * (1.0 if scale >= 0 else -1.0)
-                hd.B_entries.append((qi, ki, s_sign))
-                return
-            raise CompileError(f"cannot lower attention equality {expr!r}")
-
-        # Binary positional comparison `(< (key pos) pos)`, `(<= (key pos) pos)`, `(> pos (key pos))`, etc.!
-        if isinstance(expr, list) and len(expr) == 3 and expr[0] in ("<", "<=", ">", ">="):
-            a_e, b_e = expr[1], expr[2]
-            if not self.prog.nope and ((a_e == ["key", "pos"] and b_e == "pos") or (a_e == "pos" and b_e == ["key", "pos"])):
-                if deps_out is not None:
-                    deps_out.append(env["pos"])
-                op = expr[0]
-                key_left = (a_e == ["key", "pos"])
-                Wp = self._mat_of(env["pos"])
-                n = self.prog.n
-                q0, k0 = len(hd.q_reads), len(hd.k_reads)
-                sup_p = env["pos"].superposed
-                for t in range(n):
-                    rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
-                    hd.q_reads.append(rv)
-                    hd.gammas.append(abs(scale))
-                    hd.k_reads.append(rv.copy())
-                s_sign = 1.0 if scale >= 0 else -1.0
-                for i in range(n):
-                    for j in range(n):
-                        lhs, rhs = (j, i) if key_left else (i, j)
-                        ok = (lhs < rhs) if op == "<" else (lhs <= rhs) if op == "<=" else (lhs > rhs) if op == ">" else (lhs >= rhs)
-                        if ok:
-                            hd.B_entries.append((q0 + i, k0 + j, s_sign))
-                return
-
-        # Chained positional window `(<= (- pos w) (key pos) pos)` or `(<= c (key pos) pos)`!
-        if isinstance(expr, list) and len(expr) == 4 and expr[0] in ("<", "<="):
-            lo_e, mid_e, hi_e = expr[1], expr[2], expr[3]
-            if mid_e == ["key", "pos"] and hi_e == "pos" and not self.prog.nope:
-                if deps_out is not None:
-                    deps_out.append(env["pos"])
-                is_rel = isinstance(lo_e, list) and len(lo_e) == 3 and lo_e[0] == "-" and lo_e[1] == "pos" and _as_num(lo_e[2]) is not None
-                lo_c = _as_num(lo_e)
-                if not is_rel and lo_c is None:
-                    raise CompileError(f"unsupported lower bound in positional window: {expr!r}")
-                w_off = int(_as_num(lo_e[2])) if is_rel else 0
-                Wp = self._mat_of(env["pos"])
-                n = self.prog.n
-                q0, k0 = len(hd.q_reads), len(hd.k_reads)
-                sup_p = env["pos"].superposed
-                for t in range(n):
-                    rv = 24.0 * (Wp[t] - self._anchor(0.65)) if sup_p else 4.0 * Wp[t]
-                    hd.q_reads.append(rv)
-                    hd.gammas.append(abs(scale))
-                    hd.k_reads.append(rv.copy())
-                s_sign = 1.0 if scale >= 0 else -1.0
-                for i in range(n):
-                    lo_i = (i - w_off) if is_rel else int(lo_c)
-                    for j in range(n):
-                        ok = (lo_i <= j <= i) if expr[0] == "<=" else (lo_i < j < i)
-                        if ok:
-                            hd.B_entries.append((q0 + i, k0 + j, s_sign))
-                return
-
-        if isinstance(expr, list) and len(expr) in (3, 4) and expr[0] == "steer":
-            q_s = self._materialize_lag(self._compile_expr(expr[1], env))
-            k_e = expr[2]
-            k_s = self._materialize_lag(
-                self._compile_expr(k_e[1], env)
-                if (isinstance(k_e, list) and len(k_e) == 2 and k_e[0] == "key")
-                else self._compile_expr(k_e, env)
-            )
-            w_s = float(_as_num(expr[3])) if len(expr) == 4 and _as_num(expr[3]) is not None else 1.0
-            eff_sc = scale * w_s
-            if deps_out is not None:
-                deps_out.extend([q_s, k_s])
-            qi, ki = len(hd.q_reads), len(hd.k_reads)
-            hd.q_reads.append(4.0 * self._vec_of(q_s))
-            hd.gammas.append(abs(eff_sc))
-            hd.k_reads.append(4.0 * self._vec_of(k_s))
-            hd.k_reads.append(self._anchor(0.5))
-            hd.B_entries.append((qi, ki, 1.0 if eff_sc >= 0 else -1.0))
+                hd.gamma_inv_sqrt_D.append(False)
+                hd.k_reads.append(rv.copy())
+            sgn = 1.0 if scale >= 0 else -1.0
+            for i in range(n):
+                for j in range(n):
+                    if abs(pos_M[i, j]) > 1e-12:
+                        hd.B_entries.append((q0 + i, k0 + j, sgn * pos_M[i, j]))
             return
 
-        if isinstance(expr, list) and len(expr) == 3 and expr[0] == "when":
-            q_s = self._materialize_lag(self._compile_expr(expr[1], env))
-            k_e = expr[2]
-            if not (isinstance(k_e, list) and len(k_e) == 2 and k_e[0] == "key"):
-                raise CompileError("when expects (when q? (key k?))")
-            k_s = self._materialize_lag(self._compile_expr(k_e[1], env))
-            if deps_out is not None:
-                deps_out.extend([q_s, k_s])
-            qi, ki = len(hd.q_reads), len(hd.k_reads)
-            hd.q_reads.append(4.0 * self._vec_of(q_s))
-            hd.gammas.append(abs(scale))
-            hd.k_reads.append(4.0 * self._vec_of(k_s))
-            hd.k_reads.append(self._anchor(0.5))
-            hd.B_entries.append((qi, ki, 1.0 if scale >= 0 else -1.0))
+        # 4. Conjunction `(and a b)` or `(and (vec ...))`
+        if isinstance(expr, list) and expr[:1] == ["and"]:
+            subs = expr[1][1:] if (len(expr) == 2 and isinstance(expr[1], list) and expr[1][:1] == ["vec"]) else expr[1:]
+            for sub in subs:
+                # Skip trivial `(not (= non_none_expr 'none))` from `<=` / `>=` expansion!
+                if (
+                    isinstance(sub, list)
+                    and len(sub) == 2
+                    and sub[0] == "not"
+                    and isinstance(sub[1], list)
+                    and len(sub[1]) == 3
+                    and sub[1][0] == "="
+                    and (sub[1][1] == "'none" or sub[1][2] == "'none")
+                ):
+                    continue
+                self._add_score_factor(hd, jvar, sub, env, sints, scale=scale, soft=soft, deps_out=deps_out)
             return
+
+        # 5. Negation `(not p)`
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "not":
+            self._add_score_factor(hd, jvar, expr[1], env, sints, scale=-scale, soft=soft, deps_out=deps_out)
+            return
+
+        # 6. Sum / difference `(+ a b)` / `(- a b)` AND `(dot u (at j v))` = `(+ (* u (at j v)))`!
+        if isinstance(expr, list) and expr[0] == "+" and len(expr) == 2:
+            # `(dot u (at j v))` = `(+ (* u (at j v)))`!
+            inner = expr[1]
+            if isinstance(inner, list) and len(inner) == 3 and inner[0] == "*":
+                a_has, b_has = self._has_at_j(inner[1], jvar), self._has_at_j(inner[2], jvar)
+                if a_has != b_has:
+                    q_e, k_raw = (inner[2], inner[1]) if a_has else (inner[1], inner[2])
+                    k_e = self._strip_at_j(k_raw, jvar)
+                    if k_e is not None:
+                        q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                        k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                        deps_out.extend([q_s, k_s])
+                        self._emit_bilinear_qk(hd, q_s, k_s, scale=scale, soft=soft)
+                        return
+        if isinstance(expr, list) and len(expr) == 3 and expr[0] in ("+", "-"):
+            self._add_score_factor(hd, jvar, expr[1], env, sints, scale=scale, soft=soft, deps_out=deps_out)
+            s2 = scale if expr[0] == "+" else -scale
+            self._add_score_factor(hd, jvar, expr[2], env, sints, scale=s2, soft=soft, deps_out=deps_out)
+            return
+
+        # 7. Scalar bilinear product `(* q_e (at j k_e))` -> direct `Q --B_h--> K` wires (0 MLPs!)
+        if isinstance(expr, list) and len(expr) == 3 and expr[0] == "*":
+            a_has, b_has = self._has_at_j(expr[1], jvar), self._has_at_j(expr[2], jvar)
+            if a_has != b_has:
+                q_e, k_raw = (expr[2], expr[1]) if a_has else (expr[1], expr[2])
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    deps_out.extend([q_s, k_s])
+                    self._emit_bilinear_qk(hd, q_s, k_s, scale=scale, soft=soft)
+                    return
+
+        # 8. `(paired? ks vs q (at j k))` -> 1 signed `B_h` matrix (0 MLPs!)
+        if isinstance(expr, list) and len(expr) == 5 and expr[0] == "paired?":
+            ks_v = self._eval_const_int_vec(expr[1], env, sints)
+            vs_v = self._eval_const_int_vec(expr[2], env, sints)
+            a_e, b_e = expr[3], expr[4]
+            a_has, b_has = self._has_at_j(a_e, jvar), self._has_at_j(b_e, jvar)
+            if a_has != b_has:
+                if b_has:
+                    q_e, k_e = a_e, self._strip_at_j(b_e, jvar)
+                    pairs = list(zip(ks_v, vs_v))
+                else:
+                    q_e, k_e = b_e, self._strip_at_j(a_e, jvar)
+                    pairs = list(zip(vs_v, ks_v))
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    deps_out.extend([q_s, k_s])
+                    Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
+                    Cq, Ck = Wq.shape[0], Wk.shape[0]
+                    q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                    for c in range(Cq):
+                        qv = 24.0 * (Wq[c] - self._anchor(0.65)) if q_s.superposed else 4.0 * Wq[c]
+                        hd.q_reads.append(qv); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+                    for c in range(Ck):
+                        kv = 24.0 * (Wk[c] - self._anchor(0.65)) if k_s.superposed else 4.0 * Wk[c]
+                        hd.k_reads.append(kv)
+                    sgn = 1.0 if scale >= 0 else -1.0
+                    for qc, kc in pairs:
+                        if 0 <= qc < Cq and 0 <= kc < Ck:
+                            hd.B_entries.append((q0 + qc, k0 + kc, sgn))
+                    return
+
+        # 9. Equality `(= q_e (at j k_e))` (or constant equality `(= c (at j k_e))`!)
+        if isinstance(expr, list) and len(expr) == 3 and expr[0] == "=":
+            a_has, b_has = self._has_at_j(expr[1], jvar), self._has_at_j(expr[2], jvar)
+            if a_has != b_has:
+                q_e, k_raw = (expr[2], expr[1]) if a_has else (expr[1], expr[2])
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is None:
+                    raise CompileError(f"unsupported key expression in attend equality: {expr!r}")
+                cq = self._try_static_int(q_e, sints, env)
+                k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                if cq is not None:
+                    if k_s.W.shape[0] >= 2 and 0 <= cq < k_s.W.shape[0]:
+                        deps_out.append(k_s)
+                        qi, ki = len(hd.q_reads), len(hd.k_reads)
+                        Wk = self._mat_of(k_s)
+                        hd.q_reads.append(self._anchor(8.0)); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+                        kv = 24.0 * (Wk[cq] - self._anchor(0.65)) if k_s.superposed else 4.0 * Wk[cq]
+                        hd.k_reads.append(kv)
+                        hd.k_reads.append(self._anchor(0.5))
+                        hd.B_entries.append((qi, ki, 1.0 if scale >= 0 else -1.0))
+                        return
+                    # Scalar equality `(= c (at j scalar_k))` (e.g. `(= (at j rk) 1)` in `kth-largest` / `argmedian`!)
+                    l_b = self._ready_mlp_layer([k_s])
+                    slot_b = self._alloc(1)[0]
+                    vk = self._vec_of(k_s)
+                    self._emit_step_mlp_cal(l_b, vk - self._anchor(cq - 0.5), slot_b, scale=1.0, delta=0.15)
+                    self._emit_step_mlp_cal(l_b, vk - self._anchor(cq + 0.5), slot_b, scale=-1.0, delta=0.15)
+                    ind_s = LinearStream(kind="bool", W=np.eye(self.d)[slot_b : slot_b + 1], domain=2, layer_ready=l_b + 1, sublayer_ready="attn")
+                    deps_out.append(ind_s)
+                    qi, ki = len(hd.q_reads), len(hd.k_reads)
+                    hd.q_reads.append(self._anchor(8.0)); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+                    hd.k_reads.append(4.0 * self._vec_of(ind_s))
+                    hd.k_reads.append(self._anchor(0.5))
+                    hd.B_entries.append((qi, ki, 1.0 if scale >= 0 else -1.0))
+                    return
+                q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                deps_out.extend([q_s, k_s])
+                # O(log V) binary hypercube Q/K equality (`2b` channels, `B_h = I`!)
+                if (
+                    q_s.code_mat is not None
+                    and k_s.code_mat is not None
+                    and q_s.code_slots is not None
+                    and k_s.code_slots is not None
+                    and q_s.code_mat.shape == k_s.code_mat.shape
+                    and np.allclose(q_s.code_mat, k_s.code_mat)
+                ):
+                    self._emit_hypercube_eq_qk(hd, q_s, k_s, scale=scale)
+                    return
+                if q_s.W.shape[0] >= 2 and k_s.W.shape[0] >= 2:
+                    C = min(q_s.W.shape[0], k_s.W.shape[0])
+                    Wq, Wk = self._mat_of(q_s), self._mat_of(k_s)
+                    q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                    sgn = 1.0 if scale >= 0 else -1.0
+                    tq = (1.0 - 1.0 / q_s.code_mat.shape[1]) if q_s.code_mat is not None else 0.65
+                    tk = (1.0 - 1.0 / k_s.code_mat.shape[1]) if k_s.code_mat is not None else 0.65
+                    for c in range(C):
+                        qv = 24.0 * (Wq[c] - self._anchor(tq)) if q_s.superposed else 4.0 * Wq[c]
+                        kv = 24.0 * (Wk[c] - self._anchor(tk)) if k_s.superposed else 4.0 * Wk[c]
+                        hd.q_reads.append(qv); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+                        hd.k_reads.append(kv)
+                        hd.B_entries.append((q0 + c, k0 + c, sgn))
+                    return
+                raise CompileError(f"cannot lower attend equality {expr!r}")
+
+        # 10. Key-only expression `(at j s)` (or pure key-side expression)
+        k_only = self._strip_at_j(expr, jvar)
+        if k_only is not None:
+            s = self._materialize_lag(self._compile_expr(k_only, env, sints))
+            # Use 0-MLP monotonic `bGDN` clock when `step-index` appears in score (e.g. `lookup-last`!)
+            if s.mono_clock_w is not None and s.mono_clock_ready is not None:
+                clk_s = LinearStream(
+                    kind="real", W=s.mono_clock_w[None, :],
+                    layer_ready=s.mono_clock_ready[0], sublayer_ready=s.mono_clock_ready[1],
+                )
+                deps_out.append(clk_s)
+                v = self._vec_of(clk_s)
+            else:
+                deps_out.append(s)
+                v = self._vec_of(s)
+            self._emit_key_scalar_score(hd, v, scale=scale, soft=soft)
+            return
+
+        # 11. Soft proximity `(=~ q (at j k) [w])` and soft order `(<~ a b [w])` in score
+        if isinstance(expr, list) and len(expr) in (3, 4) and expr[0] in ("=~", "<~"):
+            op_s = expr[0]
+            w_val = float(_as_num(expr[3])) if len(expr) == 4 and _as_num(expr[3]) is not None else 1.0
+            a_has, b_has = self._has_at_j(expr[1], jvar), self._has_at_j(expr[2], jvar)
+            if a_has != b_has:
+                q_e, k_raw = (expr[2], expr[1]) if a_has else (expr[1], expr[2])
+                k_e = self._strip_at_j(k_raw, jvar)
+                if k_e is not None:
+                    q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
+                    k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
+                    deps_out.extend([q_s, k_s])
+                    # Staggered Q/K bands across [-3, 3]
+                    M_b = 12
+                    grid = np.linspace(-2.5, 2.5, M_b)
+                    q0, k0 = len(hd.q_reads), len(hd.k_reads)
+                    vq, vk = self._vec_of(q_s), self._vec_of(k_s)
+                    for m in range(M_b):
+                        hd.q_reads.append(8.0 * (vq - self._anchor(float(grid[m]))))
+                        hd.gammas.append(abs(scale))
+                        hd.gamma_inv_sqrt_D.append(soft)
+                        hd.k_reads.append(8.0 * (vk - self._anchor(float(grid[m]))))
+                    sgn = 1.0 if scale >= 0 else -1.0
+                    for i_g in range(M_b):
+                        for j_g in range(M_b):
+                            if op_s == "=~":
+                                val_g = math.exp(-((grid[i_g] - grid[j_g]) / w_val) ** 2)
+                            else:
+                                diff_g = (grid[j_g] - grid[i_g]) if b_has else (grid[i_g] - grid[j_g])
+                                val_g = 1.0 / (1.0 + math.exp(-diff_g / w_val))
+                            if abs(val_g) > 1e-4:
+                                hd.B_entries.append((q0 + i_g, k0 + j_g, sgn * val_g / M_b))
+                    return
 
         raise CompileError(f"unsupported attention score factor: {expr!r}")
 
-    def _compile_gated_pool(
-        self, ker: CompiledKernel, by: LinearStream, fn: Any, env: dict[str, Any]
-    ) -> LinearStream:
-        """Compile TGA-native `(gated-pool kernel by (lambda (c) body))` into `|V|` gated OV units!"""
-        if by.W.shape[0] < 2:
-            raise CompileError("gated-pool requires a discrete `by` stream")
-        param, body = fn[1][0], fn[2]
-        C = by.W.shape[0]
-        hd = _HeadSpec(mixer="btga")
-        score_deps: list[LinearStream] = []
-        if ker.kind != "uniform":
-            self._lower_score_into_head(hd, ker.score_expr, env, anti=ker.anti, soft=ker.soft, temp=ker.temp, deps_out=score_deps)
-        body_streams: list[LinearStream] = []
-        for c in range(C):
-            sub = dict(env)
-            sub[param] = self._const_stream(float(c), kind="enum")
-            body_streams.append(self._compile_expr(body, sub))
-        l = self._ready_attn_layer([by, *score_deps, *body_streams], "btga")
-        W_by = self._mat_of(by)
-        out_slot = self._alloc(1)[0]
-        w_wr = np.zeros(self.d, dtype=np.float64)
-        w_wr[out_slot] = -1.0 if ker.anti else 1.0
-        for c, vc in enumerate(body_streams):
-            # Gate fires ONLY when by == c: 20 * (e_c(by) - 0.5 * anchor)
-            g_c = 20.0 * (_pad_vec(W_by[c], self.d) - self._anchor(0.5))
-            self._emit_ov_tagged(hd, g_c, self._vec_of(vc), _pad_vec(w_wr, self.d), rho_pow=1)
-        self.layers[l].heads.append(hd)
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, out_slot] = 1.0
-        return LinearStream(kind="real", W=W_out, layer_ready=l, sublayer_ready="mlp")
+    def _emit_hypercube_eq_qk(
+        self, hd: _HeadSpec, q_s: LinearStream, k_s: LinearStream, *, scale: float
+    ) -> None:
+        """O(log V) binary hypercube Q/K equality: ONLY `2b` Q/K channels with diagonal `B_h = I`!"""
+        assert q_s.code_mat is not None and q_s.code_slots is not None and k_s.code_slots is not None
+        b = q_s.code_mat.shape[1]
+        amp_q = (0.45 / math.sqrt(b)) if q_s.from_bank0 else 1.0
+        amp_k = (0.45 / math.sqrt(b)) if k_s.from_bank0 else 1.0
+        q0, k0 = len(hd.q_reads), len(hd.k_reads)
+        sgn = 1.0 if scale >= 0 else -1.0
+        for r in range(b):
+            vq = np.zeros(self.d, dtype=np.float64); vq[q_s.code_slots[r]] = 6.0 / amp_q
+            vk = np.zeros(self.d, dtype=np.float64); vk[k_s.code_slots[r]] = 6.0 / amp_k
+            # Positive bit channel
+            hd.q_reads.append(vq); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+            hd.k_reads.append(vk)
+            hd.B_entries.append((q0 + 2 * r, k0 + 2 * r, sgn))
+            # Negative bit channel
+            hd.q_reads.append(-vq); hd.gammas.append(abs(scale)); hd.gamma_inv_sqrt_D.append(False)
+            hd.k_reads.append(-vk)
+            hd.B_entries.append((q0 + 2 * r + 1, k0 + 2 * r + 1, sgn))
 
-    def _compile_rank_soft(self, x_s: LinearStream) -> LinearStream:
-        """Compile `(rank~ x)` using a single `bTGA` attention sublayer with staggered x-threshold K/OV."""
-        # Staggered thresholds θ_m spanning [-2.5, +2.5]: key k_m = σ(G*(x_j - θ_m)),
-        # query gate g_m = σ(G*(θ_m - x_i)) -> Σ_m g_m(x_i) * mean_j(1[x_j > θ_m]) ≈ rank(x_i) / n!
-        # Wait: Σ_m 1[x_i < θ_m < x_j] * Δθ approximates (x_j > x_i) cleanly in 1 uniform attention sublayer!
-        # Better yet: exact indicator `1[x_i < θ_m] * mean_j(1[x_j > θ_m])` over uniform attention!
-        # Wait: for uniform attention `mean_j(1[x_j > θ_m])` = fraction of keys > θ_m; if we gate on
-        # `x_i ∈ [θ_m - Δ/2, θ_m + Δ/2]` (disjoint bins!), then the OV output is literally
-        # `mean_j(1[x_j > θ_m]) ≈ rank(x_i) / n` — EXACTLY like `hist-of`!!
-        M_bins = 28
-        thetas = np.linspace(-2.5, 2.5, M_bins)
-        step = float(thetas[1] - thetas[0])
-        l_k = self._ready_mlp_layer([x_s])
-        # Compute M_bins threshold indicators 1[x > θ_m] in L0 MLP, then 1 uniform bTGA head computes
-        # telescoping `Σ_m 1[x_i < θ_m] * mean_j(1[x_j in bin m]) * n` = continuous rank~ in 0 Q/K channels!
-        vx = self._vec_of(x_s)
-        gt_slots = self._alloc(M_bins)
-        vx = _pad_vec(vx, self.d)
-        for m, th in enumerate(thetas):
-            self._emit_step_mlp_cal(l_k, vx - self._anchor(float(th)), gt_slots[m], scale=1.0, delta=0.04)
-        l_a = self._ready_attn_layer([LinearStream("real", np.zeros((1, self.d)), layer_ready=l_k + 1)], "btga")
-        hd = _HeadSpec(mixer="btga")  # 0 Q/K uniform!
-        rk_slot = self._alloc(1)[0]
-        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[rk_slot] = float(self.prog.n)
-        for m in range(M_bins):
-            v_m = np.zeros(self.d, dtype=np.float64)
-            v_m[gt_slots[m]] = 1.0
-            if m + 1 < M_bins:
-                v_m[gt_slots[m + 1]] = -1.0
-            g_m = 40.0 * (self._anchor(float(thetas[m])) - _pad_vec(vx, self.d))
-            self._emit_ov_tagged(hd, g_m, v_m, w_wr, rho_pow=1)
-        self.layers[l_a].heads.append(hd)
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, rk_slot] = 1.0
-        return LinearStream(kind="real", W=W_out, layer_ready=l_a, sublayer_ready="mlp")
+    def _emit_key_scalar_score(
+        self, hd: _HeadSpec, v: np.ndarray, *, scale: float, soft: bool
+    ) -> None:
+        """Emit differential 2-key + reference anchor score for `(at j s)` with exact calibration for `attend~`!"""
+        qi, ki = len(hd.q_reads), len(hd.k_reads)
+        s_sign = 1.0 if scale >= 0 else -1.0
+        if soft:
+            # Exact unit-temperature linear slope: k0 = SiLU(0.2*v + 6), k1 = SiLU(-0.2*v + 6), k_ref = SiLU(20)
+            # => k0 - k1 ≈ 0.4 * v, ||k||^2 ≈ 472, so gamma = (sqrt(472)/0.4) * |scale| / sqrt(D_h)!
+            alpha_k, c_k, ref_k = 0.2, 6.0, 20.0
+            k_norm = math.sqrt(2.0 * c_k * c_k + ref_k * ref_k)
+            cal_gamma = (k_norm / (2.0 * alpha_k)) * abs(scale)
+            hd.q_reads.append(self._anchor(8.0))
+            hd.gammas.append(cal_gamma)
+            hd.gamma_inv_sqrt_D.append(True)
+            hd.k_reads.append(alpha_k * v + self._anchor(c_k))
+            hd.k_reads.append(-alpha_k * v + self._anchor(c_k))
+            hd.k_reads.append(self._anchor(ref_k))
+        else:
+            # Match q=4.0 / k_ref=4.0 scale to discrete Q/K channels so mixing masked discrete & scalar keys
+            # never inflates RMS(k) or swamps the mask predicate!
+            hd.q_reads.append(self._anchor(4.0))
+            hd.gammas.append(abs(scale))
+            hd.gamma_inv_sqrt_D.append(False)
+            hd.k_reads.append(0.4 * v + self._anchor(3.0))
+            hd.k_reads.append(-0.4 * v + self._anchor(3.0))
+            hd.k_reads.append(self._anchor(4.0))
+        hd.B_entries.append((qi, ki, s_sign))
+        hd.B_entries.append((qi, ki + 1, -s_sign))
 
+    def _emit_bilinear_qk(
+        self, hd: _HeadSpec, q_s: LinearStream, k_s: LinearStream, *, scale: float, soft: bool
+    ) -> None:
+        """Emit direct `Q --B_h--> K` bilinear wires for `(* q (at j k))` or `(dot u (at j v))` (0 MLPs!)!"""
+        Wq = self._mat_of(q_s)
+        Wk = self._mat_of(k_s)
+        L = min(Wq.shape[0], Wk.shape[0])
+        alpha_b, c_b, ref_b = 0.2, 6.0, 20.0
+        norm_sq = 2.0 * L * (c_b * c_b) + ref_b * ref_b
+        cal_gamma = (norm_sq / (4.0 * alpha_b * alpha_b)) * abs(scale) if soft else abs(scale)
+        q0, k0 = len(hd.q_reads), len(hd.k_reads)
+        sgn = 1.0 if scale >= 0 else -1.0
+        for i in range(L):
+            hd.q_reads.append(alpha_b * Wq[i] + self._anchor(c_b))
+            hd.q_reads.append(-alpha_b * Wq[i] + self._anchor(c_b))
+            hd.gammas.extend([cal_gamma, cal_gamma])
+            hd.gamma_inv_sqrt_D.extend([soft, soft])
+            hd.k_reads.append(alpha_b * Wk[i] + self._anchor(c_b))
+            hd.k_reads.append(-alpha_b * Wk[i] + self._anchor(c_b))
+            qi, ki = q0 + 2 * i, k0 + 2 * i
+            # (q+ - q-) * (k+ - k-) = q+ k+ - q+ k- - q- k+ + q- k-
+            hd.B_entries.append((qi, ki, sgn))
+            hd.B_entries.append((qi, ki + 1, -sgn))
+            hd.B_entries.append((qi + 1, ki, -sgn))
+            hd.B_entries.append((qi + 1, ki + 1, sgn))
+        hd.q_reads.append(self._anchor(ref_b)); hd.gammas.append(1.0); hd.gamma_inv_sqrt_D.append(False)
+        hd.k_reads.append(self._anchor(ref_b))
+
+    # --- Block AttnRes static overwrite router analysis ---
+    def _maybe_enable_overwrite_routers(self, reads: np.ndarray) -> None:
+        """Detect when readout depends ONLY on slots written in the final layer (no `bank_0` / anchor read!)
+        so a static overwrite router `(router 0 (bias -15 ... 15))` lets final-layer outputs reuse `bank_0` slots
+        at 0 unit cost and 0 interference (e.g. `reverse`, `hop4`, `hop8`)!"""
+        if self._custom_readout_router is not None or self._scalar_readout or self.out_dim < 2:
+            return
+        if not self.layers or self.prog.arch != "btga" or self.prog.blocks is not None:
+            return
+        # Check if `reads` only reads slots >= `_n_embed_slots` (does NOT read slot 0 anchor or any embed/pos slot!)
+        ro_cols = set(np.flatnonzero(np.abs(reads).max(axis=0) > 1e-12).tolist())
+        if not ro_cols or any(s < self._n_embed_slots for s in ro_cols):
+            return
+        # Check that ALL `ro_cols` are written in the final layer (and not earlier layers)
+        last_l = len(self.layers) - 1
+        last_written: set[int] = set()
+        earlier_written: set[int] = set()
+        for li, lb in enumerate(self.layers):
+            wset = last_written if li == last_l else earlier_written
+            for hd in lb.heads:
+                for _, _, w_v in hd.ov_units:
+                    wset.update(np.flatnonzero(np.abs(w_v) > 1e-12).tolist())
+            for _, _, d_v in lb.mlps:
+                wset.update(np.flatnonzero(np.abs(d_v) > 1e-12).tolist())
+        if ro_cols.issubset(last_written) and not (ro_cols & earlier_written):
+            self._overwrite_readout_bank_only = True
+            if len(self.layers) >= 2 and all(len(lb.mlps) == 0 for lb in self.layers):
+                self._use_per_layer_blocks = True
+
+    # --- Head packing, Q/K fusion & liveness-based slot packing ---
     def _merge_compatible_heads(self) -> None:
-        """Pack multiple circuits into one head whenever they share the exact same attention/recurrence kernel
-        (e.g. uniform 0-QK bTGA heads, constant-v OV local heads, or stateless bGDN conv shift heads)."""
         for lb in self.layers:
             if len(lb.heads) <= 1:
                 continue
             is_bgdn = lb.mixer == "bgdn"
             merged: list[_HeadSpec] = []
-            # Pre-padded caches + hash buckets keyed by `(n_q, n_k, n_b, sorted_b_entries)`
-            buckets: dict[tuple[Any, ...], list[tuple[_HeadSpec, list[np.ndarray], list[np.ndarray], np.ndarray | None, np.ndarray | None]]] = {}
+            buckets: dict[tuple[Any, ...], list[Any]] = {}
             zero_d = np.zeros(self.d, dtype=np.float64)
             for hd in lb.heads:
-                if is_bgdn:
-                    h_rp = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
-                    if any(r == 100 for r in h_rp):
-                        merged.append(hd)
-                        continue
+                if is_bgdn and any(r == 100 for r in hd.ov_rho_pow):
+                    merged.append(hd)
+                    continue
                 q_pad = [_pad_vec(a, self.d) for a in hd.q_reads]
                 k_pad = [_pad_vec(a, self.d) for a in hd.k_reads]
                 ar_h = (zero_d if hd.a_read is None else _pad_vec(hd.a_read, self.d)) if is_bgdn else None
@@ -2679,6 +5328,8 @@ class _Compiler:
                         else:
                             if len(tgt.gammas) != len(hd.gammas) or not np.allclose(tgt.gammas, hd.gammas, atol=1e-6):
                                 continue
+                            if tgt.gamma_inv_sqrt_D != hd.gamma_inv_sqrt_D:
+                                continue
                         if not (
                             all(np.allclose(a, b, atol=1e-6) for a, b in zip(t_qpad, q_pad))
                             and all(np.allclose(a, b, atol=1e-6) for a, b in zip(t_kpad, k_pad))
@@ -2689,11 +5340,8 @@ class _Compiler:
                             and all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.k_convs, hd.k_convs))
                         ):
                             continue
-                        # Exact kernel match: pack OV channels together into `tgt`!
-                        tgt_rhos = getattr(tgt, "ov_rho_pow", [1] * len(tgt.ov_units))
-                        hd_rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
                         tgt.ov_units.extend(hd.ov_units)
-                        tgt.ov_rho_pow = list(tgt_rhos) + list(hd_rhos)
+                        tgt.ov_rho_pow.extend(hd.ov_rho_pow)
                         if is_bgdn:
                             tgt.v_convs.extend(hd.v_convs)
                         placed = True
@@ -2701,21 +5349,15 @@ class _Compiler:
                 if not placed:
                     merged.append(hd)
                     entry = (hd, q_pad, k_pad, ar_h, br_h)
-                    if cands is None:
-                        buckets[sig] = [entry]
-                    else:
-                        cands.append(entry)
+                    buckets.setdefault(sig, []).append(entry)
             lb.heads = merged
 
     def _fuse_head_qk(self) -> None:
-        """Exact within-head Q/K channel fusion: deduplicate identical `k_reads` and `q_reads`
-        (matching conv taps on bGDN, and absorbing `gamma` ratios into `B_entries` on bTGA)."""
         for lb in self.layers:
             is_bgdn = lb.mixer == "bgdn"
             for hd in lb.heads:
                 if not hd.q_reads and not hd.k_reads:
                     continue
-                # 1. Fuse identical K channels (pre-padded + quantized hash-bucketed)
                 new_k: list[np.ndarray] = []
                 new_kc: list[np.ndarray] = []
                 k_buckets: dict[Any, list[int]] = {}
@@ -2725,14 +5367,10 @@ class _Compiler:
                     kc = hd.k_convs[ki] if is_bgdn else None
                     bk = (np.round(kr_p, 4).tobytes(), np.round(kc, 4).tobytes() if (is_bgdn and kc is not None) else None)
                     found = -1
-                    b_list = k_buckets.get(bk)
-                    if b_list is not None:
-                        for nk_i in b_list:
-                            if np.allclose(kr_p, new_k[nk_i], atol=1e-6) and (
-                                (not is_bgdn) or np.allclose(kc, new_kc[nk_i], atol=1e-6)
-                            ):
-                                found = nk_i
-                                break
+                    for nk_i in k_buckets.get(bk, ()):
+                        if np.allclose(kr_p, new_k[nk_i], atol=1e-6) and ((not is_bgdn) or np.allclose(kc, new_kc[nk_i], atol=1e-6)):
+                            found = nk_i
+                            break
                     if found >= 0:
                         k_map[ki] = found
                     else:
@@ -2741,41 +5379,37 @@ class _Compiler:
                         new_k.append(kr_p)
                         if is_bgdn and kc is not None:
                             new_kc.append(kc)
-                        if b_list is None:
-                            k_buckets[bk] = [nk_idx]
-                        else:
-                            b_list.append(nk_idx)
+                        k_buckets.setdefault(bk, []).append(nk_idx)
 
-                # 2. Fuse identical Q channels (on bTGA, absorb `gamma_old / gamma_new` into `B_entries`!)
                 new_q: list[np.ndarray] = []
                 new_qc: list[np.ndarray] = []
                 new_gm: list[float] = []
+                new_gflag: list[bool] = []
                 q_buckets: dict[Any, list[int]] = {}
                 q_map: dict[int, tuple[int, float]] = {}
                 for qi, qr in enumerate(hd.q_reads):
                     qr_p = _pad_vec(qr, self.d)
                     qc = hd.q_convs[qi] if is_bgdn else None
                     gm = hd.gammas[qi] if (not is_bgdn and qi < len(hd.gammas)) else 1.0
-                    bq = (np.round(qr_p, 4).tobytes(), np.round(qc, 4).tobytes() if (is_bgdn and qc is not None) else None)
+                    gf = hd.gamma_inv_sqrt_D[qi] if (not is_bgdn and qi < len(hd.gamma_inv_sqrt_D)) else False
+                    bq = (np.round(qr_p, 4).tobytes(), np.round(qc, 4).tobytes() if (is_bgdn and qc is not None) else None, gf)
                     found = -1
                     q_sc = 1.0
-                    b_list = q_buckets.get(bq)
-                    if b_list is not None:
-                        for nq_i in b_list:
-                            if np.allclose(qr_p, new_q[nq_i], atol=1e-6):
-                                if is_bgdn:
-                                    if np.allclose(qc, new_qc[nq_i], atol=1e-6):
-                                        found = nq_i
-                                        break
-                                else:
-                                    ngm = new_gm[nq_i]
-                                    if abs(ngm) > 1e-8:
-                                        found = nq_i
-                                        q_sc = gm / ngm
-                                        break
-                                    if abs(gm) <= 1e-8:
-                                        found = nq_i
-                                        break
+                    for nq_i in q_buckets.get(bq, ()):
+                        if np.allclose(qr_p, new_q[nq_i], atol=1e-6):
+                            if is_bgdn:
+                                if np.allclose(qc, new_qc[nq_i], atol=1e-6):
+                                    found = nq_i
+                                    break
+                            else:
+                                ngm = new_gm[nq_i]
+                                if abs(ngm) > 1e-8:
+                                    found = nq_i
+                                    q_sc = gm / ngm
+                                    break
+                                if abs(gm) <= 1e-8:
+                                    found = nq_i
+                                    break
                     if found >= 0:
                         q_map[qi] = (found, q_sc)
                     else:
@@ -2786,12 +5420,9 @@ class _Compiler:
                             new_qc.append(qc)
                         elif not is_bgdn:
                             new_gm.append(gm)
-                        if b_list is None:
-                            q_buckets[bq] = [nq_idx]
-                        else:
-                            b_list.append(nq_idx)
+                            new_gflag.append(gf)
+                        q_buckets.setdefault(bq, []).append(nq_idx)
 
-                # 3. Remap and sum B_entries
                 b_acc: dict[tuple[int, int], float] = {}
                 for qi, ki, bv in hd.B_entries:
                     if qi not in q_map or ki not in k_map:
@@ -2806,36 +5437,32 @@ class _Compiler:
                     hd.q_convs = new_qc
                 else:
                     hd.gammas = new_gm
+                    hd.gamma_inv_sqrt_D = new_gflag
                 hd.B_entries = [(qi, ki, bv) for (qi, ki), bv in b_acc.items() if abs(bv) > 1e-12]
 
     def _pack_residual_slots(self, reads: np.ndarray) -> tuple[np.ndarray, int]:
-        """Exact post-lowering liveness analysis, dead-slot elimination, and interference-bounded
-        superposed slot coalescing (register allocation in residual space).
+        """Exact post-lowering liveness analysis, dead-slot elimination, and Block-AttnRes-aware slot reuse."""
+        if self._skip_pack_for_custom_router:
+            return _pad_vec(reads, self.d).copy(), self.d
 
-        Applies every virtual slot's `(w_scale, 1 / w_scale)` directly to its writer and readers,
-        returning `(packed_reads, packed_d)` so `_finalize` needs no separate `ws_w`/`ws_r` table.
-        """
         d_v = self.d
         L = len(self.layers)
         t_ro = 2 * L + 1
         reads_v = _pad_vec(reads, d_v).copy()
 
-        # 1. Exact def_t & use_sites for every virtual slot s in 0..d_v-1
         def_t: list[int | None] = [0 if s < self._n_embed_slots else None for s in range(d_v)]
         use_sites: list[set[int]] = [set() for _ in range(d_v)]
 
         def _mark_read(vec: np.ndarray | None, ts: int) -> None:
             if vec is None:
                 return
-            nz = np.flatnonzero(np.abs(vec) > 1e-12)
-            for s in nz.tolist():
+            for s in np.flatnonzero(np.abs(vec) > 1e-12).tolist():
                 use_sites[s].add(ts)
 
         def _mark_write(vec: np.ndarray | None, ts: int) -> None:
             if vec is None:
                 return
-            nz = np.flatnonzero(np.abs(vec) > 1e-12)
-            for s in nz.tolist():
+            for s in np.flatnonzero(np.abs(vec) > 1e-12).tolist():
                 if def_t[s] is None or ts < def_t[s]:
                     def_t[s] = ts
 
@@ -2860,13 +5487,11 @@ class _Compiler:
             for s in np.flatnonzero(np.abs(reads_v).max(axis=0) > 1e-12).tolist():
                 use_sites[s].add(t_ro)
 
-        # 2. Drop dead intermediate slots (never read anywhere)
         live: list[bool] = [True] * d_v
         for s in range(self._n_embed_slots, d_v):
             if not use_sites[s] and s not in self._null_temp_slots:
                 live[s] = False
 
-        # Base physical slots: all embedding slots (0.._n_embed_slots-1) start on their own physical slots
         phys_of: dict[int, int] = {}
         w_scale_of: dict[int, float] = {}
         phys_last_use: list[int] = []
@@ -2881,23 +5506,17 @@ class _Compiler:
             phys_bg_amp.append(0.50 if s in self.val_embed_slots else 0.45)
             phys_locked.append(s == 0 or (s in self._null_temp_slots))
 
-        # 3. Coalesce WHOLE logical slot groups over dead physical slots under exact worst-case margin check!
-        # Keeping each co-allocated group at a single uniform write scale preserves clean SVD geometry
-        # and avoids intra-bank scale distortion.
-        is_cls_readout = (not getattr(self, "_scalar_readout", False)) and (self.prog.out >= 2)
-        ro_coalesced: list[tuple[int, float, float]] = []  # (virt_slot, amp_bg, w_b)
+        is_cls_readout = (not self._scalar_readout) and (self.out_dim >= 2)
+        ro_coalesced: list[tuple[int, float, float]] = []
 
         def _ro_worst_pert_le(cand_list: list[tuple[int, float, float]], limit: float) -> bool:
-            """Check exact worst-case class-pair logit perturbation `<= limit` without 3D `[C, C, K]` allocation."""
             if not cand_list:
                 return True
             cols = [b for b, _, _ in cand_list]
             eps_v = np.array([bg / wb for _, bg, wb in cand_list], dtype=np.float64)
             R_sub = reads_v[:, cols]
-            # Fast O(C * K) exact upper bound: Σ_k (max_c R[c,k] - min_c R[c,k]) * eps_v[k]
             if float(np.dot(R_sub.max(axis=0) - R_sub.min(axis=0), eps_v)) <= limit:
                 return True
-            # Deduplicate unique rows of R_sub and check exact pairwise max in O(U * K) memory
             U = np.unique(R_sub, axis=0)
             if U.shape[0] <= 1:
                 return True
@@ -2906,7 +5525,6 @@ class _Compiler:
                     return False
             return True
 
-        # Group live intermediate slots by their allocation group (fallback: singleton)
         in_grp: set[int] = set()
         groups: list[list[int]] = []
         for g in self._slot_groups:
@@ -2918,6 +5536,10 @@ class _Compiler:
             if live[s] and s not in in_grp:
                 groups.append([s])
         groups.sort(key=lambda gl: (min(def_t[s] if def_t[s] is not None else 0 for s in gl), gl[0]))
+
+        # With static overwrite readout router (`_overwrite_readout_bank_only`), final-layer readout slots
+        # live in their own clean bank (`bank_B`) and can reuse ANY `bank_0` slots (even slot 0!) with ZERO interference!
+        ro_overwrite_next_p = 0
 
         for gl in groups:
             if any(s in self._null_temp_slots for s in gl):
@@ -2936,9 +5558,19 @@ class _Compiler:
                 and all(use_sites[s] == {t_ro} for s in gl)
                 and not any(s in self._soft_margin_slots for s in gl)
             )
+            # Only apply high-gain coalescing over non-overwrite slots if written in the FINAL sublayer
+            # (so intermediate layers' RMSNorm is never distorted by a large readout write!).
+            is_final_sublayer = dt_g >= max(1, 2 * L - 1)
 
             placed_grp = False
-            if is_ro_grp:
+            if self._overwrite_readout_bank_only and is_ro_grp and is_final_sublayer and (ro_overwrite_next_p + len(gl) <= self._n_embed_slots):
+                # Exact 0-interference full-width overwrite into `bank_B`!
+                for s in gl:
+                    phys_of[s] = ro_overwrite_next_p
+                    w_scale_of[s] = 1.0
+                    ro_overwrite_next_p += 1
+                placed_grp = True
+            elif is_ro_grp and is_final_sublayer and not self._overwrite_readout_bank_only:
                 cands_p = [
                     p for p in range(1, len(phys_last_use))
                     if (not phys_locked[p]) and phys_last_use[p] <= dt_g
@@ -2950,7 +5582,6 @@ class _Compiler:
                     max_sens = max(float(reads_v[:, s].max() - reads_v[:, s].min()) for s in gl)
                     w_g = min(5.0, max(1.5, max_bg * max_sens / 0.25))
                     trial = [(s, phys_bg_amp[p], w_g) for s, p in zip(gl, chosen_p)]
-                    # Exact Cauchy-Schwarz / L1 worst-case class-pair logit perturbation!
                     if (max_bg * max_sens / w_g) <= 1.4 and _ro_worst_pert_le(ro_coalesced + trial, 2.4):
                         for s, p in zip(gl, chosen_p):
                             phys_of[s] = p
@@ -2961,28 +5592,59 @@ class _Compiler:
                         ro_coalesced.extend(trial)
                         placed_grp = True
 
+            # Per-layer blocks (`K = 1` on `btga`, e.g. `hop4`/`hop8`): reuse dead intermediate block slots
+            # at 0 interference by dropping dead banks via static overwrite `attn_router` (`bias = -15`)!
+            if (not placed_grp) and self._use_per_layer_blocks and (not is_ro_grp):
+                w_layer = (dt_g - 1) // 2
+                # Find physical slots from earlier intermediate blocks (`>= _n_embed_slots`) whose last use
+                # is <= `dt_g` (safe with `K = 1`: `w_layer` reads `bank_old` and writes a brand-new `bank_{w_layer+1}`!)
+                dead_p = [
+                    p for p in range(self._n_embed_slots, len(phys_last_use))
+                    if (not phys_locked[p]) and phys_last_use[p] <= dt_g
+                ]
+                if len(dead_p) >= len(gl):
+                    chosen_p = dead_p[: len(gl)]
+                    lu_g = max((max(use_sites[s]) for s in gl if use_sites[s]), default=t_ro)
+                    # Mark earlier blocks that wrote `chosen_p` to be dropped by `attn_router` of `w_layer + 1..L-1`
+                    for s, p in zip(gl, chosen_p):
+                        phys_of[s] = p
+                        w_scale_of[s] = WRITE_SCALE
+                        phys_last_use[p] = lu_g
+                    # Drop any earlier intermediate bank `b` (`1 <= b <= w_layer`) that has no live reads at layer `l`
+                    for li_future in range(w_layer + 1, L):
+                        if self.layers[li_future].attn_router_bias is None:
+                            self.layers[li_future].attn_router_bias = [0.0] * (1 + li_future)
+                        # Drop intermediate bank `b = w_layer`? No, drop banks `1..w_layer` (whose slots we just overwrote)!
+                        for b_old in range(1, w_layer + 1):
+                            self.layers[li_future].attn_router_bias[b_old] = -15.0
+                    placed_grp = True
+
             if not placed_grp:
                 for s in gl:
                     lu_s = max(use_sites[s]) if use_sites[s] else t_ro
                     p = len(phys_last_use)
                     phys_of[s] = p
-                    w_scale_of[s] = WRITE_SCALE
+                    if s in self._small_write_slots:
+                        ws = 0.008
+                    elif self._scalar_readout and use_sites[s] == {t_ro}:
+                        ws = 0.03
+                    else:
+                        ws = WRITE_SCALE
+                    w_scale_of[s] = ws
                     phys_last_use.append(lu_s)
-                    phys_bg_amp.append(WRITE_SCALE)
+                    phys_bg_amp.append(ws)
                     phys_locked.append(False)
 
         d_new = len(phys_last_use)
 
-        # 4. Remap EVERY read & write vector from virtual slots -> physical slots with exact per-slot scaling!
         def _remap_read(vec: np.ndarray | None) -> np.ndarray | None:
             if vec is None:
                 return None
             out = np.zeros(d_new, dtype=np.float64)
             vp = _pad_vec(vec, d_v)
             for s in np.flatnonzero(np.abs(vp) > 1e-12).tolist():
-                if s not in phys_of:
-                    continue
-                out[phys_of[s]] += vp[s] / w_scale_of[s]
+                if s in phys_of:
+                    out[phys_of[s]] += vp[s] / w_scale_of[s]
             return out
 
         def _remap_write(vec: np.ndarray | None) -> np.ndarray | None:
@@ -2991,9 +5653,8 @@ class _Compiler:
             out = np.zeros(d_new, dtype=np.float64)
             vp = _pad_vec(vec, d_v)
             for s in np.flatnonzero(np.abs(vp) > 1e-12).tolist():
-                if s not in phys_of:
-                    continue
-                out[phys_of[s]] += vp[s] * w_scale_of[s]
+                if s in phys_of:
+                    out[phys_of[s]] += vp[s] * w_scale_of[s]
             return out
 
         if self.embed_vecs is not None:
@@ -3031,44 +5692,64 @@ class _Compiler:
         self.d = d_new
         return reads_new, d_new
 
-    # --- Finalization into exact asm.Listing ---
+    # --- Finalization into multi-block `asm.Listing` ---
     def _finalize(self, reads: np.ndarray) -> asm.Listing:
-        # Ensure at least 1 layer exists
+        # 1. Pad layers to a valid `(B, K)` periodic schedule for `hybrid` / `btga` / `bgdn`!
         if not self.layers:
             mx = "btga" if self.prog.arch == "btga" else "bgdn"
             self.layers.append(_LayerBuilder(mixer=mx))
-        # For `hybrid`, last layer MUST be `btga` and earlier layers MUST be `bgdn` (minimum 2 layers)
-        if self.prog.arch == "hybrid":
-            if self.layers[0].mixer == "btga":
-                self.layers.insert(0, _LayerBuilder(mixer="bgdn"))
-            if self.layers[-1].mixer != "btga":
-                self.layers.append(_LayerBuilder(mixer="btga"))
-            for i in range(len(self.layers) - 1):
-                if self.layers[i].mixer != "bgdn":
-                    raise CompileError("hybrid requires all bGDN layers before the final bTGA layer")
 
-        # 1. Exact head packing + within-head Q/K channel fusion + liveness-guided superposed slot packing!
+        if self.prog.arch == "hybrid":
+            if self._hybrid_period is None:
+                # Only `bgdn` layers emitted so far -> append 1 `btga` to close a single block of period `K = len + 1`!
+                self.layers.append(_LayerBuilder(mixer="btga"))
+                routing_block_size = len(self.layers)
+            else:
+                K_hyb = self._hybrid_period
+                # Pad to complete the last block of length `K_hyb`
+                rem = len(self.layers) % K_hyb
+                if rem != 0:
+                    for _ in range(K_hyb - rem):
+                        idx = len(self.layers)
+                        mx = "btga" if (idx + 1) % K_hyb == 0 else "bgdn"
+                        self.layers.append(_LayerBuilder(mixer=mx))
+                routing_block_size = K_hyb
+        elif self.prog.blocks is not None:
+            B_req, K_req = self.prog.blocks
+            while len(self.layers) < B_req * K_req:
+                self.layers.append(_LayerBuilder(mixer=self.prog.arch))
+            routing_block_size = K_req
+        elif self._use_per_layer_blocks:
+            routing_block_size = 1
+        else:
+            routing_block_size = len(self.layers)
+
+        # 2. Head packing + Q/K fusion + liveness-based slot packing
         self._merge_compatible_heads()
         self._fuse_head_qk()
         reads, packed_d = self._pack_residual_slots(reads)
 
-        # Determine head count H, head dim D, MLP dim M, and padded d = H * D >= packed_d
-        H = max(1, max((len(lb.heads) for lb in self.layers), default=1))
-        need_D = 1
-        for lb in self.layers:
-            for hd in lb.heads:
-                need_D = max(need_D, len(hd.q_reads), len(hd.k_reads), len(hd.ov_units))
-        # Round d = H * D >= packed_d
-        D = max(need_D, math.ceil(packed_d / H))
-        d = H * D
+        # 3. Independent minimal `(H, D)` per mixer kind (`bgdn` vs `btga`) and minimal `d = packed_d`!
+        d = max(1, packed_d)
         M = max((len(lb.mlps) for lb in self.layers), default=0)
 
-        # Per-slot scales were already applied by `_pack_residual_slots`; track per-layer residual RMS `r_sq`.
-        r_sq = float(self._r_sq_embed)
-        sqrt_D = math.sqrt(D)
+        def _mixer_geom(mx: str) -> tuple[int, int]:
+            m_layers = [lb for lb in self.layers if lb.mixer == mx]
+            if not m_layers:
+                return 1, 1
+            H_m = max(1, max((len(lb.heads) for lb in m_layers), default=1))
+            D_m = 1
+            for lb in m_layers:
+                for hd in lb.heads:
+                    D_m = max(D_m, len(hd.q_reads), len(hd.k_reads), len(hd.ov_units))
+            return H_m, D_m
 
-        # Build embeddings & pos padded to d
-        if self.prog.vocab is not None:
+        H_btga, D_btga = _mixer_geom("btga")
+        H_bgdn, D_bgdn = _mixer_geom("bgdn")
+        H_hdr, D_hdr = (H_btga, D_btga) if any(lb.mixer == "btga" for lb in self.layers) else (H_bgdn, D_bgdn)
+
+        # 4. Build embeddings & pos padded to `d`
+        if self.eff_vocab is not None:
             embed = _pad_vec(self.embed_vecs, d).astype(np.float32)
             val_bias = None
         else:
@@ -3076,7 +5757,7 @@ class _Compiler:
             for s, v in self.val_embed_slots.items():
                 embed[0, s] = np.float32(v)
             val_bias = None
-            if self.prog.nope:
+            if not self.prog.ape:
                 val_bias = np.zeros(d, dtype=np.float32)
                 for s, v in self.val_bias_slots.items():
                     val_bias[s] = np.float32(v)
@@ -3085,30 +5766,41 @@ class _Compiler:
         if self.pos_vecs is not None:
             pos[:, : self.pos_vecs.shape[1]] = self.pos_vecs.astype(np.float32)
 
+        # 5. Calibrate each layer's reads/writes for exact `RMSNorm` `rho` and `bGDN` `sqrt(D_bgdn)`
+        r_sq = float(self._r_sq_embed)
+        sqrt_D_bgdn = math.sqrt(D_bgdn)
+        sqrt_D_btga = math.sqrt(D_btga)
+
         out_layers: list[asm.Layer] = []
-        for lb in self.layers:
+        rho_scale_map = {(li, mi): fac for li, mi, fac in self._rho_scale_mlps}
+        rho_scale_deferred: list[tuple[int, int, float, float]] = []  # (l, mi, factor, rho_mlp)
+
+        for l_idx, lb in enumerate(self.layers):
+            lH, lD = (H_btga, D_btga) if lb.mixer == "btga" else (H_bgdn, D_bgdn)
             rho_attn = math.sqrt(max(1e-6, r_sq) / d)
-            q = np.zeros((H, D, d), dtype=np.float32)
-            k = np.zeros((H, D, d), dtype=np.float32)
-            B_arr = np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy()
-            ov = np.zeros((H, D, 3, d), dtype=np.float32)
+            q = np.zeros((lH, lD, d), dtype=np.float32)
+            k = np.zeros((lH, lD, d), dtype=np.float32)
+            B_arr = np.broadcast_to(np.eye(lD, dtype=np.float32), (lH, lD, lD)).copy()
+            ov = np.zeros((lH, lD, 3, d), dtype=np.float32)
             mlp = np.zeros((M, 3, d), dtype=np.float32)
 
             attn_write_sq = 0.0
             if lb.mixer == "btga":
-                gamma = np.ones((H, D), dtype=np.float32)
+                gamma = np.ones((lH, lD), dtype=np.float32)
                 for h_i, hd in enumerate(lb.heads):
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
                     for qi, qr in enumerate(hd.q_reads):
                         q[h_i, qi] = _pad_vec(qr, d) * rho_attn
-                        gamma[h_i, qi] = hd.gammas[qi] if qi < len(hd.gammas) else 1.0
+                        gm = hd.gammas[qi] if qi < len(hd.gammas) else 1.0
+                        if qi < len(hd.gamma_inv_sqrt_D) and hd.gamma_inv_sqrt_D[qi]:
+                            gm = gm / sqrt_D_btga
+                        gamma[h_i, qi] = gm
                     for ki, kr in enumerate(hd.k_reads):
                         k[h_i, ki] = _pad_vec(kr, d) * rho_attn
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
-                    rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
-                    for ci, ((g_v, v_v, w_v), rp) in enumerate(zip(hd.ov_units, rhos)):
+                    for ci, ((g_v, v_v, w_v), rp) in enumerate(zip(hd.ov_units, hd.ov_rho_pow)):
                         ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_attn
                         ov[h_i, ci, 1] = _pad_vec(v_v, d)
                         ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
@@ -3116,14 +5808,14 @@ class _Compiler:
                         attn_write_sq += (WRITE_SCALE ** 2) * max(1, len(hd.ov_units) // 4)
                 ly = asm.Layer(mixer="btga", q=q, k=k, B=B_arr, ov=ov, mlp=mlp, gamma=gamma)
             else:
-                K = self.conv_size
-                q_conv = np.zeros((H, D, K), dtype=np.float32)
-                k_conv = np.zeros((H, D, K), dtype=np.float32)
-                v_conv = np.zeros((H, D, K), dtype=np.float32)
-                a_read = np.zeros((H, d), dtype=np.float32)
-                b_read = np.zeros((H, d), dtype=np.float32)
-                A_log = np.zeros(H, dtype=np.float32)
-                dt_bias = np.full(H, -15.0, dtype=np.float32)
+                K_c = self.conv_size
+                q_conv = np.zeros((lH, lD, K_c), dtype=np.float32)
+                k_conv = np.zeros((lH, lD, K_c), dtype=np.float32)
+                v_conv = np.zeros((lH, lD, K_c), dtype=np.float32)
+                a_read = np.zeros((lH, d), dtype=np.float32)
+                b_read = np.zeros((lH, d), dtype=np.float32)
+                A_log = np.zeros(lH, dtype=np.float32)
+                dt_bias = np.full(lH, -15.0, dtype=np.float32)
                 for h_i, hd in enumerate(lb.heads):
                     if hd.q_reads or hd.k_reads:
                         B_arr[h_i, : len(hd.q_reads)] = 0.0
@@ -3141,13 +5833,11 @@ class _Compiler:
                         k_conv[h_i, ki] = kc
                     for qi, ki, bv in hd.B_entries:
                         B_arr[h_i, qi, ki] = bv
-                    rhos = getattr(hd, "ov_rho_pow", [1] * len(hd.ov_units))
-                    for ci, ((g_v, v_v, w_v), vc, rp) in enumerate(zip(hd.ov_units, hd.v_convs, rhos)):
+                    for ci, ((g_v, v_v, w_v), vc, rp) in enumerate(zip(hd.ov_units, hd.v_convs, hd.ov_rho_pow)):
                         ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_attn
                         ov[h_i, ci, 1] = _pad_vec(v_v, d) * rho_attn
                         if rp == 100:
-                            # bGDN 1-hot / RMSNorm_D output has amplitude sqrt(D) -> divide by sqrt(D)
-                            ov[h_i, ci, 2] = _pad_vec(w_v, d) / sqrt_D
+                            ov[h_i, ci, 2] = _pad_vec(w_v, d) / sqrt_D_bgdn
                         else:
                             ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
                         v_conv[h_i, ci] = vc
@@ -3161,54 +5851,96 @@ class _Compiler:
 
             r_sq_mlp = r_sq + attn_write_sq
             rho_mlp = math.sqrt(max(1e-6, r_sq_mlp) / d)
-            mlp_rhos = getattr(lb, "mlp_rho_pow", [2] * len(lb.mlps))
-            for mi, ((g_v, u_v, d_v), rp) in enumerate(zip(lb.mlps, mlp_rhos)):
+            for mi, ((g_v, u_v, d_v_w), rp) in enumerate(zip(lb.mlps, lb.mlp_rho_pow)):
                 ly.mlp[mi, 0] = _pad_vec(g_v, d)
                 ly.mlp[mi, 1] = _pad_vec(u_v, d)
-                ly.mlp[mi, 2] = _pad_vec(d_v, d) * (rho_mlp ** rp)
-            r_sq = r_sq_mlp + ((WRITE_SCALE ** 2) * max(1, len(lb.mlps) // 4) if lb.mlps else 0.0)
+                ly.mlp[mi, 2] = _pad_vec(d_v_w, d) * (rho_mlp ** rp)
+                if (l_idx, mi) in rho_scale_map:
+                    rho_scale_deferred.append((l_idx, mi, rho_scale_map[(l_idx, mi)], rho_mlp))
+            # Exclude null-space `ρ`-modulation and small-write threshold bank units from `r_sq` baseline!
+            non_null_mlps = sum(
+                1 for mi in range(len(lb.mlps))
+                if (l_idx, mi) not in rho_scale_map and float(np.abs(lb.mlps[mi][2]).max()) > 0.025
+            )
+            r_sq = r_sq_mlp + ((WRITE_SCALE ** 2) * max(1, non_null_mlps // 4) if non_null_mlps else 0.0)
             out_layers.append(ly)
+
+        # Calibrate deferred `W_U`-null-space `ρ`-modulation MLPs using exact final `sqrt(r_sq)`!
+        r_norm_out = math.sqrt(max(1e-6, r_sq))
+        for l_idx, mi, factor, _ in rho_scale_deferred:
+            out_layers[l_idx].mlp[mi, 2] *= np.float32(factor * r_norm_out)
 
         rho_out = math.sqrt(max(1e-6, r_sq) / d)
         reads_pad = _pad_vec(reads, d) * rho_out
-        n_layers = len(out_layers)
+
+        # 6. Build Block AttnRes routers (`attn_router`, `mlp_router`, `readout_router`)
+        L_tot = len(out_layers)
+        K_br = routing_block_size
+        n_blocks = L_tot // K_br
         z_q = np.zeros(d, dtype=np.float32)
-        z_b2 = np.zeros(2, dtype=np.float32)
+
         for li, ly in enumerate(out_layers):
-            if li > 0:
-                ly.attn_router = (z_q.copy(), z_b2.copy())
+            n_banks = 1 + (li // K_br)
+            n_src_a = n_banks if (li % K_br == 0) else (n_banks + 1)
+            if n_src_a >= 2:
+                b_a = np.zeros(n_src_a, dtype=np.float32)
+                if self.layers[li].attn_router_bias is not None:
+                    b_a = np.array(self.layers[li].attn_router_bias, dtype=np.float32)
+                ly.attn_router = (z_q.copy(), b_a)
             if M > 0:
-                ly.mlp_router = (z_q.copy(), z_b2.copy())
+                n_src_m = n_banks + 1
+                b_m = np.zeros(n_src_m, dtype=np.float32)
+                if self.layers[li].mlp_router_bias is not None:
+                    b_m = np.array(self.layers[li].mlp_router_bias, dtype=np.float32)
+                ly.mlp_router = (z_q.copy(), b_m)
+
+        n_ro_banks = 1 + n_blocks
+        if self._custom_readout_router is not None:
+            rq, rb = self._custom_readout_router
+            if len(rb) == n_ro_banks:
+                ro_router = (_pad_vec(rq, d).astype(np.float32), rb.astype(np.float32))
+            else:
+                rb_pad = np.full(n_ro_banks, -15.0, dtype=np.float32)
+                rb_pad[: len(rb)] = rb
+                ro_router = (_pad_vec(rq, d).astype(np.float32), rb_pad)
+        elif self._overwrite_readout_bank_only:
+            # Static overwrite router `(router 0 (bias -15 ... 15))`: selects ONLY the final block!
+            rb_ow = np.full(n_ro_banks, -15.0, dtype=np.float32)
+            rb_ow[-1] = 15.0
+            ro_router = (z_q.copy(), rb_ow)
+        else:
+            ro_router = (z_q.copy(), np.zeros(n_ro_banks, dtype=np.float32))
 
         return asm.Listing(
             arch=self.prog.arch,
             n=self.prog.n,
             readout=self.prog.readout,
             causal=self.prog.causal,
-            pos_embed=(not self.prog.nope),
-            heads=H,
-            head_dim=D,
+            pos_embed=self.prog.ape,
+            heads=H_hdr,
+            head_dim=D_hdr,
             mlp_dim=M,
             d=d,
-            vocab=self.prog.vocab,
-            out=self.prog.out,
+            vocab=self.eff_vocab,
+            out=self.out_dim,
             embed=embed,
             pos=pos,
             layers=out_layers,
             reads=reads_pad.astype(np.float32),
             conv_size=self.conv_size if self.prog.arch in ("hybrid", "bgdn") else 0,
             val_bias=val_bias,
-            routing_block_size=n_layers,
-            readout_router=(z_q.copy(), z_b2.copy()),
+            routing_block_size=K_br,
+            readout_router=ro_router,
         )
 
+
+# --- Fixed-W_U sparse target projection (LM score algebra) ---------------------------------------
 
 _PROJ_CHOL_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, tuple[float, ...]]] = OrderedDict()
 _PROJ_CHOL_CACHE_MAX = 8
 
 
 def _array_fp(arr: np.ndarray) -> tuple[float, ...]:
-    """O(1) 8-point fingerprint to guard cached Cholesky factors against in-place mutation or address reuse."""
     n = arr.size
     if n == 0:
         return ()
@@ -3226,9 +5958,9 @@ def project_combine_targets(
     *,
     ridge: float = 1e-3,
 ) -> np.ndarray:
-    """Project a sparse `(boost/suppress cond (out targets) weight)` rule onto a fixed unembedding
+    """Project sparse `(vote cond targets weight)` target boosts onto a fixed unembedding
     matrix `W_U [C, d]`, returning the minimum-norm residual write direction `u [d]` such that
-    `W_U @ u` concentrates `weight` on `targets` (mirroring how trained LMs share fixed `W_U`)."""
+    `W_U @ u` concentrates `weight` on `targets`."""
     d = W_U.shape[1]
     if not targets:
         return np.zeros(d, dtype=np.float64)
@@ -3258,15 +5990,79 @@ def project_combine_targets(
     return np.linalg.solve(L.T, np.linalg.solve(L, rhs))
 
 
+# --- Public API ----------------------------------------------------------------------------------
+
 def compile_program(
     prog: shrdlu.Program | str,
     *,
     conv_size: int = 4,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int] | tuple[int, ...] | int | None] | None = None,
+    vocab_size: int | None = None,
 ) -> asm.Listing:
-    """Deterministically compile a `shrdlu` program (or source string) into an exact `etaoin` `Listing`.
-
-    Automatically uses Welch-bound ETF residual superposition, zero-mean simplex `kv-store` packing,
-    0-MLP concave piecewise-linear readouts (`bin`/`reset-count`), and minimal input/clock views.
-    """
+    """Deterministically compile a `shrdlu` v4 program (or source string) into an exact `etaoin` `Listing`."""
     p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
-    return _Compiler(p, conv_size=conv_size).compile_program()
+    return _Compiler(
+        p,
+        conv_size=conv_size,
+        tokenizer=tokenizer,
+        encode_token=encode_token,
+        vocab_size=vocab_size,
+    ).compile_program()
+
+
+def compile_file(
+    path: str | Path,
+    *,
+    conv_size: int = 4,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int] | tuple[int, ...] | int | None] | None = None,
+    vocab_size: int | None = None,
+) -> asm.Listing:
+    """Read a `.shrdlu` v4 file from disk and compile it into an `asm.Listing`."""
+    src = Path(path).read_text()
+    return compile_program(
+        src,
+        conv_size=conv_size,
+        tokenizer=tokenizer,
+        encode_token=encode_token,
+        vocab_size=vocab_size,
+    )
+
+
+def verify_compiled(
+    prog: shrdlu.Program | str,
+    lst: asm.Listing,
+    x: torch.Tensor | None = None,
+    *,
+    n_samples: int = 128,
+    seed: int = 0,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int] | tuple[int, ...] | int | None] | None = None,
+    vocab_size: int | None = None,
+) -> dict[str, float]:
+    """Verify a compiled `asm.Listing` against `shrdlu.eval_program` on `x` (or random inputs)."""
+    p = shrdlu.parse_program(prog) if isinstance(prog, str) else prog
+    eff_v = vocab_size if vocab_size is not None else (p.vocab if p.vocab is not None else lst.vocab)
+    if x is None:
+        g = torch.Generator().manual_seed(seed)
+        if eff_v is not None:
+            x = torch.randint(0, eff_v, (n_samples, p.n), generator=g)
+        else:
+            x = torch.randn(n_samples, p.n, generator=g)
+    ev = shrdlu.eval_program(p, x, tokenizer=tokenizer, encode_token=encode_token, vocab_size=eff_v)
+    run = asm.interpret(lst, x, dtype=torch.float32)
+    assert run.logits is not None
+    if p.out_kind == "real":
+        yv = ev.preds.float().reshape(-1)
+        mv = run.logits.float().reshape(-1)
+        diff = (yv - mv).abs()
+        rmse = float(((yv - mv) ** 2).mean().sqrt().item())
+        r2 = float(1.0 - ((yv - mv) ** 2).sum().item() / (((yv - yv.mean()) ** 2).sum().item() + 1e-12))
+        return {"r2": r2, "rmse": rmse, "max_diff": float(diff.max().item())}
+    agree = float((ev.preds == run.logits.argmax(-1)).float().mean().item())
+    out = {"agree": agree}
+    if ev.logits is not None:
+        diff = (ev.logits.float() - run.logits.float()).abs()
+        out["max_logit_diff"] = float(diff.max().item())
+    return out

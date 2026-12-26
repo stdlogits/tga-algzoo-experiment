@@ -451,7 +451,8 @@ def main(argv: list[str] | None = None) -> None:
             g = torch.Generator().manual_seed(args.seed)
             x, y = sample_batch(args.task, prog.n, args.n_samples, generator=g, input_range=prog.vocab)
             res = shrdlu.eval_program(prog, x)
-            if prog.out == 1:
+            is_scalar = prog.out_kind == "real" or prog.out == 1
+            if is_scalar:
                 yv = y.float().reshape(-1)
                 pv = res.preds.float().reshape(-1)
                 r2 = float(1.0 - ((yv - pv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
@@ -462,10 +463,11 @@ def main(argv: list[str] | None = None) -> None:
             ran_check = True
         if args.etaoin is not None:
             lst = asm.parse(Path(args.etaoin).read_text())
-            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, prog.vocab, prog.out):
+            exp_out = 1 if prog.out_kind == "real" else prog.out
+            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, prog.vocab, exp_out):
                 raise SystemExit(
                     f"program/listing mismatch: shrdlu has (readout={prog.readout}, n={prog.n}, "
-                    f"vocab={prog.vocab}, out={prog.out}) vs etaoin (readout={lst.readout}, "
+                    f"vocab={prog.vocab}, out={exp_out}) vs etaoin (readout={lst.readout}, "
                     f"n={lst.n}, vocab={lst.vocab}, out={lst.out})"
                 )
             g = torch.Generator().manual_seed(args.seed)
@@ -476,7 +478,7 @@ def main(argv: list[str] | None = None) -> None:
             )
             res = shrdlu.eval_program(prog, x)
             run = asm.interpret(lst, x)
-            if prog.out == 1:
+            if prog.out_kind == "real" or prog.out == 1:
                 mv = run.logits.float().reshape(-1)
                 pv = res.preds.float().reshape(-1)
                 r2 = float(1.0 - ((mv - pv) ** 2).sum() / (((mv - mv.mean()) ** 2).sum() + 1e-12))
@@ -515,7 +517,7 @@ def main(argv: list[str] | None = None) -> None:
             ev = shrdlu.eval_program(prog, x)
             run = asm.interpret(lst, x)
             v_stream = sys.stdout if args.out else sys.stderr
-            if prog.out == 1:
+            if prog.out_kind == "real" or prog.out == 1:
                 yv = ev.preds.float().reshape(-1)
                 mv = run.logits.float().reshape(-1)
                 r2 = float(1.0 - ((yv - mv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))

@@ -1,17 +1,15 @@
-# Compiler (`shrdlu → etaoin`)
+# Compiler (`shrdlu v4 → etaoin`)
 
-*Implementation: `tga_algzoo/compile.py` (`compile_program`, `project_combine_targets`), lowering `btga`, `hybrid`, and `bgdn` [shrdlu](shrdlu.md) programs directly to exact [etaoin](etaoin.md) listings.*
+*Implementation: `tga_algzoo/compile.py` (`compile_program`, `compile_file`, `verify_compiled`, `project_combine_targets`), lowering `btga`, `hybrid`, and `bgdn` [shrdlu v4](shrdlu.md) programs directly to exact [etaoin](etaoin.md) listings with multi-block `(blocks B K)` scheduling and Block AttnRes routers.*
 
-The **compiler** translates a `shrdlu` circuit program into a compact, naturalistic `etaoin` listing that assembles directly into a working PyTorch model via `asm.assemble`:
+The **compiler** translates a `shrdlu` v4 circuit program into a compact, naturalistic `etaoin` listing that runs directly in `asm.interpret` and assembles into a PyTorch model via `asm.assemble`:
 
 ```text
 python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  weights
 python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
-Compilation is **deterministic and zero-search**: it does not tune weights with SGD or search over candidate architectures. Instead, it expands macros, schedules data dependencies into minimal layers, allocates a superposed residual stream with live-range slot reuse, and lowers each circuit into the same compact unit-bank motifs that simplified trained `btga` / `hybrid` / `bgdn` models learn.
-
-Exact `etaoin → shrdlu → etaoin` identity round-tripping is not required: decompiling a trained model and recompiling its `shrdlu` program acts as higher-order structural simplification, often emitting a smaller, cleaner listing than local `etaoin → etaoin` pruning.
+Compilation is **deterministic and zero-search**: it does not tune weights with SGD or search over candidate architectures. Instead, it expands v4 macros, analyzes input usage and equivalence classes, schedules multi-block DBC dependencies, allocates minimal residual width with Block AttnRes slot reuse, and lowers each circuit into compact unit-bank motifs matching simplified trained `btga` / `hybrid` / `bgdn` models.
 
 ---
 
@@ -19,68 +17,71 @@ Exact `etaoin → shrdlu → etaoin` identity round-tripping is not required: de
 
 ```mermaid
 flowchart LR
-    A["prog.shrdlu"] --> B["1. Macro Expansion<br/>& Type/Range Analysis"]
-    B --> C["2. Superposed Embedding<br/>& Live-Range Slot Allocator"]
-    C --> D["3. Algebraic & Trained-Model<br/>Lowering Passes"]
-    D --> E["4. Head Packing, Q/K Fusion<br/>& RMSNorm Calibration"]
+    A["prog.shrdlu"] --> B["1. Macro Expansion<br/>& Static Validation"]
+    B --> C["2. Usage-Driven Input<br/>Representations"]
+    C --> D["3. Multi-Block DBC<br/>Unit-Bank Lowering"]
+    D --> E["4. Head Packing, Q/K Fusion,<br/>Block AttnRes & Calibration"]
     E --> F["model.etaoin"]
 ```
 
 ### 1. Macro expansion, typing, and zero-unit linear folding
 
-Standard `shrdlu` macros (`diff`, `prefix-sum`, `step-index`, `reset-count`, `latch`, `latch~`, `mean`, `frac`, `hist-of`, `quantize`, `gather`, `exists?`, `prefix-or`, `in?`, `attend`, `first-where`, `last-where`, `argmax-of`, `max-of`, `sq`, `even?`, `odd?`, etc.) expand into core forms. The compiler then tracks each `LinearStream`'s structural type (`real`, `bool`, `enum`, `pos`, `vec`, `logits`), active domain, and `(layer_ready, sublayer_ready)` schedule:
+Standard v4 macros (`cond`, `case`, `<>`, `<=`, `>=`, `or`, `min`, `abs`, `argmin`, `none?`, `cumsum`, `dot`, `one-hot`, `bin`, `cur-pos`, `cur-len`, `window`, `ngram?`, `prefix-sum`, `prefix-count`, `prefix-any?`, `prefix-parity`, `step-index`, `since`, `latch`, `latch~`, `ema`, `dict-lookup`, `mean`, `sum`, `frac`, `count`, `exists?`, `gather`, `lookup`, `lookup-last`, `argmax-of`, `max-of`, `rank`, `kth-largest`, `prev-same`, `window-argmax`, `ptr-hop`, `hist`, `count-of`, `mode`, `cdf`, `vote`, `->`, `in?`, `between?`) expand into core forms and pass `shrdlu.check_program`.
 
-- **0-unit linear operations:** `+`, `-`, `(* s c)`, `(/ s c)`, `not`, `(one-hot s)`, `(cumsum-vec v)`, constant `(vec-ref v i)`, and pure functions of `pos` (when `pos_embed` is present) consume **zero** attention or MLP units — they fold directly into downstream read vectors.
-- **Disjoint boolean sums (`in?`, `or`):** On discrete streams, membership predicates like `(in? in (2 5))` or disjoint `or`s sum the corresponding simplex/one-hot basis vectors in **0 units** rather than allocating MLP threshold cascades.
-- **Lazy lag folding (`shift`):** On `hybrid`/`bgdn`, `(shift k expr)` stays lazy whenever its consumer is a `bGDN` head (`kv-store`, `kv-get`, or multi-tap `v_conv`), folding directly into `k_conv` / `q_conv` / `v_conv` taps with 0 extra layers.
+Zero-unit operations fold directly into downstream read vectors:
+- Affine ops (`+`, `-`, `(* x c)`, `(/ x c)`, unary `-`, 1-arg `(+ v)`), casts (`real`, `int`), intrinsics (`len`, `domain`), `not`, `(vec ...)`, `(one-hot tok [C])`, `(cumsum v)`, constant `(ref v i)`, `(vote cond targets [w])`, `(div in p)` / `(% in p)` on discrete streams, and disjoint boolean combinations (`in?`, `or`).
+- Nested `if` chains (from `cond`/`case`) returning distinct output classes emit a **0-MLP linear precedence readout**; `(bin x cutpoints)` with constant increasing cutpoints and `(since reset?)` emit **0-MLP concave piecewise-linear readouts**; final `(< a b)` on `(out 2)` (`majority`) emits a **0-MLP linear readout**.
 
-### 2. Residual-stream geometry: natural norms, superposition, and dead-slot reuse
+### 2. Usage-driven input representations
 
-Real trained models never inflate a giant anchor coordinate (`12×` norm spike) or waste one orthogonal residual slot per temporary variable. The compiler mirrors that directly:
+Before lowering, `_analyze_input_usage` selects the minimal natural $O(1)$ geometry for `in` and `pos`:
 
-- **Natural $O(1)$ embedding geometry (`_etf_frame`):** Discrete `in` and `pos` embeddings are packed onto unit-norm equiangular tight frames (Welch/ETF superposition when the number of symbols exceeds the base width, simplex otherwise) alongside a natural unit anchor slot `one_slot`, keeping pre-sublayer RMSNorm $\rho = O(1)$.
-- **Always-on superposition & $M > d$ `cond` packing:** Mutually exclusive multi-branch `cond` / `case` outputs (`≥ 4` branches) pack into a Welch/ETF superposed output frame (`_emit_step_mlp_vec`), compressing residual width well below naive orthogonal one-hot allocation.
-- **Live-range slot allocator:** Tracks last-use AST liveness across expressions and reuses dead residual slots across non-overlapping layers, keeping `d` close to the problem's true bottleneck width.
+- **Equivalence-class quotient (`embed`):** Automatically merges input tokens that no AST occurrence distinguishes (`since_zero` collapses `{1..3}` to 1 class; `flip_flop` collapses `{2..7}` to 1 class in a 3-class `(val, is_write)` layout with `d = 3`).
+- **Direct Fourier circle embeddings:** When `in` is used solely inside modular addition `(% (+ ... ...) p)` (`modadd`), tokens embed directly onto 2 harmonics `(cos(2πk·in/p), sin(2πk·in/p))` (`4` slots for any `p`).
+- **Binary hypercube `{-1, +1}^b` vs. simplex vs. Welch ETF:** Wide discrete lookup streams (`kv_overflow`, `hop4`, `hop8`, `reverse`) use `b = ceil(log2 V)` hypercube bits, giving `O(log V)` (`2b`) Q/K equality channels and `b` OV channels. Continuous-score `argmax-of` uses simplex or Welch ETF so soft attention averaging preserves argmax order.
+- **Dead-input omission:** Unused `pos` under `ape` allocates 0 slots.
 
-### 3. Trained-model-inspired lowering passes
+### 3. Multi-block DBC lowering & Block AttnRes routers
 
-Each `shrdlu` primitive lowers to the compact unit motif observed in simplified trained models:
-
-| `shrdlu` motif | Compiled realization |
+| `shrdlu` v4 mechanism | Compiled DBC realization |
 |---|---|
-| `uniform` pooling (`mean`, `frac`, `hist-of`, `mean (one-hot in)`) | **0 Q/K channels**, `bTGA` uniform OV bundle (`hist` / `since_zero` use concave piecewise-linear readouts with **0 MLPs**) |
-| Local discrete threshold at `attn` (`(< a b)` on `btga`) | **1 constant-`v` OV sigmoid unit** (`_emit_const_v_ov_step`): 0 Q/K, 0 MLPs, half a layer shallower than an MLP threshold |
-| Multi-tap lag linear combo (`(- x (shift 1 x))` on `bgdn`/`hybrid`) | **1 stateless `K`-tap `bGDN` `v_conv` head** (`_try_compile_bgdn_conv_linear`), 0 MLPs |
-| Hard boolean latch (`(accum (if w 0 1) (if w v 0))`) | **1-channel `RMSNorm_D` `bGDN` latch**: `α = 0` on write, `α = 1` on hold, **1 OV channel, 0 MLPs** |
-| Associative map (`kv-store` / `kv-get`) | **1 `bGDN` layer** with `β ≈ 1` overwrite, conv-aligned `(k, v, q)`, `B_h` bijection, and **simplex-packed `V_out - 1` OV channels** |
-| Parity / finite group (`toggle`, `scan-group`) | **1 `bGDN` layer** with negative-eigenvalue Householder reflection (`α = 1, β = 2`) |
-| Attention routing (`=`, `<>`, `<`, `where`, `lex`, `steer`, `=~`, `rank~`) | `bTGA` separate Q/K banks wired via `B_h`; `-select`/`-select~` negate score and write |
-| Local nonlinearities (`abs`, `min`, `max`, `(* a b)`, `xor`, `bin`, `cond`, `(% (+ a b) p)`) | 1–4 SwiGLU MLP units (`(% (+ a b) p)` uses $O(K)$ Fourier clock quadrature instead of $O(p^2)$ lookup) |
-| Probabilistic readout (`combine`, `scale-temp`) | Sparse readout writes (or `project_combine_targets(W_U, targets, weight)` for fixed/tied `W_U`); `scale-temp` emits 1 `W_U`-null-space MLP unit |
+| `(prev expr [k] [pad])`, linear lag combos, `(ngram? pat x)` | Lazy `bGDN` `q_conv`/`k_conv`/`v_conv` folding (0 extra layers); multi-tap conv linear filter (`v_conv`, 0 MLPs); 1-channel `bGDN` `K*V`/gate `ngram?` detector (0 MLPs); `ape` `gather` on `btga`. |
+| `(prefix-parity pred)` / `(prefix-any? pred)` / `(since reset?)` | 1-layer `bGDN`: Householder `β = 2` reflection (`prefix-parity`), **0-MLP `bGDN` `output_norm`** (`prefix-any?`), and 0-MLP concave resetting counter (`since`). |
+| `(scan decay val [init])` / `(scan~ ...)` / `(step-index)` | Exact-constant-reference `bGDN` linear/EMA scan (`S_ref(t) = βR` via 2-tap impulse conv, exact differential `SiLU(v) - SiLU(-v) = v`, scalar & `vec`); **0-MLP continuous monotonic `bGDN` clock** when `(step-index)` is used as an attention tie-breaker (`kv_overflow`), or telescoping ETF `pos` for `argmax`. |
+| `(scan-dict decay key val [mode])` + `(ref d q [default])` | 1-layer `bGDN` with conv-aligned `(k, v, q)`, `'overwrite` (`β = 1`, simplex-packed `V - 1` OV channels), `'add`, `'flip` (`β = 2` Householder), dynamic `decay`/reset (`α_t`), composite 2-element `vec` keys, and `(case q ...)` remapping folded directly into `B_h` (0 MLPs). |
+| `(scan-group group elem [init])` | `(mod+ p)` (Householder for `p = 2`, centered prefix-sum + bounded mod for `p >= 3`) and semidirect-product `bGDN` decomposition for non-Abelian `s3-mul` ($D_3$) and `d4-mul` ($D_4$). |
+| `(attend (j) score val [default])` / `(attend~ ...)` + `(at j expr)` | Uniform 0-QK pooling; masked `(if pred score -inf)` + same-head OV match detector for `default`/`'none`; `O(log V)` hypercube equality; direct `Q --B_h--> K` bilinear/dot wires; 1 signed `B_h` matrix for `paired?` and arbitrary positional relations; anti-pointers `(- (attend (j) (- sc) ...))`; **0-QK gated OV** (`count-of`/`hist`) and **0-QK staggered-threshold gated OV** (`rank`/`2nd_argmax`); calibrated `1/√D_h` unit-temperature softmax for `attend~`. |
+| Local math, `if` / `if~`, LM score scaling | Exact 2-unit SwiGLU `*`; 1-unit OV sigmoid `<~`; **1-unit `W_U`-null-space `ρ`-modulation** for final `(* scores conf)`; honest hole `(? ...)` lowers to typed zeros. |
+| **Multi-block `(blocks B K)`** | `hybrid` automatically schedules arbitrary `bGDN` ↔ `bTGA` interleavings across `B` blocks of period `K >= 2` (or honors an explicit `(blocks B K)` header). |
+| **Block AttnRes routers** | **Static overwrite routers** `(router 0 (bias -15 ... 15))` give 0-unit, 0-interference full-width slot reuse across layers (`reverse`, `hop4`, `hop8` stays constant `d = 10`). **Dynamic routers** `(router q b)` select banks dynamically in 0 MLPs (`flip_flop` runs in `d = 3`, 1 OV channel, 0 MLPs). |
 
-### 4. Finalization: head packing, Q/K fusion, and RMSNorm calibration
+### 4. Finalization: head packing, Q/K fusion, slot packing, and calibration
 
-Before emitting the `Listing`, `_finalize` runs three exact structural optimizations:
-1. **Compatible head packing (`_merge_compatible_heads`):** Merges `bTGA` heads sharing identical `(q_reads, k_reads, gammas, B_entries)` (especially `uniform` 0-QK / constant-`v` OV heads) and compatible non-`RMSNorm_D`-coupled `bGDN` heads into fewer heads.
-2. **Within-head Q/K channel fusion (`_fuse_head_qk`):** Deduplicates identical Q or K read vectors inside each head and folds their combined coefficients directly into `B_h`, shrinking `Q`/`K` unit counts without changing attention scores.
-3. **Exact `RMSNorm` / `rho` calibration:** Compensates each layer's read scales for the exact pre-sublayer `ρ` (and `bGDN` `RMSNorm_D` scale `1/√D`) so compiled programs match `shrdlu.eval_program` cleanly out of the box.
+1. **Compatible head packing (`_merge_compatible_heads`):** Merges `bTGA` and compatible `bGDN` heads sharing identical kernels.
+2. **Within-head Q/K fusion (`_fuse_head_qk`):** Deduplicates identical Q/K read vectors and folds combined weights into `B_h`.
+3. **Liveness & Block AttnRes slot packing (`_pack_residual_slots`):** Eliminates dead slots and reuses physical slots via static overwrite routers (when safe) or margin-bounded readout coalescing.
+4. **Independent per-mixer geometry & exact `RMSNorm` calibration:** Emits minimal `d = packed_d` with independent `(H_btga, D_btga)` and `(H_bgdn, D_bgdn)`, compensating every layer and deferred `W_U`-null-space `ρ`-modulation unit for exact pre-sublayer `ρ` and `bGDN` `1/√D`.
 
 ---
 
 ## Python API
 
 ```python
-from tga_algzoo import asm, compile as shrdlu_compile, shrdlu
+from tga_algzoo import asm, compile as shrdlu_compile
 
 src = """
-(hybrid (n 13) (in 8) (out 4) (readout last) causal nope
-  (define k (shift 2 in))
-  (define v (shift 1 in))
-  (kv-get (kv-store (if (< k 4) k 'none) (- v 4)) in))
+(hybrid (n 13) (in 8) (out 4) (readout last)
+  (define k (prev in 2))
+  (define v (prev in 1))
+  (ref (scan-dict 1 (if (< k 4) k 'none) (- v 4)) in))
 """
 lst = shrdlu_compile.compile_program(src)
+metrics = shrdlu_compile.verify_compiled(src, lst)     # {"agree": 1.0}
 model = asm.assemble(lst, task="kv_overwrite")
 
-# Project sparse `(combine ...)` target boosts onto a fixed/tied unembedding matrix W_U:
+# Compile directly from a `.shrdlu` file:
+lst_from_file = shrdlu_compile.compile_file("program.shrdlu")
+
+# Project sparse `(vote ...)` target boosts onto a fixed/tied unembedding matrix W_U:
 w_resid = shrdlu_compile.project_combine_targets(W_U, targets=[42, 99], weight=1.5)
 ```
