@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, relp, shrdlu
+from tga_algzoo import asm, interp, relp, shrdlu
 from tga_algzoo.compile import compile_program
 from tga_algzoo.decompile import DecompileConfig, _select_sharp_targets, decompile
 
@@ -137,23 +137,24 @@ def test_etaoin_heterogeneous_routed_roundtrip_and_rotation_invariance():
 
 
 def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
-    """Unified `decompile` lifts associative `kv-get` induction, sharp-reset `latch`, `dup-copy`, and honest holes."""
-    # 1. Compiled hybrid induction (kv-store on bGDN)
+    """Unified `decompile` lifts v4 associative `dict-lookup`/`scan-dict` induction, sharp-reset `latch`,
+    causal `attend`/`prev-same` dup-copy, and honest holes."""
+    # 1. Compiled hybrid induction (dict-lookup / scan-dict on bGDN)
     lst_ind = compile_program("""
-        (hybrid (n 12) (in 8) (out 9) (readout all) causal nope
-          (kv-get (kv-store (shift 1 in) in) in 'none))
+        (hybrid (n 12) (in 8) (out 8 none) (readout all)
+          (dict-lookup (prev in) in in 'none))
     """)
     g = torch.Generator().manual_seed(5)
     x_ind = torch.randint(0, 8, (64, 12), generator=g)
     x_ind[:, 6:10] = x_ind[:, 1:5]
     res_ind = decompile(lst_ind, x_ind, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_ind.stats["check_issues"] == []
-    assert "kv-get" in res_ind.text and "kv-store" in res_ind.text
+    assert ("dict-lookup" in res_ind.text) or ("scan-dict" in res_ind.text)
     assert len(res_ind.edges) > 0
 
     # 2. Compiled hybrid latch (sharp-reset alpha on bGDN)
     lst_lat = compile_program("""
-        (hybrid (n 12) (in 8) (out 3) (readout all) causal nope
+        (hybrid (n 12) (in 8) (out 2 none) (readout all)
           (latch (< in 2) in 'none))
     """)
     x_lat = torch.randint(0, 8, (64, 12), generator=g)
@@ -161,16 +162,16 @@ def test_decompile_lm_lifts_compiled_hybrid_induction_and_latch():
     assert res_lat.stats["check_issues"] == []
     assert "latch" in res_lat.text or any(p.get("kind") == "latch" for p in res_lat.provenance)
 
-    # 3. Compiled causal bTGA duplicate-token copy (`dup-copy` with W_U polarity + causal route patch!)
+    # 3. Compiled causal bTGA duplicate-token copy (`prev-same` / `attend`!)
     lst_dup = compile_program("""
-        (btga (n 12) (in 8) (out 9) (readout all) causal
-          (fetch (select (where (and (= in (key in)) (< (key pos) pos)) (key pos))) in 'none))
+        (btga (n 12) (in 8) (out 8 none) (readout all) ape
+          (prev-same in in 'none))
     """)
     x_dup = torch.randint(0, 8, (64, 12), generator=g)
     x_dup[:, 6:10] = x_dup[:, 1:5]
     res_dup = decompile(lst_dup, x_dup, config=DecompileConfig(top_k_qk_heads=4, top_k_btga_heads=4, top_k_mlp_units=4))
     assert res_dup.stats["check_issues"] == []
-    assert "fetch" in res_dup.text
+    assert any(tok in res_dup.text for tok in ("attend", "prev-same", "lookup-last"))
 
     # 4. Random heterogeneous routed model emits honest holes + real RelP edges
     lst_rand = _make_heterogeneous_routed_listing(seed=9)
@@ -240,11 +241,11 @@ def test_parseval_sharpness_scale_invariance_and_noise_rejection():
 
 
 def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
-    """Gate 4 regressions: `out < vocab` induction/dup models must not IndexError, and `T=2` must not crash."""
+    """Gate 4 regressions (v4): `out < vocab` induction/dup models must not IndexError, and `T=2` must not crash."""
     lst = compile_program("""
-    (btga (n 12) (in 10) (out 2) (readout all) causal
-      (define prev (fetch (select (= (- pos 1) (key pos))) in 'none))
-      (define ind (fetch (select (where (= in (key prev)) (key pos))) in 'none))
+    (btga (n 12) (in 10) (out 2) (readout all) ape
+      (define p (prev in))
+      (define ind (lookup-last p in in 'none))
       (if (= ind 1) 1 0))
     """)
     # Build repeated-context batch with tokens 0..9 (>= out=2!)
@@ -264,9 +265,7 @@ def test_lm_decompile_out_lt_vocab_and_short_seq_no_crash():
 
 
 def test_lm_decompile_dual_lens_r_to_r_draft_refinement():
-    """Late MLP reading draft output class in R-space lifts as `R->R` `(combine draft ...)` and runs symbolically."""
-    from tga_algzoo import asm, shrdlu
-
+    """Late MLP reading draft output class in R-space lifts as v4 `R->R` `(define draft ...)` + `(define top (argmax draft))` + `(vote ...)`."""
     # Construct a clean 2-layer btga model where S-space (dims 0..15) and R-space (dims 16..31) are orthogonal!
     # Layer 0 MLP writes R-space draft class 7 when tok in {1, 2, 3, 4} (so draft=7 is distributed across 4 tokens).
     # Layer 1 MLP reads R-space draft class 7 directly (1 direction, firing on all 4 tokens via draft=7!)
@@ -324,15 +323,129 @@ def test_lm_decompile_dual_lens_r_to_r_draft_refinement():
     assert r_refines[0]["metrics"]["basis"] == "R->R"
     assert 7 in r_refines[0]["metrics"]["draft_trig"]
     assert 11 in r_refines[0]["metrics"]["targets"]
-    assert "(define draft (combine" in res.text
-    assert "(combine draft" in res.text
-    assert "(= out 7)" in res.text or "(in? out" in res.text
-    assert "(out 11)" in res.text
+    assert "(define draft" in res.text
+    assert "(define top (argmax draft))" in res.text
+    assert "(vote " in res.text
+    assert "(= top 7)" in res.text or "(in? top" in res.text
+    assert "(vec 11)" in res.text
     assert len(res.edges) > 0
-    # Program must execute cleanly in shrdlu.eval_program!
+    # Program must execute cleanly in shrdlu.eval_program as v4 `vec`!
     ev = shrdlu.eval_program(res.program, x[:4])
-    assert ev.value.kind == "logits" and ev.value.data.shape == (4, 16, C)
+    assert ev.value.kind == "vec" and ev.value.data.shape == (4, 16, C)
 
 
+def test_lm_decompile_zero_btv_logit_allocations_large_vocab(monkeypatch):
+    """When `out >= 4096`, `decompile()` uses `return_hidden=True` and allocates ZERO `[B, T, V]` logit tensors."""
+    rng = np.random.default_rng(701)
+    V, d, H, D, M, T = 4096, 8, 1, 4, 4, 6
+    ly0 = asm.Layer(
+        mixer="bgdn",
+        q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+        k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+        B=np.eye(D, dtype=np.float32)[None],
+        ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+        mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+        q_conv=(rng.standard_normal((H, D, 2)) * 0.2).astype(np.float32),
+        k_conv=(rng.standard_normal((H, D, 2)) * 0.2).astype(np.float32),
+        v_conv=(rng.standard_normal((H, D, 2)) * 0.2).astype(np.float32),
+        a_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+        b_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+        A_log=np.zeros(H, dtype=np.float32),
+        dt_bias=np.zeros(H, dtype=np.float32),
+    )
+    ly1 = asm.Layer(
+        mixer="btga",
+        q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+        k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+        B=np.eye(D, dtype=np.float32)[None],
+        gamma=np.ones((H, D), dtype=np.float32),
+        ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+        mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+    )
+    lst = asm.Listing(
+        arch="hybrid", n=T, d=d, heads=H, head_dim=D, mlp_dim=M,
+        vocab=V, out=V, readout="all", causal=True, pos_embed=False, conv_size=2,
+        embed=(rng.standard_normal((V, d)) * 0.2).astype(np.float32),
+        pos=np.zeros((T, d), dtype=np.float32),
+        reads=(rng.standard_normal((V, d)) * 0.2).astype(np.float32),
+        layers=[ly0, ly1],
+    )
+    x = torch.randint(0, V, (8, T), generator=torch.Generator().manual_seed(703))
+
+    orig_interp = interp.interpret
+    calls: list[tuple[bool, tuple[int, ...] | None]] = []
+
+    def _spy_interpret(*args, **kwargs):
+        res_run = orig_interp(*args, **kwargs)
+        ret_hid = bool(kwargs.get("return_hidden", False))
+        lg_shape = None if res_run.logits is None else tuple(res_run.logits.shape)
+        calls.append((ret_hid, lg_shape))
+        return res_run
+
+    monkeypatch.setattr(interp, "interpret", _spy_interpret)
+    monkeypatch.setattr(asm, "interpret", _spy_interpret)
+
+    res = decompile(
+        lst, x,
+        simplify_first=False,
+        config=DecompileConfig(top_k_qk_heads=2, top_k_btga_heads=2, top_k_mlp_units=2, top_k_ov_units=2, seed=0),
+    )
+    assert res.stats["check_issues"] == []
+    assert len(calls) >= 1
+    # Every interpret call during large-vocab decompile MUST use `return_hidden=True` and never allocate `[B, T, V]`!
+    bad = [(rh, sh) for rh, sh in calls if (not rh) or (sh is not None and len(sh) == 3 and sh[-1] >= 4096)]
+    assert bad == [], f"Unexpected [B, T, V] logit allocation(s) at out={V}: {bad}"
 
 
+def test_lm_decompile_family4b_attn_neuron_includes_routed_ov_units():
+    """Family 4b split-Q/K `attn-neuron` circuits must bind their routed OV units (for full Q/K/B -> OV peeling)."""
+    d, V, C, H, D, M, T = 20, 16, 16, 1, 4, 2, 10
+    embed = np.zeros((V, d), dtype=np.float32)
+    reads = np.zeros((C, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0
+        embed[t, 16] = 1.0  # constant bias channel for open OV gate
+        reads[t, t] = 2.0
+
+    ly0 = asm.Layer(
+        mixer="btga",
+        q=np.zeros((H, D, d), dtype=np.float32),
+        k=np.zeros((H, D, d), dtype=np.float32),
+        B=np.zeros((H, D, D), dtype=np.float32),
+        gamma=np.ones((H, D), dtype=np.float32),
+        ov=np.zeros((H, D, 3, d), dtype=np.float32),
+        mlp=np.zeros((M, 3, d), dtype=np.float32),
+    )
+    # Plant a clean split-Q/K B_h steer pair: Q(0.0) fires on tok 5 -> K(0.1) fires on tok 9 via B[0, 0, 1] = 8.0!
+    ly0.q[0, 0, 5] = 4.0
+    ly0.k[0, 1, 9] = 4.0
+    ly0.B[0, 0, 1] = 8.0
+    # Route value of tok 9 through TWO open OV units (0.0 and 0.1) writing strongly to output class 13!
+    for ch in (0, 1):
+        ly0.ov[0, ch, 0, 16] = 6.0   # open sigmoid gate
+        ly0.ov[0, ch, 1, 9] = 3.0    # read tok 9 from attended key position
+        ly0.ov[0, ch, 2, 13] = 2.5   # boost class 13
+
+    lst = asm.Listing(
+        arch="btga", n=T, d=d, heads=H, head_dim=D, mlp_dim=M,
+        vocab=V, out=C, readout="all", causal=True, pos_embed=False,
+        embed=embed, pos=None, reads=reads, layers=[ly0],
+    )
+    g = torch.Generator().manual_seed(801)
+    x = torch.randint(0, V, (32, T), generator=g)
+    # Guarantee (tok 9 earlier, tok 5 later) occurs across both train and val batches
+    for bi in range(0, 32, 2):
+        x[bi, 1] = 9
+        x[bi, 6] = 5
+    # Force dual-lens path cleanly via `max_discrete_table=8 < C=16`
+    res = decompile(
+        lst, x,
+        simplify_first=False,
+        config=DecompileConfig(max_discrete_table=8, top_k_btga_heads=2, top_k_qk_units=4, top_k_ov_units=4, seed=0),
+    )
+    assert res.stats["check_issues"] == []
+    an = [c for c in res.provenance if c.get("kind") == "attn-neuron"]
+    assert len(an) >= 1, f"expected Family 4b attn-neuron circuit, got {[c.get('kind') for c in res.provenance]}"
+    assert an[0]["metrics"]["routed_ov_count"] >= 1
+    assert any(" OV " in u for u in an[0]["units"]), f"routed OV units missing from attn-neuron: {an[0]['units']}"
+    assert any(" Q " in u for u in an[0]["units"]) and any(" K " in u for u in an[0]["units"]) and any(" B " in u for u in an[0]["units"])

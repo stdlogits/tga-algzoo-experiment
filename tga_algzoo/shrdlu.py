@@ -259,7 +259,7 @@ def _is_sym(x: Any) -> bool:
 
 
 def _is_bool_lit(x: Any) -> bool:
-    return x in ("#t", "#f", True, False)
+    return isinstance(x, bool) or x in ("#t", "#f")
 
 
 def _is_neg_inf(x: Any) -> bool:
@@ -822,8 +822,22 @@ class _MacroExpander:
         if head == "->":
             if len(expr) < 2:
                 raise SyntaxError(f"malformed ->: {expr!r}")
+            steps = expr[2:]
+            # Balance long pure additive score chains `(-> t0 (+ t1) (+ t2) ...)` into an O(log N)-depth tree
+            # so large LM programs with hundreds/thousands of circuits never hit Python's recursion limit.
+            if len(steps) > 32 and all(isinstance(s, list) and len(s) == 2 and s[0] == "+" for s in steps):
+                terms = [self.expand(expr[1]), *(self.expand(s[1]) for s in steps)]
+                while len(terms) > 1:
+                    nxt: list[Any] = []
+                    for i in range(0, len(terms), 2):
+                        if i + 1 < len(terms):
+                            nxt.append(["+", terms[i], terms[i + 1]])
+                        else:
+                            nxt.append(terms[i])
+                    terms = nxt
+                return terms[0]
             acc = expr[1]
-            for step in expr[2:]:
+            for step in steps:
                 if isinstance(step, list) and step:
                     acc = [step[0], acc, *step[1:]]
                 else:
@@ -1860,6 +1874,70 @@ def program_dof(prog: Program) -> int:
 # --- Vectorized exact PyTorch symbolic evaluator -------------------------------------------------
 
 @dataclass
+class _ScalarDictState:
+    """Compact tensor state for scalar-key `scan-dict` / `scan-dict~` streams."""
+
+    dec: torch.Tensor               # [B, T] float64 (or eval dtype)
+    key: torch.Tensor               # [B, T] int64
+    key_none: torch.Tensor | None   # [B, T] bool or None
+    val: torch.Tensor               # [B, T] or [B, T, L]
+    val_none: torch.Tensor | None   # [B, T] bool or None (only when not val_is_vec)
+    mode: str                       # "overwrite" | "add" | "flip"
+    val_is_vec: bool
+    use_real: bool
+    _seg_cache: torch.Tensor | None = None
+    _all_01_cache: bool | None = None
+    _wmat_cache: torch.Tensor | None = None
+
+    def __getitem__(self, sl: Any) -> _ScalarDictState:
+        return _ScalarDictState(
+            dec=self.dec[sl],
+            key=self.key[sl],
+            key_none=None if self.key_none is None else self.key_none[sl],
+            val=self.val[sl],
+            val_none=None if self.val_none is None else self.val_none[sl],
+            mode=self.mode,
+            val_is_vec=self.val_is_vec,
+            use_real=self.use_real,
+        )
+
+    def to(self, dev: torch.device) -> _ScalarDictState:
+        return _ScalarDictState(
+            dec=self.dec.to(dev),
+            key=self.key.to(dev),
+            key_none=None if self.key_none is None else self.key_none.to(dev),
+            val=self.val.to(dev),
+            val_none=None if self.val_none is None else self.val_none.to(dev),
+            mode=self.mode,
+            val_is_vec=self.val_is_vec,
+            use_real=self.use_real,
+        )
+
+    def _get_seg_and_flags(self) -> tuple[torch.Tensor, bool]:
+        if self._seg_cache is None or self._all_01_cache is None:
+            is_zero = self.dec == 0.0
+            self._seg_cache = is_zero.to(torch.int64).cumsum(dim=1)
+            self._all_01_cache = bool((is_zero | (self.dec == 1.0)).all().item())
+        return self._seg_cache, self._all_01_cache
+
+    def _get_wmat(self, b_start: int, b_end: int) -> torch.Tensor:
+        B_full, T = self.dec.shape
+        if b_start == 0 and b_end == B_full and self._wmat_cache is not None:
+            return self._wmat_cache
+        dec_c = self.dec[b_start:b_end]
+        Bc = int(dec_c.shape[0])
+        W = torch.zeros((Bc, T, T), dtype=dec_c.dtype, device=dec_c.device)
+        if T > 0:
+            W[:, 0, 0] = 1.0
+            for t in range(1, T):
+                W[:, t, :t] = W[:, t - 1, :t] * dec_c[:, t : t + 1]
+                W[:, t, t] = 1.0
+        if b_start == 0 and b_end == B_full:
+            self._wmat_cache = W
+        return W
+
+
+@dataclass
 class StreamVal:
     """Runtime value of a shrdlu stream over a batch `[B, T]` (or `[B, T, L]` for `vec`)."""
 
@@ -1910,6 +1988,37 @@ def _combine_none(
     return na.expand(shape) | nb.expand(shape)
 
 
+def slice_env(
+    env: dict[str, StreamVal],
+    sl: slice | int,
+    stop: int | None = None,
+) -> dict[str, StreamVal]:
+    """Slice batch dimension 0 of every `StreamVal` in `env` without mutating the original.
+
+    Accepts either `slice_env(env, sl)` where `sl` is a `slice`, or `slice_env(env, start, stop)`.
+    """
+    eff_sl = sl if isinstance(sl, slice) else slice(sl, stop)
+    out: dict[str, StreamVal] = {}
+    for k, sv in env.items():
+        if isinstance(sv, StreamVal):
+            out[k] = StreamVal(
+                data=sv.data[eff_sl],
+                kind=sv.kind,
+                is_none=None if sv.is_none is None else sv.is_none[eff_sl],
+                domain=sv.domain,
+                elem=sv.elem,
+                dict_state=None if sv.dict_state is None else sv.dict_state[eff_sl],
+                dict_val_kind=sv.dict_val_kind,
+                dict_val_elem=sv.dict_val_elem,
+                dict_val_len=sv.dict_val_len,
+                dict_val_domain=sv.dict_val_domain,
+                dict_mode=sv.dict_mode,
+            )
+        else:
+            out[k] = sv
+    return out
+
+
 def eval_program(
     prog: Program,
     x: torch.Tensor,
@@ -1919,8 +2028,11 @@ def eval_program(
     vocab_size: int | None = None,
     hole_fn: Callable[[list[StreamVal], Type], StreamVal] | None = None,
     dtype: torch.dtype = torch.float64,
+    initial_env: dict[str, StreamVal] | None = None,
+    skip_check: bool = False,
 ) -> EvalResult:
     """Evaluate a shrdlu v4 `Program` exactly on input batch `x` of shape `[B, T]`."""
+    _ = skip_check
     expanded = expand_macros(prog)
     dev = x.device
     B, T = x.shape
@@ -2403,12 +2515,42 @@ def eval_program(
             use_real = (h == "scan-dict~") or (mode == "flip") or val_sv.is_real_like()
             out_v_kind = "vec" if val_is_vec else ("real" if use_real else val_sv.kind)
             out_v_elem = ("real" if use_real else val_sv.elem) if val_is_vec else None
+            v_t = val_sv.as_float() if use_real else val_sv.data
 
-            # Store per-(b, t) snapshots in Python dicts for exact arbitrary-vocab / composite-key semantics
+            # Fast vectorized tensor path for scalar keys & scalar/1D-vec values
+            if not key_is_vec and val_sv.kind != "dict":
+                k_long = key_sv.data.to(device=dev, dtype=torch.long)
+                kn_t = None if key_sv.is_none is None else key_sv.is_none.to(device=dev, dtype=torch.bool)
+                vn_t = (
+                    None
+                    if (val_sv.is_none is None or val_is_vec)
+                    else val_sv.is_none.to(device=dev, dtype=torch.bool)
+                )
+                dict_state_obj: Any = _ScalarDictState(
+                    dec=dec.to(device=dev),
+                    key=k_long,
+                    key_none=kn_t,
+                    val=v_t.to(device=dev),
+                    val_none=vn_t,
+                    mode=mode,
+                    val_is_vec=val_is_vec,
+                    use_real=use_real,
+                )
+                return StreamVal(
+                    torch.zeros((B, T), dtype=torch.long, device=dev),
+                    "dict",
+                    dict_state=dict_state_obj,
+                    dict_val_kind=out_v_kind,
+                    dict_val_elem=out_v_elem,
+                    dict_val_len=val_len,
+                    dict_val_domain=val_sv.domain,
+                    dict_mode=mode,
+                )
+
+            # Composite-key fallback: store per-(b, t) snapshots in Python dicts
             k_cpu = key_sv.data.detach().cpu().tolist()
             kn_cpu = key_sv.is_none.detach().cpu().tolist() if key_sv.is_none is not None else None
             d_cpu = dec.detach().cpu().tolist()
-            v_t = val_sv.as_float() if use_real else val_sv.data
             v_cpu = v_t.detach().cpu()
             vn_cpu = val_sv.is_none.detach().cpu().tolist() if val_sv.is_none is not None else None
 
@@ -2664,6 +2806,118 @@ def eval_program(
                     def_sv = default_for("vec" if vkind == "vec" else "real", elem="real", length=vlen)
 
                 k_is_vec = key.kind == "vec"
+                if isinstance(cont.dict_state, _ScalarDictState) and not k_is_vec:
+                    st = cont.dict_state
+                    out_d = def_sv.data.to(dev).clone()
+                    out_n = (
+                        def_sv.is_none.to(dev).clone()
+                        if def_sv.is_none is not None
+                        else (torch.zeros_like(out_d, dtype=torch.bool) if vkind == "int" else None)
+                    )
+                    if B == 0 or T == 0:
+                        return StreamVal(out_d, vkind, is_none=out_n, domain=vdom, elem=velem)
+
+                    q_long = key.data.to(device=dev, dtype=torch.long)
+                    q_valid = None if key.is_none is None else (~key.is_none.to(device=dev, dtype=torch.bool))
+                    k_long = st.key if st.key.device == dev else st.key.to(dev)
+                    k_valid = None if st.key_none is None else (~st.key_none.to(device=dev, dtype=torch.bool))
+                    v_t = st.val if st.val.device == dev else st.val.to(dev)
+                    v_none = None if st.val_none is None else st.val_none.to(device=dev, dtype=torch.bool)
+
+                    seg, all_01 = st._get_seg_and_flags()
+                    if seg.device != dev:
+                        seg = seg.to(dev)
+                    t_idx = torch.arange(T, device=dev)
+                    causal = (t_idx[:, None] >= t_idx[None, :]).unsqueeze(0)
+                    s_rank = (t_idx + 1).view(1, 1, T)
+                    calc_dt = st.dec.dtype
+
+                    b_step = max(1, 4_000_000 // max(1, T * T))
+                    for bs in range(0, B, b_step):
+                        be = min(B, bs + b_step)
+                        Bc = be - bs
+                        kc = k_long[bs:be]
+                        qc = q_long[bs:be]
+                        seg_c = seg[bs:be]
+                        match = (kc[:, None, :] == qc[:, :, None]) & causal & (seg_c[:, :, None] == seg_c[:, None, :])
+                        if k_valid is not None:
+                            match = match & k_valid[bs:be, None, :]
+                        if q_valid is not None:
+                            match = match & q_valid[bs:be, :, None]
+
+                        has_match = match.any(dim=-1)
+                        if not bool(has_match.any().item()):
+                            continue
+
+                        vc = v_t[bs:be]
+                        if st.mode == "overwrite":
+                            last_s = (match.to(torch.int64) * s_rank).argmax(dim=-1)
+                            b_idx = torch.arange(Bc, device=dev)[:, None].expand(Bc, T)
+                            if v_none is not None:
+                                hit = has_match & (~v_none[bs:be][b_idx, last_s])
+                            else:
+                                hit = has_match
+                            gathered = vc[b_idx, last_s]
+                            if not all_01:
+                                W_c = st._get_wmat(bs, be)
+                                if W_c.device != dev:
+                                    W_c = W_c.to(dev)
+                                fac = W_c[b_idx, t_idx[None, :].expand(Bc, T), last_s]
+                                if st.val_is_vec:
+                                    gathered = gathered.to(calc_dt) * fac.unsqueeze(-1)
+                                else:
+                                    gathered = gathered.to(calc_dt) * fac
+                            hit_m = hit.unsqueeze(-1) if st.val_is_vec else hit
+                            out_d[bs:be] = torch.where(hit_m, gathered.to(out_d.dtype), out_d[bs:be])
+                            if out_n is not None:
+                                out_n[bs:be] = torch.where(hit_m, False, out_n[bs:be])
+                        elif st.mode == "add":
+                            if all_01:
+                                if (not st.use_real) and vc.dtype == torch.long and (not st.val_is_vec):
+                                    summed = (match.to(torch.long) * vc[:, None, :]).sum(dim=-1)
+                                elif st.val_is_vec:
+                                    summed = torch.bmm(match.to(calc_dt), vc.to(calc_dt))
+                                else:
+                                    summed = (match.to(calc_dt) * vc.to(calc_dt)[:, None, :]).sum(dim=-1)
+                            else:
+                                W_c = st._get_wmat(bs, be)
+                                if W_c.device != dev:
+                                    W_c = W_c.to(dev)
+                                w = torch.where(match, W_c, torch.zeros((), dtype=calc_dt, device=dev))
+                                if st.val_is_vec:
+                                    summed = torch.bmm(w, vc.to(calc_dt))
+                                else:
+                                    summed = (w * vc.to(calc_dt)[:, None, :]).sum(dim=-1)
+                            hit_m = has_match.unsqueeze(-1) if st.val_is_vec else has_match
+                            out_d[bs:be] = torch.where(hit_m, summed.to(out_d.dtype), out_d[bs:be])
+                            if out_n is not None:
+                                out_n[bs:be] = torch.where(hit_m, False, out_n[bs:be])
+                        elif st.mode == "flip":
+                            after_cnt = match.to(torch.int64).flip(-1).cumsum(-1).flip(-1) - 1
+                            sign = torch.where((after_cnt & 1) == 0, 2.0, -2.0).to(calc_dt)
+                            if all_01:
+                                w = torch.where(match, sign, torch.zeros((), dtype=calc_dt, device=dev))
+                            else:
+                                W_c = st._get_wmat(bs, be)
+                                if W_c.device != dev:
+                                    W_c = W_c.to(dev)
+                                w = torch.where(match, W_c * sign, torch.zeros((), dtype=calc_dt, device=dev))
+                            if st.val_is_vec:
+                                summed = torch.bmm(w, vc.to(calc_dt))
+                            else:
+                                summed = (w * vc.to(calc_dt)[:, None, :]).sum(dim=-1)
+                            hit_m = has_match.unsqueeze(-1) if st.val_is_vec else has_match
+                            out_d[bs:be] = torch.where(hit_m, summed.to(out_d.dtype), out_d[bs:be])
+                            if out_n is not None:
+                                out_n[bs:be] = torch.where(hit_m, False, out_n[bs:be])
+                    return StreamVal(
+                        out_d,
+                        vkind,
+                        is_none=out_n,
+                        domain=vdom,
+                        elem=velem,
+                    )
+
                 q_cpu = key.data.detach().cpu().tolist()
                 qn_cpu = key.is_none.detach().cpu().tolist() if key.is_none is not None else None
                 def_cpu = def_sv.data.detach().cpu()
@@ -2926,6 +3180,32 @@ def eval_program(
         raise ValueError(f"unsupported shrdlu core form {h!r}")
 
     env = dict(base_env)
+    if initial_env:
+        for k, sv in initial_env.items():
+            if k in base_env:
+                continue
+            if isinstance(sv, StreamVal) and (
+                sv.data.device != dev or (sv.is_none is not None and sv.is_none.device != dev)
+            ):
+                env[k] = StreamVal(
+                    data=sv.data.to(dev),
+                    kind=sv.kind,
+                    is_none=None if sv.is_none is None else sv.is_none.to(dev),
+                    domain=sv.domain,
+                    elem=sv.elem,
+                    dict_state=(
+                        sv.dict_state.to(dev)
+                        if isinstance(sv.dict_state, _ScalarDictState)
+                        else sv.dict_state
+                    ),
+                    dict_val_kind=sv.dict_val_kind,
+                    dict_val_elem=sv.dict_val_elem,
+                    dict_val_len=sv.dict_val_len,
+                    dict_val_domain=sv.dict_val_domain,
+                    dict_mode=sv.dict_mode,
+                )
+            else:
+                env[k] = sv
     sints = dict(static_ints)
     last_sv: StreamVal | None = None
     for stmt in expanded.body:

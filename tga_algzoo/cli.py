@@ -463,22 +463,41 @@ def main(argv: list[str] | None = None) -> None:
             ran_check = True
         if args.etaoin is not None:
             lst = asm.parse(Path(args.etaoin).read_text())
+            eff_vocab = prog.vocab
             exp_out = 1 if prog.out_kind == "real" else prog.out
-            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, prog.vocab, exp_out):
+            if prog.tokenizer is not None:
+                tok_vocab: int | None = None
+                _res_tok = getattr(shrdlu, "resolve_tokenizer", None)
+                tok_obj = (
+                    _res_tok(prog.tokenizer)
+                    if callable(_res_tok)
+                    else shrdlu._load_hf_tokenizer(prog.tokenizer)
+                )
+                if tok_obj is not None:
+                    tok_vocab = int(getattr(tok_obj, "vocab_size", 0) or len(tok_obj))
+                if eff_vocab is None:
+                    eff_vocab = lst.vocab if lst.vocab is not None else tok_vocab
+                if prog.out_kind == "tokenizer" and exp_out is None:
+                    exp_out = lst.out if lst.out is not None else eff_vocab
+            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, eff_vocab, exp_out):
                 raise SystemExit(
                     f"program/listing mismatch: shrdlu has (readout={prog.readout}, n={prog.n}, "
-                    f"vocab={prog.vocab}, out={exp_out}) vs etaoin (readout={lst.readout}, "
+                    f"vocab={eff_vocab}, out={exp_out}) vs etaoin (readout={lst.readout}, "
                     f"n={lst.n}, vocab={lst.vocab}, out={lst.out})"
+                )
+            if prog.tokenizer is not None and eff_vocab is None:
+                raise SystemExit(
+                    f"cannot resolve vocabulary size for tokenized program (tokenizer={prog.tokenizer!r})"
                 )
             g = torch.Generator().manual_seed(args.seed)
             x = (
-                torch.randint(0, prog.vocab, (args.n_samples, prog.n), generator=g)
-                if prog.vocab is not None
+                torch.randint(0, eff_vocab, (args.n_samples, prog.n), generator=g)
+                if eff_vocab is not None
                 else torch.randn(args.n_samples, prog.n, generator=g)
             )
-            res = shrdlu.eval_program(prog, x)
+            res = shrdlu.eval_program(prog, x, vocab_size=exp_out)
             run = asm.interpret(lst, x)
-            if prog.out_kind == "real" or prog.out == 1:
+            if prog.out_kind == "real" or exp_out == 1:
                 mv = run.logits.float().reshape(-1)
                 pv = res.preds.float().reshape(-1)
                 r2 = float(1.0 - ((mv - pv) ** 2).sum() / (((mv - mv.mean()) ** 2).sum() + 1e-12))

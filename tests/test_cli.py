@@ -1,4 +1,4 @@
-"""CLI smoke tests for `eval-shrdlu`, `compile`, `decompile`, and `decompile-lm`."""
+"""CLI smoke tests for `eval-shrdlu`, `compile`, `decompile`, `decompile-lm`, `detranspile`, and `transpile`."""
 
 from __future__ import annotations
 
@@ -11,14 +11,17 @@ from tga_algzoo.cli import main
 def test_cli_compile_eval_decompile_and_lm(tmp_path: Path, capsys):
     src = tmp_path / "parity.shrdlu"
     src.write_text(
-        "(hybrid (n 8) (in 2) (out 2) (readout all) causal nope\n"
-        "  (if (= (toggle (= in 1)) 1) 1 0))\n"
+        "(hybrid (n 8) (in 2) (out 2) (readout all)\n"
+        "  (prefix-parity (= in 1)))\n"
     )
     eta = tmp_path / "parity.etaoin"
     dec = tmp_path / "parity_dec.shrdlu"
     side = tmp_path / "parity_dec.json"
     lm_dec = tmp_path / "parity_lm.shrdlu"
     lm_side = tmp_path / "parity_lm.json"
+    py_out = tmp_path / "parity.py"
+    tr_shrdlu = tmp_path / "parity_tr.shrdlu"
+    tr_eta = tmp_path / "parity_tr.etaoin"
 
     # 1. eval-shrdlu against task
     main(["eval-shrdlu", str(src), "--task", "prefix_parity", "--n-samples", "64"])
@@ -72,6 +75,21 @@ def test_cli_compile_eval_decompile_and_lm(tmp_path: Path, capsys):
     tok_npy = tmp_path / "toks.npy"
     np.save(tok_npy, np.random.default_rng(0).integers(0, 2, size=(16, 8)))
     main(["decompile-lm", str(eta), "--tokens", str(tok_npy), "--top-k-heads", "2", "--out", str(lm_dec), "--json", str(lm_side)])
+    capsys.readouterr()
     assert lm_dec.exists() and lm_side.exists()
     lm_meta = json.loads(lm_side.read_text())
     assert lm_meta["stats"]["check_issues"] == []
+
+    # 7. detranspile (.shrdlu -> .py) + transpile (.py -> .shrdlu + --compile .etaoin) + eval-shrdlu verification
+    main(["detranspile", str(dec), "--out", str(py_out)])
+    capsys.readouterr()
+    assert py_out.exists()
+    assert "@shrdlu_program" in py_out.read_text()
+
+    main(["transpile", str(py_out), "--out", str(tr_shrdlu), "--compile", str(tr_eta)])
+    capsys.readouterr()
+    assert tr_shrdlu.exists() and tr_eta.exists()
+
+    main(["eval-shrdlu", str(tr_shrdlu), "--task", "prefix_parity", "--etaoin", str(tr_eta), "--n-samples", "64"])
+    tr_out = capsys.readouterr().out
+    assert "task prefix_parity acc=1.00000" in tr_out and "agree=1.00000" in tr_out
