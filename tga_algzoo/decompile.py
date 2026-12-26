@@ -58,6 +58,7 @@ from .decompile_ledger import (
     _hole_expr,
     _in_set_expr,
     _lift_ledger_pass,
+    _lift_ledger_peel_loop,
     _make_program,
     _nnz,
     _normalize_kind,
@@ -3879,7 +3880,7 @@ def decompile(
     ledger_res: DecompileResult | None = None
     verified_ledger_streams: dict[str, LedgerStream] = {}
     if can_run_ledger:
-        ledger_res, verified_ledger_streams = _lift_ledger_pass(
+        ledger_res, verified_ledger_streams = _lift_ledger_peel_loop(
             lst,
             x,
             cfg=cfg,

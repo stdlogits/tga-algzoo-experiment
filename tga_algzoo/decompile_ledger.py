@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, interp, lens, metrics_kl, shrdlu, shrdlu_opt
+from . import asm, decompile_composite, interp, lens, metrics_kl, shrdlu, shrdlu_opt
 from .gdn_ops import causal_mask, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence
 
 EPS = asm.EPS
@@ -78,6 +78,7 @@ class DecompileConfig:
     simplify_max_tail_kl: float = 0.20 # auto-tightened to <= 0.005 when lst.out < 4096
     simplify_min_score: float = 0.985  # scalar (out == 1) 1 - RMSE/sd floor for simplify
     simplify_max_rounds: int = 2
+    ledger_peel_rounds: int = 2        # Stage 2A iterative peel-simplify rounds on tractable models
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
     seed: int = 0                      # deterministic permutation seed for freedom-matched controls
@@ -835,8 +836,16 @@ class _SubspacePatcher:
         delta_bank: np.ndarray,
         Y_feats: np.ndarray,
         rng: np.random.Generator,
+        *,
+        bgdn_prenorm: dict[str, Any] | None = None,
     ) -> dict[str, float]:
-        """Stage 4: Subspace-targeted patch of `Y_feats` vs mean-ablate and joint-permuted control."""
+        """Stage 4: Subspace-targeted patch of `Y_feats` vs mean-ablate and joint-permuted control.
+
+        When `bgdn_prenorm` is provided (`out_raw_h`, `cols`, `g_act`, `Wo_cols`), also tests
+        fitting the linear bridge in pre-`RMSNorm_D` `out_raw` space and passing through the
+        exact zero-parameter `RMSNorm_D -> g_act -> Wo_cols` map (strictly selected on internal
+        train split `[:half] -> [half:vs]` and applied identically to the permuted control!).
+        """
         if sublayer == "attn":
             if self.lst.mlp_dim > 0 and f"L{l} mlp" in self.base_run.resid:
                 r_after = self.base_run.resid[f"L{l} mlp"][self.val_start :]
@@ -864,47 +873,107 @@ class _SubspacePatcher:
         X_va = Y_feats[vs:].reshape(-1, F_dim).astype(np.float64)
         Y_va = delta_bank[vs:].reshape(-1, d).astype(np.float64)
 
-        Y_hat_va, _ = _fit_linear_proj(X_tr, Y_tr, X_va)
-        r2_sub = _r2_multi(Y_va, Y_hat_va)
-        if self.lst.readout == "last" and Tq > 1:
-            r2_last = _r2_multi(
-                delta_bank[vs:, -1:].astype(np.float64),
-                Y_hat_va.reshape(B - vs, Tq, d)[:, -1:],
-            )
-            # Also fit strictly on the readout position `[:, -1:]` (held-out `[:vs, -1:] -> [vs:, -1:]`)
-            # when earlier positions are unqueried nuisance writes (e.g. `kv_overwrite`), keeping strict held-out R2!
-            Yh_last_va, _ = _fit_linear_proj(
-                Y_feats[:vs, -1].reshape(-1, F_dim).astype(np.float64),
-                delta_bank[:vs, -1].reshape(-1, d).astype(np.float64),
-                Y_feats[vs:, -1].reshape(-1, F_dim).astype(np.float64),
-            )
-            r2_last_fit = _r2_multi(delta_bank[vs:, -1].astype(np.float64), Yh_last_va)
-            r2_sub = max(r2_sub, r2_last, r2_last_fit)
-        delta_hat_val = torch.as_tensor(
-            Y_hat_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
-        )
-        delta_true_val = torch.as_tensor(delta_bank[vs:], device=self.device, dtype=self.dtype)
+        def _apply_prenorm(
+            pred_cols: np.ndarray,
+            or_other_const: np.ndarray,
+            cols_idx: list[int],
+            g_const: np.ndarray,
+            Wo_cols: np.ndarray,
+        ) -> np.ndarray:
+            """Zero-leakage pre-RMSNorm_D map using ONLY train-derived constants for gate & other dims."""
+            buf = np.broadcast_to(or_other_const, (pred_cols.shape[0], pred_cols.shape[1], or_other_const.shape[-1])).copy()
+            buf[:, :, cols_idx] = pred_cols
+            inv_rms = 1.0 / np.sqrt(np.mean(buf * buf, axis=-1, keepdims=True) + EPS)
+            o_hat = buf * inv_rms
+            return (o_hat[:, :, cols_idx] * g_const) @ Wo_cols
 
-        pos_mu = delta_bank[:vs].mean(axis=0, keepdims=True)
+        # Lever 1: Select linear vs pre-RMSNorm_D bGDN patching STRICTLY on train `[:vs]`,
+        # ONLY when `g_act` is effectively constant on `[:vs]` (zero leakage from live `g_act[vs:]` or other cols!).
+        use_prenorm = False
+        g_const_pre: np.ndarray | None = None
+        or_other_const: np.ndarray | None = None
+        if bgdn_prenorm is not None and vs >= 4:
+            or_h = bgdn_prenorm["out_raw_h"]
+            p_cols = bgdn_prenorm["cols"]
+            g_act = bgdn_prenorm["g_act"]
+            Wo_c = bgdn_prenorm["Wo_cols"]
+            if (
+                or_h is not None and len(p_cols) > 0 and or_h.shape[:2] == (B, Tq)
+                and float(np.std(g_act[:vs])) < 0.05
+            ):
+                g_const_pre = g_act[:vs].mean(axis=(0, 1), keepdims=True)
+                or_other_const = or_h[:vs].mean(axis=(0, 1), keepdims=True)
+                half = max(1, vs // 2)
+                X_h0 = Y_feats[:half].reshape(-1, F_dim).astype(np.float64)
+                X_h1 = Y_feats[half:vs].reshape(-1, F_dim).astype(np.float64)
+                Y_h0 = delta_bank[:half].reshape(-1, d).astype(np.float64)
+                Y_h1 = delta_bank[half:vs].reshape(-1, d).astype(np.float64)
+                yh_lin_h1, _ = _fit_linear_proj(X_h0, Y_h0, X_h1)
+                r2_tr_lin = _r2_multi(Y_h1, yh_lin_h1)
+
+                OR_h0 = or_h[:half, :, p_cols].reshape(-1, len(p_cols)).astype(np.float64)
+                or_hat_h1, _ = _fit_linear_proj(X_h0, OR_h0, X_h1)
+                d_pre_h1 = _apply_prenorm(
+                    or_hat_h1.reshape(vs - half, Tq, len(p_cols)),
+                    or_other_const, p_cols, g_const_pre, Wo_c,
+                )
+                r2_tr_pre = _r2_multi(Y_h1, d_pre_h1.reshape(-1, d))
+                if r2_tr_pre > r2_tr_lin + 0.02:
+                    use_prenorm = True
+
+        delta_true_val = torch.as_tensor(delta_bank[vs:], device=self.device, dtype=self.dtype)
         use_pos_decomp = False
-        if self.lst.pos_embed and Tq > 1:
-            x_var_batch = float(np.var(Y_feats[:vs], axis=0).mean())
-            x_var_tot = float(np.var(Y_feats[:vs].reshape(-1, F_dim), axis=0).mean()) + 1e-12
-            pos_var_frac = float(
-                np.var(pos_mu, axis=1).sum() / (float(np.var(delta_bank[:vs], axis=(0, 1)).sum()) + 1e-12)
+        pos_mu = delta_bank[:vs].mean(axis=0, keepdims=True)
+
+        if use_prenorm:
+            assert bgdn_prenorm is not None and g_const_pre is not None and or_other_const is not None
+            or_h = bgdn_prenorm["out_raw_h"]
+            p_cols = bgdn_prenorm["cols"]
+            Wo_c = bgdn_prenorm["Wo_cols"]
+            OR_tr = or_h[:vs, :, p_cols].reshape(-1, len(p_cols)).astype(np.float64)
+            or_hat_va, _ = _fit_linear_proj(X_tr, OR_tr, X_va)
+            d_hat_va_np = _apply_prenorm(
+                or_hat_va.reshape(B - vs, Tq, len(p_cols)),
+                or_other_const, p_cols, g_const_pre, Wo_c,
             )
-            if (x_var_batch / x_var_tot) >= 0.50 and pos_var_frac >= 0.12:
-                Y_tr_dyn = (delta_bank[:vs] - pos_mu).reshape(-1, d).astype(np.float64)
-                Yh_tr_raw, _ = _fit_linear_proj(X_tr, Y_tr, X_tr)
-                Yh_tr_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_tr)
-                if _r2_multi(Y_tr_dyn, Yh_tr_dyn) > _r2_multi(Y_tr, Yh_tr_raw) + 0.05:
-                    use_pos_decomp = True
-                    Y_va_dyn = (delta_bank[vs:] - pos_mu).reshape(-1, d).astype(np.float64)
-                    Yh_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_va)
-                    r2_sub = _r2_multi(Y_va_dyn, Yh_dyn)
-                    delta_hat_val = torch.as_tensor(
-                        Yh_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
-                    )
+            r2_sub = _r2_multi(Y_va, d_hat_va_np.reshape(-1, d))
+            delta_hat_val = torch.as_tensor(d_hat_va_np, device=self.device, dtype=self.dtype)
+        else:
+            Y_hat_va, _ = _fit_linear_proj(X_tr, Y_tr, X_va)
+            r2_sub = _r2_multi(Y_va, Y_hat_va)
+            if self.lst.readout == "last" and Tq > 1:
+                r2_last = _r2_multi(
+                    delta_bank[vs:, -1:].astype(np.float64),
+                    Y_hat_va.reshape(B - vs, Tq, d)[:, -1:],
+                )
+                Yh_last_va, _ = _fit_linear_proj(
+                    Y_feats[:vs, -1].reshape(-1, F_dim).astype(np.float64),
+                    delta_bank[:vs, -1].reshape(-1, d).astype(np.float64),
+                    Y_feats[vs:, -1].reshape(-1, F_dim).astype(np.float64),
+                )
+                r2_last_fit = _r2_multi(delta_bank[vs:, -1].astype(np.float64), Yh_last_va)
+                r2_sub = max(r2_sub, r2_last, r2_last_fit)
+            delta_hat_val = torch.as_tensor(
+                Y_hat_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
+            )
+            if self.lst.pos_embed and Tq > 1:
+                x_var_batch = float(np.var(Y_feats[:vs], axis=0).mean())
+                x_var_tot = float(np.var(Y_feats[:vs].reshape(-1, F_dim), axis=0).mean()) + 1e-12
+                pos_var_frac = float(
+                    np.var(pos_mu, axis=1).sum() / (float(np.var(delta_bank[:vs], axis=(0, 1)).sum()) + 1e-12)
+                )
+                if (x_var_batch / x_var_tot) >= 0.50 and pos_var_frac >= 0.12:
+                    Y_tr_dyn = (delta_bank[:vs] - pos_mu).reshape(-1, d).astype(np.float64)
+                    Yh_tr_raw, _ = _fit_linear_proj(X_tr, Y_tr, X_tr)
+                    Yh_tr_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_tr)
+                    if _r2_multi(Y_tr_dyn, Yh_tr_dyn) > _r2_multi(Y_tr, Yh_tr_raw) + 0.05:
+                        use_pos_decomp = True
+                        Y_va_dyn = (delta_bank[vs:] - pos_mu).reshape(-1, d).astype(np.float64)
+                        Yh_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_va)
+                        r2_sub = _r2_multi(Y_va_dyn, Yh_dyn)
+                        delta_hat_val = torch.as_tensor(
+                            Yh_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
+                        )
 
         use_br = self.lst.routing_block_size > 0
         if use_br:
@@ -932,7 +1001,15 @@ class _SubspacePatcher:
 
         perm_tr = rng.permutation(X_tr.shape[0])
         perm_va = rng.permutation(X_va.shape[0])
-        if use_pos_decomp:
+        if use_prenorm:
+            assert bgdn_prenorm is not None and g_const_pre is not None and or_other_const is not None
+            or_perm_va, _ = _fit_linear_proj(X_tr[perm_tr], OR_tr, X_va[perm_va])
+            d_perm_np = _apply_prenorm(
+                or_perm_va.reshape(B - vs, Tq, len(p_cols)),
+                or_other_const, p_cols, g_const_pre, Wo_c,
+            )
+            delta_perm_val = torch.as_tensor(d_perm_np, device=self.device, dtype=self.dtype)
+        elif use_pos_decomp:
             Yp_dyn, _ = _fit_linear_proj(X_tr[perm_tr], Y_tr_dyn, X_va[perm_va])
             delta_perm_val = torch.as_tensor(
                 Yp_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
@@ -956,7 +1033,83 @@ class _SubspacePatcher:
             "ctrl_kl": perm_kl,
             "ctrl_tail_kl": perm_tail_kl,
             "ctrl_r2": perm_r2,
+            "used_prenorm": bool(use_prenorm),
         }
+
+    def verify_feeders_downstream_inactive(
+        self,
+        comp_l: int,
+        comp_sublayer: str,
+        feeders: list[tuple[int, np.ndarray]],
+    ) -> tuple[float, float, float | None]:
+        """Lever 2 causal check: JOINTLY mean-ablate upstream `feeders = [(bank_idx, delta_feeder), ...]`
+        strictly AFTER `(comp_l, comp_sublayer)` on held-out `[vs:]`. Fails closed if any patch cannot apply.
+        """
+        if not feeders:
+            return 99.0, 99.0, None
+        if comp_sublayer == "attn":
+            if self.lst.mlp_dim > 0 and f"L{comp_l} mlp" in self.base_run.resid:
+                next_l, next_sub = comp_l, "mlp"
+                r_after = self.base_run.resid[f"L{comp_l} mlp"][self.val_start :]
+            elif comp_l + 1 < self.lst.n_layers:
+                next_l, next_sub = comp_l + 1, "attn"
+                r_after = self.base_run.resid[f"L{comp_l + 1} attn"][self.val_start :]
+            else:
+                next_l, next_sub = self.lst.n_layers, "output"
+                r_after = self.base_run.resid["output"][self.val_start :]
+        else:
+            if comp_l + 1 < self.lst.n_layers:
+                next_l, next_sub = comp_l + 1, "attn"
+                r_after = self.base_run.resid[f"L{comp_l + 1} attn"][self.val_start :]
+            else:
+                next_l, next_sub = self.lst.n_layers, "output"
+                r_after = self.base_run.resid["output"][self.val_start :]
+
+        vs = self.val_start
+        B = self.B
+        Tq = r_after.shape[1]
+
+        if self.lst.routing_block_size > 0:
+            next_site = "output" if next_sub == "output" else f"L{next_l} {next_sub}"
+            base_val = _slice_br_run(self.base_run, vs, B, self.device, self.dtype, (next_site,))
+            n_fin, cp = base_val.br_state[next_site]
+            br_banks = [base_val.br_banks[k].clone() for k in range(n_fin)]
+            cp_new = None if cp is None else cp.clone()
+            for feeder_bank_idx, delta_feeder in feeders:
+                applied = False
+                if 0 <= feeder_bank_idx < n_fin:
+                    tb = br_banks[feeder_bank_idx]
+                    mu_full = delta_feeder[:vs].mean(axis=(0, 1), keepdims=True)
+                    d_b = torch.as_tensor(mu_full - delta_feeder[vs:], device=self.device, dtype=self.dtype)
+                    if tb.shape[1] == 1 and d_b.shape[1] > 1:
+                        d_b = d_b[:, -1:]
+                    if tb.shape == d_b.shape:
+                        br_banks[feeder_bank_idx] = tb + d_b
+                        applied = True
+                elif feeder_bank_idx == n_fin and cp_new is not None:
+                    df = delta_feeder[:, -1:] if (Tq == 1 and delta_feeder.shape[1] > 1) else delta_feeder
+                    if df.shape[1] == Tq:
+                        mu_f = df[:vs].mean(axis=(0, 1), keepdims=True)
+                        diff_t = torch.as_tensor(mu_f - df[vs:], device=self.device, dtype=self.dtype)
+                        if cp_new.shape == diff_t.shape:
+                            cp_new = cp_new + diff_t
+                            applied = True
+                if not applied:
+                    return 99.0, 99.0, None
+            lg_ab = interp.interpret(
+                self.lst, self.x[vs:], start_site=next_site, br_init=(br_banks, cp_new),
+                logits_only=True, prepared=self.prep,
+            ).logits
+        else:
+            r_mod = r_after.clone()
+            for _, delta_feeder in feeders:
+                df = delta_feeder[:, -1:] if (Tq == 1 and delta_feeder.shape[1] > 1) else delta_feeder
+                if df.shape[1] != Tq:
+                    return 99.0, 99.0, None
+                mu_f = df[:vs].mean(axis=(0, 1), keepdims=True)
+                r_mod = r_mod + torch.as_tensor(mu_f - df[vs:], device=self.device, dtype=self.dtype)
+            lg_ab = self.run_from_residual(next_l, next_sub, r_mod)
+        return self.metrics(lg_ab)
 
 
 # --- Stage 2: Weight-Driven Read Attribution & Conv Tap Typing -----------------------------------
@@ -1934,14 +2087,8 @@ def _factor_btga_head_kernel(
                         used_k.add(ks_name)
                         continue
                 if qs_name == "one":
-                    return _KernelInfo(
-                        expr=_hole_expr(_real_in_names({ks_name}), "real"),
-                        score_expr=None, kind="hole",
-                        q_streams=_real_in_names(set(q_attr.values())),
-                        k_streams=_real_in_names(set(k_attr.values())),
-                        units=qk_units, bank_dof=qk_dof, is_hole=True,
-                        notes=f"unfactored key-only score ({ks_name})",
-                    )
+                    unfactored_groups.append((dyn, f"unfactored key-only score ({ks_name})"))
+                    continue
 
             qs = all_streams[qs_name]
             qs_ex = _stream_expr_of(qs_name)
@@ -2134,6 +2281,12 @@ def _factor_btga_head_kernel(
             unfactored_groups.append((dyn, f"unfactored bilinear score ({qs_name}, {ks_name})"))
 
     if not factors:
+        if l >= 1:
+            comp_ki = decompile_composite.lift_composite_btga_kernel(
+                lst, l, h, A_h, valid_mask, ledger, vs, qk_units, qk_dof, _KernelInfo,
+            )
+            if comp_ki is not None:
+                return comp_ki
         note_uf = max(unfactored_groups, key=lambda t: t[0])[1] if unfactored_groups else "non-uniform head with no factored score groups"
         return _KernelInfo(
             expr=_hole_expr(_real_in_names(set(q_attr.values()) | set(k_attr.values())), "real"),
@@ -2156,6 +2309,12 @@ def _factor_btga_head_kernel(
         max_uf_dyn, note_uf = max(unfactored_groups, key=lambda t: t[0])
         max_f_dyn = max(f[2] for f in factors)
         if tv_fact > 0.14 and max_uf_dyn >= 0.30 * max_f_dyn:
+            if l >= 1:
+                comp_ki = decompile_composite.lift_composite_btga_kernel(
+                    lst, l, h, A_h, valid_mask, ledger, vs, qk_units, qk_dof, _KernelInfo,
+                )
+                if comp_ki is not None:
+                    return comp_ki
             return _KernelInfo(
                 expr=_hole_expr(_real_in_names(set(q_attr.values()) | set(k_attr.values())), "real"),
                 score_expr=None, kind="hole",
@@ -2381,14 +2540,38 @@ def _try_lift_bgdn_head(
                 return (["if", g_pred, ex, z_lit], kind, dom, cols, f"{note} (W_g gated)", False)
         return (ex, kind, dom, cols, note, is_p)
 
-    # Inspect pre-output_norm `o_raw` vs post-output_norm `o_h` when available!
-    o_raw_h: np.ndarray | None = None
-    if r_in_tr is not None and Tq == T and len(active_ov) <= 4:
+    # Lever 1: Use exact cached pre-RMSNorm_D `out_raw` directly from `base_run` when available!
+    out_raw_all = layer_cache.get("out_raw")
+    o_raw_h: np.ndarray | None = (
+        out_raw_all[:vs, :, h].detach().cpu().numpy().astype(np.float64)
+        if out_raw_all is not None
+        else None
+    )
+    if o_raw_h is None and r_in_tr is not None and Tq == T and len(active_ov) <= 4:
         try:
             un_l = lens.unroll_bgdn_layer(ly, r_in_tr)
             o_raw_h = un_l.o_raw[:, :, h].detach().cpu().numpy().astype(np.float64)
         except Exception:
             o_raw_h = None
+
+    def _dual_bgdn_r2(feats_3d: np.ndarray, cols_eval: list[int]) -> float:
+        """Lever 1 helper: max held-out train-split R² across post-norm `o_h` and pre-norm `out_raw_h`."""
+        if B_tr < 2:
+            return 0.0
+        half_d = max(1, B_tr // 2)
+        fdim_d = feats_3d.shape[-1]
+        X_d0 = feats_3d[:half_d].reshape(-1, fdim_d)
+        X_d1 = feats_3d[half_d:].reshape(-1, fdim_d)
+        Y_o0 = o_h[:half_d, :, cols_eval].reshape(-1, len(cols_eval))
+        Y_o1 = o_h[half_d:, :, cols_eval].reshape(-1, len(cols_eval))
+        yh_o, _ = _fit_linear_proj(X_d0, Y_o0, X_d1)
+        best_r = _r2_multi(Y_o1, yh_o)
+        if o_raw_h is not None:
+            Y_r0 = o_raw_h[:half_d, :, cols_eval].reshape(-1, len(cols_eval))
+            Y_r1 = o_raw_h[half_d:, :, cols_eval].reshape(-1, len(cols_eval))
+            yh_r, _ = _fit_linear_proj(X_d0, Y_r0, X_d1)
+            best_r = max(best_r, _r2_multi(Y_r1, yh_r))
+        return best_r
 
     def attr_conv_read(w: np.ndarray, c_tap: np.ndarray, unit_name: str = "", side: str = "v") -> tuple[str, str, list[int]]:
         ck, lags = _classify_conv_taps(c_tap)
@@ -2476,7 +2659,7 @@ def _try_lift_bgdn_head(
                             b1_e: Any = "#t" if bits_t[1] else "#f"
                             ex_par_ss = ["if", ["=", p_ref, 0], b0_e, ["if", ["=", p_ref, 1], b1_e, par_expr]]
                         lifted_pos = (ex_par_ss, "bool", 2, pos_cols, "bgdn NoPE alternating parity (conv-startup)", False)
-                if lifted_pos is None:
+                if lifted_pos is None and B_tr >= 2:
                     half = max(1, B_tr // 2)
                     pos_idx = np.broadcast_to(np.arange(T)[None, :], (B_tr, T))
                     centroids = p_arr[:half].mean(axis=0)
@@ -2495,7 +2678,8 @@ def _try_lift_bgdn_head(
                     if p_res is not None and p_res[1] >= 0.985 and rk1_p >= 0.96:
                         pk = p_res[2]
                         lifted_pos = (p_res[0], pk, 2 if pk == "bool" else T, pos_cols, f"bgdn NoPE pos-feature (r2={p_res[1]:.2f})", False)
-                    elif pos_r2 > 0.90:
+                    elif pos_r2 > 0.90 and B_tr >= 2:
+                        half = max(1, B_tr // 2)
                         # 4-tap conv zero-padding prefix clock: `(min step k)` for `k in {1, 2, 3}` (strictly `k+1` states, never FM1 lookup!)
                         for k_clip in (1, 2, 3):
                             if k_clip >= T:
@@ -2665,13 +2849,7 @@ def _try_lift_bgdn_head(
                         if Tq == 1:
                             gv = gv[:, -1:]
                         g_oh = np.eye(G, dtype=np.float64)[np.clip(np.rint(gv).astype(np.int64), 0, G - 1)]
-                        half = max(1, B_tr // 2)
-                        Y_hat, _ = _fit_linear_proj(
-                            g_oh[:half].reshape(-1, G),
-                            o_h[:half, :, active_ov].reshape(-1, len(active_ov)),
-                            g_oh[half:].reshape(-1, G),
-                        )
-                        if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat) > 0.78:
+                        if _dual_bgdn_r2(g_oh, active_ov) > 0.78:
                             return pos_results + [_maybe_wrap_bgdn_gate(ex_g, "int", G, active_ov, f"bgdn finite group {shrdlu.format_expr(g_op)}", False)]
 
     # --- Regime 3: Associative dict (`scan-dict` / `scan-dict~` / `dict-lookup`) ---
@@ -2896,13 +3074,7 @@ def _try_lift_bgdn_head(
                             rc_v = rc_v[:, -1:]
                         rc_dom = int(lst.n) + 1
                         rc_oh = np.eye(rc_dom, dtype=np.float64)[np.clip(np.rint(rc_v).astype(np.int64), 0, rc_dom - 1)]
-                        half = max(1, B_tr // 2)
-                        Y_hat, _ = _fit_linear_proj(
-                            rc_oh[:half].reshape(-1, rc_dom),
-                            o_h[:half, :, active_ov].reshape(-1, len(active_ov)),
-                            rc_oh[half:].reshape(-1, rc_dom),
-                        )
-                        if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat) > 0.72:
+                        if _dual_bgdn_r2(rc_oh, active_ov) > 0.72:
                             return pos_results + [(rc_expr, "int", rc_dom, active_ov, "bgdn since (reset-count)", False)]
 
     # 4a(ii). Beta-modulated `prefix-any?` / `since` (trained or compiled bGDN with `alpha ≈ 1` and `beta` gated)
@@ -2943,12 +3115,7 @@ def _try_lift_bgdn_head(
                     if Tq == 1:
                         rc_v_b = rc_v_b[:, -1:]
                     rc_oh_b = np.eye(rc_dom, dtype=np.float64)[np.clip(np.rint(rc_v_b).astype(np.int64), 0, rc_dom - 1)]
-                    Y_hat_b, _ = _fit_linear_proj(
-                        rc_oh_b[:half].reshape(-1, rc_dom),
-                        o_h[:half, :, active_ov].reshape(-1, len(active_ov)),
-                        rc_oh_b[half:].reshape(-1, rc_dom),
-                    )
-                    if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat_b) > 0.72:
+                    if _dual_bgdn_r2(rc_oh_b, active_ov) > 0.72:
                         return pos_results + [(rc_expr_b, "int", rc_dom, active_ov, "bgdn beta-modulated since", False)]
 
     # 4a(iii). Salience-gated soft latch / running extrema (`beta_h` or `alpha_h` monotonic in continuous `x`)!
@@ -2994,10 +3161,7 @@ def _try_lift_bgdn_head(
                         sv_np = sv_sal.data.cpu().numpy().astype(np.float64)
                         if Tq == 1 and sv_np.shape[1] > 1:
                             sv_np = sv_np[:, -1:]
-                        Yh_sal, _ = _fit_linear_proj(
-                            sv_np[:half].reshape(-1, 1), Y_o_tr, sv_np[half:].reshape(-1, 1)
-                        )
-                        r2_sal = _r2_multi(Y_o_va, Yh_sal)
+                        r2_sal = _dual_bgdn_r2(sv_np[..., None], active_ov)
                         if r2_sal > 0.72 and (best_sal is None or r2_sal > best_sal[0]):
                             best_sal = (r2_sal, ex_sal, nt_sal)
                     if best_sal is not None:
@@ -3077,8 +3241,7 @@ def _try_lift_bgdn_head(
                         if Tq == 1 and pc_np.shape[1] > 1:
                             pc_np = pc_np[:, -1:]
                         pc_oh = np.eye(T + 1, dtype=np.float64)[np.clip(np.rint(pc_np).astype(np.int64), 0, T)]
-                        Yh_pc, _ = _fit_linear_proj(pc_oh[:half].reshape(-1, T + 1), Y_tr_v, pc_oh[half:].reshape(-1, T + 1))
-                        if _r2_multi(Y_va_v, Yh_pc) >= 0.88:
+                        if _dual_bgdn_r2(pc_oh, active_ov) >= 0.88:
                             return pos_results + [_maybe_wrap_bgdn_gate(ex_pc, "int", T + 1, active_ov, "bgdn output_norm prefix-count", False)]
 
                 vec_cands: list[tuple[Any, str, int | None, str]] = []
@@ -3101,11 +3264,8 @@ def _try_lift_bgdn_head(
                     ev_np = sv_v.data.cpu().numpy().astype(np.float64)
                     if Tq == 1 and ev_np.shape[1] > 1:
                         ev_np = ev_np[:, -1:]
-                    fdim_v = ev_np.shape[-1] if ev_np.ndim == 3 else 1
-                    Yh_v, _ = _fit_linear_proj(
-                        ev_np[:half].reshape(-1, fdim_v), Y_tr_v, ev_np[half:].reshape(-1, fdim_v)
-                    )
-                    r2_v = _r2_multi(Y_va_v, Yh_v)
+                    ev_3d = ev_np if ev_np.ndim == 3 else ev_np[..., None]
+                    r2_v = _dual_bgdn_r2(ev_3d, active_ov)
                     if r2_v > 0.74 and (best_vc is None or r2_v > best_vc[0]):
                         best_vc = (r2_v, ex_v, kv_v, dom_v, nt_v)
                 if best_vc is not None:
@@ -3163,6 +3323,80 @@ def _try_lift_bgdn_head(
                     return pos_results + [_maybe_wrap_bgdn_gate(["prefix-count", pred_e], "int", T + 1, active_ov, "bgdn prefix-count", False)]
                 return pos_results + [_maybe_wrap_bgdn_gate(["scan~", dec, ["if", pred_e, 1.0, 0.0]], "real", None, active_ov, f"bgdn predicate scan~({dec})", False)]
 
+    # --- Lever 4a: Spectral / Operator Analysis of bGDN Transition Matrices `T_g` ---
+    op_gen_votes: dict[str, float] = {}
+    b_at_op = _attribute_unit_read(
+        f"L{l} BETA {h}", ("b",), ly.b_read[h], nr_by_stream, nr_total,
+        in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+    )
+    if b_at_op and not ledger[b_at_op[0][0]].is_hole:
+        op_gen_votes[b_at_op[0][0]] = op_gen_votes.get(b_at_op[0][0], 0.0) + 2.0
+    for j_k in range(D):
+        if np.linalg.norm(ly.k[h, j_k]) <= cfg.active_eps:
+            continue
+        sn_k, _, _ = attr_conv_read(ly.k[h, j_k], ly.k_conv[h, j_k], f"L{l} K {h}.{j_k}", "k")
+        if sn_k != "one" and not ledger[sn_k].is_hole:
+            op_gen_votes[sn_k] = op_gen_votes.get(sn_k, 0.0) + float(np.linalg.norm(ly.k[h, j_k]))
+    if op_gen_votes:
+        op_gen = max(op_gen_votes, key=op_gen_votes.get)
+        op_res = decompile_composite.analyze_bgdn_operators(
+            lst, alpha_h, beta_h, k_h, o_raw_h, o_h, active_ov,
+            op_gen, ledger[op_gen], x_tr, bindings_cur, _eval_expr_on_env, vs,
+        )
+        if op_res is not None:
+            ex_op, k_op, dom_op, cols_op, nt_op, isp_op, _ = op_res
+            return pos_results + [_maybe_wrap_bgdn_gate(ex_op, k_op, dom_op, cols_op, nt_op, isp_op)]
+
+    # --- Lever 4b: Weight-Active 4-Tap Conv Local Comparator / Rectified Feature Analysis ---
+    v_real_votes: dict[str, float] = {}
+    for c in active_ov:
+        sn_r, _, _ = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c], f"L{l} OV {h}.{c}", "v")
+        if sn_r != "one" and not ledger[sn_r].is_hole and ledger[sn_r].kind == "real":
+            v_real_votes[sn_r] = v_real_votes.get(sn_r, 0.0) + float(np.linalg.norm(ly.ov[h, c, 1]))
+    if v_real_votes:
+        xr_nm = max(v_real_votes, key=v_real_votes.get)
+        cj_res = decompile_composite.analyze_bgdn_conv_jacobian(
+            ly, h, o_raw_h, o_h, active_ov, xr_nm, ledger[xr_nm].sym[:vs], vs,
+        )
+        if cj_res is not None:
+            ex_cj, k_cj, dom_cj, cols_cj, nt_cj, isp_cj, _ = cj_res
+            return pos_results + [_maybe_wrap_bgdn_gate(ex_cj, k_cj, dom_cj, cols_cj, nt_cj, isp_cj)]
+
+    # --- Lever 3c: Sub-Head Channel Splitting on `active_ov` by `(v_stream, conv_lag_signature)` ---
+    if len(active_ov) >= 2:
+        sub_groups: dict[tuple[str, str, tuple[int, ...]], list[int]] = {}
+        for c in active_ov:
+            sn_s, ck_s, lgs_s = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c], f"L{l} OV {h}.{c}", "v")
+            if sn_s != "one" and not ledger[sn_s].is_hole:
+                sub_groups.setdefault((sn_s, ck_s, tuple(lgs_s)), []).append(c)
+        if len(sub_groups) >= 2:
+            split_out: list[tuple[Any, str, int | None, list[int], str, bool]] = []
+            for (sn_s, ck_s, lgs_t), s_cols in sub_groups.items():
+                st_s = ledger[sn_s]
+                if ck_s in ("shift", "diff"):
+                    ex_sp = wrap_lag(sn_s, ck_s, list(lgs_t))
+                    sv_sp = _eval_expr_on_env(lst, ex_sp, x_tr, bindings_cur)
+                    if sv_sp is not None:
+                        sp_np = sv_sp.data.cpu().numpy().astype(np.float64)
+                        if Tq == 1 and sp_np.shape[1] > 1:
+                            sp_np = sp_np[:, -1:]
+                        sp_k = st_s.kind if ck_s == "shift" else "real"
+                        sp_dom = st_s.domain if ck_s == "shift" else None
+                        sp_feats = _features_from_sym(sp_np, sp_k, sp_dom, max_one_hot=cfg.max_discrete_table)
+                        if _dual_bgdn_r2(sp_feats, s_cols) >= 0.85:
+                            is_p_sp = (st_s.is_pos_clock and (not lgs_t or lgs_t[0] == 0)) if ck_s == "shift" else False
+                            split_out.append(_maybe_wrap_bgdn_gate(ex_sp, sp_k, sp_dom, s_cols, "bgdn sub-head split conv", is_p_sp))
+                            continue
+                if st_s.kind == "real":
+                    cj_sub = decompile_composite.analyze_bgdn_conv_jacobian(
+                        ly, h, o_raw_h, o_h, s_cols, sn_s, st_s.sym[:vs], vs,
+                    )
+                    if cj_sub is not None:
+                        ex_cj, k_cj, dom_cj, cols_cj, nt_cj, isp_cj, _ = cj_sub
+                        split_out.append(_maybe_wrap_bgdn_gate(ex_cj, k_cj, dom_cj, cols_cj, f"split {nt_cj}", isp_cj))
+            if split_out:
+                return pos_results + split_out
+
     return pos_results
 
 
@@ -3181,6 +3415,7 @@ def _lift_btga_ov_groups(
     cfg: DecompileConfig,
     in_edges_by_target: dict[str, list[dict[str, Any]]] | None = None,
     unit_to_stream: dict[str, str] | None = None,
+    x_tr: torch.Tensor | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
     """Stage 3c: Group active bTGA OV units across & inside heads on train split `[:vs]` (v4 ASTs)."""
     H, D, d = ly.heads, ly.head_dim, lst.d
@@ -3238,17 +3473,117 @@ def _lift_btga_ov_groups(
             by_kernel.setdefault(k_sig, []).append((h, c, ki))
 
     banks: list[dict[str, Any]] = []
+    bindings_ov = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
+    can_cur_pos_ov = (lst.arch != "btga") or lst.pos_embed
+    pos_clock_ov = next((nm_p for nm_p, st_p in ledger.items() if st_p.is_pos_clock and not st_p.is_hole), None)
+    T_ov_len = int(nr_total.shape[1])
+
+    def _try_composite_ov_value(ki_c: _KernelInfo, ulist_c: list[tuple[int, int]]) -> dict[str, Any] | None:
+        """Lever 2: Derive value stream for an `l >= 1` composite/uniform bTGA bank reading L0 holes."""
+        if l < 1 or B_tr < 2 or x_tr is None or not ulist_c:
+            return None
+        u_flat_c = [h_c * D + c_c for h_c, c_c in ulist_c]
+        Wo_c = np.stack([ly.ov[h_c, c_c, 2].astype(np.float64) for h_c, c_c in ulist_c], axis=0)
+        delta_c = ov_all[:, :, u_flat_c] @ Wo_c  # [vs, Tq, d]
+        half_c = max(1, B_tr // 2)
+        cands_v: list[tuple[Any, str, int | None, bool, str]] = []
+        if ki_c.kind == "uniform":
+            if "in" in ledger and not ledger["in"].is_hole and ledger["in"].domain is not None and ledger["in"].domain <= cfg.max_discrete_table:
+                cands_v.append((["hist", "in"], "vec", ledger["in"].domain, False, "composite L1 uniform hist"))
+                if can_cur_pos_ov:
+                    cands_v.append((["count-of", "in"], "int", T_ov_len + 1, False, "composite L1 uniform count-of"))
+            if "x" in ledger and not ledger["x"].is_hole:
+                cands_v.append((["mean", "x"], "real", None, False, "composite L1 uniform mean(x)"))
+        else:
+            def_c = "'none" if (ki_c.kind == "attend" and ki_c.is_bool_score) else None
+            if "x" in ledger and not ledger["x"].is_hole:
+                ex_x, k_x = _build_attend_expr(ki_c, "x", "real")
+                cands_v.append((ex_x, k_x, None, False, f"composite L{l} attend(x)"))
+            if "in" in ledger and not ledger["in"].is_hole:
+                ex_i, k_i = _build_attend_expr(ki_c, "in", "int", default_expr=def_c)
+                cands_v.append((ex_i, k_i, ledger["in"].domain if k_i == "int" else None, False, f"composite L{l} attend(in)"))
+                if ki_c.is_bool_score and can_cur_pos_ov:
+                    cands_v.append((["count-of", "in"], "int", T_ov_len + 1, False, f"composite L{l} count-of(in)"))
+                    cands_v.append((["-", ["count-of", "in"], 1], "int", T_ov_len, False, f"composite L{l} count-prev(in)"))
+            p_ex_c: Any = pos_clock_ov if pos_clock_ov is not None else (["cur-pos"] if can_cur_pos_ov else None)
+            if p_ex_c is not None:
+                ex_p, k_p = _build_attend_expr(ki_c, p_ex_c, "int", default_expr=def_c)
+                cands_v.append((ex_p, k_p, T_ov_len if k_p == "int" else None, True, f"composite L{l} attend(pos)"))
+
+        best_cv: tuple[float, dict[str, Any]] | None = None
+        for ex_cv, k_cv, dom_cv, isp_cv, nt_cv in cands_v:
+            sv_cv = _eval_expr_on_env(lst, ex_cv, x_tr, bindings_ov)
+            if sv_cv is None:
+                continue
+            sym_cv = sv_cv.data.detach().cpu().numpy().astype(np.float64)
+            none_cv = sv_cv.is_none.detach().cpu().numpy() if sv_cv.is_none is not None else None
+            if Tq == 1 and sym_cv.shape[1] > 1:
+                sym_cv = sym_cv[:, -1:]
+                if none_cv is not None:
+                    none_cv = none_cv[:, -1:]
+            feats_cv = _features_from_sym(sym_cv, k_cv, dom_cv, none_cv, max_one_hot=cfg.max_discrete_table)
+            fdim_cv = feats_cv.shape[-1]
+            yh_cv, _ = _fit_linear_proj(
+                feats_cv[:half_c].reshape(-1, fdim_cv),
+                delta_c[:half_c].reshape(-1, d),
+                feats_cv[half_c:].reshape(-1, fdim_cv),
+            )
+            r2_cv = _r2_multi(delta_c[half_c:].reshape(-1, d), yh_cv)
+            wu_r2_cv = (
+                _corr(sym_cv, (delta_c @ lst.reads.astype(np.float64).T)[..., 0]) ** 2
+                if (lst.out == 1 and sym_cv.ndim == 2)
+                else 0.0
+            )
+            sc_cv = max(r2_cv, wu_r2_cv if wu_r2_cv >= 0.85 else 0.0)
+            if (r2_cv >= 0.72 or wu_r2_cv >= 0.85) and (best_cv is None or sc_cv > best_cv[0]):
+                best_cv = (sc_cv, {
+                    "kind": k_cv, "domain": dom_cv, "expr": ex_cv,
+                    "ov_units": ulist_c, "kernel": ki_c,
+                    "is_pos": isp_cv, "is_pos_clock": False,
+                    "is_composite": True,
+                    "note": f"{nt_cv} (r2={r2_cv:.2f})",
+                })
+        return None if best_cv is None else best_cv[1]
+
     for _k_sig, items in by_kernel.items():
         ki = items[0][2]
+        is_comp_ki = ki.notes.startswith("composite")
         if ki.is_hole:
+            hole_u_ki = [(h, c) for h, c, _ in items]
+            if l == lst.n_layers - 1 and l >= 1 and hole_u_ki:
+                u_flat_kh = [h_c * D + c_c for h_c, c_c in hole_u_ki]
+                Wo_kh = np.stack([ly.ov[h_c, c_c, 2].astype(np.float64) for h_c, c_c in hole_u_ki], axis=0)
+                delta_kh = ov_all[:, :, u_flat_kh] @ Wo_kh
+                comp_kh = decompile_composite.lift_composite_mlp_bank(
+                    lst, delta_kh, lst.reads.astype(np.float64), ledger, vs, cfg.max_discrete_table,
+                )
+                if comp_kh is not None:
+                    ex_kh, k_kh, dom_kh, nt_kh = comp_kh
+                    banks.append({
+                        "kind": k_kh, "domain": dom_kh, "expr": ex_kh,
+                        "ov_units": hole_u_ki, "kernel": ki,
+                        "is_composite": True,
+                        "note": nt_kh.replace("composite L1", f"composite L{l} attn"),
+                    })
+                    continue
             banks.append({
                 "kind": "hole",
                 "expr": _hole_expr(sorted(set(ki.q_streams + ki.k_streams)), "real"),
-                "ov_units": [(h, c) for h, c, _ in items],
+                "ov_units": hole_u_ki,
                 "kernel": ki,
                 "note": ki.notes,
             })
             continue
+
+        # Lever 2 shortcut: for an `l >= 1` composite kernel, lift the whole kernel's OV bank
+        # directly against clean non-hole value streams!
+        if is_comp_ki:
+            all_u_comp = [(h, c) for h, c, _ in items]
+            cv_bk = _try_composite_ov_value(ki, all_u_comp)
+            if cv_bk is not None:
+                banks.append(cv_bk)
+                continue
+        n_banks_before = len(banks)
 
         open_units: list[tuple[int, int, str, list[str]]] = []
         gated_units: list[tuple[int, int, str, str, np.ndarray]] = []
@@ -3301,6 +3636,10 @@ def _lift_btga_ov_groups(
         for vn, ulist in by_v.items():
             vs_s = ledger[vn]
             if vs_s.is_hole:
+                cv_bk = _try_composite_ov_value(ki, ulist) if (l >= 1 and (is_comp_ki or ki.kind == "uniform")) else None
+                if cv_bk is not None:
+                    banks.append(cv_bk)
+                    continue
                 banks.append({
                     "kind": "hole",
                     "expr": _hole_expr(sorted(set(ki.q_streams + ki.k_streams + [vn])), "real"),
@@ -3623,6 +3962,21 @@ def _lift_btga_ov_groups(
                         "note": f"btga softly-gated attend ({ki.kind})",
                     })
 
+        # Lever 2 pooled fallback: for an `l >= 1` non-hole kernel, if per-(g,v) lifting
+        # fragmented hole-reading OV units into holes, pool them and test `_try_composite_ov_value`!
+        if l >= 1:
+            hole_idxs = [
+                idx_b for idx_b in range(n_banks_before, len(banks))
+                if banks[idx_b].get("kind") == "hole"
+            ]
+            if hole_idxs:
+                pooled_u = [hc for idx_b in hole_idxs for hc in banks[idx_b]["ov_units"]]
+                cv_pool = _try_composite_ov_value(ki, pooled_u)
+                if cv_pool is not None:
+                    hole_set = set(hole_idxs)
+                    banks = [bk for idx_b, bk in enumerate(banks) if idx_b not in hole_set]
+                    banks.append(cv_pool)
+
     return banks, ejected
 
 
@@ -3665,6 +4019,32 @@ def _lift_local_banks(
             by_reads.setdefault(rs, []).append(it)
 
     banks: list[dict[str, Any]] = []
+
+    # Lever 2 pooled final-layer composite MLP check: before fragmenting hole-reading final-layer
+    # MLP units across 10-25 distinct upstream-hole subsets, test their combined residual write!
+    if is_final_layer and l >= 1:
+        hole_rs_keys = [rs_k for rs_k in by_reads if any(ledger[rn].is_hole for rn in rs_k)]
+        pooled_hole_items = [it for rs_k in hole_rs_keys for it in by_reads[rs_k]] + list(unattr)
+        if pooled_hole_items:
+            delta_pool = sum(it["write"] for it in pooled_hole_items)
+            comp_pool = decompile_composite.lift_composite_mlp_bank(
+                lst, delta_pool[:vs], W_U, ledger, vs, cfg.max_discrete_table,
+            )
+            if comp_pool is not None:
+                ex_cp, k_cp, dom_cp, nt_cp = comp_pool
+                all_rs = sorted({rn for rs_k in hole_rs_keys for rn in rs_k})
+                banks.append({
+                    "kind": k_cp, "domain": dom_cp, "expr": ex_cp,
+                    "read_streams": all_rs,
+                    "units": list(dict.fromkeys(it["unit"].rstrip("+-") for it in pooled_hole_items)),
+                    "delta": delta_pool,
+                    "dof": sum(it["dof"] for it in pooled_hole_items),
+                    "is_composite": True,
+                    "note": nt_cp,
+                })
+                for rs_k in hole_rs_keys:
+                    del by_reads[rs_k]
+                unattr = []
 
     if unattr:
         delta_u = sum(it["write"] for it in unattr)
@@ -3757,8 +4137,21 @@ def _lift_local_banks(
                 return s_v[:, -1:] if (Tq == 1 and s_v.shape[1] > 1) else s_v
 
             derived = False
-            # Never attempt to derive expressions from hole streams
+            # Lever 2: When an `is_final_layer` MLP bank reads upstream hole streams (e.g. L0 Fourier trig products),
+            # try input-anchored composite MLP lifting strictly on `[:vs]` before emitting a hole!
             if any(ledger[rn].is_hole for rn in r_streams):
+                if is_final_layer and l >= 1:
+                    comp_mlp = decompile_composite.lift_composite_mlp_bank(
+                        lst, delta_tr, W_U, ledger, vs, cfg.max_discrete_table,
+                    )
+                    if comp_mlp is not None:
+                        ex_cm, k_cm, dom_cm, nt_cm = comp_mlp
+                        banks.append({
+                            "kind": k_cm, "domain": dom_cm, "expr": ex_cm,
+                            "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                            "dof": bank_dof, "is_composite": True, "note": nt_cm,
+                        })
+                        continue
                 htype_h: Any = "real" if eff_dim <= 1 else ["vec", max(1, eff_dim)]
                 banks.append({
                     "kind": "hole",
@@ -4023,6 +4416,19 @@ def _lift_local_banks(
                             "dof": bank_dof, "note": "mlp 2D surface",
                         })
                         derived = True
+
+            if not derived and is_final_layer and l >= 1:
+                comp_mlp2 = decompile_composite.lift_composite_mlp_bank(
+                    lst, delta_tr, W_U, ledger, vs, cfg.max_discrete_table,
+                )
+                if comp_mlp2 is not None:
+                    ex_cm, k_cm, dom_cm, nt_cm = comp_mlp2
+                    banks.append({
+                        "kind": k_cm, "domain": dom_cm, "expr": ex_cm,
+                        "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                        "dof": bank_dof, "is_composite": True, "note": nt_cm,
+                    })
+                    derived = True
 
             if not derived:
                 htype: Any = "real" if eff_dim <= 1 else ["vec", max(1, eff_dim)]
@@ -4637,6 +5043,8 @@ def _lift_ledger_pass(
     counted_head_dof: set[tuple[int, int]] = set()
     total_bank_dof = 0
     scale_temp_items: list[dict[str, Any]] = []
+    verified_composites: list[tuple[str, int, str, list[str]]] = []
+    superseded_streams: set[str] = set()
 
     def next_name(prefix: str = "s") -> str:
         nonlocal stream_counter
@@ -4674,8 +5082,11 @@ def _lift_ledger_pass(
                         dead_banks.add(b_i)
 
         nr_map: dict[str, np.ndarray] = {}
+        # Lever 3b: Consolidate exact same-expression aliases within the same Block AttnRes bank
+        # so downstream read attribution doesn't split variance 50/50 across identical streams!
+        alias_canon: dict[tuple[int, str], str] = {}
         for nm, st in ledger.items():
-            if st.bank in dead_banks:
+            if st.bank in dead_banks or nm in superseded_streams:
                 continue
             ds = st.delta[:vs, -1:] if (Tq == 1 and st.delta.shape[1] > 1) else st.delta[:vs]
             if ds.shape[1] == Tq:
@@ -4686,7 +5097,14 @@ def _lift_ledger_pass(
                         wb = wb[:, -1:]
                     ds64 = ds64 * wb[..., None]
                 ds_c = ds64 - ds64.mean(axis=(0, 1), keepdims=True)
-                nr_map[nm] = ds_c / rho
+                nr_s = ds_c / rho
+                if not st.is_hole and nm != "one":
+                    akey = (st.bank, shrdlu.format_expr(st.expr))
+                    if akey in alias_canon and alias_canon[akey] in nr_map:
+                        nr_map[alias_canon[akey]] = nr_map[alias_canon[akey]] + nr_s
+                        continue
+                    alias_canon[akey] = nm
+                nr_map[nm] = nr_s
         return nr_map, nr_tot
 
     def record_accounting(units: list[str], is_hole: bool, bank_dof: int, head_keys: list[tuple[int, int]] | None = None, head_dof: int = 0) -> None:
@@ -4724,6 +5142,9 @@ def _lift_ledger_pass(
         is_pos_clock: bool | None = None,
         head_keys: list[tuple[int, int]] | None = None,
         head_dof: int = 0,
+        bgdn_prenorm: dict[str, Any] | None = None,
+        is_composite: bool = False,
+        unit_write_vecs: dict[str, np.ndarray] | None = None,
     ) -> LedgerStream:
         k_norm = _normalize_kind(kind) if kind not in ("hole", "dead", "cleanup") else kind
         l_bank = (1 + (l // K_br)) if (use_br and l >= 0) else 0
@@ -4770,6 +5191,50 @@ def _lift_ledger_pass(
         e_dof = shrdlu.expr_dof(_fold_macros_expr(expr) if cfg.fold_macros else expr)
         dof_ok = (not cfg.strict_dof) or (e_dof < max(bank_dof, 1))
 
+        def _check_gate(pr: dict[str, Any], *, allow_composite_scalar: bool = False) -> bool:
+            if lst.out == 1:
+                if allow_composite_scalar and pr["ctrl_kl"] >= 5.0 * pr["causal_kl"] + 0.25:
+                    c_ok = pr["causal_r2"] is not None and pr["causal_kl"] <= cfg.max_causal_kl
+                else:
+                    c_ok = (
+                        pr["causal_r2"] is not None
+                        and pr["causal_r2"] >= cfg.min_causal_agree
+                        and pr["causal_kl"] <= cfg.max_causal_kl
+                    )
+            else:
+                is_cont_hard_attend = (
+                    lst.vocab is None
+                    and isinstance(expr, list)
+                    and len(expr) >= 2
+                    and expr[0] in ("attend", "argmax-of")
+                )
+                very_strong_causal = (
+                    pr["subspace_r2"] >= 0.90
+                    and pr["causal_kl"] <= cfg.max_causal_kl
+                    and pr["ctrl_kl"] >= 20.0 * pr["causal_kl"] + 0.5
+                )
+                strong_causal = (
+                    (pr["subspace_r2"] >= 0.70 and pr["ctrl_kl"] >= 10.0 * pr["causal_kl"] + 0.25)
+                    or (pr["subspace_r2"] >= 0.55 and pr["ctrl_kl"] >= 20.0 * pr["causal_kl"] + 1.0)
+                ) and pr["causal_kl"] <= cfg.max_causal_kl
+                high_r2_sharp = (
+                    (pr["subspace_r2"] >= 0.92 and pr["causal_kl"] <= min(cfg.max_causal_kl, 0.08) and pr["ctrl_kl"] >= 5.0 * pr["causal_kl"] + 0.1)
+                    or strong_causal
+                )
+                if very_strong_causal:
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.65 * pr["ctrl_tail_kl"])
+                elif is_cont_hard_attend and pr["causal_kl"] <= min(cfg.max_causal_kl, 0.06) and pr["subspace_r2"] >= 0.92:
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.6 * pr["ctrl_tail_kl"])
+                elif high_r2_sharp:
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.5 * pr["ctrl_tail_kl"])
+                else:
+                    tail_lim = cfg.max_causal_tail_kl
+                c_ok = pr["causal_kl"] <= cfg.max_causal_kl and pr["causal_tail_kl"] <= tail_lim
+            ctrl_margin = min(0.005, 0.25 * float(pr["mean_kl"]))
+            beats_ctrl = pr["ctrl_kl"] > pr["causal_kl"] * 1.5 + ctrl_margin
+            r2_ok = pr["subspace_r2"] >= cfg.min_subspace_r2
+            return c_ok and beats_ctrl and r2_ok
+
         passed = False
         patch_res: dict[str, Any] = {
             "subspace_r2": 0.0, "causal_kl": 99.0, "causal_tail_kl": 99.0, "causal_r2": None,
@@ -4778,6 +5243,7 @@ def _lift_ledger_pass(
         }
         sym_np = np.zeros(delta_bank.shape[:2], dtype=np.float64)
         is_none_np: np.ndarray | None = None
+        Y_feats: np.ndarray | None = None
 
         if sv is not None and dof_ok:
             sym_np = sv.data.detach().cpu().numpy().astype(np.float64)
@@ -4811,11 +5277,11 @@ def _lift_ledger_pass(
                             in_s, k_norm, domain, in_n, max_one_hot=cfg.max_discrete_table, embed_table=emb_tab
                         )
                     else:
-                        # Gated real stream `1_p * (a * v + b) = a * (1_p * v) + b * 1_p`!
-                        # Include `1_p` alongside `1_p * v` so nonzero offset `b` doesn't break the linear bridge!
                         Y_feats = np.stack([pm, pm * in_s], axis=-1)
 
-            patch_res = patcher.verify_bank_patch(l, sublayer, delta_bank, Y_feats, rng)
+            patch_res = patcher.verify_bank_patch(
+                l, sublayer, delta_bank, Y_feats, rng, bgdn_prenorm=bgdn_prenorm,
+            )
 
             is_dead = (
                 patch_res["mean_kl"] < 2e-4
@@ -4835,51 +5301,10 @@ def _lift_ledger_pass(
                     bank=l_bank, notes=f"{note} (causally dead)",
                 )
 
-            if lst.out == 1:
-                causal_ok = (
-                    patch_res["causal_r2"] is not None
-                    and patch_res["causal_r2"] >= cfg.min_causal_agree
-                    and patch_res["causal_kl"] <= cfg.max_causal_kl
-                )
-            else:
-                is_cont_hard_attend = (
-                    lst.vocab is None
-                    and isinstance(expr, list)
-                    and len(expr) >= 2
-                    and expr[0] in ("attend", "argmax-of")
-                )
-                very_strong_causal = (
-                    patch_res["subspace_r2"] >= 0.90
-                    and patch_res["causal_kl"] <= cfg.max_causal_kl
-                    and patch_res["ctrl_kl"] >= 20.0 * patch_res["causal_kl"] + 0.5
-                )
-                strong_causal = (
-                    patch_res["subspace_r2"] >= 0.70
-                    and patch_res["causal_kl"] <= cfg.max_causal_kl
-                    and patch_res["ctrl_kl"] >= 10.0 * patch_res["causal_kl"] + 0.25
-                )
-                high_r2_sharp = (
-                    (patch_res["subspace_r2"] >= 0.92 and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.08) and patch_res["ctrl_kl"] >= 5.0 * patch_res["causal_kl"] + 0.1)
-                    or strong_causal
-                )
-                if very_strong_causal:
-                    tail_lim = max(cfg.max_causal_tail_kl, 0.65 * patch_res["ctrl_tail_kl"])
-                elif is_cont_hard_attend and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06) and patch_res["subspace_r2"] >= 0.92:
-                    tail_lim = max(cfg.max_causal_tail_kl, 0.6 * patch_res["ctrl_tail_kl"])
-                elif high_r2_sharp:
-                    tail_lim = max(cfg.max_causal_tail_kl, 0.5 * patch_res["ctrl_tail_kl"])
-                else:
-                    tail_lim = cfg.max_causal_tail_kl
-                causal_ok = (
-                    patch_res["causal_kl"] <= cfg.max_causal_kl
-                    and patch_res["causal_tail_kl"] <= tail_lim
-                )
-            ctrl_margin = min(0.005, 0.25 * float(patch_res["mean_kl"]))
-            beats_ctrl = patch_res["ctrl_kl"] > patch_res["causal_kl"] * 1.5 + ctrl_margin
-            r2_ok = patch_res["subspace_r2"] >= cfg.min_subspace_r2
-            passed = causal_ok and beats_ctrl and r2_ok
+            passed = _check_gate(patch_res, allow_composite_scalar=is_composite)
 
         if passed:
+            note_ok = f"{note} (pre-norm)" if patch_res.get("used_prenorm") else note
             record_accounting(units, False, bank_dof, head_keys, head_dof)
             st = LedgerStream(
                 name=nm, kind=k_norm, expr=expr, delta=delta_bank.astype(np.float32), sym=sym_np,
@@ -4889,7 +5314,7 @@ def _lift_ledger_pass(
                 control_kl=patch_res["ctrl_kl"], control_tail_kl=patch_res["ctrl_tail_kl"],
                 subspace_r2=patch_res["subspace_r2"], subspace_dim=sub_dim,
                 is_hole=False, is_pos=is_pos, is_pos_clock=is_pos_clock,
-                layer=l, sublayer=sublayer, bank=l_bank, notes=note,
+                layer=l, sublayer=sublayer, bank=l_bank, notes=note_ok,
             )
             ledger[nm] = st
             bindings.append((nm, expr))
@@ -4903,9 +5328,120 @@ def _lift_ledger_pass(
                 "control_kl": round(patch_res["ctrl_kl"], 5),
                 "control_tail_kl": round(patch_res["ctrl_tail_kl"], 5),
                 "subspace_r2": round(patch_res["subspace_r2"], 4),
-                "is_hole": False, "layer": l, "sublayer": sublayer, "notes": note,
+                "is_hole": False, "layer": l, "sublayer": sublayer, "notes": note_ok,
             })
+            if is_composite and l >= 1:
+                verified_composites.append((nm, l, sublayer, list(units)))
             return st
+
+        # Lever 3a: Sub-subspace peeling (`delta_bank = delta_proj + delta_perp`) when a multi-dim
+        # bank failed whole-bank patching because of an orthogonal nuisance component!
+        if sv is not None and dof_ok and Y_feats is not None and sub_dim >= 2:
+            F_dim = Y_feats.shape[-1]
+            X_tr_p = Y_feats[:vs].reshape(-1, F_dim).astype(np.float64)
+            Y_tr_p = delta_bank[:vs].reshape(-1, d).astype(np.float64)
+            Yh_tr_p, _ = _fit_linear_proj(X_tr_p, Y_tr_p, X_tr_p)
+            Yh_c = Yh_tr_p - Yh_tr_p.mean(axis=0, keepdims=True)
+            _, sv_p, Vt_p = np.linalg.svd(Yh_c, full_matrices=False)
+            r_sym = int(np.sum(sv_p > 0.05 * max(float(sv_p[0]), 1e-12))) if sv_p.size else 0
+            if 1 <= r_sym < sub_dim:
+                U_sym = Vt_p[:r_sym]  # [r_sym, d] orthonormal basis fit strictly on `[:vs]`
+                mu_tr_p = delta_bank[:vs].mean(axis=(0, 1), keepdims=True)
+                d_centered = delta_bank.astype(np.float64) - mu_tr_p
+                delta_proj = ((d_centered @ U_sym.T) @ U_sym) + mu_tr_p
+                delta_perp = delta_bank.astype(np.float64) - delta_proj
+                v_tot_p = float(np.var(delta_bank[:vs])) + 1e-12
+                v_proj_p = float(np.var(delta_proj[:vs])) / v_tot_p
+                if 0.30 <= v_proj_p <= 0.97:
+                    pr_proj = patcher.verify_bank_patch(l, sublayer, delta_proj, Y_feats, rng)
+                    is_dead_proj = (
+                        pr_proj["mean_kl"] < 2e-4
+                        if lst.out == 1
+                        else (pr_proj["mean_kl"] < 2e-4 and pr_proj["mean_tail_kl"] < 2e-3)
+                    )
+                    if (not is_dead_proj) and _check_gate(pr_proj, allow_composite_scalar=True):
+                        # Honest unit split: only credit a unit exclusively to `s_sym` if >= 70% of its write
+                        # energy lies in `U_sym`. If `res_units` would be empty while `delta_perp` is non-trivial,
+                        # retain units with `pe < 0.95` on `s_res` so active orthogonal holes are NEVER hidden!
+                        sym_units: list[str] = []
+                        res_units: list[str] = []
+                        unit_pe: dict[str, float] = {}
+                        for u_nm in units:
+                            wv = None if unit_write_vecs is None else unit_write_vecs.get(u_nm)
+                            pe = 0.0
+                            if wv is not None:
+                                wn2 = float(np.dot(wv, wv))
+                                if wn2 > 1e-12:
+                                    pe = float(np.sum((U_sym @ wv) ** 2)) / wn2
+                            unit_pe[u_nm] = pe
+                            if pe >= 0.70:
+                                sym_units.append(u_nm)
+                            else:
+                                res_units.append(u_nm)
+                        if not res_units:
+                            # Keep every unit with < 95% energy in U_sym (or all units if superposed) on the hole!
+                            res_units = [u_nm for u_nm in units if unit_pe.get(u_nm, 0.0) < 0.95] or list(units)
+                            sym_units = [u_nm for u_nm in units if u_nm not in set(res_units)]
+                        # Exact non-duplicating DOF split (`sym_dof + res_dof == own_dof`, head_dof counted once!)
+                        own_dof_tot = max(0, bank_dof - head_dof)
+                        sym_frac = len(sym_units) / max(1, len(units))
+                        sym_own = int(round(own_dof_tot * sym_frac))
+                        res_own = own_dof_tot - sym_own
+                        if sym_units:
+                            record_accounting(sym_units, False, sym_own + head_dof, head_keys, head_dof)
+                        if res_units:
+                            record_accounting(res_units, True, res_own + (0 if sym_units else head_dof), head_keys, 0 if sym_units else head_dof)
+                        sym_prov_dof = sym_own + (head_dof if sym_units else 0)
+                        res_prov_dof = res_own + (0 if sym_units else head_dof)
+                        note_peel = f"{note} (subspace peel {v_proj_p:.0%})"
+                        st_sym = LedgerStream(
+                            name=nm, kind=k_norm, expr=expr, delta=delta_proj.astype(np.float32), sym=sym_np,
+                            domain=domain, is_none=is_none_np, units=sym_units,
+                            bank_dof=sym_prov_dof, expr_dof=e_dof,
+                            causal_kl=pr_proj["causal_kl"], causal_tail_kl=pr_proj["causal_tail_kl"],
+                            control_kl=pr_proj["ctrl_kl"], control_tail_kl=pr_proj["ctrl_tail_kl"],
+                            subspace_r2=pr_proj["subspace_r2"], subspace_dim=r_sym,
+                            is_hole=False, is_pos=is_pos, is_pos_clock=is_pos_clock,
+                            layer=l, sublayer=sublayer, bank=l_bank, notes=note_peel,
+                        )
+                        ledger[nm] = st_sym
+                        bindings.append((nm, expr))
+                        for u_nm in sym_units:
+                            unit_to_ledger[str(u_nm).rstrip("+-")] = nm
+                        provenance.append({
+                            "name": nm, "kind": k_norm, "units": sym_units, "bank_dof": sym_prov_dof,
+                            "expr_dof": e_dof, "dof_ratio": round(e_dof / max(1, sym_prov_dof), 4),
+                            "causal_kl": round(pr_proj["causal_kl"], 5),
+                            "causal_tail_kl": round(pr_proj["causal_tail_kl"], 5),
+                            "control_kl": round(pr_proj["ctrl_kl"], 5),
+                            "control_tail_kl": round(pr_proj["ctrl_tail_kl"], 5),
+                            "subspace_r2": round(pr_proj["subspace_r2"], 4),
+                            "is_hole": False, "layer": l, "sublayer": sublayer, "notes": note_peel,
+                        })
+                        # Companion orthogonal residual hole stream `s_res`
+                        nm_res = next_name()
+                        refs_r: set[str] = set()
+                        _collect_refs(expr, refs_r)
+                        in_names_r = sorted(r for r in refs_r if r in ledger and r != "one")
+                        rem_dim = max(1, sub_dim - r_sym)
+                        hole_res_ex = _hole_expr(in_names_r, "real" if rem_dim <= 1 else ["vec", rem_dim])
+                        st_res = LedgerStream(
+                            name=nm_res, kind="real", expr=hole_res_ex, delta=delta_perp.astype(np.float32),
+                            sym=np.zeros(delta_bank.shape[:2], dtype=np.float64),
+                            units=res_units, bank_dof=res_prov_dof, expr_dof=shrdlu.expr_dof(hole_res_ex),
+                            subspace_dim=rem_dim, is_hole=True, layer=l, sublayer=sublayer,
+                            bank=l_bank, notes=f"orthogonal residual of {nm} ({1.0 - v_proj_p:.0%})",
+                        )
+                        ledger[nm_res] = st_res
+                        bindings.append((nm_res, hole_res_ex))
+                        for u_nm in res_units:
+                            unit_to_ledger[str(u_nm).rstrip("+-")] = nm_res
+                        provenance.append({
+                            "name": nm_res, "kind": "hole", "units": res_units, "bank_dof": res_prov_dof,
+                            "expr_dof": st_res.expr_dof, "dof_ratio": 1.0,
+                            "is_hole": True, "layer": l, "sublayer": sublayer, "notes": st_res.notes,
+                        })
+                        return st_sym
 
         record_accounting(units, True, bank_dof, head_keys, head_dof)
         refs: set[str] = set()
@@ -4978,7 +5514,7 @@ def _lift_ledger_pass(
                     )
             ov_banks, ejected_ov = _lift_btga_ov_groups(
                 lst, l, ly, l_cache, head_kernels, ledger, nr_map_a, nr_tot_a, vs, cfg,
-                in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger,
+                in_edges_by_target=in_edges_by_target, unit_to_stream=unit_to_ledger, x_tr=x_tr,
             )
             ov_all = l_cache["ov"].detach().cpu().numpy().astype(np.float64)
             Wo_flat = ly.ov[:, :, 2].reshape(H_l * D, d).astype(np.float64)
@@ -4987,6 +5523,7 @@ def _lift_ledger_pass(
                 u_flat = [h * D + c for h, c in ulist]
                 delta_b = ov_all[:, :, u_flat] @ Wo_flat[u_flat]
                 ov_u_names = [f"L{l} OV {h}.{c}" for h, c in ulist]
+                ov_wvecs = {f"L{l} OV {h}.{c}": ly.ov[h, c, 2].astype(np.float64) for h, c in ulist}
                 ov_dof = sum(
                     _nnz(ly.ov[h, c, 0], cfg.active_eps)
                     + _nnz(ly.ov[h, c, 1], cfg.active_eps)
@@ -5005,6 +5542,8 @@ def _lift_ledger_pass(
                     is_pos=bool(bk.get("is_pos", False)),
                     is_pos_clock=bool(bk.get("is_pos_clock", False)),
                     head_keys=[(l, h) for h in bank_heads], head_dof=qk_dof,
+                    is_composite=bool(bk.get("is_composite", False)),
+                    unit_write_vecs=ov_wvecs,
                 )
 
             if ejected_ov:
@@ -5040,6 +5579,11 @@ def _lift_ledger_pass(
         else:  # bgdn
             ov_all = l_cache["ov"].detach().cpu().numpy().astype(np.float64)
             Wo_flat = ly.ov[:, :, 2].reshape(H_l * D, d).astype(np.float64)
+            out_raw_cache = l_cache.get("out_raw")
+            r_attn_np_full = r_attn.detach().cpu().numpy().astype(np.float64)
+            Tq_g = ov_all.shape[1]
+            r_q_full = r_attn_np_full[:, -1:] if (Tq_g == 1 and r_attn_np_full.shape[1] > 1) else r_attn_np_full
+            nr_q_full = r_q_full / np.sqrt(np.mean(r_q_full ** 2, axis=-1, keepdims=True) + EPS)
             for h in range(H_l):
                 active_ov = [c for c in range(D) if np.linalg.norm(ly.ov[h, c, 2]) > cfg.active_eps]
                 if not active_ov:
@@ -5060,6 +5604,11 @@ def _lift_ledger_pass(
                     + [f"L{l} K {h}.{c}" for c in range(D) if np.linalg.norm(ly.k[h, c]) > cfg.active_eps]
                     + [f"L{l} ALPHA {h}", f"L{l} BETA {h}"]
                 )
+                out_raw_full_h = (
+                    out_raw_cache[:, :, h].detach().cpu().numpy().astype(np.float64)
+                    if out_raw_cache is not None
+                    else None
+                )
                 claimed: set[int] = set()
                 for ex, kind, dom, cols, note, is_p in cands:
                     claimed.update(cols)
@@ -5071,12 +5620,24 @@ def _lift_ledger_pass(
                         for c in cols
                     )
                     u_names = h_ctrl_units + [f"L{l} OV {h}.{c}" for c in cols]
+                    ov_wvecs_g = {f"L{l} OV {h}.{c}": ly.ov[h, c, 2].astype(np.float64) for c in cols}
+                    prenorm_info = None
+                    if out_raw_full_h is not None and cols:
+                        Wg_c = ly.ov[h, cols, 0].astype(np.float64)
+                        g_act_c = 1.0 / (1.0 + np.exp(-np.clip(nr_q_full @ Wg_c.T, -40.0, 40.0)))
+                        prenorm_info = {
+                            "out_raw_h": out_raw_full_h,
+                            "cols": list(cols),
+                            "g_act": g_act_c,
+                            "Wo_cols": ly.ov[h, cols, 2].astype(np.float64),
+                        }
                     # NEVER bind `"pos"` on NoPE models! Use `"step"` for `(step-index)`.
                     fname = "step" if (is_p and "step" not in ledger and not (lst.pos_embed and lst.arch == "btga")) else None
                     promote_or_hole(
                         l=l, sublayer="attn", expr=ex, kind=kind, domain=dom,
                         delta_bank=delta_b, units=u_names, bank_dof=h_ctrl_dof + ov_dof,
                         note=note, force_name=fname, is_pos=is_p, head_keys=[(l, h)], head_dof=h_ctrl_dof,
+                        bgdn_prenorm=prenorm_info, unit_write_vecs=ov_wvecs_g,
                     )
                 rem = [c for c in active_ov if c not in claimed]
                 if rem:
@@ -5183,11 +5744,124 @@ def _lift_ledger_pass(
                             d_copy[:, -1:] += bk["delta"].astype(np.float32)
                             s_orig.delta = d_copy
                     continue
+                mlp_wvecs = {
+                    f"L{l} MLP {int(u.split()[2].rstrip('+-'))}": W_d[int(u.split()[2].rstrip('+-'))]
+                    for u in bk["units"]
+                    if len(u.split()) >= 3 and u.split()[1] == "MLP"
+                }
                 promote_or_hole(
                     l=l, sublayer="mlp", expr=bk["expr"], kind=bk["kind"], domain=bk.get("domain"),
                     delta_bank=bk["delta"], units=bk["units"], bank_dof=bk["dof"],
                     note=bk["note"], is_already_hole=(bk["kind"] == "hole"),
+                    is_composite=bool(bk.get("is_composite", False)),
+                    unit_write_vecs=mlp_wvecs,
                 )
+
+        # Lever 3b: Inter-layer consolidation of disjoint bidirectional `(if (= v k) (frac (= v k)) 0.0)`
+        # fragments from layer `l` into one canonical `(count-of v)` stream (non-destructive via `superseded_streams`)!
+        can_cur_pos_cl = (lst.arch != "btga") or lst.pos_embed
+        if (not lst.causal) and lst.arch != "bgdn" and can_cur_pos_cl and l + 1 < L:
+            l_bank_cur = (1 + (l // K_br)) if use_br else 0
+            frac_frags: dict[str, list[tuple[Any, LedgerStream]]] = {}
+            for st_f in ledger.values():
+                if st_f.is_hole or st_f.layer != l or st_f.bank != l_bank_cur or st_f.name in superseded_streams:
+                    continue
+                ex_f = st_f.expr
+                if (
+                    isinstance(ex_f, list) and len(ex_f) == 4 and ex_f[0] == "if"
+                    and ex_f[3] in (0, 0.0)
+                    and isinstance(ex_f[2], list) and len(ex_f[2]) == 2 and ex_f[2][0] == "frac"
+                    and ex_f[2][1] == ex_f[1]
+                    and isinstance(ex_f[1], list) and len(ex_f[1]) == 3 and ex_f[1][0] == "="
+                    and isinstance(ex_f[1][1], str) and ex_f[1][1] in ledger
+                    and ledger[ex_f[1][1]].kind == "int"
+                    and isinstance(ex_f[1][2], int) and not isinstance(ex_f[1][2], bool)
+                ):
+                    frac_frags.setdefault(ex_f[1][1], []).append((ex_f[1][2], st_f))
+            for v_nm_c, kv_list in frac_frags.items():
+                by_k = {kv_k: st_f for kv_k, st_f in kv_list}
+                f_list = list(by_k.values())
+                if len(f_list) >= 2 and all(st_f.delta.shape == f_list[0].delta.shape for st_f in f_list):
+                    co_ex = ["count-of", v_nm_c]
+                    sv_co = _eval_expr_on_env(lst, co_ex, x, current_bindings())
+                    if sv_co is not None:
+                        co_sym = sv_co.data.detach().cpu().numpy().astype(np.float64)
+                        if f_list[0].delta.shape[1] == 1 and co_sym.shape[1] > 1:
+                            co_sym = co_sym[:, -1:]
+                        co_delta = sum(st_f.delta for st_f in f_list)
+                        nm_co = next_name()
+                        ledger[nm_co] = LedgerStream(
+                            name=nm_co, kind="int", expr=co_ex, delta=co_delta.astype(np.float32),
+                            sym=co_sym, domain=lst.n + 1, units=[], bank_dof=0,
+                            expr_dof=shrdlu.expr_dof(co_ex), layer=l, sublayer="consolidated",
+                            bank=l_bank_cur, notes=f"consolidated count-of({v_nm_c}) from {len(f_list)} fragments",
+                        )
+                        bindings.append((nm_co, co_ex))
+                        for st_f in f_list:
+                            superseded_streams.add(st_f.name)
+
+    # --- Lever 2 Post-Loop Joint Composite Feeder Verification (Strict RelP + Unread-by-Remaining-Holes) ---
+    if verified_composites:
+        # Map every hole to the set of downstream holes that reference it (via AST or RelP edges)
+        remaining_holes = {nm_h: st_h for nm_h, st_h in ledger.items() if st_h.is_hole and st_h.layer >= 0}
+        hole_referenced_by_hole: set[str] = set()
+        for nm_h, st_h in remaining_holes.items():
+            refs_h: set[str] = set()
+            _collect_refs(st_h.expr, refs_h)
+            for r_h in refs_h:
+                if r_h in remaining_holes and remaining_holes[r_h].layer < st_h.layer:
+                    hole_referenced_by_hole.add(r_h)
+            for u_dst in st_h.units:
+                for e in in_edges_by_target.get(str(u_dst).rstrip("+-"), ()):
+                    src_nm = unit_to_ledger.get(str(e.get("source", "")).rstrip("+-"), "")
+                    if src_nm in remaining_holes and remaining_holes[src_nm].layer < st_h.layer:
+                        hole_referenced_by_hole.add(src_nm)
+
+        for comp_nm, comp_l, comp_sub, comp_units in verified_composites:
+            # Find upstream holes that ACTUALLY feed `comp_units` via RelP edges (and feed NO remaining hole!)
+            relp_srcs: set[str] = set()
+            for u_c in comp_units:
+                for e in in_edges_by_target.get(str(u_c).rstrip("+-"), ()):
+                    src_nm = unit_to_ledger.get(str(e.get("source", "")).rstrip("+-"), "")
+                    if src_nm in remaining_holes and remaining_holes[src_nm].layer < comp_l:
+                        relp_srcs.add(src_nm)
+            # Also skip if there are unlifted holes remaining in `(comp_l, comp_sub)` itself that aren't verified
+            same_sub_holes = [
+                st_h for st_h in remaining_holes.values()
+                if st_h.layer == comp_l and st_h.sublayer == comp_sub
+            ]
+            if same_sub_holes:
+                continue
+            cand_feeders = [
+                remaining_holes[sn] for sn in sorted(relp_srcs)
+                if sn in remaining_holes and sn not in hole_referenced_by_hole
+            ]
+            if not cand_feeders:
+                continue
+            # JOINTLY mean-ablate all candidate feeders strictly after `(comp_l, comp_sub)` on held-out `[vs:]`!
+            f_kl, f_tail, f_r2 = patcher.verify_feeders_downstream_inactive(
+                comp_l, comp_sub, [(st_f.bank, st_f.delta) for st_f in cand_feeders],
+            )
+            f_inactive = (
+                (f_r2 is not None and f_r2 >= cfg.min_causal_agree and f_kl <= cfg.max_causal_kl)
+                if lst.out == 1
+                else (f_kl <= cfg.max_causal_kl and f_tail <= cfg.max_causal_tail_kl)
+            )
+            if f_inactive:
+                for st_f in cand_feeders:
+                    st_f.is_hole = False
+                    remaining_holes.pop(st_f.name, None)
+                    for pv_h in provenance:
+                        if pv_h.get("name") == st_f.name and pv_h.get("is_hole"):
+                            pv_h["is_hole"] = False
+                            pv_h["kind"] = "feeder"
+                            pv_h["composite_feeder_for"] = comp_nm
+                            pv_h["notes"] = f"{pv_h.get('notes', '')} [jointly verified feeder for {comp_nm}]"
+                            break
+        # Recompute `hole_units_set` strictly from still-open holes so shared units are NEVER dropped!
+        hole_units_set = {
+            u for pv in provenance if pv.get("is_hole") for u in pv.get("units", ())
+        }
 
     # --- Final Readout Derivation ---
     final_expr, final_kind, readout_note, can_be_none = _extract_final_readout(lst, base_run, ledger, G_U, vs, x, cfg)
@@ -5371,3 +6045,283 @@ def _lift_ledger_pass(
         stats=out_stats,
         rep_graph=rep_graph,
     ), verified_streams
+
+
+def _count_live_ov_mlp(lst: asm.Listing, eps: float = 1e-4) -> int:
+    return sum(
+        int((np.linalg.norm(ly.ov[:, :, 2], axis=-1) > eps).sum())
+        + (int((np.linalg.norm(ly.mlp[:, 2], axis=-1) > eps).sum()) if lst.mlp_dim > 0 else 0)
+        for ly in lst.layers
+    )
+
+
+def _zero_units_in_listing(lst: asm.Listing, unit_ids: list[str]) -> int:
+    """Zero out the write vectors of specific OV / MLP units in `lst` in-place; return count zeroed."""
+    n_zeroed = 0
+    for uid in unit_ids:
+        parts = str(uid).split()
+        if len(parts) < 3 or not parts[0].startswith("L"):
+            continue
+        try:
+            l_i = int(parts[0][1:])
+        except ValueError:
+            continue
+        if not (0 <= l_i < lst.n_layers):
+            continue
+        ly = lst.layers[l_i]
+        utype = parts[1]
+        utok = parts[2].rstrip("+-")
+        if utype == "OV" and "." in utok:
+            try:
+                hh, cc = (int(z) for z in utok.split(".", 1))
+            except ValueError:
+                continue
+            if 0 <= hh < ly.heads and 0 <= cc < ly.head_dim and ly.ov[hh, cc, 2].any():
+                ly.ov[hh, cc, 0] = 0.0
+                ly.ov[hh, cc, 1] = 0.0
+                ly.ov[hh, cc, 2] = 0.0
+                n_zeroed += 1
+        elif utype == "MLP" and lst.mlp_dim > 0:
+            try:
+                mm = int(utok)
+            except ValueError:
+                continue
+            if 0 <= mm < lst.mlp_dim and ly.mlp[mm, 2].any():
+                ly.mlp[mm, 0] = 0.0
+                ly.mlp[mm, 1] = 0.0
+                ly.mlp[mm, 2] = 0.0
+                n_zeroed += 1
+    return n_zeroed
+
+
+def _eval_program_vs_logits(
+    lst: asm.Listing,
+    prog: shrdlu.Program,
+    x_val: torch.Tensor,
+    base_logits_val: torch.Tensor,
+) -> float | None:
+    """Evaluate a pure symbolic v4 program strictly against the original model's held-out logits."""
+    if shrdlu.check_program(prog):
+        return None
+    ev_res = shrdlu.eval_program(prog, x_val)
+    if ev_res.has_holes:
+        return None
+    if lst.out == 1:
+        return metrics_kl.scalar_r2(base_logits_val, ev_res.preds)
+    bl_va = base_logits_val.detach().cpu().to(torch.float64)
+    p_sym = ev_res.preds.detach().cpu()
+    b_pred = bl_va.argmax(-1)
+    b_max = bl_va.amax(-1)
+    b_at_p = bl_va.gather(-1, p_sym.clamp(0, lst.out - 1).unsqueeze(-1)).squeeze(-1)
+    eq_m = (p_sym == b_pred) | ((b_max - b_at_p) < 1e-3)
+    if ev_res.value.kind == "vec" and ev_res.value.data.shape == bl_va.shape:
+        sv_d = ev_res.value.data.detach().cpu().to(torch.float64)
+        sv_max = sv_d.amax(-1)
+        sv_min = sv_d.amin(-1)
+        sv_at_b = sv_d.gather(-1, b_pred.unsqueeze(-1)).squeeze(-1)
+        eq_m = eq_m | (((sv_max - sv_min) > 1e-6) & ((sv_max - sv_at_b) < 1e-6))
+    elif (
+        isinstance(prog.body[-1], list)
+        and len(prog.body[-1]) == 2
+        and prog.body[-1][0] in ("argmax", "argmin")
+        and isinstance(prog.body[-1][1], str)
+        and prog.body[-1][1] in ev_res.env
+    ):
+        v_sv = ev_res.env[prog.body[-1][1]]
+        if isinstance(v_sv, shrdlu.StreamVal) and v_sv.data.ndim == 3 and v_sv.data.shape[-1] == lst.out:
+            sv_d = v_sv.data.detach().cpu().to(torch.float64)
+            if lst.readout == "last":
+                sv_d = sv_d[:, -1]
+            if sv_d.shape == bl_va.shape:
+                sv_max = sv_d.amax(-1)
+                sv_min = sv_d.amin(-1)
+                sv_at_b = sv_d.gather(-1, b_pred.unsqueeze(-1)).squeeze(-1)
+                tie_ok = ((sv_max - sv_at_b) < 1e-6) if prog.body[-1][0] == "argmax" else ((sv_at_b - sv_min) < 1e-6)
+                eq_m = eq_m | (((sv_max - sv_min) > 1e-6) & tie_ok)
+    return float(eq_m.float().mean().item())
+
+
+def _lift_ledger_peel_loop(
+    lst: asm.Listing,
+    x: torch.Tensor,
+    *,
+    cfg: DecompileConfig,
+    dt: torch.dtype,
+    ug_edges: list[dict[str, Any]],
+    rs_lenses: lens.RSLenses | None,
+    t_start: float,
+    simp_stats: dict[str, Any] | None,
+    router_importance: dict[str, dict[str, Any]] | None = None,
+) -> tuple[DecompileResult, dict[str, LedgerStream]]:
+    """Lever 5: Unified Stage 2A iterative peel-simplify loop with strict fidelity & monotonicity guards.
+
+    Round 1 runs `_lift_ledger_pass`. When `0 < hole_fraction` on a tractable model, Round 2
+    tests pruning causally redundant hole banks strictly on train `x[:vs]` (plus a fast
+    zero-coarse-drop `simplify` pass anchored to `base_logits_tr`), verifies fidelity against
+    the ORIGINAL `lst` on held-out `x[vs:]`, re-lifts on the cleaner remainder, re-scores
+    against the ORIGINAL `lst` logits, and keeps Round 2 ONLY on strict improvement!
+    """
+    res1, streams1 = _lift_ledger_pass(
+        lst, x, cfg=cfg, dt=dt, ug_edges=ug_edges, rs_lenses=rs_lenses,
+        t_start=t_start, simp_stats=simp_stats, router_importance=router_importance,
+    )
+    n_live_0 = _count_live_ov_mlp(lst, cfg.active_eps)
+    if (
+        cfg.ledger_peel_rounds < 2
+        or res1.hole_fraction <= 0.0
+        or n_live_0 > 160
+        or res1.stats.get("check_issues")
+    ):
+        res1.stats["peel_rounds"] = 1
+        return res1, streams1
+
+    B = int(x.shape[0])
+    vs = B // 2
+    x_tr, x_va = x[:vs], x[vs:]
+    base_tr = interp.interpret(lst, x_tr, dtype=dt, logits_only=True).logits.detach()
+    base_va = interp.interpret(lst, x_va, dtype=dt, logits_only=True).logits.detach()
+    base_lse_tr = metrics_kl.precompute_lse(base_tr) if lst.out > 1 else None
+    base_lse_va = metrics_kl.precompute_lse(base_va) if lst.out > 1 else None
+
+    verified_units: set[str] = set()
+    hole_banks: list[dict[str, Any]] = []
+    for pv in res1.provenance:
+        if pv.get("is_hole"):
+            hole_banks.append(pv)
+        elif pv.get("kind") != "dead":
+            for u in pv.get("units", ()):
+                verified_units.add(str(u).rstrip("+-"))
+
+    # Tighten Round 2 pruning thresholds on small models (`lst.out < 4096`) to stay near Stage 0 fidelity
+    is_small = lst.out < 4096
+    r2_tr_kl = 0.002 if is_small else 0.008
+    r2_tr_tail = 0.015 if is_small else 0.08
+    r2_va_kl = 0.005 if is_small else 0.02
+    r2_va_tail = 0.04 if is_small else 0.20
+
+    lst_r2 = copy.deepcopy(lst)
+    pruned_units = 0
+    hole_banks.sort(key=lambda pv: int(pv.get("bank_dof", 0)))
+    for pv in hole_banks:
+        excl_u = [
+            str(u) for u in pv.get("units", ())
+            if str(u).rstrip("+-") not in verified_units
+            and len(str(u).split()) >= 3
+            and str(u).split()[1] in ("OV", "MLP")
+        ]
+        if not excl_u:
+            continue
+        cand_lst = copy.deepcopy(lst_r2)
+        nz = _zero_units_in_listing(cand_lst, excl_u)
+        if nz == 0:
+            continue
+        cand_tr = interp.interpret(cand_lst, x_tr, dtype=dt, logits_only=True).logits
+        if lst.out == 1:
+            ok_tr = metrics_kl.scalar_r2(base_tr, cand_tr) >= 0.992
+        else:
+            mkl, tkl = metrics_kl.kl_stats(base_tr, cand_tr, ref_lse=base_lse_tr)
+            ok_tr = (mkl <= r2_tr_kl and tkl <= r2_tr_tail)
+        if ok_tr:
+            lst_r2 = cand_lst
+            pruned_units += nz
+
+    # Also run 1 fast zero-coarse-drop `simplify` pass anchored to `base_tr` on `x_tr`
+    s2_applied = False
+    if pruned_units > 0 or n_live_0 <= 96:
+        from . import simplify as _simp
+
+        s2 = _simp.simplify(
+            lst_r2,
+            x_tr,
+            coarse_frac_r0=0.0,
+            ref_logits=base_tr,
+            max_kl=r2_tr_kl,
+            max_tail_kl=r2_tr_tail,
+            min_score=0.992,
+            max_rounds=1,
+            scalar=(lst.out == 1),
+            dtype=dt,
+            device=x.device,
+        )
+        n_before_s2 = _count_live_ov_mlp(lst_r2, cfg.active_eps)
+        n_after_s2 = _count_live_ov_mlp(s2.listing, cfg.active_eps)
+        if n_after_s2 < n_before_s2:
+            lst_r2 = s2.listing
+            pruned_units += (n_before_s2 - n_after_s2)
+            s2_applied = True
+
+    if pruned_units == 0:
+        res1.stats["peel_rounds"] = 1
+        return res1, streams1
+
+    # Verify `lst_r2` fidelity against ORIGINAL `lst` strictly on `x_tr` (zero val selection leak!)
+    cand_tr_final = interp.interpret(lst_r2, x_tr, dtype=dt, logits_only=True).logits
+    if lst.out == 1:
+        fid_tr_ok = metrics_kl.scalar_r2(base_tr, cand_tr_final) >= 0.99
+    else:
+        tr_mkl, tr_tkl = metrics_kl.kl_stats(base_tr, cand_tr_final, ref_lse=base_lse_tr)
+        fid_tr_ok = (tr_mkl <= r2_tr_kl * 1.5 and tr_tkl <= r2_tr_tail * 1.5)
+    if not fid_tr_ok:
+        res1.stats["peel_rounds"] = 1
+        return res1, streams1
+
+    ug_edges_r2 = ug_edges
+    router_imp_r2 = router_importance
+    if cfg.trace_edges and lst_r2.n_layers >= 1:
+        from . import unit_graph as _ug
+
+        g2 = _ug.trace_listing(
+            lst_r2, x_tr[: min(vs, max(2, int(cfg.chunk_size)))],
+            scalar=(lst.out == 1), min_edge=cfg.min_relp_edge,
+            dtype=dt, device=x.device, signed=True,
+            include_routers=(lst_r2.routing_block_size > 0),
+        )
+        ug_edges_r2 = g2["edges"]
+        router_imp_r2 = g2.get("router_importance")
+
+    # P0 fix: Refit `rs_lenses` whenever `lst_r2` changed width/basis so `s_read`/`r_read` never mismatch!
+    rs_lenses_r2 = rs_lenses
+    if rs_lenses is not None and (s2_applied or lst_r2.d != lst.d or pruned_units > 0):
+        T_r2 = int(x_tr.shape[1])
+        rs_lenses_r2 = lens.fit_rs_lenses(
+            lst_r2,
+            x_tr,
+            device=x.device,
+            dtype=dt,
+            skip_first=min(4, max(0, T_r2 // 8)) if T_r2 >= 16 else 0,
+            max_docs=min(vs, 16),
+            max_seq=min(T_r2, 128),
+        )
+
+    res2, streams2 = _lift_ledger_pass(
+        lst_r2, x, cfg=cfg, dt=dt, ug_edges=ug_edges_r2, rs_lenses=rs_lenses_r2,
+        t_start=t_start, simp_stats=simp_stats, router_importance=router_imp_r2,
+    )
+    if res2.stats.get("check_issues"):
+        res1.stats["peel_rounds"] = 1
+        return res1, streams1
+
+    # Select Round 2 over Round 1 STRICTLY on train split `x_tr` (zero adaptive peek at held-out `x_va`!)
+    ag1_tr = _eval_program_vs_logits(lst, res1.program, x_tr, base_tr)
+    ag2_tr = _eval_program_vs_logits(lst, res2.program, x_tr, base_tr)
+    s1_tr = -1.0 if ag1_tr is None else float(ag1_tr)
+    s2_tr = -1.0 if ag2_tr is None else float(ag2_tr)
+    strictly_better = (s2_tr > s1_tr + 1e-4) or (
+        s2_tr >= s1_tr - 1e-4 and res2.hole_fraction < res1.hole_fraction - 1e-4
+    )
+    if strictly_better:
+        # Report final `eval_agree` strictly against ORIGINAL `lst` held-out `x_va` logits!
+        res2.eval_agree = _eval_program_vs_logits(lst, res2.program, x_va, base_va)
+        cand_va = interp.interpret(lst_r2, x_va, dtype=dt, logits_only=True).logits
+        if lst.out == 1:
+            fid_va_ok = metrics_kl.scalar_r2(base_va, cand_va) >= 0.985
+        else:
+            va_mkl, va_tkl = metrics_kl.kl_stats(base_va, cand_va, ref_lse=base_lse_va)
+            fid_va_ok = (va_mkl <= r2_va_kl and va_tkl <= r2_va_tail)
+        if fid_va_ok:
+            res2.stats["peel_rounds"] = 2
+            res2.stats["peel_pruned_units"] = pruned_units
+            return res2, streams2
+
+    res1.stats["peel_rounds"] = 1
+    return res1, streams1

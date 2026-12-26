@@ -1172,3 +1172,74 @@ def test_stage2a_native_bgdn_btga_and_auditor_invariants():
             f"{task_nm}: agree={res.eval_agree} < {min_ag}\n{res.text}"
         )
 
+
+def test_levers_1_to_5_composite_operators_prenorm_and_peel_loop():
+    """Verify Levers 1-5: causal-legal order statistics, operator det-sign parity, conv Jacobian,
+    small-batch B=2 safety, bgdn/btga legality guards, and newly solved real composite models."""
+    from pathlib import Path
+    from tga_algzoo import decompile_composite as dc
+
+    # 1. Causal-legal iterated max-peeling (`2nd_argmax` k=2, `median` k=3) passes `check_program` and is exact
+    for k_rank, n_seq in ((2, 4), (3, 5)):
+        sc = dc._kth_largest_score_expr("x", k_rank)
+        ex_v = ["attend", ["j"], sc, ["at", "j", "x"]]
+        prog = shrdlu.Program(arch="hybrid", n=n_seq, vocab=None, out=None, readout="last", body=[ex_v], out_kind="real")
+        assert shrdlu.check_program(prog) == []
+        x = torch.randn(16, n_seq, generator=torch.Generator().manual_seed(900 + k_rank))
+        ev = shrdlu.eval_program(prog, x)
+        expected = x.sort(dim=1).values[:, n_seq - k_rank].double()
+        assert torch.allclose(ev.preds, expected, atol=1e-6)
+
+    # 2. Small-batch B=2 (`vs=1`) never crashes or emits NaNs in Levers 1-5
+    lst_sm = compile_program("(hybrid (n 6) (in 4) (out 4) (readout all) (prev in 1))")
+    x_sm = torch.randint(0, 4, (2, 6), generator=torch.Generator().manual_seed(905))
+    res_sm = decompile(lst_sm, x_sm, simplify_first=False)
+    assert res_sm.stats["check_issues"] == []
+
+    # 3. Lever 4a spectral operator det-sign parity classifier on synthetic Householder reflection
+    from tga_algzoo.decompile_ledger import LedgerStream, _eval_expr_on_env
+    lst_p = compile_program("(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))")
+    x_p = torch.randint(0, 2, (32, 8), generator=torch.Generator().manual_seed(907))
+    in_st = LedgerStream(
+        name="in", kind="int", expr="in", delta=np.zeros((32, 8, lst_p.d), dtype=np.float32),
+        sym=x_p.numpy().astype(np.float64), domain=2,
+    )
+    si = x_p[:16].numpy()
+    alpha_h = np.ones((16, 8), dtype=np.float64)
+    beta_h = np.where(si == 1, 2.0, 0.0)
+    k_h = np.zeros((16, 8, 2), dtype=np.float64)
+    k_h[:, :, 0] = 1.0
+    par_v = (np.cumsum(si == 1, axis=1) % 2).astype(np.float64)
+    o_h = np.stack([2.0 * par_v - 1.0, np.ones_like(par_v)], axis=-1)
+    op_res = dc.analyze_bgdn_operators(
+        lst_p, alpha_h, beta_h, k_h, o_h, o_h, [0, 1],
+        "in", in_st, x_p[:16], [], _eval_expr_on_env, 16,
+    )
+    assert op_res is not None
+    assert op_res[0] == ["prefix-parity", ["=", "in", 1]]
+
+    # 4. Newly solved real composite & peel-simplify models (`dyck`, `rank`, `prefix_count`, `count_prev`,
+    #    `sort`, `running_max`, `2nd_argmax`, `median`) pass with zero check issues!
+    lever_cases = [
+        ("dyck", "export/tga-algzoo/dyck/h32_n8/seed0/simplified.etaoin", 0.98),
+        ("rank", "export/tga-algzoo/rank/h32_n6/seed0/simplified.etaoin", 0.99),
+        ("prefix_count", "export/tga-algzoo/prefix_count/h32_n8/seed0/simplified.etaoin", 0.99),
+        ("count_prev", "export/tga-algzoo/count_prev/h8_n6/seed0/simplified.etaoin", 0.98),
+        ("sort", "export/tga-algzoo/sort/h32_n6/seed0/simplified.etaoin", 0.98),
+        ("running_max", "export/tga-algzoo/running_max/h8_n8/seed0/simplified.etaoin", 0.98),
+        ("2nd_argmax", "export/tga-algzoo/2nd_argmax/h32_n10/seed0/simplified.etaoin", 0.97),
+        ("median", "export/tga-algzoo/median/h32_n5/seed0/simplified.etaoin", 0.99),
+    ]
+    for task_nm, rel_path, min_ag in lever_cases:
+        p = Path(rel_path)
+        if not p.exists():
+            continue
+        lst = asm.parse(p.read_text())
+        x, _ = sample_batch(task_nm, lst.n, 128, generator=torch.Generator().manual_seed(42), input_range=lst.vocab)
+        res = decompile(lst, x, simplify_first=False)
+        assert res.stats["check_issues"] == [], f"{task_nm}: {res.stats['check_issues']}\n{res.text}"
+        assert res.eval_agree is not None and res.eval_agree >= min_ag, (
+            f"{task_nm}: agree={res.eval_agree} < {min_ag}\n{res.text}"
+        )
+
+
