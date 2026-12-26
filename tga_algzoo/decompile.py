@@ -247,6 +247,24 @@ def _kl_on_off_masked_hidden(
     return kl_on, kl_off
 
 
+_RESERVED_SHRDLU_NAMES: frozenset[str] = frozenset(
+    {
+        "in", "out", "pos", "x", "n", "lg", "draft", "top", "uniform",
+        "define", "define-syntax", "let", "let*", "if", "if~", "and", "not",
+        "+", "-", "*", "/", "div", "%", "max", "real", "int",
+        "vec", "vec-of", "len", "ref", "at", "attend", "attend~",
+        "prev", "scan", "scan~", "scan-dict", "scan-dict~", "scan-group",
+        "paired?", "domain", "argmax", "else", "?", "from", "type",
+        "btga", "hybrid", "bgdn", "val", "readout", "blocks", "tokenizer",
+        "bidirectional", "ape", "s3-mul", "d4-mul", "mod+",
+    }
+    | set(shrdlu._MACRO_FORMS)
+    | set(shrdlu._CMP_OPS)
+    | set(shrdlu._SOFT_CMP_OPS)
+    | set(shrdlu._FOLD_OPS)
+)
+
+
 # --- Core Dual S/R-Lens Unit-Circuit Decompiler (Stage 2B, shrdlu v4) ----------------------------
 
 
@@ -897,7 +915,7 @@ def _lift_dual_lens_pass(
         subcircuit_metrics["kept_ov_units_kl"] = round(ov_kl, 5)
         subcircuit_metrics["kept_ov_units_tail_kl"] = round(ov_tail_kl, 5)
 
-    used_names: set[str] = {"in", "out", "pos", "x", "n", "lg", "draft", "top", "uniform"}
+    used_names: set[str] = set(_RESERVED_SHRDLU_NAMES)
     circuits: list[_CircuitEntry] = []
     claimed_ov: set[tuple[int, int, int]] = set()
     claimed_mlp: set[tuple[int, int]] = set()
@@ -3929,7 +3947,27 @@ def decompile(
             or dl_active > 0.0
             or (dual_res.eval_agree is not None and dual_res.eval_agree > 0.0)
         )
-        if dl_has_signal:
+        # Never discard a higher-agreement Stage 2A Ledger result for a worse Stage 2B result;
+        # when Stage 2A didn't solve readout (`eval_agree is None`), prefer Stage 2B if it has clean signal!
+        ld_ag = -1.0 if ledger_res.eval_agree is None else float(ledger_res.eval_agree)
+        dl_ag = -1.0 if dual_res.eval_agree is None else float(dual_res.eval_agree)
+        dl_issues = dual_res.stats.get("check_issues") or []
+        ld_issues = ledger_res.stats.get("check_issues") or []
+        prefer_dual = (
+            dl_has_signal
+            and (len(dl_issues) <= len(ld_issues))
+            and (
+                (dl_ag > ld_ag + 1e-4)
+                or (
+                    ledger_res.eval_agree is None
+                    and (
+                        dual_res.hole_fraction <= ledger_res.hole_fraction + 0.05
+                        or int(dual_res.stats.get("refine_rules", 0)) > 0
+                    )
+                )
+            )
+        )
+        if prefer_dual:
             return dual_res
         return ledger_res
 
@@ -4239,7 +4277,7 @@ def decompile_prompt(
                     used_ur.add(j)
             clusters.append([unit_records[k] for k in grp_idx])
 
-    used_names: set[str] = {"in", "out", "pos", "x", "n", "lg", "draft", "top", "uniform"}
+    used_names: set[str] = set(_RESERVED_SHRDLU_NAMES)
     circuits: list[_CircuitEntry] = []
     body: list[Any] = []
     gloss_map: dict[str, str] = {}

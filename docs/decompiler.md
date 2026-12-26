@@ -71,7 +71,7 @@ Cooperating units are grouped into candidate circuits *before* lifting, and each
 
 #### 3a. `bTGA` Bilinear Attention Kernels (Algebraic Factoring of `S_h`)
 
-Inside a `bTGA` head `h`, K neurons and Q neurons are separate units coupled by the bilinear routing matrix `B_h`. Partition all active pairs `(i, j)` with `|B_{h,ij}| > 0` by their `(query_stream, key_stream)` pair from Stage 2 and sum each group into its **head-summed bilinear score surface**:
+Inside a `bTGA` head `h`, K neurons and Q neurons are separate units coupled by the bilinear routing matrix `B_h`. Partition all active pairs `(i, j)` with `|B_{h,ij}| > 0` by their `(query_stream, key_stream)` pair from Stage 2 and sum each group into its **head-summed bilinear score surface**, then row-center over valid keys (`S_c = S_grp - mean_valid_k(S_grp)`) to eliminate the softmax-invariant per-query shift `c(q_i)` before geometric factoring:
 
 $$F(u, v) = \sum_{(i, j) \in \text{group}} \gamma_i \, B_{h,ij} \, q_i(u) \, k_j(v)$$
 
@@ -80,40 +80,41 @@ Summing over `(i, j)` handles rectangular/asymmetric `B_h` banks (`14 Q × 2 K` 
 | Structure of `F(u, v)` | Derived `shrdlu` score factor |
 |---|---|
 | 0 active wires, or `Var_v(F) ≈ 0` | `uniform` |
-| Constant in `u` (`Var_u(F) ≈ 0`) | `(key f(v))` — 1D function of key stream `v` |
-| Discrete × discrete: single peak per row `argmax_v F(u, v) = π(u)` with clean margin | `(= u (key v))` if `π = id`; `(= (expr u) (key v))` for simple affine/mod `π` (`n - 1 - pos`, `pos - 1`, `(pos + c) mod n`); `(= (key pos) c_0)` for constant `π` |
-| Discrete × discrete: unique minimum per row on `π(u)` | `(<> u (key v))` (or `-select` when paired with negated OV write) |
-| Discrete × discrete: triangular step (`v < u`, `v <= u`) or band (`u - w <= v <= u`) | `(< (key v) u)`, `(<= (key v) u)`, `(<= (- u w) (key v) u)` |
-| Discrete × discrete: `log A(i, j)` linear in `i - j` | `(ema~ lam)` |
-| Discrete × discrete: rank-1/2 asymmetric outer product `a(u) · b(v)` | `(steer a(u) b(v))` (or `(+ (steer a1 b1) (steer a2 b2))` via split-Q/K peeling) |
-| Continuous × continuous: rotate to `(u - v, u + v)` — ridge peaked at `u - v ≈ 0` | `(=~ u (key v))` (width from peak FWHM); inverted ridge → `(<>~ u (key v))` |
-| Continuous × continuous: monotone ramp/step in `v - u` | `(<~ u (key v))` / `(>~ u (key v))` |
+| Whole-head or per-group batch-invariant attention (`pos_R2 >= 0.90..0.92`) | Positional discrete factor on `pos`/`step` (`<>`, `=`, relative lag, band) |
+| Constant in `u` (`Var_u(F) ≈ 0`, or `Tq == 1` with negligible `q` dependence) | `(at j f(v))` — 1D function or monotone `argmax`/`argmin`-preserving score of key stream `v` |
+| Discrete × discrete (including secondary K/Q tie-breaker streams): single peak per row `argmax_v F(u, v) = π(u)` | `(= u (at j v))` if `π = id`; affine/mod `π` (`n - 1 - pos`, `pos - c`, `(pos + c) mod n`); constant `(= (at j pos) c_0)` |
+| Discrete × discrete: unique minimum per row on `π(u)` | `(<> u (at j v))` (or `-select` when paired with negated OV write) |
+| Discrete × discrete: triangular step or band | `(< (at j v) u)`, `(<= (at j v) u)`, `(between? (- u w) (at j v) u)` |
+| Discrete × discrete: sparse non-bijective relation | `(paired? (vec k...) (vec v...) u (at j v))` |
+| Discrete × discrete: `log A(i, j)` linear in `i - j` | `(* (- lam) (- u (at j v)))` |
+| Continuous × continuous (on row-centered `S_c`): width-free Gaussian/Laplace ridge in `v - u` | `(=~ u (at j v))` (or `(- 1.0 (=~ ...))`) |
+| Continuous × continuous: width-free monotone ramp/step in `v - u`, or bilinear product | `(<~ u (at j v))` / `(< u (at j v))` / `(* u (at j v))` |
+| Mixed `int` (`pos`) × `real` (`x`): rank-to-position match, causal window extremum, or bilinear | `(= pos (at j (rank x)))`, `(if (between? (- pos w-1) (at j pos) pos) (at j x) -inf)`, `(* (real pos) (at j x))` |
 | Unstructured | `(?)` |
 
-For **multi-factor heads** (`S_h = F_1 + F_2 + ...`), compare dynamic ranges `Δ(F_1)` vs. `Δ(F_2)`:
-- Dominant binary `F_1` (`Δ(F_1) ≫ Δ(F_2)`) → `(where F_1 F_2)` when empty-`F_1` routes to a sink (BOS / self) or closes the OV gate, or `(lex F_1 F_2)` for pure priority tie-breaking.
-- Comparable soft scales → `(+ F_1 (* F_2 c))`.
+For **multi-factor heads** (`S_h = F_1 + F_2 + ...`), compare row-centered dynamic ranges `Δ(F_1)` vs. `Δ(F_2)` (ignoring minor unfactored tie-breaker channels whenever the factored groups reproduce `A_h` within `TV <= 0.14`):
+- Dominant binary `F_1` (`Δ(F_1) ≫ Δ(F_2)`) → `(if F_1 F_2 -inf)` (or `(and F_1 F_2)` when both are boolean).
+- Comparable soft scales → `(+ F_1 F_2)` or `(+ (* 100.0 F_1) F_2)`.
 
-**Hard vs. soft & polarity:** Read directly from `A_h`'s concentration (mass on argmax/tie-set vs. smooth entropy) and whether `A_h` places mass `≈ 0` on `argmax(score)` while its OV write carries negative alignment with the transported subspace (`-select` / `-select~`).
+**Hard vs. soft & polarity:** Read directly from `A_h`'s concentration (evaluated strictly on matching queries when `F` is a boolean filter so absent-key `'none` queries do not turn hard `lookup` into soft `attend~`) and whether `A_h` places mass `≈ 0` on `argmax(score)` while its OV write carries negative alignment with the transported subspace.
 
-#### 3b. `bGDN` Shifts, Controls, and Recurrent State Lifting
+#### 3b. `bGDN` Delta-Rule Physics, Sub-Head Splitting, and Recurrent State Lifting
 
-Inside a `bGDN` head `h`, the state update is $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$ with routed readout $o_t = \mathrm{RMSNorm}_D(S_t (B_h^\top q_t))$. Derive the head's mechanism directly from its `alpha`/`beta` control regime (with upstream trigger streams from Stage 2), conv lags, and `(q, B_h, k)` geometry:
+Inside a `bGDN` head `h`, the state update is $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$ with routed readout $o_t = \mathrm{RMSNorm}_D(S_t (B_h^\top q_t))$. Stage 3b first computes the **true DeltaNet effective recurrence** — steady-state key self-similarity $k_{\text{const}} = \mathrm{median}_t(k_t \cdot k_{t-1})$ and effective decay $\rho_{\text{eff}} = \mathrm{median}_t(\alpha_t(1 - \beta_t(k_t \cdot k_{t-1})^2))$ — and splits active OV channels before lifting:
 
-1. **Stateless causal shift (`α ≈ 0` everywhere, or single-step memory):** When `max(α) ≪ 1` and `k`, `q` carry no cross-step key structure, the recurrence collapses to `o_t ∝ v_t` — lift directly from `v_conv` as `(shift k val)` or `(- (shift k1 val) (shift k2 val))` (`kv_overflow` L0).
-2. **Accumulation, latches, and NoPE position clocks (`β ≤ 1` or reset-paired `α ∈ {0, 1}` with rank-1 / constant `k`, `q`):**
-   - Constant `α ≈ 1` with constant `v` → `(step-index)` (when feeding positional queries/readouts under NoPE) or `(prefix-sum val)` (`dyck`, `prefix_count`).
-   - Binary reset `α ≈ 0` on predicate `reset?` and `α ≈ 1` otherwise → `(reset-count reset?)` (when `val` increments on `not reset?`, as in `since_zero`) or `(latch reset? val)` (when `β` writes only on `reset?`, as in `flip_flop`).
-   - Continuous/constant `α ∈ (0, 1)` → `(accum~ decay val)` or salience-gated `(latch~ gate val)` (`running_max`).
-3. **Associative key-value store (`α` near `1` or gentle decay, `β ≈ 1`, multi-channel distinct keys `k(u)` wired via `B_h` to `q(u')`):**
-   - Project `k` and `B_h^T q` onto Stage 2's conv-attributed streams `(k_stream, q_stream)` and verify diagonal/bijective matching `q_routed(u) · k(u') ≈ δ_{u, u'}`.
-   - Lift as `(kv-get (kv-store k_stream v_stream [decay]) q_stream [default])`, preserving any conv lag on `k_stream`, `v_stream`, and `q_stream` (e.g., `(shift 2 in)` / `(shift 1 in)` in `kv_overwrite`, `(shift 1 in)` / `in` in 1-layer `induction`, or `(shift 1 ...)` on both `k` and `v` for strictly-past-only lookup).
-   - If `β ≈ 0` on a subset of tokens/positions (e.g. non-key steps), emit the write guard `(if write? k_stream 'none)`.
-4. **Negative-eigenvalue reflections & finite-group actions (`β` crossing `1`, approaching `2` so `α(1 - β) < 0`):**
-   - **1D sign-flipping state:** `α ≈ 1`, `β ≈ 2` on trigger predicate `flip?`, 1 active OV channel normalized by head `RMSNorm_D` to `±√D` → `(toggle flip?)` (`prefix_parity`).
-   - **Finite-group transition algebra:** For discrete tokens `g ∈ 0..G-1`, test whether the mean transition matrices $T_g = \alpha_g (I - \beta_g k_g k_g^\top)$ act faithfully as a small named finite group (`S_3`, `D_4`, `Z_p`, etc.) on the readout subspace → `(scan-group op elem)` (`s3_compose`).
-   - **Unstructured or superposed `β > 1` dynamics** (e.g. shallow erase-on-pop stack hacks that do not compress to a clean rule) → emit `(?)`.
-5. **OV gate & `RMSNorm_D` factoring:** Factor each `bGDN` OV unit's sigmoid gate `w_g` separately from `o_h` (e.g., wrapping guarded writes in `(if pred ...)`), and treat constant-`v` / zero-`o` units alongside MLP units in Stage 3d.
+0. **Per-channel NoPE positional splitting (`pos_cols` vs. `dyn_cols`):** On NoPE models (`not pos_embed`), OV channels with batch-invariance `pos_R2 >= 0.82` are split off from input-dependent channels (`dyn_cols`) so multi-job heads never get collapsed as one primitive. `pos_cols` lifts directly to:
+   - `(step-index)` when nearest-centroid position accuracy `>= 0.85` (marked `is_pos_clock=True`),
+   - `(= (% step 2) 0)` (with optional 4-tap conv startup phase at `t = 0, 1`) when `rho_eff < -0.50` (`a ≈ 1, b ≈ 2`),
+   - 4-tap conv zero-padding prefix clocks `(min step k)` (`k ∈ {1, 2, 3}`, bounded `k+1` states),
+   - or 1D positional predicates / decays `(scan~ rho 1.0)`.
+1. **Generalized stateless causal conv (`α ≈ 0` OR constant-key `β ≈ 1` so `|ρ_eff| < 0.12`):** When `I - β k k^T` erases the previous state on every step, the recurrence collapses to a stateless causal conv — lifted per channel group from `v_conv` as `(prev s k)`, `(- (prev s k1) (prev s k2))`, rectified 1D curves, or 2-tap linear combos.
+2. **Negative-eigenvalue reflections & finite-group actions (`β > 1.25`):** Attributes the generator stream from `b_read` *or* directly from `k` (when `β ≈ 2` is constant and `k(in)` carries the Householder reflection normal $I - 2 k_g k_g^\top$). Lifts `(prefix-parity pred)` and finite-group `(scan-group op elem)` (`s3-mul`, `d4-mul`, `(mod+ G)`).
+3. **Associative key-value dict (`scan-dict` / `scan-dict~` / `dict-lookup`):** Projects `k` and `B_h^T q` onto conv-attributed `(k_stream, q_stream)` (including non-diagonal `B_h` key remapping, dynamic partial decay `α_t`, and `'overwrite`/`'add`/`'flip` modes).
+4. **Latches, reset-counts, salience-gated extrema & effective-decay scans:**
+   - Binary reset `α` or modulated `β` → `(latch ...)`, `(since ...)`, or `output_norm`-snapped `(prefix-any? ...)`.
+   - Continuous `x`-correlated `β_t`/`α_t` → closed-form salience-gated `(latch~ (<~ θ x) x)` (legal on all architectures including `bgdn`) and causal `(max-of x)` / `(- (max-of (- x)))` on `hybrid`.
+   - Effective-decay `ρ_eff` scans (`eff_dec = rho_eff_med` when `k_const > 0.80`, handling tiny-`β` + `output_norm` exact cumsums as well as moderate-`β` EMAs): multi-channel causal `(hist v)` / `(prefix-sum (one-hot v dom))`, `output_norm`-curved integer `(prefix-count (= v k))` (`domain = T+1`), signed balance scans, and `(ema dec ...)`.
+5. **Post-gate `W_g` wrapping & gated-real bridge:** When `W_g` cleanly binary-gates a `bGDN` (or `bTGA`) real-valued circuit on predicate `p`, Stage 3b/3c wraps it as `(if p inner 0.0)`, and Stage 4's linear bridge includes both `[1_p, 1_p · inner]` so nonzero pre-gate offsets `o = a·inner + b` verify cleanly without bias distortion.
 
 #### 3c. `bTGA` OV Typing & Sub-Head / Cross-Head Grouping
 

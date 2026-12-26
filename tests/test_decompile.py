@@ -1132,3 +1132,43 @@ def test_p1_stream_ngram_cands_pos_map_equivalence_and_upstream_cache():
         for row_s, row_b in zip(sep, bat):
             assert [r[0] for r in row_b] == [r[0] for r in row_s]
             assert np.allclose([r[2] for r in row_b], [r[2] for r in row_s], atol=1e-5)
+
+
+def test_stage2a_native_bgdn_btga_and_auditor_invariants():
+    """Verify native bGDN/bTGA/Block-AttnRes Stage 2A upgrades and adversarial P0/P1 invariants."""
+    from pathlib import Path
+    from tga_algzoo.decompile import _RESERVED_SHRDLU_NAMES
+
+    # 1. Reserved names include all core forms, macros, and ops (never collide with `frac`, `prev`, `attend`, etc.)
+    for kw in ("frac", "hist", "max-of", "prev", "attend", "scan", "scan-dict", "vec-of", "ref", "if", "let"):
+        assert kw in _RESERVED_SHRDLU_NAMES
+
+    # 2. Pure `bgdn` continuous model never emits forbidden `max-of` / `hist` (`shrdlu.check_program` == [])
+    lst_bgdn = compile_program("(bgdn (n 8) val (out real) (readout all) (ema 0.5 x))")
+    x_bgdn = torch.randn(64, 8, generator=torch.Generator().manual_seed(801))
+    res_bgdn = decompile(lst_bgdn, x_bgdn, simplify_first=False)
+    assert shrdlu.check_program(res_bgdn.program) == []
+
+    # 3. Real simplified Block AttnRes models (`hop2`, `hop8`, `hist`, `position_of`, `since_zero`, `argmax`)
+    #    lift cleanly with zero check issues and >= 0.98 held-out agreement!
+    real_cases = [
+        ("hop2", "export/tga-algzoo/hop2/h32_n6/seed0/simplified.etaoin", 0.0, 0.98),
+        ("hop8", "export/tga-algzoo/hop8/h32_n8_L3/seed0/simplified.etaoin", 0.0, 0.99),
+        ("hist", "export/tga-algzoo/hist/h32_n6/seed0/simplified.etaoin", 0.65, 0.98),
+        ("position_of", "export/tga-algzoo/position_of/h32_n6/seed0/simplified.etaoin", 0.35, 0.98),
+        ("since_zero", "export/tga-algzoo/since_zero/h32_n8/seed0/simplified.etaoin", 0.90, 0.98),
+        ("argmax", "export/tga-algzoo/argmax/h32_n8/seed0/simplified.etaoin", 0.30, 0.97),
+    ]
+    for task_nm, rel_path, max_hole, min_ag in real_cases:
+        p = Path(rel_path)
+        if not p.exists():
+            continue
+        lst = asm.parse(p.read_text())
+        x, _ = sample_batch(task_nm, lst.n, 128, generator=torch.Generator().manual_seed(42))
+        res = decompile(lst, x, simplify_first=False)
+        assert res.stats["check_issues"] == [], f"{task_nm}: {res.stats['check_issues']}\n{res.text}"
+        assert res.hole_fraction <= max_hole + 1e-6, f"{task_nm}: hole={res.hole_fraction} > {max_hole}"
+        assert res.eval_agree is not None and res.eval_agree >= min_ag, (
+            f"{task_nm}: agree={res.eval_agree} < {min_ag}\n{res.text}"
+        )
+

@@ -871,7 +871,15 @@ class _SubspacePatcher:
                 delta_bank[vs:, -1:].astype(np.float64),
                 Y_hat_va.reshape(B - vs, Tq, d)[:, -1:],
             )
-            r2_sub = max(r2_sub, r2_last)
+            # Also fit strictly on the readout position `[:, -1:]` (held-out `[:vs, -1:] -> [vs:, -1:]`)
+            # when earlier positions are unqueried nuisance writes (e.g. `kv_overwrite`), keeping strict held-out R2!
+            Yh_last_va, _ = _fit_linear_proj(
+                Y_feats[:vs, -1].reshape(-1, F_dim).astype(np.float64),
+                delta_bank[:vs, -1].reshape(-1, d).astype(np.float64),
+                Y_feats[vs:, -1].reshape(-1, F_dim).astype(np.float64),
+            )
+            r2_last_fit = _r2_multi(delta_bank[vs:, -1].astype(np.float64), Yh_last_va)
+            r2_sub = max(r2_sub, r2_last, r2_last_fit)
         delta_hat_val = torch.as_tensor(
             Y_hat_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
         )
@@ -1768,8 +1776,43 @@ def _factor_btga_head_kernel(
     for j in active_k:
         k_by_s.setdefault(k_attr[j], []).append(j)
 
+    # Whole-head pure positional attention check (checked ONCE outside per-group loop so
+    # it never duplicates factors or hides unfactored groups!)
+    pos_clock_nm = next(
+        (nm_p for nm_p, st_p in ledger.items() if st_p.is_pos_clock and not st_p.is_hole),
+        None,
+    )
+    if pos_clock_nm is not None and Tq > 1:
+        a_var_tot = float(np.var(A_h[valid_mask]))
+        if a_var_tot > 1e-8:
+            a_pos_mu = A_h.mean(axis=0, keepdims=True)
+            a_pos_r2 = 1.0 - float(np.mean(((A_h - a_pos_mu) ** 2)[valid_mask])) / (a_var_tot + 1e-12)
+            if a_pos_r2 >= 0.92:
+                M_ap = np.log(np.clip(a_pos_mu[0], 1e-9, 1.0))
+                C_ap = np.where(valid_mask[0], B_tr, 0).astype(np.int64)
+                fac_ap = _factor_discrete_score_table(
+                    M_ap, C_ap, pos_clock_nm, pos_clock_nm, True, True, T,
+                    u_kind="int", v_kind="int",
+                )
+                if fac_ap is not None:
+                    sc_ap = ["if", fac_ap[0], 0, float("-inf")] if fac_ap[2] else fac_ap[0]
+                    top_m_ap = float(np.max(a_pos_mu[0], axis=-1).mean())
+                    if top_m_ap >= 0.84:
+                        return _KernelInfo(
+                            expr=sc_ap, score_expr=sc_ap, kind="attend", soft=False,
+                            q_streams=[pos_clock_nm], k_streams=[pos_clock_nm],
+                            units=qk_units, bank_dof=qk_dof, is_bool_score=fac_ap[2],
+                        )
+                    sc_ap_soft = ["if", fac_ap[0], 1.0, 0.0] if fac_ap[2] else fac_ap[0]
+                    return _KernelInfo(
+                        expr=sc_ap_soft, score_expr=sc_ap_soft, kind="attend~", soft=True,
+                        q_streams=[pos_clock_nm], k_streams=[pos_clock_nm],
+                        units=qk_units, bank_dof=qk_dof, is_bool_score=fac_ap[2],
+                    )
+
     # (factor_expr, S_grp, dyn, is_bool_pred)
     factors: list[tuple[Any, np.ndarray, float, bool]] = []
+    unfactored_groups: list[tuple[float, str]] = []
     used_q: set[str] = set()
     used_k: set[str] = set()
 
@@ -1786,7 +1829,12 @@ def _factor_btga_head_kernel(
             k_sub = k_act[:, :, kj_list]
             S_grp = np.matmul(np.matmul(q_sub, B_sub), np.swapaxes(k_sub, -1, -2)) * inv_sqrt_D
 
-            valid_vals = S_grp[valid_mask]
+            # Row-center `S_grp` over valid keys to remove the softmax-invariant per-query shift `c(q_i)`!
+            v_cnt = np.maximum(valid_mask.sum(axis=-1, keepdims=True), 1)
+            s_row_mu = np.where(valid_mask, S_grp, 0.0).sum(axis=-1, keepdims=True) / v_cnt
+            S_c = np.where(valid_mask, S_grp - s_row_mu, 0.0)
+
+            valid_vals = S_c[valid_mask]
             dyn = float(np.quantile(valid_vals, 0.998) - np.quantile(valid_vals, 0.002))
             if dyn < 0.05:
                 continue
@@ -1794,17 +1842,66 @@ def _factor_btga_head_kernel(
             ks = all_streams[ks_name]
             ks_ex = _stream_expr_of(ks_name)
             ks_sym_tr = ks.sym[:vs]
-            var_over_q = float(np.var(S_grp, axis=1).mean()) if Tq > 1 else 0.0
-            var_over_k = float(np.var(S_grp, axis=2).mean())
+            var_over_q = float(np.var(S_c, axis=1).mean()) if Tq > 1 else 0.0
+            var_over_k = float(np.var(S_c, axis=2).mean())
 
-            # 1. Key-only score `(at j f(v))`
-            if qs_name == "one" or (Tq > 1 and var_over_q < 0.04 * max(var_over_k, 1e-12)):
+            # 0. Per-group pure positional shortcut (`pos_R2(S_c) >= 0.90`)
+            if pos_clock_nm is not None and Tq > 1 and not (qs_name == pos_clock_nm and ks_name == pos_clock_nm):
+                s_var_tot = float(np.var(S_c[valid_mask]))
+                if s_var_tot > 1e-8:
+                    s_pos_mu = S_c.mean(axis=0, keepdims=True)
+                    s_pos_r2 = 1.0 - float(np.mean(((S_c - s_pos_mu) ** 2)[valid_mask])) / (s_var_tot + 1e-12)
+                    if s_pos_r2 >= 0.90:
+                        M_p = s_pos_mu[0]
+                        C_p = np.where(valid_mask[0], B_tr, 0).astype(np.int64)
+                        fac_p = _factor_discrete_score_table(
+                            M_p, C_p, pos_clock_nm, pos_clock_nm, True, True, T,
+                            u_kind="int", v_kind="int",
+                        )
+                        if fac_p is not None:
+                            factors.append((fac_p[0], S_grp, dyn, fac_p[2]))
+                            used_q.add(pos_clock_nm)
+                            used_k.add(pos_clock_nm)
+                            continue
+
+            # 1. Key-only score `(at j f(v))` — works for `qs == "one"`, `Tq > 1` with low `var_over_q`,
+            #    and `Tq == 1` ONLY when `S_c` has negligible dependence on `qs`!
+            is_tq1_q_dep = False
+            if Tq == 1 and qs_name != "one" and qs_name in all_streams:
+                qs_chk = all_streams[qs_name]
+                if qs_chk.kind in ("real", "int", "bool"):
+                    q_v1 = np.broadcast_to(qs_chk.sym[:vs, -1:], (B_tr, T)).reshape(-1)
+                    k_v1 = ks_sym_tr.reshape(-1)
+                    s_v1 = S_c[:, 0, :].reshape(-1)
+                    X_k1 = np.stack([k_v1, np.ones_like(k_v1)], axis=1)
+                    X_qk1 = np.stack([k_v1, q_v1, k_v1 * q_v1, np.ones_like(k_v1)], axis=1)
+                    wk1, *_ = np.linalg.lstsq(X_k1, s_v1, rcond=None)
+                    wqk1, *_ = np.linalg.lstsq(X_qk1, s_v1, rcond=None)
+                    if _r2(s_v1, X_qk1 @ wqk1) > _r2(s_v1, X_k1 @ wk1) + 0.04:
+                        is_tq1_q_dep = True
+
+            try_key_only = (
+                qs_name == "one"
+                or (Tq > 1 and var_over_q < 0.04 * max(var_over_k, 1e-12))
+                or (Tq == 1 and not is_tq1_q_dep)
+            )
+            if try_key_only:
+                # Use raw `S_grp` first for 1D key-only curves (avoids batch-varying `s_row_mu` noise on V-shaped `|x - mean(x)|`!)
                 if lst.causal and Tq == T:
-                    S_key = (S_grp * valid_mask).sum(axis=1) / np.maximum(valid_mask.sum(axis=1), 1)
+                    S_key_raw = (S_grp * valid_mask).sum(axis=1) / np.maximum(valid_mask.sum(axis=1), 1)
+                    S_key_c = (S_c * valid_mask).sum(axis=1) / np.maximum(valid_mask.sum(axis=1), 1)
                 else:
-                    S_key = S_grp.mean(axis=1)
-                res_1d = _analyze_1d_curve(ks_sym_tr, S_key, ks_ex, ks.kind, ks.domain)
-                if res_1d is not None:
+                    S_key_raw = S_grp.mean(axis=1)
+                    S_key_c = S_c.mean(axis=1)
+                min_ko_r2 = 0.85 if (Tq == 1 and qs_name != "one") else 0.0
+                S_key = S_key_raw
+                res_1d = _analyze_1d_curve(ks_sym_tr, S_key_raw, ks_ex, ks.kind, ks.domain)
+                if res_1d is None or res_1d[1] < min_ko_r2:
+                    res_1d_c = _analyze_1d_curve(ks_sym_tr, S_key_c, ks_ex, ks.kind, ks.domain)
+                    if res_1d_c is not None and (res_1d is None or res_1d_c[1] > res_1d[1]):
+                        res_1d = res_1d_c
+                        S_key = S_key_c
+                if res_1d is not None and res_1d[1] >= min_ko_r2:
                     f_expr, _r2v, fk = res_1d
                     if f_expr == ks_ex or f_expr == ks_name:
                         sgn = _corr(ks_sym_tr, S_key)
@@ -1824,9 +1921,15 @@ def _factor_btga_head_kernel(
                     used_k.add(ks_name)
                     continue
                 if ks.kind == "real":
-                    c_lin = _corr(ks_sym_tr, S_key)
-                    if c_lin * c_lin > 0.85:
-                        fac = ["at", "j", ks_ex] if c_lin >= 0 else ["-", ["at", "j", ks_ex]]
+                    c_lin = _corr(ks_sym_tr, S_key_c)
+                    # Any strictly monotone `SiLU(w*x)` preserves `argmax`/`argmin` identically!
+                    s_key_m = np.where(valid_mask[:, 0, :] if Tq == 1 else np.ones_like(S_key_c, dtype=bool), S_key_c, -1e9)
+                    argm_s = np.argmax(s_key_m, axis=-1)
+                    argm_hi = float((argm_s == np.argmax(ks_sym_tr, axis=-1)).mean())
+                    argm_lo = float((argm_s == np.argmin(ks_sym_tr, axis=-1)).mean())
+                    if c_lin * c_lin > 0.72 or (max(argm_hi, argm_lo) >= 0.88 and abs(c_lin) >= 0.50):
+                        pos_sgn = (argm_hi >= argm_lo) if max(argm_hi, argm_lo) >= 0.88 else (c_lin >= 0)
+                        fac = ["at", "j", ks_ex] if pos_sgn else ["-", ["at", "j", ks_ex]]
                         factors.append((fac, S_grp, dyn, False))
                         used_k.add(ks_name)
                         continue
@@ -1846,94 +1949,221 @@ def _factor_btga_head_kernel(
             v_vals = ks_sym_tr
 
             # 2. Discrete x Discrete (small table OR LM-safe observed-pair equality!)
+            #    Also test secondary attributed key/query stream (e.g. `position_of`: k reads both `pos` and `in`!)
             if qs.kind in ("int", "bool") and ks.kind in ("int", "bool"):
-                if (
-                    qs.domain is not None and ks.domain is not None
-                    and qs.domain <= cfg.max_discrete_table and ks.domain <= cfg.max_discrete_table
-                ):
-                    U_d, V_d = qs.domain, ks.domain
-                    M = np.zeros((U_d, V_d), dtype=np.float64)
-                    C_tab = np.zeros((U_d, V_d), dtype=np.int64)
-                    ui = np.clip(np.rint(u_vals).astype(np.int64), 0, U_d - 1)
-                    vi = np.clip(np.rint(v_vals).astype(np.int64), 0, V_d - 1)
-                    ui_b = np.broadcast_to(ui[:, :, None], (B_tr, Tq, T))
-                    vi_b = np.broadcast_to(vi[:, None, :], (B_tr, Tq, T))
-                    vm_tab = valid_mask
-                    if qs.is_none is not None:
-                        q_nm = qs.is_none[:vs, -1:] if Tq == 1 else qs.is_none[:vs]
-                        vm_tab = vm_tab & (~q_nm[:, :, None])
-                    if ks.is_none is not None:
-                        vm_tab = vm_tab & (~ks.is_none[:vs, None, :])
-                    np.add.at(M, (ui_b[vm_tab], vi_b[vm_tab]), S_grp[vm_tab])
-                    np.add.at(C_tab, (ui_b[vm_tab], vi_b[vm_tab]), 1)
-                    M = np.divide(M, np.maximum(C_tab, 1))
-                    fac_res = _factor_discrete_score_table(
-                        M, C_tab, qs_ex, ks_ex, qs.is_pos, ks.is_pos, lst.n,
-                        u_kind=qs.kind, v_kind=ks.kind,
-                    )
-                    if fac_res is not None:
-                        factors.append((fac_res[0], S_grp, dyn, fac_res[2]))
-                        used_q.add(qs_name)
-                        used_k.add(ks_name)
-                        continue
-                else:
-                    eq_mask = (np.rint(u_vals[:, :, None]) == np.rint(v_vals[:, None, :])) & valid_mask
-                    neq_mask = (~eq_mask) & valid_mask
-                    if eq_mask.sum() >= 5 and neq_mask.sum() >= 10:
-                        r2_eq = _corr(eq_mask[valid_mask].astype(np.float64), S_grp[valid_mask]) ** 2
-                        diff_m = float(S_grp[eq_mask].mean() - S_grp[neq_mask].mean())
-                        if r2_eq > 0.70 or abs(diff_m) > 0.45 * dyn:
-                            op = "=" if diff_m >= 0 else "<>"
-                            factors.append(([op, qs_ex, ["at", "j", ks_ex]], S_grp, dyn, True))
-                            used_q.add(qs_name)
-                            used_k.add(ks_name)
-                            continue
+                cand_pairs: list[tuple[str, str]] = [(qs_name, ks_name)]
+                sec_k = [
+                    nm_s for j_k in kj_list for nm_s, sh_s in k_attr_raw.get(j_k, ())
+                    if nm_s != ks_name and nm_s in all_streams and not all_streams[nm_s].is_hole and sh_s >= 0.10
+                ]
+                sec_q = [
+                    nm_s for i_q in qi_list for nm_s, sh_s in q_attr_raw.get(i_q, ())
+                    if nm_s != qs_name and nm_s in all_streams and not all_streams[nm_s].is_hole and sh_s >= 0.10
+                ]
+                for sk_n in dict.fromkeys(sec_k):
+                    if all_streams[sk_n].kind in ("int", "bool"):
+                        cand_pairs.append((qs_name, sk_n))
+                for sq_n in dict.fromkeys(sec_q):
+                    if all_streams[sq_n].kind in ("int", "bool"):
+                        cand_pairs.append((sq_n, ks_name))
 
-            # 3. Continuous x Continuous bilinear surface: native v4 `=~` / `<~` (no `<>~` or `>~`!)
+                matched_disc = False
+                for cq_n, ck_n in cand_pairs:
+                    cqs, cks = all_streams[cq_n], all_streams[ck_n]
+                    cqs_ex, cks_ex = _stream_expr_of(cq_n), _stream_expr_of(ck_n)
+                    cu_vals = cqs.sym[:vs, -1:] if Tq == 1 else cqs.sym[:vs]
+                    cv_vals = cks.sym[:vs]
+                    if (
+                        cqs.domain is not None and cks.domain is not None
+                        and cqs.domain <= cfg.max_discrete_table and cks.domain <= cfg.max_discrete_table
+                    ):
+                        U_d, V_d = cqs.domain, cks.domain
+                        M = np.zeros((U_d, V_d), dtype=np.float64)
+                        C_tab = np.zeros((U_d, V_d), dtype=np.int64)
+                        ui = np.clip(np.rint(cu_vals).astype(np.int64), 0, U_d - 1)
+                        vi = np.clip(np.rint(cv_vals).astype(np.int64), 0, V_d - 1)
+                        ui_b = np.broadcast_to(ui[:, :, None], (B_tr, Tq, T))
+                        vi_b = np.broadcast_to(vi[:, None, :], (B_tr, Tq, T))
+                        vm_tab = valid_mask
+                        if cqs.is_none is not None:
+                            q_nm = cqs.is_none[:vs, -1:] if Tq == 1 else cqs.is_none[:vs]
+                            vm_tab = vm_tab & (~q_nm[:, :, None])
+                        if cks.is_none is not None:
+                            vm_tab = vm_tab & (~cks.is_none[:vs, None, :])
+                        np.add.at(M, (ui_b[vm_tab], vi_b[vm_tab]), S_c[vm_tab])
+                        np.add.at(C_tab, (ui_b[vm_tab], vi_b[vm_tab]), 1)
+                        M = np.divide(M, np.maximum(C_tab, 1))
+                        fac_res = _factor_discrete_score_table(
+                            M, C_tab, cqs_ex, cks_ex, cqs.is_pos, cks.is_pos, lst.n,
+                            u_kind=cqs.kind, v_kind=cks.kind,
+                        )
+                        if fac_res is not None:
+                            factors.append((fac_res[0], S_grp, dyn, fac_res[2]))
+                            used_q.add(cq_n)
+                            used_k.add(ck_n)
+                            matched_disc = True
+                            break
+                    else:
+                        eq_mask = (np.rint(cu_vals[:, :, None]) == np.rint(cv_vals[:, None, :])) & valid_mask
+                        neq_mask = (~eq_mask) & valid_mask
+                        if eq_mask.sum() >= 5 and neq_mask.sum() >= 10:
+                            r2_eq = _corr(eq_mask[valid_mask].astype(np.float64), S_c[valid_mask]) ** 2
+                            diff_m = float(S_c[eq_mask].mean() - S_c[neq_mask].mean())
+                            if r2_eq > 0.70 or abs(diff_m) > 0.45 * dyn:
+                                op = "=" if diff_m >= 0 else "<>"
+                                factors.append(([op, cqs_ex, ["at", "j", cks_ex]], S_grp, dyn, True))
+                                used_q.add(cq_n)
+                                used_k.add(ck_n)
+                                matched_disc = True
+                                break
+                if matched_disc:
+                    continue
+
+            # 3. Continuous x Continuous bilinear surface on row-centered `S_c`: width-free v4 `=~` / `<~` / `<`!
             if qs.kind == "real" and ks.kind == "real":
                 diff = v_vals[:, None, :] - u_vals[:, :, None]
-                df, sf_v = diff[valid_mask], S_grp[valid_mask]
-                c_mon = _corr(df, sf_v)
-                c_eq = _corr(np.exp(-0.5 * (df**2)), sf_v)
-                if c_eq * c_eq > 0.78 and c_eq * c_eq > c_mon * c_mon:
+                df, sf_v = diff[valid_mask], S_c[valid_mask]
+                df_std = max(float(np.std(df)), 1e-4)
+                c_lin = _corr(df, sf_v)
+                best_eq_c, best_eq_r2 = 0.0, 0.0
+                for tau in (0.2, 0.5, 1.0, 2.0):
+                    g_k = np.exp(-0.5 * ((df / (tau * df_std)) ** 2))
+                    ce = _corr(g_k, sf_v)
+                    if ce * ce > best_eq_r2:
+                        best_eq_c, best_eq_r2 = ce, ce * ce
+                c_lap = _corr(-np.abs(df), sf_v)
+                if c_lap * c_lap > best_eq_r2:
+                    best_eq_c, best_eq_r2 = c_lap, c_lap * c_lap
+                best_mon_c, best_mon_r2, is_step = c_lin, c_lin * c_lin, False
+                for tau in (0.15, 0.4, 1.0):
+                    tm = np.tanh(df / (tau * df_std))
+                    cm = _corr(tm, sf_v)
+                    if cm * cm > best_mon_r2:
+                        best_mon_c, best_mon_r2, is_step = cm, cm * cm, (tau <= 0.2)
+                c_gt0 = _corr((df > 0.0).astype(np.float64), sf_v)
+                if c_gt0 * c_gt0 > best_mon_r2:
+                    best_mon_c, best_mon_r2, is_step = c_gt0, c_gt0 * c_gt0, True
+
+                if best_eq_r2 > 0.60 and best_eq_r2 >= best_mon_r2:
                     fac_e: Any = ["=~", qs_ex, ["at", "j", ks_ex]]
-                    if c_eq < 0:
+                    if best_eq_c < 0:
                         fac_e = ["-", 1.0, fac_e]
                     factors.append((fac_e, S_grp, dyn, False))
                     used_q.add(qs_name)
                     used_k.add(ks_name)
                     continue
-                if c_mon * c_mon > 0.78:
-                    # diff = k - q: c_mon > 0 means larger k -> higher score (q <~ k);
-                    # c_mon < 0 means smaller k -> higher score (k <~ q).
+                if best_mon_r2 > 0.65:
+                    op_m = "<" if (is_step and best_mon_r2 > 0.80) else "<~"
                     fac_m: Any = (
-                        ["<~", qs_ex, ["at", "j", ks_ex]]
-                        if c_mon > 0
-                        else ["<~", ["at", "j", ks_ex], qs_ex]
+                        [op_m, qs_ex, ["at", "j", ks_ex]]
+                        if best_mon_c > 0
+                        else [op_m, ["at", "j", ks_ex], qs_ex]
                     )
-                    factors.append((fac_m, S_grp, dyn, False))
+                    factors.append((fac_m, S_grp, dyn, op_m == "<"))
+                    used_q.add(qs_name)
+                    used_k.add(ks_name)
+                    continue
+                prod_qk = (u_vals[:, :, None] * v_vals[:, None, :])[valid_mask]
+                c_pr = _corr(prod_qk, sf_v)
+                if c_pr * c_pr > 0.72:
+                    pr_e: Any = ["*", qs_ex, ["at", "j", ks_ex]]
+                    if c_pr < 0:
+                        pr_e = ["-", pr_e]
+                    factors.append((pr_e, S_grp, dyn, False))
                     used_q.add(qs_name)
                     used_k.add(ks_name)
                     continue
 
-            return _KernelInfo(
-                expr=_hole_expr(_real_in_names({qs_name, ks_name}), "real"),
-                score_expr=None, kind="hole",
-                q_streams=_real_in_names(set(q_attr.values())),
-                k_streams=_real_in_names(set(k_attr.values())),
-                units=qk_units, bank_dof=qk_dof, is_hole=True,
-                notes=f"unfactored bilinear score ({qs_name}, {ks_name})",
-            )
+            # 4. Mixed `int` (especially `pos_clock`) x `real` (or `real` x `int`):
+            #    rank-to-position matching (`argsort`), bilinear `pos * x`, & causal window-argmax!
+            if (qs.kind == "int" and ks.kind == "real") or (qs.kind == "real" and ks.kind == "int"):
+                sf_v = S_c[valid_mask]
+                matched_mixed = False
+                # 4a. Rank-to-position matching: `qs` (`pos`) matches `(at j (rank ks))`!
+                if qs.kind == "int" and ks.kind == "real" and Tq == T and not lst.causal:
+                    rk_lt = (v_vals[:, None, :] < v_vals[:, :, None]).sum(axis=-1).astype(np.float64)
+                    rk_gt = (v_vals[:, None, :] > v_vals[:, :, None]).sum(axis=-1).astype(np.float64)
+                    for rk_arr, rk_ex in ((rk_lt, ["rank", ks_ex]), (rk_gt, ["rank", ["-", ks_ex]])):
+                        eq_rk = (np.rint(u_vals[:, :, None]) == rk_arr[:, None, :]) & valid_mask
+                        neq_rk = (~eq_rk) & valid_mask
+                        if eq_rk.sum() >= 5 and neq_rk.sum() >= 10:
+                            r2_rk = _corr(eq_rk[valid_mask].astype(np.float64), sf_v) ** 2
+                            argm_rk = np.argmax(np.where(valid_mask, S_c, -1e9), axis=-1)
+                            rk_at_argm = np.take_along_axis(rk_arr, argm_rk, axis=-1)
+                            acc_rk = float((rk_at_argm == np.rint(u_vals)).mean())
+                            if r2_rk > 0.72 or acc_rk >= 0.90:
+                                factors.append((["=", qs_ex, ["at", "j", rk_ex]], S_grp, dyn, True))
+                                used_q.add(qs_name)
+                                used_k.add(ks_name)
+                                matched_mixed = True
+                                break
+                    if matched_mixed:
+                        continue
+                # 4b. Causal positional window + value extremum `(if (between? (- cp w-1) (at j cp) cp) (at j ks) -inf)`!
+                if qs.kind == "int" and qs.is_pos_clock and ks.kind == "real" and lst.causal and Tq == T:
+                    p_q = np.arange(T)[None, :, None]
+                    p_k = np.arange(T)[None, None, :]
+                    for w_win in range(2, T):
+                        in_w = (p_k >= (p_q - (w_win - 1))) & (p_k <= p_q)
+                        if float((A_h * in_w).sum(axis=-1).mean()) >= 0.92:
+                            w_mask = np.broadcast_to(in_w, S_c.shape)
+                            kv_b = np.broadcast_to(v_vals[:, None, :], S_c.shape)
+                            c_wk = _corr(kv_b[w_mask], S_c[w_mask])
+                            if c_wk * c_wk > 0.78:
+                                val_k = ["at", "j", ks_ex] if c_wk >= 0 else ["-", ["at", "j", ks_ex]]
+                                w_cond = ["between?", ["-", qs_ex, w_win - 1], ["at", "j", qs_ex], qs_ex]
+                                factors.append((["if", w_cond, val_k, float("-inf")], S_grp, dyn, False))
+                                used_q.add(qs_name)
+                                used_k.add(ks_name)
+                                matched_mixed = True
+                                break
+                    if matched_mixed:
+                        continue
+                # 4c. Bilinear product `(* qs (at j ks))`
+                prod_m = (u_vals[:, :, None] * v_vals[:, None, :])[valid_mask]
+                c_pm = _corr(prod_m, sf_v)
+                if c_pm * c_pm > 0.80:
+                    pm_e: Any = ["*", ["real", qs_ex] if qs.kind == "int" else qs_ex, ["at", "j", ["real", ks_ex] if ks.kind == "int" else ks_ex]]
+                    if c_pm < 0:
+                        pm_e = ["-", pm_e]
+                    factors.append((pm_e, S_grp, dyn, False))
+                    used_q.add(qs_name)
+                    used_k.add(ks_name)
+                    continue
+
+            unfactored_groups.append((dyn, f"unfactored bilinear score ({qs_name}, {ks_name})"))
 
     if not factors:
+        note_uf = max(unfactored_groups, key=lambda t: t[0])[1] if unfactored_groups else "non-uniform head with no factored score groups"
         return _KernelInfo(
             expr=_hole_expr(_real_in_names(set(q_attr.values()) | set(k_attr.values())), "real"),
             score_expr=None, kind="hole",
             q_streams=_real_in_names(set(q_attr.values())),
             k_streams=_real_in_names(set(k_attr.values())),
             units=qk_units, bank_dof=qk_dof, is_hole=True,
-            notes="non-uniform head with no factored score groups",
+            notes=note_uf,
         )
+
+    if unfactored_groups:
+        # Allow minor tie-breaker/nuisance groups (e.g. single `pos` tie-breaker channel `K6` in `position_of`!)
+        # ONLY if the factored groups already dominate dynamics OR reproduce `A_h` accurately (`TV <= 0.14`)!
+        S_fact = sum(f[1] for f in factors)
+        sf_m = np.where(valid_mask, S_fact, -1e9)
+        sf_m = sf_m - sf_m.max(axis=-1, keepdims=True)
+        ex_f = np.where(valid_mask, np.exp(sf_m), 0.0)
+        A_fact = ex_f / np.maximum(ex_f.sum(axis=-1, keepdims=True), 1e-12)
+        tv_fact = float(0.5 * np.abs(A_h - A_fact).sum(axis=-1).mean())
+        max_uf_dyn, note_uf = max(unfactored_groups, key=lambda t: t[0])
+        max_f_dyn = max(f[2] for f in factors)
+        if tv_fact > 0.14 and max_uf_dyn >= 0.30 * max_f_dyn:
+            return _KernelInfo(
+                expr=_hole_expr(_real_in_names(set(q_attr.values()) | set(k_attr.values())), "real"),
+                score_expr=None, kind="hole",
+                q_streams=_real_in_names(set(q_attr.values())),
+                k_streams=_real_in_names(set(k_attr.values())),
+                units=qk_units, bank_dof=qk_dof, is_hole=True,
+                notes=note_uf,
+            )
 
     factors.sort(key=lambda t: -t[2])
     is_bool_sc = False
@@ -1977,7 +2207,18 @@ def _factor_btga_head_kernel(
     S_masked_hi = np.where(valid_mask, S_raw, -1e9)
     s_max = S_masked_hi.max(axis=-1, keepdims=True)
     is_top = valid_mask & (S_raw >= (s_max - 0.15))
-    top_mass = float((A_h * is_top).sum(axis=-1).mean())
+    if is_bool_sc:
+        # For boolean filter kernels (e.g. `(= pos (at j in))` in `position_of`), queries with NO matching key
+        # have flat scores (mapping to `'none`); evaluate sharpness on queries that actually have a peak!
+        S_masked_lo = np.where(valid_mask, S_raw, 1e9)
+        s_span_q = s_max - S_masked_lo.min(axis=-1, keepdims=True)
+        has_pk = s_span_q[..., 0] > max(1.0, 0.25 * float(np.quantile(s_span_q, 0.95)))
+        if has_pk.any():
+            top_mass = float((A_h * is_top).sum(axis=-1)[has_pk].mean())
+        else:
+            top_mass = float((A_h * is_top).sum(axis=-1).mean())
+    else:
+        top_mass = float((A_h * is_top).sum(axis=-1).mean())
 
     anti = False
     if isinstance(sc_expr, list) and sc_expr[0] == "-" and len(sc_expr) == 2:
@@ -2076,8 +2317,69 @@ def _try_lift_bgdn_head(
     alpha_h = layer_cache["alpha"][:vs, :, h].detach().cpu().numpy().astype(np.float64)
     beta_h = layer_cache["beta"][:vs, :, h].detach().cpu().numpy().astype(np.float64)
     o_h = layer_cache["o"][:vs, :, h].detach().cpu().numpy().astype(np.float64)
+    ov_h = layer_cache["ov"][:vs, :, h * D : (h + 1) * D].detach().cpu().numpy().astype(np.float64)
+    k_h = layer_cache["k"][:vs, :, h].detach().cpu().numpy().astype(np.float64)
     B_tr, Tq, _ = o_h.shape
     T = alpha_h.shape[1]
+
+    # True DeltaNet effective recurrence physics: S_t = alpha_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T
+    # Use median over time so 4-tap conv zero-padding transients at `t = 0, 1` don't skew steady-state `k_const`!
+    if T >= 2:
+        k_dot_prev = np.sum(k_h[:, 1:] * k_h[:, :-1], axis=-1)
+        k_const = float(np.median(k_dot_prev))
+        rho_eff_arr = alpha_h[:, 1:] * (1.0 - beta_h[:, 1:] * (k_dot_prev ** 2))
+        rho_eff_med = float(np.median(rho_eff_arr))
+        rho_eff_std = float(np.std(rho_eff_arr))
+    else:
+        k_const = 1.0
+        rho_eff_arr = alpha_h * (1.0 - beta_h)
+        rho_eff_med = float(np.median(rho_eff_arr))
+        rho_eff_std = float(np.std(rho_eff_arr))
+
+    nr_q = nr_total[:, -1:] if (Tq == 1 and nr_total.shape[1] > 1) else nr_total
+    nr_q_map = {k: (v[:, -1:] if Tq == 1 and v.shape[1] > 1 else v) for k, v in nr_by_stream.items()}
+
+    def _maybe_wrap_bgdn_gate(
+        ex: Any, kind: str, dom: int | None, cols: list[int], note: str, is_p: bool
+    ) -> tuple[Any, str, int | None, list[int], str, bool]:
+        """If `W_g` cleanly binary-gates `cols` on a non-hole stream (e.g. `(= in 1)`), wrap as `(if pred ex 0)`."""
+        if not cols or kind in ("vec", "dict"):
+            return (ex, kind, dom, cols, note, is_p)
+        g_stack = np.stack([
+            1.0 / (1.0 + np.exp(-np.clip(nr_q @ ly.ov[h, c, 0].astype(np.float64), -40.0, 40.0)))
+            for c in cols
+        ], axis=-1)
+        g_mean = g_stack.mean(axis=-1)
+        if float(np.std(g_mean)) < 0.22:
+            return (ex, kind, dom, cols, note, is_p)
+        c_g0 = max(cols, key=lambda c: float(np.linalg.norm(ly.ov[h, c, 0])))
+        g_at = _attribute_unit_read(
+            f"L{l} OV {h}.{c_g0}", ("gate",), ly.ov[h, c_g0, 0], nr_q_map, nr_q,
+            in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
+        )
+        if not g_at:
+            return (ex, kind, dom, cols, note, is_p)
+        gn = g_at[0][0]
+        gs = ledger.get(gn)
+        if gs is None or gs.is_hole or gs.kind in ("vec", "dict"):
+            return (ex, kind, dom, cols, note, is_p)
+        gs_q = gs.sym[:vs, -1:] if (Tq == 1 and gs.sym.shape[1] > 1) else gs.sym[:vs]
+        g_res = _analyze_1d_curve(gs_q, g_mean, gn, gs.kind, gs.domain)
+        if g_res is None or g_res[2] != "bool":
+            return (ex, kind, dom, cols, note, is_p)
+        g_pred = g_res[0]
+        ind = _eval_simple_1d_pred(g_pred, gs_q)
+        on_m = ind > 0.5
+        if on_m.any() and (~on_m).any():
+            m_on = float(g_mean[on_m].mean())
+            m_off = float(g_mean[~on_m].mean())
+            if m_off > m_on + 0.35:
+                g_pred = ["not", g_pred]
+                m_on, m_off = m_off, m_on
+            if m_on >= 0.55 and m_off <= 0.18:
+                z_lit: Any = 0.0 if kind == "real" else (False if kind == "bool" else 0)
+                return (["if", g_pred, ex, z_lit], kind, dom, cols, f"{note} (W_g gated)", False)
+        return (ex, kind, dom, cols, note, is_p)
 
     # Inspect pre-output_norm `o_raw` vs post-output_norm `o_h` when available!
     o_raw_h: np.ndarray | None = None
@@ -2109,28 +2411,183 @@ def _try_lift_bgdn_head(
         return sname
 
     bindings_cur = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
+    step_stream_nm = next((nm for nm, st in ledger.items() if st.is_pos_clock and not st.is_hole), None)
 
-    # --- Regime 1: Stateless causal shift (`alpha ≈ 0` on almost all steps) ---
-    if float(np.quantile(alpha_h, 0.90)) < 0.15:
+    # --- Regime 0: Per-Channel NoPE Positional Splitting (`pos_cols` vs `dyn_cols`) ---
+    # Avoid FM3 (treating a multi-job head as one primitive): split out OV channels whose
+    # activations are >= 82% batch-invariant (`pos_R2 >= 0.82`) into a positional circuit,
+    # and run input-dependent Regimes 1..4c cleanly on the remaining `dyn_cols`!
+    pos_results: list[tuple[Any, str, int | None, list[int], str, bool]] = []
+    if (not lst.pos_embed) and Tq == T and T >= 2:
+        pos_cols: list[int] = []
+        dyn_cols: list[int] = []
+        for c in active_ov:
+            ov_c = ov_h[:, :, c]
+            o_c = o_h[:, :, c]
+            pm_ov_c = ov_c.mean(axis=0, keepdims=True)
+            vp_ov_c = float(np.var(pm_ov_c))
+            vr_ov_c = float(np.mean((ov_c - pm_ov_c) ** 2))
+            r2_ov_c = vp_ov_c / (vp_ov_c + vr_ov_c + 1e-12) if vp_ov_c > 1e-8 else 0.0
+            pm_o_c = o_c.mean(axis=0, keepdims=True)
+            vp_o_c = float(np.var(pm_o_c))
+            vr_o_c = float(np.mean((o_c - pm_o_c) ** 2))
+            r2_o_c = vp_o_c / (vp_o_c + vr_o_c + 1e-12) if vp_o_c > 1e-8 else 0.0
+            if max(r2_ov_c, r2_o_c) >= 0.82:
+                pos_cols.append(c)
+            else:
+                dyn_cols.append(c)
+
+        if pos_cols:
+            ov_sub = ov_h[:, :, pos_cols]
+            o_sub = o_h[:, :, pos_cols]
+            pm_ov = ov_sub.mean(axis=0, keepdims=True)
+            vp_ov = float(np.var(pm_ov))
+            vr_ov = float(np.mean((ov_sub - pm_ov) ** 2))
+            pos_r2_ov = vp_ov / (vp_ov + vr_ov + 1e-12) if vp_ov > 1e-8 else 0.0
+            pm_o = o_sub.mean(axis=0, keepdims=True)
+            vp_o = float(np.var(pm_o))
+            vr_o = float(np.mean((o_sub - pm_o) ** 2))
+            pos_r2_o = vp_o / (vp_o + vr_o + 1e-12) if vp_o > 1e-8 else 0.0
+            pos_r2 = max(pos_r2_ov, pos_r2_o)
+            p_arr = ov_sub if pos_r2_ov >= pos_r2_o else o_sub
+            if pos_r2 > 0.84:
+                p_ref = step_stream_nm if step_stream_nm is not None else ["step-index"]
+                lifted_pos: tuple[Any, str, int | None, list[int], str, bool] | None = None
+                if rho_eff_med < -0.50 and k_const > 0.85:
+                    par_p = (np.arange(T) % 2 == 0).astype(np.float64)[None, :]
+                    flat_p = p_arr.reshape(-1, len(pos_cols))
+                    _, _, Vt_p = np.linalg.svd(flat_p - flat_p.mean(0), full_matrices=False)
+                    pc1_p = (flat_p @ Vt_p[0]).reshape(B_tr, T)
+                    r2_par_all = _corr(pc1_p, np.broadcast_to(par_p, (B_tr, T))) ** 2
+                    r2_par_ss = _corr(pc1_p[:, 2:], np.broadcast_to(par_p[:, 2:], (B_tr, T - 2))) ** 2 if T >= 5 else 0.0
+                    if r2_par_all > 0.85:
+                        lifted_pos = (["=", ["%", p_ref, 2], 0], "bool", 2, pos_cols, "bgdn NoPE alternating parity", False)
+                    elif r2_par_ss > 0.92:
+                        # Steady-state `(-1)^step` with 4-tap conv startup phase at `t = 0, 1`:
+                        mu_t = pc1_p.mean(axis=0)
+                        mid_t = 0.5 * (float(mu_t.max()) + float(mu_t.min()))
+                        bits_t = [bool(mu_t[ti] > mid_t) for ti in range(T)]
+                        even_hi = bits_t[2]
+                        par_expr: Any = ["=", ["%", p_ref, 2], 0 if even_hi else 1]
+                        if bits_t[0] == even_hi and bits_t[1] != even_hi:
+                            ex_par_ss = par_expr
+                        else:
+                            b0_e: Any = "#t" if bits_t[0] else "#f"
+                            b1_e: Any = "#t" if bits_t[1] else "#f"
+                            ex_par_ss = ["if", ["=", p_ref, 0], b0_e, ["if", ["=", p_ref, 1], b1_e, par_expr]]
+                        lifted_pos = (ex_par_ss, "bool", 2, pos_cols, "bgdn NoPE alternating parity (conv-startup)", False)
+                if lifted_pos is None:
+                    half = max(1, B_tr // 2)
+                    pos_idx = np.broadcast_to(np.arange(T)[None, :], (B_tr, T))
+                    centroids = p_arr[:half].mean(axis=0)
+                    dists = np.sum((p_arr[half:, :, None, :] - centroids[None, None, :, :]) ** 2, axis=-1)
+                    pos_acc = float((dists.argmin(-1) == pos_idx[half:]).mean())
+                    if pos_acc >= 0.85:
+                        ex_step: Any = ["step-index"] if step_stream_nm is None else step_stream_nm
+                        lifted_pos = (ex_step, "int", T, pos_cols, f"bgdn NoPE step-index (probe={pos_acc:.2f})", True)
+                if lifted_pos is None:
+                    pos_idx = np.broadcast_to(np.arange(T)[None, :], (B_tr, T))
+                    flat_p = p_arr.reshape(-1, len(pos_cols))
+                    _, _, Vt_p = np.linalg.svd(flat_p - flat_p.mean(0), full_matrices=False)
+                    pc1_p = (flat_p @ Vt_p[0]).reshape(B_tr, T)
+                    rk1_p = float(np.var(pc1_p)) / (float(np.sum(np.var(flat_p, axis=0))) + 1e-12)
+                    p_res = _analyze_1d_curve(pos_idx.astype(np.float64), pc1_p, p_ref, "int", T)
+                    if p_res is not None and p_res[1] >= 0.985 and rk1_p >= 0.96:
+                        pk = p_res[2]
+                        lifted_pos = (p_res[0], pk, 2 if pk == "bool" else T, pos_cols, f"bgdn NoPE pos-feature (r2={p_res[1]:.2f})", False)
+                    elif pos_r2 > 0.90:
+                        # 4-tap conv zero-padding prefix clock: `(min step k)` for `k in {1, 2, 3}` (strictly `k+1` states, never FM1 lookup!)
+                        for k_clip in (1, 2, 3):
+                            if k_clip >= T:
+                                break
+                            clip_idx = np.minimum(pos_idx, k_clip)
+                            c_cents = np.stack([p_arr[:half][clip_idx[:half] == ci].mean(axis=0) for ci in range(k_clip + 1)], axis=0)
+                            c_dists = np.sum((p_arr[half:, :, None, :] - c_cents[None, None, :, :]) ** 2, axis=-1)
+                            if float((c_dists.argmin(-1) == clip_idx[half:]).mean()) >= 0.92:
+                                lifted_pos = (["min", p_ref, k_clip], "int", k_clip + 1, pos_cols, f"bgdn NoPE conv-prefix min(step,{k_clip})", False)
+                                break
+                        if lifted_pos is None and 0.12 < rho_eff_med < 0.94:
+                            dec_p = _round_clean(rho_eff_med)
+                            lifted_pos = (["scan~", dec_p, 1.0], "real", None, pos_cols, f"bgdn NoPE pos-decay({dec_p})", False)
+                    elif 0.12 < rho_eff_med < 0.94:
+                        dec_p = _round_clean(rho_eff_med)
+                        lifted_pos = (["scan~", dec_p, 1.0], "real", None, pos_cols, f"bgdn NoPE pos-decay({dec_p})", False)
+                if lifted_pos is not None:
+                    pos_results.append(lifted_pos)
+                    if not dyn_cols:
+                        return pos_results
+                    active_ov = dyn_cols
+
+    # --- Regime 1: Stateless causal shift/conv (`alpha ≈ 0` OR constant-key `beta ≈ 1` so `rho_eff ≈ 0`!) ---
+    is_stateless = (
+        float(np.quantile(alpha_h, 0.90)) < 0.15
+        or (T >= 2 and k_const > 0.85 and abs(rho_eff_med) < 0.12 and rho_eff_std < 0.18)
+    )
+    if is_stateless:
         by_shift: dict[tuple[str, str, tuple[int, ...]], list[int]] = {}
+        smooth_cols: list[tuple[int, str, list[int]]] = []
         for c in active_ov:
             sn, ck, lags = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c], f"L{l} OV {h}.{c}", "v")
-            if sn != "one" and ck in ("shift", "diff"):
-                by_shift.setdefault((sn, ck, tuple(lags)), []).append(c)
+            if sn != "one" and not ledger[sn].is_hole:
+                if ck in ("shift", "diff"):
+                    by_shift.setdefault((sn, ck, tuple(lags)), []).append(c)
+                elif ck == "smooth" and lags:
+                    smooth_cols.append((c, sn, lags))
         out: list[tuple[Any, str, int | None, list[int], str, bool]] = []
         for (sn, ck, lags_t), cols in by_shift.items():
             st = ledger[sn]
             ex = wrap_lag(sn, ck, list(lags_t))
-            out.append((
-                ex,
-                st.kind if ck == "shift" else "real",
-                st.domain if ck == "shift" else None,
-                cols,
-                "bgdn stateless conv prev",
-                st.is_pos if ck == "shift" else False,
-            ))
+            kind_s = st.kind if ck == "shift" else "real"
+            dom_s = st.domain if ck == "shift" else None
+            # Only lag-0 identity copy preserves `is_pos_clock` (lag > 0 is shifted, NOT `0..T-1`!)
+            is_p_s = (st.is_pos_clock and (not lags_t or lags_t[0] == 0)) if ck == "shift" else False
+            # Check rectified/thresholded `SiLU(v_conv)` for lag-0 continuous `x` or discrete indicator!
+            if ck == "shift" and (not lags_t or lags_t[0] == 0) and len(cols) == 1:
+                o_c = o_h[:, :, cols[0]]
+                sq_s = st.sym[:vs, -1:] if (Tq == 1 and st.sym.shape[1] > 1) else st.sym[:vs]
+                c_1d = _analyze_1d_curve(sq_s, o_c, sn, st.kind, st.domain)
+                if c_1d is not None and c_1d[1] >= 0.88 and c_1d[0] != sn:
+                    ex, kind_s = c_1d[0], c_1d[2]
+                    dom_s = 2 if kind_s == "bool" else (st.domain if kind_s == "int" else None)
+                    is_p_s = False
+            out.append(_maybe_wrap_bgdn_gate(ex, kind_s, dom_s, cols, "bgdn stateless conv prev", is_p_s))
+        # Multi-tap smooth conv on a single real/int stream: check top-2 lags
+        if smooth_cols:
+            by_sm: dict[str, list[tuple[int, list[int]]]] = {}
+            for c, sn, lags in smooth_cols:
+                by_sm.setdefault(sn, []).append((c, lags))
+            for sn, c_list in by_sm.items():
+                st = ledger[sn]
+                cols = [c for c, _ in c_list]
+                if st.kind == "real" and Tq == T:
+                    # Fit linear combo of top 2 taps on `o_h[:, :, cols]`
+                    lag_cands = sorted({lg for _, lgs in c_list for lg in lgs[:2]})[:2]
+                    if len(lag_cands) == 1:
+                        lg0 = lag_cands[0]
+                        ex_sm: Any = sn if lg0 == 0 else ["prev", sn, lg0]
+                        out.append(_maybe_wrap_bgdn_gate(ex_sm, "real", None, cols, "bgdn stateless conv smooth", False))
+                    elif len(lag_cands) == 2:
+                        l0, l1 = lag_cands[0], lag_cands[1]
+                        s0 = _shift_array(st.sym[:vs], l0)
+                        s1 = _shift_array(st.sym[:vs], l1)
+                        e0: Any = sn if l0 == 0 else ["prev", sn, l0]
+                        e1: Any = sn if l1 == 0 else ["prev", sn, l1]
+                        flat_sm = o_h[:, :, cols].reshape(-1, len(cols))
+                        _, _, Vt_sm = np.linalg.svd(flat_sm - flat_sm.mean(0), full_matrices=False)
+                        pc1_sm = (flat_sm @ Vt_sm[0]).reshape(B_tr, T)
+                        X_2l = np.stack([s0.reshape(-1), s1.reshape(-1), np.ones(B_tr * T)], axis=1)
+                        w_2l, *_ = np.linalg.lstsq(X_2l, pc1_sm.reshape(-1), rcond=None)
+                        if _r2(pc1_sm.reshape(-1), X_2l @ w_2l) >= 0.80 and abs(w_2l[0]) > 1e-4:
+                            rat = float(w_2l[1] / w_2l[0])
+                            if abs(rat - 1.0) < 0.25:
+                                ex_sm = ["+", e0, e1]
+                            elif abs(rat + 1.0) < 0.25:
+                                ex_sm = ["-", e0, e1]
+                            else:
+                                ex_sm = ["+", e0, ["*", _round_clean(rat), e1]]
+                            out.append(_maybe_wrap_bgdn_gate(ex_sm, "real", None, cols, "bgdn stateless 2-tap conv", False))
         if out:
-            return out
+            return pos_results + out
 
     # --- Regime 2: Negative-eigenvalue `prefix-parity` / `scan-group` (`max(beta) > 1.25`) ---
     if float(np.quantile(beta_h, 0.95)) > 1.25:
@@ -2138,29 +2595,45 @@ def _try_lift_bgdn_head(
             f"L{l} BETA {h}", ("b",), ly.b_read[h], nr_by_stream, nr_total,
             in_edges_by_target, unit_to_stream, var_frac=cfg.read_var_frac, max_streams=1,
         )
-        if b_attr:
-            bs_name = b_attr[0][0]
+        # Constant `beta ≈ 2.0` Householder reflections (e.g. `s3_compose h1`!) carry the group element in `k`, NOT `b_read`!
+        gen_name: str | None = b_attr[0][0] if (b_attr and not ledger[b_attr[0][0]].is_hole) else None
+        if gen_name is None:
+            k_votes: dict[str, float] = {}
+            for j_k in range(D):
+                if np.linalg.norm(ly.k[h, j_k]) <= cfg.active_eps:
+                    continue
+                sn_k, _, _ = attr_conv_read(ly.k[h, j_k], ly.k_conv[h, j_k], f"L{l} K {h}.{j_k}", "k")
+                if sn_k != "one" and not ledger[sn_k].is_hole:
+                    k_votes[sn_k] = k_votes.get(sn_k, 0.0) + float(np.linalg.norm(ly.k[h, j_k]))
+            if k_votes:
+                gen_name = max(k_votes, key=k_votes.get)
+
+        if gen_name is not None:
+            bs_name = gen_name
             bs = ledger[bs_name]
             bs_sym = bs.sym[:vs]
-            trig_res = _analyze_1d_curve(bs_sym, (beta_h > 1.2).astype(np.float64), bs_name, bs.kind, bs.domain)
-            if trig_res is not None and trig_res[2] == "bool":
-                trig_expr = trig_res[0]
-                o_act = o_h[:, :, active_ov]
-                flat_o = o_act.reshape(-1, len(active_ov))
-                _, _, Vt = np.linalg.svd(flat_o - flat_o.mean(0), full_matrices=False)
-                pc1 = (flat_o @ Vt[0]).reshape(B_tr, Tq)
-                ex_par = ["prefix-parity", trig_expr]
-                sv_tog = _eval_expr_on_env(lst, ex_par, x_tr, bindings_cur)
-                if sv_tog is not None:
-                    tog_v = sv_tog.data.cpu().numpy()
-                    if Tq == 1:
-                        tog_v = tog_v[:, -1:]
-                    if _corr(pc1, tog_v) ** 2 > 0.85:
-                        return [(ex_par, "bool", 2, active_ov, "bgdn Householder prefix-parity", False)]
+            if b_attr and b_attr[0][0] == bs_name:
+                trig_res = _analyze_1d_curve(bs_sym, (beta_h > 1.2).astype(np.float64), bs_name, bs.kind, bs.domain)
+                if trig_res is not None and trig_res[2] == "bool":
+                    trig_expr = trig_res[0]
+                    ex_par = ["prefix-parity", trig_expr]
+                    sv_tog = _eval_expr_on_env(lst, ex_par, x_tr, bindings_cur)
+                    if sv_tog is not None:
+                        tog_v = sv_tog.data.cpu().numpy()
+                        if Tq == 1:
+                            tog_v = tog_v[:, -1:]
+                        for is_post_g, o_cand in ((False, o_h[:, :, active_ov]), (True, ov_h[:, :, active_ov])):
+                            flat_o = o_cand.reshape(-1, len(active_ov))
+                            _, _, Vt = np.linalg.svd(flat_o - flat_o.mean(0), full_matrices=False)
+                            pc1 = (flat_o @ Vt[0]).reshape(B_tr, Tq)
+                            if _corr(pc1, tog_v) ** 2 > 0.85:
+                                if is_post_g:
+                                    return pos_results + [(ex_par, "bool", 2, active_ov, "bgdn Householder prefix-parity", False)]
+                                return pos_results + [_maybe_wrap_bgdn_gate(ex_par, "bool", 2, active_ov, "bgdn Householder prefix-parity", False)]
 
             # 2b. Finite-group Cayley table & commutator verification (`(mod+ G)` / `s3-mul` / `d4-mul`)
             if bs.kind == "int" and bs.domain is not None and 2 <= bs.domain <= 8:
-                kh = layer_cache["k"][:vs, :, h].detach().cpu().numpy().astype(np.float64)
+                kh = k_h
                 G = bs.domain
                 si = np.clip(np.rint(bs_sym).astype(np.int64), 0, G - 1)
                 Ts: list[np.ndarray] = []
@@ -2199,7 +2672,7 @@ def _try_lift_bgdn_head(
                             g_oh[half:].reshape(-1, G),
                         )
                         if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat) > 0.78:
-                            return [(ex_g, "int", G, active_ov, f"bgdn finite group {shrdlu.format_expr(g_op)}", False)]
+                            return pos_results + [_maybe_wrap_bgdn_gate(ex_g, "int", G, active_ov, f"bgdn finite group {shrdlu.format_expr(g_op)}", False)]
 
     # --- Regime 3: Associative dict (`scan-dict` / `scan-dict~` / `dict-lookup`) ---
     active_k = [j for j in range(D) if np.linalg.norm(ly.k[h, j]) > cfg.active_eps]
@@ -2373,7 +2846,7 @@ def _try_lift_bgdn_head(
                                 ex_kv = ["ref", ["scan-dict~", dec_expr, k_expr, ["real", v_expr]], q_expr]
                                 kv_results.append((ex_kv, "real", None, v_cols, "bgdn soft scan-dict~", False))
                     if kv_results:
-                        return kv_results
+                        return pos_results + kv_results
 
     # --- Regime 4: Latches, Since (Reset-Count), NoPE step-index & Scans ---
     a_low = float(np.quantile(alpha_h, 0.10))
@@ -2412,8 +2885,8 @@ def _try_lift_bgdn_head(
                             for c in active_ov
                         ], axis=-1)
                         if float(g_all[rst_q].mean()) < 0.15 and float(g_all[~rst_q].mean()) > 0.70:
-                            return [(["if", ["not", rst_expr], ex_l, 0], vs_s.kind, vs_s.domain, active_ov, "bgdn gated hard latch", False)]
-                    return [(ex_l, vs_s.kind, vs_s.domain, active_ov, "bgdn hard latch", False)]
+                            return pos_results + [(["if", ["not", rst_expr], ex_l, 0], vs_s.kind, vs_s.domain, active_ov, "bgdn gated hard latch", False)]
+                    return pos_results + [(ex_l, vs_s.kind, vs_s.domain, active_ov, "bgdn hard latch", False)]
                 else:
                     rc_expr = ["since", rst_expr]
                     sv_rc = _eval_expr_on_env(lst, rc_expr, x_tr, bindings_cur)
@@ -2430,7 +2903,7 @@ def _try_lift_bgdn_head(
                             rc_oh[half:].reshape(-1, rc_dom),
                         )
                         if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat) > 0.72:
-                            return [(rc_expr, "int", rc_dom, active_ov, "bgdn since (reset-count)", False)]
+                            return pos_results + [(rc_expr, "int", rc_dom, active_ov, "bgdn since (reset-count)", False)]
 
     # 4a(ii). Beta-modulated `prefix-any?` / `since` (trained or compiled bGDN with `alpha ≈ 1` and `beta` gated)
     b_low = float(np.quantile(beta_h, 0.10))
@@ -2458,7 +2931,7 @@ def _try_lift_bgdn_head(
                         if Tq == 1 and pa_v_b.shape[1] > 1:
                             pa_v_b = pa_v_b[:, -1:]
                         if _corr(o_c, pa_v_b) ** 2 > 0.90:
-                            return [(pa_ex_b, "bool", 2, active_ov, "bgdn beta-gated output_norm prefix-any?", False)]
+                            return pos_results + [(pa_ex_b, "bool", 2, active_ov, "bgdn beta-gated output_norm prefix-any?", False)]
                 rc_dom = int(lst.n) + 1
                 half = max(1, B_tr // 2)
                 for cand_p in (b_pred, ["not", b_pred]):
@@ -2476,7 +2949,59 @@ def _try_lift_bgdn_head(
                         rc_oh_b[half:].reshape(-1, rc_dom),
                     )
                     if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat_b) > 0.72:
-                        return [(rc_expr_b, "int", rc_dom, active_ov, "bgdn beta-modulated since", False)]
+                        return pos_results + [(rc_expr_b, "int", rc_dom, active_ov, "bgdn beta-modulated since", False)]
+
+    # 4a(iii). Salience-gated soft latch / running extrema (`beta_h` or `alpha_h` monotonic in continuous `x`)!
+    if float(np.std(beta_h)) > 0.03 or float(np.std(alpha_h)) > 0.05:
+        v_votes_s: dict[str, float] = {}
+        for c in active_ov:
+            sn_s, _, _ = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c])
+            if sn_s != "one" and not ledger[sn_s].is_hole:
+                v_votes_s[sn_s] = v_votes_s.get(sn_s, 0.0) + float(np.linalg.norm(ly.ov[h, c, 1]))
+        if v_votes_s:
+            vn_s = max(v_votes_s, key=v_votes_s.get)
+            vs_s = ledger[vn_s]
+            if vs_s.kind == "real":
+                xs_tr = vs_s.sym[:vs]
+                cb_x = _corr(beta_h, xs_tr) if float(np.std(beta_h)) > 0.03 else 0.0
+                ca_x = _corr(alpha_h, xs_tr) if float(np.std(alpha_h)) > 0.05 else 0.0
+                if max(abs(cb_x), abs(ca_x)) > 0.40:
+                    half = max(1, B_tr // 2)
+                    Y_o_tr = o_h[:half, :, active_ov].reshape(-1, len(active_ov))
+                    Y_o_va = o_h[half:, :, active_ov].reshape(-1, len(active_ov))
+                    # Test exact causal `(max-of x)` / `(- (max-of (- x)))` (only on `hybrid`/`btga`, forbidden on `bgdn`!)
+                    # and closed-form `(latch~ (<~ theta x) x)` (legal on all architectures including `bgdn`)!
+                    sal_cands: list[tuple[Any, str]] = []
+                    if lst.arch != "bgdn":
+                        if cb_x > 0.35 or ca_x < -0.35:
+                            sal_cands.append((["max-of", vn_s], "bgdn running-max"))
+                        if cb_x < -0.35 or ca_x > 0.35:
+                            sal_cands.append((["-", ["max-of", ["-", vn_s]]], "bgdn running-min"))
+                    if abs(cb_x) > 0.40:
+                        p_b = np.clip(beta_h / 2.0, 0.01, 0.99)
+                        logit_b = np.log(p_b / (1.0 - p_b)).reshape(-1)
+                        xf_b = xs_tr.reshape(-1)
+                        slope_b, int_b = np.polyfit(xf_b, logit_b, 1)
+                        if abs(slope_b) > 0.15:
+                            th_b = _round_clean(-int_b / slope_b)
+                            g_ex = ["<~", th_b, vn_s] if slope_b > 0 else ["<~", vn_s, th_b]
+                            sal_cands.append((["latch~", g_ex, vn_s], "bgdn salience latch~"))
+                    best_sal: tuple[float, Any, str] | None = None
+                    for ex_sal, nt_sal in sal_cands:
+                        sv_sal = _eval_expr_on_env(lst, ex_sal, x_tr, bindings_cur)
+                        if sv_sal is None:
+                            continue
+                        sv_np = sv_sal.data.cpu().numpy().astype(np.float64)
+                        if Tq == 1 and sv_np.shape[1] > 1:
+                            sv_np = sv_np[:, -1:]
+                        Yh_sal, _ = _fit_linear_proj(
+                            sv_np[:half].reshape(-1, 1), Y_o_tr, sv_np[half:].reshape(-1, 1)
+                        )
+                        r2_sal = _r2_multi(Y_o_va, Yh_sal)
+                        if r2_sal > 0.72 and (best_sal is None or r2_sal > best_sal[0]):
+                            best_sal = (r2_sal, ex_sal, nt_sal)
+                    if best_sal is not None:
+                        return pos_results + [_maybe_wrap_bgdn_gate(best_sal[1], "real", None, active_ov, best_sal[2], False)]
 
     # 4b. Z-transform pole-zero cancelled `(prev s k)` + NoPE `(step-index)` mixed head splitting!
     has_pos_stream = any(st.is_pos for st in ledger.values())
@@ -2496,7 +3021,7 @@ def _try_lift_bgdn_head(
                         other_e = float(np.sum(taps ** 2) - taps[p_idx] ** 2 - taps[p_idx - 1] ** 2)
                         if abs(ratio + rho_rec) < 0.12 and other_e <= 0.05 * float(np.sum(taps ** 2)):
                             sn_z, _, _ = attr_conv_read(ly.ov[h, c, 1], taps, f"L{l} OV {h}.{c}", "v")
-                            if sn_z != "one":
+                            if sn_z != "one" and not ledger[sn_z].is_hole:
                                 zt_shifts.setdefault((sn_z, k_lag), []).append(c)
                                 zt_used.add(c)
         if zt_shifts:
@@ -2518,54 +3043,74 @@ def _try_lift_bgdn_head(
                     p_acc = float((dists.argmin(-1) == pos_idx[half:]).mean())
                     if p_acc >= 0.85:
                         mixed_out.append((["step-index"], "int", T, rem_ov, f"bgdn NoPE step-index (probe={p_acc:.2f})", True))
-            return mixed_out
+            return pos_results + mixed_out
 
-    # 4b(ii). NoPE position clock `(step-index)` from pre-gate `o_h` (NEVER bind `"pos"` on NoPE!)
-    if (not lst.pos_embed) and not has_pos_stream and Tq == T and T >= 2:
-        o_sub = o_h[:, :, active_ov]
-        pos_means = o_sub.mean(axis=0, keepdims=True)
-        var_pos = float(np.var(pos_means))
-        var_resid = float(np.mean((o_sub - pos_means) ** 2))
-        if var_pos > 1e-8 and var_pos / (var_pos + var_resid) > 0.80:
-            half = max(1, B_tr // 2)
-            pos_idx = np.broadcast_to(np.arange(T)[None, :], (B_tr, T))
-            centroids = o_sub[:half].mean(axis=0)
-            dists = np.sum((o_sub[half:, :, None, :] - centroids[None, None, :, :]) ** 2, axis=-1)
-            pos_acc = float((dists.argmin(-1) == pos_idx[half:]).mean())
-            if pos_acc >= 0.85:
-                return [(["step-index"], "int", T, active_ov, f"bgdn NoPE step-index (probe={pos_acc:.2f})", True)]
-
-    # 4c. Constant-decay / prefix-sum / output_norm-snapped `prefix-any?` / multi-channel `vec` `ema`!
-    if float(np.std(alpha_h)) < 0.12 and a_med > 0.15:
+    # 4c. True effective-decay `scan` / `ema` / causal `hist` / signed counter / `output_norm` `prefix-any?`!
+    eff_dec = rho_eff_med if (T >= 2 and k_const > 0.80) else a_med
+    if float(np.std(alpha_h)) < 0.12 and eff_dec > 0.12:
         v_votes: dict[str, float] = {}
         for c in active_ov:
             sn, _, _ = attr_conv_read(ly.ov[h, c, 1], ly.v_conv[h, c])
-            if sn != "one":
+            if sn != "one" and not ledger[sn].is_hole:
                 v_votes[sn] = v_votes.get(sn, 0.0) + float(np.linalg.norm(ly.ov[h, c, 1]))
         if v_votes:
             v_name = max(v_votes, key=v_votes.get)
             vs_s = ledger[v_name]
-            dec = 1 if a_med >= 0.95 else _round_clean(a_med)
+            dec = 1 if eff_dec >= 0.94 else _round_clean(eff_dec)
 
-            # Check multi-channel decaying `vec` `ema`: `(ema dec (one-hot v_name dom))`
+            # Multi-channel `vec` causal `hist` (`dec == 1`), `output_norm`-curved integer `prefix-count`, or `ema`!
             if (
-                dec != 1 and len(active_ov) >= 2 and vs_s.kind == "int"
+                len(active_ov) >= 2 and vs_s.kind == "int"
                 and vs_s.domain is not None and 2 <= vs_s.domain <= cfg.max_discrete_table
             ):
-                ex_ema = ["ema", dec, ["one-hot", v_name, vs_s.domain]]
-                sv_em = _eval_expr_on_env(lst, ex_ema, x_tr, bindings_cur)
-                if sv_em is not None:
-                    ev_np = sv_em.data.cpu().numpy()
-                    if Tq == 1:
+                half = max(1, B_tr // 2)
+                Y_tr_v = o_h[:half, :, active_ov].reshape(-1, len(active_ov))
+                Y_va_v = o_h[half:, :, active_ov].reshape(-1, len(active_ov))
+                # First check `output_norm`-curved discrete `(prefix-count (= v k))` (domain = T+1, e.g. `prefix_count h2` R2=0.96!)
+                if eff_dec >= 0.80 and vs_s.domain == 2 and (T + 1) <= cfg.max_discrete_table:
+                    for k_tok in (1, 0):
+                        ex_pc = ["prefix-count", ["=", v_name, k_tok]]
+                        sv_pc = _eval_expr_on_env(lst, ex_pc, x_tr, bindings_cur)
+                        if sv_pc is None:
+                            continue
+                        pc_np = sv_pc.data.cpu().numpy()
+                        if Tq == 1 and pc_np.shape[1] > 1:
+                            pc_np = pc_np[:, -1:]
+                        pc_oh = np.eye(T + 1, dtype=np.float64)[np.clip(np.rint(pc_np).astype(np.int64), 0, T)]
+                        Yh_pc, _ = _fit_linear_proj(pc_oh[:half].reshape(-1, T + 1), Y_tr_v, pc_oh[half:].reshape(-1, T + 1))
+                        if _r2_multi(Y_va_v, Yh_pc) >= 0.88:
+                            return pos_results + [_maybe_wrap_bgdn_gate(ex_pc, "int", T + 1, active_ov, "bgdn output_norm prefix-count", False)]
+
+                vec_cands: list[tuple[Any, str, int | None, str]] = []
+                if dec == 1:
+                    if lst.arch != "bgdn":
+                        vec_cands.append((["hist", v_name], "vec", vs_s.domain, "bgdn causal vec hist"))
+                    else:
+                        vec_cands.append((["/", ["prefix-sum", ["one-hot", v_name, vs_s.domain]], ["real", ["cur-len"]]], "vec", vs_s.domain, "bgdn causal vec hist"))
+                    vec_cands.append((["prefix-sum", ["one-hot", v_name, vs_s.domain]], "vec", vs_s.domain, "bgdn causal vec prefix-sum"))
+                    if vs_s.domain == 2:
+                        vec_cands.append((["scan", 1, ["if", ["=", v_name, 0], 1, -1]], "int", None, "bgdn signed balance scan"))
+                        vec_cands.append((["/", ["real", ["scan", 1, ["if", ["=", v_name, 0], 1, -1]]], ["real", ["cur-len"]]], "real", None, "bgdn normalized balance scan"))
+                else:
+                    vec_cands.append((["ema", dec, ["one-hot", v_name, vs_s.domain]], "vec", vs_s.domain, f"bgdn multi-channel vec ema({dec})"))
+                best_vc: tuple[float, Any, str, int | None, str] | None = None
+                for ex_v, kv_v, dom_v, nt_v in vec_cands:
+                    sv_v = _eval_expr_on_env(lst, ex_v, x_tr, bindings_cur)
+                    if sv_v is None:
+                        continue
+                    ev_np = sv_v.data.cpu().numpy().astype(np.float64)
+                    if Tq == 1 and ev_np.shape[1] > 1:
                         ev_np = ev_np[:, -1:]
-                    half = max(1, B_tr // 2)
-                    Y_hat_e, _ = _fit_linear_proj(
-                        ev_np[:half].reshape(-1, vs_s.domain),
-                        o_h[:half, :, active_ov].reshape(-1, len(active_ov)),
-                        ev_np[half:].reshape(-1, vs_s.domain),
+                    fdim_v = ev_np.shape[-1] if ev_np.ndim == 3 else 1
+                    Yh_v, _ = _fit_linear_proj(
+                        ev_np[:half].reshape(-1, fdim_v), Y_tr_v, ev_np[half:].reshape(-1, fdim_v)
                     )
-                    if _r2_multi(o_h[half:, :, active_ov].reshape(-1, len(active_ov)), Y_hat_e) > 0.80:
-                        return [(ex_ema, "vec", vs_s.domain, active_ov, f"bgdn multi-channel vec ema({dec})", False)]
+                    r2_v = _r2_multi(Y_va_v, Yh_v)
+                    if r2_v > 0.74 and (best_vc is None or r2_v > best_vc[0]):
+                        best_vc = (r2_v, ex_v, kv_v, dom_v, nt_v)
+                if best_vc is not None:
+                    _, ex_v, kv_v, dom_v, nt_v = best_vc
+                    return pos_results + [_maybe_wrap_bgdn_gate(ex_v, kv_v, dom_v, active_ov, nt_v, False)]
 
             # Inspect 1-channel `output_norm` saturation (`o_raw` vs post-norm `o_h`) for `prefix-any?`!
             if vs_s.kind in ("real", "bool"):
@@ -2581,13 +3126,12 @@ def _try_lift_bgdn_head(
                         r2_pa = _corr(o_c, pa_v) ** 2
                         sv_pc = _eval_expr_on_env(lst, ["prefix-count", v_name], x_tr, bindings_cur)
                         r2_pc = _corr(o_c, sv_pc.data.cpu().numpy()[:, -1:] if (sv_pc and Tq == 1) else (sv_pc.data.cpu().numpy() if sv_pc else pa_v)) ** 2
-                        # Check pre-norm vs post-norm snapping: `o_h` matches `prefix-any?` better than `prefix-count`!
                         if r2_pa > 0.90 and (r2_pa > r2_pc + 0.05 or (o_raw_h is not None and _corr(o_raw_h[:, :, c0], pa_v) ** 2 < r2_pa - 0.05)):
-                            return [(pa_ex, "bool", 2, active_ov, "bgdn output_norm prefix-any?", False)]
+                            return pos_results + [_maybe_wrap_bgdn_gate(pa_ex, "bool", 2, active_ov, "bgdn output_norm prefix-any?", False)]
                 if dec == 1:
                     ex_s = ["prefix-count", v_name] if vs_s.kind == "bool" else ["prefix-sum", v_name]
-                    return [(ex_s, "int" if vs_s.kind == "bool" else "real", None, active_ov, "bgdn scan", False)]
-                return [(["scan~", dec, v_name], "real", None, active_ov, "bgdn scan~", False)]
+                    return pos_results + [_maybe_wrap_bgdn_gate(ex_s, "int" if vs_s.kind == "bool" else "real", (T + 1) if vs_s.kind == "bool" else None, active_ov, "bgdn scan", False)]
+                return pos_results + [_maybe_wrap_bgdn_gate(["ema", dec, v_name] if k_const > 0.80 else ["scan~", dec, v_name], "real", None, active_ov, f"bgdn eff-decay({dec})", False)]
 
             c0 = max(active_ov, key=lambda c: float(np.linalg.norm(ly.ov[h, c, 1])))
             v_proj = nr_total @ ly.ov[h, c0, 1].astype(np.float64)
@@ -2597,7 +3141,6 @@ def _try_lift_bgdn_head(
                 ind = _eval_simple_1d_pred(pred_e, vs_s.sym[:vs])
                 m1 = float(v_proj[ind > 0.5].mean()) if (ind > 0.5).any() else 0.0
                 m0 = float(v_proj[ind <= 0.5].mean()) if (ind <= 0.5).any() else 0.0
-                # Check output_norm snapped `prefix-any?` first on 1-channel scans!
                 if len(active_ov) == 1 and dec == 1:
                     o_c = o_h[:, :, active_ov[0]]
                     pa_ex = ["prefix-any?", pred_e]
@@ -2612,15 +3155,15 @@ def _try_lift_bgdn_head(
                         if Tq == 1 and pc_v.shape[1] > 1:
                             pc_v = pc_v[:, -1:]
                         if r2_pa > 0.90 and r2_pa > (_corr(o_c, pc_v) ** 2) + 0.05:
-                            return [(pa_ex, "bool", 2, active_ov, "bgdn output_norm prefix-any?", False)]
+                            return pos_results + [_maybe_wrap_bgdn_gate(pa_ex, "bool", 2, active_ov, "bgdn output_norm prefix-any?", False)]
                 if m1 * m0 < 0 and abs(m1 + m0) < 0.3 * max(abs(m1), abs(m0), 1e-6):
                     op_s = "scan" if dec == 1 else "scan~"
-                    return [([op_s, dec, ["if", pred_e, 1, -1]], "int" if dec == 1 else "real", None, active_ov, f"bgdn signed {op_s}", False)]
+                    return pos_results + [_maybe_wrap_bgdn_gate([op_s, dec, ["if", pred_e, 1, -1]], "int" if dec == 1 else "real", None, active_ov, f"bgdn signed {op_s}", False)]
                 if dec == 1:
-                    return [(["prefix-count", pred_e], "int", None, active_ov, "bgdn prefix-count", False)]
-                return [(["scan~", dec, ["if", pred_e, 1.0, 0.0]], "real", None, active_ov, "bgdn predicate scan~", False)]
+                    return pos_results + [_maybe_wrap_bgdn_gate(["prefix-count", pred_e], "int", T + 1, active_ov, "bgdn prefix-count", False)]
+                return pos_results + [_maybe_wrap_bgdn_gate(["scan~", dec, ["if", pred_e, 1.0, 0.0]], "real", None, active_ov, f"bgdn predicate scan~({dec})", False)]
 
-    return []
+    return pos_results
 
 
 # --- Stage 3c: bTGA OV Grouping & Typing (v4 Native) ---------------------------------------------
@@ -2720,7 +3263,7 @@ def _lift_btga_ov_groups(
             )
             v_names = [s for s, _ in v_at]
             v_name = v_names[0] if v_names else "one"
-            if float(np.std(g_act)) < 0.08 and float(np.mean(g_act)) >= 0.45:
+            if float(np.mean(g_act)) >= 0.45 and (float(np.std(g_act)) < 0.08 or float(np.quantile(g_act, 0.05)) >= 0.35):
                 if v_name == "one":
                     unattr_units.append((h, c))
                 else:
@@ -2757,6 +3300,13 @@ def _lift_btga_ov_groups(
 
         for vn, ulist in by_v.items():
             vs_s = ledger[vn]
+            if vs_s.is_hole:
+                banks.append({
+                    "kind": "hole",
+                    "expr": _hole_expr(sorted(set(ki.q_streams + ki.k_streams + [vn])), "real"),
+                    "ov_units": ulist, "kernel": ki, "note": f"open OV reading hole ({vn})",
+                })
+                continue
             Wo_bank = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in ulist], axis=0)
             svs = np.linalg.svd(Wo_bank, compute_uv=False)
             eff_rank = int(np.sum(svs > 0.05 * max(float(svs[0]), 1e-12)))
@@ -2770,22 +3320,34 @@ def _lift_btga_ov_groups(
                     })
                     continue
 
-            # OV Fourier `(cos, sin)` quadrature detection for `(% (+ a b) p)` (e.g. modular addition)!
+            # OV Fourier `(cos, sin)` quadrature detection for `(% (+ a b) p)` (strictly `T == 2, Tq == 1` & `cur-pos` legal!)
+            T_ov = int(nr_total.shape[1])
+            can_cur_pos = (lst.arch != "btga") or lst.pos_embed
             if (
-                eff_rank >= 2 and vs_s.kind == "int" and vs_s.domain is not None
+                can_cur_pos and eff_rank >= 2 and vs_s.kind == "int" and vs_s.domain is not None
                 and 3 <= vs_s.domain <= cfg.max_discrete_table and lst.out == vs_s.domain
-                and ki.kind == "uniform" and T == 2 and Tq == 1
+                and T_ov == 2 and Tq == 1 and vs_s.sym.shape[1] == 2
             ):
                 p = vs_s.domain
                 u_flat_q = [h * D + c for h, c in ulist]
                 delta_q = ov_all[:, :, u_flat_q] @ Wo_bank
                 v0 = np.clip(np.rint(vs_s.sym[:vs, 0]).astype(np.int64), 0, p - 1)
                 v1 = np.clip(np.rint(vs_s.sym[:vs, 1]).astype(np.int64), 0, p - 1)
-                ang_s = (2.0 * math.pi / p) * ((v0 + v1) % p)
-                B_q = np.stack([np.cos(ang_s), np.sin(ang_s), np.cos(2 * ang_s), np.sin(2 * ang_s)], axis=1)
+                s_idx_q = (v0 + v1) % p
                 half = max(1, B_tr // 2)
-                yh_q, _ = _fit_linear_proj(B_q[:half], delta_q[:half, 0], B_q[half:])
-                if _r2_multi(delta_q[half:, 0], yh_q) > 0.85:
+                dq_tgt = delta_q[:, 0]
+                mu_q = np.zeros((p, d), dtype=np.float64)
+                for kp in range(p):
+                    mk = s_idx_q[:half] == kp
+                    if mk.any():
+                        mu_q[kp] = dq_tgt[:half][mk].mean(axis=0)
+                fft_pw_q = np.sum(np.abs(np.fft.rfft(mu_q, axis=0)) ** 2, axis=-1)
+                n_fq = max(1, min(3, len(fft_pw_q) - 1))
+                top_kq = [int(k) + 1 for k in np.argsort(-fft_pw_q[1:])[:n_fq]]
+                ang_s = (2.0 * math.pi / p) * s_idx_q
+                B_q = np.stack([fn(k_f * ang_s) for k_f in top_kq for fn in (np.cos, np.sin)], axis=1)
+                yh_q, _ = _fit_linear_proj(B_q[:half], dq_tgt[:half], B_q[half:])
+                if _r2_multi(dq_tgt[half:], yh_q) > 0.85:
                     banks.append({
                         "kind": "int", "domain": p,
                         "expr": ["%", ["+", ["gather", vn, 0], vn], p],
@@ -2793,8 +3355,8 @@ def _lift_btga_ov_groups(
                     })
                     continue
 
-            if eff_rank == 1 and vs_s.kind in ("int", "real") and len(ulist) == 1:
-                h0, c0 = ulist[0]
+            if eff_rank == 1 and vs_s.kind in ("int", "real"):
+                h0, c0 = max(ulist, key=lambda hc: float(np.linalg.norm(ly.ov[hc[0], hc[1], 2])))
                 v_proj = nr_total @ ly.ov[h0, c0, 1].astype(np.float64)
                 res_v = _analyze_1d_curve(vs_s.sym[:vs], v_proj, vn, vs_s.kind, vs_s.domain)
                 if res_v is not None and res_v[0] != vn:
@@ -2821,15 +3383,28 @@ def _lift_btga_ov_groups(
                 })
                 continue
 
-            # Default `'none` when kernel is a hard boolean filter (like `lookup`/`gather`!)
-            def_ex = "'none" if (ki.kind == "attend" and ki.is_bool_score and vs_s.kind == "int") else None
+            # Default `'none` ONLY when a hard boolean filter can actually miss (not total `gather` on `domain <= T`!)
+            is_total_gather = False
+            if (
+                ki.kind == "attend" and ki.is_bool_score and isinstance(ki.score_expr, list)
+                and len(ki.score_expr) == 4 and ki.score_expr[0] == "if"
+                and isinstance(ki.score_expr[1], list) and ki.score_expr[1][:1] == ["="]
+                and not lst.causal and len(ki.k_streams) == 1 and ki.k_streams[0] in ledger
+                and ledger[ki.k_streams[0]].is_pos_clock
+                and len(ki.q_streams) == 1 and ki.q_streams[0] in ledger
+            ):
+                qst_g = ledger[ki.q_streams[0]]
+                if qst_g.domain is not None and qst_g.domain <= int(nr_total.shape[1]) and (qst_g.is_none is None or not bool(qst_g.is_none.any())):
+                    is_total_gather = True
+            def_ex = "'none" if (ki.kind == "attend" and ki.is_bool_score and vs_s.kind == "int" and not is_total_gather) else None
             ex_a, k_a = _build_attend_expr(ki, vn, vs_s.kind, default_expr=def_ex)
-            dom_a = (lst.n if (ki.kind == "anti~" and vs_s.is_pos) else (vs_s.domain if k_a == vs_s.kind else None))
+            dom_a = (int(nr_total.shape[1]) if (ki.kind == "anti~" and vs_s.is_pos) else (vs_s.domain if k_a == vs_s.kind else None))
             banks.append({
                 "kind": k_a, "domain": dom_a,
                 "expr": ex_a,
                 "ov_units": ulist, "kernel": ki,
                 "is_pos": (vs_s.is_pos and k_a == "int"),
+                "is_pos_clock": False,
                 "note": f"btga open attend ({ki.kind})",
             })
 
@@ -2842,7 +3417,16 @@ def _lift_btga_ov_groups(
             gs, vs_s = ledger[gn], ledger[vn]
             ulist = [(h, c) for h, c, _ in gulist]
 
-            # 2a. Disjoint discrete partition gate -> v4 `(count-of gn)`!
+            # Never try to build expressions referencing hole streams (prevents `kl=99.0` dead patches!)
+            if gs.is_hole or vs_s.is_hole:
+                banks.append({
+                    "kind": "hole",
+                    "expr": _hole_expr(sorted({gn, vn}), "real"),
+                    "ov_units": ulist, "kernel": ki, "note": f"gated OV reading hole ({gn}, {vn})",
+                })
+                continue
+
+            # 2a. Disjoint discrete partition gate OR whole-bank linear-bridge -> v4 `(count-of gn)`!
             if gs.kind == "int" and gs.domain is not None and gn == vn and len(gulist) >= 2 and gs.domain <= 32 and ki.kind == "uniform":
                 g_stack = np.stack([ga for _, _, ga in gulist], axis=-1)
                 gs_q = gs.sym[:vs, -1:] if (Tq == 1 and gs.sym.shape[1] > 1) else gs.sym[:vs]
@@ -2853,11 +3437,103 @@ def _lift_btga_ov_groups(
                 ]
                 g_sum = g_stack.sum(axis=-1)
                 is_partition = len(set(peaks)) >= 2 and float(np.std(g_sum)) < 0.35 and float(np.mean(g_sum)) > 0.5
+                if not is_partition and len(set(peaks)) >= 2:
+                    # Also check whole-bank held-out linear bridge from `(count-of gn)` directly!
+                    u_flat_c = [h * D + c for h, c in ulist]
+                    Wo_c = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in ulist], axis=0)
+                    delta_c = ov_all[:, :, u_flat_c] @ Wo_c
+                    gv_c = gs.sym[:vs]
+                    T_c = gv_c.shape[1]
+                    eq_c = (np.rint(gv_c[:, :, None]) == np.rint(gv_c[:, None, :]))
+                    if lst.causal:
+                        eq_c = eq_c & np.tril(np.ones((T_c, T_c), dtype=bool))[None]
+                    cnt_c = eq_c.sum(axis=-1).astype(np.float64)
+                    if Tq == 1:
+                        cnt_c = cnt_c[:, -1:]
+                    cnt_oh = np.eye(T_c + 1, dtype=np.float64)[np.clip(np.rint(cnt_c).astype(np.int64), 0, T_c)]
+                    half = max(1, B_tr // 2)
+                    Yh_c, _ = _fit_linear_proj(
+                        cnt_oh[:half].reshape(-1, T_c + 1), delta_c[:half].reshape(-1, d),
+                        cnt_oh[half:].reshape(-1, T_c + 1),
+                    )
+                    if _r2_multi(delta_c[half:].reshape(-1, d), Yh_c) >= 0.85:
+                        is_partition = True
                 if is_partition:
                     banks.append({
                         "kind": "int", "domain": lst.n + 1,
                         "expr": ["count-of", gn],
                         "ov_units": ulist, "kernel": ki, "note": "btga disjoint count-of",
+                    })
+                    continue
+
+            # 2a(ii). `pos`-gated bidirectional uniform histogram bank -> v4 `cumsum` sort!
+            T_ov_g = int(nr_total.shape[1])
+            can_cur_pos_g = (lst.arch != "btga") or lst.pos_embed
+            if (
+                not lst.causal and gs.is_pos_clock and vs_s.kind == "int" and vs_s.domain is not None
+                and vs_s.domain <= cfg.max_discrete_table and ki.kind == "uniform" and len(gulist) >= 2
+                and T_ov_g == lst.n
+            ):
+                u_flat_s = [h * D + c for h, c in ulist]
+                Wo_s = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in ulist], axis=0)
+                delta_s = ov_all[:, :, u_flat_s] @ Wo_s
+                half = max(1, B_tr // 2)
+                vi_s = np.clip(np.rint(vs_s.sym[:vs]).astype(np.int64), 0, vs_s.domain - 1)
+                oh_s = np.eye(vs_s.domain, dtype=np.float64)[vi_s]
+                hist_s = oh_s.mean(axis=1, keepdims=True)  # [B_tr, 1, V]
+                cdf_s = np.cumsum(hist_s, axis=-1) * float(T_ov_g)
+                pq_s = gs.sym[:vs, -1:] if (Tq == 1 and gs.sym.shape[1] > 1) else gs.sym[:vs]
+                sort_p = np.argmax(pq_s[..., None] < cdf_s - 1e-6, axis=-1)
+                sort_p = np.where(~(pq_s[..., None] < cdf_s - 1e-6).any(axis=-1), vs_s.domain - 1, sort_p)
+                sort_oh = np.eye(vs_s.domain, dtype=np.float64)[sort_p]
+                Yh_so, _ = _fit_linear_proj(
+                    sort_oh[:half].reshape(-1, vs_s.domain), delta_s[:half].reshape(-1, d),
+                    sort_oh[half:].reshape(-1, vs_s.domain),
+                )
+                if _r2_multi(delta_s[half:].reshape(-1, d), Yh_so) >= 0.85:
+                    clauses = [
+                        [["<", gn, ["*", ["ref", "_cdf", k], "n"]], k]
+                        for k in range(vs_s.domain - 1)
+                    ]
+                    clauses.append(["else", vs_s.domain - 1])
+                    banks.append({
+                        "kind": "int", "domain": vs_s.domain,
+                        "expr": ["let", [["_cdf", ["cumsum", ["hist", vn]]]], ["cond", *clauses]],
+                        "ov_units": ulist, "kernel": ki, "note": "btga pos-gated cumsum sort",
+                    })
+                    continue
+
+            # 2a(iii). Gated OV Fourier quadrature `sigmoid(W_g(in_cur)) * W_v(in_other)` -> `(% (+ (gather in 0) in) p)`!
+            if (
+                can_cur_pos_g and gn == vn and vs_s.kind == "int" and vs_s.domain is not None
+                and 3 <= vs_s.domain <= cfg.max_discrete_table and lst.out == vs_s.domain
+                and T_ov_g == 2 and Tq == 1 and vs_s.sym.shape[1] == 2 and len(gulist) >= 2
+            ):
+                p = vs_s.domain
+                u_flat_fq = [h * D + c for h, c in ulist]
+                Wo_fq = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in ulist], axis=0)
+                delta_fq = ov_all[:, :, u_flat_fq] @ Wo_fq
+                v0 = np.clip(np.rint(vs_s.sym[:vs, 0]).astype(np.int64), 0, p - 1)
+                v1 = np.clip(np.rint(vs_s.sym[:vs, 1]).astype(np.int64), 0, p - 1)
+                s_idx_fq = (v0 + v1) % p
+                half = max(1, B_tr // 2)
+                dq_tgt = delta_fq[:, 0]
+                mu_fq = np.zeros((p, d), dtype=np.float64)
+                for kp in range(p):
+                    mk = s_idx_fq[:half] == kp
+                    if mk.any():
+                        mu_fq[kp] = dq_tgt[:half][mk].mean(axis=0)
+                fft_pw = np.sum(np.abs(np.fft.rfft(mu_fq, axis=0)) ** 2, axis=-1)
+                n_f = max(1, min(3, len(fft_pw) - 1))
+                top_ks = [int(k) + 1 for k in np.argsort(-fft_pw[1:])[:n_f]]
+                ang_s = (2.0 * math.pi / p) * s_idx_fq
+                B_fq = np.stack([fn(k_f * ang_s) for k_f in top_ks for fn in (np.cos, np.sin)], axis=1)
+                yh_fq, _ = _fit_linear_proj(B_fq[:half], dq_tgt[:half], B_fq[half:])
+                if _r2_multi(dq_tgt[half:], yh_fq) > 0.80:
+                    banks.append({
+                        "kind": "int", "domain": p,
+                        "expr": ["%", ["+", ["gather", vn, 0], vn], p],
+                        "ov_units": ulist, "kernel": ki, "note": f"btga gated OV Fourier quadrature Z_{p}",
                     })
                     continue
 
@@ -2881,11 +3557,23 @@ def _lift_btga_ov_groups(
                 if Tq == 1:
                     rk_lt, rk_gt = rk_lt[:, -1:], rk_gt[:, -1:]
                 r2_lt, r2_gt = _corr(pc1, rk_lt) ** 2, _corr(pc1, rk_gt) ** 2
-                if max(r2_lt, r2_gt) > 0.85:
-                    rk_ex = ["rank", gn] if r2_lt >= r2_gt else ["rank", ["-", gn]]
+                best_rk_r2 = max(r2_lt, r2_gt)
+                best_rk_ex: Any = ["rank", gn] if r2_lt >= r2_gt else ["rank", ["-", gn]]
+                if best_rk_r2 <= 0.85 and T_g <= cfg.max_discrete_table:
+                    half = max(1, B_tr // 2)
+                    for rk_arr, rk_cand_ex in ((rk_lt, ["rank", gn]), (rk_gt, ["rank", ["-", gn]])):
+                        rk_oh = np.eye(T_g, dtype=np.float64)[np.clip(np.rint(rk_arr).astype(np.int64), 0, T_g - 1)]
+                        Yh_rk, _ = _fit_linear_proj(
+                            rk_oh[:half].reshape(-1, T_g), delta_b[:half].reshape(-1, d),
+                            rk_oh[half:].reshape(-1, T_g),
+                        )
+                        r2_oh = _r2_multi(delta_b[half:].reshape(-1, d), Yh_rk)
+                        if r2_oh > best_rk_r2:
+                            best_rk_r2, best_rk_ex = r2_oh, rk_cand_ex
+                if best_rk_r2 > 0.80:
                     banks.append({
                         "kind": "int", "domain": T_g,
-                        "expr": rk_ex,
+                        "expr": best_rk_ex,
                         "ov_units": ulist, "kernel": ki, "note": "btga staggered rank",
                     })
                     continue
@@ -2898,7 +3586,16 @@ def _lift_btga_ov_groups(
                 sub_u = [ulist[idx] for idx in cl]
                 g0 = gulist[cl[0]][2]
                 g_pred = _analyze_1d_curve(gs_q, g0, gn, gs.kind, gs.domain)
-                ex_inner, k_inner = _build_attend_expr(ki, vn, vs_s.kind)
+                # Inspect `W_v` projection for discrete `uniform` heads so we emit `(frac (= vn c))` instead of bogus `(mean (real vn))`!
+                v_ex_use: Any = vn
+                v_k_use: str = vs_s.kind
+                if ki.kind == "uniform" and vs_s.kind == "int" and vs_s.domain is not None and vs_s.domain <= cfg.max_discrete_table:
+                    h_v0, c_v0 = max(sub_u, key=lambda hc: float(np.linalg.norm(ly.ov[hc[0], hc[1], 2])))
+                    v_proj_c = nr_total @ ly.ov[h_v0, c_v0, 1].astype(np.float64)
+                    res_vc = _analyze_1d_curve(vs_s.sym[:vs], v_proj_c, vn, vs_s.kind, vs_s.domain)
+                    if res_vc is not None and res_vc[0] != vn:
+                        v_ex_use, v_k_use = res_vc[0], res_vc[2]
+                ex_inner, k_inner = _build_attend_expr(ki, v_ex_use, v_k_use)
                 if g_pred is not None and g_pred[2] == "bool":
                     zero_lit: Any = 0.0 if k_inner == "real" else 0
                     ex = ["if", g_pred[0], ex_inner, zero_lit]
@@ -2913,9 +3610,17 @@ def _lift_btga_ov_groups(
                         "ov_units": sub_u, "kernel": ki, "note": "btga bilinear product",
                     })
                 else:
+                    # Fallback: try un-gated `(attend kernel val)` (e.g. `rotate` / `hop2` with soft positive gate scaling!)
+                    # `verify_bank_patch` strictly falsifies this if the gate actually mattered!
+                    def_f = "'none" if (ki.kind == "attend" and ki.is_bool_score and v_k_use == "int") else None
+                    ex_ug, k_ug = _build_attend_expr(ki, v_ex_use, v_k_use, default_expr=def_f)
+                    dom_ug = vs_s.domain if k_ug == vs_s.kind else None
                     banks.append({
-                        "kind": "hole", "expr": _hole_expr(sorted({gn, vn}), "real"),
-                        "ov_units": sub_u, "kernel": ki, "note": f"unfactored gated OV ({gn}, {vn})",
+                        "kind": k_ug, "domain": dom_ug, "expr": ex_ug,
+                        "ov_units": sub_u, "kernel": ki,
+                        "is_pos": (vs_s.is_pos and k_ug == "int"),
+                        "is_pos_clock": False,
+                        "note": f"btga softly-gated attend ({ki.kind})",
                     })
 
     return banks, ejected
@@ -3052,28 +3757,114 @@ def _lift_local_banks(
                 return s_v[:, -1:] if (Tq == 1 and s_v.shape[1] > 1) else s_v
 
             derived = False
+            # Never attempt to derive expressions from hole streams
+            if any(ledger[rn].is_hole for rn in r_streams):
+                htype_h: Any = "real" if eff_dim <= 1 else ["vec", max(1, eff_dim)]
+                banks.append({
+                    "kind": "hole",
+                    "expr": _hole_expr(list(r_streams), htype_h),
+                    "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                    "dof": bank_dof, "note": f"local bank reading hole ({', '.join(r_streams)})",
+                })
+                continue
+
+            # Pure positional clock cleanup: ONLY when ALL inputs are pure functions of the position clock
+            # (never content-retrieved positions referencing `in`/`x`!) AND the bank preserves `0..T-1` (`pos_acc >= 0.85`)!
+            def _is_pure_pos(nm_chk: str, _seen: set[str] | None = None) -> bool:
+                st_chk = ledger.get(nm_chk)
+                if st_chk is None or st_chk.is_hole:
+                    return False
+                if st_chk.is_pos_clock:
+                    return True
+                if nm_chk in ("in", "x", "one"):
+                    return False
+                seen = set() if _seen is None else _seen
+                if nm_chk in seen:
+                    return False
+                seen.add(nm_chk)
+                refs_c: set[str] = set()
+                _collect_refs(st_chk.expr, refs_c)
+                if "in" in refs_c or "x" in refs_c:
+                    return False
+                return bool(refs_c) and all(_is_pure_pos(r_c, seen) for r_c in refs_c if r_c in ledger)
+
+            pos_canon = next((st_p for st_p in ledger.values() if st_p.is_pos_clock and not st_p.is_hole), None)
+            if pos_canon is not None and Tq > 1 and all(_is_pure_pos(rn) for rn in r_streams):
+                dm_pos = delta_tr.mean(axis=0, keepdims=True)
+                vp_m = float(np.var(dm_pos))
+                vr_m = float(np.mean((delta_tr - dm_pos) ** 2))
+                if vp_m > 1e-10 and vp_m / (vp_m + vr_m + 1e-12) >= 0.94:
+                    half_p = max(1, B_tr // 2)
+                    p_idx_m = np.broadcast_to(np.arange(Tq)[None, :], (B_tr, Tq))
+                    cents_m = delta_tr[:half_p].mean(axis=0)
+                    dists_m = np.sum((delta_tr[half_p:, :, None, :] - cents_m[None, None, :, :]) ** 2, axis=-1)
+                    if float((dists_m.argmin(-1) == p_idx_m[half_p:]).mean()) >= 0.85:
+                        banks.append({
+                            "kind": "cleanup", "expr": pos_canon.name, "domain": pos_canon.domain,
+                            "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                            "dof": bank_dof, "note": f"positional basis cleanup of {pos_canon.name}",
+                        })
+                        continue
+
+            # Collapse ONLY true duplicate `is_pos_clock` aliases (never content-retrieved `is_pos` streams!)
+            if pos_canon is not None and len(r_streams) >= 2:
+                dedup_r: list[str] = []
+                seen_pos_r = False
+                for rn in r_streams:
+                    if ledger[rn].is_pos_clock:
+                        if not seen_pos_r:
+                            dedup_r.append(pos_canon.name)
+                            seen_pos_r = True
+                    else:
+                        dedup_r.append(rn)
+                r_streams = tuple(dedup_r)
+
             # --- Case 1: Single input stream `s1` ---
             if len(r_streams) == 1:
                 s1 = ledger[r_streams[0]]
                 sq1 = sym_tr(s1)
 
-                # 1a. `vec` stream -> v4 `argmax` / `argmin`
-                if s1.kind == "vec" and C <= cfg.max_discrete_table and sq1.ndim == 3 and sq1.shape[-1] == C:
-                    lg_b = delta_tr @ W_U.T
-                    if float((lg_b.argmax(-1) == sq1.argmax(-1)).mean()) >= 0.95:
-                        banks.append({
-                            "kind": "int", "domain": C, "expr": ["argmax", s1.name],
-                            "read_streams": list(r_streams), "units": units, "delta": delta_b,
-                            "dof": bank_dof, "note": "mlp argmax",
-                        })
-                        derived = True
-                    elif float((lg_b.argmax(-1) == sq1.argmin(-1)).mean()) >= 0.95:
-                        banks.append({
-                            "kind": "int", "domain": C, "expr": ["argmin", s1.name],
-                            "read_streams": list(r_streams), "units": units, "delta": delta_b,
-                            "dof": bank_dof, "note": "mlp argmin",
-                        })
-                        derived = True
+                # 1a. `vec` stream -> v4 `argmax` / `argmin` / `(ref v k)` / `(+ v)`
+                if s1.kind == "vec" and sq1.ndim == 3:
+                    V_len = int(sq1.shape[-1])
+                    if C <= cfg.max_discrete_table and V_len == C:
+                        lg_b = delta_tr @ W_U.T
+                        if float((lg_b.argmax(-1) == sq1.argmax(-1)).mean()) >= 0.95:
+                            banks.append({
+                                "kind": "int", "domain": C, "expr": ["argmax", s1.name],
+                                "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                                "dof": bank_dof, "note": "mlp argmax",
+                            })
+                            derived = True
+                        elif float((lg_b.argmax(-1) == sq1.argmin(-1)).mean()) >= 0.95:
+                            banks.append({
+                                "kind": "int", "domain": C, "expr": ["argmin", s1.name],
+                                "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                                "dof": bank_dof, "note": "mlp argmin",
+                            })
+                            derived = True
+                    if not derived and rank1_frac > 0.78 and V_len <= cfg.max_discrete_table:
+                        # Check single-component projection `(ref v k)` or total sum `(+ v)`
+                        c_sum = _corr(sq1.sum(axis=-1), pc1_tr)
+                        best_k_r2, best_k_idx = 0.0, -1
+                        for kv in range(V_len):
+                            ck = _corr(sq1[..., kv], pc1_tr)
+                            if ck * ck > best_k_r2:
+                                best_k_r2, best_k_idx = ck * ck, kv
+                        if best_k_r2 >= 0.90 and best_k_r2 >= c_sum * c_sum + 0.05:
+                            banks.append({
+                                "kind": "real", "domain": None, "expr": ["ref", s1.name, best_k_idx],
+                                "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                                "dof": bank_dof, "note": f"mlp vec ref[{best_k_idx}]",
+                            })
+                            derived = True
+                        elif c_sum * c_sum >= 0.90:
+                            banks.append({
+                                "kind": "real", "domain": None, "expr": ["+", s1.name],
+                                "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                                "dof": bank_dof, "note": "mlp vec sum",
+                            })
+                            derived = True
 
                 # 1b. 1D -> C-class `bin` readout
                 if not derived and is_final_layer and s1.kind in ("real", "int") and 3 <= C <= cfg.max_discrete_table:
@@ -3161,6 +3952,32 @@ def _lift_local_banks(
                             })
                             derived = True
                             break
+
+                # 2a(ii). `vec` + `int` index -> v4 `(ref vec_s idx_s)` (e.g. `hist`/`count_prev` lookup!)
+                if not derived:
+                    for v_cand, i_cand in ((s1, s2), (s2, s1)):
+                        if (
+                            v_cand.kind == "vec" and i_cand.kind == "int"
+                            and v_cand.domain is not None and i_cand.domain is not None
+                            and v_cand.domain == i_cand.domain
+                        ):
+                            vq = sym_tr(v_cand)
+                            iq = np.clip(np.rint(sym_tr(i_cand)).astype(np.int64), 0, v_cand.domain - 1)
+                            if vq.ndim == 3 and vq.shape[-1] == v_cand.domain:
+                                ref_v = np.take_along_axis(vq, iq[..., None], axis=-1)[..., 0]
+                                half = max(1, B_tr // 2)
+                                Yh_rf, _ = _fit_linear_proj(
+                                    ref_v[:half].reshape(-1, 1), delta_tr[:half].reshape(-1, d),
+                                    ref_v[half:].reshape(-1, 1),
+                                )
+                                if _r2_multi(delta_tr[half:].reshape(-1, d), Yh_rf) >= 0.84:
+                                    banks.append({
+                                        "kind": "real", "domain": None, "expr": ["ref", v_cand.name, i_cand.name],
+                                        "read_streams": list(r_streams), "units": units, "delta": delta_b,
+                                        "dof": bank_dof, "note": f"mlp vec ref ({v_cand.name}[{i_cand.name}])",
+                                    })
+                                    derived = True
+                                    break
 
                 # 2b. Fourier modular addition `(% (+ s1 s2) p)`
                 if (
@@ -3403,13 +4220,20 @@ def _extract_final_readout(
 
     tr_sl, va_sl = slice(0, vs), slice(vs, None)
 
-    for name, _ in stream_energy[:6]:
+    # Check ALL non-hole streams sorted by readout energy (plus any remaining non-hole ledger streams, e.g. L0 `since` refined in L1!)
+    cand_names = [n for n, _ in stream_energy if not ledger[n].is_hole]
+    seen_cn = set(cand_names)
+    for n_l, st_l in ledger.items():
+        if n_l != "one" and not st_l.is_hole and n_l not in seen_cn:
+            cand_names.append(n_l)
+
+    for name in cand_names:
         st = ledger[name]
         if st.is_hole:
             continue
         sq_tr, sq_va = sym_slice(st, tr_sl), sym_slice(st, va_sl)
-        nq_va = none_slice(st, va_sl)
-        has_none = bool(nq_va is not None and nq_va.any())
+        nq_tr, nq_va = none_slice(st, tr_sl), none_slice(st, va_sl)
+        has_none = bool((nq_tr is not None and nq_tr.any()) or (nq_va is not None and nq_va.any()))
 
         if C == 1:
             if sq_tr.ndim == 2:
@@ -3512,6 +4336,131 @@ def _extract_final_readout(
                 ag_va = float((np.digitize(sq_va * float(lst.n), cuts_v) == base_pred[va_sl]).mean())
                 if ag_va >= cfg.min_causal_agree:
                     return (b_ex, "int", f"scaled 1D bin readout (* {name} n, agree={ag_va:.3f})", False)
+
+    # Multi-stream final readout: select strictly on `tr_sl`, THEN verify on held-out `va_sl` (zero val leakage!)
+    top_live = [n for n, _ in stream_energy[:5] if not ledger[n].is_hole]
+    T_seq = int(x.shape[1])
+    can_cur_pos_ro = (lst.arch != "btga") or lst.pos_embed
+    if len(top_live) >= 2:
+        # 2a. `(ref vec_s idx_s)` -> scalar or scaled integer count (e.g. `hist`, `count_prev`!)
+        for i_a in range(len(top_live)):
+            for i_b in range(len(top_live)):
+                if i_a == i_b:
+                    continue
+                sa, sb = ledger[top_live[i_a]], ledger[top_live[i_b]]
+                if sa.kind == "vec" and sb.kind == "int" and sa.domain is not None and sb.domain == sa.domain:
+                    vq_tr, vq_va = sym_slice(sa, tr_sl), sym_slice(sa, va_sl)
+                    iq_tr = np.clip(np.rint(sym_slice(sb, tr_sl)).astype(np.int64), 0, sa.domain - 1)
+                    iq_va = np.clip(np.rint(sym_slice(sb, va_sl)).astype(np.int64), 0, sa.domain - 1)
+                    if vq_va.ndim == 3 and vq_va.shape[-1] == sa.domain:
+                        rv_tr = np.take_along_axis(vq_tr, iq_tr[..., None], axis=-1)[..., 0]
+                        rv_va = np.take_along_axis(vq_va, iq_va[..., None], axis=-1)[..., 0]
+                        if C > 1:
+                            # Unclipped exact match: select on `tr_sl`, verify on `va_sl`!
+                            p_raw_tr = np.rint(rv_tr).astype(np.int64)
+                            p_raw_va = np.rint(rv_va).astype(np.int64)
+                            if (
+                                float((p_raw_tr == base_pred[tr_sl]).mean()) >= cfg.min_causal_agree
+                                and float((p_raw_va == base_pred[va_sl]).mean()) >= cfg.min_causal_agree
+                            ):
+                                return (["int", ["ref", sa.name, sb.name]], "int", f"readout vec ref ({sa.name}[{sb.name}])", False)
+                            if (not lst.causal) or Tq == 1 or can_cur_pos_ro:
+                                clen = (np.arange(1, T_seq + 1, dtype=np.float64)[None, :] if (lst.causal and Tq > 1) else np.full((1, Tq), float(T_seq)))
+                                p_sc_tr = np.rint(rv_tr * clen).astype(np.int64)
+                                p_sc_va = np.rint(rv_va * clen).astype(np.int64)
+                                if (
+                                    float((p_sc_tr == base_pred[tr_sl]).mean()) >= cfg.min_causal_agree
+                                    and float((p_sc_va == base_pred[va_sl]).mean()) >= cfg.min_causal_agree
+                                ):
+                                    len_e: Any = ["cur-len"] if (lst.causal and Tq > 1) else "n"
+                                    return (["int", ["*", ["ref", sa.name, sb.name], len_e]], "int", f"readout scaled vec ref ({sa.name}[{sb.name}])", False)
+                            b_rv = _derive_1d_bin_readout(rv_tr, base_lg_3[tr_sl], ["ref", sa.name, sb.name], C)
+                            if b_rv is not None:
+                                cuts_rv = b_rv[0][2][1:]
+                                s_eff_rv = -rv_va if (isinstance(b_rv[0][1], list) and b_rv[0][1][0] == "-") else rv_va
+                                if float((np.digitize(s_eff_rv, cuts_rv) == base_pred[va_sl]).mean()) >= cfg.min_causal_agree:
+                                    return (b_rv[0], "int", f"readout binned vec ref ({sa.name}[{sb.name}])", False)
+        # 2b. Pairwise integer / real / bool combinations (strictly selected on `tr_sl`, verified on `va_sl`!)
+        for i_a in range(min(4, len(top_live))):
+            for i_b in range(i_a + 1, min(4, len(top_live))):
+                sa, sb = ledger[top_live[i_a]], ledger[top_live[i_b]]
+                if sa.kind in ("vec", "dict") or sb.kind in ("vec", "dict"):
+                    continue
+                qa_tr, qb_tr = sym_slice(sa, tr_sl), sym_slice(sb, tr_sl)
+                qa_va, qb_va = sym_slice(sa, va_sl), sym_slice(sb, va_sl)
+                if qa_va.ndim != 2 or qb_va.ndim != 2:
+                    continue
+                if C == 1:
+                    for ex2, arr_tr, arr_va in (
+                        (["+", sa.name, sb.name], qa_tr + qb_tr, qa_va + qb_va),
+                        (["-", sa.name, sb.name], qa_tr - qb_tr, qa_va - qb_va),
+                        (["-", sb.name, sa.name], qb_tr - qa_tr, qb_va - qa_va),
+                        (["max", sa.name, sb.name], np.maximum(qa_tr, qb_tr), np.maximum(qa_va, qb_va)),
+                        (["min", sa.name, sb.name], np.minimum(qa_tr, qb_tr), np.minimum(qa_va, qb_va)),
+                    ):
+                        if _r2(base_pred[tr_sl], arr_tr) >= 0.94 and _r2(base_pred[va_sl], arr_va) >= 0.94:
+                            return (ex2, "real", f"readout 2-stream ({shrdlu.format_expr(ex2)})", False)
+                elif C >= 3 and sa.kind == "int" and sb.kind == "int":
+                    ia_tr, ib_tr = np.rint(qa_tr).astype(np.int64), np.rint(qb_tr).astype(np.int64)
+                    ia_va, ib_va = np.rint(qa_va).astype(np.int64), np.rint(qb_va).astype(np.int64)
+                    for ex2, pr_tr, pr_va in (
+                        (["%", ["+", sa.name, sb.name], C], (ia_tr + ib_tr) % C, (ia_va + ib_va) % C),
+                        (["%", ["-", sa.name, sb.name], C], (ia_tr - ib_tr) % C, (ia_va - ib_va) % C),
+                        (["%", ["-", sb.name, sa.name], C], (ib_tr - ia_tr) % C, (ib_va - ia_va) % C),
+                        (["+", sa.name, sb.name], ia_tr + ib_tr, ia_va + ib_va),
+                        (["max", sa.name, sb.name], np.maximum(ia_tr, ib_tr), np.maximum(ia_va, ib_va)),
+                        (["min", sa.name, sb.name], np.minimum(ia_tr, ib_tr), np.minimum(ia_va, ib_va)),
+                    ):
+                        if (
+                            float((pr_tr == base_pred[tr_sl]).mean()) >= cfg.min_causal_agree
+                            and float((pr_va == base_pred[va_sl]).mean()) >= cfg.min_causal_agree
+                        ):
+                            return (ex2, "int", f"readout 2-stream ({shrdlu.format_expr(ex2)})", False)
+                elif C == 2 and sa.kind == "bool" and sb.kind == "bool":
+                    ba_t, bb_t = qa_tr > 0.5, qb_tr > 0.5
+                    ba_v, bb_v = qa_va > 0.5, qb_va > 0.5
+                    for ex2, pr_tr, pr_va in (
+                        (["and", sa.name, sb.name], (ba_t & bb_t).astype(np.int64), (ba_v & bb_v).astype(np.int64)),
+                        (["or", sa.name, sb.name], (ba_t | bb_t).astype(np.int64), (ba_v | bb_v).astype(np.int64)),
+                        (["<>", sa.name, sb.name], (ba_t ^ bb_t).astype(np.int64), (ba_v ^ bb_v).astype(np.int64)),
+                        (["=", sa.name, sb.name], (ba_t == bb_t).astype(np.int64), (ba_v == bb_v).astype(np.int64)),
+                    ):
+                        if (
+                            float((pr_tr == base_pred[tr_sl]).mean()) >= cfg.min_causal_agree
+                            and float((pr_va == base_pred[va_sl]).mean()) >= cfg.min_causal_agree
+                        ):
+                            return (ex2, "bool", f"readout 2-bool ({shrdlu.format_expr(ex2)})", False)
+
+    # Disjoint gated-frac streams -> v4 `(count-of v)` readout (guarded on `can_cur_pos_ro` & `arch != "bgdn"`, selected on `tr_sl`!)
+    if C > 1 and lst.arch != "bgdn" and can_cur_pos_ro:
+        frac_by_var: dict[str, list[LedgerStream]] = {}
+        for nm_f, _ in stream_energy[:12]:
+            st_f = ledger[nm_f]
+            if st_f.is_hole:
+                continue
+            ex_f = st_f.expr
+            if (
+                isinstance(ex_f, list) and len(ex_f) == 4 and ex_f[0] == "if"
+                and isinstance(ex_f[2], list) and len(ex_f[2]) == 2 and ex_f[2][0] == "frac"
+                and isinstance(ex_f[1], list) and len(ex_f[1]) == 3 and ex_f[1][0] in ("=", "<>")
+                and isinstance(ex_f[1][1], str) and ex_f[1][1] in ledger
+            ):
+                frac_by_var.setdefault(ex_f[1][1], []).append(st_f)
+        b_list_ro = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
+        for v_nm, st_list in frac_by_var.items():
+            if len(st_list) >= 2 and ledger[v_nm].kind == "int":
+                sv_co_tr = _eval_expr_on_env(lst, ["count-of", v_nm], x[tr_sl], b_list_ro)
+                sv_co_va = _eval_expr_on_env(lst, ["count-of", v_nm], x[va_sl], b_list_ro)
+                if sv_co_tr is not None and sv_co_va is not None:
+                    co_tr = np.rint(sv_co_tr.data.cpu().numpy()).astype(np.int64)
+                    co_va = np.rint(sv_co_va.data.cpu().numpy()).astype(np.int64)
+                    if Tq == 1 and co_tr.shape[1] > 1:
+                        co_tr, co_va = co_tr[:, -1:], co_va[:, -1:]
+                    if (
+                        float((co_tr == base_pred[tr_sl]).mean()) >= cfg.min_causal_agree
+                        and float((co_va == base_pred[va_sl]).mean()) >= cfg.min_causal_agree
+                    ):
+                        return (["count-of", v_nm], "int", f"readout summed disjoint count-of ({v_nm})", False)
 
     # 0-MLP `cumsum` sort at readout
     vec_names = [n for n, _ in stream_energy[:6] if not ledger[n].is_hole and ledger[n].kind == "vec"]
@@ -3670,7 +4619,7 @@ def _lift_ledger_pass(
         pos_sym = np.broadcast_to(np.arange(T, dtype=np.float64)[None, :], (B, T)).copy()
         ledger["pos"] = LedgerStream(
             name="pos", kind="int", expr="pos", delta=w_pos, sym=pos_sym,
-            domain=T, is_pos=True, bank=0,
+            domain=T, is_pos=True, is_pos_clock=True, bank=0,
         )
 
     w_one = (
@@ -3772,11 +4721,13 @@ def _lift_ledger_pass(
         is_already_hole: bool = False,
         force_name: str | None = None,
         is_pos: bool = False,
+        is_pos_clock: bool | None = None,
         head_keys: list[tuple[int, int]] | None = None,
         head_dof: int = 0,
     ) -> LedgerStream:
         k_norm = _normalize_kind(kind) if kind not in ("hole", "dead", "cleanup") else kind
         l_bank = (1 + (l // K_br)) if (use_br and l >= 0) else 0
+        is_pos_clock = bool(is_pos) if is_pos_clock is None else bool(is_pos_clock)
         flat_tr = delta_bank[:vs].reshape(-1, d).astype(np.float64)
         svs = np.linalg.svd(flat_tr - flat_tr.mean(0), compute_uv=False)
         sub_dim = int(np.sum(svs > 0.05 * max(float(svs[0]), 1e-12)))
@@ -3843,7 +4794,7 @@ def _lift_ledger_pass(
             )
             if (
                 isinstance(expr, list) and len(expr) == 4 and expr[0] == "if"
-                and expr[3] == 0 and k_norm == "int"
+                and (expr[3] == 0 or expr[3] == 0.0) and k_norm in ("int", "real")
             ):
                 sv_p = _eval_expr_on_env(lst, expr[1], x, current_bindings())
                 sv_in = _eval_expr_on_env(lst, expr[2], x, current_bindings())
@@ -3855,16 +4806,21 @@ def _lift_ledger_pass(
                         pm, in_s = pm[:, -1:], in_s[:, -1:]
                         if in_n is not None:
                             in_n = in_n[:, -1:]
-                    Y_feats = pm[..., None] * _features_from_sym(
-                        in_s, k_norm, domain, in_n, max_one_hot=cfg.max_discrete_table, embed_table=emb_tab
-                    )
+                    if k_norm == "int":
+                        Y_feats = pm[..., None] * _features_from_sym(
+                            in_s, k_norm, domain, in_n, max_one_hot=cfg.max_discrete_table, embed_table=emb_tab
+                        )
+                    else:
+                        # Gated real stream `1_p * (a * v + b) = a * (1_p * v) + b * 1_p`!
+                        # Include `1_p` alongside `1_p * v` so nonzero offset `b` doesn't break the linear bridge!
+                        Y_feats = np.stack([pm, pm * in_s], axis=-1)
 
             patch_res = patcher.verify_bank_patch(l, sublayer, delta_bank, Y_feats, rng)
 
             is_dead = (
-                patch_res["mean_kl"] < 1e-4
+                patch_res["mean_kl"] < 2e-4
                 if lst.out == 1
-                else (patch_res["mean_kl"] < 1e-4 and patch_res["mean_tail_kl"] < 1e-3)
+                else (patch_res["mean_kl"] < 2e-4 and patch_res["mean_tail_kl"] < 2e-3)
             )
             if is_dead:
                 provenance.append({
@@ -3875,7 +4831,7 @@ def _lift_ledger_pass(
                 return LedgerStream(
                     name=nm, kind=k_norm, expr=expr, delta=delta_bank.astype(np.float32), sym=sym_np,
                     domain=domain, is_none=is_none_np, units=units, bank_dof=bank_dof,
-                    is_hole=False, is_pos=is_pos, layer=l, sublayer=sublayer,
+                    is_hole=False, is_pos=is_pos, is_pos_clock=is_pos_clock, layer=l, sublayer=sublayer,
                     bank=l_bank, notes=f"{note} (causally dead)",
                 )
 
@@ -3892,12 +4848,23 @@ def _lift_ledger_pass(
                     and len(expr) >= 2
                     and expr[0] in ("attend", "argmax-of")
                 )
-                high_r2_sharp = (
-                    patch_res["subspace_r2"] >= 0.92
-                    and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.08)
-                    and patch_res["ctrl_kl"] >= 5.0 * patch_res["causal_kl"] + 0.1
+                very_strong_causal = (
+                    patch_res["subspace_r2"] >= 0.90
+                    and patch_res["causal_kl"] <= cfg.max_causal_kl
+                    and patch_res["ctrl_kl"] >= 20.0 * patch_res["causal_kl"] + 0.5
                 )
-                if is_cont_hard_attend and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06) and patch_res["subspace_r2"] >= 0.92:
+                strong_causal = (
+                    patch_res["subspace_r2"] >= 0.70
+                    and patch_res["causal_kl"] <= cfg.max_causal_kl
+                    and patch_res["ctrl_kl"] >= 10.0 * patch_res["causal_kl"] + 0.25
+                )
+                high_r2_sharp = (
+                    (patch_res["subspace_r2"] >= 0.92 and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.08) and patch_res["ctrl_kl"] >= 5.0 * patch_res["causal_kl"] + 0.1)
+                    or strong_causal
+                )
+                if very_strong_causal:
+                    tail_lim = max(cfg.max_causal_tail_kl, 0.65 * patch_res["ctrl_tail_kl"])
+                elif is_cont_hard_attend and patch_res["causal_kl"] <= min(cfg.max_causal_kl, 0.06) and patch_res["subspace_r2"] >= 0.92:
                     tail_lim = max(cfg.max_causal_tail_kl, 0.6 * patch_res["ctrl_tail_kl"])
                 elif high_r2_sharp:
                     tail_lim = max(cfg.max_causal_tail_kl, 0.5 * patch_res["ctrl_tail_kl"])
@@ -3907,7 +4874,8 @@ def _lift_ledger_pass(
                     patch_res["causal_kl"] <= cfg.max_causal_kl
                     and patch_res["causal_tail_kl"] <= tail_lim
                 )
-            beats_ctrl = patch_res["ctrl_kl"] > patch_res["causal_kl"] * 1.5 + 0.005
+            ctrl_margin = min(0.005, 0.25 * float(patch_res["mean_kl"]))
+            beats_ctrl = patch_res["ctrl_kl"] > patch_res["causal_kl"] * 1.5 + ctrl_margin
             r2_ok = patch_res["subspace_r2"] >= cfg.min_subspace_r2
             passed = causal_ok and beats_ctrl and r2_ok
 
@@ -3920,7 +4888,7 @@ def _lift_ledger_pass(
                 causal_kl=patch_res["causal_kl"], causal_tail_kl=patch_res["causal_tail_kl"],
                 control_kl=patch_res["ctrl_kl"], control_tail_kl=patch_res["ctrl_tail_kl"],
                 subspace_r2=patch_res["subspace_r2"], subspace_dim=sub_dim,
-                is_hole=False, is_pos=is_pos, is_pos_clock=is_pos,
+                is_hole=False, is_pos=is_pos, is_pos_clock=is_pos_clock,
                 layer=l, sublayer=sublayer, bank=l_bank, notes=note,
             )
             ledger[nm] = st
@@ -4035,6 +5003,7 @@ def _lift_ledger_pass(
                     bank_dof=qk_dof + ov_dof, note=bk["note"],
                     is_already_hole=(bk["kind"] == "hole"),
                     is_pos=bool(bk.get("is_pos", False)),
+                    is_pos_clock=bool(bk.get("is_pos_clock", False)),
                     head_keys=[(l, h) for h in bank_heads], head_dof=qk_dof,
                 )
 
@@ -4202,9 +5171,11 @@ def _lift_ledger_pass(
                     st_cl = promote_or_hole(
                         l=l, sublayer="mlp", expr=bk["expr"], kind=s_orig.kind if s_orig else "int",
                         domain=bk.get("domain"), delta_bank=bk["delta"], units=bk["units"],
-                        bank_dof=bk["dof"], note=bk["note"], is_pos=(s_orig.is_pos if s_orig else False),
+                        bank_dof=bk["dof"], note=bk["note"],
+                        is_pos=(s_orig.is_pos if s_orig else False),
+                        is_pos_clock=(s_orig.is_pos_clock if s_orig else False),
                     )
-                    if not st_cl.is_hole and s_orig is not None:
+                    if not st_cl.is_hole and s_orig is not None and ((not use_br) or s_orig.bank == st_cl.bank):
                         if s_orig.delta.shape == bk["delta"].shape:
                             s_orig.delta = s_orig.delta + bk["delta"].astype(np.float32)
                         elif bk["delta"].shape[1] == 1 and s_orig.delta.shape[1] > 1:
