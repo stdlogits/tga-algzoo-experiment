@@ -52,10 +52,10 @@ Eliminates continuous weight symmetries without changing logits:
 ### Stage 1: Shared RelP attribution (`relp.py`)
 
 Runs one (automatically microbatched on large models) forward + RelP backward pass with chunked readout covariance `C_U`:
-- **LN rule (detached `rsqrt`):** pre-sublayer residual RMSNorms on feature paths (`v`, `mlp`, `q`/`k` pre-SiLU, output gate `g`).
+- **LN rule (detached `rsqrt`):** pre-sublayer residual RMSNorms on feature paths (`v`, `mlp`, `q`/`k` pre-SiLU).
 - **Identity rule (`z · σ(z).detach()`):** every SiLU (MLP gate, `btga` Q/K, `bgdn` post-conv Q/K/V).
 - **Half rule (`β = 0.5`):** SwiGLU elementwise products `SiLU(gate) * up`.
-- **True product rule:** `btga` and `bgdn` attention output gates `o * σ(g)` (avoiding `0.5^L` cross-layer attenuation across depth).
+- **True product rule + A1 `_exact_norm`:** `btga` and `bgdn` attention output gates `o * σ(g)` use the true product rule with `g = W_gate · RMSNorm_true(r)` (cancelling radial perturbations into `W_gate` and avoiding `0.5^L` cross-layer attenuation across depth).
 - **True derivative on score/head norms & mixing weights:** `btga` Q/K RMSNorms (retaining pre-norm `qs`/`ks` grads to capture softmax-temperature ballast), `bgdn` Q/K L2 norms, `bgdn` per-head `output_norm` (scoring OV via `max(|act_ov · g|, |out_raw · g|)` to capture denominator-ballast channels), Block AttnRes router key RMSNorms, pre-sublayer RMSNorm feeding `bgdn` `a_read`/`b_read` (`_scores_norm`), bilinear `B_h`, softmax, `alpha`/`beta` controls, the delta-rule recurrence, and the final readout RMSNorm.
 - Aggregates per-unit scores over K, Q, `B_h` wires, `alpha`/`beta`, exact unsigned per-tap `q_conv`/`k_conv`/`v_conv`, OV, and MLP using `rms + 0.5 * CVaR_99` tail aggregation.
 
