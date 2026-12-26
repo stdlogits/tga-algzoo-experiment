@@ -1,1 +1,1 @@
-"""Mechanistic analysis: RelP attribution, unit circuit graphs, and per-unit inspection."""
+"""Mechanistic analysis: RelP attribution, unit circuit graphs, dual lenses, streaming corpus mining, probes, and inspection."""

@@ -1,0 +1,1238 @@
+"""shrdlu v4 hygienic macro expansion, static typechecking, and DOF counting."""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from ..etaoin import asm
+from .ast import (
+    Program,
+    T_BOOL,
+    T_REAL,
+    Type,
+    _CORE_FORMS,
+    _is_bool_lit,
+    _is_int_val,
+    _is_neg_inf,
+    _is_num,
+    _is_sym,
+    t_dict,
+    t_int,
+    t_vec,
+)
+
+# --- Hygienic standard macro expansion -----------------------------------------------------------
+
+def _subst_var(expr: Any, var: str, val: Any) -> Any:
+    """Capture-avoiding substitution of `var -> val` for static compile-time `vec-of` unrolling."""
+    if expr == var:
+        return val
+    if not isinstance(expr, list) or not expr:
+        return expr
+    h = expr[0]
+    if h == "vec-of" and len(expr) == 3 and isinstance(expr[1], list) and expr[1][0] == var:
+        return [h, [expr[1][0], _subst_var(expr[1][1], var, val)], expr[2]]
+    if h in ("attend", "attend~") and len(expr) >= 2 and expr[1] == [var]:
+        return expr
+    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
+        shadowed = any(isinstance(b, list) and b[:1] == [var] for b in expr[1])
+        if shadowed:
+            return expr
+    return [_subst_var(e, var, val) for e in expr]
+
+
+class _MacroExpander:
+    """Hygienic v4 macro expander (zero `lambda`, fresh binders for nested `attend`/`vec-of`)."""
+
+    def __init__(self, prog: Program) -> None:
+        self.prog = prog
+        self._counter = 0
+
+    def _fresh(self, prefix: str) -> str:
+        self._counter += 1
+        return f"_{prefix}{self._counter}"
+
+    def _cur_pos(self) -> Any:
+        if self.prog.ape:
+            return "pos"
+        if self.prog.arch == "btga":
+            raise SyntaxError("(cur-pos) is illegal on NoPE btga (requires `ape`)")
+        return ["-", ["scan", 1, 1], 1]
+
+    def _cur_len(self) -> Any:
+        if self.prog.bidirectional:
+            return "n"
+        return ["+", self._cur_pos(), 1]
+
+    def _is_cur_pos_expr(self, expr: Any) -> bool:
+        if expr == "pos" and self.prog.ape:
+            return True
+        if isinstance(expr, list) and expr == ["cur-pos"]:
+            return True
+        if not self.prog.ape and expr == ["-", ["scan", 1, 1], 1]:
+            return True
+        return False
+
+    def _as_static_int(self, expr: Any, what: str) -> int:
+        if _is_int_val(expr):
+            return int(expr)
+        if expr == "n":
+            return int(self.prog.n)
+        if expr == "out" and self.prog.out is not None:
+            return int(self.prog.out)
+        if isinstance(expr, list) and expr:
+            h = expr[0]
+            if h == "+" and len(expr) == 3:
+                return self._as_static_int(expr[1], what) + self._as_static_int(expr[2], what)
+            if h == "-" and len(expr) == 3:
+                return self._as_static_int(expr[1], what) - self._as_static_int(expr[2], what)
+            if h == "div" and len(expr) == 3:
+                return self._as_static_int(expr[1], what) // self._as_static_int(expr[2], what)
+        raise SyntaxError(f"{what} must be a compile-time integer, got {expr!r}")
+
+    def expand_body(self, body: list[Any]) -> list[Any]:
+        return [self.expand(e) for e in body]
+
+    def expand(self, expr: Any) -> Any:
+        if not isinstance(expr, list) or not expr:
+            return expr
+        head = expr[0]
+        if not isinstance(head, str):
+            return [self.expand(e) for e in expr]
+
+        # Special forms that introduce bindings or literal clauses
+        if head == "define":
+            if len(expr) != 3 or not isinstance(expr[1], str):
+                raise SyntaxError(f"malformed define: {expr!r}")
+            return ["define", expr[1], self.expand(expr[2])]
+
+        if head in ("let", "let*"):
+            if len(expr) < 3 or not isinstance(expr[1], list):
+                raise SyntaxError(f"malformed {head}: {expr!r}")
+            binds = []
+            for b in expr[1]:
+                if not isinstance(b, list) or len(b) != 2 or not isinstance(b[0], str):
+                    raise SyntaxError(f"malformed {head} binding: {b!r}")
+                binds.append([b[0], self.expand(b[1])])
+            return [head, binds, *(self.expand(b) for b in expr[2:])]
+
+        if head == "?":
+            return copy.deepcopy(expr)
+
+        if head == "vec-of":
+            if len(expr) != 3 or not isinstance(expr[1], list) or len(expr[1]) != 2:
+                raise SyntaxError(f"expected (vec-of (i C) body), got {expr!r}")
+            var, bound = expr[1]
+            exp_bound = self.expand(bound)
+            try:
+                return ["vec-of", [var, exp_bound], self.expand(expr[2])]
+            except SyntaxError:
+                # If `body` uses `var` as a compile-time integer parameter (e.g. `ptr-hop`), unroll small static `vec-of`!
+                C = self._as_static_int(exp_bound, "vec-of bound")
+                if C > 64:
+                    raise
+                return ["vec", *(self.expand(_subst_var(expr[2], var, ci)) for ci in range(C))]
+
+        if head in ("attend", "attend~"):
+            if len(expr) not in (4, 5) or not isinstance(expr[1], list) or len(expr[1]) != 1:
+                raise SyntaxError(f"expected ({head} (j) score val [default]), got {expr!r}")
+            jvar = expr[1][0]
+            out = [head, [jvar], self.expand(expr[2]), self.expand(expr[3])]
+            if len(expr) == 5:
+                out.append(self.expand(expr[4]))
+            return out
+
+        if head == "at":
+            if len(expr) != 3 or not isinstance(expr[1], str):
+                raise SyntaxError(f"expected (at j expr), got {expr!r}")
+            return ["at", expr[1], self.expand(expr[2])]
+
+        # Branching macros: cond & case
+        if head == "cond":
+            if len(expr) < 2:
+                raise SyntaxError(f"malformed cond: {expr!r}")
+            clauses = expr[1:]
+            last = clauses[-1]
+            if not (isinstance(last, list) and len(last) == 2 and last[0] == "else"):
+                raise SyntaxError("cond requires a final (else expr) clause")
+            res = self.expand(last[1])
+            for cl in reversed(clauses[:-1]):
+                if not isinstance(cl, list) or len(cl) != 2:
+                    raise SyntaxError(f"malformed cond clause: {cl!r}")
+                res = ["if", self.expand(cl[0]), self.expand(cl[1]), res]
+            return res
+
+        if head == "case":
+            if len(expr) < 3:
+                raise SyntaxError(f"malformed case: {expr!r}")
+            val_e = self.expand(expr[1])
+            clauses = expr[2:]
+            last = clauses[-1]
+            if not (isinstance(last, list) and len(last) == 2 and last[0] == "else"):
+                raise SyntaxError("case requires a final (else expr) clause")
+            vname = self._fresh("cv")
+            res = self.expand(last[1])
+            for cl in reversed(clauses[:-1]):
+                if not isinstance(cl, list) or len(cl) != 2:
+                    raise SyntaxError(f"malformed case clause: {cl!r}")
+                pat, body = cl[0], self.expand(cl[1])
+                if isinstance(pat, list) and pat[:1] == ["vec"]:
+                    cond_e = self.expand(["in?", vname, pat])
+                else:
+                    cond_e = ["=", vname, self.expand(pat)]
+                res = ["if", cond_e, body, res]
+            return ["let", [[vname, val_e]], res]
+
+        # Thread-first pipe
+        if head == "->":
+            if len(expr) < 2:
+                raise SyntaxError(f"malformed ->: {expr!r}")
+            steps = expr[2:]
+            # Balance long pure additive score chains `(-> t0 (+ t1) (+ t2) ...)` into an O(log N)-depth tree
+            # so large LM programs with hundreds/thousands of circuits never hit Python's recursion limit.
+            if len(steps) > 32 and all(isinstance(s, list) and len(s) == 2 and s[0] == "+" for s in steps):
+                terms = [self.expand(expr[1]), *(self.expand(s[1]) for s in steps)]
+                while len(terms) > 1:
+                    nxt: list[Any] = []
+                    for i in range(0, len(terms), 2):
+                        if i + 1 < len(terms):
+                            nxt.append(["+", terms[i], terms[i + 1]])
+                        else:
+                            nxt.append(terms[i])
+                    terms = nxt
+                return terms[0]
+            acc = expr[1]
+            for step in steps:
+                if isinstance(step, list) and step:
+                    acc = [step[0], acc, *step[1:]]
+                else:
+                    acc = [step, acc]
+            return self.expand(acc)
+
+        # Derived comparisons, logic & extrema
+        if head == "none?":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (none? x), got {expr!r}")
+            return ["=", self.expand(expr[1]), "'none"]
+
+        if head == "<>":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (<> a b), got {expr!r}")
+            return ["not", ["=", self.expand(expr[1]), self.expand(expr[2])]]
+
+        if head == ">":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (> a b), got {expr!r}")
+            return ["<", self.expand(expr[2]), self.expand(expr[1])]
+
+        if head == "<=":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (<= a b), got {expr!r}")
+            a, b = self.expand(expr[1]), self.expand(expr[2])
+            return ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", b, a]]]]
+
+        if head == ">=":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (>= a b), got {expr!r}")
+            a, b = self.expand(expr[1]), self.expand(expr[2])
+            return ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", a, b]]]]
+
+        if head == "or":
+            if len(expr) == 3:
+                return ["not", ["and", ["not", self.expand(expr[1])], ["not", self.expand(expr[2])]]]
+            if len(expr) == 2:
+                v = self.expand(expr[1])
+                iv = self._fresh("i")
+                return ["not", ["and", ["vec-of", [iv, ["len", v]], ["not", ["ref", v, iv]]]]]
+            raise SyntaxError(f"expected (or a b) or (or v), got {expr!r}")
+
+        if head == "min":
+            if len(expr) == 3:
+                return ["-", ["max", ["-", self.expand(expr[1])], ["-", self.expand(expr[2])]]]
+            if len(expr) == 2:
+                return ["-", ["max", ["-", self.expand(expr[1])]]]
+            raise SyntaxError(f"expected (min a b) or (min v), got {expr!r}")
+
+        if head == "abs":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (abs x), got {expr!r}")
+            x = self.expand(expr[1])
+            return ["max", x, ["-", x]]
+
+        if head == "argmin":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (argmin v), got {expr!r}")
+            return ["argmax", ["-", self.expand(expr[1])]]
+
+        # Vector helpers
+        if head == "cumsum":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (cumsum v), got {expr!r}")
+            v = self.expand(expr[1])
+            iv = self._fresh("i")
+            kv = self._fresh("k")
+            return ["vec-of", [iv, ["len", v]], ["+", ["vec-of", [kv, ["+", iv, 1]], ["ref", v, kv]]]]
+
+        if head == "dot":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (dot u v), got {expr!r}")
+            return ["+", ["*", self.expand(expr[1]), self.expand(expr[2])]]
+
+        if head == "one-hot":
+            if len(expr) not in (2, 3):
+                raise SyntaxError(f"expected (one-hot tok [C]), got {expr!r}")
+            tok = self.expand(expr[1])
+            C = self.expand(expr[2]) if len(expr) == 3 else "out"
+            cv = self._fresh("c")
+            return ["vec-of", [cv, C], ["real", ["if", ["=", cv, tok], 1, 0]]]
+
+        if head == "bin":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (bin x cutpoints), got {expr!r}")
+            x = self.expand(expr[1])
+            cs = self.expand(expr[2])
+            mv = self._fresh("m")
+            ge = self.expand([">=", x, ["ref", cs, mv]])
+            return ["+", ["vec-of", [mv, ["len", cs]], ["if", ge, 1, 0]]]
+
+        if head == "in?":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (in? x vals), got {expr!r}")
+            x = self.expand(expr[1])
+            vals = self.expand(expr[2])
+            iv = self._fresh("i")
+            return self.expand(["or", ["vec-of", [iv, ["len", vals]], ["=", x, ["ref", vals, iv]]]])
+
+        if head == "between?":
+            if len(expr) != 4:
+                raise SyntaxError(f"expected (between? lo x hi), got {expr!r}")
+            lo, x, hi = self.expand(expr[1]), self.expand(expr[2]), self.expand(expr[3])
+            return ["and", self.expand(["<=", lo, x]), self.expand(["<=", x, hi])]
+
+        # Position & local windows
+        if head == "cur-pos":
+            if len(expr) != 1:
+                raise SyntaxError(f"expected (cur-pos), got {expr!r}")
+            return self._cur_pos()
+
+        if head == "cur-len":
+            if len(expr) != 1:
+                raise SyntaxError(f"expected (cur-len), got {expr!r}")
+            return self._cur_len()
+
+        if head == "window":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (window k x), got {expr!r}")
+            k = self._as_static_int(expr[1], "window k")
+            x = self.expand(expr[2])
+            iv = self._fresh("i")
+            return ["vec-of", [iv, k], ["prev", x, iv]]
+
+        if head == "ngram?":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (ngram? pat x), got {expr!r}")
+            pat = self.expand(expr[1])
+            x = self.expand(expr[2])
+            iv = self._fresh("i")
+            return [
+                "and",
+                ["vec-of", [iv, ["len", pat]], ["=", ["prev", x, ["-", ["-", ["len", pat], 1], iv]], ["ref", pat, iv]]],
+            ]
+
+        # Running state & associative dict
+        if head == "prefix-sum":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (prefix-sum x), got {expr!r}")
+            return ["scan", 1, self.expand(expr[1])]
+
+        if head == "prefix-count":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (prefix-count pred), got {expr!r}")
+            return ["scan", 1, ["if", self.expand(expr[1]), 1, 0]]
+
+        if head == "prefix-any?":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (prefix-any? pred), got {expr!r}")
+            return ["<", 0, ["scan", 1, ["if", self.expand(expr[1]), 1, 0]]]
+
+        if head == "prefix-parity":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (prefix-parity pred), got {expr!r}")
+            return ["<", 0, ["scan", ["if", self.expand(expr[1]), -1, 1], 0, -1]]
+
+        if head == "step-index":
+            if len(expr) != 1:
+                raise SyntaxError(f"expected (step-index), got {expr!r}")
+            return ["-", ["scan", 1, 1], 1]
+
+        if head == "since":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (since reset?), got {expr!r}")
+            r = self.expand(expr[1])
+            return ["scan", ["if", r, 0, 1], ["if", r, 0, 1]]
+
+        if head == "latch":
+            if len(expr) not in (3, 4):
+                raise SyntaxError(f"expected (latch write? val [init]), got {expr!r}")
+            w = self.expand(expr[1])
+            v = self.expand(expr[2])
+            d = ["scan-dict", 1, ["if", w, 0, "'none"], v]
+            if len(expr) == 4:
+                return ["ref", d, 0, self.expand(expr[3])]
+            return ["ref", d, 0]
+
+        if head == "latch~":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (latch~ gate val), got {expr!r}")
+            g = self.expand(expr[1])
+            v = self.expand(expr[2])
+            return ["scan~", ["-", 1.0, g], ["*", g, v]]
+
+        if head == "ema":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (ema decay val), got {expr!r}")
+            d = self.expand(expr[1])
+            v = self.expand(expr[2])
+            return ["scan~", d, ["*", ["-", 1.0, d], v]]
+
+        if head == "dict-lookup":
+            if len(expr) not in (4, 5):
+                raise SyntaxError(f"expected (dict-lookup k v q [def]), got {expr!r}")
+            k, v, q = self.expand(expr[1]), self.expand(expr[2]), self.expand(expr[3])
+            out = ["ref", ["scan-dict", 1, k, v], q]
+            if len(expr) == 5:
+                out.append(self.expand(expr[4]))
+            return out
+
+        # Attention, search, pointers & histograms
+        if head == "mean":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (mean x), got {expr!r}")
+            jv = self._fresh("j")
+            return ["attend", [jv], 0, ["real", ["at", jv, self.expand(expr[1])]]]
+
+        if head == "sum":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (sum x), got {expr!r}")
+            return ["*", self.expand(["mean", expr[1]]), self._cur_len()]
+
+        if head == "frac":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (frac pred), got {expr!r}")
+            return self.expand(["mean", ["if", expr[1], 1.0, 0.0]])
+
+        if head == "count":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (count pred), got {expr!r}")
+            return ["int", ["*", self.expand(["frac", expr[1]]), self._cur_len()]]
+
+        if head == "exists?":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (exists? pred), got {expr!r}")
+            jv = self._fresh("j")
+            return ["attend", [jv], ["if", ["at", jv, self.expand(expr[1])], 0, float("-inf")], "#t", "#f"]
+
+        if head == "gather":
+            if len(expr) not in (3, 4):
+                raise SyntaxError(f"expected (gather arr idx [def]), got {expr!r}")
+            arr = self.expand(expr[1])
+            idx = self.expand(expr[2])
+            if len(expr) == 3 and self._is_cur_pos_expr(idx):
+                return arr
+            jv = self._fresh("j")
+            out = ["attend", [jv], ["if", ["=", idx, ["at", jv, self._cur_pos()]], 0, float("-inf")], ["at", jv, arr]]
+            if len(expr) == 4:
+                out.append(self.expand(expr[3]))
+            return out
+
+        if head == "lookup":
+            if len(expr) not in (4, 5):
+                raise SyntaxError(f"expected (lookup k v q [def]), got {expr!r}")
+            k, v, q = self.expand(expr[1]), self.expand(expr[2]), self.expand(expr[3])
+            jv = self._fresh("j")
+            out = ["attend", [jv], ["if", ["=", q, ["at", jv, k]], 0, float("-inf")], ["at", jv, v]]
+            if len(expr) == 5:
+                out.append(self.expand(expr[4]))
+            return out
+
+        if head == "lookup-last":
+            if len(expr) not in (4, 5):
+                raise SyntaxError(f"expected (lookup-last k v q [def]), got {expr!r}")
+            k, v, q = self.expand(expr[1]), self.expand(expr[2]), self.expand(expr[3])
+            jv = self._fresh("j")
+            out = [
+                "attend",
+                [jv],
+                ["if", ["=", q, ["at", jv, k]], ["at", jv, self._cur_pos()], float("-inf")],
+                ["at", jv, v],
+            ]
+            if len(expr) == 5:
+                out.append(self.expand(expr[4]))
+            return out
+
+        if head == "argmax-of":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (argmax-of score val), got {expr!r}")
+            jv = self._fresh("j")
+            return ["attend", [jv], ["at", jv, self.expand(expr[1])], ["at", jv, self.expand(expr[2])]]
+
+        if head == "max-of":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (max-of x), got {expr!r}")
+            return self.expand(["argmax-of", expr[1], expr[1]])
+
+        if head == "rank":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (rank x), got {expr!r}")
+            x = self.expand(expr[1])
+            jv = self._fresh("j")
+            return ["int", ["*", ["attend", [jv], 0, ["real", ["if", ["<", ["at", jv, x], x], 1, 0]]], self._cur_len()]]
+
+        if head == "kth-largest":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (kth-largest k x), got {expr!r}")
+            if not self.prog.bidirectional:
+                raise SyntaxError("(kth-largest k x) requires `bidirectional`")
+            k = self.expand(expr[1])
+            x = self.expand(expr[2])
+            rk = self.expand(["rank", ["-", x]])
+            jv = self._fresh("j")
+            return [
+                "attend",
+                [jv],
+                ["if", ["=", ["at", jv, rk], ["-", k, 1]], 0, float("-inf")],
+                ["at", jv, self._cur_pos()],
+            ]
+
+        if head == "prev-same":
+            if len(expr) not in (3, 4):
+                raise SyntaxError(f"expected (prev-same s val [def]), got {expr!r}")
+            s, val = self.expand(expr[1]), self.expand(expr[2])
+            cp = self._cur_pos()
+            jv = self._fresh("j")
+            cond = ["and", ["<", ["at", jv, cp], cp], ["=", s, ["at", jv, s]]]
+            out = ["attend", [jv], ["if", cond, ["at", jv, cp], float("-inf")], ["at", jv, val]]
+            if len(expr) == 4:
+                out.append(self.expand(expr[3]))
+            return out
+
+        if head == "window-argmax":
+            if len(expr) != 3:
+                raise SyntaxError(f"expected (window-argmax k x), got {expr!r}")
+            k, x = self.expand(expr[1]), self.expand(expr[2])
+            cp = self._cur_pos()
+            jv = self._fresh("j")
+            cond = self.expand(["between?", ["-", cp, ["-", k, 1]], ["at", jv, cp], cp])
+            return ["attend", [jv], ["if", cond, ["at", jv, x], float("-inf")], ["at", jv, cp]]
+
+        if head == "ptr-hop":
+            if len(expr) != 4:
+                raise SyntaxError(f"expected (ptr-hop k ptr next-ptr), got {expr!r}")
+            k = self._as_static_int(expr[1], "ptr-hop k")
+            if k < 0:
+                raise SyntaxError(f"ptr-hop k must be >= 0, got {k}")
+            ptr = self.expand(expr[2])
+            nxt = self.expand(expr[3])
+            return self._expand_ptr_hop(k, ptr, nxt)
+
+        if head == "hist":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (hist s), got {expr!r}")
+            s = self.expand(expr[1])
+            return self.expand(["mean", ["one-hot", s, ["domain", s]]])
+
+        if head == "count-of":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (count-of s), got {expr!r}")
+            s = self.expand(expr[1])
+            jv = self._fresh("j")
+            return ["int", ["*", ["attend", [jv], 0, ["real", ["if", ["=", s, ["at", jv, s]], 1, 0]]], self._cur_len()]]
+
+        if head == "mode":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (mode s), got {expr!r}")
+            return ["argmax", self.expand(["hist", expr[1]])]
+
+        if head == "cdf":
+            if len(expr) != 2:
+                raise SyntaxError(f"expected (cdf s), got {expr!r}")
+            return self.expand(["cumsum", ["hist", expr[1]]])
+
+        if head == "vote":
+            if len(expr) not in (3, 4):
+                raise SyntaxError(f"expected (vote cond targets [w]), got {expr!r}")
+            cond = self.expand(expr[1])
+            targets = self.expand(expr[2])
+            w = self.expand(expr[3]) if len(expr) == 4 else 1.0
+            cv = self._fresh("c")
+            return ["*", ["vec-of", [cv, "out"], ["real", ["if", self.expand(["in?", cv, targets]), 1, 0]]], ["real", ["if", cond, w, 0]]]
+
+        return [head, *(self.expand(a) for a in expr[1:])]
+
+    def _expand_ptr_hop(self, k: int, ptr: Any, nxt: Any) -> Any:
+        if k == 0:
+            return ptr
+        if k == 1:
+            return self.expand(["gather", nxt, ptr])
+        if k % 2 == 0:
+            fn = self._fresh("hop")
+            step = self.expand(["gather", nxt, nxt])
+            return ["let", [[fn, step]], self._expand_ptr_hop(k // 2, ptr, fn)]
+        return self._expand_ptr_hop(k - 1, self.expand(["gather", nxt, ptr]), nxt)
+
+
+def expand_macros(prog: Program) -> Program:
+    """Return a copy of `prog` with all standard v4 macros expanded into core forms."""
+    out = prog.copy()
+    exp = _MacroExpander(out)
+    out.body = exp.expand_body(out.body)
+    return out
+
+
+# --- Static typechecker & architecture legality validator ----------------------------------------
+
+class _TypeChecker:
+    def __init__(self, prog: Program, vocab_size: int | None = None) -> None:
+        self.prog = prog
+        self.issues: list[str] = []
+        self.vocab_size = vocab_size if vocab_size is not None else prog.vocab
+        self.out_size = prog.out if prog.out is not None else self.vocab_size
+        self.labels = prog.label_map
+        self.env: dict[str, Type] = {"n": t_int(prog.n + 1)}
+        if self.out_size is not None:
+            self.env["out"] = t_int(self.out_size + 1)
+        if prog.vocab is not None or prog.tokenizer is not None:
+            self.env["in"] = t_int(self.vocab_size)
+        else:
+            self.env["x"] = T_REAL
+        if prog.ape:
+            self.env["pos"] = t_int(prog.n)
+        self.static_ints: dict[str, int] = {"n": prog.n}
+        if self.out_size is not None:
+            self.static_ints["out"] = self.out_size
+
+    def _err(self, msg: str) -> None:
+        self.issues.append(msg)
+
+    def _static_int(self, expr: Any, env_s: dict[str, int]) -> int | None:
+        if _is_int_val(expr):
+            return int(expr)
+        if isinstance(expr, str) and expr in env_s:
+            return env_s[expr]
+        if isinstance(expr, list) and expr:
+            h = expr[0]
+            if h == "+" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                return None if a is None or b is None else a + b
+            if h == "-" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                return None if a is None or b is None else a - b
+            if h == "-" and len(expr) == 2:
+                a = self._static_int(expr[1], env_s)
+                return None if a is None else -a
+            if h == "div" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                return None if a is None or b is None or b == 0 else a // b
+            if h == "len" and len(expr) == 2:
+                t = self._peek_type(expr[1])
+                return t.length if t and t.kind == "vec" else None
+            if h == "domain" and len(expr) == 2:
+                t = self._peek_type(expr[1])
+                return t.domain if t and t.kind == "int" else None
+        return None
+
+    def _peek_type(self, expr: Any) -> Type | None:
+        saved = len(self.issues)
+        t = self.infer(expr, dict(self.env), dict(self.static_ints), set(), False)
+        del self.issues[saved:]
+        return t
+
+    def check_body(self, body: list[Any]) -> Type:
+        env = dict(self.env)
+        sints = dict(self.static_ints)
+        last_t = T_REAL
+        for i, form in enumerate(body):
+            if isinstance(form, list) and form[:1] == ["define"]:
+                if len(form) != 3 or not isinstance(form[1], str):
+                    self._err(f"malformed define: {form!r}")
+                    continue
+                if i == len(body) - 1:
+                    self._err("program body cannot end with a define")
+                t = self.infer(form[2], env, sints, set(), False)
+                env[form[1]] = t
+                si = self._static_int(form[2], sints)
+                if si is not None:
+                    sints[form[1]] = si
+            else:
+                last_t = self.infer(form, env, sints, set(), False)
+        self._check_output_type(last_t)
+        return last_t
+
+    def _check_output_type(self, t: Type) -> None:
+        if self.prog.out_kind == "real":
+            if t.kind not in ("real", "int", "bool"):
+                self._err(f"(out real) expects scalar output, got {t}")
+        elif t.kind == "vec":
+            if self.out_size is not None and t.length is not None and t.length != self.out_size:
+                self._err(f"output vec length {t.length} does not match out={self.out_size}")
+        elif t.kind == "dict":
+            self._err("program output cannot be a dict")
+
+    def _parse_type_expr(self, expr: Any, sints: dict[str, int]) -> Type:
+        if expr == "real":
+            return T_REAL
+        if expr == "bool":
+            return T_BOOL
+        if expr == "dict":
+            return t_dict()
+        if expr == "int":
+            return t_int()
+        if expr == "vec":
+            return t_vec(None, "real")
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "int":
+            c = self._static_int(expr[1], sints)
+            return t_int(c)
+        if isinstance(expr, list) and len(expr) == 2 and expr[0] == "vec":
+            ln = self._static_int(expr[1], sints)
+            return t_vec(ln, "real")
+        self._err(f"invalid hole type {expr!r}")
+        return T_REAL
+
+    def infer(
+        self,
+        expr: Any,
+        env: dict[str, Type],
+        sints: dict[str, int],
+        j_handles: set[str],
+        in_score: bool,
+    ) -> Type:
+        # Atoms
+        if _is_bool_lit(expr):
+            return T_BOOL
+        if _is_neg_inf(expr):
+            return T_REAL
+        if _is_num(expr):
+            return t_int() if isinstance(expr, int) else T_REAL
+        if asm.is_str_lit(expr):
+            if self.prog.tokenizer is None:
+                self._err(f"string token literal {expr} requires (tokenizer \"ID\")")
+            return t_int(self.vocab_size)
+        if _is_sym(expr):
+            if expr == "'none":
+                if in_score:
+                    self._err("'none is forbidden in attend score (use -inf)")
+                return t_int()
+            if expr in self.labels:
+                return t_int(self.prog.out)
+            if expr in ("'overwrite", "'add", "'flip"):
+                return t_int()
+            self._err(f"unknown symbol literal {expr}")
+            return t_int()
+        if isinstance(expr, str):
+            if expr in j_handles:
+                self._err(f"position handle `{expr}` is opaque and only valid as the first argument to (at {expr} expr)")
+                return t_int()
+            if expr == "pos" and not self.prog.ape:
+                self._err("`pos` is unbound without `ape`")
+                return t_int(self.prog.n)
+            if expr in env:
+                return env[expr]
+            self._err(f"unbound identifier {expr!r}")
+            return T_REAL
+        if not isinstance(expr, list) or not expr:
+            self._err(f"unexpected expression {expr!r}")
+            return T_REAL
+
+        h = expr[0]
+        if not isinstance(h, str):
+            self._err(f"non-symbol head {h!r}")
+            return T_REAL
+        if h not in _CORE_FORMS:
+            self._err(f"unknown shrdlu form {h!r}")
+            return T_REAL
+
+        # Bindings
+        if h in ("let", "let*"):
+            if len(expr) < 3 or not isinstance(expr[1], list):
+                self._err(f"malformed {h}")
+                return T_REAL
+            loc_env = dict(env)
+            loc_sints = dict(sints)
+            if h == "let":
+                vals = [self.infer(b[1], env, sints, j_handles, in_score) for b in expr[1]]
+                for b, vt in zip(expr[1], vals):
+                    loc_env[b[0]] = vt
+                    si = self._static_int(b[1], sints)
+                    if si is not None:
+                        loc_sints[b[0]] = si
+            else:
+                for b in expr[1]:
+                    vt = self.infer(b[1], loc_env, loc_sints, j_handles, in_score)
+                    loc_env[b[0]] = vt
+                    si = self._static_int(b[1], loc_sints)
+                    if si is not None:
+                        loc_sints[b[0]] = si
+            res = T_REAL
+            for b in expr[2:]:
+                res = self.infer(b, loc_env, loc_sints, j_handles, in_score)
+            return res
+
+        # Honest hole
+        if h == "?":
+            if len(expr) != 3:
+                self._err(f"expected (? (from ...) (type T)), got {expr!r}")
+                return T_REAL
+            fr, tp = expr[1], expr[2]
+            if not (isinstance(fr, list) and fr[:1] == ["from"]):
+                self._err(f"expected (from ...) in hole, got {fr!r}")
+            else:
+                for arg in fr[1:]:
+                    self.infer(arg, env, sints, j_handles, False)
+            if not (isinstance(tp, list) and len(tp) == 2 and tp[0] == "type"):
+                self._err(f"expected (type T) in hole, got {tp!r}")
+                return T_REAL
+            return self._parse_type_expr(tp[1], sints)
+
+        # Static intrinsics & casts
+        if h == "len":
+            if len(expr) != 2:
+                self._err(f"expected (len v), got {expr!r}")
+                return t_int()
+            vt = self.infer(expr[1], env, sints, j_handles, in_score)
+            if vt.kind != "vec":
+                self._err(f"(len ...) requires vec, got {vt}")
+            return t_int()
+
+        if h == "domain":
+            if len(expr) != 2:
+                self._err(f"expected (domain s), got {expr!r}")
+                return t_int()
+            st = self.infer(expr[1], env, sints, j_handles, in_score)
+            if st.kind != "int":
+                self._err(f"(domain ...) requires int, got {st}")
+            return t_int()
+
+        if h == "real":
+            if len(expr) != 2:
+                self._err(f"expected (real x), got {expr!r}")
+                return T_REAL
+            xt = self.infer(expr[1], env, sints, j_handles, in_score)
+            if xt.kind == "vec":
+                return t_vec(xt.length, "real")
+            if xt.kind == "dict":
+                self._err("cannot cast dict to real")
+            return T_REAL
+
+        if h == "int":
+            if len(expr) != 2:
+                self._err(f"expected (int x), got {expr!r}")
+                return t_int()
+            xt = self.infer(expr[1], env, sints, j_handles, in_score)
+            if xt.kind not in ("real", "int", "bool"):
+                self._err(f"(int ...) requires scalar, got {xt}")
+            return t_int(xt.domain)
+
+        # Local history
+        if h == "prev":
+            if len(expr) not in (2, 3, 4):
+                self._err(f"expected (prev expr [k] [pad]), got {expr!r}")
+                return T_REAL
+            if self.prog.arch == "btga" and not self.prog.ape:
+                self._err("`prev` requires `ape` on btga")
+            xt = self.infer(expr[1], env, sints, j_handles, in_score)
+            if xt.kind == "dict":
+                self._err("`prev` does not accept dict")
+            if len(expr) >= 3:
+                kv = self._static_int(expr[2], sints)
+                if kv is None or kv < 0:
+                    self._err(f"`prev` lag k must be a compile-time integer >= 0, got {expr[2]!r}")
+            if len(expr) == 4:
+                self.infer(expr[3], env, sints, j_handles, in_score)
+            return xt
+
+        # Causal scans
+        if h in ("scan", "scan~"):
+            if self.prog.arch == "btga":
+                self._err(f"`{h}` is forbidden on btga")
+            if len(expr) not in (3, 4):
+                self._err(f"expected ({h} decay val [init]), got {expr!r}")
+                return T_REAL
+            dt = self.infer(expr[1], env, sints, j_handles, False)
+            vt = self.infer(expr[2], env, sints, j_handles, False)
+            if not dt.is_numeric_scalar():
+                self._err(f"`{h}` decay must be numeric scalar, got {dt}")
+            if h == "scan~" and not (vt.is_real_like() or vt.kind in ("int", "bool")):
+                self._err(f"`scan~` requires real or vec of real, got {vt}")
+            if len(expr) == 4:
+                self.infer(expr[3], env, sints, j_handles, False)
+            if h == "scan~":
+                return t_vec(vt.length, "real") if vt.kind == "vec" else T_REAL
+            if vt.kind == "vec":
+                return t_vec(vt.length, "real" if vt.elem == "real" else "int")
+            return t_int() if vt.kind in ("int", "bool") and dt.kind in ("int", "bool") else T_REAL
+
+        if h in ("scan-dict", "scan-dict~"):
+            if self.prog.arch == "btga":
+                self._err(f"`{h}` is forbidden on btga")
+            if len(expr) not in (4, 5):
+                self._err(f"expected ({h} decay key val [mode]), got {expr!r}")
+                return t_dict()
+            dt = self.infer(expr[1], env, sints, j_handles, False)
+            kt = self.infer(expr[2], env, sints, j_handles, False)
+            vt = self.infer(expr[3], env, sints, j_handles, False)
+            mode = "overwrite"
+            if len(expr) == 5:
+                if expr[4] not in ("'overwrite", "'add", "'flip"):
+                    self._err(f"`{h}` mode must be 'overwrite, 'add, or 'flip, got {expr[4]!r}")
+                else:
+                    mode = expr[4].lstrip("'")
+            if not dt.is_numeric_scalar():
+                self._err(f"`{h}` decay must be numeric scalar, got {dt}")
+            if not (kt.kind == "int" or (kt.kind == "vec" and kt.elem in ("int", "bool"))):
+                self._err(f"`{h}` key must be int or vec of int/bool, got {kt}")
+            if h == "scan-dict~" and not vt.is_real_like():
+                self._err(f"`scan-dict~` values must be real or vec of real, got {vt}")
+            if mode == "flip" and not (vt.is_real_like() or _is_num(expr[3])):
+                self._err(f"`{h}` 'flip mode requires real or vec of real values, got {vt}")
+            if mode == "add" and vt.kind == "dict":
+                self._err(f"`{h}` 'add mode does not accept dict values")
+            out_vt = (
+                (t_vec(vt.length, "real") if vt.kind == "vec" else T_REAL)
+                if (h == "scan-dict~" or mode == "flip")
+                else vt
+            )
+            return t_dict(kt, out_vt, mode)
+
+        if h == "scan-group":
+            if self.prog.arch == "btga":
+                self._err("`scan-group` is forbidden on btga")
+            if len(expr) not in (3, 4):
+                self._err(f"expected (scan-group group elem [init]), got {expr!r}")
+                return t_int()
+            grp = expr[1]
+            dom: int | None = None
+            if grp == "s3-mul":
+                dom = 6
+            elif grp == "d4-mul":
+                dom = 8
+            elif isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
+                dom = self._static_int(grp[1], sints)
+                if dom is None or dom < 1:
+                    self._err(f"(mod+ p) requires positive integer p, got {grp!r}")
+            else:
+                self._err(f"unknown scan-group {grp!r}")
+            self.infer(expr[2], env, sints, j_handles, False)
+            if len(expr) == 4:
+                self.infer(expr[3], env, sints, j_handles, False)
+            return t_int(dom)
+
+        # Global attention
+        if h in ("attend", "attend~"):
+            if self.prog.arch == "bgdn":
+                self._err(f"`{h}` is forbidden on bgdn")
+            if len(expr) not in (4, 5) or not isinstance(expr[1], list) or len(expr[1]) != 1:
+                self._err(f"expected ({h} (j) score val [default]), got {expr!r}")
+                return T_REAL
+            jvar = expr[1][0]
+            sub_j = j_handles | {jvar}
+            st = self.infer(expr[2], env, sints, sub_j, True)
+            if st.kind not in ("real", "int", "bool"):
+                self._err(f"`{h}` score must be scalar, got {st}")
+            vt = self.infer(expr[3], env, sints, sub_j, False)
+            if h == "attend~" and not vt.is_real_like():
+                self._err(f"`attend~` values must be real or vec of real, got {vt}")
+            if len(expr) == 5:
+                self.infer(expr[4], env, sints, j_handles, False)
+            return vt
+
+        if h == "at":
+            if self.prog.arch == "bgdn":
+                self._err("`at` is forbidden on bgdn")
+            if len(expr) != 3 or not isinstance(expr[1], str):
+                self._err(f"expected (at j expr), got {expr!r}")
+                return T_REAL
+            if expr[1] not in j_handles:
+                self._err(f"`at` handle {expr[1]!r} is not bound by an enclosing attend")
+            return self.infer(expr[2], env, sints, j_handles, in_score)
+
+        # Vectors & indexing
+        if h == "vec":
+            elems = expr[1:]
+            if len(elems) > 64 and all(_is_num(e) and not _is_int_val(e) for e in elems):
+                self._err("FM1 violation: large literal float array in (vec ...)")
+            elem_kind: str | None = None
+            for e in elems:
+                et = self.infer(e, env, sints, j_handles, in_score)
+                if et.kind in ("vec", "dict"):
+                    self._err(f"vec elements must be scalars (no nested {et.kind})")
+                elif elem_kind is None:
+                    elem_kind = et.kind
+                elif elem_kind != et.kind:
+                    if "real" in (elem_kind, et.kind):
+                        elem_kind = "real"
+                    elif "int" in (elem_kind, et.kind):
+                        elem_kind = "int"
+            return t_vec(len(elems), elem_kind or "real")
+
+        if h == "vec-of":
+            if len(expr) != 3 or not isinstance(expr[1], list) or len(expr[1]) != 2:
+                self._err(f"expected (vec-of (i C) body), got {expr!r}")
+                return t_vec(None, "real")
+            ivar, bound = expr[1]
+            c_val = self._static_int(bound, sints)
+            loc_env = dict(env)
+            loc_env[ivar] = t_int(c_val)
+            loc_sints = dict(sints)
+            loc_sints[ivar] = 0
+            bt = self.infer(expr[2], loc_env, loc_sints, j_handles, in_score)
+            if bt.kind in ("vec", "dict"):
+                self._err(f"vec-of body must be scalar, got {bt}")
+            return t_vec(c_val, bt.kind if bt.kind in ("real", "bool", "int") else "real")
+
+        if h == "ref":
+            if len(expr) not in (3, 4):
+                self._err(f"expected (ref container key [default]), got {expr!r}")
+                return T_REAL
+            ct = self.infer(expr[1], env, sints, j_handles, in_score)
+            kt = self.infer(expr[2], env, sints, j_handles, in_score)
+            dt = self.infer(expr[3], env, sints, j_handles, in_score) if len(expr) == 4 else None
+            if ct.kind == "vec":
+                if len(expr) == 4:
+                    self._err("(ref vec idx) does not take a default")
+                if kt.kind not in ("int", "bool"):
+                    self._err(f"vec index must be int, got {kt}")
+                return Type(ct.elem or "real")
+            if ct.kind == "dict":
+                if ct.val_type is not None:
+                    return ct.val_type
+                return dt if dt is not None else T_REAL
+            self._err(f"`ref` requires vec or dict, got {ct}")
+            return T_REAL
+
+        if h == "argmax":
+            if len(expr) != 2:
+                self._err(f"expected (argmax v), got {expr!r}")
+                return t_int()
+            vt = self.infer(expr[1], env, sints, j_handles, in_score)
+            if vt.kind != "vec":
+                self._err(f"`argmax` requires vec, got {vt}")
+            return t_int(vt.length)
+
+        # Arithmetic, logic & comparisons
+        if h == "not":
+            if len(expr) != 2:
+                self._err(f"expected (not b), got {expr!r}")
+            self.infer(expr[1], env, sints, j_handles, in_score)
+            return T_BOOL
+
+        if h == "and":
+            if len(expr) == 2:
+                vt = self.infer(expr[1], env, sints, j_handles, in_score)
+                if vt.kind != "vec":
+                    self._err(f"1-arg `and` requires vec, got {vt}")
+                return T_BOOL
+            if len(expr) == 3:
+                self.infer(expr[1], env, sints, j_handles, in_score)
+                self.infer(expr[2], env, sints, j_handles, in_score)
+                return T_BOOL
+            self._err(f"`and` takes 1 vec or 2 operands (never variadic), got {len(expr) - 1}")
+            return T_BOOL
+
+        if h == "=":
+            if len(expr) != 3:
+                self._err(f"`=` is strictly binary, got {len(expr) - 1} args")
+                return T_BOOL
+            a = self.infer(expr[1], env, sints, j_handles, False)
+            b = self.infer(expr[2], env, sints, j_handles, False)
+            if a.kind == "vec" and b.kind == "vec":
+                if a.length is not None and b.length is not None and a.length != b.length:
+                    self._err(f"vec equality length mismatch: {a} vs {b}")
+            elif (a.kind == "vec") != (b.kind == "vec"):
+                if expr[2] != "'none" and expr[1] != "'none":
+                    self._err(f"cannot compare {a} with {b}")
+            return T_BOOL
+
+        if h == "<":
+            if len(expr) != 3:
+                self._err(f"`<` is strictly binary, got {len(expr) - 1} args")
+                return T_BOOL
+            a = self.infer(expr[1], env, sints, j_handles, in_score)
+            b = self.infer(expr[2], env, sints, j_handles, in_score)
+            if not (a.is_numeric_scalar() and b.is_numeric_scalar()):
+                self._err(f"`<` requires scalar operands, got {a} and {b}")
+            return T_BOOL
+
+        if h in ("=~", "<~"):
+            if len(expr) not in (3, 4):
+                self._err(f"`{h}` expects 2 or 3 arguments, got {len(expr) - 1}")
+                return T_REAL
+            for a in expr[1:]:
+                self.infer(a, env, sints, j_handles, in_score)
+            return T_REAL
+
+        if h == "paired?":
+            if len(expr) != 5:
+                self._err(f"expected (paired? ks vs a b), got {expr!r}")
+                return T_BOOL
+            kt = self.infer(expr[1], env, sints, j_handles, in_score)
+            vt = self.infer(expr[2], env, sints, j_handles, in_score)
+            if kt.kind != "vec" or vt.kind != "vec":
+                self._err(f"`paired?` ks and vs must be 1D vecs, got {kt} and {vt}")
+            elif kt.length is not None and vt.length is not None and kt.length != vt.length:
+                self._err(f"`paired?` ks/vs length mismatch: {kt.length} vs {vt.length}")
+            self.infer(expr[3], env, sints, j_handles, in_score)
+            self.infer(expr[4], env, sints, j_handles, in_score)
+            return T_BOOL
+
+        if h in ("+", "*", "max"):
+            if len(expr) == 2:
+                vt = self.infer(expr[1], env, sints, j_handles, in_score)
+                if vt.kind != "vec":
+                    self._err(f"1-arg `{h}` requires vec, got {vt}")
+                    return T_REAL
+                return Type(vt.elem or "real") if vt.elem != "bool" else t_int()
+            if len(expr) == 3:
+                a = self.infer(expr[1], env, sints, j_handles, in_score)
+                b = self.infer(expr[2], env, sints, j_handles, in_score)
+                return self._bin_arith_type(h, a, b)
+            self._err(f"`{h}` takes 1 vec or 2 operands (never variadic), got {len(expr) - 1}")
+            return T_REAL
+
+        if h == "-":
+            if len(expr) == 2:
+                a = self.infer(expr[1], env, sints, j_handles, in_score)
+                if a.kind == "vec":
+                    return t_vec(a.length, "real" if a.elem == "real" else "int")
+                return T_REAL if a.kind == "real" else t_int()
+            if len(expr) == 3:
+                a = self.infer(expr[1], env, sints, j_handles, in_score)
+                b = self.infer(expr[2], env, sints, j_handles, in_score)
+                return self._bin_arith_type("-", a, b)
+            self._err(f"`-` takes 1 or 2 operands, got {len(expr) - 1}")
+            return T_REAL
+
+        if h == "/":
+            if len(expr) != 3:
+                self._err(f"`/` takes 2 operands, got {len(expr) - 1}")
+                return T_REAL
+            a = self.infer(expr[1], env, sints, j_handles, in_score)
+            b = self.infer(expr[2], env, sints, j_handles, in_score)
+            if a.kind == "vec" or b.kind == "vec":
+                ln = a.length if a.kind == "vec" else b.length
+                return t_vec(ln, "real")
+            return T_REAL
+
+        if h in ("div", "%"):
+            if len(expr) != 3:
+                self._err(f"`{h}` takes 2 operands, got {len(expr) - 1}")
+                return t_int()
+            self.infer(expr[1], env, sints, j_handles, in_score)
+            p = self._static_int(expr[2], sints)
+            if p is None or p < 1:
+                self._err(f"`{h}` requires positive constant integer divisor, got {expr[2]!r}")
+            return t_int(p if h == "%" else None)
+
+        if h in ("if", "if~"):
+            if len(expr) != 4:
+                self._err(f"expected ({h} cond a b), got {expr!r}")
+                return T_REAL
+            self.infer(expr[1], env, sints, j_handles, False)
+            at = self.infer(expr[2], env, sints, j_handles, in_score)
+            bt = self.infer(expr[3], env, sints, j_handles, in_score)
+            if h == "if~" and not (at.is_real_like() and bt.is_real_like()):
+                # Allow numeric literal coercion (e.g., 0, 1) to real
+                a_ok = at.is_real_like() or _is_num(expr[2])
+                b_ok = bt.is_real_like() or _is_num(expr[3])
+                if not (a_ok and b_ok):
+                    self._err(f"`if~` branches must be real or vec of real, got {at} and {bt}")
+            if at.kind == "vec" and bt.kind == "vec":
+                if at.length is not None and bt.length is not None and at.length != bt.length:
+                    self._err(f"`{h}` branch vec length mismatch: {at} vs {bt}")
+                el = "real" if "real" in (at.elem, bt.elem) else (at.elem or bt.elem or "real")
+                return t_vec(at.length or bt.length, el)
+            if (at.kind == "vec") != (bt.kind == "vec"):
+                self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
+                return at
+            if at.kind == "real" or bt.kind == "real" or h == "if~":
+                return T_REAL
+            if at.kind == "int" and bt.kind == "int":
+                dom = max(at.domain, bt.domain) if (at.domain is not None and bt.domain is not None) else None
+                return t_int(dom)
+            if at.kind == bt.kind:
+                return at
+            if at.is_numeric_scalar() and bt.is_numeric_scalar():
+                return T_REAL if "real" in (at.kind, bt.kind) else t_int()
+            self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
+            return at
+
+        return T_REAL
+
+    def _bin_arith_type(self, op: str, a: Type, b: Type) -> Type:
+        if a.kind == "vec" and b.kind == "vec":
+            if a.length is not None and b.length is not None and a.length != b.length:
+                self._err(f"`{op}` vec length mismatch: {a} vs {b}")
+            el = "real" if "real" in (a.elem, b.elem) else "int"
+            return t_vec(a.length or b.length, el)
+        if a.kind == "vec" and b.is_numeric_scalar():
+            el = "real" if (a.elem == "real" or b.kind == "real") else "int"
+            return t_vec(a.length, el)
+        if b.kind == "vec" and a.is_numeric_scalar():
+            el = "real" if (b.elem == "real" or a.kind == "real") else "int"
+            return t_vec(b.length, el)
+        if a.kind == "real" or b.kind == "real":
+            return T_REAL
+        return t_int()
+
+
+def check_program(prog: Program, *, vocab_size: int | None = None) -> list[str]:
+    """Validate syntax, macro expansion, architecture legality, and static types."""
+    try:
+        expanded = expand_macros(prog)
+    except SyntaxError as exc:
+        return [str(exc)]
+    tc = _TypeChecker(expanded, vocab_size=vocab_size)
+    tc.check_body(expanded.body)
+    return tc.issues
+
+
+def infer_types(prog: Program, *, vocab_size: int | None = None) -> tuple[Type, list[str]]:
+    """Return `(output_type, issues)` for `prog`."""
+    try:
+        expanded = expand_macros(prog)
+    except SyntaxError as exc:
+        return T_REAL, [str(exc)]
+    tc = _TypeChecker(expanded, vocab_size=vocab_size)
+    out_t = tc.check_body(expanded.body)
+    return out_t, tc.issues
+
+
+# --- Strict DOF counting (FM1 guard) -------------------------------------------------------------
+
+def expr_dof(expr: Any) -> int:
+    """Count free symbolic parameters (degrees of freedom) in a shrdlu expression."""
+    if _is_num(expr):
+        if _is_neg_inf(expr):
+            return 0
+        if _is_int_val(expr) and abs(int(expr)) <= 2:
+            return 0
+        return 1
+    if isinstance(expr, str):
+        return 1 if asm.is_str_lit(expr) else 0
+    if not isinstance(expr, list) or not expr:
+        return 0
+    h = expr[0]
+    if h == "?":
+        return 0
+    if h == "define":
+        return expr_dof(expr[2]) if len(expr) == 3 else 0
+    if h in ("let", "let*"):
+        tot = sum(expr_dof(b[1]) for b in expr[1] if isinstance(b, list) and len(b) == 2)
+        return tot + sum(expr_dof(b) for b in expr[2:])
+    return sum(expr_dof(a) for a in expr[1:])
+
+
+def program_dof(prog: Program) -> int:
+    """Total symbolic degrees of freedom across a program body."""
+    return sum(expr_dof(stmt) for stmt in prog.body)
+

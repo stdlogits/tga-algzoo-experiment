@@ -15,7 +15,8 @@ import math
 import re
 from typing import Any
 
-from . import asm, shrdlu
+from ..etaoin import asm
+from . import ast as _shrdlu_ast, check as _shrdlu_check
 
 _HW_LEAK_RE = re.compile(r"^(?:L\d+|OV|MLP|ALPHA|BETA)$")
 
@@ -54,12 +55,12 @@ def _collect_free_refs(
     if isinstance(expr, str):
         if (
             expr not in bound
-            and not shrdlu._is_sym(expr)
-            and not shrdlu._is_bool_lit(expr)
+            and not _shrdlu_ast._is_sym(expr)
+            and not _shrdlu_ast._is_bool_lit(expr)
             and not asm.is_str_lit(expr)
             and expr != "-inf"
-            and expr not in shrdlu._CORE_FORMS
-            and expr not in shrdlu._MACRO_FORMS
+            and expr not in _shrdlu_ast._CORE_FORMS
+            and expr not in _shrdlu_ast._MACRO_FORMS
         ):
             out.add(expr)
         return
@@ -182,14 +183,14 @@ def _rename_expr(expr: Any, mapping: dict[str, str], *, bound: frozenset[str] = 
 
 
 def _is_zero(x: Any) -> bool:
-    return shrdlu._is_num(x) and float(x) == 0.0
+    return _shrdlu_ast._is_num(x) and float(x) == 0.0
 
 
 def _is_one(x: Any) -> bool:
-    return shrdlu._is_num(x) and float(x) == 1.0
+    return _shrdlu_ast._is_num(x) and float(x) == 1.0
 
 
-def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
+def _fold_expr(expr: Any, prog: _shrdlu_ast.Program) -> Any:
     """Apply exact algebraic simplifications recursively."""
     if not isinstance(expr, list) or not expr:
         return expr
@@ -255,7 +256,7 @@ def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
 
     if h == "+" and len(args) == 2:
         a, b = args
-        if shrdlu._is_num(a) and shrdlu._is_num(b):
+        if _shrdlu_ast._is_num(a) and _shrdlu_ast._is_num(b):
             r = float(a) + float(b)
             return int(r) if r.is_integer() else r
         if _is_zero(a):
@@ -265,7 +266,7 @@ def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
 
     if h == "-" and len(args) == 1:
         a = args[0]
-        if shrdlu._is_num(a):
+        if _shrdlu_ast._is_num(a):
             r = -float(a)
             return int(r) if r.is_integer() else r
         if isinstance(a, list) and len(a) == 2 and a[0] == "-":
@@ -273,7 +274,7 @@ def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
 
     if h == "-" and len(args) == 2:
         a, b = args
-        if shrdlu._is_num(a) and shrdlu._is_num(b):
+        if _shrdlu_ast._is_num(a) and _shrdlu_ast._is_num(b):
             r = float(a) - float(b)
             return int(r) if r.is_integer() else r
         if _is_zero(b):
@@ -283,7 +284,7 @@ def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
 
     if h == "*" and len(args) == 2:
         a, b = args
-        if shrdlu._is_num(a) and shrdlu._is_num(b):
+        if _shrdlu_ast._is_num(a) and _shrdlu_ast._is_num(b):
             r = float(a) * float(b)
             return int(r) if r.is_integer() else r
         if _is_one(a):
@@ -330,12 +331,12 @@ def _fold_expr(expr: Any, prog: shrdlu.Program) -> Any:
 
 
 def simplify_shrdlu(
-    prog: shrdlu.Program,
+    prog: _shrdlu_ast.Program,
     *,
     prune_dead: bool = True,
     dedup_bindings: bool = True,
     fold_constants: bool = True,
-) -> shrdlu.Program:
+) -> _shrdlu_ast.Program:
     """Exact semantics-preserving simplification of a shrdlu v4 `Program`."""
     out = prog.copy()
     body = list(out.body)
@@ -382,9 +383,9 @@ def simplify_shrdlu(
     return out
 
 
-def lint_shrdlu(prog: shrdlu.Program, *, vocab_size: int | None = None) -> list[str]:
+def lint_shrdlu(prog: _shrdlu_ast.Program, *, vocab_size: int | None = None) -> list[str]:
     """Static linter checking type validity, FM1/FM2/FM3 hygiene, dead bindings, and hardware leaks."""
-    issues = list(shrdlu.check_program(prog, vocab_size=vocab_size))
+    issues = list(_shrdlu_check.check_program(prog, vocab_size=vocab_size))
 
     # Check dead top-level defines & hardware-index identifier leaks
     defined: list[str] = []
@@ -405,7 +406,7 @@ def lint_shrdlu(prog: shrdlu.Program, *, vocab_size: int | None = None) -> list[
 
 
 def prettify_shrdlu(
-    prog: shrdlu.Program,
+    prog: _shrdlu_ast.Program,
     *,
     width: int = 96,
     glosses: dict[str, str] | None = None,
@@ -413,8 +414,8 @@ def prettify_shrdlu(
 ) -> str:
     """Format a shrdlu v4 `Program` with optional inline glosses and section comments."""
     if not glosses and not sections:
-        return shrdlu.format_program(prog, width=width)
-    raw = shrdlu.format_program(prog, width=width).splitlines()
+        return _shrdlu_ast.format_program(prog, width=width)
+    raw = _shrdlu_ast.format_program(prog, width=width).splitlines()
     out_lines: list[str] = []
     for ln in raw:
         m = re.match(r"^\s+\(define\s+([^\s()]+)\b", ln)

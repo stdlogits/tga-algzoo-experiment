@@ -9,11 +9,13 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, shrdlu, shrdlu_opt
-from tga_algzoo.compile import compile_program
+from tga_algzoo.etaoin import asm
+from tga_algzoo import shrdlu
+from tga_algzoo.shrdlu import opt as shrdlu_opt
+from tga_algzoo.shrdlu.compile import compile_program
 from tga_algzoo.decompile import DecompileConfig, decompile
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 @pytest.mark.parametrize(
@@ -346,7 +348,8 @@ def test_value_manifold_detector_linear_and_modular():
 def test_decompile_mechanisms_1_to_5_smoke():
     """Fast CPU smoke test for Mechanisms 1–5 (v4): `stream_mine.build_rare_unit_batches`,
     `lens.r_read_batch_tensor`, polysemantic `(cond ...)`, `bGDN`/`bTGA` routing, and gated `(if pred cont 0.0)`."""
-    from tga_algzoo import decompile as dec_mod, lens, stream_mine
+    from tga_algzoo import decompile as dec_mod
+    from tga_algzoo.analysis import lens, stream_mine
 
     dev = torch.device("cpu")
     dt = torch.float32
@@ -453,9 +456,9 @@ def test_decompile_mechanisms_1_to_5_smoke():
 
 def test_v4_block_attnres_dynamic_router_and_static_overwrite():
     """Block AttnRes dynamic router lifting (`if` / `if~`) + static overwrite router awareness."""
-    from tga_algzoo import lens, unit_graph
-    from tga_algzoo.decompile_ledger import LedgerStream, _try_lift_ledger_router
-    from tga_algzoo.decompile_lifters import _lift_router_circuits
+    from tga_algzoo.analysis import lens, unit_graph
+    from tga_algzoo.decompile.ledger import LedgerStream, _try_lift_ledger_router
+    from tga_algzoo.decompile.lifters import _lift_router_circuits
 
     # 1. Static overwrite router (`reverse`): `Var(w_b) <= 0.02`, must NOT emit dynamic switch and must decompile cleanly!
     lst_rev = compile_program("(btga (n 6) (in 6) (out 6) (readout all) bidirectional ape (gather in (- (- n 1) pos)))")
@@ -666,7 +669,7 @@ def test_v4_bgdn_native_lifters():
 
 def test_v4_btga_native_lifters():
     """bTGA native v4 lifters: `paired?` finite discrete relation, causal `rank`, and OV sigmoid gate `W_g` factoring."""
-    from tga_algzoo.decompile_ledger import _factor_discrete_score_table
+    from tga_algzoo.decompile.ledger import _factor_discrete_score_table
 
     # 1a. Direct `_factor_discrete_score_table` lifts sparse non-bijective relation to `(paired? (vec ...) (vec ...) ...)`
     M_pair = np.full((6, 6), -4.0, dtype=np.float64)
@@ -690,7 +693,7 @@ def test_v4_btga_native_lifters():
     assert res_pair.eval_agree is not None and res_pair.eval_agree >= 0.98
 
     # 2. Causal `btga` `rank` (strictly `j <= i` when `causal=True`, distinguished from bidirectional!)
-    from tga_algzoo.decompile_ledger import LedgerStream, _KernelInfo, _lift_btga_ov_groups
+    from tga_algzoo.decompile.ledger import LedgerStream, _KernelInfo, _lift_btga_ov_groups
 
     B_n, T_r, d_r, D_r = 64, 6, 4, 4
     x_rk = torch.randn(B_n, T_r, generator=torch.Generator().manual_seed(503))
@@ -784,8 +787,8 @@ def test_v4_btga_native_lifters():
 def test_v4_structural_predicate_basis_and_subspace_coop_banks():
     """Tokenizer-structural predicate basis (`_build_structural_token_classes` + `_detect_structural_class_batch`)
     and subspace-first cooperative bank lifting (`_lift_subspace_coop_banks`)."""
-    from tga_algzoo import lens, relp
-    from tga_algzoo.decompile_lifters import (
+    from tga_algzoo.analysis import lens, relp
+    from tga_algzoo.decompile.lifters import (
         _build_structural_token_classes,
         _detect_structural_class_batch,
         _lift_subspace_coop_banks,
@@ -887,8 +890,8 @@ def test_v4_structural_predicate_basis_and_subspace_coop_banks():
 
 def test_p1_readout_router_layer_never_leaks_upstream():
     """Bug P1-2: Readout router gets `layer = lst.n_layers` (never `-1`) and never leaks as upstream into layers `0..L-1`."""
-    from tga_algzoo import lens, unit_graph
-    from tga_algzoo.decompile_lifters import (
+    from tga_algzoo.analysis import lens, unit_graph
+    from tga_algzoo.decompile.lifters import (
         LiftContext,
         _lift_router_circuits,
         _per_unit_upstream_candidates,
@@ -975,7 +978,7 @@ def test_p1_readout_router_layer_never_leaks_upstream():
 
 def test_p1_chained_external_seed_streams_topological_order():
     """Bug P1-4: Chained external `seed_streams` (`ext_c1 -> ext_c2`) materialize transitively in valid topological order."""
-    from tga_algzoo.decompile_ledger import LedgerStream
+    from tga_algzoo.decompile.ledger import LedgerStream
 
     rng = np.random.default_rng(704)
     d, V, C, M, T = 16, 8, 8, 4, 12
@@ -1056,7 +1059,7 @@ def test_p1_chained_external_seed_streams_topological_order():
 def test_p1_stream_ngram_cands_pos_map_equivalence_and_upstream_cache():
     """Perf P1-2 & P1-1: `_stream_ngram_cands` with `pos_maps_lags` matches exact scan; `w_read_mats` matches separate calls."""
     from types import SimpleNamespace
-    from tga_algzoo.decompile_lifters import (
+    from tga_algzoo.decompile.lifters import (
         _build_token_index,
         _lag_arr,
         _per_unit_upstream_candidates,
@@ -1177,7 +1180,7 @@ def test_levers_1_to_5_composite_operators_prenorm_and_peel_loop():
     """Verify Levers 1-5: causal-legal order statistics, operator det-sign parity, conv Jacobian,
     small-batch B=2 safety, bgdn/btga legality guards, and newly solved real composite models."""
     from pathlib import Path
-    from tga_algzoo import decompile_composite as dc
+    from tga_algzoo.decompile.ledger import composite as dc
 
     # 1. Causal-legal iterated max-peeling (`2nd_argmax` k=2, `median` k=3) passes `check_program` and is exact
     for k_rank, n_seq in ((2, 4), (3, 5)):
@@ -1197,7 +1200,7 @@ def test_levers_1_to_5_composite_operators_prenorm_and_peel_loop():
     assert res_sm.stats["check_issues"] == []
 
     # 3. Lever 4a spectral operator det-sign parity classifier on synthetic Householder reflection
-    from tga_algzoo.decompile_ledger import LedgerStream, _eval_expr_on_env
+    from tga_algzoo.decompile.ledger import LedgerStream, _eval_expr_on_env
     lst_p = compile_program("(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))")
     x_p = torch.randint(0, 2, (32, 8), generator=torch.Generator().manual_seed(907))
     in_st = LedgerStream(

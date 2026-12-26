@@ -20,7 +20,8 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from . import asm, shrdlu
+from ... import shrdlu
+from ...etaoin import asm
 
 
 def _corr_flat(a: np.ndarray, b: np.ndarray) -> float:

@@ -8,7 +8,8 @@ import inspect
 import numpy as np
 import torch
 
-from tga_algzoo import asm, stream_mine
+from tga_algzoo.etaoin import asm
+from tga_algzoo.analysis import stream_mine
 
 
 def _make_ngram_detector_listing(

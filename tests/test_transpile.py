@@ -9,9 +9,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from tga_algzoo import detranspile, shrdlu, transpile
-from tga_algzoo.tasks import sample_batch, step_generator
-from tga_algzoo.transpile import (
+from tga_algzoo.transpile import shrdlu_to_py as detranspile, py_to_shrdlu as transpile
+from tga_algzoo import shrdlu
+from tga_algzoo.models.tasks import sample_batch, step_generator
+from tga_algzoo.transpile.py_to_shrdlu import (
     TranspileError,
     bin_of,
     cdf,

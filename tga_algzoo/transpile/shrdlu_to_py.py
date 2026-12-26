@@ -21,7 +21,9 @@ from typing import Any, Callable
 
 import torch
 
-from . import asm, shrdlu, shrdlu_opt
+from .. import shrdlu
+from ..etaoin import asm
+from ..shrdlu import opt as shrdlu_opt
 
 # --- Constants & reserved identifiers ------------------------------------------------------------
 

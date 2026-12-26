@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, interp, relp, shrdlu
-from tga_algzoo.compile import compile_program
+from tga_algzoo.etaoin import asm, interp
+from tga_algzoo.analysis import relp
+from tga_algzoo import shrdlu
+from tga_algzoo.shrdlu.compile import compile_program
 from tga_algzoo.decompile import DecompileConfig, _select_sharp_targets, decompile
 
 

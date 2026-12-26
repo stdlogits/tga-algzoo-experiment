@@ -1,6 +1,6 @@
 # Compiler (`shrdlu v4 → etaoin`)
 
-*Implementation: `tga_algzoo/compile.py` (`compile_program`, `compile_file`, `verify_compiled`, `project_combine_targets`), lowering `btga`, `hybrid`, and `bgdn` [shrdlu v4](shrdlu.md) programs directly to exact [etaoin](etaoin.md) listings with multi-block `(blocks B K)` scheduling and Block AttnRes routers.*
+*Implementation: `tga_algzoo/shrdlu/compile/` (`ir.py`, `alloc.py`, `lower.py`, `scans.py`, `attend.py`, `passes.py`, `__init__.py`; `compile_program`, `compile_file`, `verify_compiled`, `project_combine_targets`), lowering `btga`, `hybrid`, and `bgdn` [shrdlu v4](shrdlu.md) programs directly to exact [etaoin](etaoin.md) listings with multi-block `(blocks B K)` scheduling and Block AttnRes routers.*
 
 The **compiler** translates a `shrdlu` v4 circuit program into a compact, naturalistic `etaoin` listing that runs directly in `asm.interpret` and assembles into a PyTorch model via `asm.assemble`:
 

@@ -173,10 +173,19 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
   - `interp.py`: unit-by-unit etaoin interpreter (`interpret`, `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation, patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
   - `frame.py`: RelP-weighted writer/reader joint diagonalization canonical frame and slot comments.
   - `simplify/`: modular multi-round `etaoin -> etaoin` simplifier (`eval.py`, `gauge.py`, `drop.py`, `bgdn_drop.py`, `snap.py`, `merge.py`, `compact.py`, `__init__.py`).
-- `tga_algzoo/analysis/`: mechanistic attribution, circuit graphs, and inspection:
+- `tga_algzoo/analysis/`: mechanistic attribution, circuit graphs, lenses, corpus mining, probes, and inspection:
   - `relp.py`: single-pass RelP attribution scoring K, Q, `B_h`, bGDN α/β controls, depthwise conv taps, OV units, and MLP units with `CVaR_99` tail aggregation.
   - `unit_graph.py`: unit circuits traced directly on simplified etaoin listings via single-pass RelP attribution, node profiles, and readout diagnostics.
-  - `inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot share, gate sparsity, top-activating inputs).
+  - `lens.py`, `stream_mine.py`, `probes.py`, `inspect.py`: dual RelP-linearized S/R lenses, streaming corpus n-gram miner, multi-domain probes, and per-unit cleanliness reads.
+- `tga_algzoo/shrdlu/`: shrdlu v4 language, optimizer, and compiler:
+  - `ast.py`, `check.py`, `eval.py`, `opt.py`: parser, formatter, type/legality checker, interpreter, and exact algebraic optimizer/linter.
+  - `compile/`: modular `shrdlu -> etaoin` compiler (`ir.py`, `alloc.py`, `lower.py`, `scans.py`, `attend.py`, `passes.py`).
+- `tga_algzoo/decompile/`: mechanistic `etaoin -> shrdlu` decompiler and iterative peeler:
+  - `__init__.py`, `dual_lens.py`, `prompt.py`: unified `decompile()` driver, Stage 2B dual S/R-lens pass, and prompt zooid decompiler.
+  - `ledger/`: Stage 2A Typed Stream Ledger (`types.py`, `btga.py`, `bgdn.py`, `local.py`, `composite.py`, `__init__.py`).
+  - `lifters/`: specialized v4 circuit lifters (`context.py`, `bgdn.py`, `btga.py`, `mlp.py`, `routers.py`).
+  - `peel/`: iterative Ghidra-style peeler (`prune.py`, `bridges.py`, `checkpoint.py`, `search.py`, `commit.py`, `step.py`, `loop.py`).
+- `tga_algzoo/transpile/`: Python ↔ shrdlu transpiler (`py_to_shrdlu.py`, `shrdlu_to_py.py`).
 - `tga_algzoo/cli.py`, `runtime.py`, `metrics_kl.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`), shared device/AMP/pool runtime helpers, and KL/tail-KL metrics.
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and every twin seed's circuit.
 - `tests/`: portable contract tests.

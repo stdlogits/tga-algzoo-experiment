@@ -31,8 +31,8 @@ except ImportError:  # pragma: no cover
     _tl = None
     _HAS_TRITON = False
 
-from . import asm, interp
-from .gdn_ops import causal_depthwise_conv, gdn_decay
+from tga_algzoo.etaoin import asm, interp
+from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay
 
 EPS = asm.EPS
 

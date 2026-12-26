@@ -20,8 +20,10 @@ import textwrap
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
-from . import asm, compile as compile_mod, shrdlu, shrdlu_opt
-from .tasks import _S3_TABLE
+from .. import shrdlu
+from ..etaoin import asm
+from ..models.tasks import _S3_TABLE
+from ..shrdlu import compile as compile_mod, opt as shrdlu_opt
 
 # --- Public exception, decorator, and runnable Python helpers ------------------------------------
 

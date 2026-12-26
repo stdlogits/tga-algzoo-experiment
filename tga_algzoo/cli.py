@@ -437,8 +437,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "eval-shrdlu":
         import torch
 
-        from . import asm, shrdlu
-        from .tasks import sample_batch
+        from .etaoin import asm
+        from . import shrdlu
+        from .models.tasks import sample_batch
 
         prog = shrdlu.parse_program(Path(args.program).read_text())
         issues = shrdlu.check_program(prog)
@@ -514,8 +515,9 @@ def main(argv: list[str] | None = None) -> None:
         import sys
         import torch
 
-        from . import asm, shrdlu
-        from .compile import compile_program
+        from .etaoin import asm
+        from . import shrdlu
+        from .shrdlu.compile import compile_program
 
         prog = shrdlu.parse_program(Path(args.program).read_text())
         lst = compile_program(prog, conv_size=args.conv_size)
@@ -549,9 +551,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "decompile":
         import torch
 
-        from .asm import config, disassemble, parse
+        from .etaoin.asm import config, disassemble, parse
         from .decompile import DecompileConfig, decompile
-        from .tasks import sample_batch
+        from .models.tasks import sample_batch
 
         g = torch.Generator().manual_seed(args.seed)
         if args.source.endswith(".pt"):
@@ -599,7 +601,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "decompile-lm":
         import torch
 
-        from .asm import parse
+        from .etaoin.asm import parse
         from .decompile import DecompileConfig, decompile
 
         lst = parse(Path(args.listing).read_text())
@@ -652,7 +654,7 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "detranspile":
-        from .detranspile import detranspile
+        from .transpile.shrdlu_to_py import detranspile
         from .shrdlu import parse_program
 
         prog = parse_program(Path(args.program).read_text())
@@ -672,9 +674,9 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "transpile":
-        from .compile import compile_program
+        from .shrdlu.compile import compile_program
         from .shrdlu import format_program
-        from .transpile import transpile
+        from .transpile.py_to_shrdlu import transpile
 
         src = Path(args.source).read_text()
         prog = transpile(src, simplify=not args.no_simplify)
@@ -686,7 +688,7 @@ def main(argv: list[str] | None = None) -> None:
         elif not args.compile_out:
             print(text, end="")
         if args.compile_out:
-            from .asm import format_listing
+            from .etaoin.asm import format_listing
 
             lst = compile_program(prog)
             Path(args.compile_out).parent.mkdir(parents=True, exist_ok=True)

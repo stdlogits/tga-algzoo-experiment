@@ -6,8 +6,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tga_algzoo import asm, interp, lens
-from tga_algzoo.compile import compile_program
+from tga_algzoo.etaoin import asm, interp
+from tga_algzoo.analysis import lens
+from tga_algzoo.shrdlu.compile import compile_program
 from test_lm_decompile import _make_heterogeneous_routed_listing
 
 
@@ -73,7 +74,7 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
 
 def test_unit_graph_trace_listing_heterogeneous_block_routed_and_budgeted():
     """`unit_graph.trace_listing` traces real RelP edges across heterogeneous `(bgdn, btga)` + `block-routing`."""
-    from tga_algzoo import unit_graph
+    from tga_algzoo.analysis import unit_graph
 
     lst = _make_heterogeneous_routed_listing(seed=11)
     x = torch.randint(0, 32, (8, 10), generator=torch.Generator().manual_seed(0))
@@ -213,8 +214,8 @@ def _relp_autograd_reference_lenses(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Exact PyTorch autograd reference directly using `relp.py`'s primitives (`_relp_norm`,
     `_exact_norm`, `_relp_silu`, `_relp_half`, `_relp_route_bank`, `gdn_recurrence`, `F.rms_norm`)."""
-    from tga_algzoo import relp
-    from tga_algzoo.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
+    from tga_algzoo.analysis import relp
+    from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
 
     B, T = x.shape
     L, d, M = lst.n_layers, lst.d, lst.mlp_dim

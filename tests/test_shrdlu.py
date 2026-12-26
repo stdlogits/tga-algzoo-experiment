@@ -16,7 +16,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from tga_algzoo import shrdlu, shrdlu_opt, tasks
+from tga_algzoo import shrdlu
+from tga_algzoo.shrdlu import opt as shrdlu_opt
+from tga_algzoo.models import tasks
 
 
 # --- 1. Doc round-trip ---------------------------------------------------------------------------

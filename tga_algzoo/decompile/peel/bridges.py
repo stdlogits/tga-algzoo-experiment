@@ -1,0 +1,1254 @@
+"""Core peel data structures, sidecar bridge evaluation/fitting, post-draft hooks, and KL helpers."""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo.analysis import lens
+from tga_algzoo.decompile import ledger as ledger_mod
+from tga_algzoo.etaoin import asm, interp
+
+
+@dataclass
+class SiteBridge:
+    """Linear sidecar bridge mapping one peeled circuit's symbolic stream into `(layer, sublayer)`."""
+
+    layer: int
+    sublayer: str                       # "attn" | "mlp" | "output"
+    feat_kind: str                      # "scalar" | "onehot" | "vec" | "embed" | "tok_scalar" | "tok_proj"
+    domain: int | None
+    W: np.ndarray                       # [F, d] float32 (for tok_scalar: [1, d] w_none)
+    b: np.ndarray                       # [d] float32
+    proj: np.ndarray | None = None      # tok_proj: [d, r] deterministic W_v SVD; tok_scalar: [2] or [2, d, d]
+
+
+@dataclass
+class _PostDraftEntry:
+    """Internal runtime entry for post-draft (`r-refine` / `copy-suppress`) hidden-space bridges."""
+
+    draft_trig: list[int]
+    bridge: SiteBridge
+    pred_mask: torch.Tensor | None = None
+    is_copy_suppress: bool = False
+
+
+@dataclass
+class PeeledCircuit:
+    """One committed, causally verified circuit inside a `DecompileCheckpoint`."""
+
+    name: str
+    kind: str
+    expr: Any
+    def_head: str = "define"            # v4: always emits `"define"`
+    units: list[str] = field(default_factory=list)
+    bridges: list[SiteBridge] = field(default_factory=list)
+    bank_dof: int = 1
+    expr_dof: int = 1
+    round_added: int = 0
+    source: str = "mechanistic"         # "mechanistic" | "search" | "prompt"
+    local_kl: float = 0.0
+    ctrl_kl: float = 0.0
+    subspace_r2: float = 1.0
+    gloss: str = ""
+    score_exprs: list[Any] = field(default_factory=list)
+    draft_trig: list[int] = field(default_factory=list)
+    pred_in_expr: Any | None = None
+
+    def __post_init__(self) -> None:
+        # v4 has only `(define ...)`; normalize any legacy `"define-rep"` tag on construction.
+        if self.def_head != "define":
+            self.def_head = "define"
+
+    @property
+    def combine_rules(self) -> list[Any]:
+        """Backwards-compatible alias for v4 `score_exprs`."""
+        return self.score_exprs
+
+    @combine_rules.setter
+    def combine_rules(self, val: list[Any]) -> None:
+        self.score_exprs = list(val)
+
+
+def _is_post_draft(c: PeeledCircuit) -> bool:
+    """True for post-draft `r-refine` / `copy-suppress` circuits that operate on `(define top (argmax draft))` after final norm."""
+    return c.kind in ("r-refine", "copy-suppress") or bool(c.draft_trig)
+
+
+def _is_v4_score_expr(expr: Any) -> bool:
+    """Return True if `expr` is a native shrdlu v4 score-vector term (`vote` or `(* (one-hot ...) w)`)."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h == "vote":
+        return True
+    if h == "*" and len(expr) == 3:
+        return (
+            (isinstance(expr[1], list) and expr[1][:1] == ["one-hot"])
+            or (isinstance(expr[2], list) and expr[2][:1] == ["one-hot"])
+        )
+    if h == "one-hot":
+        return True
+    return False
+
+
+def _extract_v4_score_terms(form: Any) -> list[Any]:
+    """Flatten a v4 score-vector sum (`->`, binary `+`, or single term) into individual score terms, skipping holes."""
+    if not isinstance(form, list) or not form:
+        return []
+    h = form[0]
+    if h == "?":
+        return []
+    if h == "->":
+        out: list[Any] = []
+        if len(form) >= 2:
+            out.extend(_extract_v4_score_terms(form[1]))
+        for step in form[2:]:
+            if isinstance(step, list) and len(step) == 2 and step[0] == "+":
+                out.extend(_extract_v4_score_terms(step[1]))
+        return out
+    if h == "+" and len(form) == 3:
+        return _extract_v4_score_terms(form[1]) + _extract_v4_score_terms(form[2])
+    if _is_v4_score_expr(form):
+        return [copy.deepcopy(form)]
+    return []
+
+
+@dataclass
+class PeelConfig:
+    """Budgets and fidelity guardrails for iterative peeling & bounded circuit-aware search."""
+
+    max_cum_kl: float = 0.10            # cumulative KL(orig || hybrid_k) ceiling on held-out [vs:]
+    max_cum_tail_kl: float = 0.75       # cumulative 99th-percentile tail KL ceiling (auto-0.25 if out < 256)
+    max_step_kl_inc: float = 0.025      # max incremental cumulative KL allowed per committed circuit
+    min_cum_r2: float = 0.95            # cumulative R^2 floor vs orig (scalar out == 1 tasks only)
+    min_subspace_r2: float = 0.45       # minimum held-out R^2 of Tier-2 candidate in bank subspace U_B
+    min_tier1_r2: float = 0.15          # minimum held-out R^2 of Tier-1 bridge in bank subspace U_B
+    tier1_beat_mean_ablate: bool = True # require Tier-1 commits to beat held-out mean-ablation of the same units
+    chunk_size: int = 32                # mini-batch size for memory-safe streaming on multi-doc batches (B=128..256)
+    max_hotspots: int = 8               # top unexplained RelP hotspots inspected per peel_step
+    max_commits_per_step: int = 32      # cap commits per peel_step call
+    max_hotspot_units: int = 12         # cap units grouped into one hotspot bank
+    use_mechanistic: bool = True        # run Tier-1 mechanistic lifting on ckpt.remainder every round
+    use_search: bool = True             # enable Tier-2 bounded circuit-aware search on hotspots
+    max_bridge_features: int = 16       # hard cap on search bridge feature width F (bans dense embed(d) overfitting!)
+    max_discrete_table: int = 64
+    min_relp_edge: float = 0.015
+    top_k_ov_units: int = 96
+    top_k_mlp_units: int = 128
+    simplify_first: bool = True
+    simplify_max_kl: float = 0.025
+    simplify_max_tail_kl: float = 0.20
+    simplify_min_score: float = 0.985   # scalar (out == 1) 1 - RMSE/sd floor for simplify
+    simplify_max_rounds: int = 2
+    recruit_ensembles: bool = True
+    recruit_min_r2_tr: float = 0.35
+    recruit_min_r2_va: float = 0.30
+    max_ensemble_units: int = 96
+    commit_batch_size: int = 8
+    scan_all_band_units: bool = True
+    use_metric_bridges: bool = True
+    recalibrate_site_bridges: bool = True
+    progressive_budget: bool = True
+    progressive_budget_floor: float = 0.55
+    peel_rare_tail: bool = False
+    rare_max_fire_rate: float = 0.035
+    rare_max_batches: int = 2
+    seed: int = 0
+    device: str | torch.device | None = None
+    dtype: torch.dtype | None = None
+
+
+def _effective_tail_cap(max_cum_tail_kl: float, cur_tail_kl: float | None) -> float:
+    """Avoid deadlocking when post-simplify baseline tail KL already exceeds `max_cum_tail_kl`."""
+    cap = float(max_cum_tail_kl)
+    if cur_tail_kl is not None and float(cur_tail_kl) > cap:
+        return max(cap, float(cur_tail_kl) + 0.05)
+    return cap
+
+
+def _band_peel_cfg(
+    pcfg: PeelConfig,
+    b_idx: int,
+    n_bands: int,
+    *,
+    base_kl: float = 0.0,
+    base_tail_kl: float = 0.0,
+) -> PeelConfig:
+    """Scale remaining `(max_cum_kl, max_cum_tail_kl)` budget above `(base_kl, base_tail_kl)` across depth."""
+    if not pcfg.progressive_budget or n_bands < 4:
+        return pcfg
+    floor = max(0.05, min(1.0, float(pcfg.progressive_budget_floor)))
+    frac_depth = float(b_idx + 1) / float(n_bands)
+    scale = floor + (1.0 - floor) * frac_depth
+    bcfg = copy.copy(pcfg)
+    b_kl = max(0.0, float(base_kl))
+    b_tkl = max(0.0, float(base_tail_kl))
+    rem_kl = max(0.0, float(pcfg.max_cum_kl) - b_kl)
+    rem_tkl = max(0.0, float(pcfg.max_cum_tail_kl) - b_tkl)
+    bcfg.max_cum_kl = min(float(pcfg.max_cum_kl), b_kl + rem_kl * scale)
+    bcfg.max_cum_tail_kl = max(b_tkl, min(float(pcfg.max_cum_tail_kl), b_tkl + rem_tkl * scale))
+    return bcfg
+
+
+def _resolve_peel_cfg(cfg: PeelConfig | None, orig: asm.Listing) -> PeelConfig:
+    """Return `cfg` if given, else default `PeelConfig` scaled to `orig.out`."""
+    if cfg is not None:
+        return cfg
+    return PeelConfig(
+        max_cum_tail_kl=(0.25 if orig.out < 256 else 0.75),
+        max_commits_per_step=(256 if orig.out >= 4096 else 32),
+        min_tier1_r2=(0.15 if orig.out >= 4096 else PeelConfig.min_tier1_r2),
+        rare_max_fire_rate=(0.035 if orig.out >= 4096 else PeelConfig.rare_max_fire_rate),
+    )
+
+
+@dataclass
+class Hotspot:
+    """One unexplained high-RelP unit bank in `ckpt.remainder`, anchored to its real RelP parents."""
+
+    layer: int
+    sublayer: str                       # "attn" | "mlp"
+    units: list[str]
+    relp_score: float
+    parents: list[str]                  # top 1-3 RelP parent streams (committed reps + tok/x/pos)
+    q_parents: list[str] = field(default_factory=list)
+    k_parents: list[str] = field(default_factory=list)
+    bank_dof: int = 0
+    note: str = ""
+
+
+def _slice_tensor_map(
+    m: dict[Any, torch.Tensor] | None, s: int, e: int, B: int, dev: torch.device, dt: torch.dtype,
+) -> dict[Any, torch.Tensor] | None:
+    if not m:
+        return None
+    out: dict[Any, torch.Tensor] = {}
+    for k, v in m.items():
+        if v.ndim >= 1 and int(v.shape[0]) == 1:
+            t = v
+        elif v.ndim >= 1 and int(v.shape[0]) == B and (s != 0 or e != B):
+            t = v[s:e]
+        else:
+            t = v
+        out[k] = t if (t.device == dev and t.dtype == dt) else t.to(device=dev, dtype=dt)
+    return out
+
+
+def _expand_inject_for_br(
+    inj: dict[tuple[int, str], torch.Tensor] | None,
+    lst: asm.Listing,
+    B_c: int,
+    T_c: int,
+) -> dict[tuple[int, str], torch.Tensor] | None:
+    """Zero-copy `.expand(...)` of `[1, 1, d]` broadcast injections for block-routed `interp.interpret`."""
+    if not inj or lst.routing_block_size <= 0:
+        return inj
+    out: dict[tuple[int, str], torch.Tensor] | None = None
+    for k, v in inj.items():
+        Tq_k = 1 if (lst.readout == "last" and k[0] == lst.n_layers - 1) else T_c
+        if (
+            v.ndim == 3
+            and (int(v.shape[0]) == 1 or int(v.shape[1]) == 1)
+            and (int(v.shape[0]) != B_c or int(v.shape[1]) != Tq_k)
+        ):
+            if out is None:
+                out = dict(inj)
+            out[k] = v.expand(B_c, Tq_k, int(v.shape[2]))
+    return out if out is not None else inj
+
+
+def _interpret_logits_chunked(
+    lst: asm.Listing,
+    x: torch.Tensor,
+    *,
+    chunk_size: int = 32,
+    device: torch.device,
+    dtype: torch.dtype,
+    prepared: interp.PreparedListing | None = None,
+    ablate: dict[str, torch.Tensor] | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    return_hidden: bool = False,
+) -> torch.Tensor:
+    """Memory-safe `interpret(..., logits_only=True)` over arbitrarily large batches `B`."""
+    B = int(x.shape[0])
+    T_seq = int(x.shape[1])
+    if B <= chunk_size:
+        ab_d = _slice_tensor_map(ablate, 0, B, B, device, dtype)
+        inj_d = _expand_inject_for_br(_slice_tensor_map(inject_resid, 0, B, B, device, dtype), lst, B, T_seq)
+        return interp.interpret(
+            lst, x.to(device), dtype=dtype, device=device, logits_only=True,
+            return_hidden=return_hidden, prepared=prepared, ablate=ab_d, inject_resid=inj_d,
+        ).logits
+    prep = prepared if prepared is not None else interp.prepare_listing(lst, device=device, dtype=dtype, logits_only=True)
+    if return_hidden:
+        lg_dev = device
+    else:
+        elem_bytes = 2 if dtype in (torch.bfloat16, torch.float16) else 4
+        est_bytes = B * T_seq * int(lst.out) * elem_bytes
+        lg_dev = device if (device.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
+    parts: list[torch.Tensor] = []
+    for s in range(0, B, chunk_size):
+        e = min(B, s + chunk_size)
+        ab_c = _slice_tensor_map(ablate, s, e, B, device, dtype)
+        inj_c = _expand_inject_for_br(_slice_tensor_map(inject_resid, s, e, B, device, dtype), lst, e - s, T_seq)
+        lg = interp.interpret(
+            lst, x[s:e].to(device), dtype=dtype, device=device, logits_only=True,
+            return_hidden=return_hidden, prepared=prep, ablate=ab_c, inject_resid=inj_c,
+        ).logits
+        lg_d = lg.detach()
+        parts.append(lg_d if lg_d.device == lg_dev else lg_d.to(lg_dev))
+    return torch.cat(parts, dim=0)
+
+
+def _match_vec_ema_onehot(expr: Any) -> tuple[float, Any, int | None] | None:
+    """Match `(ema dec (one-hot src [C]))` returning `(float(dec), src_expr, C_or_None)`."""
+    if not isinstance(expr, list) or len(expr) != 3 or expr[0] != "ema":
+        return None
+    dec_raw = expr[1]
+    if isinstance(dec_raw, bool) or not isinstance(dec_raw, (int, float)):
+        return None
+    inner = expr[2]
+    if not isinstance(inner, list) or len(inner) not in (2, 3) or inner[0] != "one-hot":
+        return None
+    c_val: int | None = None
+    if len(inner) == 3 and isinstance(inner[2], int) and not isinstance(inner[2], bool):
+        c_val = int(inner[2])
+    return float(dec_raw), inner[1], c_val
+
+
+def _is_large_vec_ema_expr(expr: Any, vocab_size: int | None, *, max_one_hot: int = 64) -> bool:
+    m = _match_vec_ema_onehot(expr)
+    if m is None:
+        return False
+    _, _, c_val = m
+    eff_c = c_val if c_val is not None else (vocab_size or 0)
+    return eff_c > max_one_hot
+
+
+def _eval_bindings_env(
+    prog: shrdlu.Program,
+    x_cpu: torch.Tensor,
+    *,
+    prepend_bindings: list[tuple[str, str, Any]] | None = None,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    vocab_size: int | None = None,
+    initial_env: dict[str, Any] | None = None,
+    skip_check: bool = False,
+) -> shrdlu.EvalResult:
+    """Evaluate ONLY top-level `define` bindings without allocating `[B, T, V]` score vectors."""
+    v_eff = vocab_size if vocab_size is not None else (prog.out if prog.out is not None else prog.vocab)
+    bind_body: list[Any] = []
+    seen_nms: set[str] = set(initial_env.keys()) if initial_env else set()
+    if prepend_bindings:
+        for _dh, nm, ex in prepend_bindings:
+            if nm not in seen_nms:
+                if _is_large_vec_ema_expr(ex, v_eff):
+                    seen_nms.add(nm)
+                    continue
+                bind_body.append(["define", nm, ex])
+                seen_nms.add(nm)
+    for f in prog.body[:-1]:
+        if isinstance(f, list) and len(f) == 3 and f[0] == "define" and f[1] not in ("draft", "top", "lg"):
+            nm_f = str(f[1])
+            if nm_f not in seen_nms:
+                if _is_large_vec_ema_expr(f[2], v_eff):
+                    seen_nms.add(nm_f)
+                    continue
+                bind_body.append(["define", nm_f, f[2]])
+                seen_nms.add(nm_f)
+    bind_body.append(0)
+    p_bind = shrdlu.Program(
+        arch=prog.arch,
+        n=int(x_cpu.shape[1]),
+        vocab=prog.vocab,
+        out=prog.out,
+        readout=prog.readout,
+        body=bind_body,
+        bidirectional=prog.bidirectional,
+        ape=prog.ape,
+        out_kind=prog.out_kind,
+        out_labels=prog.out_labels,
+        blocks=prog.blocks,
+        tokenizer=prog.tokenizer,
+    )
+    tok_obj = None if isinstance(tokenizer, str) else tokenizer
+    return shrdlu.eval_program(
+        p_bind, x_cpu, tokenizer=tok_obj, encode_token=encode_token, vocab_size=v_eff,
+        initial_env=initial_env, skip_check=skip_check,
+    )
+
+
+def _save_listing_npz(lst: asm.Listing, path: Path) -> None:
+    """Lossless compact binary serialization of any `Listing` (fast even at 86.5M+ scale)."""
+    meta = {
+        "arch": lst.arch,
+        "n": lst.n,
+        "readout": lst.readout,
+        "causal": lst.causal,
+        "pos_embed": lst.pos_embed,
+        "heads": lst.heads,
+        "head_dim": lst.head_dim,
+        "mlp_dim": lst.mlp_dim,
+        "d": lst.d,
+        "vocab": lst.vocab,
+        "out": lst.out,
+        "conv_size": lst.conv_size,
+        "routing_block_size": lst.routing_block_size,
+        "has_val_bias": lst.val_bias is not None,
+        "has_readout_router": lst.readout_router is not None,
+        "mixers": [ly.mixer for ly in lst.layers],
+        "layer_flags": [
+            {
+                "has_gamma": ly.gamma is not None,
+                "has_a_read": ly.a_read is not None,
+                "has_attn_router": ly.attn_router is not None,
+                "has_mlp_router": ly.mlp_router is not None,
+            }
+            for ly in lst.layers
+        ],
+    }
+    arrays: dict[str, np.ndarray] = {
+        "__meta__": np.array(json.dumps(meta)),
+        "embed": lst.embed,
+        "pos": lst.pos,
+        "reads": lst.reads,
+    }
+    if lst.val_bias is not None:
+        arrays["val_bias"] = lst.val_bias
+    if lst.readout_router is not None:
+        arrays["rr_q"], arrays["rr_b"] = lst.readout_router
+    for l, ly in enumerate(lst.layers):
+        p = f"L{l}_"
+        arrays[p + "q"] = ly.q
+        arrays[p + "k"] = ly.k
+        arrays[p + "B"] = ly.B
+        arrays[p + "ov"] = ly.ov
+        arrays[p + "mlp"] = ly.mlp
+        if ly.gamma is not None:
+            arrays[p + "gamma"] = ly.gamma
+        if ly.a_read is not None:
+            arrays[p + "a_read"] = ly.a_read
+            arrays[p + "b_read"] = ly.b_read
+            arrays[p + "A_log"] = ly.A_log
+            arrays[p + "dt_bias"] = ly.dt_bias
+            arrays[p + "q_conv"] = ly.q_conv
+            arrays[p + "k_conv"] = ly.k_conv
+            arrays[p + "v_conv"] = ly.v_conv
+        if ly.attn_router is not None:
+            arrays[p + "ar_q"], arrays[p + "ar_b"] = ly.attn_router
+        if ly.mlp_router is not None:
+            arrays[p + "mr_q"], arrays[p + "mr_b"] = ly.mlp_router
+    np.savez(path, **arrays)
+
+
+def _load_listing_npz(path: Path) -> asm.Listing:
+    with np.load(path, allow_pickle=False) as z:
+        meta = json.loads(str(z["__meta__"].item()))
+        layers: list[asm.Layer] = []
+        for l, (mx, lf) in enumerate(zip(meta["mixers"], meta["layer_flags"])):
+            p = f"L{l}_"
+            layers.append(
+                asm.Layer(
+                    mixer=mx,
+                    q=z[p + "q"].copy(),
+                    k=z[p + "k"].copy(),
+                    B=z[p + "B"].copy(),
+                    ov=z[p + "ov"].copy(),
+                    mlp=z[p + "mlp"].copy(),
+                    gamma=z[p + "gamma"].copy() if lf["has_gamma"] else None,
+                    a_read=z[p + "a_read"].copy() if lf["has_a_read"] else None,
+                    b_read=z[p + "b_read"].copy() if lf["has_a_read"] else None,
+                    A_log=z[p + "A_log"].copy() if lf["has_a_read"] else None,
+                    dt_bias=z[p + "dt_bias"].copy() if lf["has_a_read"] else None,
+                    q_conv=z[p + "q_conv"].copy() if lf["has_a_read"] else None,
+                    k_conv=z[p + "k_conv"].copy() if lf["has_a_read"] else None,
+                    v_conv=z[p + "v_conv"].copy() if lf["has_a_read"] else None,
+                    attn_router=(z[p + "ar_q"].copy(), z[p + "ar_b"].copy()) if lf["has_attn_router"] else None,
+                    mlp_router=(z[p + "mr_q"].copy(), z[p + "mr_b"].copy()) if lf["has_mlp_router"] else None,
+                )
+            )
+        return asm.Listing(
+            arch=meta["arch"],
+            n=meta["n"],
+            readout=meta["readout"],
+            causal=meta["causal"],
+            pos_embed=meta["pos_embed"],
+            heads=meta["heads"],
+            head_dim=meta["head_dim"],
+            mlp_dim=meta["mlp_dim"],
+            d=meta["d"],
+            vocab=meta["vocab"],
+            out=meta["out"],
+            conv_size=meta["conv_size"],
+            embed=z["embed"].copy(),
+            pos=z["pos"].copy(),
+            layers=layers,
+            reads=z["reads"].copy(),
+            val_bias=z["val_bias"].copy() if meta["has_val_bias"] else None,
+            routing_block_size=meta["routing_block_size"],
+            readout_router=(z["rr_q"].copy(), z["rr_b"].copy()) if meta["has_readout_router"] else None,
+        )
+
+
+def _cond_int_domain(expr: Any, *, max_domain: int = 16) -> int | None:
+    """Return `k + 1` when `expr` is a discrete integer-branched `(cond ...)` or `(case val ...)`."""
+    if not isinstance(expr, list):
+        return None
+    if len(expr) >= 3 and expr[0] == "cond":
+        clauses = expr[1:]
+    elif len(expr) >= 4 and expr[0] == "case":
+        clauses = expr[2:]
+    else:
+        return None
+    vals: list[int] = []
+    for cl in clauses:
+        if not isinstance(cl, list) or len(cl) != 2:
+            return None
+        v = cl[1]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not float(v).is_integer():
+            return None
+        iv = int(v)
+        if iv < 0 or iv >= max_domain:
+            return None
+        vals.append(iv)
+    dom = max(vals) + 1
+    return dom if 2 <= dom <= max_domain else None
+
+
+def _extract_bank_Wv_basis(
+    lst: asm.Listing,
+    units: list[str],
+    r_max: int,
+) -> np.ndarray | None:
+    """Deterministic top-`r` right singular vectors `U_r ∈ R^{d × r}` of `units`' own `W_v` / MLP read weights (0 data-fitted params)."""
+    if r_max <= 0:
+        return None
+    rows: list[np.ndarray] = []
+    for uid in units:
+        parts = str(uid).rstrip("+-").split()
+        if len(parts) != 3 or not parts[0].startswith("L"):
+            continue
+        l = int(parts[0][1:])
+        if not (0 <= l < lst.n_layers):
+            continue
+        ly = lst.layers[l]
+        if parts[1] == "OV" and "." in parts[2]:
+            h, c = (int(z) for z in parts[2].split(".", 1))
+            if 0 <= h < ly.heads and 0 <= c < ly.head_dim:
+                rows.append(ly.ov[h, c, 1].astype(np.float64))
+        elif parts[1] == "MLP":
+            m = int(parts[2])
+            if 0 <= m < ly.mlp.shape[0]:
+                rows.append(ly.mlp[m, 0].astype(np.float64))
+                rows.append(ly.mlp[m, 1].astype(np.float64))
+    if not rows:
+        return None
+    M = np.stack(rows, axis=0)
+    _, s_vals, Vt = np.linalg.svd(M, full_matrices=False)
+    if s_vals.size == 0 or float(s_vals[0]) <= 1e-10:
+        return None
+    n_pos = int(np.sum(s_vals > 1e-8 * float(s_vals[0])))
+    r = min(int(r_max), n_pos, int(Vt.shape[0]))
+    if r <= 0:
+        return None
+    return np.ascontiguousarray(Vt[:r].T, dtype=np.float32)  # [d, r]
+
+
+def _eval_vec_ema_proj_features(
+    dec: float,
+    src_expr: Any,
+    U_r: np.ndarray,
+    orig_lst: asm.Listing,
+    x_cpu: torch.Tensor,
+    env: dict[str, Any] | None = None,
+    *,
+    include_none_col: bool = True,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+) -> np.ndarray | None:
+    """Compute exact `ema(dec, W_E[src] @ U_r)` in `R^r` without ever materializing `[B, T, V]`."""
+    V_e, d_e = orig_lst.embed.shape
+    if U_r.ndim != 2 or U_r.shape[0] != d_e:
+        return None
+    is_n: np.ndarray | None = None
+    if src_expr == "in":
+        idx_raw = x_cpu.detach().cpu().numpy().astype(np.int64)
+    elif isinstance(src_expr, str) and env is not None and isinstance(env.get(src_expr), shrdlu.StreamVal):
+        sv_s = env[src_expr]
+        idx_raw = np.rint(sv_s.data.detach().cpu().numpy()).astype(np.int64)
+        is_n = sv_s.is_none.detach().cpu().numpy() if sv_s.is_none is not None else None
+    else:
+        sv_s = ledger_mod._eval_expr_on_env(
+            orig_lst, src_expr, x_cpu, [],
+            tokenizer=tokenizer, encode_token=encode_token, initial_env=env,
+        )
+        if sv_s is None or sv_s.data.ndim != 2:
+            return None
+        idx_raw = np.rint(sv_s.data.detach().cpu().numpy()).astype(np.int64)
+        is_n = sv_s.is_none.detach().cpu().numpy() if sv_s.is_none is not None else None
+    idx = np.clip(idx_raw, 0, V_e - 1)
+    E_proj = orig_lst.embed.astype(np.float64) @ U_r.astype(np.float64)  # [V, r]
+    inp = E_proj[idx]  # [B, T, r]
+    if is_n is not None:
+        inp = np.where(is_n[..., None], 0.0, inp)
+    B_e, T_e, r_e = inp.shape
+    y = np.empty_like(inp)
+    w_in = 1.0 - float(dec)
+    if T_e > 0:
+        y[:, 0] = w_in * inp[:, 0]
+        for ti in range(1, T_e):
+            y[:, ti] = float(dec) * y[:, ti - 1] + w_in * inp[:, ti]
+    if include_none_col:
+        none_col = np.zeros((B_e, T_e, 1), dtype=np.float64)
+        return np.concatenate([y, none_col], axis=-1)
+    return y
+
+
+def _eval_tok_proj_features(
+    sv: shrdlu.StreamVal | None,
+    expr: Any | None,
+    U_r: np.ndarray,
+    orig_lst: asm.Listing,
+    x_cpu: torch.Tensor,
+    env: dict[str, Any] | None = None,
+    *,
+    include_none_col: bool = True,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+) -> np.ndarray | None:
+    """Project a token-valued stream (or `vec-ema`) onto deterministic `[d, r]` basis `U_r` -> `[B, T, r(+1)]`."""
+    if expr is not None:
+        m_ema = _match_vec_ema_onehot(expr)
+        if m_ema is not None:
+            dec_v, src_ex, _ = m_ema
+            return _eval_vec_ema_proj_features(
+                dec_v, src_ex, U_r, orig_lst, x_cpu, env,
+                include_none_col=include_none_col, encode_token=encode_token, tokenizer=tokenizer,
+            )
+    if sv is None or sv.data.ndim != 2:
+        return None
+    V_e, d_e = orig_lst.embed.shape
+    if U_r.ndim != 2 or U_r.shape[0] != d_e:
+        return None
+    arr = sv.data.detach().cpu().numpy()
+    is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
+    idx = np.clip(np.rint(arr).astype(np.int64), 0, V_e - 1)
+    E_proj = orig_lst.embed.astype(np.float64) @ U_r.astype(np.float64)  # [V, r]
+    fp = E_proj[idx]  # [B, T, r]
+    if is_n is not None:
+        fp = np.where(is_n[..., None], 0.0, fp)
+    if include_none_col:
+        n_col = (
+            is_n.astype(np.float64)[..., None]
+            if is_n is not None
+            else np.zeros((*arr.shape, 1), dtype=np.float64)
+        )
+        return np.concatenate([fp, n_col], axis=-1)
+    return fp
+
+
+def _eval_bridge_delta(
+    br: SiteBridge,
+    sv: shrdlu.StreamVal | None,
+    orig_lst: asm.Listing,
+    x_cpu: torch.Tensor,
+    *,
+    env: dict[str, Any] | None = None,
+    max_one_hot: int = 64,
+    expr: Any | None = None,
+    cached_feats: np.ndarray | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+) -> np.ndarray | None:
+    """Evaluate a `SiteBridge` (`scalar`/`onehot`/`vec`/`tok_scalar`/`tok_proj`) into float32 `[B, Tq, d]`."""
+    d_m = int(br.b.shape[0])
+    T_in = int(x_cpu.shape[1])
+    Tq_b = 1 if (orig_lst.readout == "last" and br.layer == orig_lst.n_layers - 1) else T_in
+
+    if br.feat_kind == "tok_scalar":
+        if sv is None or sv.data.ndim != 2 or br.proj is None:
+            return None
+        arr = sv.data.detach().cpu().numpy()
+        is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
+        if Tq_b == 1 and arr.shape[1] > 1:
+            arr = arr[:, -1:]
+            if is_n is not None:
+                is_n = is_n[:, -1:]
+        V_e, d_e = orig_lst.embed.shape
+        V_u, d_u = orig_lst.reads.shape
+        idx_raw = np.rint(arr).astype(np.int64)
+        idx_e = np.clip(idx_raw, 0, V_e - 1)
+        idx_u = np.clip(idx_raw, 0, V_u - 1)
+        out = np.zeros((*arr.shape, d_m), dtype=np.float32)
+        if br.proj.ndim == 1:
+            a0 = float(br.proj[0]) if br.proj.size >= 1 else 0.0
+            a1 = float(br.proj[1]) if br.proj.size >= 2 else 0.0
+            if abs(a0) > 1e-12 and d_e == d_m:
+                out += a0 * orig_lst.embed[idx_e].astype(np.float32, copy=False)
+            if abs(a1) > 1e-12 and d_u == d_m:
+                out += a1 * orig_lst.reads[idx_u].astype(np.float32, copy=False)
+        elif br.proj.ndim == 3 and br.proj.shape[0] == 2 and br.proj.shape[2] == d_m:
+            if d_e == br.proj.shape[1]:
+                out += orig_lst.embed[idx_e].astype(np.float32, copy=False) @ br.proj[0].astype(np.float32, copy=False)
+            if d_u == br.proj.shape[1]:
+                out += orig_lst.reads[idx_u].astype(np.float32, copy=False) @ br.proj[1].astype(np.float32, copy=False)
+        if is_n is not None:
+            w_none = br.W[0].astype(np.float32, copy=False) if br.W.shape[0] >= 1 else np.zeros(d_m, dtype=np.float32)
+            out = np.where(is_n[..., None], w_none, out)
+        out = out + br.b.astype(np.float32, copy=False)
+        return out
+
+    if br.feat_kind == "tok_proj":
+        if br.proj is None or br.proj.ndim != 2:
+            return None
+        r_p = int(br.proj.shape[1])
+        inc_none = int(br.W.shape[0]) == r_p + 1
+        feats_p = _eval_tok_proj_features(
+            sv, expr, br.proj, orig_lst, x_cpu, env,
+            include_none_col=inc_none, encode_token=encode_token, tokenizer=tokenizer,
+        )
+        if feats_p is None or feats_p.shape[-1] != br.W.shape[0]:
+            return None
+        fv = feats_p[:, -1:] if (Tq_b == 1 and feats_p.shape[1] > 1) else feats_p
+        return (fv.astype(np.float32, copy=False) @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False))
+
+    cf = cached_feats
+    if cf is None:
+        if sv is None:
+            return None
+        cf, _, _ = _stream_to_features(sv, orig_lst, max_one_hot=max_one_hot, expr=expr)
+    if cf.shape[-1] != br.W.shape[0]:
+        return None
+    fv = cf[:, -1:] if (Tq_b == 1 and cf.shape[1] > 1) else cf
+    return (fv.astype(np.float32, copy=False) @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False))
+
+
+def _unit_active_mask_from_dev_norm_torch(dev_n: torch.Tensor) -> torch.Tensor:
+    """Return bool active mask `[B, T]` using `median + 2.0 * std` with top-3% (min 16) fallback."""
+    flat = dev_n.reshape(-1)
+    n_tot = int(flat.numel())
+    if n_tot == 0:
+        return torch.zeros_like(dev_n, dtype=torch.bool)
+    thr_n = flat.median() + 2.0 * flat.std(correction=0).clamp_min(1e-6)
+    um = dev_n > thr_n
+    if bool(um.any().item()):
+        return um
+    k_fb = min(n_tot, max(16, int(0.03 * n_tot)))
+    if k_fb <= 0:
+        return um
+    top_idx = torch.topk(flat, k_fb, sorted=False).indices
+    um_flat = torch.zeros(n_tot, dtype=torch.bool, device=dev_n.device)
+    um_flat[top_idx] = True
+    return um_flat.reshape(dev_n.shape)
+
+
+def _unit_active_mask_from_dev_norm_np(dev_n: np.ndarray) -> np.ndarray:
+    """Return bool active mask `[B, T]` using `median + 2.0 * std` with top-3% (min 16) fallback."""
+    flat = dev_n.reshape(-1)
+    n_tot = int(flat.size)
+    if n_tot == 0:
+        return np.zeros_like(dev_n, dtype=bool)
+    thr_n = float(np.median(flat)) + 2.0 * max(float(np.std(flat)), 1e-6)
+    um = dev_n > thr_n
+    if bool(um.any()):
+        return um
+    k_fb = min(n_tot, max(16, int(0.03 * n_tot)))
+    if k_fb <= 0:
+        return um
+    top_idx = np.argpartition(-flat, k_fb - 1)[:k_fb]
+    um_flat = np.zeros(n_tot, dtype=bool)
+    um_flat[top_idx] = True
+    return um_flat.reshape(dev_n.shape)
+
+
+def _stream_to_features(
+    sv: shrdlu.StreamVal,
+    lst: asm.Listing,
+    *,
+    max_one_hot: int = 64,
+    expr: Any | None = None,
+) -> tuple[np.ndarray, str, int | None]:
+    """Convert a v4 `shrdlu.StreamVal` into a float64 feature matrix `[B, T, F]` for sidecar bridging."""
+    arr = sv.data.detach().cpu().numpy().astype(np.float64)
+    is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
+    if arr.ndim == 3:
+        feats = arr
+        if is_n is not None:
+            feats = np.concatenate([feats, is_n.astype(np.float64)[..., None]], axis=-1)
+        return feats, "vec", int(arr.shape[-1])
+    if sv.kind == "int" and sv.domain is not None and 2 <= sv.domain <= max_one_hot:
+        idx = np.clip(np.rint(arr).astype(np.int64), 0, sv.domain - 1)
+        oh = np.eye(sv.domain, dtype=np.float64)[idx]
+        if is_n is not None:
+            oh = np.where(is_n[..., None], 0.0, oh)
+            oh = np.concatenate([oh, is_n.astype(np.float64)[..., None]], axis=-1)
+        return oh, "onehot", int(sv.domain)
+    if expr is not None and arr.ndim == 2:
+        cond_dom = _cond_int_domain(expr, max_domain=min(16, max_one_hot))
+        if cond_dom is not None:
+            idx = np.clip(np.rint(arr).astype(np.int64), 0, cond_dom - 1)
+            oh = np.eye(cond_dom, dtype=np.float64)[idx]
+            if is_n is not None:
+                oh = np.where(is_n[..., None], 0.0, oh)
+                oh = np.concatenate([oh, is_n.astype(np.float64)[..., None]], axis=-1)
+            return oh, "onehot", int(cond_dom)
+    if sv.kind == "int" and lst.vocab is not None and sv.domain is not None and sv.domain == lst.vocab:
+        idx = np.clip(np.rint(arr).astype(np.int64), 0, lst.vocab - 1)
+        emb = lst.embed[idx].astype(np.float64)
+        if is_n is not None:
+            emb = np.where(is_n[..., None], 0.0, emb)
+        return emb, "embed", int(lst.vocab)
+    feats = arr[..., None]
+    if is_n is not None:
+        feats = np.concatenate([feats, is_n.astype(np.float64)[..., None]], axis=-1)
+    return feats, "scalar", sv.domain
+
+
+def _isin_tensor(ids: torch.Tensor, vals: list[int]) -> torch.Tensor:
+    """Return `[..., 1]` bool mask for `ids in vals` on `ids.device` (CPU/CUDA/MPS safe)."""
+    if not vals:
+        return torch.zeros((*ids.shape, 1), dtype=torch.bool, device=ids.device)
+    if len(vals) == 1:
+        return (ids == int(vals[0])).unsqueeze(-1)
+    v_t = torch.tensor([int(v) for v in vals], dtype=ids.dtype, device=ids.device)
+    return (ids.unsqueeze(-1) == v_t).any(dim=-1, keepdim=True)
+
+
+def _draft_top1_from_hidden(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> torch.Tensor:
+    """Compute `argmax(hid @ W_U.T)` in 256-token chunks on `W_U_dt.device` (zero `[B, T, V]` alloc)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    lead_shape = hid.shape[:-1]
+    h_f = hid.detach()
+    if h_f.device != dev or h_f.dtype != dt:
+        h_f = h_f.to(device=dev, dtype=dt)
+    h_f = h_f.reshape(-1, int(h_f.shape[-1]))
+    n_tok = int(h_f.shape[0])
+    out = torch.empty(n_tok, dtype=torch.long, device=dev)
+    W_U_T = W_U_dt.T
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        out[s:e] = (h_f[s:e] @ W_U_T).argmax(dim=-1)
+    return out.reshape(lead_shape)
+
+
+def _apply_post_draft_hidden(
+    draft_hidden: torch.Tensor,
+    active_post_draft: list[Any],
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+    x_tok: torch.Tensor | None = None,
+    W_E_dt: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply post-draft `r-refine` & `copy-suppress` bridges onto post-norm `draft_hidden` `[B, Tq, d]`."""
+    if not active_post_draft:
+        return draft_hidden
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    h_base = draft_hidden.to(device=dev, dtype=dt)
+    draft_top1 = _draft_top1_from_hidden(h_base, W_U_dt, chunk_size=chunk_size)
+    delta_post: torch.Tensor | None = None
+    d = int(h_base.shape[-1])
+    cs_has_past: torch.Tensor | None = None
+    for item in active_post_draft:
+        if isinstance(item, _PostDraftEntry):
+            d_trig = item.draft_trig
+            br = item.bridge
+            pred_mask = item.pred_mask
+            is_cs = item.is_copy_suppress
+        else:
+            d_trig, br = item
+            pred_mask = None
+            is_cs = False
+
+        if is_cs and br.feat_kind == "tok_scalar" and br.proj is not None:
+            if x_tok is None:
+                continue
+            if cs_has_past is None:
+                xt = x_tok.to(device=dev, dtype=draft_top1.dtype)
+                T_q = int(draft_top1.shape[1])
+                T_k = int(xt.shape[1])
+                if T_q == 1 and T_k > 1:
+                    # readout == "last": strict past is j < T_k - 1
+                    cs_has_past = (draft_top1 == xt[:, :-1]).any(dim=-1, keepdim=True)
+                else:
+                    eq = draft_top1.unsqueeze(-1) == xt.unsqueeze(-2)  # [B, T_q, T_k]
+                    tril_past = torch.tril(
+                        torch.ones((T_q, T_k), dtype=torch.bool, device=dev), diagonal=-1
+                    )
+                    cs_has_past = (eq & tril_past).any(dim=-1)  # [B, T_q]
+            idx_u = draft_top1.clamp(0, int(W_U_dt.shape[0]) - 1)
+            dp = torch.zeros_like(h_base)
+            if br.proj.ndim == 1:
+                a0 = float(br.proj[0]) if br.proj.size >= 1 else 0.0
+                a1 = float(br.proj[1]) if br.proj.size >= 2 else 0.0
+                if abs(a0) > 1e-12 and W_E_dt is not None and int(W_E_dt.shape[1]) == d:
+                    idx_e = draft_top1.clamp(0, int(W_E_dt.shape[0]) - 1)
+                    dp = dp + a0 * W_E_dt[idx_e].to(dtype=dt)
+                if abs(a1) > 1e-12 and int(W_U_dt.shape[1]) == d:
+                    dp = dp + a1 * W_U_dt[idx_u].to(dtype=dt)
+            elif br.proj.ndim == 3 and br.proj.shape[0] == 2 and br.proj.shape[2] == d:
+                M_E = torch.as_tensor(np.ascontiguousarray(br.proj[0], dtype=np.float32), device=dev, dtype=dt)
+                M_U = torch.as_tensor(np.ascontiguousarray(br.proj[1], dtype=np.float32), device=dev, dtype=dt)
+                if W_E_dt is not None and int(W_E_dt.shape[1]) == br.proj.shape[1]:
+                    idx_e = draft_top1.clamp(0, int(W_E_dt.shape[0]) - 1)
+                    dp = dp + W_E_dt[idx_e].to(dtype=dt) @ M_E
+                if int(W_U_dt.shape[1]) == br.proj.shape[1]:
+                    dp = dp + W_U_dt[idx_u].to(dtype=dt) @ M_U
+            w_none_t = torch.as_tensor(
+                np.ascontiguousarray(br.W[0] if br.W.shape[0] >= 1 else np.zeros(d, dtype=np.float32), dtype=np.float32),
+                device=dev, dtype=dt,
+            )
+            b_t = torch.as_tensor(np.ascontiguousarray(br.b, dtype=np.float32), device=dev, dtype=dt)
+            dp = torch.where(cs_has_past.unsqueeze(-1), dp, w_none_t) + b_t
+            delta_post = dp if delta_post is None else (delta_post + dp)
+            continue
+
+        if br.W.shape[0] != 1 or br.W.shape[1] != d:
+            continue
+        m = _isin_tensor(draft_top1, d_trig).to(dtype=dt)  # [B, Tq, 1]
+        if pred_mask is not None:
+            pm = pred_mask.to(device=dev, dtype=dt)
+            if pm.ndim == 2:
+                pm = pm.unsqueeze(-1)
+            if pm.shape[1] != m.shape[1] and m.shape[1] == 1:
+                pm = pm[:, -1:]
+            m = m * pm
+        W_t = torch.as_tensor(np.ascontiguousarray(br.W, dtype=np.float32), device=dev, dtype=dt)  # [1, d]
+        b_t = torch.as_tensor(np.ascontiguousarray(br.b, dtype=np.float32), device=dev, dtype=dt)  # [d]
+        dp = m @ W_t + b_t
+        delta_post = dp if delta_post is None else (delta_post + dp)
+    return h_base if delta_post is None else (h_base + delta_post)
+
+
+def _project_hidden_to_logits(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    readout: str,
+    chunk_size: int = 32,
+) -> torch.Tensor:
+    """Project post-norm hidden `[B, Tq, d]` to `[B, Tq, V]` (or `[B, V]` for `readout == 'last'`)."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    B = int(hid.shape[0])
+    Tq = int(hid.shape[1])
+    V = int(W_U_dt.shape[0])
+    elem_bytes = 2 if dt in (torch.bfloat16, torch.float16) else 4
+    est_bytes = B * Tq * V * elem_bytes
+    lg_dev = dev if (dev.type != "cpu" and est_bytes <= 1_500_000_000) else torch.device("cpu")
+    W_U_T = W_U_dt.T
+    cs = max(1, int(chunk_size))
+    if B <= cs and est_bytes <= 1_500_000_000:
+        h_d = hid if (hid.device == dev and hid.dtype == dt) else hid.to(device=dev, dtype=dt)
+        lg = h_d @ W_U_T
+        if readout == "last":
+            lg = lg[:, -1]
+        return lg if lg.device == lg_dev else lg.to(lg_dev)
+    parts: list[torch.Tensor] = []
+    for s in range(0, B, cs):
+        e = min(B, s + cs)
+        hc = hid[s:e]
+        if hc.device != dev or hc.dtype != dt:
+            hc = hc.to(device=dev, dtype=dt)
+        lg_c = (hc @ W_U_T).detach()
+        if readout == "last":
+            lg_c = lg_c[:, -1]
+        parts.append(lg_c if lg_c.device == lg_dev else lg_c.to(lg_dev))
+    return torch.cat(parts, dim=0)
+
+
+def _build_site_metric_factors(
+    lst: asm.Listing,
+    rs_lenses: lens.RSLenses | None,
+    layer: int,
+    sublayer: str,
+    *,
+    W_U: np.ndarray | torch.Tensor | None = None,
+    min_d: int = 33,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Build cached eigendecomposition `(lam [d], Q [d, d])` of downstream importance metric `M_site`.
+
+    Combines:
+      1. R-lens readout pullback `R_l^T (W̄_U^T W̄_U) R_l` (reusing `rs_lenses._gram_cache`)
+      2. Downstream live layer read rows (immediate next sublayer MLP/OV/QK reads)
+      3. Downstream live Block AttnRes `router_q` outer products
+
+    Returns `None` when `rs_lenses is None` or `lst.d < min_d` (default `33`, falling back to
+    Euclidean OLS for `d <= 32`). Normalized to mean eigenvalue `1.0` with a `1e-3` floor.
+    """
+    d = int(lst.d)
+    if rs_lenses is None or d < min_d or not (0 <= layer < lst.n_layers):
+        return None
+    if sublayer not in ("attn", "mlp"):
+        return None
+    W_U_eff = lst.reads if W_U is None else W_U
+    w_key = rs_lenses._w_cache_key(W_U_eff)
+    gram = rs_lenses._gram_cache.get(w_key)
+    if gram is None:
+        gram = lens.readout_gram(W_U_eff)
+        rs_lenses._gram_cache[w_key] = gram
+
+    R = (rs_lenses.R_attn[layer] if sublayer == "attn" else rs_lenses.R_mlp[layer]).astype(np.float64)
+    M_r = R.T @ gram.astype(np.float64) @ R
+    M_r = 0.5 * (M_r + M_r.T)
+    tr_r = float(np.trace(M_r)) / float(d)
+    if tr_r > 1e-12:
+        M_r = M_r / tr_r
+    else:
+        M_r = np.eye(d, dtype=np.float64)
+
+    # Downstream live read rows from immediate next sublayer(s) (O(U * d^2) once per band!)
+    M_down = np.zeros((d, d), dtype=np.float64)
+    down_rows: list[np.ndarray] = []
+    if sublayer == "attn":
+        ly_cur = lst.layers[layer]
+        if ly_cur.mlp.shape[0] > 0:
+            m_live = ly_cur.mlp[:, 2].any(axis=-1)
+            if m_live.any():
+                down_rows.append(ly_cur.mlp[m_live, 0].astype(np.float64))
+                down_rows.append(ly_cur.mlp[m_live, 1].astype(np.float64))
+    if layer + 1 < lst.n_layers:
+        ly_nxt = lst.layers[layer + 1]
+        ov_live = ly_nxt.ov[:, :, 2].any(axis=-1)
+        if ov_live.any():
+            down_rows.append(ly_nxt.ov[ov_live, 0].astype(np.float64))
+            down_rows.append(ly_nxt.ov[ov_live, 1].astype(np.float64))
+            h_live = ov_live.any(axis=-1)
+            if h_live.any():
+                down_rows.append(ly_nxt.q[h_live].reshape(-1, d).astype(np.float64))
+                down_rows.append(ly_nxt.k[h_live].reshape(-1, d).astype(np.float64))
+    if down_rows:
+        R_mat = np.concatenate(down_rows, axis=0)
+        M_down = R_mat.T @ R_mat
+        tr_d = float(np.trace(M_down)) / float(d)
+        M_down = (M_down / tr_d) if tr_d > 1e-12 else np.zeros((d, d), dtype=np.float64)
+
+    # Downstream live Block AttnRes `router_q` sensitivity
+    M_rt = np.zeros((d, d), dtype=np.float64)
+    if lst.routing_block_size > 0:
+        rt_vecs: list[np.ndarray] = []
+        if sublayer == "attn" and lst.layers[layer].mlp_router is not None:
+            rq = lst.layers[layer].mlp_router[0].astype(np.float64)
+            if float(np.linalg.norm(rq)) > 1e-8:
+                rt_vecs.append(rq)
+        for l2 in range(layer + 1, lst.n_layers):
+            ly2 = lst.layers[l2]
+            if ly2.attn_router is not None:
+                rq = ly2.attn_router[0].astype(np.float64)
+                if float(np.linalg.norm(rq)) > 1e-8:
+                    rt_vecs.append(rq)
+            if ly2.mlp_router is not None:
+                rq = ly2.mlp_router[0].astype(np.float64)
+                if float(np.linalg.norm(rq)) > 1e-8:
+                    rt_vecs.append(rq)
+        if lst.readout_router is not None:
+            rq = lst.readout_router[0].astype(np.float64)
+            if float(np.linalg.norm(rq)) > 1e-8:
+                rt_vecs.append(rq)
+        if rt_vecs:
+            Q_rt = np.stack(rt_vecs, axis=0)
+            M_rt = Q_rt.T @ Q_rt
+            tr_rt = float(np.trace(M_rt)) / float(d)
+            M_rt = (M_rt / tr_rt) if tr_rt > 1e-12 else np.zeros((d, d), dtype=np.float64)
+
+    has_down = float(np.trace(M_down)) > 1e-12
+    has_rt = float(np.trace(M_rt)) > 1e-12
+    w_r = 0.60
+    w_d = 0.25 if has_down else 0.0
+    w_rt = 0.15 if has_rt else 0.0
+    w_tot = w_r + w_d + w_rt
+    M_site = (w_r * M_r + w_d * M_down + w_rt * M_rt) / w_tot
+    M_site = 0.5 * (M_site + M_site.T)
+    lam, Q = np.linalg.eigh(M_site)
+    lam = np.maximum(lam, 0.0)
+    mean_l = float(lam.mean())
+    if mean_l <= 1e-12:
+        return None
+    lam = np.maximum(lam / mean_l, 1e-3)
+    lam = lam / float(lam.mean())
+    return lam.astype(np.float64), Q.astype(np.float64)
+
+
+def _fit_bridge(
+    X_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    ridge: float = 1e-4,
+    *,
+    site_metric: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit `[F, d]` linear bridge + `[d]` bias strictly on train split `[:vs]`.
+
+    When `site_metric=(lam, Q)` (eigendecomposition of downstream importance metric `M_site`) is
+    given, solves the exact Sylvester equation `(Xc^T Xc) W M_site + ridge W = Xc^T Yc M_site`
+    with unregularized intercept `b = y_bar - x_bar @ W` in `O(F^3 + F * d^2)`, focusing fit
+    precision on readout-, downstream-read-, and router-sensitive directions while damping nullspace
+    noise. Falls back to standard regularized Euclidean OLS when `site_metric is None`.
+    """
+    N, F_dim = X_tr.shape
+    if site_metric is not None and Y_tr.shape[1] == site_metric[0].shape[0]:
+        lam, Q = site_metric
+        x_mu = X_tr.mean(axis=0, keepdims=True)
+        y_mu = Y_tr.mean(axis=0, keepdims=True)
+        Xc = X_tr - x_mu
+        Yc = Y_tr - y_mu
+        S_xx = Xc.T @ Xc
+        C_xy = Xc.T @ Yc  # [F, d]
+        mu_x, U_x = np.linalg.eigh(0.5 * (S_xx + S_xx.T))
+        mu_x = np.maximum(mu_x, 0.0)
+        # Scale ridge gently with feature variance so nullspace modes (lam ~ 1e-3) are meaningfully damped
+        eff_ridge = max(float(ridge), 1e-4 * max(1.0, float(mu_x.mean()) * 1e-2))
+        C_uq = (U_x.T @ C_xy) @ Q  # [F, d]
+        denom = mu_x[:, None] * lam[None, :] + eff_ridge
+        W_uq = (lam[None, :] / denom) * C_uq
+        W_fit = (U_x @ W_uq) @ Q.T
+        b_fit = (y_mu - x_mu @ W_fit).reshape(-1)
+        return W_fit.astype(np.float32), b_fit.astype(np.float32)
+
+    Xa = np.concatenate([X_tr, np.ones((N, 1), dtype=np.float64)], axis=1)
+    G = Xa.T @ Xa + ridge * np.eye(F_dim + 1, dtype=np.float64)
+    G[-1, -1] -= ridge * 0.999
+    W_aug = np.linalg.solve(G, Xa.T @ Y_tr)
+    return W_aug[:-1].astype(np.float32), W_aug[-1].astype(np.float32)
+
+
+def _precompute_lse(
+    logits: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> torch.Tensor | None:
+    """Precompute `logsumexp [..., 1]` via `metrics_kl.precompute_lse`."""
+    if logits.shape[-1] == 1:
+        return None
+    return metrics_kl.precompute_lse(logits, chunk_size=chunk_size)
+
+
+def _scalar_r2(
+    base_logits: torch.Tensor,
+    alt_logits: torch.Tensor,
+    pos_mask: torch.Tensor | None = None,
+) -> float:
+    """Compute exact held-out R^2 for scalar (`out == 1`) outputs via `metrics_kl.scalar_r2`."""
+    return metrics_kl.scalar_r2(base_logits, alt_logits, pos_mask=pos_mask)
+
+
+def _kl_vec(
+    base_logits: torch.Tensor,
+    alt_logits: torch.Tensor,
+    *,
+    base_lse: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> torch.Tensor:
+    """Compute per-token `kl_vec` preserving leading shape via `metrics_kl.kl_vec`."""
+    lead_shape = base_logits.shape[:-1]
+    kv = metrics_kl.kl_vec(base_logits, alt_logits, ref_lse=base_lse, pos_chunk=chunk_size)
+    return kv.reshape(lead_shape)
+
+
+def _kl_tail(
+    base_logits: torch.Tensor,
+    alt_logits: torch.Tensor,
+    pos_mask: torch.Tensor | None = None,
+    *,
+    base_lse: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> tuple[float, float]:
+    """Return `(mean_kl, tail_kl_99)` via `metrics_kl.kl_stats` (or `(1 - r2, 1 - r2)` for scalar)."""
+    if base_logits.shape[-1] == 1:
+        r2 = metrics_kl.scalar_r2(base_logits, alt_logits, pos_mask=pos_mask)
+        err = max(0.0, 1.0 - r2)
+        return err, err
+    return metrics_kl.kl_stats(
+        base_logits, alt_logits, ref_lse=base_lse, pos_mask=pos_mask, pos_chunk=chunk_size,
+    )
+
+
+def _precompute_hidden_ref_from_hidden(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    lead_shape: tuple[int, ...] | None = None,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute exact positive-entropy `(H_ref, E_ref_w)` directly from post-norm `hid` via `metrics_kl`."""
+    h_ref, expw = metrics_kl.precompute_hidden_kl_ref_from_hidden(hid, W_U_dt, pos_chunk=chunk_size)
+    if lead_shape is not None:
+        h_ref = h_ref.reshape(lead_shape)
+        expw = expw.reshape(*lead_shape, -1)
+    return h_ref, expw
+
+
+def _compute_cand_lse_hidden(
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> torch.Tensor | None:
+    """Compute reusable FP32 `logsumexp(alt_hidden @ W_U^T)` once via `metrics_kl.hidden_lse` when available."""
+    fn = getattr(metrics_kl, "hidden_lse", None)
+    if fn is None:
+        return None
+    return fn(alt_hidden, W_U_dt, pos_chunk=chunk_size)
+
+
+def _kl_vec_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    cand_lse: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> torch.Tensor:
+    """Compute per-token `kl_vec` preserving `ref_ent.shape` directly from post-norm `alt_hidden` via `metrics_kl`."""
+    if cand_lse is not None:
+        kv = metrics_kl.kl_vec_hidden(
+            alt_hidden, ref_ent, ref_expected_w, W_U_dt, cand_lse=cand_lse, pos_chunk=chunk_size,
+        )
+    else:
+        kv = metrics_kl.kl_vec_hidden(alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_chunk=chunk_size)
+    return kv.reshape(ref_ent.shape)
+
+
+def _kl_tail_hidden(
+    ref_ent: torch.Tensor,
+    ref_expected_w: torch.Tensor,
+    alt_hidden: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    pos_mask: torch.Tensor | None = None,
+    *,
+    cand_lse: torch.Tensor | None = None,
+    chunk_size: int = 256,
+) -> tuple[float, float]:
+    """Return `(mean_kl, tail_kl_99)` directly from post-norm `alt_hidden` via `metrics_kl.kl_stats_hidden`."""
+    if cand_lse is not None:
+        return metrics_kl.kl_stats_hidden(
+            alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=pos_mask, cand_lse=cand_lse, pos_chunk=chunk_size,
+        )
+    return metrics_kl.kl_stats_hidden(
+        alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=pos_mask, pos_chunk=chunk_size,
+    )
+
+
+def _call_eval_bindings_env(*args: Any, **kwargs: Any) -> shrdlu.EvalResult:
+    """Dispatch `_eval_bindings_env` via package namespace so monkeypatches on `peel._eval_bindings_env` apply."""
+    pkg = sys.modules.get(__package__)
+    fn = getattr(pkg, "_eval_bindings_env", None) if pkg is not None else None
+    return (fn if fn is not None else _eval_bindings_env)(*args, **kwargs)

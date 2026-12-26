@@ -9,9 +9,13 @@ import json
 import numpy as np
 import torch
 
-from tga_algzoo import asm, interp, lens, peel, shrdlu, shrdlu_opt, simplify, unit_graph
-from tga_algzoo.compile import compile_program
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.etaoin import asm, interp, simplify
+from tga_algzoo.analysis import lens, unit_graph
+from tga_algzoo.decompile import peel
+from tga_algzoo import shrdlu
+from tga_algzoo.shrdlu import opt as shrdlu_opt
+from tga_algzoo.shrdlu.compile import compile_program
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def test_shrdlu_opt_simplify_lint_prettify_exact():
@@ -350,7 +354,7 @@ def test_peel_score_exprs_bound_to_committed_circuits_and_roundtrip(tmp_path):
 def test_probes_and_peel_with_probes_and_seed_streams():
     """Verify multi-domain `probes.make_probe_batches` (6 domains including `syntax`),
     `_build_ckpt_seed_streams_and_inject`, and `peel_with_probes` guard-batch verification end-to-end."""
-    from tga_algzoo import probes
+    from tga_algzoo.analysis import probes
 
     # Byte-level mock encoder (vocab 16)
     enc = lambda s: [b % 16 for b in s.encode("utf-8")]
@@ -1645,7 +1649,7 @@ def test_peel_mean_ablate_thresholds_and_partial_r2_relaxation():
 def test_peel_loop_tight_simplify_and_incremental_upper_layer_remine(monkeypatch):
     """Verify `_tight_simplify_remainder` passes `coarse_frac_r0=0.0`, skips when KL headroom < 0.002,
     and `peel_loop` re-mines ONLY upper layers `[hi..L-1]` via `merge_stream_stats` (and skips when `hi >= L`)."""
-    from tga_algzoo import stream_mine
+    from tga_algzoo.analysis import stream_mine
 
     d, V, n = 8, 6, 6
     embed = np.zeros((V, d), dtype=np.float32)
@@ -2055,7 +2059,7 @@ def test_eval_inject_chunk_parity_cache_hygiene_and_defensive_nits():
 
 def test_rename_expr_handles_cond_and_case_clause_heads():
     """`_rename_expr` must rename bare variable references in `cond` and `case` clause test positions."""
-    from tga_algzoo import shrdlu_opt
+    from tga_algzoo.shrdlu import opt as shrdlu_opt
 
     ex_cond = ["cond", ["feat-67", 1], [["=", "in", 2], 2], ["else", 0]]
     ren_cond = shrdlu_opt._rename_expr(ex_cond, {"feat-67": "feat-colon"})

@@ -22,8 +22,10 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, shrdlu, simplify, tasks
-from tga_algzoo.compile import (
+from tga_algzoo.etaoin import asm, simplify
+from tga_algzoo import shrdlu
+from tga_algzoo.models import tasks
+from tga_algzoo.shrdlu.compile import (
     CompileError,
     compile_file,
     compile_program,

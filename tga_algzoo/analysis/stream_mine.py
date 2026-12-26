@@ -16,8 +16,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import asm, interp
-from .runtime import resolve_eval_device_dtype
+from tga_algzoo.etaoin import asm, interp
+from tga_algzoo.runtime import resolve_eval_device_dtype
 
 _N_LAGS = 4
 _MAX_ACTIVE_DOCS = 16

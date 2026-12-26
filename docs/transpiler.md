@@ -1,6 +1,6 @@
 # Transpiler & Detranspiler (`python ↔ shrdlu v4`)
 
-*Status: Python direction implemented and verified for **shrdlu v4** (`tga_algzoo/transpile.py`, `tga_algzoo/detranspile.py`, `tests/test_transpile.py`); Rust target planned.*
+*Status: Python direction implemented and verified for **shrdlu v4** (`tga_algzoo/transpile/py_to_shrdlu.py`, `tga_algzoo/transpile/shrdlu_to_py.py`, `tests/test_transpile.py`); Rust target planned.*
 
 [shrdlu](shrdlu.md) is the circuit-level intermediate representation sitting between human programming languages and neural-network assembly ([etaoin](etaoin.md)). The **transpiler** and **detranspiler** complete the two-way tower:
 
