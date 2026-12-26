@@ -1,9 +1,9 @@
 import pytest
 import torch
 
-from tga_algzoo.inspect import format_report, inspect_model, unit_cleanliness
+from tga_algzoo.analysis.inspect import format_report, inspect_model, unit_cleanliness
 from tga_algzoo.models import ModelConfig
-from tga_algzoo.train import (
+from tga_algzoo.models.train import (
     TrainConfig,
     evaluate,
     evaluate_weight_noise,
@@ -127,9 +127,9 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
     ],
 )
 def test_batched_multi_seed_matches_single_seed(tmp_path, arch: str, task: str, n: int):
-    from tga_algzoo.batched import BatchedModel, train_batched
+    from tga_algzoo.models.batched import BatchedModel, train_batched
     from tga_algzoo.models import build_model
-    from tga_algzoo.tasks import sample_batch, step_generator
+    from tga_algzoo.models.tasks import sample_batch, step_generator
 
     cfg = ModelConfig(task=task, seq_len=n, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=16)
     seeds = [0, 1, 2]

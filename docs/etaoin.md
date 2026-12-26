@@ -11,9 +11,9 @@ python/rust  --transpiler-->  shrdlu  --compiler-->  etaoin  --assembler-->  wei
 python/rust  <--detranspiler--  shrdlu  <--decompiler-- etaoin  <--simplifier--  etaoin  <--disassembler--  weights
 ```
 
-- **Assembler, disassembler & interpreter** (`tga_algzoo/asm.py`, `tga_algzoo/interp.py`, `tga_algzoo/frame.py`): pure notation changes and exact inverses — no idealizations.
-- **Unit circuit graphs** (`tga_algzoo/unit_graph.py`, `tga_algzoo/figures.py`): greedy mean ablation and signed RelP causal path tracing laid out left-to-right as `k -> q -> ov -> mlp`.
-- **Simplifier** ([simplifier.md](simplifier.md), `tga_algzoo/simplify.py`): bottom-up `etaoin → etaoin` pruning, snapping, and merging across `btga`, `hybrid`, and `bgdn`.
+- **Assembler, disassembler & interpreter** (`tga_algzoo/etaoin/asm.py`, `tga_algzoo/etaoin/interp.py`, `tga_algzoo/etaoin/frame.py`): pure notation changes and exact inverses — no idealizations.
+- **Unit circuit graphs** (`tga_algzoo/analysis/unit_graph.py`, `tga_algzoo/models/figures.py`): greedy mean ablation and signed RelP causal path tracing laid out left-to-right as `k -> q -> ov -> mlp`.
+- **Simplifier** ([simplifier.md](simplifier.md), `tga_algzoo/etaoin/simplify/`): bottom-up `etaoin → etaoin` pruning, snapping, and merging across `btga`, `hybrid`, and `bgdn`.
 - **Compiler & decompiler** ([compiler.md](compiler.md), [decompiler.md](decompiler.md)): mechanistic translation between `etaoin` and `shrdlu`.
 - **Transpiler & detranspiler** ([transpiler.md](transpiler.md), draft): translation between Python/Rust and `shrdlu`.
 

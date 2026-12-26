@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.optim import (
+from tga_algzoo.models.optim import (
     CONTROL_LR_SCALE,
     DEFAULT_LR,
     FREE_CONTROL_GROUP,
@@ -17,7 +17,7 @@ from tga_algzoo.optim import (
     build_optimizers,
     split_parameters,
 )
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def test_parameter_partitioning_complete_and_disjoint():

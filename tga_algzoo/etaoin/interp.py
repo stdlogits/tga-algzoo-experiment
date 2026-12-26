@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .gdn_ops import (
+from tga_algzoo.models.gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
     fla_gdn_recurrence,
@@ -27,8 +27,8 @@ from .gdn_ops import (
     l2norm,
     should_use_fla_gdn,
 )
-from .models import MixerType
-from .runtime import configure_cuda_backend
+from tga_algzoo.models.arch import MixerType
+from tga_algzoo.runtime import configure_cuda_backend
 
 if TYPE_CHECKING:
     from .asm import Layer, Listing

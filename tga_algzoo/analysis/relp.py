@@ -36,9 +36,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .asm import EPS, Listing, PreparedListing
-from .gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
-from .runtime import configure_cuda_backend
+from tga_algzoo.etaoin.asm import EPS, Listing, PreparedListing
+from tga_algzoo.models.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
+from tga_algzoo.runtime import configure_cuda_backend
 
 try:
     import triton

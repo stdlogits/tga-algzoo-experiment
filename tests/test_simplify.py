@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, simplify as simp
+from tga_algzoo.etaoin import asm, simplify as simp
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def _batch(cfg: ModelConfig, n: int = 128, seed: int = 0) -> torch.Tensor:
@@ -322,11 +322,11 @@ def test_simplify_preserves_rare_branch_unit():
 def test_simplify_kurtosis_guards_realign_heads():
     g = torch.Generator().manual_seed(0)
     gauss = torch.randn(512, 6, dtype=torch.float64, generator=g)
-    assert simp._ov_basis_is_unprivileged(gauss)
+    assert simp._basis_is_unprivileged(gauss)
 
     idx = torch.randint(0, 6, (512,), generator=g)
     onehot = torch.nn.functional.one_hot(idx, 6).double()
-    assert not simp._ov_basis_is_unprivileged(onehot)
+    assert not simp._basis_is_unprivileged(onehot)
 
     n, d, H, D = 4, 6, 1, 4
     embed = np.zeros((1, d), dtype=np.float32)
@@ -703,10 +703,92 @@ def test_simplify_folds_constant_pos_into_discrete_embed():
     assert res.report["tail_kl"] <= 0.2
 
 
+def _make_heterogeneous_routed_listing(seed: int = 0) -> asm.Listing:
+    """Build a synthetic 4-layer hybrid listing with `H_l * D_l != d`, mixed `(H_l, D_l)`,
+    and banked depth-routed residuals (`routing_block_size = 2`)."""
+    rng = np.random.default_rng(seed)
+    d, V, M, K = 12, 32, 16, 4
+    layers: list[asm.Layer] = []
+    block_size = 2
+    n_banks = 1
+    for l in range(4):
+        mx = "btga" if (l + 1) % block_size == 0 else "bgdn"
+        H, D = (1, 16) if mx == "btga" else (2, 8)
+        opens = (l % block_size == 0)
+        n_src_attn = n_banks if opens else (n_banks + 1)
+        attn_rt = None if (l == 0) else (
+            (rng.standard_normal(d) * 0.2).astype(np.float32),
+            (rng.standard_normal(n_src_attn) * 0.1).astype(np.float32),
+        )
+        n_src_mlp = n_banks + 1
+        mlp_rt = (
+            (rng.standard_normal(d) * 0.2).astype(np.float32),
+            (rng.standard_normal(n_src_mlp) * 0.1).astype(np.float32),
+        )
+        B_eye = np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy()
+        B_w = B_eye + (rng.standard_normal((H, D, D)) * 0.05).astype(np.float32)
+        if mx == "btga":
+            ly = asm.Layer(
+                mixer="btga",
+                q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                B=B_w,
+                ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+                mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+                gamma=(np.ones((H, D)) + rng.standard_normal((H, D)) * 0.1).astype(np.float32),
+                attn_router=attn_rt,
+                mlp_router=mlp_rt,
+            )
+        else:
+            ly = asm.Layer(
+                mixer="bgdn",
+                q=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                k=(rng.standard_normal((H, D, d)) * 0.2).astype(np.float32),
+                B=B_w,
+                ov=(rng.standard_normal((H, D, 3, d)) * 0.15).astype(np.float32),
+                mlp=(rng.standard_normal((M, 3, d)) * 0.15).astype(np.float32),
+                q_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                k_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                v_conv=(rng.standard_normal((H, D, K)) * 0.3).astype(np.float32),
+                a_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+                b_read=(rng.standard_normal((H, d)) * 0.2).astype(np.float32),
+                A_log=(rng.standard_normal(H) * 0.2).astype(np.float32),
+                dt_bias=(rng.standard_normal(H) * 0.5).astype(np.float32),
+                attn_router=attn_rt,
+                mlp_router=mlp_rt,
+            )
+        layers.append(ly)
+        if (l + 1) % block_size == 0:
+            n_banks += 1
+
+    readout_rt = (
+        (rng.standard_normal(d) * 0.2).astype(np.float32),
+        (rng.standard_normal(n_banks) * 0.1).astype(np.float32),
+    )
+    return asm.Listing(
+        arch="hybrid",
+        n=16,
+        readout="all",
+        causal=True,
+        pos_embed=False,
+        heads=2,
+        head_dim=8,
+        mlp_dim=M,
+        d=d,
+        vocab=V,
+        out=V,
+        embed=(rng.standard_normal((V, d)) * 0.3).astype(np.float32),
+        pos=np.zeros((16, d), dtype=np.float32),
+        layers=layers,
+        reads=(rng.standard_normal((V, d)) * 0.2).astype(np.float32),
+        conv_size=K,
+        routing_block_size=block_size,
+        readout_router=readout_rt,
+    )
+
+
 def test_simplify_heterogeneous_block_routed_lm():
     """`simplify.simplify` supports heterogeneous `(bgdn H1 D1) (btga H2 D2)` + `(block-routing K)` LMs."""
-    from test_lm_decompile import _make_heterogeneous_routed_listing
-
     lst = _make_heterogeneous_routed_listing(seed=3)
     x = torch.randint(0, 32, (8, 12), generator=torch.Generator().manual_seed(0))
     s0 = simp.listing_stats(lst)

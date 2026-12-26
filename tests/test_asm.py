@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm
+from tga_algzoo.etaoin import asm
 from tga_algzoo.models import ModelConfig, build_model
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 CONFIGS = [
     ModelConfig(task="hist", seq_len=6, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=6),

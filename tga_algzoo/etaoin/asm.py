@@ -21,7 +21,7 @@ from functools import reduce
 import numpy as np
 import torch
 
-from .models import (
+from tga_algzoo.models.arch import (
     BGDNTransformer,
     BTGATransformer,
     HybridTransformer,
@@ -1222,7 +1222,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
 
 # --- interpreter re-exports (authoritative implementation lives in interp.py & gdn_ops.py) -------
 
-from .gdn_ops import (  # noqa: E402, F401
+from tga_algzoo.models.gdn_ops import (  # noqa: E402, F401
     causal_depthwise_conv as _causal_depthwise_conv,
     causal_mask as _causal_mask,
     gdn_recurrence as _gdn_recurrence,

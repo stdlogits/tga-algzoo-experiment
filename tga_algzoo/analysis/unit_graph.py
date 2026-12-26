@@ -26,14 +26,14 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
-from . import frame
-from .asm import Listing, PreparedListing, Run, interpret, prepare_listing
-from .gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
-from .models import ModelConfig
+from tga_algzoo.etaoin import frame
+from tga_algzoo.etaoin.asm import Listing, PreparedListing, Run, interpret, prepare_listing
+from tga_algzoo.models.gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
+from tga_algzoo.models.arch import ModelConfig
 from .relp import _StreamingTailAgg, _align_inject_resid, _tail_agg, _tail_agg_tensor, relp_trace
-from .runtime import resolve_eval_device_dtype
-from .simplify import Simplified, default_cal_samples, kl_divergence, scalar_score, simplify
-from .tasks import sample_batch, step_generator
+from tga_algzoo.runtime import resolve_eval_device_dtype
+from tga_algzoo.etaoin.simplify import Simplified, default_cal_samples, kl_divergence, scalar_score, simplify
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def unit_kind(name: str) -> tuple[str, int]:

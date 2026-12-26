@@ -15,7 +15,7 @@ so each one can be read on its own, as in `neuron-lens`.
 
 ## Organisms
 
-Models live in `tga_algzoo/models.py`, matching `pretrain-experiment`'s
+Models live in `tga_algzoo/models/arch.py`, matching `pretrain-experiment`'s
 pre-RMSNorm blocks:
 
 - **bTGA (`--arch btga`, default):** `BTGATransformer` uses Bilinear Triply
@@ -44,7 +44,7 @@ pre-RMSNorm blocks:
 - **Readout:** Final `RMSNorm` + bias-free linear unembedding at the last
   input token, as in ARC's AlgZoo models. There is no separate readout (EOT)
   token: the last token is both a value and the readout.
-- **Optimizer & schedule (`tga_algzoo/optim.py`):** Matches
+- **Optimizer & schedule (`tga_algzoo/models/optim.py`):** Matches
   `pretrain-experiment`'s stack — **NorMuonH** (Nesterov momentum `0.95`,
   5-step quintic Newton–Schulz, longer-axis second moment `0.95`, 3 power
   iterations, Hyperball sphere retraction on hidden projections and free norm on
@@ -112,7 +112,7 @@ model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), sim
 language shrdlu ([docs/shrdlu.md](docs/shrdlu.md), [docs/compiler.md](docs/compiler.md),
 [docs/decompiler.md](docs/decompiler.md)), and assemble a listing back into a checkpoint.
 [docs/transpiler.md](docs/transpiler.md) documents the Python transpiler and detranspiler
-(`tga_algzoo/transpile.py` and `tga_algzoo/detranspile.py`, with Rust planned). The disassembler writes the residual in a RelP-weighted canonical frame
+(with Rust planned). The disassembler writes the residual in a RelP-weighted canonical frame
 and comments each slot with the units that write and read it. `etaoin shrdlu` is the first two
 columns of a Linotype keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
@@ -124,7 +124,7 @@ tga-algzoo asm lc5.etaoin --task longest_cycle --out runs/lc5_btga_d8/assembled.
 
 ## The AlgZoo twins
 
-`tga_algzoo/zoo.py` trains a width-matched twin (`d_model = h`, `mlp_dim = 2h`,
+`tga_algzoo/models/zoo.py` trains a width-matched twin (`d_model = h`, `mlp_dim = 2h`,
 `n_heads = 2` for even `h ≥ 4` else `1`) of each of ARC's 116 AlgZoo models
 (`hybrid` for the three RNN families, `btga` for `longest_cycle`), from 5 seeds
 each, marks each cell's best seed on a fixed evaluation set, simplifies and
@@ -148,7 +148,7 @@ any other. The published models are at
 
 ## The census
 
-`tga_algzoo/census.py` trains small models on AlgZoo tasks and on sequence tasks
+`tga_algzoo/models/census.py` trains small models on AlgZoo tasks and on sequence tasks
 chosen to show how bTGA and Hybrid compute each kind of thing shrdlu can say
 (selection, aggregation, gathers, pointer chasing, `last`, comparisons, stacks,
 causal state, associative recall), at two widths (`d=8` and `d=32`) and three
@@ -161,58 +161,24 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 
 ## Layout
 
-- `tga_algzoo/tasks.py`: AlgZoo task registry, the census's sequence tasks,
-  online batch sampling, and exact enumeration for small discrete tasks.
-- `tga_algzoo/models.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU,
-  condition `DB`), `HybridTransformer` (bilinear GDN with negative eigenvalues
-  + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer` (pure bilinear
-  bGDN with negative eigenvalues), `forward_with_cache`, `pretrain-experiment`
-  scaling init, and reference `AlgZooRNN`.
-- `tga_algzoo/optim.py`: `NorMuonH` (Hyperball + free-norm control),
-  constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u`
-  cooldown).
-- `tga_algzoo/train.py`: training loop, paired seeding, checkpointing, and
-  evaluation.
-- `tga_algzoo/inspect.py`: per-unit reads (kurtosis vs. orthogonal rotation,
-  `K_pos%`/`Q_pos%`, `top_k` QK dot share, gate sparsity, top-activating
-  inputs, and matched Q↔K channel reads).
-- `tga_algzoo/gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused
-  QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential
-  reference recurrence, cached masks, and optional CUDA FLA dispatch).
-- `tga_algzoo/runtime.py`: shared device resolution, CUDA Tensor Core / Flash
-  SDPA setup, BF16 autocast, pinned async H2D transfers, atomic checkpoint
-  saving, and heterogeneous multi-device worker pools.
-- `tga_algzoo/batched.py`: multi-seed batched training (`BatchedModel` +
-  `train_batched`) for GPU/MPS throughput.
-- `tga_algzoo/unit_graph.py`: unit circuits traced directly on simplified
-  etaoin listings via `neuron-lens`-style single-pass RelP attribution (direct
-  residual read pushes, bilinear `K -> Q` `B_h` wires, first-order intra-head
-  `Q / α / β -> OV` routing shares, node profiles, and readout diagnostics).
-- `tga_algzoo/asm.py`: etaoin reader, `Listing`, formatter, assembler, and
-  disassembler (re-exporting the interpreter from `interp.py`).
-- `tga_algzoo/interp.py`: unit-by-unit etaoin interpreter (`interpret`,
-  `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation,
-  patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
-- `tga_algzoo/relp.py`: single-pass (auto-microbatched) RelP attribution scoring every K, Q, `B_h`
-  wire, bGDN α/β control, depthwise conv tap, OV unit, and MLP unit with `CVaR_99` tail aggregation.
-- `tga_algzoo/frame.py`: the disassembler's canonical frame (RelP-weighted
-  writer/reader joint diagonalization, streaming rank-32 GPU compression, parallel Numba FP32
-  Jacobi on CPU/MPS and Triton Jacobi on CUDA) and slot comments naming each slot's writers and readers.
-- `tga_algzoo/simplify.py`: mechanistic multi-round `etaoin -> etaoin` simplifier (strict 0-KL
-  gauge canonicalization, RelP attribution with exact per-tap conv & ballast scoring, bottom-up
-  coarse/router/unit/wire/conv pruning & mean-write absorption, constant/collinear/single-tap
-  snapping, kurtosis-guarded constant-open OV & MLP realignment, `btga`/`bgdn` head & unit merging,
-  active-subspace re-framing, downstream-nullspace write pruning, streaming weight sparsification,
-  compaction, and minimal-width `d -> k` pruning).
-- `tga_algzoo/zoo.py`: the AlgZoo twin grid (ARC's parameter counts, the
-  closest TGA config per cell, training, best-seed selection, circuits, and the
-  Hugging Face export and card).
-- `tga_algzoo/census.py`: the census (its tasks, widths and seeds, and training).
-- `tga_algzoo/figures.py`: circuit diagrams and the twins-beside-ARC figure.
-- `tga_algzoo/cli.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`,
-  `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`).
-- `data/summary/`: ARC's reference numbers, the twin plan and selection, and
-  every twin seed's circuit.
+- `tga_algzoo/models/`: architectures, tasks, optimizers, and training:
+  - `arch.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU, condition `DB`), `HybridTransformer` (bGDN + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer`, `forward_with_cache`, `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
+  - `gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential reference recurrence, cached masks, and optional CUDA FLA dispatch).
+  - `optim.py`: `NorMuonH` (Hyperball + free-norm control), constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u` cooldown).
+  - `tasks.py`: AlgZoo task registry, census sequence tasks, online batch sampling, and exact enumeration.
+  - `train.py` & `batched.py`: training loop, paired seeding, checkpointing, evaluation, and multi-seed batched training (`BatchedModel`).
+  - `zoo.py`, `census.py`, `figures.py`: AlgZoo twin grid, census training/export, and circuit/comparison figures.
+- `tga_algzoo/etaoin/`: assembly language, unit interpreter, canonical framing, and simplifier:
+  - `asm.py`: etaoin reader, `Listing`, formatter, assembler, and disassembler (re-exporting the interpreter from `interp.py`).
+  - `interp.py`: unit-by-unit etaoin interpreter (`interpret`, `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation, patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
+  - `frame.py`: RelP-weighted writer/reader joint diagonalization canonical frame and slot comments.
+  - `simplify/`: modular multi-round `etaoin -> etaoin` simplifier (`eval.py`, `gauge.py`, `drop.py`, `bgdn_drop.py`, `snap.py`, `merge.py`, `compact.py`, `__init__.py`).
+- `tga_algzoo/analysis/`: mechanistic attribution, circuit graphs, and inspection:
+  - `relp.py`: single-pass RelP attribution scoring K, Q, `B_h`, bGDN α/β controls, depthwise conv taps, OV units, and MLP units with `CVaR_99` tail aggregation.
+  - `unit_graph.py`: unit circuits traced directly on simplified etaoin listings via single-pass RelP attribution, node profiles, and readout diagnostics.
+  - `inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot share, gate sparsity, top-activating inputs).
+- `tga_algzoo/cli.py`, `runtime.py`, `metrics_kl.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`), shared device/AMP/pool runtime helpers, and KL/tail-KL metrics.
+- `data/summary/`: ARC's reference numbers, the twin plan and selection, and every twin seed's circuit.
 - `tests/`: portable contract tests.
 
 ## Credits

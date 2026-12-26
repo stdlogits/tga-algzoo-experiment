@@ -1,6 +1,6 @@
 # Simplifier (`raw.etaoin → clean.etaoin`)
 
-*Implementation: `tga_algzoo/simplify.py` (CLI `tga-algzoo simplify`), sharing RelP attribution (`tga_algzoo/relp.py`), canonical framing (`tga_algzoo/frame.py`), and the unit interpreter (`tga_algzoo/interp.py`) across `btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and `block-routing` models).*
+*Implementation: `tga_algzoo/etaoin/simplify/` (`eval.py`, `gauge.py`, `drop.py`, `bgdn_drop.py`, `snap.py`, `merge.py`, `compact.py`; CLI `tga-algzoo simplify`), sharing RelP attribution (`tga_algzoo/analysis/relp.py`), canonical framing (`tga_algzoo/etaoin/frame.py`), and the unit interpreter (`tga_algzoo/etaoin/interp.py`) across `btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and `block-routing` models).*
 
 The **simplifier** is a deterministic, zero-search `etaoin → etaoin` pipeline that strips structural slack from every component of a raw trained listing — attention Q/K/`B_h`/`gamma`, `bGDN` depthwise convs and `alpha`/`beta` controls, OV and MLP units, Block AttnRes routers, embeddings/`pos`/`val_bias`/readouts, and residual width `d` — while verifying exact fidelity against the original logits on every accepted edit:
 
@@ -97,7 +97,6 @@ All four sub-stages run bottom-up across layers `0..L-1`:
 During bottom-up iterative decompilation ([decompiler.md](decompiler.md)), peeling circuits zeroes their OV and MLP write rows out of `ckpt.remainder`. `peel.prune_dead_remainder` immediately runs an exact 0-ULP cascade clearing upstream `gate`/`v`/`v_conv`/`up`, whole dead heads (`Q`/`K`/`B`/`gamma`/`alpha`/`beta`/convs), and dead routers; `peel_loop(..., run_simplify_remainder=True)` couples band-local `simplify(..., layers=(lo, hi), compact=False, prune_width=False, coarse_frac_r0=0.0, inject_resid=...)` on `ckpt.remainder` under a tight incremental KL budget to collapse depleted heads and redundant remainder units without shifting peeled unit indices.
 
 ---
-
 ## Python API & CLI
 
 ```bash

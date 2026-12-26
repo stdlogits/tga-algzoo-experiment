@@ -1,7 +1,9 @@
 import pytest
 import torch
 
-from tga_algzoo import gdn_ops, interp, runtime
+from tga_algzoo.models import gdn_ops
+from tga_algzoo.etaoin import interp
+from tga_algzoo import runtime
 from tga_algzoo.models import (
     BGDNTransformer,
     BTGAAttention,
@@ -12,7 +14,7 @@ from tga_algzoo.models import (
     build_model,
     count_parameters,
 )
-from tga_algzoo.tasks import sample_batch, step_generator
+from tga_algzoo.models.tasks import sample_batch, step_generator
 
 
 def test_deterministic_seed_reproducible():
@@ -342,7 +344,8 @@ def test_gdn_ops_fused_qkv_and_decay_match_reference():
 
 
 def test_runtime_helpers_and_bf16_eval_smoke():
-    from tga_algzoo import asm, simplify, unit_graph
+    from tga_algzoo.etaoin import asm, simplify
+    from tga_algzoo.analysis import unit_graph
 
     assert runtime.parse_amp_dtype("none") is None
     assert runtime.parse_amp_dtype("bf16") is torch.bfloat16
@@ -482,7 +485,7 @@ def test_dbc_2xh_geometry_and_fallback():
 @pytest.mark.parametrize("readout", ["last", "all"])
 @pytest.mark.parametrize("n_blocks,k", [(1, 2), (2, 2), (2, 4)])
 def test_dbc_multiblock_and_block_routing_cache_and_batched_parity(readout, n_blocks, k):
-    from tga_algzoo.batched import BatchedModel
+    from tga_algzoo.models.batched import BatchedModel
 
     task = "hist" if readout == "all" else "2nd_argmax"
     cfg = ModelConfig(

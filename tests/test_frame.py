@@ -2,7 +2,8 @@ import numpy as np
 import pytest
 import torch
 
-from tga_algzoo import asm, frame, relp
+from tga_algzoo.etaoin import asm, frame
+from tga_algzoo.analysis import relp
 from tga_algzoo.models import ModelConfig, build_model
 
 CONFIGS = [
