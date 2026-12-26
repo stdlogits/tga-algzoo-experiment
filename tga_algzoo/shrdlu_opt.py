@@ -149,6 +149,35 @@ def _rename_expr(expr: Any, mapping: dict[str, str], *, bound: frozenset[str] = 
         return out
     if h == "at" and len(expr) == 3:
         return ["at", expr[1], _rename_expr(expr[2], mapping, bound=bound)]
+    if h == "cond":
+        out_cl = []
+        for cl in expr[1:]:
+            if isinstance(cl, list) and len(cl) == 2:
+                if cl[0] == "else":
+                    out_cl.append(["else", _rename_expr(cl[1], mapping, bound=bound)])
+                else:
+                    out_cl.append([
+                        _rename_expr(cl[0], mapping, bound=bound),
+                        _rename_expr(cl[1], mapping, bound=bound),
+                    ])
+            else:
+                out_cl.append(_rename_expr(cl, mapping, bound=bound))
+        return ["cond", *out_cl]
+    if h == "case" and len(expr) >= 3:
+        val_r = _rename_expr(expr[1], mapping, bound=bound)
+        out_cl = []
+        for cl in expr[2:]:
+            if isinstance(cl, list) and len(cl) == 2:
+                if cl[0] == "else":
+                    out_cl.append(["else", _rename_expr(cl[1], mapping, bound=bound)])
+                else:
+                    out_cl.append([
+                        _rename_expr(cl[0], mapping, bound=bound),
+                        _rename_expr(cl[1], mapping, bound=bound),
+                    ])
+            else:
+                out_cl.append(_rename_expr(cl, mapping, bound=bound))
+        return ["case", val_r, *out_cl]
     return [h, *(_rename_expr(e, mapping, bound=bound) for e in expr[1:])]
 
 

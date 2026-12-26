@@ -2053,4 +2053,18 @@ def test_eval_inject_chunk_parity_cache_hygiene_and_defensive_nits():
     assert not passed_last, "Expected active-mask check to reject on 1D readout=='last' logits"
 
 
+def test_rename_expr_handles_cond_and_case_clause_heads():
+    """`_rename_expr` must rename bare variable references in `cond` and `case` clause test positions."""
+    from tga_algzoo import shrdlu_opt
+
+    ex_cond = ["cond", ["feat-67", 1], [["=", "in", 2], 2], ["else", 0]]
+    ren_cond = shrdlu_opt._rename_expr(ex_cond, {"feat-67": "feat-colon"})
+    assert ren_cond == ["cond", ["feat-colon", 1], [["=", "in", 2], 2], ["else", 0]]
+
+    ex_case = ["case", "feat-67", ["k1", "feat-67"], ["else", 0]]
+    ren_case = shrdlu_opt._rename_expr(ex_case, {"feat-67": "feat-colon", "k1": "k2"})
+    assert ren_case == ["case", "feat-colon", ["k2", "feat-colon"], ["else", 0]]
+
+
+
 
