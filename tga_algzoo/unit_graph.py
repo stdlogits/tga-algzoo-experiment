@@ -30,7 +30,7 @@ from . import frame
 from .asm import Listing, PreparedListing, Run, interpret, prepare_listing
 from .gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
 from .models import ModelConfig
-from .relp import _StreamingTailAgg, _tail_agg, _tail_agg_tensor, relp_trace
+from .relp import _StreamingTailAgg, _align_inject_resid, _tail_agg, _tail_agg_tensor, relp_trace
 from .runtime import resolve_eval_device_dtype
 from .simplify import Simplified, default_cal_samples, kl_divergence, scalar_score, simplify
 from .tasks import sample_batch, step_generator
@@ -40,6 +40,8 @@ def unit_kind(name: str) -> tuple[str, int]:
     """("k" | "q" | "alpha" | "beta" | "ov" | "mlp", layer) for a unit name; ("out", -1) for "output"."""
     if name == "output":
         return "out", -1
+    if name == "readout_router":
+        return "readout_router", -1
     layer, kind = name.split()[:2]
     return kind.lower(), int(layer[1:])
 
@@ -93,13 +95,13 @@ def active_units(lst: Listing) -> list[str]:
         b_any = ly.B.any(axis=-1)                # [H, D]
         if ly.mixer == "btga":
             k_live_m = k_any
-            q_live_m = q_any & b_any & (ly.gamma != 0.0)
+            q_live_m = head_alive[:, None] & q_any
             ov_live_m = ov_w
             a_live = b_live = None
         else:
             k_live_m = k_any & ly.k_conv.any(axis=-1)
-            q_live_m = q_any & b_any & ly.q_conv.any(axis=-1)
-            ov_live_m = ov_w & ly.ov[:, :, 1].any(axis=-1) & ly.v_conv.any(axis=-1)
+            q_live_m = head_alive[:, None] & q_any & ly.q_conv.any(axis=-1)
+            ov_live_m = head_alive[:, None] & ly.ov[:, :, 1].any(axis=-1) & ly.v_conv.any(axis=-1)
             a_live = head_alive & ly.a_read.any(axis=-1)
             b_live = head_alive & ly.b_read.any(axis=-1)
 
@@ -147,14 +149,14 @@ def _layer_live_masks(lst: Listing) -> list[dict]:
         b_any = ly.B.any(axis=-1)                # [H, D]
         if ly.mixer == "btga":
             k_live = k_any
-            q_live = q_any & b_any & (ly.gamma != 0.0)
+            q_live = head_alive[:, None] & q_any
             ov_live = ov_w
             a_live = b_live = None
             a_any = b_any_r = None
         else:
             k_live = k_any & ly.k_conv.any(axis=-1)
-            q_live = q_any & b_any & ly.q_conv.any(axis=-1)
-            ov_live = ov_w & ov_v & ly.v_conv.any(axis=-1)
+            q_live = head_alive[:, None] & q_any & ly.q_conv.any(axis=-1)
+            ov_live = head_alive[:, None] & ov_v & ly.v_conv.any(axis=-1)
             a_any = ly.a_read.any(axis=-1)
             b_any_r = ly.b_read.any(axis=-1)
             a_live = head_alive & a_any
@@ -445,41 +447,60 @@ def _agg_budget_bytes(dev: torch.device) -> int:
 
 def _residual_block_scores_t(
     *,
-    emb_cent: list[torch.Tensor],
-    emb_raw: list[torch.Tensor],
-    unit_cent: torch.Tensor | None,
-    unit_raw: torch.Tensor | Callable[[], torch.Tensor | None] | None,
+    emb_acts: list[torch.Tensor],
+    unit_acts: torch.Tensor | None,
     unit_W: torch.Tensor | None,
     inv_rms: torch.Tensor,
     W_read: torch.Tensor,
     g_pre: torch.Tensor,
     emb_rw: torch.Tensor | None = None,
     bank_rw_slices: list[tuple[int, int, torch.Tensor]] | None = None,
+    r_hat: torch.Tensor | None = None,
+    z_exact: torch.Tensor | None = None,
+    extra_resids: list[torch.Tensor] | None = None,
+    router_dr: torch.Tensor | None = None,
     signed: bool = False,
 ) -> tuple[
+    torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor | None,
     torch.Tensor | None,
     dict | None,
+    torch.Tensor | None,
 ]:
     """Compute exact RelP residual push scores on-device from upstream embeddings (`[E, U_tgt]`)
     and rank-1 unit writers (`[U_up, U_tgt]`) into a target read block `[B, T_r, U_tgt]`.
 
-    Only performs the unsigned `u_abs` pass across all `(U_up, U_tgt)` pairs; when `signed=True`,
-    returns a lightweight context so `_sparse_unit_signed_scores` computes `(u_pos, u_neg)` ONLY
-    for surviving edges above `min_edge`.
+    When `(r_hat, z_exact)` are provided (exact-RMSNorm targets: output gate `g_pre`, bGDN
+    `a_read`/`b_read`), applies the exact RMSNorm radial-projection Jacobian per position before
+    reducing over time so radial residual components cancel identically.
+    When `extra_resids` are provided (active `inject_resid` bridges and/or unbudgeted writers),
+    returns their exact per-column RelP total in `extra_denom` so `share` is never inflated.
+    When `router_dr` is provided (`Δr_router` at a Block AttnRes router site), also returns its
+    exact per-column RelP flow `rb_scores` (`[U_tgt]`) under the same Jacobian.
     """
     B, T_r, U_tgt = g_pre.shape
-    E = len(emb_cent)
+    E = len(emb_acts)
     U_up = 0 if unit_W is None else unit_W.shape[0]
     dev = g_pre.device
     acc_dt = torch.float32 if g_pre.dtype in (torch.float16, torch.bfloat16) else g_pre.dtype
     if U_tgt == 0:
         z_e = torch.zeros((E, 0), dtype=acc_dt, device=dev)
         z_u = torch.zeros((U_up, 0), dtype=acc_dt, device=dev)
-        return (z_e, z_u, z_e if signed else None, z_e if signed else None, None)
+        z_x = torch.zeros(0, dtype=acc_dt, device=dev)
+        return (
+            z_e,
+            z_u,
+            z_x,
+            z_e if signed else None,
+            z_e if signed else None,
+            None,
+            z_x if router_dr is not None else None,
+        )
 
+    d = W_read.shape[-1]
+    inv_d = 1.0 / float(d)
     inv_r = _slice_t(inv_rms, T_r)  # [B, T_r, 1]
     e_inv_r = inv_r if emb_rw is None else (inv_r * _slice_t(emb_rw, T_r))
     rw_sliced = (
@@ -487,6 +508,9 @@ def _residual_block_scores_t(
         if bank_rw_slices
         else None
     )
+    use_exact_norm = (r_hat is not None) and (z_exact is not None)
+    r_hat_t = _slice_t(r_hat, T_r) if use_exact_norm and r_hat is not None else None
+    z_over_d = (z_exact * inv_d) if use_exact_norm and z_exact is not None else None
     budget = _agg_budget_bytes(dev)
     elem_bytes = 8 if acc_dt == torch.float64 else 4
 
@@ -495,49 +519,141 @@ def _residual_block_scores_t(
             for s0, s1, rws in rw_sliced:
                 mat[:, :, s0:s1].mul_(rws)
 
-    def _compute_subset(
-        e_list: list[torch.Tensor],
-        u_acts: torch.Tensor | None,
-        W_r: torch.Tensor,
-        g_p: torch.Tensor,
+    def _resid_vec_scores(
+        vec: torch.Tensor,
+        scale_t: torch.Tensor,
         *,
-        keep_A_sgn: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        n_t = g_p.shape[2]
-        e_scores = torch.zeros((E, n_t), dtype=acc_dt, device=dev)
-        e_pos = torch.zeros((E, n_t), dtype=acc_dt, device=dev) if signed else None
-        e_neg = torch.zeros((E, n_t), dtype=acc_dt, device=dev) if signed else None
-        e_chunk = max(1, min(B, budget // max(1, T_r * n_t * elem_bytes)))
-        for ei, ew in enumerate(e_list):
-            ew_t = _slice_t(ew, T_r)
-            if e_chunk >= B:
-                flow = (ew_t @ W_r.T) * e_inv_r * g_p
-                e_scores[ei] = _tail_agg_tensor(flow.abs().sum(dim=1))
-                if signed and e_pos is not None and e_neg is not None:
-                    e_pos[ei] = _tail_agg_tensor(flow.clamp_min(0).sum(dim=1))
-                    e_neg[ei] = _tail_agg_tensor((-flow).clamp_min(0).sum(dim=1))
-            else:
-                agg_e = _StreamingTailAgg(B)
-                agg_ep = _StreamingTailAgg(B) if signed else None
-                agg_en = _StreamingTailAgg(B) if signed else None
-                for s0 in range(0, B, e_chunk):
-                    s1 = min(B, s0 + e_chunk)
-                    flow = (ew_t[s0:s1] @ W_r.T) * e_inv_r[s0:s1] * g_p[s0:s1]
-                    agg_e.update(flow.abs().sum(dim=1))
-                    if agg_ep is not None and agg_en is not None:
-                        agg_ep.update(flow.clamp_min(0).sum(dim=1))
-                        agg_en.update((-flow).clamp_min(0).sum(dim=1))
-                e_scores[ei] = agg_e.finalize_tensor()
-                if e_pos is not None and e_neg is not None and agg_ep is not None and agg_en is not None:
-                    e_pos[ei] = agg_ep.finalize_tensor()
-                    e_neg[ei] = agg_en.finalize_tensor()
+        want_signed: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        vec_t = _slice_t(vec, T_r)
+        upcast_acc = vec_t.dtype != W_read.dtype
+        if upcast_acc:
+            vec_t = vec_t.to(acc_dt)
+            w_t = W_read.to(acc_dt).T
+            rh_t = r_hat_t.to(acc_dt) if (use_exact_norm and r_hat_t is not None) else None
+            zd_t = z_over_d.to(acc_dt) if (use_exact_norm and z_over_d is not None) else None
+            sc_t = scale_t.to(acc_dt)
+            gp_t = g_pre.to(acc_dt)
+        else:
+            w_t = W_read.T
+            rh_t = r_hat_t
+            zd_t = z_over_d
+            sc_t = scale_t
+            gp_t = g_pre
+        e_chunk = max(1, min(B, budget // max(1, T_r * U_tgt * elem_bytes)))
+        if e_chunk >= B:
+            proj = vec_t @ w_t
+            if use_exact_norm and rh_t is not None and zd_t is not None:
+                proj = proj - (vec_t * rh_t).sum(dim=-1, keepdim=True) * zd_t
+            flow = proj * sc_t * gp_t
+            sc = _tail_agg_tensor(flow.abs().sum(dim=1))
+            if want_signed:
+                return (
+                    sc,
+                    _tail_agg_tensor(flow.clamp_min(0).sum(dim=1)),
+                    _tail_agg_tensor((-flow).clamp_min(0).sum(dim=1)),
+                )
+            return sc, None, None
+        agg_a = _StreamingTailAgg(B)
+        agg_p = _StreamingTailAgg(B) if want_signed else None
+        agg_n = _StreamingTailAgg(B) if want_signed else None
+        for s0 in range(0, B, e_chunk):
+            s1 = min(B, s0 + e_chunk)
+            vt = vec_t[s0:s1]
+            proj = vt @ w_t
+            if use_exact_norm and rh_t is not None and zd_t is not None:
+                proj = proj - (vt * rh_t[s0:s1]).sum(dim=-1, keepdim=True) * zd_t[s0:s1]
+            flow = proj * sc_t[s0:s1] * gp_t[s0:s1]
+            agg_a.update(flow.abs().sum(dim=1))
+            if agg_p is not None and agg_n is not None:
+                agg_p.update(flow.clamp_min(0).sum(dim=1))
+                agg_n.update((-flow).clamp_min(0).sum(dim=1))
+        return (
+            agg_a.finalize_tensor(),
+            agg_p.finalize_tensor() if agg_p is not None else None,
+            agg_n.finalize_tensor() if agg_n is not None else None,
+        )
 
-        u_scores = torch.zeros((U_up, n_t), dtype=acc_dt, device=dev)
-        A_sgn_out: torch.Tensor | None = None
-        if U_up > 0 and u_acts is not None and unit_W is not None:
-            W_dot = (unit_W @ W_r.T).abs()
-            ua_t = _slice_t(u_acts, T_r)
-            if keep_A_sgn:
+    e_scores = torch.zeros((E, U_tgt), dtype=acc_dt, device=dev)
+    e_pos = torch.zeros((E, U_tgt), dtype=acc_dt, device=dev) if signed else None
+    e_neg = torch.zeros((E, U_tgt), dtype=acc_dt, device=dev) if signed else None
+    for ei, ew in enumerate(emb_acts):
+        sc_e, ep_e, en_e = _resid_vec_scores(ew, e_inv_r, want_signed=signed)
+        e_scores[ei] = sc_e
+        if signed and e_pos is not None and e_neg is not None and ep_e is not None and en_e is not None:
+            e_pos[ei] = ep_e
+            e_neg[ei] = en_e
+
+    extra_denom = torch.zeros(U_tgt, dtype=acc_dt, device=dev)
+    if extra_resids:
+        for xr in extra_resids:
+            sc_x, _, _ = _resid_vec_scores(xr, inv_r, want_signed=False)
+            extra_denom.add_(sc_x)
+
+    rb_scores: torch.Tensor | None = None
+    if router_dr is not None:
+        rb_scores, _, _ = _resid_vec_scores(router_dr, inv_r, want_signed=False)
+
+    u_scores = torch.zeros((U_up, U_tgt), dtype=acc_dt, device=dev)
+    A_sgn_out: torch.Tensor | None = None
+    P_sgn_out: torch.Tensor | None = None
+    q_exact_out: torch.Tensor | None = None
+    if U_up > 0 and unit_acts is not None and unit_W is not None:
+        ua_t = _slice_t(unit_acts, T_r)
+        if use_exact_norm and r_hat_t is not None and z_over_d is not None:
+            A_sgn_out = ua_t * inv_r  # [B, T_r, U_up]
+            _apply_bank_rw_(A_sgn_out)
+            r_dot = r_hat_t @ unit_W.T  # [B, T_r, U_up]
+            P_sgn_out = A_sgn_out * r_dot
+            q_exact_out = z_over_d * g_pre  # [B, T_r, U_tgt]
+            W_dot_sgn = unit_W @ W_read.T   # [U_up, U_tgt]
+
+            per_pair = max(1, B * T_r * elem_bytes * 3)
+            if per_pair <= budget:
+                max_pairs = max(1, budget // per_pair)
+                if U_up * U_tgt <= max_pairs:
+                    up_tile = U_up
+                else:
+                    up_tile = min(U_up, max_pairs, max(1, int(math.isqrt(max_pairs * U_up // max(1, U_tgt)))))
+                for u0 in range(0, U_up, up_tile):
+                    u1 = min(U_up, u0 + up_tile)
+                    u_sz = u1 - u0
+                    col_tile = max(1, min(U_tgt, max_pairs // u_sz))
+                    a_sub = A_sgn_out[:, :, u0:u1].to(acc_dt).unsqueeze(-1)  # [B, T_r, u_sz, 1]
+                    p_sub = P_sgn_out[:, :, u0:u1].to(acc_dt).unsqueeze(-1)
+                    for j0 in range(0, U_tgt, col_tile):
+                        j1 = min(U_tgt, j0 + col_tile)
+                        j_sz = j1 - j0
+                        g_sub = g_pre[:, :, j0:j1].to(acc_dt).unsqueeze(-2)
+                        q_sub = q_exact_out[:, :, j0:j1].to(acc_dt).unsqueeze(-2)
+                        w_sub = W_dot_sgn[u0:u1, j0:j1].to(acc_dt).view(1, 1, u_sz, j_sz)
+                        flow_t = a_sub * g_sub * w_sub - p_sub * q_sub
+                        u_scores[u0:u1, j0:j1] = _tail_agg_tensor(flow_t.abs_().sum(dim=1))
+            else:
+                b_chunk = max(1, min(B, budget // max(1, T_r * elem_bytes * 3)))
+                max_pairs = max(1, budget // max(1, b_chunk * T_r * elem_bytes * 3))
+                up_tile = min(U_up, max_pairs, max(1, int(math.isqrt(max_pairs * U_up // max(1, U_tgt)))))
+                for u0 in range(0, U_up, up_tile):
+                    u1 = min(U_up, u0 + up_tile)
+                    u_sz = u1 - u0
+                    col_tile = max(1, min(U_tgt, max_pairs // u_sz))
+                    for j0 in range(0, U_tgt, col_tile):
+                        j1 = min(U_tgt, j0 + col_tile)
+                        j_sz = j1 - j0
+                        w_sub = W_dot_sgn[u0:u1, j0:j1].to(acc_dt).view(1, 1, u_sz, j_sz)
+                        agg_u = _StreamingTailAgg(B)
+                        for s0 in range(0, B, b_chunk):
+                            s1 = min(B, s0 + b_chunk)
+                            a_sub = A_sgn_out[s0:s1, :, u0:u1].to(acc_dt).unsqueeze(-1)
+                            p_sub = P_sgn_out[s0:s1, :, u0:u1].to(acc_dt).unsqueeze(-1)
+                            g_sub = g_pre[s0:s1, :, j0:j1].to(acc_dt).unsqueeze(-2)
+                            q_sub = q_exact_out[s0:s1, :, j0:j1].to(acc_dt).unsqueeze(-2)
+                            flow_t = a_sub * g_sub * w_sub - p_sub * q_sub
+                            agg_u.update(flow_t.abs_().sum(dim=1))
+                        u_scores[u0:u1, j0:j1] = agg_u.finalize_tensor()
+        else:
+            W_dot = (unit_W @ W_read.T).abs()
+            if signed:
                 A_sgn_out = ua_t * inv_r  # [B, T_r, U_up] (fresh tensor; never mutates buffer)
                 _apply_bank_rw_(A_sgn_out)
                 A_abs = A_sgn_out.abs()
@@ -545,29 +661,28 @@ def _residual_block_scores_t(
                 A_abs = ua_t.abs()
                 A_abs.mul_(inv_r)
                 _apply_bank_rw_(A_abs)
-            G_abs = g_p.abs()             # [B, T_r, n_t]
+            G_abs = g_pre.abs()  # [B, T_r, U_tgt]
             is_cpu = dev.type == "cpu"
 
-            # L2-friendly tiling on CUDA (~32MB per pb tile = 524_288 pairs at B=32, bf16)
             pb_elem_bytes = A_abs.element_size()
             if dev.type == "cuda":
                 max_pairs = min(524_288, max(1, (32 * 1024 * 1024) // max(1, B * pb_elem_bytes)))
             else:
                 max_pairs = max(1, budget // max(1, B * elem_bytes))
-            if U_up * n_t <= max_pairs:
+            if U_up * U_tgt <= max_pairs:
                 up_tile = U_up
             else:
-                up_tile = min(U_up, max(1, int(math.isqrt(max_pairs * U_up // max(1, n_t)))))
+                up_tile = min(U_up, max_pairs, max(1, int(math.isqrt(max_pairs * U_up // max(1, U_tgt)))))
             for u0 in range(0, U_up, up_tile):
                 u1 = min(U_up, u0 + up_tile)
                 u_sz = u1 - u0
                 A_sub = A_abs[:, :, u0:u1]
-                col_tile = max(1, min(n_t, max_pairs // u_sz))
+                col_tile = max(1, min(U_tgt, max_pairs // u_sz))
                 A_sub_t = A_sub.transpose(1, 2) if T_r > 1 else None
                 A_sub_0 = A_sub[:, 0, :, None] if T_r == 1 else None
 
-                for j0 in range(0, n_t, col_tile):
-                    j1 = min(n_t, j0 + col_tile)
+                for j0 in range(0, U_tgt, col_tile):
+                    j1 = min(U_tgt, j0 + col_tile)
                     j_sz = j1 - j0
                     W_sub = W_dot[u0:u1, j0:j1]
                     if T_r == 1:
@@ -592,46 +707,20 @@ def _residual_block_scores_t(
                             u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub.to(acc_dt)
                     else:
                         u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub.to(acc_dt)
-        return e_scores, u_scores, e_pos, e_neg, A_sgn_out
-
-    e_sc, u_sc, e_pos, e_neg, A_sgn_cent = _compute_subset(
-        emb_cent, unit_cent, W_read, g_pre, keep_A_sgn=(signed and U_up > 0)
-    )
-
-    # Constant-read fallback (e.g. key-only bTGA query reading a constant anchor slot of pos)
-    tot_j = e_sc.sum(dim=0) + (u_sc.sum(dim=0) if U_up > 0 else 0)
-    g_max = g_pre.abs().amax(dim=(0, 1))
-    zmask = (tot_j <= 1e-12) & (g_max > 1e-9)
-    used_raw_col: torch.Tensor | None = None
-    if bool(zmask.any().item()):
-        used_raw_col = zmask
-        z_idx = zmask.nonzero(as_tuple=False).squeeze(-1)
-        u_raw_mat = unit_raw() if callable(unit_raw) else unit_raw
-        e_raw_sc, u_raw_sc, er_p, er_n, _ = _compute_subset(
-            emb_raw, u_raw_mat, W_read.index_select(0, z_idx), g_pre.index_select(2, z_idx)
-        )
-        e_sc[:, z_idx] = e_raw_sc
-        if U_up > 0:
-            u_sc[:, z_idx] = u_raw_sc
-        if signed and e_pos is not None and e_neg is not None and er_p is not None and er_n is not None:
-            e_pos[:, z_idx] = er_p
-            e_neg[:, z_idx] = er_n
 
     sgn_ctx: dict | None = None
-    if signed and U_up > 0 and A_sgn_cent is not None and unit_W is not None:
+    if signed and U_up > 0 and A_sgn_out is not None and unit_W is not None:
         sgn_ctx = {
-            "A_sgn": A_sgn_cent,
-            "unit_raw": unit_raw,
+            "A_sgn": A_sgn_out,
+            "P_sgn": P_sgn_out,
+            "q_exact": q_exact_out,
             "unit_W": unit_W,
             "W_read": W_read,
             "g_pre": g_pre,
-            "inv_r": inv_r,
-            "rw_sliced": rw_sliced,
-            "used_raw_col": used_raw_col,
             "T_r": T_r,
             "n_cols": U_tgt,
         }
-    return e_sc, u_sc, e_pos, e_neg, sgn_ctx
+    return e_scores, u_scores, extra_denom, e_pos, e_neg, sgn_ctx, rb_scores
 
 
 def _sparse_unit_signed_scores(
@@ -640,7 +729,7 @@ def _sparse_unit_signed_scores(
     sgn_blocks: list[dict],
     acc_dt: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact `(u_pos, u_neg)` ONLY for sparse surviving `(ui_t, uj_t)` residual edges."""
+    """Compute exact per-position `(u_pos, u_neg)` ONLY for sparse surviving `(ui_t, uj_t)` residual edges."""
     n_u = int(ui_t.shape[0])
     dev = ui_t.device
     u_pos_out = torch.zeros(n_u, dtype=acc_dt, device=dev)
@@ -658,6 +747,8 @@ def _sparse_unit_signed_scores(
         W_read: torch.Tensor,
         g_pre: torch.Tensor,
         T_r: int,
+        P_sgn: torch.Tensor | None,
+        q_exact: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         m = int(ui_p.shape[0])
         if m == 0:
@@ -676,13 +767,13 @@ def _sparse_unit_signed_scores(
             ).sum(dim=-1)
             a_c = A_src.index_select(2, ui_c)
             g_c = g_pre.index_select(2, uj_c)
-            if T_r == 1:
-                pb_s_c = a_c[:, 0].to(acc_dt) * g_c[:, 0].to(acc_dt)
-            else:
-                pb_s_c = (a_c.to(acc_dt) * g_c.to(acc_dt)).sum(dim=1)
-            flow_s_c = pb_s_c * w_dot_c.unsqueeze(0)
-            up_r[k0:k1] = _tail_agg_tensor(flow_s_c.clamp_min(0))
-            un_r[k0:k1] = _tail_agg_tensor((-flow_s_c).clamp_min(0))
+            flow_t = a_c.to(acc_dt) * g_c.to(acc_dt) * w_dot_c.view(1, 1, -1)
+            if P_sgn is not None and q_exact is not None:
+                p_c = P_sgn.index_select(2, ui_c).to(acc_dt)
+                q_c = q_exact.index_select(2, uj_c).to(acc_dt)
+                flow_t = flow_t - p_c * q_c
+            up_r[k0:k1] = _tail_agg_tensor(flow_t.clamp_min(0).sum(dim=1))
+            un_r[k0:k1] = _tail_agg_tensor((-flow_t).clamp_min(0).sum(dim=1))
         return up_r, un_r
 
     col_off = 0
@@ -702,42 +793,17 @@ def _sparse_unit_signed_scores(
             ui_b = ui_t.index_select(0, pos_idx)
             uj_b = uj_t.index_select(0, pos_idx) - c0
 
-        A_sgn = blk["A_sgn"]
-        unit_W = blk["unit_W"]
-        W_read = blk["W_read"]
-        g_pre = blk["g_pre"]
-        T_r = int(blk["T_r"])
-        used_raw_col = blk["used_raw_col"]
-
-        if used_raw_col is not None and bool(used_raw_col.index_select(0, uj_b).any().item()):
-            is_raw = used_raw_col.index_select(0, uj_b)
-            cent_i = (~is_raw).nonzero(as_tuple=False).squeeze(-1)
-            raw_i = is_raw.nonzero(as_tuple=False).squeeze(-1)
-            up_b = torch.empty(ui_b.shape[0], dtype=acc_dt, device=dev)
-            un_b = torch.empty(ui_b.shape[0], dtype=acc_dt, device=dev)
-            if int(cent_i.shape[0]) > 0:
-                up_c, un_c = _run_pairs(
-                    ui_b.index_select(0, cent_i), uj_b.index_select(0, cent_i),
-                    A_sgn, unit_W, W_read, g_pre, T_r,
-                )
-                up_b[cent_i] = up_c
-                un_b[cent_i] = un_c
-            if int(raw_i.shape[0]) > 0:
-                u_raw_src = blk["unit_raw"]() if callable(blk["unit_raw"]) else blk["unit_raw"]
-                assert u_raw_src is not None
-                A_sgn_raw = _slice_t(u_raw_src, T_r) * blk["inv_r"]
-                if blk["rw_sliced"]:
-                    for s0, s1, rws in blk["rw_sliced"]:
-                        A_sgn_raw[:, :, s0:s1].mul_(rws)
-                up_r, un_r = _run_pairs(
-                    ui_b.index_select(0, raw_i), uj_b.index_select(0, raw_i),
-                    A_sgn_raw, unit_W, W_read, g_pre, T_r,
-                )
-                up_b[raw_i] = up_r
-                un_b[raw_i] = un_r
-        else:
-            up_b, un_b = _run_pairs(ui_b, uj_b, A_sgn, unit_W, W_read, g_pre, T_r)
-
+        up_b, un_b = _run_pairs(
+            ui_b,
+            uj_b,
+            blk["A_sgn"],
+            blk["unit_W"],
+            blk["W_read"],
+            blk["g_pre"],
+            int(blk["T_r"]),
+            blk.get("P_sgn"),
+            blk.get("q_exact"),
+        )
         if pos_idx is None:
             u_pos_out = up_b
             u_neg_out = un_b
@@ -794,7 +860,7 @@ def _btga_route_scores_layer(
         if nQ * nO <= max_qo:
             q_tile, o_tile = nQ, nO
         else:
-            q_tile = min(nQ, max(1, int(math.isqrt(max_qo * nQ // max(1, nO)))))
+            q_tile = min(nQ, max_qo, max(1, int(math.isqrt(max_qo * nQ // max(1, nO)))))
             o_tile = max(1, min(nO, max_qo // q_tile))
 
         out_t = torch.empty((Hl, nQ, nO), dtype=acc_dt, device=dev)
@@ -874,6 +940,8 @@ def _bgdn_route_scores_layer(
     inv_rms_o = lt["inv_rms_o"]                  # [B, Tq, Hl, 1]
     sg_ov = lt["sig_g"][:, :, :, ov_union]       # [B, Tq, Hl, nO]
     go_ov = lt["ov_grad"][:, :, :, ov_union]     # [B, Tq, Hl, nO]
+    out_raw_grad = lt.get("out_raw_grad")
+    or_grad_ov = out_raw_grad[:, :, :, ov_union] if out_raw_grad is not None else None
     B_mat = lt["B_mat"]                          # [Hl, D, D]
     is_last_only = bool(lt["is_last_only"])
 
@@ -926,14 +994,14 @@ def _bgdn_route_scores_layer(
     B_q_T = None if B_q is None else B_q.transpose(1, 2).contiguous()  # [Hl, D, nQ]
     B_q_4d = None if B_q is None else B_q.unsqueeze(0)                 # [1, Hl, nQ, D]
 
-    # Full-batch centered unrouted K deltas (computed across all B before chunking for exact parity)
+    # Uncentered unrouted K deltas matching relp.py: constant bGDN keys are valid accumulator keys and B==1 works.
     dk_full: dict[int, torch.Tensor] = {}
     uk_idx_t: dict[int, torch.Tensor] = {}
     if has_unrouted:
         for hi, uk in enumerate(unrouted_k_per_hl):
             if uk:
                 kh_u = k_all[:, :, hi, uk].to(work_dt)  # [B, T, nK]
-                dk_full[hi] = kh_u - kh_u.mean(dim=0, keepdim=True)
+                dk_full[hi] = kh_u
                 uk_idx_t[hi] = torch.tensor(uk, dtype=torch.long, device=dev)
 
     # Size batch chunking to stay comfortably within memory budget
@@ -974,11 +1042,14 @@ def _bgdn_route_scores_layer(
         gw = decay_all[s0:s1].transpose(1, 2).to(work_dt)   # [bs, Hl, T]
         bw = b_all[s0:s1].transpose(1, 2).to(work_dt)       # [bs, Hl, T]
         qw = q_all[s0:s1].transpose(1, 2).to(work_dt)       # [bs, Hl, Tq, D]
-        scale_ov = (
-            (inv_rms_o[s0:s1].to(work_dt) * sg_ov[s0:s1].to(work_dt) * go_ov[s0:s1].to(work_dt))
-            .transpose(1, 2)
-            * inv_sqrt_d
-        )  # [bs, Hl, Tq, nO]
+        if or_grad_ov is not None:
+            scale_ov = or_grad_ov[s0:s1].to(work_dt).transpose(1, 2) * inv_sqrt_d  # [bs, Hl, Tq, nO]
+        else:
+            scale_ov = (
+                (inv_rms_o[s0:s1].to(work_dt) * sg_ov[s0:s1].to(work_dt) * go_ov[s0:s1].to(work_dt))
+                .transpose(1, 2)
+                * inv_sqrt_d
+            )  # [bs, Hl, Tq, nO]
 
         da_w = da_all[s0:s1].transpose(1, 2) if (need_alpha and da_all is not None) else None
         db_w = db_all[s0:s1].transpose(1, 2) if (need_beta and db_all is not None) else None
@@ -1147,7 +1218,7 @@ def _bgdn_route_scores_layer(
                         if nQ * nO <= max_qo:
                             qt_sz, ot_sz = nQ, nO
                         else:
-                            qt_sz = min(nQ, max(1, int(math.isqrt(max_qo * nQ // max(1, nO)))))
+                            qt_sz = min(nQ, max_qo, max(1, int(math.isqrt(max_qo * nQ // max(1, nO)))))
                             ot_sz = max(1, min(nO, max_qo // qt_sz))
                         for q0 in range(0, nQ, qt_sz):
                             q1 = min(nQ, q0 + qt_sz)
@@ -1377,6 +1448,8 @@ def trace_listing(
     target_site: tuple[int, int, torch.Tensor] | None = None,
     prepared: PreparedListing | None = None,
     trace_bgdn_route: bool = True,
+    inject_resid: dict[tuple[int | None, str], torch.Tensor] | None = None,
+    include_routers: bool = False,
 ):
     """Trace RelP nodes and real causal edges (`k/q/a/b/v/gate/up/output`, bilinear `K -> Q`,
     and intra-head `Q/ALPHA/BETA -> OV` routing) directly on any `Listing` — including
@@ -1415,6 +1488,7 @@ def trace_listing(
             target_tokens=target_tokens,
             target_site=target_site,
             prepared=prep_eff,
+            inject_resid=inject_resid,
         )
 
     circuit_kl: float | None = None
@@ -1447,31 +1521,102 @@ def trace_listing(
         lst, layer_masks, scores, unit_budget, include_units
     )
 
-    # Build upstream embedding sources (bank 0 under block-routing)
+    # Build upstream embedding sources (bank 0 under block-routing) — uncentered for exact RelP conservation.
     emb_names: list[str] = []
-    emb_cent: list[torch.Tensor] = []
-    emb_raw: list[torch.Tensor] = []
-    for s in ("x", "token", "pos"):
+    emb_acts: list[torch.Tensor] = []
+    for s in ("x", "token", "pos", "bias"):
         if s in trace["emb_writes"]:
-            w = trace["emb_writes"][s]
             emb_names.append(s)
-            emb_raw.append(w)
-            if single_prompt:
-                emb_cent.append(w)
-            elif s == "pos":
-                emb_cent.append(w - w.mean(dim=1, keepdim=True))
-            else:
-                emb_cent.append(w - w.mean(dim=0, keepdim=True))
+            emb_acts.append(trace["emb_writes"][s])
 
-    # Pre-allocated contiguous upstream buffers (eliminates repeated torch.cat + unit_rw expansion)
+    # Track traced residual per bank & explicit `inject_resid` bridges when budgeting or bridging
+    need_untraced = (unit_budget is not None) or bool(inject_resid)
+    traced_banks: dict[int, torch.Tensor] = {}
+    if need_untraced:
+        if emb_acts:
+            traced_banks[0] = sum(emb_acts[1:], emb_acts[0]).clone()
+        else:
+            traced_banks[0] = torch.zeros((B_in, T_in, d), dtype=dt, device=dev)
+    bridge_entries: list[tuple[str, int, torch.Tensor]] = []
+    out_bridges: list[torch.Tensor] = []
+    if inject_resid:
+        T_ro_b = 1 if lst.readout == "last" else T_in
+        for out_key in ((None, "output"), (-1, "output")):
+            if out_key in inject_resid:
+                out_bridges.append(_align_inject_resid(inject_resid[out_key], B_in, T_ro_b, d, dev, dt, expand_br=True))
+    any_omitted_so_far = False
+
+    def _add_to_traced_bank(bank_id: int, delta: torch.Tensor) -> None:
+        if not need_untraced:
+            return
+        b_id = bank_id if use_br else 0
+        if b_id not in traced_banks:
+            traced_banks[b_id] = delta.clone()
+        else:
+            cur = traced_banks[b_id]
+            if cur.shape[1] == delta.shape[1]:
+                traced_banks[b_id] = cur + delta
+            else:
+                traced_banks[b_id] = cur[:, -1:] + delta
+
+    def _record_bridge(name: str, bank_id: int, raw_t: torch.Tensor, Tq_b: int) -> None:
+        b_id = bank_id if use_br else 0
+        inj_t = _align_inject_resid(raw_t, B_in, Tq_b, d, dev, dt, expand_br=True)
+        bridge_entries.append((name, b_id, inj_t))
+
+    def _extra_resids_for(
+        r_site: torch.Tensor | None,
+        rw: torch.Tensor | None,
+        dst_bank: int | None,
+        T_site: int,
+        *,
+        include_out_bridges: bool = False,
+    ) -> list[torch.Tensor]:
+        if not need_untraced:
+            return []
+        has_ob = include_out_bridges and bool(out_bridges)
+        if (not any_omitted_so_far) and (not bridge_entries) and (not has_ob):
+            return []
+        extras: list[torch.Tensor] = []
+        r_bridges_sum: torch.Tensor | None = None
+        for _b_name, b_id, b_t in bridge_entries:
+            bt = _slice_t(b_t, T_site)
+            if use_br and rw is not None:
+                n_src_r = rw.shape[0]
+                slot_r = (n_src_r - 1) if (dst_bank is not None and b_id == dst_bank) else min(b_id, n_src_r - 1)
+                bt = bt * _slice_t(rw[slot_r].unsqueeze(-1), T_site)
+            extras.append(bt)
+            r_bridges_sum = bt if r_bridges_sum is None else (r_bridges_sum + bt)
+        if has_ob:
+            for ob_t in out_bridges:
+                obt = _slice_t(ob_t, T_site)
+                extras.append(obt)
+                r_bridges_sum = obt if r_bridges_sum is None else (r_bridges_sum + obt)
+        if any_omitted_so_far and r_site is not None:
+            r_traced_site: torch.Tensor | None = None
+            for b_id, b_vec in traced_banks.items():
+                bv = _slice_t(b_vec, T_site)
+                if use_br and rw is not None:
+                    n_src_r = rw.shape[0]
+                    slot_r = (n_src_r - 1) if (dst_bank is not None and b_id == dst_bank) else min(b_id, n_src_r - 1)
+                    bv = bv * _slice_t(rw[slot_r].unsqueeze(-1), T_site)
+                r_traced_site = bv if r_traced_site is None else (r_traced_site + bv)
+            r_untr = _slice_t(r_site, T_site)
+            if r_traced_site is not None:
+                r_untr = r_untr - r_traced_site
+            if r_bridges_sum is not None:
+                r_untr = r_untr - r_bridges_sum
+            extras.append(r_untr)
+        return extras
+
+    # Pre-allocated contiguous upstream buffers (uncentered activations for exact RelP conservation)
     up_names: list[str] = []
-    up_cent_buf: torch.Tensor | None = (
+    up_act_buf: torch.Tensor | None = (
         torch.empty((B_in, T_in, n_up_total), dtype=dt, device=dev) if n_up_total > 0 else None
     )
     up_W_buf: torch.Tensor | None = (
         torch.empty((n_up_total, d), dtype=dt, device=dev) if n_up_total > 0 else None
     )
-    up_raw_parts: list[torch.Tensor] = []
     bank_ranges: list[tuple[int, int, int]] = []  # contiguous (start, end, bank_id) ranges (<= 5 entries)
     n_up = 0
 
@@ -1480,15 +1625,15 @@ def trace_listing(
         k = len(names)
         if k == 0:
             return
-        assert up_cent_buf is not None and up_W_buf is not None
+        assert up_act_buf is not None and up_W_buf is not None
         up_names.extend(names)
-        cent_blk = act_blk if single_prompt else (act_blk - act_blk.mean(dim=0, keepdim=True))
         if act_blk.shape[1] == T_in:
-            up_cent_buf[:, :, n_up : n_up + k] = cent_blk
+            up_act_buf[:, :, n_up : n_up + k] = act_blk
         else:
-            up_cent_buf[:, -1:, n_up : n_up + k] = cent_blk
+            up_act_buf[:, -1:, n_up : n_up + k] = act_blk
         up_W_buf[n_up : n_up + k] = W_blk
-        up_raw_parts.append(act_blk)
+        if need_untraced:
+            _add_to_traced_bank(bank_id, act_blk @ W_blk)
         if bank_ranges and bank_ranges[-1][2] == bank_id:
             bank_ranges[-1] = (bank_ranges[-1][0], n_up + k, bank_id)
         else:
@@ -1497,22 +1642,12 @@ def trace_listing(
 
     def _up_tensors(
         target_T: int,
-    ) -> tuple[torch.Tensor | None, Callable[[], torch.Tensor | None] | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if n_up == 0:
-            return None, None, None
-        assert up_cent_buf is not None and up_W_buf is not None
-        n_snap = n_up
-        raw_snap = list(up_raw_parts)
-        u_cent = up_cent_buf[:, :, :n_snap] if target_T == T_in else up_cent_buf[:, -1:, :n_snap]
-        return (
-            u_cent,
-            lambda rs=raw_snap, tT=target_T: (
-                _slice_t(rs[0], tT)
-                if len(rs) == 1
-                else torch.cat([_slice_t(a, tT) for a in rs], dim=-1)
-            ),
-            up_W_buf[:n_snap],
-        )
+            return None, None
+        assert up_act_buf is not None and up_W_buf is not None
+        u_act = up_act_buf[:, :, :n_up] if target_T == T_in else up_act_buf[:, -1:, :n_up]
+        return u_act, up_W_buf[:n_up]
 
     def _bank_rw_for(
         rw: torch.Tensor | None,
@@ -1541,9 +1676,12 @@ def trace_listing(
         e_sc: torch.Tensor,
         u_sc: torch.Tensor,
         u_names_snap: list[str],
+        extra_denom: torch.Tensor | None = None,
         e_pos: torch.Tensor | None = None,
         e_neg: torch.Tensor | None = None,
         sgn_blocks: list[dict] | None = None,
+        router_name: str | None = None,
+        rb_sc: torch.Tensor | None = None,
     ) -> None:
         if not tgt_names:
             return
@@ -1562,7 +1700,35 @@ def trace_listing(
         col_tot = e_sc.sum(dim=0)
         if u_sc.shape[0] > 0:
             col_tot = col_tot + u_sc.sum(dim=0)
+        if extra_denom is not None:
+            col_tot = col_tot + extra_denom
         tgt_tot = torch.zeros(n_tgts, dtype=acc_dt, device=dev).index_add_(0, c2t, col_tot)
+        if router_name is not None and rb_sc is not None:
+            rb_tgt = torch.zeros(n_tgts, dtype=acc_dt, device=dev).index_add_(0, c2t, rb_sc)
+            valid_t = tgt_tot > 0
+            rb_sh = torch.where(
+                valid_t,
+                (rb_tgt / tgt_tot.clamp_min(1e-30)).clamp_max(1.0),
+                torch.zeros_like(rb_tgt),
+            )
+            rb_mask = (rb_tgt > 0) & valid_t & (rb_sh >= min_edge)
+            rb_idx_t = rb_mask.nonzero(as_tuple=False).squeeze(-1)
+            if int(rb_idx_t.shape[0]) > 0:
+                rb_idx_l = rb_idx_t.cpu().tolist()
+                rb_vals_l = rb_tgt.index_select(0, rb_idx_t).cpu().to(torch.float64).tolist()
+                rb_shs_l = rb_sh.index_select(0, rb_idx_t).cpu().to(torch.float64).tolist()
+                tgt_list = list(tgt_id_map.keys())
+                router_edges.extend([
+                    {
+                        "source": router_name,
+                        "target": tgt_list[ti],
+                        "side": "route_bank",
+                        "share": sh_v,
+                        "score": sc_v,
+                        "drop": sh_v,
+                    }
+                    for ti, sc_v, sh_v in zip(rb_idx_l, rb_vals_l, rb_shs_l)
+                ])
         denom = tgt_tot.index_select(0, c2t)  # [U_tgt]
         valid_col = denom > 0
         inv_denom = torch.where(valid_col, 1.0 / denom.clamp_min(1e-30), torch.zeros_like(denom))
@@ -1689,6 +1855,174 @@ def trace_listing(
                 ])
 
     edges: list[dict] = []
+    router_importance: dict[str, dict] = {}
+    router_edges: list[dict] = []
+
+    def _record_router(
+        rname: str,
+        layer_idx: int | None,
+        rkind: str,
+        rw: torch.Tensor | None,
+        rw_grad: torch.Tensor | None,
+        rdots_grad: torch.Tensor | None,
+        rv_key_grad: torch.Tensor | None,
+        rv_dot_g: torch.Tensor | None,
+        router_q_np: np.ndarray,
+        dst_bank: int | None,
+        n_up_cur: int,
+    ) -> None:
+        if rw is None:
+            return
+        acc_dt = torch.float64 if (rw.dtype == torch.float64 and dev.type != "mps") else torch.float32
+        acc_elem = 8 if acc_dt == torch.float64 else 4
+        rw_f = rw.to(acc_dt)  # [N_src, B, T_r]
+        n_src, B_r, T_r = rw_f.shape
+        mean_w = rw_f.mean(dim=(1, 2)).cpu().tolist()
+        var_w = rw_f.var(dim=(1, 2), unbiased=False).cpu().tolist()
+        total_var = float(sum(var_w))
+        max_var = float(max(var_w)) if var_w else 0.0
+
+        if rw_grad is not None:
+            if B_r * T_r == 1:
+                w_cent = rw_f - (1.0 / float(n_src))
+            else:
+                w_cent = rw_f - rw_f.mean(dim=(1, 2), keepdim=True)
+            rw_g_f = rw_grad.to(acc_dt)
+            prod_abs = (w_cent * rw_g_f).abs()
+            relp_val = float(_tail_agg(prod_abs.sum(dim=(0, 2))))
+            bank_relp = _tail_agg(prod_abs.sum(dim=2).transpose(0, 1)).tolist()
+        else:
+            relp_val = 0.0
+            bank_relp = [0.0] * n_src
+
+        top_writers: list[dict] = []
+        if rv_key_grad is not None or rdots_grad is not None:
+            if rv_key_grad is not None:
+                g_vk = rv_key_grad.to(acc_dt)  # [N_src, B, T_r, d]
+            else:
+                assert rdots_grad is not None
+                rq_t = torch.as_tensor(np.ascontiguousarray(router_q_np), dtype=acc_dt, device=dev)
+                g_vk = rdots_grad.to(acc_dt).unsqueeze(-1) * rq_t.view(1, 1, 1, d)
+            u_act_r, u_W_r = _up_tensors(T_r)
+            u_names_r = up_names[:n_up_cur]
+            budget_r = _agg_budget_bytes(dev)
+
+            parts_r: list[torch.Tensor] = []
+            pos_r: list[torch.Tensor] = []
+            neg_r: list[torch.Tensor] = []
+            meta_r: list[tuple[str, int]] = []
+            g_vk0 = g_vk[0]  # [B, T_r, d]
+            for ei, sname in enumerate(emb_names):
+                ew_t = _slice_t(emb_acts[ei], T_r).to(acc_dt)
+                flow_e = (ew_t * g_vk0).sum(dim=-1)
+                parts_r.append(_tail_agg_tensor(flow_e.abs().sum(dim=1)).reshape(1))
+                if signed:
+                    pos_r.append(_tail_agg_tensor(flow_e.clamp_min(0).sum(dim=1)).reshape(1))
+                    neg_r.append(_tail_agg_tensor((-flow_e).clamp_min(0).sum(dim=1)).reshape(1))
+                meta_r.append((sname, 0))
+            if n_up_cur > 0 and u_act_r is not None and u_W_r is not None:
+                ua_t = _slice_t(u_act_r, T_r)
+                for s0, s1, b in bank_ranges:
+                    if s0 >= n_up_cur:
+                        break
+                    s1_eff = min(s1, n_up_cur)
+                    slot = (n_src - 1) if (dst_bank is not None and b == dst_bank) else min(b, n_src - 1)
+                    g_sl = g_vk[slot]  # [B, T_r, d]
+                    u_tile = max(1, min(s1_eff - s0, budget_r // max(1, B_r * T_r * acc_elem * 2)))
+                    for u0 in range(s0, s1_eff, u_tile):
+                        u1 = min(s1_eff, u0 + u_tile)
+                        proj_u = g_sl @ u_W_r[u0:u1].to(acc_dt).T  # [B, T_r, u_sz]
+                        flow_u = ua_t[:, :, u0:u1].to(acc_dt) * proj_u
+                        parts_r.append(_tail_agg_tensor(flow_u.abs().sum(dim=1)))
+                        if signed:
+                            pos_r.append(_tail_agg_tensor(flow_u.clamp_min(0).sum(dim=1)))
+                            neg_r.append(_tail_agg_tensor((-flow_u).clamp_min(0).sum(dim=1)))
+                    meta_r.extend((u_names_r[idx_u], slot) for idx_u in range(s0, s1_eff))
+
+            extra_rt = 0.0
+            if need_untraced and (any_omitted_so_far or bridge_entries):
+                bridges_by_slot: dict[int, torch.Tensor] = {}
+                for _b_name, b_id, b_t in bridge_entries:
+                    slot = (n_src - 1) if (dst_bank is not None and b_id == dst_bank) else min(b_id, n_src - 1)
+                    bt = _slice_t(b_t, T_r).to(acc_dt)
+                    flow_b = (bt * g_vk[slot]).sum(dim=-1)
+                    extra_rt += float(_tail_agg(flow_b.abs().sum(dim=1)))
+                    bridges_by_slot[slot] = bt if slot not in bridges_by_slot else (bridges_by_slot[slot] + bt)
+                if any_omitted_so_far and rv_dot_g is not None:
+                    traced_by_slot: dict[int, torch.Tensor] = {}
+                    for b_id, b_vec in traced_banks.items():
+                        slot = (n_src - 1) if (dst_bank is not None and b_id == dst_bank) else min(b_id, n_src - 1)
+                        bv = _slice_t(b_vec, T_r).to(acc_dt)
+                        traced_by_slot[slot] = bv if slot not in traced_by_slot else (traced_by_slot[slot] + bv)
+                    rdg_acc = rv_dot_g.to(acc_dt)
+                    for sl_i in range(n_src):
+                        known_sl: torch.Tensor | None = None
+                        if sl_i in traced_by_slot:
+                            known_sl = traced_by_slot[sl_i]
+                        if sl_i in bridges_by_slot:
+                            known_sl = (
+                                bridges_by_slot[sl_i]
+                                if known_sl is None
+                                else (known_sl + bridges_by_slot[sl_i])
+                            )
+                        flow_untr = (
+                            rdg_acc[sl_i]
+                            if known_sl is None
+                            else (rdg_acc[sl_i] - (known_sl * g_vk[sl_i]).sum(dim=-1))
+                        )
+                        extra_rt += float(_tail_agg(flow_untr.abs().sum(dim=1)))
+
+            if parts_r:
+                vals_r = torch.cat(parts_r, dim=0).cpu().to(torch.float64).tolist()
+                if signed:
+                    pv_r = torch.cat(pos_r, dim=0).cpu().to(torch.float64).tolist()
+                    nv_r = torch.cat(neg_r, dim=0).cpu().to(torch.float64).tolist()
+                else:
+                    pv_r = nv_r = [0.0] * len(vals_r)
+                rt_items = [
+                    (nm, sl_b, val, pv, nv)
+                    for (nm, sl_b), val, pv, nv in zip(meta_r, vals_r, pv_r, nv_r)
+                    if val > 0.0
+                ]
+            else:
+                rt_items = []
+
+            tot_rt = sum(v for _, _, v, _, _ in rt_items) + extra_rt
+            if tot_rt > 0.0:
+                ranked_rt = sorted(rt_items, key=lambda kv: -kv[2])
+                for idx_rt, (src, sl_b, val, pv, nv) in enumerate(ranked_rt):
+                    sh = val / tot_rt
+                    if idx_rt < 16:
+                        top_writers.append({"source": src, "share": sh, "score": val, "bank": sl_b})
+                    if sh >= min_edge:
+                        rec_r = {
+                            "source": src,
+                            "target": rname,
+                            "side": "router_q",
+                            "share": sh,
+                            "score": val,
+                            "drop": sh,
+                            "bank": sl_b,
+                        }
+                        if signed:
+                            ts_r = pv + nv
+                            rec_r["pos_frac"] = round(pv / ts_r, 4) if ts_r > 1e-12 else 0.5
+                            rec_r["sign"] = round((pv - nv) / ts_r, 4) if ts_r > 1e-12 else 0.0
+                        router_edges.append(rec_r)
+
+        router_importance[rname] = {
+            "name": rname,
+            "layer": layer_idx,
+            "kind": rkind,
+            "relp": relp_val,
+            "inside": 0.0,
+            "bank_relp": bank_relp,
+            "mean_w": mean_w,
+            "var_w": var_w,
+            "total_var": total_var,
+            "max_var": max_var,
+            "top_writers": top_writers,
+        }
 
     with torch.no_grad():
         for l, ly in enumerate(lst.layers):
@@ -1698,10 +2032,30 @@ def trace_listing(
             lm_l = layer_masks[l]
             pl = prep_eff.layers[l] if use_prep and prep_eff is not None else None
             l_bank = (1 + (l // K_br)) if use_br else 0
+            Tq_l = 1 if (lst.readout == "last" and l == L - 1) else T_in
+
+            attn_rname: str | None = None
+            if use_br and ly.attn_router is not None and "attn_rw" in lt:
+                attn_rname = f"L{l} attn_router"
+                _record_router(
+                    attn_rname,
+                    l,
+                    "attn_router",
+                    lt.get("attn_rw"),
+                    lt.get("attn_rw_grad"),
+                    lt.get("attn_rdots_grad"),
+                    lt.get("attn_rv_key_grad"),
+                    lt.get("attn_rv_dot_g"),
+                    ly.attn_router[0],
+                    l_bank,
+                    n_up,
+                )
 
             # 1a. Mixer residual read edges (k, q, v, gate, plus a/b on bGDN)
             if lh:
                 inv_rms_a = lt["inv_rms_attn"]
+                r_attn_l = lt.get("r_attn")
+                nr_exact_l = lt.get("nr_exact")
                 T_full = inv_rms_a.shape[1]
                 T_q = lt["g_g_pre"].shape[1]
                 n_up_snap = n_up
@@ -1740,15 +2094,28 @@ def trace_listing(
                     and pl.Wo_sub is not None
                 )
 
-                full_t_names: list[str] = []
-                full_t_sides: list[str] = []
-                full_W_parts: list[torch.Tensor] = []
-                full_g_parts: list[torch.Tensor] = []
+                # Split LN-rule targets (`k, q, v`) from exact-RMSNorm targets (`a, b, gate`) by time length
+                ln_full_names: list[str] = []
+                ln_full_sides: list[str] = []
+                ln_full_W: list[torch.Tensor] = []
+                ln_full_g: list[torch.Tensor] = []
 
-                q_t_names: list[str] = []
-                q_t_sides: list[str] = []
-                q_W_parts: list[torch.Tensor] = []
-                q_g_parts: list[torch.Tensor] = []
+                ln_q_names: list[str] = []
+                ln_q_sides: list[str] = []
+                ln_q_W: list[torch.Tensor] = []
+                ln_q_g: list[torch.Tensor] = []
+
+                ex_full_names: list[str] = []
+                ex_full_sides: list[str] = []
+                ex_full_W: list[torch.Tensor] = []
+                ex_full_g: list[torch.Tensor] = []
+                ex_full_z: list[torch.Tensor] = []
+
+                ex_q_names: list[str] = []
+                ex_q_sides: list[str] = []
+                ex_q_W: list[torch.Tensor] = []
+                ex_q_g: list[torch.Tensor] = []
+                ex_q_z: list[torch.Tensor] = []
 
                 def _add_side_group(
                     g_src: torch.Tensor,
@@ -1757,6 +2124,7 @@ def trace_listing(
                     s_cols: list[int],
                     w_dev_src: torch.Tensor | None,
                     w_np_rows: list[np.ndarray] | None,
+                    z_src: torch.Tensor | None = None,
                 ) -> None:
                     if not s_cols:
                         return
@@ -1767,16 +2135,31 @@ def trace_listing(
                         if w_dev_src is not None
                         else T_(np.stack(w_np_rows, axis=0))
                     )
-                    if g_src.shape[1] == T_full and T_full != T_q:
-                        full_t_names.extend(s_names)
-                        full_t_sides.extend([s_side] * len(s_names))
-                        full_W_parts.append(w_sel)
-                        full_g_parts.append(g_sel)
+                    is_full = g_src.shape[1] == T_full and T_full != T_q
+                    if z_src is not None and nr_exact_l is not None:
+                        z_sel = z_src.index_select(2, col_idx_t)
+                        if is_full:
+                            ex_full_names.extend(s_names)
+                            ex_full_sides.extend([s_side] * len(s_names))
+                            ex_full_W.append(w_sel)
+                            ex_full_g.append(g_sel)
+                            ex_full_z.append(z_sel)
+                        else:
+                            ex_q_names.extend(s_names)
+                            ex_q_sides.extend([s_side] * len(s_names))
+                            ex_q_W.append(w_sel)
+                            ex_q_g.append(g_sel)
+                            ex_q_z.append(z_sel)
+                    elif is_full:
+                        ln_full_names.extend(s_names)
+                        ln_full_sides.extend([s_side] * len(s_names))
+                        ln_full_W.append(w_sel)
+                        ln_full_g.append(g_sel)
                     else:
-                        q_t_names.extend(s_names)
-                        q_t_sides.extend([s_side] * len(s_names))
-                        q_W_parts.append(w_sel)
-                        q_g_parts.append(g_sel)
+                        ln_q_names.extend(s_names)
+                        ln_q_sides.extend([s_side] * len(s_names))
+                        ln_q_W.append(w_sel)
+                        ln_q_g.append(g_sel)
 
                 a_names: list[str] = []
                 a_cols: list[int] = []
@@ -1862,8 +2245,8 @@ def trace_listing(
                     w_a_src = pl.W_all_sub[3 * HlD : 3 * HlD + Hl] if (use_pl_bgdn and pl is not None and pl.W_all_sub is not None) else None
                     w_b_src = pl.W_all_sub[3 * HlD + Hl :] if (use_pl_bgdn and pl is not None and pl.W_all_sub is not None) else None
                     w_g_src = pl.W_g_sub if (use_pl_bgdn and pl is not None) else None
-                    _add_side_group(lt["g_a_pre"], a_names, "a", a_cols, w_a_src, a_W_np)
-                    _add_side_group(lt["g_b_pre"], b_names, "b", b_cols, w_b_src, b_W_np)
+                    _add_side_group(lt["g_a_pre"], a_names, "a", a_cols, w_a_src, a_W_np, z_src=lt.get("z_a_pre"))
+                    _add_side_group(lt["g_b_pre"], b_names, "b", b_cols, w_b_src, b_W_np, z_src=lt.get("z_b_pre"))
                 else:
                     w_q_src = pl.W_qg[:HlD] if (use_pl_btga and pl is not None and pl.W_qg is not None) else None
                     w_g_src = pl.W_qg[HlD:] if (use_pl_btga and pl is not None and pl.W_qg is not None) else None
@@ -1873,41 +2256,60 @@ def trace_listing(
                 _add_side_group(lt["g_k_pre"], k_names, "k", k_cols, w_k_src, k_W_np)
                 _add_side_group(lt["g_q_pre"], q_s_names, "q", q_s_cols, w_q_src, q_s_W_np)
                 _add_side_group(lt["g_v_pre"], v_names, "v", v_cols, w_v_src, v_W_np)
-                _add_side_group(lt["g_g_pre"], g_names, "gate", g_cols, w_g_src, g_W_np)
+                _add_side_group(lt["g_g_pre"], g_names, "gate", g_cols, w_g_src, g_W_np, z_src=lt.get("z_g_pre"))
 
                 comb_names: list[str] = []
                 comb_sides: list[str] = []
                 e_parts: list[torch.Tensor] = []
                 u_parts: list[torch.Tensor] = []
+                x_parts: list[torch.Tensor] = []
+                rb_parts: list[torch.Tensor] = []
                 ep_parts: list[torch.Tensor] = []
                 en_parts: list[torch.Tensor] = []
                 sgn_blocks: list[dict] = []
-                for t_nms, t_sds, w_parts, g_parts in (
-                    (full_t_names, full_t_sides, full_W_parts, full_g_parts),
-                    (q_t_names, q_t_sides, q_W_parts, q_g_parts),
+                extra_by_T: dict[int, list[torch.Tensor]] = {}
+                attn_dr = lt.get("attn_dr_router") if attn_rname is not None else None
+                for t_nms, t_sds, w_parts, g_parts, z_parts in (
+                    (ln_full_names, ln_full_sides, ln_full_W, ln_full_g, None),
+                    (ln_q_names, ln_q_sides, ln_q_W, ln_q_g, None),
+                    (ex_full_names, ex_full_sides, ex_full_W, ex_full_g, ex_full_z),
+                    (ex_q_names, ex_q_sides, ex_q_W, ex_q_g, ex_q_z),
                 ):
                     if not t_nms:
                         continue
                     g_cat = g_parts[0] if len(g_parts) == 1 else torch.cat(g_parts, dim=-1)
                     W_cat = w_parts[0] if len(w_parts) == 1 else torch.cat(w_parts, dim=0)
-                    u_cent, u_raw_fn, u_W = _up_tensors(g_cat.shape[1])
-                    e_b, u_b, ep_b, en_b, sgn_ctx = _residual_block_scores_t(
-                        emb_cent=emb_cent,
-                        emb_raw=emb_raw,
-                        unit_cent=u_cent,
-                        unit_raw=u_raw_fn,
+                    z_cat = (
+                        None
+                        if z_parts is None
+                        else (z_parts[0] if len(z_parts) == 1 else torch.cat(z_parts, dim=-1))
+                    )
+                    T_g = g_cat.shape[1]
+                    u_act, u_W = _up_tensors(T_g)
+                    if T_g not in extra_by_T:
+                        extra_by_T[T_g] = _extra_resids_for(r_attn_l, lt.get("attn_rw"), l_bank, T_g)
+                    e_b, u_b, x_b, ep_b, en_b, sgn_ctx, rb_b = _residual_block_scores_t(
+                        emb_acts=emb_acts,
+                        unit_acts=u_act,
                         unit_W=u_W,
                         inv_rms=inv_rms_a,
                         W_read=W_cat,
                         g_pre=g_cat,
                         emb_rw=emb_rw_a,
                         bank_rw_slices=bank_rw_a,
+                        r_hat=nr_exact_l if z_cat is not None else None,
+                        z_exact=z_cat,
+                        extra_resids=extra_by_T[T_g],
+                        router_dr=attn_dr,
                         signed=signed,
                     )
                     comb_names.extend(t_nms)
                     comb_sides.extend(t_sds)
                     e_parts.append(e_b)
                     u_parts.append(u_b)
+                    x_parts.append(x_b)
+                    if rb_b is not None:
+                        rb_parts.append(rb_b)
                     if signed:
                         assert ep_b is not None and en_b is not None
                         ep_parts.append(ep_b)
@@ -1921,24 +2323,30 @@ def trace_listing(
                         e_parts[0] if len(e_parts) == 1 else torch.cat(e_parts, dim=1),
                         u_parts[0] if len(u_parts) == 1 else torch.cat(u_parts, dim=1),
                         u_names_snap,
+                        extra_denom=x_parts[0] if len(x_parts) == 1 else torch.cat(x_parts, dim=0),
                         e_pos=(ep_parts[0] if len(ep_parts) == 1 else torch.cat(ep_parts, dim=1)) if signed else None,
                         e_neg=(en_parts[0] if len(en_parts) == 1 else torch.cat(en_parts, dim=1)) if signed else None,
                         sgn_blocks=sgn_blocks if signed else None,
+                        router_name=attn_rname if rb_parts else None,
+                        rb_sc=(rb_parts[0] if len(rb_parts) == 1 else torch.cat(rb_parts, dim=0)) if rb_parts else None,
                     )
                 sgn_blocks.clear()
 
-                # 2. Bilinear K -> Q edges (B_h) across all live heads (NumPy vectorized)
+                # 2. Bilinear K -> Q edges (B_h) across all live heads (denominator over ALL D keys)
                 k_has_q_h: list[set[int]] = []
                 for hl_pos, h in enumerate(lh):
                     k_kept = k_kept_h[hl_pos]
                     q_kept = q_kept_h[hl_pos]
                     k_has_q: set[int] = set()
                     if q_kept and k_kept:
-                        b_sub = ly.B[h][np.ix_(q_kept, k_kept)].astype(np.float64)
-                        sc_sub = scores["B"][l, h][np.ix_(q_kept, k_kept)]
+                        b_all = ly.B[h][q_kept, :dh_l].astype(np.float64)
+                        sc_all = scores["B"][l, h][q_kept, :dh_l]
+                        valid_all = (b_all != 0.0) & (sc_all > 0.0)
+                        tot_b = np.where(valid_all, sc_all, 0.0).sum(axis=1, keepdims=True)
+                        b_sub = b_all[:, k_kept]
+                        sc_sub = sc_all[:, k_kept]
                         valid_m = (b_sub != 0.0) & (sc_sub > 0.0)
                         sc_eff = np.where(valid_m, sc_sub, 0.0)
-                        tot_b = sc_eff.sum(axis=1, keepdims=True)
                         sh = np.where(tot_b > 0.0, sc_eff / np.where(tot_b > 0.0, tot_b, 1.0), 0.0)
                         qi_nz, kj_nz = np.nonzero(valid_m & (tot_b > 0.0) & (sh >= min_edge))
                         if len(qi_nz):
@@ -1958,25 +2366,35 @@ def trace_listing(
                                 k_has_q.add(j_ch)
                     k_has_q_h.append(k_has_q)
 
-                # 3. Head-batched intra-head routing (Q / ALPHA / BETA -> OV) (NumPy vectorized emission)
-                q_union = sorted({c for qs in q_kept_h for c in qs})
+                # 3. Head-batched intra-head routing (Q / ALPHA / BETA -> OV) with full-Q denominator & noise gate
+                q_all_h = [
+                    q_kept_h[hl_pos]
+                    if unit_budget is None
+                    else sorted(set(q_kept_h[hl_pos]) | set(np.flatnonzero(lm_l["q_live"][h]).tolist()))
+                    for hl_pos, h in enumerate(lh)
+                ]
+                q_eval_union = sorted({c for qs in q_all_h for c in qs})
                 ov_union = sorted({c for ovs in ov_kept_h for c in ovs})
-                q_pos_map = {c: idx for idx, c in enumerate(q_union)}
+                q_pos_map = {c: idx for idx, c in enumerate(q_eval_union)}
                 ov_pos_map = {c: idx for idx, c in enumerate(ov_union)}
 
                 if ov_union:
                     if ly.mixer == "btga":
-                        q_route_all = _btga_route_scores_layer(lt, q_union, ov_union)
+                        q_route_all = _btga_route_scores_layer(lt, q_eval_union, ov_union)
                         for hl_pos, h in enumerate(lh):
                             q_kept, ov_kept = q_kept_h[hl_pos], ov_kept_h[hl_pos]
                             if not q_kept or not ov_kept:
                                 continue
+                            q_all_idxs = [q_pos_map[i] for i in q_all_h[hl_pos]]
                             q_idxs = [q_pos_map[i] for i in q_kept]
                             o_idxs = [ov_pos_map[c] for c in ov_kept]
+                            vals_all = q_route_all[hl_pos][np.ix_(q_all_idxs, o_idxs)]
+                            tot_r = np.where(vals_all > 0.0, vals_all, 0.0).sum(axis=0, keepdims=True)
+                            ov_relp = scores["ov"][l, h, ov_kept][None, :]
+                            route_ok = (tot_r > 0.0) & (tot_r >= min_edge * ov_relp)
                             vals = q_route_all[hl_pos][np.ix_(q_idxs, o_idxs)]  # [nQ_h, nO_h]
-                            tot_r = vals.sum(axis=0, keepdims=True)
-                            sh = np.where(tot_r > 0.0, vals / np.where(tot_r > 0.0, tot_r, 1.0), 0.0)
-                            oj_nz, qi_nz = np.nonzero(((vals > 0.0) & (tot_r > 0.0) & (sh >= min_edge)).T)
+                            sh = np.where(route_ok, vals / np.where(tot_r > 0.0, tot_r, 1.0), 0.0)
+                            oj_nz, qi_nz = np.nonzero(((vals > 0.0) & route_ok & (sh >= min_edge)).T)
                             if len(oj_nz):
                                 edges.extend([
                                     {
@@ -1990,6 +2408,8 @@ def trace_listing(
                                     for oj_i, qi_i in zip(oj_nz.tolist(), qi_nz.tolist())
                                 ])
                     elif trace_bgdn_route:  # bgdn
+                        a_live_m = lm_l["a_live"]
+                        b_live_m = lm_l["b_live"]
                         need_a_h = [
                             (h in a_kept_l) and (float(scores["alpha"][l, h]) > 0.0)
                             for h in lh
@@ -1997,6 +2417,16 @@ def trace_listing(
                         need_b_h = [
                             (h in b_kept_l) and (float(scores["beta"][l, h]) > 0.0)
                             for h in lh
+                        ]
+                        need_a_all = [
+                            (need_a_h[hl_pos] or (unit_budget is not None and a_live_m is not None and bool(a_live_m[h])))
+                            and (float(scores["alpha"][l, h]) > 0.0)
+                            for hl_pos, h in enumerate(lh)
+                        ]
+                        need_b_all = [
+                            (need_b_h[hl_pos] or (unit_budget is not None and b_live_m is not None and bool(b_live_m[h])))
+                            and (float(scores["beta"][l, h]) > 0.0)
+                            for hl_pos, h in enumerate(lh)
                         ]
                         unrouted_k_h = [
                             [j for j in k_kept_h[hl_pos] if j not in k_has_q_h[hl_pos]]
@@ -2010,23 +2440,23 @@ def trace_listing(
                                 np.array_equal(ly.B[lh], np.broadcast_to(eye_d, (Hl, dh_l, dh_l)))
                             )
                         if b_is_eye_full_cpu:
-                            b_is_eye_cpu = bool(q_union)
-                        elif q_union:
-                            eye_q = np.eye(dh_l, dtype=ly.B.dtype)[q_union]
+                            b_is_eye_cpu = bool(q_eval_union)
+                        elif q_eval_union:
+                            eye_q = np.eye(dh_l, dtype=ly.B.dtype)[q_eval_union]
                             b_is_eye_cpu = bool(
                                 np.array_equal(
-                                    ly.B[lh][:, q_union, :],
-                                    np.broadcast_to(eye_q, (Hl, len(q_union), dh_l)),
+                                    ly.B[lh][:, q_eval_union, :],
+                                    np.broadcast_to(eye_q, (Hl, len(q_eval_union), dh_l)),
                                 )
                             )
                         else:
                             b_is_eye_cpu = False
                         q_sc_all, a_sc_all, b_sc_all, k_scs = _bgdn_route_scores_layer(
                             lt,
-                            q_union,
+                            q_eval_union,
                             ov_union,
-                            need_alpha=any(need_a_h),
-                            need_beta=any(need_b_h),
+                            need_alpha=any(need_a_all),
+                            need_beta=any(need_b_all),
                             unrouted_k_per_hl=unrouted_k_h,
                             b_is_eye=b_is_eye_cpu,
                             b_is_eye_full=b_is_eye_full_cpu,
@@ -2039,27 +2469,41 @@ def trace_listing(
                             uk = unrouted_k_h[hl_pos]
                             row_blocks: list[np.ndarray] = []
                             src_names: list[str] = []
+                            tot_r = np.zeros((1, len(ov_kept)), dtype=np.float64)
+                            if q_all_h[hl_pos]:
+                                q_all_idxs = [q_pos_map[i] for i in q_all_h[hl_pos]]
+                                qa_blk = q_sc_all[hl_pos][np.ix_(q_all_idxs, o_idxs)]
+                                tot_r = tot_r + np.where(qa_blk > 0.0, qa_blk, 0.0).sum(axis=0, keepdims=True)
                             if q_kept:
                                 q_idxs = [q_pos_map[i] for i in q_kept]
                                 row_blocks.append(q_sc_all[hl_pos][np.ix_(q_idxs, o_idxs)])
                                 src_names.extend(f"L{l} Q {h}.{i}" for i in q_kept)
-                            if need_a_h[hl_pos]:
-                                row_blocks.append(a_sc_all[hl_pos, o_idxs][None, :])
-                                src_names.append(f"L{l} ALPHA {h}")
-                            if need_b_h[hl_pos]:
-                                row_blocks.append(b_sc_all[hl_pos, o_idxs][None, :])
-                                src_names.append(f"L{l} BETA {h}")
+                            if need_a_all[hl_pos]:
+                                a_row = a_sc_all[hl_pos, o_idxs][None, :]
+                                tot_r = tot_r + np.where(a_row > 0.0, a_row, 0.0)
+                                if need_a_h[hl_pos]:
+                                    row_blocks.append(a_row)
+                                    src_names.append(f"L{l} ALPHA {h}")
+                            if need_b_all[hl_pos]:
+                                b_row = b_sc_all[hl_pos, o_idxs][None, :]
+                                tot_r = tot_r + np.where(b_row > 0.0, b_row, 0.0)
+                                if need_b_h[hl_pos]:
+                                    row_blocks.append(b_row)
+                                    src_names.append(f"L{l} BETA {h}")
                             if uk:
-                                row_blocks.append(k_scs[hl_pos][:, o_idxs])
+                                k_blk = k_scs[hl_pos][:, o_idxs]
+                                tot_r = tot_r + np.where(k_blk > 0.0, k_blk, 0.0).sum(axis=0, keepdims=True)
+                                row_blocks.append(k_blk)
                                 src_names.extend(f"L{l} K {h}.{j}" for j in uk)
                             if not row_blocks:
                                 continue
                             mat = row_blocks[0] if len(row_blocks) == 1 else np.concatenate(row_blocks, axis=0)
                             pos_m = mat > 0.0
                             mat_pos = np.where(pos_m, mat, 0.0)
-                            tot_r = mat_pos.sum(axis=0, keepdims=True)
-                            sh = np.where(tot_r > 0.0, mat_pos / np.where(tot_r > 0.0, tot_r, 1.0), 0.0)
-                            oj_nz, si_nz = np.nonzero((pos_m & (tot_r > 0.0) & (sh >= min_edge)).T)
+                            ov_relp = scores["ov"][l, h, ov_kept][None, :]
+                            route_ok = (tot_r > 0.0) & (tot_r >= min_edge * ov_relp)
+                            sh = np.where(route_ok, mat_pos / np.where(tot_r > 0.0, tot_r, 1.0), 0.0)
+                            oj_nz, si_nz = np.nonzero((pos_m & route_ok & (sh >= min_edge)).T)
                             if len(oj_nz):
                                 edges.extend([
                                     {
@@ -2083,16 +2527,21 @@ def trace_listing(
                     if (use_pl_btga and pl is not None)
                     else (pl.Wo_sub if (use_pl_bgdn and pl is not None) else None)
                 )
+                ov_w_m = lm_l["ov_w"]
                 for hl_pos, h in enumerate(lh):
                     os_h = ov_kept_h[hl_pos]
                     if not os_h:
                         continue
                     base_col = hl_pos * dh_l
                     for c in os_h:
+                        if not ov_w_m[h, c]:
+                            continue
                         ov_add_names.append(f"L{l} OV {h}.{c}")
                         ov_cols.append(base_col + c)
                         if wo_dev_src is None:
                             ov_W_rows.append(ly.ov[h, c, 2])
+                if len(ov_cols) < int((ov_w_m & lm_l["ov_live"])[lh].sum()):
+                    any_omitted_so_far = True
                 if ov_cols:
                     if len(ov_cols) == HlD and ov_cols[0] == 0 and ov_cols[-1] == HlD - 1:
                         ov_blk = ov_act_l
@@ -2107,9 +2556,29 @@ def trace_listing(
                         )
                     _append_up_block(ov_add_names, ov_blk, ov_W_t, l_bank)
 
-            # 1b. MLP residual read edges (gate, up)
+            if inject_resid and (l, "attn") in inject_resid:
+                _record_bridge(f"bridge:L{l}.attn", l_bank, inject_resid[(l, "attn")], Tq_l)
+
+            # 1b. MLP router & MLP residual read edges (gate, up)
+            mlp_rname: str | None = None
+            if use_br and ly.mlp_router is not None and "mlp_rw" in lt:
+                mlp_rname = f"L{l} mlp_router"
+                _record_router(
+                    mlp_rname,
+                    l,
+                    "mlp_router",
+                    lt.get("mlp_rw"),
+                    lt.get("mlp_rw_grad"),
+                    lt.get("mlp_rdots_grad"),
+                    lt.get("mlp_rv_key_grad"),
+                    lt.get("mlp_rv_dot_g"),
+                    ly.mlp_router[0],
+                    l_bank,
+                    n_up,
+                )
             if M > 0 and "mlp_act" in lt:
-                u_cent_m, u_raw_fn_m, u_W_m = _up_tensors(lt["inv_rms_mlp"].shape[1])
+                T_mlp = lt["inv_rms_mlp"].shape[1]
+                u_act_m, u_W_m = _up_tensors(T_mlp)
                 n_up_m = n_up
                 u_names_m = up_names[:n_up_m]
                 emb_rw_m, bank_rw_m = _bank_rw_for(lt.get("mlp_rw"), l_bank, n_up_m)
@@ -2179,17 +2648,19 @@ def trace_listing(
                             m_W_parts.append(T_(ly.mlp[up_u, 1]))
                     W_m_t = m_W_parts[0] if len(m_W_parts) == 1 else torch.cat(m_W_parts, dim=0)
                     g_m_cat = m_g_parts[0] if len(m_g_parts) == 1 else torch.cat(m_g_parts, dim=-1)
-                    e_m, u_m, ep_m, en_m, sgn_ctx_m = _residual_block_scores_t(
-                        emb_cent=emb_cent,
-                        emb_raw=emb_raw,
-                        unit_cent=u_cent_m,
-                        unit_raw=u_raw_fn_m,
+                    extras_m = _extra_resids_for(lt.get("r_mlp"), lt.get("mlp_rw"), l_bank, T_mlp)
+                    mlp_dr = lt.get("mlp_dr_router") if mlp_rname is not None else None
+                    e_m, u_m, x_m, ep_m, en_m, sgn_ctx_m, rb_m = _residual_block_scores_t(
+                        emb_acts=emb_acts,
+                        unit_acts=u_act_m,
                         unit_W=u_W_m,
                         inv_rms=lt["inv_rms_mlp"],
                         W_read=W_m_t,
                         g_pre=g_m_cat,
                         emb_rw=emb_rw_m,
                         bank_rw_slices=bank_rw_m,
+                        extra_resids=extras_m,
+                        router_dr=mlp_dr,
                         signed=signed,
                     )
                     _emit_normalized_residual(
@@ -2198,12 +2669,17 @@ def trace_listing(
                         e_m,
                         u_m,
                         u_names_m,
+                        extra_denom=x_m,
                         e_pos=ep_m if signed else None,
                         e_neg=en_m if signed else None,
                         sgn_blocks=([sgn_ctx_m] if sgn_ctx_m is not None else []) if signed else None,
+                        router_name=mlp_rname if rb_m is not None else None,
+                        rb_sc=rb_m,
                     )
 
                 mlp_act_l = lt["mlp_act"]
+                if len(m_u_ids) < len(live_mlp_l):
+                    any_omitted_so_far = True
                 if m_u_ids:
                     m_add_names = [f"L{l} MLP {u}" for u in m_u_ids]
                     if len(m_pos_ids) == Ml and m_pos_ids[0] == 0 and m_pos_ids[-1] == Ml - 1:
@@ -2223,73 +2699,117 @@ def trace_listing(
                         )
                     _append_up_block(m_add_names, m_blk, m_W_t, l_bank)
 
-        # 1c. Readout ("output") residual edges
+            if inject_resid and (l, "mlp") in inject_resid:
+                _record_bridge(f"bridge:L{l}.mlp", l_bank, inject_resid[(l, "mlp")], Tq_l)
+
+        # 1c. Readout router & readout ("output") residual edges
+        if use_br and lst.readout_router is not None and trace.get("readout_rw") is not None:
+            _record_router(
+                "readout_router",
+                None,
+                "readout_router",
+                trace.get("readout_rw"),
+                trace.get("readout_rw_grad"),
+                trace.get("readout_rdots_grad"),
+                trace.get("readout_rv_key_grad"),
+                trace.get("readout_rv_dot_g"),
+                lst.readout_router[0],
+                None,
+                n_up,
+            )
         if lst.reads.any():
             g_nr_out = trace["g_nr_out"]
             inv_rms_out = trace["inv_rms_out"]
+            nr_out = trace.get("nr_out")
+            # Exact RMSNorm radial-projection Jacobian so W_U-nullspace temperature neurons get true edges
+            if nr_out is not None:
+                dot_ng = (nr_out * g_nr_out).sum(dim=-1, keepdim=True) * (1.0 / float(d))
+                g_r_out = inv_rms_out * (g_nr_out - dot_ng * nr_out)
+            else:
+                g_r_out = inv_rms_out * g_nr_out
             T_out = g_nr_out.shape[1]
             B_n = g_nr_out.shape[0]
-            u_cent_o, u_raw_fn_o, u_W_o = _up_tensors(T_out)
+            u_act_o, u_W_o = _up_tensors(T_out)
             emb_rw_o, bank_rw_o = _bank_rw_for(trace.get("readout_rw"), None, n_up)
             budget_o = _agg_budget_bytes(dev)
 
-            def _readout_scores(e_src: list[torch.Tensor], u_src: torch.Tensor | None) -> list[tuple[str, float, float, float]]:
-                parts_o: list[torch.Tensor] = []
-                pos_o: list[torch.Tensor] = []
-                neg_o: list[torch.Tensor] = []
-                names_o: list[str] = []
-                inv_s = inv_rms_out.squeeze(-1)
-                e_inv_s = inv_s if emb_rw_o is None else (inv_s * _slice_t(emb_rw_o, T_out).squeeze(-1))
-                rw_o_sl = (
-                    [(s0, s1, _slice_t(rws, T_out)) for s0, s1, rws in bank_rw_o]
-                    if bank_rw_o
-                    else None
-                )
-                for ei, sname in enumerate(emb_names):
-                    ew_t = _slice_t(e_src[ei], T_out)
-                    flow_e = (ew_t * g_nr_out).sum(dim=-1) * e_inv_s
-                    parts_o.append(_tail_agg_tensor(flow_e.abs().sum(dim=1)).reshape(1))
+            parts_o: list[torch.Tensor] = []
+            pos_o: list[torch.Tensor] = []
+            neg_o: list[torch.Tensor] = []
+            names_o: list[str] = []
+            e_rw_s = None if emb_rw_o is None else _slice_t(emb_rw_o, T_out).squeeze(-1)
+            rw_o_sl = (
+                [(s0, s1, _slice_t(rws, T_out)) for s0, s1, rws in bank_rw_o]
+                if bank_rw_o
+                else None
+            )
+            for ei, sname in enumerate(emb_names):
+                ew_t = _slice_t(emb_acts[ei], T_out)
+                flow_e = (ew_t * g_r_out).sum(dim=-1)
+                if e_rw_s is not None:
+                    flow_e = flow_e * e_rw_s
+                parts_o.append(_tail_agg_tensor(flow_e.abs().sum(dim=1)).reshape(1))
+                if signed:
+                    pos_o.append(_tail_agg_tensor(flow_e.clamp_min(0).sum(dim=1)).reshape(1))
+                    neg_o.append(_tail_agg_tensor((-flow_e).clamp_min(0).sum(dim=1)).reshape(1))
+                names_o.append(sname)
+            if n_up > 0 and u_act_o is not None and u_W_o is not None:
+                ua_t = _slice_t(u_act_o, T_out)
+                U_o = n_up
+                u_tile = max(1, min(U_o, budget_o // max(1, B_n * T_out * 4)))
+                for u0 in range(0, U_o, u_tile):
+                    u1 = min(U_o, u0 + u_tile)
+                    proj = g_r_out @ u_W_o[u0:u1].T
+                    flow_u = ua_t[:, :, u0:u1] * proj
+                    if rw_o_sl:
+                        for s0, s1, rws in rw_o_sl:
+                            ov0 = max(u0, s0)
+                            ov1 = min(u1, s1)
+                            if ov0 < ov1:
+                                flow_u[:, :, ov0 - u0 : ov1 - u0].mul_(rws)
+                    parts_o.append(_tail_agg_tensor(flow_u.abs().sum(dim=1)))
                     if signed:
-                        pos_o.append(_tail_agg_tensor(flow_e.clamp_min(0).sum(dim=1)).reshape(1))
-                        neg_o.append(_tail_agg_tensor((-flow_e).clamp_min(0).sum(dim=1)).reshape(1))
-                    names_o.append(sname)
-                if n_up > 0 and u_src is not None and u_W_o is not None:
-                    ua_t = _slice_t(u_src, T_out)
-                    U_o = n_up
-                    u_tile = max(1, min(U_o, budget_o // max(1, B_n * T_out * 4)))
-                    for u0 in range(0, U_o, u_tile):
-                        u1 = min(U_o, u0 + u_tile)
-                        proj = g_nr_out @ u_W_o[u0:u1].T
-                        flow_u = ua_t[:, :, u0:u1] * inv_rms_out * proj
-                        if rw_o_sl:
-                            for s0, s1, rws in rw_o_sl:
-                                ov0 = max(u0, s0)
-                                ov1 = min(u1, s1)
-                                if ov0 < ov1:
-                                    flow_u[:, :, ov0 - u0 : ov1 - u0].mul_(rws)
-                        parts_o.append(_tail_agg_tensor(flow_u.abs().sum(dim=1)))
-                        if signed:
-                            pos_o.append(_tail_agg_tensor(flow_u.clamp_min(0).sum(dim=1)))
-                            neg_o.append(_tail_agg_tensor((-flow_u).clamp_min(0).sum(dim=1)))
-                    names_o.extend(up_names[:n_up])
-                if not parts_o:
-                    return []
+                        pos_o.append(_tail_agg_tensor(flow_u.clamp_min(0).sum(dim=1)))
+                        neg_o.append(_tail_agg_tensor((-flow_u).clamp_min(0).sum(dim=1)))
+                names_o.extend(up_names[:n_up])
+
+            extra_o = 0.0
+            extras_out = _extra_resids_for(
+                trace.get("r_out"), trace.get("readout_rw"), None, T_out, include_out_bridges=True
+            )
+            for xr in extras_out:
+                flow_x = (xr * g_r_out).sum(dim=-1)
+                extra_o += float(_tail_agg(flow_x.abs().sum(dim=1)))
+
+            if parts_o:
                 vals_o = torch.cat(parts_o, dim=0).cpu().to(torch.float64).tolist()
                 if signed:
                     pv_o = torch.cat(pos_o, dim=0).cpu().to(torch.float64).tolist()
                     nv_o = torch.cat(neg_o, dim=0).cpu().to(torch.float64).tolist()
                 else:
                     pv_o = nv_o = [0.0] * len(vals_o)
-                return [(nm, val, pv, nv) for nm, val, pv, nv in zip(names_o, vals_o, pv_o, nv_o) if val > 0.0]
+                out_items = [(nm, val, pv, nv) for nm, val, pv, nv in zip(names_o, vals_o, pv_o, nv_o) if val > 0.0]
+            else:
+                out_items = []
 
-            out_items = _readout_scores(emb_cent, u_cent_o)
-            tot_o = sum(v for _, v, _, _ in out_items)
-            if tot_o <= 1e-12 and float(g_nr_out.abs().max().item()) > 1e-9:
-                u_raw_o = u_raw_fn_o() if callable(u_raw_fn_o) else u_raw_fn_o
-                out_items = _readout_scores(emb_raw, u_raw_o)
-                tot_o = sum(v for _, v, _, _ in out_items)
-
+            tot_o = sum(v for _, v, _, _ in out_items) + extra_o
             if tot_o > 0.0:
+                if use_br and lst.readout_router is not None and trace.get("readout_dr_router") is not None:
+                    dr_ro = _slice_t(trace["readout_dr_router"], T_out)
+                    acc_dt_o = torch.float32 if g_r_out.dtype in (torch.float16, torch.bfloat16) else g_r_out.dtype
+                    flow_rb = (dr_ro.to(acc_dt_o) * g_r_out.to(acc_dt_o)).sum(dim=-1)
+                    sc_rb = float(_tail_agg(flow_rb.abs().sum(dim=1)))
+                    if sc_rb > 0.0:
+                        sh_rb = min(1.0, sc_rb / tot_o)
+                        if sh_rb >= min_edge:
+                            router_edges.append({
+                                "source": "readout_router",
+                                "target": "output",
+                                "side": "route_bank",
+                                "share": sh_rb,
+                                "score": sc_rb,
+                                "drop": sh_rb,
+                            })
                 ranked_o = sorted(out_items, key=lambda kv: -kv[1])
                 for idx_o, (src, val, pv, nv) in enumerate(ranked_o):
                     sh = val / tot_o
@@ -2307,6 +2827,25 @@ def trace_listing(
                             rec_o["pos_frac"] = round(pv / ts_o, 4) if ts_o > 1e-12 else 0.5
                             rec_o["sign"] = round((pv - nv) / ts_o, 4) if ts_o > 1e-12 else 0.0
                         edges.append(rec_o)
+
+    if router_importance:
+        max_rt = max((r["relp"] for r in router_importance.values()), default=0.0)
+        inv_rt = (1.0 / max_rt) if max_rt > 0.0 else 0.0
+        for rname, rinfo in router_importance.items():
+            rinfo["inside"] = rinfo["relp"] * inv_rt
+        if include_routers:
+            for rinfo in router_importance.values():
+                l_key = -1 if rinfo["layer"] is None else int(rinfo["layer"])
+                nodes_out.append({
+                    "key": ["router", l_key, rinfo["kind"]],
+                    "name": rinfo["name"],
+                    "inside": rinfo["inside"],
+                    "relp": rinfo["relp"],
+                    "total_var": rinfo["total_var"],
+                    "mean_w": rinfo["mean_w"],
+                    "var_w": rinfo["var_w"],
+                })
+            edges.extend(router_edges)
 
     total_units = n_units_raw if n_units_raw is not None else sum(
         (3 * ly.heads * ly.head_dim + (2 * ly.heads if ly.mixer == "bgdn" else 0) + M)
@@ -2327,6 +2866,9 @@ def trace_listing(
         "nodes": nodes_out,
         "edges": edges,
     }
+    if use_br or include_routers:
+        out["router_importance"] = router_importance
+        out["router_edges"] = router_edges
     if simplify_report is not None:
         out["kl"] = simplify_report.get("kl")
         out["tail_kl"] = simplify_report.get("tail_kl")
@@ -2363,6 +2905,8 @@ def unit_graph(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
     _return_trace: bool = False,
+    inject_resid: dict[tuple[int | None, str], torch.Tensor] | None = None,
+    include_routers: bool = False,
 ) -> dict | tuple[dict, dict]:
     """Trace every active unit and `neuron-lens`-style causal edge (share >= min_edge) of a
     simplified listing: direct RelP residual pushes, bilinear `K -> Q` (`B_h`) wires, and
@@ -2387,6 +2931,8 @@ def unit_graph(
         dtype=dtype,
         device=device,
         return_trace=_return_trace,
+        inject_resid=inject_resid,
+        include_routers=include_routers,
     )
 
 
