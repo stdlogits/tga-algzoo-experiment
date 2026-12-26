@@ -266,7 +266,7 @@ def _relp_autograd_reference_lenses(
                 if ly.mixer == "btga":
                     q_pre = nr @ T_(ly.q.reshape(HD, d)).T
                     k_pre = nr @ T_(ly.k.reshape(HD, d)).T
-                    g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+                    g_pre = relp._exact_norm(r) @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
                     v_lin = nr @ T_(ly.ov[:, :, 1].reshape(HD, d)).T
                     qs = relp._relp_silu(q_pre).reshape(B, T, H, D)
                     ks = relp._relp_silu(k_pre).reshape(B, T, H, D)
@@ -312,7 +312,7 @@ def _relp_autograd_reference_lenses(
                         decay_h=decay.transpose(1, 2), b_logits=raw_b,
                     )
                     o = F.rms_norm(out_raw, (D,), None, asm.EPS).reshape(B, T, HD)
-                    g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
+                    g_pre = nr_s @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
                     act_ov = o * torch.sigmoid(g_pre)
                     aw = act_ov @ T_(ly.ov[:, :, 2].reshape(HD, d))
 

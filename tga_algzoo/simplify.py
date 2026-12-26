@@ -206,6 +206,10 @@ class _FastEval:
         scalar: bool,
         device: torch.device,
         dtype: torch.dtype,
+        inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+        ref_logits: torch.Tensor | None = None,
+        ref_hidden: torch.Tensor | None = None,
+        ref_reads: torch.Tensor | None = None,
     ) -> None:
         self.device = device
         self.dtype = dtype
@@ -217,19 +221,61 @@ class _FastEval:
         self.order = _site_order(lst.n_layers, lst.mlp_dim)
         self.sites = list(self.order)
 
+        if inject_resid:
+            B_in, T_in = int(self.x.shape[0]), int(self.x.shape[1])
+            use_br_init = lst.routing_block_size > 0
+            inj_norm: dict[tuple[int, str], torch.Tensor] = {}
+            for k_inj, v_inj in inject_resid.items():
+                t_inj = v_inj.detach()
+                if t_inj.device != device or t_inj.dtype != dtype:
+                    t_inj = t_inj.to(device=device, dtype=dtype)
+                if use_br_init:
+                    Tq_k = 1 if (lst.readout == "last" and (k_inj[0] == lst.n_layers - 1 or k_inj[1] == "output")) else T_in
+                    if t_inj.ndim == 1:
+                        t_inj = t_inj.view(1, 1, int(t_inj.shape[0]))
+                    elif t_inj.ndim == 2:
+                        t_inj = t_inj.unsqueeze(0)
+                    if t_inj.ndim == 3:
+                        if int(t_inj.shape[1]) != Tq_k and Tq_k == 1:
+                            t_inj = t_inj[:, -1:]
+                        if (int(t_inj.shape[0]) == 1 or int(t_inj.shape[1]) == 1) and (
+                            int(t_inj.shape[0]) != B_in or int(t_inj.shape[1]) != Tq_k
+                        ):
+                            t_inj = t_inj.expand(B_in, Tq_k, int(t_inj.shape[2]))
+                inj_norm[k_inj] = t_inj
+            self.inject_resid: dict[tuple[int, str], torch.Tensor] | None = inj_norm
+        else:
+            self.inject_resid = None
+
         self._chunked_kl = (not scalar) and (lst.out >= 4096)
         prep0 = prepare_listing(lst, device=device, dtype=dtype, logits_only=True)
         run0 = interpret(
-            lst, self.x, prepared=prep0, logits_only=True, return_hidden=self._chunked_kl
+            lst,
+            self.x,
+            prepared=prep0,
+            logits_only=True,
+            return_hidden=self._chunked_kl,
+            inject_resid=self.inject_resid,
         )
         self._io_ref: tuple[Listing, PreparedListing] | None = self._io_only_ref(lst, prep0)
         self._ref_reads_arr: np.ndarray | None = None
         self._ref_W_U: torch.Tensor | None = None
         self._orig_W_U: torch.Tensor | None = None
         self.ref_hidden: torch.Tensor | None = None
+        self._ext_ref_logits: torch.Tensor | None = None
         self.ref_expected_w: torch.Tensor | None = None
+        has_ext_ref = (ref_logits is not None) or (ref_hidden is not None)
         if scalar:
-            self.ref_logits = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+            if ref_logits is not None:
+                rl0 = ref_logits.detach().to(device=device, dtype=torch.float32 if dtype == torch.bfloat16 else dtype)
+            elif ref_hidden is not None:
+                rh_lg = ref_hidden.detach().to(device=device, dtype=dtype) @ prep0.reads.T
+                if lst.readout == "last" and rh_lg.ndim == 3 and rh_lg.shape[1] == 1:
+                    rh_lg = rh_lg[:, -1]
+                rl0 = rh_lg.float() if dtype == torch.bfloat16 else rh_lg
+            else:
+                rl0 = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+            self.ref_logits = rl0
             self.ref_sd = float(self.ref_logits[..., 0].std().item())
             self.ref_p = None
             self.ref_ent = None
@@ -239,17 +285,31 @@ class _FastEval:
             # of pinning [B, T, V] ref_logits (0.8-3.3 GB VRAM!), precomputing ref_ent and
             # ref_expected_w = ref_p @ W_U ONCE in 512-token chunks.
             self.ref_logits = None
-            self.ref_hidden = run0.logits.detach().reshape(-1, lst.d)
-            self._orig_W_U = prep0.reads
             self.ref_sd = 0.0
-            n_pred = self.ref_hidden.shape[0]
             W_U_f32 = prep0.reads.float()
-            W_U_T = prep0.reads.T
+            W_U_ref_f32 = ref_reads.detach().to(device=device, dtype=torch.float32) if ref_reads is not None else W_U_f32
+            self._orig_W_U = W_U_ref_f32
+            W_U_ref_T = W_U_ref_f32.T
+            d_ref_h = int(W_U_ref_f32.shape[1])
+            if ref_hidden is not None:
+                self.ref_hidden = ref_hidden.detach().to(device=device, dtype=torch.float32).reshape(-1, d_ref_h)
+                n_pred = self.ref_hidden.shape[0]
+            elif ref_logits is not None:
+                self.ref_hidden = None
+                self._ext_ref_logits = ref_logits.detach().reshape(-1, lst.out)
+                n_pred = self._ext_ref_logits.shape[0]
+            else:
+                self.ref_hidden = run0.logits.detach().float().reshape(-1, lst.d)
+                n_pred = self.ref_hidden.shape[0]
             self.ref_ent = torch.empty(n_pred, dtype=torch.float32, device=device)
             self.ref_expected_w = torch.empty((n_pred, lst.d), dtype=torch.float32, device=device)
             for s in range(0, n_pred, 512):
                 e = min(n_pred, s + 512)
-                rc = (self.ref_hidden[s:e] @ W_U_T).float()
+                if self.ref_hidden is not None:
+                    rc = self.ref_hidden[s:e] @ W_U_ref_T
+                else:
+                    assert self._ext_ref_logits is not None
+                    rc = self._ext_ref_logits[s:e].to(device=device, dtype=torch.float32)
                 lp = F.log_softmax(rc, dim=-1)
                 p = lp.exp()
                 self.ref_ent[s:e] = (p * lp).sum(dim=-1)
@@ -259,7 +319,16 @@ class _FastEval:
             self.ref_p = None
             self.k_tail = max(1, math.ceil(0.01 * n_pred))
         else:
-            self.ref_logits = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+            if ref_logits is not None:
+                rl0 = ref_logits.detach().to(device=device, dtype=torch.float32 if dtype == torch.bfloat16 else dtype)
+            elif ref_hidden is not None:
+                rh_lg = ref_hidden.detach().to(device=device, dtype=dtype) @ prep0.reads.T
+                if lst.readout == "last" and rh_lg.ndim == 3 and rh_lg.shape[1] == 1:
+                    rh_lg = rh_lg[:, -1]
+                rl0 = rh_lg.float() if dtype == torch.bfloat16 else rh_lg
+            else:
+                rl0 = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+            self.ref_logits = rl0
             self.ref_sd = 0.0
             log_p = F.log_softmax(self.ref_logits, dim=-1)
             self.ref_p = log_p.exp()
@@ -274,9 +343,14 @@ class _FastEval:
         self.cur_layer_valid_upto: int = -1
         self.cur_logits: torch.Tensor | None = None if self._chunked_kl else run0.logits
         self.cur_hidden: torch.Tensor | None = run0.logits if self._chunked_kl else None
-        self.cur_metrics: tuple[float | None, float | None, float | None] = (
-            (1.0, None, None) if scalar else (None, 0.0, 0.0)
-        )
+        if not has_ext_ref:
+            self.cur_metrics: tuple[float | None, float | None, float | None] = (
+                (1.0, None, None) if scalar else (None, 0.0, 0.0)
+            )
+        elif self._chunked_kl:
+            self.cur_metrics = self._chunked_hidden_kl(run0.logits, prep0.reads, reads_same=True)
+        else:
+            self.cur_metrics = self.metrics(run0.logits)
         self._metrics_stale: bool = False
         self._last_metrics: tuple[float | None, float | None, float | None] = self.cur_metrics
         self._last_ok: tuple[
@@ -295,16 +369,36 @@ class _FastEval:
             tuple[torch.Tensor, torch.Tensor, int, int],
         ] | None = None
 
+    def _inject_at(self, l: int, kind: str, Tq: int) -> torch.Tensor | None:
+        if not self.inject_resid:
+            return None
+        t = self.inject_resid.get((l, kind))
+        if t is None:
+            return None
+        if t.shape[1] != Tq and Tq == 1:
+            return t[:, -1:]
+        return t
+
+    def _ref_n_tok(self) -> int:
+        if self.ref_hidden is not None:
+            return int(self.ref_hidden.shape[0])
+        if self._ext_ref_logits is not None:
+            return int(self._ext_ref_logits.shape[0])
+        assert self.ref_ent is not None
+        return int(self.ref_ent.numel())
+
     def _ref_logits_chunk(self, s: int, e: int) -> torch.Tensor:
-        assert self.ref_hidden is not None and self._orig_W_U is not None
-        return (self.ref_hidden[s:e] @ self._orig_W_U.T).float()
+        if self.ref_hidden is not None:
+            assert self._orig_W_U is not None
+            return (self.ref_hidden[s:e] @ self._orig_W_U.T).float()
+        assert self._ext_ref_logits is not None
+        return self._ext_ref_logits[s:e].to(device=self.device, dtype=torch.float32)
 
     def _sync_expected_w(self, reads_arr: np.ndarray, W_U_t: torch.Tensor) -> None:
         """Ensure `self.ref_expected_w` matches `W_U_t` (`reads_arr`) for exact hidden-state KL."""
         if not self._chunked_kl or reads_arr is self._ref_reads_arr:
             return
-        assert self.ref_hidden is not None
-        n_pred = self.ref_hidden.shape[0]
+        n_pred = self._ref_n_tok()
         W_U_f32 = W_U_t.float()
         exp_w = torch.empty((n_pred, W_U_f32.shape[1]), dtype=torch.float32, device=self.device)
         for s in range(0, n_pred, 512):
@@ -316,9 +410,8 @@ class _FastEval:
         self._ref_W_U = W_U_t
 
     def _chunked_kl_metrics(self, logits: torch.Tensor, chunk: int = 512) -> tuple[None, float, float]:
-        assert self.ref_hidden is not None
         lf = logits.reshape(-1, logits.shape[-1])
-        n_tok = self.ref_hidden.shape[0]
+        n_tok = self._ref_n_tok()
         per_pred = torch.empty(n_tok, dtype=torch.float32, device=lf.device)
         for s in range(0, n_tok, chunk):
             e = min(n_tok, s + chunk)
@@ -573,13 +666,20 @@ class _FastEval:
                 defer_units=False,
                 return_hidden=ret_hid,
                 slim_cache=True,
+                inject_resid=self.inject_resid,
             )
             layers_valid = resume_idx <= self.cur_layer_valid_upto + 1
         else:
             self.cur_run = None
             self._br_bank_cache = None
             run = interpret(
-                lst, self.x, prepared=prep, defer_units=False, return_hidden=ret_hid, slim_cache=True
+                lst,
+                self.x,
+                prepared=prep,
+                defer_units=False,
+                return_hidden=ret_hid,
+                slim_cache=True,
+                inject_resid=self.inject_resid,
             )
             layers_valid = True
         self.cur_run = run
@@ -610,7 +710,9 @@ class _FastEval:
         if self._chunked_kl:
             if self.cur_logits is None and self.cur_hidden is None:
                 prep = self.ensure_prep(lst, logits_only=True)
-                hid = interpret(lst, self.x, prepared=prep, logits_only=True, return_hidden=True).logits
+                hid = interpret(
+                    lst, self.x, prepared=prep, logits_only=True, return_hidden=True, inject_resid=self.inject_resid
+                ).logits
                 self.cur_hidden = hid
                 self.cur_metrics = self._chunked_hidden_kl(
                     hid, prep.reads, reads_same=(lst.reads is self._ref_reads_arr)
@@ -629,7 +731,7 @@ class _FastEval:
             return self.cur_metrics
         if self.cur_logits is None:
             prep = self.ensure_prep(lst, logits_only=True)
-            lg = interpret(lst, self.x, prepared=prep, logits_only=True).logits
+            lg = interpret(lst, self.x, prepared=prep, logits_only=True, inject_resid=self.inject_resid).logits
             self.cur_logits = lg
             self.cur_metrics = self.metrics(lg)
             self._metrics_stale = False
@@ -647,9 +749,8 @@ class _FastEval:
             diff = (self.cur_logits - self.ref_logits).abs()
             return float(diff.mean().item()), float(diff.max().item())
         if self.cur_logits is not None:
-            assert self.ref_hidden is not None
             lf = self.cur_logits.reshape(-1, self.cur_logits.shape[-1])
-            n_tok = self.ref_hidden.shape[0]
+            n_tok = self._ref_n_tok()
             V = lf.shape[-1]
             if lf.device.type == "mps":
                 sum_abs_f = 0.0
@@ -671,7 +772,7 @@ class _FastEval:
             return mae, float(max_abs.item())
         if self.cur_hidden is None:
             self.current_metrics(lst)
-        assert self.cur_hidden is not None and self.ref_hidden is not None
+        assert self.cur_hidden is not None
         prep = self.ensure_prep(lst, logits_only=True)
         hf = self.cur_hidden.reshape(-1, self.cur_hidden.shape[-1])
         W_U_T = prep.reads.T
@@ -879,14 +980,26 @@ class _FastEval:
                 prepared=prep_c,
                 dtype=self.dtype,
                 device=self.device,
+                inject_resid=self.inject_resid,
             ).logits
         elif prep_c is not None:
             res = interpret(
-                cand, self.x, logits_only=True, return_hidden=self._chunked_kl, prepared=prep_c
+                cand,
+                self.x,
+                logits_only=True,
+                return_hidden=self._chunked_kl,
+                prepared=prep_c,
+                inject_resid=self.inject_resid,
             ).logits
         else:
             res = interpret(
-                cand, self.x, dtype=self.dtype, device=self.device, logits_only=True, return_hidden=self._chunked_kl
+                cand,
+                self.x,
+                dtype=self.dtype,
+                device=self.device,
+                logits_only=True,
+                return_hidden=self._chunked_kl,
+                inject_resid=self.inject_resid,
             ).logits
 
         if self._chunked_kl:
@@ -933,6 +1046,7 @@ class _FastEval:
             logits_only=True,
             return_hidden=self._chunked_kl,
             prepared=prep,
+            inject_resid=self.inject_resid,
         ).logits
         if self._chunked_kl:
             ok = self._eval_hidden(
@@ -1002,6 +1116,7 @@ class _FastEval:
             logits_only=True,
             return_hidden=self._chunked_kl,
             prepared=prep,
+            inject_resid=self.inject_resid,
         ).logits
         if self._chunked_kl:
             ok = self._eval_hidden(
@@ -1038,6 +1153,7 @@ class _FastEval:
             return_hidden=self._chunked_kl,
             prepared=prep_base,
             slot_mask=slot_mask,
+            inject_resid=self.inject_resid,
         ).logits
         if self._chunked_kl:
             return self._eval_hidden(
@@ -1097,10 +1213,16 @@ class _FastEval:
                 prepared=prep_c,
                 dtype=self.dtype,
                 device=self.device,
+                inject_resid=self.inject_resid,
             ).logits
         else:
             res = interpret(
-                cand, self.x, logits_only=True, return_hidden=self._chunked_kl, prepared=prep_c
+                cand,
+                self.x,
+                logits_only=True,
+                return_hidden=self._chunked_kl,
+                prepared=prep_c,
+                inject_resid=self.inject_resid,
             ).logits
         el = updates[0][0] if len(updates) == 1 else None
         if self._chunked_kl:
@@ -1772,7 +1894,7 @@ def canonicalize_gauge(
             mlp_alive_l = bool(M > 0 and ly.mlp[:, 2].any())
             ly.mlp_router = _zero_router(ly.mlp_router) if not mlp_alive_l else _center_router(ly.mlp_router)
 
-    if out.readout_router is not None:
+    if layer_idx is None and out.readout_router is not None:
         out.readout_router = _center_router(out.readout_router)
 
     if center_reads and out.out > 1:
@@ -2631,9 +2753,15 @@ def _find_linear_pair_merges(
 
 # --- Stage 2a / 2b: coarse drop & RelP unit drop -------------------------------------------------
 
-def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Listing:
+def _stage_coarse_drop(
+    lst: Listing,
+    scores: dict[str, np.ndarray],
+    ok_fn,
+    *,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Stage 2a: RelP-ordered drop of unused `pos`, dead sublayers (including cancelling pairs),
-    uniform bTGA heads, and dead heads."""
+    uniform bTGA heads, dead heads, and depleted head-finish cleanup."""
     out = lst
     L, M = out.n_layers, out.mlp_dim
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
@@ -2641,7 +2769,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     max_step_kl_c = ok_fn.max_step_kl if isinstance(ok_fn, _BoundOk) else None
     use_br = out.routing_block_size > 0
 
-    if out.pos_embed and out.pos.any():
+    if layer_set is None and out.pos_embed and out.pos.any():
         c = out.copy(layers=(), copy_io=True)
         c.pos[:] = 0.0
         if _ok(ok_fn, c):
@@ -2692,7 +2820,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     out = best_p
                     _accept(ok_fn, out)
 
-    if out.val_bias is not None and out.val_bias.any():
+    if layer_set is None and out.val_bias is not None and out.val_bias.any():
         c = out.copy(layers=(), copy_io=True)
         c.val_bias[:] = 0.0
         if _ok(ok_fn, c):
@@ -2701,6 +2829,8 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
 
     sublayers: list[tuple[float, int, str]] = []
     for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
         if _mixer_alive(ly):
             sublayers.append((float(scores["ov"][l].sum()), l, "attn"))
         if M > 0 and ly.mlp.any():
@@ -2756,6 +2886,9 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     )
                     at_l = slice(-1, None) if (kind == "attn" and out.readout == "last" and l == L - 1) else slice(None)
                     r_next = run_2a.resid[site][:, at_l] if kind == "attn" else run_2a.resid[site]
+                    inj_s = ev._inject_at(l, kind, int(r_next.shape[1]))
+                    if inj_s is not None:
+                        r_next = r_next + inj_s
                     ok_s, res_s = ev.check_from_resid(
                         r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
@@ -2776,6 +2909,8 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     # Multi-layer cancelling-pair check on surviving adjacent sublayers (O(L) forwards)
     surv = []
     for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
         if _mixer_alive(ly):
             surv.append((l, "attn", float(scores["ov"][l].sum())))
         if M > 0 and ly.mlp.any():
@@ -2804,7 +2939,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     # Try uniform heads on bTGA layers (all Q/K dropped, B = I, gamma = 1)
     qk_heads = [
         (float(scores["q"][l, h, : ly.head_dim].sum() + scores["k"][l, h, : ly.head_dim].sum()), l, h)
-        for l, ly in enumerate(out.layers) if ly.mixer == "btga"
+        for l, ly in enumerate(out.layers) if ly.mixer == "btga" and (layer_set is None or l in layer_set)
         for h in range(ly.heads)
         if _head_alive(ly, h) and (ly.q[h].any() or ly.k[h].any())
     ]
@@ -2879,7 +3014,7 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     # uniform bTGA heads: collapses entire Q/K/q_conv/k_conv/B_h to 1-channel `one_slot` pair!)
     bgdn_qk_heads = [
         (float(scores["q"][l, h, : ly.head_dim].sum() + scores["k"][l, h, : ly.head_dim].sum()), l, h)
-        for l, ly in enumerate(out.layers) if ly.mixer == "bgdn"
+        for l, ly in enumerate(out.layers) if ly.mixer == "bgdn" and (layer_set is None or l in layer_set)
         for h in range(ly.heads)
         if _head_alive(ly, h)
         and (
@@ -2992,6 +3127,9 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     else:
                         next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
                         r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] + delta_w)
+                        inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
+                        if inj_a is not None:
+                            r_next = r_next + inj_a
                         ok_h, res_h = ev.check_from_resid(
                             r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                         )
@@ -3024,7 +3162,8 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
     # Drop dead heads (both bTGA and bGDN) — zero-upload via check_from_br / check_from_resid
     live_heads = [
         (float(scores["ov"][l, h, : ly.head_dim].sum()), l, h)
-        for l, ly in enumerate(out.layers) for h in range(ly.heads)
+        for l, ly in enumerate(out.layers) if (layer_set is None or l in layer_set)
+        for h in range(ly.heads)
         if _head_alive(ly, h)
     ]
     live_heads.sort(key=lambda t: (t[0], t[1]))
@@ -3056,6 +3195,9 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
                     at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
                     r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] - write_h)
+                    inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
+                    if inj_a is not None:
+                        r_next = r_next + inj_a
                     ok_h, res_h = ev.check_from_resid(
                         r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
@@ -3138,6 +3280,119 @@ def _stage_coarse_drop(lst: Listing, scores: dict[str, np.ndarray], ok_fn) -> Li
                     misses_dh = 0
                 else:
                     misses_dh += 1
+
+    # Head-finish cleanup: when a head has >=50% of its OV channels already zeroed (e.g. peeled)
+    # and <=16 live OV channels left, explicitly test dropping the remaining live OV channels
+    # (raw zero-drop first, then mean-absorbed drop) as a single coarse move to free all Q/K/B/convs.
+    finish_heads: list[tuple[float, int, int]] = []
+    for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
+        D_l = ly.head_dim
+        for h in range(ly.heads):
+            if not _head_alive(ly, h):
+                continue
+            n_live_ov = int(ly.ov[h, :, 2].any(axis=-1).sum())
+            if 0 < n_live_ov <= 16 and 2 * n_live_ov <= D_l:
+                finish_heads.append((float(scores["ov"][l, h, :D_l].sum()), l, h))
+    finish_heads.sort(key=lambda t: (t[0], t[1]))
+    if finish_heads:
+        for _, l, h in finish_heads:
+            if not _head_alive(out.layers[l], h):
+                continue
+            if _try_drop_single_head(l, h):
+                continue
+            # Mean-absorbed whole-head finish check
+            if ev is None:
+                continue
+            site = f"L{l} attn"
+            if run_2a is None:
+                run_2a = ev.ensure_run(out)
+            if "ov" not in run_2a.layers[l] or "attn write" not in run_2a.layers[l]:
+                continue
+            ly_l = out.layers[l]
+            H_l, D_l = ly_l.heads, ly_l.head_dim
+            ov_all_l = run_2a.layers[l]["ov"]
+            ov_h = ov_all_l[:, :, h * D_l : (h + 1) * D_l]
+            prep_l = ev.ensure_prep(out, logits_only=True).layers[l]
+            if prep_l.Wo is not None:
+                Wo_h = prep_l.Wo[h * D_l : (h + 1) * D_l]
+            else:
+                Wo_h = _to_like(ly_l.ov[h, :, 2], ov_h)
+            write_h = ov_h @ Wo_h
+            wh_mu_t = write_h.reshape(-1, out.d).float().mean(dim=0)
+            wh_mu_np = _np64(wh_mu_t)
+            if float(np.linalg.norm(wh_mu_np)) < 1e-4:
+                continue
+            # Fast GPU pre-check: if ideal mean-ablation of head h fails, skip carrier search!
+            delta_m = wh_mu_t.view(1, 1, out.d).to(write_h.dtype) - write_h
+            if use_br:
+                next_site, br_cand = br_state_with_delta(out, run_2a, site, delta_m)
+                ok_m, _ = ev.check_from_br(br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c)
+            else:
+                next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
+                at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
+                r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] + delta_m)
+                inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
+                if inj_a is not None:
+                    r_next = r_next + inj_a
+                ok_m, _ = ev.check_from_resid(r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c)
+            if not ok_m:
+                continue
+
+            c_drop = out.copy(layers={l}, copy_io=False)
+            _zero_head(c_drop.layers[l], h)
+            absorbed = False
+
+            # Target (a): same-layer constant-open surviving OV carrier in another head ch != h
+            if _mixer_alive(c_drop.layers[l]):
+                ov_f = ov_all_l.reshape(-1, H_l * D_l).float()
+                ov_mu = _np32(ov_f.mean(dim=0))
+                ov_sd = _np32(ov_f.std(dim=0))
+                live_m = c_drop.layers[l].ov[:, :, 2].any(axis=-1).reshape(-1)
+                abs_mu = np.abs(ov_mu)
+                ok_car = live_m & (abs_mu > 0.1) & (ov_sd < 0.05 * abs_mu)
+                if ok_car.any():
+                    cand_i = np.flatnonzero(ok_car)
+                    best_ci = int(cand_i[int(np.argmin(ov_sd[cand_i] / abs_mu[cand_i]))])
+                    ch, cu = best_ci // D_l, best_ci % D_l
+                    cmu = float(ov_mu[best_ci])
+                    cand = c_drop.copy(layers={l}, copy_io=False)
+                    cand.layers[l].ov[ch, cu, 2] = (
+                        cand.layers[l].ov[ch, cu, 2].astype(np.float64) + wh_mu_np / cmu
+                    ).astype(np.float32)
+                    if _ok(ok_fn, cand, start_site=site, edit_layer=l):
+                        out = cand
+                        _accept(ok_fn, out, start_site=site, edit_layer=l)
+                        run_2a = None
+                        absorbed = True
+
+            # Target (b): IO constant bias (only in full-model mode when `layer_set is None`)
+            if not absorbed and layer_set is None:
+                if out.vocab is not None and out.vocab <= 64:
+                    cand = c_drop.copy(layers=set(), copy_io=True)
+                    cand.embed = (cand.embed.astype(np.float64) + wh_mu_np[None, :]).astype(np.float32)
+                    if _ok(ok_fn, cand):
+                        out = cand
+                        _accept(ok_fn, out)
+                        run_2a = None
+                        absorbed = True
+                elif out.val_bias is not None:
+                    cand = c_drop.copy(layers=set(), copy_io=True)
+                    cand.val_bias = (cand.val_bias.astype(np.float64) + wh_mu_np).astype(np.float32)
+                    if _ok(ok_fn, cand):
+                        out = cand
+                        _accept(ok_fn, out)
+                        run_2a = None
+                        absorbed = True
+                elif out.pos_embed and out.pos is not None and out.pos.any():
+                    cand = c_drop.copy(layers=set(), copy_io=True)
+                    cand.pos = (cand.pos.astype(np.float64) + wh_mu_np[None, :]).astype(np.float32)
+                    if _ok(ok_fn, cand):
+                        out = cand
+                        _accept(ok_fn, out)
+                        run_2a = None
+                        absorbed = True
 
     return out
 
@@ -3428,8 +3683,130 @@ def _step_attn_sublayer(
     return ov_by_h, write
 
 
+def _step_skipped_layer_resid(
+    out: Listing,
+    ev: _FastEval,
+    l: int,
+    r_cur: torch.Tensor | None,
+    br_banks_cur: list[torch.Tensor],
+    br_partial_cur: torch.Tensor | None,
+    run_cur: Run | None,
+    dirty_resid: bool,
+) -> tuple[torch.Tensor | None, list[torch.Tensor], torch.Tensor | None]:
+    """Advance local `(r_cur, br_banks_cur, br_partial_cur)` across an untouched layer `l`."""
+    L, M, d = out.n_layers, out.mlp_dim, out.d
+    use_br = out.routing_block_size > 0
+    K_br = out.routing_block_size
+    ly = out.layers[l]
+    pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
+    site_a = f"L{l} attn"
+    site_m = f"L{l} mlp"
+    is_last_only = out.readout == "last" and l == L - 1
+    at_l = slice(-1, None) if is_last_only else slice(None)
+    opens = use_br and (l % K_br == 0)
+    closes_l = use_br and (((l + 1) % K_br == 0) or (l == L - 1))
+
+    if use_br:
+        if not dirty_resid and run_cur is not None and site_a in run_cur.resid:
+            r_a = run_cur.resid[site_a]
+            if r_a.device != ev.device or r_a.dtype != ev.dtype:
+                r_a = r_a.to(device=ev.device, dtype=ev.dtype)
+        else:
+            r_a = _route_br_sublayer(
+                br_banks_cur,
+                None if opens else br_partial_cur,
+                pl_l.attn_router_q_acc if pl_l.attn_router_q_acc is not None else pl_l.attn_router_q,
+                pl_l.attn_router_b,
+                slice(None),
+            )
+    else:
+        assert r_cur is not None
+        r_a = r_cur
+
+    B_n, T_n = r_a.shape[0], r_a.shape[1]
+    Tq_n = 1 if is_last_only else T_n
+    if not _mixer_alive(ly):
+        aw = r_a.new_zeros(B_n, Tq_n, d)
+    elif not dirty_resid and run_cur is not None and "attn write" in run_cur.layers[l]:
+        aw = run_cur.layers[l]["attn write"]
+        if aw.device != ev.device or aw.dtype != ev.dtype:
+            aw = aw.to(device=ev.device, dtype=ev.dtype)
+    else:
+        nr_a = F.rms_norm(r_a, (d,), None, EPS)
+        _, aw = _step_attn_sublayer(ly, pl_l, r_a, nr_a, out, l)
+
+    inj_a = ev._inject_at(l, "attn", Tq_n)
+    aw_step = aw if inj_a is None else (aw + inj_a)
+    if use_br:
+        cp_after_a = aw_step if opens else (br_partial_cur[:, at_l] + aw_step)
+        if M == 0:
+            if closes_l:
+                return r_cur, [*br_banks_cur, cp_after_a], None
+            return r_cur, br_banks_cur, cp_after_a
+        br_partial_cur = cp_after_a
+    else:
+        r_cur = r_a[:, at_l] + aw_step
+        if M == 0:
+            return r_cur, br_banks_cur, br_partial_cur
+
+    inj_m = ev._inject_at(l, "mlp", Tq_n)
+    if not ly.mlp.any():
+        if use_br:
+            assert br_partial_cur is not None
+            cp_m = br_partial_cur if inj_m is None else (br_partial_cur + inj_m)
+            if closes_l:
+                return r_cur, [*br_banks_cur, cp_m], None
+            return r_cur, br_banks_cur, cp_m
+        if inj_m is not None:
+            assert r_cur is not None
+            r_cur = r_cur + inj_m
+        return r_cur, br_banks_cur, br_partial_cur
+
+    if use_br:
+        if not dirty_resid and run_cur is not None and site_m in run_cur.resid:
+            r_m = run_cur.resid[site_m]
+            if r_m.device != ev.device or r_m.dtype != ev.dtype:
+                r_m = r_m.to(device=ev.device, dtype=ev.dtype)
+        else:
+            r_m = _route_br_sublayer(
+                br_banks_cur,
+                br_partial_cur,
+                pl_l.mlp_router_q_acc if pl_l.mlp_router_q_acc is not None else pl_l.mlp_router_q,
+                pl_l.mlp_router_b,
+                at_l,
+            )
+    else:
+        assert r_cur is not None
+        r_m = r_cur
+
+    if not dirty_resid and run_cur is not None and "mlp write" in run_cur.layers[l]:
+        mw = run_cur.layers[l]["mlp write"]
+        if mw.device != ev.device or mw.dtype != ev.dtype:
+            mw = mw.to(device=ev.device, dtype=ev.dtype)
+    else:
+        nr_m = F.rms_norm(r_m, (d,), None, EPS)
+        Ml_l = len(pl_l.live_mlp)
+        g_m, u_m = (nr_m @ pl_l.W_mlp_gu_sub.T).split(Ml_l, dim=-1)
+        mw = (F.silu(g_m) * u_m) @ pl_l.W_mlp_d_sub
+
+    mw_step = mw if inj_m is None else (mw + inj_m)
+    if use_br:
+        assert br_partial_cur is not None
+        cp_after_m = br_partial_cur + mw_step
+        if closes_l:
+            return r_cur, [*br_banks_cur, cp_after_m], None
+        return r_cur, br_banks_cur, cp_after_m
+    return r_m + mw_step, br_banks_cur, br_partial_cur
+
+
 def _stage_unit_drop(
-    lst: Listing, x: torch.Tensor, scores: dict[str, np.ndarray], ok_fn, *, probe_last: bool = False,
+    lst: Listing,
+    x: torch.Tensor,
+    scores: dict[str, np.ndarray],
+    ok_fn,
+    *,
+    probe_last: bool = False,
+    layer_set: set[int] | None = None,
 ) -> Listing:
     """Stage 2b: Per-sublayer RelP bisection (bottom-up: attn K/Q/`B_h`/OV, then MLP).
 
@@ -3535,7 +3912,20 @@ def _stage_unit_drop(
         _mark_dirty(l_idx, part)
         _note_edit(site)
 
+    max_target_l = max(layer_set) if layer_set else (L - 1)
+    if layer_set is not None and not layer_set:
+        return out
+
     for l in range(L):
+        if layer_set is not None:
+            if l > max_target_l:
+                break
+            if l not in layer_set:
+                if ev is not None:
+                    r_cur, br_banks_cur, br_partial_cur = _step_skipped_layer_resid(
+                        out, ev, l, r_cur, br_banks_cur, br_partial_cur, run_cur, dirty_resid
+                    )
+                continue
         H, D = out.layers[l].heads, out.layers[l].head_dim
         ly = out.layers[l]
         eye_D = np.eye(D, dtype=np.float32)
@@ -3570,14 +3960,16 @@ def _stage_unit_drop(
 
             B_n, T_n = r_a.shape[0], r_a.shape[1]
             Tq_n = 1 if is_last_only else T_n
+            inj_a_l = ev._inject_at(l, "attn", Tq_n)
 
             def _eval_attn_write(cand_aw: torch.Tensor) -> tuple[bool, torch.Tensor]:
+                aw_eff = cand_aw if inj_a_l is None else (cand_aw + inj_a_l)
                 if use_br:
-                    cand_cp = cand_aw if opens else (br_partial_cur[:, at_l] + cand_aw)
+                    cand_cp = aw_eff if opens else (br_partial_cur[:, at_l] + aw_eff)
                     if M == 0 and closes_l:
                         return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_a, frac=frac)
                     return ev.check_from_br((br_banks_cur, cand_cp), next_site_a, frac=frac)
-                return ev.check_from_resid(r_a[:, at_l] + cand_aw, next_site_a, frac=frac)
+                return ev.check_from_resid(r_a[:, at_l] + aw_eff, next_site_a, frac=frac)
 
             if not _mixer_alive(out.layers[l]):
                 attn_write_cur = r_a.new_zeros(B_n, Tq_n, d)
@@ -4607,8 +4999,9 @@ def _stage_unit_drop(
                     dirty_resid = True
 
             # Step state forward past L{l} attn locally (ZERO full-suffix ensure_run!)
+            aw_step = attn_write_cur if inj_a_l is None else (attn_write_cur + inj_a_l)
             if use_br:
-                cp_after_attn = attn_write_cur if opens else (br_partial_cur[:, at_l] + attn_write_cur)
+                cp_after_attn = aw_step if opens else (br_partial_cur[:, at_l] + aw_step)
                 if M == 0:
                     if closes_l:
                         br_banks_cur = [*br_banks_cur, cp_after_attn]
@@ -4618,7 +5011,7 @@ def _stage_unit_drop(
                 else:
                     br_partial_cur = cp_after_attn
             else:
-                r_cur = r_a[:, at_l] + attn_write_cur
+                r_cur = r_a[:, at_l] + aw_step
         elif _mixer_alive(out.layers[l]):
             assert run_cur is not None
             nr_a = _norm_resid(run_cur, site_a) if out.layers[l].mixer == "btga" else None
@@ -4902,11 +5295,19 @@ def _stage_unit_drop(
             site_m = f"L{l} mlp"
             next_site_m = f"L{l + 1} attn" if l + 1 < L else "output"
             if ev is not None:
+                inj_m_l = ev._inject_at(l, "mlp", Tq_n)
                 if not ly.mlp.any():
-                    if use_br and closes_l:
+                    if use_br:
                         assert br_partial_cur is not None
-                        br_banks_cur = [*br_banks_cur, br_partial_cur]
-                        br_partial_cur = None
+                        cp_dead = br_partial_cur if inj_m_l is None else (br_partial_cur + inj_m_l)
+                        if closes_l:
+                            br_banks_cur = [*br_banks_cur, cp_dead]
+                            br_partial_cur = None
+                        else:
+                            br_partial_cur = cp_dead
+                    elif inj_m_l is not None:
+                        assert r_cur is not None
+                        r_cur = r_cur + inj_m_l
                 else:
                     pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
                     if use_br:
@@ -4942,13 +5343,14 @@ def _stage_unit_drop(
                         mlp_write_orig = act_ord @ Wd_ord
 
                     def _eval_mlp_write(cand_mw: torch.Tensor) -> tuple[bool, torch.Tensor]:
+                        mw_eff = cand_mw if inj_m_l is None else (cand_mw + inj_m_l)
                         if use_br:
                             assert br_partial_cur is not None
-                            cand_cp = br_partial_cur + cand_mw
+                            cand_cp = br_partial_cur + mw_eff
                             if closes_l:
                                 return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_m, frac=frac)
                             return ev.check_from_br((br_banks_cur, cand_cp), next_site_m, frac=frac)
-                        return ev.check_from_resid(r_m + cand_mw, next_site_m, frac=frac)
+                        return ev.check_from_resid(r_m + mw_eff, next_site_m, frac=frac)
 
                     lo, hi = 0, n_m
                     best_mid: int | None = None
@@ -5024,16 +5426,17 @@ def _stage_unit_drop(
                     else:
                         mlp_write_cur = mlp_write_orig
 
+                    mw_step = mlp_write_cur if inj_m_l is None else (mlp_write_cur + inj_m_l)
                     if use_br:
                         assert br_partial_cur is not None
-                        cp_after_mlp = br_partial_cur + mlp_write_cur
+                        cp_after_mlp = br_partial_cur + mw_step
                         if closes_l:
                             br_banks_cur = [*br_banks_cur, cp_after_mlp]
                             br_partial_cur = None
                         else:
                             br_partial_cur = cp_after_mlp
                     else:
-                        r_cur = r_m + mlp_write_cur
+                        r_cur = r_m + mw_step
             elif ly.mlp.any():
                 alive = np.flatnonzero(ly.mlp.any(axis=(-2, -1))).tolist()
                 order = sorted(alive, key=lambda u: scores["mlp"][l, u], reverse=True)
@@ -5103,9 +5506,9 @@ def _stage_unit_drop(
 
     # Extended Stage 2b passes covering ALL remaining components:
     # 1. bGDN unqueried-K ballast, alpha/beta control pruning (RelP-ordered + bisected), and per-tap conv pruning.
-    out = _prune_bgdn_controls_and_convs(out, x, ok_fn, scores=scores)
+    out = _prune_bgdn_controls_and_convs(out, x, ok_fn, scores=scores, layer_set=layer_set)
     # 2. Mild mean-write absorption (variance-ordered near-constant batch + whole-head + per-unit fallback).
-    out = _drop_units_with_mean_absorb(out, x, scores, ok_fn)
+    out = _drop_units_with_mean_absorb(out, x, scores, ok_fn, layer_set=layer_set)
     return out
 
 
@@ -5134,6 +5537,7 @@ def _prune_bgdn_controls_and_convs(
     ok_fn,
     *,
     scores: dict[str, np.ndarray] | None = None,
+    layer_set: set[int] | None = None,
 ) -> Listing:
     """Prune bGDN-specific controls and conv taps across all live bGDN layers:
     - unqueried K ballast channels (live K whose B_h column is all-zero; batched + bisected),
@@ -5147,7 +5551,11 @@ def _prune_bgdn_controls_and_convs(
     `prepare_layer`, zero `Layer.copy()` during bisection, zero `ensure_run` refreshes).
     """
     out = lst
-    if not any(ly.mixer == "bgdn" and _mixer_alive(ly) for ly in out.layers):
+    bgdn_targets = [
+        l for l, ly in enumerate(out.layers)
+        if (layer_set is None or l in layer_set) and ly.mixer == "bgdn" and _mixer_alive(ly)
+    ]
+    if not bgdn_targets:
         return out
 
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
@@ -5156,7 +5564,7 @@ def _prune_bgdn_controls_and_convs(
         frac = ok_fn.frac
         use_br = out.routing_block_size > 0
         K_br = out.routing_block_size
-        last_bgdn_l = max(l for l, ly in enumerate(out.layers) if ly.mixer == "bgdn" and _mixer_alive(ly))
+        last_bgdn_l = max(bgdn_targets)
 
         prep_init = ev.ensure_prep(out, logits_only=True)
         run_cur: Run | None
@@ -5254,7 +5662,7 @@ def _prune_bgdn_controls_and_convs(
             Tq_n = 1 if is_last_only else T_n
             attn_write_cur: torch.Tensor | None = None
 
-            if ly.mixer != "bgdn" or not _mixer_alive(ly):
+            if (layer_set is not None and l not in layer_set) or ly.mixer != "bgdn" or not _mixer_alive(ly):
                 if l < last_bgdn_l:
                     if not dirty_resid and run_cur is not None and "attn write" in run_cur.layers[l]:
                         attn_write_cur = run_cur.layers[l]["attn write"]
@@ -5347,13 +5755,16 @@ def _prune_bgdn_controls_and_convs(
                         o = o.to(r_a.dtype)
                     return (sig_g * o.reshape(B_n, Tq_n, HlD)) @ Wo_sub
 
+                inj_a_b = ev._inject_at(l, "attn", Tq_n)
+
                 def _eval_aw_bgdn(cand_aw: torch.Tensor) -> tuple[bool, torch.Tensor]:
+                    aw_eff = cand_aw if inj_a_b is None else (cand_aw + inj_a_b)
                     if use_br:
-                        cand_cp = cand_aw if opens else (br_partial_cur[:, at_l] + cand_aw)
+                        cand_cp = aw_eff if opens else (br_partial_cur[:, at_l] + aw_eff)
                         if M == 0 and closes_l:
                             return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_a, frac=frac)
                         return ev.check_from_br((br_banks_cur, cand_cp), next_site_a, frac=frac)
-                    return ev.check_from_resid(r_a[:, at_l] + cand_aw, next_site_a, frac=frac)
+                    return ev.check_from_resid(r_a[:, at_l] + aw_eff, next_site_a, frac=frac)
 
                 # 1. Unqueried K ballast channels (column j of B_h[q_live] is all 0), batched + bisected
                 unq_list: list[tuple[float, int, int]] = []
@@ -5727,8 +6138,10 @@ def _prune_bgdn_controls_and_convs(
             # Advance residual / block-routing state locally if more bGDN layers remain
             if l < last_bgdn_l:
                 assert attn_write_cur is not None
+                inj_a_step = ev._inject_at(l, "attn", Tq_n)
+                aw_step_b = attn_write_cur if inj_a_step is None else (attn_write_cur + inj_a_step)
                 if use_br:
-                    cp_after_attn = attn_write_cur if opens else (br_partial_cur[:, at_l] + attn_write_cur)
+                    cp_after_attn = aw_step_b if opens else (br_partial_cur[:, at_l] + aw_step_b)
                     if M == 0:
                         if closes_l:
                             br_banks_cur = [*br_banks_cur, cp_after_attn]
@@ -5738,15 +6151,23 @@ def _prune_bgdn_controls_and_convs(
                     else:
                         br_partial_cur = cp_after_attn
                 else:
-                    r_cur = r_a[:, at_l] + attn_write_cur
+                    r_cur = r_a[:, at_l] + aw_step_b
 
                 if M > 0:
                     site_m = f"L{l} mlp"
+                    inj_m_b = ev._inject_at(l, "mlp", Tq_n)
                     if not ly.mlp[:, 2].any() or not pl_l.mlp_alive or pl_l.W_mlp_gu_sub is None or pl_l.W_mlp_d_sub is None:
-                        if use_br and closes_l:
+                        if use_br:
                             assert br_partial_cur is not None
-                            br_banks_cur = [*br_banks_cur, br_partial_cur]
-                            br_partial_cur = None
+                            cp_dead = br_partial_cur if inj_m_b is None else (br_partial_cur + inj_m_b)
+                            if closes_l:
+                                br_banks_cur = [*br_banks_cur, cp_dead]
+                                br_partial_cur = None
+                            else:
+                                br_partial_cur = cp_dead
+                        elif inj_m_b is not None:
+                            assert r_cur is not None
+                            r_cur = r_cur + inj_m_b
                     else:
                         if use_br:
                             if not dirty_resid and run_cur is not None:
@@ -5773,16 +6194,17 @@ def _prune_bgdn_controls_and_convs(
                             g_m, u_m = (nr_m @ pl_l.W_mlp_gu_sub.T).split(Ml_l, dim=-1)
                             mw_l = (F.silu(g_m) * u_m) @ pl_l.W_mlp_d_sub
 
+                        mw_step_b = mw_l if inj_m_b is None else (mw_l + inj_m_b)
                         if use_br:
                             assert br_partial_cur is not None
-                            cp_after_mlp = br_partial_cur + mw_l
+                            cp_after_mlp = br_partial_cur + mw_step_b
                             if closes_l:
                                 br_banks_cur = [*br_banks_cur, cp_after_mlp]
                                 br_partial_cur = None
                             else:
                                 br_partial_cur = cp_after_mlp
                         else:
-                            r_cur = r_m + mw_l
+                            r_cur = r_m + mw_step_b
 
         if ev.cur_prep is not None and dirty_parts:
             ev.cur_prep = ev.cur_prep.with_layers(dirty_parts, out, logits_only=True)
@@ -5798,7 +6220,7 @@ def _prune_bgdn_controls_and_convs(
     run_ctrl: Run | None = None
 
     for l, ly in enumerate(out.layers):
-        if ly.mixer != "bgdn" or not _mixer_alive(ly):
+        if (layer_set is not None and l not in layer_set) or ly.mixer != "bgdn" or not _mixer_alive(ly):
             continue
         H, D = ly.heads, ly.head_dim
         site_a = f"L{l} attn"
@@ -6105,6 +6527,7 @@ def _drop_units_with_mean_absorb(
     *,
     max_trials_per_sublayer: int = 8,
     max_consecutive_misses: int = 2,
+    layer_set: set[int] | None = None,
 ) -> Listing:
     """Mild mean-write absorption (mean ablation) when raw zero-ablation fails:
     prioritizes genuinely near-constant units by ascending coefficient of variation `sd / |mu|`
@@ -6221,6 +6644,10 @@ def _drop_units_with_mean_absorb(
                     _accept(ok_fn, cand, start_site=site, edit_layer=l_idx)
                     return cand
 
+        # Target (c) & Target (b): IO/readout absorption (only when `layer_set is None`)
+        if layer_set is not None:
+            return None
+
         # Target (c): final-layer readout `one_slot` logit-bias absorption (Block AttnRes scaled & centered)
         has_down = any(
             _mixer_alive(cur.layers[ll]) or (M > 0 and cur.layers[ll].mlp[:, 2].any())
@@ -6273,29 +6700,41 @@ def _drop_units_with_mean_absorb(
         return None
 
     for l in range(L):
+        if layer_set is not None and l not in layer_set:
+            continue
         ly = out.layers[l]
         H, D = ly.heads, ly.head_dim
         layer_changed = False
 
-        # 1. Surviving OV heads & units (whole-head constant -> CV batch -> per-unit CV -> low-RelP)
+        # 1. Surviving OV heads & units (whole-head constant/depleted -> CV batch -> per-unit CV -> low-RelP)
         if _mixer_alive(ly) and "ov" in run.layers[l]:
             ov_f = run.layers[l]["ov"].reshape(-1, H * D).float()
             ov_mu = _np32(ov_f.mean(dim=0))
             ov_sd = _np32(ov_f.std(dim=0))
 
-            # 1a. Whole-head near-constant write absorption
+            # 1a. Whole-head near-constant write absorption AND depleted head-finish cleanup
+            # (>=50% OV zeroed and <=16 live OV left -> test raw drop + mean-absorbed drop)
             for h in range(H):
                 if not _head_alive(out.layers[l], h):
                     continue
                 ov_h = [u for u in range(D) if out.layers[l].ov[h, u, 2].any()]
-                if len(ov_h) < 2:
+                is_depleted = 0 < len(ov_h) <= 16 and 2 * len(ov_h) <= D
+                if not is_depleted and len(ov_h) < 2:
                     continue
+                if is_depleted:
+                    c_drop = out.copy(layers={l}, copy_io=False)
+                    _zero_head(c_drop.layers[l], h)
+                    if _ok(ok_fn, c_drop, start_site=f"L{l} attn", edit_layer=l):
+                        out = c_drop
+                        _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
+                        layer_changed = True
+                        continue
                 ah = ov_f[:, [h * D + u for u in ov_h]]
                 wh = ah @ torch.as_tensor(out.layers[l].ov[h, ov_h, 2], dtype=torch.float32, device=ah.device)
                 wh_mu = wh.mean(dim=0)
                 wh_mu_n = float(wh_mu.norm().item())
                 wh_sd_n = float((wh - wh_mu).square().sum(dim=-1).mean().sqrt().item())
-                if wh_mu_n > 1e-3 and wh_sd_n < 0.10 * wh_mu_n:
+                if (wh_mu_n > 1e-3 and wh_sd_n < 0.10 * wh_mu_n) or (is_depleted and wh_mu_n > 1e-4):
                     c_drop = out.copy(layers={l}, copy_io=False)
                     _zero_head(c_drop.layers[l], h)
                     accepted = _try_absorb_candidate(
@@ -6463,7 +6902,13 @@ def _drop_units_with_mean_absorb(
 
 # --- Stage 3a: snap units (single owner of constant-open / constant-Q / always-closed criteria) --
 
-def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
+def _stage_snap_units(
+    lst: Listing,
+    x: torch.Tensor,
+    ok_fn,
+    *,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Stage 3a:
     1. Always-closed OV (`sigmoid(g) < 0.02`) & MLP (`g < -6.0`) units -> 0.
     2. Always-closed K/Q (`pre < -6.0`) and (for bTGA) key-constant K channels -> 0.
@@ -6508,6 +6953,8 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     closed_m_by_l: dict[int, list[int]] = {}
     first_closed_site: str | None = None
     for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
         H, D = ly.heads, ly.head_dim
         pl = prep_3a.layers[l] if prep_3a is not None else None
         nr_a = _norm_resid(run, f"L{l} attn")
@@ -6628,6 +7075,8 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     # 2. Always-closed K/Q units (both mixers) and key-constant K channels (bTGA only), batched per layer
     prep_step2 = ev.ensure_prep(out, logits_only=True) if ev is not None else None
     for l in range(L):
+        if layer_set is not None and l not in layer_set:
+            continue
         ly = out.layers[l]
         if not _mixer_alive(ly):
             continue
@@ -6766,6 +7215,8 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     if one_slot is not None:
         ov_snaps: dict[tuple[int, int], list[tuple[int, float]]] = {}
         for l, ly in enumerate(out.layers):
+            if layer_set is not None and l not in layer_set:
+                continue
             H, D = ly.heads, ly.head_dim
             nr_a = _norm_resid(run, f"L{l} attn")
             at = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
@@ -6813,7 +7264,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
         # 4. Constant-gate MLP units -> 1-term one_slot
         mlp_snaps: dict[int, list[tuple[int, float]]] = {}
         for l, ly in enumerate(out.layers):
-            if M == 0 or not ly.mlp.any():
+            if (layer_set is not None and l not in layer_set) or M == 0 or not ly.mlp.any():
                 continue
             nr_m = _norm_resid(run, f"L{l} mlp")
             nr_one = float(nr_m[..., one_slot].mean().item())
@@ -6856,7 +7307,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
         # 5. Constant-Q channels on bTGA layers (`key`-only score factors) -> 1-term one_slot
         q_snaps: list[tuple[int, int, int, float]] = []
         for l, ly in enumerate(out.layers):
-            if ly.mixer != "btga":
+            if (layer_set is not None and l not in layer_set) or ly.mixer != "btga":
                 continue
             H, D = ly.heads, ly.head_dim
             nr_a = _norm_resid(run, f"L{l} attn")
@@ -6907,7 +7358,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
         # 5b. Constant-v (bTGA) and constant-up (MLP) reads -> 1-term `one_slot`, plus bTGA `gamma ≈ 1` snap
         v_snaps: list[tuple[int, int, int, float]] = []
         for l, ly in enumerate(out.layers):
-            if ly.mixer != "btga" or not _mixer_alive(ly):
+            if (layer_set is not None and l not in layer_set) or ly.mixer != "btga" or not _mixer_alive(ly):
                 continue
             H, D = ly.heads, ly.head_dim
             nr_a = _norm_resid(run, f"L{l} attn")
@@ -6954,7 +7405,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
         up_snaps: dict[int, list[tuple[int, float]]] = {}
         if M > 0:
             for l, ly in enumerate(out.layers):
-                if not ly.mlp[:, 2].any():
+                if (layer_set is not None and l not in layer_set) or not ly.mlp[:, 2].any():
                     continue
                 nr_m = _norm_resid(run, f"L{l} mlp")
                 nr_one = float(nr_m[..., one_slot].mean().item())
@@ -6996,7 +7447,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
 
     # 5c. Snap bTGA `gamma ≈ 1.0` -> exact `1.0` and normalize bGDN `B_h` global scale & diagonal `≈ 1.0`
     for l, ly in enumerate(out.layers):
-        if not _mixer_alive(ly):
+        if (layer_set is not None and l not in layer_set) or not _mixer_alive(ly):
             continue
         if ly.mixer == "btga":
             q_live = ly.q.any(axis=-1)
@@ -7062,10 +7513,10 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                     )
 
     # 6. bGDN control & depthwise conv snapping
-    if any(ly.mixer == "bgdn" for ly in out.layers):
+    if any(ly.mixer == "bgdn" and (layer_set is None or l in layer_set) for l, ly in enumerate(out.layers)):
         run = _get_run(ok_fn, out, x)
         for l, ly in enumerate(out.layers):
-            if ly.mixer != "bgdn":
+            if (layer_set is not None and l not in layer_set) or ly.mixer != "bgdn":
                 continue
             H, D = ly.heads, ly.head_dim
             site_a = f"L{l} attn"
@@ -7253,7 +7704,7 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     if M > 0:
         run = _get_run(ok_fn, out, x)
         for l, ly in enumerate(out.layers):
-            if not ly.mlp[:, 2].any():
+            if (layer_set is not None and l not in layer_set) or not ly.mlp[:, 2].any():
                 continue
             site_m = f"L{l} mlp"
             nr_m = _norm_resid(run, site_m)
@@ -7332,7 +7783,14 @@ def _stage_snap_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
 
 # --- Stage 3b: kurtosis-guarded SVD realignment of constant-open OV & MLP subsets ----------------
 
-def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_rank: bool = True) -> Listing:
+def _stage_realign_subsets(
+    lst: Listing,
+    x: torch.Tensor,
+    ok_fn,
+    *,
+    allow_same_rank: bool = True,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Stage 3b: SVD-realign structurally constant-open (`one_slot`-snapped) bTGA OV subsets
     inside any head and constant-open MLP subsets inside any layer whenever kurtosis vs. Haar
     rotations confirms the subset's basis is unprivileged. Gated units (and bGDN OV units, whose
@@ -7346,7 +7804,7 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
 
     # 1. Constant-open OV subsets within each bTGA head
     for l, ly in enumerate(out.layers):
-        if ly.mixer != "btga":
+        if (layer_set is not None and l not in layer_set) or ly.mixer != "btga":
             continue
         H, D = ly.heads, ly.head_dim
         site_a = f"L{l} attn"
@@ -7403,7 +7861,7 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
     # 1b. Constant-open same-lag single-tap OV subsets within each bGDN head (kurtosis-guarded)
     run = _get_run(ok_fn, out, x)
     for l, ly in enumerate(out.layers):
-        if ly.mixer != "bgdn" or not _mixer_alive(ly):
+        if (layer_set is not None and l not in layer_set) or ly.mixer != "bgdn" or not _mixer_alive(ly):
             continue
         H, D = ly.heads, ly.head_dim
         site_a = f"L{l} attn"
@@ -7503,7 +7961,7 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
     if M > 1:
         run = _get_run(ok_fn, out, x)
         for l, ly in enumerate(out.layers):
-            if not ly.mlp.any():
+            if (layer_set is not None and l not in layer_set) or not ly.mlp.any():
                 continue
             site_m = f"L{l} mlp"
             nr_m = _norm_resid(run, site_m)
@@ -7557,7 +8015,14 @@ def _stage_realign_subsets(lst: Listing, x: torch.Tensor, ok_fn, *, allow_same_r
 
 # --- Stage 3c: generalized twin-head merging on bTGA layers --------------------------------------
 
-def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 0.06) -> Listing:
+def _stage_merge_heads(
+    lst: Listing,
+    x: torch.Tensor,
+    ok_fn,
+    *,
+    tv_tol: float = 0.06,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Stage 3c: Generalized merging of TV-matched bTGA twin heads `h1 = A U B`, `h2 = A U C`:
     1. Cross-head activation-space folding of overlapping units `A`.
     2. Behavioral-equivalence collapse of unmatched remainders `Y_C ~= alpha * Y_B`.
@@ -7587,7 +8052,7 @@ def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 
         return g_t, o_t, vs, ws
 
     for l in range(L):
-        if out.layers[l].mixer != "btga":
+        if (layer_set is not None and l not in layer_set) or out.layers[l].mixer != "btga":
             continue
         H, D = out.layers[l].heads, out.layers[l].head_dim
         site_a = f"L{l} attn"
@@ -7792,7 +8257,7 @@ def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 
     if has_bgdn:
         run = _get_run(ok_fn, out, x)
     for l, ly in enumerate(out.layers):
-        if ly.mixer != "bgdn" or not _mixer_alive(ly):
+        if (layer_set is not None and l not in layer_set) or ly.mixer != "bgdn" or not _mixer_alive(ly):
             continue
         H, D = ly.heads, ly.head_dim
         if H <= 1 or "ov" not in run.layers[l]:
@@ -8038,7 +8503,13 @@ def _stage_merge_heads(lst: Listing, x: torch.Tensor, ok_fn, *, tv_tol: float = 
 
 # --- Stage 3d: activation-space functional unit merging (OV, separate K & Q via B_h, MLP) --------
 
-def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
+def _stage_merge_units(
+    lst: Listing,
+    x: torch.Tensor,
+    ok_fn,
+    *,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Stage 3d: Activation-space functional merging of:
     - within-head bTGA OV pairs,
     - within-head bTGA K pairs (folding column `B_h[:, j2]` into `B_h[:, j1]`),
@@ -8138,7 +8609,20 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                     r_cur = _init_resid_0(out, ev.x, prep_init)
             dirty_resid = True
 
+    if layer_set is not None and not layer_set:
+        return out
+    max_target_l = max(layer_set) if layer_set else (L - 1)
+
     for l in range(L):
+        if layer_set is not None:
+            if l > max_target_l:
+                break
+            if l not in layer_set:
+                if ev is not None:
+                    r_cur, br_banks_cur, br_partial_cur = _step_skipped_layer_resid(
+                        out, ev, l, r_cur, br_banks_cur, br_partial_cur, run_cur, dirty_resid
+                    )
+                continue
         ly = out.layers[l]
         H, D = ly.heads, ly.head_dim
         site_a = f"L{l} attn"
@@ -8171,14 +8655,16 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
             Tq_n = 1 if is_last_only else T_n
             inv_sqrt_d = 1.0 / math.sqrt(D)
             gate_dt = torch.float32 if r_a.dtype in (torch.float16, torch.bfloat16) else r_a.dtype
+            inj_a_3d = ev._inject_at(l, "attn", Tq_n)
 
             def _eval_attn_write_3d(cand_aw: torch.Tensor) -> tuple[bool, torch.Tensor]:
+                aw_eff = cand_aw if inj_a_3d is None else (cand_aw + inj_a_3d)
                 if use_br:
-                    cand_cp = cand_aw if opens else (br_partial_cur[:, at] + cand_aw)
+                    cand_cp = aw_eff if opens else (br_partial_cur[:, at] + aw_eff)
                     if M == 0 and closes_l:
                         return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_a, frac=frac)
                     return ev.check_from_br((br_banks_cur, cand_cp), next_site_a, frac=frac)
-                return ev.check_from_resid(r_a[:, at] + cand_aw, next_site_a, frac=frac)
+                return ev.check_from_resid(r_a[:, at] + aw_eff, next_site_a, frac=frac)
 
             if not _mixer_alive(ly):
                 attn_write_cur = r_a.new_zeros(B_n, Tq_n, d)
@@ -8744,8 +9230,9 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                                 _commit_bgdn_ov([item], res_1)
 
             # Advance state past L{l} attn locally (ZERO ensure_run!)
+            aw_step_3d = attn_write_cur if inj_a_3d is None else (attn_write_cur + inj_a_3d)
             if use_br:
-                cp_after_attn = attn_write_cur if opens else (br_partial_cur[:, at] + attn_write_cur)
+                cp_after_attn = aw_step_3d if opens else (br_partial_cur[:, at] + aw_step_3d)
                 if M == 0:
                     if closes_l:
                         br_banks_cur = [*br_banks_cur, cp_after_attn]
@@ -8755,18 +9242,26 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                 else:
                     br_partial_cur = cp_after_attn
             else:
-                r_cur = r_a[:, at] + attn_write_cur
+                r_cur = r_a[:, at] + aw_step_3d
 
             # 3. MLP unit merging within layer l (GPU-cached rank-2 delta evals, both standard & block-routed!)
             ly = out.layers[l]
             if M > 0:
                 site_m = f"L{l} mlp"
                 next_site_m = f"L{l + 1} attn" if l + 1 < L else "output"
+                inj_m_3d = ev._inject_at(l, "mlp", Tq_n)
                 if not ly.mlp.any():
-                    if use_br and closes_l:
+                    if use_br:
                         assert br_partial_cur is not None
-                        br_banks_cur = [*br_banks_cur, br_partial_cur]
-                        br_partial_cur = None
+                        cp_dead = br_partial_cur if inj_m_3d is None else (br_partial_cur + inj_m_3d)
+                        if closes_l:
+                            br_banks_cur = [*br_banks_cur, cp_dead]
+                            br_partial_cur = None
+                        else:
+                            br_partial_cur = cp_dead
+                    elif inj_m_3d is not None:
+                        assert r_cur is not None
+                        r_cur = r_cur + inj_m_3d
                 else:
                     pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
                     if use_br:
@@ -8815,13 +9310,14 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                             act_pos = {u: idx for idx, u in enumerate(act_m)}
 
                             def _eval_mlp_write_3d(cand_mw: torch.Tensor) -> tuple[bool, torch.Tensor]:
+                                mw_eff = cand_mw if inj_m_3d is None else (cand_mw + inj_m_3d)
                                 if use_br:
                                     assert br_partial_cur is not None
-                                    cand_cp = br_partial_cur + cand_mw
+                                    cand_cp = br_partial_cur + mw_eff
                                     if closes_l:
                                         return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_m, frac=frac)
                                     return ev.check_from_br((br_banks_cur, cand_cp), next_site_m, frac=frac)
-                                return ev.check_from_resid(r_m + cand_mw, next_site_m, frac=frac)
+                                return ev.check_from_resid(r_m + mw_eff, next_site_m, frac=frac)
 
                             def _try_mlp_batch(batch):
                                 old_pos = [act_pos[u] for _, c1, c2, _, _ in batch for u in (c1, c2)]
@@ -8861,16 +9357,17 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
                                     if res_1 is not None:
                                         _commit_mlp([item], res_1)
 
+                    mw_step_3d = mlp_write_cur if inj_m_3d is None else (mlp_write_cur + inj_m_3d)
                     if use_br:
                         assert br_partial_cur is not None
-                        cp_after_mlp = br_partial_cur + mlp_write_cur
+                        cp_after_mlp = br_partial_cur + mw_step_3d
                         if closes_l:
                             br_banks_cur = [*br_banks_cur, cp_after_mlp]
                             br_partial_cur = None
                         else:
                             br_partial_cur = cp_after_mlp
                     else:
-                        r_cur = r_m + mlp_write_cur
+                        r_cur = r_m + mw_step_3d
             continue
 
         # Fallback path for custom non-_BoundOk callables
@@ -9196,17 +9693,18 @@ def _stage_merge_units(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     # Extended Stage 3d passes: (1) bGDN K pair merging (folding B_h columns),
     # (2) cross-head collinear OV merging (both bTGA and bGDN, incl. constant-v OV-as-MLP pairs).
     need_ext_3d = any(
-        _mixer_alive(ly)
+        (layer_set is None or l in layer_set)
+        and _mixer_alive(ly)
         and (
             int(ly.ov[:, :, 2].any(axis=-1).sum()) >= 2
             or (ly.mixer == "bgdn" and any(int((ly.k[h].any(axis=-1) & ly.k_conv[h].any(axis=-1)).sum()) >= 2 for h in range(ly.heads)))
         )
-        for ly in out.layers
+        for l, ly in enumerate(out.layers)
     )
     if need_ext_3d:
         run = _get_run(ok_fn, out, x)
     for l, ly in (enumerate(out.layers) if need_ext_3d else ()):
-        if not _mixer_alive(ly):
+        if (layer_set is not None and l not in layer_set) or not _mixer_alive(ly):
             continue
         H, D = ly.heads, ly.head_dim
         site_a = f"L{l} attn"
@@ -9361,6 +9859,7 @@ def _simplify_routers(
     ok_fn,
     *,
     failed_cache: dict[tuple[int | None, str, bytes], float] | None = None,
+    layer_set: set[int] | None = None,
 ) -> Listing:
     """Prune and snap Block AttnRes routers across all sublayers and readout:
     1. Dead sublayers -> `(0, 0)` (exact 0-KL; omitted in `.etaoin`).
@@ -9379,13 +9878,17 @@ def _simplify_routers(
     # Step 0: exact 0-KL cleanup on dead sublayers
     dead_fix = False
     for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
         if _router_is_nondefault(ly.attn_router) and not _mixer_alive(ly):
             dead_fix = True
         if _router_is_nondefault(ly.mlp_router) and not (M > 0 and ly.mlp[:, 2].any()):
             dead_fix = True
     if dead_fix:
-        c = out.copy(copy_io=False)
-        for ly in c.layers:
+        c = out.copy(layers=layer_set, copy_io=False)
+        for l, ly in enumerate(c.layers):
+            if layer_set is not None and l not in layer_set:
+                continue
             if ly.attn_router is not None and not _mixer_alive(ly):
                 ly.attn_router = _zero_router(ly.attn_router)
             if ly.mlp_router is not None and not (M > 0 and ly.mlp[:, 2].any()):
@@ -9409,13 +9912,15 @@ def _simplify_routers(
     # Step 1: Batch-probe uniform `(0, 0)` across all live non-default routers in 1 forward!
     live_rts: list[tuple[int | None, str, tuple[np.ndarray, np.ndarray], str]] = []
     for l, ly in enumerate(out.layers):
+        if layer_set is not None and l not in layer_set:
+            continue
         if _router_is_nondefault(ly.attn_router):
             assert ly.attn_router is not None
             live_rts.append((l, "attn", ly.attn_router, f"L{l} attn"))
         if M > 0 and _router_is_nondefault(ly.mlp_router):
             assert ly.mlp_router is not None
             live_rts.append((l, "mlp", ly.mlp_router, f"L{l} mlp"))
-    if _router_is_nondefault(out.readout_router):
+    if layer_set is None and _router_is_nondefault(out.readout_router):
         assert out.readout_router is not None
         live_rts.append((None, "readout", out.readout_router, "output"))
 
@@ -9594,14 +10099,22 @@ def _simplify_routers(
 
     # Process routers bottom-up (layers 0..L-1 then readout)
     for l in range(L):
+        if layer_set is not None and l not in layer_set:
+            continue
         out = _try_router_site(out, l, "attn")
         if M > 0:
             out = _try_router_site(out, l, "mlp")
-    out = _try_router_site(out, None, "readout")
+    if layer_set is None:
+        out = _try_router_site(out, None, "readout")
     return out
 
 
-def _prune_downstream_nullspace_writes(lst: Listing, ok_fn) -> Listing:
+def _prune_downstream_nullspace_writes(
+    lst: Listing,
+    ok_fn,
+    *,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Prune residual write coordinates never read by any downstream live unit, router, or readout
     (strictly gated by `ok_fn` so RMSNorm ballast is preserved whenever causally needed)."""
     out = lst
@@ -9631,76 +10144,85 @@ def _prune_downstream_nullspace_writes(lst: Listing, ok_fn) -> Listing:
     if out.readout_router is not None:
         down_mask |= out.readout_router[0].astype(bool)
 
+    if layer_set is not None and not layer_set:
+        return out
+    min_target_l = min(layer_set) if layer_set is not None else 0
+
     for l in range(L - 1, -1, -1):
+        if l < min_target_l:
+            break
         ly = out.layers[l]
+        can_edit_l = layer_set is None or l in layer_set
         # L{l} mlp writes -> read by layers > l and readout (down_mask)
         if M > 0 and ly.mlp[:, 2].any():
-            null_m = ~down_mask
-            null_m_idx = np.flatnonzero(null_m & ly.mlp[:, 2].any(axis=0))
-            if len(null_m_idx) > 0:
-                def _clean_mlp_zombies(c_ly: Layer) -> None:
-                    dead_m = ~c_ly.mlp[:, 2].any(axis=-1)
-                    if dead_m.any():
-                        c_ly.mlp[dead_m] = 0.0
+            if can_edit_l:
+                null_m = ~down_mask
+                null_m_idx = np.flatnonzero(null_m & ly.mlp[:, 2].any(axis=0))
+                if len(null_m_idx) > 0:
+                    def _clean_mlp_zombies(c_ly: Layer) -> None:
+                        dead_m = ~c_ly.mlp[:, 2].any(axis=-1)
+                        if dead_m.any():
+                            c_ly.mlp[dead_m] = 0.0
 
-                c = out.copy(layers={l}, copy_io=False)
-                c.layers[l].mlp[:, 2, null_m_idx] = 0.0
-                _clean_mlp_zombies(c.layers[l])
-                if _ok(ok_fn, c, start_site=f"L{l} mlp", edit_layer=l):
-                    out = c
-                    _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
-                    ly = out.layers[l]
-                elif len(null_m_idx) > 1:
-                    # Per-slot fallback so one RMSNorm-ballast slot doesn't block all other dead coords
-                    for s_i in null_m_idx.tolist():
-                        c2 = out.copy(layers={l}, copy_io=False)
-                        c2.layers[l].mlp[:, 2, s_i] = 0.0
-                        _clean_mlp_zombies(c2.layers[l])
-                        if _ok(ok_fn, c2, start_site=f"L{l} mlp", edit_layer=l):
-                            out = c2
-                            _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
-                            ly = out.layers[l]
+                    c = out.copy(layers={l}, copy_io=False)
+                    c.layers[l].mlp[:, 2, null_m_idx] = 0.0
+                    _clean_mlp_zombies(c.layers[l])
+                    if _ok(ok_fn, c, start_site=f"L{l} mlp", edit_layer=l):
+                        out = c
+                        _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
+                        ly = out.layers[l]
+                    elif len(null_m_idx) > 1:
+                        # Per-slot fallback so one RMSNorm-ballast slot doesn't block all other dead coords
+                        for s_i in null_m_idx.tolist():
+                            c2 = out.copy(layers={l}, copy_io=False)
+                            c2.layers[l].mlp[:, 2, s_i] = 0.0
+                            _clean_mlp_zombies(c2.layers[l])
+                            if _ok(ok_fn, c2, start_site=f"L{l} mlp", edit_layer=l):
+                                out = c2
+                                _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
+                                ly = out.layers[l]
             down_mask |= _layer_reads_mask(ly, include_attn=False, include_mlp=True)
 
         # L{l} attn writes -> read by L{l} mlp, layers > l, and readout (down_mask)
         if _mixer_alive(ly):
-            null_a = ~down_mask
-            null_a_idx = np.flatnonzero(null_a & ly.ov[:, :, 2].any(axis=(0, 1)))
-            if len(null_a_idx) > 0:
-                def _clean_attn_zombies(c_ly: Layer) -> None:
-                    dead_ov = ~c_ly.ov[:, :, 2].any(axis=-1)
-                    if dead_ov.any():
-                        if c_ly.mixer == "btga":
-                            c_ly.ov[dead_ov] = 0.0
-                        else:
-                            # On bGDN, dead-write OV gate does nothing (0-KL), while v/v_conv may be output_norm ballast
-                            c_ly.ov[dead_ov, 0] = 0.0
-                    # Zero completely dead heads on BOTH btga and bgdn (no zombie bGDN heads!)
-                    for h_i in range(c_ly.heads):
-                        if not _head_alive(c_ly, h_i):
-                            _zero_head(c_ly, h_i)
+            if can_edit_l:
+                null_a = ~down_mask
+                null_a_idx = np.flatnonzero(null_a & ly.ov[:, :, 2].any(axis=(0, 1)))
+                if len(null_a_idx) > 0:
+                    def _clean_attn_zombies(c_ly: Layer) -> None:
+                        dead_ov = ~c_ly.ov[:, :, 2].any(axis=-1)
+                        if dead_ov.any():
+                            if c_ly.mixer == "btga":
+                                c_ly.ov[dead_ov] = 0.0
+                            else:
+                                # On bGDN, dead-write OV gate does nothing (0-KL), while v/v_conv may be output_norm ballast
+                                c_ly.ov[dead_ov, 0] = 0.0
+                        # Zero completely dead heads on BOTH btga and bgdn (no zombie bGDN heads!)
+                        for h_i in range(c_ly.heads):
+                            if not _head_alive(c_ly, h_i):
+                                _zero_head(c_ly, h_i)
 
-                c = out.copy(layers={l}, copy_io=False)
-                c.layers[l].ov[:, :, 2, null_a_idx] = 0.0
-                _clean_attn_zombies(c.layers[l])
-                if _ok(ok_fn, c, start_site=f"L{l} attn", edit_layer=l):
-                    out = c
-                    _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
-                    ly = out.layers[l]
-                elif len(null_a_idx) > 1:
-                    for s_i in null_a_idx.tolist():
-                        c2 = out.copy(layers={l}, copy_io=False)
-                        c2.layers[l].ov[:, :, 2, s_i] = 0.0
-                        _clean_attn_zombies(c2.layers[l])
-                        if _ok(ok_fn, c2, start_site=f"L{l} attn", edit_layer=l):
-                            out = c2
-                            _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
-                            ly = out.layers[l]
+                    c = out.copy(layers={l}, copy_io=False)
+                    c.layers[l].ov[:, :, 2, null_a_idx] = 0.0
+                    _clean_attn_zombies(c.layers[l])
+                    if _ok(ok_fn, c, start_site=f"L{l} attn", edit_layer=l):
+                        out = c
+                        _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
+                        ly = out.layers[l]
+                    elif len(null_a_idx) > 1:
+                        for s_i in null_a_idx.tolist():
+                            c2 = out.copy(layers={l}, copy_io=False)
+                            c2.layers[l].ov[:, :, 2, s_i] = 0.0
+                            _clean_attn_zombies(c2.layers[l])
+                            if _ok(ok_fn, c2, start_site=f"L{l} attn", edit_layer=l):
+                                out = c2
+                                _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
+                                ly = out.layers[l]
             down_mask |= _layer_reads_mask(ly, include_attn=True, include_mlp=False)
 
     # Embed / pos / val_bias writes in slots unread by ANY live unit/router/readout
     null_emb = ~down_mask
-    if null_emb.any():
+    if layer_set is None and null_emb.any():
         emb_any = out.embed.any(axis=0)
         if out.pos_embed and out.pos is not None:
             emb_any = emb_any | out.pos.any(axis=0)
@@ -9930,6 +10452,7 @@ def _stage_reframe_slots(
             dtype=dt,
             device=dev,
             prepared=ev.ensure_prep(out, logits_only=True),
+            inject_resid=ev.inject_resid,
         )
 
     run = _get_run(ok_fn, out, x)
@@ -10234,19 +10757,31 @@ def _layer_needs_compact(ly: Layer, M: int) -> bool:
     return False
 
 
-def _compact_units(lst: Listing, *, in_place: bool = False) -> Listing:
+def _compact_units(
+    lst: Listing,
+    *,
+    in_place: bool = False,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Exact gauge symmetry: permute live heads, K neurons (and `B_h` columns), Q neurons (and
     `B_h` rows & `gamma`), OV units (and `v_conv`), and MLP units to contiguous indices 0, 1, ..."""
     M = lst.mlp_dim
     if not in_place:
-        dirty_layers = [l for l, ly in enumerate(lst.layers) if _layer_needs_compact(ly, M)]
+        dirty_layers = [
+            l for l, ly in enumerate(lst.layers)
+            if (layer_set is None or l in layer_set) and _layer_needs_compact(ly, M)
+        ]
         if not dirty_layers:
             return lst
         out = lst.copy(layers=set(dirty_layers), copy_io=False)
         target_layers = [out.layers[l] for l in dirty_layers]
     else:
         out = lst
-        target_layers = out.layers
+        target_layers = (
+            out.layers
+            if layer_set is None
+            else [out.layers[l] for l in sorted(layer_set) if 0 <= l < len(out.layers)]
+        )
 
     for ly in target_layers:
         H, D = ly.heads, ly.head_dim
@@ -10358,23 +10893,31 @@ def _compact_units(lst: Listing, *, in_place: bool = False) -> Listing:
     return out
 
 
-def _thresh_listing(base: Listing, w_tol: float) -> Listing:
+def _thresh_listing(
+    base: Listing,
+    w_tol: float,
+    *,
+    layer_set: set[int] | None = None,
+) -> Listing:
     """Apply relative per-row weight thresholding `|w| < w_tol * ||row||` to a copy of `base`."""
     def _thresh_arr(arr: np.ndarray) -> None:
         nrm = np.linalg.norm(arr, axis=-1, keepdims=True)
         arr[np.abs(arr) < w_tol * nrm] = 0.0
 
-    c = base.copy()
-    _thresh_arr(c.embed)
-    if c.pos_embed:
-        _thresh_arr(c.pos)
-    if c.val_bias is not None:
-        _thresh_arr(c.val_bias)
-    _thresh_arr(c.reads)
-    if c.readout_router is not None:
-        # Only threshold router query `q_r`, NEVER shift-invariant bias `b_r`!
-        _thresh_arr(c.readout_router[0])
-    for ly in c.layers:
+    c = base.copy(layers=layer_set, copy_io=(layer_set is None))
+    if layer_set is None:
+        _thresh_arr(c.embed)
+        if c.pos_embed:
+            _thresh_arr(c.pos)
+        if c.val_bias is not None:
+            _thresh_arr(c.val_bias)
+        _thresh_arr(c.reads)
+        if c.readout_router is not None:
+            # Only threshold router query `q_r`, NEVER shift-invariant bias `b_r`!
+            _thresh_arr(c.readout_router[0])
+    for l_i, ly in enumerate(c.layers):
+        if layer_set is not None and l_i not in layer_set:
+            continue
         _thresh_arr(ly.q)
         _thresh_arr(ly.k)
         _thresh_arr(ly.ov)
@@ -10411,6 +10954,8 @@ def _thresh_listing(base: Listing, w_tol: float) -> Listing:
 def _prepare_sparsify_norms(
     lst: Listing,
     base_prep: PreparedListing,
+    *,
+    layer_set: set[int] | None = None,
 ) -> tuple[
     torch.Tensor | None,
     torch.Tensor | None,
@@ -10425,14 +10970,34 @@ def _prepare_sparsify_norms(
     def _row_nrm(t: torch.Tensor | None) -> torch.Tensor | None:
         return None if t is None else t.float().norm(dim=-1, keepdim=True)
 
-    emb_nrm = _row_nrm(base_prep.embed)
-    pos_nrm = _row_nrm(base_prep.pos)
-    vb_nrm = _row_nrm(base_prep.val_bias)
-    reads_nrm = _row_nrm(base_prep.reads)
-    ro_q_nrm = _row_nrm(base_prep.readout_router_q)
+    if layer_set is None:
+        emb_nrm = _row_nrm(base_prep.embed)
+        pos_nrm = _row_nrm(base_prep.pos)
+        vb_nrm = _row_nrm(base_prep.val_bias)
+        reads_nrm = _row_nrm(base_prep.reads)
+        ro_q_nrm = _row_nrm(base_prep.readout_router_q)
+    else:
+        emb_nrm = pos_nrm = vb_nrm = reads_nrm = ro_q_nrm = None
 
     layer_nrms: list[dict[str, torch.Tensor | None]] = []
-    for ly, pl in zip(lst.layers, base_prep.layers):
+    for l_i, (ly, pl) in enumerate(zip(lst.layers, base_prep.layers)):
+        if layer_set is not None and l_i not in layer_set:
+            layer_nrms.append({
+                "ar_q": None,
+                "mr_q": None,
+                "W_g": None,
+                "W_v": None,
+                "Wo": None,
+                "W_q": None,
+                "W_k": None,
+                "B": None,
+                "W_all": None,
+                "qkv_conv": None,
+                "B_rn": None,
+                "W_gu": None,
+                "W_d": None,
+            })
+            continue
         info: dict[str, torch.Tensor | None] = {
             "ar_q": _row_nrm(pl.attn_router_q),
             "mr_q": _row_nrm(pl.mlp_router_q),
@@ -10478,6 +11043,7 @@ def _streaming_sparsify_forward(
     ],
     *,
     return_hidden: bool = False,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """M2: streaming layer-by-layer weight-thresholded forward on GPU (peak extra VRAM = 1 layer)."""
     emb_nrm, pos_nrm, vb_nrm, reads_nrm, ro_q_nrm, layer_nrms = norms
@@ -10723,6 +11289,16 @@ def _streaming_sparsify_forward(
                 del Wo, act, o, out_raw, g_pre, q_full, k, v_act
                 r = r[:, at] + attn_write_br
 
+        if inject_resid and (l_i, "attn") in inject_resid:
+            inj_a = inject_resid[(l_i, "attn")]
+            if inj_a.device != dev or inj_a.dtype != dt:
+                inj_a = inj_a.to(device=dev, dtype=dt)
+            if inj_a.shape[1] != Tq and Tq == 1:
+                inj_a = inj_a[:, -1:]
+            attn_write_br = inj_a if attn_write_br is None else (attn_write_br + inj_a)
+            if not use_br_s:
+                r = r + inj_a
+
         if use_br_s:
             aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r_attn_in[:, at])
             cell_partial = aw if opens else (cell_partial[:, at] + aw)
@@ -10755,6 +11331,16 @@ def _streaming_sparsify_forward(
                 del W_gu, W_d, gate, up
                 r = r + mlp_write_br
 
+        if inject_resid and (l_i, "mlp") in inject_resid:
+            inj_m = inject_resid[(l_i, "mlp")]
+            if inj_m.device != dev or inj_m.dtype != dt:
+                inj_m = inj_m.to(device=dev, dtype=dt)
+            if inj_m.shape[1] != Tq and Tq == 1:
+                inj_m = inj_m[:, -1:]
+            mlp_write_br = inj_m if mlp_write_br is None else (mlp_write_br + inj_m)
+            if not use_br_s:
+                r = r + inj_m
+
         if use_br_s:
             if mlp_write_br is not None:
                 cell_partial = cell_partial + mlp_write_br
@@ -10786,11 +11372,17 @@ def _streaming_sparsify_forward(
     return res_out, None
 
 
-def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
-    """Stage 4b: Relative weight sparsification (vectors, live `B_h` rows, bGDN convs) + exact
-    contiguous unit/head compaction."""
+def _stage_sparsify_compact(
+    lst: Listing,
+    ok_fn,
+    *,
+    compact: bool = True,
+    layer_set: set[int] | None = None,
+) -> Listing:
+    """Stage 4b: Relative weight sparsification (vectors, live `B_h` rows, bGDN convs) + optional
+    exact contiguous unit/head compaction."""
     # Before weight thresholding, prune softmax-invariant near-constant columns of `reads` (out > 1)
-    if lst.out > 1 and lst.reads.any():
+    if layer_set is None and lst.out > 1 and lst.reads.any():
         r_mu = lst.reads.mean(axis=0, dtype=np.float64)
         r_sd = lst.reads.std(axis=0, dtype=np.float64)
         const_cols = np.flatnonzero((np.abs(r_mu) > 1e-6) & (r_sd < 0.05 * np.abs(r_mu)))
@@ -10807,14 +11399,20 @@ def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
         # forward (peak extra VRAM = 1 layer, zero CPU Listing.copy()), applying CPU _thresh_listing ONCE!
         base_prep = ev.ensure_prep(lst, logits_only=True)
         frac_w = ok_fn.frac
-        norms = _prepare_sparsify_norms(lst, base_prep)
+        norms = _prepare_sparsify_norms(lst, base_prep, layer_set=layer_set)
 
         lo_w, hi_w = 0.0, 0.35
         best_tol: float | None = None
         for _ in range(7):
             mid_w = 0.5 * (lo_w + hi_w)
             res_w, reads_w = _streaming_sparsify_forward(
-                lst, ev.x, base_prep, mid_w, norms, return_hidden=ev._chunked_kl
+                lst,
+                ev.x,
+                base_prep,
+                mid_w,
+                norms,
+                return_hidden=ev._chunked_kl,
+                inject_resid=ev.inject_resid,
             )
             if ev._chunked_kl:
                 assert reads_w is not None
@@ -10842,9 +11440,12 @@ def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
             cand_w = None
             for mult in (1.0, 0.85):
                 cand_w = None
-                cand_w = _thresh_listing(lst, best_tol * mult)
-                cand_w = canonicalize_gauge(cand_w, center_reads=False, _copy_io=False, in_place=True)
-                cand_w = _compact_units(cand_w, in_place=True)
+                cand_w = _thresh_listing(lst, best_tol * mult, layer_set=layer_set)
+                cand_w = canonicalize_gauge(
+                    cand_w, center_reads=False, _copy_io=False, in_place=True, layers=layer_set
+                )
+                if compact:
+                    cand_w = _compact_units(cand_w, in_place=True, layer_set=layer_set)
                 if _ok(ok_fn, cand_w):
                     best_w = cand_w
                     _accept(ok_fn, best_w)
@@ -10853,24 +11454,26 @@ def _stage_sparsify_compact(lst: Listing, ok_fn) -> Listing:
             if not accepted:
                 cand_w = None
         if not accepted:
-            best_w = _compact_units(lst)
+            best_w = _compact_units(lst, layer_set=layer_set) if compact else lst
         return best_w
 
     lo_w, hi_w, best_w = 0.0, 0.35, lst
     for _ in range(7):
         mid_w = 0.5 * (lo_w + hi_w)
-        cand = _thresh_listing(lst, mid_w)
+        cand = _thresh_listing(lst, mid_w, layer_set=layer_set)
         if _ok(ok_fn, cand):
             best_w = cand
             lo_w = mid_w
         else:
             hi_w = mid_w
     if best_w is not lst:
-        cand_w = _compact_units(canonicalize_gauge(best_w, center_reads=False, _copy_io=False))
+        cand_w = canonicalize_gauge(best_w, center_reads=False, _copy_io=False, layers=layer_set)
+        if compact:
+            cand_w = _compact_units(cand_w, layer_set=layer_set)
         if _ok(ok_fn, cand_w):
             return cand_w
-        return _compact_units(best_w)
-    return _compact_units(best_w)
+        return _compact_units(best_w, layer_set=layer_set) if compact else best_w
+    return _compact_units(best_w, layer_set=layer_set) if compact else best_w
 
 
 # --- Public entry points -------------------------------------------------------------------------
@@ -10886,24 +11489,52 @@ def simplify(
     tv_tol: float = 0.06,
     max_rounds: int = 3,
     prune_width: bool = True,
+    compact: bool = True,
+    layers: tuple[int, int] | list[int] | None = None,
+    coarse_frac_r0: float | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    ref_logits: torch.Tensor | None = None,
+    ref_hidden: torch.Tensor | None = None,
+    ref_reads: torch.Tensor | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ) -> Simplified:
     """Mechanistically simplify a bTGA, Hybrid, or bGDN etaoin listing to a sparse canonical form.
 
-    Fidelity guards (all active constraints must hold against the ORIGINAL listing on `x`):
+    Fidelity guards (all active constraints must hold against the ORIGINAL listing — or optional
+    external `ref_logits`/`ref_hidden` — on `x`):
     - `max_kl`: maximum mean `KL(p_ref || p_new)` in nats (ignored when `scalar=True` or `None`).
     - `max_tail_kl`: maximum worst-1% mean KL (`CVaR_99`) in nats; `'auto'` scales as `20 * max_kl`
       (`None` disables; ignored when `scalar=True`).
     - `min_score`: minimum `1 - RMSE/sd` fidelity for scalar regression (`scalar=True`).
     - `prune_width`: when True (default), permutes active residual slots to `0..k-1` and shrinks
-      `d -> k` with exact `sqrt(d / k)` read/router rescaling for minimal-width `.etaoin`.
+      `d -> k` with exact `sqrt(d / k)` read/router rescaling for minimal-width `.etaoin`
+      (automatically skipped when `inject_resid` or `layers` is provided so residual coordinates stay aligned).
+    - `compact`: when True (default), compacts live heads/units to contiguous indices `0, 1, ...` in
+      Stage 4b (automatically forced `False` whenever `inject_resid` is provided so peeled unit
+      indices never shift).
+    - `layers`: optional `(lo, hi)` half-open layer range (2-tuple) or explicit list of layer indices
+      restricting all pruning/dropping/merging/sparsification stages to those target layers while
+      preserving all other layers and IO weights untouched.
+    - `coarse_frac_r0`: optional Round-0 coarse-drop budget fraction (default `None` preserves `0.02`
+      with conservative `0.01 * max_kl` step cap; pass e.g. `0.50` for aggressive single-round drop).
+    - `inject_resid`: optional `{(layer, "attn"|"mlp"): tensor}` residual injections kept live during
+      every evaluation (e.g. committed `peel.py` bridges during mid-loop remainder simplification).
+    - `ref_logits` / `ref_hidden`: optional external reference outputs/post-norm hidden states to
+      measure KL / scalar score against instead of `lst`'s own initial outputs.
     - `dtype`/`device`: compute backend for candidate evaluation & RelP (defaults to `float32` on
       `x.device`; pass `device="auto"`/`"mps"`/`"cuda"` for GPU acceleration).
     """
     scalar = bool(scalar or lst.out == 1)
     eff_tail_kl = None if scalar else resolve_tail_kl(max_kl, max_tail_kl)
     dev, dt = _resolve_device_dtype(lst, x, device, dtype)
+    layer_set: set[int] | None = None
+    if layers is not None:
+        if isinstance(layers, tuple) and len(layers) == 2:
+            layer_set = {l for l in range(int(layers[0]), int(layers[1])) if 0 <= l < lst.n_layers}
+        else:
+            layer_set = {int(l) for l in layers if 0 <= int(l) < lst.n_layers}
+
     ev = _FastEval(
         lst,
         x,
@@ -10913,7 +11544,13 @@ def simplify(
         scalar=scalar,
         device=dev,
         dtype=dt,
+        inject_resid=inject_resid,
+        ref_logits=ref_logits,
+        ref_hidden=ref_hidden,
+        ref_reads=ref_reads,
     )
+    has_inject = ev.inject_resid is not None
+    eff_compact = bool(compact and not has_inject)
     io_stats_cache: dict[int, tuple[np.ndarray, int, np.ndarray]] = {}
     raw_stats = listing_stats(lst, _io_cache=io_stats_cache)
     stages: list[dict] = []
@@ -10931,7 +11568,7 @@ def simplify(
         return st
 
     # Stage 0: Exact gauge canonicalization (0-loss)
-    out = canonicalize_gauge(lst, _copy_io=False)
+    out = canonicalize_gauge(lst, center_reads=(layer_set is None), _copy_io=False, layers=layer_set)
     ev.cur_lst = out
     ev.cur_prep = None
     # Canonicalization changes per-unit gauges (v/up norms, signs, B_h perms), so invalidate
@@ -10942,52 +11579,74 @@ def simplify(
     # Iterative simplification loop until (units, b_nnz, slots, nnz) converges
     rounds_run = 0
     for rnd in range(max(1, max_rounds)):
+        if layer_set is not None and not layer_set:
+            break
         rounds_run = rnd + 1
         before = listing_stats(out, _io_cache=io_stats_cache)
         key_before = (before["units"], before["b_nnz"], before["slots"], before["nnz"])
 
-        f_coarse = 0.02 if rnd == 0 else 0.95
+        f_coarse = (0.02 if coarse_frac_r0 is None else float(coarse_frac_r0)) if rnd == 0 else 0.95
         f_mid = 0.8 if rnd == 0 else 0.95
         f_late = 0.95
         tag = f"r{rnd + 1}"
 
-        step_kl_cap = (0.01 * max_kl) if (rnd == 0 and max_kl is not None and not scalar) else None
+        step_kl_cap = (
+            (0.01 * max_kl)
+            if (rnd == 0 and coarse_frac_r0 is None and max_kl is not None and not scalar)
+            else None
+        )
         ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap)
         ok_mid = ev.bind(f_mid)
         ok_late = ev.bind(f_late)
 
         # Stage 1: RelP attribution (reuses GPU weights via PreparedListing)
-        scores = relp_attribution(out, ev.x, scalar=scalar, dtype=dt, device=dev, prepared=ev.ensure_prep(out, logits_only=True))
+        scores = relp_attribution(
+            out,
+            ev.x,
+            scalar=scalar,
+            dtype=dt,
+            device=dev,
+            prepared=ev.ensure_prep(out, logits_only=True),
+            inject_resid=ev.inject_resid,
+        )
         scores_key = key_before
 
         # Stage 2a: Coarse drop (pos -> sublayers -> uniform bTGA heads -> dead heads -> routers)
         router_failed_cache: dict[tuple[int | None, str, bytes], float] = {}
-        out = _stage_coarse_drop(out, scores, ok_coarse)
-        out = _simplify_routers(out, ev.x, ok_coarse, failed_cache=router_failed_cache)
+        out = _stage_coarse_drop(out, scores, ok_coarse, layer_set=layer_set)
+        out = _simplify_routers(out, ev.x, ok_coarse, failed_cache=router_failed_cache, layer_set=layer_set)
         st_2a = record(f"{tag}_2a_coarse_drop", out)
 
         # Stage 2b: Per-sublayer RelP unit drop (MLP, K, Q, B_h wires, OV)
         if st_2a["units"] != before["units"]:
             # M7: drop cached `cur_run` & bank cache BEFORE re-RelP so old activations don't overlap!
             ev.invalidate_run()
-            scores = relp_attribution(out, ev.x, scalar=scalar, dtype=dt, device=dev, prepared=ev.ensure_prep(out, logits_only=True))
+            scores = relp_attribution(
+                out,
+                ev.x,
+                scalar=scalar,
+                dtype=dt,
+                device=dev,
+                prepared=ev.ensure_prep(out, logits_only=True),
+                inject_resid=ev.inject_resid,
+            )
             scores_key = (st_2a["units"], st_2a["b_nnz"], st_2a["slots"], st_2a["nnz"])
-        out = _stage_unit_drop(out, ev.x, scores, ok_mid, probe_last=(rnd > 0))
+        out = _stage_unit_drop(out, ev.x, scores, ok_mid, probe_last=(rnd > 0), layer_set=layer_set)
         record(f"{tag}_2b_unit_drop", out)
 
         # Stage 3a: Snap units (always-closed, key-constant K, constant-open OV/MLP, constant Q/V/up,
         # gamma≈1, collinear SwiGLU, bGDN constant alpha/beta & single-tap convs, and routers)
-        nxt = _stage_snap_units(out, ev.x, ok_mid)
+        nxt = _stage_snap_units(out, ev.x, ok_mid, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             ev.cur_lst = out
             ev.cur_prep = None
             ev.cur_layer_valid_upto = -1
-        out = _simplify_routers(out, ev.x, ok_mid, failed_cache=router_failed_cache)
+        out = _simplify_routers(out, ev.x, ok_mid, failed_cache=router_failed_cache, layer_set=layer_set)
         record(f"{tag}_3a_snap_units", out)
 
         # Stage 3b: Kurtosis-guarded SVD realignment of structurally constant-open OV & MLP subsets
-        nxt = _stage_realign_subsets(out, ev.x, ok_mid, allow_same_rank=(rnd == 0))
+        nxt = _stage_realign_subsets(out, ev.x, ok_mid, allow_same_rank=(rnd == 0), layer_set=layer_set)
         if nxt is not out:
             out = nxt
             ev.cur_lst = out
@@ -10996,7 +11655,7 @@ def simplify(
         record(f"{tag}_3b_realign_subsets", out)
 
         # Stage 3c: Generalized twin-head merge on bTGA & bGDN layers
-        nxt = _stage_merge_heads(out, ev.x, ok_mid, tv_tol=tv_tol)
+        nxt = _stage_merge_heads(out, ev.x, ok_mid, tv_tol=tv_tol, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             ev.cur_lst = out
@@ -11005,7 +11664,7 @@ def simplify(
         record(f"{tag}_3c_merge_heads", out)
 
         # Stage 3d: Within-head OV / K / Q merges, cross-head OV merges, and within-layer MLP merges
-        nxt = _stage_merge_units(out, ev.x, ok_mid)
+        nxt = _stage_merge_units(out, ev.x, ok_mid, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             ev.cur_lst = out
@@ -11014,22 +11673,24 @@ def simplify(
         st_3d = record(f"{tag}_3d_merge_units", out)
 
         # Stage 4a: RelP-weighted reframe, downstream-nullspace write pruning & dead-slot elimination
+        # (Skip coordinate reframing when external `inject_resid` bridges or `layers` band is live.)
         key_3d = (st_3d["units"], st_3d["b_nnz"], st_3d["slots"], st_3d["nnz"])
-        out = _stage_reframe_slots(
-            out,
-            ev.x,
-            ok_late,
-            force_reframe=(rnd == 0),
-            scores=scores if key_3d == scores_key else None,
-            probe_last=(rnd > 0),
-            io_cache=io_stats_cache,
-        )
-        out = _prune_downstream_nullspace_writes(out, ok_late)
+        if not has_inject and layer_set is None:
+            out = _stage_reframe_slots(
+                out,
+                ev.x,
+                ok_late,
+                force_reframe=(rnd == 0),
+                scores=scores if key_3d == scores_key else None,
+                probe_last=(rnd > 0),
+                io_cache=io_stats_cache,
+            )
+        out = _prune_downstream_nullspace_writes(out, ok_late, layer_set=layer_set)
         record(f"{tag}_4a_reframe_slots", out)
 
-        # Stage 4b: Weight sparsification & exact index compaction
+        # Stage 4b: Weight sparsification & optional exact index compaction
         ev.invalidate_run()
-        out = _stage_sparsify_compact(out, ok_late)
+        out = _stage_sparsify_compact(out, ok_late, compact=eff_compact, layer_set=layer_set)
         ev.cur_lst = out
         ev.cur_prep = None
         ev.invalidate_run()
@@ -11044,10 +11705,10 @@ def simplify(
             break
 
     # Final nullspace write cleanup (catches writes newly orphaned by final round's 4b sparsification)
-    # followed by Stage 4c minimal-width residual pruning (`d -> k`)
+    # followed by Stage 4c minimal-width residual pruning (`d -> k`, skipped when `inject_resid` or `layers` is live)
     ok_final = ev.bind(1.0)
-    out = _prune_downstream_nullspace_writes(out, ok_final)
-    if prune_width:
+    out = _prune_downstream_nullspace_writes(out, ok_final, layer_set=layer_set)
+    if prune_width and not has_inject and layer_set is None:
         out = _prune_width_d(out, ev.x, ok_final)
         record("4c_prune_width", out)
 

@@ -37,7 +37,7 @@ Every candidate edit is accepted only if the resulting listing still meets **all
 
 There is no post-hoc decimal rounding stage; surviving weights stay at exact float32 precision so orthogonality, router balances, and downstream decompilation slopes remain intact.
 
-Internally, `_FastEval` maintains a single device-resident `PreparedListing` (with an IO-only `_io_ref` shell and `slim_prep`/`slim_cache` support), suffix-resuming `Run` cache (`cur_run`), 4 KB router fast-patching (`with_router`), and chunked hidden-space KL (`V >= 4096`) without materializing `[B, T, V]` logit tensors.
+Internally, `_FastEval` maintains a single device-resident `PreparedListing` (with an IO-only `_io_ref` shell and `slim_prep`/`slim_cache` support), suffix-resuming `Run` cache (`cur_run`), 4 KB router fast-patching (`with_router`), optional `inject_resid` & band-local `layers=(lo, hi)` / `compact=False` peeling support, and exact FP32/FP64 chunked hidden-space KL (`tga_algzoo/metrics_kl.py`, supporting cross-width `cand_reads` and reusable `hidden_lse`/`cand_lse`) without materializing `[B, T, V]` logit tensors for `V >= 4096`.
 
 ---
 
@@ -57,8 +57,8 @@ Runs one (automatically microbatched on large models) forward + RelP backward pa
 - **Identity rule (`z · σ(z).detach()`):** every SiLU (MLP gate, `btga` Q/K, `bgdn` post-conv Q/K/V).
 - **Half rule (`β = 0.5`):** SwiGLU elementwise products `SiLU(gate) * up`.
 - **True product rule + A1 `_exact_norm`:** `btga` and `bgdn` attention output gates `o * σ(g)` use the true product rule with `g = W_gate · RMSNorm_true(r)` (cancelling radial perturbations into `W_gate` and avoiding `0.5^L` cross-layer attenuation across depth).
-- **True derivative on score/head norms & mixing weights:** `btga` Q/K RMSNorms (retaining pre-norm `qs`/`ks` grads to capture softmax-temperature ballast), `bgdn` Q/K L2 norms, `bgdn` per-head `output_norm` (scoring OV via `max(|act_ov · g|, |out_raw · g|)` to capture denominator-ballast channels), Block AttnRes router key RMSNorms, pre-sublayer RMSNorm feeding `bgdn` `a_read`/`b_read` (`_scores_norm`), bilinear `B_h`, softmax, `alpha`/`beta` controls, the delta-rule recurrence, and the final readout RMSNorm.
-- Aggregates per-unit scores over K, Q, `B_h` wires, `alpha`/`beta`, exact unsigned per-tap `q_conv`/`k_conv`/`v_conv`, OV, and MLP using `rms + 0.5 * CVaR_99` tail aggregation.
+- **True derivative on score/head norms & mixing weights:** `btga` Q/K RMSNorms (retaining pre-norm `qs`/`ks` grads to capture softmax-temperature ballast), exact zero-memory `bgdn` Q/K L2-norm denominator-ballast RelP ($a_c g_{a,c} = q_c g_{q,c} - q_c^2 (q \cdot g_q)$), `bgdn` per-head `output_norm` (scoring OV via `max(|act_ov · g|, |out_raw · g|)` to capture denominator-ballast channels), Block AttnRes router key RMSNorms (and exact centered `route_bank` outgoing edges in `unit_graph.py`), pre-sublayer RMSNorm feeding `bgdn` `a_read`/`b_read` (`_scores_norm`), bilinear `B_h`, softmax, `alpha`/`beta` controls, the delta-rule recurrence, and the final readout RMSNorm (exact radial-projection Jacobian capturing $W_U$-nullspace temperature units).
+- Aggregates per-unit scores over K, Q, `B_h` wires, `alpha`/`beta`, exact unsigned per-tap `q_conv`/`k_conv`/`v_conv`, OV, and MLP using `rms + 0.5 * CVaR_99` tail aggregation (with zero-safe division and `inject_resid` support).
 
 ### Stage 2a–2b: Bottom-up coarse drop, routers, unit/wire/conv drop & mean-write absorption
 
@@ -94,7 +94,7 @@ All four sub-stages run bottom-up across layers `0..L-1`:
 
 ## Coupling with iterative peeling (`peel_loop`)
 
-During bottom-up iterative decompilation ([decompiler.md](decompiler.md)), peeling circuits zeroes their OV and MLP write rows out of `ckpt.remainder`. `peel.prune_dead_remainder` immediately runs an exact 0-ULP cascade clearing upstream `gate`/`v`/`v_conv`/`up` and whole dead heads (`Q`/`K`/`B`/`gamma`/`alpha`/`beta`/convs), and `peel_loop(..., run_simplify_remainder=True)` can optionally invoke `simplify()` on `ckpt.remainder` between outer sweeps under a tight KL budget (`prune_width=False` to preserve remainder slot alignment).
+During bottom-up iterative decompilation ([decompiler.md](decompiler.md)), peeling circuits zeroes their OV and MLP write rows out of `ckpt.remainder`. `peel.prune_dead_remainder` immediately runs an exact 0-ULP cascade clearing upstream `gate`/`v`/`v_conv`/`up`, whole dead heads (`Q`/`K`/`B`/`gamma`/`alpha`/`beta`/convs), and dead routers; `peel_loop(..., run_simplify_remainder=True)` couples band-local `simplify(..., layers=(lo, hi), compact=False, prune_width=False, coarse_frac_r0=0.0, inject_resid=...)` on `ckpt.remainder` under a tight incremental KL budget to collapse depleted heads and redundant remainder units without shifting peeled unit indices.
 
 ---
 

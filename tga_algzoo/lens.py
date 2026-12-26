@@ -56,6 +56,18 @@ class UnrolledBGDN:
     v_pre: torch.Tensor      # [B, T, H*D] pre-SiLU v_conv outputs
 
 
+def _solve_triangular_lower_unit(L_mat: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Solve `L_mat @ X = rhs` for unit lower-triangular `L_mat`, falling back to CPU on MPS if unsupported."""
+    try:
+        return torch.linalg.solve_triangular(L_mat, rhs, upper=False, unitriangular=True)
+    except (NotImplementedError, RuntimeError):
+        if L_mat.device.type != "mps":
+            raise
+        return torch.linalg.solve_triangular(
+            L_mat.cpu(), rhs.cpu(), upper=False, unitriangular=True
+        ).to(device=L_mat.device, dtype=L_mat.dtype)
+
+
 @torch.no_grad()
 def unroll_bgdn_layer(
     ly: asm.Layer,
@@ -116,7 +128,7 @@ def unroll_bgdn_layer(
     L_mat = eye + beta[..., None] * (kk * gam * strict.to(calc_dt))
     # Solve L @ X = I -> X = L^{-1}, then M = L^{-1} diag(beta)
     eye_b = eye.expand_as(L_mat)
-    L_inv = torch.linalg.solve_triangular(L_mat, eye_b, upper=False, unitriangular=True)
+    L_inv = _solve_triangular_lower_unit(L_mat, eye_b)
     M_mat = L_inv * beta[..., None, :]
     W_mat = qk * gam
     A_gdn = torch.matmul(W_mat, M_mat)  # [B, H, T, T]
@@ -367,8 +379,8 @@ class RSLenses:
     s2_out: np.ndarray     # [d] RMS coordinate scale at final pre-norm `output`
     cov_attn: np.ndarray | None = None      # [L, d, d] exact residual covariance Σ at `L attn input`
     cov_mlp: np.ndarray | None = None       # [L, d, d] exact residual covariance Σ at `L mlp input`
-    inv_cov_attn: np.ndarray | None = None  # [L, d, d] eigenvalue-floored Σ^{-1} at `L attn input`
-    inv_cov_mlp: np.ndarray | None = None   # [L, d, d] eigenvalue-floored Σ^{-1} at `L mlp input`
+    cov_out: np.ndarray | None = None       # [d, d] exact residual covariance Σ at final pre-norm `output`
+    S_out: np.ndarray | None = None         # [d, d] forward Jacobian `embed -> final pre-norm`
     mean_readout_rw: np.ndarray | None = None  # [n_banks] mean readout router weights (if block-routing)
     mean_attn_rw: list[np.ndarray | None] = field(default_factory=list)
     mean_mlp_rw: list[np.ndarray | None] = field(default_factory=list)
@@ -378,25 +390,38 @@ class RSLenses:
 
     @staticmethod
     def _w_cache_key(W: np.ndarray | torch.Tensor) -> tuple[Any, ...]:
+        """Dtype- and device-normalized cache key so fp32 vs bf16 copies of `W_U` share `gram` and `eigh` caches."""
+        shape = tuple(int(s) for s in W.shape)
+        if W.ndim == 2 and shape[0] > 0 and shape[1] > 0:
+            V, d = shape
+            r_idx = [0, V // 3, (2 * V) // 3, V - 1]
+            c_idx = [0, d // 3, (2 * d) // 3, d - 1]
+            if isinstance(W, torch.Tensor):
+                ri = torch.tensor(r_idx, dtype=torch.long, device=W.device)
+                ci = torch.tensor(c_idx, dtype=torch.long, device=W.device)
+                samp = W.detach()[ri[:, None], ci[None, :]].cpu().to(torch.float32).to(torch.bfloat16)
+            else:
+                arr = np.asarray(W)[np.ix_(r_idx, c_idx)].astype(np.float32, copy=False)
+                samp = torch.from_numpy(np.ascontiguousarray(arr)).to(torch.bfloat16)
+            sig = tuple(samp.reshape(-1).view(torch.int16).tolist())
+            return (shape, sig)
         if isinstance(W, torch.Tensor):
-            return (int(W.data_ptr()), tuple(int(s) for s in W.shape))
+            return (int(W.data_ptr()), shape)
         if isinstance(W, np.ndarray):
-            return (int(W.__array_interface__["data"][0]), tuple(int(s) for s in W.shape))
+            return (int(W.__array_interface__["data"][0]), shape)
         return (id(W),)
 
-    def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         if site == "attn":
             return (
                 self.S_attn[l],
                 self.R_attn[l],
                 None if self.cov_attn is None else self.cov_attn[l],
-                None if self.inv_cov_attn is None else self.inv_cov_attn[l],
             )
         return (
             self.S_mlp[l],
             self.R_mlp[l],
             None if self.cov_mlp is None else self.cov_mlp[l],
-            None if self.inv_cov_mlp is None else self.inv_cov_mlp[l],
         )
 
     @staticmethod
@@ -428,22 +453,22 @@ class RSLenses:
 
     def s_read(self, l: int, site: str, w_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit read covector `w_read` `[d]` into input token space `(in V)` via S-lens."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         return self._proj(W_E, S.T @ w_read.astype(np.float64))
 
     def s_read_batch(self, l: int, site: str, W_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
         """Batched S-lens read projection: `W_read` `[K, d]` -> `[K, V]` via `W_read @ S @ W_E.T`."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         return self._proj_batch(W_E, np.asarray(W_read, dtype=np.float64) @ S)
 
     def s_read_batch_tensor(self, l: int, site: str, W_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> torch.Tensor:
         """Device-resident batched S-lens read projection: `W_read` `[K, d]` -> Tensor `[K, V]`."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         return self._proj_batch_tensor(W_E, np.asarray(W_read, dtype=np.float64) @ S)
 
     def s_write(self, l: int, site: str, w_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit write vector `w_write` `[d]` into input token space `(in V)` via `polar(S_l)`."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         key = (l, site)
         P = self._polar_cache.get(key)
         if P is None:
@@ -454,7 +479,7 @@ class RSLenses:
 
     def s_write_batch(self, l: int, site: str, W_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
         """Batched S-lens write projection: `W_write` `[K, d]` -> `[K, V]` via `polar(S_l)`."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         key = (l, site)
         P = self._polar_cache.get(key)
         if P is None:
@@ -465,7 +490,7 @@ class RSLenses:
 
     def s_write_batch_tensor(self, l: int, site: str, W_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> torch.Tensor:
         """Device-resident batched S-lens write projection: `W_write` `[K, d]` -> Tensor `[K, V]`."""
-        S, _, _, _ = self._mat_pair(l, site)
+        S, _, _ = self._mat_pair(l, site)
         key = (l, site)
         P = self._polar_cache.get(key)
         if P is None:
@@ -476,7 +501,7 @@ class RSLenses:
 
     def r_read(self, l: int, site: str, w_read: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit read covector `w_read` `[d]` into draft output space `(out C)` via `read_metric` (`Σ # Q⁻¹`)."""
-        _, R, cov, _ = self._mat_pair(l, site)
+        _, R, cov = self._mat_pair(l, site)
         w_key = self._w_cache_key(W_U)
         gram = self._gram_cache.get(w_key)
         if gram is None:
@@ -499,7 +524,7 @@ class RSLenses:
         W_U: np.ndarray | torch.Tensor,
     ) -> torch.Tensor:
         """Device-resident batched R-lens read projection: `W_read` `[K, d]` -> Tensor `[K, C]` via `W_read @ G.T @ R.T @ W_U.T`."""
-        _, R, cov, _ = self._mat_pair(l, site)
+        _, R, cov = self._mat_pair(l, site)
         w_key = self._w_cache_key(W_U)
         gram = self._gram_cache.get(w_key)
         if gram is None:
@@ -516,18 +541,62 @@ class RSLenses:
 
     def r_write(self, l: int, site: str, w_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
         """Project unit write vector `w_write` `[d]` into output logit space `(out C)` via R-lens."""
-        _, R, _, _ = self._mat_pair(l, site)
+        _, R, _ = self._mat_pair(l, site)
         return self._proj(W_U, R @ w_write.astype(np.float64))
 
     def r_write_batch(self, l: int, site: str, W_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
         """Batched R-lens write projection: `W_write` `[K, d]` -> `[K, C]` via `W_write @ R.T @ W_U.T`."""
-        _, R, _, _ = self._mat_pair(l, site)
+        _, R, _ = self._mat_pair(l, site)
         return self._proj_batch(W_U, np.asarray(W_write, dtype=np.float64) @ R.T)
 
     def r_write_batch_tensor(self, l: int, site: str, W_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> torch.Tensor:
         """Device-resident batched R-lens write projection: `W_write` `[K, d]` -> Tensor `[K, C]`."""
-        _, R, _, _ = self._mat_pair(l, site)
+        _, R, _ = self._mat_pair(l, site)
         return self._proj_batch_tensor(W_U, np.asarray(W_write, dtype=np.float64) @ R.T)
+
+    def s_read_router(
+        self,
+        l: int | None,
+        sub: str,
+        router_q: np.ndarray,
+        W_E: np.ndarray | torch.Tensor,
+    ) -> np.ndarray:
+        """Project Block AttnRes router query `router_q` `[d]` into input token space `(in V)` via S-lens.
+
+        `sub` is `"attn"`, `"mlp"`, or `"readout"` (for `readout_router`, `l` may be `None` or `-1`).
+        """
+        if sub == "readout" or l is None or l < 0:
+            S = self.S_out if self.S_out is not None else self.S_mlp[-1]
+            return self._proj(W_E, S.T @ router_q.astype(np.float64))
+        return self.s_read(l, "attn" if sub == "attn" else "mlp", router_q, W_E)
+
+    def r_read_router(
+        self,
+        l: int | None,
+        sub: str,
+        router_q: np.ndarray,
+        W_U: np.ndarray | torch.Tensor,
+    ) -> np.ndarray:
+        """Project Block AttnRes router query `router_q` `[d]` into output logit space `(out C)` via R-lens.
+
+        `sub` is `"attn"`, `"mlp"`, or `"readout"` (for `readout_router`, `l` may be `None` or `-1`).
+        """
+        if sub == "readout" or l is None or l < 0:
+            d = int(self.s2_out.shape[0])
+            w_key = self._w_cache_key(W_U)
+            gram = self._gram_cache.get(w_key)
+            if gram is None:
+                gram = readout_gram(W_U)
+                self._gram_cache[w_key] = gram
+            m_key = (-1, "readout", w_key)
+            G = self._read_metric_cache.get(m_key)
+            if G is None:
+                S_cov = self.cov_out if self.cov_out is not None else np.diag(self.s2_out ** 2)
+                eigh_dev = W_U.device if (isinstance(W_U, torch.Tensor) and W_U.device.type == "cuda") else None
+                G = read_metric_matrix(np.eye(d, dtype=np.float64), S_cov, gram, device=eigh_dev)
+                self._read_metric_cache[m_key] = G
+            return self._proj(W_U, G @ router_q.astype(np.float64))
+        return self.r_read(l, "attn" if sub == "attn" else "mlp", router_q, W_U)
 
 
 def _silu_id_deriv(x: torch.Tensor) -> torch.Tensor:
@@ -703,25 +772,46 @@ def fit_rs_lenses(
     max_docs: int = 16,
     max_seq: int = 128,
     penultimate_r: bool = True,
+    inject_resid: dict[tuple[int | None, str], torch.Tensor] | None = None,
+    n_probes: int | None = None,
 ) -> RSLenses:
     """Compute exact RelP-linearized S-lens (`K_l`) and R-lens (`J_l`) matrices `[L, d, d]`.
 
-    - **S-lens (`K_l`)**: pushes `d` identity basis tangents forward from `embed` to each layer's
+    - **S-lens (`K_l`)**: pushes `d` identity basis tangents (or `n_probes` orthogonalized
+      Hutchinson probe directions when `n_probes < d`) forward from `embed` to each layer's
       `attn` and `mlp` inputs, averaged over valid positions `[skip_first, T - 1)` (or all if `T == 1`).
-    - **R-lens (`J_l`)**: pulls `d` identity basis cotangents backward from final pre-norm residual
-      (or penultimate layer output when `penultimate_r=True` and `L >= 2`, avoiding final-block
-      readout distortion) to each layer's `mlp` and `attn` outputs.
-    - Supports `btga`, `hybrid`, `bgdn`, heterogeneous `(H_l, D_l)`, and banked depth routing!
+    - **R-lens (`J_l`)**: pulls `d` identity basis cotangents (or `n_probes` probes) backward from
+      final pre-norm residual (or penultimate layer output when `penultimate_r=True` and `L >= 2`,
+      avoiding final-block readout distortion) to each layer's `mlp` and `attn` outputs.
+    - Supports `btga`, `hybrid`, `bgdn`, heterogeneous `(H_l, D_l)`, banked depth routing, and
+      bridged residual injections (`inject_resid`).
     """
     dev = x.device if device is None else torch.device(device)
     acc_dt = torch.float64 if (dtype == torch.float64 and dev.type != "mps") else torch.float32
-    mm_dt = torch.bfloat16 if (dtype == torch.bfloat16 and dev.type == "cuda") else acc_dt
+    mm_dt = torch.bfloat16 if (dtype == torch.bfloat16 and dev.type in ("cuda", "mps")) else acc_dt
     x_sub = x[:max_docs, :max_seq].to(dev)
     B, T = x_sub.shape
     L, d, M = lst.n_layers, lst.d, lst.mlp_dim
     use_br = lst.routing_block_size > 0
     K_br = lst.routing_block_size
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=acc_dt, device=dev)
+
+    if n_probes is not None and int(n_probes) <= 0:
+        raise ValueError(f"n_probes must be >= 1, got {n_probes}")
+
+    def _align_inj(t: torch.Tensor) -> torch.Tensor:
+        out = t.detach()
+        if out.ndim == 3:
+            if out.shape[0] > B:
+                out = out[:B]
+            if out.shape[1] > T:
+                out = out[:, :T]
+            if out.device != dev or out.dtype != acc_dt:
+                out = out.to(device=dev, dtype=acc_dt)
+            if use_br and (out.shape[0] != B or out.shape[1] != T):
+                out = out.expand(B, T, d)
+            return out
+        return out.to(device=dev, dtype=acc_dt)
 
     # --- Step 1: Primal forward pass caching exact per-layer RelP linearization constants ---
     if lst.vocab is not None:
@@ -767,7 +857,7 @@ def fit_rs_lenses(
 
     def _rmap_to_mm(
         rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         if rmap is None:
             return None
         w, vals, u = rmap
@@ -775,26 +865,25 @@ def fit_rs_lenses(
             w = w.to(mm_dt)
             vals = vals.to(mm_dt)
             u = u.to(mm_dt)
-        # Pre-transpose `[N, B, T, d]` -> `[B, T, d, N]`, `[B, T, N, d]`, `[B, T, N]` for tensor-core router JVP/VJP
-        vals_btdn = vals.permute(1, 2, 3, 0).contiguous()
+        # Keep `vals` and `u` ONCE in `[B, T, N, d]` (and `w` in `[B, T, N]`); router JVP/VJP use zero-copy views
         vals_btnd = vals.permute(1, 2, 0, 3).contiguous()
         u_btnd = u.permute(1, 2, 0, 3).contiguous()
         w_btn = w.permute(1, 2, 0).contiguous()
-        return (w, vals_btnd, u, vals_btdn, w_btn.unsqueeze(2), w_btn, u_btnd)
+        return (w_btn, vals_btnd, u_btnd)
 
     def _router_jvp(
-        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
         dv_st: torch.Tensor,
     ) -> torch.Tensor:
         """Exact forward derivative through Block AttnRes router on stacked `[B, T, N, K_dir, d]`."""
         if rmap is None:
             return dv_st.sum(dim=2)
-        _, vals_btnd, _, _, w_bt1n, w_btn, u_btnd = rmap
+        w_btn, vals_btnd, u_btnd = rmap
         N_r = w_btn.shape[-1]
         if N_r == 1:
             return dv_st[:, :, 0].contiguous()
         K_dir = dv_st.shape[3]
-        out_t = torch.matmul(w_bt1n, dv_st.flatten(-2)).squeeze(2).view(B, T, K_dir, d)
+        out_t = torch.matmul(w_btn.unsqueeze(2), dv_st.flatten(-2)).squeeze(2).view(B, T, K_dir, d)
         dls = torch.matmul(dv_st, u_btnd.unsqueeze(-1)).squeeze(-1)  # [B, T, N, K_dir]
         w_btn1 = w_btn.unsqueeze(-1)
         dl_mean = (w_btn1 * dls).sum(dim=2, keepdim=True)
@@ -803,32 +892,38 @@ def fit_rs_lenses(
         return out_t
 
     def _router_vjp_new(
-        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         g: torch.Tensor,
     ) -> torch.Tensor:
         """Exact reverse derivative through Block AttnRes router allocating stacked `[N, B, T, K_dir, d]`."""
-        w, _, u, vals_btdn, w_bt1n, _, _ = rmap
-        gw = torch.matmul(g, vals_btdn)  # [B, T, K_dir, N]
+        w_btn, vals_btnd, u_btnd = rmap
+        gw = torch.matmul(g, vals_btnd.transpose(-1, -2))  # [B, T, K_dir, N]
+        w_bt1n = w_btn.unsqueeze(2)
         gw_mean = (gw * w_bt1n).sum(dim=-1, keepdim=True)
         coeff = (w_bt1n * (gw - gw_mean)).permute(3, 0, 1, 2).unsqueeze(-1)  # [N, B, T, K_dir, 1]
-        out_st = w[:, :, :, None, None] * g.unsqueeze(0)
-        out_st.addcmul_(coeff, u[:, :, :, None, :])
+        w_nbt = w_btn.permute(2, 0, 1)
+        u_nbtd = u_btnd.permute(2, 0, 1, 3)
+        out_st = w_nbt[:, :, :, None, None] * g.unsqueeze(0)
+        out_st.addcmul_(coeff, u_nbtd[:, :, :, None, :])
         return out_st
 
     def _router_vjp_accum(
-        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        rmap: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         g: torch.Tensor,
         d_banks_st: torch.Tensor,
         n_active: int,
     ) -> None:
         """In-place reverse derivative through Block AttnRes router into contiguous `d_banks_st[:n_active]`."""
-        w, _, u, vals_btdn, w_bt1n, _, _ = rmap
-        gw = torch.matmul(g, vals_btdn)  # [B, T, K_dir, N]
+        w_btn, vals_btnd, u_btnd = rmap
+        gw = torch.matmul(g, vals_btnd.transpose(-1, -2))  # [B, T, K_dir, N]
+        w_bt1n = w_btn.unsqueeze(2)
         gw_mean = (gw * w_bt1n).sum(dim=-1, keepdim=True)
         coeff = (w_bt1n * (gw - gw_mean)).permute(3, 0, 1, 2).unsqueeze(-1)  # [N, B, T, K_dir, 1]
+        w_nbt = w_btn.permute(2, 0, 1)
+        u_nbtd = u_btnd.permute(2, 0, 1, 3)
         dst = d_banks_st[:n_active]
-        dst.addcmul_(w[:, :, :, None, None], g.unsqueeze(0))
-        dst.addcmul_(coeff, u[:, :, :, None, :])
+        dst.addcmul_(w_nbt[:, :, :, None, None], g.unsqueeze(0))
+        dst.addcmul_(coeff, u_nbtd[:, :, :, None, :])
 
     for l, ly in enumerate(lst.layers):
         H, D = ly.heads, ly.head_dim
@@ -888,11 +983,12 @@ def fit_rs_lenses(
 
                 W_q_sub = T_(ly.q[live_heads].reshape(HlD, d))
                 W_k_sub = T_(ly.k[live_heads].reshape(HlD, d))
-                W_all = torch.cat([W_g_sub, W_v_sub, W_q_sub, W_k_sub], dim=0)  # [2*N_ov + 2*HlD, d]
+                W_vqk = torch.cat([W_v_sub, W_q_sub, W_k_sub], dim=0)  # [N_ov + 2*HlD, d]
                 gamma_sub = T_(ly.gamma[live_heads])  # [Hl, D]
                 B_sub = T_(ly.B[live_heads])          # [Hl, D, D]
 
-                g_pre, v_lin, q_pre, k_pre = (nr_a @ W_all.T).split((N_ov, N_ov, HlD, HlD), dim=-1)
+                g_pre = nr_a @ W_g_sub.T
+                v_lin, q_pre, k_pre = (nr_a @ W_vqk.T).split((N_ov, HlD, HlD), dim=-1)
                 qs = F.silu(q_pre).reshape(B, T, Hl, D)
                 ks = F.silu(k_pre).reshape(B, T, Hl, D)
                 inv_rq = torch.rsqrt(qs.square().mean(dim=-1, keepdim=True) + EPS)  # [B, T, Hl, 1]
@@ -918,7 +1014,9 @@ def fit_rs_lenses(
                 o_gd = o_flat * g_sig * (1.0 - g_sig)
                 info.update({
                     "has_attn": True, "Hl": Hl, "D": D, "Ol": Ol, "N_ov": N_ov, "HlD": HlD,
-                    "A": A_sub.to(mm_dt), "W_all": W_all.to(mm_dt), "W_o": W_o_sub.to(mm_dt),
+                    "nr_a": nr_a.to(mm_dt),
+                    "A": A_sub.to(mm_dt), "W_g": W_g_sub.to(mm_dt), "W_vqk": W_vqk.to(mm_dt),
+                    "W_o": W_o_sub.to(mm_dt),
                     "B_sub": B_sub.to(mm_dt), "gamma": gamma_sub.to(mm_dt),
                     "q_silu_d": _silu_id_deriv(q_pre).to(mm_dt),
                     "k_silu_d": _silu_id_deriv(k_pre).to(mm_dt),
@@ -988,7 +1086,7 @@ def fit_rs_lenses(
                 W_mat = qk_s * gam       # lower triangular
                 eye_t = torch.eye(T, dtype=acc_dt, device=dev)
                 L_mat = eye_t + beta[..., None] * E_mat
-                L_inv = torch.linalg.solve_triangular(L_mat, eye_t.expand_as(L_mat), upper=False, unitriangular=True)
+                L_inv = _solve_triangular_lower_unit(L_mat, eye_t.expand_as(L_mat))
                 P_mat = torch.matmul(W_mat, L_inv)        # [B, Hl, T, T]
                 A_sub = P_mat * beta[..., None, :]        # [B, Hl, T, T]
                 M_mat = L_inv * beta[..., None, :]
@@ -1028,6 +1126,8 @@ def fit_rs_lenses(
                     "g_sig": g_sig.to(mm_dt), "o_gd": o_gd.to(mm_dt),
                 })
 
+        if inject_resid and (l, "attn") in inject_resid:
+            attn_write = attn_write + _align_inj(inject_resid[(l, "attn")])
         r = r + attn_write
         rmap_m: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if use_br:
@@ -1078,6 +1178,11 @@ def fit_rs_lenses(
             mlp_write = None
             info["has_mlp"] = False
 
+        if inject_resid and (l, "mlp") in inject_resid:
+            inj_m = _align_inj(inject_resid[(l, "mlp")])
+            mlp_write = inj_m if mlp_write is None else (mlp_write + inj_m)
+            r = r + inj_m
+
         if use_br:
             if mlp_write is not None:
                 cell_partial = cell_partial + mlp_write
@@ -1095,7 +1200,12 @@ def fit_rs_lenses(
     else:
         r_out = r
         mean_ro_rw_t = None
+    if inject_resid:
+        for out_key in ((None, "output"), (-1, "output")):
+            if out_key in inject_resid:
+                r_out = r_out + _align_inj(inject_resid[out_key])
     s2_out_t = r_out.square().mean(dim=(0, 1)).sqrt()
+    cov_out_t = _cov_only(r_out)
 
     # Valid position mask `[skip_first, T - 1)` (or all positions if T <= skip_first + 1)
     t_lo = min(skip_first, max(0, T - 1))
@@ -1107,14 +1217,15 @@ def fit_rs_lenses(
         return t[:, pos_sl].sum(dim=1).mean(dim=0, dtype=acc_dt) / n_pos_f
 
     # --- Helpers for RelP JVP (forward) & VJP (reverse) on `[B, T, K_dir, d]` ---
-    # Exact 1:1 analytical match to `tga_algzoo/relp.py` rules:
-    # - LN rule on pre-sublayer residual RMSNorms (`v`, `mlp`, `q`/`k` pre-SiLU, output gate `g`);
-    # - `_scores_norm` (true-derivative RMSNorm) on un-normed bGDN `a_read`/`b_read`;
+    # Exact 1:1 analytical match to `tga_algzoo/relp.py` rules (including A1 RMSNorm sync):
+    # - LN rule on pre-sublayer residual RMSNorms (`v`, `mlp`, `q`/`k` pre-SiLU);
+    # - `_scores_norm` (true-derivative RMSNorm) on un-normed bGDN `a_read`/`b_read` and BOTH
+    #   bTGA and bGDN output gates `g` (A1);
     # - Identity rule on all SiLUs (`sigma(z)`);
     # - Half rule (`beta=0.5`) on SwiGLU `SiLU(g)*u`, true product rule on attention `o*sigma(g)`;
     # - True derivatives on Q/K RMSNorms, L2 norms, B_h, softmax `A`, bGDN delta recurrence,
     #   bGDN per-head `output_norm`, and Block AttnRes router key RMSNorms + softmax.
-    _TT_ELEM_BUDGET = 8_388_608  # <= 32 MB fp32 / 16 MB bf16 per attention [T, T] scratch chunk
+    _TT_ELEM_BUDGET = 33_554_432 if dev.type == "cuda" else 8_388_608
 
     def _jvp_attn(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
         if not info["has_attn"]:
@@ -1122,12 +1233,16 @@ def fit_rs_lenses(
         K_dir = dx.shape[2]
         Hl, D_h = info["Hl"], info["D"]
         inv_sqrt_D = D_h ** -0.5
-        dnr = dx * info["inv_rms_a"].unsqueeze(2)  # [B, T, K_dir, d]
+        inv_rms_a = info["inv_rms_a"].unsqueeze(2)
+        dnr = dx * inv_rms_a  # [B, T, K_dir, d]
+        nr_a = info["nr_a"].unsqueeze(2)  # [B, T, 1, d]
+        dnr_exact = (dx - (nr_a * dx).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * inv_rms_a
         k_chunk = max(1, min(K_dir, int(_TT_ELEM_BUDGET // max(1, B * Hl * T * T))))
 
         if info["mixer"] == "btga":
             Ol, N_ov, HlD = info["Ol"], info["N_ov"], info["HlD"]
-            dg_pre, dv, dq_pre, dk_pre = (dnr @ info["W_all"].T).split((N_ov, N_ov, HlD, HlD), dim=-1)
+            dg_pre = dnr_exact @ info["W_g"].T
+            dv, dq_pre, dk_pre = (dnr @ info["W_vqk"].T).split((N_ov, HlD, HlD), dim=-1)
             dqs = (dq_pre * info["q_silu_d"].unsqueeze(2)).reshape(B, T, K_dir, Hl, D_h)
             q_hat = info["q_hat"].unsqueeze(2)
             dq_hat = (dqs - (q_hat * dqs).sum(dim=-1, keepdim=True) * (1.0 / D_h) * q_hat) * info["inv_rq"].unsqueeze(2)
@@ -1169,11 +1284,9 @@ def fit_rs_lenses(
 
         # bGDN: exact implicit JVP of `O_raw = W u`, `L u = diag(beta) V` + true L2Norm, _scores_norm, output_norm
         HlD = info["HlD"]
-        dg_pre = dnr @ info["W_g"].T
+        dg_pre = dnr_exact @ info["W_g"].T
         dqkv_lin = dnr @ info["W_qkv"].T
-        nr_a = info["nr_a"].unsqueeze(2)  # [B, T, 1, d]
-        dnr_s = (dx - (nr_a * dx).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * info["inv_rms_a"].unsqueeze(2)
-        draw_a, draw_b = (dnr_s @ info["W_ab"].T).split((Hl, Hl), dim=-1)
+        draw_a, draw_b = (dnr_exact @ info["W_ab"].T).split((Hl, Hl), dim=-1)
 
         dqkv_pre = _apply_conv_linear(dqkv_lin, info["qkv_conv"])
         dqkv_pre.mul_(info["qkv_silu_d"].unsqueeze(2))
@@ -1288,8 +1401,12 @@ def fit_rs_lenses(
 
             dq_pre = dqs.reshape(B, T, K_dir, HlD) * info["q_silu_d"].unsqueeze(2)
             dk_pre = dks.reshape(B, T, K_dir, HlD) * info["k_silu_d"].unsqueeze(2)
-            dx = torch.cat([dg_pre, dv, dq_pre, dk_pre], dim=-1) @ info["W_all"]
-            return dx.mul_(info["inv_rms_a"].unsqueeze(2))
+            inv_rms_a = info["inv_rms_a"].unsqueeze(2)
+            dx = (torch.cat([dv, dq_pre, dk_pre], dim=-1) @ info["W_vqk"]) * inv_rms_a
+            g_g_nr = dg_pre @ info["W_g"]
+            nr_a = info["nr_a"].unsqueeze(2)
+            dx.add_((g_g_nr - (nr_a * g_g_nr).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * inv_rms_a)
+            return dx
 
         # bGDN VJP: exact transpose of `_jvp_attn`
         HlD = info["HlD"]
@@ -1359,10 +1476,10 @@ def fit_rs_lenses(
         gqkv_lin = _apply_conv_transpose(gqkv_pre, info["qkv_conv"])
 
         inv_rms_a = info["inv_rms_a"].unsqueeze(2)
-        dx = (dg_pre @ info["W_g"] + gqkv_lin @ info["W_qkv"]) * inv_rms_a
-        g_ab_nr = torch.cat([g_raw_a, g_raw_b], dim=-1) @ info["W_ab"]
+        dx = (gqkv_lin @ info["W_qkv"]) * inv_rms_a
+        g_gab_nr = dg_pre @ info["W_g"] + torch.cat([g_raw_a, g_raw_b], dim=-1) @ info["W_ab"]
         nr_a = info["nr_a"].unsqueeze(2)
-        dx.add_((g_ab_nr - (nr_a * g_ab_nr).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * inv_rms_a)
+        dx.add_((g_gab_nr - (nr_a * g_gab_nr).sum(dim=-1, keepdim=True) * (1.0 / d) * nr_a) * inv_rms_a)
         return dx
 
     def _jvp_mlp(info: dict[str, Any], dx: torch.Tensor) -> torch.Tensor:
@@ -1385,23 +1502,49 @@ def fit_rs_lenses(
         dx.add_(d_act @ W_mu)
         return dx.mul_(info["inv_rms_m"].unsqueeze(2))
 
-    # Chunk basis directions `K_dir` so peak memory stays modest even at large `d`!
+    # Chunk basis/probe directions `K_dir` so peak memory stays modest even at large `d` & `n_banks_br`!
     # Accumulate all S/R matrices strictly ON-DEVICE in `acc_dt` (fp32/fp64) with ONE final `.cpu().numpy()`!
+    n_banks_br = len(bank_sources) if use_br else 0
+    use_probes = (n_probes is not None) and (int(n_probes) < d)
+    n_dirs = int(n_probes) if use_probes else d
+    mm_elem_bytes = torch.empty((), dtype=mm_dt).element_size()
     dim_budget = 131072 if dev.type == "cuda" else 65536
-    dim_batch = min(d, max(16, int(dim_budget // max(1, B * T))))
+    dim_batch = min(n_dirs, max(16, int(dim_budget // max(1, B * T))))
+    if use_br and n_banks_br > 0:
+        br_max_bytes = 256 * 1024 * 1024  # keep b_srcs_st / d_banks_st well under 512 MB
+        per_dir_bytes = max(1, n_banks_br * B * T * d * mm_elem_bytes)
+        dim_batch = min(dim_batch, max(1, int(br_max_bytes // per_dir_bytes)))
+
+    Z_probes: torch.Tensor | None = None
+    probe_scale: float = 1.0
+    if use_probes:
+        # Deterministic Haar-orthonormal probe basis Z [P, d] with E[(d/P) Z^T Z] = I_d
+        gen_p = torch.Generator(device="cpu").manual_seed(0)
+        G_p = torch.randn((d, n_dirs), generator=gen_p, dtype=torch.float64)
+        Q_p, R_p = torch.linalg.qr(G_p, mode="reduced")
+        Q_p = Q_p * torch.where(R_p.diagonal() >= 0, 1.0, -1.0)
+        Z_probes = Q_p.T.to(device=dev, dtype=acc_dt)  # [n_dirs, d]
+        probe_scale = float(d) / float(n_dirs)
+
     S_attn_t = torch.zeros((L, d, d), dtype=acc_dt, device=dev)
     S_mlp_t = torch.zeros((L, d, d), dtype=acc_dt, device=dev)
+    S_out_t = torch.zeros((d, d), dtype=acc_dt, device=dev)
     R_attn_t = torch.zeros((L, d, d), dtype=acc_dt, device=dev)
     R_mlp_t = torch.zeros((L, d, d), dtype=acc_dt, device=dev)
 
-    # --- Step 2: Forward S-lens sweep (`embed` basis -> each layer's attn & mlp inputs) ---
-    n_banks_br = len(bank_sources) if use_br else 0
-    for c0 in range(0, d, dim_batch):
-        c1 = min(d, c0 + dim_batch)
+    # --- Step 2: Forward S-lens sweep (`embed` basis/probes -> each layer's attn & mlp inputs) ---
+    for c0 in range(0, n_dirs, dim_batch):
+        c1 = min(n_dirs, c0 + dim_batch)
         K_dir = c1 - c0
         dx = torch.zeros((B, T, K_dir, d), dtype=mm_dt, device=dev)
-        ar = torch.arange(K_dir, device=dev)
-        dx[:, pos_sl, ar, c0 + ar] = 1.0
+        if use_probes:
+            assert Z_probes is not None
+            Z_c = Z_probes[c0:c1]  # [K_dir, d] in acc_dt
+            dx[:, pos_sl] = Z_c.to(mm_dt)
+        else:
+            Z_c = None
+            ar = torch.arange(K_dir, device=dev)
+            dx[:, pos_sl, ar, c0 + ar] = 1.0
         if use_br:
             b_srcs_st = torch.empty((B, T, n_banks_br, K_dir, d), dtype=mm_dt, device=dev)
             b_srcs_st[:, :, 0].copy_(dx)
@@ -1409,39 +1552,72 @@ def fit_rs_lenses(
             for l, info in enumerate(layer_lin):
                 n_a = n_fin if info["opens"] else (n_fin + 1)
                 dx = _router_jvp(info["rmap_a"], b_srcs_st[:, :, :n_a])
-                S_attn_t[l, :, c0:c1] = _mean_pos(dx).T
+                if use_probes:
+                    assert Z_c is not None
+                    S_attn_t[l].addmm_(_mean_pos(dx).T, Z_c, alpha=probe_scale)
+                else:
+                    S_attn_t[l, :, c0:c1] = _mean_pos(dx).T
                 dw_a = _jvp_attn(info, dx)
                 if info["opens"]:
                     b_srcs_st[:, :, n_fin].copy_(dw_a)
                 else:
                     b_srcs_st[:, :, n_fin].add_(dw_a)
                 dx = _router_jvp(info["rmap_m"], b_srcs_st[:, :, : n_fin + 1])
-                S_mlp_t[l, :, c0:c1] = _mean_pos(dx).T
+                if use_probes:
+                    assert Z_c is not None
+                    S_mlp_t[l].addmm_(_mean_pos(dx).T, Z_c, alpha=probe_scale)
+                else:
+                    S_mlp_t[l, :, c0:c1] = _mean_pos(dx).T
                 dw_m = _jvp_mlp(info, dx)
                 b_srcs_st[:, :, n_fin].add_(dw_m)
                 if (l + 1) % K_br == 0 or l == L - 1:
                     n_fin += 1
+            dx_ro = _router_jvp(rmap_ro, b_srcs_st)
+            if use_probes:
+                assert Z_c is not None
+                S_out_t.addmm_(_mean_pos(dx_ro).T, Z_c, alpha=probe_scale)
+            else:
+                S_out_t[:, c0:c1] = _mean_pos(dx_ro).T
             del b_srcs_st
         else:
             for l, info in enumerate(layer_lin):
-                S_attn_t[l, :, c0:c1] = _mean_pos(dx).T
+                if use_probes:
+                    assert Z_c is not None
+                    S_attn_t[l].addmm_(_mean_pos(dx).T, Z_c, alpha=probe_scale)
+                else:
+                    S_attn_t[l, :, c0:c1] = _mean_pos(dx).T
                 dx = dx + _jvp_attn(info, dx)
-                S_mlp_t[l, :, c0:c1] = _mean_pos(dx).T
+                if use_probes:
+                    assert Z_c is not None
+                    S_mlp_t[l].addmm_(_mean_pos(dx).T, Z_c, alpha=probe_scale)
+                else:
+                    S_mlp_t[l, :, c0:c1] = _mean_pos(dx).T
                 dx = dx + _jvp_mlp(info, dx)
+            if use_probes:
+                assert Z_c is not None
+                S_out_t.addmm_(_mean_pos(dx).T, Z_c, alpha=probe_scale)
+            else:
+                S_out_t[:, c0:c1] = _mean_pos(dx).T
 
-    # --- Step 3: Reverse R-lens sweep (final/penultimate pre-norm basis -> each layer's mlp & attn outputs) ---
+    # --- Step 3: Reverse R-lens sweep (final/penultimate pre-norm basis/probes -> each layer's mlp & attn outputs) ---
     r_stop_layer = (L - 1) if (penultimate_r and L >= 2 and not use_br) else L
     if not use_br and r_stop_layer < L:
         eye_d = torch.eye(d, dtype=acc_dt, device=dev)
         R_mlp_t[r_stop_layer:] = eye_d
         R_attn_t[r_stop_layer:] = eye_d
 
-    for c0 in range(0, d, dim_batch):
-        c1 = min(d, c0 + dim_batch)
+    for c0 in range(0, n_dirs, dim_batch):
+        c1 = min(n_dirs, c0 + dim_batch)
         K_dir = c1 - c0
         dy = torch.zeros((B, T, K_dir, d), dtype=mm_dt, device=dev)
-        ar = torch.arange(K_dir, device=dev)
-        dy[:, pos_sl, ar, c0 + ar] = 1.0
+        if use_probes:
+            assert Z_probes is not None
+            Z_c = Z_probes[c0:c1]
+            dy[:, pos_sl] = Z_c.to(mm_dt)
+        else:
+            Z_c = None
+            ar = torch.arange(K_dir, device=dev)
+            dy[:, pos_sl, ar, c0 + ar] = 1.0
 
         if use_br:
             if rmap_ro is not None:
@@ -1456,14 +1632,22 @@ def fit_rs_lenses(
                     d_cell = d_banks_st[bank_ptr]
                     bank_ptr -= 1
                 assert d_cell is not None
-                R_mlp_t[l, c0:c1, :] = _mean_pos(d_cell)
+                if use_probes:
+                    assert Z_c is not None
+                    R_mlp_t[l].addmm_(Z_c.T, _mean_pos(d_cell), alpha=probe_scale)
+                else:
+                    R_mlp_t[l, c0:c1, :] = _mean_pos(d_cell)
                 dy_m_in = _vjp_mlp(info, d_cell)
                 n_s = bank_ptr + 1
                 if info["rmap_m"] is not None:
                     _router_vjp_accum(info["rmap_m"], dy_m_in, d_banks_st, n_s + 1)
                 else:
                     d_banks_st[: n_s + 1].add_(dy_m_in.unsqueeze(0))
-                R_attn_t[l, c0:c1, :] = _mean_pos(d_cell)
+                if use_probes:
+                    assert Z_c is not None
+                    R_attn_t[l].addmm_(Z_c.T, _mean_pos(d_cell), alpha=probe_scale)
+                else:
+                    R_attn_t[l, c0:c1, :] = _mean_pos(d_cell)
                 dy_a_in = _vjp_attn(info, d_cell)
                 n_a_act = n_s if info["opens"] else (n_s + 1)
                 if info["rmap_a"] is not None:
@@ -1474,9 +1658,17 @@ def fit_rs_lenses(
         else:
             for l in range(r_stop_layer - 1, -1, -1):
                 info = layer_lin[l]
-                R_mlp_t[l, c0:c1, :] = _mean_pos(dy)
+                if use_probes:
+                    assert Z_c is not None
+                    R_mlp_t[l].addmm_(Z_c.T, _mean_pos(dy), alpha=probe_scale)
+                else:
+                    R_mlp_t[l, c0:c1, :] = _mean_pos(dy)
                 dy.add_(_vjp_mlp(info, dy))
-                R_attn_t[l, c0:c1, :] = _mean_pos(dy)
+                if use_probes:
+                    assert Z_c is not None
+                    R_attn_t[l].addmm_(Z_c.T, _mean_pos(dy), alpha=probe_scale)
+                else:
+                    R_attn_t[l, c0:c1, :] = _mean_pos(dy)
                 dy.add_(_vjp_attn(info, dy))
 
     # Batched device -> host transfers (2 syncs total for all matrices, coordinate scales, and router weights)!
@@ -1485,7 +1677,10 @@ def fit_rs_lenses(
     ).cpu().numpy().astype(np.float64)
     S_attn, S_mlp, R_attn, R_mlp, cov_attn, cov_mlp = (mats_all[i] for i in range(6))
 
-    vec_parts: list[torch.Tensor] = [s2_attn_t.reshape(-1), s2_mlp_t.reshape(-1), s2_out_t]
+    vec_parts: list[torch.Tensor] = [
+        s2_attn_t.reshape(-1), s2_mlp_t.reshape(-1), s2_out_t,
+        S_out_t.reshape(-1), cov_out_t.reshape(-1),
+    ]
     attn_rw_lens: list[int | None] = []
     for t in mean_attn_rw_t:
         if t is None:
@@ -1513,6 +1708,10 @@ def fit_rs_lenses(
     off += L * d
     s2_out = vecs_np[off : off + d].astype(np.float64)
     off += d
+    S_out = vecs_np[off : off + d * d].reshape(d, d).astype(np.float64)
+    off += d * d
+    cov_out = vecs_np[off : off + d * d].reshape(d, d).astype(np.float64)
+    off += d * d
     mean_attn_rw: list[np.ndarray | None] = []
     for n_el in attn_rw_lens:
         if n_el is None:
@@ -1536,7 +1735,7 @@ def fit_rs_lenses(
         S_attn=S_attn, S_mlp=S_mlp, R_attn=R_attn, R_mlp=R_mlp,
         s2_attn=s2_attn, s2_mlp=s2_mlp, s2_out=s2_out,
         cov_attn=cov_attn, cov_mlp=cov_mlp,
-        inv_cov_attn=None, inv_cov_mlp=None,
+        cov_out=cov_out, S_out=S_out,
         mean_readout_rw=mean_ro_rw, mean_attn_rw=mean_attn_rw, mean_mlp_rw=mean_mlp_rw,
     )
 
