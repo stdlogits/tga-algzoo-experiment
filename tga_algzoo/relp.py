@@ -6,12 +6,14 @@ coarse and unit pruning).
 Follows `neuron-lens`'s exact RelP derivative rules (`neuron_lens/rules.py`, arXiv:2508.21258) in
 float64:
 - **LN rule:** pre-sublayer residual RMSNorms hold their `rsqrt` constant (detached denominator) on
-  feature paths (`v`, `mlp`, `q`/`k` pre-SiLU, output gate `g`).
+  feature paths (`v`, `mlp`, `q`/`k` pre-SiLU).
 - **Identity rule:** every SiLU (MLP gate, bTGA Q/K, and bGDN post-conv Q/K/V) linearizes as
   `z * sigmoid(z).detach()`.
 - **Half rule (`beta = 0.5`):** SwiGLU MLP (`SiLU(gate) * up`) passes half of each factor's change.
 - **True derivative** on output gates, scalar/mixing weights, and score/head norms: both bTGA and
-  bGDN output gates (`o * sigmoid(g)`) use the true product rule with true `sigmoid(g)`; bTGA Q/K
+  bGDN output gates (`o * sigmoid(g)`) use the true product rule with true `sigmoid(g)` and read
+  the true-derivative pre-sublayer RMSNorm (`_exact_norm(r)`, A1) so radial residual perturbations
+  cannot leak spurious gradients into `W_gate`; bTGA Q/K
   RMSNorms (including pre-norm `qs`/`ks` denominator-ballast RelP), bilinear scores
   `q @ B_h @ k^T / sqrt(D)`, softmax attention weights, Block AttnRes router key RMSNorms, bGDN L2
   norms, the pre-sublayer RMSNorm feeding bGDN `a_read`/`b_read` (`_scores_norm`), the entire bGDN
@@ -538,7 +540,9 @@ def _relp_pass(
                     gamma_t = T_(ly.gamma[lh])
                     B_mat = T_(ly.B[lh])
                     Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
-                q_pre_f, g_pre = (nr[:, at] @ W_qg.T).split(HlD, dim=-1)
+                W_q, W_g = W_qg.split(HlD, dim=0)
+                q_pre_f = nr[:, at] @ W_q.T
+                g_pre = _exact_norm(r[:, at]) @ W_g.T
                 k_pre_f, v_f = (nr @ W_kv.T).split(HlD, dim=-1)
                 if collect_trace:
                     q_pre_f.retain_grad()
@@ -643,13 +647,14 @@ def _relp_pass(
                     Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
                     B_mat = T_(ly.B[lh])
 
-                # Feature/normed paths (`q`, `k`, `v`, `g`) read LN-rule `nr`; un-normed mixing
-                # controls (`a_read`, `b_read`) read true-derivative `_exact_norm(r)` (`_scores_norm`)
-                # so radial residual perturbations cannot leak spurious gradients into `alpha`/`beta`.
+                # Feature/normed paths (`q`, `k`, `v`) read LN-rule `nr`; un-normed mixing
+                # controls (`a_read`, `b_read`, output gate `g`) read true-derivative
+                # `_exact_norm(r)` (`_scores_norm`) so radial residual perturbations cannot leak
+                # spurious gradients into `alpha`/`beta`/`W_gate`.
                 qkv_lin = nr @ W_all[: 3 * HlD].T
                 nr_scores = _exact_norm(r)
                 raw_a, raw_b = (nr_scores @ W_all[3 * HlD :].T).split((Hl, Hl), dim=-1)
-                g_pre = nr[:, at] @ W_g.T
+                g_pre = nr_scores[:, at] @ W_g.T
                 if collect_trace:
                     qkv_lin.retain_grad()
                     raw_a.retain_grad()

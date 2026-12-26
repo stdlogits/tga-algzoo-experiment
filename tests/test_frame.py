@@ -860,3 +860,103 @@ def test_relp_bgdn_per_tap_conv_scores_and_microbatch_parity():
     sc_1ch = relp.relp_attribution(lst_1ch, x_pos, scalar=True, dtype=torch.float64)
     assert sc_1ch["ov"][0, 0, 0] > 0.5
     assert sc_1ch["v_conv"][0, 0, 0].max() < 1e-4 * sc_1ch["ov"][0, 0, 0]
+
+
+@pytest.mark.parametrize("arch", ["btga", "bgdn"])
+def test_relp_a1_output_gate_radial_invariance(arch):
+    """A1: output gate `g_pre = W_gate · RMSNorm_true(r)` has zero directional derivative along
+    pure radial residual scaling `r -> (1 + eps) * r` on both `btga` and `bgdn`."""
+    d, n, K = 4, 4, 4
+    reads = np.zeros((1, d), dtype=np.float32)
+    reads[0, 2] = 1.0  # readout reads ONLY slot 2 (OV write)
+
+    ly0 = asm.Layer(
+        mixer=arch,
+        q=np.zeros((1, 1, d), dtype=np.float32),
+        k=np.zeros((1, 1, d), dtype=np.float32),
+        B=np.ones((1, 1, 1), dtype=np.float32),
+        ov=np.zeros((1, 1, 3, d), dtype=np.float32),
+        mlp=np.zeros((1, 3, d), dtype=np.float32),
+        gamma=np.ones((1, 1), dtype=np.float32),
+        q_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        k_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        v_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        a_read=np.zeros((1, d), dtype=np.float32) if arch == "bgdn" else None,
+        b_read=np.zeros((1, d), dtype=np.float32) if arch == "bgdn" else None,
+        A_log=np.zeros((1,), dtype=np.float32) if arch == "bgdn" else None,
+        dt_bias=np.zeros((1,), dtype=np.float32) if arch == "bgdn" else None,
+    )
+    ly0.mlp[0, 0, 0] = 1.0
+    ly0.mlp[0, 1, 0] = 1.0
+    ly0.mlp[0, 2, 0] = 0.5  # writes strictly radially along slot 0!
+
+    ly1 = asm.Layer(
+        mixer=arch,
+        q=np.zeros((1, 1, d), dtype=np.float32),
+        k=np.zeros((1, 1, d), dtype=np.float32),
+        B=np.ones((1, 1, 1), dtype=np.float32),
+        ov=np.zeros((1, 1, 3, d), dtype=np.float32),
+        mlp=np.zeros((1, 3, d), dtype=np.float32),
+        gamma=np.ones((1, 1), dtype=np.float32),
+        q_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        k_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        v_conv=np.zeros((1, 1, K), dtype=np.float32) if arch == "bgdn" else None,
+        a_read=np.zeros((1, d), dtype=np.float32) if arch == "bgdn" else None,
+        b_read=np.zeros((1, d), dtype=np.float32) if arch == "bgdn" else None,
+        A_log=np.zeros((1,), dtype=np.float32) if arch == "bgdn" else None,
+        dt_bias=np.zeros((1,), dtype=np.float32) if arch == "bgdn" else None,
+    )
+    if arch == "bgdn":
+        embed = np.zeros((1, d), dtype=np.float32)
+        embed[0, 0] = 2.0
+        pos = np.zeros((n, d), dtype=np.float32)
+        ly1.q_conv[0, 0, K - 1] = 1.0
+        ly1.k_conv[0, 0, K - 1] = 1.0
+        ly1.v_conv[0, 0, K - 1] = 1.0
+        ly1.q[0, 0, 0] = 2.0
+        ly1.k[0, 0, 0] = 2.0
+        ly1.ov[0, 0, 0, 0] = 0.5  # W_gate reads slot 0 (sigma'(g) ~ 0.25)
+        ly1.ov[0, 0, 1, 0] = 1.0  # 1-ch RMSNorm saturates to +1 (radial deriv = 0)
+    else:
+        # At t=0: r_0 = 2*e_1 (ly0.mlp=0, v_0=2); at t=n-1: r_{n-1} = 3*e_0 (ly0.mlp writes
+        # purely radially along e_0, v_{n-1}=0). Under A1, ly0.mlp at t=n-1 cannot leak radial
+        # RelP through W_gate(e_0) into ly1 OV!
+        embed = np.zeros((1, d), dtype=np.float32)
+        pos = np.zeros((n, d), dtype=np.float32)
+        pos[0, 1] = 2.0
+        pos[-1, 0] = 3.0
+        ly1.ov[0, 0, 0, 0] = 0.5
+        ly1.ov[0, 0, 1, 1] = 1.0
+    ly1.ov[0, 0, 2, 2] = 2.0
+
+    # Use routing_block_size=1 with readout_router dropping bank 1 (ly0.mlp) while keeping bank 0
+    # (for non-degenerate RMSNorm at readout) and bank 2 (ly1's write) so the ONLY path from
+    # ly0.mlp to logits is through ly1's W_gate!
+    if arch == "bgdn":
+        val_bias = np.array([0.0, 0.0, 0.0, 2.0], dtype=np.float32)
+        ly0.mlp[0, 2, 3] = 0.0  # keep radial strictly along r_t: wait, r_t has slot 0 and slot 3!
+        # Match radial ratio (slot 0 = 2*1.5 = 3.0, slot 3 = 2.0) -> write proportional to (3, 0, 0, 2)!
+        ly0.mlp[0, 2, 0] = 0.3
+        ly0.mlp[0, 2, 3] = 0.2
+    else:
+        val_bias = None
+        pos[-1, 3] = 2.0
+        ly0.mlp[0, 2, 0] = 0.3
+        ly0.mlp[0, 2, 3] = 0.2
+    ly1.attn_router = (np.zeros(d, dtype=np.float32), np.zeros(2, dtype=np.float32))
+    ly1.mlp_router = (np.zeros(d, dtype=np.float32), np.array([0.0, -30.0, 0.0], dtype=np.float32))
+    ro_router = (np.zeros(d, dtype=np.float32), np.array([0.0, -30.0, 0.0], dtype=np.float32))
+
+    lst = asm.Listing(
+        arch=arch, n=n, readout="last", causal=(arch == "bgdn"), pos_embed=(arch == "btga"),
+        heads=1, head_dim=1, mlp_dim=1, d=d, vocab=None, out=1,
+        conv_size=K if arch == "bgdn" else 0,
+        embed=embed, val_bias=val_bias,
+        pos=pos, layers=[ly0, ly1], reads=reads,
+        routing_block_size=1, readout_router=ro_router,
+    )
+    x = torch.full((4, n), 1.5, dtype=torch.float32)
+    sc = relp.relp_attribution(lst, x, scalar=True, dtype=torch.float64)
+    assert sc["ov"][1, 0, 0] > 0.2
+    assert sc["mlp"][0, 0] < 1e-4 * sc["ov"][1, 0, 0]
+
