@@ -37,7 +37,7 @@ Every candidate edit is accepted only if the resulting listing still meets **all
 
 There is no post-hoc decimal rounding stage; surviving weights stay at exact float32 precision so orthogonality, router balances, and downstream decompilation slopes remain intact.
 
-Internally, `_FastEval` maintains a single device-resident `PreparedListing` (with an IO-only `_io_ref` shell and `slim_prep`/`slim_cache` support), suffix-resuming `Run` cache (`cur_run`), 4 KB router fast-patching (`with_router`), optional `inject_resid` & band-local `layers=(lo, hi)` / `compact=False` peeling support, and exact FP32/FP64 chunked hidden-space KL (`tga_algzoo/metrics_kl.py`, supporting cross-width `cand_reads` and reusable `hidden_lse`/`cand_lse`) without materializing `[B, T, V]` logit tensors for `V >= 4096`.
+Internally, `_FastEval` maintains a single device-resident `PreparedListing` (with an IO-only `_io_ref` shell and `slim_prep`/`slim_cache` support), suffix-resuming `Run` cache (`cur_run`), 4 KB router fast-patching (`with_router`), optional `inject_resid` & band-local `layers=(lo, hi)` / `compact=False` peeling support, and exact FP32/FP64 chunked hidden-space KL (`rslens.kl`, supporting cross-width `cand_reads` and reusable `hidden_lse`/`cand_lse`) without materializing `[B, T, V]` logit tensors for `V >= 4096`.
 
 ---
 

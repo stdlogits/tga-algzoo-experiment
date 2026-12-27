@@ -162,8 +162,7 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 ## Layout
 
 - `tga_algzoo/models/`: architectures, tasks, optimizers, and training:
-  - `arch.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU, condition `DB`), `HybridTransformer` (bGDN + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer`, `forward_with_cache`, `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
-  - `gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential reference recurrence, cached masks, and optional CUDA FLA dispatch).
+  - `arch.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU, condition `DB`), `HybridTransformer` (bGDN + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer`, `forward_with_cache`, `pretrain-experiment` scaling init, and reference `AlgZooRNN` (delegating core blocks and bGDN kernels to `sprout`).
   - `optim.py`: `NorMuonH` (Hyperball + free-norm control), constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u` cooldown).
   - `tasks.py`: AlgZoo task registry, census sequence tasks, online batch sampling, and exact enumeration.
   - `train.py` & `batched.py`: training loop, paired seeding, checkpointing, evaluation, and multi-seed batched training (`BatchedModel`).
@@ -186,7 +185,7 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
   - `lifters/`: specialized v4 circuit lifters (`context.py`, `bgdn.py`, `btga.py`, `mlp.py`, `routers.py`).
   - `peel/`: iterative Ghidra-style peeler (`prune.py`, `bridges.py`, `checkpoint.py`, `search.py`, `commit.py`, `step.py`, `loop.py`).
 - `tga_algzoo/transpile/`: Python ↔ shrdlu transpiler (`py_to_shrdlu.py`, `shrdlu_to_py.py`).
-- `tga_algzoo/cli.py`, `runtime.py`, `metrics_kl.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`), shared device/AMP/pool runtime helpers, and KL/tail-KL metrics.
+- `tga_algzoo/cli.py`, `runtime.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`) and shared device/AMP/pool runtime helpers (KL/tail-KL metrics live in `rslens.kl`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and every twin seed's circuit.
 - `tests/`: portable contract tests.
 

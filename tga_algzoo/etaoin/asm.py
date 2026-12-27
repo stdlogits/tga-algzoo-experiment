@@ -1219,7 +1219,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
 # --- interpreter ---------------------------------------------------------------------------------
 
 
-# --- interpreter re-exports (authoritative implementation lives in interp.py & gdn_ops.py) -------
+# --- interpreter re-exports (authoritative implementation lives in interp.py & sprout.gdn_ops) ---
 
 from sprout.gdn_ops import (  # noqa: E402, F401
     causal_depthwise_conv as _causal_depthwise_conv,

@@ -1,6 +1,6 @@
 # Decompiler (`clean.etaoin → shrdlu`)
 
-*Implementation: `tga_algzoo/decompile/` (`__init__.py`, `dual_lens.py`, `prompt.py`, `ledger/`, `lifters/`, `peel/`), `tga_algzoo/analysis/` (`stream_mine.py`, `lens.py`, `probes.py`, `relp.py`, `unit_graph.py`), `tga_algzoo/metrics_kl.py`, and `tga_algzoo/shrdlu/opt.py` across `btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and `block-routing` models).*
+*Implementation: `tga_algzoo/decompile/` (`__init__.py`, `dual_lens.py`, `prompt.py`, `ledger/`, `lifters/`, `peel/`), `tga_algzoo/analysis/` (`stream_mine.py`, `lens.py`, `probes.py`, `relp.py`, `unit_graph.py`), `rslens.kl`, and `tga_algzoo/shrdlu/opt.py` across `btga`, `hybrid`, and `bgdn` (including heterogeneous `(H_l, D_l)` and `block-routing` models).*
 
 The **decompiler** translates a simplified [etaoin](etaoin.md) listing into a symbolic [shrdlu](shrdlu.md) v4 circuit program:
 
@@ -207,7 +207,7 @@ To scale from tiny algorithmic models to full language models without maintainin
 For models too large to decompile in one pass, `tga_algzoo/decompile/peel/` turns decompilation into a persistent, multi-session Ghidra-style workflow partitioning the model into `M_k(x) = P_sym^(k)(x) + M_rem^(k)(x)`:
 
 - **Persistent hybrid checkpoints (`DecompileCheckpoint.save` / `.load`):** Stores the growing pure symbolic v4 `program.shrdlu` (with `(tokenizer "ID")` and lossless string literals, optionally split under `modules/`), the shrinking remainder `etaoin` listing (`remainder.etaoin` when compact + lossless `remainder.npz`), human-readable `bridges.etaoin` + float32 `bridges.npz` sidecar projections feeding downstream unpeeled layers via `interp.interpret(..., inject_resid=...)` (including frozen-`W_E`/`W_U` low-DOF `tok_scalar` / `tok_proj` bridges and tangent-projected post-draft `r-refine` / `copy-suppress` bridges), and `checkpoint.json`. Each v4 score term (`vote`/`copy`) is bound directly to its committed `PeeledCircuit`.
-- **Pure KL + tail-KL verification (`tga_algzoo/metrics_kl.py`) & anti-leak gates (`peel_step`, `bounded_circuit_search`):**
+- **Pure KL + tail-KL verification (`rslens.kl`) & anti-leak gates (`peel_step`, `bounded_circuit_search`):**
   - All logit-to-logit fidelity gates use exact FP32/FP64 mean KL and worst-1% tail KL ($\mathrm{CVaR}_{99}$) directly from post-final-norm hidden states (`return_hidden=True`, `cand_reads` cross-width support, reusable `hidden_lse`/`cand_lse`), never allocating `[B, T, V]` logit tensors for `out >= 4096`.
   - Dense `embed(d)` / wide bridges are banned (`max_bridge_features <= 16`). Every Tier-1 commit must pass held-out subspace `R²` (`min_tier1_r2 = 0.15`), beat per-unit held-out mean-ablation against a freshly updated hybrid reference (`tier1_beat_mean_ablate = True`), and stay within the progressive cumulative `(max_cum_kl, max_cum_tail_kl, max_step_kl_inc)` budget against the *original* unpeeled model.
   - Disjoint circuits commit in unit-disjoint batches with per-item diagnostic filtering (bisecting only on cross-item interaction or budget limits), followed by end-of-band per-site joint bridge recalibration (`_recalibrate_site_bridges`) weighted by downstream R-lens/read/router importance (`_build_site_metric_factors`).
