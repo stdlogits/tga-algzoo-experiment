@@ -56,6 +56,8 @@ class ModelConfig:
     mlp_dim: int = 16
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
+    gdn_v_heads: int | None = None
+    gdn_v_head_dim: int | None = None
     gdn_conv_size: int = 4
     n_blocks: int | None = None
     layers_per_block: int | None = None
@@ -82,6 +84,8 @@ class ModelConfig:
             self.layers_per_block = org.layers_per_block
             self.gdn_heads = org.gdn_heads
             self.gdn_head_dim = org.gdn_head_dim
+            self.gdn_v_heads = org.gdn_v_heads
+            self.gdn_v_head_dim = org.gdn_v_head_dim
             self.pos_embed = org.pos_embed
             self.causal = org.causal
             self.branch_scale = org.branch_scale
@@ -110,6 +114,8 @@ class ModelConfig:
             mlp_dim=self.mlp_dim,
             gdn_heads=self.gdn_heads,
             gdn_head_dim=self.gdn_head_dim,
+            gdn_v_heads=self.gdn_v_heads,
+            gdn_v_head_dim=self.gdn_v_head_dim,
             gdn_conv_size=self.gdn_conv_size,
             n_blocks=self.n_blocks,
             layers_per_block=self.layers_per_block,

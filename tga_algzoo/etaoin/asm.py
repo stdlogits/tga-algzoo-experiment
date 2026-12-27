@@ -1088,6 +1088,14 @@ def _listing(model, Q: np.ndarray) -> Listing:
         raise ValueError(f"etaoin covers {ARCHES} only, not {cfg.arch!r}")
     if cfg.n_kv_heads != cfg.n_heads:
         raise ValueError("etaoin does not yet support grouped-query heads (n_kv_heads < n_heads)")
+    if cfg.arch in ("hybrid", "bgdn") and (
+        (cfg.gdn_v_heads is not None and cfg.gdn_v_heads != cfg.gdn_heads)
+        or (cfg.gdn_v_head_dim is not None and cfg.gdn_v_head_dim != cfg.gdn_head_dim)
+    ):
+        raise ValueError(
+            "etaoin does not yet support grouped-value bGDN heads "
+            "(gdn_v_heads != gdn_heads or gdn_v_head_dim != gdn_head_dim)"
+        )
     if cfg.eps != EPS:
         raise ValueError(f"etaoin assumes eps = {EPS}, the model has {cfg.eps}")
     d, H, D, M = cfg.d_model, cfg.n_heads, cfg.head_dim, cfg.mlp_dim
