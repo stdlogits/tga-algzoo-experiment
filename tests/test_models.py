@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from tga_algzoo.models import gdn_ops
+from sprout import gdn_ops
 from tga_algzoo.etaoin import interp
 from tga_algzoo import runtime
 from tga_algzoo.models import (
@@ -308,11 +308,11 @@ def test_gdn_wy_chunked_matches_cpu_recurrence(seq_len, last_only):
     decay = -torch.nn.functional.softplus(torch.randn(B, seq_len, H))
     beta = 2.0 * torch.sigmoid(torch.randn(B, seq_len, H))
 
-    out_cpu, st_cpu = gdn_ops.gdn_recurrence_seq(
-        q_f, k_f, v_f, decay.exp(), beta, last_only=last_only, need_state=True
+    out_cpu, st_cpu = gdn_ops.gdn_recurrence_sequential(
+        q_f, k_f, v_f, decay.exp(), beta, last_only=last_only, output_final_state=True
     )
     out_wy, st_wy = gdn_ops.gdn_recurrence_wy(
-        q_f, k_f, v_f, decay, beta, last_only=last_only, need_state=True
+        q_f, k_f, v_f, decay, beta, last_only=last_only, output_final_state=True
     )
     assert torch.allclose(out_cpu, out_wy, atol=1e-5)
     assert st_cpu is not None and st_wy is not None

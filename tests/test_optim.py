@@ -52,7 +52,7 @@ def test_parameter_partitioning_complete_and_disjoint():
                 ".pre_attn_norm.weight",
                 ".pre_mlp_norm.weight",
                 "final_norm.weight",
-                ".attn.q_norm",
+                ".attn.q_norm.weight",
                 ".attn_scale",
                 ".mlp_scale",
                 "_router.bias",
@@ -250,8 +250,8 @@ def test_hybrid_and_bgdn_parameter_partitioning_rates_and_hyperball(arch):
                 ".pre_attn_norm.weight",
                 ".pre_mlp_norm.weight",
                 "final_norm.weight",
-                ".attn.q_norm",
-                ".attn.output_norm",
+                ".attn.q_norm.weight",
+                ".attn.output_norm.weight",
                 ".attn.A_log",
                 ".attn.dt_bias",
                 ".attn.q_conv.weight",
@@ -294,7 +294,7 @@ def test_hybrid_and_bgdn_parameter_partitioning_rates_and_hyperball(arch):
     assert any(not math.isclose(p.detach().norm().item(), r0, rel_tol=1e-4) for p, r0 in zip(groups[FREE_CONTROL_GROUP], init_ctrl))
 
 
-@pytest.mark.parametrize("arch,expected_b", [("btga", 4), ("hybrid", 4), ("bgdn", 4)])
+@pytest.mark.parametrize("arch,expected_b", [("btga", 2), ("hybrid", 2), ("bgdn", 2)])
 def test_bilinear_matrices_are_hyperball_and_move_off_identity(arch, expected_b):
     cfg = ModelConfig(
         task="2nd_argmax",
@@ -309,14 +309,16 @@ def test_bilinear_matrices_are_hyperball_and_move_off_identity(arch, expected_b)
     groups = split_parameters(model)
     named = dict(model.named_parameters())
 
-    b_params = [p for name, p in named.items() if ".attn.qk_bilinear." in name]
+    b_params = [p for name, p in named.items() if name.endswith(".attn.qk_bilinear")]
     assert len(b_params) == expected_b
     hb_ids = {id(p) for p in groups["normuonh"]}
     for p in b_params:
         assert id(p) in hb_ids
-        assert math.isclose(p.detach().norm().item(), math.sqrt(cfg.head_dim), rel_tol=1e-6)
+        assert p.ndim == 3 and p.shape[0] == cfg.n_heads
+        for head_b in p.detach():
+            assert math.isclose(head_b.norm().item(), math.sqrt(cfg.head_dim), rel_tol=1e-6)
 
-    init_hb = [p.detach().norm().item() for p in groups["normuonh"]]
+    init_hb = [p.detach().norm(dim=(-2, -1)).clone() for p in groups["normuonh"]]
     optimizers = build_optimizers(model, lr=1e-3)
     for step in range(5):
         x, y = sample_batch("2nd_argmax", 5, 64, generator=step_generator(0, step))
@@ -328,5 +330,6 @@ def test_bilinear_matrices_are_hyperball_and_move_off_identity(arch, expected_b)
             opt.step()
 
     for p, r0 in zip(groups["normuonh"], init_hb):
-        assert math.isclose(p.detach().norm().item(), r0, rel_tol=1e-5, abs_tol=1e-6)
-    assert all(not torch.allclose(p, torch.eye(cfg.head_dim), atol=1e-4) for p in b_params)
+        assert torch.allclose(p.detach().norm(dim=(-2, -1)), r0, rtol=1e-5, atol=1e-6)
+    eye = torch.eye(cfg.head_dim).unsqueeze(0).expand(cfg.n_heads, -1, -1)
+    assert all(not torch.allclose(p, eye, atol=1e-4) for p in b_params)

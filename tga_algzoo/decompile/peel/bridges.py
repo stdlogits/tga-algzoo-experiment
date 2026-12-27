@@ -13,8 +13,9 @@ from typing import Any
 
 import numpy as np
 import torch
+from rslens import kl as rslens_kl
 
-from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo import shrdlu
 from tga_algzoo.analysis import lens
 from tga_algzoo.decompile import ledger as ledger_mod
 from tga_algzoo.etaoin import asm, interp
@@ -1376,19 +1377,20 @@ def _precompute_lse(
     *,
     chunk_size: int = 256,
 ) -> torch.Tensor | None:
-    """Precompute `logsumexp [..., 1]` via `metrics_kl.precompute_lse`."""
+    """Precompute `logsumexp [..., 1]` via `rslens.kl.precompute_lse`."""
     if logits.shape[-1] == 1:
         return None
-    return metrics_kl.precompute_lse(logits, chunk_size=chunk_size)
+    return rslens_kl.precompute_lse(logits, chunk_size=chunk_size)
 
 
 def _scalar_r2(
     base_logits: torch.Tensor,
     alt_logits: torch.Tensor,
-    pos_mask: torch.Tensor | None = None,
+    pos_mask: torch.Tensor | np.ndarray | None = None,
 ) -> float:
-    """Compute exact held-out R^2 for scalar (`out == 1`) outputs via `metrics_kl.scalar_r2`."""
-    return metrics_kl.scalar_r2(base_logits, alt_logits, pos_mask=pos_mask)
+    """Compute exact held-out R^2 for scalar (`out == 1`) outputs via `rslens.kl.scalar_r2`."""
+    m = None if pos_mask is None else torch.as_tensor(pos_mask, dtype=torch.bool)
+    return rslens_kl.scalar_r2(base_logits, alt_logits, pos_mask=m)
 
 
 def _kl_vec(
@@ -1398,27 +1400,28 @@ def _kl_vec(
     base_lse: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> torch.Tensor:
-    """Compute per-token `kl_vec` preserving leading shape via `metrics_kl.kl_vec`."""
+    """Compute per-token `kl_vec` preserving leading shape via `rslens.kl.kl_vec`."""
     lead_shape = base_logits.shape[:-1]
-    kv = metrics_kl.kl_vec(base_logits, alt_logits, ref_lse=base_lse, pos_chunk=chunk_size)
+    kv = rslens_kl.kl_vec(base_logits, alt_logits, ref_lse=base_lse, pos_chunk=chunk_size)
     return kv.reshape(lead_shape)
 
 
 def _kl_tail(
     base_logits: torch.Tensor,
     alt_logits: torch.Tensor,
-    pos_mask: torch.Tensor | None = None,
+    pos_mask: torch.Tensor | np.ndarray | None = None,
     *,
     base_lse: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> tuple[float, float]:
-    """Return `(mean_kl, tail_kl_99)` via `metrics_kl.kl_stats` (or `(1 - r2, 1 - r2)` for scalar)."""
+    """Return `(mean_kl, tail_kl_99)` via `rslens.kl.kl_stats` (or `(1 - r2, 1 - r2)` for scalar)."""
+    m = None if pos_mask is None else torch.as_tensor(pos_mask, dtype=torch.bool)
     if base_logits.shape[-1] == 1:
-        r2 = metrics_kl.scalar_r2(base_logits, alt_logits, pos_mask=pos_mask)
+        r2 = rslens_kl.scalar_r2(base_logits, alt_logits, pos_mask=m)
         err = max(0.0, 1.0 - r2)
         return err, err
-    return metrics_kl.kl_stats(
-        base_logits, alt_logits, ref_lse=base_lse, pos_mask=pos_mask, pos_chunk=chunk_size,
+    return rslens_kl.kl_stats(
+        base_logits, alt_logits, ref_lse=base_lse, pos_mask=m, pos_chunk=chunk_size,
     )
 
 
@@ -1429,8 +1432,8 @@ def _precompute_hidden_ref_from_hidden(
     lead_shape: tuple[int, ...] | None = None,
     chunk_size: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute exact positive-entropy `(H_ref, E_ref_w)` directly from post-norm `hid` via `metrics_kl`."""
-    h_ref, expw = metrics_kl.precompute_hidden_kl_ref_from_hidden(hid, W_U_dt, pos_chunk=chunk_size)
+    """Precompute exact positive-entropy `(H_ref, E_ref_w)` directly from post-norm `hid` via `rslens.kl`."""
+    h_ref, expw = rslens_kl.precompute_hidden_kl_ref_from_hidden(hid, W_U_dt, pos_chunk=chunk_size)
     if lead_shape is not None:
         h_ref = h_ref.reshape(lead_shape)
         expw = expw.reshape(*lead_shape, -1)
@@ -1443,11 +1446,8 @@ def _compute_cand_lse_hidden(
     *,
     chunk_size: int = 256,
 ) -> torch.Tensor | None:
-    """Compute reusable FP32 `logsumexp(alt_hidden @ W_U^T)` once via `metrics_kl.hidden_lse` when available."""
-    fn = getattr(metrics_kl, "hidden_lse", None)
-    if fn is None:
-        return None
-    return fn(alt_hidden, W_U_dt, pos_chunk=chunk_size)
+    """Compute reusable FP32 `logsumexp(alt_hidden @ W_U^T)` once via `rslens.kl.hidden_lse`."""
+    return rslens_kl.hidden_lse(alt_hidden, W_U_dt, pos_chunk=chunk_size)
 
 
 def _kl_vec_hidden(
@@ -1459,13 +1459,13 @@ def _kl_vec_hidden(
     cand_lse: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> torch.Tensor:
-    """Compute per-token `kl_vec` preserving `ref_ent.shape` directly from post-norm `alt_hidden` via `metrics_kl`."""
+    """Compute per-token `kl_vec` preserving `ref_ent.shape` directly from post-norm `alt_hidden` via `rslens.kl`."""
     if cand_lse is not None:
-        kv = metrics_kl.kl_vec_hidden(
+        kv = rslens_kl.kl_vec_hidden(
             alt_hidden, ref_ent, ref_expected_w, W_U_dt, cand_lse=cand_lse, pos_chunk=chunk_size,
         )
     else:
-        kv = metrics_kl.kl_vec_hidden(alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_chunk=chunk_size)
+        kv = rslens_kl.kl_vec_hidden(alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_chunk=chunk_size)
     return kv.reshape(ref_ent.shape)
 
 
@@ -1474,18 +1474,19 @@ def _kl_tail_hidden(
     ref_expected_w: torch.Tensor,
     alt_hidden: torch.Tensor,
     W_U_dt: torch.Tensor,
-    pos_mask: torch.Tensor | None = None,
+    pos_mask: torch.Tensor | np.ndarray | None = None,
     *,
     cand_lse: torch.Tensor | None = None,
     chunk_size: int = 256,
 ) -> tuple[float, float]:
-    """Return `(mean_kl, tail_kl_99)` directly from post-norm `alt_hidden` via `metrics_kl.kl_stats_hidden`."""
+    """Return `(mean_kl, tail_kl_99)` directly from post-norm `alt_hidden` via `rslens.kl.kl_stats_hidden`."""
+    m = None if pos_mask is None else torch.as_tensor(pos_mask, dtype=torch.bool)
     if cand_lse is not None:
-        return metrics_kl.kl_stats_hidden(
-            alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=pos_mask, cand_lse=cand_lse, pos_chunk=chunk_size,
+        return rslens_kl.kl_stats_hidden(
+            alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=m, cand_lse=cand_lse, pos_chunk=chunk_size,
         )
-    return metrics_kl.kl_stats_hidden(
-        alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=pos_mask, pos_chunk=chunk_size,
+    return rslens_kl.kl_stats_hidden(
+        alt_hidden, ref_ent, ref_expected_w, W_U_dt, pos_mask=m, pos_chunk=chunk_size,
     )
 
 

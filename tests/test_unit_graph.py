@@ -994,7 +994,7 @@ def test_bgdn_qk_l2_norm_denominator_ballast_relp():
     get exact pre-norm RelP `|a_0 * dL/da_0|` in both single-batch and microbatched `relp_attribution`."""
     import numpy as np
     from tga_algzoo.etaoin.asm import EPS, Layer, Listing
-    from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
+    from sprout.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
     from tga_algzoo.analysis.relp import _exact_norm, _relp_silu, _tail_agg, relp_attribution
 
     d, H, D, K_c, V = 4, 1, 2, 2, 4

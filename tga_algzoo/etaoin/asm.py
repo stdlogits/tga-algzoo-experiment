@@ -1014,10 +1014,9 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
             a.k_proj.weight.copy_(T(ly.k.reshape(lHD, d)))
             a.v_proj.weight.copy_(T(ly.ov[:, :, 1].reshape(lHD, d)))
             a.o_proj.weight.copy_(T(ly.ov[:, :, 2].reshape(lHD, d)).T)
-            for h in range(lH):
-                a.qk_bilinear[h].copy_(T(ly.B[h]))
+            a.qk_bilinear.copy_(T(ly.B))
             if ly.mixer == "btga":
-                a.q_norm.copy_(T(ly.gamma))
+                a.q_norm.weight.copy_(T(ly.gamma))
                 a.gate_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(lHD, d)))
             else:
                 a.g_proj.weight.copy_(T(ly.ov[:, :, 0].reshape(lHD, d)))
@@ -1028,7 +1027,7 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
                 a.b_proj.weight.copy_(T(ly.b_read))
                 a.A_log.copy_(T(ly.A_log))
                 a.dt_bias.copy_(T(ly.dt_bias))
-                a.output_norm.fill_(1.0)
+                a.output_norm.weight.fill_(1.0)
             if blk.attn_router is not None and ly.attn_router is not None:
                 blk.attn_router.query.copy_(T(ly.attn_router[0]))
                 blk.attn_router.bias.copy_(T(ly.attn_router[1]))
@@ -1127,7 +1126,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
         )
         q_w = rot(W(a.q_proj.weight) * g).reshape(lH, lD, d)
         k_w = rot(W(a.k_proj.weight) * g).reshape(lH, lD, d)
-        B_w = np.stack([W(p) for p in a.qk_bilinear], axis=0)
+        B_w = W(a.qk_bilinear)
         ov = np.zeros((lH, lD, 3, d))
         if blk.mixer == "btga":
             ov[:, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(lH, lD, d)
@@ -1139,7 +1138,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
             # Fold bGDN's per-channel output_norm [D] and branch_scale * attn_scale into OV writes.
             o_rows = (
                 W(a.o_proj.weight).T.reshape(lH, lD, d)
-                * W(a.output_norm)[None, :, None]
+                * W(a.output_norm.weight)[None, :, None]
                 * a_scale
             )
             ov[:, :, 2] = rot(o_rows.reshape(lHD, d)).reshape(lH, lD, d)
@@ -1166,7 +1165,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
                     B=f32(B_w),
                     ov=f32(ov),
                     mlp=f32(mlp),
-                    gamma=f32(W(a.q_norm)),
+                    gamma=f32(W(a.q_norm.weight)),
                     attn_router=attn_rt,
                     mlp_router=mlp_rt,
                 )
@@ -1222,11 +1221,11 @@ def _listing(model, Q: np.ndarray) -> Listing:
 
 # --- interpreter re-exports (authoritative implementation lives in interp.py & gdn_ops.py) -------
 
-from tga_algzoo.models.gdn_ops import (  # noqa: E402, F401
+from sprout.gdn_ops import (  # noqa: E402, F401
     causal_depthwise_conv as _causal_depthwise_conv,
     causal_mask as _causal_mask,
     gdn_recurrence as _gdn_recurrence,
-    gdn_recurrence_seq as _gdn_recurrence_exact,
+    gdn_recurrence_sequential as _gdn_recurrence_exact,
     gdn_recurrence_wy as _gdn_recurrence_wy,
     gdn_tril_mask as _gdn_tril_mask,
 )

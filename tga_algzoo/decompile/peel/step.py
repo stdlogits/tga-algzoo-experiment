@@ -11,9 +11,10 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from rslens import kl as rslens_kl
 
 import tga_algzoo.decompile as dec_mod
-from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo import shrdlu
 from tga_algzoo.analysis import lens, unit_graph
 from tga_algzoo.decompile import ledger as ledger_mod, lifters as lifters_mod
 from tga_algzoo.etaoin import asm, interp
@@ -142,7 +143,7 @@ def peel_step(
     if use_hidden_kl:
         if cache.orig_ent_val is None or cache.orig_expw_val is None:
             if cache.orig_logits_val is not None:
-                cache.orig_ent_val, cache.orig_expw_val = metrics_kl.precompute_hidden_kl_ref(
+                cache.orig_ent_val, cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref(
                     cache.orig_logits_val, prep_rem.reads,
                 )
             else:
@@ -150,7 +151,7 @@ def peel_step(
                     ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                     prepared=prep_orig, return_hidden=True,
                 )
-                cache.orig_ent_val, cache.orig_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                cache.orig_ent_val, cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                     orig_hid_val, prep_orig.reads, cand_reads=prep_rem.reads,
                 )
     else:
@@ -221,9 +222,9 @@ def peel_step(
         _compose_x_val_cache()
         if use_hidden_kl:
             if int(hyb_val_out.shape[-1]) == ckpt.remainder.d:
-                hent, hexpw = metrics_kl.precompute_hidden_kl_ref_from_hidden(hyb_val_out, prep_rem.reads)
+                hent, hexpw = rslens_kl.precompute_hidden_kl_ref_from_hidden(hyb_val_out, prep_rem.reads)
             else:
-                hent, hexpw = metrics_kl.precompute_hidden_kl_ref(hyb_val_out, prep_rem.reads)
+                hent, hexpw = rslens_kl.precompute_hidden_kl_ref(hyb_val_out, prep_rem.reads)
             return hyb_r, None, hyb_val_out, None, hent, hexpw, val_segs
         hlse = _precompute_lse(hyb_val_out)
         return hyb_r, hyb_val_out, None, hlse, None, None, val_segs

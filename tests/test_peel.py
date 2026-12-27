@@ -1139,8 +1139,8 @@ def test_peel_max_cum_tail_kl_non_deadlock_and_progressive_baseline():
 
 def test_peel_diagnostic_batch_filtering_and_cand_lse_reuse_parity(monkeypatch):
     """Diagnostic batch filtering drops failing items in ONE step without blind bisection, and
-    `metrics_kl.hidden_lse` / `cand_lse` reuse matches uncached hidden KL to float32 precision."""
-    from tga_algzoo import metrics_kl
+    `rslens_kl.hidden_lse` / `cand_lse` reuse matches uncached hidden KL to float32 precision."""
+    from rslens import kl as rslens_kl
 
     # 1. `cand_lse` reuse parity on V = 4096
     d_l, V_l, B_l, T_l = 16, 4096, 4, 8
@@ -1151,7 +1151,7 @@ def test_peel_diagnostic_batch_filtering_and_cand_lse_reuse_parity(monkeypatch):
     pm = torch.ones(B_l, T_l, dtype=torch.bool)
     pm[:, 0] = False
 
-    ref_ent, ref_expw = metrics_kl.precompute_hidden_kl_ref_from_hidden(h_ref, W_U)
+    ref_ent, ref_expw = rslens_kl.precompute_hidden_kl_ref_from_hidden(h_ref, W_U)
     lse_c = peel._compute_cand_lse_hidden(h_cand, W_U)
     assert lse_c is not None
     kv_uncached = peel._kl_vec_hidden(ref_ent, ref_expw, h_cand, W_U)
@@ -1360,7 +1360,7 @@ def test_peel_hyb_ref_always_refreshes_between_commits():
     """Regression: `_refresh_hyb_ref_if_stale` MUST refresh `hyb_ent_val_cur`/`hyb_lse_val_cur`
     after EVERY commit (even when `ΔKL < 0.002` and `commits_since_hyb_ref < 8`), so a prior
     commit's KL offset never pollutes or falsely rejects a sparse subsequent commit!"""
-    from tga_algzoo import metrics_kl
+    from rslens import kl as rslens_kl
 
     dev, dt = torch.device("cpu"), torch.float32
     for use_hidden_kl, V in [(True, 4096), (False, 8)]:
@@ -1452,7 +1452,7 @@ def test_peel_hyb_ref_always_refreshes_between_commits():
 
         if use_hidden_kl:
             orig_hid_va = ckpt.run_hybrid(x_val, device=dev, dtype=dt, logits_only=True, return_hidden=True, prepared_rem=prep).logits
-            orig_ent_va, orig_expw_va = metrics_kl.precompute_hidden_kl_ref_from_hidden(orig_hid_va, prep.reads)
+            orig_ent_va, orig_expw_va = rslens_kl.precompute_hidden_kl_ref_from_hidden(orig_hid_va, prep.reads)
             orig_lg_va, orig_lse_va = None, None
             state = peel._CommitBatchState(
                 cur_kl=0.0, cur_tail_kl=0.0, last_hyb_ref_kl=0.0, last_commit_fid=None,

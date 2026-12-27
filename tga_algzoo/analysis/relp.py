@@ -35,9 +35,12 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
+from relp.ops import relp_bar_router, relp_half, relp_rms_norm, relp_silu
+from relp.rules import HALF_RULE_BETA
+from relp.spec import RouterSpec
+from sprout.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
 
 from tga_algzoo.etaoin.asm import EPS, Listing, PreparedListing
-from tga_algzoo.models.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
 from tga_algzoo.runtime import configure_cuda_backend
 
 try:
@@ -47,8 +50,6 @@ try:
     _HAS_TRITON = True
 except ImportError:
     _HAS_TRITON = False
-
-HALF_RULE_BETA = 0.5
 
 if _HAS_TRITON:
 
@@ -91,24 +92,22 @@ if _HAS_TRITON:
 
 def _relp_norm(r: torch.Tensor) -> torch.Tensor:
     """RMSNorm under the LN rule: exact forward, detached rsqrt denominator."""
-    return r * torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
+    return relp_rms_norm(r, None, eps=EPS, rules="relp")
 
 
 def _exact_norm(r: torch.Tensor) -> torch.Tensor:
     """Exact RMSNorm (used at the final readout so W_U-null-space temperature units get grad)."""
-    return F.rms_norm(r, (r.shape[-1],), None, EPS)
+    return relp_rms_norm(r, None, eps=EPS, rules="standard")
 
 
 def _relp_silu(z: torch.Tensor) -> torch.Tensor:
     """SiLU under the identity rule: exact forward, derivative `sigmoid(z)`."""
-    lin = z * torch.sigmoid(z).detach()
-    return F.silu(z).detach() + (lin - lin.detach())
+    return relp_silu(z, rules="relp")
 
 
 def _relp_half(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Elementwise gate product under the half rule (`beta = 0.5`)."""
-    da, db = a - a.detach(), b - b.detach()
-    return (a * b).detach() + HALF_RULE_BETA * (da * b.detach() + a.detach() * db)
+    return relp_half(a, b, beta=HALF_RULE_BETA, rules="relp")
 
 
 def _topk_vals_dim0(pb: torch.Tensor, k: int, acc_dt: torch.dtype) -> torch.Tensor:
@@ -315,6 +314,8 @@ def _relp_route_bank(
     retain_router_grads: bool = False,
 ):
     """Banked depth routing under RelP: true derivative on key RMSNorm & softmax, linear values."""
+    if not return_weights and not retain_router_grads:
+        return relp_bar_router(RouterSpec(query=query, bias=bias, eps=EPS), sources, rules="relp")
     values = torch.stack(sources, dim=0)
     acc_dt = torch.float32 if values.dtype in (torch.float16, torch.bfloat16) else values.dtype
     v_acc = values.to(acc_dt)
@@ -328,9 +329,7 @@ def _relp_route_bank(
     routed = (weights.to(values.dtype).unsqueeze(-1) * values).sum(dim=0)
     if retain_router_grads:
         return routed, weights, dots, v_acc.detach(), inv_rms.detach(), q_acc.detach()
-    if return_weights:
-        return routed, weights.detach().to(values.dtype)
-    return routed
+    return routed, weights.detach().to(values.dtype)
 
 
 def _align_inject_resid(
@@ -977,7 +976,7 @@ def _relp_pass(
     if target_site is not None:
         if collect_trace:
             nr_out.retain_grad()
-        z_l, z_pos, z_dir = target_site
+        _z_l, z_pos, z_dir = target_site
         z_dir_t = z_dir.to(device=dev, dtype=dtype)
         z_r = zooid_r if zooid_r is not None else r
         obj = (z_r[:, z_pos] @ z_dir_t).sum()

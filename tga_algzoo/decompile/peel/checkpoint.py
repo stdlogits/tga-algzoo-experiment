@@ -13,8 +13,9 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from rslens import kl as rslens_kl
 
-from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo import shrdlu
 from tga_algzoo.decompile import ledger as ledger_mod, lifters as lifters_mod
 from tga_algzoo.etaoin import asm, interp, simplify as simp_mod
 from tga_algzoo.runtime import resolve_eval_device_dtype
@@ -1584,7 +1585,7 @@ class DecompileCheckpoint:
         """Measure simultaneous cumulative fidelity of `P_sym + M_rem` against the original model `orig`.
 
         When `self.orig.out >= 4096`, NEVER allocates `[B, T, V]` logits (uses `return_hidden=True`
-        and `metrics_kl.kl_stats_hidden` exclusively).
+        and `rslens_kl.kl_stats_hidden` exclusively).
         """
         dev, dt = resolve_eval_device_dtype(device, dtype, fallback_device=x_val.device, work_size=x_val.numel() * self.orig.d)
         use_hid = self.orig.out >= 4096 and hyb_logits is None
@@ -1593,14 +1594,14 @@ class DecompileCheckpoint:
             prep_e = prepared_rem if prepared_rem is not None else interp.prepare_listing(self.remainder, device=dev, dtype=dt, logits_only=True)
             if orig_ent is None or orig_expw is None:
                 if orig_logits is not None:
-                    orig_ent, orig_expw = metrics_kl.precompute_hidden_kl_ref(orig_logits, prep_e.reads)
+                    orig_ent, orig_expw = rslens_kl.precompute_hidden_kl_ref(orig_logits, prep_e.reads)
                 else:
                     prep_o = prepared_orig if prepared_orig is not None else interp.prepare_listing(self.orig, device=dev, dtype=dt, logits_only=True)
                     orig_hid = _interpret_logits_chunked(
                         self.orig, x_val, chunk_size=chunk_size, device=dev, dtype=dt,
                         prepared=prep_o, return_hidden=True,
                     )
-                    orig_ent, orig_expw = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                    orig_ent, orig_expw = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                         orig_hid, prep_o.reads, cand_reads=prep_e.reads,
                     )
             if hyb_hidden is None:

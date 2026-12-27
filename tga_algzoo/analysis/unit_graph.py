@@ -28,7 +28,7 @@ import torch
 
 from tga_algzoo.etaoin import frame
 from tga_algzoo.etaoin.asm import Listing, PreparedListing, Run, interpret, prepare_listing
-from tga_algzoo.models.gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
+from sprout.gdn_ops import GDN_WY_CHUNK_SIZE, gdn_tril_mask
 from tga_algzoo.models.arch import ModelConfig
 from .relp import _StreamingTailAgg, _align_inject_resid, _tail_agg, _tail_agg_tensor, relp_trace
 from tga_algzoo.runtime import resolve_eval_device_dtype

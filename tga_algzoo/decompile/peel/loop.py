@@ -13,9 +13,10 @@ from typing import Any
 
 import numpy as np
 import torch
+from rslens import kl as rslens_kl
 
 import tga_algzoo.decompile as dec_mod
-from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo import shrdlu
 from tga_algzoo.analysis import lens
 from tga_algzoo.decompile import ledger as ledger_mod, lifters as lifters_mod
 from tga_algzoo.etaoin import asm, interp, simplify as simp_mod
@@ -457,7 +458,7 @@ def peel_loop(
                                 ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                                 prepared=prep_o_loop, return_hidden=True,
                             )
-                            loop_cache.orig_ent_val, loop_cache.orig_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                            loop_cache.orig_ent_val, loop_cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                                 orig_hid_g, prep_o_loop.reads, cand_reads=loop_cache.prep_rem.reads,
                             )
                     else:
@@ -504,7 +505,7 @@ def peel_loop(
                                     ckpt.orig, x_strat[vs_s:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                                     prepared=prep_o_loop, return_hidden=True,
                                 )
-                                orig_ent_s, orig_expw_s = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                                orig_ent_s, orig_expw_s = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                                     orig_hid_s, prep_o_loop.reads, cand_reads=loop_cache.prep_rem.reads,
                                 )
                             else:
@@ -792,7 +793,7 @@ def peel_with_probes(
             ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
             prepared=shared_prep_orig, return_hidden=True,
         )
-        orig_ent_guard, orig_expw_guard = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+        orig_ent_guard, orig_expw_guard = rslens_kl.precompute_hidden_kl_ref_from_hidden(
             orig_hid_guard, shared_prep_orig.reads, cand_reads=shared_prep_rem.reads,
         )
     else:
@@ -878,7 +879,7 @@ def peel_with_probes(
                 ckpt.orig, x_probe[vs_p:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                 prepared=shared_prep_orig, return_hidden=True,
             )
-            orig_ent_p, orig_expw_p = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+            orig_ent_p, orig_expw_p = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                 orig_hid_p, shared_prep_orig.reads, cand_reads=shared_prep_rem.reads,
             )
         else:
@@ -1174,7 +1175,7 @@ def peel_from_prompt(
                 ckpt.orig, x_val, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                 prepared=prep_orig, return_hidden=True,
             )
-            orig_ent_val, orig_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+            orig_ent_val, orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                 orig_hid_val, prep_orig.reads, cand_reads=prep_rem.reads,
             )
             del orig_hid_val
@@ -1664,7 +1665,7 @@ def peel_active_discover(
                     ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                     prepared=prep_orig_cur, return_hidden=True,
                 )
-                disc_cache.orig_ent_val, disc_cache.orig_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                disc_cache.orig_ent_val, disc_cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                     orig_hid_g, prep_orig_cur.reads, cand_reads=disc_cache.prep_rem.reads,
                 )
                 del orig_hid_g

@@ -16,8 +16,9 @@ from typing import Any
 
 import numpy as np
 import torch
+from rslens import kl as rslens_kl
 
-from ... import metrics_kl, shrdlu
+from ... import shrdlu
 from ...analysis import lens
 from ...etaoin import asm, interp
 from . import composite
@@ -1400,7 +1401,7 @@ def _lift_ledger_pass(
         ev_res = shrdlu.eval_program(prog, x[vs:])
         if not ev_res.has_holes:
             if lst.out == 1:
-                eval_agree = metrics_kl.scalar_r2(base_run.logits[vs:], ev_res.preds)
+                eval_agree = rslens_kl.scalar_r2(base_run.logits[vs:], ev_res.preds)
             else:
                 bl_va = base_run.logits[vs:].detach().cpu().to(torch.float64)
                 p_sym = ev_res.preds.detach().cpu()
@@ -1601,7 +1602,7 @@ def _eval_program_vs_logits(
     if ev_res.has_holes:
         return None
     if lst.out == 1:
-        return metrics_kl.scalar_r2(base_logits_val, ev_res.preds)
+        return rslens_kl.scalar_r2(base_logits_val, ev_res.preds)
     bl_va = base_logits_val.detach().cpu().to(torch.float64)
     p_sym = ev_res.preds.detach().cpu()
     b_pred = bl_va.argmax(-1)
@@ -1674,8 +1675,8 @@ def _lift_ledger_peel_loop(
     x_tr, x_va = x[:vs], x[vs:]
     base_tr = interp.interpret(lst, x_tr, dtype=dt, logits_only=True).logits.detach()
     base_va = interp.interpret(lst, x_va, dtype=dt, logits_only=True).logits.detach()
-    base_lse_tr = metrics_kl.precompute_lse(base_tr) if lst.out > 1 else None
-    base_lse_va = metrics_kl.precompute_lse(base_va) if lst.out > 1 else None
+    base_lse_tr = rslens_kl.precompute_lse(base_tr) if lst.out > 1 else None
+    base_lse_va = rslens_kl.precompute_lse(base_va) if lst.out > 1 else None
 
     verified_units: set[str] = set()
     hole_banks: list[dict[str, Any]] = []
@@ -1711,9 +1712,9 @@ def _lift_ledger_peel_loop(
             continue
         cand_tr = interp.interpret(cand_lst, x_tr, dtype=dt, logits_only=True).logits
         if lst.out == 1:
-            ok_tr = metrics_kl.scalar_r2(base_tr, cand_tr) >= 0.992
+            ok_tr = rslens_kl.scalar_r2(base_tr, cand_tr) >= 0.992
         else:
-            mkl, tkl = metrics_kl.kl_stats(base_tr, cand_tr, ref_lse=base_lse_tr)
+            mkl, tkl = rslens_kl.kl_stats(base_tr, cand_tr, ref_lse=base_lse_tr)
             ok_tr = (mkl <= r2_tr_kl and tkl <= r2_tr_tail)
         if ok_tr:
             lst_r2 = cand_lst
@@ -1751,9 +1752,9 @@ def _lift_ledger_peel_loop(
     # Verify `lst_r2` fidelity against ORIGINAL `lst` strictly on `x_tr` (zero val selection leak!)
     cand_tr_final = interp.interpret(lst_r2, x_tr, dtype=dt, logits_only=True).logits
     if lst.out == 1:
-        fid_tr_ok = metrics_kl.scalar_r2(base_tr, cand_tr_final) >= 0.99
+        fid_tr_ok = rslens_kl.scalar_r2(base_tr, cand_tr_final) >= 0.99
     else:
-        tr_mkl, tr_tkl = metrics_kl.kl_stats(base_tr, cand_tr_final, ref_lse=base_lse_tr)
+        tr_mkl, tr_tkl = rslens_kl.kl_stats(base_tr, cand_tr_final, ref_lse=base_lse_tr)
         fid_tr_ok = (tr_mkl <= r2_tr_kl * 1.5 and tr_tkl <= r2_tr_tail * 1.5)
     if not fid_tr_ok:
         res1.stats["peel_rounds"] = 1
@@ -1808,9 +1809,9 @@ def _lift_ledger_peel_loop(
         res2.eval_agree = _eval_program_vs_logits(lst, res2.program, x_va, base_va)
         cand_va = interp.interpret(lst_r2, x_va, dtype=dt, logits_only=True).logits
         if lst.out == 1:
-            fid_va_ok = metrics_kl.scalar_r2(base_va, cand_va) >= 0.985
+            fid_va_ok = rslens_kl.scalar_r2(base_va, cand_va) >= 0.985
         else:
-            va_mkl, va_tkl = metrics_kl.kl_stats(base_va, cand_va, ref_lse=base_lse_va)
+            va_mkl, va_tkl = rslens_kl.kl_stats(base_va, cand_va, ref_lse=base_lse_va)
             fid_va_ok = (va_mkl <= r2_va_kl and va_tkl <= r2_va_tail)
         if fid_va_ok:
             res2.stats["peel_rounds"] = 2

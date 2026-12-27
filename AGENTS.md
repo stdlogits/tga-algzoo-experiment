@@ -55,18 +55,23 @@ by search is a useful second opinion on one that was read or built.
 - `etaoin/asm.py` & `etaoin/interp.py`: etaoin's reader, listing, assembler, disassembler (exact inverses up to float32
   rounding, in any orthonormal frame), and unit-by-unit interpreter (`interpret`, `PreparedListing`),
   which can ablate units, patch reads / `B_h` wires / routing, and reuse an earlier run's unchanged sites.
-- `analysis/relp.py` & `etaoin/frame.py`: shared RelP attribution (aligned to `neuron-lens` rules) and the disassembler's
-  canonical frame, a RelP-weighted joint diagonalization of what is written and what is read.
+- `analysis/relp.py` & `etaoin/frame.py`: Listing RelP attribution (using `relp.ops` / `relp.rules` derivative rules)
+  and the disassembler's canonical frame, a RelP-weighted joint diagonalization of what is written and what is read.
+- `analysis/lens.py`: zero-copy `listing_to_spec` adapter onto `relp.StackSpec`, dual S/R-lens Jacobian transport
+  and SPD metrics via `rslens.transport` and `rslens.metric`, and exact bGDN unrolling / bTGA pair credits via
+  `sprout.diagnostics`.
 - `etaoin/simplify/`: modular mechanistic `etaoin -> etaoin` simplifier across `btga`, `hybrid`, and `bgdn` (`eval`, `gauge`, `drop`, `bgdn_drop`, `snap`, `merge`, `compact`).
 - `analysis/unit_graph.py`: the units a model's answers need, by greedy mean ablation on the simplified listing, and
   the causal edges between them by path patching (`k -> q -> ov -> mlp`, plus `alpha`/`beta` on `bgdn`).
+- KL and scalar fidelity metrics across `decompile/` and `peel/` use `rslens.kl` directly.
 
 The names are etaoin shrdlu, a Linotype keyboard's first two columns. Listings are `.etaoin` files, programs
 `.shrdlu`.
 
 ## Models
 
-`tga_algzoo/models/arch.py` has four paths, chosen by `ModelConfig.arch`:
+`tga_algzoo/models/arch.py` wraps `sprout.blocks`, `sprout.models`, and `sprout.gdn_ops` (from `sprout-lm`)
+with the task-aware `ModelConfig` and has four paths, chosen by `ModelConfig.arch`:
 
 - `btga` (default): Bilinear Triply Gated Attention (`pretrain-experiment`
   condition `DB`). Queries are SiLU then a per-head RMSNorm with gain, keys SiLU
@@ -92,10 +97,11 @@ separate readout token. `forward_with_cache` exposes Q/K before and after their
 nonlinearities, attention weights, gates, OV units and MLP units, and returns
 the same logits as `forward`.
 
-`tga_algzoo/models/optim.py` mirrors `pretrain-experiment`'s stack: NorMuonH
+`tga_algzoo/models/optim.py` delegates to `sprout.optim`: NorMuonH
 (Hyperball retraction on hidden matrices, free norm on gates and GDN/RNN
 controls) with constant-momentum NAdam on embeddings, gains and the readout, no
-weight decay, and a WSD schedule with a `1 − √u` cooldown. Initialization is
+weight decay, and a WSD schedule with a `1 − √u` cooldown, plus a helper for
+multi-seed `BatchedModel`. Initialization is
 keyed by `seed` and data by `data_seed` and step, so runs reproduce.
 `tga_algzoo/models/tasks.py` copies ARC's task definitions verbatim and adds RASP-style
 sequence tasks (`hist`, `count_prev`, `sort`, `reverse`, `mode`, `dyck`,
@@ -115,7 +121,7 @@ sampler; `dyck2` draws mostly balanced brackets, so its answer needs a stack.
   with every seed's simplified listing and circuit at `stdlogits/tga-algzoo` on Hugging Face. `models/figures.py`
   draws the circuits and the twins-beside-ARC grid.
 - `analysis/inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot concentration, gate
-  sparsity, and top-activating inputs).
+  sparsity, and top-activating inputs), delegating basis-privilege statistics to `sprout.diagnostics`.
 
 ## Data
 

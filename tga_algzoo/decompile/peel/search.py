@@ -8,8 +8,9 @@ from typing import Any
 
 import numpy as np
 import torch
+from rslens import kl as rslens_kl
 
-from tga_algzoo import metrics_kl, shrdlu
+from tga_algzoo import shrdlu
 from tga_algzoo.analysis import unit_graph
 from tga_algzoo.decompile import ledger as ledger_mod, lifters as lifters_mod
 from tga_algzoo.etaoin import asm, interp
@@ -900,21 +901,21 @@ def bounded_circuit_search(
         assert W_U_dt is not None
         if orig_ent_val is None or orig_expw_val is None:
             if orig_logits_val is not None:
-                orig_ent_val, orig_expw_val = metrics_kl.precompute_hidden_kl_ref(orig_logits_val, W_U_dt)
+                orig_ent_val, orig_expw_val = rslens_kl.precompute_hidden_kl_ref(orig_logits_val, W_U_dt)
             else:
                 prep_o = prepared_orig if prepared_orig is not None else interp.prepare_listing(ckpt.orig, dev, dt, logits_only=True)
                 orig_hid_v = _interpret_logits_chunked(
                     ckpt.orig, x[vs:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
                     prepared=prep_o, return_hidden=True,
                 )
-                orig_ent_val, orig_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                orig_ent_val, orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                     orig_hid_v, prep_o.reads, cand_reads=W_U_dt,
                 )
         if hyb_ent_val is None or hyb_expw_val is None:
             if int(hyb_out_val.shape[-1]) == d:
-                hyb_ent_val, hyb_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(hyb_out_val, W_U_dt)
+                hyb_ent_val, hyb_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(hyb_out_val, W_U_dt)
             else:
-                hyb_ent_val, hyb_expw_val = metrics_kl.precompute_hidden_kl_ref(hyb_out_val, W_U_dt)
+                hyb_ent_val, hyb_expw_val = rslens_kl.precompute_hidden_kl_ref(hyb_out_val, W_U_dt)
         if cur_cum_kl is None:
             if int(hyb_out_val.shape[-1]) == d:
                 cur_cum_kl, cur_tkl_tmp = _kl_tail_hidden(orig_ent_val, orig_expw_val, hyb_out_val, W_U_dt, pm_val)

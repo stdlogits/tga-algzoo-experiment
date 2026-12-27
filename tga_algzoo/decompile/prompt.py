@@ -8,8 +8,9 @@ from typing import Any, Callable
 
 import numpy as np
 import torch
+from rslens import kl as rslens_kl
 
-from .. import metrics_kl, shrdlu
+from .. import shrdlu
 from ..analysis import lens, unit_graph
 from ..etaoin import asm, interp
 from ..runtime import resolve_eval_device_dtype
@@ -612,7 +613,7 @@ def decompile_prompt(
         ).logits
         lg_c_t = _extract_target_logits(lg_ab_c)
         c_margin = float((lg_c_t[ans_id] - lg_c_t[dist_id]).item()) if ans_id != dist_id else float(lg_c_t[ans_id].item())
-        c_kl, _ = metrics_kl.kl_stats(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
+        c_kl, _ = rslens_kl.kl_stats(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
         prompt_causal["circuit_ablate_margin"] = round(c_margin, 4)
         prompt_causal["circuit_margin_drop"] = round(base_margin - c_margin, 4)
         prompt_causal["circuit_ablate_kl"] = round(c_kl, 5)
@@ -634,7 +635,7 @@ def decompile_prompt(
             ).logits
             lg_r_t = _extract_target_logits(lg_ab_r)
             r_margin = float((lg_r_t[ans_id] - lg_r_t[dist_id]).item()) if ans_id != dist_id else float(lg_r_t[ans_id].item())
-            r_kl, _ = metrics_kl.kl_stats(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
+            r_kl, _ = rslens_kl.kl_stats(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
             prompt_causal["random_margin_drop"] = round(base_margin - r_margin, 4)
             prompt_causal["random_ablate_kl"] = round(r_kl, 5)
 

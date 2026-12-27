@@ -11,10 +11,11 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from rslens import kl as rslens_kl
 
-from ... import metrics_kl, shrdlu
+from ... import shrdlu
 from ...etaoin import asm, interp
-from ...models.gdn_ops import causal_mask, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence
+from sprout.gdn_ops import causal_mask, fused_qkv_conv_silu_l2norm, gdn_decay, gdn_recurrence
 from ...shrdlu import opt as shrdlu_opt
 
 
@@ -886,7 +887,7 @@ class _SubspacePatcher:
         self.val_start = self.B // 2
         self.base_logits_val = base_run.logits[self.val_start :].detach()
         self.base_lse_val = (
-            metrics_kl.precompute_lse(self.base_logits_val) if lst.out > 1 else None
+            rslens_kl.precompute_lse(self.base_logits_val) if lst.out > 1 else None
         )
         # Softmax-invariant centered readout matrix `W_Uc` for final-layer readout-subspace R²
         if lst.out >= 2 and lst.reads is not None:
@@ -998,10 +999,10 @@ class _SubspacePatcher:
     def metrics(self, patched_logits: torch.Tensor) -> tuple[float, float, float | None]:
         """Return `(mean_kl_or_err, tail_kl_or_err, r2_or_none)` vs `base_logits_val`."""
         if self.lst.out == 1:
-            r2 = metrics_kl.scalar_r2(self.base_logits_val, patched_logits)
+            r2 = rslens_kl.scalar_r2(self.base_logits_val, patched_logits)
             err = max(0.0, 1.0 - r2)
             return err, err, r2
-        mean_kl, tail_kl = metrics_kl.kl_stats(
+        mean_kl, tail_kl = rslens_kl.kl_stats(
             self.base_logits_val, patched_logits, ref_lse=self.base_lse_val
         )
         return mean_kl, tail_kl, None

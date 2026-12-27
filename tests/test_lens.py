@@ -215,7 +215,7 @@ def _relp_autograd_reference_lenses(
     """Exact PyTorch autograd reference directly using `relp.py`'s primitives (`_relp_norm`,
     `_exact_norm`, `_relp_silu`, `_relp_half`, `_relp_route_bank`, `gdn_recurrence`, `F.rms_norm`)."""
     from tga_algzoo.analysis import relp
-    from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
+    from sprout.gdn_ops import causal_depthwise_conv, gdn_decay, gdn_recurrence
 
     B, T = x.shape
     L, d, M = lst.n_layers, lst.d, lst.mlp_dim

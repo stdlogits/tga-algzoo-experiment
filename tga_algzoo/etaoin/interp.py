@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tga_algzoo.models.gdn_ops import (
+from sprout.gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
     fla_gdn_recurrence,
@@ -1429,7 +1429,7 @@ def interpret(
                             raw_decay=raw_a,
                             A_log=pl_eff.A_log_sub,
                             dt_bias=pl_eff.dt_bias_sub,
-                            need_state=False,
+                            output_final_state=False,
                         )
                     else:
                         q = q_full[:, at]

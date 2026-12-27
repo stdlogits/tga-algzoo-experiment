@@ -11,8 +11,9 @@ from typing import Any, Callable
 import numpy as np
 import torch
 import torch.nn.functional as F
+from rslens import kl as rslens_kl
 
-from .. import metrics_kl, shrdlu
+from .. import shrdlu
 from ..analysis import lens
 from ..etaoin import asm, interp
 from ..shrdlu import opt as shrdlu_opt
@@ -88,17 +89,26 @@ EPS = asm.EPS
 
 
 @torch.no_grad()
+def _as_bool_mask(mask: np.ndarray | torch.Tensor | None) -> torch.Tensor | None:
+    if mask is None:
+        return None
+    if isinstance(mask, torch.Tensor):
+        return mask
+    return torch.as_tensor(np.asarray(mask, dtype=bool), dtype=torch.bool)
+
+
+@torch.no_grad()
 def _kl_stats(
     ref_logits: torch.Tensor,
     cand_logits: torch.Tensor,
-    pos_mask: torch.Tensor | None = None,
+    pos_mask: torch.Tensor | np.ndarray | None = None,
     *,
     need_tail: bool = True,
     base_lse: torch.Tensor | None = None,
     pos_chunk: int = 256,
 ) -> tuple[float, float]:
-    return metrics_kl.kl_stats(
-        ref_logits, cand_logits, ref_lse=base_lse, pos_mask=pos_mask, pos_chunk=pos_chunk
+    return rslens_kl.kl_stats(
+        ref_logits, cand_logits, ref_lse=base_lse, pos_mask=_as_bool_mask(pos_mask), pos_chunk=pos_chunk
     )
 
 
@@ -111,8 +121,10 @@ def _kl_on_off_masked(
     base_lse: torch.Tensor | None = None,
     pos_chunk: int = 1024,
 ) -> tuple[float, float]:
-    _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked(
-        ref_logits, cand_logits, mask_np, ref_lse=base_lse, pos_chunk=pos_chunk
+    mask_t = _as_bool_mask(mask_np)
+    assert mask_t is not None
+    _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked(
+        ref_logits, cand_logits, mask_t, ref_lse=base_lse, pos_chunk=pos_chunk
     )
     return kl_on, kl_off
 
@@ -126,9 +138,9 @@ def _precompute_hidden_kl_ref(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Legacy wrapper returning `(-H_ref, expw)` for callers (e.g. `peel.py`) expecting `ent + lse - dot`.
 
-    Internal `decompile.py` code calls `metrics_kl.precompute_hidden_kl_ref*` directly (positive `H_ref`).
+    Internal `decompile.py` code calls `rslens.kl.precompute_hidden_kl_ref*` directly (positive `H_ref`).
     """
-    h_ref, expw = metrics_kl.precompute_hidden_kl_ref(ref_logits, W_U, pos_chunk=chunk_size)
+    h_ref, expw = rslens_kl.precompute_hidden_kl_ref(ref_logits, W_U, pos_chunk=chunk_size)
     return -h_ref, expw
 
 
@@ -142,7 +154,7 @@ def _precompute_hidden_kl_ref_from_hidden(
     chunk_size: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Legacy wrapper returning `(-H_ref, expw)` from post-norm hidden states (zero `[B, T, V]` alloc)."""
-    h_ref, expw = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+    h_ref, expw = rslens_kl.precompute_hidden_kl_ref_from_hidden(
         hid, W_U_dt, pos_chunk=chunk_size
     )
     if lead_shape is not None:
@@ -159,16 +171,16 @@ def _kl_stats_hidden(
     W_U_dt: torch.Tensor,
     *,
     need_tail: bool = True,
-    pos_mask: torch.Tensor | None = None,
+    pos_mask: torch.Tensor | np.ndarray | None = None,
     chunk_size: int = 256,
 ) -> tuple[float, float]:
     """Legacy wrapper accepting negative-entropy `ref_ent = -H_ref`."""
-    return metrics_kl.kl_stats_hidden(
+    return rslens_kl.kl_stats_hidden(
         alt_hidden,
         -ref_ent,
         ref_expected_w,
         W_U_dt,
-        pos_mask=pos_mask,
+        pos_mask=_as_bool_mask(pos_mask),
         pos_chunk=chunk_size,
     )
 
@@ -179,17 +191,19 @@ def _kl_on_off_masked_hidden(
     ref_expected_w: torch.Tensor,
     alt_hidden: torch.Tensor,
     W_U_dt: torch.Tensor,
-    mask_np: np.ndarray,
+    mask_np: np.ndarray | torch.Tensor,
     *,
     chunk_size: int = 256,
 ) -> tuple[float, float]:
     """Legacy wrapper accepting negative-entropy `ref_ent = -H_ref`."""
-    _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked_hidden(
+    mask_t = _as_bool_mask(mask_np)
+    assert mask_t is not None
+    _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked_hidden(
         alt_hidden,
         -ref_ent,
         ref_expected_w,
         W_U_dt,
-        mask_np,
+        mask_t,
         pos_chunk=chunk_size,
     )
     return kl_on, kl_off
@@ -456,17 +470,17 @@ def _lift_dual_lens_pass(
                 base_run.br_state = _concat_br_objs([r.br_state for _, _, r in sub_runs], target_dev=br_dev)
 
     base_lse_val: torch.Tensor | None = None
-    base_h_val: torch.Tensor | None = None       # positive Shannon entropy H_ref >= 0 (`metrics_kl` convention)
+    base_h_val: torch.Tensor | None = None       # positive Shannon entropy H_ref >= 0 (`rslens.kl` convention)
     base_expw_val: torch.Tensor | None = None
     if not skip_causal:
         if _use_hidden_kl:
             if base_hidden_val is not None:
-                base_h_val, base_expw_val = metrics_kl.precompute_hidden_kl_ref_from_hidden(
+                base_h_val, base_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
                     base_hidden_val, W_U_dt
                 )
             else:
                 assert base_logits_val is not None
-                base_h_val, base_expw_val = metrics_kl.precompute_hidden_kl_ref(base_logits_val, W_U_dev)
+                base_h_val, base_expw_val = rslens_kl.precompute_hidden_kl_ref(base_logits_val, W_U_dev)
         else:
             assert base_logits_val is not None
             _lse_dt = torch.float64 if (base_logits_val.device.type == "cpu" and C < 4096) else torch.float32
@@ -619,13 +633,13 @@ def _lift_dual_lens_pass(
         if _use_hidden_kl:
             assert base_h_val is not None and base_expw_val is not None
             hid_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B, return_hidden=True)
-            return metrics_kl.kl_stats_hidden(
-                hid_v, base_h_val, base_expw_val, W_U_dt, pos_mask=mask,
+            return rslens_kl.kl_stats_hidden(
+                hid_v, base_h_val, base_expw_val, W_U_dt, pos_mask=_as_bool_mask(mask),
             )
         assert base_logits_val is not None
         lg_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B)
-        return metrics_kl.kl_stats(
-            base_logits_val, lg_v, ref_lse=base_lse_val, pos_mask=mask,
+        return rslens_kl.kl_stats(
+            base_logits_val, lg_v, ref_lse=base_lse_val, pos_mask=_as_bool_mask(mask),
         )
 
     def _val_kl_on_off(
@@ -637,17 +651,19 @@ def _lift_dual_lens_pass(
     ) -> tuple[float, float]:
         if skip_causal:
             return 1.0, 0.0
+        mask_t = _as_bool_mask(mask_np)
+        assert mask_t is not None
         if _use_hidden_kl:
             assert base_h_val is not None and base_expw_val is not None
             hid_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B, return_hidden=True)
-            _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked_hidden(
-                hid_v, base_h_val, base_expw_val, W_U_dt, mask_np
+            _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked_hidden(
+                hid_v, base_h_val, base_expw_val, W_U_dt, mask_t
             )
             return kl_on, kl_off
         assert base_logits_val is not None
         lg_v = _val_logits(ablate=ablate, patch_route=patch_route, patch_B=patch_B)
-        _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked(
-            base_logits_val, lg_v, mask_np, ref_lse=base_lse_val
+        _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked(
+            base_logits_val, lg_v, mask_t, ref_lse=base_lse_val
         )
         return kl_on, kl_off
 
@@ -2882,12 +2898,13 @@ def _lift_dual_lens_pass(
             lg_ab: torch.Tensor | None = None
             if not skip_causal:
                 lg_ab = _val_logits(ablate=ab_grp, return_hidden=_use_hidden_kl)
+                va_in_t = torch.as_tensor(np.asarray(va_in, dtype=bool), dtype=torch.bool)
                 if _use_hidden_kl:
                     assert base_h_val is not None and base_expw_val is not None
-                    _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, va_in)
+                    _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, va_in_t)
                 else:
                     assert base_logits_val is not None
-                    _, _, kl_on, kl_off = metrics_kl.kl_on_off_masked(base_logits_val, lg_ab, va_in, ref_lse=base_lse_val)
+                    _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked(base_logits_val, lg_ab, va_in_t, ref_lse=base_lse_val)
                 if kl_on <= max(1e-5, 1.3 * kl_off):
                     continue
             w_s_sum = np.zeros(d, dtype=np.float64)
@@ -2948,12 +2965,13 @@ def _lift_dual_lens_pass(
                                 if sv_va.any() and (~sv_va).any():
                                     ok_s = True
                                     if not skip_causal and lg_ab is not None:
+                                        sv_va_t = torch.as_tensor(np.asarray(sv_va, dtype=bool), dtype=torch.bool)
                                         if _use_hidden_kl:
                                             assert base_h_val is not None and base_expw_val is not None
-                                            _, _, ks_on, ks_off = metrics_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, sv_va)
+                                            _, _, ks_on, ks_off = rslens_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, sv_va_t)
                                         else:
                                             assert base_logits_val is not None
-                                            _, _, ks_on, ks_off = metrics_kl.kl_on_off_masked(base_logits_val, lg_ab, sv_va, ref_lse=base_lse_val)
+                                            _, _, ks_on, ks_off = rslens_kl.kl_on_off_masked(base_logits_val, lg_ab, sv_va_t, ref_lse=base_lse_val)
                                         ok_s = ks_on > max(1e-5, 1.3 * ks_off)
                                     if ok_s:
                                         _materialize_stream(s_nm)
@@ -2972,12 +2990,13 @@ def _lift_dual_lens_pass(
                         if sv_va.any() and (~sv_va).any():
                             ok_s = True
                             if not skip_causal and lg_ab is not None:
+                                sv_va_t = torch.as_tensor(np.asarray(sv_va, dtype=bool), dtype=torch.bool)
                                 if _use_hidden_kl:
                                     assert base_h_val is not None and base_expw_val is not None
-                                    _, _, ks_on, ks_off = metrics_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, sv_va)
+                                    _, _, ks_on, ks_off = rslens_kl.kl_on_off_masked_hidden(lg_ab, base_h_val, base_expw_val, W_U_dt, sv_va_t)
                                 else:
                                     assert base_logits_val is not None
-                                    _, _, ks_on, ks_off = metrics_kl.kl_on_off_masked(base_logits_val, lg_ab, sv_va, ref_lse=base_lse_val)
+                                    _, _, ks_on, ks_off = rslens_kl.kl_on_off_masked(base_logits_val, lg_ab, sv_va_t, ref_lse=base_lse_val)
                                 ok_s = ks_on > max(1e-5, 1.3 * ks_off)
                             if ok_s:
                                 _materialize_stream(s_nm)

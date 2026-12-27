@@ -13,6 +13,11 @@ from __future__ import annotations
 import math
 
 import torch
+from sprout.diagnostics import (
+    bilinear_matrix_stats,
+    qk_dot_concentration,
+    unit_cleanliness,
+)
 from torch import nn
 
 from tga_algzoo.models.arch import (
@@ -29,192 +34,6 @@ from tga_algzoo.models.tasks import (
     sample_batch,
     step_generator,
 )
-
-
-def random_orthogonal(dim: int, generator: torch.Generator) -> torch.Tensor:
-    """Sample a Haar-distributed orthogonal matrix in FP64 on CPU."""
-    a = torch.randn((dim, dim), dtype=torch.float64, generator=generator)
-    q, r = torch.linalg.qr(a)
-    signs = torch.sign(torch.diag(r))
-    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
-    return q * signs.unsqueeze(0)
-
-
-def excess_kurtosis(x: torch.Tensor, *, dead_tol: float = 1e-6) -> torch.Tensor:
-    """Per-channel excess kurtosis along axis 0 in FP64; dead channels return NaN."""
-    xf = x.detach().cpu().double()
-    mean = xf.mean(dim=0, keepdim=True)
-    centered = xf - mean
-    var = centered.pow(2).mean(dim=0)
-    m4 = centered.pow(4).mean(dim=0)
-    dead = var <= (dead_tol**2)
-    kurt = torch.where(dead, torch.full_like(var, float("nan")), m4 / var.pow(2) - 3.0)
-    return kurt
-
-
-def _quantiles_from_valid(values: torch.Tensor) -> tuple[float, float, float, float]:
-    valid = values[~torch.isnan(values)]
-    dead_frac = 1.0 - (valid.numel() / max(1, values.numel()))
-    if valid.numel() == 0:
-        return float("nan"), float("nan"), float("nan"), dead_frac
-    med = torch.quantile(valid, 0.5).item()
-    p90 = torch.quantile(valid, 0.9).item()
-    mx = valid.max().item()
-    return med, p90, mx, dead_frac
-
-
-def unit_cleanliness(
-    acts: torch.Tensor,
-    *,
-    generator: torch.Generator,
-    per_head: bool = False,
-    dead_tol: float = 1e-6,
-) -> dict:
-    """Measure per-unit excess kurtosis and compare against a random orthogonal rotation.
-
-    acts shape:
-    - [N, C] when per_head=False
-    - [N, H, D_h] when per_head=True (rotates independently within each head)
-    """
-    xf = acts.detach().cpu().double()
-    if per_head:
-        n, h, d_h = xf.shape
-        raw_kurt = excess_kurtosis(xf.reshape(n, h * d_h), dead_tol=dead_tol)
-        rot_chunks = []
-        for hi in range(h):
-            r = random_orthogonal(d_h, generator)
-            rot_chunks.append(xf[:, hi, :] @ r)
-        rot_flat = torch.cat(rot_chunks, dim=-1)
-        rot_kurt = excess_kurtosis(rot_flat, dead_tol=dead_tol)
-    else:
-        raw_kurt = excess_kurtosis(xf, dead_tol=dead_tol)
-        r = random_orthogonal(xf.shape[-1], generator)
-        rot_kurt = excess_kurtosis(xf @ r, dead_tol=dead_tol)
-
-    k_med, k_p90, k_max, dead_frac = _quantiles_from_valid(raw_kurt)
-    r_med, r_p90, _, _ = _quantiles_from_valid(rot_kurt)
-    return {
-        "kurt_med": k_med,
-        "kurt_p90": k_p90,
-        "kurt_max": k_max,
-        "rot_kurt_med": r_med,
-        "rot_kurt_p90": r_p90,
-        "dead_frac": dead_frac,
-        "per_unit_kurt": raw_kurt.tolist(),
-    }
-
-
-def qk_dot_concentration(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    *,
-    generator: torch.Generator,
-    qk_bilinear: torch.Tensor | None = None,
-    max_pairs: int = 1024,
-) -> dict:
-    """Fraction of score L1 mass carried by top-1 and top-k terms, vs. rotated control.
-
-    q: [B, T, H, D_h], k: [B, T, H_kv, D_h], optional qk_bilinear: [H, D_h, D_h].
-    For TGA (qk_bilinear=None), terms are q_c * k_c over D_h channels.
-    For STGA, terms are q_a * B_{h,a,b} * k_b over D_h * D_h pairs, with an independent
-    per-head orthogonal control (q R_q)(R_q^T B R_k)(k R_k)^T that preserves exact scores.
-    """
-    qf = q.detach().cpu().double()
-    kf = k.detach().cpu().double()
-    b, _t, h, d_h = qf.shape
-    h_kv = kf.shape[2]
-    if h_kv != h:
-        kf = kf.repeat_interleave(h // h_kv, dim=2)
-
-    if b > max_pairs:
-        qf = qf[:max_pairs]
-        kf = kf[:max_pairs]
-
-    top_k = min(3, d_h)
-    if qk_bilinear is None:
-        # Product shape: [B, H, T_q, T_k, D_h]
-        prod = (qf.permute(0, 2, 1, 3).unsqueeze(3) * kf.permute(0, 2, 1, 3).unsqueeze(2)).abs()
-        denom = prod.sum(dim=-1).clamp_min(1e-12)
-        top1 = (prod.max(dim=-1).values / denom).mean().item()
-        topk = (prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item()
-
-        rot_top1_list = []
-        rot_topk_list = []
-        for hi in range(h):
-            r = random_orthogonal(d_h, generator)
-            qr = qf[:, :, hi, :] @ r
-            kr = kf[:, :, hi, :] @ r
-            pr = (qr.unsqueeze(2) * kr.unsqueeze(1)).abs()
-            dr = pr.sum(dim=-1).clamp_min(1e-12)
-            rot_top1_list.append((pr.max(dim=-1).values / dr).mean().item())
-            rot_topk_list.append((pr.topk(top_k, dim=-1).values.sum(dim=-1) / dr).mean().item())
-    else:
-        bf = qk_bilinear.detach().cpu().double()
-        top1_list, topk_list = [], []
-        rot_top1_list, rot_topk_list = [], []
-        for hi in range(h):
-            qh = qf[:, :, hi, :]  # [B, T, D_h]
-            kh = kf[:, :, hi, :]  # [B, T, D_h]
-            bh = bf[hi]           # [D_h, D_h]
-            # [B, T_q, T_k, D_h, D_h] -> flatten last two dims to D_h^2
-            prod = (
-                qh[:, :, None, :, None] * bh[None, None, None, :, :] * kh[:, None, :, None, :]
-            ).abs().flatten(-2)
-            denom = prod.sum(dim=-1).clamp_min(1e-12)
-            top1_list.append((prod.max(dim=-1).values / denom).mean().item())
-            topk_list.append((prod.topk(top_k, dim=-1).values.sum(dim=-1) / denom).mean().item())
-
-            rq = random_orthogonal(d_h, generator)
-            rk = random_orthogonal(d_h, generator)
-            qr = qh @ rq
-            kr = kh @ rk
-            br = rq.T @ bh @ rk
-            pr = (
-                qr[:, :, None, :, None] * br[None, None, None, :, :] * kr[:, None, :, None, :]
-            ).abs().flatten(-2)
-            dr = pr.sum(dim=-1).clamp_min(1e-12)
-            rot_top1_list.append((pr.max(dim=-1).values / dr).mean().item())
-            rot_topk_list.append((pr.topk(top_k, dim=-1).values.sum(dim=-1) / dr).mean().item())
-        top1 = sum(top1_list) / h
-        topk = sum(topk_list) / h
-
-    return {
-        "top_k": top_k,
-        "top1_dot": top1,
-        "topk_dot": topk,
-        "rot_top1_dot": sum(rot_top1_list) / h,
-        "rot_topk_dot": sum(rot_topk_list) / h,
-    }
-
-
-def bilinear_matrix_stats(b_mat: torch.Tensor) -> dict:
-    """Structural diagnostics for per-head STGA bilinear routing matrices B_h [H, D_h, D_h]."""
-    bf = b_mat.detach().cpu().double()
-    h, d_h, _ = bf.shape
-    off_diags, cos_eyes, row_top1s, col_top1s, eff_ranks = [], [], [], [], []
-    for hi in range(h):
-        m = bf[hi]
-        sq = m.square()
-        total = sq.sum().clamp_min(1e-12)
-        diag_sq = torch.diagonal(sq).sum()
-        off_diags.append((1.0 - diag_sq / total).item())
-        cos_eyes.append((torch.trace(m) / (total.sqrt() * math.sqrt(d_h))).item())
-        row_e = sq.sum(dim=-1).clamp_min(1e-12)
-        col_e = sq.sum(dim=-2).clamp_min(1e-12)
-        row_top1s.append((sq.max(dim=-1).values / row_e).mean().item())
-        col_top1s.append((sq.max(dim=-2).values / col_e).mean().item())
-        sv = torch.linalg.svdvals(m)
-        p = sv.square()
-        p = p / p.sum().clamp_min(1e-12)
-        ent = -(p * p.clamp_min(1e-12).log()).sum().item()
-        eff_ranks.append(math.exp(ent) / d_h)
-    return {
-        "off_diag_frac": sum(off_diags) / h,
-        "cos_to_eye": sum(cos_eyes) / h,
-        "row_top1_energy": sum(row_top1s) / h,
-        "col_top1_energy": sum(col_top1s) / h,
-        "eff_rank_frac": sum(eff_ranks) / h,
-    }
 
 
 def _format_input_example(
@@ -333,7 +152,11 @@ def inspect_model(
         h_kv = lc.k.shape[2]
         attn_mod = model.blocks[layer_idx].attn
         raw_b = getattr(attn_mod, "qk_bilinear", None)
-        b_mat = torch.stack(tuple(raw_b), dim=0) if raw_b is not None else None
+        b_mat = (
+            raw_b
+            if isinstance(raw_b, torch.Tensor)
+            else (torch.stack(tuple(raw_b), dim=0) if raw_b is not None else None)
+        )
 
         q_stats = unit_cleanliness(
             lc.q.reshape(b * t, h, d_h), generator=rot_gen, per_head=True
