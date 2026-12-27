@@ -15,7 +15,7 @@ dependencies = [
     "numba",
     "numpy",
     "relp-lm>=1.0.1",
-    "rslens>=1.0.1",
+    "rslens>=1.1.0",
     "safetensors",
     "sprout-lm>=1.0.2",
     "torch",

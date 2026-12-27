@@ -217,19 +217,14 @@ def decompile_prompt(
 
     def _r_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
-            _, R_l, _ = rs_lenses._mat_pair(l, site)
-            return (R_l @ vec_d.astype(np.float64)).astype(np.float32)
+            Rc = rs_lenses._r_cond_for(l, site, W_U_dev)
+            return (Rc @ vec_d.astype(np.float64)).astype(np.float32)
         return (vec_d * _bank_rw(l)).astype(np.float32)
 
     def _s_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
             S_l, _, _ = rs_lenses._mat_pair(l, site)
-            p_key = (l, site)
-            P_l = rs_lenses._polar_cache.get(p_key)
-            if P_l is None:
-                eigh_dev = W_E_dev.device if W_E_dev.device.type == "cuda" else None
-                P_l = lens.polar_matrix(S_l, device=eigh_dev)
-                rs_lenses._polar_cache[p_key] = P_l
+            P_l = rs_lenses._polar_for(l, site, W_E_dev)
             return (S_l.T @ (P_l @ vec_d.astype(np.float64))).astype(np.float32)
         return vec_d.astype(np.float32)
 
@@ -251,7 +246,10 @@ def decompile_prompt(
             p_idx = min(t_pos, int(r_l.shape[0]) - 1)
             r_vec = r_l[p_idx].to(dev)
             if rs_lenses is not None:
-                R_m = torch.as_tensor(np.ascontiguousarray(rs_lenses.R_attn[l + 1], dtype=np.float32), device=dev)
+                R_m = torch.as_tensor(
+                    np.ascontiguousarray(rs_lenses._r_cond_for(l + 1, "attn", W_U_dev), dtype=np.float32),
+                    device=dev,
+                )
                 spine_R_mats[l] = R_m
                 v_sp = r_vec @ R_m.T
             else:

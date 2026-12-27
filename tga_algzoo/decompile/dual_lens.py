@@ -724,19 +724,15 @@ def _lift_dual_lens_pass(
         if rs_lenses is None:
             return v64
         S = rs_lenses.S_attn[l] if site == "attn" else rs_lenses.S_mlp[l]
-        key = (l, site)
-        P = rs_lenses._polar_cache.get(key)
-        if P is None:
-            P = lens.polar_matrix(S)
-            rs_lenses._polar_cache[key] = P
+        P = rs_lenses._polar_for(l, site, W_E_dev)
         return S.T @ (P @ v64)
 
     def _r_write_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         v64 = vec_d.astype(np.float64)
         if rs_lenses is None:
             return v64 * _bank_readout_w(l)
-        R = rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]
-        return R @ v64
+        Rc = rs_lenses._r_cond_for(l, site, W_U_dev)
+        return Rc @ v64
 
     def _s_read_batch_tensor(l: int, site: str, W_cov: np.ndarray) -> torch.Tensor:
         if rs_lenses is not None:
