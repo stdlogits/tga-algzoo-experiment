@@ -133,25 +133,58 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
     assert rs_ref.R_mlp.shape == (4, lst.d, lst.d)
     assert rs_ref.mean_readout_rw is not None and abs(float(rs_ref.mean_readout_rw.sum()) - 1.0) < 1e-5
 
-    # Orthogonal rotation invariance: K_rot = Q^T K Q and J_rot = Q^T J Q!
+    # Orthogonal rotation invariance: raw Jacobians and covariances transform as Q^T M Q,
+    # and given Q-transformed Hessians all four canonical readouts are strictly Q-invariant.
     rng = np.random.default_rng(19)
     Q, _ = np.linalg.qr(rng.standard_normal((lst.d, lst.d)))
     rot = asm.reframe(lst, Q)
     rs_rot = lens.fit_rs_lenses(rot, x, dtype=torch.float64, skip_first=0)
+    assert rs_ref.HR_mlp_out is not None and rs_ref.HR_mlp_in is not None
+    assert rs_ref.HS_mlp_out is not None and rs_ref.HS_mlp_in is not None
+
+    def _rot_arr(a: np.ndarray | None) -> np.ndarray | None:
+        if a is None:
+            return None
+        return np.einsum("ij,...jk,kl->...il", Q.T, a, Q)
+
+    rs_q = lens.RSLenses(
+        S_attn=_rot_arr(rs_ref.S_attn),  # type: ignore[arg-type]
+        S_mlp=_rot_arr(rs_ref.S_mlp),  # type: ignore[arg-type]
+        R_attn=_rot_arr(rs_ref.R_attn),  # type: ignore[arg-type]
+        R_mlp=_rot_arr(rs_ref.R_mlp),  # type: ignore[arg-type]
+        s2_attn=rs_rot.s2_attn,
+        s2_mlp=rs_rot.s2_mlp,
+        s2_out=rs_rot.s2_out,
+        cov_attn=_rot_arr(rs_ref.cov_attn),
+        cov_mlp=_rot_arr(rs_ref.cov_mlp),
+        cov_out=_rot_arr(rs_ref.cov_out),
+        S_out=_rot_arr(rs_ref.S_out),
+        HR_attn_out=_rot_arr(rs_ref.HR_attn_out),
+        HR_attn_in=_rot_arr(rs_ref.HR_attn_in),
+        HR_mlp_out=_rot_arr(rs_ref.HR_mlp_out),
+        HR_mlp_in=_rot_arr(rs_ref.HR_mlp_in),
+        HS_attn_out=_rot_arr(rs_ref.HS_attn_out),
+        HS_attn_in=_rot_arr(rs_ref.HS_attn_in),
+        HS_mlp_out=_rot_arr(rs_ref.HS_mlp_out),
+        HS_mlp_in=_rot_arr(rs_ref.HS_mlp_in),
+        HS_out_out=_rot_arr(rs_ref.HS_out_out),
+        HS_out_in=_rot_arr(rs_ref.HS_out_in),
+    )
     for l in range(lst.n_layers):
         assert np.allclose(rs_rot.S_attn[l], Q.T @ rs_ref.S_attn[l] @ Q, atol=1e-4, rtol=1e-3)
         assert np.allclose(rs_rot.S_mlp[l], Q.T @ rs_ref.S_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
         assert np.allclose(rs_rot.R_attn[l], Q.T @ rs_ref.R_attn[l] @ Q, atol=1e-4, rtol=1e-3)
         assert np.allclose(rs_rot.R_mlp[l], Q.T @ rs_ref.R_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
-        # Dual S/R-lens projections (`s_read`, `s_write`, `r_read`, `r_write`) MUST be strictly Q-invariant!
+        # All four canonical Hessian-conditioned readouts (`s_read`, `s_write`, `r_read`, `r_write`)
+        # MUST be strictly Q-invariant under joint frame rotation of weights, lenses, covs, and Hessians!
         w_r = lst.layers[l].mlp[0, 0]
         w_w = lst.layers[l].mlp[0, 2]
         w_r_rot = rot.layers[l].mlp[0, 0]
         w_w_rot = rot.layers[l].mlp[0, 2]
-        assert np.allclose(rs_ref.s_read(l, "mlp", w_r, lst.embed), rs_rot.s_read(l, "mlp", w_r_rot, rot.embed), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.s_write(l, "mlp", w_w, lst.embed), rs_rot.s_write(l, "mlp", w_w_rot, rot.embed), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.r_read(l, "mlp", w_r, lst.reads), rs_rot.r_read(l, "mlp", w_r_rot, rot.reads), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.r_write(l, "mlp", w_w, lst.reads), rs_rot.r_write(l, "mlp", w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.s_read(l, "mlp", w_r, lst.embed), rs_q.s_read(l, "mlp", w_r_rot, rot.embed), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.s_write(l, "mlp", w_w, lst.embed), rs_q.s_write(l, "mlp", w_w_rot, rot.embed), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.r_read(l, "mlp", w_r, lst.reads), rs_q.r_read(l, "mlp", w_r_rot, rot.reads), atol=1e-4, rtol=1e-3)
+        assert np.allclose(rs_ref.r_write(l, "mlp", w_w, lst.reads), rs_q.r_write(l, "mlp", w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
 
 
 def test_unit_graph_trace_listing_heterogeneous_block_routed_and_budgeted():
@@ -258,29 +291,40 @@ def test_block_routing_router_derivative_matches_finite_diff():
 
 
 def test_polar_and_read_metric_properties():
-    """Verify `polar_matrix` and `read_metric_matrix` match exact neuron-lens formulas & Q-invariance."""
+    """Verify zero-tuning Hessian-floored `polar_matrix` and `read_metric_matrix` & Q-equivariance."""
     rng = np.random.default_rng(17)
     d, C = 10, 24
     K = rng.standard_normal((d, d))
     J = rng.standard_normal((d, d))
+    W_E = rng.standard_normal((C, d))
     W_U = rng.standard_normal((C, d))
     A = rng.standard_normal((d, d))
     S_cov = A @ A.T + 0.1 * np.eye(d)
+    B_out = rng.standard_normal((d, d))
+    sigma_out = B_out @ B_out.T * 0.05
+    B_in = rng.standard_normal((d, d))
+    sigma_in = B_in @ B_in.T * 0.05
 
-    P = lens.polar_matrix(K)
+    gE = lens.embed_gram(W_E)
+    P = lens.polar_matrix(K, gE, sigma_out)
     assert abs(float(np.mean(np.diag(P))) - 1.0) < 1e-10
     assert np.allclose(P, P.T, atol=1e-10)
 
     gram = lens.readout_gram(W_U)
-    G = lens.read_metric_matrix(J, S_cov, gram)
+    G = lens.read_metric_matrix(J, S_cov, gram, sigma_in)
     assert abs(float(np.mean(np.diag(G))) - 1.0) < 1e-10
     assert np.allclose(G, G.T, atol=1e-10)
 
-    # Exact Q-rotation equivariance: P(Q K Q^T) == Q P(K) Q^T and G(Q J Q^T, Q S Q^T, Q gram Q^T) == Q G Q^T
+    # Exact Q-rotation equivariance: P(Q K Q^T, Q gE Q^T, Q sigma_out Q^T) == Q P Q^T
+    # and G(Q J Q^T, Q S Q^T, Q gram Q^T, Q sigma_in Q^T) == Q G Q^T.
     Q, _ = np.linalg.qr(rng.standard_normal((d, d)))
-    assert np.allclose(lens.polar_matrix(Q @ K @ Q.T), Q @ P @ Q.T, atol=1e-8)
     assert np.allclose(
-        lens.read_metric_matrix(Q @ J @ Q.T, Q @ S_cov @ Q.T, Q @ gram @ Q.T),
+        lens.polar_matrix(Q @ K @ Q.T, Q @ gE @ Q.T, Q @ sigma_out @ Q.T),
+        Q @ P @ Q.T,
+        atol=1e-8,
+    )
+    assert np.allclose(
+        lens.read_metric_matrix(Q @ J @ Q.T, Q @ S_cov @ Q.T, Q @ gram @ Q.T, Q @ sigma_in @ Q.T),
         Q @ G @ Q.T,
         atol=1e-8,
     )
