@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from tga_algzoo.models.gdn_ops import (
+from sprout.gdn_ops import (
     causal_depthwise_conv,
     causal_mask,
     fla_gdn_recurrence,
@@ -362,6 +362,7 @@ class PreparedListing:
     readout_router_q: torch.Tensor | None = None
     readout_router_q_acc: torch.Tensor | None = None
     readout_router_b: torch.Tensor | None = None
+    _relp_C_U_cache: dict[tuple[int, int, str, str], torch.Tensor] = field(default_factory=dict, repr=False)
 
     def with_layer(
         self,
@@ -398,6 +399,7 @@ class PreparedListing:
             readout_router_q=self.readout_router_q,
             readout_router_q_acc=self.readout_router_q_acc,
             readout_router_b=self.readout_router_b,
+            _relp_C_U_cache=self._relp_C_U_cache,
         )
 
     def with_layers(
@@ -439,6 +441,7 @@ class PreparedListing:
             readout_router_q=self.readout_router_q,
             readout_router_q_acc=self.readout_router_q_acc,
             readout_router_b=self.readout_router_b,
+            _relp_C_U_cache=self._relp_C_U_cache,
         )
 
     def with_router(
@@ -479,6 +482,7 @@ class PreparedListing:
             readout_router_q=self.readout_router_q,
             readout_router_q_acc=self.readout_router_q_acc,
             readout_router_b=self.readout_router_b,
+            _relp_C_U_cache=self._relp_C_U_cache,
         )
 
     def with_readout_router(self, rt: tuple[np.ndarray, np.ndarray] | None) -> PreparedListing:
@@ -501,6 +505,7 @@ class PreparedListing:
             readout_router_q=rr_q,
             readout_router_q_acc=rr_q_acc,
             readout_router_b=rr_b,
+            _relp_C_U_cache=self._relp_C_U_cache,
         )
 
     def with_reads(self, reads: np.ndarray | torch.Tensor) -> PreparedListing:
@@ -890,7 +895,9 @@ def prepare_listing(
         pos_t = prev_prep.pos
     else:
         pos_t = T_(lst.pos)
-    reads_t = prev_prep.reads if (prev_lst is not None and prev_prep is not None and lst.reads is prev_lst.reads) else T_(lst.reads)
+    reuse_reads = prev_lst is not None and prev_prep is not None and lst.reads is prev_lst.reads
+    reads_t = prev_prep.reads if reuse_reads else T_(lst.reads)
+    c_u_cache = prev_prep._relp_C_U_cache if reuse_reads else {}
     if lst.readout_router is None:
         rr_q, rr_q_acc, rr_b = None, None, None
     elif prev_lst is not None and prev_prep is not None and lst.readout_router is prev_lst.readout_router:
@@ -916,6 +923,7 @@ def prepare_listing(
         readout_router_q=rr_q,
         readout_router_q_acc=rr_q_acc,
         readout_router_b=rr_b,
+        _relp_C_U_cache=c_u_cache,
     )
 
 
@@ -936,6 +944,7 @@ def interpret(
     return_hidden: bool = False,
     defer_units: bool = True,
     slim_cache: bool = False,
+    keep_mlp: bool = False,
     start_site: str | None = None,
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
@@ -974,6 +983,8 @@ def interpret(
       - `slim_cache=True`: when `not logits_only`, omit `"q"`, `"q_routed"`, and `"k"` from
         `run.layers[l]`, and on `bgdn` layers store `"out_raw_e2"` (`[B, Tq, H]` float32 squared
         norm of `out_raw`) instead of full `"out_raw"`.
+      - `keep_mlp=True`: when combined with `slim_cache=True`, retain `"mlp"` (`[B, Tq, M]`) in
+        `run.layers[l]` in the run's native `dtype` (skipping redundant `mlp_mu`/`mlp_sd` reductions).
       - `prepared`: optional `PreparedListing` with tensors already resident on `(device, dtype)`.
     """
     ablate = ablate or {}
@@ -1418,7 +1429,7 @@ def interpret(
                             raw_decay=raw_a,
                             A_log=pl_eff.A_log_sub,
                             dt_bias=pl_eff.dt_bias_sub,
-                            need_state=False,
+                            output_final_state=False,
                         )
                     else:
                         q = q_full[:, at]
@@ -1995,7 +2006,7 @@ def interpret(
                             run.units.take(base.units, mlp_names)
                         if not mlp_names or mlp_names[0] in base.writes:
                             run.writes.take(base.writes, mlp_names)
-                    if slim_cache:
+                    if slim_cache and not keep_mlp:
                         mlp_copied = {
                             k: v for k, v in base.layers[l].items() if k.startswith("mlp") and k != "mlp"
                         }
@@ -2052,34 +2063,30 @@ def interpret(
                         if not pl.mlp_alive:
                             write = torch.zeros_like(r)
                             mlp_write_br = write
-                            mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                            mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
                             if defer_units:
                                 _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
                                 for name in mlp_names:
                                     run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                     run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                            run.layers[l].update({
-                                "mlp_mu": mlp_mu,
-                                "mlp_sd": mlp_sd,
-                                "mlp write": write,
-                            })
+                            if keep_mlp:
+                                run.layers[l].update({
+                                    "mlp": torch.zeros((B, Tq, M_l), dtype=dtype, device=dev),
+                                    "mlp write": write,
+                                })
+                            else:
+                                mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                run.layers[l].update({
+                                    "mlp_mu": mlp_mu,
+                                    "mlp_sd": mlp_sd,
+                                    "mlp write": write,
+                                })
                         else:
                             Ml = len(pl.live_mlp)
                             gate, up = (norm(r) @ pl.W_mlp_gu_sub.T).split(Ml, -1)
                             act_sub = F.silu(gate) * up
                             write = act_sub @ pl.W_mlp_d_sub
                             mlp_write_br = write
-                            m_f = act_sub.float()
-                            if Ml == M_l:
-                                mlp_mu = m_f.mean(dim=(0, 1))
-                                mlp_sd = m_f.std(dim=(0, 1), unbiased=False)
-                            else:
-                                mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
-                                mlp_mu[idx_m] = m_f.mean(dim=(0, 1))
-                                mlp_sd[idx_m] = m_f.std(dim=(0, 1), unbiased=False)
                             if defer_units:
                                 _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
                                 m_map = {u: ui for ui, u in enumerate(pl.live_mlp)}
@@ -2091,11 +2098,33 @@ def interpret(
                                     else:
                                         run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                         run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                            run.layers[l].update({
-                                "mlp_mu": mlp_mu,
-                                "mlp_sd": mlp_sd,
-                                "mlp write": write,
-                            })
+                            if keep_mlp:
+                                if Ml == M_l:
+                                    mlp_full = act_sub
+                                else:
+                                    mlp_full = torch.zeros((B, Tq, M_l), dtype=dtype, device=dev)
+                                    idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
+                                    mlp_full[:, :, idx_m] = act_sub
+                                run.layers[l].update({
+                                    "mlp": mlp_full,
+                                    "mlp write": write,
+                                })
+                            else:
+                                m_f = act_sub.float()
+                                if Ml == M_l:
+                                    mlp_mu = m_f.mean(dim=(0, 1))
+                                    mlp_sd = m_f.std(dim=(0, 1), unbiased=False)
+                                else:
+                                    mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                    mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                    idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
+                                    mlp_mu[idx_m] = m_f.mean(dim=(0, 1))
+                                    mlp_sd[idx_m] = m_f.std(dim=(0, 1), unbiased=False)
+                                run.layers[l].update({
+                                    "mlp_mu": mlp_mu,
+                                    "mlp_sd": mlp_sd,
+                                    "mlp write": write,
+                                })
                             r = r + write
                     else:
                         W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
@@ -2114,7 +2143,7 @@ def interpret(
                                 for u, name in enumerate(mlp_names):
                                     run.units.defer(name, _column, act, u)
                                     run.writes.defer(name, _write, act, Wd, u)
-                            if slim_cache:
+                            if slim_cache and not keep_mlp:
                                 m_f = act.float()
                                 run.layers[l].update({
                                     "mlp_mu": m_f.mean(dim=(0, 1)),

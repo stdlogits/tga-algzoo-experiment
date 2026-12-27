@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .gdn_ops import causal_mask, gdn_recurrence, l2norm as _l2norm
+from sprout.gdn_ops import causal_mask, gdn_recurrence, l2norm as _l2norm
 from .arch import ModelConfig, build_model, count_parameters
 from .optim import (
     DEFAULT_LR,
@@ -162,32 +162,27 @@ class _BatchedBTGAAttention(nn.Module):
         self.v_proj = nn.Parameter(torch.stack([m.v_proj.weight.detach() for m in modules]))
         self.o_proj = nn.Parameter(torch.stack([m.o_proj.weight.detach() for m in modules]))
         self.gate_proj = nn.Parameter(torch.stack([m.gate_proj.weight.detach() for m in modules]))
-        self.q_norm = nn.Parameter(torch.stack([m.q_norm.detach() for m in modules]))
-        self.qk_bilinear = nn.ParameterList(
-            [
-                nn.Parameter(torch.stack([m.qk_bilinear[h].detach() for m in modules]))
-                for h in range(self.n_heads)
-            ]
+        self.q_norm = nn.Parameter(torch.stack([m.q_norm.weight.detach() for m in modules]))
+        self.qk_bilinear = nn.Parameter(
+            torch.stack([m.qk_bilinear.detach() for m in modules]).reshape(-1, self.head_dim, self.head_dim)
         )
 
     def export_entries(self, prefix: str) -> list[tuple[str, nn.Parameter]]:
-        entries = [
+        return [
             (f"{prefix}.q_proj.weight", self.q_proj),
             (f"{prefix}.k_proj.weight", self.k_proj),
             (f"{prefix}.v_proj.weight", self.v_proj),
             (f"{prefix}.o_proj.weight", self.o_proj),
             (f"{prefix}.gate_proj.weight", self.gate_proj),
-            (f"{prefix}.q_norm", self.q_norm),
+            (f"{prefix}.q_norm.weight", self.q_norm),
+            (f"{prefix}.qk_bilinear", self.qk_bilinear),
         ]
-        for h, p in enumerate(self.qk_bilinear):
-            entries.append((f"{prefix}.qk_bilinear.{h}", p))
-        return entries
 
     def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
         S, B, T, _ = x.shape
         H, H_kv, D_h = self.n_heads, self.n_kv_heads, self.head_dim
         kv_dim = H_kv * D_h
-        b_mat = torch.stack(tuple(self.qk_bilinear), dim=1).float()  # [S, H, D_h, D_h]
+        b_mat = self.qk_bilinear.view(S, H, D_h, D_h).float()  # [S, H, D_h, D_h]
 
         if last_only:
             kv = _blinear(x, torch.cat((self.k_proj, self.v_proj), dim=1))
@@ -315,17 +310,14 @@ class _BatchedGatedDeltaNet(nn.Module):
         self.g_proj = nn.Parameter(torch.stack([m.g_proj.weight.detach() for m in modules]))
         self.A_log = nn.Parameter(torch.stack([m.A_log.detach() for m in modules]))
         self.dt_bias = nn.Parameter(torch.stack([m.dt_bias.detach() for m in modules]))
-        self.output_norm = nn.Parameter(torch.stack([m.output_norm.detach() for m in modules]))
-        self.qk_bilinear = nn.ParameterList(
-            [
-                nn.Parameter(torch.stack([m.qk_bilinear[h].detach() for m in modules]))
-                for h in range(self.n_heads)
-            ]
+        self.output_norm = nn.Parameter(torch.stack([m.output_norm.weight.detach() for m in modules]))
+        self.qk_bilinear = nn.Parameter(
+            torch.stack([m.qk_bilinear.detach() for m in modules]).reshape(-1, self.head_dim, self.head_dim)
         )
         self.o_proj = nn.Parameter(torch.stack([m.o_proj.weight.detach() for m in modules]))
 
     def export_entries(self, prefix: str) -> list[tuple[str, nn.Parameter]]:
-        entries = [
+        return [
             (f"{prefix}.q_proj.weight", self.q_proj),
             (f"{prefix}.k_proj.weight", self.k_proj),
             (f"{prefix}.v_proj.weight", self.v_proj),
@@ -337,12 +329,10 @@ class _BatchedGatedDeltaNet(nn.Module):
             (f"{prefix}.g_proj.weight", self.g_proj),
             (f"{prefix}.A_log", self.A_log),
             (f"{prefix}.dt_bias", self.dt_bias),
-            (f"{prefix}.output_norm", self.output_norm),
+            (f"{prefix}.output_norm.weight", self.output_norm),
             (f"{prefix}.o_proj.weight", self.o_proj),
+            (f"{prefix}.qk_bilinear", self.qk_bilinear),
         ]
-        for h, p in enumerate(self.qk_bilinear):
-            entries.append((f"{prefix}.qk_bilinear.{h}", p))
-        return entries
 
     def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
         """Batched causal depthwise conv on [S, B, T, 3*d_model]."""
@@ -388,7 +378,7 @@ class _BatchedGatedDeltaNet(nn.Module):
             )
 
         rec_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
-        b_mat = torch.stack(tuple(self.qk_bilinear), dim=1).to(rec_dtype)
+        b_mat = self.qk_bilinear.view(S, H, D_h, D_h).to(rec_dtype)
         decay = -self.A_log.float().exp().view(S, 1, 1, H) * F.softplus(
             raw_decay.float() + self.dt_bias.float().view(S, 1, 1, H)
         )
@@ -619,10 +609,21 @@ class BatchedModel(nn.Module):
         return self._param_entries
 
     def export_state_dicts(self) -> list[dict[str, torch.Tensor]]:
-        return [
-            {name: p[s].detach().cpu().clone() for name, p in self._param_entries}
-            for s in range(self.n_seeds)
-        ]
+        out: list[dict[str, torch.Tensor]] = []
+        for s in range(self.n_seeds):
+            sd: dict[str, torch.Tensor] = {}
+            for name, p in self._param_entries:
+                if name.endswith(".qk_bilinear"):
+                    sd[name] = (
+                        p.detach()
+                        .cpu()
+                        .view(self.n_seeds, -1, p.shape[-2], p.shape[-1])[s]
+                        .clone()
+                    )
+                else:
+                    sd[name] = p[s].detach().cpu().clone()
+            out.append(sd)
+        return out
 
     def _embed_inputs(self, x: torch.Tensor) -> torch.Tensor:
         S, B, T = x.shape

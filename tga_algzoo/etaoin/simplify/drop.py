@@ -10,9 +10,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ...analysis.inspect import excess_kurtosis, random_orthogonal
-from ...analysis.relp import HALF_RULE_BETA, relp_attribution
-from ...models.gdn_ops import (
+from sprout.diagnostics import excess_kurtosis, random_orthogonal
+from sprout.gdn_ops import (
     causal_mask,
     fla_gdn_recurrence,
     fused_qkv_conv_silu_l2norm,
@@ -23,6 +22,8 @@ from ...models.gdn_ops import (
     l2norm,
     should_use_fla_gdn,
 )
+
+from ...analysis.relp import HALF_RULE_BETA, relp_attribution
 from ...runtime import resolve_eval_device_dtype
 from .. import asm, frame
 from ..asm import (
@@ -403,7 +404,7 @@ def _stage_coarse_drop(
                 if (not is_last_l) and nr_a_2a.dtype != torch.float64 and should_use_fla_gdn(nr_a_2a.device, T_n, D_l):
                     out_raw_1, _ = fla_gdn_recurrence(
                         q=q_1, k=k_1, v=v_1, scale=D_l**-0.5,
-                        b_logits=raw_b_1, raw_decay=raw_a_1, A_log=A_log_1, dt_bias=dt_b_1, need_state=False,
+                        b_logits=raw_b_1, raw_decay=raw_a_1, A_log=A_log_1, dt_bias=dt_b_1, output_final_state=False,
                     )
                 else:
                     decay_1 = gdn_decay(raw_a_1, A_log_1, dt_b_1).transpose(1, 2)
@@ -1478,7 +1479,7 @@ def _stage_unit_drop(
                                 raw_decay=raw_a_all,
                                 A_log=pl_l.A_log_sub,
                                 dt_bias=pl_l.dt_bias_sub,
-                                need_state=False,
+                                output_final_state=False,
                             )
                         else:
                             out_raw_all, _ = gdn_recurrence(

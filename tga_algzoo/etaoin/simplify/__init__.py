@@ -10,9 +10,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ...analysis.inspect import excess_kurtosis, random_orthogonal
-from ...analysis.relp import HALF_RULE_BETA, relp_attribution
-from ...models.gdn_ops import (
+from sprout.diagnostics import excess_kurtosis, random_orthogonal
+from sprout.gdn_ops import (
     causal_mask,
     fla_gdn_recurrence,
     fused_qkv_conv_silu_l2norm,
@@ -23,6 +22,8 @@ from ...models.gdn_ops import (
     l2norm,
     should_use_fla_gdn,
 )
+
+from ...analysis.relp import HALF_RULE_BETA, relp_attribution
 from ...runtime import resolve_eval_device_dtype
 from .. import asm, frame
 from ..asm import (
