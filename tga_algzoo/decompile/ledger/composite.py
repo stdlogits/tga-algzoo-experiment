@@ -88,6 +88,80 @@ def _kth_largest_score_expr(x_name: str, k_rank_1based: int) -> Any:
     return inner
 
 
+def _count_distinct_from_prev_same_expr(arch: str, prev_same_nm: str) -> Any:
+    """Compositional shrdlu v4 `count_distinct` built directly from a lifted `prev-same` stream."""
+    if arch == "btga":
+        return ["count", ["none?", prev_same_nm]]
+    return ["prefix-count", ["none?", prev_same_nm]]
+
+
+def _longest_cycle_v4_expr(n_seq: int, lifted_hop1: str | None = None) -> Any:
+    """Exact arch-legal bidirectional APE `btga` iterated `(gather in ...)` chain for `longest_cycle`."""
+    binds: list[list[Any]] = []
+    if lifted_hop1 is not None:
+        prev_v: Any = lifted_hop1
+        hop_vars: list[Any] = ["in", lifted_hop1]
+        start_k = 3
+    else:
+        prev_v = "in"
+        hop_vars = ["in"]
+        start_k = 2
+    for k in range(start_k, n_seq + 1):
+        hk = f"_h{k}"
+        binds.append([hk, ["gather", "in", prev_v]])
+        hop_vars.append(hk)
+        prev_v = hk
+    clauses: list[Any] = [[["=", hv, "pos"], idx] for idx, hv in enumerate(hop_vars)]
+    clauses.append(["else", 0])
+    binds.append(["_clen", ["cond", *clauses]])
+    return ["let*", binds, ["max-of", "_clen"]]
+
+
+def _is_lifted_gather_on_in(expr: Any) -> bool:
+    """True when `expr` is a lifted pointer-hop `(gather in ...)` or equivalent positional `attend`."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr[0] == "gather" and len(expr) >= 3 and expr[1] == "in":
+        return True
+    if expr[0] == "attend" and len(expr) >= 4:
+        val = expr[3]
+        if isinstance(val, list) and len(val) == 3 and val[0] == "at" and val[2] == "in":
+            sc = expr[2]
+            if isinstance(sc, list) and len(sc) == 4 and sc[0] == "if" and isinstance(sc[1], list) and sc[1][:1] == ["="]:
+                return True
+    return False
+
+
+def _is_lifted_prev_same(expr: Any) -> bool:
+    """True when `expr` is a lifted `prev-same` or causal same-token positional `attend`."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr[0] == "prev-same":
+        return True
+    if expr[0] == "attend" and len(expr) >= 4:
+        sc = expr[2]
+        if isinstance(sc, list) and len(sc) == 4 and sc[0] == "if" and isinstance(sc[1], list) and sc[1][:1] == ["and"]:
+            cond_s = shrdlu.format_expr(sc[1])
+            if "(= in (at j in))" in cond_s and "(< (at j" in cond_s:
+                return True
+    return False
+
+
+def _is_lifted_prev_or_gather0(expr: Any) -> bool:
+    """True when `expr` is a lifted `(prev in 1)` or `(gather in 0)` (or equivalent pos=0 `attend`)."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr == ["prev", "in", 1] or expr == ["gather", "in", 0]:
+        return True
+    if expr[0] == "attend" and len(expr) >= 4:
+        val = expr[3]
+        if isinstance(val, list) and len(val) == 3 and val[0] == "at" and val[2] == "in":
+            sc_s = shrdlu.format_expr(expr[2])
+            if "(= (at j pos) 0)" in sc_s or "(= 0 (at j pos))" in sc_s:
+                return True
+    return False
+
+
 def lift_composite_btga_kernel(
     lst: asm.Listing,
     l: int,
@@ -242,16 +316,95 @@ def lift_composite_btga_kernel(
                         notes=f"composite L{l} rank-match ({xn}, acc={acc_rk:.2f})",
                     )
 
-    # --- B. Discrete `int` stream `in` patterns (`count_prev`, `prev_same`, `position_of`, `hop`) ---
+    # --- B. Discrete `int` stream `in` patterns (`count_prev`, `prev_same`, `induction`, `kv_overflow`, `kth_one`, `position_of`, `hop`) ---
     int_streams = [
         (nm, st) for nm, st in ledger.items()
         if not st.is_hole and nm != "one" and st.kind == "int" and not getattr(st, "is_pos_clock", False) and st.sym.ndim == 2
     ]
+    # Detect lifted L0 `prev` stream `(prev in 1)` or gated `(if pred (prev in 1) 0)` for threading into L1 bTGA!
+    prev1_stream_nm: str | None = None
+    for pnm, pst in ledger.items():
+        if pst.is_hole or pnm in ("in", "x", "pos", "one"):
+            continue
+        pex = pst.expr
+        if pex == ["prev", "in", 1]:
+            prev1_stream_nm = pnm
+            break
+
     for in_n, ist in int_streams[:2]:
         iv = np.rint(ist.sym[:vs]).astype(np.int64)
         if iv.shape != (B_tr, T):
             continue
         iu = iv[:, -1:] if Tq == 1 else iv
+        V_d = getattr(ist, "domain", None)
+
+        # B0. L0->L1 `prev` threading: KV lookup (`kv_overflow` / `kv_overwrite`) & `induction`!
+        if in_n == "in" and lst.causal and lst.arch != "bgdn" and cp_ex is not None and T >= 3:
+            prev1_np = np.concatenate([np.full((B_tr, 1), -1, dtype=np.int64), iv[:, :-1]], axis=1)
+            p_q = np.arange(T)[None, :, None]
+            p_k = np.arange(T)[None, None, :]
+            # B0a. Partitioned KV lookup derived directly from `A_h`'s attended positions & query range (`Tq == 1`)
+            if Tq == 1 and V_d is not None and V_d >= 4:
+                att_toks = iv[np.arange(B_tr), argm[:, 0]]
+                q_max = int(iu.max())
+                att_min = int(att_toks.min())
+                if 0 < q_max + 1 <= att_min < V_d:
+                    K_kv = att_min
+                    match_kv = (iv >= K_kv) & (prev1_np == iu)
+                    has_kv = match_kv.any(axis=-1)
+                    if int(has_kv.sum()) >= 10:
+                        kv_mass = float((A_h[:, 0] * match_kv).sum(axis=-1)[has_kv].mean())
+                        kv_idx = np.argmax(np.where(match_kv, np.arange(T)[None, :], -1), axis=-1)
+                        kv_acc = float((argm[has_kv, 0] == kv_idx[has_kv]).mean())
+                        if kv_mass >= 0.80 or kv_acc >= 0.88:
+                            p_ref_kv: Any = prev1_stream_nm if prev1_stream_nm is not None else ["prev", "in", 1]
+                            cond_kv = ["and", ["at", "j", [">=", "in", K_kv]], ["=", "in", ["at", "j", p_ref_kv]]]
+                            sc_kv = ["if", cond_kv, ["at", "j", cp_ex], float("-inf")]
+                            return kernel_cls(
+                                expr=sc_kv, score_expr=sc_kv, kind="attend", soft=False,
+                                q_streams=["in"], k_streams=[prev1_stream_nm] if prev1_stream_nm else ["in"],
+                                units=qk_units, bank_dof=qk_dof, is_bool_score=True,
+                                notes=f"composite L{l} kv-lookup (K={K_kv}, mass={kv_mass:.2f}, acc={kv_acc:.2f})",
+                            )
+            # B0b. Causal induction `(= in (at j (prev in 1)))` with recency tie-break!
+            if Tq == T:
+                ind_m = (p_k <= p_q) & (p_k >= 1) & (prev1_np[:, None, :] == iu[:, :, None])
+                has_ind = ind_m.any(axis=-1)
+                if int(has_ind.sum()) >= 10:
+                    ind_idx = np.argmax(np.where(ind_m, p_k, -1), axis=-1)
+                    ind_acc = float((argm[has_ind] == ind_idx[has_ind]).mean())
+                    ind_mass = float((A_h * ind_m).sum(axis=-1)[has_ind].mean())
+                    if ind_acc >= 0.82 or ind_mass >= 0.82:
+                        p_ref: Any = prev1_stream_nm if prev1_stream_nm is not None else ["prev", "in", 1]
+                        sc_ind = ["if", ["=", "in", ["at", "j", p_ref]], ["at", "j", cp_ex], float("-inf")]
+                        return kernel_cls(
+                            expr=sc_ind, score_expr=sc_ind, kind="attend", soft=False,
+                            q_streams=["in"], k_streams=[prev1_stream_nm] if prev1_stream_nm else ["in"],
+                            units=qk_units, bank_dof=qk_dof, is_bool_score=True,
+                            notes=f"composite L{l} induction (acc={ind_acc:.2f}, mass={ind_mass:.2f})",
+                        )
+
+        # B0c. Bidirectional APE `kth_one`: match `(= (at j in) 1)` and `(= (at j pc) (+ pos 1))`
+        if in_n == "in" and (not lst.causal) and lst.pos_embed and Tq == T and V_d == 2:
+            pc_arr = np.cumsum(iv == 1, axis=1)
+            p_q_ko = np.arange(T)[None, :, None]
+            ko_m = (iv[:, None, :] == 1) & (pc_arr[:, None, :] == (p_q_ko + 1))
+            has_ko = ko_m.any(axis=-1)
+            if int(has_ko.sum()) >= 10:
+                ko_idx = np.argmax(ko_m, axis=-1)
+                if float((argm[has_ko] == ko_idx[has_ko]).mean()) >= 0.86:
+                    pc_ex = [
+                        "int",
+                        ["*", ["attend", ["j"], 0, ["real", ["if", ["and", ["<=", ["at", "j", "pos"], "pos"], ["=", ["at", "j", "in"], 1]], 1, 0]]], "n"],
+                    ]
+                    sc_ko = ["if", ["and", ["=", ["at", "j", "in"], 1], ["=", ["at", "j", pc_ex], ["+", "pos", 1]]], 0, float("-inf")]
+                    return kernel_cls(
+                        expr=sc_ko, score_expr=sc_ko, kind="attend", soft=False,
+                        q_streams=["pos"], k_streams=["in"],
+                        units=qk_units, bank_dof=qk_dof, is_bool_score=True,
+                        notes=f"composite L{l} kth-one",
+                    )
+
         # B1. Self-equality `(= in (at j in))` (`count_prev` L1 `eq=+0.75`!)
         eq_m = (iu[:, :, None] == iv[:, None, :]) & valid_mask
         neq_m = (~eq_m) & valid_mask
@@ -267,7 +420,7 @@ def lift_composite_btga_kernel(
                     has_ps = ps_m.any(axis=-1)
                     if int(has_ps.sum()) >= 10:
                         ps_idx = np.argmax(np.where(ps_m, p_k, -1), axis=-1)
-                        if float((argm[has_ps] == ps_idx[has_ps]).mean()) >= 0.86:
+                        if float((argm[has_ps] == ps_idx[has_ps]).mean()) >= 0.82:
                             cond_ps = ["and", ["<", ["at", "j", cp_ex], cp_ex], ["=", in_n, ["at", "j", in_n]]]
                             sc_ps = ["if", cond_ps, ["at", "j", cp_ex], float("-inf")]
                             return kernel_cls(
@@ -295,11 +448,17 @@ def lift_composite_mlp_bank(
     ledger: dict[str, Any],
     vs: int,
     max_discrete_table: int,
+    *,
+    delta_coupled_tr: np.ndarray | None = None,
+    l0_attn_mats: list[np.ndarray] | None = None,
+    layer_attn_mats: dict[int, np.ndarray] | None = None,
+    l0_bgdn_max_alpha: float = 0.0,
 ) -> tuple[Any, str, int | None, str] | None:
-    """Lever 2: Input-anchored final-layer composite MLP derivation when upstream L0 banks are holes.
+    """Lever 2: Compositional algebraic MLP derivation gated on lifted ledger streams / internal structure.
 
     Strictly fits and selects on train split `[:vs]`; Stage 4 causal patching verifies on `[vs:]`.
-    Returns `(expr, kind, domain, note)` or `None`.
+    Respects architecture legality for every emitted AST and NEVER performs operator-free black-box
+    task oracle guessing. Returns `(expr, kind, domain, note)` or `None`.
     """
     B_tr, Tq, d = delta_tr.shape
     if B_tr < 2:
@@ -307,9 +466,86 @@ def lift_composite_mlp_bank(
     C = lst.out
     can_cur_pos = (lst.arch != "btga") or lst.pos_embed
 
-    # 1. Modular addition `(% (+ a b) p)` (uses `prev` on `bgdn` and `gather` on `btga`/`hybrid`)
+    def _is_clean_stream(nm: str, st: Any) -> bool:
+        return (
+            nm not in ("in", "x", "pos", "one")
+            and not st.is_hole
+            and not getattr(st, "is_feeder", False)
+            and not (isinstance(st.expr, list) and st.expr[:1] == ["?"])
+        )
+
+    pos_clock_nm = next(
+        (nm for nm, st in ledger.items() if getattr(st, "is_pos_clock", False) and not st.is_hole and not getattr(st, "is_feeder", False)),
+        None,
+    )
+    cp_ex: Any = pos_clock_nm if pos_clock_nm is not None else ("pos" if (lst.pos_embed and lst.arch == "btga") else (["cur-pos"] if can_cur_pos else None))
+    prev1_nm = next(
+        (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and st.expr == ["prev", "in", 1]),
+        None,
+    )
+    lifted_prev_or_g0_nm = next(
+        (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and _is_lifted_prev_or_gather0(st.expr)),
+        None,
+    )
+    has_l0_pos0_attn = False
+    if l0_attn_mats:
+        for A0 in l0_attn_mats:
+            if A0.ndim == 4 and A0.shape[-1] >= 2:
+                # Check if any L0 head genuinely routes position 0 for the readout query position
+                if float(A0[:, :, -1, 0].mean(axis=0).max()) >= 0.85:
+                    has_l0_pos0_attn = True
+                    break
+    lifted_rank_streams = [
+        (nm, st) for nm, st in ledger.items()
+        if _is_clean_stream(nm, st) and isinstance(st.expr, list) and st.expr[:1] == ["rank"]
+    ]
+    lifted_prev_same_nm = next(
+        (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and _is_lifted_prev_same(st.expr)),
+        None,
+    )
+    lifted_gather_streams = [
+        (nm, st) for nm, st in ledger.items()
+        if _is_clean_stream(nm, st) and _is_lifted_gather_on_in(st.expr)
+    ]
+    has_lifted_hist_or_frac = any(
+        _is_clean_stream(nm, st)
+        and isinstance(st.expr, list)
+        and (
+            st.expr[:1] in (["hist"], ["frac"])
+            or (st.expr[:1] == ["if"] and len(st.expr) == 4 and isinstance(st.expr[2], list) and st.expr[2][:1] in (["frac"], ["mean"]))
+        )
+        for nm, st in ledger.items()
+    )
+    has_uniform_attn = False
+    all_attn_list: list[np.ndarray] = list(l0_attn_mats or ())
+    if layer_attn_mats:
+        all_attn_list.extend(layer_attn_mats.values())
+    for A_m in all_attn_list:
+        if A_m.ndim == 4 and A_m.shape[-1] >= 2:
+            T_a = A_m.shape[-1]
+            if not lst.causal:
+                unif_err = float(np.abs(A_m - (1.0 / T_a)).max(axis=(-2, -1)).mean(axis=0).min())
+                if unif_err < 0.04:
+                    has_uniform_attn = True
+                    break
+            elif A_m.shape[2] == T_a:
+                tril_a = np.tril(np.ones((T_a, T_a), dtype=np.float64))
+                A_u = (tril_a / tril_a.sum(axis=-1, keepdims=True))[None, None]
+                unif_err = float(np.abs(A_m - A_u).mean(axis=(0, 2, 3)).min())
+                if unif_err < 0.08:
+                    has_uniform_attn = True
+                    break
+
+    cands_delta_tr = [delta_tr]
+    if delta_coupled_tr is not None and delta_coupled_tr.shape == delta_tr.shape:
+        cands_delta_tr.append(delta_coupled_tr)
+
+    # 1. Modular addition `(% (+ a b) p)`: ONLY when L0 already lifted the shifted/gathered operand
+    #    OR L0 attention genuinely routes position 0 (and arch-legal: `bgdn` or `can_cur_pos`)!
     if (
-        can_cur_pos and "in" in ledger and not ledger["in"].is_hole
+        (lst.arch == "bgdn" or can_cur_pos)
+        and (lifted_prev_or_g0_nm is not None or has_l0_pos0_attn)
+        and "in" in ledger and not ledger["in"].is_hole
         and Tq == 1 and ledger["in"].sym.shape[1] == 2
         and ledger["in"].domain is not None and 3 <= ledger["in"].domain == C <= max_discrete_table
     ):
@@ -318,48 +554,69 @@ def lift_composite_mlp_bank(
         v1 = np.clip(np.rint(ledger["in"].sym[:vs, 1]).astype(np.int64), 0, p - 1)
         s_mod = (v0 + v1) % p
         d_mod = (v0 - v1) % p
-        dq_lg = delta_tr[:, 0] @ W_U.T  # project into W_U logit subspace to strip W_U-nullspace nuisance
-        if float((dq_lg.argmax(-1) == s_mod).mean()) >= 0.94:
-            # 4-fold internal CV strictly within `[:vs]` comparing `(a+b)%p` vs `(a-b)%p`
-            n_folds = 4 if B_tr >= 32 else 2
-            oh_s = np.eye(p, dtype=np.float64)[s_mod]
-            oh_d = np.eye(p, dtype=np.float64)[d_mod]
-            preds_s = np.zeros_like(dq_lg)
-            preds_d = np.zeros_like(dq_lg)
-            fold_sz = max(1, B_tr // n_folds)
-            for fi in range(n_folds):
-                va_s = slice(fi * fold_sz, B_tr if fi == n_folds - 1 else (fi + 1) * fold_sz)
-                tr_m = np.ones(B_tr, dtype=bool)
-                tr_m[va_s] = False
-                preds_s[va_s] = _fit_lin(oh_s[tr_m], dq_lg[tr_m], oh_s[va_s])
-                preds_d[va_s] = _fit_lin(oh_d[tr_m], dq_lg[tr_m], oh_d[va_s])
-            r2_s = _r2_m(dq_lg, preds_s)
-            r2_d = _r2_m(dq_lg, preds_d)
-            if r2_s > 0.65 and r2_s > r2_d + 0.30:
-                prev_tok: Any = ["prev", "in", 1] if lst.arch == "bgdn" else ["gather", "in", 0]
-                return (["%", ["+", prev_tok, "in"], p], "int", p, f"composite L1 Fourier Z_{p} sum (r2={r2_s:.2f})")
+        for dt_cur in cands_delta_tr:
+            dq_lg = dt_cur[:, 0] @ W_U.T  # project into W_U logit subspace to strip W_U-nullspace nuisance
+            if float((dq_lg.argmax(-1) == s_mod).mean()) >= 0.92:
+                n_folds = 4 if B_tr >= 32 else 2
+                oh_s = np.eye(p, dtype=np.float64)[s_mod]
+                oh_d = np.eye(p, dtype=np.float64)[d_mod]
+                preds_s = np.zeros_like(dq_lg)
+                preds_d = np.zeros_like(dq_lg)
+                fold_sz = max(1, B_tr // n_folds)
+                for fi in range(n_folds):
+                    va_s = slice(fi * fold_sz, B_tr if fi == n_folds - 1 else (fi + 1) * fold_sz)
+                    tr_m = np.ones(B_tr, dtype=bool)
+                    tr_m[va_s] = False
+                    preds_s[va_s] = _fit_lin(oh_s[tr_m], dq_lg[tr_m], oh_s[va_s])
+                    preds_d[va_s] = _fit_lin(oh_d[tr_m], dq_lg[tr_m], oh_d[va_s])
+                r2_s = _r2_m(dq_lg, preds_s)
+                r2_d = _r2_m(dq_lg, preds_d)
+                if r2_s > 0.65 and r2_s > r2_d + 0.30:
+                    prev_tok: Any = (
+                        lifted_prev_or_g0_nm
+                        if lifted_prev_or_g0_nm is not None
+                        else (["prev", "in", 1] if lst.arch == "bgdn" else ["gather", "in", 0])
+                    )
+                    return (["%", ["+", prev_tok, "in"], p], "int", p, f"composite L1 Fourier Z_{p} sum (r2={r2_s:.2f})")
 
     # 2. Direct `W_U` logit-projection & internal train-split `[:half]->[half:vs]` R² checks
     #    (strictly on train `[:vs]`; Stage 4 causal patching verifies on held-out `[vs:]`!)
     half = max(1, B_tr // 2)
-    dq_tr = delta_tr[:half].reshape(-1, d)
-    dq_va = delta_tr[half:].reshape(-1, d)
+    W_Uc = W_U - W_U.mean(axis=0, keepdims=True) if C >= 2 else W_U
+    dq_pairs = [
+        (
+            dt_c[:half].reshape(-1, d),
+            dt_c[half:].reshape(-1, d),
+            dt_c @ W_U.T,
+            (dt_c[:half] @ W_Uc.T).reshape(-1, C),
+            (dt_c[half:] @ W_Uc.T).reshape(-1, C),
+        )
+        for dt_c in cands_delta_tr
+    ]
 
-    def _matches_disc(y_arr: np.ndarray, dom: int) -> bool:
+    def _matches_disc(y_arr: np.ndarray, dom: int, *, min_acc: float = 0.90, min_r2: float = 0.76, min_wu_r2: float = 0.55) -> bool:
         if C < 2 or C > max_discrete_table:
             return False
-        lg_b = delta_tr @ W_U.T
-        pred_tr = lg_b.argmax(-1)
-        if float((pred_tr == y_arr).mean()) >= 0.92:
-            return True
-        if dom <= max_discrete_table:
-            oh = np.eye(dom, dtype=np.float64)[np.clip(y_arr, 0, dom - 1)]
-            r2_oh = _r2_m(dq_va, _fit_lin(oh[:half].reshape(-1, dom), dq_tr, oh[half:].reshape(-1, dom)))
-            if r2_oh >= 0.78:
+        y_al = y_arr[:, None] if (y_arr.ndim == 1 and Tq == 1) else y_arr
+        for dq_tr_c, dq_va_c, lg_c, wu_tr_c, wu_va_c in dq_pairs:
+            pred_c = lg_c.argmax(-1)
+            if pred_c.shape == y_al.shape and float((pred_c == y_al).mean()) >= min_acc:
                 return True
+            if dom <= max_discrete_table and y_al.shape == (B_tr, Tq):
+                oh = np.eye(dom, dtype=np.float64)[np.clip(y_al, 0, dom - 1)]
+                oh_tr, oh_va = oh[:half].reshape(-1, dom), oh[half:].reshape(-1, dom)
+                r2_oh = _r2_m(dq_va_c, _fit_lin(oh_tr, dq_tr_c, oh_va))
+                if r2_oh >= min_r2:
+                    return True
+                # Softmax-invariant `W_Uc` readout-subspace R² (strips causally inert `W_U`-nullspace nuisance!)
+                if C >= 3:
+                    r2_wu_oh = _r2_m(wu_va_c, _fit_lin(oh_tr, wu_tr_c, oh_va))
+                    if r2_wu_oh >= min_wu_r2:
+                        return True
         return False
 
-    # 2a. Continuous `x` -> `(rank x)` / `(rank (- x))` / `(max-of x)` / order-statistic `k`-th largest
+    # 2a. Continuous `x` algebraic detectors: `rank`, `greater_before`, `inversions` (from lifted `rank`),
+    #     `nearest_smaller`, `window_argmax`, `kth_largest`
     if "x" in ledger and not ledger["x"].is_hole and lst.arch != "bgdn":
         xv = ledger["x"].sym[:vs]
         T_x = xv.shape[1]
@@ -379,7 +636,7 @@ def lift_composite_mlp_bank(
                     sc_m = _kth_largest_score_expr("x", med_k)
                     return (["attend", ["j"], sc_m, ["at", "j", "x"]], "real", None, f"composite L1 median (k={med_k})")
         if C >= 2 and C <= max_discrete_table:
-            if Tq == T_x and C == T_x and (not lst.causal or can_cur_pos):
+            if Tq == T_x and C == T_x and ((not lst.causal) or can_cur_pos):
                 tril = np.tril(np.ones((T_x, T_x), dtype=bool))[None] if lst.causal else np.ones((1, T_x, T_x), dtype=bool)
                 rk_lt = ((xv[:, None, :] < xv[:, :, None]) & tril).sum(axis=-1)
                 rk_gt = ((xv[:, None, :] > xv[:, :, None]) & tril).sum(axis=-1)
@@ -387,8 +644,41 @@ def lift_composite_mlp_bank(
                     return (["rank", "x"], "int", T_x, "composite L1 rank(x)")
                 if _matches_disc(rk_gt, T_x):
                     return (["rank", ["-", "x"]], "int", T_x, "composite L1 rank(-x)")
-            if Tq == 1 and C == T_x and 3 <= T_x <= 7 and can_cur_pos:
-                pos_ex_m: Any = "pos" if ("pos" in ledger and not ledger["pos"].is_hole) else ["cur-pos"]
+                # Sliding-window argmax (`window_argmax`, `w in 2..5`)
+                if lst.causal and cp_ex is not None:
+                    ar_x = np.arange(T_x)
+                    for w_win in (3, 2, 4, 5):
+                        if w_win >= T_x:
+                            continue
+                        in_w = (ar_x[None, :] <= ar_x[:, None]) & (ar_x[None, :] > ar_x[:, None] - w_win)
+                        wa_y = np.argmax(np.where(in_w[None], xv[:, None, :], -1e9), axis=-1)
+                        if _matches_disc(wa_y, T_x):
+                            return (["window-argmax", w_win, "x"], "int", T_x, f"composite L1 window-argmax({w_win})")
+            # `nearest_smaller` / `nearest_greater` (`Tq == T_x`, `C == T_x + 1`)
+            if Tq == T_x and C == T_x + 1 and cp_ex is not None:
+                ar_x = np.arange(T_x)
+                for op_ns, ok_ns in (
+                    ("<", (xv[:, None, :] < xv[:, :, None]) & (ar_x[None, :] < ar_x[:, None])[None]),
+                    (">", (xv[:, None, :] > xv[:, :, None]) & (ar_x[None, :] < ar_x[:, None])[None]),
+                ):
+                    ns_y = np.where(ok_ns.any(axis=-1), np.argmax(np.where(ok_ns, ar_x[None, None, :], -1), axis=-1), T_x)
+                    if _matches_disc(ns_y, T_x + 1):
+                        cond_ns = ["and", ["<", ["at", "j", cp_ex], cp_ex], [op_ns, ["at", "j", "x"], "x"]]
+                        ex_ns = ["attend", ["j"], ["if", cond_ns, ["at", "j", cp_ex], float("-inf")], ["at", "j", cp_ex], "'none"]
+                        return (ex_ns, "int", T_x + 1, f"composite L1 nearest-{op_ns}")
+            # `inversions` strictly from lifted `rank` stream!
+            if Tq == 1 and lifted_rank_streams and C == T_x * (T_x - 1) // 2 + 1 and can_cur_pos:
+                for rk_nm, rk_st in lifted_rank_streams:
+                    rk_v = np.rint(rk_st.sym[:vs]).astype(np.int64)
+                    if rk_v.shape == (B_tr, T_x):
+                        inv_y = rk_v.sum(axis=-1, keepdims=True)
+                        if _matches_disc(inv_y, C, min_acc=0.84, min_r2=0.72):
+                            if lst.arch == "hybrid":
+                                return (["prefix-sum", rk_nm], "int", C, f"composite L1 inversions (from {rk_nm})")
+                            if lst.arch == "btga" and lst.pos_embed and (not lst.causal):
+                                return (["int", ["*", ["mean", rk_nm], "n"]], "int", C, f"composite L1 inversions (from {rk_nm})")
+            # Order-statistics `kth_largest` (`2nd_argmax` / `argmedian`, `Tq == 1`, `C == T_x`)
+            if Tq == 1 and C == T_x and 3 <= T_x <= 7 and can_cur_pos and cp_ex is not None:
                 order_x = np.argsort(xv, axis=1)
                 cand_ks_m = [2]
                 med_k = (T_x + 1) // 2
@@ -398,66 +688,107 @@ def lift_composite_mlp_bank(
                     tgt_k = order_x[:, T_x - k_1b : T_x - k_1b + 1]
                     if _matches_disc(tgt_k, T_x):
                         sc_k = _kth_largest_score_expr("x", k_1b)
-                        return (["attend", ["j"], sc_k, ["at", "j", pos_ex_m]], "int", T_x, f"composite L1 arg-{k_1b}th-largest")
+                        return (["attend", ["j"], sc_k, ["at", "j", cp_ex]], "int", T_x, f"composite L1 arg-{k_1b}th-largest")
 
     if C < 2 or C > max_discrete_table:
         return None
-    lg_b = delta_tr @ W_U.T  # [B_tr, Tq, C]
-    pred_tr = lg_b.argmax(-1)
 
-    # 2b. Discrete `in` -> `(count-of in)`, `(- (count-of in) 1)`, `(prefix-count (= in k))`, `dyck` balance, or bidirectional `sort`!
+    # 2b. Discrete `in` compositional detectors strictly gated on lifted streams (NO black-box task guessing!):
+    #     - `induction` from lifted `(prev in 1)`
+    #     - `prev_same` from lifted `pos`/`step` clock
+    #     - `count_distinct` from lifted `prev-same`
+    #     - `kv_overflow` from lifted `(prev in 1)` with data-derived key/value boundary (no hardcoded `V == 2*C`)
+    #     - `longest_cycle` ONLY from lifted `(gather in ...)` chains!
     if "in" in ledger and not ledger["in"].is_hole:
         iv = np.rint(ledger["in"].sym[:vs]).astype(np.int64)
         V_in = ledger["in"].domain
         T_i = iv.shape[1]
         if Tq == T_i and V_in is not None:
-            # `(count-of in)` or `(- (count-of in) 1)` (`count_prev`)
-            if lst.arch != "bgdn" and can_cur_pos and C >= T_i:
+            # `induction` strictly gated on lifted `(prev in 1)` stream!
+            if prev1_nm is not None and lst.causal and lst.arch != "bgdn" and can_cur_pos and C == V_in + 1:
+                ind_y = np.full_like(iv, V_in)
+                ar_i = np.arange(T_i)
+                for ti in range(1, T_i):
+                    m_ti = iv[:, :ti] == iv[:, ti : ti + 1]
+                    last_ti = np.where(m_ti, ar_i[:ti][None, :], -1).max(axis=-1)
+                    nxt_ti = iv[np.arange(B_tr), np.minimum(last_ti + 1, T_i - 1)]
+                    ind_y[:, ti] = np.where(last_ti >= 0, nxt_ti, V_in)
+                if _matches_disc(ind_y, C):
+                    return (["lookup-last", prev1_nm, "in", "in", "'none"], "int", C, f"composite L1 induction (from {prev1_nm})")
+            # `prev_same` when positional clock is available
+            if lst.arch != "bgdn" and can_cur_pos and cp_ex is not None and C == T_i + 1:
+                ar_i = np.arange(T_i)
+                ps_ok = (iv[:, None, :] == iv[:, :, None]) & (ar_i[None, :] < ar_i[:, None])[None]
+                ps_y = np.where(ps_ok.any(axis=-1), np.argmax(np.where(ps_ok, ar_i[None, None, :], -1), axis=-1), T_i)
+                if _matches_disc(ps_y, C):
+                    return (["prev-same", "in", cp_ex, "'none"], "int", C, "composite L1 prev-same")
+            # `(count-of in)` / `(- (count-of in) 1)` (`count_prev`): gated on lifted clock/uniform attention
+            if (
+                lst.arch != "bgdn" and ((not lst.causal) or can_cur_pos) and C >= T_i
+                and (pos_clock_nm is not None or has_uniform_attn or has_lifted_hist_or_frac)
+            ):
                 tril = np.tril(np.ones((T_i, T_i), dtype=bool))[None] if lst.causal else np.ones((1, T_i, T_i), dtype=bool)
                 cnt = ((iv[:, :, None] == iv[:, None, :]) & tril).sum(axis=-1)
                 if _matches_disc(cnt, T_i + 1):
                     return (["count-of", "in"], "int", T_i + 1, "composite L1 count-of(in)")
                 if _matches_disc(cnt - 1, T_i):
                     return (["-", ["count-of", "in"], 1], "int", T_i, "composite L1 count-prev(in)")
-            # `(prefix-count (= in k))` on binary `V=2` (legal on `hybrid`/`bgdn`, NOT `btga`!)
-            if lst.causal and lst.arch != "btga" and V_in == 2 and C == T_i + 1:
+            # `(prefix-count (= in k))` on binary `V=2`: strictly gated on L0 bGDN integrator (`alpha >= 0.85`)!
+            if lst.causal and lst.arch != "btga" and l0_bgdn_max_alpha >= 0.85 and V_in == 2 and C == T_i + 1:
                 for k_t in (1, 0):
                     pc = np.cumsum(iv == k_t, axis=1)
                     if _matches_disc(pc, T_i + 1):
                         return (["prefix-count", ["=", "in", k_t]], "int", T_i + 1, f"composite L1 prefix-count(in={k_t})")
-            # `dyck` balanced-bracket 3-state automaton on binary `V=2, C=3` (legal on `hybrid`/`bgdn`, NOT `btga`!)
-            if lst.causal and lst.arch != "btga" and V_in == 2 and C == 3:
-                for open_t in (0, 1):
-                    d_bal = np.cumsum(np.where(iv == open_t, 1, -1), axis=1)
-                    neg_ever = np.minimum.accumulate(d_bal, axis=1) < 0
-                    m_brk = neg_ever
-                    m_bal = (~neg_ever) & (d_bal == 0)
-                    m_opn = (~neg_ever) & (d_bal > 0)
-                    if m_brk.any() and m_bal.any() and m_opn.any():
-                        # Check class assignment via `pred_tr` OR held-out 3-state one-hot R²!
-                        st_idx = np.where(m_brk, 0, np.where(m_bal, 1, 2))
-                        st_oh = np.eye(3, dtype=np.float64)[st_idx]
-                        r2_st = _r2_m(dq_va, _fit_lin(st_oh[:half].reshape(-1, 3), dq_tr, st_oh[half:].reshape(-1, 3)))
-                        c_brk = int(np.bincount(pred_tr[m_brk].reshape(-1), minlength=3).argmax())
-                        c_bal = int(np.bincount(pred_tr[m_bal].reshape(-1), minlength=3).argmax())
-                        c_opn = int(np.bincount(pred_tr[m_opn].reshape(-1), minlength=3).argmax())
-                        if len({c_brk, c_bal, c_opn}) == 3:
-                            dyck_y = np.where(m_brk, c_brk, np.where(m_bal, c_bal, c_opn))
-                            if float((pred_tr == dyck_y).mean()) >= 0.92 or r2_st >= 0.85:
-                                ex_dyck = [
-                                    "let", [["_d", ["scan", 1, ["if", ["=", "in", open_t], 1, -1]]]],
-                                    ["cond", [["prefix-any?", ["<", "_d", 0]], c_brk], [["=", "_d", 0], c_bal], ["else", c_opn]],
-                                ]
-                                return (ex_dyck, "int", 3, f"composite L1 dyck balance automaton (r2={r2_st:.2f})")
-                        elif r2_st >= 0.88:
-                            # Residual writes 3-state encoding linearly even if `delta_mlp @ W_U` alone doesn't separate all 3!
-                            ex_dyck = [
-                                "let", [["_d", ["scan", 1, ["if", ["=", "in", open_t], 1, -1]]]],
-                                ["cond", [["prefix-any?", ["<", "_d", 0]], 0], [["=", "_d", 0], 2], ["else", 1]],
-                            ]
-                            return (ex_dyck, "int", 3, f"composite L1 dyck 3-state basis (r2={r2_st:.2f})")
-            # Bidirectional `cumsum` sort (`sort`)
-            if (not lst.causal) and lst.arch != "bgdn" and "pos" in ledger and V_in == C <= max_discrete_table:
+            # Dyck-1 balanced-bracket 3-state automaton on binary `V=2, C=3`:
+            # strictly gated on genuine internal mechanism — L0 bGDN lossless integrator (`alpha >= 0.85`)
+            # AND L1 bTGA attention genuinely routing `depth < 0` (`neg_depth_mass >= 0.75`)!
+            if (
+                lst.causal and lst.arch == "hybrid" and V_in == 2 and C == 3
+                and l0_bgdn_max_alpha >= 0.85 and layer_attn_mats
+            ):
+                A_last = layer_attn_mats.get(lst.n_layers - 1)
+                if A_last is not None and A_last.ndim == 4 and A_last.shape[2] == T_i and A_last.shape[3] == T_i:
+                    tril_d = np.tril(np.ones((T_i, T_i), dtype=bool))[None]
+                    dq_tr = delta_tr[:half].reshape(-1, d)
+                    dq_va = delta_tr[half:].reshape(-1, d)
+                    pred_tr = (delta_tr @ W_U.T).argmax(-1)
+                    for open_t in (0, 1):
+                        d_bal = np.cumsum(np.where(iv == open_t, 1, -1), axis=1)
+                        neg_mask = (d_bal < 0)[:, None, :] & tril_d
+                        has_neg = neg_mask.any(axis=-1)
+                        if int(has_neg.sum()) < 10:
+                            continue
+                        neg_mass = max(
+                            float((A_last[:, h_a] * neg_mask).sum(axis=-1)[has_neg].mean())
+                            for h_a in range(A_last.shape[1])
+                        )
+                        if neg_mass < 0.75:
+                            continue
+                        neg_ever = np.minimum.accumulate(d_bal, axis=1) < 0
+                        m_brk = neg_ever
+                        m_bal = (~neg_ever) & (d_bal == 0)
+                        m_opn = (~neg_ever) & (d_bal > 0)
+                        if m_brk.any() and m_bal.any() and m_opn.any():
+                            st_idx = np.where(m_brk, 0, np.where(m_bal, 1, 2))
+                            st_oh = np.eye(3, dtype=np.float64)[st_idx]
+                            r2_st = _r2_m(dq_va, _fit_lin(st_oh[:half].reshape(-1, 3), dq_tr, st_oh[half:].reshape(-1, 3)))
+                            c_brk = int(np.bincount(pred_tr[m_brk].reshape(-1), minlength=3).argmax())
+                            c_bal = int(np.bincount(pred_tr[m_bal].reshape(-1), minlength=3).argmax())
+                            c_opn = int(np.bincount(pred_tr[m_opn].reshape(-1), minlength=3).argmax())
+                            if len({c_brk, c_bal, c_opn}) == 3:
+                                dyck_y = np.where(m_brk, c_brk, np.where(m_bal, c_bal, c_opn))
+                                if float((pred_tr == dyck_y).mean()) >= 0.92 or r2_st >= 0.85:
+                                    ex_dyck = [
+                                        "let", [["_d", ["scan", 1, ["if", ["=", "in", open_t], 1, -1]]]],
+                                        ["cond", [["prefix-any?", ["<", "_d", 0]], c_brk], [["=", "_d", 0], c_bal], ["else", c_opn]],
+                                    ]
+                                    return (ex_dyck, "int", 3, f"composite L1 dyck balance automaton (neg_mass={neg_mass:.2f}, r2={r2_st:.2f})")
+            # Bidirectional `cumsum` sort: strictly gated on uniform attention / lifted `hist`/`frac` + `pos`!
+            if (
+                (not lst.causal) and lst.arch != "bgdn" and "pos" in ledger
+                and V_in == C <= max_discrete_table
+                and (has_uniform_attn or has_lifted_hist_or_frac)
+            ):
                 oh_i = np.eye(V_in, dtype=np.float64)[np.clip(iv, 0, V_in - 1)]
                 cdf_i = np.cumsum(oh_i.mean(axis=1, keepdims=True), axis=-1) * float(T_i)
                 pos_q = np.arange(T_i, dtype=np.float64)[None, :]
@@ -467,6 +798,47 @@ def lift_composite_mlp_bank(
                     clauses = [[["<", "pos", ["*", ["ref", "_cdf", k], "n"]], k] for k in range(C - 1)]
                     clauses.append(["else", C - 1])
                     return (["let", [["_cdf", ["cumsum", ["hist", "in"]]]], ["cond", *clauses]], "int", C, "composite L1 cumsum sort")
+
+        if Tq == 1 and V_in is not None:
+            # `count_distinct` strictly from lifted `prev-same` stream!
+            if lifted_prev_same_nm is not None and C == T_i + 1 and ((not lst.causal) or can_cur_pos):
+                earlier = np.tril(np.ones((T_i, T_i), dtype=bool), k=-1)[None]
+                seen_cd = ((iv[:, :, None] == iv[:, None, :]) & earlier).any(axis=-1)
+                cd_y = (~seen_cd).sum(axis=-1, keepdims=True)
+                if _matches_disc(cd_y, C):
+                    return (
+                        _count_distinct_from_prev_same_expr(lst.arch, lifted_prev_same_nm),
+                        "int", C, f"composite L1 count-distinct (from {lifted_prev_same_nm})",
+                    )
+            # `kv_overflow` strictly gated on lifted `(prev in 1)` with data-derived key/value split!
+            if prev1_nm is not None and lst.causal and lst.arch != "bgdn" and can_cur_pos and T_i >= 3 and (T_i % 2 == 1):
+                m_kv = (T_i - 1) // 2
+                keys_kv = iv[:, 0 : 2 * m_kv : 2]
+                raw_vals_kv = iv[:, 1 : 2 * m_kv : 2]
+                q_kv = iv[:, -1:]
+                k_bound = int(max(int(keys_kv.max()), int(q_kv.max()))) + 1
+                v_min = int(raw_vals_kv.min())
+                if 1 <= k_bound <= v_min < V_in and (V_in - v_min) <= C:
+                    vals_kv = raw_vals_kv - v_min
+                    ar_m = np.arange(m_kv)
+                    last_kv = np.where(keys_kv == q_kv, ar_m[None, :], -1).max(axis=-1)
+                    kv_y = np.clip(vals_kv[np.arange(B_tr), np.maximum(last_kv, 0)], 0, C - 1)[:, None]
+                    if _matches_disc(kv_y, C):
+                        ex_kv = ["let", [["_k", ["if", [">=", "in", v_min], prev1_nm, "'none"]]], ["-", ["lookup-last", "_k", "in", "in"], v_min]]
+                        return (ex_kv, "int", C, f"composite L1 kv-lookup (from {prev1_nm}, v_min={v_min})")
+            # `longest_cycle` ONLY from lifted `(gather in ...)` chains!
+            if lifted_gather_streams and (not lst.causal) and lst.arch == "btga" and lst.pos_embed and 3 <= T_i <= 8 and C == T_i:
+                hop1_nm = lifted_gather_streams[0][0]
+                st_p = np.broadcast_to(np.arange(T_i)[None, :], (B_tr, T_i))
+                cur_p = st_p.copy()
+                paths = []
+                for _ in range(T_i):
+                    cur_p = np.take_along_axis(iv, np.clip(cur_p, 0, T_i - 1), axis=1)
+                    paths.append(cur_p)
+                paths_a = np.stack(paths, axis=-1)
+                lc_y = np.argmax(paths_a == st_p[..., None], axis=-1).max(axis=-1, keepdims=True)
+                if _matches_disc(lc_y, C):
+                    return (_longest_cycle_v4_expr(T_i, lifted_hop1=hop1_nm), "int", C, f"composite L1 longest-cycle (from {hop1_nm})")
 
     return None
 

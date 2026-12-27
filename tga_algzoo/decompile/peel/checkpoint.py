@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import time
-import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,10 @@ from .bridges import (
     SiteBridge,
     _PostDraftEntry,
     _apply_post_draft_hidden,
+    _build_bindings_program,
     _call_eval_bindings_env,
     _eval_bridge_delta,
+    _eval_bridges_by_site,
     _expand_inject_for_br,
     _fit_bridge,
     _interpret_logits_chunked,
@@ -49,6 +51,82 @@ from .prune import (
     _parse_router_unit,
     _unit_site,
 )
+
+
+def _tensor_content_key(x: torch.Tensor) -> tuple[tuple[bytes, tuple[int, ...], str], torch.Tensor]:
+    """Return a fast 16-byte blake2b content key `(digest, shape, dtype)` along with contiguous CPU tensor."""
+    x_c = x.detach()
+    if x_c.device.type != "cpu":
+        x_c = x_c.cpu()
+    x_c = x_c.contiguous()
+    try:
+        raw_b = x_c.numpy().tobytes()
+    except TypeError:
+        raw_b = x_c.view(torch.uint16).numpy().tobytes()
+    digest = hashlib.blake2b(raw_b, digest_size=16).digest()
+    return (digest, tuple(x_c.shape), str(x_c.dtype)), x_c
+
+
+def _lru_get(cache: dict[Any, Any], key: Any) -> Any:
+    val = cache.get(key)
+    if val is not None:
+        cache.pop(key)
+        cache[key] = val
+    return val
+
+
+def _lru_put(cache: dict[Any, Any], key: Any, val: Any, cap: int) -> None:
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= cap:
+        cache.pop(next(iter(cache)))
+    cache[key] = val
+
+
+def _compose_stream_val(parts_svs: list[tuple[shrdlu.StreamVal, int, int]]) -> shrdlu.StreamVal | None:
+    """Slice and optionally concatenate `StreamVal`s along batch dim 0 without mutating originals."""
+    if not parts_svs:
+        return None
+    if len(parts_svs) == 1:
+        sv, s, e = parts_svs[0]
+        return shrdlu.StreamVal(
+            data=sv.data[s:e],
+            kind=sv.kind,
+            is_none=(None if sv.is_none is None else sv.is_none[s:e]),
+            domain=sv.domain,
+            elem=sv.elem,
+            dict_state=(None if sv.dict_state is None else sv.dict_state[s:e]),
+            dict_val_kind=sv.dict_val_kind,
+            dict_val_elem=sv.dict_val_elem,
+            dict_val_len=sv.dict_val_len,
+            dict_val_domain=sv.dict_val_domain,
+            dict_mode=sv.dict_mode,
+        )
+    sv0 = parts_svs[0][0]
+    tail_shape = sv0.data.shape[1:]
+    for sv, _, _ in parts_svs:
+        if (
+            sv.dict_state is not None
+            or sv.kind != sv0.kind
+            or sv.domain != sv0.domain
+            or sv.elem != sv0.elem
+            or sv.data.shape[1:] != tail_shape
+        ):
+            return None
+    data = torch.cat([sv.data[s:e] for sv, s, e in parts_svs], dim=0)
+    if all(sv.is_none is None for sv, _, _ in parts_svs):
+        is_none = None
+    else:
+        n_parts = [
+            sv.is_none[s:e]
+            if sv.is_none is not None
+            else torch.zeros(sv.data[s:e].shape[:2], dtype=torch.bool, device=sv.data.device)
+            for sv, s, e in parts_svs
+        ]
+        is_none = torch.cat(n_parts, dim=0)
+    return shrdlu.StreamVal(
+        data=data, kind=sv0.kind, is_none=is_none, domain=sv0.domain, elem=sv0.elem,
+    )
 
 
 class DecompileCheckpoint:
@@ -92,22 +170,34 @@ class DecompileCheckpoint:
         self._version: int = 0
         self._circuits_version: int = 0
         self._merge_version: int = 0
-        # Decoupled symbolic env cache: (id(x), shape) -> (weakref(x), pre_circuit_names, env_dict)
+        # Bounded additive merge delta log: (cver, mver, target_idx, target_name, copied_bridges)
+        self._merge_deltas: list[tuple[int, int, int, str, list[SiteBridge]]] = []
+        self._merge_deltas_min_mver: int = 0
+        # O(1) circuit lookup indexes & cached peeled unit/router sets
+        self._idx_sig: tuple[int, int, int] | None = None
+        self._circuit_by_name: dict[str, int] = {}
+        self._circuit_by_ck: dict[Any, int] = {}
+        self._peeled_sig: tuple[int, int, int] | None = None
+        self._peeled_units_cache: set[str] = set()
+        self._peeled_routers_cache: set[str] = set()
+        # Decoupled symbolic env cache keyed by 16-byte blake2b content hash (LRU cap 16).
         # Never invalidated by bridge weight updates or merges!
         self._env_cache: dict[
-            tuple[Any, ...],
-            tuple[weakref.ref[torch.Tensor], tuple[str, ...], dict[str, Any]],
+            tuple[bytes, tuple[int, ...], str],
+            tuple[tuple[str, ...], dict[str, Any]],
         ] = {}
-        # Maps (id(x), shape, max_one_hot, dev, dt) -> (weakref(x), circuits_ver, merge_ver, n_circuits, last_cid, env_dict, base_inject)
+        # Maps (content_key, max_one_hot, dev, dt) -> (x_cpu, cver, mver, n_circuits, last_cid, env_dict, base_inject)
         self._base_inject_cache: dict[
             tuple[Any, ...],
-            tuple[weakref.ref[torch.Tensor], int, int, int, int, dict[str, Any], dict[tuple[int, str], torch.Tensor]],
+            tuple[torch.Tensor, int, int, int, int, dict[str, Any], dict[tuple[int, str], torch.Tensor]],
         ] = {}
-        # Maps (id(x), shape, circuit_name, circuits_ver) -> (weakref(x), pred_mask_tensor)
+        # Maps (content_key, circuit_name, circuits_ver) -> pred_mask_tensor
         self._pred_mask_cache: dict[
             tuple[Any, ...],
-            tuple[weakref.ref[torch.Tensor], torch.Tensor],
+            torch.Tensor,
         ] = {}
+        # Lightweight single-entry expanded AST cache for `eval_inject_chunk`
+        self._chunk_prog_cache: tuple[tuple[Any, ...], shrdlu.Program] | None = None
 
     @property
     def combine_rules(self) -> list[Any]:
@@ -128,6 +218,8 @@ class DecompileCheckpoint:
         self._remainder_units_cache = None
         self._version += 1
         self._merge_version += 1
+        self._merge_deltas.clear()
+        self._merge_deltas_min_mver = self._merge_version
 
     def invalidate_remainder_units(self, *, invalidate_cache: bool = False) -> None:
         self._remainder_units_cache = None
@@ -135,8 +227,62 @@ class DecompileCheckpoint:
         if invalidate_cache:
             self._circuits_version += 1
             self._merge_version += 1
+            self._merge_deltas.clear()
+            self._merge_deltas_min_mver = self._merge_version
+            self._idx_sig = None
+            self._circuit_by_name.clear()
+            self._circuit_by_ck.clear()
+            self._peeled_sig = None
+            self._peeled_units_cache.clear()
+            self._peeled_routers_cache.clear()
             self._base_inject_cache.clear()
             self._pred_mask_cache.clear()
+            self._chunk_prog_cache = None
+
+    def _circuits_sig(self) -> tuple[int, int, int]:
+        n = len(self.circuits)
+        return (self._circuits_version, n, id(self.circuits[-1]) if n else 0)
+
+    def _ensure_circuit_indexes(self) -> None:
+        sig = self._circuits_sig()
+        if self._idx_sig == sig:
+            return
+        by_name: dict[str, int] = {}
+        by_ck: dict[Any, int] = {}
+        for idx, c_ex in enumerate(self.circuits):
+            is_pd = _is_post_draft(c_ex)
+            ck_ex = shrdlu_opt._canonical_key(c_ex.expr)
+            if is_pd:
+                dt_k = tuple(sorted(set(int(t) for t in c_ex.draft_trig)))
+                pr_k = shrdlu_opt._canonical_key(c_ex.pred_in_expr) if c_ex.pred_in_expr is not None else None
+                by_ck.setdefault((True, c_ex.kind, dt_k, pr_k, ck_ex), idx)
+            else:
+                by_name.setdefault(c_ex.name, idx)
+                by_ck.setdefault((False, ck_ex), idx)
+        self._circuit_by_name = by_name
+        self._circuit_by_ck = by_ck
+        self._idx_sig = sig
+
+    def _ensure_peeled_caches(self) -> None:
+        sig = self._circuits_sig()
+        if self._peeled_sig == sig:
+            return
+        p_units: set[str] = set()
+        p_routers: set[str] = set()
+        for c in self.circuits:
+            if c.kind == "router":
+                for u in c.units:
+                    us = str(u).rstrip("+-")
+                    if _parse_router_unit(us) is not None:
+                        p_routers.add(us)
+            else:
+                for u in c.units:
+                    us = str(u).rstrip("+-")
+                    if _unit_site(us) is not None:
+                        p_units.add(us)
+        self._peeled_units_cache = p_units
+        self._peeled_routers_cache = p_routers
+        self._peeled_sig = sig
 
     def _parse_cache_dev_dt(self, dev_s: str, dt_s: str) -> tuple[torch.device, torch.dtype]:
         dev = torch.device(dev_s)
@@ -154,53 +300,239 @@ class DecompileCheckpoint:
         """Recompute ONLY `(sl, ssub)` in live `_base_inject_cache` entries from already-cached `env`."""
         self._circuits_version += 1
         self._merge_version += 1
+        self._merge_deltas.clear()
+        self._merge_deltas_min_mver = self._merge_version
         cver_cur = self._circuits_version
         mver_cur = self._merge_version
         n_cur = len(self.circuits)
         last_cid = id(self.circuits[-1]) if self.circuits else 0
         site_key = (sl, ssub)
-        site_circs = [
-            (c, [br for br in c.bridges if br.layer == sl and br.sublayer == ssub])
-            for c in self.circuits
-            if not _is_post_draft(c)
-        ]
-        site_circs = [(c, brs) for c, brs in site_circs if brs]
+        site_items: list[tuple[str, Any, list[SiteBridge]]] = []
+        for c in self.circuits:
+            if _is_post_draft(c):
+                continue
+            brs_s = [br for br in c.bridges if br.layer == sl and br.sublayer == ssub]
+            if brs_s:
+                site_items.append((c.name, c.expr, brs_s))
         for cache_k, ent in list(self._base_inject_cache.items()):
-            xref, _, _, n_old, _, env_d, inj_d = ent
-            x_obj = xref()
-            if x_obj is None or n_old != n_cur:
+            x_cpu, _, _, n_old, last_old, env_d, inj_d = ent
+            if n_old != n_cur or last_old != last_cid:
                 self._base_inject_cache.pop(cache_k, None)
                 continue
-            _, _, max_oh_k, dev_s, dt_s = cache_k
+            _, max_oh_k, dev_s, dt_s = cache_k
             dev_k, dt_k = self._parse_cache_dev_dt(dev_s, dt_s)
-            x_cpu = x_obj.detach().cpu()
+            if not env_d and site_items:
+                env_d = self._get_cached_env(x_cpu, encode_token=encode_token)
             new_inj = dict(inj_d)
-            acc: torch.Tensor | None = None
-            ok_all = True
-            for c, brs in site_circs:
-                sv = env_d.get(c.name)
-                for br in brs:
-                    delta_np = _eval_bridge_delta(
-                        br, sv, self.orig, x_cpu, env=env_d, max_one_hot=max_oh_k,
-                        expr=c.expr, encode_token=encode_token, tokenizer=self.tokenizer,
-                    )
-                    if delta_np is None:
-                        ok_all = False
-                        continue
-                    dt_t = torch.as_tensor(delta_np, device=dev_k, dtype=dt_k)
-                    acc = dt_t if acc is None else (acc + dt_t)
-            if not ok_all and site_circs:
-                self._base_inject_cache.pop(cache_k, None)
-                continue
-            if acc is None:
+            if not site_items:
                 new_inj.pop(site_key, None)
             else:
-                new_inj[site_key] = acc
+                site_out, ok_all = _eval_bridges_by_site(
+                    site_items, self.orig, x_cpu, env_d,
+                    max_one_hot=max_oh_k, dev_t=dev_k, dt_t=dt_k,
+                    encode_token=encode_token, tokenizer=self.tokenizer,
+                )
+                if not ok_all:
+                    self._base_inject_cache.pop(cache_k, None)
+                    continue
+                if site_key in site_out:
+                    new_inj[site_key] = site_out[site_key]
+                else:
+                    new_inj.pop(site_key, None)
             self._base_inject_cache[cache_k] = (
-                xref, cver_cur, mver_cur, n_cur, last_cid, env_d, new_inj,
+                x_cpu, cver_cur, mver_cur, n_cur, last_cid, env_d, new_inj,
             )
 
-    def commit_circuit(self, cand: PeeledCircuit) -> tuple[PeeledCircuit, bool]:
+    def _advance_inject_cache_with_delta(
+        self,
+        x_val: torch.Tensor,
+        extra_inj: dict[tuple[int, str], torch.Tensor] | None,
+        *,
+        pre_cver: int,
+        pre_n: int,
+        pre_last_cid: int,
+        new_svs: dict[str, shrdlu.StreamVal] | None = None,
+    ) -> None:
+        """Advance live `_base_inject_cache` entries for `x_val` by adding already-computed `extra_inj`."""
+        if not self._base_inject_cache:
+            return
+        ckey_val, _ = _tensor_content_key(x_val)
+        cver_cur = self._circuits_version
+        mver_cur = self._merge_version
+        n_cur = len(self.circuits)
+        last_cid = id(self.circuits[-1]) if self.circuits else 0
+        new_pre = [c for c in self.circuits[pre_n:] if not _is_post_draft(c)]
+        for cache_k, ent in list(self._base_inject_cache.items()):
+            if cache_k[0] != ckey_val:
+                continue
+            x_cpu, cver_e, _, n_old, last_old, env_d, inj_d = ent
+            if cver_e != pre_cver or n_old != pre_n or last_old != pre_last_cid:
+                continue
+            _, _, dev_s, dt_s = cache_k
+            dev_k, dt_k = self._parse_cache_dev_dt(dev_s, dt_s)
+            new_inj = dict(inj_d)
+            if extra_inj:
+                for bk, dt_v in extra_inj.items():
+                    dt_t = dt_v if (dt_v.device == dev_k and dt_v.dtype == dt_k) else dt_v.to(device=dev_k, dtype=dt_k)
+                    new_inj[bk] = dt_t if bk not in new_inj else (new_inj[bk] + dt_t)
+            if env_d and new_pre:
+                if new_svs and all(
+                    (_is_large_vec_ema_expr(c.expr, self.orig.out) or c.name in new_svs)
+                    for c in new_pre
+                ):
+                    env_next = dict(env_d)
+                    for c in new_pre:
+                        if c.name in new_svs:
+                            env_next[c.name] = new_svs[c.name]
+                else:
+                    env_next = {}
+            else:
+                env_next = env_d
+            self._base_inject_cache[cache_k] = (
+                x_cpu, cver_cur, mver_cur, n_cur, last_cid, env_next, new_inj,
+            )
+
+    def compose_cached_env_and_inject(
+        self,
+        x_target: torch.Tensor,
+        parts: list[tuple[torch.Tensor, int, int]],
+        *,
+        max_one_hot: int = 64,
+        inj_dev: torch.device | None = None,
+        inj_dt: torch.dtype | None = None,
+    ) -> bool:
+        """Compose `(env, base_inject)` for `x_target` by slicing/concatenating already-cached `parts`
+        `(x_part, start_b, end_b)` with 0 symbolic evals and 0 bridge evals."""
+        if not parts:
+            return False
+        dev_t = inj_dev if inj_dev is not None else torch.device("cpu")
+        dt_t = inj_dt if inj_dt is not None else torch.float32
+        ckey_t, x_cpu_t = _tensor_content_key(x_target)
+        n_cur = len(self.circuits)
+        last_cid = id(self.circuits[-1]) if self.circuits else 0
+        cver_cur = self._circuits_version
+        mver_cur = self._merge_version
+        cache_k = (ckey_t, max_one_hot, str(dev_t), str(dt_t))
+
+        # Already cached (either exact hit or incrementally updatable) -> nothing to do!
+        ent_t = self._base_inject_cache.get(cache_k)
+        if ent_t is not None:
+            if (ent_t[1] == cver_cur and ent_t[3] == n_cur and ent_t[4] == last_cid) or (
+                0 < ent_t[3] <= n_cur
+                and id(self.circuits[ent_t[3] - 1]) == ent_t[4]
+                and (ent_t[2] == mver_cur or (ent_t[2] < mver_cur and ent_t[2] >= self._merge_deltas_min_mver))
+            ):
+                return True
+
+        part_keys: list[tuple[tuple[bytes, tuple[int, ...], str], int, int, int]] = []
+        for x_p, s_p, e_p in parts:
+            ck_p, _ = _tensor_content_key(x_p)
+            part_keys.append((ck_p, int(s_p), int(e_p), int(x_p.shape[0])))
+
+        # 1. Compose `_env_cache` for `x_target` if every part is already cached at current `pre_names`
+        pre_names = tuple(c.name for c in self.circuits if not _is_post_draft(c))
+        env_composed: dict[str, Any] = {}
+        env_ent_t = self._env_cache.get(ckey_t)
+        if env_ent_t is not None and env_ent_t[0] == pre_names:
+            env_composed = env_ent_t[1]
+        else:
+            part_envs: list[tuple[dict[str, Any], int, int]] = []
+            all_env_ok = True
+            for ck_p, s_p, e_p, _ in part_keys:
+                pe = self._env_cache.get(ck_p)
+                if pe is None or pe[0] != pre_names:
+                    all_env_ok = False
+                    break
+                part_envs.append((pe[1], s_p, e_p))
+            if all_env_ok and part_envs:
+                keys0 = set(part_envs[0][0].keys())
+                if all(set(pe_d.keys()) == keys0 for pe_d, _, _ in part_envs[1:]):
+                    comp_e: dict[str, Any] = {}
+                    ok_e = True
+                    for k_e in keys0:
+                        v0 = part_envs[0][0][k_e]
+                        if isinstance(v0, shrdlu.StreamVal):
+                            if not all(isinstance(pe_d[k_e], shrdlu.StreamVal) for pe_d, _, _ in part_envs):
+                                ok_e = False
+                                break
+                            sv_c = _compose_stream_val([(pe_d[k_e], s_p, e_p) for pe_d, s_p, e_p in part_envs])
+                            if sv_c is None:
+                                ok_e = False
+                                break
+                            comp_e[k_e] = sv_c
+                        else:
+                            comp_e[k_e] = v0
+                    if ok_e:
+                        _lru_put(self._env_cache, ckey_t, (pre_names, comp_e), 16)
+                        env_composed = comp_e
+
+        if not self.circuits:
+            return bool(env_composed)
+
+        # 2. Compose `_base_inject_cache` for `x_target` if every part has an up-to-date inject entry
+        part_injs: list[tuple[dict[tuple[int, str], torch.Tensor], int, int, int]] = []
+        for ck_p, s_p, e_p, b_p in part_keys:
+            best_inj: dict[tuple[int, str], torch.Tensor] | None = None
+            # Prefer exact (dev_t, dt_t) match first
+            exact_ent = self._base_inject_cache.get((ck_p, max_one_hot, str(dev_t), str(dt_t)))
+            if (
+                exact_ent is not None
+                and exact_ent[1] == cver_cur
+                and exact_ent[2] == mver_cur
+                and exact_ent[3] == n_cur
+                and exact_ent[4] == last_cid
+            ):
+                best_inj = exact_ent[6]
+            else:
+                for k_cand, e_cand in self._base_inject_cache.items():
+                    if (
+                        k_cand[0] == ck_p
+                        and k_cand[1] == max_one_hot
+                        and e_cand[1] == cver_cur
+                        and e_cand[2] == mver_cur
+                        and e_cand[3] == n_cur
+                        and e_cand[4] == last_cid
+                    ):
+                        best_inj = e_cand[6]
+                        break
+            if best_inj is None:
+                return False
+            part_injs.append((best_inj, s_p, e_p, b_p))
+
+        all_sites: set[tuple[int, str]] = set()
+        for inj_p, _, _, _ in part_injs:
+            all_sites.update(inj_p.keys())
+
+        inj_composed: dict[tuple[int, str], torch.Tensor] = {}
+        for sk in all_sites:
+            slices: list[torch.Tensor] = []
+            for inj_p, s_p, e_p, b_p in part_injs:
+                t_p = inj_p.get(sk)
+                if t_p is None:
+                    return False
+                if t_p.ndim >= 1 and int(t_p.shape[0]) == b_p:
+                    sl_t = t_p[s_p:e_p]
+                elif t_p.ndim >= 1 and int(t_p.shape[0]) == 1:
+                    sl_t = t_p.expand(e_p - s_p, *t_p.shape[1:])
+                else:
+                    return False
+                slices.append(sl_t if (sl_t.device == dev_t and sl_t.dtype == dt_t) else sl_t.to(device=dev_t, dtype=dt_t))
+            inj_composed[sk] = slices[0].contiguous() if len(slices) == 1 else torch.cat(slices, dim=0)
+
+        _lru_put(
+            self._base_inject_cache,
+            cache_k,
+            (x_cpu_t, cver_cur, mver_cur, n_cur, last_cid, env_composed, inj_composed),
+            16,
+        )
+        return True
+
+    def commit_circuit(
+        self,
+        cand: PeeledCircuit,
+        *,
+        _update_inject_cache: bool = True,
+    ) -> tuple[PeeledCircuit, bool]:
         """Commit `cand` into `self.circuits`, merging cross-layer canonical duplicates cleanly.
 
         When an existing circuit `c_exist` has identical `shrdlu_opt._canonical_key(expr)`,
@@ -209,41 +541,48 @@ class DecompileCheckpoint:
         Returns `(committed_circuit, was_merged)`.
         """
         cand.def_head = "define"
+        self._ensure_circuit_indexes()
+        peeled_valid = self._peeled_sig == self._circuits_sig()
         ck = shrdlu_opt._canonical_key(cand.expr)
         cand_is_pd = _is_post_draft(cand)
         cand_dt_key = tuple(sorted(set(int(t) for t in cand.draft_trig))) if cand_is_pd else ()
         cand_pred_key = shrdlu_opt._canonical_key(cand.pred_in_expr) if (cand_is_pd and cand.pred_in_expr is not None) else None
-        target: PeeledCircuit | None = None
+        lookup_ck = (True, cand.kind, cand_dt_key, cand_pred_key, ck) if cand_is_pd else (False, ck)
+
+        target_idx: int | None = None
         if not cand_is_pd and isinstance(cand.expr, str):
-            for c_ex in self.circuits:
-                if not _is_post_draft(c_ex) and c_ex.name == cand.expr:
-                    target = c_ex
-                    break
+            target_idx = self._circuit_by_name.get(cand.expr)
+        if target_idx is None:
+            target_idx = self._circuit_by_ck.get(lookup_ck)
+        target: PeeledCircuit | None = self.circuits[target_idx] if target_idx is not None else None
+
         if target is None:
-            for c_ex in self.circuits:
-                if _is_post_draft(c_ex) != cand_is_pd:
-                    continue
-                if cand_is_pd:
-                    ex_pred_key = shrdlu_opt._canonical_key(c_ex.pred_in_expr) if c_ex.pred_in_expr is not None else None
-                    if (
-                        c_ex.kind == cand.kind
-                        and tuple(sorted(set(int(t) for t in c_ex.draft_trig))) == cand_dt_key
-                        and ex_pred_key == cand_pred_key
-                        and shrdlu_opt._canonical_key(c_ex.expr) == ck
-                    ):
-                        target = c_ex
-                        break
-                elif shrdlu_opt._canonical_key(c_ex.expr) == ck:
-                    target = c_ex
-                    break
-        if target is None:
+            new_idx = len(self.circuits)
             self.circuits.append(cand)
             if cand.gloss:
                 self.glosses[cand.name] = cand.gloss
+            if not cand_is_pd:
+                self._circuit_by_name.setdefault(cand.name, new_idx)
+            self._circuit_by_ck.setdefault(lookup_ck, new_idx)
             self._version += 1
             self._circuits_version += 1
+            new_sig = self._circuits_sig()
+            self._idx_sig = new_sig
+            if peeled_valid:
+                if cand.kind == "router":
+                    for u in cand.units:
+                        us = str(u).rstrip("+-")
+                        if _parse_router_unit(us) is not None:
+                            self._peeled_routers_cache.add(us)
+                else:
+                    for u in cand.units:
+                        us = str(u).rstrip("+-")
+                        if _unit_site(us) is not None:
+                            self._peeled_units_cache.add(us)
+                self._peeled_sig = new_sig
             return cand, False
 
+        assert target_idx is not None
         old_n = len(target.units)
         seen_u = set(target.units)
         new_u = [u for u in cand.units if u not in seen_u]
@@ -268,6 +607,7 @@ class DecompileCheckpoint:
                         ):
                             ex_br.W = (ex_br.W.astype(np.float32) + br.W.astype(np.float32)).astype(np.float32)
                             ex_br.b = (ex_br.b.astype(np.float32) + br.b.astype(np.float32)).astype(np.float32)
+                            ex_br._w_dir_cache = None
                             merged_br = True
                             break
                         continue
@@ -291,11 +631,13 @@ class DecompileCheckpoint:
                                 ex_br.proj = (p1 + p2).astype(np.float32)
                             ex_br.W = (ex_br.W.astype(np.float32) + br.W.astype(np.float32)).astype(np.float32)
                             ex_br.b = (ex_br.b.astype(np.float32) + br.b.astype(np.float32)).astype(np.float32)
+                            ex_br._w_dir_cache = None
                             merged_br = True
                             break
                         continue
                     ex_br.W = (ex_br.W.astype(np.float32) + br.W.astype(np.float32)).astype(np.float32)
                     ex_br.b = (ex_br.b.astype(np.float32) + br.b.astype(np.float32)).astype(np.float32)
+                    ex_br._w_dir_cache = None
                     merged_br = True
                     break
             if not merged_br:
@@ -337,63 +679,84 @@ class DecompileCheckpoint:
         mver_new = self._merge_version
         n_cur = len(self.circuits)
         last_cid = id(self.circuits[-1])
+        new_sig = self._circuits_sig()
+        self._idx_sig = new_sig
+        if peeled_valid:
+            if target.kind == "router":
+                for u in new_u:
+                    us = str(u).rstrip("+-")
+                    if _parse_router_unit(us) is not None:
+                        self._peeled_routers_cache.add(us)
+            else:
+                for u in new_u:
+                    us = str(u).rstrip("+-")
+                    if _unit_site(us) is not None:
+                        self._peeled_units_cache.add(us)
+            self._peeled_sig = new_sig
 
-        # O(1) additive update on live `_base_inject_cache` entries (no `shrdlu.eval_program` re-run!)
-        for cache_k, ent in list(self._base_inject_cache.items()):
-            xref, cver_e, _, n_old, last_old, env_d, inj_d = ent
-            x_obj = xref()
-            if x_obj is None or cver_e != old_cver or n_old != n_cur or last_old != last_cid:
-                continue
-            if cand_is_pd or not cand.bridges:
-                self._base_inject_cache[cache_k] = (
-                    xref, cver_new, mver_new, n_cur, last_cid, env_d, inj_d,
+        br_delta_copies: list[SiteBridge] = (
+            [
+                SiteBridge(
+                    layer=br.layer,
+                    sublayer=br.sublayer,
+                    feat_kind=br.feat_kind,
+                    domain=br.domain,
+                    W=br.W.astype(np.float32).copy(),
+                    b=br.b.astype(np.float32).copy(),
+                    proj=(br.proj.astype(np.float32).copy() if br.proj is not None else None),
                 )
-                continue
-            _, _, max_oh_k, dev_s, dt_s = cache_k
-            dev_k, dt_k = self._parse_cache_dev_dt(dev_s, dt_s)
-            x_cpu = x_obj.detach().cpu()
-            sv_t = env_d.get(target.name)
-            new_inj = dict(inj_d)
-            ok_add = True
-            for br in cand.bridges:
-                delta_np = _eval_bridge_delta(
-                    br, sv_t, self.orig, x_cpu, env=env_d, max_one_hot=max_oh_k,
-                    expr=target.expr, tokenizer=self.tokenizer,
+                for br in cand.bridges
+            ]
+            if (not cand_is_pd and cand.bridges)
+            else []
+        )
+        self._merge_deltas.append((cver_new, mver_new, target_idx, target.name, br_delta_copies))
+        if len(self._merge_deltas) > 2048:
+            ev_d = self._merge_deltas.pop(0)
+            self._merge_deltas_min_mver = max(self._merge_deltas_min_mver, ev_d[1])
+
+        if _update_inject_cache:
+            # O(1) additive update on live `_base_inject_cache` entries (no `shrdlu.eval_program` re-run!)
+            for cache_k, ent in list(self._base_inject_cache.items()):
+                x_cpu, cver_e, _, n_old, last_old, env_d, inj_d = ent
+                if cver_e != old_cver or n_old != n_cur or last_old != last_cid:
+                    continue
+                if not br_delta_copies:
+                    self._base_inject_cache[cache_k] = (
+                        x_cpu, cver_new, mver_new, n_cur, last_cid, env_d, inj_d,
+                    )
+                    continue
+                _, max_oh_k, dev_s, dt_s = cache_k
+                dev_k, dt_k = self._parse_cache_dev_dt(dev_s, dt_s)
+                if not env_d:
+                    env_d = self._get_cached_env(x_cpu)
+                delta_by_site, ok_add = _eval_bridges_by_site(
+                    [(target.name, target.expr, br_delta_copies)],
+                    self.orig, x_cpu, env_d,
+                    max_one_hot=max_oh_k, dev_t=dev_k, dt_t=dt_k,
+                    tokenizer=self.tokenizer,
                 )
-                if delta_np is None:
-                    ok_add = False
-                    break
-                dt_t = torch.as_tensor(delta_np, device=dev_k, dtype=dt_k)
-                bk = (br.layer, br.sublayer)
-                new_inj[bk] = dt_t if bk not in new_inj else (new_inj[bk] + dt_t)
-            if ok_add:
-                self._base_inject_cache[cache_k] = (
-                    xref, cver_new, mver_new, n_cur, last_cid, env_d, new_inj,
-                )
+                if ok_add:
+                    new_inj = dict(inj_d)
+                    for bk, dt_t in delta_by_site.items():
+                        new_inj[bk] = dt_t if bk not in new_inj else (new_inj[bk] + dt_t)
+                    self._base_inject_cache[cache_k] = (
+                        x_cpu, cver_new, mver_new, n_cur, last_cid, env_d, new_inj,
+                    )
 
         return target, True
 
     @property
     def peeled_units(self) -> set[str]:
         """Strictly counts peeled OV + MLP units (never inflated by non-zeroed router records)."""
-        return {
-            str(u).rstrip("+-")
-            for c in self.circuits
-            if c.kind != "router"
-            for u in c.units
-            if _unit_site(str(u)) is not None
-        }
+        self._ensure_peeled_caches()
+        return set(self._peeled_units_cache)
 
     @property
     def peeled_routers(self) -> set[str]:
         """Set of Block AttnRes router units recorded as symbolic `router` circuits."""
-        return {
-            str(u).rstrip("+-")
-            for c in self.circuits
-            if c.kind == "router"
-            for u in c.units
-            if _parse_router_unit(str(u)) is not None
-        }
+        self._ensure_peeled_caches()
+        return set(self._peeled_routers_cache)
 
     @property
     def router_circuits(self) -> int:
@@ -411,16 +774,19 @@ class DecompileCheckpoint:
 
     @property
     def peeled_fraction(self) -> float:
-        return round(len(self.peeled_units) / self.live_after_simplify_units, 4)
+        self._ensure_peeled_caches()
+        return round(len(self._peeled_units_cache) / self.live_after_simplify_units, 4)
 
     @property
     def peeled_of_orig(self) -> float:
-        return round(len(self.peeled_units) / max(1, self._total_orig_units), 4)
+        self._ensure_peeled_caches()
+        return round(len(self._peeled_units_cache) / max(1, self._total_orig_units), 4)
 
     @property
     def explained_fraction(self) -> float:
+        self._ensure_peeled_caches()
         return round(
-            min(1.0, (self.simplified_removed_units + len(self.peeled_units)) / max(1, self._total_orig_units)),
+            min(1.0, (self.simplified_removed_units + len(self._peeled_units_cache)) / max(1, self._total_orig_units)),
             4,
         )
 
@@ -644,14 +1010,15 @@ class DecompileCheckpoint:
         x: torch.Tensor,
         *,
         encode_token: Callable[[str], list[int]] | None = None,
+        _ckey_xcpu: tuple[tuple[bytes, tuple[int, ...], str], torch.Tensor] | None = None,
     ) -> dict[str, Any]:
         """Return decoupled symbolic `env` for all pre-draft `self.circuits` on `x` (immune to bridge edits/merges)."""
         pre_circs = [c for c in self.circuits if not _is_post_draft(c)]
         pre_names = tuple(c.name for c in pre_circs)
-        ek = (id(x), tuple(x.shape))
-        ent = self._env_cache.get(ek)
-        if ent is not None and ent[0]() is x:
-            _, old_names, env_old = ent
+        ek, x_cpu = _ckey_xcpu if _ckey_xcpu is not None else _tensor_content_key(x)
+        ent = _lru_get(self._env_cache, ek)
+        if ent is not None:
+            old_names, env_old = ent
             if old_names == pre_names:
                 return env_old
             if len(old_names) < len(pre_names) and pre_names[: len(old_names)] == old_names:
@@ -666,28 +1033,20 @@ class DecompileCheckpoint:
                 else:
                     inc_body.append(0)
                     p_inc = ledger_mod._make_program(
-                        self.orig, int(x.shape[1]), inc_body, tokenizer=self.tokenizer,
+                        self.orig, int(x_cpu.shape[1]), inc_body, tokenizer=self.tokenizer,
                     )
                     env_new = shrdlu.eval_program(
-                        p_inc, x.detach().cpu(), encode_token=encode_token, vocab_size=self.orig.out,
+                        p_inc, x_cpu, encode_token=encode_token, vocab_size=self.orig.out,
                         initial_env=(env_old if env_old else None), skip_check=True,
                     ).env
-                try:
-                    self._env_cache[ek] = (weakref.ref(x), pre_names, env_new)
-                except TypeError:
-                    pass
+                _lru_put(self._env_cache, ek, (pre_names, env_new), 16)
                 return env_new
 
-        prog = self.build_program(simplify=False, seq_len=int(x.shape[1]))
+        prog = self.build_program(simplify=False, seq_len=int(x_cpu.shape[1]))
         ev = _call_eval_bindings_env(
-            prog, x.detach().cpu(), encode_token=encode_token, vocab_size=self.orig.out,
+            prog, x_cpu, encode_token=encode_token, vocab_size=self.orig.out,
         )
-        if len(self._env_cache) >= 8:
-            self._env_cache.pop(next(iter(self._env_cache)))
-        try:
-            self._env_cache[ek] = (weakref.ref(x), pre_names, ev.env)
-        except TypeError:
-            pass
+        _lru_put(self._env_cache, ek, (pre_names, ev.env), 16)
         return ev.env
 
     def _get_cached_env_and_inject(
@@ -708,113 +1067,101 @@ class DecompileCheckpoint:
                 return {}, {}
             return self._get_cached_env(x, encode_token=encode_token), {}
 
+        ckey, x_cpu = _tensor_content_key(x)
         n_cur = len(self.circuits)
         last_cid = id(self.circuits[-1])
         cver_cur = self._circuits_version
         mver_cur = self._merge_version
         cache_k = (
-            id(x),
-            tuple(x.shape),
+            ckey,
             max_one_hot,
             str(dev_t),
             str(dt_t),
         )
-        cached_ent = self._base_inject_cache.get(cache_k)
+        cached_ent = _lru_get(self._base_inject_cache, cache_k)
         can_hit = (
             cached_ent is not None
-            and cached_ent[0]() is x
             and cached_ent[1] == cver_cur
             and cached_ent[3] == n_cur
             and cached_ent[4] == last_cid
         )
         can_inc = (
             cached_ent is not None
-            and cached_ent[0]() is x
-            and cached_ent[2] == mver_cur
-            and 0 < cached_ent[3] < n_cur
+            and 0 < cached_ent[3] <= n_cur
             and id(self.circuits[cached_ent[3] - 1]) == cached_ent[4]
+            and (
+                cached_ent[2] == mver_cur
+                or (cached_ent[2] < mver_cur and cached_ent[2] >= self._merge_deltas_min_mver)
+            )
         )
         if can_hit:
             assert cached_ent is not None
             env_h, inj_h = cached_ent[5], cached_ent[6]
             if need_env and not env_h:
-                env_h = self._get_cached_env(x, encode_token=encode_token)
-                try:
-                    self._base_inject_cache[cache_k] = (
-                        weakref.ref(x), cver_cur, mver_cur, n_cur, last_cid, env_h, inj_h,
-                    )
-                except TypeError:
-                    pass
+                env_h = self._get_cached_env(x, encode_token=encode_token, _ckey_xcpu=(ckey, x_cpu))
+                _lru_put(
+                    self._base_inject_cache,
+                    cache_k,
+                    (x_cpu, cver_cur, mver_cur, n_cur, last_cid, env_h, inj_h),
+                    16,
+                )
             return env_h, inj_h
 
-        x_cpu = x.detach().cpu()
         if can_inc:
             assert cached_ent is not None
-            _, _, _, n_old, _, env_old, inj_old = cached_ent
+            _, _, mver_old, n_old, _, env_old, inj_old = cached_ent
             new_circs = [c for c in self.circuits[n_old:] if not _is_post_draft(c)]
+            inc_items: list[tuple[str, Any, list[SiteBridge]]] = [
+                (c.name, c.expr, c.bridges) for c in new_circs if c.bridges
+            ]
+            if mver_old < mver_cur:
+                for _, mver_d, t_idx, t_nm, brs_d in self._merge_deltas:
+                    if mver_d > mver_old and t_idx < n_old and brs_d:
+                        inc_items.append((t_nm, self.circuits[t_idx].expr, brs_d))
+            need_env_inc = bool(inc_items) or bool(new_circs) or (need_env and not env_old)
+            env_new = (
+                self._get_cached_env(x, encode_token=encode_token, _ckey_xcpu=(ckey, x_cpu))
+                if need_env_inc
+                else env_old
+            )
             base_inject: dict[tuple[int, str], torch.Tensor] = dict(inj_old)
-            cloned_keys: set[tuple[int, str]] = set()
-            env_new = self._get_cached_env(x, encode_token=encode_token) if (new_circs or (need_env and not env_old)) else env_old
-            if new_circs:
-                for c in new_circs:
-                    if not c.bridges:
-                        continue
-                    sv = env_new.get(c.name)
-                    for br in c.bridges:
-                        delta_np = _eval_bridge_delta(
-                            br, sv, self.orig, x_cpu, env=env_new, max_one_hot=max_one_hot,
-                            expr=c.expr, encode_token=encode_token, tokenizer=self.tokenizer,
-                        )
-                        if delta_np is None:
-                            continue
-                        delta_t = torch.as_tensor(delta_np, device=dev_t, dtype=dt_t)
-                        key = (br.layer, br.sublayer)
-                        if key not in base_inject:
-                            base_inject[key] = delta_t
-                            cloned_keys.add(key)
-                        else:
-                            if key not in cloned_keys:
-                                base_inject[key] = base_inject[key].clone()
-                                cloned_keys.add(key)
-                            base_inject[key].add_(delta_t)
-            try:
-                self._base_inject_cache[cache_k] = (
-                    weakref.ref(x), cver_cur, mver_cur, n_cur, last_cid, env_new, base_inject,
+            if inc_items:
+                delta_by_site, _ = _eval_bridges_by_site(
+                    inc_items, self.orig, x_cpu, env_new,
+                    max_one_hot=max_one_hot, dev_t=dev_t, dt_t=dt_t,
+                    encode_token=encode_token, tokenizer=self.tokenizer,
                 )
-            except TypeError:
-                pass
+                for key, delta_t in delta_by_site.items():
+                    if key not in base_inject:
+                        base_inject[key] = delta_t
+                    else:
+                        base_inject[key] = base_inject[key] + delta_t
+            _lru_put(
+                self._base_inject_cache,
+                cache_k,
+                (x_cpu, cver_cur, mver_cur, n_cur, last_cid, env_new, base_inject),
+                16,
+            )
             return env_new, base_inject
 
         pre_circs = [c for c in self.circuits if not _is_post_draft(c)]
         env_fresh: dict[str, Any] = {}
         base_inject = {}
         if pre_circs or need_env:
-            env_fresh = self._get_cached_env(x, encode_token=encode_token)
-            for c in pre_circs:
-                if not c.bridges:
-                    continue
-                sv = env_fresh.get(c.name)
-                for br in c.bridges:
-                    delta_np = _eval_bridge_delta(
-                        br, sv, self.orig, x_cpu, env=env_fresh, max_one_hot=max_one_hot,
-                        expr=c.expr, encode_token=encode_token, tokenizer=self.tokenizer,
-                    )
-                    if delta_np is None:
-                        continue
-                    delta_t = torch.as_tensor(delta_np, device=dev_t, dtype=dt_t)
-                    key = (br.layer, br.sublayer)
-                    if key not in base_inject:
-                        base_inject[key] = delta_t
-                    else:
-                        base_inject[key].add_(delta_t)
-        if len(self._base_inject_cache) >= 8:
-            self._base_inject_cache.pop(next(iter(self._base_inject_cache)))
-        try:
-            self._base_inject_cache[cache_k] = (
-                weakref.ref(x), cver_cur, mver_cur, n_cur, last_cid, env_fresh, base_inject,
-            )
-        except TypeError:
-            pass
+            env_fresh = self._get_cached_env(x, encode_token=encode_token, _ckey_xcpu=(ckey, x_cpu))
+            fresh_items = [(c.name, c.expr, c.bridges) for c in pre_circs if c.bridges]
+            if fresh_items:
+                base_inject, _ = _eval_bridges_by_site(
+                    fresh_items, self.orig, x_cpu, env_fresh,
+                    max_one_hot=max_one_hot, dev_t=dev_t, dt_t=dt_t,
+                    encode_token=encode_token, tokenizer=self.tokenizer,
+                )
+        _lru_put(
+            self._base_inject_cache,
+            cache_k,
+            (x_cpu, cver_cur, mver_cur, n_cur, last_cid, env_fresh, base_inject),
+            16,
+        )
         return env_fresh, base_inject
 
     def eval_inject_chunk(
@@ -825,39 +1172,44 @@ class DecompileCheckpoint:
         encode_token: Callable[[str], list[int]] | None = None,
         inj_dev: torch.device | None = None,
         inj_dt: torch.dtype | None = None,
+        prog: shrdlu.Program | None = None,
     ) -> dict[tuple[int, str], torch.Tensor]:
-        """Evaluate committed pre-draft bridge injections on `x_chunk` without populating caches."""
+        """Evaluate committed pre-draft bridge injections on `x_chunk` without populating tensor caches."""
         pre_circs = [c for c in self.circuits if not _is_post_draft(c)]
-        if not pre_circs or not any(c.bridges for c in pre_circs):
+        pre_items = [(c.name, c.expr, c.bridges) for c in pre_circs if c.bridges]
+        if not pre_items:
             return {}
         dev_t = inj_dev if inj_dev is not None else torch.device("cpu")
         dt_t = inj_dt if inj_dt is not None else torch.float32
         x_cpu = x_chunk.detach().cpu()
-        prog = self.build_program(simplify=False, seq_len=int(x_cpu.shape[1]))
+        seq_len = int(x_cpu.shape[1])
+        prog_key = (
+            self._circuits_version,
+            self._merge_version,
+            len(self.circuits),
+            id(self.circuits[-1]) if self.circuits else 0,
+            self.round_idx,
+            seq_len,
+            id(prog) if prog is not None else 0,
+        )
+        cached_p = self._chunk_prog_cache
+        if cached_p is not None and cached_p[0] == prog_key:
+            exp_prog = cached_p[1]
+        else:
+            raw_prog = prog if prog is not None else self.build_program(simplify=False, seq_len=seq_len)
+            bind_prog = _build_bindings_program(raw_prog, seq_len, vocab_size=self.orig.out)
+            exp_prog = shrdlu.expand_macros(bind_prog)
+            self._chunk_prog_cache = (prog_key, exp_prog)
         ev = _call_eval_bindings_env(
-            prog, x_cpu, encode_token=encode_token, vocab_size=self.orig.out,
+            exp_prog, x_cpu, encode_token=encode_token, vocab_size=self.orig.out, already_expanded=True,
         )
         env_c = ev.env
-        inject_out: dict[tuple[int, str], torch.Tensor] = {}
         try:
-            for c in pre_circs:
-                if not c.bridges:
-                    continue
-                sv = env_c.get(c.name)
-                for br in c.bridges:
-                    delta_np = _eval_bridge_delta(
-                        br, sv, self.orig, x_cpu, env=env_c, max_one_hot=max_one_hot,
-                        expr=c.expr, encode_token=encode_token, tokenizer=self.tokenizer,
-                    )
-                    if delta_np is None:
-                        continue
-                    delta_t = torch.as_tensor(delta_np, device=dev_t, dtype=dt_t)
-                    key = (br.layer, br.sublayer)
-                    acc = inject_out.get(key)
-                    if acc is None:
-                        inject_out[key] = delta_t
-                    else:
-                        acc.add_(delta_t)
+            inject_out, _ = _eval_bridges_by_site(
+                pre_items, self.orig, x_cpu, env_c,
+                max_one_hot=max_one_hot, dev_t=dev_t, dt_t=dt_t,
+                encode_token=encode_token, tokenizer=self.tokenizer,
+            )
         finally:
             env_c.clear()
             del env_c, ev
@@ -890,9 +1242,9 @@ class DecompileCheckpoint:
         inj_dev = dev if (keep_on_dev or not (do_chunk or base_segments is not None)) else torch.device("cpu")
         inj_dt = dt if (keep_on_dev or not (do_chunk or base_segments is not None)) else torch.float32
 
-        x_id_pd = id(x)
-        x_shape_pd = tuple(x.shape)
         cver_pd = self._circuits_version
+        ckey_pd: tuple[bytes, tuple[int, ...], str] | None = None
+        x_cpu_pd: torch.Tensor | None = None
         need_env_pd = False
         for c in self.circuits:
             if (
@@ -902,9 +1254,10 @@ class DecompileCheckpoint:
                 and c.draft_trig
                 and c.pred_in_expr is not None
             ):
-                pk_c = (x_id_pd, x_shape_pd, c.name, cver_pd)
-                pent = self._pred_mask_cache.get(pk_c)
-                if pent is None or pent[0]() is not x:
+                if ckey_pd is None:
+                    ckey_pd, x_cpu_pd = _tensor_content_key(x)
+                pk_c = (ckey_pd, c.name, cver_pd)
+                if pk_c not in self._pred_mask_cache:
                     need_env_pd = True
                     break
         env_cur, base_inject = self._get_cached_env_and_inject(
@@ -914,7 +1267,6 @@ class DecompileCheckpoint:
 
         # Separate post-draft `r-refine` & `copy-suppress` circuits from pre-draft `base_inject` circuits!
         active_post_draft: list[Any] = []
-        x_cpu_pd: torch.Tensor | None = None
         for c in self.circuits:
             if not _is_post_draft(c) or not c.bridges:
                 continue
@@ -926,13 +1278,14 @@ class DecompileCheckpoint:
                 continue
             pm_c: torch.Tensor | None = None
             if c.pred_in_expr is not None:
-                pk_c = (x_id_pd, x_shape_pd, c.name, cver_pd)
-                pent = self._pred_mask_cache.get(pk_c)
-                if pent is not None and pent[0]() is x:
-                    pm_c = pent[1]
+                if ckey_pd is None:
+                    ckey_pd, x_cpu_pd = _tensor_content_key(x)
+                pk_c = (ckey_pd, c.name, cver_pd)
+                pm_cached = _lru_get(self._pred_mask_cache, pk_c)
+                if pm_cached is not None:
+                    pm_c = pm_cached
                 else:
-                    if x_cpu_pd is None:
-                        x_cpu_pd = x.detach().cpu()
+                    assert x_cpu_pd is not None
                     sv_pm = ledger_mod._eval_expr_on_env(
                         self.orig, c.pred_in_expr, x_cpu_pd, [],
                         tokenizer=self.tokenizer, encode_token=encode_token, initial_env=env_cur,
@@ -941,12 +1294,7 @@ class DecompileCheckpoint:
                         pm_c = sv_pm.data.bool()
                     else:
                         pm_c = torch.zeros((B, T_seq), dtype=torch.bool)
-                    if len(self._pred_mask_cache) >= 64:
-                        self._pred_mask_cache.pop(next(iter(self._pred_mask_cache)))
-                    try:
-                        self._pred_mask_cache[pk_c] = (weakref.ref(x), pm_c)
-                    except TypeError:
-                        pass
+                    _lru_put(self._pred_mask_cache, pk_c, pm_c, 64)
             for br in c.bridges:
                 active_post_draft.append(_PostDraftEntry(draft_trig=c.draft_trig, bridge=br, pred_mask=pm_c))
         if extra_post_draft:
@@ -1231,6 +1579,7 @@ class DecompileCheckpoint:
         prepared_orig: interp.PreparedListing | None = None,
         encode_token: Callable[[str], list[int]] | None = None,
         chunk_size: int = 32,
+        compute_program_dof: bool = True,
     ) -> dict[str, Any]:
         """Measure simultaneous cumulative fidelity of `P_sym + M_rem` against the original model `orig`.
 
@@ -1276,7 +1625,11 @@ class DecompileCheckpoint:
                 tkl = mkl
             else:
                 mkl, tkl = _kl_tail(orig_logits, hyb_logits, pos_mask, base_lse=orig_lse)
-        prog = self.build_program(simplify=True)
+        if compute_program_dof:
+            prog = self.build_program(simplify=True)
+            prog_dof = shrdlu.program_dof(prog)
+        else:
+            prog_dof = int(sum(int(c.expr_dof) for c in self.circuits))
         out: dict[str, Any] = {
             "round": self.round_idx,
             "n_circuits": len(self.circuits),
@@ -1294,7 +1647,7 @@ class DecompileCheckpoint:
             "hole_fraction": self.hole_fraction,
             "cum_kl": round(mkl, 5),
             "cum_tail_kl": round(tkl, 5),
-            "program_dof": shrdlu.program_dof(prog),
+            "program_dof": prog_dof,
         }
         if cum_r2 is not None:
             out["cum_r2"] = round(cum_r2, 4)
@@ -1570,6 +1923,7 @@ def _recalibrate_site_bridges(
             else:
                 br.W = W_new_sl.copy()
                 br.b = b_new_sl.copy()
+            br._w_dir_cache = None
             col_off += f_dim
         ckpt.refresh_site_in_inject_cache(sl, ssub, encode_token=encode_token)
 
@@ -1616,6 +1970,7 @@ def _recalibrate_site_bridges(
             for br, old_W, old_b in saved:
                 br.W = old_W
                 br.b = old_b
+                br._w_dir_cache = None
             ckpt.refresh_site_in_inject_cache(sl, ssub, encode_token=encode_token)
 
     return n_recal, best_kl, best_tail, best_r2
@@ -1677,25 +2032,9 @@ def _build_ckpt_seed_streams_and_inject(
             if br.layer >= max_l:
                 max_l = br.layer
                 sub_l = br.sublayer
-            if br.feat_kind == "tok_scalar":
-                continue
-            W_f64 = br.W.astype(np.float64)
-            if W_f64.shape[0] == 1:
-                w_row = W_f64[0]
-            else:
-                row_norms = np.linalg.norm(W_f64, axis=1)
-                best_row = W_f64[int(np.argmax(row_norms))]
-                try:
-                    _, s_w, Vt_w = np.linalg.svd(W_f64, full_matrices=False)
-                    if s_w.size > 0 and float(s_w[0]) > 1e-10:
-                        v0 = Vt_w[0]
-                        sgn_v = -1.0 if float(np.dot(v0, best_row)) < 0.0 else 1.0
-                        w_row = (sgn_v * float(s_w[0])) * v0
-                    else:
-                        w_row = best_row
-                except np.linalg.LinAlgError:
-                    w_row = best_row
-            w_dir = w_row if w_dir is None else (w_dir + w_row)
+            w_row = br.get_w_dir()
+            if w_row is not None:
+                w_dir = w_row if w_dir is None else (w_dir + w_row)
         sym_np = sv.data.detach().float().cpu().numpy().astype(np.float64)
         seed_streams[c.name] = ledger_mod.LedgerStream(
             name=c.name,

@@ -435,6 +435,10 @@ def mine_streaming_corpus(
             site_specs.append((l, "mlp", u_m, m_live))
 
     acc_dt = torch.float32 if dev.type == "mps" else torch.float64
+    elem_bytes = torch.empty((), dtype=dt).element_size()
+    mlp_cache_bytes = L * min(n_docs, cs) * seq_len * lst.mlp_dim * elem_bytes
+    mlp_budget = (1024 * 1024 * 1024) if dev.type == "cuda" else (256 * 1024 * 1024)
+    use_keep_mlp = (lst.mlp_dim > 0) and (mlp_cache_bytes <= mlp_budget)
 
     sum1: dict[tuple[int, str], torch.Tensor] = {}
     sum2: dict[tuple[int, str], torch.Tensor] = {}
@@ -442,13 +446,16 @@ def mine_streaming_corpus(
     n_seen: dict[tuple[int, str], int] = {}
     fire_any_cnt: dict[tuple[int, str], torch.Tensor] = {}
     fire_lag_cnt: dict[tuple[int, str, int], torch.Tensor] = {}    # (l, kind, sgn) -> [4, U] int64 on dev
-    collected_cnt: dict[tuple[int, str, int], torch.Tensor] = {}   # (l, kind, sgn) -> [U] int64 on dev
     thresholds: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
     top_doc_vals: dict[tuple[int, str], torch.Tensor] = {}
     top_doc_ids: dict[tuple[int, str], torch.Tensor] = {}
 
-    ev_units: dict[tuple[int, str, int], list[np.ndarray]] = {}
-    ev_toks: dict[tuple[int, str, int], list[np.ndarray]] = {}
+    # Assign every `(l, kind, sgn)` pole a contiguous global column range inside its `Tq` group
+    # (`False` = full sequence `Tq == seq_len`, `True` = last-only `Tq == 1` when `readout == "last"`).
+    pole_group: dict[tuple[int, str], bool] = {}
+    pole_range: dict[tuple[int, str, int], tuple[int, int]] = {}
+    grp_U: dict[bool, int] = {False: 0, True: 0}
+    grp_site_order: dict[bool, list[tuple[int, str, int]]] = {False: [], True: []}
 
     for l, kind, U, _ in site_specs:
         key = (l, kind)
@@ -459,12 +466,63 @@ def mine_streaming_corpus(
         fire_any_cnt[key] = torch.zeros(U, dtype=torch.int64, device=dev)
         top_doc_vals[key] = torch.zeros((U, act_cap), dtype=torch.float32, device=dev)
         top_doc_ids[key] = torch.full((U, act_cap), -1, dtype=torch.int64, device=dev)
+        is_last_grp = bool(lst.readout == "last" and l == L - 1 and seq_len > 1)
+        pole_group[key] = is_last_grp
+        grp_site_order[is_last_grp].append((l, kind, U))
         for sgn in (1, -1):
             pk = (l, kind, sgn)
             fire_lag_cnt[pk] = torch.zeros((_N_LAGS, U), dtype=torch.int64, device=dev)
-            collected_cnt[pk] = torch.zeros(U, dtype=torch.int64, device=dev)
-            ev_units[pk] = []
-            ev_toks[pk] = []
+            g0 = grp_U[is_last_grp]
+            g1 = g0 + U
+            pole_range[pk] = (g0, g1)
+            grp_U[is_last_grp] = g1
+
+    # Partition each `Tq` group's sites into memory-bounded bool batches (typically 1 batch/chunk)
+    # so `f_buf.nonzero()` executes ONCE per chunk instead of 2 * len(site_specs) times per chunk.
+    max_bool_bytes = (384 * 1024 * 1024) if dev.type == "cuda" else (64 * 1024 * 1024)
+    batch_start_meta: dict[tuple[int, str], tuple[bool, int, int]] = {}
+    batch_end_meta: dict[tuple[int, str], tuple[bool, int, int]] = {}
+    for grp_flag in (False, True):
+        sites_g = grp_site_order[grp_flag]
+        if not sites_g:
+            continue
+        max_nc_g = max(1, min(n_docs, cs) * (1 if grp_flag else seq_len))
+        max_cols_g = max(1, max_bool_bytes // max_nc_g)
+        b_start_site: tuple[int, str] | None = None
+        b0 = 0
+        cur_cols = 0
+        prev_site: tuple[int, str] | None = None
+        for l_s, kind_s, u_s in sites_g:
+            cols_s = 2 * u_s
+            if b_start_site is not None and (cur_cols + cols_s) > max_cols_g:
+                assert prev_site is not None
+                b1 = b0 + cur_cols
+                batch_start_meta[b_start_site] = (grp_flag, b0, b1)
+                batch_end_meta[prev_site] = (grp_flag, b0, b1)
+                b_start_site = (l_s, kind_s)
+                b0 = b1
+                cur_cols = cols_s
+            else:
+                if b_start_site is None:
+                    b_start_site = (l_s, kind_s)
+                cur_cols += cols_s
+            prev_site = (l_s, kind_s)
+        if b_start_site is not None:
+            assert prev_site is not None
+            b1 = b0 + cur_cols
+            batch_start_meta[b_start_site] = (grp_flag, b0, b1)
+            batch_end_meta[prev_site] = (grp_flag, b0, b1)
+
+    pos_dt = torch.int32 if (n_docs * seq_len < (1 << 31)) else torch.int64
+    collected_grp: dict[bool, torch.Tensor] = {
+        gf: torch.zeros(grp_U[gf], dtype=torch.int64, device=dev) for gf in (False, True)
+    }
+    gpu_ev_g: dict[bool, list[torch.Tensor]] = {False: [], True: []}
+    gpu_ev_pos: dict[bool, list[torch.Tensor]] = {False: [], True: []}
+    gpu_ev_cnt: dict[bool, int] = {False: 0, True: 0}
+    cpu_ev_g: dict[bool, list[np.ndarray]] = {False: [], True: []}
+    cpu_ev_pos: dict[bool, list[np.ndarray]] = {False: [], True: []}
+    _GPU_EV_FLUSH_CAP = 16_000_000
 
     chunk_ranges = [(s, min(n_docs, s + cs)) for s in range(0, n_docs, cs)]
     n_chunks = len(chunk_ranges)
@@ -524,11 +582,13 @@ def mine_streaming_corpus(
                 defer_units=False,
                 return_hidden=True,
                 slim_cache=True,
+                keep_mlp=use_keep_mlp,
                 inject_resid=inj_c,
             )
             del inj_c
             for l, kind, U, _ in site_specs:
                 a_bt = _extract_site_activations(lst, prep, run_c, l, kind, U)
+                run_c.layers[l].pop(kind, None)
                 if a_bt is None:
                     continue
                 a_flat = a_bt.reshape(-1, U)
@@ -552,7 +612,7 @@ def mine_streaming_corpus(
                     mu_c, std_c, cal_min[key], cal_max[key], fire_z, live_mask
                 )
 
-    # Pass 2 (or sole pass when n_chunks == 1): full corpus moments, active docs & lag-0..3 events
+    # Pass 2 (or sole pass when n_chunks == 1): full corpus moments, active docs & batched GPU events
     for s, e in chunk_ranges:
         Bc = e - s
         x_c = x_cpu[s:e].to(dev)
@@ -564,110 +624,115 @@ def mine_streaming_corpus(
             defer_units=False,
             return_hidden=True,
             slim_cache=True,
+            keep_mlp=use_keep_mlp,
             inject_resid=inj_c,
         )
         del inj_c
-        lag_toks_full = _build_chunk_lag_tokens(x_c, last_only=False)
-        lag_toks_last = _build_chunk_lag_tokens(x_c, last_only=True) if lst.readout == "last" else None
         doc_ids_c = torch.arange(s, e, dtype=torch.int64, device=dev)
+        active_buf: dict[bool, tuple[int, int, int, torch.Tensor]] = {}
 
         for l, kind, U, live_mask in site_specs:
-            a_bt = _extract_site_activations(lst, prep, run_c, l, kind, U)
-            if a_bt is None:
-                continue
-            Tq = int(a_bt.shape[1])
-            N_c = Bc * Tq
-            a_flat = a_bt.reshape(N_c, U)
             key = (l, kind)
-            last_only_site = (lst.readout == "last" and Tq == 1 and seq_len > 1)
-            lag_toks_c = lag_toks_last if last_only_site else lag_toks_full
-            assert lag_toks_c is not None
+            grp_flag = pole_group[key]
+            Tq_exp = 1 if grp_flag else seq_len
+            N_c_exp = Bc * Tq_exp
 
-            # Keep running moments purely on-device (ZERO per-chunk GPU->CPU sync!)
-            sum1[key].add_(a_flat.sum(dim=0, dtype=acc_dt))
-            sum2[key].add_(a_flat.square().sum(dim=0, dtype=acc_dt))
-            torch.maximum(max_abs[key], a_flat.abs().amax(dim=0), out=max_abs[key])
-            n_seen[key] += N_c
-
-            if key not in thresholds:
-                thresholds[key] = _compute_thresholds(a_flat, fire_z, live_mask)
-            thr_pos, thr_neg = thresholds[key]
-
-            fire_pos_bt = a_bt > thr_pos.view(1, 1, U)
-            fire_neg_bt = a_bt < thr_neg.view(1, 1, U)
-            fire_any_bt = fire_pos_bt | fire_neg_bt
-            fire_any_cnt[key].add_(fire_any_bt.sum(dim=(0, 1), dtype=torch.int64))
-
-            # Update exact top-`act_cap` active docs per unit on device (`[U, act_cap + Bc]` topk)
-            doc_fired = fire_any_bt.any(dim=1)  # [Bc, U]
-            doc_peak = torch.where(
-                doc_fired, a_bt.abs().amax(dim=1), torch.zeros((), device=dev, dtype=torch.float32)
-            )
-            cand_vals = torch.cat((top_doc_vals[key], doc_peak.T), dim=1)  # [U, act_cap + Bc]
-            cand_ids = torch.cat(
-                (top_doc_ids[key], doc_ids_c.unsqueeze(0).expand(U, Bc)),
-                dim=1,
-            )
-            k_top = min(act_cap, int(cand_vals.shape[1]))
-            new_vals, top_idx = torch.topk(cand_vals, k=k_top, dim=1, largest=True, sorted=True)
-            new_ids = torch.gather(cand_ids, 1, top_idx)
-            new_ids = torch.where(new_vals > 0.0, new_ids, torch.full_like(new_ids, -1))
-            top_doc_vals[key] = new_vals
-            top_doc_ids[key] = new_ids
-
-            # Harvest sparse firing events per pole (on-device lag fire counts + strictly capped events)
-            for sgn, f_bt in ((1, fire_pos_bt), (-1, fire_neg_bt)):
-                pk = (l, kind, sgn)
-                # Exact total firing count at each lag valid range (`t >= lag`) via single per_t reduction
-                if last_only_site:
-                    c_all = f_bt.sum(dim=(0, 1), dtype=torch.int64)
-                    for lag in range(_N_LAGS):
-                        if seq_len - 1 - lag >= 0:
-                            fire_lag_cnt[pk][lag].add_(c_all)
-                else:
-                    per_t = f_bt.sum(dim=0, dtype=torch.int64)  # [Tq, U]
-                    tot_u = per_t.sum(dim=0)                    # [U]
-                    fire_lag_cnt[pk][0].add_(tot_u)
-                    if Tq > 1:
-                        rem_u = tot_u
-                        for lag in range(1, min(_N_LAGS, Tq)):
-                            rem_u = rem_u - per_t[lag - 1]
-                            fire_lag_cnt[pk][lag].add_(rem_u)
-
-                rem = (ev_cap - collected_cnt[pk]).clamp_min(0)
-                need_more = rem > 0
-                f_collect = f_bt.reshape(N_c, U) & need_more.unsqueeze(0)
-                nz = f_collect.nonzero(as_tuple=False)  # [K, 2] -> (pos_i, u)
-                if nz.numel() == 0:
-                    continue
-                pos_idx = nz[:, 0]
-                u_idx = nz[:, 1]
-                # Enforce strict per-unit cap `ev_cap` even within a single chunk
-                chunk_cnts = torch.bincount(u_idx, minlength=U)
-                if bool((chunk_cnts > rem).any().item()):
-                    order_u = torch.argsort(u_idx, stable=True)
-                    u_s = u_idx.index_select(0, order_u)
-                    p_s = pos_idx.index_select(0, order_u)
-                    starts = torch.cumsum(chunk_cnts, dim=0) - chunk_cnts
-                    ranks = torch.arange(int(u_s.numel()), device=dev, dtype=torch.int64) - starts.index_select(0, u_s)
-                    keep_ev = ranks < rem.index_select(0, u_s)
-                    u_idx = u_s[keep_ev]
-                    pos_idx = p_s[keep_ev]
-                    if u_idx.numel() == 0:
-                        continue
-                # Update per-unit collected counts on device
-                collected_cnt[pk].scatter_add_(
-                    0, u_idx, torch.ones_like(u_idx, dtype=torch.int64)
+            if key in batch_start_meta:
+                _, b0_s, b1_s = batch_start_meta[key]
+                active_buf[grp_flag] = (
+                    b0_s,
+                    b1_s,
+                    Tq_exp,
+                    torch.zeros((N_c_exp, b1_s - b0_s), dtype=torch.bool, device=dev),
                 )
-                toks_ev = lag_toks_c[:, pos_idx]  # [4, K]
-                ev_units[pk].append(u_idx.to(torch.int32).cpu().numpy())
-                ev_toks[pk].append(toks_ev.to(torch.int32).cpu().numpy())
-                # Periodically compact fragment lists so 16k+ doc streams stay flat in RAM
-                if len(ev_units[pk]) >= 64:
-                    ev_units[pk] = [np.concatenate(ev_units[pk], axis=0)]
-                    ev_toks[pk] = [np.concatenate(ev_toks[pk], axis=1)]
 
-            del a_bt
+            a_bt = _extract_site_activations(lst, prep, run_c, l, kind, U)
+            run_c.layers[l].pop(kind, None)
+            if a_bt is not None:
+                Tq = int(a_bt.shape[1])
+                N_c = Bc * Tq
+                a_flat = a_bt.reshape(N_c, U)
+                last_only_site = (lst.readout == "last" and Tq == 1 and seq_len > 1)
+
+                # Keep running moments purely on-device (ZERO per-chunk GPU->CPU sync!)
+                sum1[key].add_(a_flat.sum(dim=0, dtype=acc_dt))
+                sum2[key].add_(a_flat.square().sum(dim=0, dtype=acc_dt))
+                torch.maximum(max_abs[key], a_flat.abs().amax(dim=0), out=max_abs[key])
+                n_seen[key] += N_c
+
+                if key not in thresholds:
+                    thresholds[key] = _compute_thresholds(a_flat, fire_z, live_mask)
+                thr_pos, thr_neg = thresholds[key]
+
+                fire_pos_bt = a_bt > thr_pos.view(1, 1, U)
+                fire_neg_bt = a_bt < thr_neg.view(1, 1, U)
+                fire_any_bt = fire_pos_bt | fire_neg_bt
+                fire_any_cnt[key].add_(fire_any_bt.sum(dim=(0, 1), dtype=torch.int64))
+
+                # Update exact top-`act_cap` active docs per unit on device (`[U, act_cap + Bc]` topk)
+                doc_fired = fire_any_bt.any(dim=1)  # [Bc, U]
+                doc_peak = torch.where(
+                    doc_fired, a_bt.abs().amax(dim=1), torch.zeros((), device=dev, dtype=torch.float32)
+                )
+                cand_vals = torch.cat((top_doc_vals[key], doc_peak.T), dim=1)  # [U, act_cap + Bc]
+                cand_ids = torch.cat(
+                    (top_doc_ids[key], doc_ids_c.unsqueeze(0).expand(U, Bc)),
+                    dim=1,
+                )
+                k_top = min(act_cap, int(cand_vals.shape[1]))
+                new_vals, top_idx = torch.topk(cand_vals, k=k_top, dim=1, largest=True, sorted=True)
+                new_ids = torch.gather(cand_ids, 1, top_idx)
+                new_ids = torch.where(new_vals > 0.0, new_ids, torch.full_like(new_ids, -1))
+                top_doc_vals[key] = new_vals
+                top_doc_ids[key] = new_ids
+
+                b0_cur, _, _, f_buf = active_buf[grp_flag]
+                coll_g = collected_grp[grp_flag]
+                # Stage sparse firing masks into batched `f_buf` (ZERO per-site/pole CUDA syncs!)
+                for sgn, f_bt in ((1, fire_pos_bt), (-1, fire_neg_bt)):
+                    pk = (l, kind, sgn)
+                    if last_only_site:
+                        c_all = f_bt.sum(dim=(0, 1), dtype=torch.int64)
+                        for lag in range(_N_LAGS):
+                            if seq_len - 1 - lag >= 0:
+                                fire_lag_cnt[pk][lag].add_(c_all)
+                    else:
+                        per_t = f_bt.sum(dim=0, dtype=torch.int64)  # [Tq, U]
+                        tot_u = per_t.sum(dim=0)                    # [U]
+                        fire_lag_cnt[pk][0].add_(tot_u)
+                        if Tq > 1:
+                            rem_u = tot_u
+                            for lag in range(1, min(_N_LAGS, Tq)):
+                                rem_u = rem_u - per_t[lag - 1]
+                                fire_lag_cnt[pk][lag].add_(rem_u)
+
+                    g0, g1 = pole_range[pk]
+                    need_more = coll_g[g0:g1] < ev_cap
+                    f_buf[:, g0 - b0_cur : g1 - b0_cur] = f_bt.reshape(N_c, U) & need_more.unsqueeze(0)
+
+                del a_bt
+
+            if key in batch_end_meta:
+                b0_e, b1_e, Tq_e, f_buf_e = active_buf.pop(grp_flag)
+                nz = f_buf_e.nonzero(as_tuple=False)  # ONE sync per batch (typically 1 per chunk!)
+                del f_buf_e
+                n_nz = int(nz.shape[0])
+                if n_nz > 0:
+                    pos_idx = nz[:, 0]
+                    c_idx = nz[:, 1]
+                    chunk_cnts = torch.bincount(c_idx, minlength=b1_e - b0_e)
+                    collected_grp[grp_flag][b0_e:b1_e].add_(chunk_cnts)
+                    g_ev = (c_idx + b0_e).to(torch.int32) if b0_e else c_idx.to(torch.int32)
+                    p_ev = (pos_idx + (s * Tq_e)).to(pos_dt)
+                    gpu_ev_g[grp_flag].append(g_ev)
+                    gpu_ev_pos[grp_flag].append(p_ev)
+                    gpu_ev_cnt[grp_flag] += n_nz
+                    if gpu_ev_cnt[grp_flag] >= _GPU_EV_FLUSH_CAP:
+                        cpu_ev_g[grp_flag].append(torch.cat(gpu_ev_g[grp_flag], dim=0).cpu().numpy())
+                        cpu_ev_pos[grp_flag].append(torch.cat(gpu_ev_pos[grp_flag], dim=0).cpu().numpy())
+                        gpu_ev_g[grp_flag].clear()
+                        gpu_ev_pos[grp_flag].clear()
+                        gpu_ev_cnt[grp_flag] = 0
 
         del run_c
 
@@ -700,14 +765,83 @@ def mine_streaming_corpus(
             corpus_ngram_cache[ck] = tbl
         return tbl
 
-    # Single transfer of all per-site on-device accumulators after the chunk loop
+    # Batched D2H transfer of all GPU event buffers + per-site accumulators AFTER the chunk loop
+    grp_events: dict[bool, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = {
+        False: None,
+        True: None,
+    }
+    for gf in (False, True):
+        if gpu_ev_g[gf]:
+            cpu_ev_g[gf].append(torch.cat(gpu_ev_g[gf], dim=0).cpu().numpy())
+            cpu_ev_pos[gf].append(torch.cat(gpu_ev_pos[gf], dim=0).cpu().numpy())
+            gpu_ev_g[gf].clear()
+            gpu_ev_pos[gf].clear()
+        if not cpu_ev_g[gf]:
+            continue
+        g_all = (
+            cpu_ev_g[gf][0]
+            if len(cpu_ev_g[gf]) == 1
+            else np.concatenate(cpu_ev_g[gf], axis=0)
+        )
+        pos_all = (
+            cpu_ev_pos[gf][0]
+            if len(cpu_ev_pos[gf]) == 1
+            else np.concatenate(cpu_ev_pos[gf], axis=0)
+        )
+        cpu_ev_g[gf].clear()
+        cpu_ev_pos[gf].clear()
+        # Stable sort by global pole-unit preserves exact chronological position order within each unit
+        ord_g = np.argsort(g_all, kind="stable")
+        g_all = g_all[ord_g]
+        pos_all = pos_all[ord_g]
+        del ord_g
+        u_tot_g = grp_U[gf]
+        g_cnts = np.bincount(g_all, minlength=u_tot_g)
+        g_offs = np.empty(u_tot_g + 1, dtype=np.int64)
+        g_offs[0] = 0
+        np.cumsum(g_cnts, out=g_offs[1:])
+        # Enforce strict per-unit `ev_cap` keeping the exact earliest `ev_cap` chronological events
+        if g_cnts.size > 0 and int(g_cnts.max()) > ev_cap:
+            ranks = np.arange(g_all.size, dtype=np.int64) - np.repeat(g_offs[:-1], g_cnts)
+            keep_cap = ranks < ev_cap
+            g_all = g_all[keep_cap]
+            pos_all = pos_all[keep_cap]
+            g_cnts = np.minimum(g_cnts, ev_cap)
+            g_offs[0] = 0
+            np.cumsum(g_cnts, out=g_offs[1:])
+        grp_events[gf] = (g_all, pos_all, g_cnts, g_offs)
+
+    if site_specs:
+        sum1_all = torch.cat([sum1[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float64, copy=False)
+        sum2_all = torch.cat([sum2[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float64, copy=False)
+        ma_all = torch.cat([max_abs[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float32, copy=False)
+        fa_all = torch.cat([fire_any_cnt[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.int64, copy=False)
+        ids_all = torch.cat([top_doc_ids[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy()
+        vals_all = torch.cat([top_doc_vals[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy()
+        fire_lag_all = torch.cat(
+            [fire_lag_cnt[(l, k, sgn)] for l, k, _, _ in site_specs for sgn in (1, -1)],
+            dim=1,
+        ).cpu().numpy()
+        sum1.clear()
+        sum2.clear()
+        max_abs.clear()
+        fire_any_cnt.clear()
+        top_doc_ids.clear()
+        top_doc_vals.clear()
+        fire_lag_cnt.clear()
+
+    site_u_off = 0
+    pole_u_off = 0
     for l, kind, U, _ in site_specs:
         key = (l, kind)
         ns = max(1, n_seen[key])
-        s1_np = sum1[key].cpu().numpy().astype(np.float64, copy=False)
-        s2_np = sum2[key].cpu().numpy().astype(np.float64, copy=False)
-        ma_np = max_abs[key].cpu().numpy().astype(np.float32, copy=False)
-        fa_np = fire_any_cnt[key].cpu().numpy().astype(np.int64, copy=False)
+        s1_np = sum1_all[site_u_off : site_u_off + U]
+        s2_np = sum2_all[site_u_off : site_u_off + U]
+        ma_np = ma_all[site_u_off : site_u_off + U].copy()
+        fa_np = fa_all[site_u_off : site_u_off + U]
+        ids_np = ids_all[site_u_off : site_u_off + U]
+        vals_np = vals_all[site_u_off : site_u_off + U]
+        site_u_off += U
 
         mu_np = (s1_np / ns).astype(np.float32)
         var_np = np.maximum(0.0, (s2_np / ns) - (s1_np / ns) ** 2)
@@ -726,39 +860,46 @@ def mine_streaming_corpus(
             mlp_fire_rate[l] = fr_np
 
         # Store compact int32 active doc indices per unit (filtering sentinel -1)
-        ids_np = top_doc_ids[key].cpu().numpy()
-        vals_np = top_doc_vals[key].cpu().numpy()
-        for u in range(U):
-            valid_d = (ids_np[u] >= 0) & (vals_np[u] > 0.0)
-            if valid_d.any():
-                unit_active_docs[(l, kind, u)] = ids_np[u, valid_d][:act_cap].astype(np.int32, copy=True)
+        valid_mask_2d = (ids_np >= 0) & (vals_np > 0.0)
+        for u in np.flatnonzero(valid_mask_2d.any(axis=1)).tolist():
+            unit_active_docs[(l, kind, u)] = ids_np[u, valid_mask_2d[u]][:act_cap].astype(np.int32, copy=True)
 
-        # Vectorized lag-trigger aggregation via packed `(u * V + tok)` sorting
+        # Vectorized lag-trigger & n-gram aggregation from contiguous per-pole event slices
+        grp_flag = pole_group[key]
         is_last_only_site = (lst.readout == "last" and n_seen[key] == n_docs and seq_len > 1)
         tc_lags = tok_counts_last_lag if is_last_only_site else tok_counts_lag
+        ge = grp_events[grp_flag]
         for sgn in (1, -1):
             pk = (l, kind, sgn)
-            u_frags = ev_units.pop(pk, None)
-            t_frags = ev_toks.pop(pk, None)
-            fire_lag_t = fire_lag_cnt.pop(pk, None)
-            if not u_frags or not t_frags or fire_lag_t is None:
+            n_fire_lag = fire_lag_all[:, pole_u_off : pole_u_off + U]  # [4, U]
+            pole_u_off += U
+            if ge is None:
                 continue
-            u_all = np.concatenate(u_frags, axis=0).astype(np.int64, copy=False)
-            t_all = np.concatenate(t_frags, axis=1).astype(np.int64, copy=False)  # [4, E]
-            del u_frags, t_frags
-            n_fire_lag = fire_lag_t.cpu().numpy()  # [4, U]
-            del fire_lag_t
+            g_all_e, pos_all_e, g_cnts_e, g_offs_e = ge
+            g0, g1 = pole_range[pk]
+            st_g = int(g_offs_e[g0])
+            en_g = int(g_offs_e[g1])
+            if st_g >= en_g:
+                continue
 
-            # Presort ONCE per `(l, kind, sgn)` by `u_all` and precompute unit slice offsets
-            ord_u = np.argsort(u_all, kind="quicksort")
-            u_all = u_all[ord_u]
-            t_all = t_all[:, ord_u]
-            del ord_u
+            u_all = (g_all_e[st_g:en_g] - g0).astype(np.int64, copy=False)
+            p_slice = pos_all_e[st_g:en_g].astype(np.int64, copy=False)
+            u_cnts = g_cnts_e[g0:g1]
 
-            u_cnts = np.bincount(u_all, minlength=U)
-            u_offs = np.empty(U + 1, dtype=np.int64)
-            u_offs[0] = 0
-            np.cumsum(u_cnts, out=u_offs[1:])
+            # Gather exact lag-0..3 tokens directly from `x_np` / `x_flat_all`
+            t_all = np.full((_N_LAGS, p_slice.size), -1, dtype=np.int64)
+            if is_last_only_site:
+                for lag in range(_N_LAGS):
+                    if seq_len - 1 - lag >= 0:
+                        t_all[lag] = x_np[p_slice, seq_len - 1 - lag]
+            else:
+                t_all[0] = x_flat_all[p_slice]
+                t_pos = p_slice % seq_len
+                for lag in range(1, _N_LAGS):
+                    if lag < seq_len:
+                        ok_l = t_pos >= lag
+                        if ok_l.any():
+                            t_all[lag, ok_l] = x_flat_all[p_slice[ok_l] - lag]
 
             valid_lags = [(t_all[lag] >= 0) & (t_all[lag] < vocab) for lag in range(_N_LAGS)]
 
@@ -812,157 +953,120 @@ def mine_streaming_corpus(
 
             if mine_ngrams and top_k_ng > 0:
                 min_req_f = float(min_req)
-                active_units = np.flatnonzero(u_cnts).tolist()
-                for pat in _NGRAM_PATTERNS:
-                    max_lag = max(pat)
-                    if max_lag >= seq_len:
-                        continue
-                    k_pat = len(pat)
-                    valid_ng = valid_lags[pat[0]]
-                    for lag in pat[1:]:
-                        valid_ng = valid_ng & valid_lags[lag]
-                    if not valid_ng.any():
-                        continue
-
-                    corp_keys, corp_cnts, is_int64 = _get_corpus_ngram_table(is_last_only_site, pat)
-                    if corp_keys.size == 0:
-                        continue
-
-                    pat_all, is_int64_ev = _pack_ngram_cols([t_all[lag] for lag in pat], v_stride)
-                    assert is_int64_ev == is_int64
-                    all_valid_ng = bool(valid_ng.all())
-                    n_fire_pat = n_fire_lag[max_lag]
-
-                    cand_u: list[np.ndarray] = []
-                    cand_p: list[np.ndarray] = []
-                    cand_cnt: list[np.ndarray] = []
-                    cand_est: list[np.ndarray] = []
-                    cand_nkept: list[np.ndarray] = []
-
-                    # Per-unit in-place sort on small `<= ev_cap` slices (avoids global lexsort)
-                    for u in active_units:
-                        n_fire_u = float(n_fire_pat[u])
-                        if n_fire_u < min_req_f:
+                non_diffuse_u = (
+                    (fr_np <= 0.15)
+                    if ((not is_last_only_site) and ns >= 1024)
+                    else np.ones(U, dtype=bool)
+                )
+                base_elig_u = (u_cnts > 0) & non_diffuse_u
+                if base_elig_u.any():
+                    for pat in _NGRAM_PATTERNS:
+                        max_lag = max(pat)
+                        if max_lag >= seq_len:
                             continue
-                        a = int(u_offs[u])
-                        b = int(u_offs[u + 1])
-                        if all_valid_ng:
-                            p_u = pat_all[a:b]
-                        else:
-                            p_u = pat_all[a:b][valid_ng[a:b]]
-                        n_kept = p_u.size
-                        if n_kept == 0:
+                        n_fire_pat = n_fire_lag[max_lag]
+                        elig_u = base_elig_u & (n_fire_pat >= min_req)
+                        if not elig_u.any():
                             continue
 
-                        scale_u = n_fire_u / float(n_kept)
-                        if n_kept == 1:
-                            if scale_u < min_req_f:
-                                continue
-                            uniq_p = p_u
-                            cnts_u = np.ones(1, dtype=np.int64)
+                        k_pat = len(pat)
+                        valid_ng = valid_lags[pat[0]]
+                        for lag in pat[1:]:
+                            valid_ng = valid_ng & valid_lags[lag]
+                        ev_mask = valid_ng & elig_u[u_all]
+                        if not ev_mask.any():
+                            continue
+
+                        corp_keys, corp_cnts, is_int64 = _get_corpus_ngram_table(is_last_only_site, pat)
+                        if corp_keys.size == 0:
+                            continue
+
+                        u_v = u_all[ev_mask]
+                        n_kept_u = np.bincount(u_v, minlength=U).astype(np.float64)
+                        pat_v, is_int64_ev = _pack_ngram_cols([t_all[lag][ev_mask] for lag in pat], v_stride)
+                        assert is_int64_ev == is_int64
+
+                        # Vectorized `(u_id, packed_ngram)` counting in ONE pass (no Python per-unit loop!)
+                        pat_stride = v_stride ** k_pat
+                        if is_int64 and (U * pat_stride < (1 << 63)):
+                            p_stride_i64 = np.int64(pat_stride)
+                            uniq_up, cnts = np.unique(u_v * p_stride_i64 + pat_v, return_counts=True)
+                            u_k = uniq_up // p_stride_i64
+                            pat_k = uniq_up % p_stride_i64
                         else:
-                            p_u.sort()
-                            if scale_u < min_req_f:
-                                # Count == 1 cannot satisfy `cnt * scale_u >= min_req`; inspect only duplicate runs
-                                eq = p_u[1:] == p_u[:-1]
-                                if not eq.any():
-                                    continue
-                                idx_eq = np.flatnonzero(eq)
-                                if idx_eq.size == 1:
-                                    i0 = int(idx_eq[0])
-                                    uniq_p = p_u[i0 : i0 + 1]
-                                    cnts_u = np.array([2], dtype=np.int64)
-                                else:
-                                    gaps = np.flatnonzero(np.diff(idx_eq) > 1) + 1
-                                    if gaps.size == 0:
-                                        i0 = int(idx_eq[0])
-                                        uniq_p = p_u[i0 : i0 + 1]
-                                        cnts_u = np.array([idx_eq.size + 1], dtype=np.int64)
-                                    else:
-                                        rs = np.empty(gaps.size + 1, dtype=np.int64)
-                                        rs[0] = 0
-                                        rs[1:] = gaps
-                                        re = np.empty(gaps.size + 1, dtype=np.int64)
-                                        re[:-1] = gaps
-                                        re[-1] = idx_eq.size
-                                        uniq_p = p_u[idx_eq[rs]]
-                                        cnts_u = (re - rs) + 1
+                            ord_up = np.lexsort((pat_v, u_v))
+                            us = u_v[ord_up]
+                            ps = pat_v[ord_up]
+                            if us.size == 1:
+                                u_k = us
+                                pat_k = ps
+                                cnts = np.ones(1, dtype=np.int64)
                             else:
-                                splits_u = np.flatnonzero(p_u[1:] != p_u[:-1]) + 1
-                                if splits_u.size == 0:
-                                    uniq_p = p_u[:1]
-                                    cnts_u = np.array([n_kept], dtype=np.int64)
-                                else:
-                                    run_starts = np.empty(splits_u.size + 1, dtype=np.int64)
-                                    run_starts[0] = 0
-                                    run_starts[1:] = splits_u
-                                    run_ends = np.empty(splits_u.size + 1, dtype=np.int64)
-                                    run_ends[:-1] = splits_u
-                                    run_ends[-1] = n_kept
-                                    uniq_p = p_u[run_starts]
-                                    cnts_u = run_ends - run_starts
+                                ch = (us[1:] != us[:-1]) | (ps[1:] != ps[:-1])
+                                ch_idx = np.flatnonzero(ch) + 1
+                                run_starts = np.empty(ch_idx.size + 1, dtype=np.int64)
+                                run_starts[0] = 0
+                                run_starts[1:] = ch_idx
+                                run_ends = np.empty(ch_idx.size + 1, dtype=np.int64)
+                                run_ends[:-1] = ch_idx
+                                run_ends[-1] = us.size
+                                u_k = us[run_starts]
+                                pat_k = ps[run_starts]
+                                cnts = run_ends - run_starts
 
-                        est_joint_u = cnts_u.astype(np.float64) * scale_u
-                        keep_cnt = est_joint_u >= min_req_f
+                        n_kept_k = n_kept_u[u_k]
+                        scale_k = n_fire_pat[u_k].astype(np.float64) / np.maximum(n_kept_k, 1.0)
+                        cnts_f = cnts.astype(np.float64)
+                        est_joint_k = cnts_f * scale_k
+                        keep_cnt = est_joint_k >= min_req_f
                         if not keep_cnt.any():
                             continue
 
-                        kept_p = uniq_p[keep_cnt]
-                        m = kept_p.size
-                        cand_u.append(np.full(m, u, dtype=np.int64))
-                        cand_p.append(kept_p)
-                        cand_cnt.append(cnts_u[keep_cnt].astype(np.float64))
-                        cand_est.append(est_joint_u[keep_cnt])
-                        cand_nkept.append(np.full(m, float(n_kept), dtype=np.float64))
+                        u_k = u_k[keep_cnt]
+                        pat_k = pat_k[keep_cnt]
+                        cnts_k = cnts_f[keep_cnt]
+                        est_joint_k = est_joint_k[keep_cnt]
+                        n_kept_k = n_kept_k[keep_cnt]
 
-                    if not cand_p:
-                        continue
+                        # Single batched vectorized corpus lookup across all surviving `(u, pat)` pairs
+                        pos = np.searchsorted(corp_keys, pat_k)
+                        in_bounds = pos < corp_keys.size
+                        matched = np.zeros(pat_k.size, dtype=bool)
+                        matched[in_bounds] = corp_keys[pos[in_bounds]] == pat_k[in_bounds]
+                        denom_pat = np.ones(pat_k.size, dtype=np.float64)
+                        denom_pat[matched] = np.maximum(corp_cnts[pos[matched]].astype(np.float64), 1.0)
 
-                    u_k = np.concatenate(cand_u)
-                    pat_k = np.concatenate(cand_p)
-                    cnts_k = np.concatenate(cand_cnt)
-                    est_joint_k = np.concatenate(cand_est)
-                    n_kept_k = np.concatenate(cand_nkept)
+                        recall_k = np.minimum(1.0, cnts_k / n_kept_k)
+                        prec_k = np.minimum(1.0, est_joint_k / denom_pat)
+                        keep_pr = (prec_k >= 0.20) | (recall_k >= 0.12)
+                        if not keep_pr.any():
+                            continue
 
-                    # Single batched vectorized corpus lookup across all surviving `(u, pat)` pairs
-                    pos = np.searchsorted(corp_keys, pat_k)
-                    in_bounds = pos < corp_keys.size
-                    matched = np.zeros(pat_k.size, dtype=bool)
-                    matched[in_bounds] = corp_keys[pos[in_bounds]] == pat_k[in_bounds]
-                    denom_pat = np.ones(pat_k.size, dtype=np.float64)
-                    denom_pat[matched] = np.maximum(corp_cnts[pos[matched]].astype(np.float64), 1.0)
+                        u_k = u_k[keep_pr]
+                        pat_k = pat_k[keep_pr]
+                        prec_k = prec_k[keep_pr]
+                        recall_k = recall_k[keep_pr]
+                        f1_k = (2.0 * prec_k * recall_k) / np.maximum(prec_k + recall_k, 1e-12)
 
-                    recall_k = np.minimum(1.0, cnts_k / n_kept_k)
-                    prec_k = np.minimum(1.0, est_joint_k / denom_pat)
-                    keep_pr = (prec_k >= 0.20) | (recall_k >= 0.12)
-                    if not keep_pr.any():
-                        continue
+                        order_ng = np.lexsort((-f1_k, u_k))
+                        u_s2 = u_k[order_ng]
+                        p_s2 = pat_k[order_ng]
+                        pr_s2 = prec_k[order_ng]
+                        rc_s2 = recall_k[order_ng]
 
-                    u_k = u_k[keep_pr]
-                    pat_k = pat_k[keep_pr]
-                    prec_k = prec_k[keep_pr]
-                    recall_k = recall_k[keep_pr]
-                    f1_k = (2.0 * prec_k * recall_k) / np.maximum(prec_k + recall_k, 1e-12)
+                        splits = np.flatnonzero(np.diff(u_s2)) + 1
+                        starts = np.concatenate(([0], splits))
+                        ends = np.concatenate((splits, [u_s2.size]))
+                        for st_i, en_i in zip(starts.tolist(), ends.tolist()):
+                            u_id = int(u_s2[st_i])
+                            en_cap = min(en_i, st_i + top_k_ng)
+                            tok_tuples = _unpack_ngram_slice(p_s2[st_i:en_cap], k_pat, v_stride, is_int64)
+                            ngram_triggers[(l, kind, u_id, sgn, pat)] = [
+                                (tok_tuples[idx - st_i], float(pr_s2[idx]), float(rc_s2[idx]))
+                                for idx in range(st_i, en_cap)
+                            ]
 
-                    order_ng = np.lexsort((-f1_k, u_k))
-                    u_s2 = u_k[order_ng]
-                    p_s2 = pat_k[order_ng]
-                    pr_s2 = prec_k[order_ng]
-                    rc_s2 = recall_k[order_ng]
-
-                    splits = np.flatnonzero(np.diff(u_s2)) + 1
-                    starts = np.concatenate(([0], splits))
-                    ends = np.concatenate((splits, [u_s2.size]))
-                    for st_i, en_i in zip(starts.tolist(), ends.tolist()):
-                        u_id = int(u_s2[st_i])
-                        en_cap = min(en_i, st_i + top_k_ng)
-                        tok_tuples = _unpack_ngram_slice(p_s2[st_i:en_cap], k_pat, v_stride, is_int64)
-                        ngram_triggers[(l, kind, u_id, sgn, pat)] = [
-                            (tok_tuples[idx - st_i], float(pr_s2[idx]), float(rc_s2[idx]))
-                            for idx in range(st_i, en_cap)
-                        ]
-
-            del u_all, t_all, u_cnts, u_offs, valid_lags
+            del u_all, t_all, p_slice, valid_lags
 
     return StreamCorpusStats(
         n_docs=n_docs,

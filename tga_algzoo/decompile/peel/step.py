@@ -112,16 +112,27 @@ def peel_step(
     vs = B // 2
     x_val_local = x[vs:]
     use_guard = x_eval_guard is not None and x_eval_guard.shape[1] == T
+    cache = _cache if _cache is not None else _PeelCache()
     # Combine local held-out split with optional general-prose guard batch for cumulative checks!
     if use_guard:
         assert x_eval_guard is not None
-        x_val = torch.cat([x_val_local, x_eval_guard.to(x_val_local.device)], dim=0)
+        xv_key = (id(x), id(x_eval_guard))
+        if (
+            cache.cached_x_val is not None
+            and cache.cached_x_val_key == xv_key
+            and int(cache.cached_x_val.shape[0]) == int(x_val_local.shape[0]) + int(x_eval_guard.shape[0])
+            and int(cache.cached_x_val.shape[1]) == T
+        ):
+            x_val = cache.cached_x_val
+        else:
+            x_val = torch.cat([x_val_local, x_eval_guard.to(x_val_local.device)], dim=0)
+            cache.cached_x_val = x_val
+            cache.cached_x_val_key = xv_key
         pm_val = None
     else:
         x_val = x_val_local
         pm_val = None if pos_mask is None else pos_mask[vs:]
 
-    cache = _cache if _cache is not None else _PeelCache()
     if cache.prep_rem is None:
         cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
     prep_rem = cache.prep_rem
@@ -153,6 +164,27 @@ def peel_step(
     orig_lse_val = cache.orig_lse_val
     orig_ent_val = cache.orig_ent_val
     orig_expw_val = cache.orig_expw_val
+
+    def _compose_x_val_cache() -> None:
+        if not ckpt.circuits:
+            return
+        B_v = int(x_val.shape[0])
+        do_chunk_v = pcfg.chunk_size > 0 and B_v > pcfg.chunk_size
+        keep_on_dev_v = (dev.type in ("cuda", "mps")) and (B_v * T <= 8192)
+        inj_dev_v = dev if keep_on_dev_v else torch.device("cpu")
+        inj_dt_v = dt if keep_on_dev_v else torch.float32
+        parts_v: list[tuple[torch.Tensor, int, int]] = [(x, vs, B)]
+        if use_guard and x_eval_guard is not None:
+            parts_v.append((x_eval_guard, 0, int(x_eval_guard.shape[0])))
+        ckpt.compose_cached_env_and_inject(
+            x_val, parts_v, max_one_hot=pcfg.max_discrete_table,
+            inj_dev=inj_dev_v, inj_dt=inj_dt_v,
+        )
+        if not do_chunk_v and (inj_dev_v != dev or inj_dt_v != dt):
+            ckpt.compose_cached_env_and_inject(
+                x_val, parts_v, max_one_hot=pcfg.max_discrete_table,
+                inj_dev=dev, inj_dt=dt,
+            )
 
     def _ensure_hyb_runs() -> tuple[
         interp.Run,
@@ -186,6 +218,7 @@ def peel_step(
         else:
             hyb_val_out = hyb_r.logits[vs:]
             val_segs = [(0, n_loc, hyb_r, vs, B)]
+        _compose_x_val_cache()
         if use_hidden_kl:
             if int(hyb_val_out.shape[-1]) == ckpt.remainder.d:
                 hent, hexpw = metrics_kl.precompute_hidden_kl_ref_from_hidden(hyb_val_out, prep_rem.reads)
@@ -197,6 +230,7 @@ def peel_step(
 
     def _ensure_ev_val_env() -> dict[str, Any]:
         if cache.ev_val_env is None or cache.ev_val_n_circuits != len(ckpt.circuits):
+            _compose_x_val_cache()
             env_v = ckpt._get_cached_env(x_val, encode_token=encode_token)
             cache.ev_val_env = dict(env_v)
             cache.ev_val_n_circuits = len(ckpt.circuits)
@@ -232,6 +266,7 @@ def peel_step(
             pos_mask=pm_val, device=dev, dtype=dt,
             prepared_rem=prep_rem, prepared_orig=prep_orig,
             encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            compute_program_dof=False,
         )
     cur_fid = cache.cur_fid
     cur_kl = float(cur_fid["cum_kl"])
@@ -458,8 +493,8 @@ def peel_step(
         f_cap_t1 = min(pcfg.max_bridge_features, max(2, (vs * T) // 16))
         x_cpu_full = x.detach().cpu()
         eval_env_t1: dict[str, Any] = dict(ev_seed.env)
-        peeled_init = ckpt.peeled_units
-        peeled_routers_init = ckpt.peeled_routers
+        peeled_init = set(ckpt.peeled_units)
+        peeled_routers_init = set(ckpt.peeled_routers)
         recruit_caches: dict[int, Any] = {}
 
         def _fit_t1_bridges(
@@ -575,9 +610,16 @@ def peel_step(
                     va_sst_t = va_sst_t + err_va_c.square().sum(dtype=acc_dt)
                     if use_metric_g:
                         assert s_metric is not None
-                        lam_m, Q_m = s_metric
-                        Q_g = torch.as_tensor(np.ascontiguousarray(Q_m, dtype=np.float32), device=dev_g)
-                        lam_g = torch.as_tensor(np.ascontiguousarray(lam_m, dtype=np.float32), device=dev_g)
+                        gpu_m_key = ((sl, ssub), str(dev_g))
+                        gpu_m = cache.site_metric_cache.get(gpu_m_key)
+                        if gpu_m is None:
+                            lam_m, Q_m = s_metric
+                            Q_g = torch.as_tensor(np.ascontiguousarray(Q_m, dtype=np.float32), device=dev_g)
+                            lam_g = torch.as_tensor(np.ascontiguousarray(lam_m, dtype=np.float32), device=dev_g)
+                            gpu_m = (lam_g, Q_g)
+                            cache.site_metric_cache[gpu_m_key] = gpu_m
+                        else:
+                            lam_g, Q_g = gpu_m
                         err_m_cand_t = err_m_cand_t + ((err_cand @ Q_g).square() * lam_g).sum(dtype=acc_dt)
                         err_m_mean_t = err_m_mean_t + ((err_mean @ Q_g).square() * lam_g).sum(dtype=acc_dt)
                         var_m_va_t = var_m_va_t + ((err_va_c @ Q_g).square() * lam_g).sum(dtype=acc_dt)
@@ -1030,8 +1072,12 @@ def peel_step(
                     ds_t = ds_t[:, -1:]
                 ds_d = ds_t.to(device=dev, dtype=torch.float32)
                 if rs_l is not None and 0 <= sl < rs_l.R_mlp.shape[0]:
-                    R_mat = rs_l.R_attn[sl] if ssub == "attn" else rs_l.R_mlp[sl]
-                    R_t = torch.as_tensor(np.ascontiguousarray(R_mat, dtype=np.float32), device=dev)
+                    r_g_key = ("R", id(rs_l), sl, ssub, str(dev))
+                    R_t = cache.site_metric_cache.get(r_g_key)
+                    if R_t is None:
+                        R_mat = rs_l.R_attn[sl] if ssub == "attn" else rs_l.R_mlp[sl]
+                        R_t = torch.as_tensor(np.ascontiguousarray(R_mat, dtype=np.float32), device=dev)
+                        cache.site_metric_cache[r_g_key] = R_t
                     dr_s = ds_d @ R_t.T
                 elif ckpt.remainder.routing_block_size > 0:
                     K_br = ckpt.remainder.routing_block_size
@@ -1279,7 +1325,10 @@ def peel_step(
                     subspace_r2=round(float(meta_pv.get("r2_va", 0.5)), 4),
                     gloss=str(pv.get("gloss") or pv.get("notes", "")),
                 )
+                n_before_rt = len(ckpt.circuits)
                 target_rt, _ = ckpt.commit_circuit(cand_rt)
+                if cache.ev_val_env is not None and cache.ev_val_n_circuits == n_before_rt:
+                    cache.ev_val_n_circuits = len(ckpt.circuits)
                 peeled_routers_init.update(rt_u)
                 used_nms.add(target_rt.name)
                 committed.append(target_rt.name)
@@ -1886,16 +1935,29 @@ def peel_step(
             ordered_t1.append(chosen_o)
             sat_nms.add(chosen_o.cand.name)
 
-        # Snapshot pre-step site bridges so `_recalibrate_site_bridges` NEVER wipes out pre-band merged weights!
+        # Snapshot pre-step site bridges ONLY for sites touched by `ordered_t1` so `_recalibrate_site_bridges`
+        # NEVER wipes out pre-band merged weights while avoiding copying all 3,000 circuits every band!
         pre_step_site_bridges: dict[tuple[int, int, str], tuple[np.ndarray, np.ndarray]] = {}
-        for c_pre in ckpt.circuits:
-            if _is_post_draft(c_pre):
-                continue
-            for br_pre in c_pre.bridges:
-                if br_pre.feat_kind != "tok_scalar":
-                    pre_step_site_bridges[(id(c_pre), br_pre.layer, br_pre.sublayer)] = (
-                        br_pre.W.copy(), br_pre.b.copy(),
-                    )
+        if pcfg.recalibrate_site_bridges and ordered_t1:
+            t1_sites: set[tuple[int, str]] = set()
+            for it_o in ordered_t1:
+                if not _is_post_draft(it_o.cand):
+                    for br_o in it_o.cand.bridges:
+                        if br_o.feat_kind != "tok_scalar":
+                            t1_sites.add((br_o.layer, br_o.sublayer))
+                if it_o.seed_fallback is not None and not _is_post_draft(it_o.seed_fallback.cand):
+                    for br_o in it_o.seed_fallback.cand.bridges:
+                        if br_o.feat_kind != "tok_scalar":
+                            t1_sites.add((br_o.layer, br_o.sublayer))
+            if t1_sites:
+                for c_pre in ckpt.circuits:
+                    if _is_post_draft(c_pre):
+                        continue
+                    for br_pre in c_pre.bridges:
+                        if br_pre.feat_kind != "tok_scalar" and (br_pre.layer, br_pre.sublayer) in t1_sites:
+                            pre_step_site_bridges[(id(c_pre), br_pre.layer, br_pre.sublayer)] = (
+                                br_pre.W.copy(), br_pre.b.copy(),
+                            )
 
         # Batched disjoint-circuit commit with diagnostic filtering & adaptive batch size!
         b_state = _CommitBatchState(
@@ -1915,9 +1977,17 @@ def peel_step(
             pre_step_site_bridges=pre_step_site_bridges,
         )
         base_batch_cap = max(1, int(pcfg.commit_batch_size))
+        committed_now = {c.name for c in ckpt.circuits}
+        consec_rejects = 0
         idx_o = 0
         while idx_o < len(ordered_t1) and len(b_state.committed) < pcfg.max_commits_per_step:
             if ckpt.orig.out > 1 and (pcfg.max_cum_kl - b_state.cur_kl) < 1e-6:
+                break
+            if (
+                ckpt.orig.out > 1
+                and (pcfg.max_cum_kl - b_state.cur_kl) < max(1e-6, 0.015 * pcfg.max_cum_kl)
+                and consec_rejects >= 8
+            ):
                 break
             if base_batch_cap <= 1:
                 batch_cap = 1
@@ -1929,7 +1999,8 @@ def peel_step(
                 batch_cap = min(base_batch_cap, 4)
             else:
                 batch_cap = 1
-            committed_now = {c.name for c in ckpt.circuits}
+            if batch_cap == 1 and b_state.ema_accept < 0.15 and consec_rejects >= 24:
+                break
             rem_budget = pcfg.max_commits_per_step - len(b_state.committed)
             lim_b = min(batch_cap, rem_budget)
             chunk_b: list[_Tier1Candidate] = []
@@ -1967,6 +2038,9 @@ def peel_step(
                 idx_o += 1
             if not chunk_b:
                 break
+            prev_t1_c = b_state.t1_committed
+            prev_rej = b_state.rejected_mean_ablate + b_state.rejected_budget
+            prev_n_comm = len(b_state.committed)
             _commit_circuits_batched(
                 ckpt, chunk_b, b_state, x_val, orig_logits_val, pcfg,
                 use_guard=use_guard, use_hidden_kl=use_hidden_kl,
@@ -1977,6 +2051,11 @@ def peel_step(
                 cache=cache, encode_token=encode_token, device=dev, dtype=dt,
                 vs_tr=vs,
             )
+            if b_state.t1_committed > prev_t1_c:
+                consec_rejects = 0
+                committed_now.update(b_state.committed[prev_n_comm:])
+            else:
+                consec_rejects += max(1, (b_state.rejected_mean_ablate + b_state.rejected_budget) - prev_rej)
 
         cur_kl = b_state.cur_kl
         cur_tail_kl = b_state.cur_tail_kl
@@ -2187,7 +2266,6 @@ def peel_step(
         cache.cached_relp = None
         if last_commit_fid is not None:
             mkl_f, tkl_f, r2_f = last_commit_fid
-            prog_f = ckpt.build_program(simplify=True)
             rec = {
                 "round": ckpt.round_idx,
                 "n_circuits": len(ckpt.circuits),
@@ -2205,7 +2283,7 @@ def peel_step(
                 "hole_fraction": ckpt.hole_fraction,
                 "cum_kl": round(mkl_f, 5),
                 "cum_tail_kl": round(tkl_f, 5),
-                "program_dof": shrdlu.program_dof(prog_f),
+                "program_dof": int(sum(int(c.expr_dof) for c in ckpt.circuits)),
             }
             if r2_f is not None:
                 rec["cum_r2"] = round(r2_f, 4)
@@ -2216,6 +2294,7 @@ def peel_step(
                 pos_mask=pm_val, device=dev, dtype=dt,
                 prepared_rem=prep_rem, prepared_orig=prep_orig,
                 encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                compute_program_dof=False,
             )
         cache.cur_fid = dict(rec)
     else:

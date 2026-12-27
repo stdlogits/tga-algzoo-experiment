@@ -582,14 +582,38 @@ def _fmt_atom(x: Any) -> str:
     return str(x)
 
 
+def _try_flat(expr: Any, budget: int) -> str | None:
+    """Format `expr` on a single line iff its length is `<= budget`; bails out in O(budget)."""
+    if not isinstance(expr, list):
+        s = _fmt_atom(expr)
+        return s if len(s) <= budget else None
+    if not expr:
+        return "()" if budget >= 2 else None
+    rem = budget - 2
+    if rem < 0:
+        return None
+    parts: list[str] = []
+    for i, e in enumerate(expr):
+        if i > 0:
+            rem -= 1
+            if rem < 0:
+                return None
+        s = _try_flat(e, rem)
+        if s is None:
+            return None
+        rem -= len(s)
+        parts.append(s)
+    return "(" + " ".join(parts) + ")"
+
+
 def format_expr(expr: Any, indent: int = 0, width: int = 96) -> str:
-    """Format a shrdlu s-expression cleanly."""
+    """Format a shrdlu s-expression cleanly in O(N) time."""
     if not isinstance(expr, list):
         return _fmt_atom(expr)
     if not expr:
         return "()"
-    flat = "(" + " ".join(format_expr(e, 0, width) for e in expr) + ")"
-    if indent + len(flat) <= width:
+    flat = _try_flat(expr, width - indent)
+    if flat is not None:
         return flat
     head = format_expr(expr[0], 0, width)
     if head in ("define", "let", "let*", "cond", "case", "attend", "attend~", "vec-of", "->"):

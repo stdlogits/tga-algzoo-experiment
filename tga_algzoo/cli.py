@@ -206,6 +206,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
     p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for provenance and verification metrics.")
 
+    p_dexp = sub.add_parser(
+        "decompile-export",
+        help="Batch decompile and detranspile exported models (`simplified.etaoin -> program.shrdlu -> program.py + decompile.json`).",
+    )
+    p_dexp.add_argument("--export-dir", type=str, default="export/tga-algzoo", help="Export directory containing index.json / census_index.json.")
+    p_dexp.add_argument("--suite", choices=["all", "zoo", "census"], default="all", help="Which exported suite(s) to process.")
+    p_dexp.add_argument("--all-seeds", action="store_true", help="Decompile every exported seed per cell (default: best seed only).")
+    p_dexp.add_argument("--tasks", nargs="*", default=None, help="Optional list of task names to include.")
+    p_dexp.add_argument("--cells", nargs="*", default=None, help="Optional list of cell names or paths to include.")
+    p_dexp.add_argument("--workers", type=int, default=8, help="Parallel worker processes.")
+    p_dexp.add_argument("--threads", type=int, default=1, help="Torch CPU threads per worker.")
+    p_dexp.add_argument("--n-samples", type=int, default=256, help="Unlabeled calibration+held-out inputs per seed.")
+    p_dexp.add_argument("--seed", type=int, default=0, help="Deterministic sampling seed.")
+    p_dexp.add_argument("--dtype", choices=["fp32", "fp64"], default="fp32", help="Evaluation dtype.")
+    p_dexp.add_argument("--device", type=str, default="cpu", help="Compute device.")
+    p_dexp.add_argument("--overwrite", action="store_true", help="Re-run seeds that already have decompile.json + program.shrdlu.")
+
     p_dlm = sub.add_parser("decompile-lm", help="Decompile a prompt/behavior-scoped sparse RelP subcircuit of an LM-scale etaoin listing.")
     p_dlm.add_argument("listing", type=str, help="Path to an .etaoin listing.")
     p_dlm.add_argument("--tokens", type=str, default=None, help="Optional .npy or .pt int token batch [B, T].")
@@ -596,6 +613,32 @@ def main(argv: list[str] | None = None) -> None:
             )
         else:
             print(res.text, end="")
+        return
+
+    if args.command == "decompile-export":
+        from .models.decompile_export import export_decompiled
+
+        doc = export_decompiled(
+            export_dir=args.export_dir,
+            suite=args.suite,
+            best_only=not args.all_seeds,
+            tasks=args.tasks,
+            cells=args.cells,
+            workers=args.workers,
+            threads=args.threads,
+            n_samples=args.n_samples,
+            seed=args.seed,
+            dtype=args.dtype,
+            device=args.device,
+            overwrite=args.overwrite,
+        )
+        s = doc["summary"]
+        print(
+            f"decompile-export: {s['n_seeds']} seeds ({s['n_cells']} cells), "
+            f"agree>=0.94: {s['n_agree_94']}, zero-hole: {s['n_zero_hole']}, "
+            f"py_ok: {s['n_py_ok']}, issues: {s['n_check_issues']}; "
+            f"wrote {Path(args.export_dir) / 'decompile_index.json'}"
+        )
         return
 
     if args.command == "decompile-lm":

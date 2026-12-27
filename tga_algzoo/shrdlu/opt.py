@@ -338,11 +338,22 @@ def simplify_shrdlu(
     fold_constants: bool = True,
 ) -> _shrdlu_ast.Program:
     """Exact semantics-preserving simplification of a shrdlu v4 `Program`."""
-    out = prog.copy()
-    body = list(out.body)
-
-    if fold_constants:
-        body = [_fold_expr(s, out) for s in body]
+    out = _shrdlu_ast.Program(
+        arch=prog.arch,
+        n=prog.n,
+        vocab=prog.vocab,
+        out=prog.out,
+        readout=prog.readout,
+        body=[],
+        bidirectional=prog.bidirectional,
+        ape=prog.ape,
+        out_kind=prog.out_kind,
+        out_labels=prog.out_labels,
+        blocks=prog.blocks,
+        tokenizer=prog.tokenizer,
+        macros=dict(prog.macros) if prog.macros else {},
+    )
+    body = [_fold_expr(s, out) for s in prog.body] if fold_constants else copy.deepcopy(prog.body)
 
     if dedup_bindings:
         seen_expr: dict[Any, str] = {}

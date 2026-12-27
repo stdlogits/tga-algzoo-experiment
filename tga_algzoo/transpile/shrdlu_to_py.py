@@ -2090,8 +2090,34 @@ class _Detranspiler:
                         return
                 _hoist_nonlocal(inner, j_handles, cur_streams, cur_t, cur_s, pre_map)
                 return
+            if not isinstance(h, str):
+                return
+            if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
+                sub_j = set(j_handles)
+                if h == "let":
+                    for b in expr[1]:
+                        if isinstance(b, list) and len(b) == 2:
+                            _hoist_nonlocal(b[1], j_handles, cur_streams, cur_t, cur_s, pre_map)
+                            if isinstance(b[0], str):
+                                sub_j.add(b[0])
+                else:
+                    for b in expr[1]:
+                        if isinstance(b, list) and len(b) == 2:
+                            _hoist_nonlocal(b[1], sub_j, cur_streams, cur_t, cur_s, pre_map)
+                            if isinstance(b[0], str):
+                                sub_j.add(b[0])
+                for body_e in expr[2:]:
+                    _hoist_nonlocal(body_e, sub_j, cur_streams, cur_t, cur_s, pre_map)
+                return
+            if h == "cond":
+                for cl in expr[1:]:
+                    if isinstance(cl, list) and len(cl) == 2:
+                        if cl[0] != "else":
+                            _hoist_nonlocal(cl[0], j_handles, cur_streams, cur_t, cur_s, pre_map)
+                        _hoist_nonlocal(cl[1], j_handles, cur_streams, cur_t, cur_s, pre_map)
+                return
             if h in ("attend", "attend~") and len(expr) in (4, 5):
-                # Nested attend: if it doesn't mention outer j_handles AND has no bare stream refs, hoist!
+                # Nested attend: if it doesn't mention outer j_handles/locals, hoist!
                 if not _mentions_any(expr, j_handles):
                     pre_map[id(expr)] = emit_stream(expr, cur_streams, cur_t, cur_s)
                     return
@@ -2466,11 +2492,21 @@ class _Detranspiler:
         if h == "vote":
             cond_py = rec(expr[1], cur_py, cur_t, cur_s)
             tgts_py = rec(expr[2], cur_py, cur_t, cur_s)
-            w_py = rec(expr[3], cur_py, cur_t, cur_s) if len(expr) == 4 else "1.0"
+            if len(expr) == 4:
+                w_py = rec(expr[3], cur_py, cur_t, cur_s)
+                wt = self.ti.infer(expr[3], cur_t, cur_s)
+                if wt.nullable:
+                    wv = self._fresh_tmp("_wv_")
+                    out_lines.append(f"{indent}{wv} = {w_py}")
+                    w_float = f"(0.0 if {wv} is None else float({wv}))"
+                else:
+                    w_float = f"float({w_py})"
+            else:
+                w_float = "1.0"
             if self.use_sparse_out:
-                return f"({{_k: float({w_py}) for _k in {tgts_py}}} if {cond_py} else {{}})"
+                return f"({{_k: {w_float} for _k in {tgts_py}}} if {cond_py} else {{}})"
             c_py = str(self.prog.out)
-            return f"[(float({w_py}) if (_c in {tgts_py} and {cond_py}) else 0.0) for _c in range({c_py})]"
+            return f"[({w_float} if (_c in {tgts_py} and {cond_py}) else 0.0) for _c in range({c_py})]"
 
         if h == "cumsum":
             self._use_helper("_cumsum")

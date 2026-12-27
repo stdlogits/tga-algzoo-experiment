@@ -28,12 +28,14 @@ from .ledger import (
     _tok_lit,
 )
 from .lifters import (
+    _batch_sharp_dvecs,
     _gloss_tokens,
     _mlp_unit_dof,
     _ov_unit_dof,
     _qk_pair_dof,
     _resolve_tokenizer_io,
     _select_sharp_targets,
+    _select_sharp_targets_batch,
     _slug_name,
     _tok_label,
 )
@@ -52,6 +54,11 @@ def decompile_prompt(
     config: DecompileConfig | None = None,
     max_zooids: int = 4,
     max_reps: int = 12,
+    prepared: interp.PreparedListing | None = None,
+    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    rs_lenses: lens.RSLenses | None = None,
+    verify_causal: bool = True,
+    trace_bgdn_route: bool = False,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ) -> DecompileResult:
@@ -80,9 +87,12 @@ def decompile_prompt(
     cfg = config or DecompileConfig()
     req_dev = device if device is not None else cfg.device
     req_dt = dtype if dtype is not None else cfg.dtype
-    if req_dt is None:
-        req_dt = torch.float32
-    dev, dt = resolve_eval_device_dtype(req_dev, req_dt, fallback_device=x_1.device, work_size=x_1.numel() * lst.d)
+    if prepared is not None and req_dev is None and req_dt is None:
+        dev, dt = prepared.device, prepared.dtype
+    else:
+        if req_dt is None:
+            req_dt = prepared.dtype if prepared is not None else torch.float32
+        dev, dt = resolve_eval_device_dtype(req_dev, req_dt, fallback_device=x_1.device, work_size=x_1.numel() * lst.d)
     x_dev = x_1.to(dev)
     T = int(x_dev.shape[1])
     t_pos = target_pos if target_pos >= 0 else (T + target_pos)
@@ -91,14 +101,45 @@ def decompile_prompt(
 
     L, d, V, C = lst.n_layers, lst.d, lst.vocab, lst.out
     x_np = x_1[0].detach().cpu().numpy()
-    prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
-    base_run = interp.interpret(lst, x_dev, dtype=dt, device=dev, prepared=prep)
-
-    base_lg_all = base_run.logits
-    if base_lg_all.ndim == 3:
-        lg_tgt = base_lg_all[0, t_pos].detach().float()
+    if prepared is not None and prepared.device == dev and prepared.dtype == dt:
+        prep = prepared
     else:
-        lg_tgt = base_lg_all[0].detach().float()
+        prep = interp.prepare_listing(lst, dev, dt, logits_only=False)
+
+    inj_1: dict[tuple[int, str], torch.Tensor] | None = None
+    if inject_resid:
+        inj_1 = {}
+        for k_inj, v_inj in inject_resid.items():
+            t_v = v_inj
+            if t_v.ndim == 3:
+                if int(t_v.shape[0]) > 1:
+                    t_v = t_v[:1]
+                if int(t_v.shape[1]) > T:
+                    t_v = t_v[:, :T]
+            elif t_v.ndim == 2 and int(t_v.shape[0]) == T:
+                t_v = t_v.unsqueeze(0)
+            t_v = t_v.to(device=dev, dtype=dt)
+            if lst.routing_block_size > 0 and t_v.ndim == 3:
+                Tq_k = 1 if (lst.readout == "last" and k_inj[0] == L - 1) else T
+                if int(t_v.shape[1]) == 1 and Tq_k != 1:
+                    t_v = t_v.expand(1, Tq_k, int(t_v.shape[2]))
+            inj_1[k_inj] = t_v
+
+    use_hidden = lst.out >= 4096
+    base_run = interp.interpret(
+        lst, x_dev, dtype=dt, device=dev, prepared=prep,
+        inject_resid=inj_1, return_hidden=use_hidden,
+    )
+
+    def _extract_target_logits(out_t: torch.Tensor) -> torch.Tensor:
+        if use_hidden:
+            h_t = out_t[:, t_pos] if (out_t.ndim == 3 and int(out_t.shape[1]) > 1) else out_t[:, 0]
+            return (h_t.to(prep.reads.dtype) @ prep.reads.T)[0].detach().float()
+        if out_t.ndim == 3:
+            return out_t[0, t_pos].detach().float()
+        return out_t[0].detach().float()
+
+    lg_tgt = _extract_target_logits(base_run.logits)
     top2_ids = lg_tgt.topk(min(2, C)).indices.cpu().tolist()
     if target_tokens is None:
         ans_id = int(top2_ids[0])
@@ -139,14 +180,17 @@ def decompile_prompt(
         return_scores=True,
         signed=True,
         target_tokens=t_spec,
+        prepared=prep,
+        trace_bgdn_route=trace_bgdn_route,
+        inject_resid=inj_1,
         include_routers=(lst.routing_block_size > 0),
     )
     all_edges: list[dict[str, Any]] = list(ug_main["edges"])
 
-    # --- Step 2: Fit dual R/S lenses ---
-    rs_lenses: lens.RSLenses | None = None
-    if cfg.fit_rs_lens and L >= 1:
+    # --- Step 2: Fit dual R/S lenses (reuse caller-provided `rs_lenses` when supplied!) ---
+    if rs_lenses is None and cfg.fit_rs_lens and L >= 1:
         x_lens = x_bg.to(dev) if x_bg is not None else x_dev
+        n_probes_rs = min(lst.d, 128) if lst.d >= 256 else None
         rs_lenses = lens.fit_rs_lenses(
             lst,
             x_lens,
@@ -155,6 +199,8 @@ def decompile_prompt(
             skip_first=0 if x_bg is None else min(4, max(0, int(x_lens.shape[1]) // 8)),
             max_docs=min(int(x_lens.shape[0]), 16),
             max_seq=min(int(x_lens.shape[1]), 128),
+            inject_resid=(inj_1 if x_bg is None else None),
+            n_probes=n_probes_rs,
         )
 
     W_U_dev = prep.reads.float()
@@ -168,15 +214,23 @@ def decompile_prompt(
         bi = 1 + (l // lst.routing_block_size)
         return float(rs_lenses.mean_readout_rw[bi]) if bi < len(rs_lenses.mean_readout_rw) else 1.0
 
-    def _r_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+    def _r_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
-            return rs_lenses.r_write(l, site, vec_d, W_U_dev)
-        return (W_U_dev @ torch.as_tensor((vec_d * _bank_rw(l)).astype(np.float32), device=dev)).detach().cpu().numpy()
+            _, R_l, _ = rs_lenses._mat_pair(l, site)
+            return (R_l @ vec_d.astype(np.float64)).astype(np.float32)
+        return (vec_d * _bank_rw(l)).astype(np.float32)
 
-    def _s_proj(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
+    def _s_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
-            return rs_lenses.s_write(l, site, vec_d, W_E_dev)
-        return (W_E_dev @ torch.as_tensor(vec_d.astype(np.float32), device=dev)).detach().cpu().numpy()
+            S_l, _, _ = rs_lenses._mat_pair(l, site)
+            p_key = (l, site)
+            P_l = rs_lenses._polar_cache.get(p_key)
+            if P_l is None:
+                eigh_dev = W_E_dev.device if W_E_dev.device.type == "cuda" else None
+                P_l = lens.polar_matrix(S_l, device=eigh_dev)
+                rs_lenses._polar_cache[p_key] = P_l
+            return (S_l.T @ (P_l @ vec_d.astype(np.float64))).astype(np.float32)
+        return vec_d.astype(np.float32)
 
     # --- Step 3: Siphonophore Zooid Discovery & Tracing ---
     spine_reads: list[dict[str, Any]] = []
@@ -185,32 +239,50 @@ def decompile_prompt(
     if max_zooids > 0 and L >= 2:
         prev_top = -1
         flip_cands: list[tuple[float, int, int, torch.Tensor]] = []
+        spine_meta: list[tuple[int, int]] = []
+        spine_dvecs: list[torch.Tensor] = []
+        spine_R_mats: dict[int, torch.Tensor] = {}
         for l in range(L - 1):
             r_key = f"L{l + 1} attn"
             if r_key not in base_run.resid:
                 continue
             r_l = base_run.resid[r_key][0].detach().float()
             p_idx = min(t_pos, int(r_l.shape[0]) - 1)
-            r_vec = r_l[p_idx]
+            r_vec = r_l[p_idx].to(dev)
             if rs_lenses is not None:
-                R_m = torch.as_tensor(rs_lenses.R_attn[l + 1].astype(np.float32), device=dev)
-                lg_l = (r_vec @ R_m.T) @ W_U_dev.T
+                R_m = torch.as_tensor(np.ascontiguousarray(rs_lenses.R_attn[l + 1], dtype=np.float32), device=dev)
+                spine_R_mats[l] = R_m
+                v_sp = r_vec @ R_m.T
             else:
-                lg_l = (r_vec * _bank_rw(l)) @ W_U_dev.T
-            top2_l = lg_l.topk(min(2, C))
-            t1_l = int(top2_l.indices[0].item())
-            gap_l = float((top2_l.values[0] - top2_l.values[1]).item()) if C > 1 else float(top2_l.values[0].item())
-            spine_reads.append({
-                "layer": l, "pos": p_idx, "top1": t1_l,
-                "label": _tok_label(t1_l, decode_token), "margin": round(gap_l, 3),
-            })
-            if t1_l != prev_top and gap_l > 0.5:
-                if rs_lenses is not None:
-                    r_dir = W_U_dev[t1_l] @ torch.as_tensor(rs_lenses.R_attn[l + 1].astype(np.float32), device=dev)
-                else:
-                    r_dir = W_U_dev[t1_l]
-                flip_cands.append((gap_l, l, t1_l, r_dir.detach()))
-                prev_top = t1_l
+                v_sp = r_vec * _bank_rw(l)
+            spine_meta.append((l, p_idx))
+            spine_dvecs.append(v_sp)
+        if spine_dvecs:
+            # Batch ALL spine reads into ONE `[K_sp, d] @ [d, V]` matmul + single `.cpu().tolist()` sync!
+            V_sp = torch.stack(spine_dvecs, dim=0)
+            LG_sp = V_sp @ W_U_dev.T
+            top2_sp = LG_sp.topk(min(2, C), dim=-1)
+            top2_vals_l = top2_sp.values.detach().cpu().tolist()
+            top2_idxs_l = top2_sp.indices.detach().cpu().tolist()
+            del V_sp, LG_sp, top2_sp
+            for s_i, (l, p_idx) in enumerate(spine_meta):
+                t1_l = int(top2_idxs_l[s_i][0])
+                gap_l = (
+                    float(top2_vals_l[s_i][0] - top2_vals_l[s_i][1])
+                    if C > 1
+                    else float(top2_vals_l[s_i][0])
+                )
+                spine_reads.append({
+                    "layer": l, "pos": p_idx, "top1": t1_l,
+                    "label": _tok_label(t1_l, decode_token), "margin": round(gap_l, 3),
+                })
+                if t1_l != prev_top and gap_l > 0.5:
+                    if rs_lenses is not None:
+                        r_dir = W_U_dev[t1_l] @ spine_R_mats[l]
+                    else:
+                        r_dir = W_U_dev[t1_l]
+                    flip_cands.append((gap_l, l, t1_l, r_dir.detach()))
+                    prev_top = t1_l
 
         flip_cands.sort(key=lambda z: -z[0])
         for gap_l, l_z, tok_z, r_dir_z in flip_cands[:max_zooids]:
@@ -219,6 +291,9 @@ def decompile_prompt(
                 unit_budget={"ov": 24, "mlp": 32, "q": 16, "k": 16, "alpha": 8, "beta": 8},
                 dtype=dt, device=dev, return_scores=True, signed=True,
                 target_site=(l_z, t_pos, r_dir_z),
+                prepared=prep,
+                trace_bgdn_route=trace_bgdn_route,
+                inject_resid=inj_1,
             )
             top_z_nodes = sorted(z_graph["nodes"], key=lambda n: -float(n["relp"]))[:8]
             z_unames = [str(n["name"]) for n in top_z_nodes if float(n["relp"]) > 0]
@@ -256,6 +331,7 @@ def decompile_prompt(
     cand_u_list.sort(key=lambda z: -z[0])
     max_sc_p = cand_u_list[0][0] if cand_u_list else 1.0
 
+    pending_units: list[dict[str, Any]] = []
     for sc, unm, l, kind_u, h, idx in cand_u_list[:48]:
         if unm in seen_u or sc < 0.02 * max(max_sc_p, 1e-12):
             continue
@@ -281,40 +357,70 @@ def decompile_prompt(
         if abs(eff_a) < 1e-5:
             continue
         w_eff = w_out * eff_a
-        u_r = _r_proj(l, site_u, w_eff)
-        u_s = _s_proj(l, site_u, w_eff)
-        pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r, d_model=d, max_targets=4, min_energy_frac=max(0.10, cfg.min_wu_energy_frac * 0.7))
-        pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s, d_model=d, max_targets=4, min_energy_frac=max(0.10, cfg.min_wu_energy_frac * 0.7))
-        m_push = float(u_r[ans_id] - u_r[dist_id]) if ans_id != dist_id else float(u_r[ans_id])
         bos_dom = (abs(float(act_1[0])) > 2.5 * (float(np.mean(np.abs(act_1[1:]))) + 1e-6)) if p_len >= 2 else False
         out_st = [e for e in out_by_src.get(unm, ()) if str(e.get("side", "")) in ("q", "k", "a", "b")]
         steer_out_sh = sum(float(e.get("share", 0.0)) for e in out_st)
         steer_targets = sorted({str(e["target"]) for e in out_st})
-
-        r_norm = float(np.linalg.norm(u_r)) + 1e-12
-        s_norm = float(np.linalg.norm(u_s)) + 1e-12
-        unit_records.append({
+        pending_units.append({
             "unit": unm, "kind": kind_u, "l": l, "h": h, "idx": idx, "site": site_u,
             "relp": sc, "dof": dof_u, "act": act_1, "eff_a": eff_a, "peak_pos": peak_p,
             "peak_tok": int(x_np[min(peak_p, T - 1)]), "w_eff": w_eff,
-            "u_r": u_r, "u_s": u_s, "r_unit": (u_r / r_norm).astype(np.float32), "s_unit": (u_s / s_norm).astype(np.float32),
-            "pol_r": pol_r, "tgt_r": tgt_r, "ef_r": ef_r, "mean_r": mean_r,
-            "pol_s": pol_s, "tgt_s": tgt_s, "ef_s": ef_s,
-            "margin_push": m_push, "bos_dom": bos_dom,
-            "steer_out_sh": steer_out_sh, "steer_targets": set(steer_targets),
-            "in_zooid": unm in zooid_units,
+            "d_r": _r_dvec(l, site_u, w_eff), "d_s": _s_dvec(l, site_u, w_eff),
+            "bos_dom": bos_dom, "steer_out_sh": steer_out_sh,
+            "steer_targets": set(steer_targets), "in_zooid": unm in zooid_units,
         })
+
+    # Batch ALL <= 48 candidate units into TWO GPU projections (R-space & S-space):
+    # computes sharp targets, margin pushes, and pairwise cosine matrices on device with zero [K, V] CPU copies!
+    cos_r_m: np.ndarray | None = None
+    cos_s_m: np.ndarray | None = None
+    if pending_units:
+        ef_u_min = max(0.10, cfg.min_wu_energy_frac * 0.7)
+        D_r_t = torch.as_tensor(
+            np.ascontiguousarray(np.stack([u["d_r"] for u in pending_units], axis=0), dtype=np.float32),
+            device=dev, dtype=W_U_dev.dtype,
+        )
+        D_s_t = torch.as_tensor(
+            np.ascontiguousarray(np.stack([u["d_s"] for u in pending_units], axis=0), dtype=np.float32),
+            device=dev, dtype=W_E_dev.dtype,
+        )
+        U_r_t = D_r_t @ W_U_dev.T
+        r_sharp_all = _select_sharp_targets_batch(U_r_t, d_model=d, max_targets=4, min_energy_frac=ef_u_min)
+        m_pushes = (
+            (U_r_t[:, ans_id] - U_r_t[:, dist_id]).detach().cpu().tolist()
+            if ans_id != dist_id
+            else U_r_t[:, ans_id].detach().cpu().tolist()
+        )
+        U_r_n = U_r_t / (torch.linalg.vector_norm(U_r_t, dim=-1, keepdim=True) + 1e-12)
+        cos_r_m = (U_r_n @ U_r_n.T).detach().cpu().numpy()
+        del U_r_t, U_r_n
+
+        U_s_t = D_s_t @ W_E_dev.T
+        s_sharp_all = _select_sharp_targets_batch(U_s_t, d_model=d, max_targets=4, min_energy_frac=ef_u_min)
+        U_s_n = U_s_t / (torch.linalg.vector_norm(U_s_t, dim=-1, keepdim=True) + 1e-12)
+        cos_s_m = (U_s_n @ U_s_n.T).detach().cpu().numpy()
+        del U_s_t, U_s_n
+
+        for u_i, rec_u in enumerate(pending_units):
+            pol_r, tgt_r, ef_r, mean_r = r_sharp_all[u_i][0]
+            pol_s, tgt_s, ef_s, _ = s_sharp_all[u_i][0]
+            rec_u["pol_r"] = pol_r
+            rec_u["tgt_r"] = tgt_r
+            rec_u["ef_r"] = ef_r
+            rec_u["mean_r"] = mean_r
+            rec_u["pol_s"] = pol_s
+            rec_u["tgt_s"] = tgt_s
+            rec_u["ef_s"] = ef_s
+            rec_u["margin_push"] = float(m_pushes[u_i])
+            unit_records.append(rec_u)
 
     # Vectorized joint (R, S, blind-steer) representation clustering!
     clusters: list[list[dict[str, Any]]] = []
     if unit_records:
+        assert cos_r_m is not None and cos_s_m is not None
         n_ur = len(unit_records)
-        R_mat = np.stack([u["r_unit"] for u in unit_records], axis=0)
-        S_mat = np.stack([u["s_unit"] for u in unit_records], axis=0)
         W_mat = np.stack([u["w_eff"].astype(np.float32) for u in unit_records], axis=0)
         W_norm = W_mat / np.maximum(np.linalg.norm(W_mat, axis=1, keepdims=True), 1e-12)
-        cos_r_m = R_mat @ R_mat.T
-        cos_s_m = S_mat @ S_mat.T
         cos_w_m = W_norm @ W_norm.T
         adj_ur = np.minimum(cos_r_m, cos_s_m) >= 0.40
         for i in range(n_ur):
@@ -347,11 +453,19 @@ def decompile_prompt(
     rep_unit_set: set[str] = set()
 
     clusters.sort(key=lambda g: -sum(u["relp"] for u in g))
-    for grp in clusters[:max_reps]:
-        u_r_sum = sum(u["u_r"] for u in grp)
-        u_s_sum = sum(u["u_s"] for u in grp)
-        pol_r, tgt_r, ef_r, mean_r = _select_sharp_targets(u_r_sum, d_model=d, max_targets=4, min_energy_frac=max(0.08, cfg.min_wu_energy_frac * 0.5))
-        pol_s, tgt_s, ef_s, _ = _select_sharp_targets(u_s_sum, d_model=d, max_targets=4, min_energy_frac=max(0.08, cfg.min_wu_energy_frac * 0.5))
+    top_clusters = clusters[:max_reps]
+    ef_c_min = max(0.08, cfg.min_wu_energy_frac * 0.5)
+    grp_r_sharps = _batch_sharp_dvecs(
+        W_U_dev,
+        [sum(u["d_r"].astype(np.float64) for u in grp) for grp in top_clusters],
+        d_model=d, max_targets=4, min_energy_frac=ef_c_min,
+    )
+    grp_s_sharps = _batch_sharp_dvecs(
+        W_E_dev,
+        [sum(u["d_s"].astype(np.float64) for u in grp) for grp in top_clusters],
+        d_model=d, max_targets=4, min_energy_frac=ef_c_min,
+    )
+    for grp, (pol_r, tgt_r, ef_r, mean_r), (pol_s, tgt_s, ef_s, _) in zip(top_clusters, grp_r_sharps, grp_s_sharps):
         tot_mpush = sum(u["margin_push"] for u in grp)
         peak_toks = list(dict.fromkeys(u["peak_tok"] for u in grp))[:4]
         is_inh = all(u["bos_dom"] for u in grp)
@@ -491,9 +605,12 @@ def decompile_prompt(
         "base_margin": round(base_margin, 4),
         "n_circuit_units": len(ab_circ),
     }
-    if ab_circ:
-        lg_ab_c = interp.interpret(lst, x_dev, ablate=ab_circ, logits_only=True, prepared=prep).logits
-        lg_c_t = lg_ab_c[0, t_pos].detach().float() if lg_ab_c.ndim == 3 else lg_ab_c[0].detach().float()
+    if verify_causal and ab_circ:
+        lg_ab_c = interp.interpret(
+            lst, x_dev, ablate=ab_circ, logits_only=True,
+            return_hidden=use_hidden, prepared=prep, inject_resid=inj_1,
+        ).logits
+        lg_c_t = _extract_target_logits(lg_ab_c)
         c_margin = float((lg_c_t[ans_id] - lg_c_t[dist_id]).item()) if ans_id != dist_id else float(lg_c_t[ans_id].item())
         c_kl, _ = metrics_kl.kl_stats(lg_tgt.unsqueeze(0), lg_c_t.unsqueeze(0))
         prompt_causal["circuit_ablate_margin"] = round(c_margin, 4)
@@ -511,8 +628,11 @@ def decompile_prompt(
                 l_r = int(parts_r[0][1:])
                 t_len_r = base_run.layers[l_r]["ov"].shape[1] if parts_r[1] == "OV" else base_run.layers[l_r]["mlp"].shape[1]
                 ab_rand[unm_r] = torch.zeros((1, t_len_r), device=dev, dtype=dt)
-            lg_ab_r = interp.interpret(lst, x_dev, ablate=ab_rand, logits_only=True, prepared=prep).logits
-            lg_r_t = lg_ab_r[0, t_pos].detach().float() if lg_ab_r.ndim == 3 else lg_ab_r[0].detach().float()
+            lg_ab_r = interp.interpret(
+                lst, x_dev, ablate=ab_rand, logits_only=True,
+                return_hidden=use_hidden, prepared=prep, inject_resid=inj_1,
+            ).logits
+            lg_r_t = _extract_target_logits(lg_ab_r)
             r_margin = float((lg_r_t[ans_id] - lg_r_t[dist_id]).item()) if ans_id != dist_id else float(lg_r_t[ans_id].item())
             r_kl, _ = metrics_kl.kl_stats(lg_tgt.unsqueeze(0), lg_r_t.unsqueeze(0))
             prompt_causal["random_margin_drop"] = round(base_margin - r_margin, 4)

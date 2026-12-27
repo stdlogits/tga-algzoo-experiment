@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
@@ -624,8 +625,8 @@ def _top_firing_tokens(
         max_f_tok = int(f_toks.max()) + 1
         uniq_pairs = np.unique(b_idx.astype(np.int64) * max_f_tok + f_toks.astype(np.int64))
         pair_toks = uniq_pairs % max_f_tok
-        doc_counts_all = np.bincount(pair_toks, minlength=max_f_tok)
-        n_docs_arr = doc_counts_all[tids]
+        u_pt, dc_pt = np.unique(pair_toks, return_counts=True)
+        n_docs_arr = dc_pt[np.searchsorted(u_pt, tids)]
         if req_docs > 1:
             keep_d = n_docs_arr >= req_docs
             tids = tids[keep_d]
@@ -1600,6 +1601,12 @@ class _LayerRecruitCache:
     A_tr_mean: torch.Tensor    # [1, U] float32 train means
     sst_tr: torch.Tensor       # [U] float32 train sum of squares
     A_va: torch.Tensor         # [N_va, U] float32 val activations
+    n_ov: int = 0
+    ov_mask: torch.Tensor | None = None    # [U] bool on device
+    mlp_mask: torch.Tensor | None = None   # [U] bool on device
+    live_mask: torch.Tensor | None = None  # [U] bool persistent on device
+    _synced_raw: set[str] = field(default_factory=set)
+    _col_excl_cnt: dict[int, int] = field(default_factory=dict)
 
 
 @torch.no_grad()
@@ -1667,6 +1674,13 @@ def build_layer_recruit_cache(
     A_tr_mean = A_tr.mean(dim=0, keepdim=True)
     A_tr_c = A_tr - A_tr_mean
     sst_tr = A_tr_c.square().sum(dim=0)
+    U_tot = len(unit_names)
+    n_ov = len(ov_idx)
+    ov_mask = torch.zeros(U_tot, dtype=torch.bool, device=calc_dev)
+    if n_ov > 0:
+        ov_mask[:n_ov] = True
+    mlp_mask = ~ov_mask
+    live_mask = torch.ones(U_tot, dtype=torch.bool, device=calc_dev)
     return _LayerRecruitCache(
         layer=layer,
         device=calc_dev,
@@ -1678,7 +1692,74 @@ def build_layer_recruit_cache(
         A_tr_mean=A_tr_mean,
         sst_tr=sst_tr,
         A_va=A_va,
+        n_ov=n_ov,
+        ov_mask=ov_mask,
+        mlp_mask=mlp_mask,
+        live_mask=live_mask,
     )
+
+
+@torch.no_grad()
+def _sync_recruit_live_mask(
+    cache: _LayerRecruitCache,
+    excluded_units: set[str],
+    seed_base: set[str],
+    site_filter: str | None,
+) -> torch.Tensor:
+    """Incrementally sync persistent GPU `cache.live_mask` in O(|delta|) and apply `site_filter` & `seed_base`."""
+    U_tot = len(cache.unit_names)
+    if cache.live_mask is None:
+        cache.live_mask = torch.ones(U_tot, dtype=torch.bool, device=cache.device)
+        cache._synced_raw.clear()
+        cache._col_excl_cnt.clear()
+
+    raw_added = excluded_units - cache._synced_raw
+    raw_removed = cache._synced_raw - excluded_units
+    if raw_added or raw_removed:
+        to_false: list[int] = []
+        to_true: list[int] = []
+        name_to_col = cache.name_to_col
+        cnts = cache._col_excl_cnt
+        for u in raw_added:
+            bu = u[:-1] if (isinstance(u, str) and u and u[-1] in "+-") else str(u).rstrip("+-")
+            col = name_to_col.get(bu)
+            if col is not None:
+                prev = cnts.get(col, 0)
+                cnts[col] = prev + 1
+                if prev == 0:
+                    to_false.append(col)
+        for u in raw_removed:
+            bu = u[:-1] if (isinstance(u, str) and u and u[-1] in "+-") else str(u).rstrip("+-")
+            col = name_to_col.get(bu)
+            if col is not None:
+                prev = cnts.get(col, 0)
+                if prev <= 1:
+                    cnts.pop(col, None)
+                    to_true.append(col)
+                else:
+                    cnts[col] = prev - 1
+        if to_false:
+            cache.live_mask[torch.as_tensor(to_false, dtype=torch.long, device=cache.device)] = False
+        if to_true:
+            cache.live_mask[torch.as_tensor(to_true, dtype=torch.long, device=cache.device)] = True
+        cache._synced_raw.update(raw_added)
+        cache._synced_raw.difference_update(raw_removed)
+
+    mask = cache.live_mask
+    if site_filter == "ov":
+        if cache.ov_mask is not None:
+            mask = mask & cache.ov_mask
+    elif site_filter == "mlp":
+        if cache.mlp_mask is not None:
+            mask = mask & cache.mlp_mask
+
+    if seed_base:
+        seed_cols = [cache.name_to_col[nm] for nm in seed_base if nm in cache.name_to_col]
+        if seed_cols:
+            if mask is cache.live_mask:
+                mask = mask.clone()
+            mask[torch.as_tensor(seed_cols, dtype=torch.long, device=cache.device)] = False
+    return mask
 
 
 @torch.no_grad()
@@ -1697,6 +1778,7 @@ def recruit_units_for_features(
     max_units: int = 48,
     device: torch.device | None = None,
     layer_cache: _LayerRecruitCache | None = None,
+    site_filter: str | None = None,
 ) -> list[str]:
     """Recruit co-firing OV/MLP units in `layer` via fast 1D matvec (CUDA/MPS) or tiny normal eqs.
 
@@ -1725,11 +1807,7 @@ def recruit_units_for_features(
     Tq = cache.Tq
     U_tot = len(cache.unit_names)
 
-    excl_base = {str(u).rstrip("+-") for u in excluded_units} | seed_base
-    live_mask_np = np.array([nm not in excl_base for nm in cache.unit_names], dtype=bool)
-    if not live_mask_np.any():
-        return dedup_seeds
-    live_mask = torch.as_tensor(live_mask_np, dtype=torch.bool, device=calc_dev)
+    live_mask = _sync_recruit_live_mask(cache, excluded_units, seed_base, site_filter)
 
     f_tr_arr = np.asarray(feats_tr, dtype=np.float32)
     f_va_arr = np.asarray(feats_va, dtype=np.float32)
@@ -1767,7 +1845,7 @@ def recruit_units_for_features(
             (dots * dots) / (xss * cache.sst_tr.clamp_min(1e-12)),
             torch.zeros(U_tot, dtype=torch.float32, device=calc_dev),
         )
-        cand_mask = r2_tr >= float(min_r2_tr)
+        cand_mask = live_mask & (r2_tr >= float(min_r2_tr))
         if not bool(cand_mask.any().item()):
             return dedup_seeds
         hit_idx = cand_mask.nonzero(as_tuple=False).flatten()
@@ -1822,7 +1900,7 @@ def recruit_units_for_features(
         ss_exp / cache.sst_tr.clamp_min(1e-12),
         torch.zeros(U_tot, dtype=torch.float32, device=calc_dev),
     )
-    cand_mask = r2_tr >= float(min_r2_tr)
+    cand_mask = live_mask & (r2_tr >= float(min_r2_tr))
     if not bool(cand_mask.any().item()):
         return dedup_seeds
     hit_idx = cand_mask.nonzero(as_tuple=False).flatten()
@@ -1850,6 +1928,32 @@ def recruit_units_for_features(
     return out
 
 
+_SUB_ATTN = 0
+_SUB_MLP = 1
+_SUB_OTHER = 2
+
+
+def _normalize_struct_classes_dev(
+    struct_classes: list[dict[str, Any]] | None,
+    dev: torch.device,
+) -> list[dict[str, Any]]:
+    if not struct_classes:
+        return []
+    out: list[dict[str, Any]] = []
+    for sc_d in struct_classes:
+        tids_t = sc_d.get("tids_t")
+        if tids_t is None:
+            tids_raw = sc_d.get("tok_ids")
+            if tids_raw is None or len(tids_raw) == 0:
+                continue
+            tids_t = torch.as_tensor(tids_raw, dtype=torch.long, device=dev)
+        elif tids_t.device != dev:
+            tids_t = tids_t.to(dev)
+        if int(tids_t.numel()) > 0:
+            out.append({**sc_d, "tids_t": tids_t})
+    return out
+
+
 class LiftContext:
     """Shared per-layer cache across Dual-Lens lifters (zero duplicate S-lens / bGDN unroll / recruitment / quantiles)."""
 
@@ -1865,6 +1969,8 @@ class LiftContext:
         layer_act_cpu_fn: Callable[[int, str], np.ndarray],
         evict_cpu_fn: Callable[[int], None] | None = None,
         x_tr: np.ndarray | None = None,
+        shared_io: dict[str, Any] | None = None,
+        struct_classes: list[dict[str, Any]] | None = None,
     ) -> None:
         self.lst = lst
         self.base_run = base_run
@@ -1875,17 +1981,171 @@ class LiftContext:
         self.rs_lenses = rs_lenses
         self._layer_act_cpu_fn = layer_act_cpu_fn
         self._evict_cpu_fn = evict_cpu_fn
+        self._shared_io = shared_io
+        self._default_struct_classes: list[dict[str, Any]] = _normalize_struct_classes_dev(struct_classes, dev)
         self._recruit_caches: dict[int, _LayerRecruitCache | None] = {}
         self._bgdn_unroll: dict[int, tuple[lens.UnrolledBGDN, np.ndarray] | None] = {}
         self._mlp_slens: dict[int, dict[str, Any]] = {}
+        self._ov_slens: dict[int, dict[str, Any]] = {}
         self._qhi_cache: dict[tuple[int, str, float], tuple[np.ndarray, np.ndarray]] = {}
         self._top_toks_cache: dict[tuple[int, str, int, int, int, float], list[int]] = {}
         self._upstream_pool_cache: dict[tuple[int, str, int, str, int], dict[str, Any]] = {}
         self._lag_x_tr: dict[int, np.ndarray] = {}
         self._lag_pos_maps: dict[int, dict[int, np.ndarray]] = {}
         self._lag_tok_counts: dict[int, np.ndarray] = {}
+        # Append-only GPU stream table for O(delta) upstream_pool & _rank_upstream_streams
+        self._st_dict_id: int = 0
+        self._st_x_shape: tuple[int, int] | None = None
+        self._st_dev: torch.device | None = None
+        self._st_seen_total: int = 0
+        self._st_n: int = 0
+        self._st_cap: int = 0
+        self.S_act_norm: torch.Tensor | None = None   # [cap, N_tr] float32 on _st_dev
+        self.S_wdir_norm: torch.Tensor | None = None  # [cap, d] float32 on _st_dev
+        self.S_has_wdir: np.ndarray = np.zeros(0, dtype=bool)
+        self.S_var: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.S_layer: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.S_sub: np.ndarray = np.zeros(0, dtype=np.int8)
+        self.S_kind: list[str] = []
+        self.S_names: list[str] = []
         if x_tr is not None:
             self.set_x_tr(x_tr)
+
+    def set_struct_classes(self, struct_classes: list[dict[str, Any]] | None) -> None:
+        self._default_struct_classes = _normalize_struct_classes_dev(struct_classes, self.dev)
+
+    def _reset_stream_table(self) -> None:
+        self._st_dict_id = 0
+        self._st_x_shape = None
+        self._st_dev = None
+        self._st_seen_total = 0
+        self._st_n = 0
+        self._st_cap = 0
+        self.S_act_norm = None
+        self.S_wdir_norm = None
+        self.S_has_wdir = np.zeros(0, dtype=bool)
+        self.S_var = np.zeros(0, dtype=np.float32)
+        self.S_layer = np.zeros(0, dtype=np.int64)
+        self.S_sub = np.zeros(0, dtype=np.int8)
+        self.S_kind = []
+        self.S_names = []
+
+    @torch.no_grad()
+    def _sync_stream_table(
+        self,
+        stream_info: dict[str, dict[str, Any]],
+        x_tr_shape: tuple[int, int],
+        calc_dev: torch.device,
+    ) -> int:
+        """Append ONLY new delta entries from `stream_info` into the GPU stream table in O(delta)."""
+        tgt_shape = tuple(x_tr_shape)
+        cur_len = len(stream_info)
+        if (
+            self._st_dict_id != id(stream_info)
+            or self._st_x_shape != tgt_shape
+            or self._st_dev != calc_dev
+            or cur_len < self._st_seen_total
+        ):
+            self._reset_stream_table()
+            self._st_dict_id = id(stream_info)
+            self._st_x_shape = tgt_shape
+            self._st_dev = calc_dev
+
+        if cur_len == self._st_seen_total:
+            return self._st_n
+
+        d = int(self.lst.d)
+        N_tr = int(tgt_shape[0]) * int(tgt_shape[1])
+        new_names: list[str] = []
+        new_acts: list[np.ndarray] = []
+        new_wdirs: list[np.ndarray] = []
+        new_has_wd: list[bool] = []
+        new_layers: list[int] = []
+        new_subs: list[int] = []
+        new_kinds: list[str] = []
+        zero_d = np.zeros(d, dtype=np.float32)
+
+        for sn, si in itertools.islice(stream_info.items(), self._st_seen_total, None):
+            act_tr = si.get("act_tr")
+            if act_tr is None or tuple(act_tr.shape) != tgt_shape:
+                continue
+            new_names.append(sn)
+            new_acts.append(np.asarray(act_tr, dtype=np.float32).reshape(-1))
+            wd = si.get("write_dir")
+            if wd is not None:
+                wd_arr = np.asarray(wd, dtype=np.float32).reshape(-1)
+                if wd_arr.shape[0] == d:
+                    new_wdirs.append(wd_arr)
+                    new_has_wd.append(True)
+                else:
+                    new_wdirs.append(zero_d)
+                    new_has_wd.append(False)
+            else:
+                new_wdirs.append(zero_d)
+                new_has_wd.append(False)
+            new_layers.append(int(si.get("layer", -1)))
+            ssub = str(si.get("sublayer", ""))
+            new_subs.append(_SUB_ATTN if ssub == "attn" else (_SUB_MLP if ssub == "mlp" else _SUB_OTHER))
+            new_kinds.append(str(si.get("kind", "")))
+
+        self._st_seen_total = cur_len
+        delta = len(new_names)
+        if delta == 0:
+            return self._st_n
+
+        old_n = self._st_n
+        new_n = old_n + delta
+        if new_n > self._st_cap:
+            new_cap = max(256, self._st_cap * 2)
+            while new_cap < new_n:
+                new_cap *= 2
+            act_buf = torch.empty((new_cap, N_tr), dtype=torch.float32, device=calc_dev)
+            wd_buf = torch.empty((new_cap, d), dtype=torch.float32, device=calc_dev)
+            has_wd_buf = np.zeros(new_cap, dtype=bool)
+            var_buf = np.zeros(new_cap, dtype=np.float32)
+            lyr_buf = np.zeros(new_cap, dtype=np.int64)
+            sub_buf = np.zeros(new_cap, dtype=np.int8)
+            if old_n > 0:
+                assert self.S_act_norm is not None and self.S_wdir_norm is not None
+                act_buf[:old_n].copy_(self.S_act_norm[:old_n])
+                wd_buf[:old_n].copy_(self.S_wdir_norm[:old_n])
+                has_wd_buf[:old_n] = self.S_has_wdir[:old_n]
+                var_buf[:old_n] = self.S_var[:old_n]
+                lyr_buf[:old_n] = self.S_layer[:old_n]
+                sub_buf[:old_n] = self.S_sub[:old_n]
+            self.S_act_norm = act_buf
+            self.S_wdir_norm = wd_buf
+            self.S_has_wdir = has_wd_buf
+            self.S_var = var_buf
+            self.S_layer = lyr_buf
+            self.S_sub = sub_buf
+            self._st_cap = new_cap
+
+        assert self.S_act_norm is not None and self.S_wdir_norm is not None
+        act_t = torch.as_tensor(np.ascontiguousarray(np.stack(new_acts, axis=0)), dtype=torch.float32, device=calc_dev)
+        act_c = act_t - act_t.mean(dim=1, keepdim=True)
+        ss_t = act_c.square().sum(dim=1)
+        var_t = ss_t / float(max(1, N_tr))
+        norm_t = ss_t.sqrt()
+        act_norm = torch.where(
+            norm_t.unsqueeze(1) > 1e-12,
+            act_c / norm_t.unsqueeze(1).clamp_min(1e-12),
+            torch.zeros_like(act_c),
+        )
+        self.S_act_norm[old_n:new_n].copy_(act_norm)
+        self.S_var[old_n:new_n] = var_t.cpu().numpy()
+
+        wd_t = torch.as_tensor(np.ascontiguousarray(np.stack(new_wdirs, axis=0)), dtype=torch.float32, device=calc_dev)
+        wd_n = wd_t.norm(dim=-1, keepdim=True)
+        wd_norm = torch.where(wd_n > 1e-12, wd_t / wd_n.clamp_min(1e-12), torch.zeros_like(wd_t))
+        self.S_wdir_norm[old_n:new_n].copy_(wd_norm)
+        self.S_has_wdir[old_n:new_n] = np.asarray(new_has_wd, dtype=bool)
+        self.S_layer[old_n:new_n] = np.asarray(new_layers, dtype=np.int64)
+        self.S_sub[old_n:new_n] = np.asarray(new_subs, dtype=np.int8)
+        self.S_kind.extend(new_kinds)
+        self.S_names.extend(new_names)
+        self._st_n = new_n
+        return new_n
 
     def set_x_tr(self, x_tr: np.ndarray) -> None:
         T_tr = int(x_tr.shape[1]) if x_tr.ndim == 2 else 1
@@ -1985,6 +2245,66 @@ class LiftContext:
         return None if pair is None else pair[1]
 
     @torch.no_grad()
+    def _sr_chunk_site(self, l: int, site: str, W_c: np.ndarray, W_E_sub: torch.Tensor | None = None) -> torch.Tensor:
+        we = self.W_E_dt if W_E_sub is None else W_E_sub
+        if self.rs_lenses is not None:
+            return self.rs_lenses.s_read_batch_tensor(l, site, W_c, we)
+        return torch.as_tensor(np.ascontiguousarray(W_c, dtype=np.float32), device=self.dev, dtype=self.dt) @ we.T
+
+    def _mlp_slens_persist_key(self, l: int) -> tuple[Any, ...]:
+        ly = self.lst.layers[l]
+        rs = self.rs_lenses
+        s_ptr = int(rs.S_mlp[l].ctypes.data) if (rs is not None and l < len(rs.S_mlp)) else 0
+        return (
+            int(l),
+            id(rs) if rs is not None else 0,
+            s_ptr,
+            int(ly.mlp.ctypes.data),
+            tuple(ly.mlp.shape),
+            float(ly.mlp[:, 0].sum()),
+            float(ly.mlp[:, 1].sum()),
+            int(self.W_E_dt.data_ptr()),
+        )
+
+    def _ov_slens_persist_key(self, l: int) -> tuple[Any, ...]:
+        ly = self.lst.layers[l]
+        rs = self.rs_lenses
+        s_ptr = int(rs.S_attn[l].ctypes.data) if (rs is not None and l < len(rs.S_attn)) else 0
+        return (
+            int(l),
+            id(rs) if rs is not None else 0,
+            s_ptr,
+            int(ly.ov.ctypes.data),
+            tuple(ly.ov.shape),
+            float(ly.ov[:, :, 0].sum()),
+            float(ly.ov[:, :, 1].sum()),
+            int(self.W_E_dt.data_ptr()),
+        )
+
+    @torch.no_grad()
+    def _project_fam_mats(
+        self,
+        l: int,
+        site: str,
+        W_mat: np.ndarray,
+        fam_tids_t: list[torch.Tensor],
+    ) -> list[np.ndarray]:
+        """Project `W_mat` `[K, d]` ONLY onto the tiny subset of ordered-family token embeddings."""
+        lens_f = [int(t.numel()) for t in fam_tids_t]
+        tot_f = sum(lens_f)
+        if tot_f <= 0 or W_mat.shape[0] == 0:
+            return [np.zeros((W_mat.shape[0], n_f), dtype=np.float32) for n_f in lens_f]
+        tids_all = torch.cat([t.to(device=self.dev, dtype=torch.long) for t in fam_tids_t], dim=0)
+        W_E_sub = self.W_E_dt.index_select(0, tids_all)
+        proj = self._sr_chunk_site(l, site, W_mat, W_E_sub).float().cpu().numpy()
+        out: list[np.ndarray] = []
+        off = 0
+        for n_f in lens_f:
+            out.append(proj[:, off : off + n_f])
+            off += n_f
+        return out
+
+    @torch.no_grad()
     def mlp_slens_peaks(
         self,
         l: int,
@@ -1996,17 +2316,28 @@ class LiftContext:
         fam_tids_t: list[torch.Tensor] | None = None,
     ) -> dict[str, Any]:
         """Compute chunked `W_g @ S @ W_E.T` and `W_u @ S @ W_E.T` ONCE for ALL `0..M_l-1` per layer,
-        deriving `W_g ± W_u` peaks, z-scores, spectral tokens, `fam_vals`, and `struct_hits` on both
-        poles linearly on device, then returning lightweight `m_ids`-indexed views!"""
-        has_struct = bool(struct_classes)
+        persisted in `shared_io` across probe domains; `fam_tids_t` uses a tiny `[M_l, d] @ [d, N_fam]`
+        projection and NEVER triggers a `[M_l, V]` cache miss!"""
+        s_classes_eff = _normalize_struct_classes_dev(struct_classes, self.dev) if struct_classes else self._default_struct_classes
+        has_struct = bool(s_classes_eff)
         has_fams = bool(fam_tids_t)
+        persist_key = self._mlp_slens_persist_key(l)
+
         cached = self._mlp_slens.get(l)
+        if cached is None and self._shared_io is not None:
+            p_store = self._shared_io.get("_mlp_slens_cache")
+            if isinstance(p_store, dict):
+                p_ent = p_store.get(l)
+                if p_ent is not None and p_ent.get("_persist_key") == persist_key:
+                    cached = p_ent
+                    self._mlp_slens[l] = cached
+
+        # NEVER trigger a `[M_l, V]` recompute just because `fam_tids_t` wasn't passed on the first call!
         need_compute = (
             cached is None
             or cached["max_tokens"] < max_tokens
             or (has_struct and not cached["has_struct"])
             or (need_spectral and not cached["need_spectral"])
-            or (has_fams and not cached["has_fams"])
         )
         if need_compute:
             ly = self.lst.layers[l]
@@ -2015,22 +2346,7 @@ class LiftContext:
             W_u = ly.mlp[:, 1].astype(np.float32)
             V = int(self.W_E_dt.shape[0])
             eff_max = max(max_tokens, 24)
-            eff_struct = has_struct or (cached["has_struct"] if cached is not None else False)
-            eff_spec = need_spectral or (cached["need_spectral"] if cached is not None else False)
-            eff_fams = has_fams or (cached["has_fams"] if cached is not None else False)
-            s_classes = struct_classes if has_struct else (cached.get("_struct_classes") if cached else None)
-            f_tids = fam_tids_t if has_fams else (cached.get("_fam_tids_t") if cached else None)
-
-            def _sr_chunk(W_c: np.ndarray) -> torch.Tensor:
-                if self.rs_lenses is not None:
-                    return self.rs_lenses.s_read_batch_tensor(l, "mlp", W_c, self.W_E_dt)
-                return torch.as_tensor(np.ascontiguousarray(W_c, dtype=np.float32), device=self.dev, dtype=self.dt) @ self.W_E_dt.T
-
-            def _max_z_chunk(mat_t: torch.Tensor) -> list[float]:
-                mf = mat_t.float()
-                mu = mf.mean(dim=-1)
-                sd = mf.std(dim=-1, correction=0).clamp_min(1e-8)
-                return ((mf.amax(dim=-1) - mu) / sd).cpu().tolist()
+            eff_spec = need_spectral or (cached["need_spectral"] if cached is not None else (V >= 64))
 
             g_peaks: list[tuple[list[int], list[int]]] = []
             u_peaks: list[tuple[list[int], list[int]]] = []
@@ -2042,23 +2358,30 @@ class LiftContext:
             gm_specs: list[tuple[list[int], list[int]]] = []
             gp_z: list[float] = []
             gm_z: list[float] = []
+            gp_std_parts: list[np.ndarray] = []
             struct_hits_p: list[tuple[str, list[int], float] | None] = []
             struct_hits_m: list[tuple[str, list[int], float] | None] = []
-            fam_stds_parts: list[np.ndarray] = []
-            fam_mats_parts: list[list[np.ndarray]] = [[] for _ in (f_tids or [])]
+            fam_mats_parts: list[list[np.ndarray]] = [[] for _ in (fam_tids_t or [])]
 
             for s0 in range(0, M_l, 256):
                 e0 = min(M_l, s0 + 256)
-                sr_g = _sr_chunk(W_g[s0:e0])
-                sr_u = _sr_chunk(W_u[s0:e0])
+                sr_g = self._sr_chunk_site(l, "mlp", W_g[s0:e0])
+                sr_u = self._sr_chunk_site(l, "mlp", W_u[s0:e0])
                 g_peaks.extend(_extract_slens_peaks_batch(sr_g, max_tokens=eff_max))
                 u_peaks.extend(_extract_slens_peaks_batch(sr_u, max_tokens=eff_max))
                 sr_plus = sr_g + sr_u
                 sr_minus = sr_g - sr_u
                 gp_peaks.extend(_extract_slens_peaks_batch(sr_plus, max_tokens=eff_max))
                 gm_peaks.extend(_extract_slens_peaks_batch(sr_minus, max_tokens=eff_max))
-                gp_z.extend(_max_z_chunk(sr_plus))
-                gm_z.extend(_max_z_chunk(sr_minus))
+                srf_p = sr_plus.float()
+                mu_p = srf_p.mean(dim=-1)
+                sd_p = srf_p.std(dim=-1, correction=0)
+                gp_z.extend(((srf_p.amax(dim=-1) - mu_p) / sd_p.clamp_min(1e-8)).cpu().tolist())
+                gp_std_parts.append(sd_p.cpu().numpy())
+                srf_m = sr_minus.float()
+                mu_m = srf_m.mean(dim=-1)
+                sd_m = srf_m.std(dim=-1, correction=0).clamp_min(1e-8)
+                gm_z.extend(((srf_m.amax(dim=-1) - mu_m) / sd_m).cpu().tolist())
                 if eff_spec and V >= 64:
                     g_specs.extend(_spectral_s_read_tokens_batch(sr_g, max_tokens=eff_max))
                     u_specs.extend(_spectral_s_read_tokens_batch(sr_u, max_tokens=eff_max))
@@ -2070,27 +2393,27 @@ class LiftContext:
                     u_specs.extend(empty_s)
                     gp_specs.extend(empty_s)
                     gm_specs.extend(empty_s)
-                if s_classes:
-                    struct_hits_p.extend(_detect_structural_class_batch(sr_plus, s_classes))
-                    struct_hits_m.extend(_detect_structural_class_batch(sr_minus, s_classes))
+                if s_classes_eff:
+                    struct_hits_p.extend(_detect_structural_class_batch(sr_plus, s_classes_eff))
+                    struct_hits_m.extend(_detect_structural_class_batch(sr_minus, s_classes_eff))
                 else:
                     none_s = [None] * (e0 - s0)
                     struct_hits_p.extend(none_s)
                     struct_hits_m.extend(none_s)
-                if f_tids:
-                    srf_p = sr_plus.float()
-                    fam_stds_parts.append(srf_p.std(dim=-1, correction=0).cpu().numpy())
-                    for fi, tids_t in enumerate(f_tids):
-                        fam_mats_parts[fi].append(srf_p.index_select(1, tids_t).cpu().numpy())
-                del sr_g, sr_u, sr_plus, sr_minus
+                if fam_tids_t:
+                    for fi, tids_t in enumerate(fam_tids_t):
+                        fam_mats_parts[fi].append(srf_p.index_select(1, tids_t.to(device=self.dev, dtype=torch.long)).cpu().numpy())
+                del sr_g, sr_u, sr_plus, sr_minus, srf_p, srf_m
 
+            gp_std_all = np.concatenate(gp_std_parts, axis=0) if gp_std_parts else np.zeros(0, dtype=np.float32)
+            fam_sig = tuple(int(t.numel()) for t in fam_tids_t) if fam_tids_t else None
             cached = {
+                "_persist_key": persist_key,
                 "max_tokens": eff_max,
-                "has_struct": bool(s_classes),
+                "has_struct": bool(s_classes_eff),
                 "need_spectral": eff_spec,
-                "has_fams": bool(f_tids),
-                "_struct_classes": s_classes,
-                "_fam_tids_t": f_tids,
+                "has_fams": bool(fam_tids_t),
+                "_fam_sig": fam_sig,
                 "g_peaks": g_peaks,
                 "u_peaks": u_peaks,
                 "g_specs": g_specs,
@@ -2101,13 +2424,27 @@ class LiftContext:
                 "gm_specs": gm_specs,
                 "gp_z": gp_z,
                 "gm_z": gm_z,
+                "gp_std": gp_std_all,
                 "struct_hits": struct_hits_p,
                 "struct_hits_p": struct_hits_p,
                 "struct_hits_m": struct_hits_m,
-                "fam_stds": np.concatenate(fam_stds_parts, axis=0) if fam_stds_parts else None,
-                "fam_mats": [np.concatenate(parts, axis=0) for parts in fam_mats_parts] if f_tids else None,
+                "fam_stds": gp_std_all if fam_tids_t else None,
+                "fam_mats": [np.concatenate(parts, axis=0) for parts in fam_mats_parts] if fam_tids_t else None,
             }
             self._mlp_slens[l] = cached
+            if self._shared_io is not None:
+                p_store = self._shared_io.setdefault("_mlp_slens_cache", {})
+                p_store[l] = cached
+        elif has_fams:
+            assert fam_tids_t is not None
+            fam_sig = tuple(int(t.numel()) for t in fam_tids_t)
+            if (not cached["has_fams"]) or cached.get("_fam_sig") != fam_sig:
+                ly = self.lst.layers[l]
+                W_gu = (ly.mlp[:, 0] + ly.mlp[:, 1]).astype(np.float32)
+                cached["fam_mats"] = self._project_fam_mats(l, "mlp", W_gu, fam_tids_t)
+                cached["fam_stds"] = cached["gp_std"]
+                cached["has_fams"] = True
+                cached["_fam_sig"] = fam_sig
 
         # Return lightweight `m_ids`-indexed view!
         if len(m_ids) == len(cached["g_peaks"]) and m_ids == list(range(len(m_ids))):
@@ -2132,6 +2469,158 @@ class LiftContext:
         }
 
     @torch.no_grad()
+    def ov_slens_peaks(
+        self,
+        l: int,
+        flat_ids: list[int] | None = None,
+        *,
+        max_tokens: int = 16,
+        need_spectral: bool = True,
+        struct_classes: list[dict[str, Any]] | None = None,
+        struct_min_z: float = 2.0,
+        fam_tids_t: list[torch.Tensor] | None = None,
+    ) -> dict[str, Any]:
+        """Compute chunked `W_v @ S_attn @ W_E.T` and `W_g @ S_attn @ W_E.T` ONCE for ALL `0..H*D-1` OV units,
+        persisted in `shared_io` across probe domains and reused by `bgdn.py`, `btga.py`, `dual_lens.py`, `mlp.py`!"""
+        s_classes_eff = _normalize_struct_classes_dev(struct_classes, self.dev) if struct_classes else self._default_struct_classes
+        has_struct = bool(s_classes_eff)
+        has_fams = bool(fam_tids_t)
+        persist_key = self._ov_slens_persist_key(l)
+
+        cached = self._ov_slens.get(l)
+        if cached is None and self._shared_io is not None:
+            p_store = self._shared_io.get("_ov_slens_cache")
+            if isinstance(p_store, dict):
+                p_ent = p_store.get(l)
+                if p_ent is not None and p_ent.get("_persist_key") == persist_key:
+                    cached = p_ent
+                    self._ov_slens[l] = cached
+
+        need_compute = (
+            cached is None
+            or cached["max_tokens"] < max_tokens
+            or (has_struct and not cached["has_struct"])
+            or (need_spectral and not cached["need_spectral"])
+        )
+        if need_compute:
+            ly = self.lst.layers[l]
+            HD = int(ly.heads * ly.head_dim)
+            d = int(self.lst.d)
+            V = int(self.W_E_dt.shape[0])
+            W_v = ly.ov[:, :, 1].reshape(HD, d).astype(np.float32)
+            W_g = ly.ov[:, :, 0].reshape(HD, d).astype(np.float32)
+            eff_max = max(max_tokens, 24)
+            eff_spec = need_spectral or (cached["need_spectral"] if cached is not None else (V >= 64))
+            top_k_ov = min(6, V)
+
+            v_peaks: list[tuple[list[int], list[int]]] = []
+            g_peaks: list[tuple[list[int], list[int]]] = []
+            v_specs: list[tuple[list[int], list[int]]] = []
+            g_specs: list[tuple[list[int], list[int]]] = []
+            v_top_pos: list[list[int]] = []
+            v_top_neg: list[list[int]] = []
+            v_std_parts: list[np.ndarray] = []
+            v_struct_p: list[tuple[str, list[int], float] | None] = []
+            v_struct_m: list[tuple[str, list[int], float] | None] = []
+            fam_mats_parts: list[list[np.ndarray]] = [[] for _ in (fam_tids_t or [])]
+
+            for s0 in range(0, HD, 256):
+                e0 = min(HD, s0 + 256)
+                sr_v = self._sr_chunk_site(l, "attn", W_v[s0:e0])
+                sr_g = self._sr_chunk_site(l, "attn", W_g[s0:e0])
+                v_peaks.extend(_extract_slens_peaks_batch(sr_v, max_tokens=eff_max))
+                g_peaks.extend(_extract_slens_peaks_batch(sr_g, max_tokens=eff_max))
+                tp = torch.topk(sr_v, top_k_ov, dim=-1, largest=True, sorted=True).indices.cpu().tolist()
+                tn = torch.topk(sr_v, top_k_ov, dim=-1, largest=False, sorted=True).indices.cpu().tolist()
+                v_top_pos.extend(tp)
+                v_top_neg.extend(tn)
+                srf_v = sr_v.float()
+                v_std_parts.append(srf_v.std(dim=-1, correction=0).cpu().numpy())
+                if eff_spec and V >= 64:
+                    v_specs.extend(_spectral_s_read_tokens_batch(sr_v, max_tokens=eff_max))
+                    g_specs.extend(_spectral_s_read_tokens_batch(sr_g, max_tokens=eff_max))
+                else:
+                    empty_s = [([], []) for _ in range(e0 - s0)]
+                    v_specs.extend(empty_s)
+                    g_specs.extend(empty_s)
+                if s_classes_eff:
+                    v_struct_p.extend(_detect_structural_class_batch(sr_v, s_classes_eff, min_z=2.0, max_rep_tokens=eff_max))
+                    v_struct_m.extend(_detect_structural_class_batch(-sr_v, s_classes_eff, min_z=2.0, max_rep_tokens=eff_max))
+                else:
+                    none_s = [None] * (e0 - s0)
+                    v_struct_p.extend(none_s)
+                    v_struct_m.extend(none_s)
+                if fam_tids_t:
+                    for fi, tids_t in enumerate(fam_tids_t):
+                        fam_mats_parts[fi].append(srf_v.index_select(1, tids_t.to(device=self.dev, dtype=torch.long)).cpu().numpy())
+                del sr_v, sr_g, srf_v
+
+            v_std_all = np.concatenate(v_std_parts, axis=0) if v_std_parts else np.zeros(0, dtype=np.float32)
+            fam_sig = tuple(int(t.numel()) for t in fam_tids_t) if fam_tids_t else None
+            cached = {
+                "_persist_key": persist_key,
+                "max_tokens": eff_max,
+                "has_struct": bool(s_classes_eff),
+                "need_spectral": eff_spec,
+                "has_fams": bool(fam_tids_t),
+                "_fam_sig": fam_sig,
+                "v_peaks": v_peaks,
+                "g_peaks": g_peaks,
+                "v_specs": v_specs,
+                "g_specs": g_specs,
+                "v_top_pos": v_top_pos,
+                "v_top_neg": v_top_neg,
+                "v_std": v_std_all,
+                "v_struct_p": v_struct_p,
+                "v_struct_m": v_struct_m,
+                "fam_stds": v_std_all if fam_tids_t else None,
+                "fam_mats": [np.concatenate(parts, axis=0) for parts in fam_mats_parts] if fam_tids_t else None,
+            }
+            self._ov_slens[l] = cached
+            if self._shared_io is not None:
+                p_store = self._shared_io.setdefault("_ov_slens_cache", {})
+                p_store[l] = cached
+        elif has_fams:
+            assert fam_tids_t is not None
+            fam_sig = tuple(int(t.numel()) for t in fam_tids_t)
+            if (not cached["has_fams"]) or cached.get("_fam_sig") != fam_sig:
+                ly = self.lst.layers[l]
+                HD = int(ly.heads * ly.head_dim)
+                W_v = ly.ov[:, :, 1].reshape(HD, int(self.lst.d)).astype(np.float32)
+                cached["fam_mats"] = self._project_fam_mats(l, "attn", W_v, fam_tids_t)
+                cached["fam_stds"] = cached["v_std"]
+                cached["has_fams"] = True
+                cached["_fam_sig"] = fam_sig
+
+        def _filt_struct(items: list[tuple[str, list[int], float] | None]) -> list[tuple[str, list[int], float] | None]:
+            if struct_min_z <= 2.0:
+                return items
+            return [h if (h is not None and h[2] > struct_min_z) else None for h in items]
+
+        if flat_ids is None or (len(flat_ids) == len(cached["v_peaks"]) and flat_ids == list(range(len(flat_ids)))):
+            if struct_min_z <= 2.0:
+                return cached
+            return {
+                **cached,
+                "v_struct_p": _filt_struct(cached["v_struct_p"]),
+                "v_struct_m": _filt_struct(cached["v_struct_m"]),
+            }
+        return {
+            "max_tokens": cached["max_tokens"],
+            "v_peaks": [cached["v_peaks"][u] for u in flat_ids],
+            "g_peaks": [cached["g_peaks"][u] for u in flat_ids],
+            "v_specs": [cached["v_specs"][u] for u in flat_ids],
+            "g_specs": [cached["g_specs"][u] for u in flat_ids],
+            "v_top_pos": [cached["v_top_pos"][u] for u in flat_ids],
+            "v_top_neg": [cached["v_top_neg"][u] for u in flat_ids],
+            "v_std": cached["v_std"][flat_ids],
+            "v_struct_p": _filt_struct([cached["v_struct_p"][u] for u in flat_ids]),
+            "v_struct_m": _filt_struct([cached["v_struct_m"][u] for u in flat_ids]),
+            "fam_stds": (cached["fam_stds"][flat_ids] if cached["fam_stds"] is not None else None),
+            "fam_mats": ([fm[flat_ids] for fm in cached["fam_mats"]] if cached["fam_mats"] is not None else None),
+        }
+
+    @torch.no_grad()
     def upstream_pool(
         self,
         stream_info: dict[str, dict[str, Any]],
@@ -2143,7 +2632,7 @@ class LiftContext:
         bank_route_w_fn: Callable[[int, int, str], float] | None = None,
         device: torch.device | None = None,
     ) -> dict[str, Any]:
-        """Cache normalized upstream pool `(pool, Sd_t, Sm_t, bw_sqrt)` keyed by `(l, site, len(stream_info), dev)`."""
+        """Cache normalized upstream pool `(pool, Sd_t, Sm_t, bw_sqrt)` backed by the append-only GPU stream table."""
         calc_dev = device if (device is not None and device.type in ("cuda", "mps")) else torch.device("cpu")
         key = (int(l), str(site), len(stream_info), str(calc_dev), int(max_pool))
         cached = self._upstream_pool_cache.get(key)
@@ -2152,10 +2641,87 @@ class LiftContext:
         # Evict stale entries for this `(l, site)` so device tensors do not accumulate
         for k_old in [k for k in self._upstream_pool_cache if k[0] == int(l) and k[1] == str(site)]:
             self._upstream_pool_cache.pop(k_old, None)
-        built = _build_upstream_pool(
-            stream_info, l, site, x_tr_shape,
-            max_pool=max_pool, bank_route_w_fn=bank_route_w_fn, calc_dev=calc_dev,
-        )
+
+        n_tot = self._sync_stream_table(stream_info, x_tr_shape, calc_dev)
+        if n_tot == 0:
+            built: dict[str, Any] = {
+                "x_tr_shape": tuple(x_tr_shape),
+                "pool": [],
+                "wd_idx": [],
+                "wd_t": None,
+                "Sd_t": None,
+                "Sm_t": None,
+                "bw_sqrt": None,
+            }
+            self._upstream_pool_cache[key] = built
+            return built
+
+        layers = self.S_layer[:n_tot]
+        subs = self.S_sub[:n_tot]
+        vars_arr = self.S_var[:n_tot]
+        is_up = (layers < l) | ((layers == l) & (subs == _SUB_ATTN) & (site == "mlp"))
+        mask = is_up & (vars_arr >= 1e-12)
+        if bank_route_w_fn is not None:
+            bw_arr = np.ones(n_tot, dtype=np.float32)
+            uniq_ls = np.unique(layers[mask])
+            for sl_v in uniq_ls.tolist():
+                if sl_v >= 0:
+                    bw_v = float(bank_route_w_fn(int(sl_v), l, site))
+                    bw_arr[layers == sl_v] = bw_v
+            mask &= bw_arr >= 0.01
+        else:
+            bw_arr = np.ones(n_tot, dtype=np.float32)
+
+        keep_idx = np.flatnonzero(mask)
+        if keep_idx.size == 0:
+            built = {
+                "x_tr_shape": tuple(x_tr_shape),
+                "pool": [],
+                "wd_idx": [],
+                "wd_t": None,
+                "Sd_t": None,
+                "Sm_t": None,
+                "bw_sqrt": None,
+            }
+            self._upstream_pool_cache[key] = built
+            return built
+
+        if keep_idx.size > max_pool:
+            pri = bw_arr[keep_idx] * vars_arr[keep_idx]
+            ord_top = np.argsort(-pri, kind="mergesort")[:max_pool]
+            keep_idx = keep_idx[ord_top]
+
+        n_up = int(keep_idx.size)
+        assert self.S_act_norm is not None and self.S_wdir_norm is not None
+        idx_t = torch.as_tensor(keep_idx, dtype=torch.long, device=calc_dev)
+        Sm_t = self.S_act_norm.index_select(0, idx_t).T  # [N_tr, n_up] view
+
+        has_wd = self.S_has_wdir[keep_idx]
+        wd_idx = np.flatnonzero(has_wd).tolist()
+        Sd_t: torch.Tensor | None = None
+        wd_t: torch.Tensor | None = None
+        if wd_idx:
+            wd_global_t = torch.as_tensor(keep_idx[wd_idx], dtype=torch.long, device=calc_dev)
+            Sd_t = self.S_wdir_norm.index_select(0, wd_global_t)
+            if len(wd_idx) < n_up:
+                wd_t = torch.as_tensor(wd_idx, dtype=torch.long, device=calc_dev)
+
+        bw_sel = bw_arr[keep_idx]
+        bw_sqrt = torch.as_tensor(np.sqrt(np.maximum(0.01, bw_sel)), dtype=torch.float32, device=calc_dev)
+        names = self.S_names
+        pool = [
+            (float(bw_arr[i] * vars_arr[i]), names[i], stream_info[names[i]], float(bw_arr[i]))
+            for i in keep_idx.tolist()
+        ]
+        built = {
+            "x_tr_shape": tuple(x_tr_shape),
+            "pool": pool,
+            "wd_idx": wd_idx,
+            "wd_t": wd_t,
+            "Sd_t": Sd_t,
+            "Sm_t": Sm_t,
+            "bw_sqrt": bw_sqrt,
+        }
         self._upstream_pool_cache[key] = built
         return built
 
@@ -2164,6 +2730,7 @@ class LiftContext:
         self._recruit_caches.pop(l, None)
         self._bgdn_unroll.pop(l, None)
         self._mlp_slens.pop(l, None)
+        self._ov_slens.pop(l, None)
         for k in [k for k in self._qhi_cache if k[0] == l]:
             self._qhi_cache.pop(k, None)
         for k in [k for k in self._top_toks_cache if k[0] == l]:
@@ -2514,6 +3081,7 @@ def _batch_sharp_dvecs(
     return [r[0] for r in res]
 
 
+@torch.no_grad()
 def _rank_upstream_streams(
     stream_info: dict[str, dict[str, Any]],
     layer_idx: int,
@@ -2526,8 +3094,80 @@ def _rank_upstream_streams(
     bank_route_w_fn: Callable[[int, int, str], float] | None = None,
     kind_filter: set[str] | None = None,
     require_write_dir: bool = False,
+    lift_ctx: LiftContext | None = None,
+    device: torch.device | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Rank strictly upstream streams by Block-AttnRes-weighted bridge cosine + batched activation corr (top-K)."""
+    if lift_ctx is not None:
+        dev_use = device if device is not None else lift_ctx.dev
+        calc_dev = dev_use if dev_use.type in ("cuda", "mps") else torch.device("cpu")
+        n_tot = lift_ctx._sync_stream_table(stream_info, target_shape, calc_dev)
+        if n_tot == 0:
+            return []
+        layers = lift_ctx.S_layer[:n_tot]
+        subs = lift_ctx.S_sub[:n_tot]
+        mask = (layers < layer_idx) | ((layers == layer_idx) & (subs == _SUB_ATTN) & (sublayer_cur == "mlp"))
+        if require_write_dir:
+            mask &= lift_ctx.S_has_wdir[:n_tot]
+        if kind_filter is not None:
+            kind_ok = np.array([k in kind_filter for k in lift_ctx.S_kind[:n_tot]], dtype=bool)
+            mask &= kind_ok
+        if bank_route_w_fn is not None:
+            bw_arr = np.ones(n_tot, dtype=np.float32)
+            uniq_ls = np.unique(layers[mask])
+            for sl_v in uniq_ls.tolist():
+                if sl_v >= 0:
+                    bw_arr[layers == sl_v] = float(bank_route_w_fn(int(sl_v), layer_idx, sublayer_cur))
+            mask &= bw_arr >= 0.01
+        else:
+            bw_arr = np.ones(n_tot, dtype=np.float32)
+
+        keep_idx = np.flatnonzero(mask)
+        names = lift_ctx.S_names
+        if keep_idx.size <= max_k:
+            return [(names[i], stream_info[names[i]]) for i in keep_idx.tolist()]
+
+        n_c = int(keep_idx.size)
+        bw_sel = np.maximum(0.2, bw_arr[keep_idx]).astype(np.float64)
+        scores = np.zeros(n_c, dtype=np.float64)
+        assert lift_ctx.S_act_norm is not None and lift_ctx.S_wdir_norm is not None
+
+        # 1. Block-AttnRes-weighted bridge cosine on GPU: max_u |W_read[u] @ W_bridge[s]| * max(0.2, bw)
+        if w_read_mat is not None and w_read_mat.size > 0:
+            wd_loc = np.flatnonzero(lift_ctx.S_has_wdir[keep_idx])
+            if wd_loc.size > 0:
+                Wr = np.asarray(w_read_mat, dtype=np.float32)
+                if Wr.ndim == 1:
+                    Wr = Wr[None, :]
+                Wr_t = torch.as_tensor(np.ascontiguousarray(Wr), dtype=torch.float32, device=calc_dev)
+                Wr_t = Wr_t / Wr_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                wd_g_t = torch.as_tensor(keep_idx[wd_loc], dtype=torch.long, device=calc_dev)
+                Wb_t = lift_ctx.S_wdir_norm.index_select(0, wd_g_t)
+                cos_max = (Wr_t @ Wb_t.T).abs().amax(dim=0).cpu().numpy().astype(np.float64)
+                scores[wd_loc] = np.maximum(scores[wd_loc], cos_max * bw_sel[wd_loc])
+                del Wr_t, Wb_t
+
+        # 2. Fast GPU GEMM activation correlation: max_u |S_act_norm @ A_m_norm| * 0.85 * max(0.2, bw)
+        if a_tr_mat is not None and a_tr_mat.size > 0:
+            A_m = np.asarray(a_tr_mat, dtype=np.float32)
+            if A_m.ndim == 1:
+                A_m = A_m[:, None]
+            if A_m.shape[0] == lift_ctx.S_act_norm.shape[1]:
+                Am_t = torch.as_tensor(np.ascontiguousarray(A_m), dtype=torch.float32, device=calc_dev)
+                Am_t = Am_t - Am_t.mean(dim=0, keepdim=True)
+                Am_t = Am_t / Am_t.norm(dim=0, keepdim=True).clamp_min(1e-12)
+                idx_t = torch.as_tensor(keep_idx, dtype=torch.long, device=calc_dev)
+                S_sel = lift_ctx.S_act_norm.index_select(0, idx_t)
+                corr_max = (S_sel @ Am_t).abs().amax(dim=1).cpu().numpy().astype(np.float64)
+                scores = np.maximum(scores, 0.85 * corr_max * bw_sel)
+                del Am_t, S_sel
+
+        if float(scores.max()) < 1e-9:
+            scores = bw_arr[keep_idx].astype(np.float64) * (1.0 + 0.05 * np.maximum(0, layers[keep_idx]))
+
+        top_loc = np.argsort(-scores, kind="mergesort")[:max_k]
+        return [(names[int(keep_idx[i])], stream_info[names[int(keep_idx[i])]]) for i in top_loc.tolist()]
+
     cands: list[tuple[str, dict[str, Any], float]] = []
     for sn, si in stream_info.items():
         if kind_filter is not None and si.get("kind") not in kind_filter:

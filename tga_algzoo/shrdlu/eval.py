@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import ChainMap
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -17,6 +19,7 @@ from .ast import (
     _D4_TABLE,
     _encode_hf_token_cached,
     _encode_with_tok_obj,
+    _is_bool_lit,
     _is_int_val,
     _is_neg_inf,
     _is_num,
@@ -24,6 +27,161 @@ from .ast import (
     _load_hf_tokenizer,
 )
 from .check import _TypeChecker, expand_macros
+
+_MISSING = object()
+
+_TOEPLITZ_CACHE: dict[tuple[int, float, torch.dtype, str], torch.Tensor] = {}
+_TOEPLITZ_CACHE_MAX = 256
+
+
+def _get_toeplitz_kernel(T: int, c: float, dtype: torch.dtype, dev: torch.device) -> torch.Tensor:
+    """Cached `[T, T]` lower-triangular Toeplitz matrix `K[t, s] = c**(t - s)` for `t >= s`."""
+    key = (T, float(c), dtype, str(dev))
+    K = _TOEPLITZ_CACHE.get(key)
+    if K is not None:
+        return K
+    if c == 0.0:
+        K = torch.eye(T, dtype=dtype, device=dev)
+    else:
+        idx = torch.arange(T, device=dev)
+        diff = idx[:, None] - idx[None, :]
+        K = torch.where(
+            diff >= 0,
+            torch.pow(torch.tensor(c, dtype=dtype, device=dev), diff.clamp(min=0).to(dtype)),
+            torch.zeros((), dtype=dtype, device=dev),
+        )
+    if len(_TOEPLITZ_CACHE) >= _TOEPLITZ_CACHE_MAX:
+        _TOEPLITZ_CACHE.clear()
+    _TOEPLITZ_CACHE[key] = K
+    return K
+
+
+def _vectorized_affine_scan(
+    dec: torch.Tensor,
+    v_f: torch.Tensor,
+    s0: torch.Tensor | None,
+    *,
+    const_dec: float | None = None,
+) -> torch.Tensor:
+    """Exact vectorized affine recurrence `s_t = dec_t * s_{t-1} + v_t` for `[B, T]` or `[B, T, L]`."""
+    B, T = dec.shape
+    is_vec = v_f.ndim == 3
+    dtype = v_f.dtype
+    dev = v_f.device
+    if T == 0:
+        return torch.empty_like(v_f)
+    if T == 1:
+        if s0 is None:
+            return v_f.clone()
+        d0 = dec[:, 0:1].unsqueeze(-1) if is_vec else dec[:, 0:1]
+        return d0 * s0.unsqueeze(1) + v_f
+
+    # Determine if decay is constant across all (b, t)
+    c_val = const_dec
+    if c_val is None and B > 0:
+        c0 = float(dec[0, 0].item())
+        if bool((dec == c0).all().item()):
+            c_val = c0
+
+    # Fast path 1: dec == 1.0 everywhere -> torch.cumsum
+    if c_val == 1.0:
+        out = torch.cumsum(v_f, dim=1)
+        if s0 is not None:
+            out = out + s0.unsqueeze(1)
+        return out
+
+    # Fast path 2: constant scalar dec == c (|c| <= 1.0, T <= 512) -> lower-triangular Toeplitz GEMM
+    if c_val is not None:
+        if c_val == 0.0:
+            return v_f.clone()
+        if abs(c_val) <= 1.0 and T <= 512:
+            K = _get_toeplitz_kernel(T, c_val, dtype, dev)
+            out = torch.matmul(K, v_f) if is_vec else (v_f @ K.T)
+            if s0 is not None:
+                pows = torch.pow(
+                    torch.tensor(c_val, dtype=dtype, device=dev),
+                    torch.arange(1, T + 1, dtype=dtype, device=dev),
+                )
+                if is_vec:
+                    out = out + s0.unsqueeze(1) * pows.view(1, T, 1)
+                else:
+                    out = out + s0.unsqueeze(1) * pows.unsqueeze(0)
+            return out
+
+    # Fast path 3: binary dec in {0, 1} (`since` / resetting counter) -> 3-op segmented cumsum
+    is_zero = dec == 0.0
+    if bool((is_zero | (dec == 1.0)).all().item()):
+        cs = torch.cumsum(v_f, dim=1)
+        t_idx = torch.arange(T, device=dev, dtype=torch.long).unsqueeze(0).expand(B, T)
+        last_r = torch.where(is_zero, t_idx, torch.full_like(t_idx, -1)).cummax(dim=1).values
+        has_prev = last_r >= 1
+        safe_idx = (last_r - 1).clamp(min=0)
+        if is_vec:
+            L = v_f.shape[-1]
+            prev_cs = torch.gather(cs, 1, safe_idx.unsqueeze(-1).expand(B, T, L))
+            prev_cs = torch.where(has_prev.unsqueeze(-1), prev_cs, torch.zeros_like(prev_cs))
+            out = cs - prev_cs
+            if s0 is not None:
+                out = out + torch.where((last_r < 0).unsqueeze(-1), s0.unsqueeze(1), torch.zeros_like(out))
+            return out
+        prev_cs = torch.gather(cs, 1, safe_idx)
+        prev_cs = torch.where(has_prev, prev_cs, torch.zeros_like(prev_cs))
+        out = cs - prev_cs
+        if s0 is not None:
+            out = out + torch.where(last_r < 0, s0.unsqueeze(1), torch.zeros_like(out))
+        return out
+
+    # Fast path 4: general time-varying dec -> ceil(log2 T) Hillis-Steele parallel affine prefix scan
+    a = dec.unsqueeze(-1).clone() if is_vec else dec.clone()
+    b = v_f.clone()
+    if s0 is not None:
+        b[:, 0] = b[:, 0] + (dec[:, 0:1] * s0 if is_vec else dec[:, 0] * s0)
+    stride = 1
+    while stride < T:
+        a_prev = a[:, :-stride]
+        b_prev = b[:, :-stride]
+        a_cur = a[:, stride:]
+        b_cur = b[:, stride:]
+        new_b = a_cur * b_prev + b_cur
+        new_a = a_cur * a_prev
+        b = torch.cat([b[:, :stride], new_b], dim=1)
+        a = torch.cat([a[:, :stride], new_a], dim=1)
+        stride <<= 1
+    return b
+
+
+def _assoc_group_scan(tab: torch.Tensor, elem: torch.Tensor, init_v: torch.Tensor, order: int) -> torch.Tensor:
+    """Exact ceil(log2 T) Hillis-Steele parallel associative prefix scan for finite group tables."""
+    T = elem.shape[1]
+    if T == 0:
+        return torch.empty_like(elem)
+    g = torch.remainder(elem, order)
+    g0 = tab[torch.remainder(init_v, order), g[:, 0]]
+    if T == 1:
+        return g0.unsqueeze(1)
+    g = g.clone()
+    g[:, 0] = g0
+    stride = 1
+    while stride < T:
+        g = torch.cat([g[:, :stride], tab[g[:, :-stride], g[:, stride:]]], dim=1)
+        stride <<= 1
+    return g
+
+
+def _stream_val_to(sv: StreamVal, dev: torch.device) -> StreamVal:
+    return StreamVal(
+        data=sv.data.to(dev),
+        kind=sv.kind,
+        is_none=None if sv.is_none is None else sv.is_none.to(dev),
+        domain=sv.domain,
+        elem=sv.elem,
+        dict_state=(sv.dict_state.to(dev) if isinstance(sv.dict_state, _ScalarDictState) else sv.dict_state),
+        dict_val_kind=sv.dict_val_kind,
+        dict_val_elem=sv.dict_val_elem,
+        dict_val_len=sv.dict_val_len,
+        dict_val_domain=sv.dict_val_domain,
+        dict_mode=sv.dict_mode,
+    )
 
 # --- Vectorized exact PyTorch symbolic evaluator -------------------------------------------------
 
@@ -80,12 +238,38 @@ class _ScalarDictState:
             return self._wmat_cache
         dec_c = self.dec[b_start:b_end]
         Bc = int(dec_c.shape[0])
-        W = torch.zeros((Bc, T, T), dtype=dec_c.dtype, device=dec_c.device)
-        if T > 0:
-            W[:, 0, 0] = 1.0
-            for t in range(1, T):
-                W[:, t, :t] = W[:, t - 1, :t] * dec_c[:, t : t + 1]
-                W[:, t, t] = 1.0
+        if T == 0:
+            W = torch.zeros((Bc, 0, 0), dtype=dec_c.dtype, device=dec_c.device)
+        elif T == 1:
+            W = torch.ones((Bc, 1, 1), dtype=dec_c.dtype, device=dec_c.device)
+        else:
+            # Fast path 1: constant scalar decay across k >= 1 -> cached Toeplitz kernel
+            d_tail = dec_c[:, 1:]
+            W = None
+            if Bc > 0:
+                c0 = float(d_tail[0, 0].item())
+                if abs(c0) <= 1.0 and T <= 512 and bool((d_tail == c0).all().item()):
+                    W = _get_toeplitz_kernel(T, c0, dec_c.dtype, dec_c.device).unsqueeze(0).expand(Bc, T, T)
+            if W is None:
+                # General vectorized path: cumsum(log |dec|) with zero-reset segments & sign parity
+                d_eff = dec_c.clone()
+                d_eff[:, 0] = 1.0
+                seg = (d_eff == 0.0).to(torch.int64).cumsum(dim=1)
+                t_idx = torch.arange(T, device=dec_c.device)
+                causal = (t_idx[:, None] >= t_idx[None, :]).unsqueeze(0)
+                valid = causal & (seg[:, :, None] == seg[:, None, :])
+                abs_d = d_eff.abs()
+                log_d = torch.where(abs_d > 0.0, torch.log(abs_d.clamp(min=1e-300)), torch.zeros_like(abs_d))
+                log_cs = torch.cumsum(log_d, dim=1)
+                diff = torch.where(
+                    valid,
+                    log_cs[:, :, None] - log_cs[:, None, :],
+                    torch.zeros((), dtype=dec_c.dtype, device=dec_c.device),
+                )
+                W = torch.where(valid, torch.exp(diff), torch.zeros((), dtype=dec_c.dtype, device=dec_c.device))
+                if bool((d_eff < 0.0).any().item()):
+                    neg_cnt = (d_eff < 0.0).to(torch.int64).cumsum(dim=1)
+                    W = torch.where(((neg_cnt[:, :, None] - neg_cnt[:, None, :]) & 1) == 1, -W, W)
         if b_start == 0 and b_end == B_full:
             self._wmat_cache = W
         return W
@@ -148,12 +332,13 @@ def eval_program(
     vocab_size: int | None = None,
     hole_fn: Callable[[list[StreamVal], Type], StreamVal] | None = None,
     dtype: torch.dtype = torch.float64,
-    initial_env: dict[str, StreamVal] | None = None,
+    initial_env: MutableMapping[str, StreamVal] | None = None,
     skip_check: bool = False,
+    already_expanded: bool = False,
 ) -> EvalResult:
     """Evaluate a shrdlu v4 `Program` exactly on input batch `x` of shape `[B, T]`."""
     _ = skip_check
-    expanded = expand_macros(prog)
+    expanded = prog if already_expanded else expand_macros(prog)
     dev = x.device
     B, T = x.shape
     if T > prog.n:
@@ -243,30 +428,123 @@ def eval_program(
     if eff_out is not None:
         static_ints["out"] = eff_out
 
-    def _eval_static_int(expr: Any, env: dict[str, StreamVal], sints: dict[str, int]) -> int:
+    def _try_eval_static_int(
+        expr: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int], *, allow_eval: bool = True
+    ) -> int | None:
         if _is_int_val(expr):
             return int(expr)
-        if isinstance(expr, str) and expr in sints:
-            return sints[expr]
+        if isinstance(expr, str):
+            return sints.get(expr)
         if isinstance(expr, list) and expr:
             h = expr[0]
             if h == "+" and len(expr) == 3:
-                return _eval_static_int(expr[1], env, sints) + _eval_static_int(expr[2], env, sints)
+                a = _try_eval_static_int(expr[1], env, sints, allow_eval=allow_eval)
+                if a is None:
+                    return None
+                b = _try_eval_static_int(expr[2], env, sints, allow_eval=allow_eval)
+                return None if b is None else a + b
             if h == "-" and len(expr) == 3:
-                return _eval_static_int(expr[1], env, sints) - _eval_static_int(expr[2], env, sints)
+                a = _try_eval_static_int(expr[1], env, sints, allow_eval=allow_eval)
+                if a is None:
+                    return None
+                b = _try_eval_static_int(expr[2], env, sints, allow_eval=allow_eval)
+                return None if b is None else a - b
             if h == "-" and len(expr) == 2:
-                return -_eval_static_int(expr[1], env, sints)
+                a = _try_eval_static_int(expr[1], env, sints, allow_eval=allow_eval)
+                return None if a is None else -a
             if h == "div" and len(expr) == 3:
-                return _eval_static_int(expr[1], env, sints) // _eval_static_int(expr[2], env, sints)
+                a = _try_eval_static_int(expr[1], env, sints, allow_eval=allow_eval)
+                if a is None:
+                    return None
+                b = _try_eval_static_int(expr[2], env, sints, allow_eval=allow_eval)
+                return None if (b is None or b == 0) else a // b
             if h == "len" and len(expr) == 2:
-                sv = eval_expr(expr[1], env, sints, None)
+                inner = expr[1]
+                if isinstance(inner, list) and inner:
+                    if inner[0] == "vec":
+                        return len(inner) - 1
+                    if inner[0] == "vec-of" and len(inner) == 3 and isinstance(inner[1], list) and len(inner[1]) == 2:
+                        return _try_eval_static_int(inner[1][1], env, sints, allow_eval=allow_eval)
+                if isinstance(inner, str):
+                    sv_c = env.get(inner)
+                    if sv_c is not None and sv_c.kind == "vec":
+                        return int(sv_c.data.shape[-1])
+                if not allow_eval:
+                    return None
+                sv = eval_expr(inner, env, sints, None)
                 return int(sv.data.shape[-1])
             if h == "domain" and len(expr) == 2:
-                sv = eval_expr(expr[1], env, sints, None)
-                if sv.domain is None:
-                    raise ValueError(f"(domain ...) called on int without static domain: {expr[1]!r}")
-                return int(sv.domain)
-        raise ValueError(f"expected compile-time integer, got {expr!r}")
+                inner = expr[1]
+                if isinstance(inner, str):
+                    sv_c = env.get(inner)
+                    if sv_c is not None:
+                        return None if sv_c.domain is None else int(sv_c.domain)
+                if not allow_eval:
+                    return None
+                sv = eval_expr(inner, env, sints, None)
+                return None if sv.domain is None else int(sv.domain)
+        return None
+
+    def _eval_static_int(expr: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int]) -> int:
+        res = _try_eval_static_int(expr, env, sints, allow_eval=True)
+        if res is None:
+            raise ValueError(f"expected compile-time integer, got {expr!r}")
+        return res
+
+    def _try_eval_const_lit_vec(expr: Any) -> tuple[torch.Tensor, str, torch.Tensor | None] | None:
+        """If `expr` is `(vec lit_0 ... lit_{K-1})` of scalar literals, return `(vals_1d, elem_kind, none_1d)`."""
+        if not (isinstance(expr, list) and expr and expr[0] == "vec"):
+            return None
+        elems = expr[1:]
+        K = len(elems)
+        if K == 0:
+            return torch.zeros((0,), dtype=dtype, device=dev), "real", None
+        vals: list[Any] = []
+        nones: list[bool] | None = None
+        has_real = False
+        has_int = False
+        for i, e in enumerate(elems):
+            if isinstance(e, list):
+                return None
+            if e is True or e == "#t":
+                vals.append(True)
+            elif e is False or e == "#f":
+                vals.append(False)
+            elif _is_neg_inf(e):
+                has_real = True
+                vals.append(float("-inf"))
+            elif isinstance(e, int) and not isinstance(e, bool):
+                has_int = True
+                vals.append(e)
+            elif isinstance(e, float):
+                has_real = True
+                vals.append(e)
+            elif asm.is_str_lit(e):
+                has_int = True
+                vals.append(resolve_str_lit(e))
+            elif _is_sym(e):
+                if e == "'none":
+                    has_int = True
+                    vals.append(0)
+                    if nones is None:
+                        nones = [False] * K
+                    nones[i] = True
+                elif e in label_map:
+                    has_int = True
+                    vals.append(label_map[e])
+                else:
+                    return None
+            else:
+                return None
+        if has_real:
+            t1d = torch.tensor([float(v) for v in vals], dtype=dtype, device=dev)
+            return t1d, "real", None
+        if has_int:
+            t1d = torch.tensor([int(v) for v in vals], dtype=torch.long, device=dev)
+            n1d = torch.tensor(nones, dtype=torch.bool, device=dev) if nones is not None else None
+            return t1d, "int", n1d
+        t1d = torch.tensor([bool(v) for v in vals], dtype=torch.bool, device=dev)
+        return t1d, "bool", None
 
     def _has_at(expr: Any, jvar: str) -> bool:
         if not isinstance(expr, list) or not expr:
@@ -333,9 +611,36 @@ def eval_program(
         return ad, bd, ("real" if use_real else "int"), None, nm
 
     def _eval_vec_of_fast(
-        ivar: str, C: int, body: Any, env: dict[str, StreamVal], sints: dict[str, int], jvar: str | None
+        ivar: str, C: int, body: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int], jvar: str | None
     ) -> StreamVal | None:
-        """O(B*T) vectorized fast-paths for large-C `vec-of` (one-hot and sparse vote patterns)."""
+        """O(B*T) vectorized fast-paths for large-C `vec-of` (one-hot, sparse vote, and cumsum patterns)."""
+        # Pattern 0: `(cumsum v)` = `(vec-of (i (len v)) (+ (vec-of (k (+ i 1)) (ref v k))))`
+        if (
+            isinstance(body, list)
+            and len(body) == 2
+            and body[0] == "+"
+            and isinstance(body[1], list)
+            and len(body[1]) == 3
+            and body[1][0] == "vec-of"
+        ):
+            kvar, kbound = body[1][1]
+            kbody = body[1][2]
+            if (
+                kbound == ["+", ivar, 1]
+                and isinstance(kbody, list)
+                and len(kbody) == 3
+                and kbody[0] == "ref"
+                and kbody[2] == kvar
+                and not _mentions(kbody[1], ivar)
+                and not _mentions(kbody[1], kvar)
+            ):
+                v_sv = eval_expr(kbody[1], env, sints, jvar)
+                if v_sv.kind == "vec" and v_sv.data.shape[-1] == C:
+                    if v_sv.elem == "real":
+                        return StreamVal(torch.cumsum(v_sv.as_float(), dim=-1), "vec", elem="real")
+                    nm = v_sv.is_none.to(torch.long).cumsum(dim=-1) > 0 if v_sv.is_none is not None else None
+                    return StreamVal(torch.cumsum(v_sv.data.to(torch.long), dim=-1), "vec", is_none=nm, elem="int")
+
         force_real = False
         inner = body
         if isinstance(inner, list) and len(inner) == 2 and inner[0] == "real":
@@ -371,16 +676,27 @@ def eval_program(
                     res.scatter_(-1, idx, src)
                     return StreamVal(res, "vec", elem=out_el)
 
-            # Pattern 2: sparse `(vote ...)` expanded to `(if (not (and (vec-of (_i (len targets)) (not (= ivar (ref targets _i)))))) hi lo)`
+            # Pattern 2: sparse `(vote ...)` expanded `(in? ivar targets)`
             if _is_num(hi_e) and _is_num(lo_e):
                 targets_expr = _match_expanded_in_set(cond, ivar)
                 if targets_expr is not None:
-                    tvec = eval_expr(targets_expr, env, sints, jvar)
                     use_real = force_real or (isinstance(hi_e, float) and not hi_e.is_integer()) or (
                         isinstance(lo_e, float) and not lo_e.is_integer()
                     )
                     out_dt = dtype if use_real else torch.long
                     out_el = "real" if use_real else "int"
+                    lit_v = _try_eval_const_lit_vec(targets_expr)
+                    if lit_v is not None:
+                        tids_1d, _, tnone_1d = lit_v
+                        tids_1d = tids_1d.to(torch.long)
+                        valid_1d = (tids_1d >= 0) & (tids_1d < C)
+                        if tnone_1d is not None:
+                            valid_1d = valid_1d & (~tnone_1d)
+                        row = torch.full((C,), float(lo_e) if use_real else int(lo_e), dtype=out_dt, device=dev)
+                        if bool(valid_1d.any().item()):
+                            row[tids_1d[valid_1d]] = float(hi_e) if use_real else int(hi_e)
+                        return StreamVal(row.view(1, 1, C).expand(B, T, C), "vec", elem=out_el)
+                    tvec = eval_expr(targets_expr, env, sints, jvar)
                     base_shape = tvec.data.shape[:-1]
                     res = torch.full((*base_shape, C), float(lo_e) if use_real else int(lo_e), dtype=out_dt, device=dev)
                     tids = tvec.data.to(torch.long)
@@ -401,40 +717,154 @@ def eval_program(
             return any(_mentions(e, var) for e in expr)
         return False
 
-    def _match_expanded_in_set(cond: Any, ivar: str) -> Any | None:
-        """Recognize expanded `(in? ivar targets)` so 50k-vocab `vote` runs in O(B*T*K)."""
-        # (not (and (vec-of (_i (len targets)) (not (= ivar (ref targets _i))))))
-        # or (not (and (vec-of (_i1 (len (vec-of (_i2 (len targets)) (= ivar (ref targets _i2))))) (not (ref ... _i1)))))
-        if not (isinstance(cond, list) and len(cond) == 2 and cond[0] == "not"):
+    def _match_eq_ref_vec_of(arr: Any) -> tuple[Any, Any] | None:
+        """Match `(vec-of (j (len vals)) (= x (ref vals j)))` (or reversed `=`), returning `(x, vals)`."""
+        if not (isinstance(arr, list) and len(arr) == 3 and arr[0] == "vec-of"):
             return None
-        inner = cond[1]
-        if not (isinstance(inner, list) and len(inner) == 2 and inner[0] == "and"):
+        iv2, b2 = arr[1]
+        body2 = arr[2]
+        if not (
+            isinstance(b2, list)
+            and len(b2) == 2
+            and b2[0] == "len"
+            and isinstance(body2, list)
+            and len(body2) == 3
+            and body2[0] == "="
+        ):
             return None
-        vo = inner[1]
-        if not (isinstance(vo, list) and len(vo) == 3 and vo[0] == "vec-of"):
-            return None
-        bound = vo[1][1]
-        if isinstance(bound, list) and len(bound) == 2 and bound[0] == "len":
-            arr = bound[1]
-            # Unwrap inner (vec-of (_j (len targets)) (= ivar (ref targets _j)))
-            if isinstance(arr, list) and len(arr) == 3 and arr[0] == "vec-of":
-                iv2, b2 = arr[1]
-                body2 = arr[2]
-                if (
-                    isinstance(b2, list)
-                    and len(b2) == 2
-                    and b2[0] == "len"
-                    and isinstance(body2, list)
-                    and len(body2) == 3
-                    and body2[0] == "="
-                    and body2[1] == ivar
-                    and isinstance(body2[2], list)
-                    and body2[2] == ["ref", b2[1], iv2]
-                ):
-                    return b2[1]
+        vals_e = b2[1]
+        ref_pat = ["ref", vals_e, iv2]
+        if body2[2] == ref_pat and not _mentions(body2[1], iv2):
+            return body2[1], vals_e
+        if body2[1] == ref_pat and not _mentions(body2[2], iv2):
+            return body2[2], vals_e
         return None
 
-    def eval_expr(expr: Any, env: dict[str, StreamVal], sints: dict[str, int], jvar: str | None) -> StreamVal:
+    def _match_expanded_in_set_any(expr: Any) -> tuple[Any, Any] | None:
+        """Recognize `(in? x vals)` in unexpanded, 2-`vec-of`, 1-`vec-of`, or `let`-bound form; return `(x, vals)`."""
+        if not isinstance(expr, list) or not expr:
+            return None
+        h = expr[0]
+        if h == "in?" and len(expr) == 3:
+            return expr[1], expr[2]
+        # `let`-bound intermediate: `(let ((_m (vec-of (_i1 (len vs)) (= x (ref vs _i1))))) (not (and (vec-of (_i2 (len _m)) (not (ref _m _i2))))))`
+        if h == "let" and len(expr) == 3 and isinstance(expr[1], list) and len(expr[1]) == 1:
+            mv, arr = expr[1][0]
+            body = expr[2]
+            if (
+                isinstance(body, list)
+                and len(body) == 2
+                and body[0] == "not"
+                and isinstance(body[1], list)
+                and len(body[1]) == 2
+                and body[1][0] == "and"
+                and isinstance(body[1][1], list)
+                and len(body[1][1]) == 3
+                and body[1][1][0] == "vec-of"
+            ):
+                vo = body[1][1]
+                iv2, b2 = vo[1]
+                if b2 == ["len", mv] and vo[2] == ["not", ["ref", mv, iv2]]:
+                    return _match_eq_ref_vec_of(arr)
+            return None
+        if h == "not" and len(expr) == 2:
+            inner = expr[1]
+            if not (isinstance(inner, list) and len(inner) == 2 and inner[0] == "and"):
+                return None
+            vo = inner[1]
+            if not (isinstance(vo, list) and len(vo) == 3 and vo[0] == "vec-of"):
+                return None
+            iv1, bound = vo[1]
+            vbody = vo[2]
+            if not (isinstance(bound, list) and len(bound) == 2 and bound[0] == "len"):
+                return None
+            if not (isinstance(vbody, list) and len(vbody) == 2 and vbody[0] == "not"):
+                return None
+            # Single-`vec-of` De Morgan form: `(not (and (vec-of (i (len vals)) (not (= x (ref vals i))))))`
+            inner_eq = vbody[1]
+            if isinstance(inner_eq, list) and len(inner_eq) == 3 and inner_eq[0] == "=":
+                vals_e = bound[1]
+                ref_pat = ["ref", vals_e, iv1]
+                if inner_eq[2] == ref_pat and not _mentions(inner_eq[1], iv1):
+                    return inner_eq[1], vals_e
+                if inner_eq[1] == ref_pat and not _mentions(inner_eq[2], iv1):
+                    return inner_eq[2], vals_e
+            # Two-`vec-of` form: `(not (and (vec-of (i1 (len arr)) (not (ref arr i1)))))`
+            arr = bound[1]
+            if inner_eq == ["ref", arr, iv1]:
+                return _match_eq_ref_vec_of(arr)
+        return None
+
+    def _match_expanded_in_set(cond: Any, ivar: str) -> Any | None:
+        """Recognize expanded `(in? ivar targets)` so 50k-vocab `vote` runs in O(B*T*K)."""
+        m = _match_expanded_in_set_any(cond)
+        if m is not None and m[0] == ivar and not _mentions(m[1], ivar):
+            return m[1]
+        return None
+
+    def _eval_in_set(
+        x_expr: Any, vals_expr: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int], jvar: str | None
+    ) -> StreamVal:
+        """Direct O(B*T*K) vectorized membership test for `(in? x vals)`."""
+        x_sv = eval_expr(x_expr, env, sints, jvar)
+        lit = _try_eval_const_lit_vec(vals_expr)
+        if lit is not None:
+            vals_1d, v_elem, none_1d = lit
+            K = int(vals_1d.shape[0])
+            if K == 0:
+                return StreamVal(torch.zeros(x_sv.data.shape, dtype=torch.bool, device=dev), "bool")
+            if x_sv.kind == "real" or v_elem == "real":
+                xd = x_sv.as_float().unsqueeze(-1)
+                vd = vals_1d.to(dtype)
+                eq = torch.isclose(xd, vd, atol=1e-7, rtol=1e-6)
+                if x_sv.is_none is not None or none_1d is not None:
+                    na = x_sv.is_none.unsqueeze(-1).expand_as(eq) if x_sv.is_none is not None else torch.zeros_like(eq)
+                    nb = none_1d.expand_as(eq) if none_1d is not None else torch.zeros_like(eq)
+                    eq = torch.where(na | nb, na & nb, eq)
+                return StreamVal(eq.any(dim=-1), "bool")
+            xd = x_sv.data.to(torch.long)
+            vd = vals_1d.to(torch.long)
+            if none_1d is None:
+                if K <= 16:
+                    hit = (xd.unsqueeze(-1) == vd).any(dim=-1)
+                else:
+                    hit = torch.isin(xd, vd)
+                if x_sv.is_none is not None:
+                    hit = hit & (~x_sv.is_none)
+                return StreamVal(hit, "bool")
+            non_none_vd = vd[~none_1d]
+            if non_none_vd.numel() > 0:
+                hit = (xd.unsqueeze(-1) == non_none_vd).any(dim=-1) if non_none_vd.numel() <= 16 else torch.isin(xd, non_none_vd)
+            else:
+                hit = torch.zeros_like(xd, dtype=torch.bool)
+            if x_sv.is_none is not None:
+                hit = torch.where(x_sv.is_none, torch.ones_like(hit), hit)
+            return StreamVal(hit, "bool")
+
+        v_sv = eval_expr(vals_expr, env, sints, jvar)
+        if jvar is not None:
+            x_is_g = x_sv.data.ndim == 3
+            v_is_g = v_sv.data.ndim == 4
+            if x_is_g and not v_is_g:
+                v_sv = _expand_to_grid(v_sv, "q")
+            elif v_is_g and not x_is_g:
+                x_sv = _expand_to_grid(x_sv, "q")
+        K = int(v_sv.data.shape[-1])
+        if K == 0:
+            return StreamVal(torch.zeros(x_sv.data.shape, dtype=torch.bool, device=dev), "bool")
+        if x_sv.kind == "real" or v_sv.elem == "real":
+            eq = torch.isclose(x_sv.as_float().unsqueeze(-1), v_sv.as_float(), atol=1e-7, rtol=1e-6)
+        else:
+            eq = x_sv.data.to(torch.long).unsqueeze(-1) == v_sv.data.to(torch.long)
+        if x_sv.is_none is not None or v_sv.is_none is not None:
+            na = x_sv.is_none.unsqueeze(-1).expand_as(eq) if x_sv.is_none is not None else torch.zeros_like(eq)
+            nb = v_sv.is_none.expand_as(eq) if v_sv.is_none is not None else torch.zeros_like(eq)
+            eq = torch.where(na | nb, na & nb, eq)
+        return StreamVal(eq.any(dim=-1), "bool")
+
+    dev_cache: dict[str, StreamVal] = {}
+
+    def eval_expr(expr: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int], jvar: str | None) -> StreamVal:
         # Literals & variables
         if expr is True or expr == "#t":
             return make_const_scalar(True, "bool")
@@ -455,39 +885,83 @@ def eval_program(
                 return make_const_scalar(label_map[expr], "int", domain=eff_out)
             raise ValueError(f"unexpected symbol literal {expr!r}")
         if isinstance(expr, str):
-            if expr in env:
-                return env[expr]
+            sv = env.get(expr)
+            if sv is not None:
+                if isinstance(sv, StreamVal) and (
+                    sv.data.device != dev or (sv.is_none is not None and sv.is_none.device != dev)
+                ):
+                    cached = dev_cache.get(expr)
+                    if cached is None:
+                        cached = _stream_val_to(sv, dev)
+                        dev_cache[expr] = cached
+                    return cached
+                return sv
             raise ValueError(f"unbound variable {expr!r}")
 
         if not isinstance(expr, list) or not expr:
             raise ValueError(f"malformed expression {expr!r}")
         h = expr[0]
 
-        # Bindings
+        # Direct unexpanded `(in? x vals)` support
+        if h == "in?" and len(expr) == 3:
+            return _eval_in_set(expr[1], expr[2], env, sints, jvar)
+
+        # Bindings (zero-copy in-place mutation + restore on top map)
         if h in ("let", "let*"):
-            loc = dict(env)
-            ls = dict(sints)
             if h == "let":
-                vals = [eval_expr(b[1], env, sints, jvar) for b in expr[1]]
-                for b, v in zip(expr[1], vals):
-                    loc[b[0]] = v
-                    try:
-                        ls[b[0]] = _eval_static_int(b[1], env, sints)
-                    except Exception:
-                        pass
-            else:
-                for b in expr[1]:
-                    v = eval_expr(b[1], loc, ls, jvar)
-                    loc[b[0]] = v
-                    try:
-                        ls[b[0]] = _eval_static_int(b[1], loc, ls)
-                    except Exception:
-                        pass
-            res = None
-            for b in expr[2:]:
-                res = eval_expr(b, loc, ls, jvar)
-            assert res is not None
-            return res
+                in_m = _match_expanded_in_set_any(expr)
+                if in_m is not None:
+                    return _eval_in_set(in_m[0], in_m[1], env, sints, jvar)
+            top_map: dict[str, StreamVal] = env.maps[0] if isinstance(env, ChainMap) else env  # type: ignore[assignment]
+            saved_e: dict[str, Any] = {}
+            saved_s: dict[str, Any] = {}
+            try:
+                if h == "let":
+                    vals = [eval_expr(b[1], env, sints, jvar) for b in expr[1]]
+                    sis = [_try_eval_static_int(b[1], env, sints, allow_eval=False) for b in expr[1]]
+                    for b, v, si in zip(expr[1], vals, sis):
+                        nm = b[0]
+                        if nm not in saved_e:
+                            saved_e[nm] = top_map.get(nm, _MISSING)
+                            saved_s[nm] = sints.get(nm, _MISSING)
+                        top_map[nm] = v
+                        if si is not None:
+                            sints[nm] = si
+                        elif isinstance(b[1], list) and b[1][:1] in (["len"], ["domain"]) and v.kind == "int":
+                            sints[nm] = int(v.data[0, 0].item())
+                        elif nm in sints:
+                            del sints[nm]
+                else:
+                    for b in expr[1]:
+                        nm = b[0]
+                        v = eval_expr(b[1], env, sints, jvar)
+                        si = _try_eval_static_int(b[1], env, sints, allow_eval=False)
+                        if nm not in saved_e:
+                            saved_e[nm] = top_map.get(nm, _MISSING)
+                            saved_s[nm] = sints.get(nm, _MISSING)
+                        top_map[nm] = v
+                        if si is not None:
+                            sints[nm] = si
+                        elif isinstance(b[1], list) and b[1][:1] in (["len"], ["domain"]) and v.kind == "int":
+                            sints[nm] = int(v.data[0, 0].item())
+                        elif nm in sints:
+                            del sints[nm]
+                res = None
+                for b in expr[2:]:
+                    res = eval_expr(b, env, sints, jvar)
+                assert res is not None
+                return res
+            finally:
+                for nm, old in saved_e.items():
+                    if old is _MISSING:
+                        top_map.pop(nm, None)
+                    else:
+                        top_map[nm] = old
+                for nm, old in saved_s.items():
+                    if old is _MISSING:
+                        sints.pop(nm, None)
+                    else:
+                        sints[nm] = old
 
         # Honest hole
         if h == "?":
@@ -513,7 +987,10 @@ def eval_program(
 
         # Intrinsics & numeric casts
         if h == "len":
-            sv = eval_expr(expr[1], env, sints, jvar)
+            inner = expr[1]
+            if isinstance(inner, list) and inner and inner[0] == "vec":
+                return make_const_scalar(len(inner) - 1, "int")
+            sv = eval_expr(inner, env, sints, jvar)
             return make_const_scalar(int(sv.data.shape[-1]), "int")
 
         if h == "domain":
@@ -586,41 +1063,38 @@ def eval_program(
                     out_n[:, k:] = src.is_none[:, : T - k] if src.is_none is not None else False
             return StreamVal(out_d, src.kind, is_none=out_n, domain=src.domain)
 
-        # Causal scans
+        # Causal scans (vectorized: cumsum / Toeplitz GEMM / segmented cumsum / Hillis-Steele)
         if h in ("scan", "scan~"):
-            dec = eval_expr(expr[1], env, sints, jvar).as_float()
+            const_dec = float(expr[1]) if _is_num(expr[1]) else None
+            dec = eval_expr(expr[1], env, sints, jvar).as_float().to(dtype)
             val = eval_expr(expr[2], env, sints, jvar)
             init_sv = eval_expr(expr[3], env, sints, jvar) if len(expr) == 4 else None
             is_vec = val.kind == "vec"
-            v_f = val.as_float()
+            v_f = val.as_float().to(dtype)
             if is_vec:
                 L = v_f.shape[-1]
-                s = (
-                    init_sv.as_float()[:, 0, :].clone()
+                s0 = (
+                    init_sv.as_float().to(dtype)[:, 0, :]
                     if (init_sv is not None and init_sv.kind == "vec")
                     else (
-                        init_sv.as_float()[:, 0:1].expand(B, L).clone()
+                        init_sv.as_float().to(dtype)[:, 0:1].expand(B, L)
                         if init_sv is not None
-                        else torch.zeros((B, L), dtype=dtype, device=dev)
+                        else None
                     )
                 )
-                out = torch.empty((B, T, L), dtype=dtype, device=dev)
-                for t in range(T):
-                    s = dec[:, t : t + 1] * s + v_f[:, t, :]
-                    out[:, t, :] = s
+                out = _vectorized_affine_scan(dec, v_f, s0, const_dec=const_dec)
                 return StreamVal(out, "vec", elem="real")
-            s = init_sv.as_float()[:, 0].clone() if init_sv is not None else torch.zeros((B,), dtype=dtype, device=dev)
-            out = torch.empty((B, T), dtype=dtype, device=dev)
-            for t in range(T):
-                s = dec[:, t] * s + v_f[:, t]
-                out[:, t] = s
-            is_int_scan = (
+            s0 = init_sv.as_float().to(dtype)[:, 0] if init_sv is not None else None
+            out = _vectorized_affine_scan(dec, v_f, s0, const_dec=const_dec)
+            if (
                 h == "scan"
                 and val.kind in ("int", "bool")
                 and (init_sv is None or init_sv.kind in ("int", "bool"))
-                and bool(((dec == -1) | (dec == 0) | (dec == 1)).all())
-            )
-            if is_int_scan:
+                and (
+                    (const_dec is not None and const_dec in (-1.0, 0.0, 1.0))
+                    or bool(((dec == -1) | (dec == 0) | (dec == 1)).all().item())
+                )
+            ):
                 return StreamVal(torch.round(out).to(torch.long), "int")
             return StreamVal(out, "real")
 
@@ -731,25 +1205,18 @@ def eval_program(
             grp = expr[1]
             elem = eval_expr(expr[2], env, sints, jvar).data.to(torch.long)
             init_v = eval_expr(expr[3], env, sints, jvar).data[:, 0].to(torch.long) if len(expr) == 4 else torch.zeros((B,), dtype=torch.long, device=dev)
-            out = torch.empty((B, T), dtype=torch.long, device=dev)
             if grp == "s3-mul":
-                s = init_v.clone()
-                for t in range(T):
-                    s = s3_tab[s, elem[:, t] % 6]
-                    out[:, t] = s
-                return StreamVal(out, "int", domain=6)
+                return StreamVal(_assoc_group_scan(s3_tab, elem, init_v, 6), "int", domain=6)
             if grp == "d4-mul":
-                s = init_v.clone()
-                for t in range(T):
-                    s = d4_tab[s, elem[:, t] % 8]
-                    out[:, t] = s
-                return StreamVal(out, "int", domain=8)
+                return StreamVal(_assoc_group_scan(d4_tab, elem, init_v, 8), "int", domain=8)
             if isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
                 p = _eval_static_int(grp[1], env, sints)
-                s = init_v.clone() % p
-                for t in range(T):
-                    s = (s + elem[:, t]) % p
-                    out[:, t] = s
+                if T == 0:
+                    return StreamVal(torch.empty((B, 0), dtype=torch.long, device=dev), "int", domain=p)
+                out = torch.remainder(
+                    torch.cumsum(torch.remainder(elem, p), dim=1) + torch.remainder(init_v, p).unsqueeze(1),
+                    p,
+                )
                 return StreamVal(out, "int", domain=p)
             raise ValueError(f"unknown scan-group {grp!r}")
 
@@ -840,6 +1307,16 @@ def eval_program(
         if h == "vec":
             if len(expr) == 1:
                 return StreamVal(torch.zeros((B, T, 0), dtype=dtype, device=dev), "vec", elem="real")
+            lit_v = _try_eval_const_lit_vec(expr)
+            if lit_v is not None:
+                t1d, el, n1d = lit_v
+                K = int(t1d.shape[0])
+                return StreamVal(
+                    t1d.view(1, 1, K).expand(B, T, K),
+                    "vec",
+                    is_none=(n1d.view(1, 1, K).expand(B, T, K) if n1d is not None else None),
+                    elem=el,
+                )
             items = [eval_expr(e, env, sints, jvar) for e in expr[1:]]
             in_g = any(it.data.ndim == 3 for it in items)
             if in_g:
@@ -872,13 +1349,25 @@ def eval_program(
             fast = _eval_vec_of_fast(ivar, C, body, env, sints, jvar)
             if fast is not None:
                 return fast
+            # Zero-copy in-place mutation of `top_map[ivar]` and `sints[ivar]`
+            top_map = env.maps[0] if isinstance(env, ChainMap) else env  # type: ignore[assignment]
+            prev_e = top_map.get(ivar, _MISSING)
+            prev_s = sints.get(ivar, _MISSING)
             items = []
-            for ci in range(C):
-                loc = dict(env)
-                loc[ivar] = make_const_scalar(ci, "int", domain=C)
-                ls = dict(sints)
-                ls[ivar] = ci
-                items.append(eval_expr(body, loc, ls, jvar))
+            try:
+                for ci in range(C):
+                    top_map[ivar] = make_const_scalar(ci, "int", domain=C)
+                    sints[ivar] = ci
+                    items.append(eval_expr(body, env, sints, jvar))
+            finally:
+                if prev_e is _MISSING:
+                    top_map.pop(ivar, None)
+                else:
+                    top_map[ivar] = prev_e
+                if prev_s is _MISSING:
+                    sints.pop(ivar, None)
+                else:
+                    sints[ivar] = prev_s
             in_g = any(it.data.ndim == 3 for it in items)
             if in_g:
                 items = [_expand_to_grid(it, "q") if it.data.ndim == 2 else it for it in items]
@@ -1082,6 +1571,27 @@ def eval_program(
 
         # Boolean ops
         if h == "not":
+            # Fast-path 1: expanded `(in? x vals)` -> direct O(B*T*K) vectorized membership check
+            in_m = _match_expanded_in_set_any(expr)
+            if in_m is not None:
+                return _eval_in_set(in_m[0], in_m[1], env, sints, jvar)
+            # Fast-path 2: 1-arg `(or v)` = `(not (and (vec-of (i (len v)) (not (ref v i)))))`
+            inner = expr[1]
+            if (
+                isinstance(inner, list)
+                and len(inner) == 2
+                and inner[0] == "and"
+                and isinstance(inner[1], list)
+                and len(inner[1]) == 3
+                and inner[1][0] == "vec-of"
+            ):
+                vo = inner[1]
+                iv, bnd = vo[1]
+                if isinstance(bnd, list) and len(bnd) == 2 and bnd[0] == "len" and vo[2] == ["not", ["ref", bnd[1], iv]]:
+                    v = eval_expr(bnd[1], env, sints, jvar)
+                    if v.data.shape[-1] == 0:
+                        return make_const_scalar(False, "bool")
+                    return StreamVal(v.data.to(torch.bool).any(dim=-1), "bool")
             a = eval_expr(expr[1], env, sints, jvar)
             return StreamVal(~a.data.to(torch.bool), "bool")
 
@@ -1299,46 +1809,34 @@ def eval_program(
 
         raise ValueError(f"unsupported shrdlu core form {h!r}")
 
-    env = dict(base_env)
     if initial_env:
-        for k, sv in initial_env.items():
-            if k in base_env:
-                continue
-            if isinstance(sv, StreamVal) and (
-                sv.data.device != dev or (sv.is_none is not None and sv.is_none.device != dev)
-            ):
-                env[k] = StreamVal(
-                    data=sv.data.to(dev),
-                    kind=sv.kind,
-                    is_none=None if sv.is_none is None else sv.is_none.to(dev),
-                    domain=sv.domain,
-                    elem=sv.elem,
-                    dict_state=(
-                        sv.dict_state.to(dev)
-                        if isinstance(sv.dict_state, _ScalarDictState)
-                        else sv.dict_state
-                    ),
-                    dict_val_kind=sv.dict_val_kind,
-                    dict_val_elem=sv.dict_val_elem,
-                    dict_val_len=sv.dict_val_len,
-                    dict_val_domain=sv.dict_val_domain,
-                    dict_mode=sv.dict_mode,
-                )
+        if isinstance(initial_env, ChainMap):
+            if len(initial_env.maps) >= 8:
+                env: MutableMapping[str, StreamVal] = ChainMap(dict(base_env), dict(initial_env))
             else:
-                env[k] = sv
+                env = ChainMap(dict(base_env), *initial_env.maps)
+        else:
+            env = ChainMap(dict(base_env), initial_env)
+    else:
+        env = dict(base_env)
     sints = dict(static_ints)
     last_sv: StreamVal | None = None
     for stmt in expanded.body:
         if isinstance(stmt, list) and stmt[:1] == ["define"]:
             v = eval_expr(stmt[2], env, sints, None)
             env[stmt[1]] = v
-            try:
-                sints[stmt[1]] = _eval_static_int(stmt[2], env, sints)
-            except Exception:
-                pass
+            si = _try_eval_static_int(stmt[2], env, sints, allow_eval=False)
+            if si is not None:
+                sints[stmt[1]] = si
+            elif isinstance(stmt[2], list) and stmt[2][:1] in (["len"], ["domain"]) and v.kind == "int":
+                sints[stmt[1]] = int(v.data[0, 0].item())
         else:
             last_sv = eval_expr(stmt, env, sints, None)
     assert last_sv is not None
+    if dev_cache and isinstance(env, ChainMap):
+        for k, sv in dev_cache.items():
+            if k not in env.maps[0]:
+                env.maps[0][k] = sv
 
     logits: torch.Tensor | None = None
     if last_sv.kind == "vec":

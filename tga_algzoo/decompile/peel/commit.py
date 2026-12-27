@@ -640,23 +640,34 @@ def _commit_circuits_batched(
             batch_ok = beats_g and beats_all_m
 
     if batch_ok:
+        pre_cver = ckpt._circuits_version
+        pre_n = len(ckpt.circuits)
+        pre_last_cid = id(ckpt.circuits[-1]) if ckpt.circuits else 0
         touched = _zero_units_inplace(ckpt.remainder, all_units)
         ckpt.invalidate_remainder_units()
         _refresh_prep_rem_layers(prepared_rem, ckpt.remainder, all_units, touched)
+        committed_svs: dict[str, shrdlu.StreamVal] = {}
         for item, (nm_sv, sv_v) in zip(batch, batch_svs):
             if kl_sym_b is not None and kl_mean_b is not None:
                 item.cand.local_kl = round(kl_sym_b / float(k_b), 6)
                 item.cand.ctrl_kl = round(kl_mean_b / float(k_b), 6)
-            target_c, was_merged = ckpt.commit_circuit(item.cand)
+            target_c, was_merged = ckpt.commit_circuit(item.cand, _update_inject_cache=False)
             if target_c.name != item.cand.name:
                 state.name_redirects[item.cand.name] = target_c.name
             if vs_tr > 0:
                 _record_site_commit(state, target_c, item, vs_tr)
-            if ev_v_env is not None and sv_v is not None and not was_merged:
-                ev_v_env[target_c.name] = sv_v
+            if sv_v is not None and not was_merged:
+                committed_svs[target_c.name] = sv_v
+                if ev_v_env is not None:
+                    ev_v_env[target_c.name] = sv_v
             state.used_nms.add(target_c.name)
             state.committed.append(target_c.name)
             state.t1_committed += 1
+        ckpt._advance_inject_cache_with_delta(
+            x_val, extra_inj,
+            pre_cver=pre_cver, pre_n=pre_n, pre_last_cid=pre_last_cid,
+            new_svs=committed_svs or None,
+        )
         if ev_v_env is not None:
             cache.ev_val_n_circuits = len(ckpt.circuits)
         state.cur_kl = cum_kl
@@ -861,10 +872,19 @@ def _commit_circuit_if_cum_ok(
         if not beats_ma:
             return False, cur_cum_kl, cum_tail_kl, "mean_ablate"
 
+    pre_cver_s = ckpt._circuits_version
+    pre_n_s = len(ckpt.circuits)
+    pre_last_cid_s = id(ckpt.circuits[-1]) if ckpt.circuits else 0
     touched = _zero_units_inplace(ckpt.remainder, cand.units)
     ckpt.invalidate_remainder_units()
     _refresh_prep_rem_layers(prepared_rem, ckpt.remainder, cand.units, touched)
-    target_c, was_merged = ckpt.commit_circuit(cand)
+    target_c, was_merged = ckpt.commit_circuit(cand, _update_inject_cache=False)
+    sv_map_s = {target_c.name: sv_v} if (sv_v is not None and not was_merged) else None
+    ckpt._advance_inject_cache_with_delta(
+        x_val, extra_inj,
+        pre_cver=pre_cver_s, pre_n=pre_n_s, pre_last_cid=pre_last_cid_s,
+        new_svs=sv_map_s,
+    )
     if ev_val_env is not None and sv_v is not None and not was_merged:
         ev_val_env[target_c.name] = sv_v
     if _out_metrics is not None:
@@ -891,7 +911,7 @@ class _PeelCache:
     prep_orig: interp.PreparedListing | None = None
     cached_rs_lenses: lens.RSLenses | None = None
     rs_peeled_at_fit: int = -1
-    site_metric_cache: dict[tuple[int, str], tuple[np.ndarray, np.ndarray] | None] = field(default_factory=dict)
+    site_metric_cache: dict[Any, Any] = field(default_factory=dict)
     cached_relp: tuple[dict[str, np.ndarray], list[dict[str, Any]], dict[str, Any] | None] | None = None
     cached_hyb_run: interp.Run | None = None
     hyb_guard_run: interp.Run | None = None
@@ -900,6 +920,8 @@ class _PeelCache:
     shared_io: dict[str, Any] = field(default_factory=dict)
     ev_val_env: dict[str, Any] | None = None
     ev_val_n_circuits: int = -1
+    cached_x_val: torch.Tensor | None = None
+    cached_x_val_key: tuple[int, int] | None = None
     failed_unit_sets: set[frozenset[str]] = field(default_factory=set)
 
 

@@ -70,6 +70,62 @@ def _sim_last_where(pred_k: np.ndarray, val_v: np.ndarray, *, causal: bool) -> t
     )
 
 
+def _precompute_last_where_idx(pred_k: np.ndarray, *, causal: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute `(idx_safe, found)` once per predicate for `_apply_last_where_idx`."""
+    T_s = pred_k.shape[1]
+    t_idx = np.arange(T_s, dtype=np.int64)[None, :]
+    if causal:
+        last_w = np.maximum.accumulate(np.where(pred_k, t_idx, -1), axis=1)
+        return np.maximum(last_w, 0), (last_w >= 0)
+    last_pos = np.where(pred_k, t_idx, -1).max(axis=1)
+    return np.maximum(last_pos, 0), (last_pos >= 0)
+
+
+def _apply_last_where_idx(
+    idx_safe: np.ndarray, found: np.ndarray, val_v: np.ndarray, *, causal: bool
+) -> np.ndarray:
+    B_s, T_s = val_v.shape
+    if causal:
+        b_idx = np.arange(B_s, dtype=np.int64)[:, None]
+        return np.where(found, val_v[b_idx, idx_safe], 0.0).astype(np.float64, copy=False)
+    b_idx = np.arange(B_s, dtype=np.int64)
+    v_last = np.where(found, val_v[b_idx, idx_safe], 0.0)
+    return np.broadcast_to(v_last[:, None], (B_s, T_s)).astype(np.float64, copy=True)
+
+
+@torch.no_grad()
+def _soft_eq_weights_f32(
+    feat_q: np.ndarray,
+    feat_k: np.ndarray,
+    *,
+    causal: bool,
+    dev: torch.device | None = None,
+) -> np.ndarray:
+    """Precompute `[B, T, T]` float32 softmax attention weights for `(= (at j fk) fq)` once per query stream."""
+    T_s = feat_q.shape[1]
+    if dev is not None and dev.type in ("cuda", "mps"):
+        fq_t = torch.as_tensor(np.ascontiguousarray(feat_q, dtype=np.float32), device=dev)
+        fk_t = torch.as_tensor(np.ascontiguousarray(feat_k, dtype=np.float32), device=dev)
+        sc = (torch.abs(fq_t.unsqueeze(2) - fk_t.unsqueeze(1)) < 1e-6).to(torch.float32)
+        if causal:
+            cm = torch.triu(torch.ones((T_s, T_s), dtype=torch.bool, device=dev), diagonal=1).unsqueeze(0)
+            sc = sc.masked_fill(cm, -1e9)
+        w = torch.softmax(sc, dim=-1)
+        if causal:
+            w = w.masked_fill(cm, 0.0)
+            w = w / w.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return w.cpu().numpy()
+    sc = (np.abs(feat_q[:, :, None] - feat_k[:, None, :]) < 1e-6).astype(np.float32)
+    if causal:
+        cm = np.triu(np.ones((T_s, T_s), dtype=bool), 1)[None]
+        sc = np.where(cm, np.float32(-1e9), sc)
+    sc_max = sc.max(axis=-1, keepdims=True)
+    ex = np.exp(sc - sc_max)
+    if causal:
+        ex = np.where(cm, np.float32(0.0), ex)
+    return ex / np.maximum(ex.sum(axis=-1, keepdims=True), np.float32(1e-12))
+
+
 def _sim_select_soft_eq(feat_q: np.ndarray, feat_k: np.ndarray, val_v: np.ndarray, *, causal: bool) -> np.ndarray:
     """Exact simulation of v4 `(attend~ (j) (if (= (at j fk) fq) 1.0 0.0) (real (at j v)))`."""
     T_s = feat_q.shape[1]
@@ -201,11 +257,11 @@ def _lift_btga_routing_circuits(
             w_read_mat=W_v_bt,
             a_tr_mat=(ov_tr_l.reshape(-1, H * D) if not last_only_l else None),
             max_k=12, bank_route_w_fn=bank_route_w_fn,
+            lift_ctx=lift_ctx, device=dev,
         )
 
         excl_layer: set[str] = {f"L{li} OV {hi}.{ci}" for (li, hi, ci) in claimed_ov if li == l}
         excl_layer |= {f"L{li} MLP {mi}" for (li, mi) in claimed_mlp if li == l}
-        excl_ov_only = excl_layer | {f"L{l} MLP {mi}" for mi in range(ly.mlp.shape[0])}
         layer_taken: set[str] = set(excl_layer)
         run_causal = (not cfg.skip_local_causal) and (val_kl_on_off is not None) and (cfg.verify_subcircuit or not scan_all_band_units)
         n_causal_checks = 0
@@ -408,15 +464,22 @@ def _lift_btga_routing_circuits(
                     if kp_pos:
                         _add_k_toks([kp_pos[0]])
 
-            W_v_h = np.stack([ly.ov[h, c, 1] for c in unclaimed_chs], axis=0).astype(np.float32)
-            sr_v = _sr_batch(l, W_v_h)
-            v_pks = _extract_slens_peaks_batch(sr_v, max_tokens=max_set)
-            del sr_v
-            # Also compute batched S-lens on W_g (OV sigmoid gate) to factor gated bTGA OV banks!
-            W_g_h = np.stack([ly.ov[h, c, 0] for c in unclaimed_chs], axis=0).astype(np.float32)
-            sr_g = _sr_batch(l, W_g_h)
-            g_pks = _extract_slens_peaks_batch(sr_g, max_tokens=max_set)
-            del sr_g
+            if lift_ctx is not None:
+                ov_sl_h = lift_ctx.ov_slens_peaks(
+                    l, [h * D + c for c in unclaimed_chs], max_tokens=max_set, need_spectral=(V >= 64),
+                )
+                v_pks = ov_sl_h["v_peaks"]
+                g_pks = ov_sl_h["g_peaks"]
+            else:
+                W_v_h = np.stack([ly.ov[h, c, 1] for c in unclaimed_chs], axis=0).astype(np.float32)
+                sr_v = _sr_batch(l, W_v_h)
+                v_pks = _extract_slens_peaks_batch(sr_v, max_tokens=max_set)
+                del sr_v
+                # Also compute batched S-lens on W_g (OV sigmoid gate) to factor gated bTGA OV banks!
+                W_g_h = np.stack([ly.ov[h, c, 0] for c in unclaimed_chs], axis=0).astype(np.float32)
+                sr_g = _sr_batch(l, W_g_h)
+                g_pks = _extract_slens_peaks_batch(sr_g, max_tokens=max_set)
+                del sr_g
 
             for vp_pos, vp_neg in v_pks:
                 _add_k_toks(vp_pos[:4])
@@ -434,40 +497,79 @@ def _lift_btga_routing_circuits(
             for p_ex, pm_tr, pm_va, p_tids, p_deps, p_gl in k_preds[:8]:
                 if lst.causal:
                     ex_tr = (np.cumsum(pm_tr.astype(np.int32), axis=1) > 0).astype(np.float64)
-                    ex_va = (np.cumsum(pm_va.astype(np.int32), axis=1) > 0).astype(np.float64)
                     denom = np.arange(1, T + 1, dtype=np.float64)[None, :]
                     fr_tr = np.cumsum(pm_tr.astype(np.float64), axis=1) / denom
-                    fr_va = np.cumsum(pm_va.astype(np.float64), axis=1) / denom
+                    _mk_ex_va = lambda _pmv=pm_va: (np.cumsum(_pmv.astype(np.int32), axis=1) > 0).astype(np.float64)
+                    _mk_fr_va = lambda _pmv=pm_va, _dn=denom: np.cumsum(_pmv.astype(np.float64), axis=1) / _dn
                 else:
                     ex_tr = np.broadcast_to(pm_tr.any(axis=1, keepdims=True), pm_tr.shape).astype(np.float64)
-                    ex_va = np.broadcast_to(pm_va.any(axis=1, keepdims=True), pm_va.shape).astype(np.float64)
                     fr_tr = np.broadcast_to(pm_tr.mean(axis=1, keepdims=True), pm_tr.shape).astype(np.float64)
-                    fr_va = np.broadcast_to(pm_va.mean(axis=1, keepdims=True), pm_va.shape).astype(np.float64)
+                    _mk_ex_va = lambda _pmv=pm_va: np.broadcast_to(_pmv.any(axis=1, keepdims=True), _pmv.shape).astype(np.float64)
+                    _mk_fr_va = lambda _pmv=pm_va: np.broadcast_to(_pmv.mean(axis=1, keepdims=True), _pmv.shape).astype(np.float64)
                 head_cands.append({
                     "sub_kind": "exists", "expr": ["exists?", p_ex],
-                    "f_tr": ex_tr, "f_va": ex_va, "base_tr": pm_tr.astype(np.float64), "min_gain": 0.08,
+                    "f_tr": ex_tr, "make_f_va": _mk_ex_va, "base_tr": pm_tr.astype(np.float64), "min_gain": 0.08,
                     "tids": p_tids[:2], "deps": p_deps, "gl": f"exists?({p_gl})", "is_real": False,
                     "target_chs": unclaimed_chs,
                 })
                 head_cands.append({
                     "sub_kind": "frac", "expr": ["frac", p_ex],
-                    "f_tr": fr_tr, "f_va": fr_va, "base_tr": pm_tr.astype(np.float64), "min_gain": 0.08,
+                    "f_tr": fr_tr, "make_f_va": _mk_fr_va, "base_tr": pm_tr.astype(np.float64), "min_gain": 0.08,
                     "tids": p_tids[:2], "deps": p_deps, "gl": f"frac({p_gl})", "is_real": True,
                     "target_chs": unclaimed_chs,
                 })
 
+            # Hoist `last_where` indices ONCE per `k_preds[:4]` (4 calls instead of 1,024!)
+            lw_idx_tr_list: list[tuple[np.ndarray, np.ndarray]] = (
+                [_precompute_last_where_idx(pm_tr, causal=lst.causal) for _, pm_tr, *_ in k_preds[:4]]
+                if can_cur_pos
+                else []
+            )
+            lw_idx_va_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+            def _get_lw_idx_va(pi_k: int, pm_va_k: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                res = lw_idx_va_cache.get(pi_k)
+                if res is None:
+                    res = _precompute_last_where_idx(pm_va_k, causal=lst.causal)
+                    lw_idx_va_cache[pi_k] = res
+                return res
+
+            # Hoist soft-eq attention weight matrix `w_tr[sn_q]` ONCE per `q_up[:4]` OUTSIDE `for idx_c`!
+            q_up_hoisted: list[tuple[str, dict[str, Any], np.ndarray]] = []
+            w_va_by_sn: dict[str, np.ndarray] = {}
+            if up_streams and top_qs and top_ks:
+                q_up_raw = [(sn, si) for sn, si in up_streams if si["kind"] in ("bool", "int")][:4]
+                for sn_q, si_q in q_up_raw:
+                    fq_tr = si_q["act_tr"] if si_q["kind"] == "int" else si_q["bool_tr"].astype(np.float32)
+                    w_tr_q = _soft_eq_weights_f32(fq_tr, fq_tr, causal=lst.causal, dev=dev)
+                    q_up_hoisted.append((sn_q, si_q, w_tr_q))
+
+            def _get_w_va_q(sn_q: str, si_q: dict[str, Any]) -> np.ndarray:
+                w_v = w_va_by_sn.get(sn_q)
+                if w_v is None:
+                    fq_va = si_q["act_va"] if si_q["kind"] == "int" else si_q["bool_va"].astype(np.float32)
+                    w_v = _soft_eq_weights_f32(fq_va, fq_va, causal=lst.causal, dev=dev)
+                    w_va_by_sn[sn_q] = w_v
+                return w_v
+
             head_up_per_ch = [hc_to_v_up.get((h, c), []) for c in unclaimed_chs]
             for idx_c, c in enumerate(unclaimed_chs):
-                val_cands_c: list[tuple[Any, np.ndarray, np.ndarray, list[int], list[str], str, bool]] = []
+                val_cands_c: list[tuple[Any, np.ndarray, Callable[[], np.ndarray], list[int], list[str], str, bool]] = []
                 vp_pos, vp_neg = v_pks[idx_c]
                 for vt in (vp_pos[:4], vp_neg[:4]):
                     if vt:
                         vm_tr = _fast_isin(x_tr, vt, isin_lut).astype(np.float64)
                         if 2 <= int(vm_tr.sum()) < int(x_tr.size) - 2:
-                            vm_va = _fast_isin(x_va, vt, isin_lut).astype(np.float64)
+                            _vm_va_box: list[np.ndarray] = []
+
+                            def _get_vm_va(_vt: list[int] = vt, _box: list[np.ndarray] = _vm_va_box) -> np.ndarray:
+                                if not _box:
+                                    _box.append(_fast_isin(x_va, _vt, isin_lut).astype(np.float64))
+                                return _box[0]
+
                             val_cands_c.append((
                                 ["if", _in_set("in", vt), 1.0, 0.0],
-                                vm_tr, vm_va, vt[:2], [], _gloss_tokens(vt[:2], decode_token), True,
+                                vm_tr, _get_vm_va, vt[:2], [], _gloss_tokens(vt[:2], decode_token), True,
                             ))
                 seen_val_up: set[str] = set()
                 for sn, si, sc_up in head_up_per_ch[idx_c]:
@@ -476,93 +578,192 @@ def _lift_btga_routing_circuits(
                     seen_val_up.add(sn)
                     sv_tr = si["act_tr"] if si["kind"] == "real" else si["bool_tr"].astype(np.float64)
                     sv_va = si["act_va"] if si["kind"] == "real" else si["bool_va"].astype(np.float64)
-                    val_cands_c.append((sn, sv_tr, sv_va, [], [sn], sn, si["kind"] == "real"))
+                    val_cands_c.append((sn, sv_tr, lambda _sv=sv_va: _sv, [], [sn], sn, si["kind"] == "real"))
 
-                # v4 `(lookup-last pred_k val_v #t 0.0)` (uses `(cur-pos)` automatically on ape/hybrid!)
-                if can_cur_pos:
-                    for p_ex, pm_tr, pm_va, p_tids, p_deps, p_gl in k_preds[:4]:
-                        for v_ex, vv_tr, vv_va, v_tids, v_deps, v_gl, v_is_real in val_cands_c[:2]:
-                            lw_tr, _ = _sim_last_where(pm_tr, vv_tr, causal=lst.causal)
-                            lw_va, _ = _sim_last_where(pm_va, vv_va, causal=lst.causal)
+                # v4 `(lookup-last pred_k val_v #t 0.0)` using hoisted `lw_idx_tr_list` + lazy `va`!
+                if can_cur_pos and val_cands_c:
+                    for pi_k, (p_ex, pm_tr, pm_va, p_tids, p_deps, p_gl) in enumerate(k_preds[:4]):
+                        idx_s_tr, fnd_tr = lw_idx_tr_list[pi_k]
+                        for v_ex, vv_tr, get_vv_va, v_tids, v_deps, v_gl, v_is_real in val_cands_c[:2]:
+                            lw_tr = _apply_last_where_idx(idx_s_tr, fnd_tr, vv_tr, causal=lst.causal)
                             ex_lw: Any = ["lookup-last", p_ex, v_ex, "#t", 0.0 if v_is_real else 0]
                             head_cands.append({
                                 "sub_kind": "lookup-last", "expr": ex_lw,
-                                "f_tr": lw_tr, "f_va": lw_va,
+                                "f_tr": lw_tr,
+                                "make_f_va": lambda _pk=pi_k, _pmv=pm_va, _gv=get_vv_va: _apply_last_where_idx(
+                                    *_get_lw_idx_va(_pk, _pmv), _gv(), causal=lst.causal
+                                ),
                                 "base_tr": vv_tr, "base2_tr": pm_tr.astype(np.float64), "min_gain": 0.06,
                                 "tids": p_tids[:1] + v_tids[:1], "deps": list(dict.fromkeys(p_deps + v_deps)),
                                 "gl": f"lookup-last({p_gl} -> {v_gl})", "is_real": v_is_real,
                                 "target_chs": [c],
                             })
 
-                # Category / rep soft induction: v4 `(attend~ (j) (if (= (at j sn_q) sn_q) 1.0 0.0) (real (at j v_ex)))`
-                if up_streams and val_cands_c and top_qs and top_ks:
-                    q_up = [(sn, si) for sn, si in up_streams if si["kind"] in ("bool", "int")]
-                    for sn_q, si_q in q_up[:4]:
-                        fq_tr = si_q["act_tr"] if si_q["kind"] == "int" else si_q["bool_tr"].astype(np.float64)
-                        fq_va = si_q["act_va"] if si_q["kind"] == "int" else si_q["bool_va"].astype(np.float64)
-                        for v_ex, vv_tr, vv_va, v_tids, v_deps, v_gl, v_is_real in val_cands_c[:2]:
-                            ind_tr = _sim_select_soft_eq(fq_tr, fq_tr, vv_tr, causal=lst.causal)
-                            ind_va = _sim_select_soft_eq(fq_va, fq_va, vv_va, causal=lst.causal)
+                # Category / rep soft induction using hoisted `w_tr_q` (float32 BLAS matvec) + lazy `va`!
+                if q_up_hoisted and val_cands_c:
+                    vv_tr32_list = [np.asarray(vc[1], dtype=np.float32)[:, :, None] for vc in val_cands_c[:2]]
+                    for sn_q, si_q, w_tr_q in q_up_hoisted:
+                        for vi_c, (v_ex, vv_tr, get_vv_va, v_tids, v_deps, v_gl, v_is_real) in enumerate(val_cands_c[:2]):
+                            ind_tr = np.matmul(w_tr_q, vv_tr32_list[vi_c])[:, :, 0].astype(np.float64)
                             v_at_j = ["at", "j", v_ex] if v_is_real else ["real", ["at", "j", v_ex]]
                             ex_ci: Any = ["attend~", ["j"], ["if", ["=", ["at", "j", sn_q], sn_q], 1.0, 0.0], v_at_j]
                             head_cands.append({
                                 "sub_kind": "rep-ind", "expr": ex_ci,
-                                "f_tr": ind_tr, "f_va": ind_va, "base_tr": vv_tr, "min_gain": 0.06,
+                                "f_tr": ind_tr,
+                                "make_f_va": lambda _sn=sn_q, _si=si_q, _gv=get_vv_va: np.matmul(
+                                    _get_w_va_q(_sn, _si), np.asarray(_gv(), dtype=np.float32)[:, :, None]
+                                )[:, :, 0].astype(np.float64),
+                                "base_tr": vv_tr, "min_gain": 0.06,
                                 "tids": v_tids[:2], "deps": list(dict.fromkeys([sn_q, *v_deps])),
                                 "gl": f"rep-ind({sn_q} -> {v_gl})", "is_real": True,
                                 "target_chs": [c],
                             })
 
-            # Screen routing candidates + check W_g OV sigmoid gate factoring `(if g_pred routed 0.0)`!
+            # Precompute `Y_tr_c32` and `y_ss_h` ONCE per head + precompute per-channel `W_g` masks!
             min_r2_tr_bt = 0.72 if (V is not None and V <= 32) else 0.30
             min_r2_va_bt = 0.68 if (V is not None and V <= 32) else 0.25
-            ch_to_idx = {c: i for i, c in enumerate(unclaimed_chs)}
+            r2_screen_bt = min_r2_tr_bt - 1e-3
+
+            Y_tr_h32 = np.ascontiguousarray(ov_tr_l[:, :, h * D : (h + 1) * D].reshape(-1, D).T, dtype=np.float32)
+            y_tr_mu_h = Y_tr_h32.mean(axis=1, dtype=np.float64)
+            Y_tr_c64_tmp = Y_tr_h32.astype(np.float64) - y_tr_mu_h[:, None]
+            y_ss_h = np.einsum("dn,dn->d", Y_tr_c64_tmp, Y_tr_c64_tmp)
+            Y_tr_c32 = np.ascontiguousarray(Y_tr_c64_tmp, dtype=np.float32)
+            del Y_tr_c64_tmp
+            valid_ch_h = y_ss_h >= 1e-10
+
+            y_tr64_h: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
+            y_va64_h: dict[int, np.ndarray] = {}
+
+            def _get_y_tr64_bt(c_id: int) -> tuple[np.ndarray, np.ndarray, float]:
+                res = y_tr64_h.get(c_id)
+                if res is None:
+                    a_tr_c = ov_tr_l[:, :, h * D + c_id].astype(np.float64)
+                    y_f_c = a_tr_c.reshape(-1)
+                    y_c_c = y_f_c - y_f_c.mean()
+                    y_ss_c = float(np.dot(y_c_c, y_c_c))
+                    res = (a_tr_c, y_c_c, y_ss_c)
+                    y_tr64_h[c_id] = res
+                return res
+
+            def _get_y_va64_bt(c_id: int) -> np.ndarray:
+                res = y_va64_h.get(c_id)
+                if res is None:
+                    res = ov_va_l[:, :, h * D + c_id].astype(np.float64)
+                    y_va64_h[c_id] = res
+                return res
+
+            x_tr_g_ref = x_tr[:, -1:] if last_only_l else x_tr
+            x_va_g_ref = x_va[:, -1:] if last_only_l else x_va
+            g_mask_by_ch: dict[int, tuple[list[int], np.ndarray]] = {}
+            g_va_mask_by_ch: dict[int, np.ndarray] = {}
+            for idx_c, c in enumerate(unclaimed_chs):
+                if g_pks[idx_c][0]:
+                    g_toks_c = g_pks[idx_c][0][:4]
+                    gm_tr_c = _fast_isin(x_tr_g_ref, g_toks_c, isin_lut)
+                    if gm_tr_c.any() and (~gm_tr_c).any():
+                        g_mask_by_ch[c] = (g_toks_c, gm_tr_c)
+
+            def _get_gm_va(c_id: int, g_toks_c: list[int]) -> np.ndarray:
+                res = g_va_mask_by_ch.get(c_id)
+                if res is None:
+                    res = _fast_isin(x_va_g_ref, g_toks_c, isin_lut)
+                    g_va_mask_by_ch[c_id] = res
+                return res
+
             winners_h: list[dict[str, Any]] = []
             for hc in head_cands:
                 f_tr_e = hc["f_tr"][:, -1:] if last_only_l else hc["f_tr"]
-                f_va_e = hc["f_va"][:, -1:] if last_only_l else hc["f_va"]
+                f_tr_flat = f_tr_e.reshape(-1)
+                f_mu = float(f_tr_flat.mean())
+                fc32 = np.asarray(f_tr_flat - f_mu, dtype=np.float32)
+                fss32 = float(np.dot(fc32, fc32))
+                if fss32 < 1e-14:
+                    continue
                 b1_tr_e = hc["base_tr"][:, -1:] if last_only_l else hc["base_tr"]
                 b2_tr_e = (hc["base2_tr"][:, -1:] if last_only_l else hc["base2_tr"]) if "base2_tr" in hc else None
+
+                f_va_full_box: list[np.ndarray] = []
+
+                def _get_hc_f_va(_hc: dict[str, Any] = hc, _box: list[np.ndarray] = f_va_full_box) -> tuple[np.ndarray, np.ndarray]:
+                    if not _box:
+                        fv_full = _hc["make_f_va"]()
+                        _box.append(fv_full)
+                        _box.append(fv_full[:, -1:] if last_only_l else fv_full)
+                    return _box[0], _box[1]
 
                 best_ch = -1
                 best_r2_tr = 0.0
                 best_r2_va = 0.0
                 best_ex = hc["expr"]
                 best_f_tr = f_tr_e
-                best_f_va = f_va_e
+                best_f_va: np.ndarray | None = None
+                best_f_va_full: np.ndarray | None = None
                 best_gl = hc["gl"]
                 best_real = hc["is_real"]
 
-                for c in hc["target_chs"]:
-                    if f"L{l} OV {h}.{c}" in layer_taken:
+                t_chs = hc["target_chs"]
+                if len(t_chs) > 1:
+                    t_arr = np.asarray(t_chs, dtype=np.int64)
+                    dots_all = (Y_tr_c32[t_arr] @ fc32).astype(np.float64)
+                    r2_fast_map = {
+                        int(t_chs[i]): (float(dots_all[i] * dots_all[i]) / (fss32 * float(y_ss_h[t_chs[i]])) if bool(valid_ch_h[t_chs[i]]) else 0.0)
+                        for i in range(len(t_chs))
+                    }
+                else:
+                    c0 = t_chs[0]
+                    if bool(valid_ch_h[c0]):
+                        d0 = float(np.dot(fc32, Y_tr_c32[c0]))
+                        r2_fast_map = {c0: (d0 * d0) / (fss32 * float(y_ss_h[c0]))}
+                    else:
+                        r2_fast_map = {c0: 0.0}
+
+                for c in t_chs:
+                    if not bool(valid_ch_h[c]) or f"L{l} OV {h}.{c}" in layer_taken:
                         continue
-                    a_tr = ov_tr_l[:, :, h * D + c].astype(np.float64)
-                    a_va = ov_va_l[:, :, h * D + c].astype(np.float64)
-                    y_f = a_tr.reshape(-1)
-                    y_c = y_f - y_f.mean()
-                    y_ss = float(np.dot(y_c, y_c))
+                    r2_t_est = r2_fast_map[c]
+                    g_info = g_mask_by_ch.get(c)
+                    r2_gt_est = 0.0
+                    fg_tr_c: np.ndarray | None = None
+                    if g_info is not None:
+                        g_toks_c, gm_tr_c = g_info
+                        fg_tr_c = np.where(gm_tr_c, f_tr_e, 0.0)
+                        fg_flat = fg_tr_c.reshape(-1)
+                        fg_c32 = np.asarray(fg_flat - float(fg_flat.mean()), dtype=np.float32)
+                        fg_ss32 = float(np.dot(fg_c32, fg_c32))
+                        if fg_ss32 >= 1e-14:
+                            dg = float(np.dot(fg_c32, Y_tr_c32[c]))
+                            r2_gt_est = (dg * dg) / (fg_ss32 * float(y_ss_h[c]))
+
+                    if max(r2_t_est, r2_gt_est) < r2_screen_bt:
+                        continue
+
+                    a_tr, y_c, y_ss = _get_y_tr64_bt(c)
                     if y_ss < 1e-10:
                         continue
                     r2_t = _unsigned_r2_1d(f_tr_e, y_c, y_ss)
-                    cand_ex, cand_f_tr, cand_f_va, cand_gl, cand_real = hc["expr"], f_tr_e, f_va_e, hc["gl"], hc["is_real"]
+                    cand_ex, cand_f_tr, cand_gl, cand_real = hc["expr"], f_tr_e, hc["gl"], hc["is_real"]
+                    cand_f_va: np.ndarray | None = None
+                    cand_f_va_full: np.ndarray | None = None
+                    used_gate = False
 
                     # Factor W_g OV sigmoid gate if gating by top S-lens W_g tokens boosts R²_tr by >= 0.06!
-                    ci_loc = ch_to_idx.get(c, -1)
-                    if ci_loc >= 0 and g_pks[ci_loc][0]:
-                        g_toks = g_pks[ci_loc][0][:4]
-                        gm_tr = _fast_isin(x_tr[:, -1:] if last_only_l else x_tr, g_toks, isin_lut)
-                        if gm_tr.any() and (~gm_tr).any():
-                            fg_tr = np.where(gm_tr, f_tr_e, 0.0)
-                            r2_gt = _unsigned_r2_1d(fg_tr, y_c, y_ss)
-                            if r2_gt >= max(min_r2_tr_bt, r2_t + 0.06):
-                                gm_va = _fast_isin(x_va[:, -1:] if last_only_l else x_va, g_toks, isin_lut)
-                                fg_va = np.where(gm_va, f_va_e, 0.0)
-                                r2_gv = _heldout_r2_1d(fg_tr, a_tr, fg_va, a_va)
-                                if r2_gv >= min_r2_va_bt:
-                                    r2_t = r2_gt
-                                    cand_ex = ["if", _in_set("in", g_toks), hc["expr"], 0.0 if hc["is_real"] else "#f"]
-                                    cand_f_tr, cand_f_va = fg_tr, fg_va
-                                    cand_gl = f"gated({_gloss_tokens(g_toks[:2], decode_token)}) & {hc['gl']}"
+                    if g_info is not None and fg_tr_c is not None and r2_gt_est >= max(r2_screen_bt, r2_t + 0.055):
+                        g_toks_c, _ = g_info
+                        r2_gt = _unsigned_r2_1d(fg_tr_c, y_c, y_ss)
+                        if r2_gt >= max(min_r2_tr_bt, r2_t + 0.06):
+                            fv_full, fv_e = _get_hc_f_va()
+                            gm_va = _get_gm_va(c, g_toks_c)
+                            fg_va = np.where(gm_va, fv_e, 0.0)
+                            r2_gv = _heldout_r2_1d(fg_tr_c, a_tr, fg_va, _get_y_va64_bt(c))
+                            if r2_gv >= min_r2_va_bt:
+                                r2_t = r2_gt
+                                cand_ex = ["if", _in_set("in", g_toks_c), hc["expr"], 0.0 if hc["is_real"] else "#f"]
+                                cand_f_tr = fg_tr_c
+                                cand_f_va = fg_va
+                                cand_f_va_full = fv_full
+                                cand_gl = f"gated({_gloss_tokens(g_toks_c[:2], decode_token)}) & {hc['gl']}"
+                                used_gate = True
 
                     if r2_t < min_r2_tr_bt or r2_t <= best_r2_tr:
                         continue
@@ -570,17 +771,23 @@ def _lift_btga_routing_circuits(
                     r2_b2 = _unsigned_r2_1d(b2_tr_e, y_c, y_ss) if b2_tr_e is not None else 0.0
                     if r2_t < max(r2_b1, r2_b2) + hc["min_gain"]:
                         continue
-                    r2_v = _heldout_r2_1d(cand_f_tr, a_tr, cand_f_va, a_va)
+                    if not used_gate:
+                        cand_f_va_full, cand_f_va = _get_hc_f_va()
+                    assert cand_f_va is not None and cand_f_va_full is not None
+                    r2_v = _heldout_r2_1d(cand_f_tr, a_tr, cand_f_va, _get_y_va64_bt(c))
                     if r2_v >= min_r2_va_bt:
                         best_ch = c
                         best_r2_tr = r2_t
                         best_r2_va = r2_v
-                        best_ex, best_f_tr, best_f_va, best_gl, best_real = cand_ex, cand_f_tr, cand_f_va, cand_gl, cand_real
+                        best_ex, best_f_tr, best_f_va, best_f_va_full, best_gl, best_real = (
+                            cand_ex, cand_f_tr, cand_f_va, cand_f_va_full, cand_gl, cand_real
+                        )
 
                 if best_ch >= 0:
+                    assert best_f_va is not None and best_f_va_full is not None
                     winners_h.append({
                         **hc, "c": best_ch, "r2_tr": best_r2_tr, "r2_va": best_r2_va,
-                        "expr": best_ex, "f_tr_e": best_f_tr, "f_va_e": best_f_va,
+                        "expr": best_ex, "f_tr_e": best_f_tr, "f_va": best_f_va_full, "f_va_e": best_f_va,
                         "gl": best_gl, "is_real": best_real,
                     })
 
@@ -593,9 +800,9 @@ def _lift_btga_routing_circuits(
                 rec = recruit_units_for_features(
                     lst, base_run, l,
                     w_item["f_tr_e"][..., None], w_item["f_va_e"][..., None], vs,
-                    [seed_uid], excl_ov_only | layer_taken,
+                    [seed_uid], layer_taken,
                     min_r2_tr=0.30, min_r2_va=0.25, max_units=96, device=dev,
-                    layer_cache=rcache,
+                    layer_cache=rcache, site_filter="ov",
                 )
                 kept_units = [u_s for u_s in rec if u_s.rstrip("+-") not in layer_taken]
                 if not kept_units:
@@ -974,9 +1181,9 @@ def _lift_btga_routing_circuits(
                             recruit_units_for_features(
                                 lst, base_run, l,
                                 ow["f_tr"][..., None], f_va[..., None], vs,
-                                [ow["seed_uid"]], excl_ov_only | layer_taken,
+                                [ow["seed_uid"]], layer_taken,
                                 min_r2_tr=0.35, min_r2_va=0.25, max_units=64, device=dev,
-                                layer_cache=rcache,
+                                layer_cache=rcache, site_filter="ov",
                             )
                             if scan_all_band_units
                             else [ow["seed_uid"]]

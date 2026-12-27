@@ -94,6 +94,8 @@ class LedgerStream:
     subspace_r2: float = 1.0
     subspace_dim: int = 0
     is_hole: bool = False
+    is_feeder: bool = False
+    bridge_extra_dof: int = 0
     is_pos: bool = False               # metadata: True when stream represents sequence position / step-index
     is_pos_clock: bool = False
     layer: int = -1
@@ -212,20 +214,120 @@ def _normalize_kind(kind: str) -> str:
     return kind if kind in shrdlu.STREAM_TYPES else "real"
 
 
-def _expr_may_be_none(expr: Any) -> bool:
-    """Return True if a v4 expression explicitly references `'none` or a nullable lookup/latch."""
-    if expr == "'none":
-        return True
+def _expr_is_dict(expr: Any, dict_vars: frozenset[str]) -> bool:
+    """Return True if a v4 expression evaluates to a `dict` stream."""
+    if isinstance(expr, str):
+        return expr in dict_vars
     if not isinstance(expr, list) or not expr:
         return False
     h = expr[0]
-    if h in ("latch", "dict-lookup", "lookup", "lookup-last", "prev-same"):
+    if h in ("scan-dict", "scan-dict~"):
         return True
-    if h == "ref" and len(expr) >= 3:
-        # Dict lookup without non-none default can return 'none
-        if isinstance(expr[1], list) and expr[1][:1] in (["scan-dict"], ["scan-dict~"]):
+    if h == "if" and len(expr) == 4:
+        return _expr_is_dict(expr[2], dict_vars) or _expr_is_dict(expr[3], dict_vars)
+    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
+        dv = set(dict_vars)
+        if h == "let":
+            for b in expr[1]:
+                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                    if _expr_is_dict(b[1], dict_vars):
+                        dv.add(b[0])
+                    else:
+                        dv.discard(b[0])
+        else:
+            for b in expr[1]:
+                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                    if _expr_is_dict(b[1], frozenset(dv)):
+                        dv.add(b[0])
+                    else:
+                        dv.discard(b[0])
+        return _expr_is_dict(expr[-1], frozenset(dv))
+    return False
+
+
+def _score_has_neg_inf(expr: Any) -> bool:
+    """Return True if an `attend` score expression can evaluate to `-inf`."""
+    if shrdlu._is_neg_inf(expr):
+        return True
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr[0] in ("attend", "attend~"):
+        return False
+    return any(_score_has_neg_inf(sub) for sub in expr[1:])
+
+
+def _expr_may_be_none(
+    expr: Any,
+    nullable_vars: frozenset[str] | set[str] | None = None,
+    dict_vars: frozenset[str] | set[str] | None = None,
+) -> bool:
+    """Return True if a v4 expression can actually evaluate to `'none` as its return value."""
+    nv = frozenset(nullable_vars) if nullable_vars is not None else frozenset()
+    dv = frozenset(dict_vars) if dict_vars is not None else frozenset()
+    if expr == "'none":
+        return True
+    if isinstance(expr, str):
+        return expr in nv
+    if not isinstance(expr, list) or not expr:
+        return False
+    h = expr[0]
+    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
+        nv_cur = set(nv)
+        dv_cur = set(dv)
+        if h == "let":
+            for b in expr[1]:
+                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                    if _expr_may_be_none(b[1], nv, dv):
+                        nv_cur.add(b[0])
+                    else:
+                        nv_cur.discard(b[0])
+                    if _expr_is_dict(b[1], dv):
+                        dv_cur.add(b[0])
+                    else:
+                        dv_cur.discard(b[0])
+        else:
+            for b in expr[1]:
+                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                    nv_f = frozenset(nv_cur)
+                    dv_f = frozenset(dv_cur)
+                    if _expr_may_be_none(b[1], nv_f, dv_f):
+                        nv_cur.add(b[0])
+                    else:
+                        nv_cur.discard(b[0])
+                    if _expr_is_dict(b[1], dv_f):
+                        dv_cur.add(b[0])
+                    else:
+                        dv_cur.discard(b[0])
+        return _expr_may_be_none(expr[-1], frozenset(nv_cur), frozenset(dv_cur))
+    if h == "if" and len(expr) == 4:
+        return _expr_may_be_none(expr[2], nv, dv) or _expr_may_be_none(expr[3], nv, dv)
+    if h == "cond":
+        return any(_expr_may_be_none(cl[1], nv, dv) for cl in expr[1:] if isinstance(cl, list) and len(cl) == 2)
+    if h == "case":
+        return any(_expr_may_be_none(cl[1], nv, dv) for cl in expr[2:] if isinstance(cl, list) and len(cl) == 2)
+    if h == "at" and len(expr) == 3:
+        return _expr_may_be_none(expr[2], nv, dv)
+    if h == "attend":
+        if len(expr) == 4:
+            return _score_has_neg_inf(expr[2]) or _expr_may_be_none(expr[3], nv, dv)
+        if len(expr) == 5:
+            return _expr_may_be_none(expr[4], nv, dv) or _expr_may_be_none(expr[3], nv, dv)
+        return False
+    if h == "gather":
+        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
+    if h in ("latch", "prev-same"):
+        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
+    if h in ("dict-lookup", "lookup", "lookup-last"):
+        return True if len(expr) <= 4 else _expr_may_be_none(expr[4], nv, dv)
+    if h == "ref":
+        if len(expr) == 4:
+            return _expr_may_be_none(expr[3], nv, dv)
+        if len(expr) == 3 and _expr_is_dict(expr[1], dv):
             return True
-    return any(_expr_may_be_none(a) for a in expr[1:])
+        return False
+    if h == "prev":
+        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
+    return False
 
 
 def _make_program(
@@ -431,6 +533,86 @@ def _fit_linear_proj(
     G[-1, -1] -= ridge * 0.999
     W = np.linalg.solve(G, Xa.T @ Y_tr)
     return Xv @ W, W
+
+
+def _curved_basis_1d(x_1d: np.ndarray, mu: float, sd: float) -> np.ndarray:
+    """Fixed 3-term smooth nonlinear basis `[s_std, silu(s_std), s_std^2]` for rank-1 curved 1D bridge."""
+    s = (x_1d[:, 0].astype(np.float64) - mu) / max(sd, 1e-6)
+    silu_s = s / (1.0 + np.exp(-np.clip(s, -40.0, 40.0)))
+    return np.stack([s, silu_s, s * s], axis=1)
+
+
+def _fit_rank1_curved_proj(
+    B_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    B_va: np.ndarray,
+    ridge: float = 1e-5,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Fit rank-1 curved 1D bridge `outer(B @ c_3, v_d) + b0` (genuinely +2 scalar DOF over linear).
+
+    Uses SVD top singular triple of the unconstrained 3xD fit followed by 1 alternating
+    least-squares refinement step in data space. Returns `(Y_hat_va, (c_3, v_d, b0))`.
+    """
+    d = Y_tr.shape[1]
+    b_mean = B_tr.mean(axis=0, keepdims=True)
+    y_mean = Y_tr.mean(axis=0, keepdims=True)
+    Bc_tr = B_tr - b_mean
+    Yc_tr = Y_tr - y_mean
+    G = Bc_tr.T @ Bc_tr + ridge * np.eye(B_tr.shape[1], dtype=np.float64)
+    M = np.linalg.solve(G, Bc_tr.T @ Yc_tr)  # [3, d]
+    _, S, Vt = np.linalg.svd(M, full_matrices=False)
+    if S.size == 0 or float(S[0]) < 1e-12:
+        b0 = y_mean[0].copy()
+        return np.broadcast_to(y_mean, (B_va.shape[0], d)).copy(), (np.zeros(B_tr.shape[1]), np.zeros(d), b0)
+    v_d = Vt[0].copy()  # [d]
+    # 1 alternating refinement step: solve 3-scalar c_3 along v_d, then refit write dir v_d
+    c_3 = np.linalg.solve(G, Bc_tr.T @ (Yc_tr @ v_d))  # [3]
+    z_tr = Bc_tr @ c_3
+    zz = float(np.dot(z_tr, z_tr))
+    if zz > 1e-12:
+        v_d = (z_tr @ Yc_tr) / zz
+    b0 = y_mean[0] - float(np.dot(b_mean[0], c_3)) * v_d
+    Y_hat = np.outer(B_va @ c_3, v_d) + b0[None, :]
+    return Y_hat, (c_3, v_d, b0)
+
+
+def _select_1d_bridge_on_train(
+    X_tr: np.ndarray,
+    Y_tr: np.ndarray,
+    vs: int,
+    Tq: int,
+    bank_dof: int,
+    d: int,
+    allow_curved: bool,
+    is_1d_cont: bool,
+) -> tuple[bool, float, float]:
+    """Strictly train-only internal CV selection between linear `[s, 1]` and rank-1 curved 3-term basis.
+
+    Never touches validation `[vs:]`. Returns `(use_curved, mu_tr, sd_tr)`.
+    """
+    if not (allow_curved and is_1d_cont and X_tr.shape[1] == 1 and bank_dof >= 3 * d + 10 and vs >= 4):
+        return False, 0.0, 1.0
+    h = max(1, vs // 2)
+    n_h = h * Tq
+    if n_h < 2 or (X_tr.shape[0] - n_h) < 2:
+        return False, 0.0, 1.0
+    X_h0, X_h1 = X_tr[:n_h], X_tr[n_h:]
+    Y_h0, Y_h1 = Y_tr[:n_h], Y_tr[n_h:]
+    sd_h = float(np.std(X_h0[:, 0]))
+    if sd_h < 1e-6:
+        return False, 0.0, 1.0
+    mu_h = float(np.mean(X_h0[:, 0]))
+    yh_lin, _ = _fit_linear_proj(X_h0, Y_h0, X_h1)
+    r2_lin = _r2_multi(Y_h1, yh_lin)
+    Z_h0 = _curved_basis_1d(X_h0, mu_h, sd_h)
+    Z_h1 = _curved_basis_1d(X_h1, mu_h, sd_h)
+    yh_curv, _ = _fit_rank1_curved_proj(Z_h0, Y_h0, Z_h1)
+    r2_curv = _r2_multi(Y_h1, yh_curv)
+    if r2_curv >= r2_lin + 0.05:
+        mu_tr = float(np.mean(X_tr[:, 0]))
+        sd_tr = max(float(np.std(X_tr[:, 0])), 1e-6)
+        return True, mu_tr, sd_tr
+    return False, 0.0, 1.0
 
 
 def _round_clean(val: float, tol: float = 0.04) -> int | float:
@@ -706,6 +888,12 @@ class _SubspacePatcher:
         self.base_lse_val = (
             metrics_kl.precompute_lse(self.base_logits_val) if lst.out > 1 else None
         )
+        # Softmax-invariant centered readout matrix `W_Uc` for final-layer readout-subspace R²
+        if lst.out >= 2 and lst.reads is not None:
+            wu = lst.reads.astype(np.float64)
+            self._W_Uc: np.ndarray | None = wu - wu.mean(axis=0, keepdims=True)
+        else:
+            self._W_Uc = None
 
     @torch.no_grad()
     def run_from_residual(self, start_layer: int, start_sublayer: str, r_val: torch.Tensor) -> torch.Tensor:
@@ -818,6 +1006,18 @@ class _SubspacePatcher:
         )
         return mean_kl, tail_kl, None
 
+    def _next_site_after(self, l: int, sublayer: str) -> tuple[int, str, torch.Tensor]:
+        """Return `(next_l, next_sub, r_after_val)` immediately following `(l, sublayer)`."""
+        if sublayer == "attn":
+            if self.lst.mlp_dim > 0 and f"L{l} mlp" in self.base_run.resid:
+                return l, "mlp", self.base_run.resid[f"L{l} mlp"][self.val_start :]
+            if l + 1 < self.lst.n_layers:
+                return l + 1, "attn", self.base_run.resid[f"L{l + 1} attn"][self.val_start :]
+            return self.lst.n_layers, "output", self.base_run.resid["output"][self.val_start :]
+        if l + 1 < self.lst.n_layers:
+            return l + 1, "attn", self.base_run.resid[f"L{l + 1} attn"][self.val_start :]
+        return self.lst.n_layers, "output", self.base_run.resid["output"][self.val_start :]
+
     def verify_bank_patch(
         self,
         l: int,
@@ -827,31 +1027,22 @@ class _SubspacePatcher:
         rng: np.random.Generator,
         *,
         bgdn_prenorm: dict[str, Any] | None = None,
-    ) -> dict[str, float]:
+        allow_curved: bool = False,
+        is_1d_cont: bool = False,
+        bank_dof: int = 0,
+    ) -> dict[str, Any]:
         """Stage 4: Subspace-targeted patch of `Y_feats` vs mean-ablate and joint-permuted control.
 
         When `bgdn_prenorm` is provided (`out_raw_h`, `cols`, `g_act`, `Wo_cols`), also tests
         fitting the linear bridge in pre-`RMSNorm_D` `out_raw` space and passing through the
         exact zero-parameter `RMSNorm_D -> g_act -> Wo_cols` map (strictly selected on internal
         train split `[:half] -> [half:vs]` and applied identically to the permuted control!).
+
+        When `allow_curved` and `is_1d_cont` hold (`X_tr.shape[1] == 1` and `bank_dof >= 3*d + 10`),
+        compares linear `[s, 1]` vs fixed smooth 3-term `[s_std, silu(s_std), s_std^2, 1]` strictly
+        on internal train split `[:half] -> [half:vs]` and applies the identical basis to the control.
         """
-        if sublayer == "attn":
-            if self.lst.mlp_dim > 0 and f"L{l} mlp" in self.base_run.resid:
-                r_after = self.base_run.resid[f"L{l} mlp"][self.val_start :]
-                next_l, next_sub = l, "mlp"
-            elif l + 1 < self.lst.n_layers:
-                r_after = self.base_run.resid[f"L{l + 1} attn"][self.val_start :]
-                next_l, next_sub = l + 1, "attn"
-            else:
-                r_after = self.base_run.resid["output"][self.val_start :]
-                next_l, next_sub = self.lst.n_layers, "output"
-        else:
-            if l + 1 < self.lst.n_layers:
-                r_after = self.base_run.resid[f"L{l + 1} attn"][self.val_start :]
-                next_l, next_sub = l + 1, "attn"
-            else:
-                r_after = self.base_run.resid["output"][self.val_start :]
-                next_l, next_sub = self.lst.n_layers, "output"
+        next_l, next_sub, r_after = self._next_site_after(l, sublayer)
 
         B, Tq, d = delta_bank.shape
         vs = self.val_start
@@ -910,6 +1101,14 @@ class _SubspacePatcher:
                 if r2_tr_pre > r2_tr_lin + 0.02:
                     use_prenorm = True
 
+        # Move 2a: Select fixed 3-term curved bridge STRICTLY on train `[:vs]` when not using prenorm
+        use_curved = False
+        mu_curv, sd_curv = 0.0, 1.0
+        if not use_prenorm:
+            use_curved, mu_curv, sd_curv = _select_1d_bridge_on_train(
+                X_tr, Y_tr, vs, Tq, bank_dof, d, allow_curved, is_1d_cont,
+            )
+
         delta_true_val = torch.as_tensor(delta_bank[vs:], device=self.device, dtype=self.dtype)
         use_pos_decomp = False
         pos_mu = delta_bank[:vs].mean(axis=0, keepdims=True)
@@ -928,18 +1127,36 @@ class _SubspacePatcher:
             r2_sub = _r2_multi(Y_va, d_hat_va_np.reshape(-1, d))
             delta_hat_val = torch.as_tensor(d_hat_va_np, device=self.device, dtype=self.dtype)
         else:
-            Y_hat_va, _ = _fit_linear_proj(X_tr, Y_tr, X_va)
+            if use_curved:
+                X_tr_eff = _curved_basis_1d(X_tr, mu_curv, sd_curv)
+                X_va_eff = _curved_basis_1d(X_va, mu_curv, sd_curv)
+                Y_hat_va, _ = _fit_rank1_curved_proj(X_tr_eff, Y_tr, X_va_eff)
+            else:
+                X_tr_eff, X_va_eff = X_tr, X_va
+                Y_hat_va, _ = _fit_linear_proj(X_tr_eff, Y_tr, X_va_eff)
             r2_sub = _r2_multi(Y_va, Y_hat_va)
+            if next_sub == "output" and self._W_Uc is not None:
+                r2_wu = _r2_multi(Y_va @ self._W_Uc.T, Y_hat_va @ self._W_Uc.T)
+                r2_sub = max(r2_sub, r2_wu)
             if self.lst.readout == "last" and Tq > 1:
                 r2_last = _r2_multi(
                     delta_bank[vs:, -1:].astype(np.float64),
                     Y_hat_va.reshape(B - vs, Tq, d)[:, -1:],
                 )
-                Yh_last_va, _ = _fit_linear_proj(
-                    Y_feats[:vs, -1].reshape(-1, F_dim).astype(np.float64),
-                    delta_bank[:vs, -1].reshape(-1, d).astype(np.float64),
-                    Y_feats[vs:, -1].reshape(-1, F_dim).astype(np.float64),
-                )
+                Xl_tr = Y_feats[:vs, -1].reshape(-1, F_dim).astype(np.float64)
+                Xl_va = Y_feats[vs:, -1].reshape(-1, F_dim).astype(np.float64)
+                if use_curved:
+                    Xl_tr = _curved_basis_1d(Xl_tr, mu_curv, sd_curv)
+                    Xl_va = _curved_basis_1d(Xl_va, mu_curv, sd_curv)
+                    Yh_last_va, _ = _fit_rank1_curved_proj(
+                        Xl_tr, delta_bank[:vs, -1].reshape(-1, d).astype(np.float64), Xl_va,
+                    )
+                else:
+                    Yh_last_va, _ = _fit_linear_proj(
+                        Xl_tr,
+                        delta_bank[:vs, -1].reshape(-1, d).astype(np.float64),
+                        Xl_va,
+                    )
                 r2_last_fit = _r2_multi(delta_bank[vs:, -1].astype(np.float64), Yh_last_va)
                 r2_sub = max(r2_sub, r2_last, r2_last_fit)
             delta_hat_val = torch.as_tensor(
@@ -953,12 +1170,19 @@ class _SubspacePatcher:
                 )
                 if (x_var_batch / x_var_tot) >= 0.50 and pos_var_frac >= 0.12:
                     Y_tr_dyn = (delta_bank[:vs] - pos_mu).reshape(-1, d).astype(np.float64)
-                    Yh_tr_raw, _ = _fit_linear_proj(X_tr, Y_tr, X_tr)
-                    Yh_tr_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_tr)
+                    if use_curved:
+                        Yh_tr_raw, _ = _fit_rank1_curved_proj(X_tr_eff, Y_tr, X_tr_eff)
+                        Yh_tr_dyn, _ = _fit_rank1_curved_proj(X_tr_eff, Y_tr_dyn, X_tr_eff)
+                    else:
+                        Yh_tr_raw, _ = _fit_linear_proj(X_tr_eff, Y_tr, X_tr_eff)
+                        Yh_tr_dyn, _ = _fit_linear_proj(X_tr_eff, Y_tr_dyn, X_tr_eff)
                     if _r2_multi(Y_tr_dyn, Yh_tr_dyn) > _r2_multi(Y_tr, Yh_tr_raw) + 0.05:
                         use_pos_decomp = True
                         Y_va_dyn = (delta_bank[vs:] - pos_mu).reshape(-1, d).astype(np.float64)
-                        Yh_dyn, _ = _fit_linear_proj(X_tr, Y_tr_dyn, X_va)
+                        if use_curved:
+                            Yh_dyn, _ = _fit_rank1_curved_proj(X_tr_eff, Y_tr_dyn, X_va_eff)
+                        else:
+                            Yh_dyn, _ = _fit_linear_proj(X_tr_eff, Y_tr_dyn, X_va_eff)
                         r2_sub = _r2_multi(Y_va_dyn, Yh_dyn)
                         delta_hat_val = torch.as_tensor(
                             Yh_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
@@ -977,8 +1201,10 @@ class _SubspacePatcher:
                     self.lst, x_val, start_site=ns, br_init=br_init, logits_only=True, prepared=self.prep
                 ).logits
         else:
+            r_after_dev = r_after.to(device=self.device, dtype=self.dtype)
+
             def _eval_delta(delta_new: torch.Tensor) -> torch.Tensor:
-                return self.run_from_residual(next_l, next_sub, r_after - delta_true_val + delta_new)
+                return self.run_from_residual(next_l, next_sub, r_after_dev - delta_true_val + delta_new)
 
         lg_sym = _eval_delta(delta_hat_val)
         sym_kl, sym_tail_kl, sym_r2 = self.metrics(lg_sym)
@@ -998,16 +1224,33 @@ class _SubspacePatcher:
                 or_other_const, p_cols, g_const_pre, Wo_c,
             )
             delta_perm_val = torch.as_tensor(d_perm_np, device=self.device, dtype=self.dtype)
-        elif use_pos_decomp:
-            Yp_dyn, _ = _fit_linear_proj(X_tr[perm_tr], Y_tr_dyn, X_va[perm_va])
-            delta_perm_val = torch.as_tensor(
-                Yp_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
-            )
         else:
-            Yp_va, _ = _fit_linear_proj(X_tr[perm_tr], Y_tr, X_va[perm_va])
-            delta_perm_val = torch.as_tensor(
-                Yp_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
-            )
+            # Apply the EXACT SAME bridge family (linear or rank-1 curved 3-term) to the freedom-matched control!
+            if use_curved:
+                Xp_tr = _curved_basis_1d(X_tr[perm_tr], mu_curv, sd_curv)
+                Xp_va = _curved_basis_1d(X_va[perm_va], mu_curv, sd_curv)
+                if use_pos_decomp:
+                    Yp_dyn, _ = _fit_rank1_curved_proj(Xp_tr, Y_tr_dyn, Xp_va)
+                    delta_perm_val = torch.as_tensor(
+                        Yp_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
+                    )
+                else:
+                    Yp_va, _ = _fit_rank1_curved_proj(Xp_tr, Y_tr, Xp_va)
+                    delta_perm_val = torch.as_tensor(
+                        Yp_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
+                    )
+            else:
+                Xp_tr, Xp_va = X_tr[perm_tr], X_va[perm_va]
+                if use_pos_decomp:
+                    Yp_dyn, _ = _fit_linear_proj(Xp_tr, Y_tr_dyn, Xp_va)
+                    delta_perm_val = torch.as_tensor(
+                        Yp_dyn.reshape(B - vs, Tq, d) + pos_mu, device=self.device, dtype=self.dtype
+                    )
+                else:
+                    Yp_va, _ = _fit_linear_proj(Xp_tr, Y_tr, Xp_va)
+                    delta_perm_val = torch.as_tensor(
+                        Yp_va.reshape(B - vs, Tq, d), device=self.device, dtype=self.dtype
+                    )
         lg_perm = _eval_delta(delta_perm_val)
         perm_kl, perm_tail_kl, perm_r2 = self.metrics(lg_perm)
 
@@ -1023,6 +1266,202 @@ class _SubspacePatcher:
             "ctrl_tail_kl": perm_tail_kl,
             "ctrl_r2": perm_r2,
             "used_prenorm": bool(use_prenorm),
+            "used_curved": bool(use_curved),
+            "bridge_extra_dof": 2 if use_curved else 0,
+        }
+
+    def verify_multi_site_patch(
+        self,
+        sites_deltas: list[tuple[int, str, int, np.ndarray]],
+        Y_feats: np.ndarray,
+        rng: np.random.Generator,
+        *,
+        allow_curved: bool = False,
+        is_1d_cont: bool = False,
+        bank_dof: int = 0,
+    ) -> dict[str, Any]:
+        """Move 1a: Jointly patch a coupled multi-site subgraph `[(layer, sublayer, bank_idx, delta), ...]`.
+
+        Supports BOTH standard residual (`routing_block_size == 0`) and Block AttnRes
+        (`routing_block_size > 0`):
+        - All sites sharing the final consumer's residual stream / bank sum into one combined
+          bank delta (eliminating upstream/downstream residual cancellation) and are jointly
+          replaced by the train-fitted symbolic bridge `Y_feats -> delta_bf`.
+        - Any upstream sites in earlier finalized Block AttnRes banks keep their full unsliced
+          `[B, T, d]` deltas and are mean-ablated identically in sym, mean, and ctrl.
+        - Runs the EXACT SAME freedom-matched joint-permuted control (same `(perm_tr, perm_va)`
+          and identical rank-1 curved bridge when `use_curved=True`) across all patched sites.
+        """
+        fail_dict: dict[str, Any] = {
+            "subspace_r2": 0.0, "causal_kl": 99.0, "causal_tail_kl": 99.0, "causal_r2": None,
+            "mean_kl": 0.0, "mean_tail_kl": 0.0, "mean_r2": None,
+            "ctrl_kl": 0.0, "ctrl_tail_kl": 0.0, "ctrl_r2": None,
+            "used_prenorm": False, "used_curved": False, "bridge_extra_dof": 0,
+        }
+        if not sites_deltas:
+            return fail_dict
+
+        # Identify latest consumer site in execution order
+        order_key = lambda item: (int(item[0]), 0 if item[1] == "attn" else 1)
+        l_f, sub_f, bank_f_raw, delta_f = max(sites_deltas, key=order_key)
+        next_l, next_sub, r_after = self._next_site_after(l_f, sub_f)
+
+        B, Tq, d = delta_f.shape
+        vs = self.val_start
+        F_dim = Y_feats.shape[-1]
+        if Y_feats.shape[0] != B or (Y_feats.shape[1] != Tq and not (Tq == 1 and Y_feats.shape[1] > 1)):
+            return fail_dict
+        Yf = Y_feats[:, -1:] if (Tq == 1 and Y_feats.shape[1] > 1) else Y_feats
+        X_tr = Yf[:vs].reshape(-1, F_dim).astype(np.float64)
+        X_va = Yf[vs:].reshape(-1, F_dim).astype(np.float64)
+
+        use_br = self.lst.routing_block_size > 0
+        K_br = self.lst.routing_block_size
+        bank_f = (bank_f_raw if bank_f_raw >= 0 else (1 + l_f // K_br)) if use_br else 0
+
+        # Align and group deltas by effective bank.
+        # For earlier finalized Block AttnRes banks (`b_eff != bank_f`), keep the FULL unsliced
+        # `[B, T, d]` delta so `br_banks[b_idx]` (which has shape `[B_val, T, d]` even when `Tq == 1`)
+        # matches without shape mismatch!
+        by_bank: dict[int, np.ndarray] = {}
+        for l_i, _sub_i, b_i, d_i in sites_deltas:
+            if d_i.shape[0] != B or d_i.shape[2] != d:
+                return fail_dict
+            b_eff = (b_i if b_i >= 0 else (1 + l_i // K_br)) if use_br else 0
+            if b_eff == bank_f:
+                if d_i.shape[1] == Tq:
+                    d_al = d_i.astype(np.float64)
+                elif Tq == 1 and d_i.shape[1] > 1:
+                    d_al = d_i[:, -1:].astype(np.float64)
+                else:
+                    return fail_dict
+            else:
+                d_al = d_i.astype(np.float64)
+            if b_eff in by_bank:
+                prev_arr = by_bank[b_eff]
+                if prev_arr.shape != d_al.shape:
+                    if prev_arr.shape[1] == 1 and d_al.shape[1] > 1:
+                        d_al = d_al[:, -1:]
+                    elif d_al.shape[1] == 1 and prev_arr.shape[1] > 1:
+                        prev_arr = prev_arr[:, -1:]
+                    else:
+                        return fail_dict
+                by_bank[b_eff] = prev_arr + d_al
+            else:
+                by_bank[b_eff] = d_al.copy()
+
+        delta_bf = by_bank[bank_f]
+        Y_tr_bf = delta_bf[:vs].reshape(-1, d)
+
+        use_curved, mu_curv, sd_curv = _select_1d_bridge_on_train(
+            X_tr, Y_tr_bf, vs, Tq, bank_dof, d, allow_curved, is_1d_cont,
+        )
+        X_tr_eff = _curved_basis_1d(X_tr, mu_curv, sd_curv) if use_curved else X_tr
+        X_va_eff = _curved_basis_1d(X_va, mu_curv, sd_curv) if use_curved else X_va
+
+        perm_tr = rng.permutation(X_tr.shape[0])
+        perm_va = rng.permutation(X_va.shape[0])
+        Xp_tr = _curved_basis_1d(X_tr[perm_tr], mu_curv, sd_curv) if use_curved else X_tr[perm_tr]
+        Xp_va = _curved_basis_1d(X_va[perm_va], mu_curv, sd_curv) if use_curved else X_va[perm_va]
+
+        sym_pert_by_bank: dict[int, torch.Tensor] = {}
+        mean_pert_by_bank: dict[int, torch.Tensor] = {}
+        ctrl_pert_by_bank: dict[int, torch.Tensor] = {}
+        r2_true_parts: list[np.ndarray] = []
+        r2_pred_parts: list[np.ndarray] = []
+
+        for b_eff, d_arr in by_bank.items():
+            d_tr = d_arr[:vs].reshape(-1, d)
+            d_va = d_arr[vs:].reshape(-1, d)
+            mu_b = d_arr[:vs].mean(axis=(0, 1), keepdims=True)
+            d_true_val = d_arr[vs:]
+            mean_pert_by_bank[b_eff] = torch.as_tensor(mu_b - d_true_val, device=self.device, dtype=self.dtype)
+
+            if b_eff == bank_f:
+                if use_curved:
+                    yh_va, _ = _fit_rank1_curved_proj(X_tr_eff, d_tr, X_va_eff)
+                    yp_va, _ = _fit_rank1_curved_proj(Xp_tr, d_tr, Xp_va)
+                else:
+                    yh_va, _ = _fit_linear_proj(X_tr_eff, d_tr, X_va_eff)
+                    yp_va, _ = _fit_linear_proj(Xp_tr, d_tr, Xp_va)
+                r2_true_parts.append(d_va)
+                r2_pred_parts.append(yh_va)
+                sym_pert_by_bank[b_eff] = torch.as_tensor(
+                    yh_va.reshape(B - vs, Tq, d) - d_true_val, device=self.device, dtype=self.dtype
+                )
+                ctrl_pert_by_bank[b_eff] = torch.as_tensor(
+                    yp_va.reshape(B - vs, Tq, d) - d_true_val, device=self.device, dtype=self.dtype
+                )
+            else:
+                # Earlier Block AttnRes bank: mean-ablate identically in sym, mean, and ctrl!
+                sym_pert_by_bank[b_eff] = mean_pert_by_bank[b_eff]
+                ctrl_pert_by_bank[b_eff] = mean_pert_by_bank[b_eff]
+
+        r2_true_cat = np.concatenate(r2_true_parts, axis=1)
+        r2_pred_cat = np.concatenate(r2_pred_parts, axis=1)
+        r2_sub = _r2_multi(r2_true_cat, r2_pred_cat)
+        if next_sub == "output" and self._W_Uc is not None and len(r2_true_parts) == 1:
+            r2_wu = _r2_multi(r2_true_parts[0] @ self._W_Uc.T, r2_pred_parts[0] @ self._W_Uc.T)
+            r2_sub = max(r2_sub, r2_wu)
+
+        if use_br:
+            next_site = "output" if next_sub == "output" else f"L{next_l} {next_sub}"
+            base_val = _slice_br_run(self.base_run, vs, B, self.device, self.dtype, (next_site,))
+            n_fin, cp_next = base_val.br_state[next_site]
+            x_val = self.x[vs:]
+
+            def _eval_perts(pert_map: dict[int, torch.Tensor]) -> torch.Tensor | None:
+                br_banks = [base_val.br_banks[k].clone() for k in range(n_fin)]
+                cp_mod = None if cp_next is None else cp_next.clone()
+                for b_idx, pert in pert_map.items():
+                    if 0 <= b_idx < n_fin:
+                        tb = br_banks[b_idx]
+                        pt = pert[:, -1:] if (tb.shape[1] == 1 and pert.shape[1] > 1) else pert
+                        if tb.shape != pt.shape:
+                            return None
+                        br_banks[b_idx] = tb + pt
+                    elif b_idx == n_fin and cp_mod is not None:
+                        pt = pert[:, -1:] if (cp_mod.shape[1] == 1 and pert.shape[1] > 1) else pert
+                        if cp_mod.shape != pt.shape:
+                            return None
+                        cp_mod = cp_mod + pt
+                    else:
+                        return None
+                return interp.interpret(
+                    self.lst, x_val, start_site=next_site, br_init=(br_banks, cp_mod),
+                    logits_only=True, prepared=self.prep,
+                ).logits
+
+            lg_sym = _eval_perts(sym_pert_by_bank)
+            lg_mean = _eval_perts(mean_pert_by_bank)
+            lg_perm = _eval_perts(ctrl_pert_by_bank)
+            if lg_sym is None or lg_mean is None or lg_perm is None:
+                return fail_dict
+        else:
+            if r_after.shape[1] != Tq:
+                return fail_dict
+            r_after_dev = r_after.to(device=self.device, dtype=self.dtype)
+            lg_sym = self.run_from_residual(next_l, next_sub, r_after_dev + sym_pert_by_bank[0])
+            lg_mean = self.run_from_residual(next_l, next_sub, r_after_dev + mean_pert_by_bank[0])
+            lg_perm = self.run_from_residual(next_l, next_sub, r_after_dev + ctrl_pert_by_bank[0])
+
+        sym_kl, sym_tail_kl, sym_r2 = self.metrics(lg_sym)
+        mean_kl, mean_tail_kl, mean_r2 = self.metrics(lg_mean)
+        perm_kl, perm_tail_kl, perm_r2 = self.metrics(lg_perm)
+        return {
+            "subspace_r2": r2_sub,
+            "causal_kl": sym_kl,
+            "causal_tail_kl": sym_tail_kl,
+            "causal_r2": sym_r2,
+            "mean_kl": mean_kl,
+            "mean_tail_kl": mean_tail_kl,
+            "mean_r2": mean_r2,
+            "ctrl_kl": perm_kl,
+            "ctrl_tail_kl": perm_tail_kl,
+            "ctrl_r2": perm_r2,
+            "used_prenorm": False,
+            "used_curved": bool(use_curved),
+            "bridge_extra_dof": 2 if use_curved else 0,
         }
 
     def verify_feeders_downstream_inactive(

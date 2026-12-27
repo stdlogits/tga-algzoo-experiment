@@ -33,6 +33,7 @@ except ImportError:  # pragma: no cover
 
 from tga_algzoo.etaoin import asm, interp
 from tga_algzoo.models.gdn_ops import causal_depthwise_conv, gdn_decay
+from tga_algzoo.runtime import configure_cuda_backend
 
 EPS = asm.EPS
 
@@ -390,25 +391,23 @@ class RSLenses:
 
     @staticmethod
     def _w_cache_key(W: np.ndarray | torch.Tensor) -> tuple[Any, ...]:
-        """Dtype- and device-normalized cache key so fp32 vs bf16 copies of `W_U` share `gram` and `eigh` caches."""
-        shape = tuple(int(s) for s in W.shape)
-        if W.ndim == 2 and shape[0] > 0 and shape[1] > 0:
-            V, d = shape
-            r_idx = [0, V // 3, (2 * V) // 3, V - 1]
-            c_idx = [0, d // 3, (2 * d) // 3, d - 1]
-            if isinstance(W, torch.Tensor):
-                ri = torch.tensor(r_idx, dtype=torch.long, device=W.device)
-                ci = torch.tensor(c_idx, dtype=torch.long, device=W.device)
-                samp = W.detach()[ri[:, None], ci[None, :]].cpu().to(torch.float32).to(torch.bfloat16)
-            else:
-                arr = np.asarray(W)[np.ix_(r_idx, c_idx)].astype(np.float32, copy=False)
-                samp = torch.from_numpy(np.ascontiguousarray(arr)).to(torch.bfloat16)
-            sig = tuple(samp.reshape(-1).view(torch.int16).tolist())
-            return (shape, sig)
+        """Zero-sync identity/version cache key for `W_U` (`gram` and `read_metric` caches)."""
         if isinstance(W, torch.Tensor):
-            return (int(W.data_ptr()), shape)
+            return (
+                id(W),
+                int(W.data_ptr()),
+                int(W._version),
+                tuple(int(s) for s in W.shape),
+                str(W.device),
+                str(W.dtype),
+            )
         if isinstance(W, np.ndarray):
-            return (int(W.__array_interface__["data"][0]), shape)
+            return (
+                id(W),
+                int(W.ctypes.data),
+                tuple(int(s) for s in W.shape),
+                str(W.dtype),
+            )
         return (id(W),)
 
     def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -787,8 +786,15 @@ def fit_rs_lenses(
       bridged residual injections (`inject_resid`).
     """
     dev = x.device if device is None else torch.device(device)
+    if dev.type == "cuda":
+        configure_cuda_backend(dev)
     acc_dt = torch.float64 if (dtype == torch.float64 and dev.type != "mps") else torch.float32
-    mm_dt = torch.bfloat16 if (dtype == torch.bfloat16 and dev.type in ("cuda", "mps")) else acc_dt
+    if dev.type == "cuda" and dtype in (torch.bfloat16, torch.float32):
+        mm_dt = torch.bfloat16
+    elif dev.type == "mps" and dtype == torch.bfloat16:
+        mm_dt = torch.bfloat16
+    else:
+        mm_dt = acc_dt
     x_sub = x[:max_docs, :max_seq].to(dev)
     B, T = x_sub.shape
     L, d, M = lst.n_layers, lst.d, lst.mlp_dim
@@ -1214,7 +1220,7 @@ def fit_rs_lenses(
     n_pos_f = float(t_hi - t_lo)
 
     def _mean_pos(t: torch.Tensor) -> torch.Tensor:
-        return t[:, pos_sl].sum(dim=1).mean(dim=0, dtype=acc_dt) / n_pos_f
+        return t[:, pos_sl].sum(dim=1, dtype=acc_dt).mean(dim=0) / n_pos_f
 
     # --- Helpers for RelP JVP (forward) & VJP (reverse) on `[B, T, K_dir, d]` ---
     # Exact 1:1 analytical match to `tga_algzoo/relp.py` rules (including A1 RMSNorm sync):

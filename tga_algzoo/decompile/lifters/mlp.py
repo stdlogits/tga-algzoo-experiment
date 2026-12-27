@@ -54,6 +54,7 @@ from .context import (
     _try_amplitude_tiered_case,
     _unit_dof_by_name,
     _unit_write_vec_by_name,
+    _unsigned_r2_1d,
     recruit_units_for_features,
 )
 
@@ -687,6 +688,7 @@ def _lift_split_swiglu_circuits(
                 w_read_mat=(W_g + W_u).astype(np.float32),
                 a_tr_mat=mlp_tr_l[:, :, live_m].reshape(-1, n_m),
                 max_k=12, bank_route_w_fn=bank_route_w_fn, kind_filter={"real"},
+                lift_ctx=lift_ctx, device=dev,
             )
 
             clusters.sort(key=lambda z: -z["cluster_score"])
@@ -1133,10 +1135,9 @@ def _lift_polysemantic_branches(
 
             if not cand_units:
                 continue
-            cand_units.sort(key=lambda z: (-z[0], -z[5]))
-            if not scan_all_band_units:
-                cap_u = max(cfg.top_k_mlp_units, 128) if site == "mlp" else max(cfg.top_k_ov_units, 128)
-                cand_units = cand_units[:cap_u]
+            cand_units.sort(key=lambda z: (-(z[0] * math.log1p(max(0.0, z[5]))), -z[0], -z[5]))
+            cap_u = 256 if scan_all_band_units else min(256, max(cfg.top_k_mlp_units, 128) if site == "mlp" else max(cfg.top_k_ov_units, 128))
+            cand_units = cand_units[:cap_u]
 
             n_u = len(cand_units)
             sl_peaks: list[tuple[list[int], list[int]]] = []
@@ -1170,17 +1171,27 @@ def _lift_polysemantic_branches(
                         del sr_a
             else:
                 W_read = np.stack([ly.ov[z[3], z[4], 1] for z in cand_units], axis=0).astype(np.float32)
-                W_alt = np.stack([ly.ov[z[3], z[4], 0] for z in cand_units], axis=0).astype(np.float32)
-                for s0 in range(0, n_u, 256):
-                    e0 = min(n_u, s0 + 256)
-                    sr_t = _sr_batch(l, site, W_read[s0:e0])
-                    sl_peaks.extend(_extract_slens_peaks_batch(sr_t, max_tokens=max_set))
-                    if struct_classes:
-                        struct_hits_p[s0:e0] = _detect_structural_class_batch(sr_t, struct_classes)
-                    del sr_t
-                    sr_a = _sr_batch(l, site, W_alt[s0:e0])
-                    sl_alt_peaks.extend(_extract_slens_peaks_batch(sr_a, max_tokens=max_set))
-                    del sr_a
+                if lift_ctx is not None:
+                    ov_flat_ids = [z[2] for z in cand_units]
+                    ov_sl = lift_ctx.ov_slens_peaks(
+                        l, ov_flat_ids, max_tokens=max_set, need_spectral=(V >= 64),
+                        struct_classes=struct_classes, struct_min_z=2.5,
+                    )
+                    sl_peaks = ov_sl["v_peaks"]
+                    sl_alt_peaks = ov_sl["g_peaks"]
+                    struct_hits_p = ov_sl["v_struct_p"]
+                else:
+                    W_alt = np.stack([ly.ov[z[3], z[4], 0] for z in cand_units], axis=0).astype(np.float32)
+                    for s0 in range(0, n_u, 256):
+                        e0 = min(n_u, s0 + 256)
+                        sr_t = _sr_batch(l, site, W_read[s0:e0])
+                        sl_peaks.extend(_extract_slens_peaks_batch(sr_t, max_tokens=max_set))
+                        if struct_classes:
+                            struct_hits_p[s0:e0] = _detect_structural_class_batch(sr_t, struct_classes)
+                        del sr_t
+                        sr_a = _sr_batch(l, site, W_alt[s0:e0])
+                        sl_alt_peaks.extend(_extract_slens_peaks_batch(sr_a, max_tokens=max_set))
+                        del sr_a
 
             sel_flat_u = [z[2] for z in cand_units]
             up_per_unit = _per_unit_upstream_candidates(
@@ -1276,13 +1287,9 @@ def _lift_polysemantic_branches(
                         a_p = a_tr * psgn
                         for lag_k in range(min(3, n_lags)):
                             if lift_ctx is not None:
-                                emp_k = lift_ctx.top_firing_tokens(l, act_key, flat_u, psgn, lag_k, a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.985)
-                                if not emp_k:
-                                    emp_k = lift_ctx.top_firing_tokens(l, act_key, flat_u, psgn, lag_k, a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.96)
+                                emp_k = lift_ctx.top_firing_tokens(l, act_key, flat_u, psgn, lag_k, a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.96)
                             else:
-                                emp_k = _top_firing_tokens(a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.985, pos_map=pos_maps_lags[lag_k])
-                                if not emp_k:
-                                    emp_k = _top_firing_tokens(a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.96, pos_map=pos_maps_lags[lag_k])
+                                emp_k = _top_firing_tokens(a_p, x_tr_lags[lag_k], max_tokens=8, q_hi=0.96, pos_map=pos_maps_lags[lag_k])
                             for t in emp_k[:4 if lag_k > 0 else 6]:
                                 if int(t) not in top_lag_toks[lag_k]:
                                     top_lag_toks[lag_k].append(int(t))
@@ -1313,17 +1320,30 @@ def _lift_polysemantic_branches(
                 if len(pred_cands) < 2:
                     continue
 
-                # Vectorized BLAS OMP over `[K_c, N_tr]` float32 matrix + one-matmul `[K_c, K_c]` overlap table
+                # Pre-screen candidates with cheap vectorized dot product `r2_single >= 0.035` BEFORE `M_f @ M_f.T` & OMP!
+                M_f_all = np.stack([pc[1].reshape(-1) for pc in pred_cands], axis=0).astype(np.float32)
+                m_cnt_all = M_f_all.sum(axis=1)
+                f_ss_single = m_cnt_all.astype(np.float64) * (1.0 - m_cnt_all.astype(np.float64) / float(N_tr))
+                res = y_c.astype(np.float32, copy=True)
+                dots0 = (M_f_all @ res).astype(np.float64)
+                r2_single = np.where(
+                    f_ss_single > 1e-10,
+                    (dots0 * dots0) / (np.maximum(f_ss_single, 1e-10) * y_ss),
+                    0.0,
+                )
+                keep_c = np.flatnonzero(r2_single >= 0.035)
+                if keep_c.size < 2:
+                    continue
+                pred_cands = [pred_cands[int(i)] for i in keep_c.tolist()]
                 K_c = len(pred_cands)
-                M_f = np.stack([pc[1].reshape(-1) for pc in pred_cands], axis=0).astype(np.float32)
-                m_cnt = np.maximum(M_f.sum(axis=1), np.float32(1.0))
+                M_f = np.ascontiguousarray(M_f_all[keep_c], dtype=np.float32)
+                m_cnt = np.maximum(m_cnt_all[keep_c], np.float32(1.0))
                 blocked_by = ((M_f @ M_f.T) / m_cnt[:, None]) >= 0.20
 
                 F_res = M_f
                 F_res -= F_res.mean(axis=1, keepdims=True)
                 f_ss = (F_res * F_res).sum(axis=1)
                 f_ss_floor = np.maximum(np.float32(1e-10), np.float32(1e-6) * f_ss)
-                res = y_c.astype(np.float32, copy=True)
                 avail = np.ones(K_c, dtype=bool)
                 r2_cur = 0.0
                 sel_indices: list[int] = []
@@ -1539,6 +1559,57 @@ def _complete_linkage_ball_clusters(
     return clusters
 
 
+def _prune_participating_units(
+    U_tr: np.ndarray,
+    U_va: np.ndarray,
+    f_tr: np.ndarray,
+    f_va: np.ndarray,
+    *,
+    min_r2_tr: float = 0.10,
+    min_r2_va: float = 0.08,
+) -> np.ndarray:
+    """Vectorized per-unit participation check: `r2_tr >= min_r2_tr` and held-out `r2_va >= min_r2_va`.
+
+    `U_tr`: `[k, N_tr]`, `U_va`: `[k, N_va]`. Returns boolean mask `[k]`.
+    """
+    k = int(U_tr.shape[0])
+    keep = np.zeros(k, dtype=bool)
+    if k == 0:
+        return keep
+    f_tr_f = f_tr.reshape(-1).astype(np.float64)
+    f_tr_mu = float(f_tr_f.mean())
+    f_tr_c64 = f_tr_f - f_tr_mu
+    f_tr_ss = float(np.dot(f_tr_c64, f_tr_c64))
+    if f_tr_ss < 1e-12:
+        return keep
+
+    U_tr_32 = np.ascontiguousarray(U_tr, dtype=np.float32)
+    u_tr_mu = U_tr_32.mean(axis=1, dtype=np.float64)
+    U_tr_c32 = U_tr_32 - u_tr_mu.astype(np.float32)[:, None]
+    u_ss = np.sum(U_tr_c32.astype(np.float64) ** 2, axis=1)
+    dots = (U_tr_c32 @ f_tr_c64.astype(np.float32)).astype(np.float64)
+    valid_u = u_ss >= 1e-12
+    r2_tr_vec = np.zeros(k, dtype=np.float64)
+    r2_tr_vec[valid_u] = (dots[valid_u] ** 2) / (u_ss[valid_u] * f_tr_ss)
+
+    pass_tr = np.flatnonzero(r2_tr_vec >= min_r2_tr)
+    if pass_tr.size == 0:
+        return keep
+
+    f_va_f = f_va.reshape(-1).astype(np.float64)
+    a_i = dots[pass_tr] / f_tr_ss
+    b_i = u_tr_mu[pass_tr] - a_i * f_tr_mu
+    U_va_p = np.asarray(U_va[pass_tr], dtype=np.float64)
+    y_hat = a_i[:, None] * f_va_f[None, :] + b_i[:, None]
+    u_va_c = U_va_p - U_va_p.mean(axis=1, keepdims=True)
+    sst = np.sum(u_va_c * u_va_c, axis=1)
+    diff = U_va_p - y_hat
+    sse = np.sum(diff * diff, axis=1)
+    r2_va_p = np.where(sst >= 1e-12, 1.0 - sse / np.maximum(sst, 1e-12), 0.0)
+    keep[pass_tr[r2_va_p >= min_r2_va]] = True
+    return keep
+
+
 def _lift_subspace_coop_banks(
     lst: asm.Listing,
     base_run: interp.Run,
@@ -1575,10 +1646,16 @@ def _lift_subspace_coop_banks(
     materialize_stream: Callable[[str], None] | None = None,
     lift_ctx: LiftContext | None = None,
     bank_route_w_fn: Callable[[int, int, str], float] | None = None,
+    ug_edges: list[dict[str, Any]] | None = None,
 ) -> list[_CircuitEntry]:
-    """Cluster unclaimed `mlp`, `bgdn` OV, and `btga` OV units by activation-space `C_act = A_tr_norm.T @ A_tr_norm`
-    complete-linkage ball clustering (`|C_act| >= 0.45`, size `2..32`), explaining rank-1..3 cluster SVD
-    components via `stream_stats` lags `0..3` + S-lens + ranked upstream `seed_streams` (`r2_va >= 0.22`)."""
+    """Cluster unclaimed `mlp`, `bgdn` OV, and `btga` OV units by:
+    1. Single-layer activation-space `|C_act| >= 0.45` complete-linkage ball clustering (size `2..32`);
+    2. Within-layer Stage-1 signed RelP-community clustering (cosine `>= 0.45` on signed edge vectors);
+    3. Cross-layer RelP producer->consumer communities (`l -> l+1` or `l attn -> l mlp`, `side in (v, gate, up)`,
+       `share >= 0.08`, size `2..16`) when `l_hi - l_lo >= 2`.
+
+    Explains rank-1..3 (or rank-1..2 cross-layer) cluster SVD components via `stream_stats` lags `0..3`
+    + S-lens + ranked upstream `seed_streams` (`r2_va >= 0.22`), with causal on/off KL and strict DOF checks."""
     l_lo, l_hi = layer_range
     vs, T = int(x_tr.shape[0]), int(x_tr.shape[1])
     d = lst.d
@@ -1610,6 +1687,20 @@ def _lift_subspace_coop_banks(
         if materialize_stream is not None:
             materialize_stream(sn)
 
+    def _edge_signed_weight(edge: dict[str, Any]) -> float:
+        sh = float(edge.get("share", 0.0))
+        if sh <= 0.0:
+            return 0.0
+        if "sign" in edge and edge["sign"] is not None:
+            sg = float(edge["sign"])
+        elif "pos_frac" in edge and edge["pos_frac"] is not None:
+            sg = 2.0 * float(edge["pos_frac"]) - 1.0
+        else:
+            sg = 1.0
+        if abs(sg) < 1e-6:
+            sg = 1.0
+        return sh * sg
+
     n_lags = min(4, T)
     x_tr_lags = {k: _lag_arr(x_tr, k) for k in range(n_lags)}
     x_va_lags = {k: _lag_arr(x_va, k) for k in range(n_lags)}
@@ -1620,6 +1711,25 @@ def _lift_subspace_coop_banks(
     isin_lut = _make_isin_lut(max(V, C), x_tr, x_va)
     N_tr = int(x_tr.size)
     added: list[_CircuitEntry] = []
+
+    # Pre-index signed RelP edge vectors per canonical unit name for fast within-layer lookups
+    unit_edge_vecs: dict[str, dict[tuple[str, str, str], float]] = {}
+    if ug_edges:
+        for e in ug_edges:
+            w_e = _edge_signed_weight(e)
+            if abs(w_e) < 1e-6:
+                continue
+            src_u = str(e.get("source", "")).rstrip("+-")
+            dst_u = str(e.get("target", "")).rstrip("+-")
+            side_e = str(e.get("side", ""))
+            if src_u.startswith("L"):
+                d_s = unit_edge_vecs.setdefault(src_u, {})
+                k_out = ("out", dst_u, side_e)
+                d_s[k_out] = d_s.get(k_out, 0.0) + w_e
+            if dst_u.startswith("L"):
+                d_t = unit_edge_vecs.setdefault(dst_u, {})
+                k_in = ("in", src_u, side_e)
+                d_t[k_in] = d_t.get(k_in, 0.0) + w_e
 
     for l in range(l_lo, l_hi):
         ly = lst.layers[l]
@@ -1675,10 +1785,49 @@ def _lift_subspace_coop_banks(
             A_tr_c = A_tr_c[:, alive_cols]
             A_tr_norm = A_tr_c / np.maximum(col_norms[alive_cols][None, :], 1e-12)
 
-            # Activation-space complete-linkage ball clustering: `|C_act| = |A_tr_norm.T @ A_tr_norm| >= 0.45`!
-            C_act_abs = np.abs(A_tr_norm.T @ A_tr_norm)
-            clusters = _complete_linkage_ball_clusters(C_act_abs, thresh=0.45, min_size=2, max_size=32)
-            if not clusters:
+            # 1. Activation-space complete-linkage ball clustering: `|C_act| = |A_tr_norm.T @ A_tr_norm| >= 0.45`!
+            if dev.type in ("cuda", "mps") and len(u_meta) >= 128:
+                A_t = torch.as_tensor(np.ascontiguousarray(A_tr_norm, dtype=np.float32), device=dev, dtype=torch.float32)
+                C_act_abs = torch.abs(A_t.T @ A_t).cpu().numpy()
+                del A_t
+            else:
+                C_act_abs = np.abs(A_tr_norm.T @ A_tr_norm)
+            act_clusters = _complete_linkage_ball_clusters(C_act_abs, thresh=0.45, min_size=2, max_size=32)
+            clusters_tagged: list[tuple[list[int], str]] = [(cl, "act-ball") for cl in act_clusters]
+            seen_cl_tuples: set[tuple[int, ...]] = {tuple(cl) for cl in act_clusters}
+
+            # 2. Within-layer Stage-1 signed RelP-community clustering (cosine >= 0.45 on signed edge vectors)
+            if unit_edge_vecs:
+                feat_idx_map: dict[tuple[str, str, str], int] = {}
+                nonempty_rows: list[tuple[int, dict[tuple[str, str, str], float]]] = []
+                for ri, z in enumerate(u_meta):
+                    ev = unit_edge_vecs.get(z[1])
+                    if not ev:
+                        continue
+                    nonempty_rows.append((ri, ev))
+                    for fk in ev:
+                        if fk not in feat_idx_map:
+                            feat_idx_map[fk] = len(feat_idx_map)
+                if len(nonempty_rows) >= 2 and feat_idx_map:
+                    E_sub = np.zeros((len(nonempty_rows), len(feat_idx_map)), dtype=np.float32)
+                    for r_sub, (_, ev) in enumerate(nonempty_rows):
+                        for fk, wv_e in ev.items():
+                            E_sub[r_sub, feat_idx_map[fk]] = float(wv_e)
+                    e_norms = np.linalg.norm(E_sub, axis=1)
+                    valid_sub = np.flatnonzero(e_norms > 1e-6)
+                    if valid_sub.size >= 2:
+                        valid_idx = np.array([nonempty_rows[int(i)][0] for i in valid_sub.tolist()], dtype=np.int64)
+                        E_norm = E_sub[valid_sub] / e_norms[valid_sub, None]
+                        C_relp_abs = np.abs(E_norm @ E_norm.T)
+                        relp_clusters_sub = _complete_linkage_ball_clusters(C_relp_abs, thresh=0.45, min_size=2, max_size=32)
+                        for rcl_sub in relp_clusters_sub:
+                            rcl = [int(valid_idx[i]) for i in rcl_sub]
+                            rt = tuple(rcl)
+                            if rt not in seen_cl_tuples:
+                                seen_cl_tuples.add(rt)
+                                clusters_tagged.append((rcl, "relp-community"))
+
+            if not clusters_tagged:
                 continue
 
             R_mat = np.stack([z[5] for z in u_meta], axis=0)
@@ -1687,16 +1836,19 @@ def _lift_subspace_coop_banks(
                 stream_info, l, site, x_tr.shape,
                 w_read_mat=R_mat, a_tr_mat=A_tr_c,
                 max_k=12, bank_route_w_fn=bank_route_w_fn,
+                lift_ctx=lift_ctx, device=dev,
             )
 
             # Precompute cluster SVD components & batched S-lens on their combined read directions!
             comp_jobs: list[dict[str, Any]] = []
             comp_read_vecs: list[np.ndarray] = []
-            for cl_id, cl in enumerate(clusters[:24]):
-                A_cl_tr = A_tr_c[:, cl].astype(np.float64)
+            for cl_id, (cl, cl_src) in enumerate(clusters_tagged[:32]):
+                A_cl_tr_raw = A_tr_c[:, cl].astype(np.float64)
+                cl_std = np.maximum(np.std(A_cl_tr_raw, axis=0), 1e-8)
+                A_cl_tr = A_cl_tr_raw / cl_std[None, :]
                 A_cl_va_raw = np.stack([act_va_l[:, :, u_meta[idx][2]].reshape(-1) for idx in cl], axis=1).astype(np.float64)
                 cl_mu = np.array([float(act_tr_l[:, :, u_meta[idx][2]].mean()) for idx in cl], dtype=np.float64)
-                A_cl_va = A_cl_va_raw - cl_mu[None, :]
+                A_cl_va = (A_cl_va_raw - cl_mu[None, :]) / cl_std[None, :]
 
                 U_svd, s_svd, Vt_svd = np.linalg.svd(A_cl_tr, full_matrices=False)
                 tot_s2 = float(np.sum(s_svd ** 2))
@@ -1716,7 +1868,7 @@ def _lift_subspace_coop_banks(
                     w_rd_c = (vr.astype(np.float32) @ R_mat[cl]).astype(np.float32)
                     comp_read_vecs.append(w_rd_c)
                     comp_jobs.append({
-                        "cl_id": cl_id, "cl": cl, "r_i": r_i, "vr": vr,
+                        "cl_id": cl_id, "cl": cl, "cl_src": cl_src, "r_i": r_i, "vr": vr,
                         "a_tr": z_tr_p, "a_va": z_va_p, "w_rd": w_rd_c,
                     })
 
@@ -1729,8 +1881,14 @@ def _lift_subspace_coop_banks(
 
             pending_banks: list[dict[str, Any]] = []
             claimed_clusters: set[int] = set()
+            site_claimed_uids: set[str] = set()
             for j_idx, job in enumerate(comp_jobs):
+                if job["cl_id"] in claimed_clusters:
+                    continue
                 cl = job["cl"]
+                kept_units = [u_meta[idx][1] for idx in cl]
+                if any(bu in site_claimed_uids for bu in kept_units):
+                    continue
                 a_tr_p, a_va_p = job["a_tr"], job["a_va"]
                 y_flat = a_tr_p.reshape(-1)
                 y_c = y_flat - y_flat.mean()
@@ -1813,17 +1971,31 @@ def _lift_subspace_coop_banks(
                 if r2_va < 0.22:
                     continue
 
+                # Prune passenger units that do not individually correlate with the lifted trigger (vectorized)
+                uncl_pairs = [(k_pos, idx) for k_pos, idx in enumerate(cl) if u_meta[idx][1] not in site_claimed_uids]
+                if len(uncl_pairs) < 2:
+                    continue
+                flat_ids_cl = [u_meta[idx][2] for _, idx in uncl_pairs]
+                U_tr_cl = np.ascontiguousarray(act_tr_l[:, :, flat_ids_cl].reshape(-1, len(uncl_pairs)).T, dtype=np.float32)
+                U_va_cl = np.ascontiguousarray(act_va_l[:, :, flat_ids_cl].reshape(-1, len(uncl_pairs)).T, dtype=np.float32)
+                keep_mask = _prune_participating_units(U_tr_cl, U_va_cl, f_tr_b, f_va_b, min_r2_tr=0.10, min_r2_va=0.08)
+                kept_pairs = [uncl_pairs[i] for i in np.flatnonzero(keep_mask).tolist()]
+                if len(kept_pairs) < 2:
+                    continue
+                kept_cl = [idx for _, idx in kept_pairs]
+                kept_vr = [float(job["vr"][k_pos]) for k_pos, _ in kept_pairs]
+                kept_units = [u_meta[idx][1] for idx in kept_cl]
+
                 ex_b = _materialize_desc(desc_b, _in_set, _tlit)
-                kept_units = [u_meta[idx][1] for idx in cl]
                 b_dof = sum(_unit_dof_by_name(lst, u_s) for u_s in kept_units)
                 e_dof = shrdlu.expr_dof(ex_b)
-                if cfg.strict_dof and e_dof >= b_dof:
+                if (cfg.strict_dof or job["cl_src"] == "relp-community") and e_dof >= b_dof:
                     continue
 
                 kl_on, kl_off = None, None
                 if run_causal and n_causal < 16:
                     ab_grp: dict[str, torch.Tensor] = {}
-                    for idx in cl:
+                    for idx in kept_cl:
                         bu = u_meta[idx][1]
                         tr_u = act_tr_l[:, :, u_meta[idx][2]]
                         off_v = float(tr_u[~m_tr].mean()) if (~m_tr).any() else float(tr_u.mean())
@@ -1842,15 +2014,20 @@ def _lift_subspace_coop_banks(
 
                 w_r_sum = np.zeros(d, dtype=np.float64)
                 w_dir_sum = np.zeros(d, dtype=np.float64)
-                a_sc_tr = float(a_tr_p[m_tr].mean()) if m_tr.any() else 1.0
-                for weight_u, idx in zip(job["vr"].tolist(), cl):
+                a_sc_tr = (
+                    float(a_tr_p[m_tr].mean() - a_tr_p[~m_tr].mean())
+                    if (~m_tr).any()
+                    else float(a_tr_p[m_tr].mean())
+                )
+                for weight_u, idx in zip(kept_vr, kept_cl):
                     wv = W_mat[idx].astype(np.float64) * float(weight_u)
                     w_dir_sum += wv
                     w_r_sum += a_sc_tr * _rw_d(l, site, wv)
 
                 claimed_clusters.add(job["cl_id"])
+                site_claimed_uids.update(kept_units)
                 pending_banks.append({
-                    "cl": cl, "r_i": job["r_i"], "kept_units": kept_units, "ex_b": ex_b,
+                    "cl": kept_cl, "cl_src": job["cl_src"], "r_i": job["r_i"], "kept_units": kept_units, "ex_b": ex_b,
                     "b_dof": b_dof, "e_dof": e_dof, "r2_tr": r2_tr, "r2_va": r2_va,
                     "trig": trig_b, "f_tr": f_tr_b, "f_va": f_va_b, "m_tr": m_tr, "m_va": m_va,
                     "kl_on": kl_on, "kl_off": kl_off, "w_r_sum": w_r_sum, "w_dir_sum": w_dir_sum,
@@ -1862,7 +2039,7 @@ def _lift_subspace_coop_banks(
                     cl = p_it["cl"]
                     trig = p_it["trig"]
                     cname = _slug_name("subbank", trig[:2], decode_token, used_names)
-                    gl = f"subspace-bank({len(cl)} {site} units, svd#{p_it['r_i']}, {_gloss_tokens(trig[:3], decode_token)}, r2_va={p_it['r2_va']:.2f})"
+                    gl = f"subspace-bank({len(cl)} {site} units, {p_it['cl_src']}, svd#{p_it['r_i']}, {_gloss_tokens(trig[:3], decode_token)}, r2_va={p_it['r2_va']:.2f})"
                     s_expr = None
                     if pol_r in ("boost", "suppress") and tgt_r:
                         w_eff = _round_clean(abs(mean_r / max(rho_out_tr, 1e-6)))
@@ -1883,13 +2060,14 @@ def _lift_subspace_coop_banks(
                         control_kl=None if p_it["kl_off"] is None else round(p_it["kl_off"], 5),
                         metrics={
                             "basis": "S->R" if pol_r != "none" else "S->S",
+                            "source": p_it["cl_src"],
                             "n_units": len(cl), "svd_rank": p_it["r_i"],
                             "r2_tr": round(p_it["r2_tr"], 4), "r2_va": round(p_it["r2_va"], 4),
                             "trig": trig, "r_out": tgt_r[:4],
                         },
                         is_hole=False, gloss=gl, layer=l, sublayer=site,
                         score_expr=s_expr,
-                        notes=f"[subspace-first] {gl}",
+                        notes=f"[subspace-first/{p_it['cl_src']}] {gl}",
                     )
                     circuits.append(entry)
                     added.append(entry)
@@ -1907,5 +2085,481 @@ def _lift_subspace_coop_banks(
                             claimed_mlp.add((l, u_meta[idx][4]))
                         else:
                             claimed_ov.add((l, u_meta[idx][3], u_meta[idx][4]))
+
+    # 3. Cross-layer RelP producer->consumer communities (`l -> l+1` or `l attn -> l mlp`)
+    if ug_edges and (l_hi - l_lo) >= 1:
+        run_causal_x = (not cfg.skip_local_causal) and (val_kl_on_off is not None) and (cfg.verify_subcircuit or not scan_all_band_units)
+        n_causal_x = 0
+
+        def _parse_unclaimed_unit(u_raw: str) -> tuple[int, str, int, int, int, str, float, np.ndarray, np.ndarray] | None:
+            bu = str(u_raw).rstrip("+-")
+            pts = bu.split()
+            if len(pts) != 3 or not pts[0].startswith("L"):
+                return None
+            try:
+                li = int(pts[0][1:])
+            except ValueError:
+                return None
+            if li < l_lo or li >= l_hi or li < 0 or li >= len(lst.layers):
+                return None
+            ly_u = lst.layers[li]
+            if pts[1] == "MLP":
+                try:
+                    mi = int(pts[2])
+                except ValueError:
+                    return None
+                if mi < 0 or mi >= int(ly_u.mlp.shape[0]) or (li, mi) in claimed_mlp:
+                    return None
+                if not ly_u.mlp[mi, 2].any() or "mlp" not in base_run.layers[li]:
+                    return None
+                act_m = _act_cpu(li, "mlp")
+                if int(act_m.shape[1]) != T:
+                    return None
+                sc_u = float(scores["mlp"][li, mi]) if "mlp" in scores else 0.0
+                r_v = (ly_u.mlp[mi, 0] + ly_u.mlp[mi, 1]).astype(np.float32)
+                w_v = ly_u.mlp[mi, 2].astype(np.float32)
+                return (li, "mlp", mi, 0, mi, bu, sc_u, r_v, w_v)
+            if pts[1] == "OV" and "." in pts[2]:
+                try:
+                    hi, ci = (int(z) for z in pts[2].split(".", 1))
+                except ValueError:
+                    return None
+                if ly_u.mixer not in ("bgdn", "btga") or hi < 0 or hi >= ly_u.heads or ci < 0 or ci >= ly_u.head_dim:
+                    return None
+                if (li, hi, ci) in claimed_ov or not ly_u.ov[hi, ci, 2].any() or "ov" not in base_run.layers[li]:
+                    return None
+                act_o = _act_cpu(li, "ov")
+                if int(act_o.shape[1]) != T:
+                    return None
+                sc_u = float(scores["ov"][li, hi, ci]) if "ov" in scores else 0.0
+                r_v = ly_u.ov[hi, ci, 1].astype(np.float32)
+                w_v = ly_u.ov[hi, ci, 2].astype(np.float32)
+                return (li, "attn", hi * ly_u.head_dim + ci, hi, ci, bu, sc_u, r_v, w_v)
+            return None
+
+        parsed_cache: dict[str, tuple[int, str, int, int, int, str, float, np.ndarray, np.ndarray] | None] = {}
+
+        def _get_parsed(u_raw: str) -> tuple[int, str, int, int, int, str, float, np.ndarray, np.ndarray] | None:
+            bu = str(u_raw).rstrip("+-")
+            if bu not in parsed_cache:
+                parsed_cache[bu] = _parse_unclaimed_unit(bu)
+            return parsed_cache[bu]
+
+        carry_adj: dict[str, dict[str, float]] = {}
+        node_share: dict[str, float] = {}
+        for e in ug_edges:
+            if str(e.get("side", "")) not in ("v", "gate", "up"):
+                continue
+            sh = float(e.get("share", 0.0))
+            if sh < 0.08:
+                continue
+            p_src = _get_parsed(str(e.get("source", "")))
+            p_dst = _get_parsed(str(e.get("target", "")))
+            if p_src is None or p_dst is None or p_src[5] == p_dst[5]:
+                continue
+            src_l, src_site = p_src[0], p_src[1]
+            dst_l, dst_site = p_dst[0], p_dst[1]
+            dl = dst_l - src_l
+            is_next_layer = dl == 1
+            is_same_layer_attn_mlp = (dl == 0) and (src_site == "attn") and (dst_site == "mlp")
+            if not (0 <= dl <= 1 and (is_next_layer or is_same_layer_attn_mlp)):
+                continue
+            s_bu, d_bu = p_src[5], p_dst[5]
+            carry_adj.setdefault(s_bu, {})[d_bu] = max(carry_adj.get(s_bu, {}).get(d_bu, 0.0), sh)
+            carry_adj.setdefault(d_bu, {})[s_bu] = max(carry_adj.get(d_bu, {}).get(s_bu, 0.0), sh)
+            node_share[s_bu] = node_share.get(s_bu, 0.0) + sh
+            node_share[d_bu] = node_share.get(d_bu, 0.0) + sh
+
+        # Extract adjacent-layer carry communities of size 2..16 without swallowing trimmed nodes
+        visited_x: set[str] = set()
+        cross_comms: list[tuple[float, list[str]]] = []
+        for seed_u in sorted(carry_adj, key=lambda u: (-node_share.get(u, 0.0), u)):
+            if seed_u in visited_x:
+                continue
+            p_seed = _get_parsed(seed_u)
+            if p_seed is None:
+                visited_x.add(seed_u)
+                continue
+            min_l_c = max_l_c = p_seed[0]
+            comp: list[str] = []
+            queue = [seed_u]
+            seen_comp: set[str] = {seed_u}
+            while queue:
+                cur_u = queue.pop(0)
+                comp.append(cur_u)
+                for nbr_u in sorted(carry_adj[cur_u], key=lambda u: (-carry_adj[cur_u][u], u)):
+                    if nbr_u in visited_x or nbr_u in seen_comp:
+                        continue
+                    p_nbr = _get_parsed(nbr_u)
+                    if p_nbr is None:
+                        continue
+                    nl_min = min(min_l_c, p_nbr[0])
+                    nl_max = max(max_l_c, p_nbr[0])
+                    if (nl_max - nl_min) > 1:
+                        continue
+                    min_l_c, max_l_c = nl_min, nl_max
+                    seen_comp.add(nbr_u)
+                    queue.append(nbr_u)
+            if len(comp) < 2:
+                visited_x.update(comp)
+                continue
+            if len(comp) > 16:
+                # Keep top-16 connected core starting from the highest-share seed; leave trimmed nodes unvisited
+                best_seed = max(comp, key=lambda u: (node_share.get(u, 0.0), u))
+                core: list[str] = [best_seed]
+                core_set = {best_seed}
+                while len(core) < 16:
+                    best_nbr = None
+                    best_w = -1.0
+                    for cu in core:
+                        for nu, nw in carry_adj[cu].items():
+                            if nu in seen_comp and nu not in core_set and nw > best_w:
+                                best_w = nw
+                                best_nbr = nu
+                    if best_nbr is None:
+                        break
+                    core.append(best_nbr)
+                    core_set.add(best_nbr)
+                comp = core
+            visited_x.update(comp)
+            comp_score = sum(node_share.get(u, 0.0) for u in comp)
+            cross_comms.append((comp_score, comp))
+
+        cross_comms.sort(key=lambda z: -z[0])
+        pending_cross: list[dict[str, Any]] = []
+        cross_taken: set[str] = set()
+
+        # Phase 1: precompute cross-layer SVD jobs and group earliest-stage read vectors by `(min_l, min_site)`
+        comp_jobs_x: list[dict[str, Any]] = []
+        slens_groups_x: dict[tuple[int, str], list[tuple[int, np.ndarray]]] = {}
+
+        for comm_id, (_, comp_bus) in enumerate(cross_comms[:24]):
+            alive_infos: list[tuple[int, str, int, int, int, str, float, np.ndarray, np.ndarray]] = []
+            for bu in comp_bus:
+                info_u = _get_parsed(bu)
+                if info_u is None:
+                    continue
+                if info_u[1] == "mlp" and (info_u[0], info_u[4]) in claimed_mlp:
+                    continue
+                if info_u[1] == "attn" and (info_u[0], info_u[3], info_u[4]) in claimed_ov:
+                    continue
+                alive_infos.append(info_u)
+            if len(alive_infos) < 2:
+                continue
+            alive_infos.sort(key=lambda z: (z[0], 0 if z[1] == "attn" else 1, z[2]))
+
+            cols_tr: list[np.ndarray] = []
+            cols_va: list[np.ndarray] = []
+            raw_u_tr: list[np.ndarray] = []
+            raw_u_va: list[np.ndarray] = []
+            kept_infos: list[tuple[int, str, int, int, int, str, float, np.ndarray, np.ndarray]] = []
+            for info_u in alive_infos:
+                li_u, site_u, flat_u = info_u[0], info_u[1], info_u[2]
+                act_k = "mlp" if site_u == "mlp" else "ov"
+                act_u_all = _act_cpu(li_u, act_k)
+                a_tr_u32 = act_u_all[:vs, :, flat_u].reshape(-1)
+                a_va_u32 = act_u_all[vs:, :, flat_u].reshape(-1)
+                a_tr_u = a_tr_u32.astype(np.float64)
+                a_va_u = a_va_u32.astype(np.float64)
+                mu_u = float(a_tr_u.mean())
+                a_tr_uc = a_tr_u - mu_u
+                std_u = float(np.std(a_tr_uc))
+                if std_u <= 1e-6 or float(np.linalg.norm(a_tr_uc)) <= 1e-5:
+                    continue
+                cols_tr.append(a_tr_uc / std_u)
+                cols_va.append((a_va_u - mu_u) / std_u)
+                raw_u_tr.append(np.asarray(a_tr_u32, dtype=np.float32))
+                raw_u_va.append(np.asarray(a_va_u32, dtype=np.float32))
+                kept_infos.append(info_u)
+            if len(kept_infos) < 2:
+                continue
+
+            A_tr_comm = np.stack(cols_tr, axis=1)
+            A_va_comm = np.stack(cols_va, axis=1)
+            U_tr_comm = np.stack(raw_u_tr, axis=0)
+            U_va_comm = np.stack(raw_u_va, axis=0)
+            U_svd, s_svd, Vt_svd = np.linalg.svd(A_tr_comm, full_matrices=False)
+            tot_s2 = float(np.sum(s_svd ** 2))
+            if tot_s2 < 1e-10:
+                continue
+            r1_frac = float((s_svd[0] ** 2) / tot_s2)
+            r_max = 1 if r1_frac >= 0.75 else min(2, len(s_svd))
+            Z_va_c = A_va_comm @ Vt_svd[:r_max].T
+
+            min_l = min(z[0] for z in kept_infos)
+            min_site = "attn" if any(z[0] == min_l and z[1] == "attn" for z in kept_infos) else "mlp"
+
+            # Upstream streams strictly preceding `(min_l, min_site)` so shrdlu definitions stay acyclic
+            early_r = np.stack([z[7] for z in kept_infos if z[0] == min_l and z[1] == min_site], axis=0)
+            up_cross = _rank_upstream_streams(
+                stream_info, min_l, min_site, x_tr.shape,
+                w_read_mat=early_r, a_tr_mat=A_tr_comm.astype(np.float32),
+                max_k=12, bank_route_w_fn=bank_route_w_fn,
+                lift_ctx=lift_ctx, device=dev,
+            )
+
+            for r_i in range(r_max):
+                if r_i > 0 and float(s_svd[r_i]) < 0.25 * float(s_svd[0]):
+                    break
+                z_tr = (U_svd[:, r_i] * s_svd[r_i]).reshape(vs, T)
+                z_va = Z_va_c[:, r_i].reshape(x_va.shape[0], T)
+                b_sgn = 1.0 if float(z_tr.max()) >= float(abs(z_tr.min())) else -1.0
+                z_tr_p, z_va_p = z_tr * b_sgn, z_va * b_sgn
+                vr = Vt_svd[r_i] * b_sgn
+
+                y_flat = z_tr_p.reshape(-1)
+                y_c = y_flat - y_flat.mean()
+                y_ss = float(np.dot(y_c, y_c))
+                if y_ss < 1e-10:
+                    continue
+
+                early_rd = np.zeros(d, dtype=np.float32)
+                for wt_u, info_u in zip(vr.tolist(), kept_infos):
+                    if info_u[0] == min_l and info_u[1] == min_site:
+                        early_rd += float(wt_u) * info_u[7]
+
+                j_idx = len(comp_jobs_x)
+                comp_jobs_x.append({
+                    "comm_id": comm_id,
+                    "r_i": r_i,
+                    "kept_infos": kept_infos,
+                    "U_tr_comm": U_tr_comm,
+                    "U_va_comm": U_va_comm,
+                    "up_cross": up_cross,
+                    "z_tr_p": z_tr_p,
+                    "z_va_p": z_va_p,
+                    "vr": vr,
+                    "y_c": y_c,
+                    "y_ss": y_ss,
+                })
+                if float(np.linalg.norm(early_rd)) > 1e-8:
+                    slens_groups_x.setdefault((min_l, min_site), []).append((j_idx, early_rd))
+
+        # Phase 2: ONE batched `_sr_batch` + `_extract_slens_peaks_batch` per `(min_l, min_site)`
+        comp_x_sl_peaks: list[tuple[list[int], list[int]]] = [([], []) for _ in comp_jobs_x]
+        for (gl_l, gl_site), grp_items in slens_groups_x.items():
+            W_grp = np.stack([rd for _, rd in grp_items], axis=0)
+            sr_grp = _sr_batch(gl_l, gl_site, W_grp)
+            pks_grp = _extract_slens_peaks_batch(sr_grp, max_tokens=max_set)
+            del sr_grp
+            for (j_i, _), pk_i in zip(grp_items, pks_grp):
+                comp_x_sl_peaks[j_i] = pk_i
+
+        # Phase 3: evaluate cross-layer SVD jobs in original `(comm_id, r_i)` order
+        claimed_comm_ids: set[int] = set()
+        for j_idx, job_x in enumerate(comp_jobs_x):
+            comm_id = job_x["comm_id"]
+            if comm_id in claimed_comm_ids:
+                continue
+            kept_infos = job_x["kept_infos"]
+            if any(info_u[5] in cross_taken for info_u in kept_infos):
+                continue
+            r_i = job_x["r_i"]
+            U_tr_comm = job_x["U_tr_comm"]
+            U_va_comm = job_x["U_va_comm"]
+            up_cross = job_x["up_cross"]
+            z_tr_p = job_x["z_tr_p"]
+            z_va_p = job_x["z_va_p"]
+            vr = job_x["vr"]
+            y_c = job_x["y_c"]
+            y_ss = job_x["y_ss"]
+
+            cands_x: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str]]] = []
+            seen_xd: set[tuple[Any, ...]] = set()
+
+            def _add_x_toks(toks_raw: list[int], lk: int) -> None:
+                if not toks_raw or lk >= n_lags:
+                    return
+                sub = _greedy_prune_tokens(
+                    toks_raw, pos_maps_lags[lk], y_c, y_ss,
+                    max_tokens=max_set, first_min_r2=0.06, min_gain=0.015, allow_weak_seed=True,
+                )
+                if not sub:
+                    return
+                dk = ("tok", lk, tuple(sub))
+                if dk in seen_xd:
+                    return
+                m_tr = _fast_isin(x_tr_lags[lk], sub, isin_lut)
+                n_m = int(m_tr.sum())
+                if n_m < 2 or n_m >= N_tr - 2:
+                    return
+                seen_xd.add(dk)
+                cands_x.append((dk, m_tr.astype(np.float64), sub, []))
+
+            # 1. Batched S-lens peaks of earliest-stage producer read vector(s)
+            x_pks = comp_x_sl_peaks[j_idx]
+            if x_pks[0] or x_pks[1]:
+                _add_x_toks(x_pks[0], 0)
+                _add_x_toks(x_pks[1], 0)
+
+            # 2. `stream_stats` lags 0..3 aggregated across community units
+            if stream_stats is not None:
+                for lk in range(n_lags):
+                    agg_t: list[int] = []
+                    for info_u in kept_infos[:8]:
+                        ak_u = "mlp" if info_u[1] == "mlp" else "ov"
+                        for psgn in (1, -1):
+                            for t in _stream_lag_toks(stream_stats, info_u[0], ak_u, info_u[2], psgn, lk, 6):
+                                if t not in agg_t:
+                                    agg_t.append(t)
+                    if agg_t:
+                        _add_x_toks(agg_t, lk)
+
+            # 3. Empirical firing tokens on lags 0..2
+            for lk in range(min(3, n_lags)):
+                emp_x = _top_firing_tokens(z_tr_p, x_tr_lags[lk], max_tokens=max_set, pos_map=pos_maps_lags[lk])
+                _add_x_toks(emp_x, lk)
+
+            # 4. Upstream `seed_streams` strictly preceding `(min_l, min_site)`
+            for sn, si in up_cross:
+                dk = ("seed", 0, sn, si["kind"] == "bool")
+                if dk in seen_xd:
+                    continue
+                sb = si["bool_tr"]
+                if 2 <= int(sb.sum()) < N_tr - 2:
+                    seen_xd.add(dk)
+                    cands_x.append((dk, sb.astype(np.float64), [], [sn]))
+
+            if not cands_x:
+                continue
+
+            F_x = np.stack([ci[1].reshape(-1) for ci in cands_x], axis=0)
+            r2_x = _batch_pos_r2(y_c, y_ss, F_x)
+            best_i = int(np.argmax(r2_x))
+            r2_tr = float(r2_x[best_i])
+            if r2_tr < 0.26:
+                continue
+
+            desc_x, f_tr_x, trig_x, deps_x = cands_x[best_i]
+            f_va_x = _eval_desc_split(desc_x, x_va_lags, stream_info, "va", isin_lut)
+            m_tr = f_tr_x > 0.5
+            m_va = f_va_x > 0.5
+            if not (m_tr.any() and (~m_tr).any() and m_va.any() and (~m_va).any()):
+                continue
+            r2_va = _heldout_r2_1d(f_tr_x, z_tr_p, f_va_x, z_va_p)
+            if r2_va < 0.22:
+                continue
+
+            # Prune passenger units that do not individually correlate with the lifted trigger (vectorized)
+            keep_mask_x = _prune_participating_units(U_tr_comm, U_va_comm, f_tr_x, f_va_x, min_r2_tr=0.10, min_r2_va=0.08)
+            pruned_pairs = [(k_pos, kept_infos[k_pos]) for k_pos in np.flatnonzero(keep_mask_x).tolist()]
+            if len(pruned_pairs) < 2:
+                continue
+            distinct_stages = {(info_u[0], info_u[1]) for _, info_u in pruned_pairs}
+            if len(distinct_stages) < 2:
+                continue
+
+            pruned_infos = [info_u for _, info_u in pruned_pairs]
+            pruned_vr = [float(vr[k_pos]) for k_pos, _ in pruned_pairs]
+            kept_units = [z[5] for z in pruned_infos]
+            comm_layers_p = sorted({z[0] for z in pruned_infos})
+            max_l_p = max(z[0] for z in pruned_infos)
+            max_site_p = "mlp" if any(z[0] == max_l_p and z[1] == "mlp" for z in pruned_infos) else "attn"
+
+            ex_x = _materialize_desc(desc_x, _in_set, _tlit)
+            b_dof = sum(_unit_dof_by_name(lst, bu) for bu in kept_units)
+            e_dof = shrdlu.expr_dof(ex_x)
+            if e_dof >= b_dof:
+                continue
+
+            kl_on, kl_off = None, None
+            if run_causal_x and n_causal_x < 16:
+                ab_grp: dict[str, torch.Tensor] = {}
+                for info_u in pruned_infos:
+                    ak_u = "mlp" if info_u[1] == "mlp" else "ov"
+                    tr_u = _act_cpu(info_u[0], ak_u)[:vs, :, info_u[2]]
+                    off_v = float(tr_u[~m_tr].mean()) if (~m_tr).any() else float(tr_u.mean())
+                    ab_grp[info_u[5]] = torch.full((1, T), off_v, device=dev, dtype=dt)
+                assert val_kl_on_off is not None
+                kl_on, kl_off = val_kl_on_off(m_va, ablate=ab_grp)
+                n_causal_x += 1
+                if cfg.verify_subcircuit:
+                    if kl_on < max(1e-4, 2.0 * kl_off):
+                        continue
+                elif kl_on <= max(1e-5, 1.3 * kl_off):
+                    continue
+
+            for dep in deps_x:
+                _mat(dep)
+
+            w_r_sum = np.zeros(d, dtype=np.float64)
+            w_dir_sum = np.zeros(d, dtype=np.float64)
+            a_sc_tr = (
+                float(z_tr_p[m_tr].mean() - z_tr_p[~m_tr].mean())
+                if (~m_tr).any()
+                else float(z_tr_p[m_tr].mean())
+            )
+            for wt_u, info_u in zip(pruned_vr, pruned_infos):
+                wv = info_u[8].astype(np.float64) * float(wt_u)
+                if info_u[0] == max_l_p and info_u[1] == max_site_p:
+                    w_dir_sum += wv
+                w_r_sum += a_sc_tr * _rw_d(info_u[0], info_u[1], wv)
+
+            cross_taken.update(kept_units)
+            claimed_comm_ids.add(comm_id)
+            pending_cross.append({
+                "infos": pruned_infos, "kept_units": kept_units, "layers": comm_layers_p,
+                "max_l": max_l_p, "max_site": max_site_p, "r_i": r_i,
+                "ex_b": ex_x, "b_dof": b_dof, "e_dof": e_dof,
+                "r2_tr": r2_tr, "r2_va": r2_va, "trig": trig_x,
+                "f_tr": f_tr_x, "f_va": f_va_x, "m_tr": m_tr, "m_va": m_va,
+                "kl_on": kl_on, "kl_off": kl_off, "w_r_sum": w_r_sum, "w_dir_sum": w_dir_sum,
+            })
+
+        if pending_cross:
+            xc_sharps = _batch_sharp_dvecs(W_U_dt, [p["w_r_sum"] for p in pending_cross], d_model=d, max_targets=6, min_energy_frac=cfg.min_wu_energy_frac)
+            for p_it, (pol_r, tgt_r, _, mean_r) in zip(pending_cross, xc_sharps):
+                trig = p_it["trig"]
+                comm_layers = p_it["layers"]
+                cname = _slug_name("relpbank", trig[:2], decode_token, used_names)
+                ly_tag = "-".join(f"L{li}" for li in comm_layers)
+                gl = f"cross-layer relp-community({len(p_it['kept_units'])} units {ly_tag}, svd#{p_it['r_i']}, {_gloss_tokens(trig[:3], decode_token)}, r2_va={p_it['r2_va']:.2f})"
+                s_expr = None
+                if pol_r in ("boost", "suppress") and tgt_r:
+                    w_eff = _round_clean(abs(mean_r / max(rho_out_tr, 1e-6)))
+                    if float(w_eff) > 0.05:
+                        s_expr = _score_vote_expr(
+                            cname, tgt_r, float(w_eff), polarity=pol_r,
+                            use_str=use_str_lits, decode_token=decode_token, encode_token=encode_token,
+                        )
+                        combine_rules.append((s_expr, _gloss_tokens(tgt_r[:4], decode_token)))
+
+                w_dir_n = float(np.linalg.norm(p_it["w_dir_sum"]))
+                entry = _CircuitEntry(
+                    name=cname, kind="subspace-bank", expr=p_it["ex_b"],
+                    units=p_it["kept_units"], layers=comm_layers,
+                    relp_score=sum(z[6] for z in p_it["infos"]),
+                    bank_dof=p_it["b_dof"], expr_dof=p_it["e_dof"],
+                    ablate_kl=None if p_it["kl_on"] is None else round(p_it["kl_on"], 5),
+                    control_kl=None if p_it["kl_off"] is None else round(p_it["kl_off"], 5),
+                    metrics={
+                        "basis": "S->R" if pol_r != "none" else "S->S",
+                        "source": "relp-community",
+                        "cross_layer": True,
+                        "n_units": len(p_it["kept_units"]), "svd_rank": p_it["r_i"],
+                        "r2_tr": round(p_it["r2_tr"], 4), "r2_va": round(p_it["r2_va"], 4),
+                        "trig": trig, "r_out": tgt_r[:4],
+                    },
+                    is_hole=False, gloss=gl, layer=p_it["max_l"], sublayer=p_it["max_site"],
+                    score_expr=s_expr,
+                    notes=f"[relp-community/cross-layer] {gl}",
+                )
+                circuits.append(entry)
+                added.append(entry)
+                stream_exprs.append((cname, p_it["ex_b"], "subspace-bank", gl))
+                stream_info[cname] = {
+                    "kind": "bool", "act_tr": p_it["f_tr"], "act_va": p_it["f_va"],
+                    "bool_tr": p_it["m_tr"], "bool_va": p_it["m_va"],
+                    "gloss": gl, "layer": p_it["max_l"], "sublayer": p_it["max_site"],
+                    "write_dir": (p_it["w_dir_sum"] / w_dir_n).astype(np.float32) if w_dir_n > 1e-8 else None,
+                }
+                for info_u in p_it["infos"]:
+                    bu = info_u[5]
+                    lifted_unit_dof[bu] = _unit_dof_by_name(lst, bu)
+                    unit_to_stream[bu] = cname
+                    if info_u[1] == "mlp":
+                        claimed_mlp.add((info_u[0], info_u[4]))
+                    else:
+                        claimed_ov.add((info_u[0], info_u[3], info_u[4]))
 
     return added

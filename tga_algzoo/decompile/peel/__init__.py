@@ -100,6 +100,7 @@ from .loop import (
     peel_loop,
     peel_with_probes,
     peel_from_prompt,
+    peel_active_discover,
 )
 
 __all__ = [
@@ -115,5 +116,6 @@ __all__ = [
     "peel_loop",
     "peel_with_probes",
     "peel_from_prompt",
+    "peel_active_discover",
     "compact_checkpoint",
 ]

@@ -977,3 +977,197 @@ def _try_lift_bgdn_head(
                 return pos_results + split_out
 
     return pos_results
+
+
+def _try_lift_bgdn_layer_joint(
+    lst: asm.Listing,
+    l: int,
+    ly: asm.Layer,
+    layer_cache: dict[str, Any],
+    hole_heads: list[dict[str, Any]],
+    ledger: dict[str, LedgerStream],
+    x_tr: torch.Tensor,
+    vs: int,
+    cfg: DecompileConfig,
+) -> tuple[Any, str, int | None, str, bool] | None:
+    """Move 1a: Whole-layer multi-head `bGDN` joint lifting when >= 2 heads remain unfactored holes.
+
+    Strictly gated on genuine `bGDN` operator / recurrence evidence (`alpha`, `beta`, `k` transition
+    matrices `T_g = E[alpha (I - beta k k^T)]`) on train `[:vs]`; Stage 4 causal patching verifies on
+    `[vs:]`. Covers ONLY operator-backed multi-head circuits:
+    - Split-irrep `scan-group` (`s3-mul`, `d4-mul`, `(mod+ G)`), gated on orthogonal/reflection `T_g`
+    - Multi-head `prefix-sum` (`one-hot`), gated on `alpha >= 0.85` integrator recurrence energy
+    - Multi-head NoPE `(step-index)`, gated on active recurrence + batch-invariant positional probe
+    """
+    if len(hole_heads) < 2 or vs < 4:
+        return None
+    alpha_t = layer_cache.get("alpha")
+    beta_t = layer_cache.get("beta")
+    k_t = layer_cache.get("k")
+    o_t = layer_cache.get("o")
+    if o_t is None or alpha_t is None:
+        return None
+
+    d = lst.d
+    D = ly.head_dim
+    o_all = o_t[:vs].detach().cpu().numpy().astype(np.float64)
+    alpha_all = alpha_t[:vs].detach().cpu().numpy().astype(np.float64)  # [vs, T, H]
+    beta_all = beta_t[:vs].detach().cpu().numpy().astype(np.float64) if beta_t is not None else None
+    k_all = k_t[:vs].detach().cpu().numpy().astype(np.float64) if k_t is not None else None
+    B_tr, Tq = o_all.shape[0], o_all.shape[1]
+    T = int(x_tr.shape[1])
+    half = max(1, B_tr // 2)
+
+    hole_h_ids = [int(hh["h"]) for hh in hole_heads]
+    head_alpha_meds = [float(np.median(alpha_all[:, :, h_i])) for h_i in hole_h_ids]
+
+    delta_joint = sum(hh["delta"][:vs].astype(np.float64) for hh in hole_heads)  # [vs, Tq, d]
+    o_parts = [o_all[:, :, hh["h"], :][:, :, hh["cols"]] for hh in hole_heads if hh["cols"]]
+    o_joint = np.concatenate(o_parts, axis=-1) if o_parts else None
+    Y_d0 = delta_joint[:half].reshape(-1, d)
+    Y_d1 = delta_joint[half:].reshape(-1, d)
+    Y_o0 = o_joint[:half].reshape(-1, o_joint.shape[-1]) if o_joint is not None else None
+    Y_o1 = o_joint[half:].reshape(-1, o_joint.shape[-1]) if o_joint is not None else None
+
+    def _joint_r2(feats_3d: np.ndarray) -> float:
+        fdim = feats_3d.shape[-1]
+        X0 = feats_3d[:half].reshape(-1, fdim)
+        X1 = feats_3d[half:].reshape(-1, fdim)
+        yh_d, _ = _fit_linear_proj(X0, Y_d0, X1)
+        r2_best = _r2_multi(Y_d1, yh_d)
+        if Y_o0 is not None and Y_o1 is not None:
+            yh_o, _ = _fit_linear_proj(X0, Y_o0, X1)
+            r2_best = max(r2_best, _r2_multi(Y_o1, yh_o))
+        return r2_best
+
+    bindings_cur = [
+        (k, v.expr) for k, v in ledger.items()
+        if k not in ("in", "x", "pos", "one") and not v.is_hole and not v.is_feeder
+        and not (isinstance(v.expr, list) and v.expr[:1] == ["?"])
+    ]
+    cands: list[tuple[Any, str, int | None, str, bool, float]] = []
+
+    # 1. Multi-head split-irrep `scan-group` (`s3-mul`, `d4-mul`, `mod+`), strictly gated on
+    #    genuine orthogonal/reflection `T_g = E[alpha (I - beta k k^T)]` operator evidence!
+    if beta_all is not None and k_all is not None and max(head_alpha_meds) >= 0.70:
+        disc_streams = [
+            (nm, st) for nm, st in ledger.items()
+            if not st.is_hole and not st.is_feeder and nm != "one" and st.kind == "int"
+            and st.domain is not None and 2 <= st.domain <= 8 and not st.is_pos_clock
+        ]
+        disc_streams.sort(key=lambda kv: (0 if kv[0] == "in" else 1, kv[0]))
+        eye_D = np.eye(D, dtype=np.float64)
+        for sn, sst in disc_streams[:2]:
+            G = int(sst.domain)
+            si = np.clip(np.rint(sst.sym[:vs]).astype(np.int64), 0, G - 1)
+            if si.shape != alpha_all.shape[:2]:
+                continue
+            # Measure real operator evidence across hole heads
+            has_refl_or_orth = False
+            max_comm_any = 0.0
+            for h_i in hole_h_ids:
+                ah = alpha_all[:, :, h_i]
+                bh = beta_all[:, :, h_i]
+                kh = k_all[:, :, h_i]
+                if float(np.median(ah)) < 0.70:
+                    continue
+                Ts: list[np.ndarray] = []
+                seen_g: list[int] = []
+                for g in range(G):
+                    mg = si == g
+                    if int(mg.sum()) >= 4:
+                        kg, ag, bg = kh[mg], ah[mg], bh[mg]
+                        kkT = np.einsum("n,ni,nj->ij", ag * bg, kg, kg) / float(kg.shape[0])
+                        Ts.append(float(ag.mean()) * eye_D - kkT)
+                        seen_g.append(g)
+                    else:
+                        Ts.append(eye_D.copy())
+                if len(seen_g) < 2:
+                    continue
+                orth_err = max(float(np.linalg.norm(Ts[g].T @ Ts[g] - eye_D) / np.sqrt(D)) for g in seen_g)
+                max_act = max(float(np.linalg.norm(Ts[g] - eye_D)) for g in seen_g)
+                has_neg_eig = any(float(np.min(np.linalg.eigvalsh(0.5 * (Ts[g] + Ts[g].T)))) < -0.15 for g in seen_g)
+                if (orth_err < 0.35 or float(np.quantile(bh, 0.95)) > 1.15 or has_neg_eig) and max_act > 0.15:
+                    has_refl_or_orth = True
+                if len(seen_g) >= 2:
+                    comm_h = max(
+                        float(np.linalg.norm(Ts[i] @ Ts[j] - Ts[j] @ Ts[i]))
+                        for idx_i, i in enumerate(seen_g) for j in seen_g[idx_i + 1 :]
+                    )
+                    max_comm_any = max(max_comm_any, comm_h)
+            if not has_refl_or_orth:
+                continue
+
+            g_ops: list[Any] = []
+            if G == 6 and max_comm_any > 0.10:
+                g_ops.append("s3-mul")
+            elif G == 8 and max_comm_any > 0.10:
+                g_ops.append("d4-mul")
+            g_ops.append(["mod+", G])
+            for g_op in g_ops:
+                base_ex: Any = ["scan-group", g_op, sn]
+                for ex_g, tag_g in ((base_ex, ""), (["prev", base_ex, 1], " lag-1")):
+                    sv_g = _eval_expr_on_env(lst, ex_g, x_tr, bindings_cur)
+                    if sv_g is None:
+                        continue
+                    gv = sv_g.data.detach().cpu().numpy()
+                    if Tq == 1 and gv.shape[1] > 1:
+                        gv = gv[:, -1:]
+                    gn_none = sv_g.is_none.detach().cpu().numpy() if sv_g.is_none is not None else None
+                    if gn_none is not None and Tq == 1 and gn_none.shape[1] > 1:
+                        gn_none = gn_none[:, -1:]
+                    feats_g = _features_from_sym(gv, "int", G, gn_none, max_one_hot=cfg.max_discrete_table)
+                    r2_g = _joint_r2(feats_g)
+                    if r2_g >= 0.48:
+                        cands.append((ex_g, "int", G, f"bgdn joint multi-head scan-group {shrdlu.format_expr(g_op)}{tag_g} (r2={r2_g:.2f})", False, r2_g))
+
+    # 2. Multi-head `prefix-sum` (`one-hot`) & binary `prefix-count`, strictly gated on `alpha >= 0.85` retention!
+    n_high_alpha = sum(1 for am in head_alpha_meds if am >= 0.85)
+    if (
+        n_high_alpha >= 2
+        and "in" in ledger and not ledger["in"].is_hole and not ledger["in"].is_feeder
+        and ledger["in"].domain is not None
+    ):
+        V_in = int(ledger["in"].domain)
+        if V_in == 2 and (T + 1) <= cfg.max_discrete_table:
+            for k_tok in (1, 0):
+                ex_pc = ["prefix-count", ["=", "in", k_tok]]
+                sv_pc = _eval_expr_on_env(lst, ex_pc, x_tr, bindings_cur)
+                if sv_pc is not None:
+                    pcv = sv_pc.data.detach().cpu().numpy()
+                    if Tq == 1 and pcv.shape[1] > 1:
+                        pcv = pcv[:, -1:]
+                    pc_oh = np.eye(T + 1, dtype=np.float64)[np.clip(np.rint(pcv).astype(np.int64), 0, T)]
+                    r2_pc = _joint_r2(pc_oh)
+                    if r2_pc >= 0.78:
+                        cands.append((ex_pc, "int", T + 1, f"bgdn joint multi-head prefix-count(in={k_tok}) (r2={r2_pc:.2f})", False, r2_pc))
+        if 2 <= V_in <= cfg.max_discrete_table:
+            ex_ps = ["prefix-sum", ["one-hot", "in", V_in]]
+            sv_ps = _eval_expr_on_env(lst, ex_ps, x_tr, bindings_cur)
+            if sv_ps is not None:
+                psv = sv_ps.data.detach().cpu().numpy().astype(np.float64)
+                if Tq == 1 and psv.shape[1] > 1:
+                    psv = psv[:, -1:]
+                r2_ps = _joint_r2(psv)
+                if r2_ps >= 0.72:
+                    cands.append((ex_ps, "vec", V_in, f"bgdn joint multi-head prefix-sum (r2={r2_ps:.2f})", False, r2_ps))
+
+    # 3. Multi-head NoPE `(step-index)` when split across recurrent heads (`max(alpha_med) >= 0.50`)
+    has_pos_clock = any(st.is_pos_clock and not st.is_hole and not st.is_feeder for st in ledger.values())
+    if (not lst.pos_embed) and (not has_pos_clock) and Tq == T and T >= 2 and max(head_alpha_meds) >= 0.50:
+        pm = delta_joint.mean(axis=0, keepdims=True)
+        vp = float(np.var(pm))
+        vr = float(np.mean((delta_joint - pm) ** 2))
+        pos_r2 = vp / (vp + vr + 1e-12) if vp > 1e-8 else 0.0
+        if pos_r2 >= 0.85:
+            pos_idx = np.broadcast_to(np.arange(T)[None, :], (B_tr, T))
+            cents = delta_joint[:half].mean(axis=0)
+            dists = np.sum((delta_joint[half:, :, None, :] - cents[None, None, :, :]) ** 2, axis=-1)
+            p_acc = float((dists.argmin(-1) == pos_idx[half:]).mean())
+            if p_acc >= 0.85:
+                cands.append((["step-index"], "int", T, f"bgdn joint multi-head step-index (probe={p_acc:.2f})", True, pos_r2))
+
+    if not cands:
+        return None
+    best = max(cands, key=lambda item: item[5])
+    return best[0], best[1], best[2], best[3], best[4]

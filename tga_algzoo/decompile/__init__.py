@@ -407,22 +407,39 @@ def decompile(
             or dl_active > 0.0
             or (dual_res.eval_agree is not None and dual_res.eval_agree > 0.0)
         )
-        # Never discard a higher-agreement Stage 2A Ledger result for a worse Stage 2B result;
-        # when Stage 2A didn't solve readout (`eval_agree is None`), prefer Stage 2B if it has clean signal!
+        # Stage 2A -> 2B overwrite guard (P1-4): preserve genuine Stage 2A algebraic lifts
+        # (`hole_fraction < 0.50` or `ld_ag >= 0.50`) unless Stage 2B reaches strong agreement,
+        # while allowing Stage 2B to take over cleanly when Stage 2A left >= 50% holes with weak agreement.
         ld_ag = -1.0 if ledger_res.eval_agree is None else float(ledger_res.eval_agree)
         dl_ag = -1.0 if dual_res.eval_agree is None else float(dual_res.eval_agree)
         dl_issues = dual_res.stats.get("check_issues") or []
         ld_issues = ledger_res.stats.get("check_issues") or []
+        ledger_has_algebra = (ledger_res.hole_fraction < 0.50) or (ld_ag >= 0.50)
+        dl_complete_refine = (
+            ld_ag < 0.0
+            and dl_ag < 0.0
+            and int(dual_res.stats.get("refine_rules", 0)) > 0
+            and dual_res.hole_fraction <= min(0.05, ledger_res.hole_fraction)
+        )
         prefer_dual = (
             dl_has_signal
             and (len(dl_issues) <= len(ld_issues))
             and (
-                (dl_ag > ld_ag + 1e-4)
+                (dl_ag >= cfg.min_causal_agree and dl_ag > ld_ag + 1e-4)
+                or (ledger_has_algebra and dl_ag >= max(0.75, ld_ag + 0.05))
+                or dl_complete_refine
                 or (
-                    ledger_res.eval_agree is None
+                    (not ledger_has_algebra)
                     and (
-                        dual_res.hole_fraction <= ledger_res.hole_fraction + 0.05
-                        or int(dual_res.stats.get("refine_rules", 0)) > 0
+                        dl_ag > ld_ag + 1e-4
+                        or (
+                            ld_ag < 0.0
+                            and (
+                                dl_ag >= 0.50
+                                or dual_res.hole_fraction <= ledger_res.hole_fraction - 0.15
+                                or int(dual_res.stats.get("refine_rules", 0)) > 0
+                            )
+                        )
                     )
                 )
             )

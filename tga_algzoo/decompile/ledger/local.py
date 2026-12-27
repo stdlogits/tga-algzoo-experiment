@@ -45,6 +45,10 @@ def _lift_local_banks(
     is_final_layer: bool,
     vs: int,
     cfg: DecompileConfig,
+    upstream_hole_delta_tr: np.ndarray | None = None,
+    l0_attn_mats: list[np.ndarray] | None = None,
+    layer_attn_mats: dict[int, np.ndarray] | None = None,
+    l0_bgdn_max_alpha: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Derive v4 local circuit banks from pre-attributed unit poles/writes."""
     d = lst.d
@@ -70,15 +74,23 @@ def _lift_local_banks(
 
     banks: list[dict[str, Any]] = []
 
-    # Lever 2 pooled final-layer composite MLP check: before fragmenting hole-reading final-layer
-    # MLP units across 10-25 distinct upstream-hole subsets, test their combined residual write!
+    # Lever 2 + Move 1a pooled final-layer composite MLP check: before fragmenting hole-reading final-layer
+    # MLP units across 10-25 distinct upstream-hole subsets, test their combined residual write (and coupled
+    # upstream-hole sum when residual cancellation splits logits across L0 + L1)!
     if is_final_layer and l >= 1:
         hole_rs_keys = [rs_k for rs_k in by_reads if any(ledger[rn].is_hole for rn in rs_k)]
         pooled_hole_items = [it for rs_k in hole_rs_keys for it in by_reads[rs_k]] + list(unattr)
         if pooled_hole_items:
             delta_pool = sum(it["write"] for it in pooled_hole_items)
+            dc_pool = (
+                (delta_pool[:vs] + upstream_hole_delta_tr)
+                if (upstream_hole_delta_tr is not None and upstream_hole_delta_tr.shape == delta_pool[:vs].shape)
+                else None
+            )
             comp_pool = decompile_composite.lift_composite_mlp_bank(
                 lst, delta_pool[:vs], W_U, ledger, vs, cfg.max_discrete_table,
+                delta_coupled_tr=dc_pool, l0_attn_mats=l0_attn_mats,
+                layer_attn_mats=layer_attn_mats, l0_bgdn_max_alpha=l0_bgdn_max_alpha,
             )
             if comp_pool is not None:
                 ex_cp, k_cp, dom_cp, nt_cp = comp_pool
@@ -193,6 +205,8 @@ def _lift_local_banks(
                 if is_final_layer and l >= 1:
                     comp_mlp = decompile_composite.lift_composite_mlp_bank(
                         lst, delta_tr, W_U, ledger, vs, cfg.max_discrete_table,
+                        l0_attn_mats=l0_attn_mats,
+                        layer_attn_mats=layer_attn_mats, l0_bgdn_max_alpha=l0_bgdn_max_alpha,
                     )
                     if comp_mlp is not None:
                         ex_cm, k_cm, dom_cm, nt_cm = comp_mlp
@@ -215,7 +229,7 @@ def _lift_local_banks(
             # (never content-retrieved positions referencing `in`/`x`!) AND the bank preserves `0..T-1` (`pos_acc >= 0.85`)!
             def _is_pure_pos(nm_chk: str, _seen: set[str] | None = None) -> bool:
                 st_chk = ledger.get(nm_chk)
-                if st_chk is None or st_chk.is_hole:
+                if st_chk is None or st_chk.is_hole or st_chk.is_feeder:
                     return False
                 if st_chk.is_pos_clock:
                     return True
@@ -231,7 +245,10 @@ def _lift_local_banks(
                     return False
                 return bool(refs_c) and all(_is_pure_pos(r_c, seen) for r_c in refs_c if r_c in ledger)
 
-            pos_canon = next((st_p for st_p in ledger.values() if st_p.is_pos_clock and not st_p.is_hole), None)
+            pos_canon = next(
+                (st_p for st_p in ledger.values() if st_p.is_pos_clock and not st_p.is_hole and not st_p.is_feeder),
+                None,
+            )
             if pos_canon is not None and Tq > 1 and all(_is_pure_pos(rn) for rn in r_streams):
                 dm_pos = delta_tr.mean(axis=0, keepdims=True)
                 vp_m = float(np.var(dm_pos))
@@ -468,8 +485,15 @@ def _lift_local_banks(
                         derived = True
 
             if not derived and is_final_layer and l >= 1:
+                dc_single = (
+                    (delta_tr + upstream_hole_delta_tr)
+                    if (upstream_hole_delta_tr is not None and upstream_hole_delta_tr.shape == delta_tr.shape)
+                    else None
+                )
                 comp_mlp2 = decompile_composite.lift_composite_mlp_bank(
                     lst, delta_tr, W_U, ledger, vs, cfg.max_discrete_table,
+                    delta_coupled_tr=dc_single, l0_attn_mats=l0_attn_mats,
+                    layer_attn_mats=layer_attn_mats, l0_bgdn_max_alpha=l0_bgdn_max_alpha,
                 )
                 if comp_mlp2 is not None:
                     ex_cm, k_cm, dom_cm, nt_cm = comp_mlp2
@@ -487,6 +511,35 @@ def _lift_local_banks(
                     "expr": _hole_expr(list(r_streams), htype),
                     "read_streams": list(r_streams), "units": units, "delta": delta_b,
                     "dof": bank_dof, "note": f"unfactored local bank ({', '.join(r_streams)})",
+                })
+
+    # Final-layer fallback: if >= 2 final-layer MLP banks remained holes (e.g., split across non-hole & hole reads),
+    # pool all remaining hole MLP banks together and test composite derivation once more!
+    if is_final_layer and l >= 1:
+        rem_hole_idxs = [i_b for i_b, bk in enumerate(banks) if bk.get("kind") == "hole"]
+        if len(rem_hole_idxs) >= 2:
+            delta_all_h = sum(banks[i_b]["delta"] for i_b in rem_hole_idxs)
+            dc_all_h = (
+                (delta_all_h[:vs] + upstream_hole_delta_tr)
+                if (upstream_hole_delta_tr is not None and upstream_hole_delta_tr.shape == delta_all_h[:vs].shape)
+                else None
+            )
+            comp_all_h = decompile_composite.lift_composite_mlp_bank(
+                lst, delta_all_h[:vs], W_U, ledger, vs, cfg.max_discrete_table,
+                delta_coupled_tr=dc_all_h, l0_attn_mats=l0_attn_mats,
+                layer_attn_mats=layer_attn_mats, l0_bgdn_max_alpha=l0_bgdn_max_alpha,
+            )
+            if comp_all_h is not None:
+                ex_ah, k_ah, dom_ah, nt_ah = comp_all_h
+                h_set = set(rem_hole_idxs)
+                all_u_h = list(dict.fromkeys(u for i_b in rem_hole_idxs for u in banks[i_b]["units"]))
+                all_rs_h = sorted({r for i_b in rem_hole_idxs for r in banks[i_b].get("read_streams", ())})
+                all_dof_h = sum(int(banks[i_b]["dof"]) for i_b in rem_hole_idxs)
+                banks = [bk for i_b, bk in enumerate(banks) if i_b not in h_set]
+                banks.append({
+                    "kind": k_ah, "domain": dom_ah, "expr": ex_ah,
+                    "read_streams": all_rs_h, "units": all_u_h, "delta": delta_all_h,
+                    "dof": all_dof_h, "is_composite": True, "note": nt_ah,
                 })
 
     return banks, null_temp
@@ -625,6 +678,8 @@ def _extract_final_readout(
     vs: int,
     x: torch.Tensor,
     cfg: DecompileConfig,
+    *,
+    superseded_streams: set[str] | None = None,
 ) -> tuple[Any, str, str, bool]:
     """Derive `(final_expr, final_kind, readout_note, can_be_none)` on `[:vs]`, verified on `[vs:]`."""
     C = lst.out
@@ -634,6 +689,15 @@ def _extract_final_readout(
     base_lg_3 = base_lg[:, None, :] if base_lg.ndim == 2 else base_lg
     Tq = base_lg_3.shape[1]
     base_pred = base_lg_3.argmax(-1) if C > 1 else base_lg_3[..., 0]
+    sup = superseded_streams or set()
+
+    def _is_live_non_hole(nm: str, st: LedgerStream) -> bool:
+        return (
+            not st.is_hole
+            and not st.is_feeder
+            and nm not in sup
+            and not (isinstance(st.expr, list) and st.expr[:1] == ["?"])
+        )
 
     # Block AttnRes readout bank weights on `[:vs]`
     ro_rw = (
@@ -644,7 +708,7 @@ def _extract_final_readout(
 
     stream_energy: list[tuple[str, float]] = []
     for name, st in ledger.items():
-        if name == "one":
+        if name == "one" or st.is_feeder or name in sup:
             continue
         d_s = st.delta[:vs, -1:] if (Tq == 1 and st.delta.shape[1] > 1) else st.delta[:vs]
         if d_s.shape[1] != Tq:
@@ -677,15 +741,15 @@ def _extract_final_readout(
     tr_sl, va_sl = slice(0, vs), slice(vs, None)
 
     # Check ALL non-hole streams sorted by readout energy (plus any remaining non-hole ledger streams, e.g. L0 `since` refined in L1!)
-    cand_names = [n for n, _ in stream_energy if not ledger[n].is_hole]
+    cand_names = [n for n, _ in stream_energy if _is_live_non_hole(n, ledger[n])]
     seen_cn = set(cand_names)
     for n_l, st_l in ledger.items():
-        if n_l != "one" and not st_l.is_hole and n_l not in seen_cn:
+        if n_l != "one" and _is_live_non_hole(n_l, st_l) and n_l not in seen_cn:
             cand_names.append(n_l)
 
     for name in cand_names:
         st = ledger[name]
-        if st.is_hole:
+        if not _is_live_non_hole(name, st):
             continue
         sq_tr, sq_va = sym_slice(st, tr_sl), sym_slice(st, va_sl)
         nq_tr, nq_va = none_slice(st, tr_sl), none_slice(st, va_sl)
@@ -739,10 +803,10 @@ def _extract_final_readout(
                             pred_off = np.where(nq_va, C - 1, pred_off)
                         agree_off = float((pred_off == base_pred[va_sl]).mean())
                         if agree_off >= cfg.min_causal_agree:
-                            return (["-", name, off], "int", f"offset discrete readout (- {name} {off}, agree={agree_off:.3f})", has_none)
+                            return (["-", name, off], "int", f"offset discrete readout (- {name} {off}, agree={agree_off:.3f})", has_none or _expr_may_be_none(st.expr))
             if isinstance(st.expr, list) and len(st.expr) == 4 and st.expr[0] == "if" and st.expr[3] == 0:
                 inner_ex = st.expr[2]
-                b_list = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
+                b_list = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and _is_live_non_hole(k, v)]
                 sv_in = _eval_expr_on_env(lst, inner_ex, x[va_sl], b_list)
                 if sv_in is not None:
                     in_p = np.rint(sv_in.data.cpu().numpy()).astype(np.int64)
@@ -794,7 +858,7 @@ def _extract_final_readout(
                     return (b_ex, "int", f"scaled 1D bin readout (* {name} n, agree={ag_va:.3f})", False)
 
     # Multi-stream final readout: select strictly on `tr_sl`, THEN verify on held-out `va_sl` (zero val leakage!)
-    top_live = [n for n, _ in stream_energy[:5] if not ledger[n].is_hole]
+    top_live = [n for n, _ in stream_energy[:5] if _is_live_non_hole(n, ledger[n])]
     T_seq = int(x.shape[1])
     can_cur_pos_ro = (lst.arch != "btga") or lst.pos_embed
     if len(top_live) >= 2:
@@ -892,7 +956,7 @@ def _extract_final_readout(
         frac_by_var: dict[str, list[LedgerStream]] = {}
         for nm_f, _ in stream_energy[:12]:
             st_f = ledger[nm_f]
-            if st_f.is_hole:
+            if not _is_live_non_hole(nm_f, st_f):
                 continue
             ex_f = st_f.expr
             if (
@@ -902,7 +966,7 @@ def _extract_final_readout(
                 and isinstance(ex_f[1][1], str) and ex_f[1][1] in ledger
             ):
                 frac_by_var.setdefault(ex_f[1][1], []).append(st_f)
-        b_list_ro = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and not v.is_hole]
+        b_list_ro = [(k, v.expr) for k, v in ledger.items() if k not in ("in", "x", "pos", "one") and _is_live_non_hole(k, v)]
         for v_nm, st_list in frac_by_var.items():
             if len(st_list) >= 2 and ledger[v_nm].kind == "int":
                 sv_co_tr = _eval_expr_on_env(lst, ["count-of", v_nm], x[tr_sl], b_list_ro)
@@ -919,8 +983,8 @@ def _extract_final_readout(
                         return (["count-of", v_nm], "int", f"readout summed disjoint count-of ({v_nm})", False)
 
     # 0-MLP `cumsum` sort at readout
-    vec_names = [n for n, _ in stream_energy[:6] if not ledger[n].is_hole and ledger[n].kind == "vec"]
-    pos_cand = next((st for st in ledger.values() if st.is_pos and not st.is_hole), None)
+    vec_names = [n for n, _ in stream_energy[:6] if _is_live_non_hole(n, ledger[n]) and ledger[n].kind == "vec"]
+    pos_cand = next((st for nm_p, st in ledger.items() if st.is_pos and _is_live_non_hole(nm_p, st)), None)
     if vec_names and pos_cand is not None and C <= cfg.max_discrete_table:
         vn = vec_names[0]
         vs_s = ledger[vn]
@@ -974,7 +1038,7 @@ def _try_lift_ledger_router(
 
     # Find representative non-hole streams from bank `b_hi` and bank `b_lo`
     def _best_bank_stream(b_idx: int) -> LedgerStream | None:
-        cands = [st for st in ledger.values() if not st.is_hole and st.name != "one" and st.bank == b_idx]
+        cands = [st for st in ledger.values() if not st.is_hole and not st.is_feeder and st.name != "one" and st.bank == b_idx]
         if not cands:
             return None
         return max(cands, key=lambda st: float(np.var(st.delta[:vs])))
@@ -987,7 +1051,7 @@ def _try_lift_ledger_router(
     # Attribute `w_hi_tr` against existing scalar ledger streams
     best_cond: tuple[Any, float, str] | None = None
     for sn, st in ledger.items():
-        if st.is_hole or sn == "one" or st.kind in ("vec", "dict"):
+        if st.is_hole or st.is_feeder or sn == "one" or st.kind in ("vec", "dict"):
             continue
         s_tr = st.sym[:vs, -1:] if (w_hi_tr.shape[1] == 1 and st.sym.shape[1] > 1) else st.sym[:vs]
         if s_tr.shape != w_hi_tr.shape:

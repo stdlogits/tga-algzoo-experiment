@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import sys
 from collections.abc import Callable
@@ -30,6 +31,41 @@ class SiteBridge:
     W: np.ndarray                       # [F, d] float32 (for tok_scalar: [1, d] w_none)
     b: np.ndarray                       # [d] float32
     proj: np.ndarray | None = None      # tok_proj: [d, r] deterministic W_v SVD; tok_scalar: [2] or [2, d, d]
+    _w_dir_cache: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
+    _w_dir_key: tuple[int, int, tuple[int, ...], float, float] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def get_w_dir(self) -> np.ndarray | None:
+        """Return cached primary write direction `[d]` (float64), invalidated whenever `self.W` changes."""
+        if self.feat_kind == "tok_scalar":
+            return None
+        W = self.W
+        sz = int(W.size)
+        if sz == 0 or W.ndim != 2:
+            return None
+        key = (id(W), int(W.ctypes.data), tuple(W.shape), float(W.flat[0]), float(W.flat[-1]))
+        if self._w_dir_cache is not None and self._w_dir_key == key:
+            return self._w_dir_cache
+        W_f64 = W.astype(np.float64)
+        if W_f64.shape[0] == 1:
+            w_row = W_f64[0]
+        else:
+            row_norms = np.linalg.norm(W_f64, axis=1)
+            best_row = W_f64[int(np.argmax(row_norms))]
+            try:
+                _, s_w, Vt_w = np.linalg.svd(W_f64, full_matrices=False)
+                if s_w.size > 0 and float(s_w[0]) > 1e-10:
+                    v0 = Vt_w[0]
+                    sgn_v = -1.0 if float(np.dot(v0, best_row)) < 0.0 else 1.0
+                    w_row = (sgn_v * float(s_w[0])) * v0
+                else:
+                    w_row = best_row
+            except np.linalg.LinAlgError:
+                w_row = best_row
+        self._w_dir_cache = w_row
+        self._w_dir_key = key
+        return w_row
 
 
 @dataclass
@@ -335,18 +371,32 @@ def _is_large_vec_ema_expr(expr: Any, vocab_size: int | None, *, max_one_hot: in
     return eff_c > max_one_hot
 
 
-def _eval_bindings_env(
+_EVAL_PROG_EXP_SUPPORT_CACHE: tuple[int, bool] | None = None
+
+
+def _eval_program_supports_already_expanded() -> bool:
+    global _EVAL_PROG_EXP_SUPPORT_CACHE
+    fn = shrdlu.eval_program
+    fid = id(fn)
+    if _EVAL_PROG_EXP_SUPPORT_CACHE is not None and _EVAL_PROG_EXP_SUPPORT_CACHE[0] == fid:
+        return _EVAL_PROG_EXP_SUPPORT_CACHE[1]
+    try:
+        supported = "already_expanded" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        supported = False
+    _EVAL_PROG_EXP_SUPPORT_CACHE = (fid, supported)
+    return supported
+
+
+def _build_bindings_program(
     prog: shrdlu.Program,
-    x_cpu: torch.Tensor,
+    seq_len: int,
     *,
     prepend_bindings: list[tuple[str, str, Any]] | None = None,
-    tokenizer: Any | None = None,
-    encode_token: Callable[[str], list[int]] | None = None,
     vocab_size: int | None = None,
     initial_env: dict[str, Any] | None = None,
-    skip_check: bool = False,
-) -> shrdlu.EvalResult:
-    """Evaluate ONLY top-level `define` bindings without allocating `[B, T, V]` score vectors."""
+) -> shrdlu.Program:
+    """Construct a binding-only `shrdlu.Program` (no `[B, T, V]` score allocations)."""
     v_eff = vocab_size if vocab_size is not None else (prog.out if prog.out is not None else prog.vocab)
     bind_body: list[Any] = []
     seen_nms: set[str] = set(initial_env.keys()) if initial_env else set()
@@ -368,9 +418,9 @@ def _eval_bindings_env(
                 bind_body.append(["define", nm_f, f[2]])
                 seen_nms.add(nm_f)
     bind_body.append(0)
-    p_bind = shrdlu.Program(
+    return shrdlu.Program(
         arch=prog.arch,
-        n=int(x_cpu.shape[1]),
+        n=int(seq_len),
         vocab=prog.vocab,
         out=prog.out,
         readout=prog.readout,
@@ -382,11 +432,49 @@ def _eval_bindings_env(
         blocks=prog.blocks,
         tokenizer=prog.tokenizer,
     )
+
+
+def _eval_bindings_env(
+    prog: shrdlu.Program,
+    x_cpu: torch.Tensor,
+    *,
+    prepend_bindings: list[tuple[str, str, Any]] | None = None,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+    vocab_size: int | None = None,
+    initial_env: dict[str, Any] | None = None,
+    skip_check: bool = False,
+    already_expanded: bool = False,
+) -> shrdlu.EvalResult:
+    """Evaluate ONLY top-level `define` bindings without allocating `[B, T, V]` score vectors."""
+    v_eff = vocab_size if vocab_size is not None else (prog.out if prog.out is not None else prog.vocab)
+    seq_len = int(x_cpu.shape[1])
+    if (
+        already_expanded
+        and prepend_bindings is None
+        and initial_env is None
+        and prog.body
+        and prog.body[-1] == 0
+        and prog.n >= seq_len
+    ):
+        p_bind = prog
+        is_exp = True
+    else:
+        p_bind = _build_bindings_program(
+            prog, seq_len, prepend_bindings=prepend_bindings, vocab_size=v_eff, initial_env=initial_env,
+        )
+        is_exp = False
     tok_obj = None if isinstance(tokenizer, str) else tokenizer
-    return shrdlu.eval_program(
-        p_bind, x_cpu, tokenizer=tok_obj, encode_token=encode_token, vocab_size=v_eff,
-        initial_env=initial_env, skip_check=skip_check,
-    )
+    eval_kw: dict[str, Any] = {
+        "tokenizer": tok_obj,
+        "encode_token": encode_token,
+        "vocab_size": v_eff,
+        "initial_env": initial_env,
+        "skip_check": skip_check,
+    }
+    if is_exp and _eval_program_supports_already_expanded():
+        eval_kw["already_expanded"] = True
+    return shrdlu.eval_program(p_bind, x_cpu, **eval_kw)
 
 
 def _save_listing_npz(lst: asm.Listing, path: Path) -> None:
@@ -598,17 +686,26 @@ def _eval_vec_ema_proj_features(
         idx_raw = np.rint(sv_s.data.detach().cpu().numpy()).astype(np.int64)
         is_n = sv_s.is_none.detach().cpu().numpy() if sv_s.is_none is not None else None
     idx = np.clip(idx_raw, 0, V_e - 1)
-    E_proj = orig_lst.embed.astype(np.float64) @ U_r.astype(np.float64)  # [V, r]
-    inp = E_proj[idx]  # [B, T, r]
+    uids, inv = np.unique(idx, return_inverse=True)
+    proj_u = orig_lst.embed[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
+    inp = proj_u[inv].reshape(*idx.shape, U_r.shape[1]).astype(np.float64)  # [B, T, r]
     if is_n is not None:
         inp = np.where(is_n[..., None], 0.0, inp)
     B_e, T_e, r_e = inp.shape
-    y = np.empty_like(inp)
-    w_in = 1.0 - float(dec)
     if T_e > 0:
-        y[:, 0] = w_in * inp[:, 0]
-        for ti in range(1, T_e):
-            y[:, ti] = float(dec) * y[:, ti - 1] + w_in * inp[:, ti]
+        dec_f = float(dec)
+        w_in = 1.0 - dec_f
+        if dec_f == 0.0:
+            y = w_in * inp
+        else:
+            idx_t = np.arange(T_e, dtype=np.int64)
+            diff = idx_t[:, None] - idx_t[None, :]
+            with np.errstate(under="ignore"):
+                pows = np.power(dec_f, np.arange(T_e, dtype=np.float64)) * w_in
+            K = np.where(diff >= 0, pows[np.maximum(diff, 0)], 0.0)
+            y = K @ inp
+    else:
+        y = np.empty_like(inp)
     if include_none_col:
         none_col = np.zeros((B_e, T_e, 1), dtype=np.float64)
         return np.concatenate([y, none_col], axis=-1)
@@ -644,8 +741,9 @@ def _eval_tok_proj_features(
     arr = sv.data.detach().cpu().numpy()
     is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
     idx = np.clip(np.rint(arr).astype(np.int64), 0, V_e - 1)
-    E_proj = orig_lst.embed.astype(np.float64) @ U_r.astype(np.float64)  # [V, r]
-    fp = E_proj[idx]  # [B, T, r]
+    uids, inv = np.unique(idx, return_inverse=True)
+    proj_u = orig_lst.embed[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
+    fp = proj_u[inv].reshape(*idx.shape, U_r.shape[1]).astype(np.float64)  # [B, T, r]
     if is_n is not None:
         fp = np.where(is_n[..., None], 0.0, fp)
     if include_none_col:
@@ -732,6 +830,150 @@ def _eval_bridge_delta(
         return None
     fv = cf[:, -1:] if (Tq_b == 1 and cf.shape[1] > 1) else cf
     return (fv.astype(np.float32, copy=False) @ br.W.astype(np.float32, copy=False) + br.b.astype(np.float32, copy=False))
+
+
+def _eval_bridges_by_site(
+    circ_bridges: list[tuple[str, Any, list[SiteBridge]]],
+    orig_lst: asm.Listing,
+    x_cpu: torch.Tensor,
+    env: dict[str, Any],
+    *,
+    max_one_hot: int = 64,
+    dev_t: torch.device,
+    dt_t: torch.dtype,
+    encode_token: Callable[[str], list[int]] | None = None,
+    tokenizer: Any | None = None,
+) -> tuple[dict[tuple[int, str], torch.Tensor], bool]:
+    """Accumulate bridge deltas per `(layer, sublayer)` before H2D (`<= 1` transfer per site).
+
+    Batches all linear bridges (`scalar`/`onehot`/`vec`/`embed`/`tok_proj`) at each site into ONE
+    `[B*Tq, sum_F] @ [sum_F, d]` GEMM (on `dev_t` when CUDA/MPS, BLAS on CPU), and accumulates any
+    `tok_scalar` bridges into a single CPU `[B, Tq, d]` float32 buffer before a single transfer.
+    Returns `(inject_by_site, all_ok)`.
+    """
+    if not circ_bridges:
+        return {}, True
+    B = int(x_cpu.shape[0])
+    T_in = int(x_cpu.shape[1])
+    d_m = int(orig_lst.d)
+    feat_cache: dict[str, np.ndarray | None] = {}
+    # Per-site buckets: linear `(fv_list, W_list, b_sum)` and CPU accumulator for `tok_scalar`
+    lin_by_site: dict[tuple[int, str], tuple[int, list[np.ndarray], list[np.ndarray], np.ndarray]] = {}
+    cpu_by_site: dict[tuple[int, str], np.ndarray] = {}
+    all_ok = True
+
+    for nm, expr, brs in circ_bridges:
+        if not brs:
+            continue
+        sv = env.get(nm)
+        for br in brs:
+            site_k = (br.layer, br.sublayer)
+            Tq_b = 1 if (orig_lst.readout == "last" and br.layer == orig_lst.n_layers - 1) else T_in
+            if br.feat_kind == "tok_scalar":
+                delta_np = _eval_bridge_delta(
+                    br, sv, orig_lst, x_cpu, env=env, max_one_hot=max_one_hot,
+                    expr=expr, encode_token=encode_token, tokenizer=tokenizer,
+                )
+                if delta_np is None:
+                    all_ok = False
+                    continue
+                acc_c = cpu_by_site.get(site_k)
+                if acc_c is None:
+                    cpu_by_site[site_k] = delta_np.astype(np.float32, copy=True)
+                else:
+                    acc_c += delta_np
+                continue
+
+            if br.feat_kind == "tok_proj":
+                if br.proj is None or br.proj.ndim != 2:
+                    all_ok = False
+                    continue
+                r_p = int(br.proj.shape[1])
+                inc_none = int(br.W.shape[0]) == r_p + 1
+                feats_p = _eval_tok_proj_features(
+                    sv, expr, br.proj, orig_lst, x_cpu, env,
+                    include_none_col=inc_none, encode_token=encode_token, tokenizer=tokenizer,
+                )
+                if feats_p is None or feats_p.shape[-1] != br.W.shape[0]:
+                    all_ok = False
+                    continue
+                fv = feats_p[:, -1:] if (Tq_b == 1 and feats_p.shape[1] > 1) else feats_p
+            else:
+                if nm not in feat_cache:
+                    if sv is None:
+                        feat_cache[nm] = None
+                    else:
+                        cf_arr, _, _ = _stream_to_features(sv, orig_lst, max_one_hot=max_one_hot, expr=expr)
+                        feat_cache[nm] = cf_arr.astype(np.float32, copy=False)
+                cf = feat_cache[nm]
+                if cf is None or cf.shape[-1] != br.W.shape[0]:
+                    all_ok = False
+                    continue
+                fv = cf[:, -1:] if (Tq_b == 1 and cf.shape[1] > 1) else cf
+
+            fv32 = fv.astype(np.float32, copy=False)
+            W32 = br.W.astype(np.float32, copy=False)
+            b32 = br.b.astype(np.float32, copy=False)
+            bucket = lin_by_site.get(site_k)
+            if bucket is None:
+                lin_by_site[site_k] = (Tq_b, [fv32], [W32], b32.copy())
+            else:
+                bucket[1].append(fv32)
+                bucket[2].append(W32)
+                np.add(bucket[3], b32, out=bucket[3])
+
+    inject_out: dict[tuple[int, str], torch.Tensor] = {}
+    is_accel = dev_t.type in ("cuda", "mps")
+    F_BLK = 512
+
+    for site_k in set(lin_by_site.keys()) | set(cpu_by_site.keys()):
+        lin_b = lin_by_site.get(site_k)
+        cpu_acc = cpu_by_site.get(site_k)
+        if lin_b is not None:
+            Tq_b, fv_list, W_list, b_sum = lin_b
+            N_bt = B * Tq_b
+            d_site = int(b_sum.shape[0])
+            if is_accel:
+                site_t = torch.as_tensor(b_sum, device=dev_t, dtype=torch.float32).reshape(1, 1, d_site).expand(B, Tq_b, d_site).clone()
+                # Chunk across feature columns to bound peak temp memory while keeping <= few tiny H2D transfers
+                blk_f: list[np.ndarray] = []
+                blk_w: list[np.ndarray] = []
+                blk_cols = 0
+                for fv_i, W_i in zip(fv_list, W_list):
+                    c_i = int(W_i.shape[0])
+                    if blk_cols > 0 and blk_cols + c_i > F_BLK:
+                        F_cat = np.concatenate(blk_f, axis=-1).reshape(N_bt, blk_cols)
+                        W_cat = np.concatenate(blk_w, axis=0)
+                        F_g = torch.as_tensor(np.ascontiguousarray(F_cat), device=dev_t, dtype=torch.float32)
+                        W_g = torch.as_tensor(np.ascontiguousarray(W_cat), device=dev_t, dtype=torch.float32)
+                        site_t.add_((F_g @ W_g).reshape(B, Tq_b, d_site))
+                        blk_f.clear()
+                        blk_w.clear()
+                        blk_cols = 0
+                    blk_f.append(fv_i)
+                    blk_w.append(W_i)
+                    blk_cols += c_i
+                if blk_f:
+                    F_cat = (blk_f[0] if len(blk_f) == 1 else np.concatenate(blk_f, axis=-1)).reshape(N_bt, blk_cols)
+                    W_cat = blk_w[0] if len(blk_w) == 1 else np.concatenate(blk_w, axis=0)
+                    F_g = torch.as_tensor(np.ascontiguousarray(F_cat), device=dev_t, dtype=torch.float32)
+                    W_g = torch.as_tensor(np.ascontiguousarray(W_cat), device=dev_t, dtype=torch.float32)
+                    site_t.add_((F_g @ W_g).reshape(B, Tq_b, d_site))
+                if cpu_acc is not None:
+                    site_t.add_(torch.as_tensor(np.ascontiguousarray(cpu_acc), device=dev_t, dtype=torch.float32))
+                inject_out[site_k] = site_t if dt_t == torch.float32 else site_t.to(dtype=dt_t)
+            else:
+                F_cat = (fv_list[0] if len(fv_list) == 1 else np.concatenate(fv_list, axis=-1)).reshape(N_bt, -1)
+                W_cat = W_list[0] if len(W_list) == 1 else np.concatenate(W_list, axis=0)
+                res_np = (F_cat @ W_cat).reshape(B, Tq_b, d_site)
+                res_np += b_sum
+                if cpu_acc is not None:
+                    res_np += cpu_acc
+                inject_out[site_k] = torch.as_tensor(res_np, device=dev_t, dtype=dt_t)
+        elif cpu_acc is not None:
+            inject_out[site_k] = torch.as_tensor(np.ascontiguousarray(cpu_acc), device=dev_t, dtype=dt_t)
+
+    return inject_out, all_ok
 
 
 def _unit_active_mask_from_dev_norm_torch(dev_n: torch.Tensor) -> torch.Tensor:

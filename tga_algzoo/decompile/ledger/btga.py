@@ -781,9 +781,12 @@ def _factor_btga_head_kernel(
     S_masked_hi = np.where(valid_mask, S_raw, -1e9)
     s_max = S_masked_hi.max(axis=-1, keepdims=True)
     is_top = valid_mask & (S_raw >= (s_max - 0.15))
-    if is_bool_sc:
-        # For boolean filter kernels (e.g. `(= pos (at j in))` in `position_of`), queries with NO matching key
-        # have flat scores (mapping to `'none`); evaluate sharpness on queries that actually have a peak!
+    is_masked_filter = is_bool_sc or (
+        isinstance(sc_expr, list) and len(sc_expr) == 4 and sc_expr[0] == "if" and shrdlu._is_neg_inf(sc_expr[3])
+    )
+    if is_masked_filter:
+        # For boolean filter / conditional `-inf` kernels (e.g. `position_of`, `prev-same`, `induction`, `kv_overflow`),
+        # queries with NO matching key have flat scores (mapping to `'none`); evaluate sharpness on queries with a peak!
         S_masked_lo = np.where(valid_mask, S_raw, 1e9)
         s_span_q = s_max - S_masked_lo.min(axis=-1, keepdims=True)
         has_pk = s_span_q[..., 0] > max(1.0, 0.25 * float(np.quantile(s_span_q, 0.95)))
@@ -854,8 +857,16 @@ def _factor_btga_head_kernel(
         return _KernelInfo(
             expr=eff_sc, score_expr=eff_sc, kind="attend", anti=False, soft=False,
             q_streams=_real_in_names(used_q), k_streams=_real_in_names(used_k),
-            units=qk_units, bank_dof=qk_dof, is_bool_score=is_bool_sc,
+            units=qk_units, bank_dof=qk_dof, is_bool_score=is_bool_sc or is_masked_filter,
         )
+    # Before downgrading an `l >= 1` head to soft `attend~`, check if L0->L1 composite kernel
+    # (e.g. `prev-same`, `induction`, `kv-lookup`, `nearest_smaller`, `window_argmax`) explains `A_h` cleanly!
+    if l >= 1:
+        comp_ki_soft = decompile_composite.lift_composite_btga_kernel(
+            lst, l, h, A_h, valid_mask, ledger, vs, qk_units, qk_dof, _KernelInfo,
+        )
+        if comp_ki_soft is not None and not comp_ki_soft.soft:
+            return comp_ki_soft
     eff_sc_soft = ["if", sc_expr, 1.0, 0.0] if is_bool_sc else sc_expr
     return _KernelInfo(
         expr=eff_sc_soft, score_expr=eff_sc_soft, kind="attend~", anti=False, soft=True,
@@ -962,9 +973,22 @@ def _lift_btga_ov_groups(
                 ex_x, k_x = _build_attend_expr(ki_c, "x", "real")
                 cands_v.append((ex_x, k_x, None, False, f"composite L{l} attend(x)"))
             if "in" in ledger and not ledger["in"].is_hole:
+                in_dom_c = ledger["in"].domain
                 ex_i, k_i = _build_attend_expr(ki_c, "in", "int", default_expr=def_c)
-                cands_v.append((ex_i, k_i, ledger["in"].domain if k_i == "int" else None, False, f"composite L{l} attend(in)"))
-                if ki_c.is_bool_score and can_cur_pos_ov:
+                cands_v.append((ex_i, k_i, in_dom_c if k_i == "int" else None, False, f"composite L{l} attend(in)"))
+                # Partitioned KV value offset derived directly from kernel's `>= K_kv` condition
+                if k_i == "int" and in_dom_c is not None and isinstance(ki_c.score_expr, list):
+                    sc_str_kv = shrdlu.format_expr(ki_c.score_expr)
+                    if "(>= in " in sc_str_kv:
+                        try:
+                            k_tok_s = sc_str_kv.split("(>= in ", 1)[1].split(")", 1)[0].strip()
+                            K_kv = int(k_tok_s)
+                        except ValueError:
+                            K_kv = 0
+                        if 0 < K_kv < in_dom_c and (in_dom_c - K_kv) <= lst.out:
+                            ex_i_nodef, _ = _build_attend_expr(ki_c, "in", "int", default_expr=None)
+                            cands_v.append((["-", ex_i_nodef, K_kv], "int", in_dom_c - K_kv, False, f"composite L{l} attend(in)-{K_kv}"))
+                if ki_c.is_bool_score and ((not lst.causal) or can_cur_pos_ov):
                     cands_v.append((["count-of", "in"], "int", T_ov_len + 1, False, f"composite L{l} count-of(in)"))
                     cands_v.append((["-", ["count-of", "in"], 1], "int", T_ov_len, False, f"composite L{l} count-prev(in)"))
             p_ex_c: Any = pos_clock_ov if pos_clock_ov is not None else (["cur-pos"] if can_cur_pos_ov else None)
@@ -1228,7 +1252,8 @@ def _lift_btga_ov_groups(
                 continue
 
             # 2a. Disjoint discrete partition gate OR whole-bank linear-bridge -> v4 `(count-of gn)`!
-            if gs.kind == "int" and gs.domain is not None and gn == vn and len(gulist) >= 2 and gs.domain <= 32 and ki.kind == "uniform":
+            can_cur_pos_g = (lst.arch != "btga") or lst.pos_embed
+            if ((not lst.causal) or can_cur_pos_g) and gs.kind == "int" and gs.domain is not None and gn == vn and len(gulist) >= 2 and gs.domain <= 32 and ki.kind == "uniform":
                 g_stack = np.stack([ga for _, _, ga in gulist], axis=-1)
                 gs_q = gs.sym[:vs, -1:] if (Tq == 1 and gs.sym.shape[1] > 1) else gs.sym[:vs]
                 gi = np.clip(np.rint(gs_q).astype(np.int64), 0, gs.domain - 1)

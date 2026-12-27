@@ -394,6 +394,34 @@ def _compute_C_U(W_U_t: torch.Tensor, acc_dt: torch.dtype, chunk_rows: int = 409
     return C_U
 
 
+@torch.no_grad()
+def _get_cached_C_U(
+    W_U_t: torch.Tensor,
+    acc_dt: torch.dtype,
+    prepared: PreparedListing | None = None,
+) -> torch.Tensor:
+    """Return `C_U`, caching on `prepared._relp_C_U_cache` whenever `W_U_t` matches `prepared.reads`."""
+    if (
+        prepared is not None
+        and int(W_U_t.data_ptr()) == int(prepared.reads.data_ptr())
+        and W_U_t.shape == prepared.reads.shape
+        and W_U_t.dtype == prepared.reads.dtype
+        and W_U_t.device == prepared.reads.device
+    ):
+        cache = getattr(prepared, "_relp_C_U_cache", None)
+        if cache is None:
+            cache = {}
+            prepared._relp_C_U_cache = cache
+        key = (int(prepared.reads.data_ptr()), int(prepared.reads._version), str(acc_dt), str(W_U_t.device))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        C_U = _compute_C_U(W_U_t, acc_dt)
+        cache[key] = C_U
+        return C_U
+    return _compute_C_U(W_U_t, acc_dt)
+
+
 def _conv_tap_attribution(
     x_lin: torch.Tensor,
     g_pre: torch.Tensor,
@@ -494,7 +522,7 @@ def _relp_pass(
     need_C_U = (target_site is None) and (target_tokens is None) and (not scalar) and (V > 1)
     C_U = precomputed_C_U
     if need_C_U and C_U is None:
-        C_U = _compute_C_U(W_U_t, acc_dt)
+        C_U = _get_cached_C_U(W_U_t, acc_dt, prepared=prepared)
 
     emb_writes: dict[str, torch.Tensor] = {}
     emb_t = prepared.embed if use_prep else T_(lst.embed)
@@ -1493,7 +1521,7 @@ def relp_attribution(
     V = W_U_t.shape[0]
     acc_dt = torch.float64 if eff_dt == torch.float64 else torch.float32
     C_U = (
-        _compute_C_U(W_U_t, acc_dt)
+        _get_cached_C_U(W_U_t, acc_dt, prepared=prepared)
         if (target_site is None and target_tokens is None and not scalar and V > 1)
         else None
     )

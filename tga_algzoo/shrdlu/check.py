@@ -42,16 +42,47 @@ def _subst_var(expr: Any, var: str, val: Any) -> Any:
     return [_subst_var(e, var, val) for e in expr]
 
 
+_MISSING = object()
+
+
+def _is_atomic(expr: Any) -> bool:
+    """True when `expr` is a bare symbol or scalar literal (O(1) to re-evaluate)."""
+    return not isinstance(expr, list)
+
+
+def _is_lit_vec(expr: Any) -> bool:
+    """True when `expr` is `(vec a0 a1 ...)` with atomic elements (required inline by `compile/`)."""
+    return isinstance(expr, list) and len(expr) >= 1 and expr[0] == "vec" and all(not isinstance(e, list) for e in expr[1:])
+
+
+def _is_cheap_ref(expr: Any) -> bool:
+    """True when `expr` is atomic or `(ref sym atom)` (O(1) gather; preserves `compile/` `bin` matching)."""
+    return _is_atomic(expr) or (
+        isinstance(expr, list) and len(expr) == 3 and expr[0] == "ref" and isinstance(expr[1], str) and _is_atomic(expr[2])
+    )
+
+
 class _MacroExpander:
     """Hygienic v4 macro expander (zero `lambda`, fresh binders for nested `attend`/`vec-of`)."""
 
     def __init__(self, prog: Program) -> None:
         self.prog = prog
         self._counter = 0
+        self._in_attend_score = 0
 
     def _fresh(self, prefix: str) -> str:
         self._counter += 1
         return f"_{prefix}{self._counter}"
+
+    def _wrap_let(self, binds: list[Any], body: Any) -> Any:
+        return body if not binds else ["let", binds, body]
+
+    def _expand_score(self, expr: Any) -> Any:
+        self._in_attend_score += 1
+        try:
+            return self.expand(expr)
+        finally:
+            self._in_attend_score -= 1
 
     def _cur_pos(self) -> Any:
         if self.prog.ape:
@@ -138,7 +169,7 @@ class _MacroExpander:
             if len(expr) not in (4, 5) or not isinstance(expr[1], list) or len(expr[1]) != 1:
                 raise SyntaxError(f"expected ({head} (j) score val [default]), got {expr!r}")
             jvar = expr[1][0]
-            out = [head, [jvar], self.expand(expr[2]), self.expand(expr[3])]
+            out = [head, [jvar], self._expand_score(expr[2]), self.expand(expr[3])]
             if len(expr) == 5:
                 out.append(self.expand(expr[4]))
             return out
@@ -230,13 +261,35 @@ class _MacroExpander:
             if len(expr) != 3:
                 raise SyntaxError(f"expected (<= a b), got {expr!r}")
             a, b = self.expand(expr[1]), self.expand(expr[2])
-            return ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", b, a]]]]
+            binds: list[Any] = []
+            if self._in_attend_score == 0:
+                if not _is_cheap_ref(a):
+                    av = self._fresh("a")
+                    binds.append([av, a])
+                    a = av
+                if not _is_cheap_ref(b):
+                    bv = self._fresh("b")
+                    binds.append([bv, b])
+                    b = bv
+            core = ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", b, a]]]]
+            return self._wrap_let(binds, core)
 
         if head == ">=":
             if len(expr) != 3:
                 raise SyntaxError(f"expected (>= a b), got {expr!r}")
             a, b = self.expand(expr[1]), self.expand(expr[2])
-            return ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", a, b]]]]
+            binds = []
+            if self._in_attend_score == 0:
+                if not _is_cheap_ref(a):
+                    av = self._fresh("a")
+                    binds.append([av, a])
+                    a = av
+                if not _is_cheap_ref(b):
+                    bv = self._fresh("b")
+                    binds.append([bv, b])
+                    b = bv
+            core = ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", a, b]]]]
+            return self._wrap_let(binds, core)
 
         if head == "or":
             if len(expr) == 3:
@@ -244,7 +297,10 @@ class _MacroExpander:
             if len(expr) == 2:
                 v = self.expand(expr[1])
                 iv = self._fresh("i")
-                return ["not", ["and", ["vec-of", [iv, ["len", v]], ["not", ["ref", v, iv]]]]]
+                if isinstance(v, str) or self._in_attend_score > 0:
+                    return ["not", ["and", ["vec-of", [iv, ["len", v]], ["not", ["ref", v, iv]]]]]
+                vv = self._fresh("v")
+                return ["let", [[vv, v]], ["not", ["and", ["vec-of", [iv, ["len", vv]], ["not", ["ref", vv, iv]]]]]]
             raise SyntaxError(f"expected (or a b) or (or v), got {expr!r}")
 
         if head == "min":
@@ -258,6 +314,9 @@ class _MacroExpander:
             if len(expr) != 2:
                 raise SyntaxError(f"expected (abs x), got {expr!r}")
             x = self.expand(expr[1])
+            if self._in_attend_score == 0 and not _is_atomic(x):
+                xv = self._fresh("x")
+                return ["let", [[xv, x]], ["max", xv, ["-", xv]]]
             return ["max", x, ["-", x]]
 
         if head == "argmin":
@@ -272,7 +331,10 @@ class _MacroExpander:
             v = self.expand(expr[1])
             iv = self._fresh("i")
             kv = self._fresh("k")
-            return ["vec-of", [iv, ["len", v]], ["+", ["vec-of", [kv, ["+", iv, 1]], ["ref", v, kv]]]]
+            if isinstance(v, str) or self._in_attend_score > 0:
+                return ["vec-of", [iv, ["len", v]], ["+", ["vec-of", [kv, ["+", iv, 1]], ["ref", v, kv]]]]
+            vv = self._fresh("v")
+            return ["let", [[vv, v]], ["vec-of", [iv, ["len", vv]], ["+", ["vec-of", [kv, ["+", iv, 1]], ["ref", vv, kv]]]]]
 
         if head == "dot":
             if len(expr) != 3:
@@ -292,23 +354,90 @@ class _MacroExpander:
                 raise SyntaxError(f"expected (bin x cutpoints), got {expr!r}")
             x = self.expand(expr[1])
             cs = self.expand(expr[2])
+            binds = []
+            xr, csr = x, cs
+            if self._in_attend_score == 0:
+                if not _is_atomic(x):
+                    xv = self._fresh("x")
+                    binds.append([xv, x])
+                    xr = xv
+                if not _is_atomic(cs):
+                    csv = self._fresh("cs")
+                    binds.append([csv, cs])
+                    csr = csv
             mv = self._fresh("m")
-            ge = self.expand([">=", x, ["ref", cs, mv]])
-            return ["+", ["vec-of", [mv, ["len", cs]], ["if", ge, 1, 0]]]
+            ge = [
+                "and",
+                ["vec", ["not", ["=", xr, "'none"]], ["not", ["=", ["ref", csr, mv], "'none"]], ["not", ["<", xr, ["ref", csr, mv]]]],
+            ]
+            core = ["+", ["vec-of", [mv, ["len", csr]], ["if", ge, 1, 0]]]
+            return self._wrap_let(binds, core)
 
         if head == "in?":
             if len(expr) != 3:
                 raise SyntaxError(f"expected (in? x vals), got {expr!r}")
             x = self.expand(expr[1])
             vals = self.expand(expr[2])
-            iv = self._fresh("i")
-            return self.expand(["or", ["vec-of", [iv, ["len", vals]], ["=", x, ["ref", vals, iv]]]])
+            iv1 = self._fresh("i")
+            iv2 = self._fresh("i")
+            if _is_lit_vec(vals):
+                # Keep literal `(vec ...)` inline in the exact shape matched by `compile/` (`vote`, `case`, `in?`),
+                # while `let`-binding non-atomic `x` and letting `eval.py` execute in O(B*T*K) directly.
+                binds = []
+                xr = x
+                if self._in_attend_score == 0 and not _is_atomic(x):
+                    xv = self._fresh("x")
+                    binds.append([xv, x])
+                    xr = xv
+                arr = ["vec-of", [iv1, ["len", vals]], ["=", xr, ["ref", vals, iv1]]]
+                core = ["not", ["and", ["vec-of", [iv2, ["len", arr]], ["not", ["ref", arr, iv2]]]]]
+                return self._wrap_let(binds, core)
+            binds = []
+            xr, vr = x, vals
+            if self._in_attend_score == 0:
+                if not _is_atomic(x):
+                    xv = self._fresh("x")
+                    binds.append([xv, x])
+                    xr = xv
+                if not _is_atomic(vals):
+                    vv = self._fresh("vs")
+                    binds.append([vv, vals])
+                    vr = vv
+            arr = ["vec-of", [iv1, ["len", vr]], ["=", xr, ["ref", vr, iv1]]]
+            if self._in_attend_score == 0:
+                mv = self._fresh("m")
+                core = ["let", [[mv, arr]], ["not", ["and", ["vec-of", [iv2, ["len", mv]], ["not", ["ref", mv, iv2]]]]]]
+            else:
+                core = ["not", ["and", ["vec-of", [iv2, ["len", arr]], ["not", ["ref", arr, iv2]]]]]
+            return self._wrap_let(binds, core)
 
         if head == "between?":
             if len(expr) != 4:
                 raise SyntaxError(f"expected (between? lo x hi), got {expr!r}")
             lo, x, hi = self.expand(expr[1]), self.expand(expr[2]), self.expand(expr[3])
-            return ["and", self.expand(["<=", lo, x]), self.expand(["<=", x, hi])]
+            binds = []
+            xr = x
+            if self._in_attend_score == 0 and not _is_atomic(x):
+                xv = self._fresh("x")
+                binds.append([xv, x])
+                xr = xv
+
+            def _le_exp(u: Any, v: Any) -> Any:
+                b2: list[Any] = []
+                ur, vr = u, v
+                if self._in_attend_score == 0:
+                    if not _is_cheap_ref(u):
+                        uv = self._fresh("a")
+                        b2.append([uv, u])
+                        ur = uv
+                    if not _is_cheap_ref(v):
+                        vv = self._fresh("b")
+                        b2.append([vv, v])
+                        vr = vv
+                c2 = ["and", ["vec", ["not", ["=", ur, "'none"]], ["not", ["=", vr, "'none"]], ["not", ["<", vr, ur]]]]
+                return self._wrap_let(b2, c2)
+
+            return self._wrap_let(binds, ["and", _le_exp(lo, xr), _le_exp(xr, hi)])
 
         # Position & local windows
         if head == "cur-pos":
@@ -334,11 +463,23 @@ class _MacroExpander:
                 raise SyntaxError(f"expected (ngram? pat x), got {expr!r}")
             pat = self.expand(expr[1])
             x = self.expand(expr[2])
+            binds = []
+            pr, xr = pat, x
+            if self._in_attend_score == 0:
+                if not _is_atomic(pat) and not _is_lit_vec(pat):
+                    pv = self._fresh("pat")
+                    binds.append([pv, pat])
+                    pr = pv
+                if not _is_atomic(x):
+                    xv = self._fresh("x")
+                    binds.append([xv, x])
+                    xr = xv
             iv = self._fresh("i")
-            return [
+            core = [
                 "and",
-                ["vec-of", [iv, ["len", pat]], ["=", ["prev", x, ["-", ["-", ["len", pat], 1], iv]], ["ref", pat, iv]]],
+                ["vec-of", [iv, ["len", pr]], ["=", ["prev", xr, ["-", ["-", ["len", pr], 1], iv]], ["ref", pr, iv]]],
             ]
+            return self._wrap_let(binds, core)
 
         # Running state & associative dict
         if head == "prefix-sum":
@@ -370,6 +511,9 @@ class _MacroExpander:
             if len(expr) != 2:
                 raise SyntaxError(f"expected (since reset?), got {expr!r}")
             r = self.expand(expr[1])
+            if not _is_atomic(r):
+                rv = self._fresh("r")
+                return ["let", [[rv, r]], ["scan", ["if", rv, 0, 1], ["if", rv, 0, 1]]]
             return ["scan", ["if", r, 0, 1], ["if", r, 0, 1]]
 
         if head == "latch":
@@ -387,6 +531,9 @@ class _MacroExpander:
                 raise SyntaxError(f"expected (latch~ gate val), got {expr!r}")
             g = self.expand(expr[1])
             v = self.expand(expr[2])
+            if not _is_atomic(g):
+                gv = self._fresh("g")
+                return ["let", [[gv, g]], ["scan~", ["-", 1.0, gv], ["*", gv, v]]]
             return ["scan~", ["-", 1.0, g], ["*", g, v]]
 
         if head == "ema":
@@ -394,6 +541,9 @@ class _MacroExpander:
                 raise SyntaxError(f"expected (ema decay val), got {expr!r}")
             d = self.expand(expr[1])
             v = self.expand(expr[2])
+            if not _is_atomic(d):
+                dv = self._fresh("d")
+                return ["let", [[dv, d]], ["scan~", dv, ["*", ["-", 1.0, dv], v]]]
             return ["scan~", d, ["*", ["-", 1.0, d], v]]
 
         if head == "dict-lookup":
@@ -475,7 +625,7 @@ class _MacroExpander:
             if len(expr) != 3:
                 raise SyntaxError(f"expected (argmax-of score val), got {expr!r}")
             jv = self._fresh("j")
-            return ["attend", [jv], ["at", jv, self.expand(expr[1])], ["at", jv, self.expand(expr[2])]]
+            return ["attend", [jv], ["at", jv, self._expand_score(expr[1])], ["at", jv, self.expand(expr[2])]]
 
         if head == "max-of":
             if len(expr) != 2:
@@ -523,7 +673,7 @@ class _MacroExpander:
             k, x = self.expand(expr[1]), self.expand(expr[2])
             cp = self._cur_pos()
             jv = self._fresh("j")
-            cond = self.expand(["between?", ["-", cp, ["-", k, 1]], ["at", jv, cp], cp])
+            cond = self._expand_score(["between?", ["-", cp, ["-", k, 1]], ["at", jv, cp], cp])
             return ["attend", [jv], ["if", cond, ["at", jv, x], float("-inf")], ["at", jv, cp]]
 
         if head == "ptr-hop":
@@ -584,10 +734,23 @@ class _MacroExpander:
 
 def expand_macros(prog: Program) -> Program:
     """Return a copy of `prog` with all standard v4 macros expanded into core forms."""
-    out = prog.copy()
-    exp = _MacroExpander(out)
-    out.body = exp.expand_body(out.body)
-    return out
+    exp = _MacroExpander(prog)
+    new_body = exp.expand_body(prog.body)
+    return Program(
+        arch=prog.arch,
+        n=prog.n,
+        vocab=prog.vocab,
+        out=prog.out,
+        readout=prog.readout,
+        body=new_body,
+        bidirectional=prog.bidirectional,
+        ape=prog.ape,
+        out_kind=prog.out_kind,
+        out_labels=prog.out_labels,
+        blocks=prog.blocks,
+        tokenizer=prog.tokenizer,
+        macros=dict(prog.macros) if prog.macros else {},
+    )
 
 
 # --- Static typechecker & architecture legality validator ----------------------------------------
@@ -615,7 +778,7 @@ class _TypeChecker:
     def _err(self, msg: str) -> None:
         self.issues.append(msg)
 
-    def _static_int(self, expr: Any, env_s: dict[str, int]) -> int | None:
+    def _static_int(self, expr: Any, env_s: dict[str, int], env: dict[str, Type] | None = None) -> int | None:
         if _is_int_val(expr):
             return int(expr)
         if isinstance(expr, str) and expr in env_s:
@@ -623,28 +786,45 @@ class _TypeChecker:
         if isinstance(expr, list) and expr:
             h = expr[0]
             if h == "+" and len(expr) == 3:
-                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
                 return None if a is None or b is None else a + b
             if h == "-" and len(expr) == 3:
-                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
                 return None if a is None or b is None else a - b
             if h == "-" and len(expr) == 2:
-                a = self._static_int(expr[1], env_s)
+                a = self._static_int(expr[1], env_s, env)
                 return None if a is None else -a
             if h == "div" and len(expr) == 3:
-                a, b = self._static_int(expr[1], env_s), self._static_int(expr[2], env_s)
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
                 return None if a is None or b is None or b == 0 else a // b
             if h == "len" and len(expr) == 2:
-                t = self._peek_type(expr[1])
+                inner = expr[1]
+                if isinstance(inner, list) and inner:
+                    if inner[0] == "vec":
+                        return len(inner) - 1
+                    if inner[0] == "vec-of" and len(inner) == 3 and isinstance(inner[1], list) and len(inner[1]) == 2:
+                        return self._static_int(inner[1][1], env_s, env)
+                if isinstance(inner, str) and env is not None and inner in env:
+                    t = env[inner]
+                    return t.length if t.kind == "vec" else None
+                t = self._peek_type(inner, env, env_s)
                 return t.length if t and t.kind == "vec" else None
             if h == "domain" and len(expr) == 2:
-                t = self._peek_type(expr[1])
+                inner = expr[1]
+                if isinstance(inner, str) and env is not None and inner in env:
+                    t = env[inner]
+                    return t.domain if t.kind == "int" else None
+                t = self._peek_type(inner, env, env_s)
                 return t.domain if t and t.kind == "int" else None
         return None
 
-    def _peek_type(self, expr: Any) -> Type | None:
+    def _peek_type(
+        self, expr: Any, env: dict[str, Type] | None = None, sints: dict[str, int] | None = None
+    ) -> Type | None:
         saved = len(self.issues)
-        t = self.infer(expr, dict(self.env), dict(self.static_ints), set(), False)
+        use_env = env if env is not None else self.env
+        use_sints = sints if sints is not None else self.static_ints
+        t = self.infer(expr, use_env, use_sints, set(), False)
         del self.issues[saved:]
         return t
 
@@ -661,7 +841,7 @@ class _TypeChecker:
                     self._err("program body cannot end with a define")
                 t = self.infer(form[2], env, sints, set(), False)
                 env[form[1]] = t
-                si = self._static_int(form[2], sints)
+                si = self._static_int(form[2], sints, env)
                 if si is not None:
                     sints[form[1]] = si
             else:
@@ -752,31 +932,55 @@ class _TypeChecker:
             self._err(f"unknown shrdlu form {h!r}")
             return T_REAL
 
-        # Bindings
+        # Bindings (in-place env mutation + restore avoids copying O(|env|) dicts per let)
         if h in ("let", "let*"):
             if len(expr) < 3 or not isinstance(expr[1], list):
                 self._err(f"malformed {h}")
                 return T_REAL
-            loc_env = dict(env)
-            loc_sints = dict(sints)
-            if h == "let":
-                vals = [self.infer(b[1], env, sints, j_handles, in_score) for b in expr[1]]
-                for b, vt in zip(expr[1], vals):
-                    loc_env[b[0]] = vt
-                    si = self._static_int(b[1], sints)
-                    if si is not None:
-                        loc_sints[b[0]] = si
-            else:
-                for b in expr[1]:
-                    vt = self.infer(b[1], loc_env, loc_sints, j_handles, in_score)
-                    loc_env[b[0]] = vt
-                    si = self._static_int(b[1], loc_sints)
-                    if si is not None:
-                        loc_sints[b[0]] = si
-            res = T_REAL
-            for b in expr[2:]:
-                res = self.infer(b, loc_env, loc_sints, j_handles, in_score)
-            return res
+            saved_e: dict[str, Any] = {}
+            saved_s: dict[str, Any] = {}
+            try:
+                if h == "let":
+                    vals = [self.infer(b[1], env, sints, j_handles, in_score) for b in expr[1]]
+                    sis = [self._static_int(b[1], sints, env) for b in expr[1]]
+                    for b, vt, si in zip(expr[1], vals, sis):
+                        nm = b[0]
+                        if nm not in saved_e:
+                            saved_e[nm] = env.get(nm, _MISSING)
+                            saved_s[nm] = sints.get(nm, _MISSING)
+                        env[nm] = vt
+                        if si is not None:
+                            sints[nm] = si
+                        elif nm in sints:
+                            del sints[nm]
+                else:
+                    for b in expr[1]:
+                        nm = b[0]
+                        vt = self.infer(b[1], env, sints, j_handles, in_score)
+                        si = self._static_int(b[1], sints, env)
+                        if nm not in saved_e:
+                            saved_e[nm] = env.get(nm, _MISSING)
+                            saved_s[nm] = sints.get(nm, _MISSING)
+                        env[nm] = vt
+                        if si is not None:
+                            sints[nm] = si
+                        elif nm in sints:
+                            del sints[nm]
+                res = T_REAL
+                for b in expr[2:]:
+                    res = self.infer(b, env, sints, j_handles, in_score)
+                return res
+            finally:
+                for nm, old in saved_e.items():
+                    if old is _MISSING:
+                        env.pop(nm, None)
+                    else:
+                        env[nm] = old
+                for nm, old in saved_s.items():
+                    if old is _MISSING:
+                        sints.pop(nm, None)
+                    else:
+                        sints[nm] = old
 
         # Honest hole
         if h == "?":
@@ -980,12 +1184,22 @@ class _TypeChecker:
                 self._err(f"expected (vec-of (i C) body), got {expr!r}")
                 return t_vec(None, "real")
             ivar, bound = expr[1]
-            c_val = self._static_int(bound, sints)
-            loc_env = dict(env)
-            loc_env[ivar] = t_int(c_val)
-            loc_sints = dict(sints)
-            loc_sints[ivar] = 0
-            bt = self.infer(expr[2], loc_env, loc_sints, j_handles, in_score)
+            c_val = self._static_int(bound, sints, env)
+            prev_e = env.get(ivar, _MISSING)
+            prev_s = sints.get(ivar, _MISSING)
+            env[ivar] = t_int(c_val)
+            sints[ivar] = 0
+            try:
+                bt = self.infer(expr[2], env, sints, j_handles, in_score)
+            finally:
+                if prev_e is _MISSING:
+                    env.pop(ivar, None)
+                else:
+                    env[ivar] = prev_e
+                if prev_s is _MISSING:
+                    sints.pop(ivar, None)
+                else:
+                    sints[ivar] = prev_s
             if bt.kind in ("vec", "dict"):
                 self._err(f"vec-of body must be scalar, got {bt}")
             return t_vec(c_val, bt.kind if bt.kind in ("real", "bool", "int") else "real")
