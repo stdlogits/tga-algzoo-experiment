@@ -49,7 +49,7 @@ class ModelConfig:
     seq_len: int
     arch: ArchType = "btga"
     d_model: int = 8
-    n_layers: int = 2
+    n_layers: int | None = None
     n_heads: int = 2
     n_kv_heads: int | None = None
     btga_head_dim: int | None = None
@@ -91,6 +91,8 @@ class ModelConfig:
             self.branch_scale = org.branch_scale
             self.mup_base_dim = org.mup_base_dim
         elif self.arch == "rnn":
+            if self.n_layers is None:
+                self.n_layers = 2
             if spec.input_type != "continuous":
                 raise ValueError("AlgZooRNN only supports continuous-input tasks")
             if self.branch_scale is None:
@@ -240,12 +242,13 @@ class AlgZooRNN(nn.Module):
         self.linear = nn.Linear(cfg.d_model, cfg.output_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        _, final_state = self.rnn(x[..., None])
-        return self.linear(final_state.squeeze(0))
+        outputs, final_state = self.rnn(x[..., None])
+        h = outputs if self.cfg.readout == "all" else final_state.squeeze(0)
+        return self.linear(h)
 
     def forward_with_cache(self, x: torch.Tensor) -> tuple[torch.Tensor, ModelCache]:
         outputs, final_state = self.rnn(x[..., None])
-        final_h = final_state.squeeze(0)
+        final_h = outputs if self.cfg.readout == "all" else final_state.squeeze(0)
         out = self.linear(final_h)
         return out, ModelCache(layers=[], final_hidden=final_h, rnn_states=outputs)
 

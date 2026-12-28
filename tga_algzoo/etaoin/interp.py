@@ -235,6 +235,16 @@ def _same(a, b) -> bool:
     return a == b if isinstance(a, (int, float, str, bool)) and type(a) is type(b) else False
 
 
+def _same_slot_mask(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    if a is b:
+        return True
+    if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+        return False
+    return bool(torch.equal(a, b))
+
+
 def _resume(
     lst: Listing,
     x: torch.Tensor,
@@ -247,11 +257,15 @@ def _resume(
     patch_route: dict,
     inject_resid: dict,
     base: Run,
-) -> int:
-    """The first site whose interventions differ from base's run."""
-    blst, bx, bdtype, bdev, bablate, bpatch, bblock, bpatch_B, bpatch_route, binject = base.setup
+    slot_mask: torch.Tensor | None = None,
+) -> int | None:
+    """The first site whose interventions differ from base's run, or None if resume is disabled."""
+    blst, bx, bdtype, bdev, bablate, bpatch, bblock, bpatch_B, bpatch_route, binject = base.setup[:10]
+    bslot = base.setup[10] if len(base.setup) >= 11 else None
     if blst is not lst or bx is not x or bdtype != dtype or bdev != device:
         raise ValueError("base must be a run of the same listing on the same inputs")
+    if not _same_slot_mask(slot_mask, bslot):
+        return None
     order = _site_order(lst.n_layers, lst.mlp_dim)
     first = order["output"]
     for new, old in ((ablate, bablate), (patch, bpatch)):
@@ -287,6 +301,10 @@ def _column(t: torch.Tensor, u: int) -> torch.Tensor:
 
 def _write(act: torch.Tensor, W: torch.Tensor, u: int) -> torch.Tensor:
     return act[..., u, None] * W[u]
+
+
+def _write_masked(act: torch.Tensor, W: torch.Tensor, u: int, sm: torch.Tensor) -> torch.Tensor:
+    return (act[..., u, None] * W[u]) * sm
 
 
 def _zero_tensor(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -945,6 +963,9 @@ def interpret(
     defer_units: bool = True,
     slim_cache: bool = False,
     keep_mlp: bool = False,
+    cache_layers: set[int] | frozenset[int] | None = None,
+    drop_writes: bool = False,
+    writes_only: bool = False,
     start_site: str | None = None,
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
@@ -985,6 +1006,13 @@ def interpret(
         norm of `out_raw`) instead of full `"out_raw"`.
       - `keep_mlp=True`: when combined with `slim_cache=True`, retain `"mlp"` (`[B, Tq, M]`) in
         `run.layers[l]` in the run's native `dtype` (skipping redundant `mlp_mu`/`mlp_sd` reductions).
+      - `cache_layers`: optional set/frozenset of layer indices to retain in `run.layers[l]` when
+        `not logits_only`; layers not in `cache_layers` store `{}` (and skip heavy tensor
+        retention via the compacted forward path when `not defer_units` and `not patch`) while
+        still recording `run.resid` and `run.br_state`/`run.br_banks` identically for resumption.
+      - `drop_writes=True`: omit `"attn write"`, `"mlp write"`, and `"out_raw"` even on cached layers.
+      - `writes_only=True`: retain only `"attn write"` and `"mlp write"` in `run.layers[l]` (for
+        cached layers), avoiding `q`/`k`/`A`/`o`/`ov`/`mlp`/`alpha`/`beta` retention.
       - `prepared`: optional `PreparedListing` with tensors already resident on `(device, dtype)`.
     """
     ablate = ablate or {}
@@ -1009,6 +1037,12 @@ def interpret(
     if x.device != dev:
         x = x.to(dev)
 
+    sm_t: torch.Tensor | None = None
+    if slot_mask is not None:
+        sm_t = slot_mask if isinstance(slot_mask, torch.Tensor) else torch.as_tensor(slot_mask)
+        if sm_t.device != dev or sm_t.dtype != dtype:
+            sm_t = sm_t.to(device=dev, dtype=dtype)
+
     T_ = lambda a: _to_tensor(a, dev, dtype)
     B, T = x.shape
     d, M, L = lst.d, lst.mlp_dim, lst.n_layers
@@ -1028,16 +1062,29 @@ def interpret(
         elif base is None:
             start = 0
         elif start_site is not None:
-            start = order[start_site]
-            if inject_resid:
-                binject = base.setup[9] if len(base.setup) >= 10 else {}
-                for key in inject_resid.keys() | binject.keys():
-                    if not _same(inject_resid.get(key), binject.get(key)):
-                        l_i, kind_i = key
-                        site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
-                        start = min(start, order[site_i])
+            bslot = base.setup[10] if len(base.setup) >= 11 else None
+            if not _same_slot_mask(sm_t, bslot):
+                start = 0
+                base = None
+            else:
+                start = order[start_site]
+                binject = (base.setup[9] if len(base.setup) >= 10 else None) or {}
+                if inject_resid or binject:
+                    inj_cur = inject_resid or {}
+                    for key in inj_cur.keys() | binject.keys():
+                        if not _same(inj_cur.get(key), binject.get(key)):
+                            l_i, kind_i = key
+                            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                            start = min(start, order[site_i])
         else:
-            start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base)
+            res_start = _resume(
+                lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base, sm_t
+            )
+            if res_start is None:
+                start = 0
+                base = None
+            else:
+                start = res_start
     else:
         if br_init is not None:
             raise ValueError("br_init is only supported for listings with block-routing")
@@ -1048,18 +1095,31 @@ def interpret(
         elif base is None:
             start = 0
         elif start_site is not None:
-            start = order[start_site]
-            if inject_resid:
-                binject = base.setup[9] if len(base.setup) >= 10 else {}
-                for key in inject_resid.keys() | binject.keys():
-                    if not _same(inject_resid.get(key), binject.get(key)):
-                        l_i, kind_i = key
-                        site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
-                        start = min(start, order[site_i])
+            bslot = base.setup[10] if len(base.setup) >= 11 else None
+            if not _same_slot_mask(sm_t, bslot):
+                start = 0
+                base = None
+            else:
+                start = order[start_site]
+                binject = (base.setup[9] if len(base.setup) >= 10 else None) or {}
+                if inject_resid or binject:
+                    inj_cur = inject_resid or {}
+                    for key in inj_cur.keys() | binject.keys():
+                        if not _same(inj_cur.get(key), binject.get(key)):
+                            l_i, kind_i = key
+                            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                            start = min(start, order[site_i])
         else:
-            start = _resume(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base)
+            res_start = _resume(
+                lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, base, sm_t
+            )
+            if res_start is None:
+                start = 0
+                base = None
+            else:
+                start = res_start
 
-    run = Run(setup=(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid))
+    run = Run(setup=(lst, x, dtype, dev, ablate, patch, block, patch_B, patch_route, inject_resid, sm_t))
 
     inp = "token" if lst.vocab is not None else "x"
     src_keys = [inp]
@@ -1074,6 +1134,8 @@ def interpret(
             run.writes.take(base.writes, src_keys)
     elif r_init is not None:
         r = r_init if (r_init.device == dev and r_init.dtype == dtype) else r_init.to(device=dev, dtype=dtype)
+        if sm_t is not None:
+            r = r * sm_t
         if not logits_only and base is not None:
             run.writes.take(base.writes, src_keys)
     elif start:
@@ -1086,22 +1148,22 @@ def interpret(
         emb_t = prepared.embed if prepared is not None else T_(lst.embed)
         w_inp = emb_t[x] if lst.vocab is not None else x.to(dtype)[..., None] * emb_t[0]
         if not logits_only:
-            run.writes.put(inp, w_inp)
+            run.writes.put(inp, w_inp * sm_t if sm_t is not None else w_inp)
         r = w_inp
         if lst.val_bias is not None:
             vb_t = prepared.val_bias if prepared is not None else T_(lst.val_bias)
             w_bias = vb_t.expand(B, T, d)
             if not logits_only:
-                run.writes.put("bias", w_bias)
+                run.writes.put("bias", w_bias * sm_t if sm_t is not None else w_bias)
             r = r + w_bias
         if lst.pos_embed:
             pos_t = prepared.pos if prepared is not None else T_(lst.pos)
             w_pos = pos_t[:T].expand(B, T, d)
             if not logits_only:
-                run.writes.put("pos", w_pos)
+                run.writes.put("pos", w_pos * sm_t if sm_t is not None else w_pos)
             r = r + w_pos
-        if slot_mask is not None:
-            r = r * slot_mask
+        if sm_t is not None:
+            r = r * sm_t
 
     def norm(r_: torch.Tensor) -> torch.Tensor:
         return F.rms_norm(r_, (r_.shape[-1],), None, EPS)
@@ -1189,7 +1251,8 @@ def interpret(
                         f"Writer {s_name!r} has not written before site {sites_list[cur_site_idx]!r}"
                     )
         if not use_br:
-            return r_slice - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+            rp = r_slice - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+            return rp * sm_t if sm_t is not None else rp
         srcs = [s_b[:, at] if (at != every and s_b.shape[1] > 1) else s_b for s_b in bank_sources]
         if extra is not None:
             srcs.append(extra[:, at] if (at != every and extra.shape[1] > 1) else extra)
@@ -1208,9 +1271,13 @@ def interpret(
             deltas[idx] = delta if idx not in deltas else (deltas[idx] + delta)
         for idx, delta in deltas.items():
             srcs[idx] = srcs[idx] - delta
+            if sm_t is not None:
+                srcs[idx] = srcs[idx] * sm_t
         if router is not None:
-            return _route_bank(srcs, router[0], router[1])
-        return sum(srcs[1:], srcs[0])
+            rp = _route_bank(srcs, router[0], router[1])
+        else:
+            rp = sum(srcs[1:], srcs[0])
+        return rp * sm_t if sm_t is not None else rp
 
     def reads(
         r_: torch.Tensor,
@@ -1247,6 +1314,8 @@ def interpret(
         vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=tdt, device=dev)
         if vt.device != dev or vt.dtype != tdt:
             vt = vt.to(device=dev, dtype=tdt)
+        if vt.ndim == 2 and len(shape) >= 2 and shape[1] == 1 and vt.shape[1] > 1:
+            vt = vt[:, -1:]
         return vt.expand(shape).clone()
 
     cmask = causal_mask(T, dev) if lst.causal else None
@@ -1297,7 +1366,7 @@ def interpret(
     if use_br:
         if br_init is not None:
             init_banks, init_partial = br_init
-            if br_bank_cache is not None:
+            if br_bank_cache is not None and sm_t is None:
                 cached_normed, cached_stacked = br_bank_cache
                 bank_sources.extend(init_banks)
                 bank_normed.extend(cached_normed)
@@ -1309,6 +1378,8 @@ def interpret(
                 for b_t in init_banks:
                     if b_t.device != dev or b_t.dtype != dtype:
                         b_t = b_t.to(device=dev, dtype=dtype)
+                    if sm_t is not None:
+                        b_t = b_t * sm_t
                     _append_bank(b_t)
             if init_partial is not None:
                 cell_partial = (
@@ -1316,6 +1387,8 @@ def interpret(
                     if (init_partial.device == dev and init_partial.dtype == dtype)
                     else init_partial.to(device=dev, dtype=dtype)
                 )
+                if sm_t is not None:
+                    cell_partial = cell_partial * sm_t
         elif start > 0:
             assert base is not None
             n_fin, cp_base = base.br_state[sites_list[start]]
@@ -1347,6 +1420,10 @@ def interpret(
         rt_b_dt = br_acc_dt
         attn_write_br: torch.Tensor | None = None
         attn_site_idx = order[f"L{l} attn"]
+        keep_layer_l = (cache_layers is None) or (l in cache_layers)
+        fast_skip_layer_l = (not logits_only) and (not defer_units) and (not patch) and ((not keep_layer_l) or writes_only)
+        fast_attn_l = logits_only or fast_skip_layer_l
+        fast_mlp_l = logits_only or fast_skip_layer_l
 
         if attn_site_idx < start:
             if not logits_only:
@@ -1360,8 +1437,15 @@ def interpret(
                             run.units.take(base.units, k_names + a_names + b_names + q_names + ov_names)
                         if not ov_names or ov_names[0] in base.writes:
                             run.writes.take(base.writes, ov_names)
-                    if slim_cache:
+                    if not keep_layer_l:
+                        run.layers.append({})
+                    elif writes_only:
+                        aw_b = base.layers[l].get("attn write")
+                        run.layers.append({"attn write": aw_b} if aw_b is not None else {})
+                    elif slim_cache:
                         drop = ("q", "q_routed", "k", "out_raw", "o") if ly.mixer == "btga" else ("q", "q_routed", "k", "out_raw")
+                        if drop_writes:
+                            drop = (*drop, "attn write")
                         copied = {
                             k: v
                             for k, v in base.layers[l].items()
@@ -1371,7 +1455,10 @@ def interpret(
                             copied["out_raw_e2"] = base.layers[l]["out_raw"].float().square().sum(dim=-1)
                         run.layers.append(copied)
                     else:
-                        run.layers.append({k: v for k, v in base.layers[l].items() if not k.startswith("mlp")})
+                        drop_w = ("attn write", "out_raw") if drop_writes else ()
+                        run.layers.append(
+                            {k: v for k, v in base.layers[l].items() if not k.startswith("mlp") and k not in drop_w}
+                        )
                 else:
                     run.layers.append({})
         else:
@@ -1398,14 +1485,20 @@ def interpret(
                 else:
                     attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
                     r = sum(attn_srcs[1:], attn_srcs[0])
+                if sm_t is not None:
+                    r = r * sm_t
             r_attn_in = r
             if not logits_only:
                 run.resid[f"L{l} attn"] = r
             mixer_alive = pl.mixer_alive if pl is not None else bool(ly.ov[:, :, 2].any())
 
-            if logits_only and not mixer_alive:
+            if fast_attn_l and not mixer_alive:
                 r = r[:, at]
-            elif logits_only and l not in iv_attn_layers:
+                if sm_t is not None:
+                    r = r * sm_t
+                if not logits_only:
+                    run.layers.append({})
+            elif fast_attn_l and l not in iv_attn_layers:
                 pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
                 nr = norm(r)
                 Hl = len(pl_eff.live_heads)
@@ -1454,11 +1547,13 @@ def interpret(
                             o = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, Hl * Ol)
                     attn_write_br = act @ pl_eff.Wo_sub
-                    if slot_mask is not None:
-                        attn_write_br = attn_write_br * slot_mask
+                    if sm_t is not None:
+                        attn_write_br = attn_write_br * sm_t
                     r = r[:, at] + attn_write_br
-                    if slot_mask is not None:
-                        r = r * slot_mask
+                    if sm_t is not None:
+                        r = r * sm_t
+                    if not logits_only:
+                        run.layers.append({"attn write": attn_write_br} if (writes_only and keep_layer_l) else {})
                 else:  # bgdn
                     HlD = Hl * D
                     all_lin = nr @ pl_eff.W_all_sub.T
@@ -1512,11 +1607,13 @@ def interpret(
                         o = o.to(dtype)
                     act = torch.sigmoid(g_pre) * o.reshape(B, Tq, HlD)
                     attn_write_br = act @ pl_eff.Wo_sub
-                    if slot_mask is not None:
-                        attn_write_br = attn_write_br * slot_mask
+                    if sm_t is not None:
+                        attn_write_br = attn_write_br * sm_t
                     r = r[:, at] + attn_write_br
-                    if slot_mask is not None:
-                        r = r * slot_mask
+                    if sm_t is not None:
+                        r = r * sm_t
+                    if not logits_only:
+                        run.layers.append({"attn write": attn_write_br} if (writes_only and keep_layer_l) else {})
             elif (
                 slim_cache
                 and (not logits_only)
@@ -1543,12 +1640,15 @@ def interpret(
                             for name in ov_names:
                                 run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                 run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                        run.layers.append({
-                            "mixer": "btga",
-                            "A": A,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        else:
+                            ly_a = {"mixer": "btga", "A": A, "ov": act}
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                     else:  # bgdn
                         gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
                         alpha = torch.zeros((B, T, H), dtype=gate_dt, device=dev)
@@ -1568,18 +1668,27 @@ def interpret(
                             for name in ov_names:
                                 run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                 run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                        run.layers.append({
-                            "mixer": "bgdn",
-                            "A": None,
-                            "alpha": alpha,
-                            "beta": beta,
-                            "o": o,
-                            "out_raw_e2": out_raw_e2,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        else:
+                            ly_a = {
+                                "mixer": "bgdn",
+                                "A": None,
+                                "alpha": alpha,
+                                "beta": beta,
+                                "o": o,
+                                "out_raw_e2": out_raw_e2,
+                                "ov": act,
+                            }
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                     attn_write_br = write
                     r = r[:, at]
+                    if sm_t is not None:
+                        r = r * sm_t
                 else:
                     nr = norm(r)
                     Hl = len(pl.live_heads)
@@ -1623,6 +1732,8 @@ def interpret(
 
                         act_sub = torch.sigmoid(g_pre) * o_sub.reshape(B, Tq, Hl * Ol)
                         write = act_sub @ pl.Wo_sub
+                        if sm_t is not None:
+                            write = write * sm_t
 
                         if all_h:
                             A = A_sub
@@ -1667,19 +1778,27 @@ def interpret(
                                 if h in h_map and c in ov_map:
                                     sub_u = h_map[h] * Ol + ov_map[c]
                                     run.units.defer(name, _column, act_sub, sub_u)
-                                    run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
+                                    if sm_t is not None:
+                                        run.writes.defer(name, _write_masked, act_sub, pl.Wo_sub, sub_u, sm_t)
+                                    else:
+                                        run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
                                 else:
                                     run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                     run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
 
-                        run.layers.append({
-                            "mixer": "btga",
-                            "A": A,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        else:
+                            ly_a = {"mixer": "btga", "A": A, "ov": act}
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                         attn_write_br = write
                         r = r[:, at] + write
+                        if sm_t is not None:
+                            r = r * sm_t
                     else:  # bgdn
                         HlD = Hl * D
                         all_lin = nr @ pl.W_all_sub.T
@@ -1718,6 +1837,8 @@ def interpret(
                             o_sub = o_sub.to(dtype)
                         act_sub = torch.sigmoid(g_pre) * o_sub.reshape(B, Tq, HlD)
                         write = act_sub @ pl.Wo_sub
+                        if sm_t is not None:
+                            write = write * sm_t
                         out_raw_e2_sub = out_raw_sub.float().square().sum(dim=-1)
 
                         if all_h:
@@ -1766,23 +1887,35 @@ def interpret(
                                 if h in h_map:
                                     sub_u = h_map[h] * D + c
                                     run.units.defer(name, _column, act_sub, sub_u)
-                                    run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
+                                    if sm_t is not None:
+                                        run.writes.defer(name, _write_masked, act_sub, pl.Wo_sub, sub_u, sm_t)
+                                    else:
+                                        run.writes.defer(name, _write, act_sub, pl.Wo_sub, sub_u)
                                 else:
                                     run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                     run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
 
-                        run.layers.append({
-                            "mixer": "bgdn",
-                            "A": None,
-                            "alpha": alpha,
-                            "beta": beta,
-                            "o": o,
-                            "out_raw_e2": out_raw_e2,
-                            "ov": act,
-                            "attn write": write,
-                        })
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        else:
+                            ly_a = {
+                                "mixer": "bgdn",
+                                "A": None,
+                                "alpha": alpha,
+                                "beta": beta,
+                                "o": o,
+                                "out_raw_e2": out_raw_e2,
+                                "ov": act,
+                            }
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                         attn_write_br = write
                         r = r[:, at] + write
+                        if sm_t is not None:
+                            r = r * sm_t
             else:
                 nr = norm(r)
                 l_patch_B = patch_B_by_l.get(l)
@@ -1851,6 +1984,8 @@ def interpret(
                         act[..., hi * D + ci] = ablated(name, (B, Tq))
 
                     write = act @ Wo
+                    if sm_t is not None:
+                        write = write * sm_t
                     if not logits_only:
                         if defer_units:
                             k_names, q_names, _, _, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
@@ -1862,16 +1997,21 @@ def interpret(
                                 run.units.defer(name, _head_ch, q, h, c)
                             for u, name in enumerate(ov_names):
                                 run.units.defer(name, _column, act, u)
-                                run.writes.defer(name, _write, act, Wo, u)
-                        if slim_cache:
-                            run.layers.append({
-                                "mixer": "btga",
-                                "A": A,
-                                "ov": act,
-                                "attn write": write,
-                            })
+                                if sm_t is not None:
+                                    run.writes.defer(name, _write_masked, act, Wo, u, sm_t)
+                                else:
+                                    run.writes.defer(name, _write, act, Wo, u)
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        elif slim_cache:
+                            ly_a = {"mixer": "btga", "A": A, "ov": act}
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                         else:
-                            run.layers.append({
+                            ly_a = {
                                 "mixer": "btga",
                                 "A": A,
                                 "q": q,
@@ -1879,10 +2019,14 @@ def interpret(
                                 "k": k,
                                 "o": o,
                                 "ov": act,
-                                "attn write": write,
-                            })
+                            }
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                     attn_write_br = write
                     r = r[:, at] + write
+                    if sm_t is not None:
+                        r = r * sm_t
                 else:  # bgdn
                     W_all = pl.W_all if (pl is not None and pl.W_all is not None) else T_(
                         np.concatenate(
@@ -1994,6 +2138,8 @@ def interpret(
                         act[..., hi * D + ci] = ablated(name, (B, Tq))
 
                     write = act @ Wo
+                    if sm_t is not None:
+                        write = write * sm_t
                     if not logits_only:
                         if defer_units:
                             k_names, q_names, a_names, b_names, ov_names, _ = _layer_names(l, ly.mixer, H, D, M_l)
@@ -2009,9 +2155,16 @@ def interpret(
                                 run.units.defer(name, _head_scalar, beta, h)
                             for u, name in enumerate(ov_names):
                                 run.units.defer(name, _column, act, u)
-                                run.writes.defer(name, _write, act, Wo, u)
-                        if slim_cache:
-                            run.layers.append({
+                                if sm_t is not None:
+                                    run.writes.defer(name, _write_masked, act, Wo, u, sm_t)
+                                else:
+                                    run.writes.defer(name, _write, act, Wo, u)
+                        if not keep_layer_l:
+                            run.layers.append({})
+                        elif writes_only:
+                            run.layers.append({"attn write": write})
+                        elif slim_cache:
+                            ly_a = {
                                 "mixer": "bgdn",
                                 "A": None,
                                 "alpha": alpha,
@@ -2019,10 +2172,12 @@ def interpret(
                                 "o": o,
                                 "out_raw_e2": out_raw.float().square().sum(dim=-1),
                                 "ov": act,
-                                "attn write": write,
-                            })
+                            }
+                            if not drop_writes:
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                         else:
-                            run.layers.append({
+                            ly_a = {
                                 "mixer": "bgdn",
                                 "A": None,
                                 "q": q,
@@ -2031,12 +2186,16 @@ def interpret(
                                 "alpha": alpha,
                                 "beta": beta,
                                 "o": o,
-                                "out_raw": out_raw,
                                 "ov": act,
-                                "attn write": write,
-                            })
+                            }
+                            if not drop_writes:
+                                ly_a["out_raw"] = out_raw
+                                ly_a["attn write"] = write
+                            run.layers.append(ly_a)
                     attn_write_br = write
                     r = r[:, at] + write
+                    if sm_t is not None:
+                        r = r * sm_t
 
         if attn_site_idx >= start:
             if inject_resid and (l, "attn") in inject_resid:
@@ -2045,13 +2204,21 @@ def interpret(
                     inj_a = inj_a.to(device=dev, dtype=dtype)
                 if inj_a.shape[1] != Tq and Tq == 1:
                     inj_a = inj_a[:, -1:]
+                if sm_t is not None:
+                    inj_a = inj_a * sm_t
+                if use_br and tuple(inj_a.shape[:2]) != (B, Tq):
+                    inj_a = inj_a.expand(B, Tq, d)
                 attn_write_br = inj_a if attn_write_br is None else (attn_write_br + inj_a)
                 if not use_br:
                     r = r + inj_a
+                    if sm_t is not None:
+                        r = r * sm_t
 
             if use_br:
                 aw = attn_write_br if attn_write_br is not None else torch.zeros_like(r_attn_in[:, at])
                 cell_partial = aw if opens else cell_partial[:, at] + aw
+                if sm_t is not None:
+                    cell_partial = cell_partial * sm_t
 
         mlp_write_br: torch.Tensor | None = None
         mlp_site_idx = order[f"L{l} mlp"] if M_l else attn_site_idx
@@ -2067,17 +2234,30 @@ def interpret(
                             run.units.take(base.units, mlp_names)
                         if not mlp_names or mlp_names[0] in base.writes:
                             run.writes.take(base.writes, mlp_names)
-                    if slim_cache and not keep_mlp:
-                        mlp_copied = {
-                            k: v for k, v in base.layers[l].items() if k.startswith("mlp") and k != "mlp"
-                        }
-                        if "mlp_mu" not in mlp_copied and "mlp" in base.layers[l]:
-                            m_f = base.layers[l]["mlp"].float()
-                            mlp_copied["mlp_mu"] = m_f.mean(dim=(0, 1))
-                            mlp_copied["mlp_sd"] = m_f.std(dim=(0, 1), unbiased=False)
-                        run.layers[l].update(mlp_copied)
-                    else:
-                        run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
+                    if keep_layer_l:
+                        if writes_only:
+                            mw_b = base.layers[l].get("mlp write")
+                            if mw_b is not None:
+                                run.layers[l]["mlp write"] = mw_b
+                        elif slim_cache and not keep_mlp:
+                            mlp_copied = {
+                                k: v
+                                for k, v in base.layers[l].items()
+                                if k.startswith("mlp") and k != "mlp" and not (drop_writes and k == "mlp write")
+                            }
+                            if "mlp_mu" not in mlp_copied and "mlp" in base.layers[l]:
+                                m_f = base.layers[l]["mlp"].float()
+                                mlp_copied["mlp_mu"] = m_f.mean(dim=(0, 1))
+                                mlp_copied["mlp_sd"] = m_f.std(dim=(0, 1), unbiased=False)
+                            run.layers[l].update(mlp_copied)
+                        else:
+                            run.layers[l].update(
+                                {
+                                    k: v
+                                    for k, v in base.layers[l].items()
+                                    if k.startswith("mlp") and not (drop_writes and k == "mlp write")
+                                }
+                            )
             else:
                 mlp_router_t: tuple[torch.Tensor, torch.Tensor] | None = None
                 if use_br:
@@ -2102,20 +2282,24 @@ def interpret(
                     else:
                         mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
                         r = sum(mlp_srcs[1:], mlp_srcs[0])
+                    if sm_t is not None:
+                        r = r * sm_t
                 if not logits_only:
                     run.resid[f"L{l} mlp"] = r
                 mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
-                if not (logits_only and not mlp_alive):
-                    if logits_only and l not in iv_mlp_layers:
+                if not (fast_mlp_l and not mlp_alive):
+                    if fast_mlp_l and l not in iv_mlp_layers:
                         pl_eff = pl if pl is not None else prepare_layer(ly, d, lst.conv_size, dev, dtype, logits_only=True)
                         Ml = len(pl_eff.live_mlp)
                         gate, up = (norm(r) @ pl_eff.W_mlp_gu_sub.T).split(Ml, -1)
                         mlp_write_br = (F.silu(gate) * up) @ pl_eff.W_mlp_d_sub
-                        if slot_mask is not None:
-                            mlp_write_br = mlp_write_br * slot_mask
+                        if sm_t is not None:
+                            mlp_write_br = mlp_write_br * sm_t
                         r = r + mlp_write_br
-                        if slot_mask is not None:
-                            r = r * slot_mask
+                        if sm_t is not None:
+                            r = r * sm_t
+                        if not logits_only and writes_only and keep_layer_l:
+                            run.layers[l]["mlp write"] = mlp_write_br
                     elif (
                         slim_cache
                         and (not logits_only)
@@ -2131,24 +2315,29 @@ def interpret(
                                 for name in mlp_names:
                                     run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                     run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                            if keep_mlp:
-                                run.layers[l].update({
-                                    "mlp": torch.zeros((B, Tq, M_l), dtype=dtype, device=dev),
-                                    "mlp write": write,
-                                })
-                            else:
-                                mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                run.layers[l].update({
-                                    "mlp_mu": mlp_mu,
-                                    "mlp_sd": mlp_sd,
-                                    "mlp write": write,
-                                })
+                            if keep_layer_l:
+                                if writes_only:
+                                    run.layers[l]["mlp write"] = write
+                                elif keep_mlp:
+                                    mlp_d = {"mlp": torch.zeros((B, Tq, M_l), dtype=dtype, device=dev)}
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
+                                else:
+                                    mlp_d = {
+                                        "mlp_mu": torch.zeros(M_l, dtype=torch.float32, device=dev),
+                                        "mlp_sd": torch.zeros(M_l, dtype=torch.float32, device=dev),
+                                    }
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
                         else:
                             Ml = len(pl.live_mlp)
                             gate, up = (norm(r) @ pl.W_mlp_gu_sub.T).split(Ml, -1)
                             act_sub = F.silu(gate) * up
                             write = act_sub @ pl.W_mlp_d_sub
+                            if sm_t is not None:
+                                write = write * sm_t
                             mlp_write_br = write
                             if defer_units:
                                 _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
@@ -2157,38 +2346,45 @@ def interpret(
                                     if u in m_map:
                                         sub_u = m_map[u]
                                         run.units.defer(name, _column, act_sub, sub_u)
-                                        run.writes.defer(name, _write, act_sub, pl.W_mlp_d_sub, sub_u)
+                                        if sm_t is not None:
+                                            run.writes.defer(name, _write_masked, act_sub, pl.W_mlp_d_sub, sub_u, sm_t)
+                                        else:
+                                            run.writes.defer(name, _write, act_sub, pl.W_mlp_d_sub, sub_u)
                                     else:
                                         run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
                                         run.writes.defer(name, _zero_tensor, (B, Tq, d), dtype, dev)
-                            if keep_mlp:
-                                if Ml == M_l:
-                                    mlp_full = act_sub
+                            if keep_layer_l:
+                                if writes_only:
+                                    run.layers[l]["mlp write"] = write
+                                elif keep_mlp:
+                                    if Ml == M_l:
+                                        mlp_full = act_sub
+                                    else:
+                                        mlp_full = torch.zeros((B, Tq, M_l), dtype=dtype, device=dev)
+                                        idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
+                                        mlp_full[:, :, idx_m] = act_sub
+                                    mlp_d = {"mlp": mlp_full}
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
                                 else:
-                                    mlp_full = torch.zeros((B, Tq, M_l), dtype=dtype, device=dev)
-                                    idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
-                                    mlp_full[:, :, idx_m] = act_sub
-                                run.layers[l].update({
-                                    "mlp": mlp_full,
-                                    "mlp write": write,
-                                })
-                            else:
-                                m_f = act_sub.float()
-                                if Ml == M_l:
-                                    mlp_mu = m_f.mean(dim=(0, 1))
-                                    mlp_sd = m_f.std(dim=(0, 1), unbiased=False)
-                                else:
-                                    mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                    mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
-                                    idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
-                                    mlp_mu[idx_m] = m_f.mean(dim=(0, 1))
-                                    mlp_sd[idx_m] = m_f.std(dim=(0, 1), unbiased=False)
-                                run.layers[l].update({
-                                    "mlp_mu": mlp_mu,
-                                    "mlp_sd": mlp_sd,
-                                    "mlp write": write,
-                                })
+                                    m_f = act_sub.float()
+                                    if Ml == M_l:
+                                        mlp_mu = m_f.mean(dim=(0, 1))
+                                        mlp_sd = m_f.std(dim=(0, 1), unbiased=False)
+                                    else:
+                                        mlp_mu = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                        mlp_sd = torch.zeros(M_l, dtype=torch.float32, device=dev)
+                                        idx_m = torch.as_tensor(pl.live_mlp, dtype=torch.long, device=dev)
+                                        mlp_mu[idx_m] = m_f.mean(dim=(0, 1))
+                                        mlp_sd[idx_m] = m_f.std(dim=(0, 1), unbiased=False)
+                                    mlp_d = {"mlp_mu": mlp_mu, "mlp_sd": mlp_sd}
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
                             r = r + write
+                            if sm_t is not None:
+                                r = r * sm_t
                     else:
                         W = pl.W_mlp_gu if (pl is not None and pl.W_mlp_gu is not None) else T_(
                             ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M_l, d)
@@ -2201,23 +2397,38 @@ def interpret(
                         for ui, name in ablate_buckets.get((l, "MLP"), ()):
                             act[..., ui] = ablated(name, (B, Tq))
                         write = act @ Wd
+                        if sm_t is not None:
+                            write = write * sm_t
                         mlp_write_br = write
                         if not logits_only:
                             if defer_units:
                                 _, _, _, _, _, mlp_names = _layer_names(l, ly.mixer, H, D, M_l)
                                 for u, name in enumerate(mlp_names):
                                     run.units.defer(name, _column, act, u)
-                                    run.writes.defer(name, _write, act, Wd, u)
-                            if slim_cache and not keep_mlp:
-                                m_f = act.float()
-                                run.layers[l].update({
-                                    "mlp_mu": m_f.mean(dim=(0, 1)),
-                                    "mlp_sd": m_f.std(dim=(0, 1), unbiased=False),
-                                    "mlp write": write,
-                                })
-                            else:
-                                run.layers[l].update({"mlp": act, "mlp write": write})
+                                    if sm_t is not None:
+                                        run.writes.defer(name, _write_masked, act, Wd, u, sm_t)
+                                    else:
+                                        run.writes.defer(name, _write, act, Wd, u)
+                            if keep_layer_l:
+                                if writes_only:
+                                    run.layers[l]["mlp write"] = write
+                                elif slim_cache and not keep_mlp:
+                                    m_f = act.float()
+                                    mlp_d = {
+                                        "mlp_mu": m_f.mean(dim=(0, 1)),
+                                        "mlp_sd": m_f.std(dim=(0, 1), unbiased=False),
+                                    }
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
+                                else:
+                                    mlp_d = {"mlp": act}
+                                    if not drop_writes:
+                                        mlp_d["mlp write"] = write
+                                    run.layers[l].update(mlp_d)
                         r = r + write
+                        if sm_t is not None:
+                            r = r * sm_t
 
         if mlp_site_idx >= start:
             if inject_resid and (l, "mlp") in inject_resid:
@@ -2226,13 +2437,21 @@ def interpret(
                     inj_m = inj_m.to(device=dev, dtype=dtype)
                 if inj_m.shape[1] != Tq and Tq == 1:
                     inj_m = inj_m[:, -1:]
+                if sm_t is not None:
+                    inj_m = inj_m * sm_t
+                if use_br and tuple(inj_m.shape[:2]) != (B, Tq):
+                    inj_m = inj_m.expand(B, Tq, d)
                 mlp_write_br = inj_m if mlp_write_br is None else (mlp_write_br + inj_m)
                 if not use_br:
                     r = r + inj_m
+                    if sm_t is not None:
+                        r = r * sm_t
 
             if use_br:
                 if mlp_write_br is not None:
                     cell_partial = cell_partial + mlp_write_br
+                if sm_t is not None and cell_partial is not None:
+                    cell_partial = cell_partial * sm_t
                 if (l + 1) % K_br == 0 or l == L - 1:
                     _append_bank(cell_partial)
                     cell_partial = None
@@ -2256,6 +2475,8 @@ def interpret(
         else:
             final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
             r = sum(final_srcs[1:], final_srcs[0])
+        if sm_t is not None:
+            r = r * sm_t
 
     if not logits_only:
         run.resid["output"] = r
