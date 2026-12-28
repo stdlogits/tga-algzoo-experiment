@@ -567,7 +567,7 @@ def parse(text: str) -> Listing:
 
     embed = np.zeros((vocab or 1, d))
     pos = np.zeros((n, d))
-    val_bias = np.zeros((d,)) if (has_bgdn and vocab is None) else None
+    val_bias = np.zeros((d,)) if (not pos_embed and vocab is None) else None
     reads = np.zeros((C, d))
 
     def unit(f, name: str, size: int, arity: int):
@@ -1086,6 +1086,10 @@ def _listing(model, Q: np.ndarray) -> Listing:
     cfg = model.cfg
     if cfg.arch not in ARCHES:
         raise ValueError(f"etaoin covers {ARCHES} only, not {cfg.arch!r}")
+    if not getattr(cfg, "use_bar", True):
+        raise ValueError("etaoin requires Block Attention Residuals (use_bar=True)")
+    if not getattr(cfg, "qk_silu", True):
+        raise ValueError("etaoin requires qk_silu=True")
     if cfg.n_kv_heads != cfg.n_heads:
         raise ValueError("etaoin does not yet support grouped-query heads (n_kv_heads < n_heads)")
     if cfg.arch in ("hybrid", "bgdn") and (
@@ -1134,7 +1138,11 @@ def _listing(model, Q: np.ndarray) -> Listing:
         )
         q_w = rot(W(a.q_proj.weight) * g).reshape(lH, lD, d)
         k_w = rot(W(a.k_proj.weight) * g).reshape(lH, lD, d)
-        B_w = W(a.qk_bilinear)
+        B_w = (
+            W(a.qk_bilinear)
+            if a.qk_bilinear is not None
+            else np.broadcast_to(np.eye(lD, dtype=np.float64), (lH, lD, lD)).copy()
+        )
         ov = np.zeros((lH, lD, 3, d))
         if blk.mixer == "btga":
             ov[:, :, 0] = rot(W(a.gate_proj.weight) * g).reshape(lH, lD, d)
@@ -1201,6 +1209,13 @@ def _listing(model, Q: np.ndarray) -> Listing:
 
     mup_r = float(getattr(cfg, "mup_ratio", 1.0))
     reads = rot(W(model.unembed.weight) * W(model.final_norm.weight) * mup_r)
+    if model.embed is not None:
+        raw_vocab = getattr(cfg, "input_range", None)
+        if raw_vocab is None:
+            raw_vocab = getattr(cfg, "vocab_size", None)
+        vocab = int(raw_vocab) if raw_vocab is not None else int(model.embed.num_embeddings)
+    else:
+        vocab = None
     return Listing(
         arch=cfg.arch,
         n=cfg.seq_len,
@@ -1211,7 +1226,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
         head_dim=D,
         mlp_dim=M,
         d=d,
-        vocab=cfg.input_range if model.embed is not None else None,
+        vocab=vocab,
         out=cfg.output_size,
         embed=f32(rot(embed)),
         pos=f32(rot(pos)),

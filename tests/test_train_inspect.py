@@ -152,3 +152,30 @@ def test_batched_multi_seed_matches_single_seed(tmp_path, arch: str, task: str, 
         _, _, pb = load_checkpoint(bdir / "checkpoint.pt", device="cpu")
         _, _, ps = load_checkpoint(sdir / "checkpoint.pt", device="cpu")
         assert abs(pb["eval_metrics"]["loss"] - ps["eval_metrics"]["loss"]) < 5e-3
+
+
+def test_inspect_model_gva_bgdn_and_hybrid():
+    """`inspect_model` supports GVA bGDN / hybrid models where `n_v_heads != n_heads` or `v_head_dim != head_dim`."""
+    from tga_algzoo.models import build_model
+
+    for arch, v_dim in (("bgdn", 4), ("hybrid", 6)):
+        cfg = ModelConfig(
+            task="induction",
+            seq_len=6,
+            arch=arch,
+            d_model=16,
+            n_layers=2,
+            n_heads=2,
+            gdn_heads=2,
+            gdn_head_dim=4,
+            gdn_v_heads=4,
+            gdn_v_head_dim=v_dim,
+            mlp_dim=16,
+            input_range=6,
+        )
+        m = build_model(cfg, seed=0)
+        rep = inspect_model(m, cfg, n_samples=64, top_examples=2, top_units=2)
+        assert len(rep["layers"]) == 2
+        text = format_report(rep)
+        assert "GDN:" in text
+

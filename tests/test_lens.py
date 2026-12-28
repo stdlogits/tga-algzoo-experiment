@@ -169,6 +169,16 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
         HS_mlp_in=_rot_arr(rs_ref.HS_mlp_in),
         HS_out_out=_rot_arr(rs_ref.HS_out_out),
         HS_out_in=_rot_arr(rs_ref.HS_out_in),
+        S_out_all=_rot_arr(rs_ref.S_out_all),
+        R_in=_rot_arr(rs_ref.R_in),
+        R_mid=_rot_arr(rs_ref.R_mid),
+        HR_in_out=_rot_arr(rs_ref.HR_in_out),
+        HR_in_in=_rot_arr(rs_ref.HR_in_in),
+        HR_mid_out=_rot_arr(rs_ref.HR_mid_out),
+        HR_mid_in=_rot_arr(rs_ref.HR_mid_in),
+        HS_out_all_out=_rot_arr(rs_ref.HS_out_all_out),
+        HS_out_all_in=_rot_arr(rs_ref.HS_out_all_in),
+        is_bar=rs_ref.is_bar,
     )
     for l in range(lst.n_layers):
         assert np.allclose(rs_rot.S_attn[l], Q.T @ rs_ref.S_attn[l] @ Q, atol=1e-4, rtol=1e-3)
@@ -177,14 +187,14 @@ def test_fit_rs_lenses_rotation_invariance_and_exact_linear_transport():
         assert np.allclose(rs_rot.R_mlp[l], Q.T @ rs_ref.R_mlp[l] @ Q, atol=1e-4, rtol=1e-3)
         # All four canonical Hessian-conditioned readouts (`s_read`, `s_write`, `r_read`, `r_write`)
         # MUST be strictly Q-invariant under joint frame rotation of weights, lenses, covs, and Hessians!
-        w_r = lst.layers[l].mlp[0, 0]
-        w_w = lst.layers[l].mlp[0, 2]
-        w_r_rot = rot.layers[l].mlp[0, 0]
-        w_w_rot = rot.layers[l].mlp[0, 2]
-        assert np.allclose(rs_ref.s_read(l, "mlp", w_r, lst.embed), rs_q.s_read(l, "mlp", w_r_rot, rot.embed), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.s_write(l, "mlp", w_w, lst.embed), rs_q.s_write(l, "mlp", w_w_rot, rot.embed), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.r_read(l, "mlp", w_r, lst.reads), rs_q.r_read(l, "mlp", w_r_rot, rot.reads), atol=1e-4, rtol=1e-3)
-        assert np.allclose(rs_ref.r_write(l, "mlp", w_w, lst.reads), rs_q.r_write(l, "mlp", w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
+        for site, w_r, w_w, w_r_rot, w_w_rot in (
+            ("mlp", lst.layers[l].mlp[0, 0], lst.layers[l].mlp[0, 2], rot.layers[l].mlp[0, 0], rot.layers[l].mlp[0, 2]),
+            ("attn", lst.layers[l].q[0, 0], lst.layers[l].ov[0, 0, 2], rot.layers[l].q[0, 0], rot.layers[l].ov[0, 0, 2]),
+        ):
+            assert np.allclose(rs_ref.s_read(l, site, w_r, lst.embed), rs_q.s_read(l, site, w_r_rot, rot.embed), atol=1e-4, rtol=1e-3)
+            assert np.allclose(rs_ref.s_write(l, site, w_w, lst.embed), rs_q.s_write(l, site, w_w_rot, rot.embed), atol=1e-4, rtol=1e-3)
+            assert np.allclose(rs_ref.r_read(l, site, w_r, lst.reads), rs_q.r_read(l, site, w_r_rot, rot.reads), atol=1e-4, rtol=1e-3)
+            assert np.allclose(rs_ref.r_write(l, site, w_w, lst.reads), rs_q.r_write(l, site, w_w_rot, rot.reads), atol=1e-4, rtol=1e-3)
 
 
 def test_unit_graph_trace_listing_heterogeneous_block_routed_and_budgeted():
@@ -347,8 +357,9 @@ def _relp_autograd_reference_lenses(
     K_br = lst.routing_block_size
     T_ = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float64)
 
-    t_lo = min(skip_first, max(0, T - 1))
-    t_hi = max(t_lo + 1, T - 1) if T > 1 else T
+    drop_last = lst.causal and (lst.readout != "last") and (T > 1)
+    t_hi = (T - 1) if drop_last else T
+    t_lo = min(skip_first, max(0, t_hi - 1))
     pos_sl = slice(t_lo, t_hi)
     n_tot = float(B * (t_hi - t_lo))
 
@@ -545,6 +556,315 @@ def test_fit_rs_lenses_exact_relp_autograd_parity():
         assert np.allclose(rs.S_mlp, Sm, atol=1e-10, rtol=1e-9), f"{arch} S_mlp max diff {np.max(np.abs(rs.S_mlp - Sm))}"
         assert np.allclose(rs.R_attn, Ra, atol=1e-10, rtol=1e-9), f"{arch} R_attn max diff {np.max(np.abs(rs.R_attn - Ra))}"
         assert np.allclose(rs.R_mlp, Rm, atol=1e-10, rtol=1e-9), f"{arch} R_mlp max diff {np.max(np.abs(rs.R_mlp - Rm))}"
+
+
+def test_read_metric_matrix_uses_spd_metric_from_cov():
+    """`lens.read_metric_matrix` converts raw covariance via `rslens.metric.from_cov` (Sigma^{1/2})."""
+    from rslens import metric as rslens_metric
+
+    rng = np.random.default_rng(42)
+    d, V = 8, 20
+    J = rng.standard_normal((d, d))
+    W_U = rng.standard_normal((V, d))
+    # Strongly anisotropic covariance so Sigma^{1/4} vs Sigma^{1/2} differs starkly
+    U, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    eigs = np.geomspace(1e-2, 1e2, d)
+    S_cov = (U * eigs) @ U.T
+    B_in = rng.standard_normal((d, d))
+    sigma_in = B_in @ B_in.T * 0.05
+
+    gram = lens.readout_gram(W_U)
+    G = lens.read_metric_matrix(J, S_cov, gram, sigma_in)
+
+    S_spd, _, _ = rslens_metric.from_cov(torch.from_numpy(S_cov))
+    G_core = rslens_metric.read_metric_matrix(
+        torch.from_numpy(J), S_spd, torch.from_numpy(gram), torch.from_numpy(sigma_in)
+    ).numpy()
+    G_core_norm = G_core / np.mean(np.diag(G_core))
+    assert np.allclose(G, G_core_norm, atol=1e-10, rtol=1e-10)
+
+    # Confirm raw-cov bug (passing Sigma directly instead of Sigma^{1/2}) differs substantially
+    G_wrong = rslens_metric.read_metric_matrix(
+        torch.from_numpy(J), torch.from_numpy(S_cov), torch.from_numpy(gram), torch.from_numpy(sigma_in)
+    ).numpy()
+    G_wrong_norm = G_wrong / np.mean(np.diag(G_wrong))
+    assert float(np.linalg.norm(G - G_wrong_norm)) > 0.2
+
+
+def test_rs_lenses_site_pairing_matches_core_public_api_and_bounded_cache():
+    """`RSLenses` aligns strictly with `rslens.metric.RSLenses`, exposes the 5 public methods,
+    and bounds its internal weight caches."""
+    from tga_algzoo.models import ModelConfig, build_model
+
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        af = a.reshape(-1).astype(np.float64)
+        bf = b.reshape(-1).astype(np.float64)
+        na, nb = float(np.linalg.norm(af)), float(np.linalg.norm(bf))
+        if na < 1e-12 and nb < 1e-12:
+            return 1.0
+        return float(np.dot(af, bf) / max(na * nb, 1e-30))
+
+    # Test both BAR (`hybrid` routed) and non-BAR (`bgdn` plain) models
+    lst_bar = _make_heterogeneous_routed_listing(seed=31)
+    x_bar = torch.randint(0, lst_bar.vocab, (4, 8), generator=torch.Generator().manual_seed(1))
+
+    cfg_nb = ModelConfig(
+        task="induction", seq_len=8, arch="bgdn", d_model=8, n_layers=3, n_heads=2,
+        mlp_dim=12, causal=True, pos_embed=False, input_range=8, readout="all",
+    )
+    lst_nb = asm.disassemble(build_model(cfg_nb, seed=7), np.eye(cfg_nb.d_model, dtype=np.float32))
+    lst_nb.routing_block_size = 0
+    lst_nb.readout_router = None
+    for ly in lst_nb.layers:
+        ly.attn_router = None
+        ly.mlp_router = None
+    x_nb = torch.randint(0, 8, (4, 8), generator=torch.Generator().manual_seed(2))
+
+    rng = np.random.default_rng(73)
+    for label, lst, x in (("bar", lst_bar, x_bar), ("non_bar", lst_nb, x_nb)):
+        rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+        assert rs._core is not None
+        W_E = torch.from_numpy(lst.embed.astype(np.float64))
+        W_U = torch.from_numpy(lst.reads.astype(np.float64))
+        v = rng.standard_normal(lst.d)
+        V2 = rng.standard_normal((3, lst.d))
+        vt = torch.from_numpy(v)
+
+        for l in range(lst.n_layers):
+            for site in ("attn", "mlp"):
+                assert _cos(rs.s_read(l, site, v, W_E), rs._core.s_read(l, site, vt, W_E).numpy()) > 0.9999, (label, l, site, "s_read")
+                assert _cos(rs.s_write(l, site, v, W_E), rs._core.s_write(l, site, vt, W_E).numpy()) > 0.9999, (label, l, site, "s_write")
+                assert _cos(rs.r_read(l, site, v, W_U), rs._core.r_read(l, site, vt, W_U).numpy()) > 0.9999, (label, l, site, "r_read")
+                assert _cos(rs.r_write(l, site, v, W_U), rs._core.r_write(l, site, vt, W_U).numpy()) > 0.9999, (label, l, site, "r_write")
+            for sub in ("attn", "mlp"):
+                assert _cos(rs.s_read_router(l, sub, v, W_E), rs._core.s_read_router(l, sub, vt, W_E).numpy()) > 0.9999
+                assert _cos(rs.r_read_router(l, sub, v, W_U), rs._core.r_read_router(l, sub, vt, W_U).numpy()) > 0.9999
+        assert _cos(rs.s_read_router(None, "readout", v, W_E), rs._core.s_read_router(None, "readout", vt, W_E).numpy()) > 0.9999
+        assert _cos(rs.r_read_router(None, "readout", v, W_U), rs._core.r_read_router(None, "readout", vt, W_U).numpy()) > 0.9999
+
+        # Verify all 5 public API methods on RSLenses
+        for l in range(lst.n_layers):
+            for site in ("in", "attn", "mid", "mlp", "out"):
+                Rc = rs.r_conditioned(l, site, W_U)
+                assert Rc.shape == (lst.d, lst.d) and Rc.dtype == np.float64
+                rv1 = rs.r_write_dvec(l, site, v, W_U)
+                rv2 = rs.r_write_dvec(l, site, V2, W_U)
+                assert rv1.shape == (lst.d,) and rv2.shape == (3, lst.d)
+                assert np.allclose(rv1, Rc @ v, atol=1e-12)
+                assert np.allclose(rv2, V2 @ Rc.T, atol=1e-12)
+            assert np.allclose(rs.s_write_basis(l, "attn"), rs.S_mlp[l])
+            assert np.allclose(rs.s_write_basis(l, "mlp"), rs.S_out_all[l])
+            assert np.allclose(rs.s_write_basis(l, "out"), rs.S_out_all[l])
+            assert np.allclose(rs.s_write_basis(l, "in"), rs.S_attn[l])
+            for site in ("attn", "mlp", "out", "in"):
+                sv1 = rs.s_write_dvec(l, site, v, W_E)
+                sv2 = rs.s_write_dvec(l, site, V2, W_E)
+                assert sv1.shape == (lst.d,) and sv2.shape == (3, lst.d)
+                assert np.allclose(rs.s_write(l, site, v, lst.embed), (lst.embed.astype(np.float64) @ sv1).astype(np.float32), atol=1e-5)
+
+        gram_u = rs.readout_gram_for(W_U)
+        assert gram_u.shape == (lst.d, lst.d) and gram_u.dtype == np.float64
+        assert np.allclose(gram_u, lens.readout_gram(W_U), atol=1e-12)
+
+    # Verify weight caches stay strictly bounded when called with many distinct W_U/W_E tensors
+    rs = lens.fit_rs_lenses(lst_bar, x_bar, dtype=torch.float64, skip_first=0)
+    v = rng.standard_normal(lst_bar.d)
+    for idx in range(16):
+        W_tmp = torch.randn((lst_bar.vocab, lst_bar.d), dtype=torch.float32)
+        rs.r_read(0, "mlp", v, W_tmp)
+        rs.s_write(0, "mlp", v, W_tmp)
+    assert len(rs._gram_cache) <= lens._W_CACHE_MAX
+    assert len(rs._embed_gram_cache) <= lens._W_CACHE_MAX
+    assert len(rs._read_metric_cache) <= lens._W_CACHE_MAX
+    assert len(rs._polar_cache) <= lens._W_CACHE_MAX
+
+
+def test_fit_rs_lenses_bidirectional_and_readout_last_populate_hessians():
+    """Bidirectional and `readout == 'last'` models accumulate full non-zero Hessians and match autograd."""
+    from tga_algzoo.models import ModelConfig, build_model
+
+    for arch, causal, readout in (("btga", False, "all"), ("btga", True, "last"), ("bgdn", True, "last")):
+        cfg = ModelConfig(
+            task="hist" if readout == "all" else "longest_cycle",
+            seq_len=5, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=12,
+            causal=causal, pos_embed=(arch == "btga"), input_range=5, readout=readout,
+        )
+        m = build_model(cfg, seed=13)
+        lst = asm.disassemble(m, np.eye(cfg.d_model, dtype=np.float32))
+        x = torch.randint(0, 5, (4, 5), generator=torch.Generator().manual_seed(4))
+        rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+        assert rs.HR_mid_out is not None and float(np.linalg.norm(rs.HR_mid_out)) > 0.0
+        assert rs.HR_mid_in is not None and float(np.linalg.norm(rs.HR_mid_in)) > 0.0
+        assert rs.HS_mlp_out is not None and float(np.linalg.norm(rs.HS_mlp_out)) > 0.0
+        assert rs.HS_out_all_out is not None and float(np.linalg.norm(rs.HS_out_all_out)) > 0.0
+        Sa, Sm, Ra, Rm = _relp_autograd_reference_lenses(lst, x, skip_first=0)
+        assert np.allclose(rs.S_attn, Sa, atol=1e-10, rtol=1e-9)
+        assert np.allclose(rs.S_mlp, Sm, atol=1e-10, rtol=1e-9)
+        assert np.allclose(rs.R_attn, Ra, atol=1e-10, rtol=1e-9)
+        assert np.allclose(rs.R_mlp, Rm, atol=1e-10, rtol=1e-9)
+
+
+def test_btga_pair_credits_single_query_last_readout():
+    """`btga_pair_credits` handles `q.shape[1] == 1 < k.shape[1]` (e.g. `readout == 'last'`)."""
+    lst = _make_heterogeneous_routed_listing(seed=19)
+    x = torch.randint(0, 32, (4, 8), generator=torch.Generator().manual_seed(6))
+    run = interp.interpret(lst, x, dtype=torch.float64)
+    ly = lst.layers[1]
+    assert ly.mixer == "btga"
+    q_last = run.layers[1]["q"][:, -1:]         # [B, 1, H, D]
+    k_all = run.layers[1]["k"]                  # [B, T, H, D]
+    A_last = run.layers[1]["A"][:, :, -1:, :]   # [B, H, 1, T]
+
+    rms_c, signed_c = lens.btga_pair_credits(ly, q_last, k_all, A_last, causal=True)
+    D = k_all.shape[-1]
+    scale = D ** -0.5
+    B_0 = float(ly.B[0, 2, 5])
+    qi = q_last[:, 0, 0, 2]           # [B]
+    kj = k_all[:, :, 0, 5]            # [B, T]
+    A0 = A_last[:, 0, 0, :]           # [B, T]
+    k_unif = kj.mean(dim=1, keepdim=True)
+    diff = (B_0 * scale) * qi[:, None] * (kj - k_unif)
+    ref_rms = ((A0 * diff.square()).sum(dim=-1).mean()).sqrt().item()
+    ref_signed = ((A0 * diff).sum(dim=-1).mean()).item()
+    assert abs(float(rms_c[0, 2, 5].item()) - ref_rms) < 1e-6
+    assert abs(float(signed_c[0, 2, 5].item()) - ref_signed) < 1e-6
+
+
+def test_listing_to_spec_slim_prep_and_continuous_dead_l0_dtype():
+    """`listing_to_spec` reuses `slim_prep` `W_*_sub` zero-copy and preserves float64 on continuous dead-L0 listings."""
+    from tga_algzoo.models import ModelConfig, build_model
+
+    # 1. Slim prepared listing (`logits_only=True`) reuses `W_*_sub` zero-copy on bTGA
+    cfg_b = ModelConfig(
+        task="hist", seq_len=5, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=8, input_range=5
+    )
+    lst_b = asm.disassemble(build_model(cfg_b, seed=3), np.eye(cfg_b.d_model, dtype=np.float32))
+    slim_prep = interp.prepare_listing(lst_b, device="cpu", dtype=torch.float32, logits_only=True)
+    spec_b = lens.listing_to_spec(lst_b, prepared=slim_prep, device="cpu", dtype=torch.float32)
+    assert spec_b.blocks[0].mixer is not None
+    assert slim_prep.layers[0].W_q_sub is not None
+    assert spec_b.blocks[0].mixer.wq.data_ptr() == slim_prep.layers[0].W_q_sub.data_ptr()
+
+    # 2. Continuous listing with completely dead L0 still preserves float64 in `fit_rs_lenses`
+    cfg_c = ModelConfig(
+        task="2nd_argmax", seq_len=5, arch="btga", d_model=8, n_layers=2, n_heads=2, mlp_dim=8
+    )
+    lst_c = asm.disassemble(build_model(cfg_c, seed=4), np.eye(cfg_c.d_model, dtype=np.float32))
+    lst_c.layers[0].ov[:] = 0.0
+    lst_c.layers[0].mlp[:] = 0.0
+    x_c = torch.randn((4, 5), generator=torch.Generator().manual_seed(8))
+    rs_c = lens.fit_rs_lenses(lst_c, x_c, dtype=torch.float64, skip_first=0)
+    assert rs_c._core is not None and rs_c._core.S_mid.dtype == torch.float64
+
+
+def test_rs_lenses_weakref_cache_no_stale_collisions_on_reused_pointers():
+    """Temporary `torch.Tensor` / `np.ndarray` allocations with reused `id()`/`data_ptr()` and
+    in-place mutations never return stale cached Grams, polars, or read metrics, while live
+    `torch.Tensor` caches stay bounded by `_W_CACHE_MAX`."""
+    import gc
+
+    lst = _make_heterogeneous_routed_listing(seed=37)
+    x = torch.randint(0, lst.vocab, (4, 8), generator=torch.Generator().manual_seed(11))
+    rs = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+    rs_ref = lens.fit_rs_lenses(lst, x, dtype=torch.float64, skip_first=0, penultimate_r=False)
+
+    rng = np.random.default_rng(101)
+    v = rng.standard_normal(lst.d)
+    V, d = lst.vocab, lst.d
+
+    # 1. Repeated temporary torch.Tensor allocations triggering GC & id/data_ptr reuse
+    #    Keep `rs`'s caches intact across all iterations so any missing weakref eviction would collide.
+    seen_ptrs: set[int] = set()
+    ptr_reused = False
+    for idx in range(40):
+        gen = torch.Generator().manual_seed(1000 + idx)
+        # Distinct strongly anisotropic scales so stale Gram/polar/read-metric would differ dramatically
+        scales = torch.linspace(0.2 + idx * 0.1, 3.0 + (idx % 5), d, dtype=torch.float32)
+        W_tmp = torch.randn((V, d), generator=gen, dtype=torch.float32) * scales
+        ptr = int(W_tmp.data_ptr())
+        if ptr in seen_ptrs:
+            ptr_reused = True
+        seen_ptrs.add(ptr)
+
+        got_gram = rs.readout_gram_for(W_tmp)
+        ref_gram = lens.readout_gram(W_tmp)
+        assert np.allclose(got_gram, ref_gram, atol=1e-12, rtol=1e-12)
+
+        _, got_eg = rs._embed_gram_for(W_tmp)
+        ref_eg = lens.embed_gram(W_tmp)
+        assert np.allclose(got_eg, ref_eg, atol=1e-12, rtol=1e-12)
+
+        got_rr = rs.r_read(0, "mlp", v, W_tmp)
+        got_sw = rs.s_write(0, "mlp", v, W_tmp)
+        got_rt = rs.r_read_router(None, "readout", v, W_tmp)
+
+        # Verify against a cache-cleared reference instance on the exact same tensor
+        rs_ref.clear_caches()
+        assert np.allclose(got_rr, rs_ref.r_read(0, "mlp", v, W_tmp), atol=1e-6, rtol=1e-5)
+        assert np.allclose(got_sw, rs_ref.s_write(0, "mlp", v, W_tmp), atol=1e-6, rtol=1e-5)
+        assert np.allclose(got_rt, rs_ref.r_read_router(None, "readout", v, W_tmp), atol=1e-6, rtol=1e-5)
+
+        del W_tmp
+        if idx % 4 == 0:
+            gc.collect()
+    assert ptr_reused or len(rs._gram_cache) == 0
+
+    # After temporaries are collected, weakref eviction leaves all 4 caches empty
+    gc.collect()
+    assert len(rs._gram_cache) == 0
+    assert len(rs._embed_gram_cache) == 0
+    assert len(rs._read_metric_cache) == 0
+    assert len(rs._polar_cache) == 0
+
+    # 2. Repeated temporary AND in-place mutated np.ndarray matrices (uncached; never stale)
+    W_np = rng.standard_normal((V, d)).astype(np.float32)
+    for idx in range(20):
+        # Alternate between fresh temporary arrays and in-place mutation of W_np
+        if idx % 2 == 0:
+            W_cur = (rng.standard_normal((V, d)) * (idx + 1)).astype(np.float32)
+        else:
+            W_np[:] = (rng.standard_normal((V, d)) * (idx + 1)).astype(np.float32)
+            W_cur = W_np
+
+        assert np.allclose(rs.readout_gram_for(W_cur), lens.readout_gram(W_cur), atol=1e-12, rtol=1e-12)
+        got_rr = rs.r_read(0, "mlp", v, W_cur)
+        got_sw = rs.s_write(0, "mlp", v, W_cur)
+        got_rt = rs.r_read_router(None, "readout", v, W_cur)
+
+        # Cross-check against a fresh torch copy (different object, identical values)
+        W_ref = torch.from_numpy(W_cur.copy())
+        assert np.allclose(got_rr, rs.r_read(0, "mlp", v, W_ref), atol=1e-5, rtol=1e-4)
+        assert np.allclose(got_sw, rs.s_write(0, "mlp", v, W_ref), atol=1e-5, rtol=1e-4)
+        assert np.allclose(got_rt, rs.r_read_router(None, "readout", v, W_ref), atol=1e-5, rtol=1e-4)
+        del W_ref
+
+    gc.collect()
+    assert len(rs._gram_cache) == 0
+    assert len(rs._embed_gram_cache) == 0
+    assert len(rs._read_metric_cache) == 0
+    assert len(rs._polar_cache) == 0
+
+    # 3. Live torch.Tensor LRU cap stays <= _W_CACHE_MAX and in-place mutation invalidates via _version
+    live_ws = [
+        torch.randn((V, d), generator=torch.Generator().manual_seed(500 + i), dtype=torch.float32)
+        for i in range(lens._W_CACHE_MAX + 6)
+    ]
+    for W_t in live_ws:
+        rs.r_read(0, "mlp", v, W_t)
+        rs.s_write(0, "mlp", v, W_t)
+    assert len(rs._gram_cache) == lens._W_CACHE_MAX
+    assert len(rs._embed_gram_cache) == lens._W_CACHE_MAX
+    assert len(rs._read_metric_cache) == lens._W_CACHE_MAX
+    assert len(rs._polar_cache) == lens._W_CACHE_MAX
+
+    W_mut = live_ws[-1]
+    rr_before = rs.r_read(0, "mlp", v, W_mut)
+    W_mut.copy_(torch.randn((V, d), generator=torch.Generator().manual_seed(999), dtype=torch.float32) * 5.0)
+    rr_after = rs.r_read(0, "mlp", v, W_mut)
+    assert np.allclose(rs.readout_gram_for(W_mut), lens.readout_gram(W_mut), atol=1e-12, rtol=1e-12)
+    assert not np.allclose(rr_before, rr_after)
+
+
 
 
 

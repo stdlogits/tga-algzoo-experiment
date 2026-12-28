@@ -517,7 +517,7 @@ def _residual_block_scores_t(
     def _apply_bank_rw_(mat: torch.Tensor) -> None:
         if rw_sliced:
             for s0, s1, rws in rw_sliced:
-                mat[:, :, s0:s1].mul_(rws)
+                mat[:, :, s0:s1].mul_(rws.to(mat.dtype))
 
     def _resid_vec_scores(
         vec: torch.Tensor,
@@ -526,7 +526,12 @@ def _residual_block_scores_t(
         want_signed: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         vec_t = _slice_t(vec, T_r)
-        upcast_acc = vec_t.dtype != W_read.dtype
+        upcast_acc = (
+            (vec_t.dtype != acc_dt)
+            or (W_read.dtype != acc_dt)
+            or (g_pre.dtype != acc_dt)
+            or (scale_t.dtype != acc_dt)
+        )
         if upcast_acc:
             vec_t = vec_t.to(acc_dt)
             w_t = W_read.to(acc_dt).T
@@ -599,14 +604,20 @@ def _residual_block_scores_t(
     P_sgn_out: torch.Tensor | None = None
     q_exact_out: torch.Tensor | None = None
     if U_up > 0 and unit_acts is not None and unit_W is not None:
-        ua_t = _slice_t(unit_acts, T_r)
+        ua_t = _slice_t(unit_acts, T_r).to(acc_dt)
+        inv_r_acc = inv_r.to(acc_dt)
+        unit_W_acc = unit_W.to(acc_dt)
+        W_read_acc = W_read.to(acc_dt)
+        g_pre_acc = g_pre.to(acc_dt)
         if use_exact_norm and r_hat_t is not None and z_over_d is not None:
-            A_sgn_out = ua_t * inv_r  # [B, T_r, U_up]
+            r_hat_acc = r_hat_t.to(acc_dt)
+            z_over_d_acc = z_over_d.to(acc_dt)
+            A_sgn_out = ua_t * inv_r_acc  # [B, T_r, U_up]
             _apply_bank_rw_(A_sgn_out)
-            r_dot = r_hat_t @ unit_W.T  # [B, T_r, U_up]
+            r_dot = r_hat_acc @ unit_W_acc.T  # [B, T_r, U_up]
             P_sgn_out = A_sgn_out * r_dot
-            q_exact_out = z_over_d * g_pre  # [B, T_r, U_tgt]
-            W_dot_sgn = unit_W @ W_read.T   # [U_up, U_tgt]
+            q_exact_out = z_over_d_acc * g_pre_acc  # [B, T_r, U_tgt]
+            W_dot_sgn = unit_W_acc @ W_read_acc.T   # [U_up, U_tgt]
 
             per_pair = max(1, B * T_r * elem_bytes * 3)
             if per_pair <= budget:
@@ -619,14 +630,14 @@ def _residual_block_scores_t(
                     u1 = min(U_up, u0 + up_tile)
                     u_sz = u1 - u0
                     col_tile = max(1, min(U_tgt, max_pairs // u_sz))
-                    a_sub = A_sgn_out[:, :, u0:u1].to(acc_dt).unsqueeze(-1)  # [B, T_r, u_sz, 1]
-                    p_sub = P_sgn_out[:, :, u0:u1].to(acc_dt).unsqueeze(-1)
+                    a_sub = A_sgn_out[:, :, u0:u1].unsqueeze(-1)  # [B, T_r, u_sz, 1]
+                    p_sub = P_sgn_out[:, :, u0:u1].unsqueeze(-1)
                     for j0 in range(0, U_tgt, col_tile):
                         j1 = min(U_tgt, j0 + col_tile)
                         j_sz = j1 - j0
-                        g_sub = g_pre[:, :, j0:j1].to(acc_dt).unsqueeze(-2)
-                        q_sub = q_exact_out[:, :, j0:j1].to(acc_dt).unsqueeze(-2)
-                        w_sub = W_dot_sgn[u0:u1, j0:j1].to(acc_dt).view(1, 1, u_sz, j_sz)
+                        g_sub = g_pre_acc[:, :, j0:j1].unsqueeze(-2)
+                        q_sub = q_exact_out[:, :, j0:j1].unsqueeze(-2)
+                        w_sub = W_dot_sgn[u0:u1, j0:j1].view(1, 1, u_sz, j_sz)
                         flow_t = a_sub * g_sub * w_sub - p_sub * q_sub
                         u_scores[u0:u1, j0:j1] = _tail_agg_tensor(flow_t.abs_().sum(dim=1))
             else:
@@ -640,28 +651,28 @@ def _residual_block_scores_t(
                     for j0 in range(0, U_tgt, col_tile):
                         j1 = min(U_tgt, j0 + col_tile)
                         j_sz = j1 - j0
-                        w_sub = W_dot_sgn[u0:u1, j0:j1].to(acc_dt).view(1, 1, u_sz, j_sz)
+                        w_sub = W_dot_sgn[u0:u1, j0:j1].view(1, 1, u_sz, j_sz)
                         agg_u = _StreamingTailAgg(B)
                         for s0 in range(0, B, b_chunk):
                             s1 = min(B, s0 + b_chunk)
-                            a_sub = A_sgn_out[s0:s1, :, u0:u1].to(acc_dt).unsqueeze(-1)
-                            p_sub = P_sgn_out[s0:s1, :, u0:u1].to(acc_dt).unsqueeze(-1)
-                            g_sub = g_pre[s0:s1, :, j0:j1].to(acc_dt).unsqueeze(-2)
-                            q_sub = q_exact_out[s0:s1, :, j0:j1].to(acc_dt).unsqueeze(-2)
+                            a_sub = A_sgn_out[s0:s1, :, u0:u1].unsqueeze(-1)
+                            p_sub = P_sgn_out[s0:s1, :, u0:u1].unsqueeze(-1)
+                            g_sub = g_pre_acc[s0:s1, :, j0:j1].unsqueeze(-2)
+                            q_sub = q_exact_out[s0:s1, :, j0:j1].unsqueeze(-2)
                             flow_t = a_sub * g_sub * w_sub - p_sub * q_sub
                             agg_u.update(flow_t.abs_().sum(dim=1))
                         u_scores[u0:u1, j0:j1] = agg_u.finalize_tensor()
         else:
-            W_dot = (unit_W @ W_read.T).abs()
+            W_dot = (unit_W_acc @ W_read_acc.T).abs()
             if signed:
-                A_sgn_out = ua_t * inv_r  # [B, T_r, U_up] (fresh tensor; never mutates buffer)
+                A_sgn_out = ua_t * inv_r_acc  # [B, T_r, U_up] (fresh tensor; never mutates buffer)
                 _apply_bank_rw_(A_sgn_out)
                 A_abs = A_sgn_out.abs()
             else:
                 A_abs = ua_t.abs()
-                A_abs.mul_(inv_r)
+                A_abs.mul_(inv_r_acc)
                 _apply_bank_rw_(A_abs)
-            G_abs = g_pre.abs()  # [B, T_r, U_tgt]
+            G_abs = g_pre_acc.abs()  # [B, T_r, U_tgt]
             is_cpu = dev.type == "cpu"
 
             pb_elem_bytes = A_abs.element_size()
@@ -702,11 +713,11 @@ def _residual_block_scores_t(
                             nz_vals = _tail_agg_tensor(pb.reshape(B, u_sz * j_sz).index_select(1, nz_flat))
                             tile_out = torch.zeros(u_sz * j_sz, dtype=acc_dt, device=dev)
                             tile_out[nz_flat] = nz_vals
-                            u_scores[u0:u1, j0:j1] = tile_out.view(u_sz, j_sz) * W_sub.to(acc_dt)
+                            u_scores[u0:u1, j0:j1] = tile_out.view(u_sz, j_sz) * W_sub
                         else:
-                            u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub.to(acc_dt)
+                            u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub
                     else:
-                        u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub.to(acc_dt)
+                        u_scores[u0:u1, j0:j1] = _tail_agg_tensor(pb) * W_sub
 
     sgn_ctx: dict | None = None
     if signed and U_up > 0 and A_sgn_out is not None and unit_W is not None:
@@ -826,21 +837,22 @@ def _btga_route_scores_layer(
     if Hl == 0 or nQ == 0 or nO == 0:
         return np.zeros((Hl, nQ, nO), dtype=np.float64)
 
-    A = lt["A"]                             # [B, Hl, Tq, T]
-    q = lt["q"][:, :, :, q_union]           # [B, Tq, Hl, nQ]
-    k = lt["k"]                             # [B, T, Hl, D]
-    v = lt["v"][:, :, :, ov_union]          # [B, T, Hl, nO]
-    o = lt["o"][:, :, :, ov_union]          # [B, Tq, Hl, nO]
-    sg = lt["sig_g"][:, :, :, ov_union]     # [B, Tq, Hl, nO]
-    go = lt["ov_grad"][:, :, :, ov_union]   # [B, Tq, Hl, nO]
-    B_qT = lt["B_mat"][:, q_union, :].transpose(1, 2).contiguous()  # [Hl, D, nQ]
+    A_raw = lt["A"]
+    acc_dt = torch.float32 if A_raw.dtype in (torch.float16, torch.bfloat16) else A_raw.dtype
+    A = A_raw.to(acc_dt)                                 # [B, Hl, Tq, T]
+    q = lt["q"][:, :, :, q_union].to(acc_dt)             # [B, Tq, Hl, nQ]
+    k = lt["k"].to(acc_dt)                               # [B, T, Hl, D]
+    v = lt["v"][:, :, :, ov_union].to(acc_dt)            # [B, T, Hl, nO]
+    o = lt["o"][:, :, :, ov_union].to(acc_dt)            # [B, Tq, Hl, nO]
+    sg = lt["sig_g"][:, :, :, ov_union].to(acc_dt)       # [B, Tq, Hl, nO]
+    go = lt["ov_grad"][:, :, :, ov_union].to(acc_dt)     # [B, Tq, Hl, nO]
+    B_qT = lt["B_mat"][:, q_union, :].to(acc_dt).transpose(1, 2).contiguous()  # [Hl, D, nQ]
 
     B, _, Tq, T = A.shape
     D = k.shape[-1]
     inv_sqrt_d = 1.0 / math.sqrt(D)
     dev = A.device
     elem_bytes = A.element_size()
-    acc_dt = torch.float32 if A.dtype in (torch.float16, torch.bfloat16) else A.dtype
     tile_budget = (32 * 1024 * 1024) if dev.type == "cuda" else _agg_budget_bytes(dev)
 
     # Check if full batch fits for at least a 1x1 (q, o) tile; otherwise chunk over batch B
@@ -2332,47 +2344,59 @@ def trace_listing(
                     )
                 sgn_blocks.clear()
 
-                # 2. Bilinear K -> Q edges (B_h) across all live heads (denominator over ALL D keys)
-                k_has_q_h: list[set[int]] = []
-                for hl_pos, h in enumerate(lh):
-                    k_kept = k_kept_h[hl_pos]
-                    q_kept = q_kept_h[hl_pos]
-                    k_has_q: set[int] = set()
-                    if q_kept and k_kept:
-                        b_all = ly.B[h][q_kept, :dh_l].astype(np.float64)
-                        sc_all = scores["B"][l, h][q_kept, :dh_l]
-                        valid_all = (b_all != 0.0) & (sc_all > 0.0)
-                        tot_b = np.where(valid_all, sc_all, 0.0).sum(axis=1, keepdims=True)
-                        b_sub = b_all[:, k_kept]
-                        sc_sub = sc_all[:, k_kept]
-                        valid_m = (b_sub != 0.0) & (sc_sub > 0.0)
-                        sc_eff = np.where(valid_m, sc_sub, 0.0)
-                        sh = np.where(tot_b > 0.0, sc_eff / np.where(tot_b > 0.0, tot_b, 1.0), 0.0)
-                        qi_nz, kj_nz = np.nonzero(valid_m & (tot_b > 0.0) & (sh >= min_edge))
-                        if len(qi_nz):
-                            for qi_i, kj_i in zip(qi_nz.tolist(), kj_nz.tolist()):
-                                i_ch = q_kept[qi_i]
-                                j_ch = k_kept[kj_i]
-                                sh_v = float(sh[qi_i, kj_i])
-                                edges.append({
-                                    "source": f"L{l} K {h}.{j_ch}",
-                                    "target": f"L{l} Q {h}.{i_ch}",
-                                    "side": "B",
-                                    "share": sh_v,
-                                    "score": float(sc_sub[qi_i, kj_i]),
-                                    "drop": sh_v,
-                                    "weight": float(b_sub[qi_i, kj_i]),
-                                })
-                                k_has_q.add(j_ch)
-                    k_has_q_h.append(k_has_q)
-
-                # 3. Head-batched intra-head routing (Q / ALPHA / BETA -> OV) with full-Q denominator & noise gate
+                # 2. Bilinear K -> Q edges (B_h) across all live heads (denominator over ALL D keys).
+                # Compute `k_has_q` over ALL live Qs (`q_all_h`) so live keys routed through an
+                # unbudgeted Q are not misclassified as unrouted (avoiding spurious K -> OV edges
+                # and double-counting in `tot_r`).
                 q_all_h = [
                     q_kept_h[hl_pos]
                     if unit_budget is None
                     else sorted(set(q_kept_h[hl_pos]) | set(np.flatnonzero(lm_l["q_live"][h]).tolist()))
                     for hl_pos, h in enumerate(lh)
                 ]
+                k_has_q_h: list[set[int]] = []
+                for hl_pos, h in enumerate(lh):
+                    k_kept = k_kept_h[hl_pos]
+                    q_kept = q_kept_h[hl_pos]
+                    q_all = q_all_h[hl_pos]
+                    k_has_q: set[int] = set()
+                    if q_all:
+                        b_all_q = ly.B[h][q_all, :dh_l].astype(np.float64)
+                        sc_all_q = scores["B"][l, h][q_all, :dh_l]
+                        valid_all_q = (b_all_q != 0.0) & (sc_all_q > 0.0)
+                        tot_b_q = np.where(valid_all_q, sc_all_q, 0.0).sum(axis=1, keepdims=True)
+                        sh_all_q = np.where(
+                            tot_b_q > 0.0,
+                            np.where(valid_all_q, sc_all_q, 0.0) / np.where(tot_b_q > 0.0, tot_b_q, 1.0),
+                            0.0,
+                        )
+                        active_q_k = valid_all_q & (tot_b_q > 0.0) & (sh_all_q >= min_edge)
+                        k_has_q = set(np.flatnonzero(active_q_k.any(axis=0)).tolist())
+                        if q_kept and k_kept:
+                            q_pos_local = {i: idx for idx, i in enumerate(q_all)}
+                            qk_rows = [q_pos_local[i] for i in q_kept]
+                            active_sub = active_q_k[np.ix_(qk_rows, k_kept)]
+                            qi_nz, kj_nz = np.nonzero(active_sub)
+                            if len(qi_nz):
+                                b_sub = b_all_q[np.ix_(qk_rows, k_kept)]
+                                sc_sub = sc_all_q[np.ix_(qk_rows, k_kept)]
+                                sh_sub = sh_all_q[np.ix_(qk_rows, k_kept)]
+                                for qi_i, kj_i in zip(qi_nz.tolist(), kj_nz.tolist()):
+                                    i_ch = q_kept[qi_i]
+                                    j_ch = k_kept[kj_i]
+                                    sh_v = float(sh_sub[qi_i, kj_i])
+                                    edges.append({
+                                        "source": f"L{l} K {h}.{j_ch}",
+                                        "target": f"L{l} Q {h}.{i_ch}",
+                                        "side": "B",
+                                        "share": sh_v,
+                                        "score": float(sc_sub[qi_i, kj_i]),
+                                        "drop": sh_v,
+                                        "weight": float(b_sub[qi_i, kj_i]),
+                                    })
+                    k_has_q_h.append(k_has_q)
+
+                # 3. Head-batched intra-head routing (Q / ALPHA / BETA -> OV) with full-Q denominator & noise gate
                 q_eval_union = sorted({c for qs in q_all_h for c in qs})
                 ov_union = sorted({c for ovs in ov_kept_h for c in ovs})
                 q_pos_map = {c: idx for idx, c in enumerate(q_eval_union)}
@@ -2428,8 +2452,18 @@ def trace_listing(
                             and (float(scores["beta"][l, h]) > 0.0)
                             for hl_pos, h in enumerate(lh)
                         ]
-                        unrouted_k_h = [
+                        k_all_h = [
+                            k_kept_h[hl_pos]
+                            if unit_budget is None
+                            else sorted(set(k_kept_h[hl_pos]) | set(np.flatnonzero(lm_l["k_live"][h]).tolist()))
+                            for hl_pos, h in enumerate(lh)
+                        ]
+                        unrouted_k_kept_h = [
                             [j for j in k_kept_h[hl_pos] if j not in k_has_q_h[hl_pos]]
+                            for hl_pos in range(len(lh))
+                        ]
+                        unrouted_k_all_h = [
+                            [j for j in k_all_h[hl_pos] if j not in k_has_q_h[hl_pos]]
                             for hl_pos in range(len(lh))
                         ]
                         if pl is not None and Hl == len(pl.live_heads):
@@ -2457,7 +2491,7 @@ def trace_listing(
                             ov_union,
                             need_alpha=any(need_a_all),
                             need_beta=any(need_b_all),
-                            unrouted_k_per_hl=unrouted_k_h,
+                            unrouted_k_per_hl=unrouted_k_all_h,
                             b_is_eye=b_is_eye_cpu,
                             b_is_eye_full=b_is_eye_full_cpu,
                         )
@@ -2466,7 +2500,8 @@ def trace_listing(
                             if not ov_kept:
                                 continue
                             o_idxs = [ov_pos_map[c] for c in ov_kept]
-                            uk = unrouted_k_h[hl_pos]
+                            uk_all = unrouted_k_all_h[hl_pos]
+                            uk_kept = unrouted_k_kept_h[hl_pos]
                             row_blocks: list[np.ndarray] = []
                             src_names: list[str] = []
                             tot_r = np.zeros((1, len(ov_kept)), dtype=np.float64)
@@ -2490,11 +2525,17 @@ def trace_listing(
                                 if need_b_h[hl_pos]:
                                     row_blocks.append(b_row)
                                     src_names.append(f"L{l} BETA {h}")
-                            if uk:
-                                k_blk = k_scs[hl_pos][:, o_idxs]
-                                tot_r = tot_r + np.where(k_blk > 0.0, k_blk, 0.0).sum(axis=0, keepdims=True)
-                                row_blocks.append(k_blk)
-                                src_names.extend(f"L{l} K {h}.{j}" for j in uk)
+                            if uk_all:
+                                k_blk_all = k_scs[hl_pos][:, o_idxs]
+                                tot_r = tot_r + np.where(k_blk_all > 0.0, k_blk_all, 0.0).sum(axis=0, keepdims=True)
+                                if uk_kept:
+                                    if len(uk_kept) == len(uk_all):
+                                        k_blk = k_blk_all
+                                    else:
+                                        uk_pos_map = {j: idx for idx, j in enumerate(uk_all)}
+                                        k_blk = k_blk_all[[uk_pos_map[j] for j in uk_kept]]
+                                    row_blocks.append(k_blk)
+                                    src_names.extend(f"L{l} K {h}.{j}" for j in uk_kept)
                             if not row_blocks:
                                 continue
                             mat = row_blocks[0] if len(row_blocks) == 1 else np.concatenate(row_blocks, axis=0)
@@ -2721,12 +2762,16 @@ def trace_listing(
             g_nr_out = trace["g_nr_out"]
             inv_rms_out = trace["inv_rms_out"]
             nr_out = trace.get("nr_out")
+            acc_dt_o = torch.float32 if g_nr_out.dtype in (torch.float16, torch.bfloat16) else g_nr_out.dtype
+            g_nr_acc = g_nr_out.to(acc_dt_o)
+            inv_rms_acc = inv_rms_out.to(acc_dt_o)
             # Exact RMSNorm radial-projection Jacobian so W_U-nullspace temperature neurons get true edges
             if nr_out is not None:
-                dot_ng = (nr_out * g_nr_out).sum(dim=-1, keepdim=True) * (1.0 / float(d))
-                g_r_out = inv_rms_out * (g_nr_out - dot_ng * nr_out)
+                nr_acc = nr_out.to(acc_dt_o)
+                dot_ng = (nr_acc * g_nr_acc).sum(dim=-1, keepdim=True) * (1.0 / float(d))
+                g_r_out = inv_rms_acc * (g_nr_acc - dot_ng * nr_acc)
             else:
-                g_r_out = inv_rms_out * g_nr_out
+                g_r_out = inv_rms_acc * g_nr_acc
             T_out = g_nr_out.shape[1]
             B_n = g_nr_out.shape[0]
             u_act_o, u_W_o = _up_tensors(T_out)
@@ -2737,14 +2782,14 @@ def trace_listing(
             pos_o: list[torch.Tensor] = []
             neg_o: list[torch.Tensor] = []
             names_o: list[str] = []
-            e_rw_s = None if emb_rw_o is None else _slice_t(emb_rw_o, T_out).squeeze(-1)
+            e_rw_s = None if emb_rw_o is None else _slice_t(emb_rw_o, T_out).to(acc_dt_o).squeeze(-1)
             rw_o_sl = (
-                [(s0, s1, _slice_t(rws, T_out)) for s0, s1, rws in bank_rw_o]
+                [(s0, s1, _slice_t(rws, T_out).to(acc_dt_o)) for s0, s1, rws in bank_rw_o]
                 if bank_rw_o
                 else None
             )
             for ei, sname in enumerate(emb_names):
-                ew_t = _slice_t(emb_acts[ei], T_out)
+                ew_t = _slice_t(emb_acts[ei], T_out).to(acc_dt_o)
                 flow_e = (ew_t * g_r_out).sum(dim=-1)
                 if e_rw_s is not None:
                     flow_e = flow_e * e_rw_s
@@ -2759,8 +2804,8 @@ def trace_listing(
                 u_tile = max(1, min(U_o, budget_o // max(1, B_n * T_out * 4)))
                 for u0 in range(0, U_o, u_tile):
                     u1 = min(U_o, u0 + u_tile)
-                    proj = g_r_out @ u_W_o[u0:u1].T
-                    flow_u = ua_t[:, :, u0:u1] * proj
+                    proj = g_r_out @ u_W_o[u0:u1].to(acc_dt_o).T
+                    flow_u = ua_t[:, :, u0:u1].to(acc_dt_o) * proj
                     if rw_o_sl:
                         for s0, s1, rws in rw_o_sl:
                             ov0 = max(u0, s0)
@@ -2778,7 +2823,7 @@ def trace_listing(
                 trace.get("r_out"), trace.get("readout_rw"), None, T_out, include_out_bridges=True
             )
             for xr in extras_out:
-                flow_x = (xr * g_r_out).sum(dim=-1)
+                flow_x = (xr.to(acc_dt_o) * g_r_out).sum(dim=-1)
                 extra_o += float(_tail_agg(flow_x.abs().sum(dim=1)))
 
             if parts_o:
@@ -3247,7 +3292,7 @@ def readout_report(
         eye[torch.arange(n, device=dev), torch.arange(n, device=dev)] = True
         lg = interpret(lst, x, block={0: eye}, prepared=prep, logits_only=True).logits
         if scalar:
-            chg = ((lg[..., 0] - ref).pow(2).mean().sqrt() / ref.std()).item()
+            chg = ((lg[..., 0] - ref).pow(2).mean().sqrt() / ref.std().clamp_min(1e-12)).item()
         else:
             chg = (lg.argmax(-1) != ref).float().mean().item()
         out["self"] = {"block_l0_changed": chg}

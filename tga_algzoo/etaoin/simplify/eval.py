@@ -10,6 +10,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from rslens.kl import (
+    kl_stats as _rslens_kl_stats,
+    kl_vec_hidden as _rslens_kl_vec_hidden,
+    logsumexp_f32 as _logsumexp_f32,
+    precompute_hidden_kl_ref as _rslens_precompute_hidden_kl_ref,
+    precompute_hidden_kl_ref_from_hidden as _rslens_precompute_hidden_kl_ref_from_hidden,
+)
 from sprout.diagnostics import excess_kurtosis, random_orthogonal
 from sprout.gdn_ops import (
     causal_mask,
@@ -48,16 +55,6 @@ def _head_alive(ly: Layer, h: int) -> bool:
 def _mixer_alive(ly: Layer) -> bool:
     return bool(ly.ov[:, :, 2].any())
 
-try:
-    import triton as _triton
-    import triton.language as _tl
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover
-    _triton = None
-    _tl = None
-    _HAS_TRITON = False
-
 
 DEFAULT_TAIL_KL_RATIO: float = 20.0
 
@@ -69,50 +66,6 @@ def resolve_tail_kl(max_kl: float | None, max_tail_kl: float | str | None) -> fl
     if max_tail_kl is None:
         return None
     return float(max_tail_kl)
-
-
-if _HAS_TRITON:  # pragma: no cover (CUDA-only Triton kernel)
-
-    @_triton.jit
-    def _logsumexp_row_kernel(
-        X_ptr,
-        out_ptr,
-        stride_m,
-        V,
-        BLOCK_V: _tl.constexpr,
-    ):
-        row = _tl.program_id(0).to(_tl.int64)
-        row_ptr = X_ptr + row * stride_m
-        m_i = _tl.full((), float("-inf"), _tl.float32)
-        s_i = _tl.full((), 0.0, _tl.float32)
-        offs_base = _tl.arange(0, BLOCK_V)
-        for start in range(0, V, BLOCK_V):
-            offs = start + offs_base
-            mask = offs < V
-            x = _tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(_tl.float32)
-            m_blk = _tl.max(x, axis=0)
-            m_new = _tl.maximum(m_i, m_blk)
-            m_safe = _tl.where(m_new == -float("inf"), 0.0, m_new)
-            s_i = s_i * _tl.exp(m_i - m_safe) + _tl.sum(_tl.where(mask, _tl.exp(x - m_safe), 0.0), axis=0)
-            m_i = m_new
-        _tl.store(out_ptr + row, m_i + _tl.log(s_i))
-
-
-def _logsumexp_f32(lc: torch.Tensor) -> torch.Tensor:
-    """Row-wise FP32 logsumexp reading BF16/FP16 directly on CUDA+Triton (avoiding `[M, V]` FP32 copy)."""
-    if (
-        _HAS_TRITON
-        and lc.device.type == "cuda"
-        and lc.dtype in (torch.bfloat16, torch.float16)
-        and lc.ndim == 2
-        and lc.is_contiguous()
-    ):
-        M_r, V = lc.shape
-        out = torch.empty(M_r, dtype=torch.float32, device=lc.device)
-        BLOCK_V = 4096 if V >= 4096 else max(128, int(_triton.next_power_of_2(V)))
-        _logsumexp_row_kernel[(M_r,)](lc, out, lc.stride(0), V, BLOCK_V=BLOCK_V)
-        return out
-    return torch.logsumexp(lc.float(), dim=-1)
 
 
 def _pl_missing_full(pl: PreparedLayer) -> bool:
@@ -173,6 +126,22 @@ def _np32(t: torch.Tensor) -> np.ndarray:
 
 def _np64(t: torch.Tensor) -> np.ndarray:
     return t.detach().cpu().to(torch.float64).numpy()
+
+
+def _project_logits_f32(hc: torch.Tensor, W_U: torch.Tensor, *, v_chunk: int = 8192) -> torch.Tensor:
+    """Compute exact FP32 ``hc @ W_U.T`` without pinning a full FP32 copy of ``W_U`` in VRAM."""
+    dev = W_U.device
+    hc_f = hc if (hc.device == dev and hc.dtype == torch.float32) else hc.to(device=dev, dtype=torch.float32)
+    if W_U.dtype == torch.float32:
+        return hc_f @ W_U.T
+    vocab = int(W_U.shape[0])
+    if vocab <= v_chunk:
+        return hc_f @ W_U.detach().float().T
+    out = torch.empty((int(hc_f.shape[0]), vocab), dtype=torch.float32, device=dev)
+    for v0 in range(0, vocab, v_chunk):
+        v1 = min(vocab, v0 + v_chunk)
+        out[:, v0:v1] = hc_f @ W_U[v0:v1].detach().float().T
+    return out
 
 
 class _FastEval:
@@ -252,17 +221,24 @@ class _FastEval:
         self.ref_hidden: torch.Tensor | None = None
         self._ext_ref_logits: torch.Tensor | None = None
         self.ref_expected_w: torch.Tensor | None = None
+        self._ref_h_ent: torch.Tensor | None = None
         has_ext_ref = (ref_logits is not None) or (ref_hidden is not None)
+        ref_dt = torch.float32 if dtype in (torch.bfloat16, torch.float16) else dtype
         if scalar:
             if ref_logits is not None:
-                rl0 = ref_logits.detach().to(device=device, dtype=torch.float32 if dtype == torch.bfloat16 else dtype)
+                rl0 = ref_logits.detach().to(device=device, dtype=ref_dt)
             elif ref_hidden is not None:
-                rh_lg = ref_hidden.detach().to(device=device, dtype=dtype) @ prep0.reads.T
+                W_ref = (
+                    ref_reads.detach().to(device=device, dtype=ref_dt)
+                    if ref_reads is not None
+                    else prep0.reads.to(dtype=ref_dt)
+                )
+                rh_lg = ref_hidden.detach().to(device=device, dtype=ref_dt) @ W_ref.T
                 if lst.readout == "last" and rh_lg.ndim == 3 and rh_lg.shape[1] == 1:
                     rh_lg = rh_lg[:, -1]
-                rl0 = rh_lg.float() if dtype == torch.bfloat16 else rh_lg
+                rl0 = rh_lg
             else:
-                rl0 = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+                rl0 = run0.logits.float() if dtype in (torch.bfloat16, torch.float16) else run0.logits
             self.ref_logits = rl0
             self.ref_sd = float(self.ref_logits[..., 0].std().item())
             self.ref_p = None
@@ -270,57 +246,69 @@ class _FastEval:
             self.k_tail = 1
         elif self._chunked_kl:
             # Large-vocab LM path (V >= 4096): keep ONLY ref_hidden [n_tok, d] (~16 MB) instead
-            # of pinning [B, T, V] ref_logits (0.8-3.3 GB VRAM!), precomputing ref_ent and
-            # ref_expected_w = ref_p @ W_U ONCE in 512-token chunks.
+            # of pinning [B, T, V] ref_logits (0.8-3.3 GB VRAM!) or a duplicate FP32 W_U copy,
+            # delegating exact chunked (H_ref, E_ref_w) precomputation to `rslens.kl`.
             self.ref_logits = None
             self.ref_sd = 0.0
-            W_U_f32 = prep0.reads.float()
-            W_U_ref_f32 = ref_reads.detach().to(device=device, dtype=torch.float32) if ref_reads is not None else W_U_f32
-            self._orig_W_U = W_U_ref_f32
-            W_U_ref_T = W_U_ref_f32.T
-            d_ref_h = int(W_U_ref_f32.shape[1])
+            W_U_ref = ref_reads.detach().to(device=device) if ref_reads is not None else prep0.reads
+            self._orig_W_U = W_U_ref
+            d_ref_h = int(W_U_ref.shape[1])
+            h_dt = torch.float64 if (device.type != "mps" and W_U_ref.dtype == torch.float64) else torch.float32
             if ref_hidden is not None:
-                self.ref_hidden = ref_hidden.detach().to(device=device, dtype=torch.float32).reshape(-1, d_ref_h)
-                n_pred = self.ref_hidden.shape[0]
+                self.ref_hidden = ref_hidden.detach().to(device=device, dtype=h_dt).reshape(-1, d_ref_h)
+                n_pred = int(self.ref_hidden.shape[0])
+                ref_h_ent, exp_w = _rslens_precompute_hidden_kl_ref_from_hidden(
+                    self.ref_hidden,
+                    W_U_ref,
+                    cand_reads=None if ref_reads is None else prep0.reads,
+                    pos_chunk=512,
+                )
             elif ref_logits is not None:
                 self.ref_hidden = None
                 self._ext_ref_logits = ref_logits.detach().reshape(-1, lst.out)
-                n_pred = self._ext_ref_logits.shape[0]
+                n_pred = int(self._ext_ref_logits.shape[0])
+                ref_h_ent, exp_w = _rslens_precompute_hidden_kl_ref(
+                    self._ext_ref_logits,
+                    prep0.reads,
+                    pos_chunk=512,
+                )
             else:
-                self.ref_hidden = run0.logits.detach().float().reshape(-1, lst.d)
-                n_pred = self.ref_hidden.shape[0]
-            self.ref_ent = torch.empty(n_pred, dtype=torch.float32, device=device)
-            self.ref_expected_w = torch.empty((n_pred, lst.d), dtype=torch.float32, device=device)
-            for s in range(0, n_pred, 512):
-                e = min(n_pred, s + 512)
-                if self.ref_hidden is not None:
-                    rc = self.ref_hidden[s:e] @ W_U_ref_T
-                else:
-                    assert self._ext_ref_logits is not None
-                    rc = self._ext_ref_logits[s:e].to(device=device, dtype=torch.float32)
-                lp = F.log_softmax(rc, dim=-1)
-                p = lp.exp()
-                self.ref_ent[s:e] = (p * lp).sum(dim=-1)
-                self.ref_expected_w[s:e] = p @ W_U_f32
+                self.ref_hidden = run0.logits.detach().to(device=device, dtype=h_dt).reshape(-1, lst.d)
+                n_pred = int(self.ref_hidden.shape[0])
+                ref_h_ent, exp_w = _rslens_precompute_hidden_kl_ref_from_hidden(
+                    self.ref_hidden,
+                    W_U_ref,
+                    pos_chunk=512,
+                )
+            self._ref_h_ent = ref_h_ent
+            self.ref_ent = -ref_h_ent.float()
+            self.ref_expected_w = exp_w
             self._ref_reads_arr = lst.reads
             self._ref_W_U = prep0.reads
             self.ref_p = None
             self.k_tail = max(1, math.ceil(0.01 * n_pred))
         else:
             if ref_logits is not None:
-                rl0 = ref_logits.detach().to(device=device, dtype=torch.float32 if dtype == torch.bfloat16 else dtype)
+                rl0 = ref_logits.detach().to(device=device, dtype=ref_dt)
             elif ref_hidden is not None:
-                rh_lg = ref_hidden.detach().to(device=device, dtype=dtype) @ prep0.reads.T
+                W_ref = (
+                    ref_reads.detach().to(device=device, dtype=ref_dt)
+                    if ref_reads is not None
+                    else prep0.reads.to(dtype=ref_dt)
+                )
+                rh_lg = ref_hidden.detach().to(device=device, dtype=ref_dt) @ W_ref.T
                 if lst.readout == "last" and rh_lg.ndim == 3 and rh_lg.shape[1] == 1:
                     rh_lg = rh_lg[:, -1]
-                rl0 = rh_lg.float() if dtype == torch.bfloat16 else rh_lg
+                rl0 = rh_lg
             else:
-                rl0 = run0.logits.float() if dtype == torch.bfloat16 else run0.logits
+                rl0 = run0.logits.float() if dtype in (torch.bfloat16, torch.float16) else run0.logits
             self.ref_logits = rl0
             self.ref_sd = 0.0
             log_p = F.log_softmax(self.ref_logits, dim=-1)
             self.ref_p = log_p.exp()
-            self.ref_ent = (self.ref_p * log_p).sum(dim=-1)
+            self.ref_ent = torch.where(
+                self.ref_p > 0.0, self.ref_p * log_p, torch.zeros_like(self.ref_p)
+            ).sum(dim=-1)
             n_pred = self.ref_ent.numel()
             self.k_tail = max(1, math.ceil(0.01 * n_pred))
 
@@ -378,7 +366,7 @@ class _FastEval:
     def _ref_logits_chunk(self, s: int, e: int) -> torch.Tensor:
         if self.ref_hidden is not None:
             assert self._orig_W_U is not None
-            return (self.ref_hidden[s:e] @ self._orig_W_U.T).float()
+            return _project_logits_f32(self.ref_hidden[s:e], self._orig_W_U)
         assert self._ext_ref_logits is not None
         return self._ext_ref_logits[s:e].to(device=self.device, dtype=torch.float32)
 
@@ -386,13 +374,21 @@ class _FastEval:
         """Ensure `self.ref_expected_w` matches `W_U_t` (`reads_arr`) for exact hidden-state KL."""
         if not self._chunked_kl or reads_arr is self._ref_reads_arr:
             return
-        n_pred = self._ref_n_tok()
-        W_U_f32 = W_U_t.float()
-        exp_w = torch.empty((n_pred, W_U_f32.shape[1]), dtype=torch.float32, device=self.device)
-        for s in range(0, n_pred, 512):
-            e = min(n_pred, s + 512)
-            p = F.softmax(self._ref_logits_chunk(s, e), dim=-1)
-            exp_w[s:e] = p @ W_U_f32
+        if self.ref_hidden is not None:
+            assert self._orig_W_U is not None
+            _, exp_w = _rslens_precompute_hidden_kl_ref_from_hidden(
+                self.ref_hidden,
+                self._orig_W_U,
+                cand_reads=W_U_t,
+                pos_chunk=512,
+            )
+        else:
+            assert self._ext_ref_logits is not None
+            _, exp_w = _rslens_precompute_hidden_kl_ref(
+                self._ext_ref_logits,
+                W_U_t,
+                pos_chunk=512,
+            )
         self.ref_expected_w = exp_w
         self._ref_reads_arr = reads_arr
         self._ref_W_U = W_U_t
@@ -407,7 +403,8 @@ class _FastEval:
             lc = lf[s:e].float()
             lp = F.log_softmax(rc, dim=-1)
             lq = F.log_softmax(lc, dim=-1)
-            per_pred[s:e] = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
+            p = lp.exp()
+            per_pred[s:e] = torch.where(p > 0.0, p * (lp - lq), torch.zeros_like(p)).sum(dim=-1).clamp_min(0.0)
         mkl_t = per_pred.mean()
         tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
         mkl, tkl = (float(v) for v in torch.stack((mkl_t, tkl_t)).cpu().tolist())
@@ -422,44 +419,50 @@ class _FastEval:
         chunk: int = 256,
         max_kl_sum: float | None = None,
     ) -> tuple[None, float, float]:
-        """Exact chunked KL(p || q) from post-final-norm hidden state `[B, Tq, d]` in L2-friendly
-        256-token chunks with optional fused BF16->FP32 Triton logsumexp and exact monotone
-        early-abort when running KL sum already exceeds the budget."""
+        """Exact FP32 chunked KL(p || q) from post-final-norm hidden state `[B, Tq, d]` matching
+        `rslens.kl` semantics (without pinning a full FP32 `[V, d]` copy in VRAM) with exact
+        monotone early-abort when running KL sum already exceeds the budget."""
         hf = hidden.reshape(-1, hidden.shape[-1])
-        n_tok = hf.shape[0]
-        per_pred = torch.empty(n_tok, dtype=torch.float32, device=hf.device)
-        W_U_T = W_U.T
+        n_tok = int(hf.shape[0])
         can_abort = (n_tok >= 4 * chunk) and (max_kl_sum is not None)
         check_points = {chunk, 3 * chunk} if can_abort else ()
-        running_kl = torch.zeros((), dtype=torch.float32, device=hf.device) if can_abort else None
 
         if reads_same:
-            assert self.ref_ent is not None and self.ref_expected_w is not None
-            for s in range(0, n_tok, chunk):
-                e = min(n_tok, s + chunk)
-                hc = hf[s:e]
-                lc = hc @ W_U_T
-                lse = _logsumexp_f32(lc)
-                dot = (self.ref_expected_w[s:e] * hc.float()).sum(dim=-1)
-                pp = (self.ref_ent[s:e] + lse - dot).clamp_min(0.0)
-                per_pred[s:e] = pp
-                if can_abort:
-                    assert running_kl is not None and max_kl_sum is not None
-                    running_kl = running_kl + pp.sum()
-                    if e in check_points:
+            assert self._ref_h_ent is not None and self.ref_expected_w is not None
+            if not can_abort:
+                per_pred = _rslens_kl_vec_hidden(
+                    hf, self._ref_h_ent, self.ref_expected_w, W_U, pos_chunk=chunk
+                ).float()
+            else:
+                assert max_kl_sum is not None
+                per_pred = torch.empty(n_tok, dtype=torch.float32, device=hf.device)
+                running_kl = torch.zeros((), dtype=torch.float32, device=hf.device)
+                bounds = ((0, chunk), (chunk, 3 * chunk), (3 * chunk, n_tok))
+                for b_idx, (s, e) in enumerate(bounds):
+                    pp = _rslens_kl_vec_hidden(
+                        hf[s:e],
+                        self._ref_h_ent[s:e],
+                        self.ref_expected_w[s:e],
+                        W_U,
+                        pos_chunk=chunk,
+                    ).float()
+                    per_pred[s:e] = pp
+                    if b_idx < 2:
+                        running_kl = running_kl + pp.sum()
                         rk = float(running_kl.item())
                         if rk > max_kl_sum:
                             return None, rk / float(n_tok), 0.0
         else:
-            assert self.ref_ent is not None
+            per_pred = torch.empty(n_tok, dtype=torch.float32, device=hf.device)
+            running_kl = torch.zeros((), dtype=torch.float32, device=hf.device) if can_abort else None
             for s in range(0, n_tok, chunk):
                 e = min(n_tok, s + chunk)
-                hc = hf[s:e]
-                lc = hc @ W_U_T
-                lse = _logsumexp_f32(lc)
-                p_ref = F.softmax(self._ref_logits_chunk(s, e), dim=-1)
-                dot = (p_ref * lc.float()).sum(dim=-1)
-                pp = (self.ref_ent[s:e] + lse - dot).clamp_min(0.0)
+                lc_f = _project_logits_f32(hf[s:e], W_U)
+                rc_f = self._ref_logits_chunk(s, e)
+                lp = F.log_softmax(rc_f, dim=-1)
+                lq = F.log_softmax(lc_f, dim=-1)
+                p_ref = lp.exp()
+                pp = torch.where(p_ref > 0.0, p_ref * (lp - lq), torch.zeros_like(p_ref)).sum(dim=-1).clamp_min(0.0)
                 per_pred[s:e] = pp
                 if can_abort:
                     assert running_kl is not None and max_kl_sum is not None
@@ -476,13 +479,15 @@ class _FastEval:
     def metrics(self, logits: torch.Tensor) -> tuple[float | None, float | None, float | None]:
         if self._chunked_kl:
             return self._chunked_kl_metrics(logits)
-        lg_f = logits.float() if logits.dtype == torch.bfloat16 else logits
+        lg_f = logits.float() if logits.dtype in (torch.bfloat16, torch.float16) else logits
         if self.scalar:
             if self.ref_sd <= 0:
                 return 1.0, None, None
             rmse = float((lg_f[..., 0] - self.ref_logits[..., 0]).pow(2).mean().sqrt().item())
             return 1.0 - rmse / self.ref_sd, None, None
-        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+        lq = F.log_softmax(lg_f, dim=-1)
+        ce = torch.where(self.ref_p > 0.0, self.ref_p * lq, torch.zeros_like(self.ref_p)).sum(dim=-1)
+        per_pred = (self.ref_ent - ce).clamp_min(0.0).reshape(-1)
         mkl_t = per_pred.mean()
         tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
         if self.device.type != "cpu":
@@ -763,7 +768,6 @@ class _FastEval:
         assert self.cur_hidden is not None
         prep = self.ensure_prep(lst, logits_only=True)
         hf = self.cur_hidden.reshape(-1, self.cur_hidden.shape[-1])
-        W_U_T = prep.reads.T
         n_tok = hf.shape[0]
         V = prep.reads.shape[0]
         if hf.device.type == "mps":
@@ -771,7 +775,7 @@ class _FastEval:
             max_abs_f = 0.0
             for s in range(0, n_tok, 512):
                 e = min(n_tok, s + 512)
-                d_c = ((hf[s:e] @ W_U_T).float() - self._ref_logits_chunk(s, e)).abs()
+                d_c = (_project_logits_f32(hf[s:e], prep.reads) - self._ref_logits_chunk(s, e)).abs()
                 sum_abs_f += float(d_c.sum().item())
                 max_abs_f = max(max_abs_f, float(d_c.max().item()))
             return sum_abs_f / float(n_tok * V), max_abs_f
@@ -779,7 +783,7 @@ class _FastEval:
         max_abs = torch.zeros((), dtype=torch.float32, device=hf.device)
         for s in range(0, n_tok, 512):
             e = min(n_tok, s + 512)
-            d_c = ((hf[s:e] @ W_U_T).float() - self._ref_logits_chunk(s, e)).abs()
+            d_c = (_project_logits_f32(hf[s:e], prep.reads) - self._ref_logits_chunk(s, e)).abs()
             sum_abs += d_c.sum(dtype=torch.float64)
             max_abs = torch.maximum(max_abs, d_c.amax())
         mae = float((sum_abs / float(n_tok * V)).item())
@@ -850,7 +854,7 @@ class _FastEval:
                 self._last_ok = (cand, lg, False, (None, mkl, tkl), start_site, edit_layer, prep_c)
             return True
 
-        lg_f = lg.float() if lg.dtype == torch.bfloat16 else lg
+        lg_f = lg.float() if lg.dtype in (torch.bfloat16, torch.float16) else lg
         if self.scalar:
             sc = (
                 1.0
@@ -866,7 +870,9 @@ class _FastEval:
 
         if self.device.type != "cpu":
             # Batch both scalar readouts into a single GPU->CPU synchronization.
-            per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+            lq = F.log_softmax(lg_f, dim=-1)
+            ce = torch.where(self.ref_p > 0.0, self.ref_p * lq, torch.zeros_like(self.ref_p)).sum(dim=-1)
+            per_pred = (self.ref_ent - ce).clamp_min(0.0).reshape(-1)
             mkl_t = per_pred.mean()
             tkl_t = per_pred.topk(self.k_tail, sorted=False).values.mean()
             mkl, tkl = (float(v) for v in torch.stack((mkl_t, tkl_t)).cpu().tolist())
@@ -881,7 +887,9 @@ class _FastEval:
                 self._last_ok = (cand, lg, False, (None, mkl, tkl), start_site, edit_layer, prep_c)
             return True
 
-        per_pred = (self.ref_ent - (self.ref_p * F.log_softmax(lg_f, dim=-1)).sum(dim=-1)).clamp_min(0.0).reshape(-1)
+        lq = F.log_softmax(lg_f, dim=-1)
+        ce = torch.where(self.ref_p > 0.0, self.ref_p * lq, torch.zeros_like(self.ref_p)).sum(dim=-1)
+        per_pred = (self.ref_ent - ce).clamp_min(0.0).reshape(-1)
         mkl = float(per_pred.mean().item())
         if self.max_kl is not None and mkl > self.max_kl * frac:
             return False
@@ -923,31 +931,35 @@ class _FastEval:
             prep_c = base_prep.with_layers(edit_layers, cand, logits_only=True)
             if cand.reads is not self.cur_lst.reads and hasattr(prep_c, "with_reads"):
                 prep_c = prep_c.with_reads(cand.reads)
-            if cand.readout_router is not self.cur_lst.readout_router and hasattr(prep_c, "with_readout_router"):
+            if self._router_changed(self.cur_lst, cand, "output") and hasattr(prep_c, "with_readout_router"):
                 prep_c = prep_c.with_readout_router(cand.readout_router)
         elif edit_layer is not None and cand.d == self.cur_lst.d:
             base_prep = self.ensure_prep(self.cur_lst, logits_only=True)
             prep_c = base_prep.with_layer(edit_layer, cand.layers[edit_layer], cand, part=part, logits_only=True)
             if cand.reads is not self.cur_lst.reads and hasattr(prep_c, "with_reads"):
                 prep_c = prep_c.with_reads(cand.reads)
-            if cand.readout_router is not self.cur_lst.readout_router and hasattr(prep_c, "with_readout_router"):
+            if self._router_changed(self.cur_lst, cand, "output") and hasattr(prep_c, "with_readout_router"):
                 prep_c = prep_c.with_readout_router(cand.readout_router)
-        elif (
-            start_site == "output"
-            and cand.d == self.cur_lst.d
-            and cand.reads is self.cur_lst.reads
-            and hasattr(self.ensure_prep(self.cur_lst, logits_only=True), "with_readout_router")
-        ):
+        elif start_site == "output" and cand.d == self.cur_lst.d:
             base_prep = self.ensure_prep(self.cur_lst, logits_only=True)
-            prep_c = base_prep.with_readout_router(cand.readout_router)
-        elif (
-            start_site == "output"
-            and cand.d == self.cur_lst.d
-            and cand.readout_router is self.cur_lst.readout_router
-            and hasattr(self.ensure_prep(self.cur_lst, logits_only=True), "with_reads")
-        ):
-            base_prep = self.ensure_prep(self.cur_lst, logits_only=True)
-            prep_c = base_prep.with_reads(cand.reads)
+            reads_changed = cand.reads is not self.cur_lst.reads
+            router_changed = self._router_changed(self.cur_lst, cand, "output")
+            if (not reads_changed or hasattr(base_prep, "with_reads")) and (
+                not router_changed or hasattr(base_prep, "with_readout_router")
+            ):
+                prep_c = base_prep
+                if reads_changed:
+                    prep_c = prep_c.with_reads(cand.reads)
+                if router_changed:
+                    prep_c = prep_c.with_readout_router(cand.readout_router)
+            elif self._chunked_kl:
+                prep_c = prepare_listing(
+                    cand,
+                    device=self.device,
+                    dtype=self.dtype,
+                    logits_only=True,
+                    reuse_io=self._io_ref if (self._io_ref is not None and cand.d == self._io_ref[0].d) else None,
+                )
         elif self._chunked_kl:
             prep_c = prepare_listing(
                 cand,
@@ -1318,25 +1330,7 @@ def scalar_score(ref_logits: torch.Tensor, new_logits: torch.Tensor) -> float:
 
 def kl_divergence(ref_logits: torch.Tensor, new_logits: torch.Tensor, *, chunk: int = 512) -> tuple[float, float]:
     """Mean and worst-1% mean (`CVaR_99`) per-prediction `KL(p_ref || p_new)` in nats."""
-    V = ref_logits.shape[-1]
-    if V >= 4096:
-        rf = ref_logits.reshape(-1, V)
-        nf = new_logits.reshape(-1, V)
-        n_tok = rf.shape[0]
-        per_pred = torch.empty(n_tok, dtype=torch.float32, device=nf.device)
-        for s in range(0, n_tok, chunk):
-            e = min(n_tok, s + chunk)
-            lp = F.log_softmax(rf[s:e].float(), dim=-1)
-            lq = F.log_softmax(nf[s:e].float(), dim=-1)
-            per_pred[s:e] = (lp.exp() * (lp - lq)).sum(dim=-1).clamp_min(0.0)
-    else:
-        log_p = F.log_softmax(ref_logits.float(), dim=-1)
-        log_q = F.log_softmax(new_logits.float(), dim=-1)
-        per_pred = (log_p.exp() * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).reshape(-1)
-    mean_kl = float(per_pred.mean().item())
-    k = max(1, math.ceil(0.01 * len(per_pred)))
-    tail_kl = float(per_pred.topk(k, sorted=False).values.mean().item())
-    return mean_kl, tail_kl
+    return _rslens_kl_stats(ref_logits, new_logits, tail_q=0.99, pos_chunk=chunk)
 
 
 def default_cal_samples(cfg) -> int:
@@ -1557,7 +1551,7 @@ def _step_skipped_layer_resid(
 
     B_n, T_n = r_a.shape[0], r_a.shape[1]
     Tq_n = 1 if is_last_only else T_n
-    if not _mixer_alive(ly):
+    if not _mixer_alive(ly) or not pl_l.mixer_alive:
         aw = r_a.new_zeros(B_n, Tq_n, d)
     elif not dirty_resid and run_cur is not None and "attn write" in run_cur.layers[l]:
         aw = run_cur.layers[l]["attn write"]
@@ -1582,7 +1576,12 @@ def _step_skipped_layer_resid(
             return r_cur, br_banks_cur, br_partial_cur
 
     inj_m = ev._inject_at(l, "mlp", Tq_n)
-    if not ly.mlp.any():
+    if (
+        not ly.mlp[:, 2].any()
+        or not pl_l.mlp_alive
+        or pl_l.W_mlp_gu_sub is None
+        or pl_l.W_mlp_d_sub is None
+    ):
         if use_br:
             assert br_partial_cur is not None
             cp_m = br_partial_cur if inj_m is None else (br_partial_cur + inj_m)

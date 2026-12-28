@@ -135,7 +135,12 @@ def build_optimizers_from_named(
         compile_mode=compile_mode,
         bf16_ns=bf16_ns,
     )
-    nadam = NAdam([make_group(name) for name in OPTIMIZER_GROUPS[1]], lr=lr)
+    nadam = NAdam(
+        [make_group(name) for name in OPTIMIZER_GROUPS[1]],
+        lr=lr,
+        compile=compile,
+        compile_mode=compile_mode,
+    )
     return [normuonh, nadam]
 
 
