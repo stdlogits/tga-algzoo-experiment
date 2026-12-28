@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import math
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -198,61 +199,246 @@ def _extract_v4_score_terms(form: Any) -> list[Any]:
     return out
 
 
+_RD_MULT_DEFAULT: float = 32.0
+_RD_MULT_BACKBONE: float = 8.0
+
+
 @dataclass
 class PeelConfig:
-    """Budgets and fidelity guardrails for iterative peeling & bounded circuit-aware search."""
+    """Unified 3-knob fidelity, validity, and rate-distortion config for iterative peeling & search.
 
-    max_cum_kl: float = 0.10            # cumulative KL(orig || hybrid_k) ceiling on held-out [vs:]
-    max_cum_tail_kl: float = 0.75       # cumulative 99th-percentile tail KL ceiling (auto-0.25 if out < 256)
-    max_step_kl_inc: float = 0.025      # max incremental cumulative KL allowed per committed circuit
-    min_cum_r2: float = 0.95            # cumulative R^2 floor vs orig (scalar out == 1 tasks only)
-    min_subspace_r2: float = 0.45       # minimum held-out R^2 of Tier-2 candidate in bank subspace U_B
-    min_tier1_r2: float = 0.15          # minimum held-out R^2 of Tier-1 bridge in bank subspace U_B
-    tier1_beat_mean_ablate: bool = True # require Tier-1 commits to beat held-out mean-ablation of the same units
-    chunk_size: int = 32                # mini-batch size for memory-safe streaming on multi-doc batches (B=128..256)
-    max_hotspots: int = 8               # top unexplained RelP hotspots inspected per peel_step
-    max_commits_per_step: int = 32      # cap commits per peel_step call
-    max_hotspot_units: int = 12         # cap units grouped into one hotspot bank
-    use_mechanistic: bool = True        # run Tier-1 mechanistic lifting on ckpt.remainder every round
-    use_search: bool = True             # enable Tier-2 bounded circuit-aware search on hotspots
-    max_bridge_features: int = 16       # hard cap on search bridge feature width F (bans dense embed(d) overfitting!)
+    Three principled knobs govern acceptance (all secondary caps derive from them):
+      1. Fidelity–coverage dial: `max_cum_kl` (nats) or dimensionless `kl_frac` (fraction of base
+         output entropy `H(p_orig)`), plus `min_cum_r2` for scalar (`out == 1`) tasks.
+      2. Mechanistic-validity bar: `min_explained` (dimensionless explained fraction
+         `f_expl = 1 - KL_sym / KL_mean ≈ R²_{M_site}`), from which Tier-1/Tier-2/backbone/
+         recruitment/subspace R² floors and held-out causal mean-ablation & double-gate beats derive.
+      3. Parameter-free MDL / Anti-FM1 invariants: `strict_dof` (`expr_dof < bank_dof`) and
+         `tier1_beat_mean_ablate` (held-out causal beat over mean-ablation / permuted control).
+
+    Per-unit distortion is bounded by a scale-invariant rate-distortion cap
+    `λ = rd_mult * (max_cum_kl / total_live_units)` (tighter in Pass-1 backbone, relaxed in Pass 2),
+    replacing depth- and BAR-based heuristics.
+    """
+
+    # --- Knob 1: Fidelity–coverage dial ---
+    max_cum_kl: float = 0.10                    # cumulative KL(orig || hybrid_k) ceiling in nats on held-out [vs:]
+    kl_frac: float | None = None                # optional dimensionless dial: max_cum_kl = kl_frac * H(p_orig)
+    min_cum_r2: float = 0.95                    # cumulative R^2 floor vs orig (scalar out == 1 tasks only)
+    # Optional explicit KL overrides (None -> derived from `max_cum_kl`)
+    max_cum_tail_kl: float | None = None        # None -> 10.0 * max_cum_kl
+    max_step_kl_inc: float | None = None        # None -> 0.20 * max_cum_kl (single-circuit blast-radius ceiling)
+    probe_max_kl_inc: float | None = None       # None -> 0.20 * max_cum_kl (OOD probe relative ΔKL budget)
+    simplify_max_kl: float | None = None        # None -> min(0.015, 0.10 * max_cum_kl) (<= 0.005 if out < 256)
+    simplify_max_tail_kl: float | None = None   # None -> min(0.15, 0.25 * eff_tail_kl) (<= 0.02 if out < 256)
+
+    # --- Knob 2: Mechanistic-validity bar ---
+    min_explained: float = 0.15                 # minimum explained fraction f_expl ≈ R^2_{M_site}
+
+    # --- Knob 3: Parameter-free MDL & causal beat ---
+    tier1_beat_mean_ablate: bool = True         # require Tier-1 commits to beat held-out mean-ablation
+
+    # --- Scale-invariant rate-distortion cap & two-tier schedule ---
+    rd_cap_mult: float | None = None            # None -> 32.0 (Pass 2 / single-pass), 8.0 in Pass-1 backbone; <=0/inf disables
+    two_tier_schedule: bool = True              # Pass 1 high-precision backbone (0..L-1) before Pass 2 refinement (L >= 4)
+    backbone_lexical_r2: float | None = None    # active Pass-1 lexical R^2 floor set internally by `peel_loop`
+
+    # --- Structural & operational controls ---
+    chunk_size: int = 32                        # mini-batch size for memory-safe streaming on multi-doc batches (B=128..256)
+    max_hotspots: int = 8                       # top unexplained RelP hotspots inspected per peel_step
+    max_commits_per_step: int = 32              # cap commits per peel_step call
+    max_hotspot_units: int = 12                 # cap units grouped into one hotspot bank
+    use_mechanistic: bool = True                # run Tier-1 mechanistic lifting on ckpt.remainder every round
+    use_search: bool = True                     # enable Tier-2 bounded circuit-aware search on hotspots
+    max_bridge_features: int = 16               # hard cap on search bridge feature width F (bans dense embed(d) overfitting!)
     max_discrete_table: int = 64
     min_relp_edge: float = 0.015
     top_k_ov_units: int = 96
     top_k_mlp_units: int = 128
     simplify_first: bool = True
-    simplify_max_kl: float | None = None        # None -> auto min(0.015, 0.10 * max_cum_kl); explicit override preserved
-    simplify_max_tail_kl: float | None = None   # None -> auto min(0.15, 0.25 * max_cum_tail_kl); explicit override preserved
-    simplify_min_score: float = 0.985   # scalar (out == 1) 1 - RMSE/sd floor for simplify
+    simplify_min_score: float = 0.985           # scalar (out == 1) 1 - RMSE/sd floor for simplify
     simplify_max_rounds: int = 2
     recruit_ensembles: bool = True
-    recruit_min_r2_tr: float = 0.35
-    recruit_min_r2_va: float = 0.30
     max_ensemble_units: int = 96
     commit_batch_size: int = 8
     scan_all_band_units: bool = True
     use_metric_bridges: bool = True
     recalibrate_site_bridges: bool = True
-    progressive_budget: bool = True
-    progressive_budget_floor: float = 0.55
-    two_tier_schedule: bool = True              # Pass 1 high-precision backbone (0..L-1) before Pass 2 refinement (L >= 4)
-    tier1_backbone_r2: float = 0.50             # tighter R^2 floor for plain lexical features during Pass 1 backbone
-    backbone_lexical_r2: float | None = None    # active Pass-1 lexical R^2 floor set internally by `peel_loop`
     allow_operator_peel: bool = True            # additive weight-space ΔW_O subtraction for multiplexed tok_scalar banks
     allow_subspace_peel: bool = True            # static orthogonal subspace projection W_O (I - U U^T) for multiplexed banks
-    subspace_min_r2: float = 0.55               # min train & held-out R^2 inside low-rank subspace U
-    bar_kl_efficiency_gate: bool = True         # tighten mean-ablation KL ratio on high-BAR-weight late layers when r2 < exempt
-    tier1_ma_ratio_early: float = 0.95          # max kl_sym/kl_mean on early low-BAR banks (when r2 < tier1_ma_r2_exempt)
-    tier1_ma_ratio_late: float = 0.65           # max kl_sym/kl_mean on late high-BAR banks (when r2 < tier1_ma_r2_exempt)
-    tier1_ma_r2_exempt: float = 0.50            # circuits with r2_va >= exempt skip high-BAR tightening
     peel_rare_tail: bool = False
     rare_max_fire_rate: float = 0.035
     rare_max_batches: int = 2
     rare_bridge_min_tr_active: int = 16         # refit Tier-1 bridges on x_stream stratified docs when x_tr fires < this
-    probe_max_kl_inc: float = 0.05              # max relative ΔKL allowed on OOD probe batch above pre-probe baseline
     seed: int = 0
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
+
+
+def _compute_base_entropy(
+    *,
+    orig_ent_val: torch.Tensor | None = None,
+    orig_logits_val: torch.Tensor | None = None,
+    orig_lse_val: torch.Tensor | None = None,
+    pos_mask_val: torch.Tensor | None = None,
+) -> float | None:
+    """Compute exact mean held-out base output entropy `H(p_orig)` in nats."""
+    ent: torch.Tensor | None = None
+    if orig_ent_val is not None:
+        ent = orig_ent_val.detach().float()
+    elif orig_logits_val is not None and int(orig_logits_val.shape[-1]) > 1:
+        lg = orig_logits_val.detach().float()
+        lse = (
+            orig_lse_val.detach().float()
+            if orig_lse_val is not None
+            else torch.logsumexp(lg, dim=-1, keepdim=True)
+        )
+        log_p = lg - lse
+        ent = -(log_p.exp() * log_p).sum(dim=-1)
+    if ent is None or ent.numel() == 0:
+        return None
+    if pos_mask_val is not None:
+        pm = pos_mask_val.to(device=ent.device, dtype=torch.bool)
+        if pm.shape == ent.shape:
+            if bool(pm.any()):
+                return float(ent[pm].mean().item())
+        elif ent.ndim == 2 and ent.shape[1] == 1 and pm.ndim == 2 and pm.shape[0] == ent.shape[0]:
+            pm_l = pm[:, -1:]
+            if bool(pm_l.any()):
+                return float(ent[pm_l].mean().item())
+        elif ent.ndim == 1 and pm.ndim == 2 and pm.shape[0] == ent.shape[0]:
+            pm_l = pm[:, -1]
+            if bool(pm_l.any()):
+                return float(ent[pm_l].mean().item())
+    return float(ent.mean().item())
+
+
+def _resolve_kl_budget_from_entropy(
+    pcfg: PeelConfig,
+    orig: asm.Listing,
+    *,
+    orig_ent_val: torch.Tensor | None = None,
+    orig_logits_val: torch.Tensor | None = None,
+    orig_lse_val: torch.Tensor | None = None,
+    pos_mask_val: torch.Tensor | None = None,
+) -> tuple[PeelConfig, float | None]:
+    """Resolve `kl_frac * H(p_orig)` into a concrete `max_cum_kl` when `pcfg.kl_frac` is set."""
+    if pcfg.kl_frac is None or orig.out == 1:
+        return pcfg, None
+    base_ent = _compute_base_entropy(
+        orig_ent_val=orig_ent_val,
+        orig_logits_val=orig_logits_val,
+        orig_lse_val=orig_lse_val,
+        pos_mask_val=pos_mask_val,
+    )
+    if base_ent is None:
+        base_ent = 0.5 * math.log(max(2, int(orig.out)))
+    eff_kl = max(0.0, float(pcfg.kl_frac) * max(0.0, float(base_ent)))
+    rcfg = copy.copy(pcfg)
+    rcfg.max_cum_kl = eff_kl
+    rcfg.kl_frac = None
+    return rcfg, float(base_ent)
+
+
+def _effective_max_cum_tail_kl(pcfg: PeelConfig) -> float:
+    """Resolve cumulative 99th-percentile tail KL ceiling (`10 * max_cum_kl` by default)."""
+    if pcfg.max_cum_tail_kl is not None:
+        return float(pcfg.max_cum_tail_kl)
+    return 10.0 * max(0.0, float(pcfg.max_cum_kl))
+
+
+def _effective_max_step_kl_inc(pcfg: PeelConfig) -> float:
+    """Resolve single-circuit blast-radius KL ceiling (`0.20 * max_cum_kl` by default)."""
+    if pcfg.max_step_kl_inc is not None:
+        return float(pcfg.max_step_kl_inc)
+    return 0.20 * max(0.0, float(pcfg.max_cum_kl))
+
+
+def _effective_probe_max_kl_inc(pcfg: PeelConfig) -> float:
+    """Resolve OOD probe-domain relative ΔKL budget (`0.20 * max_cum_kl` by default)."""
+    if pcfg.probe_max_kl_inc is not None:
+        return float(pcfg.probe_max_kl_inc)
+    return 0.20 * max(0.0, float(pcfg.max_cum_kl))
+
+
+def _effective_tier1_r2(pcfg: PeelConfig) -> float:
+    """Tier-1 held-out subspace R² floor (= `min_explained`)."""
+    return float(pcfg.min_explained)
+
+
+def _effective_search_r2(pcfg: PeelConfig) -> float:
+    """Tier-2 search held-out subspace R² floor derived from `min_explained` (0.45 at 0.15)."""
+    f = float(pcfg.min_explained)
+    base = f if f <= 0.0 else min(0.85, 3.0 * f)
+    if pcfg.backbone_lexical_r2 is not None:
+        return max(base, float(pcfg.backbone_lexical_r2))
+    return base
+
+
+def _effective_backbone_r2(pcfg: PeelConfig) -> float:
+    """Pass-1 backbone lexical R² floor derived from `min_explained` (0.50 at 0.15)."""
+    f = float(pcfg.min_explained)
+    return f if f <= 0.0 else min(0.85, f + 0.35)
+
+
+def _effective_subspace_r2(pcfg: PeelConfig) -> float:
+    """Weight-space orthogonal subspace R² floor derived from `min_explained` (0.55 at 0.15)."""
+    f = float(pcfg.min_explained)
+    return f if f <= 0.0 else min(0.90, f + 0.40)
+
+
+def _effective_recruit_r2(pcfg: PeelConfig) -> tuple[float, float]:
+    """Ensemble recruitment `(min_r2_tr, min_r2_va)` derived from `min_explained` (0.35, 0.30 at 0.15)."""
+    f = float(pcfg.min_explained)
+    if f <= 0.0:
+        return f, f
+    r2_va = min(0.85, 2.0 * f)
+    r2_tr = min(0.90, r2_va + 0.05)
+    return r2_tr, r2_va
+
+
+def _effective_ma_ratios(min_explained: float) -> tuple[float, float, float]:
+    """Mean-ablation `(active_ratio, global_no_active_ratio, global_with_active_ratio)` from `min_explained`.
+
+    At default `min_explained=0.15`, yields `(0.90, 0.95, 0.98)`.
+    """
+    f = max(0.0, min(0.90, float(min_explained)))
+    return (
+        1.0 - (2.0 / 3.0) * f,
+        1.0 - (1.0 / 3.0) * f,
+        1.0 - (2.0 / 15.0) * f,
+    )
+
+
+def _effective_ws_min_explained(min_explained: float) -> float:
+    """Minimum active-token KL reduction required for weight-space (`operator`/`subspace`) peels.
+
+    At default `min_explained=0.15`, yields `1/3` (`kl_sym <= (2/3) * kl_zero`, i.e., `kl_zero >= 1.5 * kl_sym`).
+    """
+    return max(1.0 / 3.0, min(0.90, 2.0 * max(0.0, float(min_explained))))
+
+
+def _cand_effective_units(cand: PeeledCircuit) -> float:
+    """Effective peeled unit count for rate-distortion budgeting (energy-weighted for weight-space peels)."""
+    n_u = float(max(1, len(cand.units)))
+    if cand.peel_mode != "unit" and float(cand.peeled_energy_frac) > 0.0:
+        return max(1.0, n_u * min(1.0, float(cand.peeled_energy_frac)))
+    return n_u
+
+
+def _effective_rd_cap_per_unit(
+    pcfg: PeelConfig,
+    total_live_units: int,
+) -> float | None:
+    """Scale-invariant per-unit rate-distortion cap `λ = rd_mult * (max_cum_kl / total_live_units)`.
+
+    Returns nats per peeled unit, or `None` when disabled (`rd_cap_mult <= 0` or non-finite).
+    """
+    mult = _RD_MULT_DEFAULT if pcfg.rd_cap_mult is None else float(pcfg.rd_cap_mult)
+    if mult <= 0.0 or not math.isfinite(mult):
+        return None
+    n_live = max(1, int(total_live_units))
+    return mult * (max(0.0, float(pcfg.max_cum_kl)) / float(n_live))
 
 
 def _effective_simplify_budgets(pcfg: PeelConfig, orig: asm.Listing) -> tuple[float, float]:
@@ -266,52 +452,10 @@ def _effective_simplify_budgets(pcfg: PeelConfig, orig: asm.Listing) -> tuple[fl
     if pcfg.simplify_max_tail_kl is not None:
         max_tail_eff = float(pcfg.simplify_max_tail_kl)
     else:
-        max_tail_eff = min(0.15, 0.25 * max(0.0, float(pcfg.max_cum_tail_kl)))
+        max_tail_eff = min(0.15, 0.25 * _effective_max_cum_tail_kl(pcfg))
         if orig.out < 256:
             max_tail_eff = min(max_tail_eff, 0.02)
     return max_kl_eff, max_tail_eff
-
-
-def _site_bar_weight(
-    lst: asm.Listing,
-    rs_lenses: lens.RSLenses | None,
-    layer: int,
-) -> float:
-    """Return normalized `[0, 1]` readout importance weight for `layer` (from BAR `mean_readout_rw` or depth)."""
-    if (
-        lst.routing_block_size > 0
-        and rs_lenses is not None
-        and rs_lenses.mean_readout_rw is not None
-        and len(rs_lenses.mean_readout_rw) > 1
-    ):
-        rw = np.asarray(rs_lenses.mean_readout_rw, dtype=np.float64)
-        bi = min(1 + (int(layer) // int(lst.routing_block_size)), int(rw.size) - 1)
-        banks = rw[1:]
-        if banks.size >= 2 and float(banks.max() - banks.min()) > 1e-6:
-            return float(np.clip((float(rw[bi]) - float(banks.min())) / float(banks.max() - banks.min()), 0.0, 1.0))
-    if lst.n_layers >= 4:
-        return float(np.clip(float(layer) / float(max(1, lst.n_layers - 1)), 0.0, 1.0))
-    return 0.0
-
-
-def _tier1_max_ma_ratio(
-    pcfg: PeelConfig,
-    lst: asm.Listing,
-    rs_lenses: lens.RSLenses | None,
-    layer: int,
-    r2_va: float,
-) -> float | None:
-    """Return BAR/depth-aware max global `kl_sym / kl_mean` ratio for a Tier-1 candidate, or `None` if exempt."""
-    if not pcfg.bar_kl_efficiency_gate:
-        return None
-    if float(r2_va) >= float(pcfg.tier1_ma_r2_exempt):
-        return None
-    w = _site_bar_weight(lst, rs_lenses, layer)
-    if w <= 1e-6:
-        return None
-    early = float(pcfg.tier1_ma_ratio_early)
-    late = float(pcfg.tier1_ma_ratio_late)
-    return float(np.clip(early - w * (early - late), min(early, late), max(early, late)))
 
 
 def _effective_tail_cap(max_cum_tail_kl: float, cur_tail_kl: float | None) -> float:
@@ -322,39 +466,12 @@ def _effective_tail_cap(max_cum_tail_kl: float, cur_tail_kl: float | None) -> fl
     return cap
 
 
-def _band_peel_cfg(
-    pcfg: PeelConfig,
-    b_idx: int,
-    n_bands: int,
-    *,
-    base_kl: float = 0.0,
-    base_tail_kl: float = 0.0,
-) -> PeelConfig:
-    """Scale remaining `(max_cum_kl, max_cum_tail_kl)` budget above `(base_kl, base_tail_kl)` across depth."""
-    if not pcfg.progressive_budget or n_bands < 4:
-        return pcfg
-    floor = max(0.05, min(1.0, float(pcfg.progressive_budget_floor)))
-    frac_depth = float(b_idx + 1) / float(n_bands)
-    scale = floor + (1.0 - floor) * frac_depth
-    bcfg = copy.copy(pcfg)
-    b_kl = max(0.0, float(base_kl))
-    b_tkl = max(0.0, float(base_tail_kl))
-    rem_kl = max(0.0, float(pcfg.max_cum_kl) - b_kl)
-    rem_tkl = max(0.0, float(pcfg.max_cum_tail_kl) - b_tkl)
-    bcfg.max_cum_kl = min(float(pcfg.max_cum_kl), b_kl + rem_kl * scale)
-    bcfg.max_cum_tail_kl = max(b_tkl, min(float(pcfg.max_cum_tail_kl), b_tkl + rem_tkl * scale))
-    return bcfg
-
-
 def _resolve_peel_cfg(cfg: PeelConfig | None, orig: asm.Listing) -> PeelConfig:
     """Return `cfg` if given, else default `PeelConfig` scaled to `orig.out`."""
     if cfg is not None:
         return cfg
     return PeelConfig(
-        max_cum_tail_kl=(0.25 if orig.out < 256 else 0.75),
         max_commits_per_step=(256 if orig.out >= 4096 else 32),
-        min_tier1_r2=(0.15 if orig.out >= 4096 else PeelConfig.min_tier1_r2),
-        rare_max_fire_rate=(0.035 if orig.out >= 4096 else PeelConfig.rare_max_fire_rate),
     )
 
 

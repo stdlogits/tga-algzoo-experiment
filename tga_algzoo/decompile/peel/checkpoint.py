@@ -33,6 +33,8 @@ from .bridges import (
     _draft_stats_from_hidden,
     _draft_top1_and_margin_from_hidden,
     _draft_top1_from_hidden,
+    _effective_max_cum_tail_kl,
+    _effective_probe_max_kl_inc,
     _effective_simplify_budgets,
     _effective_tail_cap,
     _eval_bridge_delta,
@@ -3409,25 +3411,28 @@ def _recalibrate_site_bridges(
                 if ckpt.orig.out == 1:
                     split_ok = (1.0 - new_guard_kl) >= pcfg.min_cum_r2
                 else:
-                    g_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, best_guard_tail_kl)
+                    eff_tail_r = _effective_max_cum_tail_kl(pcfg)
+                    eff_probe_inc_r = _effective_probe_max_kl_inc(pcfg)
+                    g_tail_cap = _effective_tail_cap(eff_tail_r, best_guard_tail_kl)
                     split_ok = (
                         new_guard_kl <= float(pcfg.max_cum_kl) + 1e-12
                         and new_guard_tail_kl <= g_tail_cap + 1e-12
-                        and new_probe_kl <= float(probe_base_kl) + float(pcfg.probe_max_kl_inc) + 1e-12
+                        and new_probe_kl <= float(probe_base_kl) + eff_probe_inc_r + 1e-12
                     )
             else:
                 new_probe_kl = new_kl
                 if ckpt.orig.out > 1:
-                    split_ok = new_probe_kl <= float(probe_base_kl) + float(pcfg.probe_max_kl_inc) + 1e-12
+                    split_ok = new_probe_kl <= float(probe_base_kl) + _effective_probe_max_kl_inc(pcfg) + 1e-12
 
         if ckpt.orig.out == 1:
             assert new_r2 is not None
             prev_r2 = best_r2 if best_r2 is not None else (1.0 - best_kl)
             improved = (new_r2 > prev_r2 + 1e-7) and split_ok
         else:
+            eff_tail_r2 = _effective_max_cum_tail_kl(pcfg)
             tail_cap_r = max(
-                float(pcfg.max_cum_tail_kl),
-                (float(best_tail) + 1e-4) if best_tail is not None else float(pcfg.max_cum_tail_kl),
+                eff_tail_r2,
+                (float(best_tail) + 1e-4) if best_tail is not None else eff_tail_r2,
             )
             improved = (new_kl < best_kl - 1e-7) and (new_tail <= tail_cap_r) and split_ok
 

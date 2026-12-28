@@ -377,7 +377,7 @@ def test_probes_and_peel_with_probes_and_seed_streams():
     assert guard_fid["cum_kl"] <= 0.05 and guard_fid["cum_tail_kl"] <= 0.25
 
 
-def test_peel_post_draft_r_refine_and_progressive_budget(tmp_path):
+def test_peel_post_draft_r_refine_and_rd_cap(tmp_path):
     """Verify post-draft `r-refine` commit, pure v4 two-stage `(define draft ...)` + `(define top (argmax draft))`,
     save/load round-trip, `run_hybrid` exactness (both logits and `return_hidden=True`), and progressive depth budget."""
     d, V, n = 8, 6, 6
@@ -500,20 +500,18 @@ def test_peel_post_draft_r_refine_and_progressive_budget(tmp_path):
     assert legacy_re.circuits[0].draft_trig == []
     assert legacy_re.circuits[0].score_exprs == [v4_refine]
 
-    # Mechanism 5B: Progressive depth budget scaling schedule
-    base_cfg = peel.PeelConfig(max_cum_kl=0.10, max_cum_tail_kl=0.75, progressive_budget=True, progressive_budget_floor=0.55)
-    c0 = peel._band_peel_cfg(base_cfg, 0, 16)
-    c7 = peel._band_peel_cfg(base_cfg, 7, 16)
-    c15 = peel._band_peel_cfg(base_cfg, 15, 16)
-    assert abs(c0.max_cum_kl - 0.10 * (0.55 + 0.45 * (1 / 16))) < 1e-9
-    assert abs(c7.max_cum_kl - 0.10 * (0.55 + 0.45 * (8 / 16))) < 1e-9
-    assert abs(c15.max_cum_kl - 0.10) < 1e-9
-    assert c0.max_cum_tail_kl < c7.max_cum_tail_kl < c15.max_cum_tail_kl == 0.75
-    assert peel._band_peel_cfg(base_cfg, 0, 2).max_cum_kl == 0.10
-    off_cfg = peel.PeelConfig(max_cum_kl=0.10, max_cum_tail_kl=0.75, progressive_budget=False)
-    assert peel._band_peel_cfg(off_cfg, 0, 16).max_cum_kl == 0.10
+    # Scale-invariant rate-distortion cap: λ = rd_mult * (max_cum_kl / total_live_units)
+    base_cfg = peel.PeelConfig(max_cum_kl=0.50)
+    assert abs(peel._effective_max_cum_tail_kl(base_cfg) - 5.0) < 1e-9
+    assert abs(peel._effective_max_step_kl_inc(base_cfg) - 0.10) < 1e-9
+    assert abs(peel._effective_probe_max_kl_inc(base_cfg) - 0.10) < 1e-9
+    rd_1k = peel._effective_rd_cap_per_unit(base_cfg, 1000)
+    rd_10k = peel._effective_rd_cap_per_unit(base_cfg, 10000)
+    assert rd_1k is not None and rd_10k is not None
+    assert abs(rd_1k - 10.0 * rd_10k) < 1e-12
+    assert peel._effective_rd_cap_per_unit(peel.PeelConfig(max_cum_kl=0.50, rd_cap_mult=0.0), 1000) is None
 
-    # End-to-end progressive budget recording inside 4-layer `peel_loop` on CPU
+    # End-to-end RD cap & `kl_frac` entropy scaling inside 4-layer `peel_loop` on CPU
     l4 = asm.Listing(
         arch="btga", n=n, readout="all", causal=False, pos_embed=False,
         heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
@@ -523,15 +521,28 @@ def test_peel_post_draft_r_refine_and_progressive_budget(tmp_path):
     res4 = peel.peel_loop(
         ckpt4, x[:16], layers_per_band=1, max_outer_rounds=1,
         cfg=peel.PeelConfig(
-            max_cum_kl=0.10, max_cum_tail_kl=0.40, progressive_budget=True, progressive_budget_floor=0.55,
+            max_cum_kl=0.10, max_cum_tail_kl=0.40,
             simplify_first=False, use_search=False, device="cpu", dtype=dt,
         ),
         device="cpu", dtype=dt,
     )
-    b_recs = res4["sweeps"][0]["bands"]
-    assert len(b_recs) == 4
-    b_kls = [r["band_max_cum_kl"] for r in b_recs]
-    assert b_kls[0] < b_kls[1] < b_kls[2] < b_kls[3] == 0.10
+    b_recs_t1 = res4["sweeps"][0]["bands"]
+    assert len(b_recs_t1) == 4
+    # Every band receives full `max_cum_kl=0.10` with Pass-1 backbone `rd_cap_per_unit = 8 * (0.10 / 1)`!
+    assert all(abs(r["band_max_cum_kl"] - 0.10) < 1e-9 for r in b_recs_t1)
+    assert abs(b_recs_t1[0]["rd_cap_per_unit"] - 0.8) < 1e-6
+
+    # Verify dimensionless `kl_frac` resolves `resolved_max_cum_kl == kl_frac * base_entropy` end-to-end!
+    ckpt4_f = peel.DecompileCheckpoint(l4)
+    res4_f = peel.peel_loop(
+        ckpt4_f, x[:16], layers_per_band=2, max_outer_rounds=1,
+        cfg=peel.PeelConfig(
+            kl_frac=0.15, simplify_first=False, use_search=False, device="cpu", dtype=dt,
+        ),
+        device="cpu", dtype=dt,
+    )
+    assert "base_entropy" in res4_f and res4_f["base_entropy"] > 0.1
+    assert abs(res4_f["resolved_max_cum_kl"] - 0.15 * res4_f["base_entropy"]) < 1e-4
 
 
 def test_peel_polysemantic_cond_and_rare_tail_stratified():
@@ -1060,18 +1071,12 @@ def test_peel_tok_scalar_and_tok_proj_large_vocab_roundtrip(tmp_path):
     assert torch.allclose(hid_before, hid_after, atol=1e-6)
 
 
-def test_peel_max_cum_tail_kl_non_deadlock_and_progressive_baseline():
-    """Post-simplify baseline tail KL exceeding `max_cum_tail_kl` must NOT deadlock Tier-1 commits,
-    progressive depth budgets, or `_recalibrate_site_bridges`, and recalibration preserves merged W_old."""
-    # 1. `_effective_tail_cap` & `_band_peel_cfg` baseline interpolation
+def test_peel_max_cum_tail_kl_non_deadlock():
+    """Post-simplify baseline tail KL exceeding `max_cum_tail_kl` must NOT deadlock Tier-1 commits
+    or `_recalibrate_site_bridges`, and recalibration preserves merged W_old."""
+    # 1. `_effective_tail_cap` non-deadlock floor
     assert peel._effective_tail_cap(0.25, 0.10) == 0.25
     assert abs(peel._effective_tail_cap(0.25, 0.90) - 0.95) < 1e-9
-
-    base_cfg = peel.PeelConfig(max_cum_kl=0.10, max_cum_tail_kl=0.75, progressive_budget=True, progressive_budget_floor=0.55)
-    b0 = peel._band_peel_cfg(base_cfg, 0, 8, base_kl=0.04, base_tail_kl=0.40)
-    b7 = peel._band_peel_cfg(base_cfg, 7, 8, base_kl=0.04, base_tail_kl=0.40)
-    assert b0.max_cum_kl > 0.04 and b0.max_cum_tail_kl > 0.40
-    assert abs(b7.max_cum_kl - 0.10) < 1e-9 and abs(b7.max_cum_tail_kl - 0.75) < 1e-9
 
     # 2. Construct a small model whose `remainder` is slightly perturbed so baseline `cur_tail_kl > max_cum_tail_kl`
     d, V, n = 8, 6, 6
@@ -1921,7 +1926,7 @@ def test_router_seed_stream_layers_and_pass1_dangling_ref_guard(monkeypatch):
         ckpt_g, x,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            max_commits_per_step=4, min_tier1_r2=0.5, max_cum_kl=-1.0,
+            max_commits_per_step=4, min_explained=0.5, max_cum_kl=-1.0,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -2407,7 +2412,7 @@ def test_peel_wu_space_tok_proj_induction_and_roundtrip(tmp_path, monkeypatch):
         ckpt, x,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            tier1_beat_mean_ablate=False, min_tier1_r2=0.50,
+            tier1_beat_mean_ablate=False, min_explained=0.50,
             max_cum_kl=2.0, max_cum_tail_kl=10.0, max_step_kl_inc=2.0,
             device="cpu", dtype=torch.float32,
         ),
@@ -2501,7 +2506,7 @@ def test_peel_r_refine_non_final_layer_site_bridge_and_roundtrip(tmp_path, monke
         layer_range=(1, 2),
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            min_tier1_r2=0.50, max_cum_kl=0.05, max_cum_tail_kl=0.10,
+            min_explained=0.50, max_cum_kl=0.05, max_cum_tail_kl=0.10,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -2527,60 +2532,108 @@ def test_peel_r_refine_non_final_layer_site_bridge_and_roundtrip(tmp_path, monke
     assert "(define top (argmax draft))" in txt and "(vote (= top 1) (vec 2) 1.5)" in txt
 
 
-def test_peel_bar_weight_kl_efficiency_gate():
-    """Track 2A #3a: BAR readout-weight / depth gate tightens `max_ma_ratio` from `0.95` on early
-    low-BAR banks to `0.65` on late high-BAR banks when `r2_va < 0.50`, while exempting `r2_va >= 0.50`."""
+def test_peel_unified_min_explained_kl_frac_and_rate_distortion_cap():
+    """Unified 3-knob config & rate-distortion cap:
+      1. `min_explained` consistently derives Tier-1/Tier-2/backbone/subspace/recruit R² floors,
+         mean-ablation beat ratios, and weight-space double-gate causal necessity ratio.
+      2. `kl_frac` scales `max_cum_kl` cleanly from base output entropy `H(p_orig)`.
+      3. Rate-distortion cap `λ = rd_mult * (max_cum_kl / total_live_units)` rejects a 1-unit budget
+         hog at a given ΔKL while accepting a multi-unit bank at the exact same total ΔKL!
+    """
+    import math
     from types import SimpleNamespace
+    import pytest
+    from tga_algzoo.decompile import ledger as ledger_mod
+    from tga_algzoo.decompile.peel import commit as commit_mod
 
-    lst_bar = SimpleNamespace(routing_block_size=4, n_layers=16)
-    # Realistic atto-like bank readout weights: Bank 0 (embed)=0.05, Bank 1=0.04, Bank 2=0.08, Bank 3=0.35, Bank 4=0.48
-    rs_mock = SimpleNamespace(mean_readout_rw=np.array([0.05, 0.04, 0.08, 0.35, 0.48], dtype=np.float64))
-    pcfg = peel.PeelConfig(
-        bar_kl_efficiency_gate=True,
-        tier1_ma_ratio_early=0.95,
-        tier1_ma_ratio_late=0.65,
-        tier1_ma_r2_exempt=0.50,
-    )
+    # 0. `DecompileConfig` derives tail & simplify budgets cleanly from `max_causal_kl`
+    dcfg_def = ledger_mod.DecompileConfig()
+    assert abs(float(dcfg_def.max_causal_tail_kl) - 1.0) < 1e-6
+    assert abs(float(dcfg_def.simplify_max_kl) - 0.025) < 1e-6
+    assert abs(float(dcfg_def.simplify_max_tail_kl) - 0.20) < 1e-6
+    dcfg_hi = ledger_mod.DecompileConfig(max_causal_kl=0.54)
+    assert abs(float(dcfg_hi.max_causal_tail_kl) - 3.0) < 1e-5
+    dcfg_lo = ledger_mod.DecompileConfig(max_causal_kl=0.05)
+    assert float(dcfg_lo.simplify_max_kl) < 0.01 and float(dcfg_lo.max_causal_tail_kl) < 0.30
 
-    # Early Bank 1 (L0..L3): w == 0.0 -> None (standard 0.95/0.98)
-    assert peel._site_bar_weight(lst_bar, rs_mock, 0) < 1e-6
-    assert peel._tier1_max_ma_ratio(pcfg, lst_bar, rs_mock, 0, 0.25) is None
-    # Late Bank 3 (L8..L11) & Bank 4 (L12..L15): tightly gated for weak r2 < 0.50!
-    r_b3 = peel._tier1_max_ma_ratio(pcfg, lst_bar, rs_mock, 10, 0.25)
-    r_b4 = peel._tier1_max_ma_ratio(pcfg, lst_bar, rs_mock, 14, 0.25)
-    assert r_b3 is not None and 0.70 < r_b3 < 0.78
-    assert r_b4 is not None and abs(r_b4 - 0.65) < 1e-6
-    # Clean r2 >= 0.50 circuits are exempt on ALL banks!
-    assert peel._tier1_max_ma_ratio(pcfg, lst_bar, rs_mock, 14, 0.60) is None
+    # 1. Unified derivation from `min_explained`
+    cfg_def = peel.PeelConfig()  # min_explained=0.15
+    assert abs(peel._effective_tier1_r2(cfg_def) - 0.15) < 1e-9
+    assert abs(peel._effective_search_r2(cfg_def) - 0.45) < 1e-9
+    assert abs(peel._effective_backbone_r2(cfg_def) - 0.50) < 1e-9
+    assert abs(peel._effective_subspace_r2(cfg_def) - 0.55) < 1e-9
+    assert peel._effective_recruit_r2(cfg_def) == pytest.approx((0.35, 0.30))
+    assert peel._effective_ma_ratios(0.15) == pytest.approx((0.90, 0.95, 0.98))
+    assert peel._effective_ws_min_explained(0.15) == pytest.approx(1.0 / 3.0)
+    # Tightening `min_explained=0.30` monotonically tightens every derived bar!
+    cfg_hi = peel.PeelConfig(min_explained=0.30)
+    assert peel._effective_search_r2(cfg_hi) > peel._effective_search_r2(cfg_def)
+    assert peel._effective_backbone_r2(cfg_hi) > peel._effective_backbone_r2(cfg_def)
+    assert peel._effective_subspace_r2(cfg_hi) > peel._effective_subspace_r2(cfg_def)
+    assert peel._effective_ma_ratios(0.30)[0] < peel._effective_ma_ratios(0.15)[0]
+    assert peel._effective_ws_min_explained(0.30) == pytest.approx(0.60)
 
-    # Verify `_check_mean_ablate_beat` enforces `max_global_ma_ratio=0.65` strictly!
+    # Verify `_check_mean_ablate_beat` tightens smoothly with `min_explained`
     B, T, V = 4, 8, 6
     base = torch.zeros((B, T, V), dtype=torch.float32)
     base_lse = peel._precompute_lse(base)
     mean_lg = base.clone()
     mean_lg[:, :, 0] = 2.0  # kl_mean ≈ 0.36 globally
     cand_weak = base.clone()
-    cand_weak[:, :, 0] = 1.75  # kl_sym / kl_mean ≈ 0.76 (passes 0.95, FAILS 0.65!)
+    cand_weak[:, :, 0] = 1.75  # kl_sym / kl_mean ≈ 0.76 (passes min_explained=0.15 -> 0.95, fails 0.90 -> 0.70!)
     cand_strong = base.clone()
-    cand_strong[:, :, 0] = 1.2  # kl_sym / kl_mean ≈ 0.36 (passes BOTH 0.95 and 0.65!)
+    cand_strong[:, :, 0] = 1.2  # kl_sym / kl_mean ≈ 0.36 (passes both!)
 
-    ok_w_early, ks_w, km_w = peel._check_mean_ablate_beat(
+    ok_w_lo, ks_w, km_w = peel._check_mean_ablate_beat(
         cand_weak, mean_lg, use_hidden_kl=False, prepared_rem=None, pos_mask_val=None,
         active_mask_val=None, hyb_logits_val=base, hyb_lse_val=base_lse,
-        hyb_ent_val=None, hyb_expw_val=None, max_global_ma_ratio=0.95,
+        hyb_ent_val=None, hyb_expw_val=None, min_explained=0.15,
     )
-    ok_w_late, _, _ = peel._check_mean_ablate_beat(
+    ok_w_hi, _, _ = peel._check_mean_ablate_beat(
         cand_weak, mean_lg, use_hidden_kl=False, prepared_rem=None, pos_mask_val=None,
         active_mask_val=None, hyb_logits_val=base, hyb_lse_val=base_lse,
-        hyb_ent_val=None, hyb_expw_val=None, max_global_ma_ratio=0.65,
+        hyb_ent_val=None, hyb_expw_val=None, min_explained=0.90,
     )
-    ok_s_late, _, _ = peel._check_mean_ablate_beat(
+    ok_s_hi, _, _ = peel._check_mean_ablate_beat(
         cand_strong, mean_lg, use_hidden_kl=False, prepared_rem=None, pos_mask_val=None,
         active_mask_val=None, hyb_logits_val=base, hyb_lse_val=base_lse,
-        hyb_ent_val=None, hyb_expw_val=None, max_global_ma_ratio=0.65,
+        hyb_ent_val=None, hyb_expw_val=None, min_explained=0.90,
     )
-    assert 0.65 < (ks_w / km_w) < 0.95
-    assert ok_w_early is True and ok_w_late is False and ok_s_late is True
+    assert 0.70 < (ks_w / km_w) < 0.95
+    assert ok_w_lo is True and ok_w_hi is False and ok_s_hi is True
+
+    # 2. `kl_frac` scales `max_cum_kl` from exact base output entropy `H(p_orig)`
+    # Uniform over V=6 -> H = ln(6) ≈ 1.79176 nats
+    orig_mock = SimpleNamespace(out=V)
+    rcfg, h_ent = peel._resolve_kl_budget_from_entropy(
+        peel.PeelConfig(kl_frac=0.15), orig_mock, orig_logits_val=base, orig_lse_val=base_lse,
+    )
+    assert h_ent is not None and abs(h_ent - math.log(V)) < 1e-5
+    assert abs(rcfg.max_cum_kl - 0.15 * math.log(V)) < 1e-5 and rcfg.kl_frac is None
+
+    # 3. Scale-invariant rate-distortion cap in `_eval_cum_and_split_kl`
+    # Fake a 10,000-unit model with max_cum_kl=0.50 and rd_cap_mult=32 -> λ = 0.0016 nats/unit.
+    # Perturb logits so ΔKL ≈ 0.012 nats (well below max_step_kl_inc=0.10 and max_cum_kl=0.50):
+    #   - 1-unit commit: cap = 0.0016 < 0.012 -> REJECTED!
+    #   - 16-unit bank:  cap = 0.0256 > 0.012 -> ACCEPTED!
+    ckpt_mock = SimpleNamespace(orig=SimpleNamespace(out=V), live_after_simplify_units=10000)
+    cand_rd = base.clone()
+    cand_rd[:, :, 0] = 0.40  # ΔKL ≈ 0.012 nats
+    cfg_rd = peel.PeelConfig(max_cum_kl=0.50)
+    ok_1u, kl_rd, _, _, _, _, _, _ = commit_mod._eval_cum_and_split_kl(
+        ckpt_mock, cand_rd, base, cfg_rd,
+        use_hidden_kl=False, pos_mask_val=None, prepared_rem=None,
+        orig_lse_val=base_lse, orig_ent_val=None, orig_expw_val=None,
+        k_b=1, cur_cum_kl=0.0, cur_cum_tail_kl=0.0, batch_eff_units=1.0,
+    )
+    ok_16u, _, _, _, _, _, _, _ = commit_mod._eval_cum_and_split_kl(
+        ckpt_mock, cand_rd, base, cfg_rd,
+        use_hidden_kl=False, pos_mask_val=None, prepared_rem=None,
+        orig_lse_val=base_lse, orig_ent_val=None, orig_expw_val=None,
+        k_b=1, cur_cum_kl=0.0, cur_cum_tail_kl=0.0, batch_eff_units=16.0,
+    )
+    assert 0.002 < kl_rd < 0.025
+    assert ok_1u is False and ok_16u is True
 
 
 def test_peel_multibranch_union_aggregation_before_zeroing(monkeypatch):
@@ -2642,7 +2695,7 @@ def test_peel_multibranch_union_aggregation_before_zeroing(monkeypatch):
         ckpt, x,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            min_tier1_r2=0.15, max_cum_kl=0.02, max_cum_tail_kl=0.05,
+            min_explained=0.15, max_cum_kl=0.02, max_cum_tail_kl=0.05,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -2734,7 +2787,7 @@ def test_peel_stream_fitted_rare_bridge_and_band_rare_packing(monkeypatch):
         ckpt, x_gen, x_stream=x_stream, stream_stats=st,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            rare_bridge_min_tr_active=16, min_tier1_r2=0.50,
+            rare_bridge_min_tr_active=16, min_explained=0.50,
             max_cum_kl=0.05, max_cum_tail_kl=0.20,
             device="cpu", dtype=torch.float32,
         ),
@@ -3125,7 +3178,7 @@ def test_r_confidence_end_to_end_commit_build_save_load(monkeypatch, tmp_path):
         ckpt, x,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            min_tier1_r2=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
+            min_explained=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -3218,7 +3271,7 @@ def test_lazy_stream_inlining_without_silent_drop(monkeypatch):
         ckpt, x,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            min_tier1_r2=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
+            min_explained=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -3307,7 +3360,7 @@ def test_stage1b_rare_refit_deps_packed_last_readout_and_no_recal(monkeypatch):
         ckpt, x_gen, x_stream=x_stream, stream_stats=st,
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            rare_bridge_min_tr_active=16, min_tier1_r2=0.5,
+            rare_bridge_min_tr_active=16, min_explained=0.5,
             max_cum_kl=0.05, max_cum_tail_kl=0.20,
             device="cpu", dtype=torch.float32,
         ),
@@ -3409,7 +3462,7 @@ def test_ind_copy_pwo_subspace_and_final_layer_output_tok_scalar(monkeypatch):
         cfg=peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
             max_discrete_table=2,
-            min_tier1_r2=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
+            min_explained=0.5, max_cum_kl=0.1, max_cum_tail_kl=0.3,
             device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -3529,7 +3582,7 @@ def test_zero_val_split_selection_leakage_and_recalibrate_guards(monkeypatch):
     cfg_leak = peel.PeelConfig(
         simplify_first=False, use_mechanistic=True, use_search=False,
         recruit_ensembles=False,
-        min_tier1_r2=0.3, max_cum_kl=0.5, max_cum_tail_kl=1.0,
+        min_explained=0.3, max_cum_kl=0.5, max_cum_tail_kl=1.0,
         recalibrate_site_bridges=False,
         device="cpu", dtype=torch.float32,
     )
@@ -4123,7 +4176,7 @@ def test_a1_operator_wo_subtraction_multiplexed_induction_and_roundtrip(tmp_path
     pcfg = peel.PeelConfig(
         use_mechanistic=True, use_search=False, simplify_first=False,
         max_cum_kl=0.10, max_cum_tail_kl=0.50, max_step_kl_inc=0.05,
-        min_tier1_r2=0.15, device="cpu", dtype=torch.float32,
+        min_explained=0.15, device="cpu", dtype=torch.float32,
     )
     rec = peel.peel_step(ckpt, x, cfg=pcfg, device="cpu", dtype=torch.float32)
     assert len(rec["committed"]) == 1
@@ -4298,7 +4351,7 @@ def test_a1_subspace_wo_projection_multiplexed_bank_and_double_gate(tmp_path, mo
     pcfg = peel.PeelConfig(
         use_mechanistic=True, use_search=False, simplify_first=False,
         max_cum_kl=0.05, max_cum_tail_kl=0.25, max_step_kl_inc=0.05,
-        min_tier1_r2=0.30, subspace_min_r2=0.55, device="cpu", dtype=torch.float32,
+        min_explained=0.15, device="cpu", dtype=torch.float32,
     )
     rec = peel.peel_step(ckpt, x, cfg=pcfg, device="cpu", dtype=torch.float32)
     assert len(rec["committed"]) == 1
@@ -4454,17 +4507,18 @@ def test_u8_two_tier_schedule_prioritizes_late_backbone_before_early_low_r2(monk
 
     ckpt4 = peel.DecompileCheckpoint(lst4)
     pcfg4 = peel.PeelConfig(
-        two_tier_schedule=True, tier1_backbone_r2=0.50, min_tier1_r2=0.15,
+        two_tier_schedule=True, min_explained=0.15,
         max_cum_kl=0.50, max_cum_tail_kl=2.0, max_step_kl_inc=0.25,
-        progressive_budget=False, simplify_first=False, use_search=False,
+        simplify_first=False, use_search=False,
         device="cpu", dtype=torch.float32,
     )
     res4 = peel.peel_loop(ckpt4, x, layers_per_band=1, max_outer_rounds=1, cfg=pcfg4, device="cpu", dtype=torch.float32)
 
-    # Pass 1 (`schedule_tier == 1`) + Pass 2 (`schedule_tier == 2`) both ran!
+    # Pass 1 (`schedule_tier == 1`) + Pass 2 (`schedule_tier == 2`) both ran, with tighter RD cap in Pass 1!
     assert len(res4["sweeps"]) == 2
     assert res4["sweeps"][0]["schedule_tier"] == 1
     assert res4["sweeps"][1]["schedule_tier"] == 2
+    assert res4["sweeps"][0]["bands"][0]["rd_cap_per_unit"] < res4["sweeps"][1]["bands"][0]["rd_cap_per_unit"]
 
     pass1_committed = [nm for b in res4["sweeps"][0]["bands"] for nm in b["committed"]]
     pass2_committed = [nm for b in res4["sweeps"][1]["bands"] for nm in b["committed"]]
@@ -4482,7 +4536,7 @@ def test_u8_two_tier_schedule_prioritizes_late_backbone_before_early_low_r2(monk
     res_mb = peel.peel_loop(
         ckpt4_mb, x, layers_per_band=1, max_bands=2, max_outer_rounds=1,
         cfg=peel.PeelConfig(
-            two_tier_schedule=False, min_tier1_r2=0.15, max_cum_kl=0.50, max_cum_tail_kl=2.0,
+            two_tier_schedule=False, min_explained=0.15, max_cum_kl=0.50, max_cum_tail_kl=2.0,
             simplify_first=False, use_search=False, device="cpu", dtype=torch.float32,
         ),
         device="cpu", dtype=torch.float32,
@@ -5044,7 +5098,7 @@ def test_wave3c_draft_entropy_r_confidence_roundtrip_and_check_program(tmp_path,
     pcfg = peel.PeelConfig(
         use_mechanistic=True, use_search=False, simplify_first=False,
         max_cum_kl=0.05, max_cum_tail_kl=0.25, max_step_kl_inc=0.05,
-        min_tier1_r2=0.30, device="cpu", dtype=torch.float32,
+        min_explained=0.30, device="cpu", dtype=torch.float32,
     )
     rec = peel.peel_step(ckpt, x, cfg=pcfg, device="cpu", dtype=torch.float32)
     assert len(rec["committed"]) == 1
@@ -6067,7 +6121,7 @@ def test_wave5c_multibranch_hoists_bank_delta_from_run(monkeypatch):
 
     cfg = peel.PeelConfig(
         simplify_first=False, use_search=False, use_mechanistic=True,
-        recruit_ensembles=False, min_tier1_r2=-1.0,
+        recruit_ensembles=False, min_explained=-1.0,
         tier1_beat_mean_ablate=False, max_cum_kl=10.0, max_step_kl_inc=10.0,
         chunk_size=32,
     )
@@ -6215,7 +6269,7 @@ def test_wave6c_never_mix_predraft_and_site_r_refine_in_batch(monkeypatch):
 
     cfg = peel.PeelConfig(
         simplify_first=False, use_search=False, use_mechanistic=True,
-        recruit_ensembles=False, min_tier1_r2=-1.0,
+        recruit_ensembles=False, min_explained=-1.0,
         tier1_beat_mean_ablate=False, max_cum_kl=10.0, max_step_kl_inc=10.0,
         commit_batch_size=8, chunk_size=32,
     )
@@ -6696,7 +6750,7 @@ def test_wave6c_gpu_sylvester_metric_solve_parity():
     )
     cfg40 = peel.PeelConfig(
         simplify_first=False, use_search=False, use_mechanistic=True,
-        use_metric_bridges=True, min_tier1_r2=-1.0, tier1_beat_mean_ablate=False,
+        use_metric_bridges=True, min_explained=-1.0, tier1_beat_mean_ablate=False,
         max_cum_kl=10.0, max_step_kl_inc=10.0, device=accel, dtype=torch.float32,
     )
     peel.peel_step(ckpt40, x40, cfg=cfg40, layer_range=(0, 1), device=dev_g, dtype=torch.float32, _cache=cache40)
@@ -8388,7 +8442,7 @@ def test_wave11b_post_draft_vocab_gemm_amortized_for_small_perturbation(monkeypa
         monkeypatch.setattr(dec_mod, "decompile", lambda *a, **kw: fake_dres)
         pcfg = peel.PeelConfig(
             simplify_first=False, use_mechanistic=True, use_search=False,
-            min_tier1_r2=0.1, max_cum_kl=10.0, max_cum_tail_kl=10.0,
+            min_explained=0.1, max_cum_kl=10.0, max_cum_tail_kl=10.0,
             tier1_beat_mean_ablate=False,
             device="cpu", dtype=torch.float32,
         )

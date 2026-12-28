@@ -19,8 +19,15 @@ from .bridges import (
     PeelConfig,
     PeeledCircuit,
     _PostDraftEntry,
+    _cand_effective_units,
     _compute_cand_lse_hidden,
+    _effective_ma_ratios,
+    _effective_max_cum_tail_kl,
+    _effective_max_step_kl_inc,
+    _effective_probe_max_kl_inc,
+    _effective_rd_cap_per_unit,
     _effective_tail_cap,
+    _effective_ws_min_explained,
     _eval_bridge_delta,
     _eval_tok_proj_features,
     _has_site_r_refine_bridges,
@@ -87,10 +94,11 @@ def _check_mean_ablate_beat(
     cand_lse: torch.Tensor | None = None,
     unit_active_mask_val: torch.Tensor | None = None,
     is_partial_branch: bool = False,
-    max_global_ma_ratio: float | None = None,
+    min_explained: float = 0.15,
 ) -> tuple[bool, float, float]:
     """Check whether `cand_out` beats `mean_out` globally AND on `active_mask_val` (pure KL / scalar err).
 
+    Thresholds derive directly from `min_explained` via `_effective_ma_ratios`.
     For verified partial-polysemantic branch commits (`is_partial_branch=True`), requires beating
     mean-ablation on symbolic active tokens (`active_mask_val`) and globally without rejecting due
     to unlifted sibling branches firing on `unit_active_mask_val`.
@@ -98,6 +106,7 @@ def _check_mean_ablate_beat(
     Returns `(passed, kl_sym, kl_mean)`.
     """
     eps_kl = 1e-5 if cand_out.dtype in (torch.bfloat16, torch.float16) else 1e-7
+    act_mult, glob_no_act_mult, glob_with_act_mult = _effective_ma_ratios(min_explained)
     check_unit_m = (not is_partial_branch) and (unit_active_mask_val is not None)
     if not use_hidden_kl and hyb_logits_val is not None and hyb_logits_val.shape[-1] == 1:
         lead_sh_s = tuple(hyb_logits_val.shape[:-1])
@@ -116,12 +125,10 @@ def _check_mean_ablate_beat(
                         has_sym_active = True
                     kl_sa, _ = _kl_tail(hyb_logits_val, cand_out, eff_mask)
                     kl_ma, _ = _kl_tail(hyb_logits_val, mean_out, eff_mask)
-                    if not (kl_sa <= kl_ma * 0.90 + eps_kl):
+                    if not (kl_sa <= kl_ma * act_mult + eps_kl):
                         beats_active = False
                         break
-        global_mult = 0.98 if (has_sym_active and beats_active) else 0.95
-        if max_global_ma_ratio is not None:
-            global_mult = min(global_mult, float(max_global_ma_ratio))
+        global_mult = glob_with_act_mult if (has_sym_active and beats_active) else glob_no_act_mult
         beats_global = kl_sym <= kl_mean * global_mult + eps_kl
         return (beats_global and beats_active), kl_sym, kl_mean
 
@@ -171,12 +178,10 @@ def _check_mean_ablate_beat(
     beats_active = True
     for mi_idx in range(len(sub_masks)):
         bi = 2 + 2 * mi_idx
-        if not (float(vals[bi]) <= float(vals[bi + 1]) * 0.90 + eps_kl):
+        if not (float(vals[bi]) <= float(vals[bi + 1]) * act_mult + eps_kl):
             beats_active = False
             break
-    global_mult = 0.98 if (has_sym_active and beats_active) else 0.95
-    if max_global_ma_ratio is not None:
-        global_mult = min(global_mult, float(max_global_ma_ratio))
+    global_mult = glob_with_act_mult if (has_sym_active and beats_active) else glob_no_act_mult
     beats_global = kl_sym <= kl_mean * global_mult + eps_kl
     return (beats_global and beats_active), kl_sym, kl_mean
 
@@ -202,7 +207,6 @@ class _Tier1Candidate:
     pred_mask_val: torch.Tensor | None = None
     site_weighted_var_va: float = 1.0
     seed_fallback: _Tier1Candidate | None = None
-    max_ma_ratio: float | None = None
     is_site_r_refine: bool = False
     allow_recalibrate: bool = True
     weight_deltas: list[tuple[str, np.ndarray]] | dict[Any, np.ndarray] | None = None
@@ -632,18 +636,20 @@ def _check_weight_space_double_gate(
     ref_ent_val: torch.Tensor | None,
     ref_expw_val: torch.Tensor | None,
     cand_lse: torch.Tensor | None = None,
+    min_explained: float = 0.15,
 ) -> tuple[bool, float, float, float | None]:
     """Strict Anti-FM1 Causal Necessity Beat for additive weight-space (`operator` / `subspace`) peels.
 
     Requires:
-      1. `KL_active(M_{W_O - ΔW_O} + 0) >= 1.5 * KL_active(M_{W_O - ΔW_O} + P_sym)`
-      2. `KL_active(M_{W_O - ΔW_O} + P_sym) < 0.75 * KL_active(M_{W_O - ΔW_O} + 0)` (with `KL_zero > eps`)
-      3. When `perm_out` is provided (wrong-key/permuted control):
+      1. `KL_active(M_{W_O - ΔW_O} + P_sym) <= (1 - f_ws) * KL_active(M_{W_O - ΔW_O} + 0)`
+         with `KL_zero > eps`, where `f_ws = _effective_ws_min_explained(min_explained)` (`1/3` at 0.15).
+      2. When `perm_out` is provided (wrong-key/permuted control):
          `KL_active(M_{W_O - ΔW_O} + P_sym(perm)) > KL_active(M_{W_O - ΔW_O} + P_sym) + eps`
 
     Returns `(passed, kl_sym_act, kl_zero_act, kl_perm_act)`.
     """
     eps_kl = 1e-5 if cand_out.dtype in (torch.bfloat16, torch.float16) else 1e-7
+    ws_max_ratio = 1.0 - _effective_ws_min_explained(min_explained)
     if not use_hidden_kl and ref_logits_val is not None and ref_logits_val.shape[-1] == 1:
         lead_sh = tuple(ref_logits_val.shape[:-1])
         pm_s = _align_mask_to_kl_shape(pos_mask_val, lead_sh, ref_logits_val.device)
@@ -659,7 +665,7 @@ def _check_weight_space_double_gate(
         kl_perm: float | None = None
         if perm_out is not None:
             kl_perm, _ = _kl_tail(ref_logits_val, perm_out, eff_m)
-        nec_ok = (kl_zero > eps_kl) and (kl_zero >= 1.5 * kl_sym) and (kl_sym < 0.75 * kl_zero)
+        nec_ok = (kl_zero > eps_kl) and (kl_sym <= ws_max_ratio * kl_zero + 1e-12)
         perm_ok = True if kl_perm is None else (kl_perm > kl_sym + eps_kl)
         return (nec_ok and perm_ok), kl_sym, kl_zero, kl_perm
 
@@ -698,7 +704,7 @@ def _check_weight_space_double_gate(
     kl_zero = float(vals[1])
     kl_perm = float(vals[2]) if kl_perm_v is not None else None
 
-    nec_ok = (kl_zero > eps_kl) and (kl_zero >= 1.5 * kl_sym) and (kl_sym < 0.75 * kl_zero)
+    nec_ok = (kl_zero > eps_kl) and (kl_sym <= ws_max_ratio * kl_zero + 1e-12)
     perm_ok = True if kl_perm is None else (kl_perm > kl_sym + eps_kl)
     return (nec_ok and perm_ok), kl_sym, kl_zero, kl_perm
 
@@ -718,13 +724,14 @@ def _eval_cum_and_split_kl(
     k_b: int,
     cur_cum_kl: float,
     cur_cum_tail_kl: float | None,
+    batch_eff_units: float | None = None,
     probe_base_kl: float | None = None,
     n_probe_val: int | None = None,
     cur_guard_kl: float | None = None,
     cur_guard_tail_kl: float | None = None,
     cur_probe_kl: float | None = None,
 ) -> tuple[bool, float, float, float | None, torch.Tensor | None, float | None, float | None, float | None]:
-    """Evaluate cumulative KL/R² and enforce either standard or split `(guard_abs + probe_rel)` budget."""
+    """Evaluate cumulative KL/R² and enforce cumulative, tail, blast-radius, and rate-distortion caps."""
     lse_cand: torch.Tensor | None = None
     cum_r2: float | None = None
     if use_hidden_kl:
@@ -745,19 +752,27 @@ def _eval_cum_and_split_kl(
             orig_logits_val, cand_out, pos_mask_val, base_lse=orig_lse_val,
         )
 
+    eff_tail_base = _effective_max_cum_tail_kl(pcfg)
+    eff_step_cap = _effective_max_step_kl_inc(pcfg)
+    eff_probe_inc = _effective_probe_max_kl_inc(pcfg)
+    rd_cap_u = _effective_rd_cap_per_unit(pcfg, ckpt.live_after_simplify_units)
+    rd_eps = 5e-5 if cand_out.dtype in (torch.bfloat16, torch.float16) else 1e-5
+    n_eff_u = float(k_b) if batch_eff_units is None else max(1.0, float(batch_eff_units))
+    rd_batch_cap = float("inf") if rd_cap_u is None else max(rd_eps, rd_cap_u * n_eff_u)
+
     if probe_base_kl is None:
         if ckpt.orig.out == 1:
             assert cum_r2 is not None
             cum_ok = cum_r2 >= pcfg.min_cum_r2
         else:
             step_inc = cum_kl - cur_cum_kl
-            batch_kl_cap = min(pcfg.max_step_kl_inc * k_b, pcfg.max_cum_kl - cur_cum_kl)
-            eff_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_cum_tail_kl)
+            batch_kl_cap = min(eff_step_cap * k_b, rd_batch_cap, pcfg.max_cum_kl - cur_cum_kl)
+            eff_tail_cap = _effective_tail_cap(eff_tail_base, cur_cum_tail_kl)
             cum_ok = (
                 cum_kl <= pcfg.max_cum_kl
                 and cum_tail_kl <= eff_tail_cap
                 and step_inc <= batch_kl_cap + 1e-12
-                and (step_inc / float(k_b)) <= pcfg.max_step_kl_inc
+                and (step_inc / float(k_b)) <= eff_step_cap + 1e-12
             )
         return cum_ok, cum_kl, cum_tail_kl, cum_r2, lse_cand, None, None, None
 
@@ -800,26 +815,26 @@ def _eval_cum_and_split_kl(
         else:
             g_base = cur_guard_kl if cur_guard_kl is not None else 0.0
             g_step = guard_kl - g_base
-            g_cap = min(pcfg.max_step_kl_inc * k_b, pcfg.max_cum_kl - g_base)
+            g_cap = min(eff_step_cap * k_b, rd_batch_cap, pcfg.max_cum_kl - g_base)
             # Prevent synthetic probe-domain commits from degrading general-prose `x_guard`!
             if cur_guard_kl is not None:
                 g_nondeg_cap = max(0.002 * k_b, 0.05 * max(0.0, pcfg.max_cum_kl - g_base))
                 g_cap = min(g_cap, g_nondeg_cap)
-            g_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_guard_tail_kl)
+            g_tail_cap = _effective_tail_cap(eff_tail_base, cur_guard_tail_kl)
             guard_ok = (
                 guard_kl <= pcfg.max_cum_kl
                 and guard_tail_kl <= g_tail_cap
                 and g_step <= g_cap + 1e-12
-                and (g_step / float(k_b)) <= pcfg.max_step_kl_inc
+                and (g_step / float(k_b)) <= eff_step_cap + 1e-12
             )
-            p_cap_abs = float(probe_base_kl) + float(pcfg.probe_max_kl_inc)
+            p_cap_abs = float(probe_base_kl) + eff_probe_inc
             p_base = cur_probe_kl if cur_probe_kl is not None else float(probe_base_kl)
             p_step = probe_kl - p_base
-            p_step_cap = min(pcfg.max_step_kl_inc * k_b, p_cap_abs - p_base)
+            p_step_cap = min(eff_step_cap * k_b, p_cap_abs - p_base)
             probe_ok = (
                 probe_kl <= p_cap_abs + 1e-12
                 and p_step <= p_step_cap + 1e-12
-                and (p_step / float(k_b)) <= pcfg.max_step_kl_inc
+                and (p_step / float(k_b)) <= eff_step_cap + 1e-12
             )
             cum_ok = guard_ok and probe_ok
         return cum_ok, cum_kl, cum_tail_kl, cum_r2, lse_cand, guard_kl, guard_tail_kl, probe_kl
@@ -829,14 +844,14 @@ def _eval_cum_and_split_kl(
         assert cum_r2 is not None
         cum_ok = cum_r2 >= pcfg.min_cum_r2
     else:
-        p_cap_abs = float(probe_base_kl) + float(pcfg.probe_max_kl_inc)
+        p_cap_abs = float(probe_base_kl) + eff_probe_inc
         p_base = cur_probe_kl if cur_probe_kl is not None else float(probe_base_kl)
         p_step = probe_kl - p_base
-        p_step_cap = min(pcfg.max_step_kl_inc * k_b, p_cap_abs - p_base)
+        p_step_cap = min(eff_step_cap * k_b, p_cap_abs - p_base)
         cum_ok = (
             probe_kl <= p_cap_abs + 1e-12
             and p_step <= p_step_cap + 1e-12
-            and (p_step / float(k_b)) <= pcfg.max_step_kl_inc
+            and (p_step / float(k_b)) <= eff_step_cap + 1e-12
         )
     return cum_ok, cum_kl, cum_tail_kl, cum_r2, lse_cand, None, None, probe_kl
 
@@ -1014,7 +1029,6 @@ def _commit_circuits_batched(
             active_mask_val=item.active_mask_val,
             unit_active_mask_val=(None if skip_unit_m else item.unit_active_mask_val),
             is_partial_branch=skip_unit_m,
-            max_global_ma_ratio=item.max_ma_ratio,
             encode_token=encode_token, device=device, dtype=dtype,
             cur_cum_kl=state.cur_kl, cur_cum_tail_kl=state.cur_tail_kl,
             probe_base_kl=probe_base_kl, n_probe_val=n_probe_val,
@@ -1157,6 +1171,7 @@ def _commit_circuits_batched(
         prepared_rem=prepared_rem, orig_lse_val=orig_lse_val,
         orig_ent_val=orig_ent_val, orig_expw_val=orig_expw_val,
         k_b=k_b, cur_cum_kl=state.cur_kl, cur_cum_tail_kl=state.cur_tail_kl,
+        batch_eff_units=sum(_cand_effective_units(it.cand) for it in batch),
         probe_base_kl=probe_base_kl, n_probe_val=n_probe_val,
         cur_guard_kl=state.cur_guard_kl, cur_guard_tail_kl=state.cur_guard_tail_kl,
         cur_probe_kl=state.cur_probe_kl,
@@ -1167,7 +1182,7 @@ def _commit_circuits_batched(
     kl_mean_b: float | None = None
     item_passed: list[bool] | None = None
     eps_kl = 1e-5 if cand_out.dtype in (torch.bfloat16, torch.float16) else 1e-7
-    batch_max_ma_ratio = min((it.max_ma_ratio for it in batch if it.max_ma_ratio is not None), default=None)
+    act_mult_b, glob_no_act_b, glob_with_act_b = _effective_ma_ratios(pcfg.min_explained)
     if batch_ok and pcfg.tier1_beat_mean_ablate and (mean_inj_b or mean_post_b):
         _refresh_hyb_ref_if_stale()
     has_hyb_ref = (
@@ -1232,7 +1247,7 @@ def _commit_circuits_batched(
                 hyb_lse_val=hyb_lse_ma,
                 hyb_ent_val=hyb_ent_ma,
                 hyb_expw_val=hyb_expw_ma,
-                max_global_ma_ratio=batch_max_ma_ratio,
+                min_explained=pcfg.min_explained,
             )
             lead_sh_b = tuple(hyb_lg_ma.shape[:-1])
             pm_b_s = _align_mask_to_kl_shape(pm_ma, lead_sh_b, hyb_lg_ma.device)
@@ -1247,7 +1262,7 @@ def _commit_circuits_batched(
                         if bool(eff_m.any()):
                             ks_i, _ = _kl_tail(hyb_lg_ma, cand_ma, eff_m)
                             km_i, _ = _kl_tail(hyb_lg_ma, mean_ma, eff_m)
-                            if not (ks_i <= km_i * 0.90 + eps_kl):
+                            if not (ks_i <= km_i * act_mult_b + eps_kl):
                                 item_passed[it_idx] = False
                                 batch_ok = False
                                 break
@@ -1312,13 +1327,11 @@ def _commit_circuits_batched(
             for mi_idx, owner_i in enumerate(mask_owner):
                 base_i = 2 + 2 * mi_idx
                 ks_i, km_i = float(vals[base_i]), float(vals[base_i + 1])
-                if not (ks_i <= km_i * 0.90 + eps_kl):
+                if not (ks_i <= km_i * act_mult_b + eps_kl):
                     beats_all_m = False
                     if owner_i is not None:
                         item_passed[owner_i] = False
-            global_mult_b = 0.98 if (has_active_b and beats_all_m) else 0.95
-            if batch_max_ma_ratio is not None:
-                global_mult_b = min(global_mult_b, float(batch_max_ma_ratio))
+            global_mult_b = glob_with_act_b if (has_active_b and beats_all_m) else glob_no_act_b
             beats_g = kl_sym_b <= kl_mean_b * global_mult_b + eps_kl
             batch_ok = beats_g and beats_all_m
 
@@ -1472,7 +1485,6 @@ def _commit_circuit_if_cum_ok(
     active_mask_val: torch.Tensor | None = None,
     unit_active_mask_val: torch.Tensor | None = None,
     is_partial_branch: bool = False,
-    max_global_ma_ratio: float | None = None,
     encode_token: Callable[[str], list[int]] | None = None,
     device: torch.device,
     dtype: torch.dtype,
@@ -1547,7 +1559,7 @@ def _commit_circuit_if_cum_ok(
                 max_resume_layer=eff_max_resume, max_resume_site=eff_max_resume_site,
             ).logits
 
-            # Gate (a): Hybrid fidelity against M_orig within cumulative/step/tail budgets
+            # Gate (a): Hybrid fidelity against M_orig within cumulative/step/tail/RD budgets
             (
                 cum_ok, cum_kl, cum_tail_kl, cum_r2, lse_cand_s,
                 guard_kl_s, guard_tail_kl_s, probe_kl_s,
@@ -1557,6 +1569,7 @@ def _commit_circuit_if_cum_ok(
                 prepared_rem=prepared_rem, orig_lse_val=orig_lse_val,
                 orig_ent_val=orig_ent_val, orig_expw_val=orig_expw_val,
                 k_b=1, cur_cum_kl=cur_cum_kl, cur_cum_tail_kl=cur_cum_tail_kl,
+                batch_eff_units=_cand_effective_units(cand),
                 probe_base_kl=probe_base_kl, n_probe_val=n_probe_val,
                 cur_guard_kl=cur_guard_kl, cur_guard_tail_kl=cur_guard_tail_kl,
                 cur_probe_kl=cur_probe_kl,
@@ -1611,6 +1624,7 @@ def _commit_circuit_if_cum_ok(
                 ref_ent_val=(ref_ent_eff[:n_ms] if (use_probe_slice and ref_ent_eff is not None) else ref_ent_eff),
                 ref_expw_val=(ref_expw_eff[:n_ms] if (use_probe_slice and ref_expw_eff is not None) else ref_expw_eff),
                 cand_lse=(lse_cand_s[:n_ms] if (use_probe_slice and lse_cand_s is not None) else lse_cand_s),
+                min_explained=pcfg.min_explained,
             )
             cand.local_kl = round(kl_sym_act, 6)
             cand.ctrl_kl = round(kl_zero_act, 6)
@@ -1679,6 +1693,7 @@ def _commit_circuit_if_cum_ok(
         prepared_rem=prepared_rem, orig_lse_val=orig_lse_val,
         orig_ent_val=orig_ent_val, orig_expw_val=orig_expw_val,
         k_b=1, cur_cum_kl=cur_cum_kl, cur_cum_tail_kl=cur_cum_tail_kl,
+        batch_eff_units=_cand_effective_units(cand),
         probe_base_kl=probe_base_kl, n_probe_val=n_probe_val,
         cur_guard_kl=cur_guard_kl, cur_guard_tail_kl=cur_guard_tail_kl,
         cur_probe_kl=cur_probe_kl,
@@ -1723,7 +1738,7 @@ def _commit_circuit_if_cum_ok(
             cand_lse=(lse_cand_s[:n_ms] if (use_probe_ma_s and lse_cand_s is not None) else lse_cand_s),
             unit_active_mask_val=(u_mask_s[:n_ms] if (use_probe_ma_s and u_mask_s is not None) else u_mask_s),
             is_partial_branch=eff_partial,
-            max_global_ma_ratio=max_global_ma_ratio,
+            min_explained=pcfg.min_explained,
         )
         cand.local_kl = round(kl_sym, 6)
         cand.ctrl_kl = round(kl_mean, 6)

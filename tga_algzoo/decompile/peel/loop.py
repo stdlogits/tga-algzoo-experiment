@@ -31,7 +31,12 @@ except ImportError:  # pragma: no cover
 from .bridges import (
     Hotspot,
     PeelConfig,
-    _band_peel_cfg,
+    _RD_MULT_BACKBONE,
+    _effective_backbone_r2,
+    _effective_max_cum_tail_kl,
+    _effective_max_step_kl_inc,
+    _effective_probe_max_kl_inc,
+    _effective_rd_cap_per_unit,
     _effective_tail_cap,
     _expand_inject_for_br,
     _has_site_r_refine_bridges,
@@ -40,6 +45,7 @@ from .bridges import (
     _kl_tail,
     _kl_tail_hidden,
     _precompute_lse,
+    _resolve_kl_budget_from_entropy,
     _resolve_peel_cfg,
     _scalar_r2,
 )
@@ -367,10 +373,6 @@ def peel_loop(
     tot_dead_heads = 0
     tot_dead_routers = 0
 
-    simplify_initial_info: dict[str, Any] | None = None
-    if pcfg.simplify_first and not ckpt.simplified_first_done:
-        simplify_initial_info = ckpt.simplify_initial(x[:vs], cfg=pcfg, device=dev, dtype=dt)
-
     # Thread one cross-band cache across all bands and outer sweeps!
     loop_cache = _PeelCache(
         orig_logits_val=(_orig_refs_in.get("orig_logits_val") if _orig_refs_in else None),
@@ -385,6 +387,49 @@ def peel_loop(
         ),
     )
     use_hidden_kl_loop = ckpt.orig.out >= 4096
+
+    # Resolve dimensionless `kl_frac * H(p_orig)` BEFORE `simplify_initial` (reusing cached orig refs!)
+    resolved_base_ent: float | None = None
+    if pcfg.kl_frac is not None and ckpt.orig.out > 1:
+        pm_val_e = None if pos_mask is None else pos_mask[vs:]
+        if use_hidden_kl_loop:
+            if loop_cache.orig_ent_val is None or loop_cache.orig_expw_val is None:
+                prep_o_e = _ensure_prep_orig(loop_cache, ckpt, dev, dt)
+                if loop_cache.prep_rem is None:
+                    loop_cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+                orig_hid_e = _interpret_logits_chunked(
+                    ckpt.orig, x[vs:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                    prepared=prep_o_e, return_hidden=True,
+                )
+                loop_cache.orig_ent_val, loop_cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
+                    orig_hid_e, prep_o_e.reads, cand_reads=loop_cache.prep_rem.reads,
+                )
+        else:
+            if loop_cache.orig_logits_val is None:
+                prep_o_e = _ensure_prep_orig(loop_cache, ckpt, dev, dt)
+                loop_cache.orig_logits_val = _interpret_logits_chunked(
+                    ckpt.orig, x[vs:], chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                    prepared=prep_o_e,
+                )
+            if loop_cache.orig_lse_val is None and loop_cache.orig_logits_val.shape[-1] > 1:
+                loop_cache.orig_lse_val = _precompute_lse(loop_cache.orig_logits_val)
+        pcfg, resolved_base_ent = _resolve_kl_budget_from_entropy(
+            pcfg, ckpt.orig,
+            orig_ent_val=loop_cache.orig_ent_val,
+            orig_logits_val=loop_cache.orig_logits_val,
+            orig_lse_val=loop_cache.orig_lse_val,
+            pos_mask_val=pm_val_e,
+        )
+
+    simplify_initial_info: dict[str, Any] | None = None
+    if pcfg.simplify_first and not ckpt.simplified_first_done:
+        old_rem_reads = ckpt.remainder.reads.copy()
+        simplify_initial_info = ckpt.simplify_initial(x[:vs], cfg=pcfg, device=dev, dtype=dt)
+        if not np.array_equal(ckpt.remainder.reads, old_rem_reads):
+            loop_cache.orig_expw_val = None
+            loop_cache.prep_rem = None
+        elif loop_cache.prep_rem is not None:
+            loop_cache.prep_rem = None
 
     def _mine_stream(*, layers: list[int] | None = None) -> Any | None:
         if x_stream is None:
@@ -515,9 +560,10 @@ def peel_loop(
             inj_dev=dev, inj_dt=dt, prepared_rem=loop_cache.prep_rem,
         )
         simp_params = inspect.signature(simp_mod.simplify).parameters
+        eff_step_simp = _effective_max_step_kl_inc(pcfg)
         simp_kw: dict[str, Any] = {
-            "max_kl": min(0.015, max(0.002, min(pcfg.max_step_kl_inc * 0.5, 0.25 * rem_kl_headroom))),
-            "max_tail_kl": min(0.25, max(0.05, pcfg.max_step_kl_inc * 4.0)),
+            "max_kl": min(0.015, max(0.002, min(eff_step_simp * 0.5, 0.25 * rem_kl_headroom))),
+            "max_tail_kl": min(0.25, max(0.05, eff_step_simp * 4.0)),
             "min_score": pcfg.simplify_min_score,
             "scalar": (ckpt.orig.out == 1),
             "max_rounds": 1,
@@ -590,7 +636,7 @@ def peel_loop(
         if ckpt.orig.out == 1:
             fid_ok = float(fid_s.get("cum_r2", 1.0 - fid_s["cum_kl"])) >= pcfg.min_cum_r2
         else:
-            eff_tail_cap_s = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_tail_before)
+            eff_tail_cap_s = _effective_tail_cap(_effective_max_cum_tail_kl(pcfg), cur_tail_before)
             fid_ok = (
                 fid_s["cum_kl"] <= pcfg.max_cum_kl
                 and fid_s["cum_tail_kl"] <= eff_tail_cap_s
@@ -665,21 +711,20 @@ def peel_loop(
                 tot_b += int(ly_b.mlp[:, 2].any(axis=-1).sum())
         return tot_b
 
-    base_kl_loop = float(simplify_initial_info.get("kl", 0.0)) if (simplify_initial_info and not simplify_initial_info.get("skipped")) else 0.0
-    base_tail_kl_loop = float(simplify_initial_info.get("tail_kl", 0.0)) if (simplify_initial_info and not simplify_initial_info.get("skipped")) else 0.0
     n_passes = max(1, int(max_passes_per_band))
     simp_every = int(simplify_every_n_bands) if (simplify_every_n_bands is not None and simplify_every_n_bands > 0) else None
     x_val_general = x[vs:]
 
-    # [U8] Two-tier KL-efficiency global schedule (active for L >= 4 when max_cum_kl is active):
-    #   Pass 1 (tier=1): global high-precision backbone across ALL bands 0..L-1 (tight R^2 for plain lexical)
-    #   Pass 2 (tier=2): budget-optimal refinement across bands 0..L-1 (normal min_tier1_r2 + rare_tail)
+    # Two-tier rate-distortion schedule (active for L >= 4 when max_cum_kl > 0):
+    #   Pass 1 (tier=1): global high-precision backbone across ALL bands 0..L-1 (tight RD cap + backbone lexical R²)
+    #   Pass 2 (tier=2): budget-optimal refinement across bands 0..L-1 (full min_explained + relaxed RD cap + rare_tail)
+    eff_bb_r2 = _effective_backbone_r2(pcfg)
     use_two_tier = (
         bool(pcfg.two_tier_schedule)
         and L >= 4
         and ckpt.orig.out > 1
         and float(pcfg.max_cum_kl) > 0.0
-        and float(pcfg.tier1_backbone_r2) > float(pcfg.min_tier1_r2)
+        and eff_bb_r2 > float(pcfg.min_explained)
     )
 
     commit_ver = 0
@@ -709,8 +754,11 @@ def peel_loop(
             pass_used_backbone_only = False
             if sched_tier == 1:
                 tier_cfg = copy.copy(pcfg)
-                tier_cfg.backbone_lexical_r2 = max(float(pcfg.min_tier1_r2), float(pcfg.tier1_backbone_r2))
-                tier_cfg.min_subspace_r2 = max(float(pcfg.min_subspace_r2), float(pcfg.tier1_backbone_r2))
+                tier_cfg.backbone_lexical_r2 = max(float(pcfg.min_explained), eff_bb_r2)
+                if pcfg.rd_cap_mult is None:
+                    tier_cfg.rd_cap_mult = _RD_MULT_BACKBONE
+                elif float(pcfg.rd_cap_mult) > 0.0 and math.isfinite(float(pcfg.rd_cap_mult)):
+                    tier_cfg.rd_cap_mult = 0.25 * float(pcfg.rd_cap_mult)
                 tier_cfg.peel_rare_tail = False
                 if tier_dcfg is None:
                     tier_dcfg = ledger_mod.DecompileConfig(device=dev, dtype=dt, chunk_size=pcfg.chunk_size)
@@ -739,10 +787,8 @@ def peel_loop(
                 band_live_before = _band_live_units(lo, hi)
                 if is_followup_sweep and band_live_before == 0:
                     continue
-                band_cfg = _band_peel_cfg(
-                    tier_cfg, b_idx, len(bands),
-                    base_kl=base_kl_loop, base_tail_kl=base_tail_kl_loop,
-                )
+                band_cfg = tier_cfg
+                band_rd_cap = _effective_rd_cap_per_unit(band_cfg, ckpt.live_after_simplify_units)
                 band_commits = 0
                 band_hit_cap = False
                 band_rej_r2 = 0
@@ -784,7 +830,9 @@ def peel_loop(
                     rec["pruned_dead"] = dead_info
                     rec["band_pass"] = pass_i + 1
                     rec["band_max_cum_kl"] = round(float(band_cfg.max_cum_kl), 5)
-                    rec["band_max_cum_tail_kl"] = round(float(band_cfg.max_cum_tail_kl), 5)
+                    rec["band_max_cum_tail_kl"] = round(_effective_max_cum_tail_kl(band_cfg), 5)
+                    if band_rd_cap is not None:
+                        rec["rd_cap_per_unit"] = round(float(band_rd_cap), 7)
                     if sched_tier is not None:
                         rec["schedule_tier"] = sched_tier
                     band_recs.append(rec)
@@ -987,7 +1035,9 @@ def peel_loop(
                             rec_r["rare_tail_batch"] = rb_idx + 1
                             rec_r["rare_target_units"] = list(rare_units)
                             rec_r["band_max_cum_kl"] = round(float(band_cfg.max_cum_kl), 5)
-                            rec_r["band_max_cum_tail_kl"] = round(float(band_cfg.max_cum_tail_kl), 5)
+                            rec_r["band_max_cum_tail_kl"] = round(_effective_max_cum_tail_kl(band_cfg), 5)
+                            if band_rd_cap is not None:
+                                rec_r["rd_cap_per_unit"] = round(float(band_rd_cap), 7)
                             if sched_tier is not None:
                                 rec_r["schedule_tier"] = sched_tier
                             band_recs.append(rec_r)
@@ -1131,10 +1181,11 @@ def peel_loop(
         _state_out["orig_lse_val"] = loop_cache.orig_lse_val
         _state_out["orig_ent_val"] = loop_cache.orig_ent_val
         _state_out["orig_expw_val"] = loop_cache.orig_expw_val
-    return {
+    out_loop: dict[str, Any] = {
         "final": final_fid,
         "simplify_initial": simplify_initial_info,
         "sweeps": sweep_logs,
+        "resolved_max_cum_kl": round(float(pcfg.max_cum_kl), 5),
         "pruned_dead_total": {
             "dead_ov_channels": tot_dead_ov,
             "dead_mlp_units": tot_dead_mlp,
@@ -1143,6 +1194,9 @@ def peel_loop(
         },
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
+    if resolved_base_ent is not None:
+        out_loop["base_entropy"] = round(float(resolved_base_ent), 5)
+    return out_loop
 
 
 def peel_with_probes(
@@ -1310,13 +1364,21 @@ def peel_with_probes(
         ):
             _fit_shared_rs()
 
+    if pcfg.kl_frac is not None and ckpt.orig.out > 1:
+        pcfg, _ = _resolve_kl_budget_from_entropy(
+            pcfg, ckpt.orig,
+            orig_ent_val=orig_ent_guard,
+            orig_logits_val=orig_logits_guard,
+            orig_lse_val=orig_lse_guard,
+        )
+    eff_probe_inc_p = _effective_probe_max_kl_inc(pcfg)
     domain_logs: dict[str, Any] = {}
     tot_dead_ov = tot_dead_mlp = tot_dead_heads = tot_dead_routers = 0
     same_gen_guard = int(x_general[vs_gen:].shape[0]) == int(x_guard.shape[0])
     prev_gen_tail_kl: float | None = None
     last_gen_fid_cached: dict[str, Any] | None = None
     probe_step_cfg = copy.copy(pcfg)
-    probe_step_cfg.min_tier1_r2 = max(float(pcfg.min_tier1_r2), 0.25)
+    probe_step_cfg.min_explained = max(float(pcfg.min_explained), min(0.85, float(pcfg.min_explained) + 0.10))
 
     for dom, x_probe in probe_batches.items():
         if x_probe.ndim != 2 or x_probe.shape[0] < 2:
@@ -1482,7 +1544,7 @@ def peel_with_probes(
                 )
             if rec_guard_kl is not None and float(rec_guard_kl) >= pcfg.max_cum_kl * 0.95:
                 break
-            if rec_probe_kl is not None and float(rec_probe_kl) >= probe_base_kl_dom + pcfg.probe_max_kl_inc * 0.95:
+            if rec_probe_kl is not None and float(rec_probe_kl) >= probe_base_kl_dom + eff_probe_inc_p * 0.95:
                 break
             if rec_guard_kl is None and rec_probe_kl is None and float(rec.get("cum_kl", 0.0)) >= pcfg.max_cum_kl * 0.95:
                 break
@@ -1544,7 +1606,7 @@ def peel_with_probes(
             if ckpt.orig.out == 1:
                 gen_ok = float(gen_fid_dom.get("cum_r2", 1.0 - gen_fid_dom["cum_kl"])) >= pcfg.min_cum_r2
             else:
-                eff_tail_cap_dom = _effective_tail_cap(pcfg.max_cum_tail_kl, prev_gen_tail_kl)
+                eff_tail_cap_dom = _effective_tail_cap(_effective_max_cum_tail_kl(pcfg), prev_gen_tail_kl)
                 gen_ok = (
                     float(gen_fid_dom["cum_kl"]) <= pcfg.max_cum_kl
                     and float(gen_fid_dom["cum_tail_kl"]) <= eff_tail_cap_dom
@@ -2270,11 +2332,6 @@ def peel_active_discover(
     x_val_general = x_general[vs:] if vs < int(x_general.shape[0]) else x_general
     use_hidden_kl = ckpt.orig.out >= 4096
 
-    # Mandatory initial simplification on `ckpt.remainder` if not yet run
-    simplify_initial_info: dict[str, Any] | None = None
-    if pcfg.simplify_first and not ckpt.simplified_first_done:
-        simplify_initial_info = ckpt.simplify_initial(x_general[:vs], cfg=pcfg, device=dev, dtype=dt)
-
     # Lazily populated cache for Phase C, Phase D, & final eval (never holds duplicate GPU weights during Phases A/B!)
     disc_cache = _PeelCache()
     cached_rem_reads: np.ndarray | None = None
@@ -2328,6 +2385,25 @@ def peel_active_discover(
             disc_cache.shared_io["_orig_ref_corpus_wref"] = None
         disc_cache.shared_io["_orig_ref_guard_wref"] = None
 
+    if pcfg.kl_frac is not None and ckpt.orig.out > 1:
+        _ensure_disc_orig_refs()
+        pcfg, _ = _resolve_kl_budget_from_entropy(
+            pcfg, ckpt.orig,
+            orig_ent_val=disc_cache.orig_ent_val,
+            orig_logits_val=disc_cache.orig_logits_val,
+            orig_lse_val=disc_cache.orig_lse_val,
+        )
+
+    # Mandatory initial simplification on `ckpt.remainder` if not yet run
+    simplify_initial_info: dict[str, Any] | None = None
+    if pcfg.simplify_first and not ckpt.simplified_first_done:
+        old_rem_reads_d = ckpt.remainder.reads.copy()
+        simplify_initial_info = ckpt.simplify_initial(x_general[:vs], cfg=pcfg, device=dev, dtype=dt)
+        if not np.array_equal(ckpt.remainder.reads, old_rem_reads_d):
+            disc_cache.orig_expw_val = None
+            cached_rem_reads = None
+        disc_cache.prep_rem = None
+
     def _run_guarded_simplify_round(cur_kl_hint: float, cur_tail_hint: float | None) -> dict[str, Any]:
         nonlocal cached_rem_reads
         rem_kl_headroom = max(0.0, float(pcfg.max_cum_kl) - cur_kl_hint)
@@ -2340,9 +2416,10 @@ def peel_active_discover(
             inj_dev=dev, inj_dt=dt, prepared_rem=disc_cache.prep_rem,
         )
         simp_params = inspect.signature(simp_mod.simplify).parameters
+        eff_step_simp = _effective_max_step_kl_inc(pcfg)
         simp_kw: dict[str, Any] = {
-            "max_kl": min(0.015, max(0.002, min(pcfg.max_step_kl_inc * 0.5, 0.25 * rem_kl_headroom))),
-            "max_tail_kl": min(0.25, max(0.05, pcfg.max_step_kl_inc * 4.0)),
+            "max_kl": min(0.015, max(0.002, min(eff_step_simp * 0.5, 0.25 * rem_kl_headroom))),
+            "max_tail_kl": min(0.25, max(0.05, eff_step_simp * 4.0)),
             "min_score": pcfg.simplify_min_score,
             "scalar": (ckpt.orig.out == 1),
             "max_rounds": 1,
@@ -2394,7 +2471,7 @@ def peel_active_discover(
         if ckpt.orig.out == 1:
             fid_ok = float(fid_s.get("cum_r2", 1.0 - fid_s["cum_kl"])) >= pcfg.min_cum_r2
         else:
-            eff_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_tail_hint)
+            eff_tail_cap = _effective_tail_cap(_effective_max_cum_tail_kl(pcfg), cur_tail_hint)
             fid_ok = (fid_s["cum_kl"] <= pcfg.max_cum_kl) and (fid_s["cum_tail_kl"] <= eff_tail_cap)
         if fid_ok:
             removed_u = max(0, before_u - ckpt.remainder_units)

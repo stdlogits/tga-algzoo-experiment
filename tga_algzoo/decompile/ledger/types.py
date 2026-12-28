@@ -34,7 +34,7 @@ class DecompileConfig:
     # Causal gating & DOF compression
     min_causal_agree: float = 0.94     # Ledger discrete symbolic readout agreement floor (or R^2 for C=1)
     max_causal_kl: float = 0.18        # maximum KL(base || patched) (or 1-R^2 for C=1)
-    max_causal_tail_kl: float = 1.0    # maximum 99th-percentile tail KL(base || patched) on held-out patch
+    max_causal_tail_kl: float | None = None  # None -> auto ~5.56 * max_causal_kl (1.0 at 0.18)
     min_subspace_r2: float = 0.50      # minimum R^2 explaining bank write inside U_B
     read_var_frac: float = 0.08        # Ledger attribution cutoff relative to total read variance
     active_eps: float = 1e-4           # nonzero weight threshold for active units / bank DOF
@@ -65,14 +65,23 @@ class DecompileConfig:
     backbone_only: bool = False        # Pass-1 two-tier speedup flag (lift core backbone circuits only)
     chunk_size: int = 32               # max mini-batch size for GPU RelP/ablation streaming on large B
     simplify_first: bool = True        # run mechanistic simplify.simplify before lifting (Stage 0)
-    simplify_max_kl: float = 0.025     # auto-tightened to <= 0.001 when lst.out < 4096
-    simplify_max_tail_kl: float = 0.20 # auto-tightened to <= 0.005 when lst.out < 4096
+    simplify_max_kl: float | None = None       # None -> auto min(0.025, 0.15 * max_causal_kl) (<=0.001 if out < 4096)
+    simplify_max_tail_kl: float | None = None  # None -> auto min(0.20, 0.20 * max_causal_tail_kl) (<=0.005 if out < 4096)
     simplify_min_score: float = 0.985  # scalar (out == 1) 1 - RMSE/sd floor for simplify
     simplify_max_rounds: int = 2
     ledger_peel_rounds: int = 2        # Stage 2A iterative peel-simplify rounds on tractable models
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
     seed: int = 0                      # deterministic permutation seed for freedom-matched controls
+
+    def __post_init__(self) -> None:
+        kl = max(0.0, float(self.max_causal_kl))
+        if self.max_causal_tail_kl is None:
+            self.max_causal_tail_kl = round(kl * (1.0 / 0.18), 6) if kl > 0.0 else 0.0
+        if self.simplify_max_kl is None:
+            self.simplify_max_kl = min(0.025, 0.15 * kl)
+        if self.simplify_max_tail_kl is None:
+            self.simplify_max_tail_kl = min(0.20, 0.20 * max(0.0, float(self.max_causal_tail_kl)))
 
 
 @dataclass

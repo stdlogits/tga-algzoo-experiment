@@ -31,6 +31,10 @@ from .bridges import (
     _draft_stats_from_hidden,
     _draft_top1_and_margin_from_hidden,
     _draft_top1_from_hidden,
+    _effective_probe_max_kl_inc,
+    _effective_recruit_r2,
+    _effective_subspace_r2,
+    _effective_tier1_r2,
     _eval_tok_proj_features,
     _eval_vec_ema_proj_features,
     _extract_bank_Wo_basis,
@@ -47,10 +51,10 @@ from .bridges import (
     _margin_pred_mask,
     _match_vec_ema_onehot,
     _precompute_lse,
+    _resolve_kl_budget_from_entropy,
     _resolve_peel_cfg,
     _slice_tensor_map,
     _stream_to_features,
-    _tier1_max_ma_ratio,
     _unit_active_mask_from_dev_norm_np,
     _unit_active_mask_from_dev_norm_torch,
 )
@@ -275,7 +279,7 @@ def _expr_has_structural_primitive(expr: Any) -> bool:
 
 
 def _is_plain_lexical_kind(kind_pv: str, expr: Any, deps: set[str]) -> bool:
-    """True for uncomposed plain lexical features that Pass-1 backbone mode gates at `tier1_backbone_r2`."""
+    """True for uncomposed plain lexical features that Pass-1 backbone mode gates at `backbone_lexical_r2`."""
     if kind_pv in _STRUCTURAL_EXEMPT_KINDS or deps:
         return False
     if kind_pv not in _PLAIN_LEXICAL_KINDS:
@@ -993,6 +997,24 @@ def peel_step(
     orig_lse_val = cache.orig_lse_val
     orig_ent_val = cache.orig_ent_val
     orig_expw_val = cache.orig_expw_val
+    if pcfg.kl_frac is not None and ckpt.orig.out > 1:
+        n_loc_e = B - vs
+        if use_guard and int(x_val.shape[0]) > n_loc_e:
+            pcfg, _ = _resolve_kl_budget_from_entropy(
+                pcfg, ckpt.orig,
+                orig_ent_val=(None if orig_ent_val is None else orig_ent_val[n_loc_e:]),
+                orig_logits_val=(None if orig_logits_val is None else orig_logits_val[n_loc_e:]),
+                orig_lse_val=(None if orig_lse_val is None else orig_lse_val[n_loc_e:]),
+                pos_mask_val=None,
+            )
+        else:
+            pcfg, _ = _resolve_kl_budget_from_entropy(
+                pcfg, ckpt.orig,
+                orig_ent_val=orig_ent_val,
+                orig_logits_val=orig_logits_val,
+                orig_lse_val=orig_lse_val,
+                pos_mask_val=pm_val,
+            )
 
     def _compose_x_val_cache() -> None:
         if not ckpt.circuits:
@@ -2952,11 +2974,9 @@ def peel_step(
                     return ["and", *others]
             return None
 
-        def _cand_max_ma_ratio(u_list: list[str], r2_val: float) -> float | None:
-            u_layers = [st[0] for u in u_list if (st := _unit_site(u)) is not None]
-            if not u_layers:
-                return None
-            return _tier1_max_ma_ratio(pcfg, ckpt.remainder, cache.cached_rs_lenses, max(u_layers), r2_val)
+        eff_t1_r2 = _effective_tier1_r2(pcfg)
+        eff_sub_r2 = _effective_subspace_r2(pcfg)
+        eff_rec_tr_r2, eff_rec_va_r2 = _effective_recruit_r2(pcfg)
 
         def _count_tr_active(feats_arr: np.ndarray) -> int:
             f_tr_0 = feats_arr[:vs]
@@ -3064,9 +3084,9 @@ def peel_step(
                     continue
                 r_own_cs = copy.deepcopy(pv_rule_cs)
                 br_cs, mean_cs, r2_cs, feats_cs, ua_cs, svar_cs = _fit_copy_suppress_bridge(
-                    seed_u, min_r2=pcfg.min_tier1_r2,
+                    seed_u, min_r2=eff_t1_r2,
                 )
-                if not br_cs or feats_cs is None or r2_cs < pcfg.min_tier1_r2:
+                if not br_cs or feats_cs is None or r2_cs < eff_t1_r2:
                     tier1_rejected_r2 += 1
                     continue
                 act_mask_cs: torch.Tensor | None = None
@@ -3107,7 +3127,6 @@ def peel_step(
                         mean_post_draft=(mean_cs if pcfg.tier1_beat_mean_ablate else None),
                         active_mask_val=act_mask_cs, r2_va=float(r2_cs), deps=set(),
                         unit_active_mask_val=ua_cs, site_weighted_var_va=float(svar_cs),
-                        max_ma_ratio=_cand_max_ma_ratio(seed_u, float(r2_cs)),
                     )
                 )
                 continue
@@ -3191,20 +3210,20 @@ def peel_step(
                         draft_margin_pred=margin_pred,
                         draft_stat_kind=stat_kind_pv,
                         pred_in_mask=pred_in_mask_all,
-                        min_r2=pcfg.min_tier1_r2,
+                        min_r2=eff_t1_r2,
                     )
                     mean_pd_rr = mean_pd_out if pcfg.tier1_beat_mean_ablate else None
                     # Fallback on final layer (`L - 1`) to direct `(L - 1, ssub)` site bridge when
                     # `r_out - delta_this` disagrees with pre-site `resid["L{L-1} ssub"]` draft top1/margin!
-                    if not br_pd or feats_pd is None or r2_pd < pcfg.min_tier1_r2:
+                    if not br_pd or feats_pd is None or r2_pd < eff_t1_r2:
                         br_s, mi_s, r2_s, feats_s, ua_s, svar_s = _fit_r_refine_site_bridges(
                             seed_u, draft_trig,
                             draft_margin_pred=margin_pred,
                             draft_stat_kind=stat_kind_pv,
                             pred_in_mask=pred_in_mask_all,
-                            min_r2=pcfg.min_tier1_r2,
+                            min_r2=eff_t1_r2,
                         )
-                        if br_s and feats_s is not None and r2_s >= pcfg.min_tier1_r2:
+                        if br_s and feats_s is not None and r2_s >= eff_t1_r2:
                             br_pd, r2_pd, feats_pd, ua_pd, svar_pd = br_s, r2_s, feats_s, ua_s, svar_s
                             mean_pd_rr = None
                             mean_inj_rr = mi_s if pcfg.tier1_beat_mean_ablate else None
@@ -3215,10 +3234,10 @@ def peel_step(
                         draft_margin_pred=margin_pred,
                         draft_stat_kind=stat_kind_pv,
                         pred_in_mask=pred_in_mask_all,
-                        min_r2=pcfg.min_tier1_r2,
+                        min_r2=eff_t1_r2,
                     )
                     mean_inj_rr = mean_mi_out if pcfg.tier1_beat_mean_ablate else None
-                if not br_pd or feats_pd is None or r2_pd < pcfg.min_tier1_r2:
+                if not br_pd or feats_pd is None or r2_pd < eff_t1_r2:
                     tier1_rejected_r2 += 1
                     continue
 
@@ -3271,7 +3290,6 @@ def peel_step(
                         active_mask_val=act_mask_pd, r2_va=float(r2_pd), deps=set(deps_pd),
                         unit_active_mask_val=ua_pd, pred_mask_val=pred_mask_val_t,
                         site_weighted_var_va=float(svar_pd),
-                        max_ma_ratio=_cand_max_ma_ratio(seed_u, float(r2_pd)),
                         is_site_r_refine=used_site_rr,
                     )
                 )
@@ -3336,13 +3354,13 @@ def peel_step(
 
             # Raise pure-token-feature R^2 floor on synthetic probe domains to prevent probe-token overfitting,
             # and in Pass-1 two-tier backbone mode tighten plain lexical features while exempting structural/EMA/BOS!
-            min_r2_cand = float(pcfg.min_tier1_r2)
+            min_r2_cand = eff_t1_r2
             if (
                 probe_base_kl is not None
                 and not deps_c
                 and kind_pv in ("mlp-feature", "ov-feature", "bgdn-feature", "bgdn-conv")
             ):
-                min_r2_cand = max(min_r2_cand, 0.35)
+                min_r2_cand = max(min_r2_cand, min(0.85, eff_t1_r2 + 0.10))
             if pcfg.backbone_lexical_r2 is not None and _is_plain_lexical_kind(kind_pv, ex_c, deps_c):
                 min_r2_cand = max(min_r2_cand, float(pcfg.backbone_lexical_r2))
 
@@ -3519,7 +3537,7 @@ def peel_step(
                             sub_tp = _fit_subspace_wo_peel(
                                 ckpt.remainder, hyb_t1, valid_tp, feats_tp, "tok_proj",
                                 (sv.domain if sv is not None else ckpt.orig.vocab), vs,
-                                min_r2_sub=pcfg.subspace_min_r2, proj=U_tp, basis=basis_tp,
+                                min_r2_sub=eff_sub_r2, proj=U_tp, basis=basis_tp,
                             )
                             if sub_tp is not None:
                                 sub_br, wd_tok, peeled_efrac_tok, _r2_str, r2_sva, _U_sub, svar_t1 = sub_tp
@@ -3631,7 +3649,6 @@ def peel_step(
                         sv_val=sv_val_tok, sv_all=sv,
                         site_weighted_var_va=float(svar_t1),
                         seed_fallback=op_fb_item,
-                        max_ma_ratio=_cand_max_ma_ratio(seed_u, float(r2_va_t1)),
                         allow_recalibrate=(wd_tok is None),
                         weight_deltas=wd_tok,
                     )
@@ -3657,7 +3674,7 @@ def peel_step(
                 if pcfg.allow_subspace_peel and len(seed_u) >= 4:
                     sub_res = _fit_subspace_wo_peel(
                         ckpt.remainder, hyb_t1, seed_u, feats, f_kind, f_dom, vs,
-                        min_r2_sub=pcfg.subspace_min_r2,
+                        min_r2_sub=eff_sub_r2,
                     )
                     if sub_res is not None:
                         sub_br, wd_sub, efrac_sub, _r2_str, r2_sva, _U_sub, svar_sub = sub_res
@@ -3791,8 +3808,8 @@ def peel_step(
                         vs,
                         seed_lc,
                         peeled_init,
-                        min_r2_tr=pcfg.recruit_min_r2_tr,
-                        min_r2_va=pcfg.recruit_min_r2_va,
+                        min_r2_tr=eff_rec_tr_r2,
+                        min_r2_va=eff_rec_va_r2,
                         max_units=pcfg.max_ensemble_units,
                         device=dev,
                         layer_cache=recruit_caches.get(l_c),
@@ -3883,12 +3900,11 @@ def peel_step(
                     active_mask_val=act_mask_va, r2_va=float(fb_r2), deps=set(deps_c),
                     unit_active_mask_val=fb_ua, is_partial_branch=is_partial_poly,
                     sv_all=sv, site_weighted_var_va=float(fb_svar),
-                    max_ma_ratio=_cand_max_ma_ratio(seed_u, float(fb_r2)),
                 )
             elif pcfg.allow_subspace_peel and len(seed_u) >= 4 and r2_va_t1 < 0.50:
                 sub_fb = _fit_subspace_wo_peel(
                     ckpt.remainder, hyb_t1, seed_u, feats, f_kind, f_dom, vs,
-                    min_r2_sub=pcfg.subspace_min_r2,
+                    min_r2_sub=eff_sub_r2,
                 )
                 if sub_fb is not None:
                     fb_s_br, fb_s_wd, fb_s_efrac, _fb_s_tr, fb_s_va, _fb_s_U, fb_s_var = sub_fb
@@ -3926,7 +3942,6 @@ def peel_step(
                     unit_active_mask_val=unit_act_va, is_partial_branch=is_partial_poly,
                     sv_all=sv, site_weighted_var_va=float(svar_t1),
                     seed_fallback=fb_item,
-                    max_ma_ratio=_cand_max_ma_ratio(ov_mlp_u, float(r2_va_t1)),
                 )
             )
             if is_rare_on_tr and not recruited_extra:
@@ -4200,7 +4215,7 @@ def peel_step(
                             # Metric-weighted `r2_st_va`!
                             r2_st_va = 1.0 - st_emc / max(st_vmv, 1e-12) if st_vmv > 1e-12 else 0.0
                             svar_st = st_vmv / max(1, n_st_va_tok)
-                            if r2_st_va < pcfg.min_tier1_r2 or (st_emm > 1e-12 and st_emc > 0.99 * st_emm):
+                            if r2_st_va < eff_t1_r2 or (st_emm > 1e-12 and st_emc > 0.99 * st_emm):
                                 continue
                             # Strict general-prose non-degradation check: never worsen general-prose residual error!
                             if gen_emm > 1e-12 and gen_emc > 1.02 * gen_emm + 1e-8:
@@ -4233,7 +4248,7 @@ def peel_step(
                                     hyb_ent_val=hyb_st_ent,
                                     hyb_expw_val=hyb_st_expw,
                                     is_partial_branch=(is_partial_q or r2_st_va < 0.65),
-                                    max_global_ma_ratio=_cand_max_ma_ratio(u_q, float(r2_st_va)),
+                                    min_explained=pcfg.min_explained,
                                 )
                                 if not beats_st:
                                     continue
@@ -4279,7 +4294,6 @@ def peel_step(
                                 is_partial_branch=(is_partial_q or r2_st_va < 0.65),
                                 site_weighted_var_va=float(svar_st),
                                 seed_fallback=prev_item,
-                                max_ma_ratio=_cand_max_ma_ratio(u_q, float(r2_st_va)),
                                 allow_recalibrate=False,
                             )
                             if existing_idx is not None:
@@ -4465,7 +4479,7 @@ def peel_step(
                 else:
                     ex_mb, feats_mb, fk_mb, fd_mb = ex_cond, feats_cond, "onehot", k_br + 1
                 br_mb, mi_mb, r2_mb, ua_mb, svar_mb = _fit_t1_bridges(
-                    u_list_mb, feats_mb, fk_mb, fd_mb, min_r2=pcfg.min_tier1_r2,
+                    u_list_mb, feats_mb, fk_mb, fd_mb, min_r2=eff_t1_r2,
                 )
                 if not br_mb:
                     continue
@@ -4474,7 +4488,7 @@ def peel_step(
                 bank_dof_mb = _units_dof(ckpt.remainder, u_list_mb)
                 expr_dof_mb = shrdlu.expr_dof(ex_mb)
                 if (
-                    r2_mb < pcfg.min_tier1_r2
+                    r2_mb < eff_t1_r2
                     or r2_mb <= best_single_r2 + 0.02
                     or expr_dof_mb >= bank_dof_mb
                 ):
@@ -4529,7 +4543,6 @@ def peel_step(
                         unit_active_mask_val=ua_mb, is_partial_branch=(r2_mb < 0.65),
                         site_weighted_var_va=float(svar_mb),
                         seed_fallback=best_strong_fb,
-                        max_ma_ratio=_cand_max_ma_ratio(u_list_mb, float(r2_mb)),
                     )
                 )
 
@@ -4559,12 +4572,12 @@ def peel_step(
                     f_dom_t = it.cand.bridges[0].domain if it.cand.bridges else None
                     if f_kind_t not in ("tok_scalar", "tok_proj"):
                         tr_br, tr_mi, tr_r2, tr_ua, tr_svar = _fit_t1_bridges(
-                            trimmed_u, it.feats_all, f_kind_t, f_dom_t, min_r2=pcfg.min_tier1_r2,
+                            trimmed_u, it.feats_all, f_kind_t, f_dom_t, min_r2=eff_t1_r2,
                         )
                     else:
                         tr_br, tr_r2 = [], 0.0
                         tr_mi, tr_ua, tr_svar = {}, None, 1.0
-                    if tr_br and tr_r2 >= pcfg.min_tier1_r2:
+                    if tr_br and tr_r2 >= eff_t1_r2:
                         tr_cand = copy.copy(it.cand)
                         tr_cand.units = trimmed_u
                         tr_cand.bridges = tr_br
@@ -4579,7 +4592,6 @@ def peel_step(
                             is_partial_branch=it.is_partial_branch,
                             site_weighted_var_va=float(tr_svar),
                             seed_fallback=it.seed_fallback,
-                            max_ma_ratio=_cand_max_ma_ratio(trimmed_u, float(tr_r2)),
                             allow_recalibrate=it.allow_recalibrate,
                         )
                     else:
@@ -4658,10 +4670,12 @@ def peel_step(
             pre_step_site_bridges=pre_step_site_bridges,
         )
 
+        eff_probe_inc = _effective_probe_max_kl_inc(pcfg)
+
         def _t1_kl_headroom() -> float:
             if probe_base_kl is None:
                 return float(pcfg.max_cum_kl) - b_state.cur_kl
-            p_rem = (float(probe_base_kl) + float(pcfg.probe_max_kl_inc)) - (
+            p_rem = (float(probe_base_kl) + eff_probe_inc) - (
                 b_state.cur_probe_kl if b_state.cur_probe_kl is not None else float(probe_base_kl)
             )
             if use_guard and b_state.cur_guard_kl is not None:
@@ -4839,10 +4853,12 @@ def peel_step(
             cache.hyb_guard_logits = None
             cur_val_segs = None
 
+    eff_probe_inc_t2 = _effective_probe_max_kl_inc(pcfg)
+
     def _cur_kl_headroom() -> float:
         if probe_base_kl is None:
             return float(pcfg.max_cum_kl) - cur_kl
-        p_rem = (float(probe_base_kl) + float(pcfg.probe_max_kl_inc)) - (
+        p_rem = (float(probe_base_kl) + eff_probe_inc_t2) - (
             cur_probe_kl if cur_probe_kl is not None else float(probe_base_kl)
         )
         if use_guard and cur_guard_kl is not None:
@@ -4911,7 +4927,7 @@ def peel_step(
         t2_search_cfg = pcfg
         if probe_base_kl is not None and ckpt.orig.out > 1:
             t2_search_cfg = copy.copy(pcfg)
-            t2_search_cfg.max_cum_kl = float(probe_base_kl) + float(pcfg.probe_max_kl_inc)
+            t2_search_cfg.max_cum_kl = float(probe_base_kl) + eff_probe_inc_t2
 
         for hs in hotspots:
             if len(committed) >= pcfg.max_commits_per_step or (ckpt.orig.out > 1 and _cur_kl_headroom() < 1e-4):

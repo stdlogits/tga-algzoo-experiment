@@ -22,12 +22,17 @@ from .bridges import (
     PeeledCircuit,
     SiteBridge,
     _compute_cand_lse_hidden,
+    _effective_max_cum_tail_kl,
+    _effective_max_step_kl_inc,
+    _effective_rd_cap_per_unit,
+    _effective_search_r2,
     _effective_tail_cap,
     _fit_bridge,
     _interpret_logits_chunked,
     _kl_tail,
     _kl_tail_hidden,
     _precompute_lse,
+    _resolve_kl_budget_from_entropy,
     _resolve_peel_cfg,
     _scalar_r2,
     _slice_tensor_map,
@@ -893,9 +898,10 @@ def bounded_circuit_search(
         if float(np.var(X_tr)) < 1e-10:
             continue
         # Rank strictly by internal dev R^2 inside `[:vs]` (zero peeking at `[vs:]`!)
+        search_r2_floor = _effective_search_r2(pcfg)
         W_dev, b_dev = _fit_bridge(X_tr[:dev_cut], Y_tr[:dev_cut], site_metric=site_metric)
         r2_dev = ledger_mod._r2_multi(Y_tr[dev_cut:], X_tr[dev_cut:] @ W_dev.astype(np.float64) + b_dev.astype(np.float64))
-        if r2_dev >= pcfg.min_subspace_r2 * 0.75:
+        if r2_dev >= search_r2_floor * 0.75:
             W_br, b_br = _fit_bridge(X_tr, Y_tr, site_metric=site_metric)
             scored.append((r2_dev, -e_dof, ex, def_head, X_tr, W_br, b_br, f_kind, f_dom))
 
@@ -977,7 +983,7 @@ def bounded_circuit_search(
         X_va = feats_va.reshape(-1, feats_va.shape[-1])
         Y_va_hat = X_va @ W_br.astype(np.float64) + b_br.astype(np.float64)
         r2_va = ledger_mod._r2_multi(Y_va, Y_va_hat)
-        if r2_va < pcfg.min_subspace_r2:
+        if r2_va < _effective_search_r2(pcfg):
             continue
 
         # Freedom-matched joint-permuted control in U_B
@@ -1036,16 +1042,30 @@ def bounded_circuit_search(
                     orig_logits_val, out_cand, pm_val, base_lse=orig_lse_val,
                 )
 
-        beats_ctrl = ctrl_kl > local_kl * 1.4 + 1e-4
+        pcfg_eff, _ = _resolve_kl_budget_from_entropy(
+            pcfg, ckpt.orig,
+            orig_ent_val=orig_ent_val, orig_logits_val=orig_logits_val,
+            orig_lse_val=orig_lse_val, pos_mask_val=pm_val,
+        )
+        ctrl_mult = 1.0 / max(0.10, 1.0 - min(0.85, 2.0 * max(0.0, float(pcfg_eff.min_explained))))
+        beats_ctrl = ctrl_kl > local_kl * ctrl_mult + 1e-4
         if ckpt.orig.out == 1:
             assert cum_r2 is not None
-            cum_ok = cum_r2 >= pcfg.min_cum_r2
+            cum_ok = cum_r2 >= pcfg_eff.min_cum_r2
         else:
-            eff_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_cum_tail_kl)
+            eff_tail_cap = _effective_tail_cap(_effective_max_cum_tail_kl(pcfg_eff), cur_cum_tail_kl)
+            eff_step = _effective_max_step_kl_inc(pcfg_eff)
+            rd_cap_u = _effective_rd_cap_per_unit(pcfg_eff, ckpt.live_after_simplify_units)
+            rd_eps = 5e-5 if out_cand.dtype in (torch.bfloat16, torch.float16) else 1e-5
+            step_cap = (
+                eff_step
+                if rd_cap_u is None
+                else min(eff_step, max(rd_eps, rd_cap_u * float(max(1, len(hotspot.units)))))
+            )
             cum_ok = (
-                cum_kl <= pcfg.max_cum_kl
+                cum_kl <= pcfg_eff.max_cum_kl
                 and cum_tail_kl <= eff_tail_cap
-                and (cum_kl - cur_cum_kl) <= pcfg.max_step_kl_inc
+                and (cum_kl - cur_cum_kl) <= step_cap + 1e-12
             )
         if beats_ctrl and cum_ok:
             nm = lifters_mod._slug_name("peel", [], decode_token, used_names)
