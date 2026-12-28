@@ -49,6 +49,7 @@ from .bridges import (
     _effective_ws_min_explained,
     _cand_effective_units,
     _effective_rd_cap_per_unit,
+    _with_sub_budget,
     _effective_simplify_budgets,
     _effective_tail_cap,
     _resolve_peel_cfg,

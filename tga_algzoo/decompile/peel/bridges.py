@@ -441,6 +441,30 @@ def _effective_rd_cap_per_unit(
     return mult * (max(0.0, float(pcfg.max_cum_kl)) / float(n_live))
 
 
+def _with_sub_budget(
+    pcfg: PeelConfig,
+    sub_max_cum_kl: float,
+    total_live_units: int,
+) -> PeelConfig:
+    """Return a copy of `pcfg` with `max_cum_kl` capped at `sub_max_cum_kl` while preserving
+    the global tail, step, probe, and per-unit rate-distortion caps."""
+    sub_kl = float(sub_max_cum_kl)
+    if sub_kl >= float(pcfg.max_cum_kl) - 1e-12:
+        return pcfg
+    scfg = copy.copy(pcfg)
+    eff_tail = _effective_max_cum_tail_kl(pcfg)
+    eff_step = _effective_max_step_kl_inc(pcfg)
+    eff_probe = _effective_probe_max_kl_inc(pcfg)
+    eff_rd = _effective_rd_cap_per_unit(pcfg, total_live_units)
+    scfg.max_cum_kl = sub_kl
+    scfg.max_cum_tail_kl = eff_tail
+    scfg.max_step_kl_inc = eff_step
+    scfg.probe_max_kl_inc = eff_probe
+    if eff_rd is not None and sub_kl > 1e-12:
+        scfg.rd_cap_mult = eff_rd * float(max(1, int(total_live_units))) / sub_kl
+    return scfg
+
+
 def _effective_simplify_budgets(pcfg: PeelConfig, orig: asm.Listing) -> tuple[float, float]:
     """Resolve effective `(max_kl, max_tail_kl)` for `simplify_initial`, preserving explicit caller overrides."""
     if pcfg.simplify_max_kl is not None:

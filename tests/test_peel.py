@@ -8538,3 +8538,143 @@ def test_eval_cum_and_split_kl_hidden_probe_lse_shape():
     assert abs(g_kl - g_kl_ref) < 1e-4
     assert abs(g_tail - g_tail_ref) < 1e-4
 
+
+def test_peel_waterfill_band_and_probe_fair_share(monkeypatch):
+    """Water-filling in `peel_loop` and `peel_with_probes` prevents early bands or the first probe
+    domain from monopolizing the KL budget while preserving global RD/tail/step/probe caps and
+    rolling unused headroom forward cleanly."""
+    # 1. `_with_sub_budget` preserves global tail, step, probe, and per-unit RD caps!
+    gcfg = peel.PeelConfig(max_cum_kl=1.0)
+    rd_global = peel._effective_rd_cap_per_unit(gcfg, 10000)
+    scfg = peel._with_sub_budget(gcfg, 0.25, 10000)
+    assert abs(scfg.max_cum_kl - 0.25) < 1e-12
+    assert abs(peel._effective_max_cum_tail_kl(scfg) - peel._effective_max_cum_tail_kl(gcfg)) < 1e-12
+    assert abs(peel._effective_max_step_kl_inc(scfg) - peel._effective_max_step_kl_inc(gcfg)) < 1e-12
+    assert abs(peel._effective_probe_max_kl_inc(scfg) - peel._effective_probe_max_kl_inc(gcfg)) < 1e-12
+    assert abs(peel._effective_rd_cap_per_unit(scfg, 10000) - rd_global) < 1e-12
+
+    # Build a 4-layer listing with 1 live MLP unit per layer (equal live weight across 4 bands)
+    d, V, n = 8, 6, 6
+    embed = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        embed[t, t] = 1.0
+    reads = np.zeros((V, d), dtype=np.float32)
+    for t in range(V):
+        reads[t, t] = 1.5
+
+    def _one_unit_layer() -> asm.Layer:
+        ly = asm.Layer(
+            mixer="btga",
+            q=np.zeros((1, 2, d), dtype=np.float32),
+            k=np.zeros((1, 2, d), dtype=np.float32),
+            B=np.eye(2, dtype=np.float32)[None],
+            ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+            mlp=np.zeros((2, 3, d), dtype=np.float32),
+            gamma=np.ones((1, 2), dtype=np.float32),
+        )
+        ly.mlp[0, 0, 1] = 2.0
+        ly.mlp[0, 1, 1] = 2.0
+        ly.mlp[0, 2, 6] = 0.5
+        return ly
+
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32),
+        layers=[_one_unit_layer() for _ in range(4)], reads=reads,
+    )
+    x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(77))
+
+    # 2. `peel_loop` water-filling: greedy early bands are capped at 1.25 * w_b so L3 is never starved!
+    band_caps_seen: list[tuple[tuple[int, int], float, float]] = []
+    sim_kl = {"kl": 0.0}
+
+    def _fake_peel_step_loop(ckpt, x_in, *, cfg, layer_range=None, **kw):
+        rd_u = peel._effective_rd_cap_per_unit(cfg, ckpt.live_after_simplify_units)
+        band_caps_seen.append((layer_range, float(cfg.max_cum_kl), float(rd_u)))
+        # Simulate a greedy band spending right up to its band sub-cap
+        sim_kl["kl"] = float(cfg.max_cum_kl)
+        return {
+            "committed": [f"c_{layer_range[0]}"],
+            "cum_kl": sim_kl["kl"],
+            "cum_tail_kl": sim_kl["kl"] * 2.0,
+            "tier1_rejected_r2": 0,
+            "tier1_rejected_budget": 0,
+            "tier1_rejected_mean_ablate": 0,
+            "elapsed_s": 0.01,
+        }
+
+    monkeypatch.setattr(peel, "peel_step", _fake_peel_step_loop)
+    ckpt_l = peel.DecompileCheckpoint(lst)
+    peel.peel_loop(
+        ckpt_l, x, layers_per_band=1, max_outer_rounds=1,
+        cfg=peel.PeelConfig(
+            max_cum_kl=1.0, two_tier_schedule=False, simplify_first=False, use_search=False,
+            device="cpu", dtype=torch.float32,
+        ),
+        device="cpu", dtype=torch.float32,
+    )
+    # All 4 bands ran! Band 0 capped at 1.25/4 = 0.3125, Band 3 got full remaining budget up to 1.0,
+    # and every band kept the EXACT same global RD cap!
+    assert len(band_caps_seen) == 4
+    assert abs(band_caps_seen[0][1] - 0.3125) < 1e-6
+    assert band_caps_seen[0][1] < band_caps_seen[1][1] < band_caps_seen[2][1] < band_caps_seen[3][1] == 1.0
+    assert all(abs(c[2] - band_caps_seen[0][2]) < 1e-9 for c in band_caps_seen)
+
+    # 3. `peel_with_probes` water-filling + cleanup rollover across 3 probe domains!
+    probe_calls: list[tuple[int, float, float]] = []
+    probe_kl_state = {"g_kl": 0.0}
+    dom_order_seen: list[str] = []
+    x_p1 = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(101))
+    x_p2 = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(102))
+    x_p3 = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(103))
+    id_to_dom = {id(x_p1): "code", id(x_p2): "math", id(x_p3): "syntax"}
+
+    def _fake_peel_step_probe(ckpt, x_in, *, cfg, layer_range=None, probe_base_kl=0.0, **kw):
+        dom_n = id_to_dom[id(x_in)]
+        dom_order_seen.append(dom_n)
+        rd_u = peel._effective_rd_cap_per_unit(cfg, ckpt.live_after_simplify_units)
+        probe_calls.append((layer_range[0], float(cfg.max_cum_kl), float(rd_u)))
+        if dom_n == "code":
+            # Greedy first domain spends right up to its fair-share guard cap!
+            probe_kl_state["g_kl"] = float(cfg.max_cum_kl)
+            comm = [f"code_{len(probe_calls)}"]
+        elif dom_n == "math":
+            # Modest second domain spends only +0.05 guard KL
+            probe_kl_state["g_kl"] = min(float(cfg.max_cum_kl), probe_kl_state["g_kl"] + 0.05)
+            comm = ["math_1"]
+        else:
+            # Sparse third domain spends +0.01 guard KL (leaves plenty of leftover for cleanup!)
+            probe_kl_state["g_kl"] = min(float(cfg.max_cum_kl), probe_kl_state["g_kl"] + 0.01)
+            comm = ["syntax_1"]
+        return {
+            "committed": comm,
+            "cum_kl": probe_kl_state["g_kl"],
+            "cum_tail_kl": probe_kl_state["g_kl"] * 2.0,
+            "guard_kl": probe_kl_state["g_kl"],
+            "guard_tail_kl": probe_kl_state["g_kl"] * 2.0,
+            "probe_kl": float(probe_base_kl) + 0.01,
+            "tier1_rejected_r2": 0,
+            "tier1_rejected_budget": 0,
+            "tier1_rejected_mean_ablate": 0,
+            "elapsed_s": 0.01,
+        }
+
+    monkeypatch.setattr(peel, "peel_step", _fake_peel_step_probe)
+    ckpt_p = peel.DecompileCheckpoint(lst)
+    res_p = peel.peel_with_probes(
+        ckpt_p, x, {"code": x_p1, "math": x_p2, "syntax": x_p3},
+        layers_per_band=4,
+        cfg=peel.PeelConfig(max_cum_kl=1.0, simplify_first=False, use_search=False, device="cpu", dtype=torch.float32),
+        device="cpu", dtype=torch.float32,
+    )
+    # First pass capped `code` at 1.25/3 = 0.41667 so `math` and `syntax` BOTH got committed,
+    # then cleanup pass let capped `code` claim the remaining unused headroom up to 1.0!
+    assert dom_order_seen == ["code", "math", "syntax", "code"]
+    assert abs(probe_calls[0][1] - (1.25 / 3.0)) < 1e-5
+    assert abs(probe_calls[-1][1] - 1.0) < 1e-5
+    assert len(res_p["domains"]["math"]["committed"]) == 1
+    assert len(res_p["domains"]["syntax"]["committed"]) == 1
+    assert len(res_p["domains"]["code"]["committed"]) == 2
+
+
