@@ -639,7 +639,8 @@ def test_expr_may_be_none_distinguishes_internal_vs_returned_none() -> None:
     assert not _expr_may_be_none(
         ["let", [["_ps", ["prev-same", "in", "in", "'none"]]], ["prefix-count", ["none?", "_ps"]]]
     )
-    assert not _expr_may_be_none(["-", ["lookup-last", ["prev", "in", 1], "in", "in"], 10])
+    assert _expr_may_be_none(["-", ["lookup-last", ["prev", "in", 1], "in", "in"], 10])
+    assert not _expr_may_be_none(["-", ["lookup-last", ["prev", "in", 1], "in", "in", 0], 10])
 
     # Case 1: `gather` (nullable without default or with nullable default; non-nullable with concrete default)
     assert _expr_may_be_none(["gather", "in", "pos"])

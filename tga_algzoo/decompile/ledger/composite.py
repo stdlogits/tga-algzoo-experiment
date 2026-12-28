@@ -22,6 +22,204 @@ import torch
 
 from ... import shrdlu
 from ...etaoin import asm
+from .types import _collect_refs, _eval_expr_on_env
+
+
+def _build_ledger_env(
+    ledger: dict[str, Any],
+    x_tr: torch.Tensor,
+    vs: int,
+) -> dict[str, shrdlu.StreamVal]:
+    """Build a cached `initial_env` mapping non-hole ledger streams to `StreamVal` tensors on `[:vs]`."""
+    dev = x_tr.device
+    float_dt = torch.float32 if dev.type == "mps" else torch.float64
+    T = int(x_tr.shape[1])
+    env_tr: dict[str, shrdlu.StreamVal] = {}
+    for nm, st in ledger.items():
+        if nm in ("in", "x", "pos", "one") or getattr(st, "is_hole", False) or getattr(st, "is_feeder", False):
+            continue
+        if st.kind == "dict" or st.sym.ndim not in (2, 3):
+            continue
+        if st.sym.shape[0] < vs or st.sym.shape[1] != T:
+            continue
+        arr = st.sym[:vs]
+        isn: torch.Tensor | None = None
+        if st.is_none is not None:
+            if st.is_none.shape[0] < vs or st.is_none.shape[1] != T:
+                continue
+            isn = torch.as_tensor(st.is_none[:vs], dtype=torch.bool, device=dev)
+        if st.kind == "int":
+            safe_arr = np.where(st.is_none[:vs], 0, np.rint(np.nan_to_num(arr))) if st.is_none is not None else np.rint(np.nan_to_num(arr))
+            data = torch.as_tensor(safe_arr.astype(np.int64), dtype=torch.long, device=dev)
+            env_tr[nm] = shrdlu.StreamVal(data, "int", is_none=isn, domain=st.domain)
+        elif st.kind == "bool":
+            data = torch.as_tensor(arr > 0.5, dtype=torch.bool, device=dev)
+            env_tr[nm] = shrdlu.StreamVal(data, "bool", is_none=isn, domain=2)
+        elif st.kind == "vec" and arr.ndim == 3:
+            data = torch.as_tensor(arr, dtype=float_dt, device=dev)
+            env_tr[nm] = shrdlu.StreamVal(data, "vec", is_none=isn, domain=st.domain, elem="real")
+        else:
+            data = torch.as_tensor(arr, dtype=float_dt, device=dev)
+            env_tr[nm] = shrdlu.StreamVal(data, "real", is_none=isn, domain=st.domain)
+    return env_tr
+
+
+def _eval_expr_cached(
+    lst: asm.Listing,
+    expr: Any,
+    x_tr: torch.Tensor,
+    bindings_cur: list[tuple[str, Any]],
+    env_tr: dict[str, shrdlu.StreamVal] | None,
+) -> shrdlu.StreamVal | None:
+    """Evaluate `expr` using cached `initial_env=env_tr`, falling back to `bindings_cur` only if needed."""
+    if env_tr is not None:
+        binding_names = {nm for nm, _ in bindings_cur}
+        if not binding_names:
+            return _eval_expr_on_env(lst, expr, x_tr, [], initial_env=env_tr)
+        refs: set[str] = set()
+        _collect_refs(expr, refs)
+        if (refs & binding_names).issubset(env_tr.keys()):
+            return _eval_expr_on_env(lst, expr, x_tr, [], initial_env=env_tr)
+    return _eval_expr_on_env(lst, expr, x_tr, bindings_cur)
+
+
+def _infer_kv_write_candidates(
+    iv: np.ndarray,
+    V_in: int,
+    *,
+    beta_arr: np.ndarray | None = None,
+    A_h_last: np.ndarray | None = None,
+    w_k_embed_norms: np.ndarray | None = None,
+    w_v_embed_norms: np.ndarray | None = None,
+    prev1_expr: Any | None = None,
+) -> list[tuple[Any, int | None, str]]:
+    """Mechanistically infer KV value-write predicates `(write_pred, v_cut, source_tag)` without assuming `T % 2 == 1`.
+
+    Inspects (in priority order):
+    1. Model write-gate `beta` (when sparse `0.10 <= mean(beta > 0.5) <= 0.70`), deriving a token-domain
+       threshold `(>= in cut)` / `(< in cut)` directly from which tokens trigger `beta > 0.5`.
+    2. Lifted `prev1` guard `(if (>= in cut) (prev in 1) ...)` if already extracted upstream.
+    3. `bTGA` attention-focused value tokens (`A_h[:, 0]` where `max_j A_h >= 0.70`).
+    4. Embedding-projected `||W_v e_v|| / ||W_k e_v||` token-domain norm split.
+    5. Position-agnostic query-to-context domain split (`cut = max(q) + 1`, requiring value tokens `>= cut`
+       to occur in `t >= 1` and be preceded by `< cut` at `>= 95%` rate — works for ANY odd or even `T >= 3`).
+    """
+    B_tr, T = iv.shape
+    if B_tr < 2 or T < 3 or V_in < 4:
+        return []
+    out: list[tuple[Any, int | None, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add(pred: Any, cut: int | None, tag: str) -> None:
+        k_s = shrdlu.format_expr(pred)
+        if k_s not in seen_keys:
+            seen_keys.add(k_s)
+            out.append((pred, cut, tag))
+
+    def _try_threshold_from_mask(mask_2d: np.ndarray, tag_prefix: str) -> None:
+        frac_on = float(mask_2d.mean())
+        if not (0.10 <= frac_on <= 0.70):
+            return
+        best_split: tuple[float, int, bool] | None = None
+        for cut in range(1, V_in):
+            m_ge = iv >= cut
+            m_lt = ~m_ge
+            if int(m_ge.sum()) < 8 or int(m_lt.sum()) < 8:
+                continue
+            r_ge = float(mask_2d[m_ge].mean())
+            r_lt = float(mask_2d[m_lt].mean())
+            if r_ge >= 0.75 and r_lt <= 0.25:
+                sep = r_ge - r_lt
+                if best_split is None or sep > best_split[0]:
+                    best_split = (sep, cut, True)
+            elif r_lt >= 0.75 and r_ge <= 0.25:
+                sep = r_lt - r_ge
+                if best_split is None or sep > best_split[0]:
+                    best_split = (sep, cut, False)
+        if best_split is not None:
+            _, cut, is_ge = best_split
+            if is_ge:
+                _add([">=", "in", cut], cut, f"{tag_prefix}(in>={cut})")
+            else:
+                _add(["<", "in", cut], None, f"{tag_prefix}(in<{cut})")
+            return
+        # Non-contiguous token subset triggering `mask_2d`
+        hi_toks = [
+            v for v in range(V_in)
+            if int((iv == v).sum()) >= 4 and float(mask_2d[iv == v].mean()) >= 0.75
+        ]
+        lo_toks = [
+            v for v in range(V_in)
+            if int((iv == v).sum()) >= 4 and float(mask_2d[iv == v].mean()) <= 0.25
+        ]
+        if hi_toks and lo_toks and (len(hi_toks) + len(lo_toks)) >= 0.85 * len({int(x) for x in np.unique(iv)}):
+            pred_set: Any = ["=", "in", hi_toks[0]] if len(hi_toks) == 1 else ["in?", "in", ["vec", *hi_toks]]
+            _add(pred_set, min(hi_toks) if hi_toks == list(range(min(hi_toks), V_in)) else None, f"{tag_prefix}(set)")
+
+    # 1. Sparse write-gate `beta` (per-head or pooled)
+    if beta_arr is not None:
+        if beta_arr.ndim == 2 and beta_arr.shape == (B_tr, T):
+            _try_threshold_from_mask(beta_arr > 0.5, "beta-gate")
+        elif beta_arr.ndim == 3 and beta_arr.shape[:2] == (B_tr, T):
+            _try_threshold_from_mask(beta_arr.mean(axis=-1) > 0.5, "beta-gate")
+            for h_idx in range(beta_arr.shape[2]):
+                _try_threshold_from_mask(beta_arr[:, :, h_idx] > 0.5, f"beta-h{h_idx}")
+
+    # 2. Upstream lifted guarded `prev1` stream `(if (>= in cut) (prev in 1) ...)`
+    if (
+        isinstance(prev1_expr, list) and len(prev1_expr) == 4 and prev1_expr[0] == "if"
+        and prev1_expr[2] == ["prev", "in", 1]
+        and isinstance(prev1_expr[1], list) and len(prev1_expr[1]) == 3
+        and prev1_expr[1][0] == ">=" and prev1_expr[1][1] == "in"
+        and isinstance(prev1_expr[1][2], int) and not isinstance(prev1_expr[1][2], bool)
+    ):
+        cut_p = int(prev1_expr[1][2])
+        if 1 <= cut_p < V_in:
+            _add([">=", "in", cut_p], cut_p, f"lifted-prev-guard(K={cut_p})")
+
+    # 3. `bTGA` attention-focused value tokens at readout `Tq == 1`
+    if A_h_last is not None and A_h_last.shape == (B_tr, T):
+        q_max = int(iv[:, -1].max())
+        argm_l = np.argmax(A_h_last, axis=-1)
+        att_all = iv[np.arange(B_tr), argm_l]
+        att_min_all = int(att_all.min())
+        if 0 < q_max + 1 <= att_min_all < V_in:
+            _add([">=", "in", att_min_all], att_min_all, f"attn-focus(K={att_min_all})")
+        hi_m = A_h_last.max(axis=-1) >= 0.70
+        if int(hi_m.sum()) >= 8:
+            att_hi_min = int(att_all[hi_m].min())
+            if 0 < q_max + 1 <= att_hi_min < V_in:
+                _add([">=", "in", att_hi_min], att_hi_min, f"attn-hi-focus(K={att_hi_min})")
+
+    # 4. `W_v` vs `W_k` token-embedding norm split
+    if (
+        w_k_embed_norms is not None and w_v_embed_norms is not None
+        and len(w_k_embed_norms) == V_in and len(w_v_embed_norms) == V_in
+    ):
+        ratio_vk = w_v_embed_norms / np.maximum(w_k_embed_norms, 1e-6)
+        best_vk: tuple[float, int] | None = None
+        for cut in range(1, V_in):
+            lo_r, hi_r = ratio_vk[:cut], ratio_vk[cut:]
+            if lo_r.size and hi_r.size and float(hi_r.min()) > 1.35 * float(lo_r.max()):
+                gap_r = float(hi_r.mean() / max(float(lo_r.mean()), 1e-6))
+                if best_vk is None or gap_r > best_vk[0]:
+                    best_vk = (gap_r, cut)
+        if best_vk is not None:
+            _add([">=", "in", best_vk[1]], best_vk[1], f"wk-wv-norm(K={best_vk[1]})")
+
+    # 5. Position-agnostic query-to-context token-domain split (no `T % 2 == 1` or even/odd indexing!)
+    q_max = int(iv[:, -1].max())
+    v_cut = q_max + 1
+    if 1 <= v_cut < V_in:
+        is_val_pos = iv[:, 1:] >= v_cut
+        if int(is_val_pos.sum()) >= 8 and not bool((iv[:, 0] >= v_cut).any()):
+            prev_is_key = float((iv[:, :-1][is_val_pos] < v_cut).mean())
+            if prev_is_key >= 0.95:
+                v_min_obs = int(iv[:, 1:][is_val_pos].min())
+                if v_cut <= v_min_obs < V_in:
+                    _add([">=", "in", v_min_obs], v_min_obs, f"domain-split(K={v_min_obs})")
+
+    return out
 
 
 def _corr_flat(a: np.ndarray, b: np.ndarray) -> float:
@@ -57,35 +255,98 @@ def _r2_m(Y_true: np.ndarray, Y_pred: np.ndarray) -> float:
     return 1.0 - ss_res / ss_tot
 
 
-def _kth_largest_score_expr(x_name: str, k_rank_1based: int) -> Any:
-    """Build exact 100%-causal-legal `shrdlu v4` score expression targeting the `k`-th largest `x_j`!
+def _order_stat_vec_binds(x_name: str) -> list[list[Any]]:
+    """Constant-size `O(1)` `let*` bindings computing value vector `_xs` and strict descending ranks `_rk`."""
+    return [
+        ["_xs", ["vec-of", ["p", "n"], ["gather", x_name, "p"]]],
+        [
+            "_rk",
+            [
+                "vec-of", ["p", "n"],
+                [
+                    "+",
+                    [
+                        "vec-of", ["q", "n"],
+                        [
+                            "if",
+                            [
+                                "or",
+                                [">", ["ref", "_xs", "q"], ["ref", "_xs", "p"]],
+                                ["and", ["=", ["ref", "_xs", "q"], ["ref", "_xs", "p"]], ["<", "q", "p"]],
+                            ],
+                            1,
+                            0,
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ]
 
-    Works on BOTH causal `hybrid` (`readout="last"`, where `j <= T-1` covers all keys)
-    and bidirectional `btga`, using iterated max-peeling:
+
+def _order_stat_select_val(k_zero_based: int) -> Any:
+    """Select the `(k_zero_based)`-th largest value from `_xs` / `_rk` in `O(1)` AST size."""
+    return [
+        "ref", "_xs",
+        ["argmax", ["vec-of", ["p", "n"], ["if", ["=", ["ref", "_rk", "p"], k_zero_based], 1.0, 0.0]]],
+    ]
+
+
+def _kth_largest_score_expr(x_name: str, k_rank_1based: int, *, bidirectional: bool = False) -> Any:
+    """Build exact `O(1)`-size `shrdlu v4` score expression targeting the `k`-th largest `x_j`.
+
+    Works on BOTH causal `hybrid` (`readout="last"`) and bidirectional `btga`:
       k=1 -> `(at j x)`
-      k=2 -> `(if (< (at j x) (max-of x)) (at j x) -inf)`
-      k=3 -> `(let ((_m1 (max-of x)))
-                (let ((_m2 (attend (j) (if (< (at j x) _m1) (at j x) -inf) (at j x))))
-                  (if (< (at j x) _m2) (at j x) -inf)))`
+      k>=2 -> tie-exact `O(1)` rank-based selector (never an `O(n)` sequential `let*` peel chain!)
     """
     if k_rank_1based <= 1:
         return ["at", "j", x_name]
-    if k_rank_1based == 2:
-        return ["if", ["<", ["at", "j", x_name], ["max-of", x_name]], ["at", "j", x_name], float("-inf")]
-    # General k >= 3 (e.g. median of n=5 -> k=3): nest `let` peels of `max`
-    cur_var = "_m1"
-    binds: list[tuple[str, Any]] = [("_m1", ["max-of", x_name])]
-    for step_k in range(2, k_rank_1based):
-        nxt_var = f"_m{step_k}"
-        binds.append((
-            nxt_var,
-            ["attend", ["j"], ["if", ["<", ["at", "j", x_name], cur_var], ["at", "j", x_name], float("-inf")], ["at", "j", x_name]],
-        ))
-        cur_var = nxt_var
-    inner: Any = ["if", ["<", ["at", "j", x_name], cur_var], ["at", "j", x_name], float("-inf")]
-    for b_nm, b_ex in reversed(binds):
-        inner = ["let", [[b_nm, b_ex]], inner]
-    return inner
+    k0 = k_rank_1based - 1
+    if bidirectional:
+        return ["if", ["<=", ["at", "j", ["rank", ["-", x_name]]], k0], ["-", ["at", "j", x_name]], float("-inf")]
+    return ["let*", _order_stat_vec_binds(x_name), ["if", ["=", ["at", "j", x_name], _order_stat_select_val(k0)], 0, float("-inf")]]
+
+
+def _median_value_expr(x_name: str, n_seq: int, *, bidirectional: bool = False) -> Any:
+    """Build exact `O(1)`-size arch-legal `shrdlu v4` scalar median expression for any `n_seq >= 2`."""
+    if n_seq == 2:
+        return ["mean", x_name]
+    if bidirectional:
+        if n_seq % 2 == 1:
+            k0 = n_seq // 2
+            return ["let", [["_rk", ["rank", ["-", x_name]]]], ["attend", ["j"], ["if", ["<=", ["at", "j", "_rk"], k0], ["-", ["at", "j", x_name]], float("-inf")], ["at", "j", x_name]]]
+        k1, k2 = n_seq // 2 - 1, n_seq // 2
+        return [
+            "let", [["_rk", ["rank", ["-", x_name]]]],
+            [
+                "*", 0.5,
+                [
+                    "+",
+                    ["attend", ["j"], ["if", ["<=", ["at", "j", "_rk"], k1], ["-", ["at", "j", x_name]], float("-inf")], ["at", "j", x_name]],
+                    ["attend", ["j"], ["if", ["<=", ["at", "j", "_rk"], k2], ["-", ["at", "j", x_name]], float("-inf")], ["at", "j", x_name]],
+                ],
+            ],
+        ]
+    if n_seq % 2 == 1:
+        k0 = n_seq // 2
+        return ["let*", _order_stat_vec_binds(x_name), _order_stat_select_val(k0)]
+    k1, k2 = n_seq // 2 - 1, n_seq // 2
+    return [
+        "let*",
+        _order_stat_vec_binds(x_name),
+        ["*", 0.5, ["+", _order_stat_select_val(k1), _order_stat_select_val(k2)]],
+    ]
+
+
+def _is_lifted_prev1_key(expr: Any) -> bool:
+    """True when `expr` is `(prev in 1)` OR a guarded shifted-key `(if pred (prev in 1) fallback)`."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr == ["prev", "in", 1]:
+        return True
+    if expr[0] == "if" and len(expr) == 4 and expr[2] == ["prev", "in", 1]:
+        return True
+    return False
 
 
 def _count_distinct_from_prev_same_expr(arch: str, prev_same_nm: str) -> Any:
@@ -268,36 +529,48 @@ def lift_composite_btga_kernel(
                         notes=f"composite L{l} nearest-{op_cmp} ({xn}, acc={acc_ns:.2f})",
                     )
 
-        # A4. Order-statistic `k`-th largest at `Tq == 1` (`median`, `2nd_argmax`, `argmedian`!)
-        if Tq == 1 and T >= 3:
+        # A4. Order-statistic `k`-th largest at `Tq == 1` for ANY `T >= 2` (`median`, `2nd_argmax`, `argmedian`!)
+        if Tq == 1 and T >= 2:
             order = np.argsort(xv, axis=1)  # ascending
-            # Check 2nd-largest (k=2) and median (k=(T+1)//2 when T <= 7 so peeling stays compact!)
-            cand_ks = [2]
-            med_k = (T + 1) // 2
-            if 3 <= med_k <= 4 and med_k not in cand_ks:
-                cand_ks.append(med_k)
-            for k_1b in cand_ks:
-                tgt_idx = order[:, T - k_1b]
-                acc_k = float((argm[:, 0] == tgt_idx).mean())
-                if acc_k >= 0.85:
-                    sc_k = _kth_largest_score_expr(xn, k_1b)
+            if T == 2:
+                # For `n = 2`, 2nd-largest == argmin(x)
+                acc_min = float((argm[:, 0] == order[:, 0]).mean())
+                if acc_min >= 0.85:
+                    sc_min: Any = ["-", ["at", "j", xn]]
                     return kernel_cls(
-                        expr=sc_k, score_expr=sc_k, kind="attend", soft=False,
+                        expr=sc_min, score_expr=sc_min, kind="attend", soft=False,
                         q_streams=[xn], k_streams=[xn],
                         units=qk_units, bank_dof=qk_dof, is_bool_score=False,
-                        notes=f"composite L{l} {k_1b}th-largest ({xn}, acc={acc_k:.2f})",
+                        notes=f"composite L{l} 2th-largest/argmin ({xn}, acc={acc_min:.2f})",
                     )
+            elif (not lst.causal) or can_cur_pos:
+                cand_ks = [2]
+                med_k = (T + 1) // 2
+                if med_k >= 3 and med_k not in cand_ks:
+                    cand_ks.append(med_k)
+                for k_1b in cand_ks:
+                    tgt_idx = order[:, T - k_1b]
+                    acc_k = float((argm[:, 0] == tgt_idx).mean())
+                    if acc_k >= 0.85:
+                        sc_k = _kth_largest_score_expr(xn, k_1b, bidirectional=(not lst.causal))
+                        return kernel_cls(
+                            expr=sc_k, score_expr=sc_k, kind="attend", soft=False,
+                            q_streams=[xn], k_streams=[xn],
+                            units=qk_units, bank_dof=qk_dof, is_bool_score=False,
+                            notes=f"composite L{l} {k_1b}th-largest ({xn}, acc={acc_k:.2f})",
+                        )
             # Also check outlier `argmax_j |x_j - mean(x)|`
-            out_idx = np.argmax(np.abs(xv - xv.mean(axis=1, keepdims=True)), axis=1)
-            acc_out = float((argm[:, 0] == out_idx).mean())
-            if acc_out >= 0.86:
-                sc_out = ["abs", ["-", ["at", "j", xn], ["mean", xn]]]
-                return kernel_cls(
-                    expr=sc_out, score_expr=sc_out, kind="attend", soft=False,
-                    q_streams=[xn], k_streams=[xn],
-                    units=qk_units, bank_dof=qk_dof, is_bool_score=False,
-                    notes=f"composite L{l} outlier ({xn}, acc={acc_out:.2f})",
-                )
+            if T >= 3:
+                out_idx = np.argmax(np.abs(xv - xv.mean(axis=1, keepdims=True)), axis=1)
+                acc_out = float((argm[:, 0] == out_idx).mean())
+                if acc_out >= 0.86:
+                    sc_out = ["abs", ["-", ["at", "j", xn], ["mean", xn]]]
+                    return kernel_cls(
+                        expr=sc_out, score_expr=sc_out, kind="attend", soft=False,
+                        q_streams=[xn], k_streams=[xn],
+                        units=qk_units, bank_dof=qk_dof, is_bool_score=False,
+                        notes=f"composite L{l} outlier ({xn}, acc={acc_out:.2f})",
+                    )
 
         # A5. Bidirectional rank-to-pos (`argsort` L1!)
         if (not lst.causal) and Tq == T and pos_clock_nm is not None:
@@ -321,15 +594,15 @@ def lift_composite_btga_kernel(
         (nm, st) for nm, st in ledger.items()
         if not st.is_hole and nm != "one" and st.kind == "int" and not getattr(st, "is_pos_clock", False) and st.sym.ndim == 2
     ]
-    # Detect lifted L0 `prev` stream `(prev in 1)` or gated `(if pred (prev in 1) 0)` for threading into L1 bTGA!
+    # Detect lifted L0 `prev` stream `(prev in 1)` or guarded `(if pred (prev in 1) ...)` for threading into L1 bTGA!
     prev1_stream_nm: str | None = None
     for pnm, pst in ledger.items():
         if pst.is_hole or pnm in ("in", "x", "pos", "one"):
             continue
-        pex = pst.expr
-        if pex == ["prev", "in", 1]:
+        if _is_lifted_prev1_key(pst.expr):
             prev1_stream_nm = pnm
-            break
+            if pst.expr == ["prev", "in", 1]:
+                break
 
     for in_n, ist in int_streams[:2]:
         iv = np.rint(ist.sym[:vs]).astype(np.int64)
@@ -343,29 +616,50 @@ def lift_composite_btga_kernel(
             prev1_np = np.concatenate([np.full((B_tr, 1), -1, dtype=np.int64), iv[:, :-1]], axis=1)
             p_q = np.arange(T)[None, :, None]
             p_k = np.arange(T)[None, None, :]
-            # B0a. Partitioned KV lookup derived directly from `A_h`'s attended positions & query range (`Tq == 1`)
+            # B0a. Partitioned KV lookup derived mechanistically from `A_h`, lifted `prev1` guard, or domain split (`Tq == 1`)
             if Tq == 1 and V_d is not None and V_d >= 4:
-                att_toks = iv[np.arange(B_tr), argm[:, 0]]
-                q_max = int(iu.max())
-                att_min = int(att_toks.min())
-                if 0 < q_max + 1 <= att_min < V_d:
-                    K_kv = att_min
+                prev1_ex_cand = ledger[prev1_stream_nm].expr if prev1_stream_nm is not None else None
+                kv_cands_b0 = _infer_kv_write_candidates(
+                    iv, V_d, A_h_last=A_h[:, 0], prev1_expr=prev1_ex_cand,
+                )
+                k_kv_cands = [cut for _, cut, _ in kv_cands_b0 if cut is not None]
+                for K_kv in k_kv_cands:
                     match_kv = (iv >= K_kv) & (prev1_np == iu)
                     has_kv = match_kv.any(axis=-1)
-                    if int(has_kv.sum()) >= 10:
-                        kv_mass = float((A_h[:, 0] * match_kv).sum(axis=-1)[has_kv].mean())
-                        kv_idx = np.argmax(np.where(match_kv, np.arange(T)[None, :], -1), axis=-1)
-                        kv_acc = float((argm[has_kv, 0] == kv_idx[has_kv]).mean())
-                        if kv_mass >= 0.80 or kv_acc >= 0.88:
-                            p_ref_kv: Any = prev1_stream_nm if prev1_stream_nm is not None else ["prev", "in", 1]
-                            cond_kv = ["and", ["at", "j", [">=", "in", K_kv]], ["=", "in", ["at", "j", p_ref_kv]]]
-                            sc_kv = ["if", cond_kv, ["at", "j", cp_ex], float("-inf")]
-                            return kernel_cls(
-                                expr=sc_kv, score_expr=sc_kv, kind="attend", soft=False,
-                                q_streams=["in"], k_streams=[prev1_stream_nm] if prev1_stream_nm else ["in"],
-                                units=qk_units, bank_dof=qk_dof, is_bool_score=True,
-                                notes=f"composite L{l} kv-lookup (K={K_kv}, mass={kv_mass:.2f}, acc={kv_acc:.2f})",
-                            )
+                    if int(has_kv.sum()) < 10:
+                        continue
+                    kv_mass = float((A_h[:, 0] * match_kv).sum(axis=-1)[has_kv].mean())
+                    kv_idx = np.argmax(np.where(match_kv, np.arange(T)[None, :], -1), axis=-1)
+                    kv_acc = float((argm[has_kv, 0] == kv_idx[has_kv]).mean())
+                    p_ref_kv: Any = prev1_stream_nm if prev1_stream_nm is not None else ["prev", "in", 1]
+                    if kv_mass >= 0.80 or kv_acc >= 0.88:
+                        cond_kv = ["and", ["at", "j", [">=", "in", K_kv]], ["=", "in", ["at", "j", p_ref_kv]]]
+                        sc_kv = ["if", cond_kv, ["at", "j", cp_ex], float("-inf")]
+                        return kernel_cls(
+                            expr=sc_kv, score_expr=sc_kv, kind="attend", soft=False,
+                            q_streams=["in"], k_streams=[prev1_stream_nm] if prev1_stream_nm else ["in"],
+                            units=qk_units, bank_dof=qk_dof, is_bool_score=True,
+                            notes=f"composite L{l} kv-lookup (K={K_kv}, mass={kv_mass:.2f}, acc={kv_acc:.2f})",
+                        )
+                    # Key-partitioned multi-head KV lookup (e.g. `kv_overflow/h32` splitting keys across heads!)
+                    handled_qs: list[int] = []
+                    for qv in range(K_kv):
+                        mq = has_kv & (iu[:, 0] == qv)
+                        if int(mq.sum()) >= 3:
+                            acc_q = float((argm[mq, 0] == kv_idx[mq]).mean())
+                            mass_q = float((A_h[mq, 0] * match_kv[mq]).sum(axis=-1).mean())
+                            if acc_q >= 0.88 and mass_q >= 0.72:
+                                handled_qs.append(qv)
+                    if len(handled_qs) >= 2:
+                        q_guard: Any = ["in?", "in", ["vec", *handled_qs]]
+                        cond_kv_p = ["and", q_guard, ["and", ["at", "j", [">=", "in", K_kv]], ["=", "in", ["at", "j", p_ref_kv]]]]
+                        sc_kv_p = ["if", cond_kv_p, ["at", "j", cp_ex], float("-inf")]
+                        return kernel_cls(
+                            expr=sc_kv_p, score_expr=sc_kv_p, kind="attend", soft=False,
+                            q_streams=["in"], k_streams=[prev1_stream_nm] if prev1_stream_nm else ["in"],
+                            units=qk_units, bank_dof=qk_dof, is_bool_score=True,
+                            notes=f"composite L{l} key-partitioned kv-lookup (K={K_kv}, {len(handled_qs)}/{K_kv} keys)",
+                        )
             # B0b. Causal induction `(= in (at j (prev in 1)))` with recency tie-break!
             if Tq == T:
                 ind_m = (p_k <= p_q) & (p_k >= 1) & (prev1_np[:, None, :] == iu[:, :, None])
@@ -483,6 +777,11 @@ def lift_composite_mlp_bank(
         (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and st.expr == ["prev", "in", 1]),
         None,
     )
+    if prev1_nm is None:
+        prev1_nm = next(
+            (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and _is_lifted_prev1_key(st.expr)),
+            None,
+        )
     lifted_prev_or_g0_nm = next(
         (nm for nm, st in ledger.items() if _is_clean_stream(nm, st) and _is_lifted_prev_or_gather0(st.expr)),
         None,
@@ -540,11 +839,11 @@ def lift_composite_mlp_bank(
     if delta_coupled_tr is not None and delta_coupled_tr.shape == delta_tr.shape:
         cands_delta_tr.append(delta_coupled_tr)
 
-    # 1. Modular addition `(% (+ a b) p)`: ONLY when L0 already lifted the shifted/gathered operand
-    #    OR L0 attention genuinely routes position 0 (and arch-legal: `bgdn` or `can_cur_pos`)!
+    # 1. Modular addition `(% (+ a b) p)`: gated on lifted shifted/gathered operand,
+    #    L0 position-0 routing, OR uniform-pooling over `n = 2` inputs (Fourier-circle + quadratic gating)!
     if (
         (lst.arch == "bgdn" or can_cur_pos)
-        and (lifted_prev_or_g0_nm is not None or has_l0_pos0_attn)
+        and (lifted_prev_or_g0_nm is not None or has_l0_pos0_attn or has_uniform_attn)
         and "in" in ledger and not ledger["in"].is_hole
         and Tq == 1 and ledger["in"].sym.shape[1] == 2
         and ledger["in"].domain is not None and 3 <= ledger["in"].domain == C <= max_discrete_table
@@ -556,7 +855,8 @@ def lift_composite_mlp_bank(
         d_mod = (v0 - v1) % p
         for dt_cur in cands_delta_tr:
             dq_lg = dt_cur[:, 0] @ W_U.T  # project into W_U logit subspace to strip W_U-nullspace nuisance
-            if float((dq_lg.argmax(-1) == s_mod).mean()) >= 0.92:
+            acc_mod = float((dq_lg.argmax(-1) == s_mod).mean())
+            if acc_mod >= 0.92 or has_uniform_attn:
                 n_folds = 4 if B_tr >= 32 else 2
                 oh_s = np.eye(p, dtype=np.float64)[s_mod]
                 oh_d = np.eye(p, dtype=np.float64)[d_mod]
@@ -571,7 +871,7 @@ def lift_composite_mlp_bank(
                     preds_d[va_s] = _fit_lin(oh_d[tr_m], dq_lg[tr_m], oh_d[va_s])
                 r2_s = _r2_m(dq_lg, preds_s)
                 r2_d = _r2_m(dq_lg, preds_d)
-                if r2_s > 0.65 and r2_s > r2_d + 0.30:
+                if (acc_mod >= 0.92 and r2_s > 0.65 and r2_s > r2_d + 0.30) or (r2_s >= 0.72 and r2_s > r2_d + 0.45):
                     prev_tok: Any = (
                         lifted_prev_or_g0_nm
                         if lifted_prev_or_g0_nm is not None
@@ -629,12 +929,37 @@ def lift_composite_mlp_bank(
                     return (["max-of", "x"], "real", None, "composite L1 running-max")
                 if _corr_flat(rmin, wu_proj) ** 2 >= 0.85:
                     return (["-", ["max-of", ["-", "x"]]], "real", None, "composite L1 running-min")
-            if Tq == 1 and 3 <= T_x <= 7:
-                med_k = (T_x + 1) // 2
-                med_v = np.sort(xv, axis=1)[:, T_x - med_k : T_x - med_k + 1]
-                if _corr_flat(med_v, wu_proj) ** 2 >= 0.85:
-                    sc_m = _kth_largest_score_expr("x", med_k)
-                    return (["attend", ["j"], sc_m, ["at", "j", "x"]], "real", None, f"composite L1 median (k={med_k})")
+            if Tq == 1 and T_x >= 2:
+                sx = np.sort(xv, axis=1)
+                is_bidir_m = (not lst.causal) and lst.arch == "btga"
+                if T_x == 2:
+                    med_cands: list[tuple[np.ndarray, Any, str]] = [
+                        (xv.mean(axis=1, keepdims=True), ["mean", "x"], "composite L1 median/mean (n=2)"),
+                    ]
+                elif (not lst.causal) or can_cur_pos:
+                    if T_x % 2 == 1:
+                        med_k = (T_x + 1) // 2
+                        med_cands = [
+                            (sx[:, T_x - med_k : T_x - med_k + 1], _median_value_expr("x", T_x, bidirectional=is_bidir_m), f"composite L1 median (k={med_k})"),
+                        ]
+                    else:
+                        k_lo = T_x // 2
+                        avg_med = 0.5 * (sx[:, k_lo - 1 : k_lo] + sx[:, k_lo : k_lo + 1])
+                        med_cands = [
+                            (avg_med, _median_value_expr("x", T_x, bidirectional=is_bidir_m), f"composite L1 median (n={T_x})"),
+                            (sx[:, k_lo - 1 : k_lo], ["attend", ["j"], _kth_largest_score_expr("x", k_lo + 1, bidirectional=is_bidir_m), ["at", "j", "x"]], f"composite L1 lower-median (k={k_lo + 1})"),
+                        ]
+                else:
+                    med_cands = []
+                best_med: tuple[float, Any, str] | None = None
+                for dt_m in cands_delta_tr:
+                    wp_m = (dt_m @ W_U.T)[..., 0]
+                    for mv_arr, mv_ex, mv_nt in med_cands:
+                        r2_m = _corr_flat(mv_arr, wp_m) ** 2
+                        if r2_m >= 0.85 and (best_med is None or r2_m > best_med[0]):
+                            best_med = (r2_m, mv_ex, mv_nt)
+                if best_med is not None:
+                    return (best_med[1], "real", None, best_med[2])
         if C >= 2 and C <= max_discrete_table:
             if Tq == T_x and C == T_x and ((not lst.causal) or can_cur_pos):
                 tril = np.tril(np.ones((T_x, T_x), dtype=bool))[None] if lst.causal else np.ones((1, T_x, T_x), dtype=bool)
@@ -677,18 +1002,23 @@ def lift_composite_mlp_bank(
                                 return (["prefix-sum", rk_nm], "int", C, f"composite L1 inversions (from {rk_nm})")
                             if lst.arch == "btga" and lst.pos_embed and (not lst.causal):
                                 return (["int", ["*", ["mean", rk_nm], "n"]], "int", C, f"composite L1 inversions (from {rk_nm})")
-            # Order-statistics `kth_largest` (`2nd_argmax` / `argmedian`, `Tq == 1`, `C == T_x`)
-            if Tq == 1 and C == T_x and 3 <= T_x <= 7 and can_cur_pos and cp_ex is not None:
+            # Order-statistics `kth_largest` for ANY `T_x >= 2` (`2nd_argmax` / `argmedian`, `Tq == 1`, `C == T_x`)
+            if Tq == 1 and C == T_x and T_x >= 2 and can_cur_pos and cp_ex is not None:
                 order_x = np.argsort(xv, axis=1)
-                cand_ks_m = [2]
-                med_k = (T_x + 1) // 2
-                if 3 <= med_k <= 4 and med_k not in cand_ks_m:
-                    cand_ks_m.append(med_k)
-                for k_1b in cand_ks_m:
-                    tgt_k = order_x[:, T_x - k_1b : T_x - k_1b + 1]
-                    if _matches_disc(tgt_k, T_x):
-                        sc_k = _kth_largest_score_expr("x", k_1b)
-                        return (["attend", ["j"], sc_k, ["at", "j", cp_ex]], "int", T_x, f"composite L1 arg-{k_1b}th-largest")
+                if T_x == 2:
+                    # For `n = 2`, 2nd-largest == argmin(x)
+                    if _matches_disc(order_x[:, 0:1], T_x):
+                        return (["attend", ["j"], ["-", ["at", "j", "x"]], ["at", "j", cp_ex]], "int", T_x, "composite L1 arg-2th-largest (argmin)")
+                else:
+                    cand_ks_m = [2]
+                    med_k = (T_x + 1) // 2
+                    if med_k >= 3 and med_k not in cand_ks_m:
+                        cand_ks_m.append(med_k)
+                    for k_1b in cand_ks_m:
+                        tgt_k = order_x[:, T_x - k_1b : T_x - k_1b + 1]
+                        if _matches_disc(tgt_k, T_x):
+                            sc_k = _kth_largest_score_expr("x", k_1b, bidirectional=(not lst.causal))
+                            return (["attend", ["j"], sc_k, ["at", "j", cp_ex]], "int", T_x, f"composite L1 arg-{k_1b}th-largest")
 
     if C < 2 or C > max_discrete_table:
         return None
@@ -741,7 +1071,8 @@ def lift_composite_mlp_bank(
                         return (["prefix-count", ["=", "in", k_t]], "int", T_i + 1, f"composite L1 prefix-count(in={k_t})")
             # Dyck-1 balanced-bracket 3-state automaton on binary `V=2, C=3`:
             # strictly gated on genuine internal mechanism — L0 bGDN lossless integrator (`alpha >= 0.85`)
-            # AND L1 bTGA attention genuinely routing `depth < 0` (`neg_depth_mass >= 0.75`)!
+            # AND L1 bTGA attention EITHER sharply routing `depth < 0` (`neg_mass >= 0.75`) OR
+            # uniform/0-QK causal pooling (`d_bal / (t + 1)` gated by L0 `neg_ever`)!
             if (
                 lst.causal and lst.arch == "hybrid" and V_in == 2 and C == 3
                 and l0_bgdn_max_alpha >= 0.85 and layer_attn_mats
@@ -749,6 +1080,12 @@ def lift_composite_mlp_bank(
                 A_last = layer_attn_mats.get(lst.n_layers - 1)
                 if A_last is not None and A_last.ndim == 4 and A_last.shape[2] == T_i and A_last.shape[3] == T_i:
                     tril_d = np.tril(np.ones((T_i, T_i), dtype=bool))[None]
+                    tril_f = tril_d.astype(np.float64)
+                    A_unif_d = tril_f / tril_f.sum(axis=-1, keepdims=True)
+                    l1_is_causal_unif = any(
+                        float(np.abs(A_last[:, h_a] - A_unif_d).mean()) < 0.05
+                        for h_a in range(A_last.shape[1])
+                    )
                     dq_tr = delta_tr[:half].reshape(-1, d)
                     dq_va = delta_tr[half:].reshape(-1, d)
                     pred_tr = (delta_tr @ W_U.T).argmax(-1)
@@ -762,7 +1099,7 @@ def lift_composite_mlp_bank(
                             float((A_last[:, h_a] * neg_mask).sum(axis=-1)[has_neg].mean())
                             for h_a in range(A_last.shape[1])
                         )
-                        if neg_mass < 0.75:
+                        if neg_mass < 0.75 and not l1_is_causal_unif:
                             continue
                         neg_ever = np.minimum.accumulate(d_bal, axis=1) < 0
                         m_brk = neg_ever
@@ -782,7 +1119,8 @@ def lift_composite_mlp_bank(
                                         "let", [["_d", ["scan", 1, ["if", ["=", "in", open_t], 1, -1]]]],
                                         ["cond", [["prefix-any?", ["<", "_d", 0]], c_brk], [["=", "_d", 0], c_bal], ["else", c_opn]],
                                     ]
-                                    return (ex_dyck, "int", 3, f"composite L1 dyck balance automaton (neg_mass={neg_mass:.2f}, r2={r2_st:.2f})")
+                                    mode_tag = f"neg_mass={neg_mass:.2f}" if neg_mass >= 0.75 else "uniform-L1"
+                                    return (ex_dyck, "int", 3, f"composite L1 dyck balance automaton ({mode_tag}, r2={r2_st:.2f})")
             # Bidirectional `cumsum` sort: strictly gated on uniform attention / lifted `hist`/`frac` + `pos`!
             if (
                 (not lst.causal) and lst.arch != "bgdn" and "pos" in ledger
@@ -810,19 +1148,28 @@ def lift_composite_mlp_bank(
                         _count_distinct_from_prev_same_expr(lst.arch, lifted_prev_same_nm),
                         "int", C, f"composite L1 count-distinct (from {lifted_prev_same_nm})",
                     )
-            # `kv_overflow` strictly gated on lifted `(prev in 1)` with data-derived key/value split!
-            if prev1_nm is not None and lst.causal and lst.arch != "bgdn" and can_cur_pos and T_i >= 3 and (T_i % 2 == 1):
-                m_kv = (T_i - 1) // 2
-                keys_kv = iv[:, 0 : 2 * m_kv : 2]
-                raw_vals_kv = iv[:, 1 : 2 * m_kv : 2]
-                q_kv = iv[:, -1:]
-                k_bound = int(max(int(keys_kv.max()), int(q_kv.max()))) + 1
-                v_min = int(raw_vals_kv.min())
-                if 1 <= k_bound <= v_min < V_in and (V_in - v_min) <= C:
-                    vals_kv = raw_vals_kv - v_min
-                    ar_m = np.arange(m_kv)
-                    last_kv = np.where(keys_kv == q_kv, ar_m[None, :], -1).max(axis=-1)
-                    kv_y = np.clip(vals_kv[np.arange(B_tr), np.maximum(last_kv, 0)], 0, C - 1)[:, None]
+            # `kv_overflow` strictly gated on lifted `(prev in 1)` with mechanistic key/value split (no `T % 2 == 1` assumption!)
+            if prev1_nm is not None and lst.causal and lst.arch != "bgdn" and can_cur_pos and T_i >= 3:
+                A_last_kv = None
+                if layer_attn_mats and (lst.n_layers - 1) in layer_attn_mats:
+                    A_l_last = layer_attn_mats[lst.n_layers - 1]
+                    if A_l_last.ndim == 4 and A_l_last.shape[-1] == T_i:
+                        A_last_kv = A_l_last[:, :, -1, :].mean(axis=1)
+                kv_cands_m = _infer_kv_write_candidates(
+                    iv, V_in, A_h_last=A_last_kv, prev1_expr=ledger[prev1_nm].expr,
+                )
+                prev1_iv = np.concatenate([np.full((B_tr, 1), -1, dtype=np.int64), iv[:, :-1]], axis=1)
+                ar_t_kv = np.arange(T_i)[None, :]
+                for _wpred, v_min, _tag in kv_cands_m:
+                    if v_min is None or not (1 <= v_min < V_in) or (V_in - v_min) > C:
+                        continue
+                    is_val_w = iv >= v_min
+                    is_val_w[:, 0] = False
+                    match_kv = is_val_w & (prev1_iv == iv[:, -1:])
+                    last_t_kv = np.where(match_kv, ar_t_kv, -1).max(axis=-1)
+                    if not bool((last_t_kv >= 0).any()):
+                        continue
+                    kv_y = np.clip(iv[np.arange(B_tr), np.maximum(last_t_kv, 0)] - v_min, 0, C - 1)[:, None]
                     if _matches_disc(kv_y, C):
                         ex_kv = ["let", [["_k", ["if", [">=", "in", v_min], prev1_nm, "'none"]]], ["-", ["lookup-last", "_k", "in", "in"], v_min]]
                         return (ex_kv, "int", C, f"composite L1 kv-lookup (from {prev1_nm}, v_min={v_min})")
@@ -1034,6 +1381,9 @@ def analyze_bgdn_conv_jacobian(
         xp = np.concatenate([np.zeros((B_tr, lg), dtype=np.float64), x_sym_tr[:, :-lg]], axis=1)
         pe: Any = ["prev", x_name, lg]
         cands.append((["<", pe, x_name], "bool", 2, (xp < x_sym_tr).astype(np.float64), f"bgdn conv-cmp prev({lg})<x"))
+        cands.append((["<", x_name, pe], "bool", 2, (x_sym_tr < xp).astype(np.float64), f"bgdn conv-cmp x<prev({lg})"))
+        cands.append((["max", 0.0, ["-", x_name, pe]], "real", None, np.maximum(0.0, x_sym_tr - xp), f"bgdn conv-rectified x-prev({lg})"))
+        cands.append((["max", 0.0, ["-", pe, x_name]], "real", None, np.maximum(0.0, xp - x_sym_tr), f"bgdn conv-rectified prev({lg})-x"))
         cands.append((["max", x_name, pe], "real", None, np.maximum(x_sym_tr, xp), f"bgdn conv-max lag-{lg}"))
         cands.append((["min", x_name, pe], "real", None, np.minimum(x_sym_tr, xp), f"bgdn conv-min lag-{lg}"))
         cands.append((["abs", ["-", x_name, pe]], "real", None, np.abs(x_sym_tr - xp), f"bgdn conv-absdiff lag-{lg}"))
@@ -1050,3 +1400,171 @@ def analyze_bgdn_conv_jacobian(
         return None
     _, ex_c, k_c, dom_c, nt_c, is_pre = best
     return (ex_c, k_c, dom_c, active_ov, nt_c, False, is_pre)
+
+
+def analyze_bgdn_conditional_stack(
+    lst: asm.Listing,
+    alpha_h: np.ndarray,
+    beta_h: np.ndarray,
+    out_raw_h: np.ndarray | None,
+    o_h: np.ndarray,
+    ov_h: np.ndarray | None,
+    delta_h: np.ndarray | None,
+    active_ov: list[int],
+    ledger: dict[str, Any],
+    x_tr: torch.Tensor,
+    bindings_cur: list[tuple[str, Any]],
+    eval_expr_fn: Callable[[asm.Listing, Any, torch.Tensor, list[tuple[str, Any]]], Any],
+    vs: int,
+    max_discrete_table: int,
+    *,
+    preferred_stream: str | None = None,
+) -> tuple[Any, str, int | None, list[int], str, bool] | None:
+    """Conditional-write `bGDN` depth-indexed stack lifter (`scan-dict` indexed by push/pop depth).
+
+    Triggers strictly from the head's own gate telemetry on train `[:vs]`:
+      - High retention `median(alpha_h) >= 0.85` (or `mean >= 0.85`)
+      - Bimodal `beta_h` across discrete tokens: non-empty write set `W = {t: mean(beta | t) > 0.50}`
+        and non-empty read-only set `R = {t: mean(beta | t) < 0.20}` with `W ∩ R = ∅` covering
+        `>= 90%` of tokens.
+    Constructs running depth `_d = (prefix-sum (if (in? s W) 1 -1))` and evaluates depth-indexed
+    `scan-dict` stack lookups on `out_raw_h` / `o_h` / `ov_h` / `delta_h` strictly on `[:vs]`.
+    """
+    if lst.arch == "btga" or not active_ov or vs < 4:
+        return None
+    B_tr, Tq, _ = o_h.shape
+    T = int(alpha_h.shape[1])
+    if B_tr < 4 or T < 2:
+        return None
+    if max(float(np.median(alpha_h)), float(np.mean(alpha_h))) < 0.85:
+        return None
+
+    half = max(1, B_tr // 2)
+    targets_3d: list[tuple[str, np.ndarray]] = []
+    if out_raw_h is not None and out_raw_h.shape[:2] == (B_tr, Tq):
+        targets_3d.append(("out_raw", out_raw_h[:, :, active_ov]))
+    targets_3d.append(("o", o_h[:, :, active_ov]))
+    if ov_h is not None and ov_h.shape[:2] == (B_tr, Tq):
+        targets_3d.append(("ov", ov_h[:, :, active_ov]))
+    if delta_h is not None and delta_h.shape[:2] == (B_tr, Tq):
+        targets_3d.append(("delta", delta_h))
+
+    cand_streams: list[tuple[str, Any]] = []
+    for nm, st in ledger.items():
+        if (
+            st.is_hole or getattr(st, "is_feeder", False) or nm == "one"
+            or st.kind != "int" or getattr(st, "is_pos_clock", False)
+            or st.domain is None or not (2 <= st.domain <= max_discrete_table)
+            or st.sym.ndim != 2 or st.sym.shape[0] < vs or st.sym.shape[1] != T
+        ):
+            continue
+        cand_streams.append((nm, st))
+    cand_streams.sort(
+        key=lambda kv: (
+            0 if kv[0] == preferred_stream else (1 if kv[0] == "in" else 2),
+            kv[0],
+        )
+    )
+
+    best: tuple[float, Any, int, str] | None = None
+    for sn, st in cand_streams[:3]:
+        V = int(st.domain)
+        iv = np.clip(np.rint(st.sym[:vs]).astype(np.int64), 0, V - 1)
+        iv_flat = iv.ravel()
+        tok_cnts = np.bincount(iv_flat, minlength=V)
+        seen_toks = np.flatnonzero(tok_cnts >= 4).tolist()
+        if len(seen_toks) < 2:
+            continue
+        b_sums = np.bincount(iv_flat, weights=beta_h.ravel(), minlength=V)
+        b_means = {t: float(b_sums[t] / tok_cnts[t]) for t in seen_toks}
+        W_set = [t for t in seen_toks if b_means[t] > 0.50]
+        R_set = [t for t in seen_toks if b_means[t] < 0.20]
+        if not W_set or not R_set or not set(W_set).isdisjoint(set(R_set)):
+            continue
+        cov = float(np.isin(iv, W_set + R_set).mean())
+        if len(W_set) + len(R_set) < len(seen_toks) and cov < 0.90:
+            continue
+
+        w_pred: Any = ["=", sn, W_set[0]] if len(W_set) == 1 else ["in?", sn, ["vec", *W_set]]
+        if len(W_set) + len(R_set) == len(seen_toks):
+            delta_d: Any = ["if", w_pred, 1, -1]
+        else:
+            r_pred: Any = ["=", sn, R_set[0]] if len(R_set) == 1 else ["in?", sn, ["vec", *R_set]]
+            delta_d = ["if", w_pred, 1, ["if", r_pred, -1, 0]]
+        d_expr: Any = ["prefix-sum", delta_d]
+        stk_expr: Any = ["scan-dict", 1, ["if", w_pred, "_d", "'none"], sn, "'overwrite"]
+
+        stack_cands: list[tuple[Any, str, bool]] = [
+            (
+                ["let*", [["_d", d_expr], ["_stk", stk_expr]], ["ref", "_stk", ["+", "_d", 1], "'none"]],
+                "pop(d+1)",
+                False,
+            ),
+            (
+                ["let*", [["_d", d_expr], ["_stk", stk_expr]], ["ref", "_stk", "_d", "'none"]],
+                "peek(d)",
+                True,
+            ),
+            (
+                ["let*", [["_d", d_expr], ["_stk", stk_expr]], ["if", w_pred, "'none", ["ref", "_stk", ["+", "_d", 1], "'none"]]],
+                "read-gated-pop(d+1)",
+                False,
+            ),
+        ]
+
+        iv_q = iv[:, -1:] if (Tq == 1 and T > 1) else iv
+        is_r_q = np.isin(iv_q, R_set)
+
+        for ex_s, tag_s, is_peek in stack_cands:
+            sv_s = eval_expr_fn(lst, ex_s, x_tr, bindings_cur)
+            if sv_s is None:
+                continue
+            sym_s = sv_s.data.detach().cpu().numpy()
+            isn_s = sv_s.is_none.detach().cpu().numpy() if sv_s.is_none is not None else np.zeros_like(sym_s, dtype=bool)
+            if Tq == 1 and sym_s.shape[1] > 1:
+                sym_s = sym_s[:, -1:]
+                isn_s = isn_s[:, -1:]
+            si_s = np.clip(np.rint(sym_s).astype(np.int64), 0, V - 1)
+            oh_s = np.where(isn_s[..., None], 0.0, np.eye(V, dtype=np.float64)[si_s])
+            feats_s = np.concatenate([oh_s, isn_s.astype(np.float64)[..., None]], axis=-1)
+            fdim = feats_s.shape[-1]
+            X0 = feats_s[:half].reshape(-1, fdim)
+            X1 = feats_s[half:].reshape(-1, fdim)
+
+            # Evaluate full held-out train R² and read-step (`in in R`) non-triviality
+            r_m0 = (is_r_q[:half] & (~isn_s[:half])).reshape(-1)
+            r_m1 = (is_r_q[half:] & (~isn_s[half:])).reshape(-1)
+            check_r = (int(r_m0.sum()) >= 12) and (int(r_m1.sum()) >= 12)
+
+            best_r2_cand = -1.0
+            best_src_nm = ""
+            for src_nm, Y_3d in targets_3d:
+                Y0 = Y_3d[:half].reshape(-1, Y_3d.shape[-1])
+                Y1 = Y_3d[half:].reshape(-1, Y_3d.shape[-1])
+                if float(np.var(Y1)) < 1e-10:
+                    continue
+                r2_full = _r2_m(Y1, _fit_lin(X0, Y0, X1))
+                if r2_full < 0.72:
+                    continue
+                if check_r:
+                    r2_r = _r2_m(Y1[r_m1], _fit_lin(X0[r_m0], Y0[r_m0], X1[r_m1]))
+                    # For `peek(d)` (which equals `in` on push steps), require genuine read-step stack recall
+                    if is_peek and r2_r < 0.65:
+                        continue
+                    if (not is_peek) and r2_r < 0.50:
+                        continue
+                if r2_full > best_r2_cand:
+                    best_r2_cand = r2_full
+                    best_src_nm = src_nm
+
+            if best_r2_cand >= 0.72 and (best is None or best_r2_cand > best[0]):
+                best = (
+                    best_r2_cand,
+                    ex_s,
+                    V,
+                    f"bgdn conditional-write stack {tag_s} (W={W_set}, R={R_set}, {best_src_nm} r2={best_r2_cand:.2f})",
+                )
+
+    if best is None:
+        return None
+    return (best[1], "int", best[2], active_ov, best[3], False)

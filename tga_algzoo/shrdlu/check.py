@@ -25,7 +25,7 @@ from .ast import (
 # --- Hygienic standard macro expansion -----------------------------------------------------------
 
 def _subst_var(expr: Any, var: str, val: Any) -> Any:
-    """Capture-avoiding substitution of `var -> val` for static compile-time `vec-of` unrolling."""
+    """Capture-avoiding substitution of `var -> val` for static compile-time `vec-of` unrolling & hygiene."""
     if expr == var:
         return val
     if not isinstance(expr, list) or not expr:
@@ -34,11 +34,33 @@ def _subst_var(expr: Any, var: str, val: Any) -> Any:
     if h == "vec-of" and len(expr) == 3 and isinstance(expr[1], list) and expr[1][0] == var:
         return [h, [expr[1][0], _subst_var(expr[1][1], var, val)], expr[2]]
     if h in ("attend", "attend~") and len(expr) >= 2 and expr[1] == [var]:
+        if len(expr) == 5:
+            return [h, expr[1], expr[2], expr[3], _subst_var(expr[4], var, val)]
         return expr
-    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
-        shadowed = any(isinstance(b, list) and b[:1] == [var] for b in expr[1])
+    if h == "let" and len(expr) >= 3 and isinstance(expr[1], list):
+        new_binds = [
+            [b[0], _subst_var(b[1], var, val)] if (isinstance(b, list) and len(b) == 2) else b
+            for b in expr[1]
+        ]
+        if any(isinstance(b, list) and b[:1] == [var] for b in expr[1]):
+            return [h, new_binds, *expr[2:]]
+        return [h, new_binds, *(_subst_var(e, var, val) for e in expr[2:])]
+    if h == "let*" and len(expr) >= 3 and isinstance(expr[1], list):
+        new_binds = []
+        shadowed = False
+        for b in expr[1]:
+            if isinstance(b, list) and len(b) == 2:
+                if shadowed:
+                    new_binds.append(b)
+                else:
+                    new_binds.append([b[0], _subst_var(b[1], var, val)])
+                    if b[0] == var:
+                        shadowed = True
+            else:
+                new_binds.append(b)
         if shadowed:
-            return expr
+            return [h, new_binds, *expr[2:]]
+        return [h, new_binds, *(_subst_var(e, var, val) for e in expr[2:])]
     return [_subst_var(e, var, val) for e in expr]
 
 
@@ -69,6 +91,23 @@ class _MacroExpander:
         self.prog = prog
         self._counter = 0
         self._in_attend_score = 0
+        self._shadowed: dict[str, int] = {}
+        self._pos_sym: str = "pos"
+        self._n_sym: str = "n"
+        self._out_sym: str = "out"
+        self._has_out_builtin: bool = (
+            prog.out is not None or prog.vocab is not None or prog.tokenizer is not None
+        )
+
+    def _enter_bind(self, name: str) -> None:
+        self._shadowed[name] = self._shadowed.get(name, 0) + 1
+
+    def _exit_bind(self, name: str) -> None:
+        c = self._shadowed.get(name, 0) - 1
+        if c <= 0:
+            self._shadowed.pop(name, None)
+        else:
+            self._shadowed[name] = c
 
     def _fresh(self, prefix: str) -> str:
         self._counter += 1
@@ -86,19 +125,22 @@ class _MacroExpander:
 
     def _cur_pos(self) -> Any:
         if self.prog.ape:
-            return "pos"
+            return self._pos_sym
         if self.prog.arch == "btga":
             raise SyntaxError("(cur-pos) is illegal on NoPE btga (requires `ape`)")
         return ["-", ["scan", 1, 1], 1]
 
     def _cur_len(self) -> Any:
         if self.prog.bidirectional:
-            return "n"
+            return self._n_sym
         return ["+", self._cur_pos(), 1]
 
     def _is_cur_pos_expr(self, expr: Any) -> bool:
-        if expr == "pos" and self.prog.ape:
-            return True
+        if self.prog.ape:
+            if expr == "pos" and "pos" not in self._shadowed:
+                return True
+            if self._pos_sym != "pos" and expr == self._pos_sym:
+                return True
         if isinstance(expr, list) and expr == ["cur-pos"]:
             return True
         if not self.prog.ape and expr == ["-", ["scan", 1, 1], 1]:
@@ -108,9 +150,13 @@ class _MacroExpander:
     def _as_static_int(self, expr: Any, what: str) -> int:
         if _is_int_val(expr):
             return int(expr)
-        if expr == "n":
+        if expr == "n" and "n" not in self._shadowed:
             return int(self.prog.n)
-        if expr == "out" and self.prog.out is not None:
+        if self._n_sym != "n" and expr == self._n_sym:
+            return int(self.prog.n)
+        if expr == "out" and "out" not in self._shadowed and self.prog.out is not None:
+            return int(self.prog.out)
+        if self._out_sym != "out" and expr == self._out_sym and self.prog.out is not None:
             return int(self.prog.out)
         if isinstance(expr, list) and expr:
             h = expr[0]
@@ -122,8 +168,34 @@ class _MacroExpander:
                 return self._as_static_int(expr[1], what) // self._as_static_int(expr[2], what)
         raise SyntaxError(f"{what} must be a compile-time integer, got {expr!r}")
 
+    def _needs_hygienic_rename(self, name: str) -> bool:
+        return (
+            (self.prog.ape and name == "pos")
+            or name == "n"
+            or (self._has_out_builtin and name == "out")
+        )
+
     def expand_body(self, body: list[Any]) -> list[Any]:
-        return [self.expand(e) for e in body]
+        out: list[Any] = []
+        if self.prog.ape and any(isinstance(s, list) and len(s) == 3 and s[0] == "define" and s[1] == "pos" for s in body):
+            alias = self._fresh("pos_orig")
+            out.append(["define", alias, "pos"])
+            self._pos_sym = alias
+        if any(isinstance(s, list) and len(s) == 3 and s[0] == "define" and s[1] == "n" for s in body):
+            alias = self._fresh("n_orig")
+            out.append(["define", alias, "n"])
+            self._n_sym = alias
+        if self._has_out_builtin and any(
+            isinstance(s, list) and len(s) == 3 and s[0] == "define" and s[1] == "out" for s in body
+        ):
+            alias = self._fresh("out_orig")
+            out.append(["define", alias, "out"])
+            self._out_sym = alias
+        for e in body:
+            out.append(self.expand(e))
+            if isinstance(e, list) and len(e) == 3 and e[0] == "define" and isinstance(e[1], str):
+                self._enter_bind(e[1])
+        return out
 
     def expand(self, expr: Any) -> Any:
         if not isinstance(expr, list) or not expr:
@@ -142,11 +214,54 @@ class _MacroExpander:
             if len(expr) < 3 or not isinstance(expr[1], list):
                 raise SyntaxError(f"malformed {head}: {expr!r}")
             binds = []
-            for b in expr[1]:
-                if not isinstance(b, list) or len(b) != 2 or not isinstance(b[0], str):
-                    raise SyntaxError(f"malformed {head} binding: {b!r}")
-                binds.append([b[0], self.expand(b[1])])
-            return [head, binds, *(self.expand(b) for b in expr[2:])]
+            entered: list[str] = []
+            body_exprs = list(expr[2:])
+            try:
+                if head == "let":
+                    renames: list[tuple[str, str]] = []
+                    for b in expr[1]:
+                        if not isinstance(b, list) or len(b) != 2 or not isinstance(b[0], str):
+                            raise SyntaxError(f"malformed {head} binding: {b!r}")
+                        nm = b[0]
+                        exp_rhs = self.expand(b[1])
+                        if self._needs_hygienic_rename(nm):
+                            fresh_p = self._fresh(nm)
+                            binds.append([fresh_p, exp_rhs])
+                            renames.append((nm, fresh_p))
+                        else:
+                            binds.append([nm, exp_rhs])
+                    for old_nm, new_nm in renames:
+                        body_exprs = [_subst_var(be, old_nm, new_nm) for be in body_exprs]
+                    for b in binds:
+                        self._enter_bind(b[0])
+                        entered.append(b[0])
+                else:
+                    rem_binds = list(expr[1])
+                    for idx_b, b in enumerate(rem_binds):
+                        if not isinstance(b, list) or len(b) != 2 or not isinstance(b[0], str):
+                            raise SyntaxError(f"malformed {head} binding: {b!r}")
+                        nm = b[0]
+                        exp_rhs = self.expand(b[1])
+                        if self._needs_hygienic_rename(nm):
+                            fresh_p = self._fresh(nm)
+                            binds.append([fresh_p, exp_rhs])
+                            for j_b in range(idx_b + 1, len(rem_binds)):
+                                if isinstance(rem_binds[j_b], list) and len(rem_binds[j_b]) == 2:
+                                    rem_binds[j_b] = [rem_binds[j_b][0], _subst_var(rem_binds[j_b][1], nm, fresh_p)]
+                                    if rem_binds[j_b][0] == nm:
+                                        break
+                            else:
+                                body_exprs = [_subst_var(be, nm, fresh_p) for be in body_exprs]
+                            self._enter_bind(fresh_p)
+                            entered.append(fresh_p)
+                        else:
+                            binds.append([nm, exp_rhs])
+                            self._enter_bind(nm)
+                            entered.append(nm)
+                return [head, binds, *(self.expand(b) for b in body_exprs)]
+            finally:
+                for nm in reversed(entered):
+                    self._exit_bind(nm)
 
         if head == "?":
             return copy.deepcopy(expr)
@@ -156,20 +271,34 @@ class _MacroExpander:
                 raise SyntaxError(f"expected (vec-of (i C) body), got {expr!r}")
             var, bound = expr[1]
             exp_bound = self.expand(bound)
+            body_e = expr[2]
+            eff_var = var
+            if self._needs_hygienic_rename(var):
+                eff_var = self._fresh(var)
+                body_e = _subst_var(body_e, var, eff_var)
+            self._enter_bind(eff_var)
             try:
-                return ["vec-of", [var, exp_bound], self.expand(expr[2])]
+                return ["vec-of", [eff_var, exp_bound], self.expand(body_e)]
             except SyntaxError:
                 # If `body` uses `var` as a compile-time integer parameter (e.g. `ptr-hop`), unroll small static `vec-of`!
                 C = self._as_static_int(exp_bound, "vec-of bound")
                 if C > 64:
                     raise
-                return ["vec", *(self.expand(_subst_var(expr[2], var, ci)) for ci in range(C))]
+                return ["vec", *(self.expand(_subst_var(body_e, eff_var, ci)) for ci in range(C))]
+            finally:
+                self._exit_bind(eff_var)
 
         if head in ("attend", "attend~"):
             if len(expr) not in (4, 5) or not isinstance(expr[1], list) or len(expr[1]) != 1:
                 raise SyntaxError(f"expected ({head} (j) score val [default]), got {expr!r}")
             jvar = expr[1][0]
-            out = [head, [jvar], self._expand_score(expr[2]), self.expand(expr[3])]
+            self._enter_bind(jvar)
+            try:
+                sc_e = self._expand_score(expr[2])
+                vl_e = self.expand(expr[3])
+            finally:
+                self._exit_bind(jvar)
+            out = [head, [jvar], sc_e, vl_e]
             if len(expr) == 5:
                 out.append(self.expand(expr[4]))
             return out
@@ -178,6 +307,18 @@ class _MacroExpander:
             if len(expr) != 3 or not isinstance(expr[1], str):
                 raise SyntaxError(f"expected (at j expr), got {expr!r}")
             return ["at", expr[1], self.expand(expr[2])]
+
+        # Iteratively peel right-nested `if` chains (e.g. depth-1200 `if` ladders)
+        if head == "if" and len(expr) == 4 and isinstance(expr[3], list) and len(expr[3]) == 4 and expr[3][0] == "if":
+            clauses_if: list[tuple[Any, Any]] = []
+            cur_if: Any = expr
+            while isinstance(cur_if, list) and len(cur_if) == 4 and cur_if[0] == "if":
+                clauses_if.append((self.expand(cur_if[1]), self.expand(cur_if[2])))
+                cur_if = cur_if[3]
+            res_if = self.expand(cur_if)
+            for c_e, t_e in reversed(clauses_if):
+                res_if = ["if", c_e, t_e, res_if]
+            return res_if
 
         # Branching macros: cond & case
         if head == "cond":
@@ -219,27 +360,71 @@ class _MacroExpander:
         if head == "->":
             if len(expr) < 2:
                 raise SyntaxError(f"malformed ->: {expr!r}")
-            steps = expr[2:]
-            # Balance long pure additive score chains `(-> t0 (+ t1) (+ t2) ...)` into an O(log N)-depth tree
-            # so large LM programs with hundreds/thousands of circuits never hit Python's recursion limit.
-            if len(steps) > 32 and all(isinstance(s, list) and len(s) == 2 and s[0] == "+" for s in steps):
-                terms = [self.expand(expr[1]), *(self.expand(s[1]) for s in steps)]
-                while len(terms) > 1:
-                    nxt: list[Any] = []
-                    for i in range(0, len(terms), 2):
-                        if i + 1 < len(terms):
-                            nxt.append(["+", terms[i], terms[i + 1]])
-                        else:
-                            nxt.append(terms[i])
-                    terms = nxt
-                return terms[0]
             acc = expr[1]
-            for step in steps:
-                if isinstance(step, list) and step:
-                    acc = [step[0], acc, *step[1:]]
+            steps = expr[2:]
+            # Balance maximal contiguous `(+ term)` runs into O(log K)-depth trees so large LM
+            # programs with trailing steps (e.g. `(-> t0 (+ t1) ... (+ t1200) (argmax))`) stay shallow.
+            i = 0
+            n_steps = len(steps)
+            while i < n_steps:
+                step = steps[i]
+                if isinstance(step, list) and len(step) == 2 and step[0] == "+":
+                    j = i
+                    while j < n_steps and isinstance(steps[j], list) and len(steps[j]) == 2 and steps[j][0] == "+":
+                        j += 1
+                    if j - i > 32:
+                        terms: list[Any] = [acc, *(steps[k][1] for k in range(i, j))]
+                        while len(terms) > 1:
+                            nxt: list[Any] = []
+                            for m in range(0, len(terms), 2):
+                                if m + 1 < len(terms):
+                                    nxt.append(["+", terms[m], terms[m + 1]])
+                                else:
+                                    nxt.append(terms[m])
+                            terms = nxt
+                        acc = terms[0]
+                    else:
+                        for k in range(i, j):
+                            acc = ["+", acc, steps[k][1]]
+                    i = j
                 else:
-                    acc = [step, acc]
+                    if isinstance(step, list) and step:
+                        acc = [step[0], acc, *step[1:]]
+                    else:
+                        acc = [step, acc]
+                    i += 1
             return self.expand(acc)
+
+        # Iteratively flatten & balance deep binary `+` chains (e.g. left-nested 1200-term sums)
+        if head == "+" and len(expr) == 3:
+            c1, c2 = expr[1], expr[2]
+            if (isinstance(c1, list) and len(c1) == 3 and c1[0] == "+") or (
+                isinstance(c2, list) and len(c2) == 3 and c2[0] == "+"
+            ):
+                add_terms: list[Any] = []
+                stack: list[Any] = [c2, c1]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, list) and len(cur) == 3 and cur[0] == "+":
+                        stack.append(cur[2])
+                        stack.append(cur[1])
+                    else:
+                        add_terms.append(cur)
+                exp_terms = [self.expand(t) for t in add_terms]
+                if len(exp_terms) > 32:
+                    while len(exp_terms) > 1:
+                        nxt_t: list[Any] = []
+                        for m in range(0, len(exp_terms), 2):
+                            if m + 1 < len(exp_terms):
+                                nxt_t.append(["+", exp_terms[m], exp_terms[m + 1]])
+                            else:
+                                nxt_t.append(exp_terms[m])
+                        exp_terms = nxt_t
+                    return exp_terms[0]
+                acc_e = exp_terms[0]
+                for t in exp_terms[1:]:
+                    acc_e = ["+", acc_e, t]
+                return acc_e
 
         # Derived comparisons, logic & extrema
         if head == "none?":
@@ -291,9 +476,68 @@ class _MacroExpander:
             core = ["and", ["vec", ["not", ["=", a, "'none"]], ["not", ["=", b, "'none"]], ["not", ["<", a, b]]]]
             return self._wrap_let(binds, core)
 
+        if head == "and" and len(expr) == 3:
+            c1, c2 = expr[1], expr[2]
+            if (isinstance(c1, list) and len(c1) == 3 and c1[0] == "and") or (
+                isinstance(c2, list) and len(c2) == 3 and c2[0] == "and"
+            ):
+                and_terms: list[Any] = []
+                stack_and: list[Any] = [c2, c1]
+                while stack_and:
+                    cur_a = stack_and.pop()
+                    if isinstance(cur_a, list) and len(cur_a) == 3 and cur_a[0] == "and":
+                        stack_and.append(cur_a[2])
+                        stack_and.append(cur_a[1])
+                    else:
+                        and_terms.append(cur_a)
+                exp_and = [self.expand(t) for t in and_terms]
+                if len(exp_and) > 32:
+                    while len(exp_and) > 1:
+                        nxt_a: list[Any] = []
+                        for m in range(0, len(exp_and), 2):
+                            if m + 1 < len(exp_and):
+                                nxt_a.append(["and", exp_and[m], exp_and[m + 1]])
+                            else:
+                                nxt_a.append(exp_and[m])
+                        exp_and = nxt_a
+                    return exp_and[0]
+                acc_a = exp_and[0]
+                for t in exp_and[1:]:
+                    acc_a = ["and", acc_a, t]
+                return acc_a
+            return ["and", self.expand(c1), self.expand(c2)]
+
         if head == "or":
             if len(expr) == 3:
-                return ["not", ["and", ["not", self.expand(expr[1])], ["not", self.expand(expr[2])]]]
+                c1, c2 = expr[1], expr[2]
+                if (isinstance(c1, list) and len(c1) == 3 and c1[0] == "or") or (
+                    isinstance(c2, list) and len(c2) == 3 and c2[0] == "or"
+                ):
+                    or_terms: list[Any] = []
+                    stack_or: list[Any] = [c2, c1]
+                    while stack_or:
+                        cur_o = stack_or.pop()
+                        if isinstance(cur_o, list) and len(cur_o) == 3 and cur_o[0] == "or":
+                            stack_or.append(cur_o[2])
+                            stack_or.append(cur_o[1])
+                        else:
+                            or_terms.append(cur_o)
+                    exp_or = [self.expand(t) for t in or_terms]
+                    if len(exp_or) > 32:
+                        while len(exp_or) > 1:
+                            nxt_o: list[Any] = []
+                            for m in range(0, len(exp_or), 2):
+                                if m + 1 < len(exp_or):
+                                    nxt_o.append(["not", ["and", ["not", exp_or[m]], ["not", exp_or[m + 1]]]])
+                                else:
+                                    nxt_o.append(exp_or[m])
+                            exp_or = nxt_o
+                        return exp_or[0]
+                    acc_o = exp_or[0]
+                    for t in exp_or[1:]:
+                        acc_o = ["not", ["and", ["not", acc_o], ["not", t]]]
+                    return acc_o
+                return ["not", ["and", ["not", self.expand(c1)], ["not", self.expand(c2)]]]
             if len(expr) == 2:
                 v = self.expand(expr[1])
                 iv = self._fresh("i")
@@ -345,7 +589,7 @@ class _MacroExpander:
             if len(expr) not in (2, 3):
                 raise SyntaxError(f"expected (one-hot tok [C]), got {expr!r}")
             tok = self.expand(expr[1])
-            C = self.expand(expr[2]) if len(expr) == 3 else "out"
+            C = self.expand(expr[2]) if len(expr) == 3 else self._out_sym
             cv = self._fresh("c")
             return ["vec-of", [cv, C], ["real", ["if", ["=", cv, tok], 1, 0]]]
 
@@ -716,7 +960,7 @@ class _MacroExpander:
             targets = self.expand(expr[2])
             w = self.expand(expr[3]) if len(expr) == 4 else 1.0
             cv = self._fresh("c")
-            return ["*", ["vec-of", [cv, "out"], ["real", ["if", self.expand(["in?", cv, targets]), 1, 0]]], ["real", ["if", cond, w, 0]]]
+            return ["*", ["vec-of", [cv, self._out_sym], ["real", ["if", self.expand(["in?", cv, targets]), 1, 0]]], ["real", ["if", cond, w, 0]]]
 
         return [head, *(self.expand(a) for a in expr[1:])]
 
@@ -765,11 +1009,19 @@ def _eval_pure_const_int(expr: Any, const_sints: dict[str, int]) -> int | None:
     if isinstance(expr, list) and expr:
         h = expr[0]
         if h == "+" and len(expr) == 3:
-            a = _eval_pure_const_int(expr[1], const_sints)
-            if a is None:
-                return None
-            b = _eval_pure_const_int(expr[2], const_sints)
-            return None if b is None else a + b
+            total = 0
+            stack_add: list[Any] = [expr[2], expr[1]]
+            while stack_add:
+                cur = stack_add.pop()
+                if isinstance(cur, list) and len(cur) == 3 and cur[0] == "+":
+                    stack_add.append(cur[2])
+                    stack_add.append(cur[1])
+                else:
+                    v = _eval_pure_const_int(cur, const_sints)
+                    if v is None:
+                        return None
+                    total += v
+            return total
         if h == "-" and len(expr) == 3:
             a = _eval_pure_const_int(expr[1], const_sints)
             if a is None:
@@ -813,10 +1065,15 @@ def _eval_pure_const_int(expr: Any, const_sints: dict[str, int]) -> int | None:
             a = _eval_pure_const_int(expr[1], const_sints)
             return None if a is None else abs(a)
         if h == "if" and len(expr) == 4:
-            if expr[1] == "#t":
-                return _eval_pure_const_int(expr[2], const_sints)
-            if expr[1] == "#f":
-                return _eval_pure_const_int(expr[3], const_sints)
+            cur_if: Any = expr
+            while isinstance(cur_if, list) and len(cur_if) == 4 and cur_if[0] == "if":
+                if cur_if[1] == "#t":
+                    cur_if = cur_if[2]
+                elif cur_if[1] == "#f":
+                    cur_if = cur_if[3]
+                else:
+                    return None
+            return _eval_pure_const_int(cur_if, const_sints)
         if h == "len" and len(expr) == 2:
             inner = expr[1]
             if isinstance(inner, list) and inner and inner[0] == "vec":
@@ -873,11 +1130,46 @@ def _classify_scan_dict_decay(
             return "real"
         h = e[0]
         if h == "if" and len(e) == 4:
-            if e[1] == "#t":
-                return _rec(e[2], vc, shadowed)
-            if e[1] == "#f":
-                return _rec(e[3], vc, shadowed)
-            return _combine(_rec(e[2], vc, shadowed), _rec(e[3], vc, shadowed))
+            cur_if: Any = e
+            acc_cls: str | None = None
+            while isinstance(cur_if, list) and len(cur_if) == 4 and cur_if[0] == "if":
+                if cur_if[1] == "#t":
+                    cur_if = cur_if[2]
+                    break
+                if cur_if[1] == "#f":
+                    cur_if = cur_if[3]
+                    continue
+                br_cls = _rec(cur_if[2], vc, shadowed)
+                acc_cls = br_cls if acc_cls is None else _combine(acc_cls, br_cls)
+                if acc_cls == "real":
+                    return "real"
+                cur_if = cur_if[3]
+            tail_cls = _rec(cur_if, vc, shadowed)
+            return tail_cls if acc_cls is None else _combine(acc_cls, tail_cls)
+        if h == "cond" and len(e) >= 2:
+            acc_cls = None
+            for cl in e[1:]:
+                if not (isinstance(cl, list) and len(cl) == 2):
+                    return "real"
+                if cl[0] == "#f":
+                    continue
+                br_cls = _rec(cl[1], vc, shadowed)
+                acc_cls = br_cls if acc_cls is None else _combine(acc_cls, br_cls)
+                if acc_cls == "real":
+                    return "real"
+                if cl[0] in ("#t", "else"):
+                    break
+            return acc_cls if acc_cls is not None else "real"
+        if h == "case" and len(e) >= 3:
+            acc_cls = None
+            for cl in e[2:]:
+                if not (isinstance(cl, list) and len(cl) == 2):
+                    return "real"
+                br_cls = _rec(cl[1], vc, shadowed)
+                acc_cls = br_cls if acc_cls is None else _combine(acc_cls, br_cls)
+                if acc_cls == "real":
+                    return "real"
+            return acc_cls if acc_cls is not None else "real"
         if h in ("let", "let*") and len(e) >= 3 and isinstance(e[1], list):
             sub_vc = dict(vc)
             if h == "let":
@@ -917,6 +1209,8 @@ class _TypeChecker:
         self.env: dict[str, Type] = {"n": t_int(prog.n + 1)}
         if self.out_size is not None:
             self.env["out"] = t_int(self.out_size + 1)
+        elif prog.tokenizer is not None:
+            self.env["out"] = t_int()
         if prog.vocab is not None or prog.tokenizer is not None:
             self.env["in"] = t_int(self.vocab_size)
         else:
@@ -926,6 +1220,7 @@ class _TypeChecker:
         self.static_ints: dict[str, int] = {"n": prog.n}
         if self.out_size is not None:
             self.static_ints["out"] = self.out_size
+        self._sym_sints: set[str] = {"out"} if (self.out_size is None and prog.tokenizer is not None) else set()
         self._dec_classes: dict[str, str] = {"n": "real", "out": "real", "in": "real", "x": "real", "pos": "real"}
         self._const_sints: dict[str, int] = {}
 
@@ -940,17 +1235,40 @@ class _TypeChecker:
         if isinstance(expr, list) and expr:
             h = expr[0]
             if h == "+" and len(expr) == 3:
-                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
-                return None if a is None or b is None else a + b
+                total_si = 0
+                stack_si: list[Any] = [expr[2], expr[1]]
+                while stack_si:
+                    cur_si = stack_si.pop()
+                    if isinstance(cur_si, list) and len(cur_si) == 3 and cur_si[0] == "+":
+                        stack_si.append(cur_si[2])
+                        stack_si.append(cur_si[1])
+                    else:
+                        v_si = self._static_int(cur_si, env_s, env)
+                        if v_si is None:
+                            return None
+                        total_si += v_si
+                return total_si
             if h == "-" and len(expr) == 3:
                 a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
                 return None if a is None or b is None else a - b
             if h == "-" and len(expr) == 2:
                 a = self._static_int(expr[1], env_s, env)
                 return None if a is None else -a
+            if h == "*" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
+                return None if a is None or b is None else a * b
             if h == "div" and len(expr) == 3:
                 a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
                 return None if a is None or b is None or b == 0 else a // b
+            if h == "%" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
+                return None if a is None or b is None or b == 0 else a % b
+            if h == "max" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
+                return None if a is None or b is None else max(a, b)
+            if h == "min" and len(expr) == 3:
+                a, b = self._static_int(expr[1], env_s, env), self._static_int(expr[2], env_s, env)
+                return None if a is None or b is None else min(a, b)
             if h == "len" and len(expr) == 2:
                 inner = expr[1]
                 if isinstance(inner, list) and inner:
@@ -972,6 +1290,21 @@ class _TypeChecker:
                 return t.domain if t and t.kind == "int" else None
         return None
 
+    def _is_static_int_expr(self, expr: Any, env_s: dict[str, int]) -> bool:
+        if _is_int_val(expr):
+            return True
+        if isinstance(expr, str):
+            return expr in env_s or expr in self._sym_sints
+        if isinstance(expr, list) and expr:
+            h = expr[0]
+            if h in ("+", "*", "div", "%", "max", "min") and len(expr) == 3:
+                return self._is_static_int_expr(expr[1], env_s) and self._is_static_int_expr(expr[2], env_s)
+            if h == "-" and len(expr) in (2, 3):
+                return all(self._is_static_int_expr(a, env_s) for a in expr[1:])
+            if h in ("len", "domain") and len(expr) == 2:
+                return True
+        return False
+
     def _peek_type(
         self, expr: Any, env: dict[str, Type] | None = None, sints: dict[str, int] | None = None
     ) -> Type | None:
@@ -985,6 +1318,7 @@ class _TypeChecker:
     def check_body(self, body: list[Any]) -> Type:
         env = dict(self.env)
         sints = dict(self.static_ints)
+        self._sym_sints = {"out"} if (self.out_size is None and self.prog.tokenizer is not None) else set()
         self._dec_classes = {"n": "real", "out": "real", "in": "real", "x": "real", "pos": "real"}
         self._const_sints = {}
         last_t = T_REAL
@@ -1011,8 +1345,13 @@ class _TypeChecker:
                 si = self._static_int(form[2], sints, env)
                 if si is not None:
                     sints[form[1]] = si
+                    self._sym_sints.discard(form[1])
                 else:
                     sints.pop(form[1], None)
+                    if t.kind == "int" and self._is_static_int_expr(form[2], sints):
+                        self._sym_sints.add(form[1])
+                    else:
+                        self._sym_sints.discard(form[1])
             else:
                 last_t = self.infer(form, env, sints, set(), False)
         self._check_output_type(last_t)
@@ -1028,7 +1367,35 @@ class _TypeChecker:
         elif t.kind == "dict":
             self._err("program output cannot be a dict")
 
-    def _parse_type_expr(self, expr: Any, sints: dict[str, int]) -> Type:
+    def _check_compat_default(self, form: str, target_t: Type, def_expr: Any, def_t: Type) -> None:
+        is_none_def = def_expr == "'none"
+        if def_t.kind == "dict":
+            self._err(f"`{form}` default/pad cannot be a dict")
+            return
+        if target_t.kind == "vec":
+            if is_none_def or def_t.kind != "vec":
+                self._err(f"`{form}` for {target_t} requires a vec default/pad, got {def_expr!r} ({def_t})")
+            elif target_t.length is not None and def_t.length is not None and target_t.length != def_t.length:
+                self._err(f"`{form}` default/pad vec length mismatch: expected {target_t}, got {def_t}")
+            elif target_t.elem == "bool" and def_t.elem != "bool":
+                self._err(f"`{form}` for {target_t} requires a bool vec default/pad, got {def_expr!r} ({def_t})")
+            elif target_t.elem == "int" and def_t.elem not in ("int", "bool"):
+                self._err(f"`{form}` for {target_t} requires an int/bool vec default/pad, got {def_expr!r} ({def_t})")
+            elif target_t.elem == "real" and def_t.elem not in ("real", "int", "bool"):
+                self._err(f"`{form}` for {target_t} requires a numeric vec default/pad, got {def_expr!r} ({def_t})")
+        elif target_t.kind == "bool":
+            if is_none_def or def_t.kind != "bool":
+                self._err(f"`{form}` for bool requires a bool default/pad, got {def_expr!r} ({def_t})")
+        elif target_t.kind == "real":
+            if is_none_def or not def_t.is_numeric_scalar():
+                self._err(f"`{form}` for real requires a numeric scalar default/pad (not 'none), got {def_expr!r} ({def_t})")
+        elif target_t.kind == "int":
+            if not is_none_def and def_t.kind not in ("int", "bool"):
+                self._err(f"`{form}` for int requires an int/'none default/pad, got {def_expr!r} ({def_t})")
+
+    def _parse_type_expr(
+        self, expr: Any, sints: dict[str, int], env: dict[str, Type] | None = None
+    ) -> Type:
         if expr == "real":
             return T_REAL
         if expr == "bool":
@@ -1040,10 +1407,10 @@ class _TypeChecker:
         if expr == "vec":
             return t_vec(None, "real")
         if isinstance(expr, list) and len(expr) == 2 and expr[0] == "int":
-            c = self._static_int(expr[1], sints)
+            c = self._static_int(expr[1], sints, env)
             return t_int(c)
         if isinstance(expr, list) and len(expr) == 2 and expr[0] == "vec":
-            ln = self._static_int(expr[1], sints)
+            ln = self._static_int(expr[1], sints, env)
             return t_vec(ln, "real")
         self._err(f"invalid hole type {expr!r}")
         return T_REAL
@@ -1108,12 +1475,17 @@ class _TypeChecker:
                 return T_REAL
             saved_e: dict[str, Any] = {}
             saved_s: dict[str, Any] = {}
+            saved_sym: dict[str, bool] = {}
             saved_d: dict[str, Any] = {}
             saved_c: dict[str, Any] = {}
             try:
                 if h == "let":
                     vals = [self.infer(b[1], env, sints, j_handles, in_score) for b in expr[1]]
                     sis = [self._static_int(b[1], sints, env) for b in expr[1]]
+                    sym_flags = [
+                        (si is None and vt.kind == "int" and self._is_static_int_expr(b[1], sints))
+                        for b, vt, si in zip(expr[1], vals, sis)
+                    ]
                     cis = [
                         _eval_pure_const_int(b[1], self._const_sints) if vt.kind == "int" else None
                         for b, vt in zip(expr[1], vals)
@@ -1127,11 +1499,12 @@ class _TypeChecker:
                         )
                         for b, vt in zip(expr[1], vals)
                     ]
-                    for b, vt, si, ci, dc in zip(expr[1], vals, sis, cis, dcs):
+                    for b, vt, si, is_sym, ci, dc in zip(expr[1], vals, sis, sym_flags, cis, dcs):
                         nm = b[0]
                         if nm not in saved_e:
                             saved_e[nm] = env.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_sym[nm] = nm in self._sym_sints
                             saved_d[nm] = self._dec_classes.get(nm, _MISSING)
                             saved_c[nm] = self._const_sints.get(nm, _MISSING)
                         env[nm] = vt
@@ -1142,13 +1515,19 @@ class _TypeChecker:
                             self._const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
-                        elif nm in sints:
-                            del sints[nm]
+                            self._sym_sints.discard(nm)
+                        else:
+                            sints.pop(nm, None)
+                            if is_sym:
+                                self._sym_sints.add(nm)
+                            else:
+                                self._sym_sints.discard(nm)
                 else:
                     for b in expr[1]:
                         nm = b[0]
                         vt = self.infer(b[1], env, sints, j_handles, in_score)
                         si = self._static_int(b[1], sints, env)
+                        is_sym = si is None and vt.kind == "int" and self._is_static_int_expr(b[1], sints)
                         ci = _eval_pure_const_int(b[1], self._const_sints) if vt.kind == "int" else None
                         dc = _classify_scan_dict_decay(
                             b[1],
@@ -1159,6 +1538,7 @@ class _TypeChecker:
                         if nm not in saved_e:
                             saved_e[nm] = env.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_sym[nm] = nm in self._sym_sints
                             saved_d[nm] = self._dec_classes.get(nm, _MISSING)
                             saved_c[nm] = self._const_sints.get(nm, _MISSING)
                         env[nm] = vt
@@ -1169,8 +1549,13 @@ class _TypeChecker:
                             self._const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
-                        elif nm in sints:
-                            del sints[nm]
+                            self._sym_sints.discard(nm)
+                        else:
+                            sints.pop(nm, None)
+                            if is_sym:
+                                self._sym_sints.add(nm)
+                            else:
+                                self._sym_sints.discard(nm)
                 res = T_REAL
                 for b in expr[2:]:
                     res = self.infer(b, env, sints, j_handles, in_score)
@@ -1186,6 +1571,11 @@ class _TypeChecker:
                         sints.pop(nm, None)
                     else:
                         sints[nm] = old
+                for nm, was_sym in saved_sym.items():
+                    if was_sym:
+                        self._sym_sints.add(nm)
+                    else:
+                        self._sym_sints.discard(nm)
                 for nm, old in saved_d.items():
                     if old is _MISSING:
                         self._dec_classes.pop(nm, None)
@@ -1211,7 +1601,7 @@ class _TypeChecker:
             if not (isinstance(tp, list) and len(tp) == 2 and tp[0] == "type"):
                 self._err(f"expected (type T) in hole, got {tp!r}")
                 return T_REAL
-            return self._parse_type_expr(tp[1], sints)
+            return self._parse_type_expr(tp[1], sints, env)
 
         # Static intrinsics & casts
         if h == "len":
@@ -1263,11 +1653,13 @@ class _TypeChecker:
             if xt.kind == "dict":
                 self._err("`prev` does not accept dict")
             if len(expr) >= 3:
-                kv = self._static_int(expr[2], sints)
+                kv = self._static_int(expr[2], sints, env)
                 if kv is None or kv < 0:
                     self._err(f"`prev` lag k must be a compile-time integer >= 0, got {expr[2]!r}")
             if len(expr) == 4:
-                self.infer(expr[3], env, sints, j_handles, in_score)
+                pt = self.infer(expr[3], env, sints, j_handles, in_score)
+                if xt.kind != "dict":
+                    self._check_compat_default("prev", xt, expr[3], pt)
             return xt
 
         # Causal scans
@@ -1283,13 +1675,24 @@ class _TypeChecker:
                 self._err(f"`{h}` decay must be numeric scalar, got {dt}")
             if h == "scan~" and not (vt.is_real_like() or vt.kind in ("int", "bool")):
                 self._err(f"`scan~` requires real or vec of real, got {vt}")
-            if len(expr) == 4:
-                self.infer(expr[3], env, sints, j_handles, False)
+            it = self.infer(expr[3], env, sints, j_handles, False) if len(expr) == 4 else None
             if h == "scan~":
                 return t_vec(vt.length, "real") if vt.kind == "vec" else T_REAL
+            dec_cls = _classify_scan_dict_decay(
+                expr[1],
+                dt.kind,
+                lambda e: _eval_pure_const_int(e, self._const_sints),
+                var_classes=self._dec_classes,
+            )
+            dec_is_unit_int = (dt.kind in ("int", "bool")) and (dec_cls != "real")
             if vt.kind == "vec":
-                return t_vec(vt.length, "real" if vt.elem == "real" else "int")
-            return t_int() if vt.kind in ("int", "bool") and dt.kind in ("int", "bool") else T_REAL
+                init_is_int = it is None or (
+                    it.kind in ("int", "bool") or (it.kind == "vec" and it.elem in ("int", "bool"))
+                )
+                is_int_vec = dec_is_unit_int and (vt.elem in ("int", "bool")) and init_is_int
+                return t_vec(vt.length, "int" if is_int_vec else "real")
+            init_ok = it is None or it.kind in ("int", "bool")
+            return t_int() if (dec_is_unit_int and vt.kind in ("int", "bool") and init_ok) else T_REAL
 
         if h in ("scan-dict", "scan-dict~"):
             if self.prog.arch == "btga":
@@ -1331,6 +1734,8 @@ class _TypeChecker:
                     out_vt = t_vec(vt.length, "int" if vt.elem == "bool" else vt.elem)
                 elif vt.kind == "bool":
                     out_vt = t_int()
+                elif vt.kind == "int":
+                    out_vt = t_int(None if mode == "add" else vt.domain)
                 else:
                     out_vt = vt
             else:
@@ -1350,7 +1755,7 @@ class _TypeChecker:
             elif grp == "d4-mul":
                 dom = 8
             elif isinstance(grp, list) and len(grp) == 2 and grp[0] == "mod+":
-                dom = self._static_int(grp[1], sints)
+                dom = self._static_int(grp[1], sints, env)
                 if dom is None or dom < 1:
                     self._err(f"(mod+ p) requires positive integer p, got {grp!r}")
             else:
@@ -1376,7 +1781,9 @@ class _TypeChecker:
             if h == "attend~" and not vt.is_real_like():
                 self._err(f"`attend~` values must be real or vec of real, got {vt}")
             if len(expr) == 5:
-                self.infer(expr[4], env, sints, j_handles, False)
+                dt = self.infer(expr[4], env, sints, j_handles, False)
+                if vt.kind != "dict":
+                    self._check_compat_default(h, vt, expr[4], dt)
             return vt
 
         if h == "at":
@@ -1413,17 +1820,38 @@ class _TypeChecker:
                 self._err(f"expected (vec-of (i C) body), got {expr!r}")
                 return t_vec(None, "real")
             ivar, bound = expr[1]
+            if not isinstance(ivar, str):
+                self._err(f"`vec-of` index variable must be an identifier, got {ivar!r}")
+                return t_vec(None, "real")
+            n_before_b = len(self.issues)
+            bt_bound = self.infer(bound, env, sints, j_handles, False)
             c_val = self._static_int(bound, sints, env)
+            if len(self.issues) == n_before_b:
+                if bt_bound.kind != "int":
+                    self._err(f"`vec-of` bound must be a compile-time int, got {bt_bound}")
+                elif c_val is None and not self._is_static_int_expr(bound, sints):
+                    self._err(f"`vec-of` bound must be a compile-time int, got {bound!r}")
+            if c_val is not None and c_val < 0:
+                self._err(f"`vec-of` bound must be >= 0, got {c_val}")
             prev_e = env.get(ivar, _MISSING)
             prev_s = sints.get(ivar, _MISSING)
+            prev_sym = ivar in self._sym_sints
             prev_d = self._dec_classes.get(ivar, _MISSING)
             prev_c = self._const_sints.get(ivar, _MISSING)
             env[ivar] = t_int(c_val)
             sints[ivar] = 0
+            self._sym_sints.discard(ivar)
             self._dec_classes[ivar] = "real"
             self._const_sints.pop(ivar, None)
             try:
                 bt = self.infer(expr[2], env, sints, j_handles, in_score)
+                if c_val is not None and c_val > 1:
+                    seen_issues = set(self.issues)
+                    n_before = len(self.issues)
+                    sints[ivar] = c_val - 1
+                    self.infer(expr[2], env, sints, j_handles, in_score)
+                    new_issues = [m for m in self.issues[n_before:] if m not in seen_issues]
+                    self.issues[n_before:] = new_issues
             finally:
                 if prev_e is _MISSING:
                     env.pop(ivar, None)
@@ -1433,6 +1861,10 @@ class _TypeChecker:
                     sints.pop(ivar, None)
                 else:
                     sints[ivar] = prev_s
+                if prev_sym:
+                    self._sym_sints.add(ivar)
+                else:
+                    self._sym_sints.discard(ivar)
                 if prev_d is _MISSING:
                     self._dec_classes.pop(ivar, None)
                 else:
@@ -1511,13 +1943,18 @@ class _TypeChecker:
             vt = self.infer(expr[1], env, sints, j_handles, in_score)
             if vt.kind != "vec":
                 self._err(f"`argmax` requires vec, got {vt}")
+            elif vt.length == 0:
+                self._err("`argmax` requires a non-empty vec (got length 0)")
             return t_int(vt.length)
 
         # Arithmetic, logic & comparisons
         if h == "not":
             if len(expr) != 2:
                 self._err(f"expected (not b), got {expr!r}")
-            self.infer(expr[1], env, sints, j_handles, in_score)
+                return T_BOOL
+            at = self.infer(expr[1], env, sints, j_handles, in_score)
+            if not at.is_numeric_scalar():
+                self._err(f"`not` requires scalar operand, got {at}")
             return T_BOOL
 
         if h == "and":
@@ -1527,8 +1964,10 @@ class _TypeChecker:
                     self._err(f"1-arg `and` requires vec, got {vt}")
                 return T_BOOL
             if len(expr) == 3:
-                self.infer(expr[1], env, sints, j_handles, in_score)
-                self.infer(expr[2], env, sints, j_handles, in_score)
+                at = self.infer(expr[1], env, sints, j_handles, in_score)
+                bt = self.infer(expr[2], env, sints, j_handles, in_score)
+                if not (at.is_numeric_scalar() and bt.is_numeric_scalar()):
+                    self._err(f"2-arg `and` requires scalar operands, got {at} and {bt}")
                 return T_BOOL
             self._err(f"`and` takes 1 vec or 2 operands (never variadic), got {len(expr) - 1}")
             return T_BOOL
@@ -1585,8 +2024,27 @@ class _TypeChecker:
                 if vt.kind != "vec":
                     self._err(f"1-arg `{h}` requires vec, got {vt}")
                     return T_REAL
+                if h == "max" and vt.length == 0:
+                    self._err("1-arg `max` requires a non-empty vec (got length 0)")
                 return Type(vt.elem or "real") if vt.elem != "bool" else t_int()
             if len(expr) == 3:
+                if h == "+" and (
+                    (isinstance(expr[1], list) and len(expr[1]) == 3 and expr[1][0] == "+")
+                    or (isinstance(expr[2], list) and len(expr[2]) == 3 and expr[2][0] == "+")
+                ):
+                    terms_t: list[Any] = []
+                    stack_t: list[Any] = [expr[2], expr[1]]
+                    while stack_t:
+                        cur_t = stack_t.pop()
+                        if isinstance(cur_t, list) and len(cur_t) == 3 and cur_t[0] == "+":
+                            stack_t.append(cur_t[2])
+                            stack_t.append(cur_t[1])
+                        else:
+                            terms_t.append(cur_t)
+                    acc_t = self.infer(terms_t[0], env, sints, j_handles, in_score)
+                    for tm in terms_t[1:]:
+                        acc_t = self._bin_arith_type("+", acc_t, self.infer(tm, env, sints, j_handles, in_score))
+                    return acc_t
                 a = self.infer(expr[1], env, sints, j_handles, in_score)
                 b = self.infer(expr[2], env, sints, j_handles, in_score)
                 return self._bin_arith_type(h, a, b)
@@ -1622,45 +2080,79 @@ class _TypeChecker:
                 self._err(f"`{h}` takes 2 operands, got {len(expr) - 1}")
                 return t_int()
             self.infer(expr[1], env, sints, j_handles, in_score)
-            p = self._static_int(expr[2], sints)
+            p = self._static_int(expr[2], sints, env)
             if p is None or p < 1:
                 self._err(f"`{h}` requires positive constant integer divisor, got {expr[2]!r}")
             return t_int(p if h == "%" else None)
 
-        if h in ("if", "if~"):
+        if h == "if":
             if len(expr) != 4:
-                self._err(f"expected ({h} cond a b), got {expr!r}")
+                self._err(f"expected (if cond a b), got {expr!r}")
+                return T_REAL
+            # Iteratively peel right-nested `if` chains (e.g. 1200-clause expanded `cond`/`case`)
+            branch_ts: list[Type] = []
+            cur_if: Any = expr
+            while isinstance(cur_if, list) and len(cur_if) == 4 and cur_if[0] == "if":
+                self.infer(cur_if[1], env, sints, j_handles, False)
+                branch_ts.append(self.infer(cur_if[2], env, sints, j_handles, in_score))
+                cur_if = cur_if[3]
+            acc_t = self.infer(cur_if, env, sints, j_handles, in_score)
+            for at in reversed(branch_ts):
+                acc_t = self._merge_if_types("if", at, acc_t)
+            return acc_t
+
+        if h == "if~":
+            if len(expr) != 4:
+                self._err(f"expected (if~ cond a b), got {expr!r}")
                 return T_REAL
             self.infer(expr[1], env, sints, j_handles, False)
             at = self.infer(expr[2], env, sints, j_handles, in_score)
             bt = self.infer(expr[3], env, sints, j_handles, in_score)
-            if h == "if~" and not (at.is_real_like() and bt.is_real_like()):
+            if not (at.is_real_like() and bt.is_real_like()):
                 # Allow numeric literal coercion (e.g., 0, 1) to real
                 a_ok = at.is_real_like() or _is_num(expr[2])
                 b_ok = bt.is_real_like() or _is_num(expr[3])
                 if not (a_ok and b_ok):
                     self._err(f"`if~` branches must be real or vec of real, got {at} and {bt}")
-            if at.kind == "vec" and bt.kind == "vec":
-                if at.length is not None and bt.length is not None and at.length != bt.length:
-                    self._err(f"`{h}` branch vec length mismatch: {at} vs {bt}")
-                el = "real" if "real" in (at.elem, bt.elem) else (at.elem or bt.elem or "real")
-                return t_vec(at.length or bt.length, el)
-            if (at.kind == "vec") != (bt.kind == "vec"):
-                self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
-                return at
-            if at.kind == "real" or bt.kind == "real" or h == "if~":
-                return T_REAL
-            if at.kind == "int" and bt.kind == "int":
-                dom = max(at.domain, bt.domain) if (at.domain is not None and bt.domain is not None) else None
-                return t_int(dom)
-            if at.kind == bt.kind:
-                return at
-            if at.is_numeric_scalar() and bt.is_numeric_scalar():
-                return T_REAL if "real" in (at.kind, bt.kind) else t_int()
-            self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
-            return at
+            return self._merge_if_types("if~", at, bt)
 
         return T_REAL
+
+    def _merge_if_types(self, h: str, at: Type, bt: Type) -> Type:
+        if at.kind == "dict" and bt.kind == "dict":
+            if at.key_type is not None and bt.key_type is not None:
+                kt = self._merge_if_types(h, at.key_type, bt.key_type)
+            else:
+                kt = at.key_type or bt.key_type
+            if at.val_type is not None and bt.val_type is not None:
+                vt = self._merge_if_types(h, at.val_type, bt.val_type)
+            else:
+                vt = at.val_type or bt.val_type
+            mode = at.dict_mode if at.dict_mode == bt.dict_mode else (at.dict_mode or bt.dict_mode or "overwrite")
+            return t_dict(kt, vt, mode=mode)
+        if (at.kind == "dict") != (bt.kind == "dict"):
+            self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
+            return at
+        if at.kind == "vec" and bt.kind == "vec":
+            if at.length is not None and bt.length is not None and at.length != bt.length:
+                self._err(f"`{h}` branch vec length mismatch: {at} vs {bt}")
+            elems = (at.elem, bt.elem)
+            el = "real" if "real" in elems else ("int" if "int" in elems else (at.elem or bt.elem or "real"))
+            return t_vec(at.length or bt.length, el)
+        if (at.kind == "vec") != (bt.kind == "vec"):
+            self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
+            return at
+        if at.kind == "real" or bt.kind == "real" or h == "if~":
+            return T_REAL
+        if at.kind == "int" and bt.kind == "int":
+            dom = max(at.domain, bt.domain) if (at.domain is not None and bt.domain is not None) else None
+            return t_int(dom)
+        if at.kind == bt.kind:
+            return at
+        if at.is_numeric_scalar() and bt.is_numeric_scalar():
+            return T_REAL if "real" in (at.kind, bt.kind) else t_int()
+        self._err(f"`{h}` branch type mismatch: {at} vs {bt}")
+        return at
 
     def _bin_arith_type(self, op: str, a: Type, b: Type) -> Type:
         if a.kind == "vec" and b.kind == "vec":
@@ -1704,26 +2196,36 @@ def infer_types(prog: Program, *, vocab_size: int | None = None) -> tuple[Type, 
 # --- Strict DOF counting (FM1 guard) -------------------------------------------------------------
 
 def expr_dof(expr: Any) -> int:
-    """Count free symbolic parameters (degrees of freedom) in a shrdlu expression."""
-    if _is_num(expr):
-        if _is_neg_inf(expr):
-            return 0
-        if _is_int_val(expr) and abs(int(expr)) <= 2:
-            return 0
-        return 1
-    if isinstance(expr, str):
-        return 1 if asm.is_str_lit(expr) else 0
-    if not isinstance(expr, list) or not expr:
-        return 0
-    h = expr[0]
-    if h == "?":
-        return 0
-    if h == "define":
-        return expr_dof(expr[2]) if len(expr) == 3 else 0
-    if h in ("let", "let*"):
-        tot = sum(expr_dof(b[1]) for b in expr[1] if isinstance(b, list) and len(b) == 2)
-        return tot + sum(expr_dof(b) for b in expr[2:])
-    return sum(expr_dof(a) for a in expr[1:])
+    """Count free symbolic parameters (degrees of freedom) in a shrdlu expression (iterative)."""
+    tot = 0
+    stack: list[Any] = [expr]
+    while stack:
+        cur = stack.pop()
+        if _is_num(cur):
+            if not _is_neg_inf(cur) and not (_is_int_val(cur) and abs(int(cur)) <= 2):
+                tot += 1
+            continue
+        if isinstance(cur, str):
+            if asm.is_str_lit(cur):
+                tot += 1
+            continue
+        if not isinstance(cur, list) or not cur:
+            continue
+        h = cur[0]
+        if h == "?":
+            continue
+        if h == "define":
+            if len(cur) == 3:
+                stack.append(cur[2])
+            continue
+        if h in ("let", "let*"):
+            for b in cur[1]:
+                if isinstance(b, list) and len(b) == 2:
+                    stack.append(b[1])
+            stack.extend(cur[2:])
+            continue
+        stack.extend(cur[1:])
+    return tot
 
 
 def program_dof(prog: Program) -> int:

@@ -77,6 +77,7 @@ def prune_dead_remainder(
     *,
     eps: float = 1e-12,
     touched_out: set[int] | None = None,
+    keep_router_sites: set[tuple[int, str]] | None = None,
 ) -> dict[str, int]:
     """Exact lossless dead-unit, dead-head & dead-sublayer router cascade on `ckpt.remainder` (in-place).
 
@@ -164,14 +165,23 @@ def prune_dead_remainder(
                         touched_out.add(l_idx)
 
         # 4. Exact 0-ULP dead-sublayer Block AttnRes router cleanup
-        if ly.attn_router is not None and not head_alive.any():
+        # Skip sites whose router is still read by a committed site-level `r-refine`/`r-confidence` bridge.
+        if (
+            ly.attn_router is not None
+            and not head_alive.any()
+            and (keep_router_sites is None or (l_idx, "attn") not in keep_router_sites)
+        ):
             rq, rb = ly.attn_router
             if float(np.max(np.abs(rq))) > eps or float(np.max(np.abs(rb))) > eps:
                 ly.attn_router = (np.zeros_like(rq), np.zeros_like(rb))
                 dead_routers += 1
                 if touched_out is not None:
                     touched_out.add(l_idx)
-        if ly.mlp_router is not None and not mlp_any_alive:
+        if (
+            ly.mlp_router is not None
+            and not mlp_any_alive
+            and (keep_router_sites is None or (l_idx, "mlp") not in keep_router_sites)
+        ):
             rq, rb = ly.mlp_router
             if float(np.max(np.abs(rq))) > eps or float(np.max(np.abs(rb))) > eps:
                 ly.mlp_router = (np.zeros_like(rq), np.zeros_like(rb))

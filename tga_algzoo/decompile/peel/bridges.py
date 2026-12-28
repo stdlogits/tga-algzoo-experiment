@@ -31,7 +31,8 @@ class SiteBridge:
     domain: int | None
     W: np.ndarray                       # [F, d] float32 (for tok_scalar: [1, d] w_none)
     b: np.ndarray                       # [d] float32
-    proj: np.ndarray | None = None      # tok_proj: [d, r] deterministic W_v SVD; tok_scalar: [2] or [2, d, d]
+    proj: np.ndarray | None = None      # tok_proj: [d, r] deterministic W_v/W_o SVD; tok_scalar: [2] or [2, d, d]; r-refine site: [d, d] R_site
+    basis: str = "W_E"                  # tok_proj embedding table: "W_E" (S-space) | "W_U" (R-space)
     _w_dir_cache: np.ndarray | None = field(default=None, init=False, repr=False, compare=False)
     _w_dir_key: tuple[int, int, tuple[int, ...], float, float] | None = field(
         default=None, init=False, repr=False, compare=False
@@ -71,12 +72,14 @@ class SiteBridge:
 
 @dataclass
 class _PostDraftEntry:
-    """Internal runtime entry for post-draft (`r-refine` / `copy-suppress`) hidden-space bridges."""
+    """Internal runtime entry for post-draft (`r-refine` / `r-confidence` / `copy-suppress`) hidden-space bridges."""
 
     draft_trig: list[int]
     bridge: SiteBridge
     pred_mask: torch.Tensor | None = None
     is_copy_suppress: bool = False
+    draft_margin_pred: tuple[str, float] | None = None
+    draft_stat_kind: str = "margin"     # "margin" | "entropy"
 
 
 @dataclass
@@ -100,11 +103,23 @@ class PeeledCircuit:
     score_exprs: list[Any] = field(default_factory=list)
     draft_trig: list[int] = field(default_factory=list)
     pred_in_expr: Any | None = None
+    draft_margin_pred: tuple[str, float] | None = None
+    draft_stat_kind: str = "margin"     # "margin" | "entropy"
+    peel_mode: str = "unit"             # "unit" | "operator" | "subspace"
+    peeled_energy_frac: float = 0.0
 
     def __post_init__(self) -> None:
         # v4 has only `(define ...)`; normalize any legacy `"define-rep"` tag on construction.
         if self.def_head != "define":
             self.def_head = "define"
+        if self.draft_margin_pred is not None:
+            op_m, tau_m = self.draft_margin_pred
+            self.draft_margin_pred = (str(op_m), float(tau_m))
+        if self.draft_stat_kind not in ("margin", "entropy"):
+            self.draft_stat_kind = "margin"
+        if self.peel_mode not in ("unit", "operator", "subspace"):
+            self.peel_mode = "unit"
+        self.peeled_energy_frac = float(np.clip(float(self.peeled_energy_frac), 0.0, 1.0))
 
     @property
     def combine_rules(self) -> list[Any]:
@@ -117,12 +132,28 @@ class PeeledCircuit:
 
 
 def _is_post_draft(c: PeeledCircuit) -> bool:
-    """True for post-draft `r-refine` / `copy-suppress` circuits that operate on `(define top (argmax draft))` after final norm."""
-    return c.kind in ("r-refine", "copy-suppress") or bool(c.draft_trig)
+    """True for post-draft `r-refine` / `r-confidence` / `copy-suppress` circuits operating on `draft`/`top`."""
+    return (
+        c.kind in ("r-refine", "r-confidence", "copy-suppress")
+        or bool(c.draft_trig)
+        or (c.draft_margin_pred is not None)
+    )
+
+
+def _has_site_r_refine_bridges(c: PeeledCircuit) -> bool:
+    """True for `r-refine`/`r-confidence` circuits bridged directly at an intermediate site `(sl, 'attn'|'mlp')`."""
+    return (
+        _is_post_draft(c)
+        and (
+            (c.kind == "r-refine" and bool(c.draft_trig))
+            or (c.kind == "r-confidence" and c.draft_margin_pred is not None)
+        )
+        and any(br.sublayer in ("attn", "mlp") for br in c.bridges)
+    )
 
 
 def _is_v4_score_expr(expr: Any) -> bool:
-    """Return True if `expr` is a native shrdlu v4 score-vector term (`vote` or `(* (one-hot ...) w)`)."""
+    """Return True if `expr` is a native shrdlu v4 score-vector term (`vote`, `(* (one-hot ...) w)`, or `(* draft w)`)."""
     if not isinstance(expr, list) or not expr:
         return False
     h = expr[0]
@@ -132,6 +163,8 @@ def _is_v4_score_expr(expr: Any) -> bool:
         return (
             (isinstance(expr[1], list) and expr[1][:1] == ["one-hot"])
             or (isinstance(expr[2], list) and expr[2][:1] == ["one-hot"])
+            or expr[1] == "draft"
+            or expr[2] == "draft"
         )
     if h == "one-hot":
         return True
@@ -140,24 +173,29 @@ def _is_v4_score_expr(expr: Any) -> bool:
 
 def _extract_v4_score_terms(form: Any) -> list[Any]:
     """Flatten a v4 score-vector sum (`->`, binary `+`, or single term) into individual score terms, skipping holes."""
-    if not isinstance(form, list) or not form:
-        return []
-    h = form[0]
-    if h == "?":
-        return []
-    if h == "->":
-        out: list[Any] = []
-        if len(form) >= 2:
-            out.extend(_extract_v4_score_terms(form[1]))
-        for step in form[2:]:
-            if isinstance(step, list) and len(step) == 2 and step[0] == "+":
-                out.extend(_extract_v4_score_terms(step[1]))
-        return out
-    if h == "+" and len(form) == 3:
-        return _extract_v4_score_terms(form[1]) + _extract_v4_score_terms(form[2])
-    if _is_v4_score_expr(form):
-        return [copy.deepcopy(form)]
-    return []
+    out: list[Any] = []
+    stack: list[Any] = [form]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, list) or not cur:
+            continue
+        h = cur[0]
+        if h == "?":
+            continue
+        if h == "->":
+            for step in reversed(cur[2:]):
+                if isinstance(step, list) and len(step) == 2 and step[0] == "+":
+                    stack.append(step[1])
+            if len(cur) >= 2:
+                stack.append(cur[1])
+            continue
+        if h == "+" and len(cur) == 3:
+            stack.append(cur[2])
+            stack.append(cur[1])
+            continue
+        if _is_v4_score_expr(cur):
+            out.append(copy.deepcopy(cur))
+    return out
 
 
 @dataclass
@@ -183,8 +221,8 @@ class PeelConfig:
     top_k_ov_units: int = 96
     top_k_mlp_units: int = 128
     simplify_first: bool = True
-    simplify_max_kl: float = 0.025
-    simplify_max_tail_kl: float = 0.20
+    simplify_max_kl: float | None = None        # None -> auto min(0.015, 0.10 * max_cum_kl); explicit override preserved
+    simplify_max_tail_kl: float | None = None   # None -> auto min(0.15, 0.25 * max_cum_tail_kl); explicit override preserved
     simplify_min_score: float = 0.985   # scalar (out == 1) 1 - RMSE/sd floor for simplify
     simplify_max_rounds: int = 2
     recruit_ensembles: bool = True
@@ -197,12 +235,83 @@ class PeelConfig:
     recalibrate_site_bridges: bool = True
     progressive_budget: bool = True
     progressive_budget_floor: float = 0.55
+    two_tier_schedule: bool = True              # Pass 1 high-precision backbone (0..L-1) before Pass 2 refinement (L >= 4)
+    tier1_backbone_r2: float = 0.50             # tighter R^2 floor for plain lexical features during Pass 1 backbone
+    backbone_lexical_r2: float | None = None    # active Pass-1 lexical R^2 floor set internally by `peel_loop`
+    allow_operator_peel: bool = True            # additive weight-space ΔW_O subtraction for multiplexed tok_scalar banks
+    allow_subspace_peel: bool = True            # static orthogonal subspace projection W_O (I - U U^T) for multiplexed banks
+    subspace_min_r2: float = 0.55               # min train & held-out R^2 inside low-rank subspace U
+    bar_kl_efficiency_gate: bool = True         # tighten mean-ablation KL ratio on high-BAR-weight late layers when r2 < exempt
+    tier1_ma_ratio_early: float = 0.95          # max kl_sym/kl_mean on early low-BAR banks (when r2 < tier1_ma_r2_exempt)
+    tier1_ma_ratio_late: float = 0.65           # max kl_sym/kl_mean on late high-BAR banks (when r2 < tier1_ma_r2_exempt)
+    tier1_ma_r2_exempt: float = 0.50            # circuits with r2_va >= exempt skip high-BAR tightening
     peel_rare_tail: bool = False
     rare_max_fire_rate: float = 0.035
     rare_max_batches: int = 2
+    rare_bridge_min_tr_active: int = 16         # refit Tier-1 bridges on x_stream stratified docs when x_tr fires < this
+    probe_max_kl_inc: float = 0.05              # max relative ΔKL allowed on OOD probe batch above pre-probe baseline
     seed: int = 0
     device: str | torch.device | None = None
     dtype: torch.dtype | None = None
+
+
+def _effective_simplify_budgets(pcfg: PeelConfig, orig: asm.Listing) -> tuple[float, float]:
+    """Resolve effective `(max_kl, max_tail_kl)` for `simplify_initial`, preserving explicit caller overrides."""
+    if pcfg.simplify_max_kl is not None:
+        max_kl_eff = float(pcfg.simplify_max_kl)
+    else:
+        max_kl_eff = min(0.015, 0.10 * max(0.0, float(pcfg.max_cum_kl)))
+        if orig.out < 256:
+            max_kl_eff = min(max_kl_eff, 0.005)
+    if pcfg.simplify_max_tail_kl is not None:
+        max_tail_eff = float(pcfg.simplify_max_tail_kl)
+    else:
+        max_tail_eff = min(0.15, 0.25 * max(0.0, float(pcfg.max_cum_tail_kl)))
+        if orig.out < 256:
+            max_tail_eff = min(max_tail_eff, 0.02)
+    return max_kl_eff, max_tail_eff
+
+
+def _site_bar_weight(
+    lst: asm.Listing,
+    rs_lenses: lens.RSLenses | None,
+    layer: int,
+) -> float:
+    """Return normalized `[0, 1]` readout importance weight for `layer` (from BAR `mean_readout_rw` or depth)."""
+    if (
+        lst.routing_block_size > 0
+        and rs_lenses is not None
+        and rs_lenses.mean_readout_rw is not None
+        and len(rs_lenses.mean_readout_rw) > 1
+    ):
+        rw = np.asarray(rs_lenses.mean_readout_rw, dtype=np.float64)
+        bi = min(1 + (int(layer) // int(lst.routing_block_size)), int(rw.size) - 1)
+        banks = rw[1:]
+        if banks.size >= 2 and float(banks.max() - banks.min()) > 1e-6:
+            return float(np.clip((float(rw[bi]) - float(banks.min())) / float(banks.max() - banks.min()), 0.0, 1.0))
+    if lst.n_layers >= 4:
+        return float(np.clip(float(layer) / float(max(1, lst.n_layers - 1)), 0.0, 1.0))
+    return 0.0
+
+
+def _tier1_max_ma_ratio(
+    pcfg: PeelConfig,
+    lst: asm.Listing,
+    rs_lenses: lens.RSLenses | None,
+    layer: int,
+    r2_va: float,
+) -> float | None:
+    """Return BAR/depth-aware max global `kl_sym / kl_mean` ratio for a Tier-1 candidate, or `None` if exempt."""
+    if not pcfg.bar_kl_efficiency_gate:
+        return None
+    if float(r2_va) >= float(pcfg.tier1_ma_r2_exempt):
+        return None
+    w = _site_bar_weight(lst, rs_lenses, layer)
+    if w <= 1e-6:
+        return None
+    early = float(pcfg.tier1_ma_ratio_early)
+    late = float(pcfg.tier1_ma_ratio_late)
+    return float(np.clip(early - w * (early - late), min(early, late), max(early, late)))
 
 
 def _effective_tail_cap(max_cum_tail_kl: float, cur_tail_kl: float | None) -> float:
@@ -265,12 +374,15 @@ class Hotspot:
 
 
 def _slice_tensor_map(
-    m: dict[Any, torch.Tensor] | None, s: int, e: int, B: int, dev: torch.device, dt: torch.dtype,
-) -> dict[Any, torch.Tensor] | None:
+    m: dict[Any, Any] | None, s: int, e: int, B: int, dev: torch.device, dt: torch.dtype,
+) -> dict[Any, Any] | None:
     if not m:
         return None
-    out: dict[Any, torch.Tensor] = {}
+    out: dict[Any, Any] = {}
     for k, v in m.items():
+        if not isinstance(v, torch.Tensor):
+            out[k] = v
+            continue
         if v.ndim >= 1 and int(v.shape[0]) == 1:
             t = v
         elif v.ndim >= 1 and int(v.shape[0]) == B and (s != 0 or e != B):
@@ -363,13 +475,42 @@ def _match_vec_ema_onehot(expr: Any) -> tuple[float, Any, int | None] | None:
     return float(dec_raw), inner[1], c_val
 
 
+def _one_hot_width(node: Any, vocab_size: int | None) -> int | None:
+    """If `node` is `(one-hot src [C])`, return its effective width `C` (falling back to `vocab_size`)."""
+    if not isinstance(node, list) or len(node) not in (2, 3) or node[0] != "one-hot":
+        return None
+    if len(node) == 3 and isinstance(node[2], int) and not isinstance(node[2], bool):
+        return int(node[2])
+    return vocab_size or 0
+
+
+def _contains_large_one_hot(expr: Any, vocab_size: int | None, *, max_one_hot: int = 64) -> bool:
+    """Return True if `expr` contains any `(one-hot ...)` with width > `max_one_hot`."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    w = _one_hot_width(expr, vocab_size)
+    if w is not None and w > max_one_hot:
+        return True
+    return any(_contains_large_one_hot(ch, vocab_size, max_one_hot=max_one_hot) for ch in expr[1:])
+
+
+def _contains_large_scan_dict_onehot(expr: Any, vocab_size: int | None, *, max_one_hot: int = 64) -> bool:
+    """Return True if `expr` contains a `scan-dict~`/`scan-dict` with a `V > max_one_hot` `one-hot`."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    if expr[0] in ("scan-dict~", "scan-dict"):
+        return _contains_large_one_hot(expr, vocab_size, max_one_hot=max_one_hot)
+    return any(_contains_large_scan_dict_onehot(ch, vocab_size, max_one_hot=max_one_hot) for ch in expr[1:])
+
+
 def _is_large_vec_ema_expr(expr: Any, vocab_size: int | None, *, max_one_hot: int = 64) -> bool:
     m = _match_vec_ema_onehot(expr)
-    if m is None:
-        return False
-    _, _, c_val = m
-    eff_c = c_val if c_val is not None else (vocab_size or 0)
-    return eff_c > max_one_hot
+    if m is not None:
+        _, _, c_val = m
+        eff_c = c_val if c_val is not None else (vocab_size or 0)
+        if eff_c > max_one_hot:
+            return True
+    return _contains_large_scan_dict_onehot(expr, vocab_size, max_one_hot=max_one_hot)
 
 
 _EVAL_PROG_EXP_SUPPORT_CACHE: tuple[int, bool] | None = None
@@ -398,22 +539,22 @@ def _build_bindings_program(
     initial_env: dict[str, Any] | None = None,
 ) -> shrdlu.Program:
     """Construct a binding-only `shrdlu.Program` (no `[B, T, V]` score allocations)."""
-    v_eff = vocab_size if vocab_size is not None else (prog.out if prog.out is not None else prog.vocab)
+    out_eff = prog.out if prog.out is not None else (prog.vocab if prog.vocab is not None else vocab_size)
     bind_body: list[Any] = []
     seen_nms: set[str] = set(initial_env.keys()) if initial_env else set()
     if prepend_bindings:
         for _dh, nm, ex in prepend_bindings:
             if nm not in seen_nms:
-                if _is_large_vec_ema_expr(ex, v_eff):
+                if _is_large_vec_ema_expr(ex, out_eff):
                     seen_nms.add(nm)
                     continue
                 bind_body.append(["define", nm, ex])
                 seen_nms.add(nm)
     for f in prog.body[:-1]:
-        if isinstance(f, list) and len(f) == 3 and f[0] == "define" and f[1] not in ("draft", "top", "lg"):
+        if isinstance(f, list) and len(f) == 3 and f[0] == "define" and f[1] not in ("draft", "top", "draft-margin", "draft-entropy", "lg"):
             nm_f = str(f[1])
             if nm_f not in seen_nms:
-                if _is_large_vec_ema_expr(f[2], v_eff):
+                if _is_large_vec_ema_expr(f[2], out_eff):
                     seen_nms.add(nm_f)
                     continue
                 bind_body.append(["define", nm_f, f[2]])
@@ -446,9 +587,11 @@ def _eval_bindings_env(
     initial_env: dict[str, Any] | None = None,
     skip_check: bool = False,
     already_expanded: bool = False,
+    dtype: torch.dtype | None = None,
 ) -> shrdlu.EvalResult:
     """Evaluate ONLY top-level `define` bindings without allocating `[B, T, V]` score vectors."""
-    v_eff = vocab_size if vocab_size is not None else (prog.out if prog.out is not None else prog.vocab)
+    v_eff = vocab_size if vocab_size is not None else (prog.vocab if prog.vocab is not None else prog.out)
+    B_e = int(x_cpu.shape[0])
     seq_len = int(x_cpu.shape[1])
     if (
         already_expanded
@@ -466,12 +609,14 @@ def _eval_bindings_env(
         )
         is_exp = False
     tok_obj = None if isinstance(tokenizer, str) else tokenizer
+    eval_dt = dtype if dtype is not None else (torch.float32 if (B_e * seq_len * seq_len > 2_000_000) else torch.float64)
     eval_kw: dict[str, Any] = {
         "tokenizer": tok_obj,
         "encode_token": encode_token,
         "vocab_size": v_eff,
         "initial_env": initial_env,
         "skip_check": skip_check,
+        "dtype": eval_dt,
     }
     if is_exp and _eval_program_supports_already_expanded():
         eval_kw["already_expanded"] = True
@@ -654,6 +799,51 @@ def _extract_bank_Wv_basis(
     return np.ascontiguousarray(Vt[:r].T, dtype=np.float32)  # [d, r]
 
 
+def _extract_bank_Wo_basis(
+    lst: asm.Listing,
+    units: list[str],
+    r_max: int,
+    *,
+    transport: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Deterministic top-`r` right singular vectors `U_r ∈ R^{d × r}` of `units`' own `W_o` / MLP write weights (0 data-fitted params).
+
+    When `transport` (`R_l ∈ R^{d × d}`) is provided, transports write rows via `W_o @ R_l.T` before SVD.
+    """
+    if r_max <= 0:
+        return None
+    rows: list[np.ndarray] = []
+    for uid in units:
+        parts = str(uid).rstrip("+-").split()
+        if len(parts) != 3 or not parts[0].startswith("L"):
+            continue
+        l = int(parts[0][1:])
+        if not (0 <= l < lst.n_layers):
+            continue
+        ly = lst.layers[l]
+        if parts[1] == "OV" and "." in parts[2]:
+            h, c = (int(z) for z in parts[2].split(".", 1))
+            if 0 <= h < ly.heads and 0 <= c < ly.head_dim:
+                rows.append(ly.ov[h, c, 2].astype(np.float64))
+        elif parts[1] == "MLP":
+            m = int(parts[2])
+            if 0 <= m < ly.mlp.shape[0]:
+                rows.append(ly.mlp[m, 2].astype(np.float64))
+    if not rows:
+        return None
+    M = np.stack(rows, axis=0)
+    if transport is not None and transport.ndim == 2 and transport.shape[1] == M.shape[1]:
+        M = M @ transport.astype(np.float64, copy=False).T
+    _, s_vals, Vt = np.linalg.svd(M, full_matrices=False)
+    if s_vals.size == 0 or float(s_vals[0]) <= 1e-10:
+        return None
+    n_pos = int(np.sum(s_vals > 1e-8 * float(s_vals[0])))
+    r = min(int(r_max), n_pos, int(Vt.shape[0]))
+    if r <= 0:
+        return None
+    return np.ascontiguousarray(Vt[:r].T, dtype=np.float32)  # [d, r]
+
+
 def _eval_vec_ema_proj_features(
     dec: float,
     src_expr: Any,
@@ -665,10 +855,12 @@ def _eval_vec_ema_proj_features(
     include_none_col: bool = True,
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
+    basis: str = "W_E",
 ) -> np.ndarray | None:
-    """Compute exact `ema(dec, W_E[src] @ U_r)` in `R^r` without ever materializing `[B, T, V]`."""
-    V_e, d_e = orig_lst.embed.shape
-    if U_r.ndim != 2 or U_r.shape[0] != d_e:
+    """Compute exact `ema(dec, table[src] @ U_r)` in `R^r` (`table = W_U` if `basis=='W_U'` else `W_E`) without `[B, T, V]`."""
+    table = orig_lst.reads if basis == "W_U" else orig_lst.embed
+    V_t, d_t = table.shape
+    if U_r.ndim != 2 or U_r.shape[0] != d_t:
         return None
     is_n: np.ndarray | None = None
     if src_expr == "in":
@@ -686,25 +878,27 @@ def _eval_vec_ema_proj_features(
             return None
         idx_raw = np.rint(sv_s.data.detach().cpu().numpy()).astype(np.int64)
         is_n = sv_s.is_none.detach().cpu().numpy() if sv_s.is_none is not None else None
-    idx = np.clip(idx_raw, 0, V_e - 1)
+    idx = np.clip(idx_raw, 0, V_t - 1)
     uids, inv = np.unique(idx, return_inverse=True)
-    proj_u = orig_lst.embed[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
+    proj_u = table[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
     inp = proj_u[inv].reshape(*idx.shape, U_r.shape[1]).astype(np.float64)  # [B, T, r]
     if is_n is not None:
         inp = np.where(is_n[..., None], 0.0, inp)
-    B_e, T_e, r_e = inp.shape
+    B_e, T_e, _ = inp.shape
     if T_e > 0:
         dec_f = float(dec)
         w_in = 1.0 - dec_f
         if dec_f == 0.0:
             y = w_in * inp
         else:
-            idx_t = np.arange(T_e, dtype=np.int64)
-            diff = idx_t[:, None] - idx_t[None, :]
-            with np.errstate(under="ignore"):
-                pows = np.power(dec_f, np.arange(T_e, dtype=np.float64)) * w_in
-            K = np.where(diff >= 0, pows[np.maximum(diff, 0)], 0.0)
-            y = K @ inp
+            try:
+                from scipy.signal import lfilter
+                y = lfilter([w_in], [1.0, -dec_f], inp, axis=1)
+            except Exception:
+                y = np.empty_like(inp)
+                y[:, 0, :] = w_in * inp[:, 0, :]
+                for t_i in range(1, T_e):
+                    y[:, t_i, :] = dec_f * y[:, t_i - 1, :] + w_in * inp[:, t_i, :]
     else:
         y = np.empty_like(inp)
     if include_none_col:
@@ -724,8 +918,10 @@ def _eval_tok_proj_features(
     include_none_col: bool = True,
     encode_token: Callable[[str], list[int]] | None = None,
     tokenizer: Any | None = None,
+    basis: str = "W_E",
+    precomputed_idx: tuple[np.ndarray, np.ndarray, np.ndarray | None, tuple[int, ...]] | None = None,
 ) -> np.ndarray | None:
-    """Project a token-valued stream (or `vec-ema`) onto deterministic `[d, r]` basis `U_r` -> `[B, T, r(+1)]`."""
+    """Project a token-valued stream (or `vec-ema`) onto deterministic `[d, r]` basis `U_r` in `W_E` or `W_U` space."""
     if expr is not None:
         m_ema = _match_vec_ema_onehot(expr)
         if m_ema is not None:
@@ -733,25 +929,33 @@ def _eval_tok_proj_features(
             return _eval_vec_ema_proj_features(
                 dec_v, src_ex, U_r, orig_lst, x_cpu, env,
                 include_none_col=include_none_col, encode_token=encode_token, tokenizer=tokenizer,
+                basis=basis,
             )
     if sv is None or sv.data.ndim != 2:
         return None
-    V_e, d_e = orig_lst.embed.shape
-    if U_r.ndim != 2 or U_r.shape[0] != d_e:
+    table = orig_lst.reads if basis == "W_U" else orig_lst.embed
+    V_t, d_t = table.shape
+    if U_r.ndim != 2 or U_r.shape[0] != d_t:
         return None
-    arr = sv.data.detach().cpu().numpy()
-    is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
-    idx = np.clip(np.rint(arr).astype(np.int64), 0, V_e - 1)
-    uids, inv = np.unique(idx, return_inverse=True)
-    proj_u = orig_lst.embed[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
-    fp = proj_u[inv].reshape(*idx.shape, U_r.shape[1]).astype(np.float64)  # [B, T, r]
+    if precomputed_idx is not None:
+        uids, inv, is_n, arr_shape = precomputed_idx
+        if uids.size > 0 and int(uids.max()) >= V_t:
+            uids = np.clip(uids, 0, V_t - 1)
+    else:
+        arr = sv.data.detach().cpu().numpy()
+        arr_shape = arr.shape
+        is_n = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
+        idx = np.clip(np.rint(arr).astype(np.int64), 0, V_t - 1)
+        uids, inv = np.unique(idx, return_inverse=True)
+    proj_u = table[uids].astype(np.float32, copy=False) @ U_r.astype(np.float32, copy=False)
+    fp = proj_u[inv].reshape(*arr_shape, U_r.shape[1]).astype(np.float64)  # [B, T, r]
     if is_n is not None:
         fp = np.where(is_n[..., None], 0.0, fp)
     if include_none_col:
         n_col = (
             is_n.astype(np.float64)[..., None]
             if is_n is not None
-            else np.zeros((*arr.shape, 1), dtype=np.float64)
+            else np.zeros((*arr_shape, 1), dtype=np.float64)
         )
         return np.concatenate([fp, n_col], axis=-1)
     return fp
@@ -798,10 +1002,21 @@ def _eval_bridge_delta(
             if abs(a1) > 1e-12 and d_u == d_m:
                 out += a1 * orig_lst.reads[idx_u].astype(np.float32, copy=False)
         elif br.proj.ndim == 3 and br.proj.shape[0] == 2 and br.proj.shape[2] == d_m:
-            if d_e == br.proj.shape[1]:
-                out += orig_lst.embed[idx_e].astype(np.float32, copy=False) @ br.proj[0].astype(np.float32, copy=False)
-            if d_u == br.proj.shape[1]:
-                out += orig_lst.reads[idx_u].astype(np.float32, copy=False) @ br.proj[1].astype(np.float32, copy=False)
+            use_e = d_e == br.proj.shape[1] and bool(np.any(br.proj[0]))
+            use_u = d_u == br.proj.shape[1] and bool(np.any(br.proj[1]))
+            uids_e: np.ndarray | None = None
+            inv_e: np.ndarray | None = None
+            if use_e:
+                uids_e, inv_e = np.unique(idx_e, return_inverse=True)
+                proj_e = orig_lst.embed[uids_e].astype(np.float32, copy=False) @ br.proj[0].astype(np.float32, copy=False)
+                out += proj_e[inv_e].reshape(*arr.shape, d_m)
+            if use_u:
+                if uids_e is not None and inv_e is not None and V_e == V_u:
+                    uids_u, inv_u = uids_e, inv_e
+                else:
+                    uids_u, inv_u = np.unique(idx_u, return_inverse=True)
+                proj_u = orig_lst.reads[uids_u].astype(np.float32, copy=False) @ br.proj[1].astype(np.float32, copy=False)
+                out += proj_u[inv_u].reshape(*arr.shape, d_m)
         if is_n is not None:
             w_none = br.W[0].astype(np.float32, copy=False) if br.W.shape[0] >= 1 else np.zeros(d_m, dtype=np.float32)
             out = np.where(is_n[..., None], w_none, out)
@@ -809,14 +1024,18 @@ def _eval_bridge_delta(
         return out
 
     if br.feat_kind == "tok_proj":
-        if br.proj is None or br.proj.ndim != 2:
-            return None
-        r_p = int(br.proj.shape[1])
-        inc_none = int(br.W.shape[0]) == r_p + 1
-        feats_p = _eval_tok_proj_features(
-            sv, expr, br.proj, orig_lst, x_cpu, env,
-            include_none_col=inc_none, encode_token=encode_token, tokenizer=tokenizer,
-        )
+        if cached_feats is not None:
+            feats_p = cached_feats
+        else:
+            if br.proj is None or br.proj.ndim != 2:
+                return None
+            r_p = int(br.proj.shape[1])
+            inc_none = int(br.W.shape[0]) == r_p + 1
+            feats_p = _eval_tok_proj_features(
+                sv, expr, br.proj, orig_lst, x_cpu, env,
+                include_none_col=inc_none, encode_token=encode_token, tokenizer=tokenizer,
+                basis=br.basis,
+            )
         if feats_p is None or feats_p.shape[-1] != br.W.shape[0]:
             return None
         fv = feats_p[:, -1:] if (Tq_b == 1 and feats_p.shape[1] > 1) else feats_p
@@ -894,6 +1113,7 @@ def _eval_bridges_by_site(
                 feats_p = _eval_tok_proj_features(
                     sv, expr, br.proj, orig_lst, x_cpu, env,
                     include_none_col=inc_none, encode_token=encode_token, tokenizer=tokenizer,
+                    basis=br.basis,
                 )
                 if feats_p is None or feats_p.shape[-1] != br.W.shape[0]:
                     all_ok = False
@@ -978,22 +1198,20 @@ def _eval_bridges_by_site(
 
 
 def _unit_active_mask_from_dev_norm_torch(dev_n: torch.Tensor) -> torch.Tensor:
-    """Return bool active mask `[B, T]` using `median + 2.0 * std` with top-3% (min 16) fallback."""
+    """Return bool active mask `[B, T]` using `median + 2.0 * std` with branchless top-3% (min 16) fallback."""
     flat = dev_n.reshape(-1)
     n_tot = int(flat.numel())
     if n_tot == 0:
         return torch.zeros_like(dev_n, dtype=torch.bool)
     thr_n = flat.median() + 2.0 * flat.std(correction=0).clamp_min(1e-6)
     um = dev_n > thr_n
-    if bool(um.any().item()):
-        return um
     k_fb = min(n_tot, max(16, int(0.03 * n_tot)))
     if k_fb <= 0:
         return um
     top_idx = torch.topk(flat, k_fb, sorted=False).indices
     um_flat = torch.zeros(n_tot, dtype=torch.bool, device=dev_n.device)
-    um_flat[top_idx] = True
-    return um_flat.reshape(dev_n.shape)
+    um_flat.scatter_(0, top_idx, True)
+    return torch.where(um.any(), um, um_flat.reshape(dev_n.shape))
 
 
 def _unit_active_mask_from_dev_norm_np(dev_n: np.ndarray) -> np.ndarray:
@@ -1091,6 +1309,114 @@ def _draft_top1_from_hidden(
     return out.reshape(lead_shape)
 
 
+def _draft_top1_and_margin_from_hidden(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute `(top1_ids, top1_val - top2_val)` in one `topk(2)` pass over 256-token chunks."""
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    lead_shape = hid.shape[:-1]
+    h_f = hid.detach()
+    if h_f.device != dev or h_f.dtype != dt:
+        h_f = h_f.to(device=dev, dtype=dt)
+    h_f = h_f.reshape(-1, int(h_f.shape[-1]))
+    n_tok = int(h_f.shape[0])
+    out_id = torch.empty(n_tok, dtype=torch.long, device=dev)
+    out_mar = torch.zeros(n_tok, dtype=torch.float32, device=dev)
+    W_U_T = W_U_dt.T
+    k_top = min(2, int(W_U_dt.shape[0]))
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        lg_c = h_f[s:e] @ W_U_T
+        if k_top >= 2:
+            tv, ti = lg_c.topk(2, dim=-1, largest=True, sorted=True)
+            out_id[s:e] = ti[:, 0]
+            out_mar[s:e] = (tv[:, 0] - tv[:, 1]).float()
+        else:
+            out_id[s:e] = lg_c.argmax(dim=-1)
+    return out_id.reshape(lead_shape), out_mar.reshape(lead_shape)
+
+
+def _draft_stats_from_hidden(
+    hid: torch.Tensor,
+    W_U_dt: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `(top1_ids, top1_val - top2_val, draft_entropy)` in ONE chunked `hid @ W_U.T` pass (0 extra matmuls).
+
+    Matches the emitted zero-DOF shrdlu v4 `draft-entropy` AST identically:
+    `(let ((d (- (ref draft top) draft))) (- (+ (/ 1.0 (+ 1.0 (* d d)))) 1.0))`
+    i.e., `sum_v (1.0 / (1.0 + (lg_max - lg_v)^2)) - 1.0` in `[0, V - 1]`.
+    """
+    dev = W_U_dt.device
+    dt = W_U_dt.dtype
+    lead_shape = hid.shape[:-1]
+    h_f = hid.detach()
+    if h_f.device != dev or h_f.dtype != dt:
+        h_f = h_f.to(device=dev, dtype=dt)
+    h_f = h_f.reshape(-1, int(h_f.shape[-1]))
+    n_tok = int(h_f.shape[0])
+    out_id = torch.empty(n_tok, dtype=torch.long, device=dev)
+    out_mar = torch.zeros(n_tok, dtype=torch.float32, device=dev)
+    out_ent = torch.zeros(n_tok, dtype=torch.float32, device=dev)
+    W_U_T = W_U_dt.T
+    k_top = min(2, int(W_U_dt.shape[0]))
+    for s in range(0, n_tok, chunk_size):
+        e = min(n_tok, s + chunk_size)
+        lg_c = h_f[s:e] @ W_U_T
+        lg_f = lg_c.float()
+        if k_top >= 2:
+            tv, ti = lg_f.topk(2, dim=-1, largest=True, sorted=True)
+            out_id[s:e] = ti[:, 0]
+            top1_val = tv[:, 0]
+            out_mar[s:e] = top1_val - tv[:, 1]
+        else:
+            top1_val, ti0 = lg_f.max(dim=-1)
+            out_id[s:e] = ti0
+        d_lg = top1_val.unsqueeze(-1) - lg_f
+        out_ent[s:e] = (1.0 / (1.0 + d_lg * d_lg)).sum(dim=-1) - 1.0
+    return out_id.reshape(lead_shape), out_mar.reshape(lead_shape), out_ent.reshape(lead_shape)
+
+
+def _margin_pred_mask(margin: torch.Tensor, pred: tuple[str, float]) -> torch.Tensor:
+    """Return `[..., 1]` bool mask for `margin <op> tau` (`op` in `'>'`, `'>='`, `'<'`, `'<='`)."""
+    op, tau = str(pred[0]), float(pred[1])
+    if op == ">":
+        m = margin > tau
+    elif op == ">=":
+        m = margin >= tau
+    elif op == "<":
+        m = margin < tau
+    elif op == "<=":
+        m = margin <= tau
+    else:
+        m = torch.zeros_like(margin, dtype=torch.bool)
+    return m.unsqueeze(-1)
+
+
+def _strict_past_has_match_torch(k_tok: torch.Tensor, q_tok: torch.Tensor) -> torch.Tensor:
+    """Exact O(B * T log T) strict-past match `exists j < t : k_tok[b, j] == q_tok[b, t]` (zero `[B, T, T]` alloc)."""
+    B_s, T_k = int(k_tok.shape[0]), int(k_tok.shape[1])
+    T_q = int(q_tok.shape[1])
+    if T_k == 0 or T_q == 0:
+        return torch.zeros((B_s, T_q), dtype=torch.bool, device=q_tok.device)
+    dev = q_tok.device
+    k_i64 = k_tok.to(device=dev, dtype=torch.int64)
+    q_i64 = q_tok.to(device=dev, dtype=torch.int64)
+    k_sorted, order = torch.sort(k_i64, dim=1, stable=True)
+    idx = torch.searchsorted(k_sorted, q_i64, right=False)
+    in_bounds = idx < T_k
+    idx_safe = idx.clamp(max=T_k - 1)
+    matched_val = k_sorted.gather(1, idx_safe)
+    first_pos = order.gather(1, idx_safe)
+    pos_q = torch.arange(T_q, device=dev, dtype=torch.int64).unsqueeze(0)
+    return in_bounds & (matched_val == q_i64) & (first_pos < pos_q)
+
+
 def _apply_post_draft_hidden(
     draft_hidden: torch.Tensor,
     active_post_draft: list[Any],
@@ -1099,27 +1425,55 @@ def _apply_post_draft_hidden(
     chunk_size: int = 256,
     x_tok: torch.Tensor | None = None,
     W_E_dt: torch.Tensor | None = None,
+    stack_cache: dict[Any, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    cache_key: Any = None,
 ) -> torch.Tensor:
-    """Apply post-draft `r-refine` & `copy-suppress` bridges onto post-norm `draft_hidden` `[B, Tq, d]`."""
+    """Apply post-draft `r-refine`, `r-confidence`, & `copy-suppress` bridges onto post-norm `draft_hidden` `[B, Tq, d]`."""
     if not active_post_draft:
         return draft_hidden
     dev = W_U_dt.device
     dt = W_U_dt.dtype
     h_base = draft_hidden.to(device=dev, dtype=dt)
-    draft_top1 = _draft_top1_from_hidden(h_base, W_U_dt, chunk_size=chunk_size)
+    need_entropy = any(
+        isinstance(it, _PostDraftEntry)
+        and it.draft_margin_pred is not None
+        and it.draft_stat_kind == "entropy"
+        for it in active_post_draft
+    )
+    need_margin = any(
+        isinstance(it, _PostDraftEntry)
+        and it.draft_margin_pred is not None
+        and it.draft_stat_kind != "entropy"
+        for it in active_post_draft
+    )
+    if need_entropy:
+        draft_top1, draft_margin, draft_entropy = _draft_stats_from_hidden(h_base, W_U_dt, chunk_size=chunk_size)
+    elif need_margin:
+        draft_top1, draft_margin = _draft_top1_and_margin_from_hidden(h_base, W_U_dt, chunk_size=chunk_size)
+        draft_entropy = None
+    else:
+        draft_top1 = _draft_top1_from_hidden(h_base, W_U_dt, chunk_size=chunk_size)
+        draft_margin = None
+        draft_entropy = None
     delta_post: torch.Tensor | None = None
-    d = int(h_base.shape[-1])
+    B_h, Tq_h, d = int(h_base.shape[0]), int(h_base.shape[1]), int(h_base.shape[2])
     cs_has_past: torch.Tensor | None = None
+    scalar_masks: list[torch.Tensor] = []
+    scalar_brs: list[SiteBridge] = []
     for item in active_post_draft:
         if isinstance(item, _PostDraftEntry):
             d_trig = item.draft_trig
             br = item.bridge
             pred_mask = item.pred_mask
             is_cs = item.is_copy_suppress
+            margin_pred = item.draft_margin_pred
+            stat_kind = item.draft_stat_kind
         else:
             d_trig, br = item
             pred_mask = None
             is_cs = False
+            margin_pred = None
+            stat_kind = "margin"
 
         if is_cs and br.feat_kind == "tok_scalar" and br.proj is not None:
             if x_tok is None:
@@ -1131,6 +1485,8 @@ def _apply_post_draft_hidden(
                 if T_q == 1 and T_k > 1:
                     # readout == "last": strict past is j < T_k - 1
                     cs_has_past = (draft_top1 == xt[:, :-1]).any(dim=-1, keepdim=True)
+                elif int(draft_top1.shape[0]) * T_q * T_k > 500_000:
+                    cs_has_past = _strict_past_has_match_torch(xt, draft_top1)
                 else:
                     eq = draft_top1.unsqueeze(-1) == xt.unsqueeze(-2)  # [B, T_q, T_k]
                     tril_past = torch.tril(
@@ -1166,7 +1522,14 @@ def _apply_post_draft_hidden(
 
         if br.W.shape[0] != 1 or br.W.shape[1] != d:
             continue
-        m = _isin_tensor(draft_top1, d_trig).to(dtype=dt)  # [B, Tq, 1]
+        if margin_pred is not None:
+            stat_t = draft_entropy if stat_kind == "entropy" else draft_margin
+            assert stat_t is not None
+            m = _margin_pred_mask(stat_t, margin_pred).to(dtype=dt)
+            if d_trig:
+                m = m * _isin_tensor(draft_top1, d_trig).to(dtype=dt)
+        else:
+            m = _isin_tensor(draft_top1, d_trig).to(dtype=dt)  # [B, Tq, 1]
         if pred_mask is not None:
             pm = pred_mask.to(device=dev, dtype=dt)
             if pm.ndim == 2:
@@ -1174,10 +1537,34 @@ def _apply_post_draft_hidden(
             if pm.shape[1] != m.shape[1] and m.shape[1] == 1:
                 pm = pm[:, -1:]
             m = m * pm
-        W_t = torch.as_tensor(np.ascontiguousarray(br.W, dtype=np.float32), device=dev, dtype=dt)  # [1, d]
-        b_t = torch.as_tensor(np.ascontiguousarray(br.b, dtype=np.float32), device=dev, dtype=dt)  # [d]
-        dp = m @ W_t + b_t
-        delta_post = dp if delta_post is None else (delta_post + dp)
+        scalar_masks.append(m.squeeze(-1))
+        scalar_brs.append(br)
+
+    if scalar_masks:
+        K_s = len(scalar_masks)
+        M_cat = torch.stack(scalar_masks, dim=-1).reshape(B_h * Tq_h, K_s)
+        stacked_wb: tuple[torch.Tensor, torch.Tensor] | None = None
+        if stack_cache is not None and cache_key is not None:
+            ent_wb = stack_cache.get(cache_key)
+            if ent_wb is not None and ent_wb[0].shape == (K_s, d) and ent_wb[0].device == dev and ent_wb[0].dtype == dt:
+                stacked_wb = ent_wb
+        if stacked_wb is None:
+            if K_s == 1:
+                W_stack = torch.as_tensor(np.ascontiguousarray(scalar_brs[0].W, dtype=np.float32), device=dev, dtype=dt)
+                b_sum = torch.as_tensor(np.ascontiguousarray(scalar_brs[0].b, dtype=np.float32), device=dev, dtype=dt)
+            else:
+                W_np = np.concatenate([br.W.astype(np.float32, copy=False) for br in scalar_brs], axis=0)
+                b_np = np.sum([br.b.astype(np.float32, copy=False) for br in scalar_brs], axis=0, dtype=np.float32)
+                W_stack = torch.as_tensor(np.ascontiguousarray(W_np, dtype=np.float32), device=dev, dtype=dt)
+                b_sum = torch.as_tensor(np.ascontiguousarray(b_np, dtype=np.float32), device=dev, dtype=dt)
+            if stack_cache is not None and cache_key is not None:
+                if len(stack_cache) >= 32:
+                    stack_cache.pop(next(iter(stack_cache)))
+                stack_cache[cache_key] = (W_stack, b_sum)
+        else:
+            W_stack, b_sum = stacked_wb
+        dp_s = (M_cat @ W_stack + b_sum).reshape(B_h, Tq_h, d)
+        delta_post = dp_s if delta_post is None else (delta_post + dp_s)
     return h_base if delta_post is None else (h_base + delta_post)
 
 
@@ -1442,8 +1829,9 @@ def _compute_cand_lse_hidden(
     *,
     chunk_size: int = 256,
 ) -> torch.Tensor | None:
-    """Compute reusable FP32 `logsumexp(alt_hidden @ W_U^T)` once via `rslens.kl.hidden_lse`."""
-    return rslens_kl.hidden_lse(alt_hidden, W_U_dt, pos_chunk=chunk_size)
+    """Compute reusable FP32 `logsumexp(alt_hidden @ W_U^T)` once via `rslens.kl.hidden_lse`, preserving `alt_hidden.shape[:-1]`."""
+    lse = rslens_kl.hidden_lse(alt_hidden, W_U_dt, pos_chunk=chunk_size)
+    return None if lse is None else lse.reshape(alt_hidden.shape[:-1])
 
 
 def _kl_vec_hidden(

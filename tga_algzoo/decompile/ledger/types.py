@@ -62,6 +62,7 @@ class DecompileConfig:
     verify_subcircuit: bool = True     # measure unit-level subcircuit faithfulness on held-out [vs:]
     eval_symbolic: bool = True         # execute pure symbolic .shrdlu via shrdlu.eval_program on [vs:]
     skip_local_causal: bool = False    # skip redundant per-unit local causal forward passes (used by peel_step)
+    backbone_only: bool = False        # Pass-1 two-tier speedup flag (lift core backbone circuits only)
     chunk_size: int = 32               # max mini-batch size for GPU RelP/ablation streaming on large B
     simplify_first: bool = True        # run mechanistic simplify.simplify before lifting (Stage 0)
     simplify_max_kl: float = 0.025     # auto-tightened to <= 0.001 when lst.out < 4096
@@ -217,44 +218,55 @@ def _normalize_kind(kind: str) -> str:
 
 def _expr_is_dict(expr: Any, dict_vars: frozenset[str]) -> bool:
     """Return True if a v4 expression evaluates to a `dict` stream."""
-    if isinstance(expr, str):
-        return expr in dict_vars
-    if not isinstance(expr, list) or not expr:
-        return False
-    h = expr[0]
-    if h in ("scan-dict", "scan-dict~"):
-        return True
-    if h == "if" and len(expr) == 4:
-        return _expr_is_dict(expr[2], dict_vars) or _expr_is_dict(expr[3], dict_vars)
-    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
-        dv = set(dict_vars)
-        if h == "let":
-            for b in expr[1]:
-                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
-                    if _expr_is_dict(b[1], dict_vars):
-                        dv.add(b[0])
-                    else:
-                        dv.discard(b[0])
-        else:
-            for b in expr[1]:
-                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
-                    if _expr_is_dict(b[1], frozenset(dv)):
-                        dv.add(b[0])
-                    else:
-                        dv.discard(b[0])
-        return _expr_is_dict(expr[-1], frozenset(dv))
+    stack: list[tuple[Any, frozenset[str]]] = [(expr, dict_vars)]
+    while stack:
+        cur, dv_cur_f = stack.pop()
+        if isinstance(cur, str):
+            if cur in dv_cur_f:
+                return True
+            continue
+        if not isinstance(cur, list) or not cur:
+            continue
+        h = cur[0]
+        if h in ("scan-dict", "scan-dict~"):
+            return True
+        if h == "if" and len(cur) == 4:
+            stack.append((cur[3], dv_cur_f))
+            stack.append((cur[2], dv_cur_f))
+        elif h in ("let", "let*") and len(cur) >= 3 and isinstance(cur[1], list):
+            dv = set(dv_cur_f)
+            if h == "let":
+                for b in cur[1]:
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                        if _expr_is_dict(b[1], dv_cur_f):
+                            dv.add(b[0])
+                        else:
+                            dv.discard(b[0])
+            else:
+                for b in cur[1]:
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                        if _expr_is_dict(b[1], frozenset(dv)):
+                            dv.add(b[0])
+                        else:
+                            dv.discard(b[0])
+            stack.append((cur[-1], frozenset(dv)))
     return False
 
 
 def _score_has_neg_inf(expr: Any) -> bool:
     """Return True if an `attend` score expression can evaluate to `-inf`."""
-    if shrdlu._is_neg_inf(expr):
-        return True
-    if not isinstance(expr, list) or not expr:
-        return False
-    if expr[0] in ("attend", "attend~"):
-        return False
-    return any(_score_has_neg_inf(sub) for sub in expr[1:])
+    stack: list[Any] = [expr]
+    while stack:
+        cur = stack.pop()
+        if shrdlu._is_neg_inf(cur):
+            return True
+        if not isinstance(cur, list) or not cur:
+            continue
+        if cur[0] in ("attend", "attend~"):
+            continue
+        for sub in reversed(cur[1:]):
+            stack.append(sub)
+    return False
 
 
 def _expr_may_be_none(
@@ -263,71 +275,152 @@ def _expr_may_be_none(
     dict_vars: frozenset[str] | set[str] | None = None,
 ) -> bool:
     """Return True if a v4 expression can actually evaluate to `'none` as its return value."""
-    nv = frozenset(nullable_vars) if nullable_vars is not None else frozenset()
-    dv = frozenset(dict_vars) if dict_vars is not None else frozenset()
-    if expr == "'none":
-        return True
-    if isinstance(expr, str):
-        return expr in nv
-    if not isinstance(expr, list) or not expr:
-        return False
-    h = expr[0]
-    if h in ("let", "let*") and len(expr) >= 3 and isinstance(expr[1], list):
-        nv_cur = set(nv)
-        dv_cur = set(dv)
-        if h == "let":
-            for b in expr[1]:
-                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
-                    if _expr_may_be_none(b[1], nv, dv):
-                        nv_cur.add(b[0])
-                    else:
-                        nv_cur.discard(b[0])
-                    if _expr_is_dict(b[1], dv):
-                        dv_cur.add(b[0])
-                    else:
-                        dv_cur.discard(b[0])
-        else:
-            for b in expr[1]:
-                if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
-                    nv_f = frozenset(nv_cur)
-                    dv_f = frozenset(dv_cur)
-                    if _expr_may_be_none(b[1], nv_f, dv_f):
-                        nv_cur.add(b[0])
-                    else:
-                        nv_cur.discard(b[0])
-                    if _expr_is_dict(b[1], dv_f):
-                        dv_cur.add(b[0])
-                    else:
-                        dv_cur.discard(b[0])
-        return _expr_may_be_none(expr[-1], frozenset(nv_cur), frozenset(dv_cur))
-    if h == "if" and len(expr) == 4:
-        return _expr_may_be_none(expr[2], nv, dv) or _expr_may_be_none(expr[3], nv, dv)
-    if h == "cond":
-        return any(_expr_may_be_none(cl[1], nv, dv) for cl in expr[1:] if isinstance(cl, list) and len(cl) == 2)
-    if h == "case":
-        return any(_expr_may_be_none(cl[1], nv, dv) for cl in expr[2:] if isinstance(cl, list) and len(cl) == 2)
-    if h == "at" and len(expr) == 3:
-        return _expr_may_be_none(expr[2], nv, dv)
-    if h == "attend":
-        if len(expr) == 4:
-            return _score_has_neg_inf(expr[2]) or _expr_may_be_none(expr[3], nv, dv)
-        if len(expr) == 5:
-            return _expr_may_be_none(expr[4], nv, dv) or _expr_may_be_none(expr[3], nv, dv)
-        return False
-    if h == "gather":
-        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
-    if h in ("latch", "prev-same"):
-        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
-    if h in ("dict-lookup", "lookup", "lookup-last"):
-        return True if len(expr) <= 4 else _expr_may_be_none(expr[4], nv, dv)
-    if h == "ref":
-        if len(expr) == 4:
-            return _expr_may_be_none(expr[3], nv, dv)
-        if len(expr) == 3 and _expr_is_dict(expr[1], dv):
+    nv0 = frozenset(nullable_vars) if nullable_vars is not None else frozenset()
+    dv0 = frozenset(dict_vars) if dict_vars is not None else frozenset()
+    stack: list[tuple[Any, frozenset[str], frozenset[str]]] = [(expr, nv0, dv0)]
+    while stack:
+        cur, nv, dv = stack.pop()
+        if cur == "'none":
             return True
-        return False
-    if h == "prev":
-        return True if len(expr) <= 3 else _expr_may_be_none(expr[3], nv, dv)
+        if isinstance(cur, str):
+            if cur in nv:
+                return True
+            continue
+        if not isinstance(cur, list) or not cur:
+            continue
+        h = cur[0]
+        if h in ("let", "let*") and len(cur) >= 3 and isinstance(cur[1], list):
+            nv_cur = set(nv)
+            dv_cur = set(dv)
+            if h == "let":
+                for b in cur[1]:
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                        if _expr_may_be_none(b[1], nv, dv):
+                            nv_cur.add(b[0])
+                        else:
+                            nv_cur.discard(b[0])
+                        if _expr_is_dict(b[1], dv):
+                            dv_cur.add(b[0])
+                        else:
+                            dv_cur.discard(b[0])
+            else:
+                for b in cur[1]:
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                        nv_f = frozenset(nv_cur)
+                        dv_f = frozenset(dv_cur)
+                        if _expr_may_be_none(b[1], nv_f, dv_f):
+                            nv_cur.add(b[0])
+                        else:
+                            nv_cur.discard(b[0])
+                        if _expr_is_dict(b[1], dv_f):
+                            dv_cur.add(b[0])
+                        else:
+                            dv_cur.discard(b[0])
+            stack.append((cur[-1], frozenset(nv_cur), frozenset(dv_cur)))
+            continue
+        if h == "if" and len(cur) == 4:
+            cond_e, then_e, else_e = cur[1], cur[2], cur[3]
+            # `(if (none? s) default s)` / `(if (= s 'none) default s)` eliminates `'none` from `s` in the else-branch
+            if (
+                isinstance(cond_e, list)
+                and len(cond_e) == 2
+                and cond_e[0] == "none?"
+                and isinstance(cond_e[1], str)
+                and else_e == cond_e[1]
+            ):
+                stack.append((then_e, nv, dv))
+                continue
+            if (
+                isinstance(cond_e, list)
+                and len(cond_e) == 3
+                and cond_e[0] == "="
+                and (
+                    (cond_e[2] == "'none" and isinstance(cond_e[1], str) and else_e == cond_e[1])
+                    or (cond_e[1] == "'none" and isinstance(cond_e[2], str) and else_e == cond_e[2])
+                )
+            ):
+                stack.append((then_e, nv, dv))
+                continue
+            stack.append((else_e, nv, dv))
+            stack.append((then_e, nv, dv))
+            continue
+        if h == "cond":
+            for cl in reversed(cur[1:]):
+                if isinstance(cl, list) and len(cl) == 2:
+                    stack.append((cl[1], nv, dv))
+            continue
+        if h == "case":
+            for cl in reversed(cur[2:]):
+                if isinstance(cl, list) and len(cl) == 2:
+                    stack.append((cl[1], nv, dv))
+            continue
+        if h == "at" and len(cur) == 3:
+            stack.append((cur[2], nv, dv))
+            continue
+        if h == "attend":
+            if len(cur) == 4:
+                if _score_has_neg_inf(cur[2]):
+                    return True
+                stack.append((cur[3], nv, dv))
+            elif len(cur) == 5:
+                stack.append((cur[3], nv, dv))
+                stack.append((cur[4], nv, dv))
+            continue
+        if h == "gather":
+            if len(cur) <= 3:
+                return True
+            stack.append((cur[1], nv, dv))
+            stack.append((cur[3], nv, dv))
+            continue
+        if h in ("latch", "prev-same"):
+            if len(cur) <= 3:
+                return True
+            stack.append((cur[2], nv, dv))
+            stack.append((cur[3], nv, dv))
+            continue
+        if h in ("dict-lookup", "lookup", "lookup-last"):
+            if len(cur) <= 4:
+                return True
+            stack.append((cur[2], nv, dv))
+            stack.append((cur[4], nv, dv))
+            continue
+        if h == "ref":
+            if len(cur) == 4:
+                stack.append((cur[2], nv, dv))
+                stack.append((cur[3], nv, dv))
+            elif len(cur) == 3:
+                if _expr_is_dict(cur[1], dv):
+                    return True
+                stack.append((cur[2], nv, dv))
+            continue
+        if h == "prev":
+            if len(cur) <= 3:
+                return True
+            stack.append((cur[1], nv, dv))
+            stack.append((cur[3], nv, dv))
+            continue
+        if h == "kth-largest":
+            return True
+        if h == "ptr-hop" and len(cur) >= 2:
+            k_val = cur[1]
+            if isinstance(k_val, int) and not isinstance(k_val, bool):
+                if k_val >= 1:
+                    return True
+                if len(cur) >= 3:
+                    stack.append((cur[2], nv, dv))
+            else:
+                return True
+            continue
+        if h in ("+", "-", "*", "/", "%", "min", "max", "abs"):
+            for sub in reversed(cur[1:]):
+                stack.append((sub, nv, dv))
+            continue
+        if h == "argmax-of" and len(cur) == 3:
+            stack.append((cur[2], nv, dv))
+            continue
+        if h == "max-of" and len(cur) == 2:
+            stack.append((cur[1], nv, dv))
+            continue
     return False
 
 
@@ -694,13 +787,58 @@ def _eval_expr_on_env(
         can_be_none=_expr_may_be_none(expr),
     )
     try:
+        ev_dt = torch.float32 if x.device.type == "mps" else torch.float64
+        eff_vocab = lst.vocab if lst.vocab is not None else lst.out
         res = shrdlu.eval_program(
-            prog, x, tokenizer=tok_obj, encode_token=encode_token, vocab_size=lst.out,
-            initial_env=initial_env, skip_check=(initial_env is not None),
+            prog, x, tokenizer=tok_obj, encode_token=encode_token, vocab_size=eff_vocab,
+            dtype=ev_dt, initial_env=initial_env, skip_check=(initial_env is not None),
         )
         return res.value
     except (KeyError, ValueError, TypeError, IndexError, ZeroDivisionError, SyntaxError):
         return None
+
+
+def _can_use_cached_env(
+    expr: Any,
+    extra_bindings: list[tuple[str, Any]],
+    x: torch.Tensor,
+    env: dict[str, shrdlu.StreamVal] | None,
+) -> bool:
+    """Return True if `env` has the right batch size and covers all bindings referenced by `expr`."""
+    if env is None:
+        return False
+    if env:
+        first_sv = next(iter(env.values()))
+        if not (isinstance(first_sv, shrdlu.StreamVal) and int(first_sv.data.shape[0]) == int(x.shape[0])):
+            return False
+    binding_names = {nm for nm, _ in extra_bindings}
+    if not binding_names:
+        return True
+    refs: set[str] = set()
+    _collect_refs(expr, refs)
+    return (refs & binding_names).issubset(env.keys())
+
+
+def _eval_expr_with_env(
+    lst: asm.Listing,
+    expr: Any,
+    x: torch.Tensor,
+    extra_bindings: list[tuple[str, Any]],
+    env: dict[str, shrdlu.StreamVal] | None,
+    *,
+    tokenizer: Any | None = None,
+    encode_token: Callable[[str], list[int]] | None = None,
+) -> shrdlu.StreamVal | None:
+    """Evaluate `expr` using incremental `initial_env=env` when all referenced bindings are cached."""
+    if _can_use_cached_env(expr, extra_bindings, x, env):
+        return _eval_expr_on_env(
+            lst, expr, x, [],
+            tokenizer=tokenizer, encode_token=encode_token, initial_env=env,
+        )
+    return _eval_expr_on_env(
+        lst, expr, x, extra_bindings,
+        tokenizer=tokenizer, encode_token=encode_token,
+    )
 
 
 def _shift_array(arr: np.ndarray, k: int) -> np.ndarray:
@@ -879,16 +1017,19 @@ class _SubspacePatcher:
         self.lst = lst
         self.x = x
         self.base_run = base_run
-        self.dtype = dtype
+        self.dtype = torch.float32 if (x.device.type == "mps" and dtype == torch.float64) else dtype
         self.device = x.device
         self.prep = interp.prepare_listing(lst, self.device, dtype, logits_only=True)
         self.B, self.T = x.shape
         self.causal = causal_mask(self.T, self.device) if lst.causal else None
         self.val_start = self.B // 2
         self.base_logits_val = base_run.logits[self.val_start :].detach()
+        self.base_preds_val = self.base_logits_val.argmax(-1) if lst.out > 1 else None
         self.base_lse_val = (
             rslens_kl.precompute_lse(self.base_logits_val) if lst.out > 1 else None
         )
+        self.last_feeder_agree_drop: float = 1.0
+        self.last_ablate_agree_drop: float = 1.0
         # Softmax-invariant centered readout matrix `W_Uc` for final-layer readout-subspace R²
         if lst.out >= 2 and lst.reads is not None:
             wu = lst.reads.astype(np.float64)
@@ -1019,6 +1160,48 @@ class _SubspacePatcher:
             return l + 1, "attn", self.base_run.resid[f"L{l + 1} attn"][self.val_start :]
         return self.lst.n_layers, "output", self.base_run.resid["output"][self.val_start :]
 
+    def verify_delta_ablation(
+        self,
+        l: int,
+        sublayer: str,
+        delta: np.ndarray,
+        *,
+        zero: bool = False,
+    ) -> tuple[float, float, float | None]:
+        """Single-pass causal ablation of a residual write `delta` immediately after `(l, sublayer)` on `[vs:]`.
+
+        When `zero=False` (default), mean-ablates `delta` using its train mean on `[:vs]`.
+        When `zero=True`, removes `delta` completely (testing both mean/norm scaling and variance).
+        """
+        next_l, next_sub, r_after = self._next_site_after(l, sublayer)
+        vs = self.val_start
+        B = self.B
+        if zero:
+            diff_np = -delta[vs:].astype(np.float64)
+        else:
+            global_mu = delta[:vs].mean(axis=(0, 1), keepdims=True).astype(np.float64)
+            diff_np = global_mu - delta[vs:].astype(np.float64)
+        diff_val = torch.as_tensor(diff_np, device=self.device, dtype=self.dtype)
+
+        if self.lst.routing_block_size > 0:
+            site = f"L{l} {sublayer}"
+            next_site = "output" if next_sub == "output" else f"L{next_l} {next_sub}"
+            base_val = _slice_br_run(self.base_run, vs, B, self.device, self.dtype, (site, next_site))
+            ns, br_init = interp.br_state_with_delta(self.lst, base_val, site, diff_val)
+            lg_ab = interp.interpret(
+                self.lst, self.x[vs:], start_site=ns, br_init=br_init,
+                logits_only=True, prepared=self.prep,
+            ).logits
+        else:
+            r_after_dev = r_after.to(device=self.device, dtype=self.dtype)
+            lg_ab = self.run_from_residual(next_l, next_sub, r_after_dev + diff_val)
+        self.last_ablate_agree_drop = (
+            float((lg_ab.argmax(-1) != self.base_preds_val).float().mean().item())
+            if self.base_preds_val is not None
+            else 0.0
+        )
+        return self.metrics(lg_ab)
+
     def verify_bank_patch(
         self,
         l: int,
@@ -1058,19 +1241,22 @@ class _SubspacePatcher:
             pred_cols: np.ndarray,
             or_other_const: np.ndarray,
             cols_idx: list[int],
-            g_const: np.ndarray,
+            g_pred: np.ndarray,
             Wo_cols: np.ndarray,
         ) -> np.ndarray:
-            """Zero-leakage pre-RMSNorm_D map using ONLY train-derived constants for gate & other dims."""
+            """Zero-leakage pre-RMSNorm_D map using train-derived constants or Y_feats-fitted gate."""
             buf = np.broadcast_to(or_other_const, (pred_cols.shape[0], pred_cols.shape[1], or_other_const.shape[-1])).copy()
             buf[:, :, cols_idx] = pred_cols
             inv_rms = 1.0 / np.sqrt(np.mean(buf * buf, axis=-1, keepdims=True) + EPS)
             o_hat = buf * inv_rms
-            return (o_hat[:, :, cols_idx] * g_const) @ Wo_cols
+            return (o_hat[:, :, cols_idx] * g_pred) @ Wo_cols
 
-        # Lever 1: Select linear vs pre-RMSNorm_D bGDN patching STRICTLY on train `[:vs]`,
-        # ONLY when `g_act` is effectively constant on `[:vs]` (zero leakage from live `g_act[vs:]` or other cols!).
+        # Lever 1: Select linear vs pre-RMSNorm_D bGDN patching STRICTLY on train `[:vs]`.
+        # Supports constant W_g (`const`), position-varying W_g (`pos`), and Y_feats-fitted W_g (`fit`),
+        # with zero leakage from live `g_act[vs:]` and the identical gate model applied to the control.
         use_prenorm = False
+        prenorm_g_mode = "const"
+        prenorm_extra_dof = 0
         g_const_pre: np.ndarray | None = None
         or_other_const: np.ndarray | None = None
         if bgdn_prenorm is not None and vs >= 4:
@@ -1078,11 +1264,7 @@ class _SubspacePatcher:
             p_cols = bgdn_prenorm["cols"]
             g_act = bgdn_prenorm["g_act"]
             Wo_c = bgdn_prenorm["Wo_cols"]
-            if (
-                or_h is not None and len(p_cols) > 0 and or_h.shape[:2] == (B, Tq)
-                and float(np.std(g_act[:vs])) < 0.05
-            ):
-                g_const_pre = g_act[:vs].mean(axis=(0, 1), keepdims=True)
+            if or_h is not None and len(p_cols) > 0 and or_h.shape[:2] == (B, Tq):
                 or_other_const = or_h[:vs].mean(axis=(0, 1), keepdims=True)
                 half = max(1, vs // 2)
                 X_h0 = Y_feats[:half].reshape(-1, F_dim).astype(np.float64)
@@ -1092,15 +1274,53 @@ class _SubspacePatcher:
                 yh_lin_h1, _ = _fit_linear_proj(X_h0, Y_h0, X_h1)
                 r2_tr_lin = _r2_multi(Y_h1, yh_lin_h1)
 
-                OR_h0 = or_h[:half, :, p_cols].reshape(-1, len(p_cols)).astype(np.float64)
+                n_pc = len(p_cols)
+                OR_h0 = or_h[:half, :, p_cols].reshape(-1, n_pc).astype(np.float64)
                 or_hat_h1, _ = _fit_linear_proj(X_h0, OR_h0, X_h1)
-                d_pre_h1 = _apply_prenorm(
-                    or_hat_h1.reshape(vs - half, Tq, len(p_cols)),
-                    or_other_const, p_cols, g_const_pre, Wo_c,
-                )
-                r2_tr_pre = _r2_multi(Y_h1, d_pre_h1.reshape(-1, d))
-                if r2_tr_pre > r2_tr_lin + 0.02:
+                or_hat_h1_3d = or_hat_h1.reshape(vs - half, Tq, n_pc)
+
+                std_g_all = float(np.std(g_act[:vs]))
+                best_r2_pre = -1e9
+                best_mode = "const"
+                if std_g_all < 0.05:
+                    g_c_h0 = g_act[:half].mean(axis=(0, 1), keepdims=True)
+                    d_pre_h1 = _apply_prenorm(or_hat_h1_3d, or_other_const, p_cols, g_c_h0, Wo_c)
+                    best_r2_pre = _r2_multi(Y_h1, d_pre_h1.reshape(-1, d))
+                    best_mode = "const"
+                else:
+                    # Mode B: per-position train mean gate — ONLY on models with positional embeddings
+                    # so NoPE bGDN bridges never absorb unpermuted per-position constants!
+                    if self.lst.pos_embed:
+                        g_pos_h0 = g_act[:half].mean(axis=0, keepdims=True)
+                        d_pos_h1 = _apply_prenorm(or_hat_h1_3d, or_other_const, p_cols, g_pos_h0, Wo_c)
+                        r2_pos = _r2_multi(Y_h1, d_pos_h1.reshape(-1, d))
+                        if r2_pos > best_r2_pre:
+                            best_r2_pre, best_mode = r2_pos, "pos"
+
+                    # Mode C: Y_feats-fitted gate (handles input-dependent W_g with zero val leak)
+                    G_h0 = g_act[:half].reshape(-1, n_pc).astype(np.float64)
+                    G_h1 = g_act[half:vs].reshape(-1, n_pc).astype(np.float64)
+                    g_fit_h1_flat, _ = _fit_linear_proj(X_h0, G_h0, X_h1)
+                    g_fit_h1_flat = np.clip(g_fit_h1_flat, 0.0, 1.0)
+                    if _r2_multi(G_h1, g_fit_h1_flat) >= 0.40:
+                        d_fit_h1 = _apply_prenorm(
+                            or_hat_h1_3d, or_other_const, p_cols,
+                            g_fit_h1_flat.reshape(vs - half, Tq, n_pc), Wo_c,
+                        )
+                        r2_fit = _r2_multi(Y_h1, d_fit_h1.reshape(-1, d))
+                        if r2_fit > best_r2_pre:
+                            best_r2_pre, best_mode = r2_fit, "fit"
+
+                if best_r2_pre > r2_tr_lin + 0.02:
                     use_prenorm = True
+                    prenorm_g_mode = best_mode
+                    if best_mode == "const":
+                        g_const_pre = g_act[:vs].mean(axis=(0, 1), keepdims=True)
+                    elif best_mode == "pos":
+                        g_const_pre = g_act[:vs].mean(axis=0, keepdims=True)
+                        prenorm_extra_dof = int(Tq * n_pc)
+                    elif best_mode == "fit":
+                        prenorm_extra_dof = int(F_dim * n_pc)
 
         # Move 2a: Select fixed 3-term curved bridge STRICTLY on train `[:vs]` when not using prenorm
         use_curved = False
@@ -1113,17 +1333,26 @@ class _SubspacePatcher:
         delta_true_val = torch.as_tensor(delta_bank[vs:], device=self.device, dtype=self.dtype)
         use_pos_decomp = False
         pos_mu = delta_bank[:vs].mean(axis=0, keepdims=True)
+        G_tr_pre: np.ndarray | None = None
 
         if use_prenorm:
-            assert bgdn_prenorm is not None and g_const_pre is not None and or_other_const is not None
+            assert bgdn_prenorm is not None and or_other_const is not None
             or_h = bgdn_prenorm["out_raw_h"]
             p_cols = bgdn_prenorm["cols"]
+            g_act = bgdn_prenorm["g_act"]
             Wo_c = bgdn_prenorm["Wo_cols"]
             OR_tr = or_h[:vs, :, p_cols].reshape(-1, len(p_cols)).astype(np.float64)
             or_hat_va, _ = _fit_linear_proj(X_tr, OR_tr, X_va)
+            if prenorm_g_mode == "fit":
+                G_tr_pre = g_act[:vs].reshape(-1, len(p_cols)).astype(np.float64)
+                g_va_flat, _ = _fit_linear_proj(X_tr, G_tr_pre, X_va)
+                g_va_use = np.clip(g_va_flat, 0.0, 1.0).reshape(B - vs, Tq, len(p_cols))
+            else:
+                assert g_const_pre is not None
+                g_va_use = g_const_pre
             d_hat_va_np = _apply_prenorm(
                 or_hat_va.reshape(B - vs, Tq, len(p_cols)),
-                or_other_const, p_cols, g_const_pre, Wo_c,
+                or_other_const, p_cols, g_va_use, Wo_c,
             )
             r2_sub = _r2_multi(Y_va, d_hat_va_np.reshape(-1, d))
             delta_hat_val = torch.as_tensor(d_hat_va_np, device=self.device, dtype=self.dtype)
@@ -1209,6 +1438,11 @@ class _SubspacePatcher:
 
         lg_sym = _eval_delta(delta_hat_val)
         sym_kl, sym_tail_kl, sym_r2 = self.metrics(lg_sym)
+        sym_agree_drop = (
+            float((lg_sym.argmax(-1) != self.base_preds_val).float().mean().item())
+            if self.base_preds_val is not None
+            else 0.0
+        )
 
         global_mu = delta_bank[:vs].mean(axis=(0, 1), keepdims=True)
         delta_mean = torch.as_tensor(global_mu, device=self.device, dtype=self.dtype).expand_as(delta_true_val)
@@ -1218,11 +1452,18 @@ class _SubspacePatcher:
         perm_tr = rng.permutation(X_tr.shape[0])
         perm_va = rng.permutation(X_va.shape[0])
         if use_prenorm:
-            assert bgdn_prenorm is not None and g_const_pre is not None and or_other_const is not None
+            assert bgdn_prenorm is not None and or_other_const is not None
             or_perm_va, _ = _fit_linear_proj(X_tr[perm_tr], OR_tr, X_va[perm_va])
+            if prenorm_g_mode == "fit":
+                assert G_tr_pre is not None
+                g_perm_flat, _ = _fit_linear_proj(X_tr[perm_tr], G_tr_pre, X_va[perm_va])
+                g_perm_use = np.clip(g_perm_flat, 0.0, 1.0).reshape(B - vs, Tq, len(p_cols))
+            else:
+                assert g_const_pre is not None
+                g_perm_use = g_const_pre
             d_perm_np = _apply_prenorm(
                 or_perm_va.reshape(B - vs, Tq, len(p_cols)),
-                or_other_const, p_cols, g_const_pre, Wo_c,
+                or_other_const, p_cols, g_perm_use, Wo_c,
             )
             delta_perm_val = torch.as_tensor(d_perm_np, device=self.device, dtype=self.dtype)
         else:
@@ -1260,6 +1501,7 @@ class _SubspacePatcher:
             "causal_kl": sym_kl,
             "causal_tail_kl": sym_tail_kl,
             "causal_r2": sym_r2,
+            "agree_drop": sym_agree_drop,
             "mean_kl": mean_kl,
             "mean_tail_kl": mean_tail_kl,
             "mean_r2": mean_r2,
@@ -1268,7 +1510,7 @@ class _SubspacePatcher:
             "ctrl_r2": perm_r2,
             "used_prenorm": bool(use_prenorm),
             "used_curved": bool(use_curved),
-            "bridge_extra_dof": 2 if use_curved else 0,
+            "bridge_extra_dof": (prenorm_extra_dof if use_prenorm else (2 if use_curved else 0)),
         }
 
     def verify_multi_site_patch(
@@ -1295,6 +1537,7 @@ class _SubspacePatcher:
         """
         fail_dict: dict[str, Any] = {
             "subspace_r2": 0.0, "causal_kl": 99.0, "causal_tail_kl": 99.0, "causal_r2": None,
+            "agree_drop": 1.0,
             "mean_kl": 0.0, "mean_tail_kl": 0.0, "mean_r2": None,
             "ctrl_kl": 0.0, "ctrl_tail_kl": 0.0, "ctrl_r2": None,
             "used_prenorm": False, "used_curved": False, "bridge_extra_dof": 0,
@@ -1447,6 +1690,11 @@ class _SubspacePatcher:
             lg_perm = self.run_from_residual(next_l, next_sub, r_after_dev + ctrl_pert_by_bank[0])
 
         sym_kl, sym_tail_kl, sym_r2 = self.metrics(lg_sym)
+        sym_agree_drop = (
+            float((lg_sym.argmax(-1) != self.base_preds_val).float().mean().item())
+            if self.base_preds_val is not None
+            else 0.0
+        )
         mean_kl, mean_tail_kl, mean_r2 = self.metrics(lg_mean)
         perm_kl, perm_tail_kl, perm_r2 = self.metrics(lg_perm)
         return {
@@ -1454,6 +1702,7 @@ class _SubspacePatcher:
             "causal_kl": sym_kl,
             "causal_tail_kl": sym_tail_kl,
             "causal_r2": sym_r2,
+            "agree_drop": sym_agree_drop,
             "mean_kl": mean_kl,
             "mean_tail_kl": mean_tail_kl,
             "mean_r2": mean_r2,
@@ -1475,6 +1724,7 @@ class _SubspacePatcher:
         strictly AFTER `(comp_l, comp_sublayer)` on held-out `[vs:]`. Fails closed if any patch cannot apply.
         """
         if not feeders:
+            self.last_feeder_agree_drop = 1.0
             return 99.0, 99.0, None
         if comp_sublayer == "attn":
             if self.lst.mlp_dim > 0 and f"L{comp_l} mlp" in self.base_run.resid:
@@ -1538,6 +1788,11 @@ class _SubspacePatcher:
                 mu_f = df[:vs].mean(axis=(0, 1), keepdims=True)
                 r_mod = r_mod + torch.as_tensor(mu_f - df[vs:], device=self.device, dtype=self.dtype)
             lg_ab = self.run_from_residual(next_l, next_sub, r_mod)
+        self.last_feeder_agree_drop = (
+            float((lg_ab.argmax(-1) != self.base_preds_val).float().mean().item())
+            if self.base_preds_val is not None
+            else 0.0
+        )
         return self.metrics(lg_ab)
 
 
@@ -1794,6 +2049,115 @@ def _eval_simple_1d_pred(expr: Any, arr: np.ndarray) -> np.ndarray:
         c0 = float(expr[1][2]) if (isinstance(expr[1], list) and len(expr[1]) == 3 and expr[1][0] == "-" and isinstance(expr[1][2], (int, float)) and not isinstance(expr[1][2], bool)) else 0.0
         return np.abs(arr - c0)
     return arr.astype(np.float64)
+
+
+def _analyze_discrete_indicator(
+    s_val: np.ndarray,
+    is_none: np.ndarray | None,
+    z: np.ndarray,
+    s_name: str,
+    domain: int,
+    *,
+    min_r2: float = 0.85,
+) -> tuple[Any, float, str] | None:
+    """Derive `'none`-aware 1-DOF discrete indicator `(= s c)`, `(none? s)`, `(< s c)`, `(>= s c)`,
+    or `(in? s (vec c1 c2))` on train `[:vs]`, verified via internal held-out `[:half] -> [half:]` R²."""
+    has_split = (s_val.ndim == 2 and z.ndim == 2 and s_val.shape == z.shape and s_val.shape[0] >= 4)
+    if has_split:
+        half = max(1, s_val.shape[0] // 2)
+        sf_tr = s_val[:half].reshape(-1).astype(np.float64)
+        zf_tr = z[:half].reshape(-1).astype(np.float64)
+        sf_ho = s_val[half:].reshape(-1).astype(np.float64)
+        zf_ho = z[half:].reshape(-1).astype(np.float64)
+        nf_tr = is_none[:half].reshape(-1).astype(bool) if (is_none is not None and bool(is_none.any())) else None
+        nf_ho = is_none[half:].reshape(-1).astype(bool) if nf_tr is not None else None
+    else:
+        sf_tr = s_val.reshape(-1).astype(np.float64)
+        zf_tr = z.reshape(-1).astype(np.float64)
+        sf_ho, zf_ho = sf_tr, zf_tr
+        nf_tr = is_none.reshape(-1).astype(bool) if (is_none is not None and bool(is_none.any())) else None
+        nf_ho = nf_tr
+
+    if float(np.var(zf_tr)) < 1e-10 or float(np.var(zf_ho)) < 1e-10:
+        return None
+
+    none_id = domain
+    si_tr = np.clip(np.rint(sf_tr).astype(np.int64), 0, domain - 1)
+    si_ho = np.clip(np.rint(sf_ho).astype(np.int64), 0, domain - 1)
+    if nf_tr is not None:
+        si_tr = np.where(nf_tr, none_id, si_tr)
+        assert nf_ho is not None
+        si_ho = np.where(nf_ho, none_id, si_ho)
+    n_states = domain + (1 if nf_tr is not None else 0)
+    counts = np.bincount(si_tr, minlength=n_states)
+    sums = np.bincount(si_tr, weights=zf_tr, minlength=n_states)
+    seen = np.flatnonzero(counts >= 2).tolist()
+    if len(seen) < 2:
+        return None
+    means = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+    mv = means[seen]
+    hi, lo = float(mv.max()), float(mv.min())
+    if hi - lo <= 1e-6:
+        return None
+
+    def _score_mask(m_tr: np.ndarray, m_ho: np.ndarray) -> tuple[float, float] | None:
+        if not (m_tr.any() and (~m_tr).any()):
+            return None
+        hi_m = float(zf_tr[m_tr].mean())
+        lo_m = float(zf_tr[~m_tr].mean())
+        if abs(hi_m - lo_m) <= 1e-6:
+            return None
+        r2_t = _r2(zf_tr, np.where(m_tr, hi_m, lo_m))
+        r2_h = _r2(zf_ho, np.where(m_ho, hi_m, lo_m))
+        return (r2_t, r2_h)
+
+    # Candidate 1-DOF indicators: single-class `(= s c)` / `(none? s)`, monotone cuts `(< s c)` / `(>= s c)`,
+    # and bimodal midpoint split (including 2-element `(in? s (vec c1 c2))`).
+    cands: list[tuple[int, Any, np.ndarray, np.ndarray]] = []
+    # (a) Single-value `(= s c)` / `(none? s)` (priority 2 = simplest 1-DOF)
+    for c0 in seen:
+        ex0: Any = ["none?", s_name] if c0 == none_id else ["=", s_name, c0]
+        cands.append((2, ex0, si_tr == c0, si_ho == c0))
+    # (b) Threshold cuts `(< s c)` and `(>= s c)` over non-none values (priority 1 = 1-DOF)
+    non_none_seen = [c for c in seen if c != none_id]
+    if len(non_none_seen) >= 3:
+        for th in non_none_seen[1:]:
+            m_ge_tr = (si_tr >= th) & (si_tr != none_id)
+            m_ge_ho = (si_ho >= th) & (si_ho != none_id)
+            cands.append((1, [">=", s_name, th], m_ge_tr, m_ge_ho))
+            m_lt_tr = (si_tr < th) & (si_tr != none_id)
+            m_lt_ho = (si_ho < th) & (si_ho != none_id)
+            cands.append((1, ["<", s_name, th], m_lt_tr, m_lt_ho))
+    # (c) Bimodal midpoint split (catches `(<> s c)`, `(not (none? s))`, `(in? s (vec c1 c2))`)
+    mid = 0.5 * (hi + lo)
+    above = [c for c in seen if means[c] > mid]
+    below = [c for c in seen if means[c] <= mid]
+    if above and below:
+        m_ab_tr = np.isin(si_tr, above)
+        m_ab_ho = np.isin(si_ho, above)
+        if len(below) == 1:
+            c0 = below[0]
+            ex_b: Any = ["not", ["none?", s_name]] if c0 == none_id else ["<>", s_name, c0]
+            cands.append((2, ex_b, m_ab_tr, m_ab_ho))
+        elif len(above) == 2 and none_id not in above and len(seen) >= 4:
+            cands.append((0, ["in?", s_name, ["vec", above[0], above[1]]], m_ab_tr, m_ab_ho))
+        elif len(below) == 2 and none_id not in below and len(seen) >= 4:
+            cands.append((0, ["not", ["in?", s_name, ["vec", below[0], below[1]]]], m_ab_tr, m_ab_ho))
+
+    # Select strictly on train half `[:half]`, THEN verify held-out `[half:] >= min_r2`!
+    best_tr: tuple[tuple[float, int], Any, float] | None = None
+    for prio, ex_c, m_tr, m_ho in cands:
+        sc = _score_mask(m_tr, m_ho)
+        if sc is None:
+            continue
+        r2_t, r2_h = sc
+        if r2_t >= min_r2:
+            key = (round(r2_t, 3), prio)
+            if best_tr is None or key > best_tr[0]:
+                best_tr = (key, ex_c, r2_h)
+    if best_tr is not None and best_tr[2] >= min_r2:
+        return (best_tr[1], best_tr[2], "bool")
+    return None
 
 
 def _analyze_1d_curve(

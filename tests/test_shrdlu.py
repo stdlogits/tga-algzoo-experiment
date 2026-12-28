@@ -1272,6 +1272,1484 @@ def test_shrdlu_opt_polymorphic_macros_and_domain_if_fold_regression():
     assert shrdlu.check_program(shrdlu_opt.simplify_shrdlu(p_piped_hole)) == []
 
 
+# --- 5. Wave 3A regressions: MPS float32, nested attend scoping/dict pinning/perf, vec-int none, chunked attend ---
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS device not available")
+def test_eval_program_mps_float64_normalization():
+    """eval_program normalizes float64 -> float32 on MPS without TypeError across scans, dicts, and attend."""
+    mps = torch.device("mps")
+    gen = torch.Generator().manual_seed(301)
+
+    p_real = shrdlu.parse_program(
+        """(btga (n 6) val (out real) (readout all) bidirectional ape
+          (define a (attend~ (j) (* (=~ x (at j x)) 1.5) (at j x)))
+          (if~ (<~ a x 0.5) a (+ (mean x) 0.25)))"""
+    )
+    x_cpu = torch.randn(4, 6, generator=gen, dtype=torch.float32)
+    r_cpu = shrdlu.eval_program(p_real, x_cpu)
+    r_mps = shrdlu.eval_program(p_real, x_cpu.to(mps))
+    assert r_mps.preds.device.type == "mps"
+    assert r_mps.preds.dtype == torch.float32
+    assert torch.allclose(r_mps.preds.cpu().double(), r_cpu.preds.double(), atol=1e-4)
+
+    p_dict = shrdlu.parse_program(
+        """(hybrid (n 8) (in 4) (out real) (readout all)
+          (define d (scan-dict~ 0.8 (prev in) (real in)))
+          (ref d in 0.0))"""
+    )
+    xi_cpu = torch.randint(0, 4, (4, 8), generator=gen)
+    rd_cpu = shrdlu.eval_program(p_dict, xi_cpu)
+    rd_mps = shrdlu.eval_program(p_dict, xi_cpu.to(mps))
+    assert rd_mps.preds.device.type == "mps"
+    assert torch.allclose(rd_mps.preds.cpu().double(), rd_cpu.preds.double(), atol=1e-4)
+
+    # Transferring a float64 CPU initial_env into an MPS eval also normalizes cleanly
+    rd_mps_env = shrdlu.eval_program(p_dict, xi_cpu.to(mps), initial_env=rd_cpu.env)
+    assert torch.allclose(rd_mps_env.preds.cpu().double(), rd_cpu.preds.double(), atol=1e-4)
+
+
+def test_nested_attend_shadowed_handle_and_dict_pinning():
+    """Inner (attend (j) ...) is never hijacked by outer pinned_j['j'], and (at j d) pins dict snapshot time."""
+    # 1. Shadowed handle `j` inside a pinned outer `j` loop:
+    # Outer `attend (j)` triggers pinning `j` via `(attend (k) ... (at j ...) ...)`, and inside that inner `attend`,
+    # another `(attend (j) ... (at j x) ...)` shadows `j` — it MUST read its own `j`, NOT outer `j_idx`!
+    src_shadow = """(btga (n 5) val (out real) (readout all) bidirectional ape
+      (attend (j)
+        0.0
+        (attend (k)
+          (if (= (at k pos) (at j pos)) 0.0 -inf)
+          (+ (at j x) (attend (j) (at j x) (at j x))))))"""
+    p_shadow = shrdlu.parse_program(src_shadow)
+    assert shrdlu.check_program(p_shadow) == []
+    x = torch.tensor([[1.0, 5.0, 2.0, 4.0, 3.0], [-2.0, -1.0, 7.0, 0.0, 3.0]], dtype=torch.float64)
+    ev = shrdlu.eval_program(p_shadow, x)
+    # Inner `(attend (j) (at j x) (at j x))` is global max(x) = [5.0, 7.0].
+    # Outer averages `(x[j] + max(x))` over j = mean(x) + max(x).
+    expected = (x.mean(dim=1, keepdim=True) + x.max(dim=1, keepdim=True).values).expand_as(x)
+    assert torch.allclose(ev.preds, expected, atol=1e-6), f"got {ev.preds}, expected {expected}"
+
+    # 2. Dict pinning: `(at j d)` inside nested attend must query snapshot `d[j]`, NOT `d[t]`!
+    # For both scalar-key `_ScalarDictState` and composite-key dict, in overwrite & add modes.
+    for mode, init_d, expect_fn in [
+        (
+            "scalar_overwrite",
+            "(define d (scan-dict 1 in (cur-pos)))",
+            lambda seq, j, q: max((s for s in range(j + 1) if seq[s] == q), default=-1),
+        ),
+        (
+            "scalar_add",
+            "(define d (scan-dict 1 in 1 'add))",
+            lambda seq, j, q: sum(1 for s in range(j + 1) if seq[s] == q),
+        ),
+        (
+            "composite_overwrite",
+            "(define d (scan-dict 1 (vec in (% in 2)) (cur-pos)))",
+            lambda seq, j, q: max((s for s in range(j + 1) if (seq[s], seq[s] % 2) == (q, q % 2)), default=-1),
+        ),
+    ]:
+        key_expr = "(vec (at k in) (% (at k in) 2))" if "composite" in mode else "(at k in)"
+        ref_expr = (
+            f"(ref (at j d) {key_expr} -1)" if "overwrite" in mode else f"(ref (at j d) {key_expr})"
+        )
+        src_dp = f"""(hybrid (n 5) (in 3) (out 10) (readout all)
+          {init_d}
+          (attend (j)
+            (if (= (at j (cur-pos)) 1) 0.0 -inf)
+            (attend (k)
+              (if (= (at k (cur-pos)) (cur-pos)) 0.0 -inf)
+              {ref_expr}
+              -1)
+            -1))"""
+        p_dp = shrdlu.parse_program(src_dp)
+        assert shrdlu.check_program(p_dp) == [], f"{mode}: {shrdlu.check_program(p_dp)}"
+        seq_t = torch.tensor([[0, 1, 0, 2, 1], [2, 2, 1, 0, 2]], dtype=torch.long)
+        ev_dp = shrdlu.eval_program(p_dp, seq_t)
+        for b in range(2):
+            row = seq_t[b].tolist()
+            for t in range(5):
+                # Causal outer attend: j=1 is only visible for t >= 1
+                exp = -1 if t < 1 else expect_fn(row, 1, row[t])
+                got = int(ev_dp.preds[b, t].item())
+                assert got == exp, f"{mode} b={b} t={t}: got {got}, expected {exp}"
+
+
+def test_dict_vec_of_int_preserves_per_element_is_none():
+    """Both _ScalarDictState and composite-key dict preserve per-element [B, T, L] is_none on overwrite & add."""
+    x = torch.tensor([[0, 1, 0, 2, 1]], dtype=torch.long)
+
+    # 1. Scalar-key overwrite: store `(vec in (if (= in 1) 'none 7))` at key `in`
+    p_so = shrdlu.parse_program(
+        """(bgdn (n 5) (in 3) (out 10 none) (readout all)
+          (define v (vec in (if (= in 1) 'none 7)))
+          (define d (scan-dict 1 in v))
+          (ref (ref d in (vec 0 0)) 1))"""
+    )
+    assert shrdlu.check_program(p_so) == []
+    ev_so = shrdlu.eval_program(p_so, x)
+    # t=0 (in=0): v=[0, 7] -> 7; t=1 (in=1): v=[1, 'none] -> 'none (idx 10);
+    # t=2 (in=0): 7; t=3 (in=2): 7; t=4 (in=1): 'none (idx 10)
+    assert ev_so.value.is_none is not None
+    assert ev_so.value.is_none[0].tolist() == [False, True, False, False, True]
+    assert ev_so.preds[0].tolist() == [7, 10, 7, 7, 10]
+
+    # 2. Scalar-key add: element 1 becomes 'none once any matching write has 'none, element 0 stays valid!
+    p_sa = shrdlu.parse_program(
+        """(bgdn (n 5) (in 3) (out 10 none) (readout all)
+          (define v (vec 1 (if (= (cur-pos) 2) 'none 2)))
+          (define d (scan-dict 1 in v 'add))
+          (ref (ref d in) 1))"""
+    )
+    assert shrdlu.check_program(p_sa) == []
+    ev_sa = shrdlu.eval_program(p_sa, x)
+    # key=0 written at t=0 ([1, 2]) and t=2 ([1, 'none]): at t=0 -> 2 (not none), at t=2 -> 'none!
+    assert ev_sa.value.is_none is not None
+    assert ev_sa.value.is_none[0].tolist() == [False, False, True, False, False]
+    assert int(ev_sa.preds[0, 0].item()) == 2
+    assert int(ev_sa.preds[0, 2].item()) == 10
+    assert int(ev_sa.preds[0, 4].item()) == 4  # key=1 written at t=1 (2) and t=4 (2) -> 4
+
+    # 3. Composite-key overwrite & add preserve per-element is_none too
+    p_co = shrdlu.parse_program(
+        """(bgdn (n 5) (in 3) (out 10 none) (readout all)
+          (define k (vec in in))
+          (define v (vec in (if (= in 1) 'none 7)))
+          (define d (scan-dict 1 k v))
+          (ref (ref d k (vec 0 0)) 1))"""
+    )
+    assert shrdlu.check_program(p_co) == []
+    ev_co = shrdlu.eval_program(p_co, x)
+    assert ev_co.value.is_none is not None
+    assert ev_co.value.is_none[0].tolist() == [False, True, False, False, True]
+    assert ev_co.preds[0].tolist() == [7, 10, 7, 7, 10]
+
+    p_ca = shrdlu.parse_program(
+        """(bgdn (n 5) (in 3) (out 10 none) (readout all)
+          (define k (vec in in))
+          (define v (vec 1 (if (= (cur-pos) 2) 'none 2)))
+          (define d (scan-dict 1 k v 'add))
+          (ref (ref d k) 1))"""
+    )
+    assert shrdlu.check_program(p_ca) == []
+    ev_ca = shrdlu.eval_program(p_ca, x)
+    assert ev_ca.value.is_none is not None
+    assert ev_ca.value.is_none[0].tolist() == [False, False, True, False, False]
+    assert int(ev_ca.preds[0, 4].item()) == 4
+
+
+def test_nested_attend_fastpath_and_causal_soundness():
+    """Bidirectional i-independent nested attend uses O(B*T^2) fast-path; causal nested attend stays exact."""
+    gen = torch.Generator().manual_seed(304)
+    x = torch.randn(4, 16, generator=gen)
+
+    # Bidirectional i-independent inner attend: for each j1, count j2 with x[j2] < x[j1], then argmax over j1
+    p_bidir = shrdlu.parse_program(
+        """(btga (n 16) val (out 16) (readout all) bidirectional ape
+          (attend (j1)
+            (attend (j2) 0.0 (if (< (at j2 x) (at j1 x)) 1.0 0.0))
+            (at j1 pos)))"""
+    )
+    ev_b = shrdlu.eval_program(p_bidir, x)
+    # Maximum rank is the argmax of x!
+    exp_b = x.argmax(dim=-1, keepdim=True).expand_as(x)
+    assert torch.equal(ev_b.preds, exp_b)
+
+    # Causal nested attend: inner attend over j2 <= i MUST respect i, NOT fast-path to j2 <= j1!
+    p_causal = shrdlu.parse_program(
+        """(btga (n 6) val (out real) (readout all) ape
+          (attend (j1)
+            0.0
+            (attend (j2)
+              (if (< (at j2 x) (at j1 x)) 0.0 -inf)
+              (at j2 x)
+              0.0)))"""
+    )
+    xc = torch.tensor([[3.0, 1.0, 2.0, 0.5, 4.0, 1.5]], dtype=torch.float64)
+    ev_c = shrdlu.eval_program(p_causal, xc)
+    row = xc[0].tolist()
+    for i in range(6):
+        vals = []
+        for j1 in range(i + 1):
+            cands = [row[j2] for j2 in range(i + 1) if row[j2] < row[j1]]
+            vals.append(sum(cands) / len(cands) if cands else 0.0)
+        assert float(ev_c.preds[0, i].item()) == pytest.approx(sum(vals) / len(vals), abs=1e-6)
+
+
+def test_chunked_attend_matches_unchunked_exactly():
+    """Chunked attend/attend~ (B*T*T > 8_000_000, T >= 1024) matches B=1 unchunked evaluation bit-for-bit."""
+    gen = torch.Generator().manual_seed(305)
+    B, T = 8, 1024  # B * T * T = 8_388_608 > 8_000_000 -> exercises both B and T_q chunking
+    x = torch.randn(B, T, generator=gen, dtype=torch.float32)
+
+    for src in (
+        f"(btga (n {T}) val (out real) (readout last) bidirectional ape (mean x))",
+        f"(btga (n {T}) val (out {T}) (readout last) ape (argmax-of x pos))",
+        f"(btga (n {T}) val (out real) (readout last) ape (attend~ (j) (* (at j x) 0.5) (at j x)))",
+    ):
+        prog = shrdlu.parse_program(src)
+        ev_chunked = shrdlu.eval_program(prog, x, dtype=torch.float32)
+        # Compare slice 0 and slice B-1 against B=1 unchunked evaluation (1 * 1024^2 = 1M <= 8M)
+        for bi in (0, B - 1):
+            ev_ref = shrdlu.eval_program(prog, x[bi : bi + 1], dtype=torch.float32)
+            if prog.out_kind == "real":
+                assert torch.allclose(ev_chunked.preds[bi], ev_ref.preds[0], atol=1e-5)
+            else:
+                assert int(ev_chunked.preds[bi].item()) == int(ev_ref.preds[0].item())
+
+
+# --- 6. Wave 4A regressions: let-bound (at j dict), nested (at outer_jvar), prev-in-attend,
+#        if (vec bool)+(vec int), dynamic/empty paired?, O(B*T log T) _ScalarDictState & lookup-last ---
+
+def test_wave4a_let_bound_at_j_dict_in_nested_attend():
+    """Let-bound `(let ((dj (at j d))) (attend (k) ... (ref dj ...)))` preserves `j_idx` snapshot time."""
+    seq_t = torch.tensor([[0, 1, 0, 2, 1], [2, 2, 1, 0, 2]], dtype=torch.long)
+    for is_comp in (False, True):
+        if is_comp:
+            init_d = "(define d (scan-dict 1 (vec in (% in 2)) (cur-pos)))"
+            q_e = "(vec (at k in) (% (at k in) 2))"
+            exp_fn = lambda row, j, q: max((s for s in range(j + 1) if (row[s], row[s] % 2) == (q, q % 2)), default=-1)
+        else:
+            init_d = "(define d (scan-dict 1 in (cur-pos)))"
+            q_e = "(at k in)"
+            exp_fn = lambda row, j, q: max((s for s in range(j + 1) if row[s] == q), default=-1)
+        src = f"""(hybrid (n 5) (in 3) (out 10) (readout all)
+          {init_d}
+          (attend (j)
+            (if (= (at j (cur-pos)) 1) 0.0 -inf)
+            (let ((dj (at j d)))
+              (attend (k)
+                (if (= (at k (cur-pos)) (cur-pos)) 0.0 -inf)
+                (ref dj {q_e} -1)
+                -1))
+            -1))"""
+        prog = shrdlu.parse_program(src)
+        assert shrdlu.check_program(prog) == []
+        ev = shrdlu.eval_program(prog, seq_t)
+        for b in range(2):
+            row = seq_t[b].tolist()
+            for t in range(5):
+                exp = -1 if t < 1 else exp_fn(row, 1, row[t])
+                assert int(ev.preds[b, t].item()) == exp
+
+
+def test_wave4a_strip_at_jvar_nested_outer_at():
+    """`_strip_at_jvar_if_i_independent` handles nested `(at outer_jvar ...)` without shape/scoping bugs."""
+    src = """(btga (n 5) val (out real) (readout all) bidirectional ape
+      (attend (j1)
+        0.0
+        (attend (j2)
+          0.0
+          (+ (at j2 x) (at j1 (+ x (at j1 x)))))))"""
+    prog = shrdlu.parse_program(src)
+    assert shrdlu.check_program(prog) == []
+    x = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0], [-1.0, 0.5, 2.5, -2.0, 4.0]], dtype=torch.float64)
+    ev = shrdlu.eval_program(prog, x)
+    # `(at j1 (+ x (at j1 x)))` evaluates `2 * x[j1]`; averaging `x[j2] + 2 * x[j1]` over j1, j2 = 3 * mean(x)
+    expected = (3.0 * x.mean(dim=1, keepdim=True)).expand_as(x)
+    assert torch.allclose(ev.preds, expected, atol=1e-6)
+
+
+def test_wave4a_prev_inside_attend_with_at_j():
+    """`prev` inside `attend` referencing `(at j ...)` aligns grid dims for scalar, vec, and default `'none` pad."""
+    x = torch.tensor([[1, 2, 3, 0], [3, 1, 0, 2]], dtype=torch.long)
+
+    # 1. Scalar with explicit pad
+    p_sc = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 10) (readout all) bidirectional ape
+          (attend (j) 0 (prev (+ in (at j in)) 1 0)))"""
+    )
+    assert shrdlu.check_program(p_sc) == []
+    ev_sc = shrdlu.eval_program(p_sc, x)
+    for b in range(2):
+        row = x[b].tolist()
+        for t in range(4):
+            # Discrete attend with constant score 0 breaks tie by smallest j=0
+            exp = 0 if t == 0 else (row[t - 1] + row[0])
+            assert int(ev_sc.preds[b, t].item()) == exp
+
+    # 2. Vector with explicit pad
+    p_vec = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 10) (readout all) bidirectional ape
+          (define v (attend (j) (real (at j pos)) (prev (vec in (at j in)) 1 (vec 0 0))))
+          (+ (ref v 0) (ref v 1)))"""
+    )
+    assert shrdlu.check_program(p_vec) == []
+    ev_vec = shrdlu.eval_program(p_vec, x)
+    for b in range(2):
+        row = x[b].tolist()
+        for t in range(4):
+            exp = 0 if t == 0 else (row[t - 1] + row[3])
+            assert int(ev_vec.preds[b, t].item()) == exp
+
+    # 3. Default `'none` pad
+    p_none = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 10 none) (readout all) bidirectional ape
+          (attend (j) (real (at j pos)) (prev (+ in (at j in)))))"""
+    )
+    assert shrdlu.check_program(p_none) == []
+    ev_none = shrdlu.eval_program(p_none, x)
+    assert ev_none.value.is_none is not None
+    assert ev_none.value.is_none[:, 0].all()
+    assert (~ev_none.value.is_none[:, 1:]).all()
+
+
+def test_wave4a_if_vec_bool_and_vec_int_promotion():
+    """`if` combining `(vec bool)` and `(vec int)` promotes to `int` (`torch.long`), never truncating ints to bool."""
+    src = """(bgdn (n 4) (in 4) (out 10) (readout all)
+      (define v (if (= in 0) (vec #t #f) (vec 2 3)))
+      (+ (ref v 0) (ref v 1)))"""
+    prog = shrdlu.parse_program(src)
+    assert shrdlu.check_program(prog) == []
+    x = torch.tensor([[0, 1, 2, 0]], dtype=torch.long)
+    ev = shrdlu.eval_program(prog, x)
+    assert ev.env["v"].elem == "int"
+    assert ev.env["v"].data.dtype == torch.long
+    assert ev.preds[0].tolist() == [1, 5, 5, 1]
+
+
+def test_wave4a_paired_dynamic_grid_and_empty_batches():
+    """`paired?` supports dynamic per-(b,t) ks/vs, `[B, T, T, M]` grid ks/vs, and empty B=0 / T=0 tensors."""
+    # 1. Dynamic ks/vs varying per (b, t)
+    p_dyn = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 2) (readout all)
+          (paired? (vec in (% (+ in 1) 4)) (vec (% (+ in 2) 4) 3) (prev in) 3))"""
+    )
+    assert shrdlu.check_program(p_dyn) == []
+    x = torch.tensor([[0, 1, 2, 3], [2, 3, 1, 0]], dtype=torch.long)
+    ev = shrdlu.eval_program(p_dyn, x)
+    for b in range(2):
+        row = x[b].tolist()
+        for t in range(4):
+            prev_v = None if t == 0 else row[t - 1]
+            ks = [row[t], (row[t] + 1) % 4]
+            vs = [(row[t] + 2) % 4, 3]
+            exp = int(prev_v is not None and (prev_v, 3) in zip(ks, vs))
+            assert int(ev.preds[b, t].item()) == exp
+
+    # 2. Grid ks/vs inside `attend`
+    p_grid = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 4) (readout all) bidirectional ape
+          (attend (j)
+            (if (paired? (vec (at j in) 0) (vec in 1) (at j in) in) (real (at j pos)) -inf)
+            (at j pos)
+            0))"""
+    )
+    assert shrdlu.check_program(p_grid) == []
+    ev_g = shrdlu.eval_program(p_grid, x)
+    assert ev_g.preds.tolist() == [[3, 3, 3, 3], [3, 3, 3, 3]]
+
+    # 3. Empty B == 0 and T == 0 batches never raise IndexError
+    p_lit = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 2) (readout all)
+          (paired? (vec 0 2) (vec 1 3) in (prev in)))"""
+    )
+    ev_b0 = shrdlu.eval_program(p_lit, torch.empty((0, 4), dtype=torch.long))
+    assert ev_b0.preds.shape == (0, 4)
+    ev_t0 = shrdlu.eval_program(p_lit, torch.empty((2, 0), dtype=torch.long))
+    assert ev_t0.preds.shape == (2, 0)
+    ev_dyn_b0 = shrdlu.eval_program(p_dyn, torch.empty((0, 4), dtype=torch.long))
+    assert ev_dyn_b0.preds.shape == (0, 4)
+    ev_dyn_t0 = shrdlu.eval_program(p_dyn, torch.empty((2, 0), dtype=torch.long))
+    assert ev_dyn_t0.preds.shape == (2, 0)
+
+
+def test_wave4a_scalar_dict_o_bt_log_t_exact_parity_all_modes():
+    """O(B * T log T) `_ScalarDictState` `ref` matches exact step-by-step reference across all modes/decays/nones."""
+    gen = torch.Generator().manual_seed(4041)
+    B, T = 4, 24
+    # Token stream in 0..5, using 0 as reset trigger, 5 as 'none key/val trigger
+    x = torch.randint(0, 6, (B, T), generator=gen)
+    # Force reset at t=0 on row 0 and consecutive resets on row 1
+    x[0, 0] = 0
+    x[1, 3] = 0
+    x[1, 4] = 0
+
+    def _py_ref_scalar_dict(dec_mat, key_mat, kn_mat, val_mat, vn_mat, q_mat, qn_mat, mode, def_val, is_vec):
+        out_v = []
+        out_n = []
+        for b in range(len(dec_mat)):
+            st: dict = {}
+            row_v, row_n = [], []
+            for t in range(len(dec_mat[b])):
+                d = dec_mat[b][t]
+                if d == 0.0:
+                    st = {}
+                elif d != 1.0:
+                    if is_vec:
+                        st = {kk: ([vv * d for vv in v_arr], n_arr) for kk, (v_arr, n_arr) in st.items()}
+                    else:
+                        st = {kk: (vv * d, nn) for kk, (vv, nn) in st.items()}
+                if not kn_mat[b][t]:
+                    k = key_mat[b][t]
+                    v = val_mat[b][t]
+                    vn = vn_mat[b][t] if vn_mat is not None else (([False] * len(v)) if is_vec else False)
+                    if mode == "overwrite":
+                        if (not is_vec) and vn:
+                            st.pop(k, None)
+                        else:
+                            st[k] = (list(v) if is_vec else v, list(vn) if is_vec else False)
+                    elif mode == "add":
+                        if k in st:
+                            pv, pn = st[k]
+                            if is_vec:
+                                st[k] = ([a + c for a, c in zip(pv, v)], [a or c for a, c in zip(pn, vn)])
+                            else:
+                                st[k] = (pv + v, pn or vn)
+                        else:
+                            st[k] = (list(v) if is_vec else v, list(vn) if is_vec else vn)
+                    elif mode == "flip":
+                        if k in st:
+                            pv, _ = st[k]
+                            if is_vec:
+                                st[k] = ([2.0 * c - a for a, c in zip(pv, v)], [False] * len(v))
+                            else:
+                                st[k] = (2.0 * v - pv, False)
+                        else:
+                            if is_vec:
+                                st[k] = ([2.0 * c for c in v], [False] * len(v))
+                            else:
+                                st[k] = (2.0 * v, False)
+                q = q_mat[b][t]
+                if (not qn_mat[b][t]) and (q in st):
+                    rv, rn = st[q]
+                    row_v.append(list(rv) if is_vec else rv)
+                    row_n.append(list(rn) if is_vec else rn)
+                else:
+                    row_v.append(list(def_val) if is_vec else def_val)
+                    row_n.append(([False] * len(def_val)) if is_vec else (def_val is None))
+            out_v.append(row_v)
+            out_n.append(row_n)
+        return out_v, out_n
+
+    # Test overwrite, add, flip with mixed decays (0.0, 0.5, 1.0, -0.7), 'none keys, 'none values, negative keys, vec values
+    cases = [
+        ("ow_mixed_dec", "(define dec (cond ((= in 0) 0.0) ((= in 1) 0.5) ((= in 2) -0.7) (else 1.0)))", "overwrite", "(real (+ in 1))", "0.0", False),
+        ("add_mixed_dec", "(define dec (cond ((= in 0) 0.0) ((= in 1) 0.5) ((= in 2) -0.7) (else 1.0)))", "add", "(real (+ in 1))", "0.0", False),
+        ("flip_mixed_dec", "(define dec (cond ((= in 0) 0.0) ((= in 1) 0.5) ((= in 2) -0.7) (else 1.0)))", "flip", "(real (+ in 1))", "0.0", False),
+        ("flip_01_reset", "(define dec (if (= in 0) 0 1))", "flip", "(real (+ in 1))", "0.0", False),
+        ("add_vec_mixed", "(define dec (cond ((= in 0) 0.0) ((= in 1) 0.6) (else -0.8)))", "add", "(vec (real in) 1.5)", "(vec 0.0 0.0)", True),
+        ("flip_vec_mixed", "(define dec (cond ((= in 0) 0.0) ((= in 1) 0.6) (else 1.0)))", "flip", "(vec (real in) 0.5)", "(vec 0.0 0.0)", True),
+        ("ow_int_del_none", "(define dec (if (= in 0) 0 1))", "overwrite", "(if (= in 4) 'none (+ in 10))", "-99", False),
+        ("add_vec_int_none", "(define dec (if (= in 0) 0 1))", "add", "(vec 1 (if (= in 4) 'none 2))", "(vec 0 0)", True),
+    ]
+    for name, dec_def, mode, val_e, def_e, is_vec in cases:
+        mode_s = "" if mode == "overwrite" else f" '{mode}"
+        ref_e = f"(ref d q {def_e})" if mode == "overwrite" else "(ref d q)"
+        out_spec = "(out 2)" if is_vec else ("(out 30)" if "int_del" in name else "(out real)")
+        sd_head = "scan-dict~" if "mixed" in name else "scan-dict"
+        src = f"""(bgdn (n {T}) (in 6) {out_spec} (readout all)
+          {dec_def}
+          (define k (if (= in 5) 'none (- in 3)))
+          (define q (if (= (prev in) 5) 'none (- (prev in 1 0) 3)))
+          (define v {val_e})
+          (define d ({sd_head} dec k v{mode_s}))
+          {ref_e})"""
+        prog = shrdlu.parse_program(src)
+        assert shrdlu.check_program(prog) == [], f"{name}: {shrdlu.check_program(prog)}"
+        ev = shrdlu.eval_program(prog, x)
+
+        dec_sv = ev.env["dec"]
+        k_sv = ev.env["k"]
+        q_sv = ev.env["q"]
+        v_sv = ev.env["v"]
+        use_real = ("mixed" in name) or (mode == "flip")
+        vn_mat = None if (v_sv.is_none is None or use_real) else v_sv.is_none.tolist()
+        kn_mat = k_sv.is_none.tolist() if k_sv.is_none is not None else [[False] * T for _ in range(B)]
+        qn_mat = q_sv.is_none.tolist() if q_sv.is_none is not None else [[False] * T for _ in range(B)]
+        def_py = [0.0, 0.0] if (is_vec and use_real) else ([0, 0] if is_vec else (-99 if "int_del" in name else 0.0))
+        ref_v, ref_n = _py_ref_scalar_dict(
+            dec_sv.data.to(torch.float64).tolist(),
+            k_sv.data.tolist(),
+            kn_mat,
+            v_sv.data.to(torch.float64 if use_real else torch.long).tolist(),
+            vn_mat,
+            q_sv.data.tolist(),
+            qn_mat,
+            mode,
+            def_py,
+            is_vec,
+        )
+        got_t = ev.value.data.to(torch.float64)
+        ref_t = torch.tensor(ref_v, dtype=torch.float64)
+        if ev.value.is_none is not None and not use_real:
+            got_n = ev.value.is_none.tolist()
+            assert got_n == ref_n, f"{name} is_none mismatch"
+            valid_m = ~ev.value.is_none
+            assert torch.allclose(got_t[valid_m], ref_t[valid_m], atol=1e-6), f"{name} value mismatch"
+        else:
+            assert torch.allclose(got_t, ref_t, atol=1e-6), f"{name} value mismatch:\n{got_t[0]}\nvs\n{ref_t[0]}"
+
+    # Large sequence T=2048 runs in O(B * T log T) without O(T^2) memory blowup
+    T_big = 2048
+    x_big = torch.randint(0, 32, (2, T_big), generator=gen)
+    p_big = shrdlu.parse_program(
+        f"""(bgdn (n {T_big}) (in 32) (out real) (readout last)
+          (define d (scan-dict~ 0.99 (prev in) (real in) 'add))
+          (ref d in))"""
+    )
+    ev_big = shrdlu.eval_program(p_big, x_big)
+    assert ev_big.preds.shape == (2,) and torch.isfinite(ev_big.preds).all()
+
+
+def test_wave4a_lookup_last_and_prev_same_fastpath_parity():
+    """O(B * T log T) fast path for causal `lookup-last` & `prev-same` (`B*T*T > 500_000`) matches dense path bit-for-bit."""
+    gen = torch.Generator().manual_seed(4042)
+    B, T = 2, 520  # B * T * T = 540_800 > 500_000 (fast path); B=1 has 270_400 <= 500_000 (dense path!)
+    x = torch.randint(0, 16, (B, T), generator=gen)
+
+    cases = [
+        # 1. Causal lookup-last (discrete int with 'none keys matching 'none!)
+        f"(hybrid (n {T}) (in 16) (out {T} none) (readout all) (lookup-last (prev in) (cur-pos) (prev in 2) 'none))",
+        # 2. Bidirectional prev-same (discrete int)
+        f"(btga (n {T}) (in 16) (out {T} none) (readout all) bidirectional ape (prev-same in pos 'none))",
+        # 3. Causal prev-same with real score cast `(real (at j (cur-pos)))` and vec values
+        f"""(hybrid (n {T}) (in 16) (out 2) (readout all)
+          (attend (j)
+            (if (and (< (at j (cur-pos)) (cur-pos)) (= in (at j in))) (real (at j (cur-pos))) -inf)
+            (at j (vec (real in) (real (cur-pos))))
+            (vec -1.0 -1.0)))""",
+    ]
+    for src in cases:
+        prog = shrdlu.parse_program(src)
+        assert shrdlu.check_program(prog) == []
+        ev_fast = shrdlu.eval_program(prog, x)
+        for bi in range(B):
+            ev_dense = shrdlu.eval_program(prog, x[bi : bi + 1])
+            assert torch.equal(ev_fast.preds[bi], ev_dense.preds[0])
+            if ev_dense.logits is not None:
+                assert ev_fast.logits is not None
+                assert torch.allclose(ev_fast.logits[bi], ev_dense.logits[0], atol=1e-7)
+            if ev_dense.value.is_none is not None:
+                assert ev_fast.value.is_none is not None
+                assert torch.equal(ev_fast.value.is_none[bi], ev_dense.value.is_none[0])
+
+
+def test_wave5a_vec_of_const_fastpath_and_pattern2_single_alloc():
+    """`ivar`-independent `vec-of` returns zero-copy `.expand` view (respecting shadowing); Pattern 2 handles invalid/none targets without clobbering index 0."""
+    # 1. Zero-copy fast path on 50,304-vocab constant body (no 50k Python loop!)
+    V = 50_304
+    p_zero = shrdlu.parse_program(
+        f"""(bgdn (n 4) (in 8) (out {V}) (readout all)
+          (vec-of (c out) 0.0))"""
+    )
+    x = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+    ev_zero = shrdlu.eval_program(p_zero, x)
+    assert ev_zero.value.data.shape == (1, 4, V)
+    assert ev_zero.value.data.stride(-1) == 0
+    assert float(ev_zero.value.data.abs().max().item()) == 0.0
+
+    # 2. Inner shadowing of `ivar` by `let` does NOT block fast path when `ivar` is not free;
+    #    outer `ivar` in `let` RHS DOES block fast path!
+    p_shad = shrdlu.parse_program(
+        """(bgdn (n 4) (in 8) (out 50304) (readout all)
+          (vec-of (c out) (let ((c (prev in))) c)))"""
+    )
+    ev_shad = shrdlu.eval_program(p_shad, x)
+    assert ev_shad.value.data.stride(-1) == 0
+    assert ev_shad.value.is_none is not None and ev_shad.value.is_none.stride(-1) == 0
+    assert bool(ev_shad.value.is_none[0, 0, 0].item()) is True
+    assert bool(ev_shad.value.is_none[0, 1, 0].item()) is False
+    assert int(ev_shad.value.data[0, 1, 50303].item()) == 0
+
+    p_free = shrdlu.parse_program(
+        """(bgdn (n 4) (in 8) (out 5) (readout all)
+          (vec-of (c out) (let ((c (+ c 1))) (real c))))"""
+    )
+    ev_free = shrdlu.eval_program(p_free, x)
+    assert ev_free.value.data[0, 0].tolist() == [1.0, 2.0, 3.0, 4.0, 5.0]
+
+    # 3. Pattern 2 non-literal targets with valid index 0 alongside invalid/none targets does not clobber index 0
+    p_p2 = shrdlu.parse_program(
+        """(bgdn (n 4) (in 8) (out 6) (readout all)
+          (define tgts (vec (prev in) 0 (- 0 1) 99))
+          (vec-of (c out) (if (in? c tgts) 2.5 0.0)))"""
+    )
+    ev_p2 = shrdlu.eval_program(p_p2, torch.tensor([[3, 2, 1, 4]], dtype=torch.long))
+    # t=0: tgts=['none, 0, -1, 99] -> only 0 is hit
+    assert ev_p2.value.data[0, 0].tolist() == [2.5, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # t=1: tgts=[3, 0, -1, 99] -> 0 and 3 are hit
+    assert ev_p2.value.data[0, 1].tolist() == [2.5, 0.0, 0.0, 2.5, 0.0, 0.0]
+
+
+def test_wave5a_empty_batch_len_domain_bindings():
+    """`B == 0` does not crash on `define`/`let`/`let*` binding `(len ...)` or `(domain ...)`."""
+    x_empty = torch.zeros((0, 4), dtype=torch.long)
+    cases = [
+        """(bgdn (n 4) (in 6) (out 3) (readout all)
+          (define k (len (+ (vec in 1 2) 1)))
+          (vec-of (i k) (real i)))""",
+        """(bgdn (n 4) (in 6) (out 5) (readout all)
+          (define d (domain (% in 5)))
+          (vec-of (i d) 0.0))""",
+        """(bgdn (n 4) (in 6) (out 5) (readout all)
+          (let ((k (len (+ (vec in 1 2) 1)))
+                (d (domain (% in 5))))
+            (vec-of (i d) (real k))))""",
+        """(bgdn (n 4) (in 6) (out 5) (readout all)
+          (let* ((k (len (+ (vec in 1 2) 1)))
+                 (d (domain (% in 5))))
+            (vec-of (i d) (real k))))""",
+    ]
+    for src in cases:
+        prog = shrdlu.parse_program(src)
+        assert shrdlu.check_program(prog) == []
+        ev = shrdlu.eval_program(prog, x_empty)
+        assert ev.preds.shape[0] == 0
+
+
+def test_wave5a_conditional_dict_if_and_bare_int_hole_and_vec_div_none():
+    """`(if cond d1 d2)` works (including nested, let-bound, and inside attend); bare `(type int)` hole returns nullable int; vec `/` propagates `'none`."""
+    x = torch.tensor([[0, 1, 2, 0, 1, 2], [1, 2, 0, 1, 2, 0]], dtype=torch.long)
+
+    # 1. Nested `(if c1 d1 (if c2 d2 d3))` and `let`-bound conditional dict
+    p_cd = shrdlu.parse_program(
+        """(bgdn (n 6) (in 4) (out real) (readout all)
+          (define d1 (scan-dict~ 0.5 (prev in) 1.0 'add))
+          (define d2 (scan-dict~ 0.9 (prev in) 10.0 'add))
+          (define d3 (scan-dict 1 (prev in) 100.0))
+          (let ((d (if (= in 0) d1 (if (= in 1) d2 d3))))
+            (ref d in 0.0)))"""
+    )
+    assert shrdlu.check_program(p_cd) == []
+    ev_cd = shrdlu.eval_program(p_cd, x)
+    # Compare against explicit branch-wise evaluation
+    p_ref = shrdlu.parse_program(
+        """(bgdn (n 6) (in 4) (out real) (readout all)
+          (define d1 (scan-dict~ 0.5 (prev in) 1.0 'add))
+          (define d2 (scan-dict~ 0.9 (prev in) 10.0 'add))
+          (define d3 (scan-dict 1 (prev in) 100.0))
+          (if (= in 0) (ref d1 in) (if (= in 1) (ref d2 in) (ref d3 in 0.0))))"""
+    )
+    ev_ref = shrdlu.eval_program(p_ref, x)
+    assert torch.allclose(ev_cd.preds, ev_ref.preds, atol=1e-7)
+
+    # Conditional dict inside `attend` with `(at j (if ...))` and `slice_env`
+    p_cda = shrdlu.parse_program(
+        """(hybrid (n 6) (in 4) (out real) (readout all)
+          (define d1 (scan-dict 1 (prev in) (real (+ in 1))))
+          (define d2 (scan-dict 1 (prev in) (real (+ in 10))))
+          (define dc (if (= in 0) d1 d2))
+          (attend (j) (if (= (at j in) in) 0.0 -inf) (ref (at j dc) in 0.0) 0.0))"""
+    )
+    assert shrdlu.check_program(p_cda) == []
+    ev_cda = shrdlu.eval_program(p_cda, x)
+    assert ev_cda.preds.shape == (2, 6)
+    sliced = shrdlu.slice_env(ev_cda.env, 0, 1)
+    assert sliced["dc"].dict_state.cond_mask.shape == (1, 6)
+
+    # 2. Bare `(type int)` hole returns kind="int" with is_none=True
+    p_hole = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 2) (readout all)
+          (define h (? (from in) (type int)))
+          (none? h))"""
+    )
+    assert shrdlu.check_program(p_hole) == []
+    ev_hole = shrdlu.eval_program(p_hole, x[:, :4])
+    assert ev_hole.env["h"].kind == "int"
+    assert ev_hole.env["h"].is_none is not None and bool(ev_hole.env["h"].is_none.all().item())
+    assert bool(ev_hole.preds.all().item())
+
+    # 3. `'none` propagation on vec division (vec/scalar, scalar/vec, vec/vec)
+    p_vdiv = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 2) (readout all)
+          (/ (vec (prev in) (+ in 1)) 2.0))"""
+    )
+    ev_vd = shrdlu.eval_program(p_vdiv, x[:, :4])
+    assert ev_vd.value.is_none is not None
+    assert ev_vd.value.is_none[0, 0].tolist() == [True, False]
+    assert ev_vd.value.is_none[0, 1].tolist() == [False, False]
+
+    p_svdiv = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 2) (readout all)
+          (/ (vec 2.0 4.0) (prev in)))"""
+    )
+    ev_svd = shrdlu.eval_program(p_svdiv, torch.tensor([[1, 2, 1, 2]], dtype=torch.long))
+    assert ev_svd.value.is_none is not None
+    assert ev_svd.value.is_none[0, 0].tolist() == [True, True]
+    assert ev_svd.value.is_none[0, 1].tolist() == [False, False]
+
+
+def test_wave6a_logic_vec_rejection_grid_vec_scan_and_deep_ast_no_recursion():
+    """Wave 6A: vec rejected in not/2-arg and/or; vec scan inside attend; K=1200 pipes/+/cond/case without RecursionError."""
+    # 1. [P0-7] `not`, 2-arg `and`, and 2-arg `or` reject `vec` operands; 1-arg folds & scalar operands pass
+    for bad_expr in (
+        "(not (vec #t #f))",
+        "(and (vec #t #f) (vec #f #t))",
+        "(or (vec #t #f) (vec #f #t))",
+        "(and #t (vec #t #f))",
+    ):
+        p_bad = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 2) (readout all) {bad_expr})")
+        issues = shrdlu.check_program(p_bad)
+        assert issues, f"expected check_program error for {bad_expr}"
+        with pytest.raises(ValueError):
+            shrdlu.eval_program(p_bad, torch.tensor([[0, 1, 2, 3]], dtype=torch.long))
+
+    x4 = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+    for ok_expr, expected in (
+        ("(and (vec #t #f))", [[0, 0, 0, 0]]),
+        ("(or (vec #t #f))", [[1, 1, 1, 1]]),
+        ("(not (+ 'none 5))", [[1, 1, 1, 1]]),
+        ("(and (+ 'none 5) #t)", [[0, 0, 0, 0]]),
+    ):
+        p_ok = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 2) (readout all) {ok_expr})")
+        assert shrdlu.check_program(p_ok) == []
+        assert shrdlu.eval_program(p_ok, x4).preds.tolist() == expected
+
+    # 2. [P1-1] `scan`/`scan~` of a `vec` inside `attend` (const, binary, time-varying decays + init)
+    x_sc = torch.tensor([[1, 2, 1, 0], [0, 1, 3, 2]], dtype=torch.long)
+    for dec_s, init_s in (
+        ("0.5", ""),
+        ("0.5", " (vec 1.0 2.0)"),
+        ("(if (= in (at j in)) 0 1)", ""),
+        ("(if (= in (at j in)) 0.3 0.7)", " (vec 0.5 -0.5)"),
+    ):
+        p_gvs = shrdlu.parse_program(
+            f"(hybrid (n 4) (in 4) (out 2) (readout all)\n"
+            f"  (attend (j) 0 (scan {dec_s} (vec (real (+ in (at j in))) 1.0){init_s})))"
+        )
+        assert shrdlu.check_program(p_gvs) == []
+        ev_gvs = shrdlu.eval_program(p_gvs, x_sc)
+        assert ev_gvs.logits is not None and ev_gvs.logits.shape == (2, 4, 2)
+        # Exact manual reference: causal mean over j=0..t of s_t(j) = dec(t,j)*s_{t-1}(j) + [x[t]+x[j], 1.0]
+        for b in range(2):
+            seq = x_sc[b].tolist()
+            for t in range(4):
+                acc_v = [0.0, 0.0]
+                for j in range(t + 1):
+                    s = [1.0, 2.0] if init_s == " (vec 1.0 2.0)" else ([0.5, -0.5] if "0.5 -0.5" in init_s else [0.0, 0.0])
+                    for u in range(t + 1):
+                        if dec_s == "0.5":
+                            d = 0.5
+                        elif "0 1" in dec_s:
+                            d = 0.0 if seq[u] == seq[j] else 1.0
+                        else:
+                            d = 0.3 if seq[u] == seq[j] else 0.7
+                        s = [d * s[0] + float(seq[u] + seq[j]), d * s[1] + 1.0]
+                    acc_v[0] += s[0] / (t + 1)
+                    acc_v[1] += s[1] / (t + 1)
+                assert torch.allclose(
+                    ev_gvs.logits[b, t], torch.tensor(acc_v, dtype=ev_gvs.logits.dtype), atol=1e-9
+                )
+
+    # 3. [P0-3 Perf] K=1200 `->` pipe with trailing `(argmax)`, left-nested binary `+`, `cond`, and `case`
+    K = 1200
+    x_tiny = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+
+    # (a) `->` pipe with 1200 `(+ ...)` steps followed by trailing `(argmax)`
+    pipe_steps = " ".join("(+ (vec 0.0 1.0))" for _ in range(K))
+    p_pipe = shrdlu.parse_program(
+        f"(bgdn (n 4) (in 4) (out 2) (readout all) (-> (vec 100.0 0.0) {pipe_steps} (argmax)))"
+    )
+    assert shrdlu.check_program(p_pipe) == []
+    assert shrdlu.eval_program(p_pipe, x_tiny).preds.tolist() == [[1, 1, 1, 1]]
+    assert shrdlu.program_dof(p_pipe) == 1
+
+    # (b) Raw left-nested 1200-deep binary `(+ (+ ... (+ 1 1) ...) 1)`
+    add_expr = "1"
+    for _ in range(K):
+        add_expr = f"(+ {add_expr} 1)"
+    p_add = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 2000) (readout all) {add_expr})")
+    assert shrdlu.check_program(p_add) == []
+    assert shrdlu.eval_program(p_add, x_tiny).preds.tolist() == [[K + 1] * 4]
+    assert shrdlu.program_dof(p_add) == 0
+
+    # (c) 1200-clause `cond`
+    cond_clauses = " ".join(f"((= in {i + 10}) {i})" for i in range(K))
+    p_cond = shrdlu.parse_program(
+        f"(bgdn (n 4) (in 4) (out 2000) (readout all) (cond {cond_clauses} ((= in 2) 42) (else 7)))"
+    )
+    assert shrdlu.check_program(p_cond) == []
+    assert shrdlu.eval_program(p_cond, x_tiny).preds.tolist() == [[7, 7, 42, 7]]
+    assert shrdlu.program_dof(p_cond) > 0
+
+    # (d) 1200-clause `case`
+    case_clauses = " ".join(f"({i + 10} {i})" for i in range(K))
+    p_case = shrdlu.parse_program(
+        f"(bgdn (n 4) (in 4) (out 2000) (readout all) (case in {case_clauses} (3 99) (else 5)))"
+    )
+    assert shrdlu.check_program(p_case) == []
+    assert shrdlu.eval_program(p_case, x_tiny).preds.tolist() == [[5, 5, 5, 99]]
+    assert shrdlu.program_dof(p_case) > 0
+
+
+def test_wave7a_none_payload_zeroing_paired_float_and_pos_hygiene():
+    """Wave 7A [P0-2, P1-2, P1-5, P1-6, P1-7]: `'none` zeroing, `cond`/`case` decay, `pos` hygiene, float `paired?`, static checks."""
+    x = torch.tensor([[1, 2, 3, 0], [3, 0, 2, 1]], dtype=torch.long)
+
+    # 1. [P0-2] Arithmetic operators zero `data` where `is_none` is True, and numeric sinks mask `is_none` to 0
+    for src, t0_expect in (
+        ("(bgdn (n 4) (in 4) (out 50) (readout all) (prefix-sum (+ 10 (prev in 1))))", 0),
+        ("(bgdn (n 4) (in 4) (out 5) (readout all) (scan-group (mod+ 5) (+ 10 (prev in 1))))", 0),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (argmax (vec (+ 10 (prev in 1)) 1)))", 1),
+        ("(bgdn (n 4) (in 4) (out real) (readout all) (dot (vec (+ 10 (prev in 1)) 1.0) (vec 1.0 1.0)))", 1.0),
+        ("(bgdn (n 4) (in 4) (out real) (readout all) (=~ (+ 10 (prev in 1)) 0.0))", 1.0),
+        ("(bgdn (n 4) (in 4) (out real) (readout all) (if~ 0.5 (+ 10.0 (real (prev in 1))) 2.0))", 1.0),
+    ):
+        p = shrdlu.parse_program(src)
+        assert shrdlu.check_program(p) == []
+        ev = shrdlu.eval_program(p, x)
+        if isinstance(t0_expect, float):
+            assert torch.allclose(ev.preds[:, 0], torch.full((2,), t0_expect, dtype=ev.preds.dtype), atol=1e-6), src
+        else:
+            assert ev.preds[:, 0].tolist() == [t0_expect, t0_expect], src
+
+    # Direct check that arithmetic ops zero underlying data at 'none positions
+    for op_e in ("(+ 10 (prev in 1))", "(- 10 (prev in 1))", "(* 10 (prev in 1))", "(/ 10.0 (real (prev in 1)))", "(max 10 (prev in 1))", "(min -10 (prev in 1))"):
+        p_op = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out real) (readout all) {op_e})")
+        ev_op = shrdlu.eval_program(p_op, x)
+        assert ev_op.value.is_none is not None and bool(ev_op.value.is_none[:, 0].all().item())
+        assert torch.all(ev_op.value.data[:, 0] == 0), f"non-zero payload leaked in {op_e}: {ev_op.value.data[:, 0]}"
+
+    # 2. [P1-2] `_classify_scan_dict_decay` handles unexpanded `cond` and `case`
+    from tga_algzoo.shrdlu.check import _classify_scan_dict_decay
+
+    cond_dec = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 4) (readout all) (cond ((= in 0) 0) (else 1)))").body[0]
+    case_dec = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 4) (readout all) (case in (0 0) (else 1)))").body[0]
+    cond_signed = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 4) (readout all) (cond ((= in 0) -1) (else 1)))").body[0]
+    assert _classify_scan_dict_decay(cond_dec, "int", lambda _: None) == "unit_nonneg"
+    assert _classify_scan_dict_decay(case_dec, "int", lambda _: None) == "unit_nonneg"
+    assert _classify_scan_dict_decay(cond_signed, "int", lambda _: None) == "unit_signed"
+
+    # 3. [P1-5] `_MacroExpander` & `simplify_shrdlu` hygiene when `pos` is shadowed
+    for src_pos, expected in (
+        ("(btga (n 4) (in 4) (out 4) (readout all) bidirectional ape (let ((pos 0)) (gather in pos)))", [[1, 1, 1, 1], [3, 3, 3, 3]]),
+        ("(btga (n 4) (in 4) (out 4) (readout all) bidirectional ape (let ((pos 2)) (gather in pos)))", [[3, 3, 3, 3], [2, 2, 2, 2]]),
+        ("(btga (n 4) (in 4) (out 4) (readout all) bidirectional ape (let* ((pos 2)) (gather in pos)))", [[3, 3, 3, 3], [2, 2, 2, 2]]),
+        ("(btga (n 4) (in 4) (out 4) (readout all) bidirectional ape (define pos 2) (gather in pos))", [[3, 3, 3, 3], [2, 2, 2, 2]]),
+        ("(btga (n 4) (in 4) (out 3) (readout all) bidirectional ape (vec-of (pos 3) (gather in pos)))", None),
+    ):
+        p_pos = shrdlu.parse_program(src_pos)
+        assert shrdlu.check_program(p_pos) == []
+        ev_pos = shrdlu.eval_program(p_pos, x)
+        if expected is not None:
+            assert ev_pos.preds.tolist() == expected, f"pos shadow failed for {src_pos}: {ev_pos.preds.tolist()}"
+            p_simp = shrdlu_opt.simplify_shrdlu(p_pos)
+            assert shrdlu.eval_program(p_simp, x).preds.tolist() == expected
+        else:
+            assert ev_pos.logits is not None
+            assert ev_pos.logits[0, 0].tolist() == [1.0, 2.0, 3.0]
+            assert ev_pos.logits[1, 3].tolist() == [3.0, 0.0, 2.0]
+
+    # 4. [P1-6] `paired?` compares floats with `torch.isclose` instead of truncating to long
+    xf = torch.tensor([[0.0, 0.25, 0.5, 1.75]], dtype=torch.float64)
+    p_pf_lit = shrdlu.parse_program(
+        "(btga (n 4) val (out 2) (readout all) (if (paired? (vec 0.25 1.75) (vec 0.5 2.0) x (+ x 0.25)) 1 0))"
+    )
+    assert shrdlu.check_program(p_pf_lit) == []
+    assert shrdlu.eval_program(p_pf_lit, xf).preds.tolist() == [[0, 1, 0, 1]]
+
+    p_pf_dyn = shrdlu.parse_program(
+        """(btga (n 4) val (out 2) (readout all)
+          (define ks (vec 0.25 (+ 1.5 0.25)))
+          (define vs (vec 0.5 (+ 1.5 0.5)))
+          (if (paired? ks vs x (+ x 0.25)) 1 0))"""
+    )
+    assert shrdlu.check_program(p_pf_dyn) == []
+    assert shrdlu.eval_program(p_pf_dyn, xf).preds.tolist() == [[0, 1, 0, 1]]
+
+    # 5. [P1-7] Missing static validations in `check.py`
+    bad_programs = [
+        # (a) vec-of static bound checked at i = C - 1 as well as i = 0
+        "(bgdn (n 5) (in 4) (out 4) (readout all) (vec-of (i 4) (prev in (- 1 i))))",
+        # (b) prev / attend pad/default type mismatch
+        "(bgdn (n 5) (in 4) (out 4) (readout all) (prev in 1 (vec 0 1)))",
+        "(bgdn (n 5) (in 4) (out 4) (readout all) (prev in 1 0.5))",
+        "(hybrid (n 5) (in 4) (out 4) (readout all) (attend (j) 0 (at j in) (vec 0 1)))",
+        "(hybrid (n 5) (in 4) (out 4) (readout all) (attend (j) 0 (at j in) 0.5))",
+        # (c) 1-arg max/min/argmax/argmin on empty (vec)
+        "(bgdn (n 5) (in 4) (out real) (readout all) (max (vec)))",
+        "(bgdn (n 5) (in 4) (out real) (readout all) (min (vec)))",
+        "(bgdn (n 5) (in 4) (out 4) (readout all) (argmax (vec)))",
+        "(bgdn (n 5) (in 4) (out 4) (readout all) (argmin (vec)))",
+    ]
+    for bad in bad_programs:
+        issues = shrdlu.check_program(shrdlu.parse_program(bad))
+        assert issues, f"expected static validation error for {bad!r}"
+
+
+def test_wave7a_perf_sparse_add_attend_chunk_depth1200_and_vec_key_scan_dict():
+    """Wave 7A [P0-1, P0-3, P1-2 Perf]: sparse in-place `+`, `attend` `L_eff` chunking, depth-1200 `if`/`or`, O(B*T log T) vec-key `scan-dict`."""
+    from tga_algzoo.shrdlu.eval import _ScalarDictState
+
+    # 1. [P0-1a] Sparse in-place `vote` + `one-hot` accumulation in `+` on V=50_304 (including duplicate targets & mixed terms)
+    V_big = 50_304
+    K_sp = 100
+    terms = "\n".join(
+        f"        (+ (vote (= in {i % 4}) (vec {(i * 7) % 100} {(i * 7) % 100} {(i * 13 + 1) % 100}) 0.25))"
+        for i in range(K_sp)
+    )
+    src_sp = f"""(bgdn (n 8) (tokenizer "mock/sp50k") (readout all)
+      (-> (vec-of (c out) 0.0)
+{terms}
+        (+ (* (one-hot in) 2.0))
+        (+ (one-hot (prev in)))))"""
+    p_sp = shrdlu.parse_program(src_sp)
+    x_sp = torch.tensor([[0, 1, 2, 3, 0, 2, 1, 3]], dtype=torch.long)
+    ev_sp = shrdlu.eval_program(p_sp, x_sp, vocab_size=V_big)
+    assert ev_sp.logits is not None and ev_sp.logits.shape == (1, 8, V_big)
+    # Verify exact accumulated values at t=1 (in=1, prev in=0)
+    expected_t1 = torch.zeros(V_big, dtype=ev_sp.logits.dtype)
+    for i in range(K_sp):
+        if i % 4 == 1:
+            for tgt in {(i * 7) % 100, (i * 13 + 1) % 100}:
+                expected_t1[tgt] += 0.25
+    expected_t1[1] += 2.0
+    expected_t1[0] += 1.0
+    assert torch.allclose(ev_sp.logits[0, 1], expected_t1, atol=1e-9)
+
+    # 2. [P0-1b] `attend` chunking divides `b_step` by `L_eff` for large `V`
+    p_att = shrdlu.parse_program(
+        '(hybrid (n 16) (tokenizer "mock/att") (readout last) (mean (one-hot in)))'
+    )
+    x_att = torch.randint(0, 8, (4, 16), generator=torch.Generator().manual_seed(7001))
+    # 4 * 16 * 16 * 50_304 = 51.5M > 8M -> exercises L_eff chunking path!
+    ev_att = shrdlu.eval_program(p_att, x_att, vocab_size=V_big)
+    assert ev_att.logits is not None and ev_att.logits.shape == (4, V_big)
+    for b in range(4):
+        for c in range(8):
+            exp_freq = float((x_att[b] == c).sum().item()) / 16.0
+            assert abs(float(ev_att.logits[b, c].item()) - exp_freq) < 1e-9
+
+    # 3. [P0-3] Iterative depth-1200 right-nested `if` and left-nested `or` chains across parse/format/check/eval/opt
+    K = 1200
+    x_tiny = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+
+    if_expr = "7"
+    for i in range(K - 1, -1, -1):
+        if_expr = f"(if (= in {i + 10}) {i} {if_expr})"
+    p_if = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 2000) (readout all) {if_expr})")
+    assert shrdlu.check_program(p_if) == []
+    assert shrdlu.eval_program(p_if, x_tiny).preds.tolist() == [[7, 7, 7, 7]]
+    fmt_if = shrdlu.format_program(p_if)
+    assert "(if " in fmt_if
+    simp_if = shrdlu_opt.simplify_shrdlu(p_if)
+    assert shrdlu.eval_program(simp_if, x_tiny).preds.tolist() == [[7, 7, 7, 7]]
+
+    or_expr = "(= in 2)"
+    for i in range(K):
+        or_expr = f"(or {or_expr} (= in {i + 10}))"
+    p_or = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 2) (readout all) (if {or_expr} 1 0))")
+    assert shrdlu.check_program(p_or) == []
+    assert shrdlu.eval_program(p_or, x_tiny).preds.tolist() == [[0, 0, 1, 0]]
+    fmt_or = shrdlu.format_program(p_or)
+    assert "(or " in fmt_or
+    simp_or = shrdlu_opt.simplify_shrdlu(p_or)
+    assert shrdlu.eval_program(simp_or, x_tiny).preds.tolist() == [[0, 0, 1, 0]]
+
+    # 4. [P1-2] Vector-key `scan-dict` uses O(B * T log T) `_ScalarDictState` for L_k <= 8 (all modes & decays!)
+    x_vk = torch.randint(0, 6, (4, 32), generator=torch.Generator().manual_seed(7002))
+    for mode_s in ("'overwrite", "'add", "'flip"):
+        for dec_s in ("1", "(if (= in 0) 0 1)", "0.85"):
+            val_e = "(real (+ in 1))" if (mode_s == "'flip" or dec_s == "0.85") else "(+ in 1)"
+            out_s = "real" if (mode_s == "'flip" or dec_s == "0.85") else "200"
+            src_vk = f"""(bgdn (n 32) (in 6) (out {out_s}) (readout all)
+              (define d (scan-dict {dec_s} (vec (prev in 2) (prev in 1)) {val_e} {mode_s}))
+              (ref d (vec (prev in 1) in)))"""
+            p_vk = shrdlu.parse_program(src_vk)
+            assert shrdlu.check_program(p_vk) == []
+            ev_vk = shrdlu.eval_program(p_vk, x_vk)
+            assert isinstance(ev_vk.env["d"].dict_state, _ScalarDictState), f"expected _ScalarDictState for {mode_s}/{dec_s}"
+
+    # Verify exactness against a pure Python reference on bigram induction + grid query inside `attend`
+    p_vk_ref = shrdlu.parse_program(
+        """(bgdn (n 16) (in 4) (out 4 none) (readout all)
+          (define d (scan-dict (if (= in 0) 0 1) (vec (prev in 2) (prev in 1)) in 'overwrite))
+          (ref d (vec (prev in 1) in)))"""
+    )
+    x_bi = torch.randint(0, 4, (3, 16), generator=torch.Generator().manual_seed(7003))
+    ev_bi = shrdlu.eval_program(p_vk_ref, x_bi)
+    assert isinstance(ev_bi.env["d"].dict_state, _ScalarDictState)
+    for b in range(3):
+        row = x_bi[b].tolist()
+        mem: dict[tuple[int, int], int] = {}
+        for t in range(16):
+            if row[t] == 0:
+                mem.clear()
+            if t >= 2:
+                mem[(row[t - 2], row[t - 1])] = row[t]
+            got = int(ev_bi.preds[b, t].item())
+            exp = mem.get((row[t - 1], row[t]), 4) if t >= 1 else 4
+            assert got == exp, f"bigram scan-dict mismatch at b={b}, t={t}: got={got}, exp={exp}"
+
+
+def test_wave8a_correctness_and_perf():
+    """Wave 8A: opt core-named bindings, scan-dict in attend, scan real init, depth-1200, O(K) opt, bmm attend, Python vote dedup."""
+    import time
+
+    # 1. [P0-1] `_collect_free_refs` keeps user bindings named `sum`/`count`/`min`/`max`/etc.
+    src_core_names = """(bgdn (n 4) (in 4) (out 20) (readout all)
+      (define sum (+ in 1))
+      (define count (* sum 2))
+      (define min (+ count 1))
+      (define max (+ min 1))
+      max)"""
+    p_cn = shrdlu.parse_program(src_core_names)
+    assert shrdlu.check_program(p_cn) == []
+    assert shrdlu_opt.lint_shrdlu(p_cn) == []
+    s_cn = shrdlu_opt.simplify_shrdlu(p_cn)
+    x4 = torch.tensor([[0, 1, 2, 3], [3, 2, 1, 0]], dtype=torch.long)
+    assert torch.equal(shrdlu.eval_program(p_cn, x4).preds, shrdlu.eval_program(s_cn, x4).preds)
+
+    # 2. [P0-4] `scan-dict` inside `attend` with grid-dependent `[B, T, T]` scalar key & vec key
+    src_sd_sc = """(hybrid (n 5) (in 4) (out 10 none) (readout all)
+      (attend (j) 0 (ref (scan-dict 1 (+ in (at j in)) in) (+ in (at j in)))))"""
+    p_sd_sc = shrdlu.parse_program(src_sd_sc)
+    assert shrdlu.check_program(p_sd_sc) == []
+    x5 = torch.tensor([[1, 2, 0, 3, 1], [0, 0, 2, 1, 3]], dtype=torch.long)
+    ev_sd_sc = shrdlu.eval_program(p_sd_sc, x5)
+    # At every (b, t), for every j <= t, `scan-dict` writes key `in[t] + in[j]` -> `in[t]`, then reads the same key, so result is `in[t]`!
+    assert torch.equal(ev_sd_sc.preds, x5)
+
+    # Non-trivial grid-dependent scalar key where query differs from current write key (`add` mode)
+    src_sd_add = """(hybrid (n 5) (in 4) (out real) (readout all)
+      (attend (j) (if (= (at j in) in) 0.0 -inf)
+        (ref (scan-dict 1 (+ in (at j in)) 1.0 'add) (+ in (at j in)))))"""
+    p_sd_add = shrdlu.parse_program(src_sd_add)
+    assert shrdlu.check_program(p_sd_add) == []
+    ev_sd_add = shrdlu.eval_program(p_sd_add, x5)
+    for b in range(2):
+        row = x5[b].tolist()
+        for t in range(5):
+            # Winning j <= t are those with row[j] == row[t]; for any such j, in[s] + in[j] == 2*row[t] iff row[s] == row[t]
+            exp_cnt = float(sum(1 for s in range(t + 1) if row[s] == row[t]))
+            assert abs(float(ev_sd_add.preds[b, t].item()) - exp_cnt) < 1e-6
+
+    # Grid-dependent vector key `[B, T, T, 2]` inside `attend`
+    src_sd_vk = """(hybrid (n 5) (in 4) (out 10 none) (readout all)
+      (attend (j) 0 (ref (scan-dict 1 (vec in (at j in)) in) (vec in (at j in)))))"""
+    p_sd_vk = shrdlu.parse_program(src_sd_vk)
+    assert shrdlu.check_program(p_sd_vk) == []
+    assert torch.equal(shrdlu.eval_program(p_sd_vk, x5).preds, x5)
+
+    # 3. [P1-2] `scan` type inference includes `real` `init`
+    p_sc_r = shrdlu.parse_program("(bgdn (n 4) (in 4) (out real) (readout all) (scan 1 in 0.5))")
+    t_sc_r, errs_sc_r = shrdlu.infer_types(p_sc_r)
+    assert errs_sc_r == [] and t_sc_r.kind == "real"
+    p_sc_vr = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 2) (readout all) (scan 1 (vec in 1) (vec 0.5 0.0)))")
+    t_sc_vr, errs_sc_vr = shrdlu.infer_types(p_sc_vr)
+    assert errs_sc_vr == [] and t_sc_vr.kind == "vec" and t_sc_vr.elem == "real"
+
+    # 4. [P0-1 Perf & P1-1 Perf] Depth-1200 `Program.copy()`, `_refs_under_bound`, `_deep_copy_expr`, O(K) `simplify_shrdlu`
+    K = 1200
+    deep_if = "7"
+    for i in range(K - 1, -1, -1):
+        deep_if = f"(if (= in {i + 10}) {i} {deep_if})"
+    p_deep = shrdlu.parse_program(
+        f"(bgdn (n 4) (in 4) (out 2000) (readout all)\n"
+        f"  (define a (+ in 1))\n"
+        f"  (define b (+ in 1))\n"
+        f"  (define d (scan-dict 1 in {deep_if}))\n"
+        f"  (let ((a 5)) (+ {deep_if} (ref d in 0))))"
+    )
+    p_copy = p_deep.copy()
+    assert p_copy.body == p_deep.body
+    assert not shrdlu_opt._refs_under_bound(p_deep.body[-1], "b", "a")
+    assert shrdlu_opt._refs_under_bound(["let", [["a", 5]], ["+", p_deep.body[-1], "b"]], "b", "a")
+    t0 = time.perf_counter()
+    s_deep = shrdlu_opt.simplify_shrdlu(p_deep)
+    assert shrdlu.eval_program(s_deep, x4).preds.tolist() == shrdlu.eval_program(p_deep, x4).preds.tolist()
+    # 1500 sequential defines with duplicates & redefinitions stay fast O(K)
+    defs_k = "\n".join(f"  (define u{i} (+ in {i % 50}))" for i in range(1500))
+    p_many = shrdlu.parse_program(f"(bgdn (n 4) (in 4) (out 200) (readout all)\n{defs_k}\n  (+ u0 u1499))")
+    t1 = time.perf_counter()
+    s_many = shrdlu_opt.simplify_shrdlu(p_many)
+    elapsed = time.perf_counter() - t1
+    assert elapsed < 3.0, f"simplify_shrdlu O(K) regressed: {elapsed:.2f}s"
+    assert torch.equal(shrdlu.eval_program(p_many, x4).preds, shrdlu.eval_program(s_many, x4).preds)
+
+    # 5. [P1-2 Perf] `torch.bmm` key-only `attend` & `attend~` (with and without `is_none`, discrete & continuous)
+    x_att = torch.tensor([[0, 1, 2, 1, 3, 2, 0, 1], [3, 2, 1, 0, 1, 2, 3, 0]], dtype=torch.long)
+    for src_a in (
+        '(hybrid (n 8) (in 4) (out 4) (readout all) (attend~ (j) (if (= (at j in) in) 2.0 0.0) (at j (one-hot in 4))))',
+        '(hybrid (n 8) (in 4) (out 4) (readout all) (attend (j) (if (= (at j in) in) 1.0 -inf) (at j (one-hot in 4))))',
+        '(hybrid (n 8) (in 4) (out 2) (readout all) (attend (j) 0.0 (at j (vec (prev in) 1))))',
+        '(hybrid (n 8) (in 4) (out 2) (readout all) (attend~ (j) 0.0 (at j (vec (real (prev in)) 1.0))))',
+    ):
+        pa = shrdlu.parse_program(src_a)
+        assert shrdlu.check_program(pa) == []
+        ev_a = shrdlu.eval_program(pa, x_att)
+        assert ev_a.value.kind == "vec"
+    # Verify key-only bmm matches exact softmax weights on V=50_304
+    V_big = 50_304
+    p_bmm = shrdlu.parse_program(
+        '(hybrid (n 8) (tokenizer "mock/bmm") (readout last) (attend~ (j) (if (= (at j in) in) 1.0 0.0) (at j (one-hot in))))'
+    )
+    ev_bmm = shrdlu.eval_program(p_bmm, x_att, vocab_size=V_big)
+    assert ev_bmm.logits is not None and ev_bmm.logits.shape == (2, V_big)
+    for b in range(2):
+        row = x_att[b].tolist()
+        sc = torch.tensor([1.0 if row[j] == row[-1] else 0.0 for j in range(8)], dtype=torch.float64)
+        w = torch.softmax(sc, dim=0)
+        for tok in range(4):
+            exp_w = sum(float(w[j].item()) for j in range(8) if row[j] == tok)
+            assert abs(float(ev_bmm.logits[b, tok].item()) - exp_w) < 1e-6
+
+    # 6. [P2-2 Perf] Python `u_tids` dedup in sparse `+` (single target, dup targets, float-int, non-int float, 'none, out-of-range)
+    p_vdedup = shrdlu.parse_program(
+        """(bgdn (n 4) (tokenizer "mock/vdedup") (readout all)
+          (-> (vec-of (c out) 0.0)
+              (+ (vote #t (vec 2) 1.5))
+              (+ (vote #t (vec 1 1 1.0 1.5 'none -1 99999 3.0) 2.0))))"""
+    )
+    ev_vd = shrdlu.eval_program(p_vdedup, x4, vocab_size=16)
+    assert ev_vd.logits is not None
+    assert abs(float(ev_vd.logits[0, 0, 1].item()) - 2.0) < 1e-9
+    assert abs(float(ev_vd.logits[0, 0, 2].item()) - 1.5) < 1e-9
+    assert abs(float(ev_vd.logits[0, 0, 3].item()) - 2.0) < 1e-9
+    assert abs(float(ev_vd.logits[0, 0, 0].item()) - 0.0) < 1e-9
+
+
+def test_wave9a_correctness_and_perf_shrdlu():
+    """Wave 9A [P0-1, P0-2, P0-3, P1-10, P2-4, P2-12, P2-13, P2-14]: eval/check/opt fixes."""
+    import time
+
+    x4 = torch.tensor([[0, 1, 2, 3], [2, 0, 3, 1]], dtype=torch.long)
+
+    # 1. [P0-1] `scan` int/real & vec-elem parity across check_program and eval_program (all 4 audit repros)
+    p_s1 = shrdlu.parse_program("(bgdn (n 4) (in 4) (out real) (readout all) (prev (scan 2 1) 1))")
+    t_s1, errs_s1 = shrdlu.infer_types(p_s1)
+    assert errs_s1 == [] and t_s1.kind == "real"
+    ev_s1 = shrdlu.eval_program(p_s1, x4)
+    assert ev_s1.value.kind == "real" and ev_s1.value.is_none is None
+    assert torch.allclose(ev_s1.value.data[0], torch.tensor([0.0, 1.0, 3.0, 7.0], dtype=torch.float64))
+
+    p_s2 = shrdlu.parse_program("(bgdn (n 4) (in 4) (out real) (readout all) (prev (scan 1.0 1) 1))")
+    t_s2, errs_s2 = shrdlu.infer_types(p_s2)
+    assert errs_s2 == [] and t_s2.kind == "real"
+    ev_s2 = shrdlu.eval_program(p_s2, x4)
+    assert ev_s2.value.kind == "real" and ev_s2.value.is_none is None
+    assert torch.allclose(ev_s2.value.data[0], torch.tensor([0.0, 1.0, 2.0, 3.0], dtype=torch.float64))
+
+    p_s3 = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 2) (readout all) (prev (scan 1 (vec 1 2)) 1))")
+    t_s3, errs_s3 = shrdlu.infer_types(p_s3)
+    assert errs_s3 == [] and t_s3.kind == "vec" and t_s3.elem == "int"
+    ev_s3 = shrdlu.eval_program(p_s3, x4)
+    assert ev_s3.value.kind == "vec" and ev_s3.value.elem == "int"
+    assert ev_s3.value.is_none is not None and bool(ev_s3.value.is_none[0, 0].all())
+    assert not bool(ev_s3.value.is_none[0, 1:].any())
+    assert ev_s3.value.data[0, 1:].tolist() == [[1, 2], [2, 4], [3, 6]]
+
+    # 4th repro: `(scan 0.5 (vec in 1))` is `(vec real)` so `scan-dict` rejects it as a key!
+    p_s4 = shrdlu.parse_program("(bgdn (n 4) (in 4) (out 4) (readout all) (ref (scan-dict 1 (scan 0.5 (vec in 1)) in) (vec 1 1) 0))")
+    errs_s4 = shrdlu.check_program(p_s4)
+    assert any("key must be int or vec of int/bool" in e for e in errs_s4), f"expected key error, got {errs_s4}"
+
+    # 2. [P0-2 Perf] Depth-1250+ expanded `cond`/`if` inside `attend` never hits RecursionError in `_mentions_any_var` / `_collect_cacheable_at_subexprs`
+    K = 1260
+    deep_cond = " ".join(f"((= (at j in) {i + 10}) {i})" for i in range(K))
+    p_deep_at = shrdlu.parse_program(
+        f"(hybrid (n 4) (in 4) (out 2000) (readout all) (attend (j) 0 (cond {deep_cond} (else (at j in)))))"
+    )
+    ev_deep_at = shrdlu.eval_program(p_deep_at, x4)
+    assert torch.equal(ev_deep_at.preds, x4[:, :1].expand_as(x4))
+
+    # 3. [P0-2 Correctness] `v_key_only` `attend` / `attend~` does NOT leak `0.0 * (-inf) = NaN` across causal mask
+    for op_a in ("attend", "attend~"):
+        p_inf = shrdlu.parse_program(
+            f"""(hybrid (n 4) (in 4) (out 2) (readout all)
+              (define vv (vec (if (= in 3) -inf 1.0) (if (= in 3) (/ 1.0 0.0) 2.0)))
+              ({op_a} (j) (if (= (at j in) 3) -inf 0.0) (at j vv)))"""
+        )
+        assert shrdlu.check_program(p_inf) == []
+        ev_inf = shrdlu.eval_program(p_inf, x4)
+        assert torch.isfinite(ev_inf.value.data).all(), f"{op_a} leaked NaN/inf: {ev_inf.value.data}"
+        assert torch.allclose(ev_inf.value.data[0, :3], torch.tensor([[1.0, 2.0]] * 3, dtype=torch.float64))
+
+    # 4. [P0-3 Correctness] `_match_lookup_last_or_prev_same` refuses fast path when `pos` is shadowed (B*T*T > 500_000!)
+    x_big = torch.zeros((4, 400), dtype=torch.long)
+    x_big[:, 0] = 1
+    x_big[:, 1] = 2
+    x_big[:, 2] = 1
+    p_sh_pos = shrdlu.parse_program(
+        """(btga (n 400) (in 4) (out 4 none) (readout all) ape
+          (define pos (- 400 pos))
+          (attend (j) (if (= in (at j in)) (at j pos) -inf) (at j (prev in 1 0))))"""
+    )
+    assert shrdlu.check_program(p_sh_pos) == []
+    ev_sh_pos = shrdlu.eval_program(p_sh_pos, x_big)
+    # Because `pos` is reversed (`400 - t`), the HIGHEST `at j pos` among matching `j <= t` is the FIRST occurrence (j=0 -> prev=0), NOT last (j=2 -> prev=2)!
+    assert int(ev_sh_pos.preds[0, 2].item()) == 0
+
+    # 5. [P1-10 Correctness] `opt.py` `let*` propagates `pos_shadowed` across sequential bindings
+    p_ls_pos = shrdlu.parse_program(
+        "(btga (n 4) (in 4) (out 4 none) (readout all) bidirectional ape (let* ((pos 1) (v (gather in pos))) v))"
+    )
+    assert shrdlu.check_program(p_ls_pos) == []
+    s_ls_pos = shrdlu_opt.simplify_shrdlu(p_ls_pos)
+    ev_orig = shrdlu.eval_program(p_ls_pos, x4)
+    ev_simp = shrdlu.eval_program(s_ls_pos, x4)
+    assert torch.equal(ev_orig.preds, x4[:, 1:2].expand_as(x4))
+    assert torch.equal(ev_orig.preds, ev_simp.preds)
+
+    # 6. [P2-4 Perf] `_scan_dict_decay_vars` runs in O(K) on long chain of 1500 defines
+    chain_defs = ["  (define d0 (+ in 1))"] + [f"  (define d{i} (+ d{i - 1} 1))" for i in range(1, 1500)]
+    p_chain = shrdlu.parse_program(
+        "(bgdn (n 4) (in 4) (out 4 none) (readout all)\n"
+        + "\n".join(chain_defs)
+        + "\n  (define m (scan-dict d1499 in in))\n  (ref m in))"
+    )
+    t0 = time.perf_counter()
+    dvars = shrdlu_opt._scan_dict_decay_vars(p_chain.body)
+    assert time.perf_counter() - t0 < 1.0
+    assert "d0" in dvars and "d1499" in dvars
+
+    # 7. [P2-12 Correctness] Empty-vector `+`, `*` on `int` vec and `(bin x (vec))` return `kind="int"`
+    for src_e, exp_v in (
+        ("(bgdn (n 4) (in 4) (out 4) (readout all) (+ (vec-of (i 0) 1)))", 0),
+        ("(bgdn (n 4) (in 4) (out 4) (readout all) (* (vec-of (i 0) 1)))", 1),
+        ("(bgdn (n 4) (in 4) (out 4) (readout all) (bin in (vec)))", 0),
+    ):
+        pe = shrdlu.parse_program(src_e)
+        assert shrdlu.check_program(pe) == []
+        eve = shrdlu.eval_program(pe, x4)
+        assert eve.value.kind == "int", f"expected int for {src_e}, got {eve.value.kind}"
+        assert bool((eve.value.data == exp_v).all())
+
+    # 8. [P2-13 Correctness] Length->8 `vec` key in `scan-dict` constructed inside `attend` (4D `[B, T, T, K]`)
+    p_sd9 = shrdlu.parse_program(
+        """(hybrid (n 4) (in 4) (out 4 none) (readout all)
+          (attend (j) 0
+            (ref (scan-dict 1 (vec in (at j in) 0 1 2 3 4 5 6) in) (vec in (at j in) 0 1 2 3 4 5 6))))"""
+    )
+    assert shrdlu.check_program(p_sd9) == []
+    ev_sd9 = shrdlu.eval_program(p_sd9, x4)
+    assert torch.equal(ev_sd9.preds, x4)
+
+    # 9. [P2-14 Correctness] Shadowed `n`/`out` in `_MacroExpander` do not corrupt expanded macros
+    p_sh_out = shrdlu.parse_program(
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define out 1) (vote #t (vec 2) 3.0))"
+    )
+    assert shrdlu.check_program(p_sh_out) == []
+    ev_sh_out = shrdlu.eval_program(p_sh_out, x4)
+    assert ev_sh_out.logits is not None and ev_sh_out.logits.shape == (2, 4, 4)
+    assert torch.all(ev_sh_out.preds == 2)
+
+    p_sh_out_let = shrdlu.parse_program(
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (let ((out 1)) (one-hot (+ out 1))))"
+    )
+    assert shrdlu.check_program(p_sh_out_let) == []
+    ev_sh_out_let = shrdlu.eval_program(p_sh_out_let, x4)
+    assert ev_sh_out_let.logits is not None and ev_sh_out_let.logits.shape == (2, 4, 4)
+    assert torch.all(ev_sh_out_let.preds == 2)
+
+    p_sh_n = shrdlu.parse_program(
+        "(btga (n 4) (in 4) (out 10) (readout all) bidirectional (define n 1) (+ n (count-of in)))"
+    )
+    assert shrdlu.check_program(p_sh_n) == []
+    ev_sh_n = shrdlu.eval_program(p_sh_n, x4)
+    # Each element in [0,1,2,3] appears once, so count-of == 1, plus shadowed n == 1 -> 2
+    assert torch.all(ev_sh_n.preds == 2)
+
+
+def test_wave10a_shrdlu_correctness_and_perf():
+    """Wave 10A [P0-1, P0-2, P1-4, P2-7, P2-8, Perf P0#1]: nullable real comparisons, vec-of/len/in? checks, scan decay opt, dict if merge, empty vec-of dict, attend pre-chunking."""
+    x4 = torch.tensor([[0, 1, 2, 3], [2, 0, 3, 1]], dtype=torch.long)
+
+    # 1. [P0-1] `= 'none` / `none?` / `<=` / `>=` / `between?` / `bin` on nullable `real` streams
+    for src_nr, expected_t0 in (
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (none? (+ (prev in 1) 0.5)))", 1),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (none? (real (prev in 1))))", 1),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (<= (+ (prev in 1) 0.5) 10.0))", 0),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (>= (+ (prev in 1) 0.5) -10.0))", 0),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (between? -10.0 (+ (prev in 1) 0.5) 10.0))", 0),
+        ("(bgdn (n 4) (in 4) (out 4) (readout all) (bin (+ (prev in 1) 0.5) (vec -1.0 0.0 1.0)))", 0),
+        ("(bgdn (n 4) (in 4) (out 2) (readout all) (<= (if (= in 0) 'none 1.5) 2.0))", None),
+    ):
+        p_nr = shrdlu.parse_program(src_nr)
+        assert shrdlu.check_program(p_nr) == []
+        ev_nr = shrdlu.eval_program(p_nr, x4)
+        if expected_t0 is not None:
+            assert torch.all(ev_nr.preds[:, 0] == expected_t0), f"t=0 mismatch for {src_nr}: {ev_nr.preds}"
+        else:
+            # Row 0: in=[0,1,2,3] -> t=0 is 'none -> False (0); t=1..3 is 1.5 <= 2.0 -> True (1)
+            assert ev_nr.preds[0].tolist() == [0, 1, 1, 1]
+            # Row 1: in=[2,0,3,1] -> t=1 is 'none -> False (0); others True (1)
+            assert ev_nr.preds[1].tolist() == [1, 0, 1, 1]
+
+    # 2. [P0-2] `vec-of` bound validation, `(len dict)`, and `(in? k dict)`
+    bad_bound_progs = [
+        "(bgdn (n 4) (in 4) (out 2) (readout all) (define d (scan-dict 1 in in)) (in? in d))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define d (scan-dict 1 in in)) (len d))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (vec-of (i unbound_var) 1))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (vec-of (i in) 1))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (vec-of (i 1.5) 1))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define d (scan-dict 1 in in)) (vec-of (i d) 1))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (vec-of (i -1) 1))",
+    ]
+    for src_bad in bad_bound_progs:
+        issues = shrdlu.check_program(shrdlu.parse_program(src_bad))
+        assert issues, f"Expected static check failure for:\n{src_bad}"
+
+    # Runtime `eval_program` also rejects `(in? k dict)` and `(len dict)` cleanly
+    for src_rt_bad in (
+        "(bgdn (n 4) (in 4) (out 2) (readout all) (define d (scan-dict 1 in in)) (in? in d))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define d (scan-dict 1 in in)) (len d))",
+    ):
+        with pytest.raises(ValueError, match="requires vec"):
+            shrdlu.eval_program(shrdlu.parse_program(src_rt_bad), x4)
+
+    # Valid symbolic `vec-of` bounds (including tokenizer `out`, `(domain in)`, `(len v)`) still pass check_program
+    for src_ok in (
+        '(hybrid (n 4) (tokenizer "gpt2") (readout all) (vec-of (c out) 0.0))',
+        '(hybrid (n 4) (tokenizer "gpt2") (readout all) (hist in))',
+        '(hybrid (n 4) (tokenizer "gpt2") (readout all) (define v (one-hot in)) (define k (len v)) (vec-of (i k) 0.0))',
+    ):
+        assert shrdlu.check_program(shrdlu.parse_program(src_ok)) == []
+
+    # 3. [P1-4] `simplify_shrdlu` preserves `scan` decay shape so `(* 1 (if (= in 0) 0 1))` stays `real`
+    for src_sc in (
+        "(bgdn (n 4) (in 4) (out real) (readout all) (scan (* 1 (if (= in 0) 0 1)) 1))",
+        "(bgdn (n 4) (in 4) (out real) (readout all) (define dec (* 1 (if (= in 0) 0 1))) (scan dec 1))",
+        "(bgdn (n 4) (in 4) (out real) (readout all) (-> (* 1 (if (= in 0) 0 1)) (scan 1)))",
+    ):
+        p_raw = shrdlu.parse_program(src_sc)
+        p_opt = shrdlu_opt.simplify_shrdlu(p_raw)
+        ev_raw = shrdlu.eval_program(p_raw, x4)
+        ev_opt = shrdlu.eval_program(p_opt, x4)
+        assert ev_raw.value.kind == "real"
+        assert ev_opt.value.kind == "real", f"simplify_shrdlu flipped scan kind for {src_sc}: {shrdlu.format_program(p_opt)}"
+        assert torch.allclose(ev_raw.preds, ev_opt.preds)
+
+    # 4. [P2-7] `_merge_if_types` checks dict key_type and val_type recursively
+    for src_dbad in (
+        """(bgdn (n 4) (in 4) (out real) (readout all)
+          (define d1 (scan-dict 1 in in))
+          (define d2 (scan-dict 1 in (vec 1.0 2.0 3.0 4.0)))
+          (ref (if (= in 0) d1 d2) in 0))""",
+        """(bgdn (n 4) (in 4) (out real) (readout all)
+          (define d1 (scan-dict 1 in in))
+          (define d2 (scan-dict 1 (vec in in) in))
+          (ref (if (= in 0) d1 d2) in 0))""",
+        """(bgdn (n 4) (in 4) (out real) (readout all)
+          (define d1 (scan-dict 1 in in))
+          (if (= in 0) d1 1.0))""",
+    ):
+        assert shrdlu.check_program(shrdlu.parse_program(src_dbad)), f"Expected dict if-merge error for:\n{src_dbad}"
+
+    # Compatible dict(int->int) and dict(int->real) still merges cleanly
+    p_dok = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out real) (readout all)
+          (define d1 (scan-dict 1 in in))
+          (define d2 (scan-dict 1 in (real in)))
+          (ref (if (= in 0) d1 d2) in 0.0))"""
+    )
+    assert shrdlu.check_program(p_dok) == []
+
+    # 5. [P2-8] Empty `vec-of` (`C == 0`) with dict in scope passes `val_type` properly (`t_dict(val_type=dv_t)`)
+    p_ev0 = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 4) (readout all)
+          (define d (scan-dict 1 in in))
+          (define v0 (vec-of (i 0) (ref d in 0)))
+          (+ v0))"""
+    )
+    ev_ev0 = shrdlu.eval_program(p_ev0, x4)
+    assert ev_ev0.env["v0"].kind == "vec" and ev_ev0.env["v0"].elem == "int" and ev_ev0.env["v0"].data.shape == (2, 4, 0)
+    assert ev_ev0.value.kind == "int" and bool((ev_ev0.value.data == 0).all())
+
+    # 6. [Perf P0 #1] `attend` pre-chunking estimates large `V` in `(hist in)` / `(mean (one-hot in))`
+    # B=16, T=16, V=50304 -> B*T*T = 4096 (small), but B*T*V = 12_877_824 > 8_000_000 -> triggers pre-chunking!
+    x_bigv = torch.randint(0, 50, (16, 16), dtype=torch.long)
+    p_hist_v = shrdlu.parse_program('(hybrid (n 16) (tokenizer "mock/v") (readout last) (argmax (hist in)))')
+    ev_hv = shrdlu.eval_program(p_hist_v, x_bigv, vocab_size=50304, dtype=torch.float32)
+    # Exact mode of each row (ties broken by smallest token id)
+    for b in range(16):
+        counts = torch.bincount(x_bigv[b], minlength=50)
+        assert int(ev_hv.preds[b].item()) == int(counts.argmax().item())
+
+
+def test_wave11a_shrdlu_fixes():
+    """Wave 11A [P0-5, P1-2, P1-3, P1-4]: bool->int vec promotion, hole type-expr refs, scan-dict 'add domain drop, _static_int env."""
+    from tga_algzoo.shrdlu.check import _TypeChecker
+
+    x4 = torch.tensor([[0, 1, 2, 3], [2, 0, 3, 1]], dtype=torch.long)
+
+    # 1. [P0-5] `(vec bool)` + `(vec int)` merges to `(vec int)` in both `check.py` and `eval.py` (direct & dict values)
+    p_vb_vi = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 4) (readout all)
+          (define vb (vec (= in 0) (= in 1)))
+          (define vi (vec in (+ in 1)))
+          (define vm (if (= in 0) vb vi))
+          (ref vm 0))"""
+    )
+    assert shrdlu.check_program(p_vb_vi) == []
+    tc_m = _TypeChecker(shrdlu.expand_macros(p_vb_vi))
+    tc_m.check_body(tc_m.prog.body)
+    assert tc_m._merge_if_types("if", shrdlu.t_vec(2, "bool"), shrdlu.t_vec(2, "int")) == shrdlu.t_vec(2, "int")
+    assert tc_m._merge_if_types("if", shrdlu.t_vec(2, "int"), shrdlu.t_vec(2, "bool")) == shrdlu.t_vec(2, "int")
+    ev_vb_vi = shrdlu.eval_program(p_vb_vi, x4)
+    assert ev_vb_vi.env["vm"].kind == "vec" and ev_vb_vi.env["vm"].elem == "int"
+
+    # Dict with `(vec bool)` merged with dict with `(vec int)` in `eval.py:_merge_if_pair`
+    p_dvb_dvi = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 4) (readout all)
+          (define d1 (scan-dict 1 in (vec (= in 0) (= in 1))))
+          (define d2 (scan-dict 1 in (vec in (+ in 1))))
+          (define dm (if (= in 0) d1 d2))
+          (ref (ref dm in (vec 0 0)) 0))"""
+    )
+    assert shrdlu.check_program(p_dvb_dvi) == []
+    ev_dvb = shrdlu.eval_program(p_dvb_dvi, x4)
+    assert ev_dvb.env["dm"].kind == "dict" and ev_dvb.env["dm"].dict_val_elem == "int"
+    assert ev_dvb.preds[0].tolist() == [1, 1, 2, 3]
+
+    # 2. [P1-2] `simplify_shrdlu` preserves & renames variable refs inside hole `(type (vec k))` / `(type (int k))`
+    p_hole_k = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 4) (readout last)
+          (define k 4)
+          (define h (? (from in) (type (vec k))))
+          (argmax h))"""
+    )
+    assert shrdlu.check_program(p_hole_k) == []
+    p_hole_opt = shrdlu_opt.simplify_shrdlu(p_hole_k)
+    assert shrdlu.check_program(p_hole_opt) == [], (
+        f"simplify_shrdlu broke hole type-expr ref:\n{shrdlu.format_program(p_hole_opt)}"
+    )
+
+    p_hole_alias = shrdlu.parse_program(
+        """(btga (n 4) (in 4) (out 4) (readout last)
+          (define a 4)
+          (define b a)
+          (define h (? (from in) (type (int b))))
+          h)"""
+    )
+    assert shrdlu.check_program(p_hole_alias) == []
+    p_hole_alias_opt = shrdlu_opt.simplify_shrdlu(p_hole_alias)
+    assert shrdlu.check_program(p_hole_alias_opt) == [], (
+        f"simplify_shrdlu failed renaming hole type-expr alias:\n{shrdlu.format_program(p_hole_alias_opt)}"
+    )
+
+    # 3. [P1-3] `scan-dict` `'add` mode drops `domain` on `int` values in `check.py`
+    p_sd_add = shrdlu.parse_program(
+        """(bgdn (n 4) (in 4) (out 4) (readout all)
+          (define d (scan-dict 1 in in 'add))
+          (ref d in))"""
+    )
+    assert shrdlu.check_program(p_sd_add) == []
+    tc_sd = _TypeChecker(shrdlu.expand_macros(p_sd_add))
+    out_t_sd = tc_sd.check_body(tc_sd.prog.body)
+    assert out_t_sd.kind == "int" and out_t_sd.domain is None, f"Expected domain=None for scan-dict 'add, got {out_t_sd}"
+
+    # 4. [P1-4] `_static_int` receives `env` at all 5 call sites (`div`, `%`, `prev`, `scan-group mod+`, hole `type`)
+    for src_si in (
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define v (vec 1 2 3)) (div in (len v)))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define v (vec 1 2 3)) (% in (len v)))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define v (vec 1 2)) (prev in (len v)))",
+        "(bgdn (n 4) (in 4) (out 4) (readout all) (define v (vec 1 2 3)) (scan-group (mod+ (len v)) in))",
+        "(btga (n 4) (in 4) (out 4) (readout last) (define v (vec 1 2 3 4)) (argmax (? (from in) (type (vec (len v))))))",
+        "(btga (n 4) (in 4) (out 4) (readout last) (define s (% in 3)) (? (from in) (type (int (domain s)))))",
+    ):
+        p_si = shrdlu.parse_program(src_si)
+        issues_si = shrdlu.check_program(p_si)
+        assert issues_si == [], f"Expected valid _static_int with env for {src_si}, got {issues_si}"
+
+
+
+
+
+
+
+
+
+
 
 
 

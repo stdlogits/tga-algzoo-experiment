@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
+from scipy.signal import lfilter
 import torch
+import torch.nn.functional as F
 
 from ... import shrdlu
 from ...analysis import lens
@@ -28,6 +29,7 @@ from .context import (
     _batch_sharp_dvecs,
     _bin_pos_r2,
     _build_token_index,
+    _canon_comm_desc,
     _conv_lag_unit,
     _desc_dof,
     _detect_structural_class_batch,
@@ -37,20 +39,31 @@ from .context import (
     _fast_isin,
     _find_best_gated_cont_upgrade,
     _gloss_tokens,
+    _greedy_multibranch_or_cands,
     _greedy_prune_tokens,
     _greedy_union_ngram_cands,
     _heldout_r2_1d,
     _heldout_r2_multi,
     _lag_arr,
     _make_isin_lut,
+    _materialize_bool_desc,
     _materialize_desc,
     _ov_unit_dof,
     _per_unit_upstream_candidates,
+    _positional_desc_cands,
+    _prune_participating_units,
+    _prune_shadowed_cond_branches,
+    _rank_ema_upstream_streams,
     _rank_upstream_streams,
+    _score_cands_pos_r2,
+    _shift_bool,
     _slug_name,
     _spectral_s_read_tokens_batch,
+    _stream_bool_tr_cnt,
+    _stream_bool_tr_f32,
     _stream_lag_toks,
     _stream_ngram_cands,
+    _top_eigvecs_subspace_iter,
     _top_firing_tokens,
     _try_amplitude_tiered_case,
     _unit_dof_by_name,
@@ -84,24 +97,8 @@ def _sim_latch_val(w_m: np.ndarray, v_arr: np.ndarray) -> tuple[np.ndarray, np.n
     return np.where(seen, vals, 0.0).astype(np.float64, copy=False), seen
 
 
-@lru_cache(maxsize=256)
-def _toeplitz_decay_kernel(T_s: int, alpha_key: float) -> np.ndarray:
-    """Lower-triangular causal Toeplitz decay kernel `K[t, s] = alpha**(t - s)` for `s <= t` (`[T, T]` float64)."""
-    if T_s <= 0:
-        return np.zeros((0, 0), dtype=np.float64)
-    if alpha_key == 0.0:
-        return np.eye(T_s, dtype=np.float64)
-    idx = np.arange(T_s, dtype=np.int64)
-    diff = idx[:, None] - idx[None, :]
-    mask = diff >= 0
-    pows = np.power(float(alpha_key), idx)
-    K = np.zeros((T_s, T_s), dtype=np.float64)
-    K[mask] = pows[diff[mask]]
-    return K
-
-
 def _sim_accum_decay(alpha_c: float, v_arr: np.ndarray) -> np.ndarray:
-    """Exact vectorized simulation of v4 `(scan~ alpha_c val)` -> `[..., T]` float64."""
+    """Exact `O(B * T)` linear scan simulation of v4 `(scan~ alpha_c val)` -> `[..., T]` float64 (zero `[T, T]` alloc!)."""
     v_f = np.asarray(v_arr, dtype=np.float64)
     T_s = int(v_f.shape[-1])
     if T_s == 0:
@@ -111,11 +108,21 @@ def _sim_accum_decay(alpha_c: float, v_arr: np.ndarray) -> np.ndarray:
         return np.cumsum(v_f, axis=-1)
     if a_f == 0.0:
         return v_f.copy()
-    K = _toeplitz_decay_kernel(T_s, round(a_f, 6))
-    if v_f.ndim == 2:
-        return v_f @ K.T
-    orig_shape = v_f.shape
-    return (v_f.reshape(-1, T_s) @ K.T).reshape(orig_shape)
+    return np.asarray(lfilter([1.0], [1.0, -a_f], v_f, axis=-1), dtype=np.float64)
+
+
+def _sim_ema_decay(alpha_c: float, v_arr: np.ndarray) -> np.ndarray:
+    """Exact `O(B * T)` linear scan simulation of v4 `(ema alpha_c val)` -> `[..., T]` float64."""
+    v_f = np.asarray(v_arr, dtype=np.float64)
+    T_s = int(v_f.shape[-1])
+    if T_s == 0:
+        return np.zeros(v_f.shape, dtype=np.float64)
+    a_f = float(alpha_c)
+    if abs(a_f - 1.0) < 1e-12:
+        return np.zeros(v_f.shape, dtype=np.float64)
+    if a_f == 0.0:
+        return v_f.copy()
+    return np.asarray(lfilter([1.0 - a_f], [1.0, -a_f], v_f, axis=-1), dtype=np.float64)
 
 
 def _sim_kv_match(
@@ -124,96 +131,168 @@ def _sim_kv_match(
     *,
     k_valid: np.ndarray | None = None,
     q_valid: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Precompute `(valid [B, T, T], found [B, T], s_star [B, T])` for key/query pairs.
+    seg_id: np.ndarray | None = None,
+    need_index: bool = True,
+) -> tuple[dict[str, Any] | None, np.ndarray, np.ndarray]:
+    """O(B * T log T) zero-`[B, T, T]` KV match precomputation -> `(kv_index, found [B, T], s_star [B, T])`.
 
     When `k_valid` / `q_valid` boolean masks are supplied, validity comes directly from them
     (supporting signed/negative integer keys such as balanced depth counters); otherwise `< 0`
     is treated as `'none` (matching `_lag_arr` sentinel `-1` for non-negative token IDs).
+    When `seg_id` (`[B, T]` int64, e.g. `cumsum(decay <= 0.0)`) is supplied, `(b, seg_id, key)`
+    is used as the uniform sort/group key so hard resets isolate segments identically across
+    all modes (`overwrite`, `add`, `flip`).
     """
-    T_s = k_arr.shape[1]
-    tril = np.tril(np.ones((T_s, T_s), dtype=bool))
+    B_s, T_s = int(k_arr.shape[0]), int(k_arr.shape[1])
+    found = np.zeros((B_s, T_s), dtype=bool)
+    s_star = np.full((B_s, T_s), -1, dtype=np.int64)
+    if B_s == 0 or T_s == 0:
+        empty_idx: dict[str, Any] | None = (
+            {
+                "nw": 0, "nh": 0, "max_glen": 0,
+                "bw_s": np.empty(0, dtype=np.int64), "sw_s": np.empty(0, dtype=np.int64),
+                "is_start": np.empty(0, dtype=bool), "g_prev": np.empty(0, dtype=np.int64),
+                "pos_in_g": np.empty(0, dtype=np.int64),
+                "bq_hit": np.empty(0, dtype=np.int64), "tq_hit": np.empty(0, dtype=np.int64),
+                "idx_hit": np.empty(0, dtype=np.int64),
+                "seg_id": seg_id, "k_valid": k_valid, "q_valid": q_valid,
+            }
+            if need_index
+            else None
+        )
+        return empty_idx, found, s_star
+
     if k_valid is not None or q_valid is not None:
-        k_ok = np.ones_like(k_arr, dtype=bool) if k_valid is None else np.asarray(k_valid, dtype=bool)
-        q_ok = np.ones_like(q_arr, dtype=bool) if q_valid is None else np.asarray(q_valid, dtype=bool)
-        valid = (
-            tril[None]
-            & (q_arr[:, :, None] == k_arr[:, None, :])
-            & q_ok[:, :, None]
-            & k_ok[:, None, :]
-        )
+        k_ok = np.ones((B_s, T_s), dtype=bool) if k_valid is None else np.asarray(k_valid, dtype=bool)
+        q_ok = np.ones((B_s, T_s), dtype=bool) if q_valid is None else np.asarray(q_valid, dtype=bool)
     else:
-        valid = (
-            tril[None]
-            & (q_arr[:, :, None] == k_arr[:, None, :])
-            & (q_arr[:, :, None] >= 0)
-            & (k_arr[:, None, :] >= 0)
+        k_ok = k_arr >= 0
+        q_ok = q_arr >= 0
+
+    b_w, s_w = np.nonzero(k_ok)
+    b_q, t_q = np.nonzero(q_ok)
+    nw = int(b_w.size)
+    nq = int(b_q.size)
+    if nw == 0 or nq == 0:
+        empty_idx = (
+            {
+                "nw": 0, "nh": 0, "max_glen": 0,
+                "bw_s": np.empty(0, dtype=np.int64), "sw_s": np.empty(0, dtype=np.int64),
+                "is_start": np.empty(0, dtype=bool), "g_prev": np.empty(0, dtype=np.int64),
+                "pos_in_g": np.empty(0, dtype=np.int64),
+                "bq_hit": np.empty(0, dtype=np.int64), "tq_hit": np.empty(0, dtype=np.int64),
+                "idx_hit": np.empty(0, dtype=np.int64),
+                "seg_id": seg_id, "k_valid": k_valid, "q_valid": q_valid,
+            }
+            if need_index
+            else None
         )
-    found = valid.any(axis=-1)
-    s_idx = np.arange(T_s, dtype=np.int64)[None, None, :]
-    s_star = np.where(valid, s_idx, -1).max(axis=-1)
-    return valid, found, s_star
+        return empty_idx, found, s_star
+
+    k_w = k_arr[b_w, s_w].astype(np.int64, copy=False)
+    q_q = q_arr[b_q, t_q].astype(np.int64, copy=False)
+    k_min = int(min(int(k_w.min()), int(q_q.min())))
+    k_max = int(max(int(k_w.max()), int(q_q.max())))
+    k_span = k_max - k_min + 1
+    if seg_id is not None:
+        seg_w = seg_id[b_w, s_w].astype(np.int64, copy=False)
+        seg_q = seg_id[b_q, t_q].astype(np.int64, copy=False)
+        seg_min = int(min(int(seg_w.min()), int(seg_q.min())))
+        seg_max = int(max(int(seg_w.max()), int(seg_q.max())))
+        seg_span = seg_max - seg_min + 1
+        bseg_w = b_w.astype(np.int64) * seg_span + (seg_w - seg_min)
+        bseg_q = b_q.astype(np.int64) * seg_span + (seg_q - seg_min)
+        bseg_tot = B_s * seg_span
+    else:
+        bseg_w = b_w.astype(np.int64)
+        bseg_q = b_q.astype(np.int64)
+        bseg_tot = B_s
+
+    if bseg_tot * k_span * T_s < (1 << 62):
+        pair_w = bseg_w * k_span + (k_w - k_min)
+        pair_q = bseg_q * k_span + (q_q - k_min)
+    else:
+        uniq_k = np.unique(np.concatenate([k_w, q_q]))
+        uk_span = int(uniq_k.size)
+        pair_w = bseg_w * uk_span + np.searchsorted(uniq_k, k_w)
+        pair_q = bseg_q * uk_span + np.searchsorted(uniq_k, q_q)
+
+    code_w = pair_w * T_s + s_w.astype(np.int64)
+    code_q = pair_q * T_s + t_q.astype(np.int64)
+    order_w = np.argsort(code_w, kind="quicksort")
+    code_w_s = code_w[order_w]
+    pw_s = pair_w[order_w]
+    sw_s = s_w[order_w].astype(np.int64, copy=False)
+
+    idx_q = np.searchsorted(code_w_s, code_q, side="right") - 1
+    idx_safe = np.maximum(idx_q, 0)
+    hit_q = (idx_q >= 0) & (pw_s[idx_safe] == pair_q)
+    if hit_q.any():
+        bq_hit = b_q[hit_q].astype(np.int64, copy=False)
+        tq_hit = t_q[hit_q].astype(np.int64, copy=False)
+        idx_hit = idx_q[hit_q].astype(np.int64, copy=False)
+        found[bq_hit, tq_hit] = True
+        s_star[bq_hit, tq_hit] = sw_s[idx_hit]
+    else:
+        bq_hit = np.empty(0, dtype=np.int64)
+        tq_hit = np.empty(0, dtype=np.int64)
+        idx_hit = np.empty(0, dtype=np.int64)
+
+    if not need_index:
+        return None, found, s_star
+
+    bw_s = b_w[order_w].astype(np.int64, copy=False)
+    is_start = np.empty(nw, dtype=bool)
+    is_start[0] = True
+    if nw > 1:
+        is_start[1:] = pw_s[1:] != pw_s[:-1]
+    g_starts = np.flatnonzero(is_start)
+    g_lens = np.diff(np.append(g_starts, nw))
+    max_glen = int(g_lens.max()) if g_lens.size else 0
+    g_start_of = np.repeat(g_starts, g_lens)
+    g_prev = g_start_of - 1
+    pos_in_g = np.arange(nw, dtype=np.int64) - g_start_of
+    kv_index: dict[str, Any] = {
+        "nw": nw,
+        "nh": int(bq_hit.size),
+        "max_glen": max_glen,
+        "bw_s": bw_s,
+        "sw_s": sw_s,
+        "is_start": is_start,
+        "g_prev": g_prev,
+        "pos_in_g": pos_in_g,
+        "bq_hit": bq_hit,
+        "tq_hit": tq_hit,
+        "idx_hit": idx_hit,
+        "seg_id": seg_id,
+        "k_valid": k_valid,
+        "q_valid": q_valid,
+    }
+    return kv_index, found, s_star
 
 
 def _precompute_kv_decay(
     decay: float | np.ndarray,
     T_s: int,
     mode: str,
-) -> tuple[np.ndarray | float | None, tuple[np.ndarray, np.ndarray | None] | None]:
-    """Precompute `(W_dec, (log_c, last_z))` for `_sim_kv_get` once per `(head, dict_mode)`."""
+) -> tuple[None, tuple[str, Any, Any]]:
+    """O(B * T) decay precomputation for `_sim_kv_get` (ZERO `[B, T, T]` allocation!)."""
+    _ = mode, T_s
     is_arr_dec = isinstance(decay, np.ndarray)
-    is_unit_dec = (not is_arr_dec) and (abs(float(decay) - 1.0) < 1e-12)
-    if mode == "overwrite":
-        if is_arr_dec:
-            d_arr = np.asarray(decay, dtype=np.float64)
-            log_c = np.cumsum(np.log(np.maximum(d_arr, 1e-30)), axis=1)
-            if bool((d_arr <= 0.0).any()):
-                t_idx = np.arange(T_s, dtype=np.int64)[None, :]
-                last_z: np.ndarray | None = np.maximum.accumulate(np.where(d_arr <= 0.0, t_idx, -1), axis=1)
-            else:
-                last_z = None
-            return None, (log_c, last_z)
-        return None, None
-    if is_unit_dec:
-        return 1.0, None
     if not is_arr_dec:
         d_s = float(decay)
+        if abs(d_s - 1.0) < 1e-12:
+            return None, ("unit", None, None)
         if d_s == 0.0:
-            return np.eye(T_s, dtype=np.float64)[None], None
-        if abs(d_s - round(d_s, 6)) < 1e-12:
-            return _toeplitz_decay_kernel(T_s, round(d_s, 6))[None], None
-        t_col = np.arange(T_s, dtype=np.int64)[:, None]
-        s_row = np.arange(T_s, dtype=np.int64)[None, :]
-        return np.where(s_row <= t_col, d_s ** np.maximum(0, t_col - s_row), 0.0)[None], None
-    t_col = np.arange(T_s, dtype=np.int64)[:, None]
-    s_row = np.arange(T_s, dtype=np.int64)[None, :]
+            return None, ("zero", None, None)
+        return None, ("scalar", d_s, math.log(max(abs(d_s), 1e-300)))
     d_arr = np.asarray(decay, dtype=np.float64)
-    log_c = np.cumsum(np.log(np.maximum(d_arr, 1e-30)), axis=1)
-    W_dec = np.where((s_row <= t_col)[None], np.exp(np.clip(log_c[:, :, None] - log_c[:, None, :], -700.0, 700.0)), 0.0)
-    if bool((d_arr <= 0.0).any()):
-        t_idx = np.arange(T_s, dtype=np.int64)[None, :]
-        last_z_w = np.maximum.accumulate(np.where(d_arr <= 0.0, t_idx, -1), axis=1)
-        W_dec = np.where(last_z_w[:, :, None] > s_row[None], 0.0, W_dec)
-    return W_dec, None
-
-
-def _precompute_kv_weights(
-    valid: np.ndarray,
-    W_dec: np.ndarray | float,
-    mode: str,
-) -> np.ndarray:
-    """Precompute `[B, T, T]` float32 weight matrix once per `(mk_key, dict_mode)` for `_sim_kv_get`."""
-    w_dec32: np.ndarray | np.float32 = (
-        np.float32(W_dec) if isinstance(W_dec, (int, float)) else np.asarray(W_dec, dtype=np.float32)
-    )
-    if mode == "add":
-        return valid.astype(np.float32) * w_dec32
-    if mode == "flip":
-        cum_m = np.cumsum(valid, axis=-1)
-        m_after = cum_m[:, :, -1:] - cum_m
-        sgn = np.where((m_after & 1) == 0, np.float32(2.0), np.float32(-2.0))
-        return np.where(valid, sgn, np.float32(0.0)) * w_dec32
-    raise ValueError(f"unknown scan-dict mode for precomputed weights: {mode!r}")
+    is_zero = d_arr <= 0.0
+    has_zero = bool(is_zero.any())
+    log_d = np.where(is_zero, 0.0, np.log(np.maximum(d_arr, 1e-300)))
+    log_c = np.cumsum(log_d, axis=1)
+    seg: np.ndarray | None = np.cumsum(is_zero, axis=1, dtype=np.int64) if has_zero else None
+    return None, ("array", log_c, (None, seg))
 
 
 def _sim_kv_get(
@@ -223,87 +302,167 @@ def _sim_kv_get(
     *,
     decay: float | np.ndarray = 1.0,
     mode: str = "overwrite",
-    precomputed_match: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
-    precomputed_W_dec: np.ndarray | float | None = None,
-    precomputed_log_c: np.ndarray | tuple[np.ndarray, np.ndarray | None] | None = None,
-    precomputed_weights: np.ndarray | None = None,
+    k_valid: np.ndarray | None = None,
+    q_valid: np.ndarray | None = None,
+    precomputed_match: tuple[Any, ...] | None = None,
+    precomputed_W_dec: Any | None = None,
+    precomputed_log_c: Any | None = None,
+    precomputed_weights: Any | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact simulation of v4 `(dict-lookup k v q 'none)` / `(ref (scan-dict[~] dec k v ['add|'flip]) q)`.
+    """Exact O(B * T log T) simulation of v4 `(dict-lookup k v q 'none)` / `(ref (scan-dict[~] dec k v ['add|'flip]) q)`.
 
-    Accurately matches `shrdlu.py` for `decay < 1.0` (scalar or `[B, T]` array), `mode == "overwrite"`,
-    `mode == "add"`, and `mode == "flip"` (`2 * v_t - prev`).
+    Accurately matches `shrdlu.py` for `decay < 1.0` (scalar or `[B, T]` array, including `decay == 0.0`
+    hard resets via uniform `(b, seg_id, key)` segmentation), `mode == "overwrite"`, `mode == "add"`,
+    and `mode == "flip"` (`2 * v_t - prev`) with ZERO `[B, T, T]` allocations.
     """
-    B_s, T_s = k_arr.shape
-    valid, found, s_star = precomputed_match if precomputed_match is not None else _sim_kv_match(k_arr, q_arr)
-    if precomputed_weights is not None and mode in ("add", "flip"):
-        v_w = np.asarray(v_arr, dtype=precomputed_weights.dtype)
-        vals = (precomputed_weights @ v_w[:, :, None])[:, :, 0].astype(np.float64, copy=False)
-        return np.where(found, vals, 0.0), found
-
+    _ = precomputed_W_dec, precomputed_weights
+    B_s, T_s = int(k_arr.shape[0]), int(k_arr.shape[1])
     v_f = np.asarray(v_arr, dtype=np.float64)
-    is_arr_dec = isinstance(decay, np.ndarray)
-    is_unit_dec = (not is_arr_dec) and (abs(float(decay) - 1.0) < 1e-12)
+
+    # Resolve compact O(B * T) decay metadata FIRST so `seg_id` can segment `(b, seg_id, key)` uniformly
+    if (
+        isinstance(precomputed_log_c, tuple)
+        and len(precomputed_log_c) == 3
+        and isinstance(precomputed_log_c[0], str)
+    ):
+        dec_kind, dec_p1, dec_p2 = precomputed_log_c
+    else:
+        _, (dec_kind, dec_p1, dec_p2) = _precompute_kv_decay(decay, T_s, mode)
+
+    if mode not in ("overwrite", "add", "flip"):
+        raise ValueError(f"unknown scan-dict mode: {mode!r}")
+
+    seg_eff: np.ndarray | None = dec_p2[1] if dec_kind == "array" else None
+
+    if dec_kind == "zero":
+        if precomputed_match is None:
+            _, found, s_star = _sim_kv_match(
+                k_arr, q_arr, k_valid=k_valid, q_valid=q_valid, need_index=False,
+            )
+        elif len(precomputed_match) == 2:
+            found, s_star = precomputed_match[0], precomputed_match[1]
+        else:
+            found, s_star = precomputed_match[1], precomputed_match[2]
+        t_idx = np.arange(T_s, dtype=np.int64)[None, :]
+        found_z = found & (s_star == t_idx)
+        scale_z = 2.0 if mode == "flip" else 1.0
+        return np.where(found_z, scale_z * v_f, 0.0), found_z
 
     if mode == "overwrite":
+        if precomputed_match is None:
+            _, found, s_star = _sim_kv_match(
+                k_arr, q_arr, k_valid=k_valid, q_valid=q_valid, seg_id=seg_eff, need_index=False,
+            )
+        elif len(precomputed_match) == 2:
+            found, s_star = precomputed_match[0], precomputed_match[1]
+            if seg_eff is not None:
+                b_idx_0 = np.arange(B_s, dtype=np.int64)[:, None]
+                found = found & (seg_eff == seg_eff[b_idx_0, np.maximum(s_star, 0)])
+        else:
+            kv_idx_ow, found, s_star = precomputed_match[0], precomputed_match[1], precomputed_match[2]
+            if seg_eff is not None and not (isinstance(kv_idx_ow, dict) and kv_idx_ow.get("seg_id") is seg_eff):
+                b_idx_0 = np.arange(B_s, dtype=np.int64)[:, None]
+                found = found & (seg_eff == seg_eff[b_idx_0, np.maximum(s_star, 0)])
+
         s_safe = np.maximum(s_star, 0)
         b_idx = np.arange(B_s, dtype=np.int64)[:, None]
         vals = v_f[b_idx, s_safe]
-        if not is_unit_dec:
+        if dec_kind == "scalar":
             t_idx = np.arange(T_s, dtype=np.int64)[None, :]
-            if not is_arr_dec:
-                d_s = float(decay)
-                if d_s == 0.0:
-                    vals = np.where(s_safe == t_idx, vals, 0.0)
-                else:
-                    vals = vals * (d_s ** np.maximum(0, t_idx - s_safe))
-            else:
-                if precomputed_log_c is not None:
-                    if isinstance(precomputed_log_c, tuple):
-                        log_c, last_z = precomputed_log_c
-                    else:
-                        log_c = precomputed_log_c
-                        d_arr = np.asarray(decay, dtype=np.float64)
-                        last_z = (
-                            np.maximum.accumulate(np.where(d_arr <= 0.0, t_idx, -1), axis=1)
-                            if bool((d_arr <= 0.0).any())
-                            else None
-                        )
-                else:
-                    d_arr = np.asarray(decay, dtype=np.float64)
-                    log_c = np.cumsum(np.log(np.maximum(d_arr, 1e-30)), axis=1)
-                    last_z = (
-                        np.maximum.accumulate(np.where(d_arr <= 0.0, t_idx, -1), axis=1)
-                        if bool((d_arr <= 0.0).any())
-                        else None
-                    )
-                dec_f = np.exp(log_c - log_c[b_idx, s_safe])
-                if last_z is not None:
-                    dec_f = np.where(last_z > s_safe, 0.0, dec_f)
-                vals = vals * dec_f
+            d_s = float(dec_p1)
+            vals = vals * (d_s ** np.maximum(0, t_idx - s_safe))
+        elif dec_kind == "array":
+            log_c = dec_p1
+            dec_f = np.exp(np.clip(log_c - log_c[b_idx, s_safe], -700.0, 700.0))
+            vals = vals * dec_f
         return np.where(found, vals, 0.0), found
 
-    # Compute `[B_or_1, T, T]` causal decay matrix `W[b, t, s] = prod_{u=s+1}^t decay[b, u]`
-    if precomputed_W_dec is not None:
-        W_dec: np.ndarray | float = precomputed_W_dec
+    # `mode in ("add", "flip")`: ensure `kv_index` matches `seg_eff` (`(b, seg_id, key)` grouping!)
+    if precomputed_match is None:
+        kv_index, found, s_star = _sim_kv_match(
+            k_arr, q_arr, k_valid=k_valid, q_valid=q_valid, seg_id=seg_eff, need_index=True,
+        )
+    elif len(precomputed_match) == 2:
+        kv_index = None
+        found, s_star = precomputed_match[0], precomputed_match[1]
     else:
-        W_dec_pre, _ = _precompute_kv_decay(decay, T_s, mode)
-        assert W_dec_pre is not None
-        W_dec = W_dec_pre
+        kv_index, found, s_star = precomputed_match[0], precomputed_match[1], precomputed_match[2]
 
-    if mode == "add":
-        weights = valid.astype(np.float64) * W_dec
-        vals = (weights @ v_f[:, :, None])[:, :, 0]
-        return np.where(found, vals, 0.0), found
+    need_rebuild = (
+        not isinstance(kv_index, dict)
+        or (seg_eff is not None and kv_index.get("seg_id") is not seg_eff)
+        or (seg_eff is None and kv_index.get("seg_id") is not None)
+    )
+    if need_rebuild:
+        kv_v = k_valid if k_valid is not None else (kv_index.get("k_valid") if isinstance(kv_index, dict) else None)
+        qv_v = q_valid if q_valid is not None else (kv_index.get("q_valid") if isinstance(kv_index, dict) else None)
+        kv_index, found, s_star = _sim_kv_match(
+            k_arr, q_arr, k_valid=kv_v, q_valid=qv_v, seg_id=seg_eff, need_index=True,
+        )
+    assert isinstance(kv_index, dict)
 
-    if mode == "flip":
-        cum_m = np.cumsum(valid, axis=-1)
-        m_after = cum_m[:, :, -1:] - cum_m
-        sgn = np.where((m_after & 1) == 0, 2.0, -2.0)
-        weights = np.where(valid, sgn, 0.0) * W_dec
-        vals = (weights @ v_f[:, :, None])[:, :, 0]
-        return np.where(found, vals, 0.0), found
+    out = np.zeros((B_s, T_s), dtype=np.float64)
+    nw = int(kv_index["nw"])
+    nh = int(kv_index["nh"])
+    if nw == 0 or nh == 0:
+        return out, found
 
-    raise ValueError(f"unknown scan-dict mode: {mode!r}")
+    bw_s: np.ndarray = kv_index["bw_s"]
+    sw_s: np.ndarray = kv_index["sw_s"]
+    bq_hit: np.ndarray = kv_index["bq_hit"]
+    tq_hit: np.ndarray = kv_index["tq_hit"]
+    idx_hit: np.ndarray = kv_index["idx_hit"]
+    v_w = v_f[bw_s, sw_s]
+
+    if dec_kind == "unit":
+        g_prev: np.ndarray = kv_index["g_prev"]
+        has_prev = g_prev >= 0
+        gp_safe = np.maximum(g_prev, 0)
+        if mode == "add":
+            cs = np.cumsum(v_w)
+            S_val = cs - np.where(has_prev, cs[gp_safe], 0.0)
+        else:
+            pos_in_g: np.ndarray = kv_index["pos_in_g"]
+            alt = np.where((pos_in_g & 1) == 0, 1.0, -1.0)
+            cs = np.cumsum(alt * v_w)
+            S_val = 2.0 * alt * (cs - np.where(has_prev, cs[gp_safe], 0.0))
+        out[bq_hit, tq_hit] = S_val[idx_hit]
+        return out, found
+
+    # General O(Nw * log(max_glen)) segmented Hillis-Steele affine scan (overflow-free, seg-isolated!)
+    is_start: np.ndarray = kv_index["is_start"]
+    max_glen = int(kv_index["max_glen"])
+    a_scan = np.zeros(nw, dtype=np.float64)
+    idx_ns = np.flatnonzero(~is_start)
+    if idx_ns.size > 0:
+        if dec_kind == "scalar":
+            log_d = float(dec_p2)
+            dt_step = (sw_s[idx_ns] - sw_s[idx_ns - 1]).astype(np.float64)
+            ratio = np.exp(np.clip(dt_step * log_d, -700.0, 700.0))
+        else:
+            log_c = dec_p1
+            b_ns = bw_s[idx_ns]
+            s_cur = sw_s[idx_ns]
+            s_prv = sw_s[idx_ns - 1]
+            ratio = np.exp(np.clip(log_c[b_ns, s_cur] - log_c[b_ns, s_prv], -700.0, 700.0))
+        a_scan[idx_ns] = -ratio if mode == "flip" else ratio
+
+    b_scan = (2.0 * v_w) if mode == "flip" else v_w.copy()
+    stride = 1
+    while stride < max_glen:
+        b_scan[stride:] = a_scan[stride:] * b_scan[:-stride] + b_scan[stride:]
+        a_scan[stride:] = a_scan[stride:] * a_scan[:-stride]
+        stride <<= 1
+
+    s_hit = sw_s[idx_hit]
+    if dec_kind == "scalar":
+        log_d = float(dec_p2)
+        q_fac = np.exp(np.clip((tq_hit - s_hit).astype(np.float64) * log_d, -700.0, 700.0))
+    else:
+        log_c = dec_p1
+        q_fac = np.exp(np.clip(log_c[bq_hit, tq_hit] - log_c[bq_hit, s_hit], -700.0, 700.0))
+    out[bq_hit, tq_hit] = b_scan[idx_hit] * q_fac
+    return out, found
 
 
 def _lift_bgdn_conv_circuits(
@@ -393,6 +552,8 @@ def _lift_bgdn_conv_circuits(
     }
     isin_lut = _make_isin_lut(max(V, int(W_U_dt.shape[0])), x_tr, x_va)
     N_tr = int(x_tr.size)
+    can_cur_pos = bool(lst.pos_embed or lst.arch != "btga")
+    pos_cands_tr = _positional_desc_cands(x_tr.shape, can_cur_pos=can_cur_pos, use_ape=bool(lst.pos_embed))
     added: list[_CircuitEntry] = []
 
     for l in range(l_lo, l_hi):
@@ -461,7 +622,7 @@ def _lift_bgdn_conv_circuits(
         up_per_unit = _per_unit_upstream_candidates(
             stream_info, l, "attn", x_tr.shape,
             W_v_mat, ov_tr_l[:, :, sel_u_idx].reshape(-1, n_c),
-            top_k_per_unit=6, max_pool=1024, bank_route_w_fn=bank_route_w_fn, device=dev,
+            top_k_per_unit=32, max_pool=1024, bank_route_w_fn=bank_route_w_fn, device=dev,
             lift_ctx=lift_ctx,
         )
 
@@ -543,6 +704,10 @@ def _lift_bgdn_conv_circuits(
 
                 cands_desc: list[tuple[tuple[Any, ...], np.ndarray, str, list[int], list[str], float]] = []
 
+                # NoPE / APE positional & BOS detectors (`(= (cur-pos) 0)`, `(< (cur-pos) k)`) — kept as np.bool_!
+                for p_desc, p_mask, p_tag in pos_cands_tr:
+                    cands_desc.append((p_desc, p_mask, p_tag, [], [], 0.0))
+
                 zero_masks: list[tuple[list[int], np.ndarray, float]] = []
                 for ts0 in sets_by_lag[0][:4]:
                     m0_tr = _fast_isin(x_tr_lags[0], ts0, isin_lut)
@@ -551,7 +716,7 @@ def _lift_bgdn_conv_circuits(
                         continue
                     r2_0 = _bin_pos_r2(n_m0, float(y_c[m0_tr.reshape(-1)].sum()), N_tr, y_ss)
                     zero_masks.append((ts0, m0_tr, r2_0))
-                    cands_desc.append((("tok", 0, tuple(ts0)), m0_tr.astype(np.float64), "ov-pred", ts0, [], 0.0))
+                    cands_desc.append((("tok", 0, tuple(ts0)), m0_tr, "ov-pred", ts0, [], 0.0))
                 r2_lag0_best = max((zm[2] for zm in zero_masks), default=0.0)
 
                 lag_masks: dict[int, list[tuple[list[int], np.ndarray, float]]] = {}
@@ -564,7 +729,7 @@ def _lift_bgdn_conv_circuits(
                             continue
                         r2_t = _bin_pos_r2(n_m_tr, float(y_c[m_tr.reshape(-1)].sum()), N_tr, y_ss)
                         lm_k.append((ts, m_tr, r2_t))
-                        cands_desc.append((("tok", lk, tuple(ts)), m_tr.astype(np.float64), "shift-pred", ts, [], r2_lag0_best + 0.03))
+                        cands_desc.append((("tok", lk, tuple(ts)), m_tr, "shift-pred", ts, [], r2_lag0_best + 0.03))
                     lag_masks[lk] = lm_k
 
                 # Pairwise gated bigrams across ALL non-zero lags `1..n_lags-1` with lag 0
@@ -577,8 +742,8 @@ def _lift_bgdn_conv_circuits(
                             if lk == 1 and len(ts_t) == 1 and len(ts_0) == 1:
                                 desc_c: tuple[Any, ...] = ("ngram", (ts_t[0], ts_0[0]))
                             else:
-                                desc_c = ("and", ("tok", lk, tuple(ts_t)), ("tok", 0, tuple(ts_0)))
-                            cands_desc.append((desc_c, mc_tr.astype(np.float64), "gated-bigram", ts_t[:2] + ts_0[:2], [], max(r2_t, r2_0) + 0.06))
+                                desc_c = _canon_comm_desc("and", ("tok", lk, tuple(ts_t)), ("tok", 0, tuple(ts_0)))
+                            cands_desc.append((desc_c, mc_tr, "gated-bigram", ts_t[:2] + ts_0[:2], [], max(r2_t, r2_0) + 0.06))
 
                 # 3-gram & 4-gram `(ngram? (vec t0 t1 t2 [t3]) in)` across K >= 3 / K == 4 taps!
                 if K >= 3 and T >= 3 and zero_masks:
@@ -593,7 +758,7 @@ def _lift_bgdn_conv_circuits(
                         r2_12 = _bin_pos_r2(int(m12.sum()), float(y_c[m12.reshape(-1)].sum()), N_tr, y_ss)
                         if int(m012.sum()) >= 2:
                             pat3 = (int(sets_2[0][0]), int(sets_1[0][0]), int(zero_masks[0][0][0]))
-                            cands_desc.append((("ngram", pat3), m012.astype(np.float64), "ngram-3", list(pat3), [], max(r2_12, zero_masks[0][2]) + 0.06))
+                            cands_desc.append((("ngram", pat3), m012, "ngram-3", list(pat3), [], max(r2_12, zero_masks[0][2]) + 0.06))
                             if K >= 4 and T >= 4 and n_lags >= 4:
                                 sets_3 = sets_by_lag.get(3, [])
                                 if sets_3:
@@ -602,64 +767,112 @@ def _lift_bgdn_conv_circuits(
                                     r2_012 = _bin_pos_r2(int(m012.sum()), float(y_c[m012.reshape(-1)].sum()), N_tr, y_ss)
                                     if int(m0123.sum()) >= 2:
                                         pat4 = (int(sets_3[0][0]), *pat3)
-                                        cands_desc.append((("ngram", pat4), m0123.astype(np.float64), "ngram-4", list(pat4[:3]), [], r2_012 + 0.05))
+                                        cands_desc.append((("ngram", pat4), m0123, "ngram-4", list(pat4[:3]), [], r2_012 + 0.05))
                         if w_abs[1] >= 0.15 * w_tot and w_abs[2] >= 0.15 * w_tot:
                             m1_tr = _fast_isin(x_tr_lags[1], sets_1[0], isin_lut)
                             m2_tr = _fast_isin(x_tr_lags[2], sets_2[0], isin_lut)
                             r2_1 = _bin_pos_r2(int(m1_tr.sum()), float(y_c[m1_tr.reshape(-1)].sum()), N_tr, y_ss)
                             r2_2 = _bin_pos_r2(int(m2_tr.sum()), float(y_c[m2_tr.reshape(-1)].sum()), N_tr, y_ss)
                             if int((m1_tr & m2_tr).sum()) >= 2:
-                                desc_a = ("and", ("tok", 2, tuple(sets_2[0])), ("tok", 1, tuple(sets_1[0])))
-                                cands_desc.append((desc_a, (m1_tr & m2_tr).astype(np.float64), "multilag-and", sets_2[0][:2] + sets_1[0][:2], [], max(r2_1, r2_2) + 0.06))
+                                desc_a = _canon_comm_desc("and", ("tok", 2, tuple(sets_2[0])), ("tok", 1, tuple(sets_1[0])))
+                                cands_desc.append((desc_a, m1_tr & m2_tr, "multilag-and", sets_2[0][:2] + sets_1[0][:2], [], max(r2_1, r2_2) + 0.06))
                             if (m1_tr | m2_tr).any():
-                                desc_o = ("or", ("tok", 1, tuple(sets_1[0])), ("tok", 2, tuple(sets_2[0])))
-                                cands_desc.append((desc_o, (m1_tr | m2_tr).astype(np.float64), "multilag-or", sets_1[0][:2] + sets_2[0][:2], [], r2_lag0_best + 0.03))
+                                desc_o = _canon_comm_desc("or", ("tok", 1, tuple(sets_1[0])), ("tok", 2, tuple(sets_2[0])))
+                                cands_desc.append((desc_o, m1_tr | m2_tr, "multilag-or", sets_1[0][:2] + sets_2[0][:2], [], r2_lag0_best + 0.03))
 
                 if w_abs[0] >= 0.15 * w_tot and len(w_abs) > 1 and w_abs[1] >= 0.15 * w_tot and zero_masks and lag_masks.get(1):
                     ts_1, m1_tr, _ = lag_masks[1][0]
                     ts_0, m0_tr, _ = zero_masks[0]
-                    desc_w = ("or", ("tok", 0, tuple(ts_0)), ("tok", 1, tuple(ts_1)))
-                    cands_desc.append((desc_w, (m0_tr | m1_tr).astype(np.float64), "window-or", ts_0[:2] + ts_1[:2], [], r2_lag0_best + 0.03))
+                    desc_w = _canon_comm_desc("or", ("tok", 0, tuple(ts_0)), ("tok", 1, tuple(ts_1)))
+                    cands_desc.append((desc_w, m0_tr | m1_tr, "window-or", ts_0[:2] + ts_1[:2], [], r2_lag0_best + 0.03))
 
                 # Mined n-gram & skip-bigram triggers + greedy union of up to 4 co-firing n-grams
                 ng_cands_ov = _stream_ngram_cands(stream_stats, l, "ov", u, sgn, x_tr_lags, max_cands=8, pos_maps_lags=pos_maps_lags)
                 for desc_ng, m_ng, tids_ng in ng_cands_ov:
-                    cands_desc.append((desc_ng, m_ng.astype(np.float64), "stream-ngram", tids_ng[:3], [], 0.0))
+                    cands_desc.append((desc_ng, m_ng, "stream-ngram", tids_ng[:3], [], 0.0))
                 for u_desc, u_mask, u_tids, u_req in _greedy_union_ngram_cands(ng_cands_ov, y_c, y_ss, N_tr, max_terms=4, min_gain=0.03):
-                    cands_desc.append((u_desc, u_mask.astype(np.float64), "stream-ngram-or", u_tids[:3], [], u_req))
+                    cands_desc.append((u_desc, u_mask, "stream-ngram-or", u_tids[:3], [], u_req))
 
-                # Per-unit personally aligned cross-layer upstream streams (lag 0 & lag `tau_nz`, plus lag-0 gated)
-                for sn, sinfo, sc_up in up_per_unit[idx_u]:
-                    if sc_up < 0.12:
+                # Top-10 highest-scoring upstream streams (from GPU top-32 search) kept as np.bool_ (zero float64 copies!)
+                up_pool_u: list[tuple[str, dict[str, Any], float, np.ndarray, tuple[Any, ...]]] = []
+                for sn, sinfo, sc_up in up_per_unit[idx_u][:10]:
+                    if sc_up < 0.08:
                         continue
-                    sb0_tr = sinfo["bool_tr"].astype(np.float64)
-                    if sb0_tr.sum() >= 2:
+                    if _stream_bool_tr_cnt(sinfo) >= 2:
                         d0_s = ("seed", 0, sn, sinfo["kind"] == "bool")
-                        r2_s0 = float(_batch_pos_r2(y_c, y_ss, sb0_tr.reshape(1, -1))[0])
+                        up_pool_u.append((sn, sinfo, sc_up, sinfo["bool_tr"], d0_s))
+                if up_pool_u:
+                    r2_up_all = _score_cands_pos_r2(y_c, y_ss, [u_p[3] for u_p in up_pool_u])
+                    for ui_p, (sn, sinfo, sc_up, sb0_tr, d0_s) in enumerate(up_pool_u):
                         cands_desc.append((d0_s, sb0_tr, "up-rep", [], [sn], 0.0))
-                        if zero_masks:
-                            ts_0, m0_tr, r2_0 = zero_masks[0]
-                            mc0 = (sb0_tr > 0.5) & m0_tr
+                    top_up_idx = sorted(range(len(up_pool_u)), key=lambda i: (-float(r2_up_all[i]), -up_pool_u[i][2]))[:6]
+                    for rank_a, ia in enumerate(top_up_idx):
+                        sn_a, si_a, _, ma_b, d_a = up_pool_u[ia]
+                        r2_a = float(r2_up_all[ia])
+                        # Upstream x lag-0 token conjunction
+                        for ts_0, m0_tr, r2_0 in zero_masks[:2]:
+                            mc0 = ma_b & m0_tr
                             if int(mc0.sum()) >= 2:
-                                cands_desc.append((("and", d0_s, ("tok", 0, tuple(ts_0))), mc0.astype(np.float64), "up-rep-gated", ts_0[:2], [sn], max(r2_s0, r2_0) + 0.06))
-                    if tau_nz > 0:
-                        sb_tr = _shift_array(sinfo["bool_tr"].astype(np.float64), tau_nz)
-                        if sb_tr.sum() >= 2:
-                            sh_desc = ("seed", tau_nz, sn, sinfo["kind"] == "bool")
-                            r2_sh = float(_batch_pos_r2(y_c, y_ss, sb_tr.reshape(1, -1))[0])
-                            cands_desc.append((sh_desc, sb_tr, "shift-rep", [], [sn], 0.0))
-                            if zero_masks:
-                                ts_0, m0_tr, r2_0 = zero_masks[0]
-                                mc_tr = (sb_tr > 0.5) & m0_tr
-                                if int(mc_tr.sum()) >= 2:
-                                    desc_rg = ("and", sh_desc, ("tok", 0, tuple(ts_0)))
-                                    cands_desc.append((desc_rg, mc_tr.astype(np.float64), "shift-rep-gated", ts_0[:2], [sn], max(r2_sh, r2_0) + 0.06))
+                                cands_desc.append((_canon_comm_desc("and", d_a, ("tok", 0, tuple(ts_0))), mc0, "up-rep-gated", ts_0[:2], [sn_a], max(r2_a, r2_0) + 0.06))
+                        # Lag-1 token x upstream conjunction (`(and (in? (prev in 1) ...) s_up)`)
+                        for ts_1, m1_tr, r2_1 in lag_masks.get(1, [])[:2]:
+                            mc1 = m1_tr & ma_b
+                            if int(mc1.sum()) >= 2:
+                                cands_desc.append((_canon_comm_desc("and", ("tok", 1, tuple(ts_1)), d_a), mc1, "lag1-up-conj", ts_1[:2], [sn_a], max(r2_1, r2_a) + 0.06))
+                        # Conditioned lag-1 token mining for top-2 upstream streams (catches frequent lag-1 tokens like "the"!)
+                        if rank_a < 2 and 1 in x_tr_lags and _stream_bool_tr_cnt(si_a) >= 4:
+                            cond_t1 = _top_firing_tokens(np.where(ma_b, a_tr_p, 0.0), x_tr_lags[1], max_tokens=4, pos_map=pos_maps_lags[1])
+                            if cond_t1:
+                                m_ct1 = _fast_isin(x_tr_lags[1], cond_t1[:2], isin_lut)
+                                mc_ct1 = m_ct1 & ma_b
+                                if int(mc_ct1.sum()) >= 2 and not np.array_equal(mc_ct1, ma_b):
+                                    r2_ct1 = _bin_pos_r2(int(m_ct1.sum()), float(y_c[m_ct1.reshape(-1)].sum()), N_tr, y_ss)
+                                    cands_desc.append((_canon_comm_desc("and", ("tok", 1, tuple(cond_t1[:2])), d_a), mc_ct1, "lag1-up-conj", cond_t1[:2], [sn_a], max(r2_ct1, r2_a) + 0.06))
+                        # 2-stream conjunctions `(and s1 s2)` among top-6 upstream streams (canonicalized!)
+                        for ib in top_up_idx[rank_a + 1 :]:
+                            sn_b, si_b, _, _, d_b = up_pool_u[ib]
+                            mc_ab = ma_b & si_b["bool_tr"]
+                            if int(mc_ab.sum()) >= 2 and not np.array_equal(mc_ab, ma_b):
+                                r2_b = float(r2_up_all[ib])
+                                cands_desc.append((_canon_comm_desc("and", d_a, d_b), mc_ab, "up-2stream-conj", [], [sn_a, sn_b], max(r2_a, r2_b) + 0.06))
+                        # Shifted upstream `prev(s_up, tau)` + shifted x lag-0
+                        lag_sh = tau_nz if tau_nz > 0 else (1 if T >= 2 else 0)
+                        if lag_sh > 0 and rank_a < 4:
+                            sb_tr_b = _shift_bool(ma_b, lag_sh)
+                            n_sh = int(np.count_nonzero(sb_tr_b))
+                            if n_sh >= 2:
+                                sh_desc = ("seed", lag_sh, sn_a, si_a["kind"] == "bool")
+                                r2_sh = _bin_pos_r2(n_sh, float(y_c[sb_tr_b.reshape(-1)].sum()), N_tr, y_ss)
+                                cands_desc.append((sh_desc, sb_tr_b, "shift-rep", [], [sn_a], 0.0))
+                                for ts_0, m0_tr, r2_0 in zero_masks[:2]:
+                                    mc_tr = sb_tr_b & m0_tr
+                                    if int(mc_tr.sum()) >= 2:
+                                        desc_rg = _canon_comm_desc("and", sh_desc, ("tok", 0, tuple(ts_0)))
+                                        cands_desc.append((desc_rg, mc_tr, "shift-rep-gated", ts_0[:2], [sn_a], max(r2_sh, r2_0) + 0.06))
 
                 if not cands_desc:
                     continue
 
-                F_mat = np.stack([c_item[1].reshape(-1) for c_item in cands_desc], axis=0)
-                r2_arr = _batch_pos_r2(y_c, y_ss, F_mat)
+                r2_arr = _score_cands_pos_r2(y_c, y_ss, [c_item[1] for c_item in cands_desc])
+
+                # Multi-branch per-unit union (`or`) when 2..4 complementary high-precision branches explain one OV unit!
+                or_pool_ov = [
+                    (cands_desc[ci_k][0], cands_desc[ci_k][1], cands_desc[ci_k][3], cands_desc[ci_k][4], float(r2_arr[ci_k]))
+                    for ci_k in range(len(cands_desc))
+                    if float(r2_arr[ci_k]) >= 0.05 and cands_desc[ci_k][0][0] != "or"
+                ]
+                or_unions_ov = _greedy_multibranch_or_cands(or_pool_ov, y_c, y_ss, N_tr, max_branches=4, min_branch_r2=0.05, min_gain=0.05)
+                if or_unions_ov:
+                    seen_cd_ov = {c_item[0] for c_item in cands_desc}
+                    extra_arrs: list[np.ndarray] = []
+                    for u_desc, u_f, u_tids, u_deps, u_req in or_unions_ov:
+                        if u_desc not in seen_cd_ov:
+                            seen_cd_ov.add(u_desc)
+                            cands_desc.append((u_desc, u_f, "multi-branch", u_tids, u_deps, u_req))
+                            extra_arrs.append(u_f)
+                    if extra_arrs:
+                        r2_extra = _score_cands_pos_r2(y_c, y_ss, extra_arrs)
+                        r2_arr = np.concatenate([r2_arr, r2_extra], axis=0)
                 min_r2_tr_floor = 0.45 if (V is not None and V <= 32) else (0.18 if (V is not None and V > 256) else 0.22)
                 best_idx = -1
                 best_obj = -1.0
@@ -683,7 +896,8 @@ def _lift_bgdn_conv_circuits(
 
                 if best_idx < 0:
                     continue
-                desc_b, f_tr_b, sub_tag, slug_tids, dep_streams, _ = cands_desc[best_idx]
+                desc_b, f_tr_raw_b, sub_tag, slug_tids, dep_streams, _ = cands_desc[best_idx]
+                f_tr_b = f_tr_raw_b.astype(np.float64) if f_tr_raw_b.dtype == np.bool_ else f_tr_raw_b
                 pole_wins[sgn] = {
                     "r2_tr": float(r2_arr[best_idx]),
                     "l": l, "h": h, "c": c, "u": u, "idx_u": idx_u, "sgn": sgn, "sc": sc_u,
@@ -699,36 +913,42 @@ def _lift_bgdn_conv_circuits(
                     "a_med": a_med,
                 }
 
-            # Bipolar unification: if BOTH `+` and `-` poles are cleanly explained (`r2_va >= 0.15` each), emit ONE `(cond ...)`!
+            # Bipolar unification: decide bipolar vs monopolar strictly on train `r2_tr`;
+            # held-out `r2_va` is checked ONCE as the final gate in the emission loop!
             emitted_bipolar = False
             if 1 in pole_wins and -1 in pole_wins:
                 pw_p, pw_n = pole_wins[1], pole_wins[-1]
-                fp_va = _eval_desc_split(pw_p["desc"], x_va_lags, stream_info, "va", isin_lut)
-                fn_va = _eval_desc_split(pw_n["desc"], x_va_lags, stream_info, "va", isin_lut)
-                r2v_p = _heldout_r2_1d(pw_p["f_tr"], pw_p["a_tr"], fp_va, pw_p["a_va"])
-                r2v_n = _heldout_r2_1d(pw_n["f_tr"], pw_n["a_tr"], fn_va, pw_n["a_va"])
-                if r2v_p >= 0.15 and r2v_n >= 0.15:
-                    mp_tr, mn_tr = pw_p["f_tr"] > 0.5, pw_n["f_tr"] > 0.5
-                    mp_va, mn_va = fp_va > 0.5, fn_va > 0.5
-                    enum_tr = np.where(mp_tr, 1, np.where(mn_tr, 2, 0)).astype(np.int64)
-                    enum_va = np.where(mp_va, 1, np.where(mn_va, 2, 0)).astype(np.int64)
-                    oh_tr = np.stack([(enum_tr == 1).astype(np.float64), (enum_tr == 2).astype(np.float64)], axis=-1)
-                    oh_va = np.stack([(enum_va == 1).astype(np.float64), (enum_va == 2).astype(np.float64)], axis=-1)
-                    r2_bi_va = _heldout_r2_multi(oh_tr, a_tr_raw, oh_va, a_va_raw)
-                    r2_bi_tr = _heldout_r2_multi(oh_tr, a_tr_raw, oh_tr, a_tr_raw)
-                    if r2_bi_va >= max(r2v_p, r2v_n, 0.22):
-                        raw_bipolar_ov.append({
-                            "l": l, "h": h, "c": c, "u": u, "sc": sc_u,
-                            "base_uid": f"L{l} OV {h}.{c}",
-                            "desc_p": pw_p["desc"], "desc_n": pw_n["desc"],
-                            "deps": list(dict.fromkeys([*pw_p["dep_streams"], *pw_n["dep_streams"]])),
-                            "slug_tids": pw_p["slug_tids"][:2] + pw_n["slug_tids"][:2],
-                            "enum_tr": enum_tr, "enum_va": enum_va,
-                            "oh_tr": oh_tr, "oh_va": oh_va,
-                            "r2_tr": r2_bi_tr, "r2_va": r2_bi_va,
-                            "a_tr": a_tr_raw, "a_va": a_va_raw,
-                        })
-                        emitted_bipolar = True
+                mp_tr_raw, mn_tr_raw = pw_p["f_tr"] > 0.5, pw_n["f_tr"] > 0.5
+                kept_bp_ov = _prune_shadowed_cond_branches(
+                    [pw_p["desc"], pw_n["desc"]],
+                    [mp_tr_raw, mn_tr_raw],
+                    x_tr_lags=x_tr_lags,
+                    isin_lut=isin_lut,
+                )
+                if len(kept_bp_ov) == 2:
+                    desc_p_c, mp_tr = kept_bp_ov[0][1], kept_bp_ov[0][2]
+                    desc_n_c, mn_tr = kept_bp_ov[1][1], kept_bp_ov[1][2]
+                    fp_tr_c = pw_p["f_tr"] if desc_p_c == pw_p["desc"] else mp_tr.astype(np.float64)
+                    fn_tr_c = pw_n["f_tr"] if desc_n_c == pw_n["desc"] else mn_tr.astype(np.float64)
+                    r2t_p = _heldout_r2_1d(fp_tr_c, pw_p["a_tr"], fp_tr_c, pw_p["a_tr"])
+                    r2t_n = _heldout_r2_1d(fn_tr_c, pw_n["a_tr"], fn_tr_c, pw_n["a_tr"])
+                    if r2t_p >= 0.15 and r2t_n >= 0.15:
+                        enum_tr = np.where(mp_tr, 1, np.where(mn_tr, 2, 0)).astype(np.int64)
+                        oh_tr = np.stack([(enum_tr == 1).astype(np.float64), (enum_tr == 2).astype(np.float64)], axis=-1)
+                        r2_bi_tr = _heldout_r2_multi(oh_tr, a_tr_raw, oh_tr, a_tr_raw)
+                        if r2_bi_tr >= max(r2t_p, r2t_n, 0.22):
+                            raw_bipolar_ov.append({
+                                "l": l, "h": h, "c": c, "u": u, "sc": sc_u,
+                                "base_uid": f"L{l} OV {h}.{c}",
+                                "desc_p": desc_p_c, "desc_n": desc_n_c,
+                                "deps": list(dict.fromkeys([*pw_p["dep_streams"], *pw_n["dep_streams"]])),
+                                "slug_tids": pw_p["slug_tids"][:2] + pw_n["slug_tids"][:2],
+                                "enum_tr": enum_tr,
+                                "oh_tr": oh_tr,
+                                "r2_tr": r2_bi_tr,
+                                "a_tr": a_tr_raw, "a_va": a_va_raw,
+                            })
+                            emitted_bipolar = True
             if not emitted_bipolar:
                 for pw in pole_wins.values():
                     raw_winners.append(pw)
@@ -741,14 +961,14 @@ def _lift_bgdn_conv_circuits(
         max_causal_per_layer = 32
         rcache = lift_ctx.recruit_cache(l) if lift_ctx is not None else None
 
-        # Emit unified bipolar OV `(cond ...)` circuits first
-        for bp in sorted(raw_bipolar_ov, key=lambda z: -z["r2_va"]):
+        # Emit unified bipolar OV `(cond ...)` circuits first (sorted strictly by train `r2_tr`, single held-out `r2_va` gate!)
+        for bp in sorted(raw_bipolar_ov, key=lambda z: -z["r2_tr"]):
             if bp["base_uid"] in layer_taken:
                 continue
             ex_bp: Any = [
                 "cond",
-                [_materialize_desc(bp["desc_p"], _in_set, _tlit), 1],
-                [_materialize_desc(bp["desc_n"], _in_set, _tlit), 2],
+                [_materialize_bool_desc(bp["desc_p"], _in_set, _tlit), 1],
+                [_materialize_bool_desc(bp["desc_n"], _in_set, _tlit), 2],
                 ["else", 0],
             ]
             kept_units = [bp["base_uid"]]
@@ -756,8 +976,16 @@ def _lift_bgdn_conv_circuits(
             e_dof = shrdlu.expr_dof(ex_bp)
             if cfg.strict_dof and e_dof >= b_dof:
                 continue
+            fp_va = _eval_desc_split(bp["desc_p"], x_va_lags, stream_info, "va", isin_lut)
+            fn_va = _eval_desc_split(bp["desc_n"], x_va_lags, stream_info, "va", isin_lut)
+            mp_va, mn_va = fp_va > 0.5, fn_va > 0.5
+            enum_va = np.where(mp_va, 1, np.where(mn_va, 2, 0)).astype(np.int64)
+            oh_va = np.stack([(enum_va == 1).astype(np.float64), (enum_va == 2).astype(np.float64)], axis=-1)
+            r2_bi_va = _heldout_r2_multi(bp["oh_tr"], bp["a_tr"], oh_va, bp["a_va"])
+            if r2_bi_va < 0.22:
+                continue
             mask_tr = bp["enum_tr"] > 0
-            mask_va = bp["enum_va"] > 0
+            mask_va = enum_va > 0
             kl_on_b, kl_off_b = None, None
             if run_causal and n_causal_checks < max_causal_per_layer and mask_va.any() and (~mask_va).any():
                 tr_u = ov_tr_l[:, :, bp["u"]]
@@ -770,7 +998,7 @@ def _lift_bgdn_conv_circuits(
             for dep in bp["deps"]:
                 _mat(dep)
             cname = _slug_name("bipolar", bp["slug_tids"][:2], decode_token, used_names)
-            gl = f"bipolar OV ({_gloss_tokens(bp['slug_tids'][:4], decode_token)}, r2_va={bp['r2_va']:.2f})"
+            gl = f"bipolar OV ({_gloss_tokens(bp['slug_tids'][:4], decode_token)}, r2_va={r2_bi_va:.2f})"
             wv = ly.ov[bp["h"], bp["c"], 2].astype(np.float64)
             w_n = float(np.linalg.norm(wv))
             entry = _CircuitEntry(
@@ -779,7 +1007,7 @@ def _lift_bgdn_conv_circuits(
                 relp_score=float(bp["sc"]), bank_dof=b_dof, expr_dof=e_dof,
                 ablate_kl=None if kl_on_b is None else round(kl_on_b, 5),
                 control_kl=None if kl_off_b is None else round(kl_off_b, 5),
-                metrics={"basis": "S->S", "r2_tr": round(bp["r2_tr"], 4), "r2_va": round(bp["r2_va"], 4), "n_units": 1, "bipolar": True},
+                metrics={"basis": "S->S", "r2_tr": round(bp["r2_tr"], 4), "r2_va": round(r2_bi_va, 4), "n_units": 1, "bipolar": True},
                 is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=bp["h"],
                 notes=f"[S->S] bipolar bGDN OV: {gl}",
             )
@@ -788,7 +1016,7 @@ def _lift_bgdn_conv_circuits(
             stream_exprs.append((cname, ex_bp, "bgdn-bipolar", gl))
             stream_info[cname] = {
                 "kind": "int", "domain": 3,
-                "act_tr": bp["enum_tr"].astype(np.float64), "act_va": bp["enum_va"].astype(np.float64),
+                "act_tr": bp["enum_tr"].astype(np.float64), "act_va": enum_va.astype(np.float64),
                 "bool_tr": mask_tr, "bool_va": mask_va,
                 "gloss": gl, "layer": l, "sublayer": "attn",
                 "write_dir": (wv / w_n).astype(np.float32) if w_n > 1e-8 else None,
@@ -855,20 +1083,18 @@ def _lift_bgdn_conv_circuits(
                 continue
 
             min_r2_va_floor = 0.40 if (V is not None and V <= 32) else (0.15 if (V is not None and V > 256) else 0.18)
-            r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
-            if r2_va < min_r2_va_floor:
-                continue
 
             is_gated_c = False
             tiered_ex: Any | None = None
             tiered_dom: int | None = None
+            r2_va: float | None = None
             cl_cont_cands = [(sn, si) for sn, si, sc_u2 in up_per_unit[cl["idx_u"]] if si.get("kind") == "real" and sc_u2 >= 0.12]
             if not cl_cont_cands:
                 cl_cont_cands = cont_up_streams
             gated_up = _find_best_gated_cont_upgrade(
                 cl["desc"], cl["f_tr"], cl["f_va"], cl["a_tr"], cl["a_va"],
-                float(cl["r2_tr"]), r2_va, cl_cont_cands,
-                b_dof=b_dof, strict_dof=cfg.strict_dof, min_delta_r2_tr=0.06,
+                float(cl["r2_tr"]), 0.0, cl_cont_cands,
+                b_dof=b_dof, strict_dof=cfg.strict_dof, min_delta_r2_tr=0.06, min_r2_va=None,
             )
             if gated_up is not None:
                 desc_g, fg_tr, fg_va, r2_g_tr, r2_g_va, cont_sn = gated_up
@@ -884,8 +1110,9 @@ def _lift_bgdn_conv_circuits(
                 lk_t = int(cl["desc"][1])
                 tier_up = _try_amplitude_tiered_case(
                     cl["desc"][2], lk_t, x_tr_lags[lk_t], x_va_lags[lk_t],
-                    cl["a_tr"], cl["a_va"], r2_va,
-                    b_dof=b_dof, strict_dof=cfg.strict_dof, tlit_fn=_tlit, isin_lut=isin_lut, min_gain_va=0.08,
+                    cl["a_tr"], cl["a_va"], 0.0,
+                    b_dof=b_dof, strict_dof=cfg.strict_dof, tlit_fn=_tlit, isin_lut=isin_lut,
+                    min_gain_va=0.08, min_r2_va=None,
                 )
                 if tier_up is not None:
                     tiered_ex, f_t_tr, f_t_va, r2_t_tr, r2_t_va, n_tiers = tier_up
@@ -895,6 +1122,11 @@ def _lift_bgdn_conv_circuits(
                     cl["r2_tr"] = r2_t_tr
                     r2_va = r2_t_va
                     tiered_dom = n_tiers + 1
+
+            if r2_va is None:
+                r2_va = _heldout_r2_1d(cl["f_tr"], cl["a_tr"], cl["f_va"], cl["a_va"])
+            if r2_va < min_r2_va_floor:
+                continue
 
             mask_tr = (np.abs(cl["f_tr"]) > 1e-4) if (is_gated_c or tiered_ex is not None) else (cl["f_tr"] > 0.5)
             mask_va = (np.abs(cl["f_va"]) > 1e-4) if (is_gated_c or tiered_ex is not None) else (cl["f_va"] > 0.5)
@@ -961,8 +1193,9 @@ def _lift_bgdn_conv_circuits(
                 is_gated_c = p_it["is_gated_c"]
                 tiered_dom = p_it["tiered_dom"]
                 basis_tag = f"S->{'S+R' if (pol_s != 'none' and pol_r != 'none') else ('R' if pol_r != 'none' else ('S' if pol_s != 'none' else 'latent'))}"
-                ckind_c = "bgdn-gated" if is_gated_c else ("bgdn-tiered" if tiered_dom is not None else "bgdn-conv")
-                pref_c = "gated" if is_gated_c else ("tier" if tiered_dom is not None else f"conv{cl['tau_nz']}")
+                is_pos_c = cl["desc"][0] in ("pos_eq", "pos_lt")
+                ckind_c = "bgdn-pos" if is_pos_c else ("bgdn-gated" if is_gated_c else ("bgdn-tiered" if tiered_dom is not None else "bgdn-conv"))
+                pref_c = cl["sub_tag"] if is_pos_c else ("gated" if is_gated_c else ("tier" if tiered_dom is not None else f"conv{cl['tau_nz']}"))
                 cname = _slug_name(pref_c, cl["slug_tids"], decode_token, used_names)
                 gl = f"{ckind_c} lag-{cl['tau_nz']} ({_gloss_tokens(cl['slug_tids'][:4], decode_token)}, r2_tr={cl['r2_tr']:.2f}, r2_va={r2_va:.2f})"
                 if pol_r != "none":
@@ -1020,8 +1253,90 @@ def _lift_bgdn_conv_circuits(
                         claimed_ov.add((l, hi, ci))
                     elif pts[1] == "MLP":
                         claimed_mlp.add((l, int(pts[2])))
+        if lift_ctx is not None:
+            lift_ctx.evict_cpu(l)
 
     return added
+
+
+def _extract_head_reset_triggers(
+    a_h_tr: np.ndarray | None,
+    b_h_tr: np.ndarray | None,
+    a_peaks: tuple[list[int], list[int]] | None,
+    b_peaks: tuple[list[int], list[int]] | None,
+    x_tr: np.ndarray,
+    pos_map_0: dict[int, np.ndarray],
+    isin_lut: np.ndarray,
+    *,
+    max_tokens: int = 12,
+) -> list[tuple[str, list[int], np.ndarray]]:
+    """Extract head-shared bGDN state-reset / boundary trigger token sets strictly from `a_read`/`b_read` S-lens peaks.
+
+    Fires on heads where:
+      - `alpha_t` drops sharply (`min_alpha < 0.35`, `median_alpha > 0.75`), or
+      - `beta_t` spikes sparsely on boundary tokens (`0.01 <= frac <= 0.30`).
+    Uses ZERO tokenizer string predicates; prunes candidate S-lens peaks directly against `-alpha_t` / `beta_t`.
+    """
+    out: list[tuple[str, list[int], np.ndarray]] = []
+    seen_sets: set[tuple[int, ...]] = set()
+    N_tot = int(x_tr.size)
+    if N_tot < 8:
+        return out
+
+    # 1. Sharp `alpha_t` drop trigger (`min_alpha < 0.35`, `median_alpha > 0.75`) via `a_read` S-lens peaks
+    if a_h_tr is not None and a_peaks is not None:
+        a_min = float(a_h_tr.min())
+        a_med = float(np.median(a_h_tr))
+        if a_min < 0.35 and a_med > 0.75:
+            y_a = (-a_h_tr).reshape(-1).astype(np.float64)
+            y_ac = y_a - y_a.mean()
+            y_ass = float(np.dot(y_ac, y_ac))
+            if y_ass > 1e-10:
+                a_pos_pk, a_neg_pk = a_peaks
+                cand_a = list(dict.fromkeys([*a_pos_pk[:max_tokens], *a_neg_pk[: max(4, max_tokens // 2)]]))
+                pruned_a = _greedy_prune_tokens(
+                    cand_a, pos_map_0, y_ac, y_ass,
+                    max_tokens=max_tokens, first_min_r2=0.04, min_gain=0.015, allow_weak_seed=True,
+                )
+                if pruned_a:
+                    m_a = _fast_isin(x_tr, pruned_a, isin_lut)
+                    cnt_a = int(m_a.sum())
+                    frac_a = cnt_a / float(N_tot)
+                    if cnt_a >= 2 and (0.005 <= frac_a <= 0.35) and (~m_a).any():
+                        if float(a_h_tr[m_a].mean()) < float(a_h_tr[~m_a].mean()) - 0.10:
+                            tk = tuple(pruned_a)
+                            if tk not in seen_sets:
+                                seen_sets.add(tk)
+                                out.append(("alpha-reset", pruned_a, m_a))
+
+    # 2. Sparse `beta_t` boundary spike trigger (`0.01 <= frac <= 0.30`) via `b_read` S-lens peaks
+    if b_h_tr is not None and b_peaks is not None:
+        b_med = float(np.median(b_h_tr))
+        b_q90 = float(np.quantile(b_h_tr, 0.90))
+        b_thr = max(b_med + 0.35, b_q90)
+        spike_frac = float((b_h_tr > b_thr).mean()) if float(b_h_tr.max()) > b_med + 0.25 else 0.0
+        b_pos_pk, b_neg_pk = b_peaks
+        if b_pos_pk and (spike_frac >= 0.005 or float(b_h_tr.std()) > 0.08):
+            y_b = b_h_tr.reshape(-1).astype(np.float64)
+            y_bc = y_b - y_b.mean()
+            y_bss = float(np.dot(y_bc, y_bc))
+            if y_bss > 1e-10:
+                cand_b = list(dict.fromkeys([*b_pos_pk[:max_tokens], *b_neg_pk[: max(4, max_tokens // 2)]]))
+                pruned_b = _greedy_prune_tokens(
+                    cand_b, pos_map_0, y_bc, y_bss,
+                    max_tokens=max_tokens, first_min_r2=0.04, min_gain=0.015, allow_weak_seed=True,
+                )
+                if pruned_b:
+                    m_b = _fast_isin(x_tr, pruned_b, isin_lut)
+                    cnt_b = int(m_b.sum())
+                    frac_b = cnt_b / float(N_tot)
+                    if cnt_b >= 2 and (0.01 <= frac_b <= 0.30) and (~m_b).any():
+                        if float(b_h_tr[m_b].mean()) > float(b_h_tr[~m_b].mean()) + 0.15:
+                            tk = tuple(pruned_b)
+                            if tk not in seen_sets:
+                                seen_sets.add(tk)
+                                out.append(("beta-spike", pruned_b, m_b))
+    return out
 
 
 def _lift_bgdn_multislot_kv(
@@ -1114,9 +1429,39 @@ def _lift_bgdn_multislot_kv(
 
     x_tr_lags = {k: _lag_arr(x_tr, k) for k in range(min(4, T))}
     x_va_lags = {k: _lag_arr(x_va, k) for k in range(min(4, T))}
+    pos_maps_lags = {
+        k: (
+            lift_ctx.lag_pos_map(k)
+            if (lift_ctx is not None and lift_ctx.lag_pos_map(k) is not None)
+            else _build_token_index(arr)
+        )
+        for k, arr in x_tr_lags.items()
+    }
+    pos_map_0 = pos_maps_lags[0]
     isin_lut = _make_isin_lut(max(V, int(W_U_dt.shape[0])), x_tr, x_va)
-    kv_match_tr_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    kv_match_va_cache: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    # Hoist `x_tr`-only document-frequency index ONCE outside layer/head/channel loops!
+    doc_tok_idx: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    if lift_ctx is not None:
+        doc_tok_idx = lift_ctx.doc_token_index()
+    elif vs >= 4 and x_tr.size > 0:
+        _max_tid_tr = int(x_tr.max()) + 1
+        if _max_tid_tr > 0:
+            _b_rep = np.broadcast_to(np.arange(vs, dtype=np.int64)[:, None], x_tr.shape).reshape(-1)
+            _xf = x_tr.reshape(-1)
+            _vf = _xf >= 0
+            if _vf.any():
+                _pairs = np.unique(_b_rep[_vf] * _max_tid_tr + _xf[_vf])
+                _p_docs = _pairs // _max_tid_tr
+                _p_toks = _pairs % _max_tid_tr
+                _u_dt, _inv_dt, _n_docs_dt = np.unique(_p_toks, return_inverse=True, return_counts=True)
+                _keep_dt = (_n_docs_dt >= 2) & (_n_docs_dt <= max(2, int(0.80 * vs)))
+                _u_k = _u_dt[_keep_dt]
+                _n_docs_k = _n_docs_dt[_keep_dt].astype(np.float64)
+                doc_tok_idx = (_p_docs, _u_dt, _inv_dt, _n_docs_dt, _keep_dt, _u_k, _n_docs_k, 1.0 / np.sqrt(np.maximum(_n_docs_k, 1.0)))
+    can_cur_pos = bool(lst.pos_embed or lst.arch != "btga")
+    pos_cands_tr_kv = _positional_desc_cands(x_tr.shape, can_cur_pos=can_cur_pos, use_ape=bool(lst.pos_embed))
+    kv_match_tr_cache: dict[tuple[Any, ...], tuple[dict[str, Any] | None, np.ndarray, np.ndarray]] = {}
+    kv_match_va_cache: dict[tuple[Any, ...], tuple[dict[str, Any] | None, np.ndarray, np.ndarray]] = {}
     added: list[_CircuitEntry] = []
 
     for l in range(l_lo, l_hi):
@@ -1137,6 +1482,32 @@ def _lift_bgdn_multislot_kv(
         ov_va_l = ov_all_l[vs:]
         alpha_all_l = _act_cpu(l, "alpha") if "alpha" in base_run.layers[l] else None
         beta_all_l = _act_cpu(l, "beta") if "beta" in base_run.layers[l] else None
+
+        # [A3a] Pre-peel any remaining BOS-dedicated bGDN OV channels (`E[t=0]/E[t>=1] >= 25`, held-out `r2_va >= 0.70`)
+        if (not last_only_l) and lst.causal and can_cur_pos and T >= 2:
+            from .mlp import _lift_bos_anchor_banks
+            bos_ov_added = _lift_bos_anchor_banks(
+                lst, base_run, x_tr, x_va,
+                dev=dev, dt=dt, cfg=cfg, scores=scores,
+                W_U_dt=W_U_dt, rs_lenses=rs_lenses,
+                layer_range=(l, l + 1),
+                claimed_ov=claimed_ov, claimed_mlp=claimed_mlp,
+                lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+                stream_info=stream_info, stream_exprs=stream_exprs,
+                combine_rules=combine_rules, circuits=circuits, used_names=used_names,
+                rho_out_tr=rho_out_tr, sites=("attn",),
+                decode_token=decode_token, encode_token=encode_token, use_str_lits=use_str_lits,
+                val_kl_on_off=val_kl_on_off, layer_act_cpu=_act_cpu, r_write_dvec=r_write_dvec,
+            )
+            added.extend(bos_ov_added)
+
+        g_all_l, o_pre_all_l, opre_from_div_l = (
+            _extract_bgdn_gate_and_opre(lst, base_run, l, _act_cpu, dev)
+            if (not last_only_l)
+            else (None, None, False)
+        )
+        head_dec_map: dict[int, list[float]] = {}
+        head_bq95_map: dict[int, float] = {}
 
         live_heads = [
             h for h in range(H)
@@ -1291,6 +1662,9 @@ def _lift_bgdn_multislot_kv(
                         rho_eff_val = round(min(0.994, max(0.20, rho_ac)), 4)
                     _add_dec_cand(rho_ac)
 
+            head_dec_map[h] = list(dec_cands)
+            head_bq95_map[h] = float(b_q95)
+
             reset_cands: list[tuple[Any, np.ndarray, np.ndarray, list[int], list[str], str]] = []
             write_cands: list[tuple[Any, np.ndarray, np.ndarray, list[int], list[str], str]] = []
             flip_cands: list[tuple[Any, np.ndarray, np.ndarray, list[int], list[str], str]] = []
@@ -1317,6 +1691,25 @@ def _lift_bgdn_multislot_kv(
                 m_va = _fast_isin(x_va, t_clean, isin_lut)
                 gl_t = label_override if label_override else _gloss_tokens(t_clean[:3], decode_token)
                 dst.append((_in_set("in", t_clean), m_tr, m_va, t_clean, [], gl_t))
+
+            # Head-shared bGDN state-reset triggers strictly from `a_read`/`b_read` S-lens peaks (zero string predicates!)
+            head_reset_triggers = _extract_head_reset_triggers(
+                a_h_tr, b_h_tr,
+                a_peaks_h.get(h), b_peaks_h.get(h),
+                x_tr, pos_map_0, isin_lut, max_tokens=min(12, max_set),
+            )
+            head_reset_tids_set: set[tuple[int, ...]] = set()
+            for trig_tag, trig_toks, trig_m_tr in head_reset_triggers:
+                tk = tuple(trig_toks)
+                head_reset_tids_set.add(tk)
+                seen_rst.add(tk)
+                trig_m_va = _fast_isin(x_va, trig_toks, isin_lut)
+                trig_gl = f"{trig_tag}({_gloss_tokens(trig_toks[:3], decode_token)})"
+                trig_entry = (_in_set("in", trig_toks), trig_m_tr, trig_m_va, trig_toks, [], trig_gl)
+                reset_cands.append(trig_entry)
+                if trig_tag == "beta-spike" and tk not in seen_wr:
+                    seen_wr.add(tk)
+                    write_cands.append(trig_entry)
 
             if h in a_struct_h:
                 for cls_nm, rep_toks, _ in a_struct_h[h]:
@@ -1368,7 +1761,12 @@ def _lift_bgdn_multislot_kv(
                             if b_q95 > 1.25:
                                 flip_cands.append((s_ex, si["bool_tr"], si["bool_va"], [], [sn], sn))
 
-            all_ctrl_cands = write_cands + [rc for rc in reset_cands if not any(rc[3] == wc[3] and rc[4] == wc[4] for wc in write_cands)]
+            # Prioritize head-shared `a_read`/`b_read` reset triggers first in `all_ctrl_cands`
+            all_ctrl_cands = (
+                [rc for rc in reset_cands if tuple(rc[3]) in head_reset_tids_set]
+                + [wc for wc in write_cands if tuple(wc[3]) not in head_reset_tids_set]
+                + [rc for rc in reset_cands if tuple(rc[3]) not in head_reset_tids_set and not any(rc[3] == wc[3] and rc[4] == wc[4] for wc in write_cands)]
+            )
 
             if lift_ctx is not None:
                 ov_sl_h = lift_ctx.ov_slens_peaks(
@@ -1574,11 +1972,9 @@ def _lift_bgdn_multislot_kv(
                     pass_chs = [int(uncl_arr[i]) for i in pos_hit.tolist()]
 
                 bases_e: list[np.ndarray] | None = None
-                f_va_full: np.ndarray | None = None
-                f_va_e: np.ndarray | None = None
                 best_ch = -1
                 best_r2_tr = 0.0
-                best_r2_va = 0.0
+                best_a_tr: np.ndarray | None = None
                 for c_id in pass_chs:
                     if f"L{l} OV {h}.{c_id}" in layer_taken:
                         continue
@@ -1597,34 +1993,32 @@ def _lift_bgdn_multislot_kv(
                             r2_b_max = r2_b
                     if r2_t < r2_b_max + min_gain:
                         continue
-                    if f_va_full is None:
-                        f_va_full = make_f_va()
-                        f_va_e = f_va_full[:, -1:] if last_only_l else f_va_full
-                    assert f_va_e is not None
-                    r2_v = _heldout_r2_1d(f_tr_e, a_tr_c, f_va_e, _get_y_va64(c_id))
-                    if r2_v >= min_r2_va_bg:
-                        best_ch = c_id
-                        best_r2_tr = r2_t
-                        best_r2_va = r2_v
+                    best_ch = c_id
+                    best_r2_tr = r2_t
+                    best_a_tr = a_tr_c
 
                 if best_ch >= 0:
-                    assert f_va_full is not None and f_va_e is not None
-                    winners_h.append({
-                        "kind": kind,
-                        "expr": make_expr(),
-                        "f_tr": f_tr,
-                        "f_va": f_va_full,
-                        "f_tr_e": f_tr_e,
-                        "f_va_e": f_va_e,
-                        "min_gain": min_gain,
-                        "tids": tids,
-                        "deps": deps,
-                        "gl": make_gl(),
-                        "stream_kind": stream_kind,
-                        "c": best_ch,
-                        "r2_tr": best_r2_tr,
-                        "r2_va": best_r2_va,
-                    })
+                    assert best_a_tr is not None
+                    f_va_full = make_f_va()
+                    f_va_e = f_va_full[:, -1:] if last_only_l else f_va_full
+                    best_r2_va = _heldout_r2_1d(f_tr_e, best_a_tr, f_va_e, _get_y_va64(best_ch))
+                    if best_r2_va >= min_r2_va_bg:
+                        winners_h.append({
+                            "kind": kind,
+                            "expr": make_expr(),
+                            "f_tr": f_tr,
+                            "f_va": f_va_full,
+                            "f_tr_e": f_tr_e,
+                            "f_va_e": f_va_e,
+                            "min_gain": min_gain,
+                            "tids": tids,
+                            "deps": deps,
+                            "gl": make_gl(),
+                            "stream_kind": stream_kind,
+                            "c": best_ch,
+                            "r2_tr": best_r2_tr,
+                            "r2_va": best_r2_va,
+                        })
 
             # 0. Native `β ∈ (1, 2)` Householder reflection -> `(prefix-parity pred)`!
             if b_q95 > 1.25:
@@ -1659,34 +2053,78 @@ def _lift_bgdn_multislot_kv(
                     stream_kind="int",
                 )
 
-            # 2. Upstream-driven decay scan -> v4 `(scan~ dec_c seed_stream)` across BOTH `a_med` and `rho_eff`!
-            if dec_cands and up_streams:
-                up_tr_list: list[tuple[str, str, np.ndarray, np.ndarray]] = []
-                for sn, si in up_streams:
-                    s_kind_u = str(si.get("kind", "real"))
-                    s_tr_in = si["act_tr"] if s_kind_u in ("real", "int") else si["bool_tr"].astype(np.float64)
-                    s_va_in = si["act_va"] if s_kind_u in ("real", "int") else si["bool_va"].astype(np.float64)
-                    up_tr_list.append((sn, s_kind_u, s_tr_in, s_va_in))
-                S_up_tr = np.stack([u_it[2] for u_it in up_tr_list], axis=0)
-                for alpha_c in dec_cands:
-                    acc_tr_batch = _sim_accum_decay(alpha_c, S_up_tr)
-                    for ui_s, (sn, s_kind_u, s_tr_in, s_va_in) in enumerate(up_tr_list):
-                        s_scan_ex: Any = (
-                            sn if s_kind_u == "real"
-                            else (["real", sn] if s_kind_u == "int" else ["if", sn, 1.0, 0.0])
-                        )
-                        _score_cand(
-                            kind="topic-state",
-                            f_tr=acc_tr_batch[ui_s],
-                            make_f_va=lambda _a=alpha_c, _v=s_va_in: _sim_accum_decay(_a, _v),
-                            make_bases_tr=lambda _b=s_tr_in: [_b],
-                            make_expr=lambda _a=alpha_c, _ex=s_scan_ex: ["scan~", _a, _ex],
-                            make_gl=lambda _a=alpha_c, _sn=sn: f"scan~({_a}, {_sn})",
-                            min_gain=0.05,
-                            tids=[],
-                            deps=[sn],
-                            stream_kind="real",
-                        )
+            # 2. Upstream-driven slow-EMA & decay scan over committed upstream streams (`seed_streams` / `L00..L_{l-1}`)!
+            # Compute per-channel document-level ICC (`var_between / var_total`) to catch slow topic integrators.
+            doc_icc_h = np.zeros(D, dtype=np.float64)
+            if (not last_only_l) and vs >= 2 and T >= 2:
+                ov_h_3d = ov_tr_l[:, :, h * D : (h + 1) * D].astype(np.float64)
+                ch_mu_doc_h = ov_h_3d.mean(axis=1)
+                var_bet_h = ch_mu_doc_h.var(axis=0)
+                var_tot_h = ov_h_3d.reshape(-1, D).var(axis=0)
+                doc_icc_h = np.where(var_tot_h > 1e-10, var_bet_h / np.maximum(var_tot_h, 1e-10), 0.0)
+            has_high_icc = bool(uncl_arr.size > 0 and (doc_icc_h[uncl_arr] >= 0.15).any())
+
+            if dec_cands and stream_info:
+                ema_up_streams = list(up_streams)
+                seen_up_sn = {sn for sn, _ in ema_up_streams}
+                if (not last_only_l) and (a_med >= 0.70 or has_high_icc) and uncl_arr.size > 0:
+                    ema_ranked = _rank_ema_upstream_streams(
+                        stream_info, l, "attn", x_tr.shape, dec_cands,
+                        a_tr_mat=ov_tr_l[:, :, h * D + uncl_arr].reshape(-1, uncl_arr.size),
+                        w_read_mat=ly.ov[h, uncl_arr, 1].astype(np.float32),
+                        max_k=48, max_pool=256,
+                        bank_route_w_fn=bank_route_w_fn, lift_ctx=lift_ctx, device=dev,
+                    )
+                    for sn_e, si_e in ema_ranked:
+                        if sn_e not in seen_up_sn:
+                            seen_up_sn.add(sn_e)
+                            ema_up_streams.append((sn_e, si_e))
+                if ema_up_streams:
+                    up_tr_list: list[tuple[str, str, np.ndarray, np.ndarray]] = []
+                    for sn, si in ema_up_streams:
+                        s_kind_u = str(si.get("kind", "real"))
+                        s_tr_in = si["act_tr"] if s_kind_u in ("real", "int") else si["bool_tr"].astype(np.float64)
+                        s_va_in = si["act_va"] if s_kind_u in ("real", "int") else si["bool_va"].astype(np.float64)
+                        up_tr_list.append((sn, s_kind_u, s_tr_in, s_va_in))
+                    S_up_tr = np.stack([u_it[2] for u_it in up_tr_list], axis=0)
+                    for alpha_c in dec_cands:
+                        acc_tr_batch = _sim_accum_decay(alpha_c, S_up_tr)
+                        ema_tr_batch = (1.0 - alpha_c) * acc_tr_batch
+                        for ui_s, (sn, s_kind_u, s_tr_in, s_va_in) in enumerate(up_tr_list):
+                            s_scan_ex: Any = (
+                                sn if s_kind_u == "real"
+                                else (["real", sn] if s_kind_u == "int" else ["if", sn, 1.0, 0.0])
+                            )
+                            # Emit canonical `(ema dec_c s_up)` for slow-EMA document integrators!
+                            _score_cand(
+                                kind="bgdn-ema",
+                                f_tr=ema_tr_batch[ui_s],
+                                make_f_va=lambda _a=alpha_c, _v=s_va_in: (1.0 - _a) * _sim_accum_decay(_a, _v),
+                                make_bases_tr=lambda _b=s_tr_in: [_b],
+                                make_expr=lambda _a=alpha_c, _ex=s_scan_ex: ["ema", _a, _ex],
+                                make_gl=lambda _a=alpha_c, _sn=sn: f"ema({_a}, {_sn})",
+                                min_gain=0.05,
+                                tids=[],
+                                deps=[sn],
+                                stream_kind="real",
+                            )
+
+            # 2b. NoPE / APE positional & BOS detectors (`(= (cur-pos) 0)`, `(< (cur-pos) k)`)
+            if pos_cands_tr_kv and (not last_only_l):
+                for p_desc, p_mask_tr, p_tag in pos_cands_tr_kv:
+                    p_f_tr = p_mask_tr.astype(np.float64)
+                    _score_cand(
+                        kind="bgdn-pos",
+                        f_tr=p_f_tr,
+                        make_f_va=lambda _d=p_desc: _eval_desc_split(_d, x_va_lags, stream_info, "va", isin_lut),
+                        make_bases_tr=lambda: [],
+                        make_expr=lambda _d=p_desc: _materialize_desc(_d, _in_set, None),
+                        make_gl=lambda _t=p_tag: _t,
+                        min_gain=0.0,
+                        tids=[],
+                        deps=[],
+                        stream_kind="bool",
+                    )
 
             # 3. Dynamic `α_t` boundary-triggered partial decay for dict lookup
             dyn_dec_expr: Any = 1 if a_med >= 0.94 else round(min(0.994, max(0.20, float(a_med))), 3)
@@ -1705,37 +2143,14 @@ def _lift_bgdn_multislot_kv(
 
             # 4. Per-channel conv lags (`v_conv[h, c]`, `k_conv[h, c]`, `q_conv[h, c]`), latch & associative dict
             dict_mode = "flip" if b_q95 > 1.5 else ("add" if b_med < 0.35 else "overwrite")
-            W_dec_tr, log_c_tr = _precompute_kv_decay(dec_sim_tr, T, dict_mode)
-            kv_dec_va_box: list[tuple[np.ndarray | float | None, tuple[np.ndarray, np.ndarray | None] | None]] = []
-            kv_weights_tr_cache: dict[tuple[Any, ...], np.ndarray] = {}
-            kv_weights_va_cache: dict[tuple[Any, ...], np.ndarray] = {}
+            need_kv_idx = dict_mode != "overwrite"
+            _, log_c_tr = _precompute_kv_decay(dec_sim_tr, T, dict_mode)
+            kv_dec_va_box: list[tuple[None, tuple[str, Any, Any]]] = []
 
-            def _get_kv_dec_va() -> tuple[np.ndarray | float | None, tuple[np.ndarray, np.ndarray | None] | None]:
+            def _get_kv_dec_va() -> tuple[None, tuple[str, Any, Any]]:
                 if not kv_dec_va_box:
                     kv_dec_va_box.append(_precompute_kv_decay(dec_sim_va, T, dict_mode))
                 return kv_dec_va_box[0]
-
-            def _get_kv_weights_tr(mk_k: tuple[Any, ...], valid_tr: np.ndarray) -> np.ndarray | None:
-                if dict_mode not in ("add", "flip"):
-                    return None
-                wk = (mk_k, dict_mode)
-                w = kv_weights_tr_cache.get(wk)
-                if w is None:
-                    assert W_dec_tr is not None
-                    w = _precompute_kv_weights(valid_tr, W_dec_tr, dict_mode)
-                    kv_weights_tr_cache[wk] = w
-                return w
-
-            def _get_kv_weights_va(mk_k: tuple[Any, ...], valid_va: np.ndarray, w_va_d: np.ndarray | float | None) -> np.ndarray | None:
-                if dict_mode not in ("add", "flip"):
-                    return None
-                wk = (mk_k, dict_mode)
-                w = kv_weights_va_cache.get(wk)
-                if w is None:
-                    assert w_va_d is not None
-                    w = _precompute_kv_weights(valid_va, w_va_d, dict_mode)
-                    kv_weights_va_cache[wk] = w
-                return w
 
             for idx_c, c in enumerate(unclaimed_chs):
                 if not bool(valid_ch_mask[c]) or float(coupled_ov_e[c]) < 1e-6:
@@ -1803,22 +2218,28 @@ def _lift_bgdn_multislot_kv(
                     ))
 
                 use_soft_l = a_med < 0.90
-                for w_ex, w_tr, w_va, w_tids, w_deps, w_gl in all_ctrl_cands[:3]:
-                    for make_v_ex, vv_tr, get_vv_va, v_tids, v_deps, make_v_gl, v_kind in val_cands_c[:2]:
+                ctrl_cap = 5 if head_reset_tids_set else 3
+                val_cap = 3 if head_reset_tids_set else 2
+                for w_ex, w_tr, w_va, w_tids, w_deps, w_gl in all_ctrl_cands[:ctrl_cap]:
+                    is_hr = bool(w_tids) and (tuple(w_tids) in head_reset_tids_set)
+                    emit_soft_l = use_soft_l or is_hr
+                    for make_v_ex, vv_tr, get_vv_va, v_tids, v_deps, make_v_gl, v_kind in val_cands_c[:val_cap]:
                         v_is_real = v_kind == "real"
                         l_tr, _ = _sim_latch_val(w_tr, vv_tr)
-                        latch_sk = "real" if use_soft_l else v_kind
+                        latch_sk = "real" if emit_soft_l else v_kind
 
                         def _mk_latch_ex(
                             _w_ex: Any = w_ex,
                             _mv: Callable[[], Any] = make_v_ex,
                             _vr: bool = v_is_real,
-                            _soft: bool = use_soft_l,
+                            _vk: str = v_kind,
+                            _soft: bool = emit_soft_l,
                         ) -> Any:
                             v_ex_r = _mv()
                             if _soft:
                                 return ["latch~", ["if", _w_ex, 1.0, 0.0], v_ex_r if _vr else ["real", v_ex_r]]
-                            return ["latch", _w_ex, v_ex_r, 0.0 if _vr else "'none"]
+                            l_def: Any = 0.0 if _vr else (False if _vk == "bool" else "'none")
+                            return ["latch", _w_ex, v_ex_r, l_def]
 
                         _score_cand(
                             kind="bgdn-latch",
@@ -1844,17 +2265,17 @@ def _lift_bgdn_multislot_kv(
                             return ["ref", [op_d, dyn_dec_expr, k_e, v_real_ex, f"'{dict_mode}"], q_e]
                         return ["ref", ["scan-dict~", dyn_dec_expr, k_e, v_real_ex], q_e]
 
-                    mk_key = ("tok", k_lk, q_lk)
-                    if mk_key not in kv_match_tr_cache:
-                        kv_match_tr_cache[mk_key] = _sim_kv_match(k_arr_tr, q_arr_tr)
-                    pm_tr_kv = kv_match_tr_cache[mk_key]
-                    w_tr_kv = _get_kv_weights_tr(mk_key, pm_tr_kv[0])
+                    mk_key = ("tok", k_lk, q_lk, id(log_c_tr[2][1]) if log_c_tr[0] == "array" else 0)
+                    seg_tr_kv = log_c_tr[2][1] if log_c_tr[0] == "array" else None
+                    pm_tr_kv = kv_match_tr_cache.get(mk_key)
+                    if pm_tr_kv is None or (need_kv_idx and pm_tr_kv[0] is None):
+                        pm_tr_kv = _sim_kv_match(k_arr_tr, q_arr_tr, seg_id=seg_tr_kv, need_index=need_kv_idx)
+                        kv_match_tr_cache[mk_key] = pm_tr_kv
                     for make_v_ex, vv_tr, get_vv_va, v_tids, v_deps, make_v_gl, v_kind in val_cands_c[:2]:
                         kv_tr, _ = _sim_kv_get(
                             k_arr_tr, vv_tr, q_arr_tr,
                             decay=dec_sim_tr, mode=dict_mode, precomputed_match=pm_tr_kv,
-                            precomputed_W_dec=W_dec_tr, precomputed_log_c=log_c_tr,
-                            precomputed_weights=w_tr_kv,
+                            precomputed_log_c=log_c_tr,
                         )
 
                         def _mk_kv_va(
@@ -1862,17 +2283,19 @@ def _lift_bgdn_multislot_kv(
                             _ka: np.ndarray = k_arr_va,
                             _qa: np.ndarray = q_arr_va,
                             _gvva: Callable[[], np.ndarray] = get_vv_va,
+                            _ni: bool = need_kv_idx,
                         ) -> np.ndarray:
-                            if _mk not in kv_match_va_cache:
-                                kv_match_va_cache[_mk] = _sim_kv_match(_ka, _qa)
-                            pm_va_kv = kv_match_va_cache[_mk]
-                            w_va_d, lc_va_d = _get_kv_dec_va()
-                            w_va_kv = _get_kv_weights_va(_mk, pm_va_kv[0], w_va_d)
+                            _, lc_va_d = _get_kv_dec_va()
+                            seg_va_kv = lc_va_d[2][1] if lc_va_d[0] == "array" else None
+                            mk_va = (_mk[0], _mk[1], _mk[2], id(seg_va_kv) if seg_va_kv is not None else 0)
+                            pm_va_kv = kv_match_va_cache.get(mk_va)
+                            if pm_va_kv is None or (_ni and pm_va_kv[0] is None):
+                                pm_va_kv = _sim_kv_match(_ka, _qa, seg_id=seg_va_kv, need_index=_ni)
+                                kv_match_va_cache[mk_va] = pm_va_kv
                             return _sim_kv_get(
                                 _ka, _gvva(), _qa,
                                 decay=dec_sim_va, mode=dict_mode, precomputed_match=pm_va_kv,
-                                precomputed_W_dec=w_va_d, precomputed_log_c=lc_va_d,
-                                precomputed_weights=w_va_kv,
+                                precomputed_log_c=lc_va_d,
                             )[0]
 
                         _score_cand(
@@ -1896,19 +2319,21 @@ def _lift_bgdn_multislot_kv(
                         sk_v_tr, sk_v_va, sq_v_tr, sq_v_va,
                         skq_deps,
                     ) in sem_kq_pairs[:4]:
-                        smk_key = ("stream", sk_tag, sq_tag)
-                        if smk_key not in kv_match_tr_cache:
-                            kv_match_tr_cache[smk_key] = _sim_kv_match(
-                                sk_tr, sq_tr, k_valid=sk_v_tr, q_valid=sq_v_tr,
+                        seg_tr_s = log_c_tr[2][1] if log_c_tr[0] == "array" else None
+                        smk_key = ("stream", sk_tag, sq_tag, id(seg_tr_s) if seg_tr_s is not None else 0)
+                        pm_tr_s = kv_match_tr_cache.get(smk_key)
+                        if pm_tr_s is None or (need_kv_idx and pm_tr_s[0] is None):
+                            pm_tr_s = _sim_kv_match(
+                                sk_tr, sq_tr, k_valid=sk_v_tr, q_valid=sq_v_tr, seg_id=seg_tr_s, need_index=need_kv_idx,
                             )
-                        pm_tr_s = kv_match_tr_cache[smk_key]
-                        w_tr_s = _get_kv_weights_tr(smk_key, pm_tr_s[0])
+                            kv_match_tr_cache[smk_key] = pm_tr_s
                         for make_v_ex, vv_tr, get_vv_va, v_tids, v_deps, make_v_gl, v_kind in val_cands_c[:2]:
                             kv_tr_s, _ = _sim_kv_get(
                                 sk_tr, vv_tr, sq_tr,
-                                decay=dec_sim_tr, mode=dict_mode, precomputed_match=pm_tr_s,
-                                precomputed_W_dec=W_dec_tr, precomputed_log_c=log_c_tr,
-                                precomputed_weights=w_tr_s,
+                                decay=dec_sim_tr, mode=dict_mode,
+                                k_valid=sk_v_tr, q_valid=sq_v_tr,
+                                precomputed_match=pm_tr_s,
+                                precomputed_log_c=log_c_tr,
                             )
 
                             def _mk_sem_kv_va(
@@ -1918,19 +2343,23 @@ def _lift_bgdn_multislot_kv(
                                 _skva: np.ndarray = sk_v_va,
                                 _sqva: np.ndarray = sq_v_va,
                                 _gvva: Callable[[], np.ndarray] = get_vv_va,
+                                _ni: bool = need_kv_idx,
                             ) -> np.ndarray:
-                                if _mk not in kv_match_va_cache:
-                                    kv_match_va_cache[_mk] = _sim_kv_match(
-                                        _ska, _sqa, k_valid=_skva, q_valid=_sqva,
+                                _, lc_va_d = _get_kv_dec_va()
+                                seg_va_s = lc_va_d[2][1] if lc_va_d[0] == "array" else None
+                                smk_va = (_mk[0], _mk[1], _mk[2], id(seg_va_s) if seg_va_s is not None else 0)
+                                pm_va_s = kv_match_va_cache.get(smk_va)
+                                if pm_va_s is None or (_ni and pm_va_s[0] is None):
+                                    pm_va_s = _sim_kv_match(
+                                        _ska, _sqa, k_valid=_skva, q_valid=_sqva, seg_id=seg_va_s, need_index=_ni,
                                     )
-                                pm_va_s = kv_match_va_cache[_mk]
-                                w_va_d, lc_va_d = _get_kv_dec_va()
-                                w_va_s = _get_kv_weights_va(_mk, pm_va_s[0], w_va_d)
+                                    kv_match_va_cache[smk_va] = pm_va_s
                                 return _sim_kv_get(
                                     _ska, _gvva(), _sqa,
-                                    decay=dec_sim_va, mode=dict_mode, precomputed_match=pm_va_s,
-                                    precomputed_W_dec=w_va_d, precomputed_log_c=lc_va_d,
-                                    precomputed_weights=w_va_s,
+                                    decay=dec_sim_va, mode=dict_mode,
+                                    k_valid=_skva, q_valid=_sqva,
+                                    precomputed_match=pm_va_s,
+                                    precomputed_log_c=lc_va_d,
                                 )[0]
 
                             _score_cand(
@@ -1963,7 +2392,7 @@ def _lift_bgdn_multislot_kv(
                     seen_ve: set[tuple[int, tuple[int, ...]]] = set()
 
                     def _add_ve(lk_e: int, toks_e: list[int], cls_lbl: str | None = None, *, limit: int = 6) -> None:
-                        if not toks_e or lk_e not in x_tr_lags or len(v_ema_cands) >= 5:
+                        if not toks_e or lk_e not in x_tr_lags or len(v_ema_cands) >= 8:
                             return
                         tc_e = list(dict.fromkeys(int(t) for t in toks_e))[:limit]
                         key_e = (lk_e, tuple(tc_e))
@@ -2004,6 +2433,49 @@ def _lift_bgdn_multislot_kv(
                     for lk_s in (0, 1):
                         for psgn_s in (1, -1):
                             _add_ve(lk_s, _stream_lag_toks(stream_stats, l, "ov", u_c, psgn_s, lk_s, 6))
+
+                    # High-ICC document-level topic token clusters (`doc_icc >= 0.15`)!
+                    if (not last_only_l) and vs >= 4 and float(doc_icc_h[c]) >= 0.15:
+                        a_tr_c, y_c_c, y_ss_c = _get_y_tr64(c)
+                        dec_ref = dec_cands[0]
+                        prev_c = np.zeros_like(a_tr_c)
+                        prev_c[:, 1:] = a_tr_c[:, :-1]
+                        innov_c = a_tr_c - dec_ref * prev_c
+                        for sgn_i in (1.0, -1.0):
+                            inn_toks = _top_firing_tokens(innov_c * sgn_i, x_tr, max_tokens=min(12, max_set))
+                            if inn_toks:
+                                _add_ve(0, inn_toks, cls_lbl="icc-topic", limit=min(12, max_set))
+                        # Document-enriched token cluster: reuse hoisted `doc_tok_idx` + exploit EMA linearity!
+                        doc_mu_c = a_tr_c.mean(axis=1)
+                        doc_z_c = doc_mu_c - float(doc_mu_c.mean())
+                        if float(doc_z_c.std()) > 1e-6 and doc_tok_idx is not None:
+                            p_docs, u_dt, inv_dt, _, keep_dt, u_k, _, inv_sqrt_n_docs_k = doc_tok_idx
+                            if u_k.size > 0:
+                                z_sum_dt = np.bincount(inv_dt, weights=doc_z_c[p_docs], minlength=u_dt.size)
+                                sc_dt = z_sum_dt[keep_dt] * inv_sqrt_n_docs_k
+                                for sgn_d in (1.0, -1.0):
+                                    ord_d = np.argsort(-(sc_dt * sgn_d))[: min(16, max_set)]
+                                    cand_d = [int(u_k[i]) for i in ord_d.tolist() if float(sc_dt[i] * sgn_d) > 0.0]
+                                    if not cand_d:
+                                        continue
+                                    # Precompute disjoint token EMAs ONCE and accumulate via EMA linearity `O(vs * T)`!
+                                    cand_arr = np.asarray(cand_d, dtype=x_tr.dtype)
+                                    M_cand = (x_tr[None, :, :] == cand_arr[:, None, None]).astype(np.float64)
+                                    ema_cands = _sim_ema_decay(dec_ref, M_cand)
+                                    kept_icc: list[int] = []
+                                    ema_cur = np.zeros((vs, T), dtype=np.float64)
+                                    cur_r2_icc = 0.0
+                                    for ci_d, tid_d in enumerate(cand_d):
+                                        if len(kept_icc) >= min(12, max_set):
+                                            break
+                                        ema_try = ema_cur + ema_cands[ci_d]
+                                        r2_try = _unsigned_r2_1d(ema_try, y_c_c, y_ss_c)
+                                        if (not kept_icc and r2_try >= 0.08) or (kept_icc and r2_try >= cur_r2_icc + 0.015):
+                                            kept_icc.append(tid_d)
+                                            ema_cur = ema_try
+                                            cur_r2_icc = r2_try
+                                    if kept_icc:
+                                        _add_ve(0, kept_icc, cls_lbl="icc-topic", limit=min(12, max_set))
 
                     if not v_ema_cands:
                         continue
@@ -2303,7 +2775,7 @@ def _lift_bgdn_multislot_kv(
                 pref_map = {
                     "bgdn-counter": "since", "bgdn-latch": "latch", "bgdn-kv": "kv",
                     "topic-state": "acc", "bgdn-parity": "parity", "bgdn-ema": "ema",
-                    "bgdn-depth": "depth",
+                    "bgdn-depth": "depth", "bgdn-pos": "pos",
                 }
                 for p_it, (pol_r, tgt_r, _, mean_r) in zip(pending_kv, kv_sharps):
                     w_item = p_it["w_item"]
@@ -2363,6 +2835,1142 @@ def _lift_bgdn_multislot_kv(
                             hi, ci = (int(z) for z in pts[2].split(".", 1))
                             claimed_ov.add((l, hi, ci))
 
+            # [A2b] Slow-head spectral signed-EMA & positional clock lifting (`rho_eff >= 0.85` and `ac1 >= 0.65`, SVD on `o_pre` t >= 1!)
+            rem_chs_h = [
+                c for c in range(D)
+                if (l, h, c) not in claimed_ov and f"L{l} OV {h}.{c}" not in layer_taken and ly.ov[h, c, 2].any()
+            ]
+            # When `o_pre` is available, `a_med` reflects the true pre-gate recurrence decay (post-gate `ov` ac1 is diluted by `g`)!
+            rho_head_val = (
+                max(float(rho_eff_val), float(a_med))
+                if (rho_eff_val is not None and o_pre_all_l is not None)
+                else (float(rho_eff_val) if rho_eff_val is not None else float(a_med))
+            )
+            if (not last_only_l) and T >= 3 and vs >= 4 and len(rem_chs_h) >= 2 and rho_head_val >= 0.85:
+                spec_added = _lift_bgdn_slow_spectral_ema(
+                    lst, ly, l, h, rem_chs_h,
+                    ov_tr_l=ov_tr_l, ov_va_l=ov_va_l,
+                    o_pre_tr=(None if o_pre_all_l is None else o_pre_all_l[:vs]),
+                    o_pre_va=(None if o_pre_all_l is None else o_pre_all_l[vs:]),
+                    x_tr=x_tr, x_va=x_va,
+                    rho_head=rho_head_val, a_mean=a_mean,
+                    dev=dev, dt=dt, cfg=cfg, scores=scores,
+                    W_U_dt=W_U_dt,
+                    sr_batch_fn=lambda Wc: _sr_batch(l, Wc),
+                    rw_d_fn=lambda v: _rw_d(l, "attn", v),
+                    in_set_fn=_in_set, isin_lut=isin_lut,
+                    claimed_ov=claimed_ov, layer_taken=layer_taken,
+                    lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+                    stream_info=stream_info, stream_exprs=stream_exprs,
+                    combine_rules=combine_rules, circuits=circuits, used_names=used_names,
+                    rho_out_tr=rho_out_tr, decode_token=decode_token,
+                    val_kl_on_off=val_kl_on_off if (run_causal and n_causal_checks < max_causal_per_layer) else None,
+                    doc_tok_idx=doc_tok_idx,
+                )
+                added.extend(spec_added)
+
+        # [A2a] Pre-gate vs. post-gate bilinear factoring (`g * o_pre`) on remaining high-kurtosis unclaimed OV channels!
+        if (not last_only_l) and g_all_l is not None and o_pre_all_l is not None and T >= 2:
+            bilin_added = _lift_bgdn_bilinear_factored(
+                lst, ly, l,
+                ov_tr_l=ov_tr_l, ov_va_l=ov_va_l,
+                g_tr_l=g_all_l[:vs], g_va_l=g_all_l[vs:],
+                o_pre_tr_l=o_pre_all_l[:vs], o_pre_va_l=o_pre_all_l[vs:],
+                opre_from_div=opre_from_div_l,
+                x_tr=x_tr, x_va=x_va,
+                x_tr_lags=x_tr_lags, x_va_lags=x_va_lags,
+                pos_maps_lags=pos_maps_lags,
+                head_dec_map=head_dec_map, head_bq95_map=head_bq95_map,
+                dev=dev, dt=dt, cfg=cfg, scores=scores,
+                W_U_dt=W_U_dt,
+                sr_batch_fn=lambda Wc: _sr_batch(l, Wc),
+                rw_d_fn=lambda v: _rw_d(l, "attn", v),
+                in_set_fn=_in_set, isin_lut=isin_lut,
+                claimed_ov=claimed_ov, layer_taken=layer_taken,
+                lifted_unit_dof=lifted_unit_dof, unit_to_stream=unit_to_stream,
+                stream_info=stream_info, stream_exprs=stream_exprs,
+                combine_rules=combine_rules, circuits=circuits, used_names=used_names,
+                rho_out_tr=rho_out_tr,
+                scan_all_band_units=scan_all_band_units,
+                decode_token=decode_token,
+                val_kl_on_off=val_kl_on_off if (run_causal and n_causal_checks < max_causal_per_layer) else None,
+                materialize_stream=_mat,
+                lift_ctx=lift_ctx,
+                bank_route_w_fn=bank_route_w_fn,
+            )
+            added.extend(bilin_added)
+
+        if lift_ctx is not None:
+            lift_ctx.evict_cpu(l)
+
     kv_match_tr_cache.clear()
     kv_match_va_cache.clear()
+    return added
+
+
+def _extract_bgdn_gate_and_opre(
+    lst: asm.Listing,
+    base_run: interp.Run,
+    l: int,
+    act_cpu_fn: Callable[[int, str], np.ndarray],
+    dev: torch.device,
+) -> tuple[np.ndarray | None, np.ndarray | None, bool]:
+    """Extract `(g_all, o_pre_all, opre_from_div)` each `[B, Tq, H*D]` float32 for `bgdn` layer `l`.
+
+    Uses cached `"gate"` / `"o"` / `"out_raw"` when exposed in `base_run.layers[l]`, falls back to
+    `g = sigmoid(rms_norm(r_attn) @ W_g.T)` and `o_pre = ov / clamp(g, 1e-3)` on `g > 0.05`.
+    """
+    ly = lst.layers[l]
+    ly_d = base_run.layers[l]
+    H, D, d = ly.heads, ly.head_dim, lst.d
+    HD = H * D
+    ov_all = act_cpu_fn(l, "ov")
+    B_all, Tq = int(ov_all.shape[0]), int(ov_all.shape[1])
+
+    g_all: np.ndarray | None = None
+    if "gate" in ly_d:
+        g_all = act_cpu_fn(l, "gate").reshape(B_all, Tq, HD).astype(np.float32, copy=False)
+    elif "g" in ly_d:
+        g_all = act_cpu_fn(l, "g").reshape(B_all, Tq, HD).astype(np.float32, copy=False)
+    elif f"L{l} attn" in base_run.resid and ly.ov[:, :, 0].any():
+        r_in = base_run.resid[f"L{l} attn"]
+        if int(r_in.shape[0]) == B_all:
+            if int(r_in.shape[1]) != Tq and Tq == 1:
+                r_in = r_in[:, -1:]
+            if int(r_in.shape[1]) == Tq:
+                with torch.no_grad():
+                    r_f = r_in.detach().to(device=dev, dtype=torch.float32)
+                    if float(r_f.abs().max().item()) > 1e-8:
+                        nr = F.rms_norm(r_f, (d,), None, asm.EPS)
+                        Wg = torch.as_tensor(
+                            np.ascontiguousarray(ly.ov[:, :, 0].reshape(HD, d), dtype=np.float32),
+                            device=dev,
+                            dtype=torch.float32,
+                        )
+                        g_all = torch.sigmoid(nr @ Wg.T).cpu().numpy()
+                        del nr, Wg
+                    del r_f
+
+    o_pre_all: np.ndarray | None = None
+    opre_from_div = False
+    if "o" in ly_d:
+        o_pre_all = act_cpu_fn(l, "o").reshape(B_all, Tq, HD).astype(np.float32, copy=False)
+    elif "out_raw" in ly_d:
+        oraw = act_cpu_fn(l, "out_raw").reshape(B_all, Tq, H, D).astype(np.float64, copy=False)
+        rms = np.sqrt(np.mean(oraw * oraw, axis=-1, keepdims=True) + asm.EPS)
+        o_pre_all = (oraw / rms).astype(np.float32).reshape(B_all, Tq, HD)
+    elif g_all is not None:
+        o_pre_all = np.where(g_all > 0.05, ov_all / np.maximum(g_all, 1e-3), 0.0).astype(np.float32)
+        opre_from_div = True
+
+    if o_pre_all is not None and g_all is None:
+        nz = np.abs(o_pre_all) > 1e-4
+        if int(nz.sum()) >= 16:
+            g_est = np.where(nz, np.clip(ov_all / np.where(nz, o_pre_all, 1.0), 0.0, 1.0), 0.0).astype(np.float32)
+            if float(np.std(g_est[nz])) > 1e-3:
+                g_all = g_est
+
+    return g_all, o_pre_all, opre_from_div
+
+
+def _lift_bgdn_slow_spectral_ema(
+    lst: asm.Listing,
+    ly: asm.Layer,
+    l: int,
+    h: int,
+    unclaimed_chs: list[int],
+    *,
+    ov_tr_l: np.ndarray,
+    ov_va_l: np.ndarray,
+    o_pre_tr: np.ndarray | None,
+    o_pre_va: np.ndarray | None,
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+    rho_head: float,
+    a_mean: float,
+    dev: torch.device,
+    dt: torch.dtype,
+    cfg: DecompileConfig,
+    scores: dict[str, np.ndarray],
+    W_U_dt: torch.Tensor,
+    sr_batch_fn: Callable[[np.ndarray], torch.Tensor],
+    rw_d_fn: Callable[[np.ndarray], np.ndarray],
+    in_set_fn: Callable[[Any, list[int]], Any],
+    isin_lut: np.ndarray,
+    claimed_ov: set[tuple[int, int, int]],
+    layer_taken: set[str],
+    lifted_unit_dof: dict[str, int],
+    unit_to_stream: dict[str, str],
+    stream_info: dict[str, dict[str, Any]],
+    stream_exprs: list[tuple[str, Any, str, str]],
+    combine_rules: list[tuple[Any, str]],
+    circuits: list[_CircuitEntry],
+    used_names: set[str],
+    rho_out_tr: float,
+    decode_token: Callable[[int], str] | None = None,
+    val_kl_on_off: Callable[..., tuple[float, float]] | None = None,
+    doc_tok_idx: tuple[Any, ...] | None = None,
+) -> list[_CircuitEntry]:
+    """[A2b] Slow-head spectral signed-EMA topic lifting (`rho_eff >= 0.85` and `ac1 >= 0.65`, SVD on `o_pre` t >= 1).
+
+    Extracts top-`k` (`k <= 4`) SVD modes of `o_pre` on `t >= 1` via `_top_eigvecs_subspace_iter`, selects
+    positive/negative driving tokens strictly from `v_conv` S-lens weights + `x_tr` correlation (zero
+    tokenizer string predicates, `|S_pos| + |S_neg| <= 16`, greedily pruned via linear EMA addition on
+    internal train split `[:vs//2]` vs `[vs//2:vs]`), and gates strictly on held-out `r2_va >= 0.25`.
+    """
+    vs, T = int(x_tr.shape[0]), int(x_tr.shape[1])
+    Bv = int(x_va.shape[0])
+    D, d = ly.head_dim, lst.d
+    if T < 3 or vs < 4 or len(unclaimed_chs) < 2 or rho_head < 0.85:
+        return []
+
+    src_tr = o_pre_tr if o_pre_tr is not None else ov_tr_l
+    src_va = o_pre_va if o_pre_va is not None else ov_va_l
+    u_cols = [h * D + c for c in unclaimed_chs]
+    Y_tr_full = src_tr[:, :, u_cols].astype(np.float64, copy=False)  # [vs, T, U]
+    Y_va_full = src_va[:, :, u_cols].astype(np.float64, copy=False)  # [Bv, T, U]
+    Y_tr_1 = Y_tr_full[:, 1:, :]  # strictly t >= 1
+
+    # Compute energy-weighted basis-invariant lag-1 autocorrelation `ac1` across unclaimed channels on `t >= 1`
+    Yc_1 = Y_tr_1 - Y_tr_1.mean(axis=(0, 1), keepdims=True)
+    c0_ch = np.mean(Yc_1 * Yc_1, axis=(0, 1))
+    c1_ch = np.mean(Yc_1[:, 1:, :] * Yc_1[:, :-1, :], axis=(0, 1))
+    alive_ac = c0_ch > 1e-10
+    if int(alive_ac.sum()) < 2:
+        return []
+    ac1_h = float(np.sum(c1_ch[alive_ac]) / max(float(np.sum(c0_ch[alive_ac])), 1e-12))
+
+    # Top-k (k <= 4) SVD modes of `o_pre` on `t >= 1` via fast `[U, U]` Gram + `_top_eigvecs_subspace_iter`
+    U_n = len(unclaimed_chs)
+    X_1 = Yc_1.reshape(-1, U_n).astype(np.float32)
+    G_h = torch.from_numpy((X_1.T @ X_1).astype(np.float32))
+    k_modes = min(4, U_n)
+    V_modes = _top_eigvecs_subspace_iter(G_h, k_modes, oversample=8, n_iter=3, seed=0).cpu().numpy().astype(np.float64)
+    mu_ch = Y_tr_1.mean(axis=(0, 1))  # [U]
+
+    # Check mode-0 lag-1 autocorrelation on `t >= 1` so heads with a slow dominant subspace aren't masked by fast channels
+    z0_1 = (Y_tr_1 - mu_ch[None, None, :]) @ V_modes[:, 0]
+    z0_c = z0_1 - z0_1.mean()
+    z0_c0 = float(np.mean(z0_c * z0_c))
+    ac1_m0 = float(np.mean(z0_c[:, 1:] * z0_c[:, :-1]) / max(z0_c0, 1e-12)) if z0_c0 > 1e-10 else 0.0
+    if max(ac1_h, ac1_m0) < 0.65:
+        return []
+
+    # Batch `v_conv` S-lens projections across all `k_modes` (<= 4 rows!)
+    v_conv_sums = np.array(
+        [
+            (float(ly.v_conv[h, c].sum()) if (ly.v_conv is not None and abs(float(ly.v_conv[h, c].sum())) > 1e-4) else 1.0)
+            for c in unclaimed_chs
+        ],
+        dtype=np.float64,
+    )
+    W_v_h = ly.ov[h, unclaimed_chs, 1].astype(np.float64) * v_conv_sums[:, None]  # [U, d]
+    W_v_modes = (V_modes.T @ W_v_h).astype(np.float32)  # [k_modes, d]
+    sr_modes_t = sr_batch_fn(W_v_modes)  # [k_modes, V]
+    sr_peaks_modes = _extract_slens_peaks_batch(sr_modes_t, max_tokens=16)
+    k_sr_top = min(16, int(sr_modes_t.shape[1]))
+    sr_top_pos_all = torch.topk(sr_modes_t.float(), k=k_sr_top, dim=-1, largest=True, sorted=True).indices.cpu().numpy()
+    sr_top_neg_all = torch.topk(sr_modes_t.float(), k=k_sr_top, dim=-1, largest=False, sorted=True).indices.cpu().numpy()
+    del sr_modes_t
+
+    rho = round(min(0.994, max(0.85, float(rho_head))), 3)
+    vs_in = max(2, vs // 2)
+    # Build internal-train document-token index on `[:vs_in]` (zero leakage into `[vs_in:vs]` or `[vs:]`!)
+    x_in_a = x_tr[:vs_in, 1:]
+    max_tid_a = int(x_in_a.max()) + 1 if x_in_a.size else 1
+    doc_ids_a = np.broadcast_to(np.arange(vs_in, dtype=np.int64)[:, None], x_in_a.shape).reshape(-1)
+    pairs_a = np.unique(doc_ids_a * max_tid_a + x_in_a.reshape(-1))
+    p_docs_a = pairs_a // max_tid_a
+    p_toks_a = pairs_a % max_tid_a
+    u_dt_a, inv_dt_a, n_docs_a = np.unique(p_toks_a, return_inverse=True, return_counts=True)
+    keep_dt_a = (n_docs_a >= 2) & (n_docs_a <= max(2, int(0.85 * vs_in)))
+    u_k_a = u_dt_a[keep_dt_a]
+    inv_sqrt_nd_a = 1.0 / np.sqrt(np.maximum(n_docs_a[keep_dt_a].astype(np.float64), 1.0))
+
+    added: list[_CircuitEntry] = []
+    mode_claimed_local: set[int] = set()
+
+    # Precompute 0-vocab 1-DOF positional decay clocks ONCE per head (strictly suppress `cur-pos` on NoPE `btga`!)
+    can_cur_pos_sp = bool(lst.pos_embed or lst.arch != "btga")
+    pos_clock_cands: list[tuple[str, Any, np.ndarray, np.ndarray]] = []
+    seen_pos_decs: set[float] = set()
+    t_steps_1 = np.arange(1, T + 1, dtype=np.float64)
+    for dec_raw in (rho, 0.5, 0.7, 0.8, 0.85, 0.9, 0.95, 0.97, 0.985, 0.994):
+        d_r = round(float(dec_raw), 3)
+        if d_r in seen_pos_decs or d_r <= 0.0 or d_r >= 1.0:
+            continue
+        seen_pos_decs.add(d_r)
+        c_1d = 1.0 - (d_r ** t_steps_1)
+        pos_clock_cands.append((
+            f"ema-clock({d_r})",
+            ["ema", d_r, 1.0],
+            np.broadcast_to(c_1d[None, :], (vs, T)),
+            np.broadcast_to(c_1d[None, :], (Bv, T)),
+        ))
+    if can_cur_pos_sp:
+        pos_sym_e: Any = "pos" if lst.pos_embed else ["cur-pos"]
+        t_idx_f = np.arange(T, dtype=np.float64)
+        pos_clock_cands.append((
+            "linear-pos",
+            ["real", pos_sym_e],
+            np.broadcast_to(t_idx_f[None, :], (vs, T)),
+            np.broadcast_to(t_idx_f[None, :], (Bv, T)),
+        ))
+        for k_sat in (4.0, 16.0):
+            r_1d = t_idx_f / (t_idx_f + k_sat)
+            pos_clock_cands.append((
+                f"sat-pos({int(k_sat)})",
+                ["/", ["real", pos_sym_e], ["+", ["real", pos_sym_e], k_sat]],
+                np.broadcast_to(r_1d[None, :], (vs, T)),
+                np.broadcast_to(r_1d[None, :], (Bv, T)),
+            ))
+
+    for m_idx in range(k_modes):
+        v_m = V_modes[:, m_idx]
+        z_tr_m = (Y_tr_full - mu_ch[None, None, :]) @ v_m  # [vs, T]
+        z_va_m = (Y_va_full - mu_ch[None, None, :]) @ v_m  # [Bv, T]
+        z_tr_1 = z_tr_m[:, 1:]
+        zm_c = z_tr_1 - z_tr_1.mean()
+        zm_c0 = float(np.mean(zm_c * zm_c))
+        if zm_c0 < 1e-10:
+            continue
+        ac1_mode = float(np.mean(zm_c[:, 1:] * zm_c[:, :-1]) / max(zm_c0, 1e-12))
+        if ac1_mode < 0.65:
+            continue
+
+        z_a_1 = z_tr_1[:vs_in]
+        z_b_1 = z_tr_1[vs_in:]
+        za_f = z_a_1.reshape(-1)
+        za_c = za_f - za_f.mean()
+        za_ss = float(np.dot(za_c, za_c))
+        if za_ss < 1e-10:
+            continue
+
+        # 0. Test 0-vocab 1-DOF positional decay clocks strictly on internal train split `[:vs_in]` vs `[vs_in:vs]`
+        best_pos_clk: tuple[str, Any, np.ndarray, np.ndarray] | None = None
+        best_pos_r2_b = 0.0
+        for clk_item in pos_clock_cands:
+            clk_tr_c = clk_item[2]
+            r2_p_b = _heldout_r2_1d(clk_tr_c[:vs_in, 1:], z_a_1, clk_tr_c[vs_in:, 1:], z_b_1)
+            if r2_p_b > best_pos_r2_b:
+                best_pos_r2_b = r2_p_b
+                best_pos_clk = clk_item
+
+        # Candidate positive & negative driving tokens strictly from `v_conv` S-lens + `x_tr[:vs_in]` correlation!
+        cand_pos: list[int] = []
+        cand_neg: list[int] = []
+        sr_pk_p, sr_pk_n = sr_peaks_modes[m_idx]
+        for t in sr_pk_p + sr_top_pos_all[m_idx].tolist():
+            ti = int(t)
+            if ti not in cand_pos:
+                cand_pos.append(ti)
+        for t in sr_pk_n + sr_top_neg_all[m_idx].tolist():
+            ti = int(t)
+            if ti not in cand_neg:
+                cand_neg.append(ti)
+
+        # Innovation & document-level correlation strictly on internal train half `[:vs_in]`
+        z_in_a = z_tr_m[:vs_in]
+        innov_a = z_in_a[:, 1:] - rho * z_in_a[:, :-1]
+        for t in _top_firing_tokens(innov_a, x_in_a, max_tokens=12):
+            if t not in cand_pos:
+                cand_pos.append(t)
+        for t in _top_firing_tokens(-innov_a, x_in_a, max_tokens=12):
+            if t not in cand_neg:
+                cand_neg.append(t)
+
+        if u_k_a.size > 0:
+            doc_mu_a = z_in_a[:, 1:].mean(axis=1)
+            doc_z_a = doc_mu_a - float(doc_mu_a.mean())
+            if float(doc_z_a.std()) > 1e-6:
+                z_sum_a = np.bincount(inv_dt_a, weights=doc_z_a[p_docs_a], minlength=u_dt_a.size)
+                sc_a = z_sum_a[keep_dt_a] * inv_sqrt_nd_a
+                for idx_p in np.argsort(-sc_a)[:12].tolist():
+                    if float(sc_a[idx_p]) > 0.0:
+                        ti = int(u_k_a[idx_p])
+                        if ti not in cand_pos:
+                            cand_pos.append(ti)
+                for idx_n in np.argsort(sc_a)[:12].tolist():
+                    if float(sc_a[idx_n]) < 0.0:
+                        ti = int(u_k_a[idx_n])
+                        if ti not in cand_neg:
+                            cand_neg.append(ti)
+
+        # Keep tokens actually present in `x_tr[:vs_in]` and resolve pos/neg overlap by `innov_a` sign
+        present_a = set(np.unique(x_in_a).tolist())
+        cand_pos = [t for t in cand_pos if t in present_a][:24]
+        cand_neg = [t for t in cand_neg if t in present_a][:24]
+        overlap = set(cand_pos) & set(cand_neg)
+        if overlap:
+            for t in overlap:
+                mt = x_in_a == t
+                mv = float(innov_a[mt].mean()) if mt.any() else 0.0
+                if mv >= 0.0:
+                    cand_neg = [x for x in cand_neg if x != t]
+                else:
+                    cand_pos = [x for x in cand_pos if x != t]
+
+        cand_signed: list[tuple[int, float]] = [(t, 1.0) for t in cand_pos] + [(t, -1.0) for t in cand_neg]
+        S_pos: list[int] = []
+        S_neg: list[int] = []
+        use_signed = False
+        best_topic_r2_b = 0.0
+        f_tr_topic: np.ndarray | None = None
+
+        if cand_signed:
+            # Precompute per-token EMAs ONCE on `x_tr` and greedily prune via zero-copy float32 norm updates!
+            cand_tids_arr = np.asarray([t for t, _ in cand_signed], dtype=x_tr.dtype)
+            M_cands = (x_tr[None, :, :] == cand_tids_arr[:, None, None]).astype(np.float64)
+            E_cands = _sim_ema_decay(rho, M_cands)  # [N_cands, vs, T]
+            E_cands_1 = E_cands[:, :, 1:]
+
+            used_ci: set[int] = set()
+            ema_cur_1 = np.zeros((vs, T - 1), dtype=np.float64)
+            cur_r2_a = 0.0
+            cur_r2_b = 0.0
+            n_cands = len(cand_signed)
+            sgn_vec = np.asarray([s for _, s in cand_signed], dtype=np.float32)
+            E_signed_a = (E_cands_1[:, :vs_in].reshape(n_cands, -1).astype(np.float32) * sgn_vec[:, None])
+            E_c_a = E_signed_a - E_signed_a.mean(axis=1, keepdims=True)
+            e_ss = np.sum(E_c_a.astype(np.float64) ** 2, axis=1)
+            e_zdot = (E_c_a @ za_c.astype(np.float32)).astype(np.float64)
+
+            for _ in range(16):
+                rem_ci = [ci for ci in range(n_cands) if ci not in used_ci]
+                if not rem_ci:
+                    break
+                base_a = ema_cur_1[:vs_in].reshape(-1)
+                b_c = base_a - float(base_a.mean())
+                b_ss = float(np.dot(b_c, b_c))
+                b_zdot = float(np.dot(b_c, za_c))
+                E_rem = E_c_a[rem_ci]
+                dots_eb = (E_rem @ b_c.astype(np.float32)).astype(np.float64) if b_ss > 0.0 else np.zeros(len(rem_ci), dtype=np.float64)
+                pos_dots = np.maximum(0.0, b_zdot + e_zdot[rem_ci])
+                f_ss = b_ss + e_ss[rem_ci] + 2.0 * dots_eb
+                r2_try_a = np.where(f_ss > 1e-10, (pos_dots * pos_dots) / np.maximum(f_ss * za_ss, 1e-12), 0.0)
+                best_loc = int(np.argmax(r2_try_a))
+                best_r2_a = float(r2_try_a[best_loc])
+                best_ci = rem_ci[best_loc]
+                if (len(S_pos) + len(S_neg)) == 0:
+                    if best_r2_a < 0.06:
+                        break
+                elif best_r2_a < cur_r2_a + 0.015:
+                    break
+
+                tid_b, sgn_b = cand_signed[best_ci]
+                ema_try_1 = ema_cur_1 + sgn_b * E_cands_1[best_ci]
+                r2_try_b = _heldout_r2_1d(ema_try_1[:vs_in], z_a_1, ema_try_1[vs_in:], z_b_1)
+                if (len(S_pos) + len(S_neg)) == 0:
+                    if r2_try_b < 0.04:
+                        used_ci.add(best_ci)
+                        continue
+                elif r2_try_b < cur_r2_b + 0.008:
+                    used_ci.add(best_ci)
+                    continue
+
+                used_ci.add(best_ci)
+                ema_cur_1 = ema_try_1
+                cur_r2_a = best_r2_a
+                cur_r2_b = r2_try_b
+                if sgn_b > 0.0:
+                    S_pos.append(tid_b)
+                else:
+                    S_neg.append(tid_b)
+
+            if S_pos or S_neg:
+                # Compare signed vs single-sign strictly on internal train split `[vs_in:vs]`!
+                if S_pos and S_neg:
+                    m_pos_tr = _fast_isin(x_tr, S_pos, isin_lut).astype(np.float64)
+                    m_neg_tr = _fast_isin(x_tr, S_neg, isin_lut).astype(np.float64)
+                    ema_p = _sim_ema_decay(rho, m_pos_tr)
+                    ema_n = _sim_ema_decay(rho, m_neg_tr)
+                    ema_diff = ema_p - ema_n
+                    r2_b_diff = _heldout_r2_1d(ema_diff[:vs_in, 1:], z_a_1, ema_diff[vs_in:, 1:], z_b_1)
+                    r2_b_pos = _heldout_r2_1d(ema_p[:vs_in, 1:], z_a_1, ema_p[vs_in:, 1:], z_b_1)
+                    r2_b_neg = _heldout_r2_1d(ema_n[:vs_in, 1:], z_a_1, ema_n[vs_in:, 1:], z_b_1)
+                    if r2_b_diff >= max(r2_b_pos, r2_b_neg) + 0.03:
+                        use_signed = True
+                        f_tr_topic = ema_diff
+                        best_topic_r2_b = r2_b_diff
+                    elif r2_b_pos >= r2_b_neg:
+                        S_neg = []
+                        f_tr_topic = ema_p
+                        best_topic_r2_b = r2_b_pos
+                    else:
+                        S_pos = list(S_neg)
+                        S_neg = []
+                        f_tr_topic = ema_n
+                        best_topic_r2_b = r2_b_neg
+                else:
+                    S_only = S_pos if S_pos else S_neg
+                    S_pos, S_neg = S_only, []
+                    f_tr_topic = _sim_ema_decay(rho, _fast_isin(x_tr, S_pos, isin_lut).astype(np.float64))
+                    best_topic_r2_b = _heldout_r2_1d(f_tr_topic[:vs_in, 1:], z_a_1, f_tr_topic[vs_in:, 1:], z_b_1)
+
+        # Compete 0-vocab 1-DOF positional decay clock vs topic EMA strictly on internal train split `[vs_in:vs]`!
+        is_pos_clock = bool(
+            best_pos_clk is not None
+            and best_pos_r2_b >= 0.25
+            and (f_tr_topic is None or best_topic_r2_b < best_pos_r2_b + 0.08)
+        )
+        if is_pos_clock:
+            assert best_pos_clk is not None
+            pos_tag, ex_ema, f_tr_m, f_va_m = best_pos_clk
+            S_pos, S_neg, use_signed = [], [], False
+        elif f_tr_topic is not None:
+            pos_tag = ""
+            f_tr_m = f_tr_topic
+            if use_signed:
+                f_va_m = _sim_ema_decay(
+                    rho,
+                    _fast_isin(x_va, S_pos, isin_lut).astype(np.float64)
+                    - _fast_isin(x_va, S_neg, isin_lut).astype(np.float64),
+                )
+                ex_ema = [
+                    "ema",
+                    rho,
+                    ["-", ["if", in_set_fn("in", S_pos), 1.0, 0.0], ["if", in_set_fn("in", S_neg), 1.0, 0.0]],
+                ]
+            else:
+                f_va_m = _sim_ema_decay(rho, _fast_isin(x_va, S_pos, isin_lut).astype(np.float64))
+                ex_ema = ["ema", rho, ["if", in_set_fn("in", S_pos), 1.0, 0.0]]
+        else:
+            continue
+
+        # Strict held-out verification on `x_va` (`t >= 1`, `r2_va >= 0.25`)!
+        r2_tr_m = _heldout_r2_1d(f_tr_m[:, 1:], z_tr_m[:, 1:], f_tr_m[:, 1:], z_tr_m[:, 1:])
+        r2_va_m = _heldout_r2_1d(f_tr_m[:, 1:], z_tr_m[:, 1:], f_va_m[:, 1:], z_va_m[:, 1:])
+        if r2_va_m < 0.25:
+            continue
+
+        # Identify participating unclaimed channels in head `(l, h)` via vectorized `_prune_participating_units`
+        avail_loc = [j for j in range(U_n) if j not in mode_claimed_local and f"L{l} OV {h}.{unclaimed_chs[j]}" not in layer_taken]
+        if not avail_loc:
+            continue
+        U_tr_av = np.ascontiguousarray(Y_tr_full[:, 1:, avail_loc].reshape(-1, len(avail_loc)).T, dtype=np.float32)
+        U_va_av = np.ascontiguousarray(Y_va_full[:, 1:, avail_loc].reshape(-1, len(avail_loc)).T, dtype=np.float32)
+        keep_av = _prune_participating_units(U_tr_av, U_va_av, f_tr_m[:, 1:], f_va_m[:, 1:], min_r2_tr=0.15, min_r2_va=0.12)
+        part_loc = [avail_loc[k] for k in np.flatnonzero(keep_av).tolist()]
+        if not part_loc:
+            vmax = max(abs(float(v_m[j])) for j in avail_loc)
+            top_loc = [j for j in avail_loc if abs(float(v_m[j])) >= 0.20 * max(vmax, 1e-8)]
+            if top_loc:
+                z_sub_tr = (Y_tr_full[:, :, top_loc] - mu_ch[None, None, top_loc]) @ v_m[top_loc]
+                z_sub_va = (Y_va_full[:, :, top_loc] - mu_ch[None, None, top_loc]) @ v_m[top_loc]
+                if _heldout_r2_1d(f_tr_m[:, 1:], z_sub_tr[:, 1:], f_va_m[:, 1:], z_sub_va[:, 1:]) >= 0.25:
+                    part_loc = top_loc
+        if not part_loc:
+            continue
+
+        kept_chs = [unclaimed_chs[j] for j in part_loc]
+        kept_units = [f"L{l} OV {h}.{c}" for c in kept_chs]
+        b_dof = sum(_ov_unit_dof(ly, h, c) for c in kept_chs)
+        e_dof = shrdlu.expr_dof(ex_ema)
+        if cfg.strict_dof and e_dof >= b_dof:
+            continue
+
+        kl_on: float | None = None
+        kl_off: float | None = None
+        if val_kl_on_off is not None:
+            med_f = float(np.median(f_tr_m[:, 1:]))
+            std_f = float(np.std(f_tr_m[:, 1:]))
+            mask_tr_k = np.abs(f_tr_m - med_f) > 0.5 * std_f
+            mask_va_k = np.abs(f_va_m - med_f) > 0.5 * std_f
+            if mask_va_k.any() and (~mask_va_k).any():
+                ab_grp = {}
+                for c in kept_chs:
+                    tr_u = ov_tr_l[:, :, h * D + c]
+                    off_v = float(tr_u[~mask_tr_k].mean()) if (~mask_tr_k).any() else float(tr_u.mean())
+                    ab_grp[f"L{l} OV {h}.{c}"] = torch.full((1, T), off_v, device=dev, dtype=dt)
+                kl_on, kl_off = val_kl_on_off(mask_va_k, ablate=ab_grp)
+                if cfg.verify_subcircuit:
+                    if kl_on < max(1e-4, 2.0 * kl_off):
+                        continue
+                elif kl_on <= max(1e-5, 1.25 * kl_off):
+                    continue
+
+        w_dir_sum = np.zeros(d, dtype=np.float64)
+        for j, c in zip(part_loc, kept_chs):
+            w_dir_sum += float(v_m[j]) * ly.ov[h, c, 2].astype(np.float64)
+        w_dir_n = float(np.linalg.norm(w_dir_sum))
+
+        if is_pos_clock:
+            cname = _slug_name("pos-clock", [], decode_token, used_names)
+            kind_sp = "bgdn-pos"
+            gl = f"pos-clock({pos_tag}, svd#{m_idx}, r2_va={r2_va_m:.2f})"
+            note_sp = f"[bGDN-pos-clock] {gl}"
+        else:
+            slug_tids = (S_pos[:1] + S_neg[:1]) if use_signed else S_pos[:2]
+            cname = _slug_name("topic-ema", slug_tids, decode_token, used_names)
+            kind_sp = "bgdn-ema"
+            if use_signed:
+                gl = (
+                    f"spectral-ema({rho}, +{_gloss_tokens(S_pos[:3], decode_token)} / -{_gloss_tokens(S_neg[:3], decode_token)}, "
+                    f"svd#{m_idx}, r2_va={r2_va_m:.2f})"
+                )
+            else:
+                gl = f"spectral-ema({rho}, {_gloss_tokens(S_pos[:3], decode_token)}, svd#{m_idx}, r2_va={r2_va_m:.2f})"
+            note_sp = f"[bGDN-spectral-EMA] {gl}"
+
+        entry = _CircuitEntry(
+            name=cname, kind=kind_sp, expr=ex_ema,
+            units=kept_units, layers=[l],
+            relp_score=float(sum(scores["ov"][l, h, c] for c in kept_chs)),
+            bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=None if kl_on is None else round(kl_on, 5),
+            control_kl=None if kl_off is None else round(kl_off, 5),
+            metrics={
+                "basis": "pos->S" if is_pos_clock else "S->S",
+                "spectral_ema": True,
+                "pos_clock": bool(is_pos_clock),
+                "signed": bool(use_signed),
+                "rho_eff": rho,
+                "ac1": round(ac1_h, 4),
+                "alpha_mean": round(a_mean, 4),
+                "svd_mode": m_idx,
+                "n_pos": len(S_pos),
+                "n_neg": len(S_neg),
+                "pos_toks": list(S_pos),
+                "neg_toks": list(S_neg),
+                "r2_tr": round(float(r2_tr_m), 4),
+                "r2_va": round(float(r2_va_m), 4),
+                "n_units": len(kept_units),
+            },
+            is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
+            notes=note_sp,
+        )
+        circuits.append(entry)
+        added.append(entry)
+        stream_exprs.append((cname, ex_ema, kind_sp, gl))
+        stream_info[cname] = {
+            "kind": "real",
+            "act_tr": f_tr_m, "act_va": f_va_m,
+            "bool_tr": np.abs(f_tr_m) > 1e-4, "bool_va": np.abs(f_va_m) > 1e-4,
+            "gloss": gl, "layer": l, "sublayer": "attn",
+            "write_dir": (w_dir_sum / w_dir_n).astype(np.float32) if w_dir_n > 1e-8 else None,
+        }
+        mode_claimed_local.update(part_loc)
+        for c in kept_chs:
+            bu = f"L{l} OV {h}.{c}"
+            layer_taken.add(bu)
+            claimed_ov.add((l, h, c))
+            lifted_unit_dof[bu] = _ov_unit_dof(ly, h, c)
+            unit_to_stream[bu] = cname
+
+    return added
+
+
+def _lift_bgdn_bilinear_factored(
+    lst: asm.Listing,
+    ly: asm.Layer,
+    l: int,
+    *,
+    ov_tr_l: np.ndarray,
+    ov_va_l: np.ndarray,
+    g_tr_l: np.ndarray,
+    g_va_l: np.ndarray,
+    o_pre_tr_l: np.ndarray,
+    o_pre_va_l: np.ndarray,
+    opre_from_div: bool,
+    x_tr: np.ndarray,
+    x_va: np.ndarray,
+    x_tr_lags: dict[int, np.ndarray],
+    x_va_lags: dict[int, np.ndarray],
+    pos_maps_lags: dict[int, dict[int, np.ndarray]],
+    head_dec_map: dict[int, list[float]],
+    head_bq95_map: dict[int, float],
+    dev: torch.device,
+    dt: torch.dtype,
+    cfg: DecompileConfig,
+    scores: dict[str, np.ndarray],
+    W_U_dt: torch.Tensor,
+    sr_batch_fn: Callable[[np.ndarray], torch.Tensor],
+    rw_d_fn: Callable[[np.ndarray], np.ndarray],
+    in_set_fn: Callable[[Any, list[int]], Any],
+    isin_lut: np.ndarray,
+    claimed_ov: set[tuple[int, int, int]],
+    layer_taken: set[str],
+    lifted_unit_dof: dict[str, int],
+    unit_to_stream: dict[str, str],
+    stream_info: dict[str, dict[str, Any]],
+    stream_exprs: list[tuple[str, Any, str, str]],
+    combine_rules: list[tuple[Any, str]],
+    circuits: list[_CircuitEntry],
+    used_names: set[str],
+    rho_out_tr: float,
+    scan_all_band_units: bool = False,
+    decode_token: Callable[[int], str] | None = None,
+    val_kl_on_off: Callable[..., tuple[float, float]] | None = None,
+    materialize_stream: Callable[[str], None] | None = None,
+    lift_ctx: LiftContext | None = None,
+    bank_route_w_fn: Callable[[int, int, str], float] | None = None,
+) -> list[_CircuitEntry]:
+    """[A2a] Pre-gate vs. post-gate bilinear factoring (`g * o_pre`) for high-kurtosis unclaimed bGDN OV channels.
+
+    Triggers when `kurt(ov) > 15` and `kurt(ov) > 1.5 * kurt(o_pre)`. Separately attributes query-side gate `g`
+    and recurrent state `o_pre`, combines as `(if g_expr o_expr 0.0)` or `(and g_expr o_expr)`, and enforces
+    strict anti-FM1 verification: product MUST beat BOTH `g`-only and `o_pre`-only on held-out `r2_va` by >= +0.05
+    (with `r2_va >= 0.25`).
+    """
+    H, D, d = ly.heads, ly.head_dim, lst.d
+    vs, T = int(x_tr.shape[0]), int(x_tr.shape[1])
+    N_tr = int(x_tr.size)
+    n_lags = len(x_tr_lags)
+    can_prev = bool(lst.pos_embed or lst.arch != "btga")
+    max_set = min(16, max(8, cfg.max_set_tokens))
+
+    cand_u: list[tuple[float, int, int, int, float, float]] = []
+    ov_sc_l = scores["ov"][l]
+    for h in range(H):
+        for c in range(D):
+            bu = f"L{l} OV {h}.{c}"
+            if (l, h, c) in claimed_ov or bu in layer_taken or not ly.ov[h, c, 2].any():
+                continue
+            u = h * D + c
+            ov_u = ov_tr_l[:, :, u]
+            g_u = g_tr_l[:, :, u]
+            o_u = o_pre_tr_l[:, :, u]
+            if float(np.std(ov_u)) < 1e-5 or float(np.std(g_u)) < 1e-4 or float(np.std(o_u)) < 1e-5:
+                continue
+            k_ov = float(_excess_kurtosis(ov_u.reshape(-1, 1))[0])
+            if k_ov <= 15.0:
+                continue
+            act_g = g_u > 0.05
+            o_for_k = o_u[act_g] if int(act_g.sum()) >= 16 else o_u.reshape(-1)
+            k_opre = float(_excess_kurtosis(o_for_k.reshape(-1, 1))[0])
+            if k_ov <= 1.5 * max(0.0, k_opre):
+                continue
+            cand_u.append((float(ov_sc_l[h, c]), h, c, u, k_ov, k_opre))
+
+    if not cand_u:
+        return []
+    cand_u.sort(key=lambda z: -z[0])
+    if not scan_all_band_units:
+        cand_u = cand_u[:64]
+
+    n_c = len(cand_u)
+    sel_u_ids = [z[3] for z in cand_u]
+    W_g_mat = np.stack([ly.ov[h, c, 0] for _, h, c, *_ in cand_u], axis=0).astype(np.float32)
+    W_v_mat = np.stack([ly.ov[h, c, 1] for _, h, c, *_ in cand_u], axis=0).astype(np.float32)
+
+    if lift_ctx is not None:
+        ov_sl = lift_ctx.ov_slens_peaks(l, sel_u_ids, max_tokens=max_set, need_spectral=False)
+        g_peaks = ov_sl["g_peaks"]
+        v_peaks = ov_sl["v_peaks"]
+    else:
+        sr_g = sr_batch_fn(W_g_mat)
+        g_peaks = _extract_slens_peaks_batch(sr_g, max_tokens=max_set)
+        del sr_g
+        sr_v = sr_batch_fn(W_v_mat)
+        v_peaks = _extract_slens_peaks_batch(sr_v, max_tokens=max_set)
+        del sr_v
+
+    g_up_per_u = _per_unit_upstream_candidates(
+        stream_info, l, "attn", x_tr.shape,
+        W_g_mat, g_tr_l[:, :, sel_u_ids].reshape(-1, n_c),
+        top_k_per_unit=8, max_pool=512, bank_route_w_fn=bank_route_w_fn, device=dev, lift_ctx=lift_ctx,
+    )
+    o_up_per_u = _per_unit_upstream_candidates(
+        stream_info, l, "attn", x_tr.shape,
+        W_v_mat, o_pre_tr_l[:, :, sel_u_ids].reshape(-1, n_c),
+        top_k_per_unit=8, max_pool=512, bank_route_w_fn=bank_route_w_fn, device=dev, lift_ctx=lift_ctx,
+    )
+
+    added: list[_CircuitEntry] = []
+    for idx_u, (sc_u, h, c, u, k_ov, k_opre) in enumerate(cand_u):
+        bu = f"L{l} OV {h}.{c}"
+        if (l, h, c) in claimed_ov or bu in layer_taken:
+            continue
+        ov_tr_u = ov_tr_l[:, :, u].astype(np.float64)
+        ov_va_u = ov_va_l[:, :, u].astype(np.float64)
+        g_tr_u = g_tr_l[:, :, u].astype(np.float64)
+        o_tr_u = o_pre_tr_l[:, :, u].astype(np.float64)
+
+        y_ov_f = ov_tr_u.reshape(-1)
+        y_ov_c = y_ov_f - y_ov_f.mean()
+        y_ov_ss = float(np.dot(y_ov_c, y_ov_c))
+        if y_ov_ss < 1e-10:
+            continue
+
+        # --- Step 1: Attribute query-side gate `g` ---
+        yg_f = g_tr_u.reshape(-1)
+        yg_c = yg_f - yg_f.mean()
+        yg_ss = float(np.dot(yg_c, yg_c))
+        if yg_ss < 1e-10:
+            continue
+
+        # `(g_expr, g_m_tr, g_m_va, g_tids, g_deps, g_gl, r2_g_tr)`
+        g_cands: list[tuple[Any, np.ndarray, np.ndarray, list[int], list[str], str, float]] = []
+        seen_g_toks: set[tuple[int, ...]] = set()
+
+        def _try_g_toks(toks_raw: list[int]) -> None:
+            if not toks_raw:
+                return
+            sub = _greedy_prune_tokens(
+                toks_raw, pos_maps_lags[0], yg_c, yg_ss,
+                max_tokens=max_set, first_min_r2=0.06, min_gain=0.015, allow_weak_seed=True,
+            )
+            if not sub:
+                return
+            tk = tuple(sub)
+            if tk in seen_g_toks:
+                return
+            gm_tr = _fast_isin(x_tr, sub, isin_lut)
+            n_g = int(gm_tr.sum())
+            if n_g < 2 or n_g >= N_tr - 2:
+                return
+            r2_g = _bin_pos_r2(n_g, float(yg_c[gm_tr.reshape(-1)].sum()), N_tr, yg_ss)
+            if r2_g < 0.12:
+                return
+            seen_g_toks.add(tk)
+            gm_va = _fast_isin(x_va, sub, isin_lut)
+            g_cands.append((in_set_fn("in", sub), gm_tr, gm_va, sub, [], _gloss_tokens(sub[:3], decode_token), r2_g))
+
+        _try_g_toks(g_peaks[idx_u][0])
+        _try_g_toks(_top_firing_tokens(g_tr_u, x_tr, max_tokens=max_set, pos_map=pos_maps_lags[0]))
+        for sn_g, si_g, sc_g in g_up_per_u[idx_u][:6]:
+            if sc_g < 0.08 or _stream_bool_tr_cnt(si_g) < 2:
+                continue
+            gm_tr = si_g["bool_tr"]
+            r2_g = _unsigned_r2_1d(gm_tr.astype(np.float64), yg_c, yg_ss)
+            if r2_g >= 0.12:
+                g_ex = sn_g if si_g["kind"] == "bool" else [">", sn_g, 0.5]
+                g_cands.append((g_ex, gm_tr, si_g["bool_va"], [], [sn_g], sn_g, r2_g))
+
+        if not g_cands:
+            continue
+        g_cands.sort(key=lambda z: -z[6])
+        g_cands = g_cands[:3]
+
+        # --- Step 2: Attribute recurrent pre-gate state `o_pre` ---
+        eval_m = (g_tr_u > 0.05) if (opre_from_div and int((g_tr_u > 0.05).sum()) >= 16) else np.ones_like(g_tr_u, dtype=bool)
+        eval_flat = eval_m.reshape(-1)
+        yo_ev = o_tr_u.reshape(-1)[eval_flat]
+        yo_c = yo_ev - yo_ev.mean()
+        yo_ss = float(np.dot(yo_c, yo_c))
+        if yo_ss < 1e-10:
+            continue
+
+        def _r2_opre(f_tr_cand: np.ndarray) -> float:
+            return _unsigned_r2_1d(f_tr_cand.reshape(-1)[eval_flat], yo_c, yo_ss)
+
+        # `(o_expr, o_f_tr, o_f_va, o_is_bool, o_tids, o_deps, o_gl, r2_o_tr)`
+        o_cands: list[tuple[Any, np.ndarray, np.ndarray, bool, list[int], list[str], str, float]] = []
+        seen_o_keys: set[tuple[Any, ...]] = set()
+        o_tr_masked = np.where(eval_m, o_tr_u, 0.0)
+        vp_pos, vp_neg = v_peaks[idx_u]
+
+        # 2a. Lag-0/1/2/3 token triggers (from `W_v` S-lens + empirical firing on `±o_pre`)
+        lag_tok_sets: dict[int, list[int]] = {}
+        for lk in range(min(4, n_lags) if can_prev else min(1, n_lags)):
+            pmap_lk = pos_maps_lags[lk]
+            cand_lists_lk: list[list[int]] = []
+            if lk == 0:
+                if vp_pos:
+                    cand_lists_lk.append(vp_pos)
+                if vp_neg:
+                    cand_lists_lk.append(vp_neg)
+            for sgn_o in (1.0, -1.0):
+                emp_o = _top_firing_tokens(o_tr_masked * sgn_o, x_tr_lags[lk], max_tokens=max_set, pos_map=pmap_lk)
+                if emp_o:
+                    cand_lists_lk.append(emp_o)
+            yo_full_c = o_tr_masked.reshape(-1) - o_tr_masked.mean()
+            yo_full_ss = float(np.dot(yo_full_c, yo_full_c))
+            for tl_raw in cand_lists_lk:
+                for sgn_y in (1.0, -1.0):
+                    sub_o = _greedy_prune_tokens(
+                        tl_raw, pmap_lk, yo_full_c * sgn_y, yo_full_ss,
+                        max_tokens=max_set, first_min_r2=0.04, min_gain=0.015, allow_weak_seed=True,
+                    )
+                    if not sub_o:
+                        continue
+                    okey = ("tok", lk, tuple(sub_o))
+                    if okey in seen_o_keys:
+                        continue
+                    om_tr = _fast_isin(x_tr_lags[lk], sub_o, isin_lut)
+                    if int(om_tr.sum()) < 2 or int(om_tr.sum()) >= N_tr - 2:
+                        continue
+                    r2_o = _r2_opre(om_tr.astype(np.float64))
+                    if r2_o >= 0.08:
+                        seen_o_keys.add(okey)
+                        lag_tok_sets.setdefault(lk, sub_o)
+                        om_va = _fast_isin(x_va_lags[lk], sub_o, isin_lut)
+                        src_ex: Any = "in" if lk == 0 else ["prev", "in", lk]
+                        o_cands.append((
+                            in_set_fn(src_ex, sub_o),
+                            om_tr.astype(np.float64), om_va.astype(np.float64), True,
+                            sub_o, [], f"lag{lk}({_gloss_tokens(sub_o[:2], decode_token)})", r2_o,
+                        ))
+
+        # 2a-bis. Activation-derived `prev(1)`/`prev(2)` token-set candidates on `o_pre` restricted to train positions where `g` fires!
+        for _g_ex_k, gm_tr_k, *_ in (g_cands[:2] if can_prev else ()):
+            n_gm = int(gm_tr_k.sum())
+            if n_gm < 6:
+                continue
+            o_on_gm = o_tr_u[gm_tr_k]
+            yo_gm_c = o_on_gm - float(o_on_gm.mean())
+            yo_gm_ss = float(np.dot(yo_gm_c, yo_gm_c))
+            if yo_gm_ss < 1e-10:
+                continue
+            for lk in (1, 2):
+                if lk >= n_lags:
+                    continue
+                x_lk_gm = x_tr_lags[lk][gm_tr_k]
+                valid_gm = x_lk_gm >= 0
+                if int(valid_gm.sum()) < 4:
+                    continue
+                u_tk, inv_tk, cnt_tk = np.unique(x_lk_gm[valid_gm], return_inverse=True, return_counts=True)
+                if u_tk.size < 2:
+                    continue
+                y_v = yo_gm_c[valid_gm]
+                sum_tk = np.bincount(inv_tk, weights=y_v, minlength=u_tk.size)
+                for sgn_g in (1.0, -1.0):
+                    s_sgn = sum_tk * sgn_g
+                    # Rank tokens by individual binary R² on `g`-active positions
+                    r2_indiv = np.where(
+                        (cnt_tk >= 2) & (cnt_tk < n_gm) & (s_sgn > 0.0),
+                        (float(n_gm) * (s_sgn * s_sgn)) / np.maximum(cnt_tk * (float(n_gm) - cnt_tk) * yo_gm_ss, 1e-12),
+                        0.0,
+                    )
+                    ord_tk = np.argsort(-r2_indiv)
+                    cur_n_g = 0
+                    cur_s_g = 0.0
+                    cur_r2_g = 0.0
+                    sub_gm: list[int] = []
+                    for ti_k in ord_tk[: max_set * 2].tolist():
+                        if len(sub_gm) >= max_set:
+                            break
+                        if float(s_sgn[ti_k]) <= 0.0 or int(cnt_tk[ti_k]) < 2:
+                            continue
+                        new_n_g = cur_n_g + int(cnt_tk[ti_k])
+                        if new_n_g >= n_gm:
+                            continue
+                        new_s_g = cur_s_g + float(s_sgn[ti_k])
+                        new_r2_g = _bin_pos_r2(new_n_g, new_s_g, n_gm, yo_gm_ss)
+                        if (not sub_gm and new_r2_g >= 0.08) or (sub_gm and new_r2_g >= cur_r2_g + 0.02):
+                            sub_gm.append(int(u_tk[ti_k]))
+                            cur_n_g, cur_s_g, cur_r2_g = new_n_g, new_s_g, new_r2_g
+                    if not sub_gm or cur_r2_g < 0.12:
+                        continue
+                    okey_g = ("tok", lk, tuple(sub_gm))
+                    if okey_g in seen_o_keys:
+                        continue
+                    om_tr_g = _fast_isin(x_tr_lags[lk], sub_gm, isin_lut)
+                    n_hit_g = int((gm_tr_k & om_tr_g).sum())
+                    if n_hit_g < 2 or n_hit_g >= n_gm:
+                        continue
+                    seen_o_keys.add(okey_g)
+                    om_va_g = _fast_isin(x_va_lags[lk], sub_gm, isin_lut)
+                    src_ex_g: Any = ["prev", "in", lk]
+                    o_cands.append((
+                        in_set_fn(src_ex_g, sub_gm),
+                        om_tr_g.astype(np.float64), om_va_g.astype(np.float64), True,
+                        sub_gm, [], f"g-lag{lk}({_gloss_tokens(sub_gm[:2], decode_token)})", cur_r2_g,
+                    ))
+
+        # 2b. Conv-diff across opposite-sign `v_conv` taps (or lag-0 vs lag-1 diff)
+        if can_prev and ly.v_conv is not None and n_lags >= 2:
+            w_lag = ly.v_conv[h, c].astype(np.float64)[::-1]
+            pos_taps = [k for k in range(min(len(w_lag), n_lags)) if w_lag[k] > 0.15 * float(np.abs(w_lag).sum() + 1e-12)]
+            neg_taps = [k for k in range(min(len(w_lag), n_lags)) if w_lag[k] < -0.15 * float(np.abs(w_lag).sum() + 1e-12)]
+            for lk1 in pos_taps[:2]:
+                for lk2 in neg_taps[:2]:
+                    t_set = lag_tok_sets.get(lk1) or lag_tok_sets.get(lk2) or vp_pos[:4] or vp_neg[:4]
+                    if not t_set:
+                        continue
+                    d_tr = _fast_isin(x_tr_lags[lk1], t_set, isin_lut).astype(np.float64) - _fast_isin(x_tr_lags[lk2], t_set, isin_lut).astype(np.float64)
+                    r2_d = _r2_opre(d_tr)
+                    if r2_d >= 0.10:
+                        d_va = _fast_isin(x_va_lags[lk1], t_set, isin_lut).astype(np.float64) - _fast_isin(x_va_lags[lk2], t_set, isin_lut).astype(np.float64)
+                        s1_ex: Any = "in" if lk1 == 0 else ["prev", "in", lk1]
+                        s2_ex: Any = "in" if lk2 == 0 else ["prev", "in", lk2]
+                        ex_cd = ["-", ["if", in_set_fn(s1_ex, t_set), 1.0, 0.0], ["if", in_set_fn(s2_ex, t_set), 1.0, 0.0]]
+                        o_cands.append((ex_cd, d_tr, d_va, False, t_set[:2], [], f"conv-diff({lk1}-{lk2})", r2_d))
+
+        # 2c. Slow-EMA on `o_pre` (from `W_v` S-lens / innovation tokens + upstream streams)
+        dec_list_h = [dc for dc in head_dec_map.get(h, []) if dc >= 0.40]
+        if dec_list_h:
+            dec_o = dec_list_h[0]
+            ema_tok_pools: list[list[int]] = []
+            if vp_pos:
+                ema_tok_pools.append(vp_pos[:8])
+            if vp_neg:
+                ema_tok_pools.append(vp_neg[:8])
+            if T >= 2:
+                prev_o = np.zeros_like(o_tr_u)
+                prev_o[:, 1:] = o_tr_u[:, :-1]
+                inn_o = np.where(eval_m, o_tr_u - dec_o * prev_o, 0.0)
+                for sgn_i in (1.0, -1.0):
+                    itoks = _top_firing_tokens(inn_o * sgn_i, x_tr, max_tokens=8, pos_map=pos_maps_lags[0])
+                    if itoks:
+                        ema_tok_pools.append(itoks)
+            seen_ema_t: set[tuple[int, ...]] = set()
+            for epool in ema_tok_pools:
+                tk = tuple(epool)
+                if tk in seen_ema_t:
+                    continue
+                seen_ema_t.add(tk)
+                em_tr = _sim_ema_decay(dec_o, _fast_isin(x_tr, epool, isin_lut).astype(np.float64))
+                r2_e = _r2_opre(em_tr)
+                if r2_e >= 0.10:
+                    em_va = _sim_ema_decay(dec_o, _fast_isin(x_va, epool, isin_lut).astype(np.float64))
+                    ex_e: Any = ["ema", dec_o, ["if", in_set_fn("in", epool), 1.0, 0.0]]
+                    o_cands.append((ex_e, em_tr, em_va, False, epool[:2], [], f"ema({dec_o},{_gloss_tokens(epool[:2], decode_token)})", r2_e))
+
+        # 2d. `beta > 1` local contrast (`(and (not (= (prev in 1) 'none)) (not (= in (prev in 1))))`) and parity
+        if head_bq95_map.get(h, 0.5) > 1.0:
+            if can_prev and 1 in x_tr_lags:
+                chg_tr = (x_tr != x_tr_lags[1]) & (x_tr_lags[1] >= 0)
+                r2_chg = _r2_opre(chg_tr.astype(np.float64))
+                if r2_chg >= 0.10:
+                    chg_va = (x_va != x_va_lags[1]) & (x_va_lags[1] >= 0)
+                    chg_ex: Any = [
+                        "and",
+                        ["not", ["=", ["prev", "in", 1], "'none"]],
+                        ["not", ["=", "in", ["prev", "in", 1]]],
+                    ]
+                    o_cands.append((chg_ex, chg_tr.astype(np.float64), chg_va.astype(np.float64), True, [], [], "local-contrast", r2_chg))
+            for p_pool in (vp_pos[:4], vp_neg[:4]):
+                if not p_pool:
+                    continue
+                pp_tr = _sim_prefix_parity(_fast_isin(x_tr, p_pool, isin_lut))
+                r2_pp = _r2_opre(pp_tr)
+                if r2_pp >= 0.12:
+                    pp_va = _sim_prefix_parity(_fast_isin(x_va, p_pool, isin_lut))
+                    o_cands.append((["prefix-parity", in_set_fn("in", p_pool)], pp_tr, pp_va, True, p_pool[:2], [], f"parity({_gloss_tokens(p_pool[:2], decode_token)})", r2_pp))
+
+        # 2e. Upstream `stream_info` streams aligned with `W_v` / `o_pre`
+        for sn_o, si_o, sc_o in o_up_per_u[idx_u][:6]:
+            if sc_o < 0.08:
+                continue
+            sk_o = str(si_o.get("kind", "real"))
+            is_b_o = sk_o == "bool"
+            of_tr = si_o["bool_tr"].astype(np.float64) if is_b_o else si_o["act_tr"].astype(np.float64)
+            r2_os = _r2_opre(of_tr)
+            if r2_os >= 0.10:
+                of_va = si_o["bool_va"].astype(np.float64) if is_b_o else si_o["act_va"].astype(np.float64)
+                o_ex: Any = sn_o if (is_b_o or sk_o == "real") else ["real", sn_o]
+                o_cands.append((o_ex, of_tr, of_va, is_b_o, [], [sn_o], sn_o, r2_os))
+                if dec_list_h:
+                    dec_o = dec_list_h[0]
+                    em_u_tr = _sim_ema_decay(dec_o, of_tr)
+                    r2_eu = _r2_opre(em_u_tr)
+                    if r2_eu >= r2_os + 0.05 and r2_eu >= 0.12:
+                        em_u_va = _sim_ema_decay(dec_o, of_va)
+                        in_ex_u: Any = ["if", sn_o, 1.0, 0.0] if is_b_o else (sn_o if sk_o == "real" else ["real", sn_o])
+                        o_cands.append((["ema", dec_o, in_ex_u], em_u_tr, em_u_va, False, [], [sn_o], f"ema({dec_o},{sn_o})", r2_eu))
+
+        if not o_cands:
+            continue
+        o_cands.sort(key=lambda z: -z[7])
+        o_cands = o_cands[:8]
+
+        # --- Step 3: Select best bilinear product strictly on train `[:vs]` ---
+        best_pair: dict[str, Any] | None = None
+        for g_ex, gm_tr, gm_va, g_tids, g_deps, g_gl, _ in g_cands:
+            gf_tr = gm_tr.astype(np.float64)
+            r2_g_tr_ov = _unsigned_r2_1d(gf_tr, y_ov_c, y_ov_ss)
+            for o_ex, of_tr, of_va, o_is_b, o_tids, o_deps, o_gl, _ in o_cands:
+                r2_o_tr_ov = _unsigned_r2_1d(of_tr, y_ov_c, y_ov_ss)
+                if o_is_b:
+                    comb_tr = (gm_tr & (of_tr > 0.5)).astype(np.float64)
+                    comb_va = (gm_va & (of_va > 0.5)).astype(np.float64)
+                    comb_ex: Any = ["and", g_ex, o_ex]
+                    out_sk = "bool"
+                else:
+                    comb_tr = np.where(gm_tr, of_tr, 0.0)
+                    comb_va = np.where(gm_va, of_va, 0.0)
+                    comb_ex = ["if", g_ex, o_ex, 0.0]
+                    out_sk = "real"
+                if int((np.abs(comb_tr) > 1e-6).sum()) < 2:
+                    continue
+                r2_p_tr = _unsigned_r2_1d(comb_tr, y_ov_c, y_ov_ss)
+                if r2_p_tr < max(0.25, max(r2_g_tr_ov, r2_o_tr_ov) + 0.05):
+                    continue
+                if best_pair is None or r2_p_tr > best_pair["r2_tr"]:
+                    best_pair = {
+                        "expr": comb_ex, "out_sk": out_sk,
+                        "comb_tr": comb_tr, "comb_va": comb_va,
+                        "gf_tr": gf_tr, "gf_va": gm_va.astype(np.float64),
+                        "of_tr": of_tr, "of_va": of_va,
+                        "r2_tr": r2_p_tr, "r2_g_tr": r2_g_tr_ov, "r2_o_tr": r2_o_tr_ov,
+                        "tids": list(dict.fromkeys(g_tids[:2] + o_tids[:2])),
+                        "deps": list(dict.fromkeys(g_deps + o_deps)),
+                        "gl": f"gate({g_gl}) * state({o_gl})",
+                    }
+
+        if best_pair is None:
+            continue
+
+        # --- Step 4: Strict anti-FM1 held-out verification (product MUST beat BOTH g-only AND o_pre-only by >= +0.05!) ---
+        r2_p_va = _heldout_r2_1d(best_pair["comb_tr"], ov_tr_u, best_pair["comb_va"], ov_va_u)
+        r2_g_va = _heldout_r2_1d(best_pair["gf_tr"], ov_tr_u, best_pair["gf_va"], ov_va_u)
+        r2_o_va = _heldout_r2_1d(best_pair["of_tr"], ov_tr_u, best_pair["of_va"], ov_va_u)
+        if r2_p_va < 0.25 or r2_p_va < max(r2_g_va, r2_o_va) + 0.05:
+            continue
+
+        b_dof = _ov_unit_dof(ly, h, c)
+        e_dof = shrdlu.expr_dof(best_pair["expr"])
+        if cfg.strict_dof and e_dof >= b_dof:
+            continue
+
+        mask_tr = np.abs(best_pair["comb_tr"]) > 1e-4
+        mask_va = np.abs(best_pair["comb_va"]) > 1e-4
+        if not (mask_va.any() and (~mask_va).any()):
+            continue
+
+        kl_on: float | None = None
+        kl_off: float | None = None
+        if val_kl_on_off is not None:
+            off_v = float(ov_tr_u[~mask_tr].mean()) if (~mask_tr).any() else float(ov_tr_u.mean())
+            kl_on, kl_off = val_kl_on_off(mask_va, ablate={bu: torch.full((1, T), off_v, device=dev, dtype=dt)})
+            if cfg.verify_subcircuit:
+                if kl_on < max(1e-4, 2.0 * kl_off):
+                    continue
+            elif kl_on <= max(1e-5, 1.25 * kl_off):
+                continue
+
+        if materialize_stream is not None:
+            for dep in best_pair["deps"]:
+                materialize_stream(dep)
+
+        wv = ly.ov[h, c, 2].astype(np.float64)
+        w_n = float(np.linalg.norm(wv))
+        cname = _slug_name("bilin", best_pair["tids"][:2], decode_token, used_names)
+        gl = f"{best_pair['gl']} (r2_va={r2_p_va:.2f} vs g={r2_g_va:.2f}, o={r2_o_va:.2f})"
+        entry = _CircuitEntry(
+            name=cname, kind="bgdn-bilinear", expr=best_pair["expr"],
+            units=[bu], layers=[l],
+            relp_score=sc_u, bank_dof=b_dof, expr_dof=e_dof,
+            ablate_kl=None if kl_on is None else round(kl_on, 5),
+            control_kl=None if kl_off is None else round(kl_off, 5),
+            metrics={
+                "basis": "S->S",
+                "bilinear_factored": True,
+                "kurt_ov": round(k_ov, 2),
+                "kurt_opre": round(k_opre, 2),
+                "r2_tr": round(float(best_pair["r2_tr"]), 4),
+                "r2_va": round(float(r2_p_va), 4),
+                "r2_g_only_va": round(float(r2_g_va), 4),
+                "r2_o_only_va": round(float(r2_o_va), 4),
+                "n_units": 1,
+            },
+            is_hole=False, gloss=gl, layer=l, sublayer="bgdn", head=h,
+            notes=f"[bGDN-bilinear g*o_pre] {gl}",
+        )
+        circuits.append(entry)
+        added.append(entry)
+        stream_exprs.append((cname, best_pair["expr"], "bgdn-bilinear", gl))
+        stream_info[cname] = {
+            "kind": best_pair["out_sk"],
+            "act_tr": best_pair["comb_tr"], "act_va": best_pair["comb_va"],
+            "bool_tr": mask_tr, "bool_va": mask_va,
+            "gloss": gl, "layer": l, "sublayer": "attn",
+            "write_dir": (wv / w_n).astype(np.float32) if w_n > 1e-8 else None,
+        }
+        layer_taken.add(bu)
+        claimed_ov.add((l, h, c))
+        lifted_unit_dof[bu] = b_dof
+        unit_to_stream[bu] = cname
+
     return added

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import copy
 import itertools
 import math
 import re
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -68,6 +70,26 @@ def _slug_name(prefix: str, tids: list[int], decode_token: Callable[[int], str] 
     return name
 
 
+_TOKENIZER_DEC_CACHE: dict[int, tuple[weakref.ref[Any] | None, Callable[[int], str]]] = {}
+_TOKENIZER_ENC_CACHE: dict[int, tuple[weakref.ref[Any] | None, Callable[[str], list[int]]]] = {}
+
+
+def _safe_weakref(obj: Any) -> weakref.ref[Any] | None:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
+
+def _register_cache_finalizer(obj: Any, cache: dict[Any, Any], key: Any) -> None:
+    if obj is None:
+        return
+    try:
+        weakref.finalize(obj, cache.pop, key, None)
+    except TypeError:
+        pass
+
+
 def _resolve_tokenizer_io(
     tokenizer: Any | None = None,
     decode_token: Callable[[int], str] | None = None,
@@ -85,18 +107,30 @@ def _resolve_tokenizer_io(
     dec_fn = decode_token
     enc_fn = encode_token
     if dec_fn is None and tok_obj is not None:
-        _tobj_d = tok_obj
+        tid_obj = id(tok_obj)
+        cached_d = _TOKENIZER_DEC_CACHE.get(tid_obj)
+        if cached_d is not None and cached_d[0] is not None and cached_d[0]() is tok_obj:
+            dec_fn = cached_d[1]
+        else:
+            _tobj_d = tok_obj
 
-        @lru_cache(maxsize=65536)
-        def _dec_cached(tid: int) -> str:
-            return _tobj_d.decode([tid])
+            @lru_cache(maxsize=65536)
+            def _dec_cached(tid: int) -> str:
+                return _tobj_d.decode([tid])
 
-        def _dec_wrap(tid: int) -> str:
-            return _dec_cached(int(tid))
+            def _dec_wrap(tid: int) -> str:
+                return _dec_cached(int(tid))
 
-        _dec_wrap._agy_cached = True  # type: ignore[attr-defined]
-        dec_fn = _dec_wrap
-    elif dec_fn is not None and not getattr(dec_fn, "_agy_cached", False) and getattr(dec_fn, "__wrapped__", None) is None:
+            _dec_wrap._tok_cached = True  # type: ignore[attr-defined]
+            _dec_wrap._tok_cache_key = ("tok_id", tid_obj)  # type: ignore[attr-defined]
+            _dec_wrap._tok_cache_ref = _safe_weakref(tok_obj)  # type: ignore[attr-defined]
+            dec_fn = _dec_wrap
+            if _dec_wrap._tok_cache_ref is not None:
+                if len(_TOKENIZER_DEC_CACHE) >= 32:
+                    _TOKENIZER_DEC_CACHE.pop(next(iter(_TOKENIZER_DEC_CACHE)))
+                _TOKENIZER_DEC_CACHE[tid_obj] = (_dec_wrap._tok_cache_ref, _dec_wrap)
+                _register_cache_finalizer(tok_obj, _TOKENIZER_DEC_CACHE, tid_obj)
+    elif dec_fn is not None and not getattr(dec_fn, "_tok_cached", False) and getattr(dec_fn, "__wrapped__", None) is None:
         _raw_d = dec_fn
 
         @lru_cache(maxsize=65536)
@@ -106,22 +140,36 @@ def _resolve_tokenizer_io(
         def _dec_wrap_u(tid: int) -> str:
             return _dec_cached_u(int(tid))
 
-        _dec_wrap_u._agy_cached = True  # type: ignore[attr-defined]
+        _dec_wrap_u._tok_cached = True  # type: ignore[attr-defined]
+        _dec_wrap_u._tok_cache_key = getattr(_raw_d, "_tok_cache_key", _raw_d)  # type: ignore[attr-defined]
+        _dec_wrap_u._tok_cache_ref = getattr(_raw_d, "_tok_cache_ref", _safe_weakref(_raw_d))  # type: ignore[attr-defined]
         dec_fn = _dec_wrap_u
 
     if enc_fn is None and tok_obj is not None:
-        _tobj_e = tok_obj
+        tid_obj = id(tok_obj)
+        cached_e = _TOKENIZER_ENC_CACHE.get(tid_obj)
+        if cached_e is not None and cached_e[0] is not None and cached_e[0]() is tok_obj:
+            enc_fn = cached_e[1]
+        else:
+            _tobj_e = tok_obj
 
-        @lru_cache(maxsize=65536)
-        def _enc_cached(s: str) -> tuple[int, ...]:
-            return tuple(int(i) for i in _tobj_e.encode(s, add_special_tokens=False))
+            @lru_cache(maxsize=65536)
+            def _enc_cached(s: str) -> tuple[int, ...]:
+                return tuple(int(i) for i in _tobj_e.encode(s, add_special_tokens=False))
 
-        def _enc_wrap(s: str) -> list[int]:
-            return list(_enc_cached(s))
+            def _enc_wrap(s: str) -> list[int]:
+                return list(_enc_cached(s))
 
-        _enc_wrap._agy_cached = True  # type: ignore[attr-defined]
-        enc_fn = _enc_wrap
-    elif enc_fn is not None and not getattr(enc_fn, "_agy_cached", False) and getattr(enc_fn, "__wrapped__", None) is None:
+            _enc_wrap._tok_cached = True  # type: ignore[attr-defined]
+            _enc_wrap._tok_cache_key = ("tok_id", tid_obj)  # type: ignore[attr-defined]
+            _enc_wrap._tok_cache_ref = _safe_weakref(tok_obj)  # type: ignore[attr-defined]
+            enc_fn = _enc_wrap
+            if _enc_wrap._tok_cache_ref is not None:
+                if len(_TOKENIZER_ENC_CACHE) >= 32:
+                    _TOKENIZER_ENC_CACHE.pop(next(iter(_TOKENIZER_ENC_CACHE)))
+                _TOKENIZER_ENC_CACHE[tid_obj] = (_enc_wrap._tok_cache_ref, _enc_wrap)
+                _register_cache_finalizer(tok_obj, _TOKENIZER_ENC_CACHE, tid_obj)
+    elif enc_fn is not None and not getattr(enc_fn, "_tok_cached", False) and getattr(enc_fn, "__wrapped__", None) is None:
         _raw_e = enc_fn
 
         @lru_cache(maxsize=65536)
@@ -131,7 +179,9 @@ def _resolve_tokenizer_io(
         def _enc_wrap_u(s: str) -> list[int]:
             return list(_enc_cached_u(s))
 
-        _enc_wrap_u._agy_cached = True  # type: ignore[attr-defined]
+        _enc_wrap_u._tok_cached = True  # type: ignore[attr-defined]
+        _enc_wrap_u._tok_cache_key = getattr(_raw_e, "_tok_cache_key", _raw_e)  # type: ignore[attr-defined]
+        _enc_wrap_u._tok_cache_ref = getattr(_raw_e, "_tok_cache_ref", _safe_weakref(_raw_e))  # type: ignore[attr-defined]
         enc_fn = _enc_wrap_u
     return tok_id, dec_fn, enc_fn
 
@@ -431,7 +481,7 @@ def _greedy_union_ngram_cands(
             break
         used_idx.add(best_j)
         req_r2 = cur_r2 + min_gain
-        cur_desc = ("or", cur_desc, scored[best_j][1])
+        cur_desc = _canon_comm_desc("or", cur_desc, scored[best_j][1])
         cur_mask = best_mask
         for t in scored[best_j][3]:
             if t not in cur_tids:
@@ -449,18 +499,29 @@ def _cluster_cosine_fast(
     *,
     signed: bool = True,
     extra_adj: np.ndarray | None = None,
+    device: torch.device | None = None,
 ) -> list[list[int]]:
     """Vectorized `A_norm @ A_norm.T` connected-component clustering (replaces O(N^2) Python loops)."""
     N = int(vecs.shape[0])
     if N <= 1:
         return [list(range(N))] if N == 1 else []
     vf = np.ascontiguousarray(vecs, dtype=np.float32)
-    norms = np.linalg.norm(vf, axis=1, keepdims=True)
-    vn = vf / np.maximum(norms, 1e-12)
-    sim = vn @ vn.T
-    if not signed:
-        sim = np.abs(sim)
-    adj = sim >= float(cos_thresh)
+    if device is not None and device.type in ("cuda", "mps") and N >= 128:
+        with torch.no_grad():
+            vt = torch.as_tensor(vf, device=device, dtype=torch.float32)
+            vn_t = vt / vt.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            sim_t = vn_t @ vn_t.T
+            if not signed:
+                sim_t = sim_t.abs()
+            adj = (sim_t >= float(cos_thresh)).cpu().numpy()
+            del vt, vn_t, sim_t
+    else:
+        norms = np.linalg.norm(vf, axis=1, keepdims=True)
+        vn = vf / np.maximum(norms, 1e-12)
+        sim = vn @ vn.T
+        if not signed:
+            sim = np.abs(sim)
+        adj = sim >= float(cos_thresh)
     if extra_adj is not None:
         adj = adj | extra_adj
     np.fill_diagonal(adj, False)
@@ -481,6 +542,57 @@ def _cluster_cosine_fast(
                 stack.append(j)
         clusters.append(sorted(comp))
     return clusters
+
+
+def _prune_participating_units(
+    U_tr: np.ndarray,
+    U_va: np.ndarray,
+    f_tr: np.ndarray,
+    f_va: np.ndarray,
+    *,
+    min_r2_tr: float = 0.10,
+    min_r2_va: float = 0.08,
+) -> np.ndarray:
+    """Vectorized per-unit participation check: `r2_tr >= min_r2_tr` and held-out `r2_va >= min_r2_va`.
+
+    `U_tr`: `[k, N_tr]`, `U_va`: `[k, N_va]`. Returns boolean mask `[k]`.
+    """
+    k = int(U_tr.shape[0])
+    keep = np.zeros(k, dtype=bool)
+    if k == 0:
+        return keep
+    f_tr_f = f_tr.reshape(-1).astype(np.float64)
+    f_tr_mu = float(f_tr_f.mean())
+    f_tr_c64 = f_tr_f - f_tr_mu
+    f_tr_ss = float(np.dot(f_tr_c64, f_tr_c64))
+    if f_tr_ss < 1e-12:
+        return keep
+
+    U_tr_32 = np.ascontiguousarray(U_tr, dtype=np.float32)
+    u_tr_mu = U_tr_32.mean(axis=1, dtype=np.float64)
+    U_tr_c32 = U_tr_32 - u_tr_mu.astype(np.float32)[:, None]
+    u_ss = np.sum(U_tr_c32.astype(np.float64) ** 2, axis=1)
+    dots = (U_tr_c32 @ f_tr_c64.astype(np.float32)).astype(np.float64)
+    valid_u = u_ss >= 1e-12
+    r2_tr_vec = np.zeros(k, dtype=np.float64)
+    r2_tr_vec[valid_u] = (dots[valid_u] ** 2) / (u_ss[valid_u] * f_tr_ss)
+
+    pass_tr = np.flatnonzero(r2_tr_vec >= min_r2_tr)
+    if pass_tr.size == 0:
+        return keep
+
+    f_va_f = f_va.reshape(-1).astype(np.float64)
+    a_i = dots[pass_tr] / f_tr_ss
+    b_i = u_tr_mu[pass_tr] - a_i * f_tr_mu
+    U_va_p = np.asarray(U_va[pass_tr], dtype=np.float64)
+    y_hat = a_i[:, None] * f_va_f[None, :] + b_i[:, None]
+    u_va_c = U_va_p - U_va_p.mean(axis=1, keepdims=True)
+    sst = np.sum(u_va_c * u_va_c, axis=1)
+    diff = U_va_p - y_hat
+    sse = np.sum(diff * diff, axis=1)
+    r2_va_p = np.where(sst >= 1e-12, 1.0 - sse / np.maximum(sst, 1e-12), 0.0)
+    keep[pass_tr[r2_va_p >= min_r2_va]] = True
+    return keep
 
 
 def _make_isin_lut(vocab_sz: int, *arrs: np.ndarray) -> np.ndarray:
@@ -565,11 +677,21 @@ def _build_token_index(x_arr: np.ndarray) -> dict[int, np.ndarray]:
 
 
 def _excess_kurtosis(mat_nt: np.ndarray) -> np.ndarray:
-    """Excess kurtosis per column `[N, U]` -> `[U]` (computed in float32 to avoid copies)."""
-    xf = np.asarray(mat_nt, dtype=np.float32)
-    xc = xf - xf.mean(axis=0, keepdims=True)
-    v = np.maximum(np.mean(xc * xc, axis=0), 1e-12)
-    return (np.mean((xc * xc) ** 2, axis=0) / (v * v) - 3.0).astype(np.float64)
+    """Excess kurtosis per column `[N, U]` -> `[U]` (chunked <= 256 cols to bound peak memory)."""
+    U = int(mat_nt.shape[1]) if mat_nt.ndim >= 2 else 0
+    if U == 0 or int(mat_nt.shape[0]) == 0:
+        return np.zeros(U, dtype=np.float64)
+    out = np.empty(U, dtype=np.float64)
+    col_chunk = 256
+    for c0 in range(0, U, col_chunk):
+        c1 = min(U, c0 + col_chunk)
+        xc = np.array(mat_nt[:, c0:c1], dtype=np.float32, copy=True)
+        xc -= xc.mean(axis=0, keepdims=True)
+        np.square(xc, out=xc)
+        v = np.maximum(xc.mean(axis=0), 1e-12)
+        np.square(xc, out=xc)
+        out[c0:c1] = (xc.mean(axis=0) / (v * v) - 3.0).astype(np.float64)
+    return out
 
 
 def _top_firing_tokens(
@@ -701,11 +823,23 @@ def _build_ordered_token_families(
     V: int,
     decode_token: Callable[[int], str] | None,
     encode_token: Callable[[str], list[int]] | None = None,
+    *,
+    tokenizer: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Discover natural ordered / periodic token families directly from the tokenizer vocabulary."""
     if decode_token is None or V < 16:
         return []
-    cache_key = (decode_token, encode_token, int(V))
+    tok_obj = shrdlu._load_hf_tokenizer(tokenizer) if isinstance(tokenizer, str) else tokenizer
+    if tok_obj is not None:
+        dec_key: Any = ("tok_id", id(tok_obj))
+        enc_key: Any = None if encode_token is None else ("tok_id", id(tok_obj))
+        fin_obj: Any = tok_obj
+    else:
+        dec_key = getattr(decode_token, "_tok_cache_key", decode_token)
+        enc_key = None if encode_token is None else getattr(encode_token, "_tok_cache_key", encode_token)
+        ref_d = getattr(decode_token, "_tok_cache_ref", None)
+        fin_obj = ref_d() if ref_d is not None else None
+    cache_key = (dec_key, enc_key, int(V))
     cached = _ORDERED_FAMILY_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -773,6 +907,7 @@ def _build_ordered_token_families(
     if len(_ORDERED_FAMILY_CACHE) >= 16:
         _ORDERED_FAMILY_CACHE.pop(next(iter(_ORDERED_FAMILY_CACHE)))
     _ORDERED_FAMILY_CACHE[cache_key] = families
+    _register_cache_finalizer(fin_obj, _ORDERED_FAMILY_CACHE, cache_key)
     return families
 
 
@@ -782,6 +917,7 @@ def _build_structural_token_classes(
     *,
     bos_id: int = 0,
     max_scan: int = 65536,
+    tokenizer: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic zero-DOF tokenizer-structural & morphological token classes for weight-first S-lens testing.
 
@@ -790,7 +926,15 @@ def _build_structural_token_classes(
     """
     if decode_token is None or V < 16:
         return []
-    cache_key = (decode_token, int(V), int(bos_id))
+    tok_obj = shrdlu._load_hf_tokenizer(tokenizer) if isinstance(tokenizer, str) else tokenizer
+    if tok_obj is not None:
+        dec_key: Any = ("tok_id", id(tok_obj))
+        fin_obj: Any = tok_obj
+    else:
+        dec_key = getattr(decode_token, "_tok_cache_key", decode_token)
+        ref_d = getattr(decode_token, "_tok_cache_ref", None)
+        fin_obj = ref_d() if ref_d is not None else None
+    cache_key = (dec_key, int(V), int(bos_id))
     cached = _STRUCTURAL_CLASS_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -853,6 +997,7 @@ def _build_structural_token_classes(
     if len(_STRUCTURAL_CLASS_CACHE) >= 16:
         _STRUCTURAL_CLASS_CACHE.pop(next(iter(_STRUCTURAL_CLASS_CACHE)))
     _STRUCTURAL_CLASS_CACHE[cache_key] = classes
+    _register_cache_finalizer(fin_obj, _STRUCTURAL_CLASS_CACHE, cache_key)
     return classes
 
 
@@ -923,8 +1068,26 @@ def _detect_value_manifold(
         den = float(np.linalg.norm(ac) * np.linalg.norm(bc))
         return float(np.dot(ac, bc) / den) if den > 1e-12 else 0.0
 
-    best: dict[str, Any] | None = None
-    best_score = 0.0
+    # Select winning family + model strictly on train `x_tr` (with internal train split when `vs >= 4`);
+    # evaluate held-out `x_va` ONCE on the single train-selected winner!
+    vs_tr = int(act_tr.shape[0]) if act_tr.ndim >= 1 else 0
+    h_tr = vs_tr // 2 if vs_tr >= 4 else 0
+
+    def _train_select_corr(a_t: np.ndarray, f_t: np.ndarray, m_t: np.ndarray) -> tuple[float, float]:
+        """Return `(r_tr_full, r_sel)` strictly from train (internal split when sufficient hits exist)."""
+        r_full = _corr_on(a_t, f_t, m_t)
+        if h_tr >= 2:
+            m_a, m_b = m_t[:h_tr], m_t[h_tr:]
+            if int(m_a.sum()) >= 3 and int(m_b.sum()) >= 3:
+                r_a = _corr_on(a_t[:h_tr], f_t[:h_tr], m_a)
+                r_b = _corr_on(a_t[h_tr:], f_t[h_tr:], m_b)
+                if r_a * r_b <= 0:
+                    return r_full, 0.0
+                return r_full, abs(r_b)
+        return r_full, abs(r_full)
+
+    best_cand: dict[str, Any] | None = None
+    best_tr_score = 0.0
     for fi, fam in enumerate(families):
         tids = fam["tok_ids"]
         vals = fam["vals"]
@@ -979,81 +1142,109 @@ def _detect_value_manifold(
             continue
 
         if "m_tr" in fam:
-            m_tr, m_va = fam["m_tr"], fam["m_va"]
-            v_tr, v_va = fam["v_tr"], fam["v_va"]
+            m_tr, v_tr = fam["m_tr"], fam["v_tr"]
         else:
             m_tr = _fast_isin(x_tr, tids)
-            m_va = _fast_isin(x_va, tids)
-            if int(m_tr.sum()) < 6 or int(m_va.sum()) < 4:
-                continue
-            if len(set(x_tr[m_tr].tolist())) < 4 or len(set(x_va[m_va].tolist())) < 3:
+            if int(m_tr.sum()) < 6 or len(set(x_tr[m_tr].tolist())) < 4:
                 continue
             v_tr = np.zeros_like(act_tr, dtype=np.float64)
-            v_va = np.zeros_like(act_va, dtype=np.float64)
             for t_i, v_i in zip(tids.tolist(), vals.tolist()):
                 v_tr[x_tr == t_i] = v_i
-                v_va[x_va == t_i] = v_i
 
         if lin_pass:
-            r_tr = _corr_on(act_tr, v_tr, m_tr)
-            r_va = _corr_on(act_va, v_va, m_va)
-            if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
-                branches: list[Any] = [
-                    [tlit_fn(int(t)), int(v) if float(v).is_integer() else float(v)]
-                    for t, v in zip(tids.tolist(), vals.tolist())
-                ]
-                branches.append(["else", 0])
-                ex = ["case", "in", *branches]
-                sc_c = r2_lin * abs(r_va)
-                if sc_c > best_score:
-                    best_score = sc_c
-                    best = {
-                        "kind": "value-manifold",
-                        "family": fam["name"],
-                        "mode": "linear",
-                        "period": None,
-                        "expr": ex,
-                        "weight_r2": round(r2_lin, 4),
-                        "val_corr": round(r_va, 4),
-                        "sym_tr": v_tr,
-                        "sym_va": v_va,
-                        "mask_tr": m_tr,
-                        "mask_va": m_va,
-                        "gloss": f"linear {fam['name']} axis (wR2={r2_lin:.2f}, r_val={r_va:.2f})",
-                    }
+            r_tr, r_sel = _train_select_corr(act_tr, v_tr, m_tr)
+            sc_c = r2_lin * r_sel
+            if r_sel > 0.0 and sc_c > best_tr_score:
+                best_tr_score = sc_c
+                best_cand = {
+                    "fam": fam, "tids": tids, "vals": vals,
+                    "mode": "linear", "period": None, "phi": 0.0,
+                    "weight_r2": r2_lin, "r_tr": r_tr,
+                    "m_tr": m_tr, "v_tr": v_tr,
+                }
 
         for P, r2_mod, phi in mod_hits:
             mv_tr = np.mod(v_tr, P)
-            mv_va = np.mod(v_va, P)
             f_tr = np.cos(2.0 * math.pi * mv_tr / float(P) - phi)
-            f_va = np.cos(2.0 * math.pi * mv_va / float(P) - phi)
-            r_tr = _corr_on(act_tr, f_tr, m_tr)
-            r_va = _corr_on(act_va, f_va, m_va)
-            if r_tr * r_va > 0 and abs(r_va) >= min_val_corr:
-                branches = [
-                    [tlit_fn(int(t)), int(v) if float(v).is_integer() else float(v)]
-                    for t, v in zip(tids.tolist(), vals.tolist())
-                ]
-                branches.append(["else", 0])
-                ex = ["%", ["case", "in", *branches], P]
-                sc_c = r2_mod * abs(r_va)
-                if sc_c > best_score:
-                    best_score = sc_c
-                    best = {
-                        "kind": "modular-manifold",
-                        "family": fam["name"],
-                        "mode": f"mod-{P}",
-                        "period": P,
-                        "expr": ex,
-                        "weight_r2": round(r2_mod, 4),
-                        "val_corr": round(r_va, 4),
-                        "sym_tr": mv_tr,
-                        "sym_va": mv_va,
-                        "mask_tr": m_tr,
-                        "mask_va": m_va,
-                        "gloss": f"mod-{P} {fam['name']} manifold (wR2={r2_mod:.2f}, r_val={r_va:.2f})",
-                    }
-    return best
+            r_tr, r_sel = _train_select_corr(act_tr, f_tr, m_tr)
+            sc_c = r2_mod * r_sel
+            if r_sel > 0.0 and sc_c > best_tr_score:
+                best_tr_score = sc_c
+                best_cand = {
+                    "fam": fam, "tids": tids, "vals": vals,
+                    "mode": f"mod-{P}", "period": P, "phi": phi,
+                    "weight_r2": r2_mod, "r_tr": r_tr,
+                    "m_tr": m_tr, "v_tr": v_tr, "mv_tr": mv_tr,
+                }
+
+    if best_cand is None:
+        return None
+
+    # Evaluate held-out `x_va` ONCE on the train-selected winner!
+    fam_w = best_cand["fam"]
+    tids_w = best_cand["tids"]
+    vals_w = best_cand["vals"]
+    if "m_va" in fam_w:
+        m_va, v_va = fam_w["m_va"], fam_w["v_va"]
+    else:
+        m_va = _fast_isin(x_va, tids_w)
+        if int(m_va.sum()) < 4 or len(set(x_va[m_va].tolist())) < 3:
+            return None
+        v_va = np.zeros_like(act_va, dtype=np.float64)
+        for t_i, v_i in zip(tids_w.tolist(), vals_w.tolist()):
+            v_va[x_va == t_i] = v_i
+
+    P_w = best_cand["period"]
+    r_tr_w = float(best_cand["r_tr"])
+    w_r2 = float(best_cand["weight_r2"])
+    if P_w is None:
+        r_va = _corr_on(act_va, v_va, m_va)
+        if not (r_tr_w * r_va > 0 and abs(r_va) >= min_val_corr):
+            return None
+        branches: list[Any] = [
+            [tlit_fn(int(t)), int(v) if float(v).is_integer() else float(v)]
+            for t, v in zip(tids_w.tolist(), vals_w.tolist())
+        ]
+        branches.append(["else", 0])
+        return {
+            "kind": "value-manifold",
+            "family": fam_w["name"],
+            "mode": "linear",
+            "period": None,
+            "expr": ["case", "in", *branches],
+            "weight_r2": round(w_r2, 4),
+            "val_corr": round(r_va, 4),
+            "sym_tr": best_cand["v_tr"],
+            "sym_va": v_va,
+            "mask_tr": best_cand["m_tr"],
+            "mask_va": m_va,
+            "gloss": f"linear {fam_w['name']} axis (wR2={w_r2:.2f}, r_val={r_va:.2f})",
+        }
+
+    mv_va = np.mod(v_va, P_w)
+    f_va = np.cos(2.0 * math.pi * mv_va / float(P_w) - float(best_cand["phi"]))
+    r_va = _corr_on(act_va, f_va, m_va)
+    if not (r_tr_w * r_va > 0 and abs(r_va) >= min_val_corr):
+        return None
+    branches = [
+        [tlit_fn(int(t)), int(v) if float(v).is_integer() else float(v)]
+        for t, v in zip(tids_w.tolist(), vals_w.tolist())
+    ]
+    branches.append(["else", 0])
+    return {
+        "kind": "modular-manifold",
+        "family": fam_w["name"],
+        "mode": f"mod-{P_w}",
+        "period": P_w,
+        "expr": ["%", ["case", "in", *branches], P_w],
+        "weight_r2": round(w_r2, 4),
+        "val_corr": round(r_va, 4),
+        "sym_tr": best_cand["mv_tr"],
+        "sym_va": mv_va,
+        "mask_tr": best_cand["m_tr"],
+        "mask_va": m_va,
+        "gloss": f"mod-{P_w} {fam_w['name']} manifold (wR2={w_r2:.2f}, r_val={r_va:.2f})",
+    }
 
 
 def _detect_structural_class_batch(
@@ -1628,7 +1819,9 @@ def build_layer_recruit_cache(
     ref_t = ov_t if isinstance(ov_t, torch.Tensor) else mlp_t
     if not isinstance(ref_t, torch.Tensor):
         return None
-    B_tot, Tq = int(ref_t.shape[0]), int(ref_t.shape[1])
+    B_tot = int(ref_t.shape[0])
+    tqs = [int(t.shape[1]) for t in (ov_t, mlp_t) if isinstance(t, torch.Tensor)]
+    Tq = min(tqs)
     if vs <= 0 or vs >= B_tot:
         return None
 
@@ -1662,17 +1855,22 @@ def build_layer_recruit_cache(
     a_va_parts: list[torch.Tensor] = []
     if ov_idx and isinstance(ov_t, torch.Tensor):
         oi = torch.as_tensor(ov_idx, dtype=torch.long, device=ov_t.device)
-        a_tr_parts.append(ov_t[:vs].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device=calc_dev, dtype=torch.float32))
-        a_va_parts.append(ov_t[vs:].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device=calc_dev, dtype=torch.float32))
+        ov_sl = ov_t[:, -Tq:] if int(ov_t.shape[1]) > Tq else ov_t
+        a_tr_parts.append(ov_sl[:vs].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device=calc_dev, dtype=torch.float32))
+        a_va_parts.append(ov_sl[vs:].index_select(-1, oi).reshape(-1, len(ov_idx)).to(device="cpu", dtype=torch.float32))
     if mlp_idx and isinstance(mlp_t, torch.Tensor):
         mi = torch.as_tensor(mlp_idx, dtype=torch.long, device=mlp_t.device)
-        a_tr_parts.append(mlp_t[:vs].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device=calc_dev, dtype=torch.float32))
-        a_va_parts.append(mlp_t[vs:].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device=calc_dev, dtype=torch.float32))
+        mlp_sl = mlp_t[:, -Tq:] if int(mlp_t.shape[1]) > Tq else mlp_t
+        a_tr_parts.append(mlp_sl[:vs].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device=calc_dev, dtype=torch.float32))
+        a_va_parts.append(mlp_sl[vs:].index_select(-1, mi).reshape(-1, len(mlp_idx)).to(device="cpu", dtype=torch.float32))
 
     A_tr = torch.cat(a_tr_parts, dim=1) if len(a_tr_parts) > 1 else a_tr_parts[0]
+    del a_tr_parts
     A_va = torch.cat(a_va_parts, dim=1) if len(a_va_parts) > 1 else a_va_parts[0]
+    del a_va_parts
     A_tr_mean = A_tr.mean(dim=0, keepdim=True)
-    A_tr_c = A_tr - A_tr_mean
+    A_tr.sub_(A_tr_mean)
+    A_tr_c = A_tr
     sst_tr = A_tr_c.square().sum(dim=0)
     U_tot = len(unit_names)
     n_ov = len(ov_idx)
@@ -1856,7 +2054,8 @@ def recruit_units_for_features(
 
         slopes = dots.index_select(0, rec_idx) / xss  # [k_sel]
         x_va_c = X_va[:, 0] - x_m
-        A_va_sel = cache.A_va.index_select(1, rec_idx)
+        rec_idx_cpu_t = rec_idx.cpu()
+        A_va_sel = cache.A_va.index_select(1, rec_idx_cpu_t).to(device=calc_dev, dtype=torch.float32)
         A_va_hat = x_va_c.unsqueeze(1) * slopes.unsqueeze(0) + cache.A_tr_mean.index_select(1, rec_idx)
         sse_va = (A_va_sel - A_va_hat).square().sum(dim=0)
         sst_va = (A_va_sel - A_va_sel.mean(dim=0, keepdim=True)).square().sum(dim=0)
@@ -1865,7 +2064,7 @@ def recruit_units_for_features(
             1.0 - sse_va / sst_va.clamp_min(1e-12),
             torch.zeros_like(sst_va),
         )
-        rec_idx_cpu = rec_idx.cpu().tolist()
+        rec_idx_cpu = rec_idx_cpu_t.tolist()
         r2_va_cpu = r2_va.cpu().tolist()
         out = list(dedup_seeds)
         for ci, rv in zip(rec_idx_cpu, r2_va_cpu):
@@ -1910,7 +2109,8 @@ def recruit_units_for_features(
     rec_idx = hit_idx.index_select(0, top_pos)
 
     W_rec = W_all.index_select(1, rec_idx)
-    A_va_sel = cache.A_va.index_select(1, rec_idx)
+    rec_idx_cpu_t = rec_idx.cpu()
+    A_va_sel = cache.A_va.index_select(1, rec_idx_cpu_t).to(device=calc_dev, dtype=torch.float32)
     A_va_hat = X_va_c @ W_rec + cache.A_tr_mean.index_select(1, rec_idx)
     sse_va = (A_va_sel - A_va_hat).square().sum(dim=0)
     sst_va = (A_va_sel - A_va_sel.mean(dim=0, keepdim=True)).square().sum(dim=0)
@@ -1919,7 +2119,7 @@ def recruit_units_for_features(
         1.0 - sse_va / sst_va.clamp_min(1e-12),
         torch.zeros_like(sst_va),
     )
-    rec_idx_cpu = rec_idx.cpu().tolist()
+    rec_idx_cpu = rec_idx_cpu_t.tolist()
     r2_va_cpu = r2_va.cpu().tolist()
     out = list(dedup_seeds)
     for ci, rv in zip(rec_idx_cpu, r2_va_cpu):
@@ -1990,6 +2190,10 @@ class LiftContext:
         self._qhi_cache: dict[tuple[int, str, float], tuple[np.ndarray, np.ndarray]] = {}
         self._top_toks_cache: dict[tuple[int, str, int, int, int, float], list[int]] = {}
         self._upstream_pool_cache: dict[tuple[int, str, int, str, int], dict[str, Any]] = {}
+        self._ema_raw_cache: dict[tuple[int, str, int, str, int], torch.Tensor] = {}
+        self._ema_scan_cache: dict[tuple[int, str, int, str, int, float], torch.Tensor] = {}
+        self._x_tr_ref: np.ndarray | None = None
+        self._doc_tok_index: tuple[Any, ...] | None = None
         self._lag_x_tr: dict[int, np.ndarray] = {}
         self._lag_pos_maps: dict[int, dict[int, np.ndarray]] = {}
         self._lag_tok_counts: dict[int, np.ndarray] = {}
@@ -2148,6 +2352,8 @@ class LiftContext:
         return new_n
 
     def set_x_tr(self, x_tr: np.ndarray) -> None:
+        self._x_tr_ref = x_tr
+        self._doc_tok_index = None
         T_tr = int(x_tr.shape[1]) if x_tr.ndim == 2 else 1
         self._lag_x_tr = {k: _lag_arr(x_tr, k) for k in range(min(4, T_tr))}
         self._lag_pos_maps = {k: _build_token_index(arr) for k, arr in self._lag_x_tr.items()}
@@ -2157,6 +2363,33 @@ class LiftContext:
             xv = xf[xf >= 0] if (xf.size and int(xf.min()) < 0) else xf
             if xv.size and int(xv.max()) <= 262_144:
                 self._lag_tok_counts[k] = np.bincount(xv, minlength=int(xv.max()) + 1)
+
+    def doc_token_index(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Cached per-`x_tr` document-token incidence index (computed ONCE across all layers/heads/channels)."""
+        if self._doc_tok_index is not None:
+            return self._doc_tok_index
+        x_tr = self._x_tr_ref
+        if x_tr is None or x_tr.ndim != 2 or x_tr.shape[0] < 4 or x_tr.size == 0:
+            return None
+        max_tid_tr = int(x_tr.max()) + 1
+        if max_tid_tr <= 0:
+            return None
+        vs_loc = int(x_tr.shape[0])
+        b_rep = np.broadcast_to(np.arange(vs_loc, dtype=np.int64)[:, None], x_tr.shape).reshape(-1)
+        x_f_tr = x_tr.reshape(-1)
+        val_f = x_f_tr >= 0
+        if not val_f.any():
+            return None
+        pairs_dt = np.unique(b_rep[val_f] * max_tid_tr + x_f_tr[val_f])
+        p_docs = pairs_dt // max_tid_tr
+        p_toks = pairs_dt % max_tid_tr
+        u_dt, inv_dt, n_docs_dt = np.unique(p_toks, return_inverse=True, return_counts=True)
+        keep_dt = (n_docs_dt >= 2) & (n_docs_dt <= max(2, int(0.80 * vs_loc)))
+        u_k = u_dt[keep_dt]
+        n_docs_k = n_docs_dt[keep_dt].astype(np.float64)
+        inv_sqrt_n_docs_k = 1.0 / np.sqrt(np.maximum(n_docs_k, 1.0))
+        self._doc_tok_index = (p_docs, u_dt, inv_dt, n_docs_dt, keep_dt, u_k, n_docs_k, inv_sqrt_n_docs_k)
+        return self._doc_tok_index
 
     def lag_pos_map(self, lag: int) -> dict[int, np.ndarray] | None:
         return self._lag_pos_maps.get(lag)
@@ -2223,10 +2456,17 @@ class LiftContext:
 
     def recruit_cache(self, l: int) -> _LayerRecruitCache | None:
         if l not in self._recruit_caches:
+            # Cap VRAM residency to LRU=1 layer so multi-layer sweeps never accumulate A_tr_c across layers.
+            self._recruit_caches.clear()
             self._recruit_caches[l] = build_layer_recruit_cache(
                 self.lst, self.base_run, l, self.vs, device=self.dev
             )
         return self._recruit_caches[l]
+
+    def evict_cpu(self, l: int) -> None:
+        """Evict cached float32 CPU activations for layer `l` immediately after lifting finishes."""
+        if self._evict_cpu_fn is not None:
+            self._evict_cpu_fn(l)
 
     def bgdn_slot_ov(self, l: int) -> np.ndarray | None:
         if l not in self._bgdn_unroll:
@@ -2634,12 +2874,59 @@ class LiftContext:
     ) -> dict[str, Any]:
         """Cache normalized upstream pool `(pool, Sd_t, Sm_t, bw_sqrt)` backed by the append-only GPU stream table."""
         calc_dev = device if (device is not None and device.type in ("cuda", "mps")) else torch.device("cpu")
-        key = (int(l), str(site), len(stream_info), str(calc_dev), int(max_pool))
+        dev_s = str(calc_dev)
+        n_si = len(stream_info)
+        mp_req = int(max_pool)
+        tgt_shape = tuple(x_tr_shape)
+        key = (int(l), str(site), n_si, dev_s, mp_req)
         cached = self._upstream_pool_cache.get(key)
-        if cached is not None and cached["x_tr_shape"] == tuple(x_tr_shape):
+        if cached is not None and cached["x_tr_shape"] == tgt_shape:
             return cached
-        # Evict stale entries for this `(l, site)` so device tensors do not accumulate
-        for k_old in [k for k in self._upstream_pool_cache if k[0] == int(l) and k[1] == str(site)]:
+
+        # Reuse an already-cached larger pool for the same `(l, site, n_si, dev_s)` by slicing `[:mp_req]`
+        # instead of evicting `max_pool=1024` when a smaller caller asks for `max_pool=256`!
+        best_sup: dict[str, Any] | None = None
+        best_sup_mp = -1
+        for k_ex, v_ex in self._upstream_pool_cache.items():
+            if k_ex[0] == int(l) and k_ex[1] == str(site) and k_ex[2] == n_si and k_ex[3] == dev_s:
+                if v_ex["x_tr_shape"] != tgt_shape:
+                    continue
+                if (k_ex[4] >= mp_req or len(v_ex["pool"]) < k_ex[4]) and k_ex[4] > best_sup_mp:
+                    best_sup = v_ex
+                    best_sup_mp = k_ex[4]
+        if best_sup is not None:
+            pool_all = best_sup["pool"]
+            if len(pool_all) <= mp_req:
+                return best_sup
+            wd_all: list[int] = best_sup["wd_idx"]
+            n_wd_s = bisect_left(wd_all, mp_req)
+            wd_idx_s = wd_all[:n_wd_s]
+            Sd_all: torch.Tensor | None = best_sup["Sd_t"]
+            Sd_s = Sd_all[:n_wd_s] if (Sd_all is not None and n_wd_s > 0) else None
+            wd_t_s: torch.Tensor | None = None
+            if n_wd_s > 0 and n_wd_s < mp_req:
+                wd_t_all: torch.Tensor | None = best_sup["wd_t"]
+                if wd_t_all is not None:
+                    wd_t_s = wd_t_all[:n_wd_s]
+                else:
+                    wd_t_s = torch.as_tensor(wd_idx_s, dtype=torch.long, device=calc_dev)
+            Sm_all: torch.Tensor | None = best_sup["Sm_t"]
+            bw_all: torch.Tensor | None = best_sup["bw_sqrt"]
+            return {
+                "x_tr_shape": tgt_shape,
+                "pool": pool_all[:mp_req],
+                "wd_idx": wd_idx_s,
+                "wd_t": wd_t_s,
+                "Sd_t": Sd_s,
+                "Sm_t": Sm_all[:, :mp_req] if Sm_all is not None else None,
+                "bw_sqrt": bw_all[:mp_req] if bw_all is not None else None,
+            }
+
+        # Evict only genuinely stale entries (different `len(stream_info)`, `calc_dev`, or superseded smaller `max_pool`)
+        for k_old in [
+            k for k in self._upstream_pool_cache
+            if k[0] == int(l) and k[1] == str(site) and (k[2] != n_si or k[3] != dev_s or k[4] < mp_req)
+        ]:
             self._upstream_pool_cache.pop(k_old, None)
 
         n_tot = self._sync_stream_table(stream_info, x_tr_shape, calc_dev)
@@ -2686,10 +2973,10 @@ class LiftContext:
             self._upstream_pool_cache[key] = built
             return built
 
-        if keep_idx.size > max_pool:
-            pri = bw_arr[keep_idx] * vars_arr[keep_idx]
-            ord_top = np.argsort(-pri, kind="mergesort")[:max_pool]
-            keep_idx = keep_idx[ord_top]
+        # Always sort by descending `bw * var` so slicing `[:k]` from a larger cached pool is exact!
+        pri = bw_arr[keep_idx] * vars_arr[keep_idx]
+        ord_top = np.argsort(-pri, kind="mergesort")[:max_pool]
+        keep_idx = keep_idx[ord_top]
 
         n_up = int(keep_idx.size)
         assert self.S_act_norm is not None and self.S_wdir_norm is not None
@@ -2737,22 +3024,225 @@ class LiftContext:
             self._top_toks_cache.pop(k, None)
         for k in [k for k in self._upstream_pool_cache if k[0] == l]:
             self._upstream_pool_cache.pop(k, None)
+        for k in [k for k in self._ema_raw_cache if k[0] == l]:
+            self._ema_raw_cache.pop(k, None)
+        for k in [k for k in self._ema_scan_cache if k[0] == l]:
+            self._ema_scan_cache.pop(k, None)
         if self._evict_cpu_fn is not None:
             self._evict_cpu_fn(l)
 
 
-# --- Statistical & Simulation Helpers (v4 ASTs!) -------------------------------------------------
+# --- Statistical, EMA Scan, Randomized Spectral & AST Hygiene Helpers (v4!) ----------------------
+
+def _stream_bool_tr_f32(sinfo: dict[str, Any]) -> np.ndarray:
+    """Lazily cache float32 `[B, T]` view of `sinfo['bool_tr']` once per stream (zero per-unit float64 copies)."""
+    cached = sinfo.get("_bool_tr_f32")
+    if cached is not None:
+        return cached
+    arr = np.asarray(sinfo["bool_tr"], dtype=np.float32)
+    sinfo["_bool_tr_f32"] = arr
+    return arr
+
+
+def _stream_bool_tr_cnt(sinfo: dict[str, Any]) -> int:
+    """Lazily cache `int(sinfo['bool_tr'].sum())` once per stream."""
+    cached = sinfo.get("_bool_tr_cnt")
+    if cached is not None:
+        return int(cached)
+    cnt = int(np.count_nonzero(sinfo["bool_tr"]))
+    sinfo["_bool_tr_cnt"] = cnt
+    return cnt
+
+
+def _desc_sort_key(desc: Any) -> tuple[Any, ...]:
+    """Deterministic total-order sort key for arbitrary factor descriptors (safe across mixed int/str/tuple)."""
+    if isinstance(desc, tuple):
+        return (0, tuple(_desc_sort_key(x) for x in desc))
+    if isinstance(desc, bool):
+        return (1, int(desc))
+    if isinstance(desc, int):
+        return (2, desc)
+    if isinstance(desc, float):
+        return (3, desc)
+    return (4, str(desc))
+
+
+def _canon_comm_desc(op: str, a: tuple[Any, ...], b: tuple[Any, ...]) -> tuple[Any, ...]:
+    """Canonicalize commutative binary descriptors `('and'|'or', a, b)` so `(op a b)` and `(op b a)` deduplicate."""
+    if op in ("and", "or") and _desc_sort_key(a) > _desc_sort_key(b):
+        a, b = b, a
+    return (op, a, b)
+
+
+@torch.no_grad()
+def _chunked_ema_scan_torch(
+    X: torch.Tensor,
+    decay: float,
+    *,
+    time_dim: int = -2,
+    scale_one_minus_a: bool = True,
+    chunk: int = 64,
+) -> torch.Tensor:
+    """Exact `O(B * T)` block-parallel causal EMA scan on CUDA/MPS/CPU (`chunk=64`, zero `[T, T]` allocation!).
+
+    For `X` with time length `T` along `time_dim` (supports `[..., T]` or `[..., T, D]`):
+    computes `Y[..., t, ...] = sum_{s <= t} decay**(t - s) * X[..., s, ...]` (scaled by `1 - decay`
+    when `scale_one_minus_a=True`). Uses only a `[chunk, chunk]` (`<= 16 KB`) local Toeplitz block!
+    """
+    ndim = X.ndim
+    td = time_dim if time_dim >= 0 else (ndim + time_dim)
+    if td not in (ndim - 1, ndim - 2):
+        raise ValueError(f"unsupported time_dim={time_dim} for ndim={ndim}")
+    has_feat = (td == ndim - 2)
+    T = int(X.shape[td])
+    if T == 0:
+        return torch.zeros_like(X)
+    a = float(decay)
+    if a == 0.0:
+        return X * (1.0 - a) if scale_one_minus_a else X.clone()
+    if abs(a - 1.0) < 1e-12:
+        out = torch.cumsum(X.float(), dim=td).to(dtype=X.dtype)
+        return out * (1.0 - a) if scale_one_minus_a else out
+
+    dev = X.device
+    orig_dtype = X.dtype
+    orig_shape = X.shape
+    if has_feat:
+        D = int(X.shape[-1])
+        Xf = X.reshape(-1, T, D).float()
+    else:
+        D = 1
+        Xf = X.reshape(-1, T, 1).float()
+    M = int(Xf.shape[0])
+
+    B_c = min(max(1, int(chunk)), T)
+    n_chunks = (T + B_c - 1) // B_c
+    pad = n_chunks * B_c - T
+    if pad > 0:
+        Xf_pad = torch.cat([Xf, torch.zeros((M, pad, D), dtype=torch.float32, device=dev)], dim=1)
+    else:
+        Xf_pad = Xf
+    X_blk = Xf_pad.reshape(M, n_chunks, B_c, D)
+
+    # Tiny `[B_c, B_c]` (`<= 64 x 64`) lower-triangular decay block computed on CPU once -> tiny H2D copy
+    idx = np.arange(B_c, dtype=np.int64)
+    diff = idx[:, None] - idx[None, :]
+    pows_np = np.power(a, idx.astype(np.float64))
+    K_np = np.zeros((B_c, B_c), dtype=np.float32)
+    mask = diff >= 0
+    K_np[mask] = pows_np[diff[mask]].astype(np.float32)
+    K_blk = torch.as_tensor(K_np, dtype=torch.float32, device=dev)
+
+    # Batched intra-chunk causal scan: `[B_c, B_c] @ [M, n_chunks, B_c, D]`
+    Y_blk = torch.matmul(K_blk, X_blk)
+
+    if n_chunks > 1:
+        pows_carry = torch.as_tensor(
+            np.power(a, np.arange(1, B_c + 1, dtype=np.float64)).astype(np.float32),
+            dtype=torch.float32, device=dev,
+        )
+        a_blk = float(a ** B_c)
+        carry = torch.zeros((M, D), dtype=torch.float32, device=dev)
+        # Inter-chunk carry propagation (only `n_chunks = ceil(T / 64)` steps!)
+        out_chunks: list[torch.Tensor] = [Y_blk[:, 0]]
+        carry = Y_blk[:, 0, -1, :]
+        for ci in range(1, n_chunks):
+            yc = Y_blk[:, ci] + carry.unsqueeze(1) * pows_carry.view(1, B_c, 1)
+            out_chunks.append(yc)
+            carry = a_blk * carry + Y_blk[:, ci, -1, :]
+        Y_full = torch.cat(out_chunks, dim=1)[:, :T, :]
+    else:
+        Y_full = Y_blk[:, 0, :T, :]
+
+    if scale_one_minus_a:
+        Y_full = Y_full * float(1.0 - a)
+    return Y_full.reshape(orig_shape).to(dtype=orig_dtype)
+
+
+@torch.no_grad()
+def _top_eigvecs_subspace_iter(
+    G: torch.Tensor,
+    r_proj: int,
+    *,
+    oversample: int = 8,
+    n_iter: int = 3,
+    seed: int = 0,
+) -> torch.Tensor:
+    """Deterministic randomized subspace iteration for top-`r_proj` eigenvectors of symmetric PSD `G [d, d]`.
+
+    Uses `O(d^2 r)` GPU matmuls + tiny `[r+oversample, r+oversample]` `eigh` on CPU (zero MPS fallback warning!).
+    """
+    d = int(G.shape[0])
+    r = min(max(1, int(r_proj)), d)
+    k = min(d, r + max(0, int(oversample)))
+    if k >= d:
+        G_cpu = G.float().cpu()
+        G_cpu = 0.5 * (G_cpu + G_cpu.T)
+        _, eigvecs = torch.linalg.eigh(G_cpu)
+        return eigvecs[:, -r:].flip(dims=[1]).to(device=G.device, dtype=G.dtype)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    Omega = torch.randn((d, k), generator=gen, dtype=torch.float32).to(device=G.device, dtype=G.dtype)
+    Q = Omega
+    for _ in range(max(1, int(n_iter))):
+        Y = G @ Q
+        Q, _ = torch.linalg.qr(Y)
+    # Exact Rayleigh-Ritz on tiny `[k, k]` matrix on CPU (never triggers MPS `eigh` fallback)
+    B = (Q.T @ (G @ Q)).float().cpu()
+    B = 0.5 * (B + B.T)
+    _, V_b = torch.linalg.eigh(B)
+    V_top = V_b[:, -r:].flip(dims=[1]).to(device=G.device, dtype=Q.dtype)
+    return Q @ V_top
+
 
 def _batch_pos_r2(y_c: np.ndarray, y_ss: float, F_mat: np.ndarray) -> np.ndarray:
     """Exact positive-slope OLS `R^2` for each candidate row of `F_mat` `[C, N]` vs centered `y_c` `[N]`."""
     if y_ss < 1e-12 or F_mat.shape[0] == 0:
         return np.zeros(F_mat.shape[0], dtype=np.float64)
-    Fc = F_mat - F_mat.mean(axis=1, keepdims=True)
-    f_ss = np.einsum("cn,cn->c", Fc, Fc)
-    dots = Fc @ y_c
+    if F_mat.dtype == np.float32:
+        Fc = F_mat - F_mat.mean(axis=1, keepdims=True)
+        f_ss = np.einsum("cn,cn->c", Fc, Fc, dtype=np.float64)
+        dots = (Fc @ np.asarray(y_c, dtype=np.float32)).astype(np.float64)
+    else:
+        Fc = F_mat - F_mat.mean(axis=1, keepdims=True)
+        f_ss = np.einsum("cn,cn->c", Fc, Fc)
+        dots = Fc @ y_c
     valid = (f_ss > 1e-12) & (dots > 0.0)
     out = np.zeros(F_mat.shape[0], dtype=np.float64)
     out[valid] = (dots[valid] * dots[valid]) / (f_ss[valid] * y_ss)
+    return out
+
+
+def _shift_bool(mask: np.ndarray, lag: int) -> np.ndarray:
+    """Right-shift a 2D boolean mask by `lag` steps along time axis 1 (zero-alloc float conversion)."""
+    if lag <= 0:
+        return mask
+    out = np.zeros(mask.shape, dtype=bool)
+    if lag < mask.shape[1]:
+        out[:, lag:] = mask[:, :-lag]
+    return out
+
+
+def _score_cands_pos_r2(y_c: np.ndarray, y_ss: float, cand_arrs: list[np.ndarray]) -> np.ndarray:
+    """Score heterogeneous boolean (`np.bool_`) and continuous candidate arrays without stacking into float64."""
+    n_c = len(cand_arrs)
+    if y_ss < 1e-12 or n_c == 0:
+        return np.zeros(n_c, dtype=np.float64)
+    N = int(y_c.shape[0])
+    out = np.zeros(n_c, dtype=np.float64)
+    for i, arr in enumerate(cand_arrs):
+        if arr.dtype == np.bool_:
+            af = arr.reshape(-1)
+            n_m = int(np.count_nonzero(af))
+            if 0 < n_m < N:
+                out[i] = _bin_pos_r2(n_m, float(y_c[af].sum()), N, y_ss)
+        else:
+            f = np.asarray(arr, dtype=np.float64).reshape(-1)
+            fc = f - float(f.mean())
+            dot = float(np.dot(fc, y_c))
+            if dot > 0.0:
+                fss = float(np.dot(fc, fc))
+                if fss > 1e-12:
+                    out[i] = (dot * dot) / (fss * y_ss)
     return out
 
 
@@ -2916,11 +3406,110 @@ def _desc_dof(desc: tuple[Any, ...]) -> int:
     if tag == "seed":
         lag, is_bool = int(desc[1]), bool(desc[3])
         return (0 if lag <= 2 else 1) + (0 if is_bool else 1)
+    if tag in ("pos_eq", "pos_lt"):
+        return 0 if abs(int(desc[1])) <= 2 else 1
     if tag == "cont":
         return 0
     if tag in ("and", "or", "and_not", "if0"):
         return _desc_dof(desc[1]) + _desc_dof(desc[2])
     return 1
+
+
+def _positional_desc_cands(
+    shape_tr: tuple[int, int],
+    *,
+    can_cur_pos: bool,
+    use_ape: bool,
+) -> list[tuple[tuple[Any, ...], np.ndarray, str]]:
+    """Build positional/BOS descriptors `(= (cur-pos) 0)` and `(< (cur-pos) k)` (`k in (2, 4, 8)`) when legal."""
+    B_tr, T_tr = int(shape_tr[0]), int(shape_tr[1])
+    if (not can_cur_pos) or T_tr < 2:
+        return []
+    pos_idx = np.arange(T_tr, dtype=np.int64)[None, :]
+    out: list[tuple[tuple[Any, ...], np.ndarray, str]] = []
+    m0 = np.broadcast_to(pos_idx == 0, (B_tr, T_tr)).copy()
+    out.append((("pos_eq", 0, bool(use_ape)), m0, "bos"))
+    for k in (2, 4, 8):
+        if k < T_tr:
+            mk = np.broadcast_to(pos_idx < k, (B_tr, T_tr)).copy()
+            out.append((("pos_lt", k, bool(use_ape)), mk, f"pos-lt{k}"))
+    return out
+
+
+def _greedy_multibranch_or_cands(
+    branch_cands: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str], float]],
+    y_c: np.ndarray,
+    y_ss: float,
+    N_tr: int,
+    *,
+    max_branches: int = 4,
+    min_branch_r2: float = 0.04,
+    min_gain: float = 0.05,
+    max_overlap: float = 0.30,
+) -> list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str], float]]:
+    """Greedily combine 2..`max_branches` complementary high-precision boolean branches via `("or", d1, d2)`.
+
+    Each branch item is `(desc, mask_tr_bool_or_f64, slug_tids, dep_streams, r2_single)`.
+    Returns union candidates `(desc_or, f_tr_f64, tids, deps, req_r2)` where each added branch adds `>= min_gain` R².
+    """
+    if len(branch_cands) < 2 or y_ss < 1e-12:
+        return []
+    scored = [
+        (float(r2_s), desc, (m > 0.5) if m.dtype != bool else m, tids, deps)
+        for desc, m, tids, deps, r2_s in branch_cands
+        if float(r2_s) >= min_branch_r2 and desc[0] not in ("if0", "cont")
+    ]
+    if len(scored) < 2:
+        return []
+    scored.sort(key=lambda z: -z[0])
+    # Cap pool to top-16 distinct branches for O(1) speed
+    scored = scored[:16]
+
+    cur_r2, cur_desc, cur_mask, cur_tids_raw, cur_deps_raw = scored[0]
+    cur_tids = list(cur_tids_raw)
+    cur_deps = list(cur_deps_raw)
+    used_idx = {0}
+    unions: list[tuple[tuple[Any, ...], np.ndarray, list[int], list[str], float]] = []
+
+    for _ in range(max_branches - 1):
+        cur_cnt = int(cur_mask.sum())
+        best_j = -1
+        best_r2 = cur_r2 + min_gain
+        best_mask: np.ndarray | None = None
+        for j in range(1, len(scored)):
+            if j in used_idx:
+                continue
+            m_j = scored[j][2]
+            cnt_j = int(m_j.sum())
+            if cnt_j < 2:
+                continue
+            ov = int((cur_mask & m_j).sum())
+            if ov / max(1, min(cur_cnt, cnt_j)) >= max_overlap:
+                continue
+            cand_m = cur_mask | m_j
+            n_c = int(cand_m.sum())
+            if n_c <= cur_cnt or n_c >= N_tr - 1:
+                continue
+            r2_c = _bin_pos_r2(n_c, float(y_c[cand_m.reshape(-1)].sum()), N_tr, y_ss)
+            if r2_c >= best_r2:
+                best_r2 = r2_c
+                best_j = j
+                best_mask = cand_m
+        if best_j < 0 or best_mask is None:
+            break
+        used_idx.add(best_j)
+        req_r2 = cur_r2 + min_gain
+        cur_desc = _canon_comm_desc("or", cur_desc, scored[best_j][1])
+        cur_mask = best_mask
+        for t in scored[best_j][3]:
+            if t not in cur_tids:
+                cur_tids.append(t)
+        for dp in scored[best_j][4]:
+            if dp not in cur_deps:
+                cur_deps.append(dp)
+        cur_r2 = best_r2
+        unions.append((cur_desc, cur_mask, cur_tids[:4], list(cur_deps), req_r2))
+    return unions
 
 
 def _materialize_desc(
@@ -2942,6 +3531,12 @@ def _materialize_desc(
         lag, sn, is_bool = int(desc[1]), str(desc[2]), bool(desc[3])
         base_ex: Any = sn if lag == 0 else ["prev", sn, lag]
         return base_ex if is_bool else [">", base_ex, 0.5]
+    if tag == "pos_eq":
+        pos_ex: Any = "pos" if bool(desc[2]) else ["cur-pos"]
+        return ["=", pos_ex, int(desc[1])]
+    if tag == "pos_lt":
+        pos_ex = "pos" if bool(desc[2]) else ["cur-pos"]
+        return ["<", pos_ex, int(desc[1])]
     if tag == "cont":
         sn, v_sgn = str(desc[1]), int(desc[2])
         return sn if v_sgn > 0 else ["-", sn]
@@ -2954,6 +3549,93 @@ def _materialize_desc(
     if tag == "if0":
         return ["if", _materialize_desc(desc[1], in_set_fn, tlit_fn), _materialize_desc(desc[2], in_set_fn, tlit_fn), 0.0]
     raise ValueError(f"unknown factor descriptor tag: {tag!r}")
+
+
+def _materialize_bool_desc(
+    desc: tuple[Any, ...],
+    in_set_fn: Callable[[Any, list[int]], Any],
+    tlit_fn: Callable[[int], Any] | None = None,
+) -> Any:
+    """Materialize a factor descriptor as a strictly boolean `shrdlu` predicate (safe inside `cond` / `if`).
+
+    Never places a `real`-typed `(if feat (- bipolar) 0.0)` inside a `cond` test; converts continuous
+    streams `('cont', sn, sgn)` into `(> sn 0.5)` / `(< sn -0.5)` and `('if0', p, c)` into `(and p c_bool)`.
+    """
+    tag = desc[0]
+    if tag == "cont":
+        sn, v_sgn = str(desc[1]), int(desc[2])
+        return [">", sn, 0.5] if v_sgn > 0 else ["<", sn, -0.5]
+    if tag == "if0":
+        return [
+            "and",
+            _materialize_bool_desc(desc[1], in_set_fn, tlit_fn),
+            _materialize_bool_desc(desc[2], in_set_fn, tlit_fn),
+        ]
+    if tag == "and":
+        return [
+            "and",
+            _materialize_bool_desc(desc[1], in_set_fn, tlit_fn),
+            _materialize_bool_desc(desc[2], in_set_fn, tlit_fn),
+        ]
+    if tag == "and_not":
+        return [
+            "and",
+            _materialize_bool_desc(desc[1], in_set_fn, tlit_fn),
+            ["not", _materialize_bool_desc(desc[2], in_set_fn, tlit_fn)],
+        ]
+    if tag == "or":
+        return [
+            "or",
+            _materialize_bool_desc(desc[1], in_set_fn, tlit_fn),
+            _materialize_bool_desc(desc[2], in_set_fn, tlit_fn),
+        ]
+    return _materialize_desc(desc, in_set_fn, tlit_fn)
+
+
+def _prune_shadowed_cond_branches(
+    descs: list[tuple[Any, ...]],
+    masks_tr: list[np.ndarray],
+    *,
+    x_tr_lags: dict[int, np.ndarray] | None = None,
+    isin_lut: np.ndarray | None = None,
+) -> list[tuple[int, tuple[Any, ...], np.ndarray]]:
+    """Eliminate dead shadowed `cond` branches and strip duplicate tokens already covered by earlier `in?` branches.
+
+    Returns list of `(orig_idx, cleaned_desc, mask_tr)` where every branch has non-empty uncovered firing positions.
+    """
+    if not descs:
+        return []
+    covered_tr = np.zeros_like(masks_tr[0], dtype=bool)
+    covered_toks_by_lag: dict[int, set[int]] = {}
+    seen_descs: set[tuple[Any, ...]] = set()
+    kept: list[tuple[int, tuple[Any, ...], np.ndarray]] = []
+
+    for orig_i, (desc_k, raw_m) in enumerate(zip(descs, masks_tr)):
+        m_k = raw_m if raw_m.dtype == bool else (raw_m > 0.5)
+        d_clean = desc_k
+        if d_clean[0] == "tok":
+            lk = int(d_clean[1])
+            prev_t = covered_toks_by_lag.get(lk)
+            if prev_t:
+                rem_t = tuple(int(t) for t in d_clean[2] if int(t) not in prev_t)
+                if not rem_t:
+                    continue
+                if len(rem_t) < len(d_clean[2]):
+                    d_clean = ("tok", lk, rem_t)
+                    if x_tr_lags is not None and lk in x_tr_lags:
+                        m_k = _fast_isin(x_tr_lags[lk], rem_t, isin_lut)
+        if d_clean in seen_descs:
+            continue
+        uncovered = m_k & (~covered_tr)
+        if not bool(uncovered.any()):
+            continue
+        seen_descs.add(d_clean)
+        kept.append((orig_i, d_clean, m_k))
+        covered_tr = covered_tr | m_k
+        if d_clean[0] == "tok":
+            lk = int(d_clean[1])
+            covered_toks_by_lag.setdefault(lk, set()).update(int(t) for t in d_clean[2])
+    return kept
 
 
 def _eval_desc_split(
@@ -2984,6 +3666,14 @@ def _eval_desc_split(
         lag, sn = int(desc[1]), str(desc[2])
         arr = stream_info[sn][f"bool_{split}"].astype(np.float64)
         return arr if lag == 0 else _shift_array(arr, lag)
+    if tag == "pos_eq":
+        B_s, T_s = x_lags[0].shape
+        m_p = (np.arange(T_s, dtype=np.int64)[None, :] == int(desc[1]))
+        return np.broadcast_to(m_p, (B_s, T_s)).astype(np.float64)
+    if tag == "pos_lt":
+        B_s, T_s = x_lags[0].shape
+        m_p = (np.arange(T_s, dtype=np.int64)[None, :] < int(desc[1]))
+        return np.broadcast_to(m_p, (B_s, T_s)).astype(np.float64)
     if tag == "cont":
         sn, v_sgn = str(desc[1]), int(desc[2])
         return stream_info[sn][f"act_{split}"] * float(v_sgn)
@@ -3019,8 +3709,10 @@ def _find_best_gated_cont_upgrade(
     b_dof: int,
     strict_dof: bool,
     min_delta_r2_tr: float = 0.06,
+    min_r2_va: float | None = 0.15,
 ) -> tuple[tuple[Any, ...], np.ndarray, np.ndarray, float, float, str] | None:
-    """Check if `(if pred cont_stream 0.0)` beats `pred` by `ΔR²_tr >= 0.06` & improves held-out `r2_va`."""
+    """Decide `(if pred cont_stream 0.0)` upgrade strictly on train / internal train split, then verify held-out `x_va` ONCE."""
+    del r2_pred_va  # upgrade decision must never use held-out `x_va`
     if not cont_streams:
         return None
     y_flat = a_tr.reshape(-1).astype(np.float64)
@@ -3032,7 +3724,15 @@ def _find_best_gated_cont_upgrade(
     if int(m_tr.sum()) < 2:
         return None
 
-    best_tr: tuple[float, str, tuple[Any, ...], np.ndarray, dict[str, Any]] | None = None
+    vs_tr = int(f_pred_tr.shape[0]) if f_pred_tr.ndim >= 1 else 0
+    h_tr = vs_tr // 2 if vs_tr >= 4 else 0
+    r2_pred_int = (
+        _heldout_r2_1d(f_pred_tr[:h_tr], a_tr[:h_tr], f_pred_tr[h_tr:], a_tr[h_tr:])
+        if h_tr >= 2
+        else r2_pred_tr
+    )
+
+    best_tr: tuple[float, float, str, tuple[Any, ...], np.ndarray, dict[str, Any]] | None = None
     for sn, sinfo in cont_streams:
         v_tr = sinfo["act_tr"]
         if v_tr.shape != f_pred_tr.shape:
@@ -3042,18 +3742,26 @@ def _find_best_gated_cont_upgrade(
             continue
         fg_tr = np.where(m_tr, v_tr, 0.0)
         r2_g_tr = _unsigned_r2_1d(fg_tr, y_c, y_ss)
-        if r2_g_tr >= r2_pred_tr + min_delta_r2_tr:
-            if best_tr is None or r2_g_tr > best_tr[0]:
-                best_tr = (r2_g_tr, sn, desc_g, fg_tr, sinfo)
+        if r2_g_tr < r2_pred_tr + min_delta_r2_tr:
+            continue
+        if h_tr >= 2:
+            r2_g_int = _heldout_r2_1d(fg_tr[:h_tr], a_tr[:h_tr], fg_tr[h_tr:], a_tr[h_tr:])
+            if r2_g_int <= r2_pred_int:
+                continue
+            sel_sc = r2_g_int
+        else:
+            sel_sc = r2_g_tr
+        if best_tr is None or sel_sc > best_tr[0]:
+            best_tr = (sel_sc, r2_g_tr, sn, desc_g, fg_tr, sinfo)
 
     if best_tr is None:
         return None
-    r2_g_tr, best_sn, desc_g, fg_tr, best_si = best_tr
+    _, r2_g_tr, best_sn, desc_g, fg_tr, best_si = best_tr
     fg_va = np.where(f_pred_va > 0.5, best_si["act_va"], 0.0)
     r2_g_va = _heldout_r2_1d(fg_tr, a_tr, fg_va, a_va)
-    if r2_g_va > r2_pred_va:
-        return (desc_g, fg_tr, fg_va, r2_g_tr, r2_g_va, best_sn)
-    return None
+    if min_r2_va is not None and r2_g_va < min_r2_va:
+        return None
+    return (desc_g, fg_tr, fg_va, r2_g_tr, r2_g_va, best_sn)
 
 
 @torch.no_grad()
@@ -3302,6 +4010,124 @@ def _build_upstream_pool(
 
 
 @torch.no_grad()
+def _rank_ema_upstream_streams(
+    stream_info: dict[str, dict[str, Any]],
+    layer_idx: int,
+    sublayer_cur: str,
+    target_shape: tuple[int, int],
+    decays: Sequence[float],
+    *,
+    a_tr_mat: np.ndarray,
+    w_read_mat: np.ndarray | None = None,
+    max_k: int = 48,
+    max_pool: int = 256,
+    bank_route_w_fn: Callable[[int, int, str], float] | None = None,
+    lift_ctx: LiftContext | None = None,
+    device: torch.device | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Rank strictly upstream streams by **EMA-filtered correlation** with slow-integrating target units.
+
+    Standard instantaneous correlation misses slow-EMA topic integrators (`corr(EMA(u), u) ~ sqrt((1-a)/(1+a))`),
+    so this applies the causal Toeplitz decay kernel to the upstream pool in one batched matmul before scoring.
+    """
+    B_tr, T_tr = int(target_shape[0]), int(target_shape[1])
+    if not stream_info or not decays or T_tr < 2 or a_tr_mat.size == 0:
+        return []
+    dev_use = device if device is not None else (lift_ctx.dev if lift_ctx is not None else torch.device("cpu"))
+    calc_dev = dev_use if dev_use.type in ("cuda", "mps") else torch.device("cpu")
+
+    if lift_ctx is not None:
+        up_pack = lift_ctx.upstream_pool(
+            stream_info, layer_idx, sublayer_cur, target_shape,
+            max_pool=max_pool, bank_route_w_fn=bank_route_w_fn, device=calc_dev,
+        )
+    else:
+        up_pack = _build_upstream_pool(
+            stream_info, layer_idx, sublayer_cur, target_shape,
+            max_pool=max_pool, bank_route_w_fn=bank_route_w_fn, calc_dev=calc_dev,
+        )
+
+    pool: list[tuple[float, str, dict[str, Any], float]] = up_pack["pool"]
+    if not pool:
+        return []
+    if len(pool) <= max_k:
+        return [(p[1], p[2]) for p in pool]
+
+    n_up = len(pool)
+    N_tr = B_tr * T_tr
+    A_m = np.asarray(a_tr_mat, dtype=np.float32)
+    if A_m.ndim == 1:
+        A_m = A_m[:, None]
+    if A_m.shape[0] != N_tr:
+        return [(p[1], p[2]) for p in pool[:max_k]]
+
+    Am_t = torch.as_tensor(np.ascontiguousarray(A_m), dtype=torch.float32, device=calc_dev)
+    Am_t = Am_t - Am_t.mean(dim=0, keepdim=True)
+    Am_t = Am_t / Am_t.norm(dim=0, keepdim=True).clamp_min(1e-12)
+
+    # Reuse cached raw upstream activations `[n_up, B_tr, T_tr]` on `LiftContext` (ZERO per-head CPU re-upload!)
+    # and hoist normalized `S_ema` per `(layer_idx, quantized_decay)` across all heads in layer `l`!
+    raw_cache_key = (int(layer_idx), str(sublayer_cur), len(stream_info), str(calc_dev), n_up)
+    S_t: torch.Tensor | None = None
+    if lift_ctx is not None:
+        S_t = lift_ctx._ema_raw_cache.get(raw_cache_key)
+    if S_t is None or tuple(S_t.shape) != (n_up, B_tr, T_tr):
+        S_raw = np.stack([np.asarray(p[2]["act_tr"], dtype=np.float32) for p in pool], axis=0)
+        S_t = torch.as_tensor(np.ascontiguousarray(S_raw), dtype=torch.float32, device=calc_dev)
+        if lift_ctx is not None:
+            lift_ctx._ema_raw_cache[raw_cache_key] = S_t
+
+    scores = torch.zeros(n_up, dtype=torch.float32, device=calc_dev)
+    for dec_v in decays:
+        d_f = float(dec_v)
+        if not (0.10 <= d_f <= 0.999):
+            continue
+        q_dec = round(d_f, 3)
+        scan_key = (*raw_cache_key, q_dec)
+        S_ema = lift_ctx._ema_scan_cache.get(scan_key) if lift_ctx is not None else None
+        if S_ema is None or tuple(S_ema.shape) != (n_up, N_tr):
+            # `O(n_up * B_tr * T_tr * 64)` block-parallel scan (ZERO `[T, T]` Toeplitz allocation!)
+            S_ema = _chunked_ema_scan_torch(
+                S_t, q_dec, time_dim=-1, scale_one_minus_a=False, chunk=64,
+            ).reshape(n_up, N_tr)
+            S_ema = S_ema - S_ema.mean(dim=1, keepdim=True)
+            S_ema = S_ema / S_ema.norm(dim=1, keepdim=True).clamp_min(1e-12)
+            if lift_ctx is not None:
+                lift_ctx._ema_scan_cache[scan_key] = S_ema
+        corr_max = (S_ema @ Am_t).abs().amax(dim=1)
+        scores = torch.maximum(scores, corr_max)
+        if lift_ctx is None:
+            del S_ema
+
+    # Also blend `W_v` bridge cosine when available
+    Sd_t: torch.Tensor | None = up_pack["Sd_t"]
+    wd_idx: list[int] = up_pack["wd_idx"]
+    wd_t: torch.Tensor | None = up_pack["wd_t"]
+    if w_read_mat is not None and w_read_mat.size > 0 and Sd_t is not None and wd_idx:
+        Wr = np.asarray(w_read_mat, dtype=np.float32)
+        if Wr.ndim == 1:
+            Wr = Wr[None, :]
+        Wr_t = torch.as_tensor(np.ascontiguousarray(Wr), dtype=torch.float32, device=calc_dev)
+        Wr_t = Wr_t / Wr_t.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        cos_max = (Wr_t @ Sd_t.T).abs().amax(dim=0) * 0.85
+        if len(wd_idx) == n_up:
+            scores = torch.maximum(scores, cos_max)
+        else:
+            assert wd_t is not None
+            scores.index_copy_(0, wd_t, torch.maximum(scores.index_select(0, wd_t), cos_max))
+        del Wr_t, cos_max
+
+    bw_sqrt: torch.Tensor = up_pack["bw_sqrt"]
+    scores = scores * bw_sqrt
+    k_sel = min(max_k, n_up)
+    top_idx = torch.topk(scores, k=k_sel, largest=True, sorted=True).indices.cpu().tolist()
+    if lift_ctx is None:
+        del S_t
+    del Am_t, scores
+    return [(pool[i][1], pool[i][2]) for i in top_idx]
+
+
+@torch.no_grad()
 def _per_unit_upstream_candidates(
     stream_info: dict[str, dict[str, Any]],
     l: int,
@@ -3310,7 +4136,7 @@ def _per_unit_upstream_candidates(
     w_read_mat: np.ndarray | None,
     a_tr_mat: np.ndarray | None,
     *,
-    top_k_per_unit: int = 6,
+    top_k_per_unit: int = 32,
     max_pool: int = 1024,
     bank_route_w_fn: Callable[[int, int, str], float] | None = None,
     device: torch.device | None = None,
@@ -3437,12 +4263,15 @@ def _try_amplitude_tiered_case(
     tlit_fn: Callable[[int], Any],
     isin_lut: np.ndarray | None = None,
     min_gain_va: float = 0.08,
+    min_r2_va: float | None = 0.15,
 ) -> tuple[Any, np.ndarray, np.ndarray, float, float, int] | None:
     """Test 2- or 3-tier `(case stream ((vec hi) 2) ((vec lo) 1) (else 0))` for heterogeneous amplitudes.
 
-    Emits iff held-out `r2_va` gains `>= +min_gain_va` over binary `(in? ...)` AND `expr_dof < b_dof`.
+    Decides tier upgrade strictly on train + internal train split (`>= +min_gain_va` gain over binary `(in? ...)`
+    AND `expr_dof < b_dof`), then evaluates held-out `x_va` ONCE to verify.
     Returns `(case_expr, tier_tr, tier_va, r2_tr, r2_va, n_tiers)` or `None`.
     """
+    del r2_va_base  # upgrade decision must never use held-out `x_va`
     uniq_t = list(dict.fromkeys(int(t) for t in toks))
     if len(uniq_t) < 2:
         return None
@@ -3464,6 +4293,9 @@ def _try_amplitude_tiered_case(
     y_ss = float(np.dot(y_c, y_c))
     if y_ss < 1e-12:
         return None
+
+    base_f_tr = _fast_isin(x_tr_lag, ordered_t, isin_lut).astype(np.float64)
+    r2_tr_base = _unsigned_r2_1d(base_f_tr, y_c, y_ss)
 
     k = len(ordered_t)
     # Precompute per-token masks on train
@@ -3509,20 +4341,18 @@ def _try_amplitude_tiered_case(
                     best_tiers = [ordered_t[:c1], ordered_t[c1:c2], ordered_t[c2:]]
                     best_f_tr = f_tr
 
-    if best_tiers is None or best_f_tr is None:
+    if best_tiers is None or best_f_tr is None or best_tr_r2 < r2_tr_base + min_gain_va:
         return None
+
+    vs_tr = int(x_tr_lag.shape[0]) if x_tr_lag.ndim >= 1 else 0
+    if vs_tr >= 4:
+        h_tr = vs_tr // 2
+        r2_int_base = _heldout_r2_1d(base_f_tr[:h_tr], a_tr[:h_tr], base_f_tr[h_tr:], a_tr[h_tr:])
+        r2_int_tier = _heldout_r2_1d(best_f_tr[:h_tr], a_tr[:h_tr], best_f_tr[h_tr:], a_tr[h_tr:])
+        if r2_int_tier < r2_int_base + min_gain_va:
+            return None
 
     n_tiers = len(best_tiers)
-    f_va = np.zeros(x_va_lag.shape, dtype=np.float64)
-    for ti_idx, tier_toks in enumerate(best_tiers):
-        val_i = float(n_tiers - ti_idx)
-        m_v = _fast_isin(x_va_lag, tier_toks, isin_lut)
-        f_va = np.where(m_v, val_i, f_va)
-
-    r2_va_tier = _heldout_r2_1d(best_f_tr, a_tr, f_va, a_va)
-    if r2_va_tier < r2_va_base + min_gain_va:
-        return None
-
     stream_ex: Any = "in" if lag == 0 else ["prev", "in", lag]
     clauses: list[Any] = []
     for ti_idx, tier_toks in enumerate(best_tiers):
@@ -3532,5 +4362,15 @@ def _try_amplitude_tiered_case(
     clauses.append(["else", 0])
     case_ex: Any = ["case", stream_ex, *clauses]
     if strict_dof and shrdlu.expr_dof(case_ex) >= b_dof:
+        return None
+
+    f_va = np.zeros(x_va_lag.shape, dtype=np.float64)
+    for ti_idx, tier_toks in enumerate(best_tiers):
+        val_i = float(n_tiers - ti_idx)
+        m_v = _fast_isin(x_va_lag, tier_toks, isin_lut)
+        f_va = np.where(m_v, val_i, f_va)
+
+    r2_va_tier = _heldout_r2_1d(best_f_tr, a_tr, f_va, a_va)
+    if min_r2_va is not None and r2_va_tier < min_r2_va:
         return None
     return (case_ex, best_f_tr, f_va, best_tr_r2, r2_va_tier, n_tiers)

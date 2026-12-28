@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import inspect
 import math
 import sys
@@ -33,6 +34,7 @@ from .bridges import (
     _band_peel_cfg,
     _effective_tail_cap,
     _expand_inject_for_br,
+    _has_site_r_refine_bridges,
     _interpret_logits_chunked,
     _is_post_draft,
     _kl_tail,
@@ -46,6 +48,17 @@ from .commit import _PeelCache, _commit_circuit_if_cum_ok, _ensure_prep_orig
 from .prune import _unit_site, _units_dof, prune_dead_remainder
 from .search import bounded_circuit_search
 from .step import peel_step
+
+
+def _site_rr_router_sites(ckpt: DecompileCheckpoint) -> set[tuple[int, str]]:
+    """Block AttnRes `(layer, sublayer)` sites whose router still feeds a committed site-`r-refine` bridge."""
+    return {
+        (br.layer, br.sublayer)
+        for c in ckpt.circuits
+        if _has_site_r_refine_bridges(c)
+        for br in c.bridges
+        if br.sublayer in ("attn", "mlp")
+    }
 
 
 def _call_peel_step(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -73,6 +86,231 @@ def _snapshot_circuits(circuits: list[Any]) -> list[Any]:
     return out
 
 
+def _slice_hyb_run_batch(run_full: interp.Run, s: int, e: int) -> interp.Run:
+    """Slice a full `interp.Run` along batch dim 0 `[s:e]` (including Block AttnRes state if present)."""
+    if run_full.logits is not None:
+        B_r = int(run_full.logits.shape[0])
+    elif run_full.resid:
+        B_r = int(next(iter(run_full.resid.values())).shape[0])
+    else:
+        B_r = e
+    lg_s = run_full.logits[s:e] if run_full.logits is not None else None
+    res_s = {k: v[s:e] for k, v in run_full.resid.items()}
+    lays_s = [
+        {
+            kk: (vv[s:e] if isinstance(vv, torch.Tensor) and vv.ndim >= 2 and int(vv.shape[0]) == B_r else vv)
+            for kk, vv in ly.items()
+        }
+        for ly in run_full.layers
+    ]
+    out_r = interp.Run(logits=lg_s, resid=res_s, layers=lays_s)
+    br_banks = getattr(run_full, "br_banks", None)
+    br_state = getattr(run_full, "br_state", None)
+    if br_banks is not None:
+        vals_b = list(br_banks.values()) if isinstance(br_banks, dict) else list(br_banks)
+        ref_t = next((t for t in vals_b if isinstance(t, torch.Tensor)), None)
+        dev_b = ref_t.device if ref_t is not None else torch.device("cpu")
+        dt_b = ref_t.dtype if ref_t is not None else torch.float32
+        out_r.br_banks = ledger_mod._slice_br_obj(br_banks, s, e, B_r, dev_b, dt_b)
+        if br_state is not None:
+            out_r.br_state = ledger_mod._slice_br_obj(br_state, s, e, B_r, dev_b, dt_b)
+    return out_r
+
+
+def _pack_band_rare_batches(
+    x_stream: torch.Tensor,
+    stats: Any,
+    rem_lst: asm.Listing,
+    lo: int,
+    hi: int,
+    *,
+    max_fire_rate: float = 0.035,
+    batch_docs: int = 64,
+    max_batches: int = 2,
+    seed: int = 0,
+    excluded_units: set[str] | None = None,
+    build_rare_fn: Callable[..., list[tuple[list[str], torch.Tensor]]] | None = None,
+) -> list[tuple[list[str], torch.Tensor]]:
+    """Pack live rare OV & MLP units across ALL layers `[lo, hi)` into `<= max_batches` stratified band batches.
+
+    Avoids O(layers_per_band) redundant forward passes when `layers_per_band > 1` while skipping
+    already-peeled or zeroed units in `rem_lst`.
+    """
+    if hi - lo == 1 and build_rare_fn is not None:
+        rare_kw: dict[str, Any] = {
+            "max_fire_rate": max_fire_rate,
+            "batch_docs": batch_docs,
+            "max_batches": max_batches,
+            "seed": seed + lo,
+        }
+        if "excluded_units" in inspect.signature(build_rare_fn).parameters:
+            rare_kw["excluded_units"] = excluded_units
+        return build_rare_fn(x_stream, stats, lo, **rare_kw)
+
+    n_docs = int(x_stream.shape[0])
+    if n_docs < 2 or batch_docs < 2 or max_batches <= 0:
+        return []
+    eff_batch = min(int(batch_docs), n_docs)
+    vs = eff_batch // 2
+    n_va = eff_batch - vs
+    if vs < 1 or n_va < 1:
+        return []
+
+    ov_fr_map = getattr(stats, "ov_fire_rate", None) or {}
+    mlp_fr_map = getattr(stats, "mlp_fire_rate", None) or {}
+    ov_ma_map = getattr(stats, "ov_max_abs", None) or {}
+    mlp_ma_map = getattr(stats, "mlp_max_abs", None) or {}
+    u_docs_map = getattr(stats, "unit_active_docs", None) or {}
+    ov_hd_map = getattr(stats, "ov_head_dim", None) or {}
+
+    rare_units: list[tuple[float, str, list[int]]] = []
+    for l_i in range(lo, hi):
+        if not (0 <= l_i < rem_lst.n_layers):
+            continue
+        ly_i = rem_lst.layers[l_i]
+        hd_i = int(ov_hd_map.get(l_i, ly_i.head_dim))
+        if l_i in ov_fr_map:
+            fr_ov = np.asarray(ov_fr_map[l_i], dtype=np.float64)
+            mask_ov = (fr_ov > 0.0) & (fr_ov <= max_fire_rate)
+            ma_ov = ov_ma_map.get(l_i)
+            if ma_ov is not None:
+                ma_arr = np.asarray(ma_ov, dtype=np.float64)
+                n_ma = min(mask_ov.shape[0], ma_arr.shape[0])
+                mask_ov[:n_ma] &= ma_arr[:n_ma] > 1e-6
+            if hd_i > 0:
+                live_ov = ly_i.ov[:, :, 2].any(axis=-1).reshape(-1)
+                n_lim = min(mask_ov.shape[0], live_ov.shape[0])
+                mask_ov[:n_lim] &= live_ov[:n_lim]
+                mask_ov[n_lim:] = False
+            for u in np.flatnonzero(mask_ov).tolist():
+                if hd_i > 0:
+                    h_i, c_i = divmod(u, hd_i)
+                    uname = f"L{l_i} OV {h_i}.{c_i}"
+                else:
+                    uname = f"L{l_i} OV {u}"
+                if excluded_units and uname in excluded_units:
+                    continue
+                docs_raw = u_docs_map.get((l_i, "ov", u))
+                if docs_raw is None:
+                    continue
+                docs_u = list(dict.fromkeys(int(d) for d in docs_raw.tolist() if 0 <= int(d) < n_docs))
+                if len(docs_u) >= 2:
+                    rare_units.append((float(fr_ov[u]), uname, docs_u))
+        if l_i in mlp_fr_map and ly_i.mlp.shape[0] > 0:
+            fr_m = np.asarray(mlp_fr_map[l_i], dtype=np.float64)
+            live_m = ly_i.mlp[:, 2].any(axis=-1)
+            n_lim_m = min(fr_m.shape[0], live_m.shape[0])
+            mask_m = (fr_m[:n_lim_m] > 0.0) & (fr_m[:n_lim_m] <= max_fire_rate) & live_m[:n_lim_m]
+            ma_m = mlp_ma_map.get(l_i)
+            if ma_m is not None:
+                ma_arr_m = np.asarray(ma_m, dtype=np.float64)
+                n_ma_m = min(n_lim_m, ma_arr_m.shape[0])
+                mask_m[:n_ma_m] &= ma_arr_m[:n_ma_m] > 1e-6
+            for u in np.flatnonzero(mask_m).tolist():
+                uname = f"L{l_i} MLP {u}"
+                if excluded_units and uname in excluded_units:
+                    continue
+                docs_raw = u_docs_map.get((l_i, "mlp", u))
+                if docs_raw is None:
+                    continue
+                docs_u = list(dict.fromkeys(int(d) for d in docs_raw.tolist() if 0 <= int(d) < n_docs))
+                if len(docs_u) >= 2:
+                    rare_units.append((float(fr_m[u]), uname, docs_u))
+
+    if not rare_units:
+        return []
+    rare_units.sort(key=lambda z: (z[0], z[1]))
+
+    bg_tr = min(vs - 1, max(1, vs // 4)) if vs >= 2 else 0
+    bg_va = min(n_va - 1, max(1, n_va // 4)) if n_va >= 2 else 0
+    rare_tr_cap = max(1, vs - bg_tr)
+    rare_va_cap = max(1, n_va - bg_va)
+
+    remaining = list(rare_units)
+    batches: list[tuple[list[str], torch.Tensor]] = []
+    for b_idx in range(int(max_batches)):
+        if not remaining:
+            break
+        rng = np.random.default_rng(int(seed) + lo * 31 + b_idx)
+        tr_docs: list[int] = []
+        va_docs: list[int] = []
+        tr_set: set[int] = set()
+        va_set: set[int] = set()
+        used: set[int] = set()
+        covered: list[str] = []
+        next_remaining: list[tuple[float, str, list[int]]] = []
+        per_half_cap = 2 if len(remaining) > 6 else 4
+
+        for entry in remaining:
+            _, uname, docs_u = entry
+            in_tr = sum(1 for d in docs_u if d in tr_set)
+            in_va = sum(1 for d in docs_u if d in va_set)
+            if in_tr >= 1 and in_va >= 1:
+                covered.append(uname)
+                continue
+            avail = [d for d in docs_u if d not in used]
+            need_tr_u = max(0, 1 - in_tr)
+            need_va_u = max(0, 1 - in_va)
+            rem_tr = rare_tr_cap - len(tr_docs)
+            rem_va = rare_va_cap - len(va_docs)
+            if len(avail) < (need_tr_u + need_va_u) or rem_tr < need_tr_u or rem_va < need_va_u:
+                next_remaining.append(entry)
+                continue
+            max_pairs = min(
+                per_half_cap,
+                len(avail) // 2 if (need_tr_u == 1 and need_va_u == 1) else max(need_tr_u, need_va_u),
+                rem_tr,
+                rem_va,
+            )
+            add_tr = max(need_tr_u, max_pairs) if need_tr_u > 0 else 0
+            add_va = max(need_va_u, max_pairs) if need_va_u > 0 else 0
+            while add_tr + add_va > len(avail) or add_tr > rem_tr or add_va > rem_va:
+                if add_tr > need_tr_u and add_tr >= add_va:
+                    add_tr -= 1
+                elif add_va > need_va_u:
+                    add_va -= 1
+                else:
+                    break
+            if add_tr < need_tr_u or add_va < need_va_u or (add_tr + add_va) > len(avail):
+                next_remaining.append(entry)
+                continue
+            picked_tr: list[int] = []
+            picked_va: list[int] = []
+            for d in avail:
+                if len(picked_tr) < add_tr and (len(picked_tr) <= len(picked_va) or len(picked_va) >= add_va):
+                    picked_tr.append(d)
+                elif len(picked_va) < add_va:
+                    picked_va.append(d)
+                if len(picked_tr) >= add_tr and len(picked_va) >= add_va:
+                    break
+            for d in picked_tr:
+                tr_docs.append(d)
+                tr_set.add(d)
+                used.add(d)
+            for d in picked_va:
+                va_docs.append(d)
+                va_set.add(d)
+                used.add(d)
+            covered.append(uname)
+
+        if not covered:
+            break
+        need_tr = vs - len(tr_docs)
+        need_va = n_va - len(va_docs)
+        need_tot = need_tr + need_va
+        if need_tot > 0:
+            avail_all = np.array([d for d in range(n_docs) if d not in used], dtype=np.int64)
+            pick = rng.choice(avail_all, size=min(need_tot, avail_all.size), replace=False).tolist()
+            tr_docs.extend(pick[:need_tr])
+            va_docs.extend(pick[need_tr : need_tr + need_va])
+        rng.shuffle(tr_docs)
+        rng.shuffle(va_docs)
+        idx = torch.as_tensor(tr_docs + va_docs, dtype=torch.long, device=x_stream.device)
+        batches.append((covered, x_stream.index_select(0, idx)))
+        remaining = next_remaining
+    return batches
+
+
 def peel_loop(
     ckpt: DecompileCheckpoint,
     x: torch.Tensor,
@@ -80,6 +318,7 @@ def peel_loop(
     cfg: PeelConfig | None = None,
     decompile_cfg: ledger_mod.DecompileConfig | None = None,
     layers_per_band: int = 4,
+    max_bands: int | None = None,
     max_outer_rounds: int = 2,
     max_passes_per_band: int = 1,
     simplify_every_n_bands: int | None = None,
@@ -96,6 +335,7 @@ def peel_loop(
     dtype: torch.dtype | None = None,
     verbose: bool = False,
     _state_out: dict[str, Any] | None = None,
+    _orig_refs_in: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bottom-up, layer-stratified decompile–simplify loop modeled on `simplify.py`.
 
@@ -104,6 +344,8 @@ def peel_loop(
     a streaming corpus `x_stream` ONCE across all layers, and sweeps layer bands bottom-up so early
     representations are peeled and committed before downstream layers are lifted.
     """
+    if int(x.shape[0]) < 2:
+        raise ValueError(f"peel_loop requires B >= 2 for held-out train/val split, got B={int(x.shape[0])}")
     t0 = time.perf_counter()
     tok_id_eff, decode_token, encode_token = lifters_mod._resolve_tokenizer_io(
         tokenizer if tokenizer is not None else ckpt.tokenizer, decode_token, encode_token
@@ -115,6 +357,8 @@ def peel_loop(
     L = ckpt.orig.n_layers
     band = max(1, int(layers_per_band))
     bands = [(lo, min(L, lo + band)) for lo in range(0, L, band)]
+    if max_bands is not None and int(max_bands) > 0:
+        bands = bands[: int(max_bands)]
     vs = max(1, int(x.shape[0]) // 2)
     T_all = int(x.shape[1])
     sweep_logs: list[dict[str, Any]] = []
@@ -129,6 +373,10 @@ def peel_loop(
 
     # Thread one cross-band cache across all bands and outer sweeps!
     loop_cache = _PeelCache(
+        orig_logits_val=(_orig_refs_in.get("orig_logits_val") if _orig_refs_in else None),
+        orig_lse_val=(_orig_refs_in.get("orig_lse_val") if _orig_refs_in else None),
+        orig_ent_val=(_orig_refs_in.get("orig_ent_val") if _orig_refs_in else None),
+        orig_expw_val=(_orig_refs_in.get("orig_expw_val") if _orig_refs_in else None),
         cached_rs_lenses=rs_lenses,
         rs_peeled_at_fit=(
             rs_peeled_at_fit
@@ -146,7 +394,10 @@ def peel_loop(
         sm_mod = stream_mine
         if sm_mod is None:
             from tga_algzoo.analysis import stream_mine as sm_mod
-        has_pre_bridges = any((not _is_post_draft(c)) and c.bridges for c in ckpt.circuits)
+        has_pre_bridges = any(
+            ((not _is_post_draft(c)) or _has_site_r_refine_bridges(c)) and c.bridges
+            for c in ckpt.circuits
+        )
         mine_kw: dict[str, Any] = {
             "prepared": loop_cache.prep_rem,
             "chunk_size": max(32, int(pcfg.chunk_size)),
@@ -158,14 +409,15 @@ def peel_loop(
                 (lambda s, e: ckpt.eval_inject_chunk(
                     x_stream[s:e], max_one_hot=pcfg.max_discrete_table,
                     encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+                    prepared_rem=loop_cache.prep_rem,
                 ))
                 if has_pre_bridges
                 else None
             )
         elif has_pre_bridges:
-            _, inj_stream = ckpt._get_cached_env_and_inject(
+            inj_stream = ckpt.eval_inject_chunk(
                 x_stream, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-                inj_dev=torch.device("cpu"), inj_dt=torch.float32,
+                inj_dev=torch.device("cpu"), inj_dt=dt, prepared_rem=loop_cache.prep_rem,
             )
             mine_kw["inject_resid"] = inj_stream or None
         else:
@@ -191,27 +443,32 @@ def peel_loop(
     if stream_stats is None:
         stream_stats = _mine_stream()
 
+    simp_removed_since_rs = 0
+
     def _refresh_rs_lenses_if_needed(*, force: bool = False) -> None:
+        nonlocal simp_removed_since_rs
         if (
             loop_cache.cached_rs_lenses is None
             or ckpt.remainder.n_layers < 1
             or (decompile_cfg is not None and not decompile_cfg.fit_rs_lens)
         ):
             return
-        if not force and (len(ckpt.peeled_units) - loop_cache.rs_peeled_at_fit) < max(1, int(0.05 * ckpt._total_orig_units)):
+        if not force and ((len(ckpt.peeled_units) - loop_cache.rs_peeled_at_fit) + simp_removed_since_rs) < max(
+            1, int(math.ceil(0.08 * max(1, ckpt.live_after_simplify_units)))
+        ):
             return
+        if loop_cache.prep_rem is None:
+            loop_cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
         n_rs_docs = min(vs, 16)
         n_rs_seq = min(T_all, 128)
-        _, inj_all = ckpt._get_cached_env_and_inject(
-            x, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-            inj_dev=torch.device("cpu"), inj_dt=torch.float32,
+        inj_rs = (
+            ckpt.eval_inject_chunk(
+                x[:n_rs_docs, :n_rs_seq], max_one_hot=pcfg.max_discrete_table,
+                encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+                prepared_rem=loop_cache.prep_rem,
+            )
+            or None
         )
-        inj_rs: dict[tuple[int, str], torch.Tensor] | None = None
-        if inj_all:
-            inj_rs = {
-                k_r: (v_r[:n_rs_docs, :n_rs_seq] if v_r.ndim == 3 else v_r).to(device=dev, dtype=dt)
-                for k_r, v_r in inj_all.items()
-            }
         n_probes_rs = min(ckpt.remainder.d, 128) if ckpt.remainder.d >= 256 else None
         loop_cache.cached_rs_lenses = lens.fit_rs_lenses(
             ckpt.remainder,
@@ -223,8 +480,10 @@ def peel_loop(
             max_seq=n_rs_seq,
             inject_resid=inj_rs,
             n_probes=n_probes_rs,
+            prepared=loop_cache.prep_rem,
         )
         loop_cache.rs_peeled_at_fit = len(ckpt.peeled_units)
+        simp_removed_since_rs = 0
         loop_cache.site_metric_cache.clear()
 
     def _tight_simplify_remainder(
@@ -232,6 +491,7 @@ def peel_loop(
         layers: tuple[int, int] | None = None,
         cur_kl_hint: float | None = None,
     ) -> dict[str, Any]:
+        nonlocal simp_removed_since_rs
         if loop_cache.cur_fid is not None:
             cur_kl_before = float(loop_cache.cur_fid.get("cum_kl", 0.0))
         elif cur_kl_hint is not None:
@@ -250,9 +510,9 @@ def peel_loop(
         before_u = ckpt.remainder_units
         x_cal = x[: min(vs, max(1, int(pcfg.chunk_size)))]
         prep_o = _ensure_prep_orig(loop_cache, ckpt, dev, dt)
-        _, inj_cal = ckpt._get_cached_env_and_inject(
+        inj_cal = ckpt.eval_inject_chunk(
             x_cal, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-            inj_dev=dev, inj_dt=dt,
+            inj_dev=dev, inj_dt=dt, prepared_rem=loop_cache.prep_rem,
         )
         simp_params = inspect.signature(simp_mod.simplify).parameters
         simp_kw: dict[str, Any] = {
@@ -275,6 +535,42 @@ def peel_loop(
         s_res = simp_mod.simplify(ckpt.remainder, x_cal, **simp_kw)
         old_rem = ckpt.remainder
         reads_changed = not np.array_equal(s_res.listing.reads, old_rem.reads)
+        val_bias_changed = (
+            (s_res.listing.val_bias is None) != (old_rem.val_bias is None)
+            or (
+                s_res.listing.val_bias is not None
+                and old_rem.val_bias is not None
+                and not np.array_equal(s_res.listing.val_bias, old_rem.val_bias)
+            )
+        )
+        rr_changed = (
+            (s_res.listing.readout_router is None) != (old_rem.readout_router is None)
+            or (
+                s_res.listing.readout_router is not None
+                and old_rem.readout_router is not None
+                and (
+                    not np.array_equal(s_res.listing.readout_router[0], old_rem.readout_router[0])
+                    or not np.array_equal(s_res.listing.readout_router[1], old_rem.readout_router[1])
+                )
+            )
+        )
+        io_changed = (
+            reads_changed
+            or val_bias_changed
+            or rr_changed
+            or not np.array_equal(s_res.listing.embed, old_rem.embed)
+            or not np.array_equal(s_res.listing.pos, old_rem.pos)
+        )
+        cand_prep: interp.PreparedListing | None = None
+        if (
+            layers is not None
+            and not io_changed
+            and loop_cache.prep_rem is not None
+            and hasattr(loop_cache.prep_rem, "with_layers")
+        ):
+            cand_prep = loop_cache.prep_rem.with_layers(
+                range(layers[0], layers[1]), s_res.listing, logits_only=False,
+            )
         cur_tail_before = float(loop_cache.cur_fid.get("cum_tail_kl", 0.0)) if loop_cache.cur_fid is not None else None
         ckpt.remainder = s_res.listing
         fid_s = ckpt.eval_cumulative_fidelity(
@@ -286,6 +582,7 @@ def peel_loop(
             pos_mask=(None if pos_mask is None else pos_mask[vs:]),
             device=dev,
             dtype=dt,
+            prepared_rem=cand_prep,
             prepared_orig=prep_o,
             encode_token=encode_token,
             chunk_size=pcfg.chunk_size,
@@ -304,16 +601,24 @@ def peel_loop(
             after_u = ckpt.remainder_units
             removed_u = max(0, before_u - after_u)
             ckpt.simplified_removed_units += removed_u
+            simp_removed_since_rs += removed_u
             fid_s["simplified_removed_units"] = ckpt.simplified_removed_units
             fid_s["live_after_simplify_units"] = ckpt.live_after_simplify_units
             fid_s["peeled_fraction"] = ckpt.peeled_fraction
             fid_s["peeled_of_orig"] = ckpt.peeled_of_orig
             fid_s["explained_fraction"] = ckpt.explained_fraction
             fid_s["total_explained_fraction"] = ckpt.total_explained_fraction
-            # Remainder weights changed -> refresh remainder-derived caches (keep orig refs & prep_orig!)
-            loop_cache.prep_rem = None
-            loop_cache.cached_rs_lenses = None
-            loop_cache.site_metric_cache.clear()
+            # Preserve `prep_rem` incrementally via `with_layers`; only clear `cached_rs_lenses` on `reads_changed`
+            # or when cumulative peeled + simplified removals cross the 8% global threshold!
+            loop_cache.prep_rem = cand_prep
+            rs_thresh = max(1, int(math.ceil(0.08 * max(1, ckpt.live_after_simplify_units))))
+            if (
+                reads_changed
+                or ((len(ckpt.peeled_units) - loop_cache.rs_peeled_at_fit) + simp_removed_since_rs) >= rs_thresh
+            ):
+                loop_cache.cached_rs_lenses = None
+                loop_cache.site_metric_cache.clear()
+                simp_removed_since_rs = 0
             loop_cache.cached_relp = None
             loop_cache.cached_hyb_run = None
             loop_cache.hyb_guard_run = None
@@ -366,128 +671,206 @@ def peel_loop(
     simp_every = int(simplify_every_n_bands) if (simplify_every_n_bands is not None and simplify_every_n_bands > 0) else None
     x_val_general = x[vs:]
 
+    # [U8] Two-tier KL-efficiency global schedule (active for L >= 4 when max_cum_kl is active):
+    #   Pass 1 (tier=1): global high-precision backbone across ALL bands 0..L-1 (tight R^2 for plain lexical)
+    #   Pass 2 (tier=2): budget-optimal refinement across bands 0..L-1 (normal min_tier1_r2 + rare_tail)
+    use_two_tier = (
+        bool(pcfg.two_tier_schedule)
+        and L >= 4
+        and ckpt.orig.out > 1
+        and float(pcfg.max_cum_kl) > 0.0
+        and float(pcfg.tier1_backbone_r2) > float(pcfg.min_tier1_r2)
+    )
+
+    commit_ver = 0
+    commit_dirty_history: list[tuple[int, int]] = []
+    band_last_full_ver: dict[tuple[int, int], int] = {}
+
+    def _record_dirty(min_layer: int) -> None:
+        nonlocal commit_ver
+        commit_ver += 1
+        commit_dirty_history.append((commit_ver, int(min_layer)))
+
+    def _has_upstream_commit_since(ver: int, hi_layer: int) -> bool:
+        for v_i, l_i in commit_dirty_history:
+            if v_i > ver and l_i < hi_layer:
+                return True
+        return False
+
     for outer in range(max(1, int(max_outer_rounds))):
+        round_tiers: list[int | None] = [1, 2] if (use_two_tier and outer == 0) else ([2] if use_two_tier else [None])
         outer_commits = 0
-        band_recs: list[dict[str, Any]] = []
-        mid_simplifies: list[dict[str, Any]] = []
-        bands_since_simp = 0
-        commits_since_simp = 0
-        hit_budget = False
-        for b_idx, (lo, hi) in enumerate(bands):
-            if ckpt.remainder_units == 0:
+        hit_budget_outer = False
+
+        for sched_tier in round_tiers:
+            if ckpt.remainder_units == 0 or hit_budget_outer:
                 break
-            _refresh_rs_lenses_if_needed()
-            band_live_before = _band_live_units(lo, hi)
-            peeled_before_band = len(ckpt.peeled_units)
-            band_cfg = _band_peel_cfg(
-                pcfg, b_idx, len(bands),
-                base_kl=base_kl_loop, base_tail_kl=base_tail_kl_loop,
-            )
-            band_commits = 0
-            band_hit_cap = False
-            for pass_i in range(n_passes):
+            tier_dcfg = decompile_cfg
+            pass_used_backbone_only = False
+            if sched_tier == 1:
+                tier_cfg = copy.copy(pcfg)
+                tier_cfg.backbone_lexical_r2 = max(float(pcfg.min_tier1_r2), float(pcfg.tier1_backbone_r2))
+                tier_cfg.min_subspace_r2 = max(float(pcfg.min_subspace_r2), float(pcfg.tier1_backbone_r2))
+                tier_cfg.peel_rare_tail = False
+                if tier_dcfg is None:
+                    tier_dcfg = ledger_mod.DecompileConfig(device=dev, dtype=dt, chunk_size=pcfg.chunk_size)
+                if hasattr(tier_dcfg, "backbone_only"):
+                    tier_dcfg = dataclasses.replace(tier_dcfg, backbone_only=True)
+                    pass_used_backbone_only = True
+            else:
+                tier_cfg = pcfg
+                if sched_tier == 2:
+                    loop_cache.failed_unit_sets.clear()
+                    # Refresh RS lenses ONCE between Pass 1 and Pass 2 if Pass 1 peeled any units
+                    if len(ckpt.peeled_units) > loop_cache.rs_peeled_at_fit:
+                        _refresh_rs_lenses_if_needed(force=True)
+
+            tier_commits = 0
+            band_recs: list[dict[str, Any]] = []
+            mid_simplifies: list[dict[str, Any]] = []
+            bands_since_simp = 0
+            commits_since_simp = 0
+            hit_budget = False
+            is_followup_sweep = (sched_tier == 2) or (outer > 0)
+            for b_idx, (lo, hi) in enumerate(bands):
                 if ckpt.remainder_units == 0:
                     break
-                rec = _call_peel_step(
-                    ckpt, x, cfg=band_cfg, decompile_cfg=decompile_cfg,
-                    pos_mask=pos_mask, layer_range=(lo, hi),
-                    stream_stats=stream_stats,
-                    decode_token=decode_token, encode_token=encode_token,
-                    tokenizer=tokenizer, device=dev, dtype=dt,
-                    _cache=loop_cache,
+                _refresh_rs_lenses_if_needed()
+                band_live_before = _band_live_units(lo, hi)
+                if is_followup_sweep and band_live_before == 0:
+                    continue
+                band_cfg = _band_peel_cfg(
+                    tier_cfg, b_idx, len(bands),
+                    base_kl=base_kl_loop, base_tail_kl=base_tail_kl_loop,
                 )
-                touched_p: set[int] = set()
-                dead_info = prune_dead_remainder(ckpt.remainder, touched_out=touched_p)
-                if touched_p:
-                    # 0-ULP lossless dead-unit cascade never alters committed circuits or bridges!
-                    ckpt.invalidate_remainder_units(invalidate_cache=False)
-                if loop_cache.prep_rem is not None and touched_p:
-                    np_p = loop_cache.prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
-                    for tl in touched_p:
-                        loop_cache.prep_rem.layers[tl] = np_p.layers[tl]
-                tot_dead_ov += dead_info["dead_ov_channels"]
-                tot_dead_mlp += dead_info["dead_mlp_units"]
-                tot_dead_heads += dead_info["dead_heads"]
-                tot_dead_routers += dead_info.get("dead_routers", 0)
-                rec["pruned_dead"] = dead_info
-                rec["band_pass"] = pass_i + 1
-                rec["band_max_cum_kl"] = round(float(band_cfg.max_cum_kl), 5)
-                rec["band_max_cum_tail_kl"] = round(float(band_cfg.max_cum_tail_kl), 5)
-                band_recs.append(rec)
-                n_c = len(rec.get("committed", ()))
-                band_commits += n_c
-                outer_commits += n_c
-                cur_rec_kl = float(rec.get("cum_kl", 0.0))
-                if verbose:
-                    print(
-                        f"  [peel_loop r{outer + 1}] L{lo:02d}..{hi:02d}: +{n_c} circuits "
-                        f"(peeled={len(ckpt.peeled_units)}, rej_ma={rec.get('tier1_rejected_mean_ablate', 0)}, "
-                        f"rej_b={rec.get('tier1_rejected_budget', 0)}) | cum_kl={cur_rec_kl:.4f} | {rec.get('elapsed_s', 0.0):.1f}s",
-                        flush=True,
+                band_commits = 0
+                band_hit_cap = False
+                band_rej_r2 = 0
+                band_rej_budget = 0
+                prev_full_v = band_last_full_ver.get((lo, hi))
+                skip_main_decompile = (
+                    is_followup_sweep
+                    and prev_full_v is not None
+                    and not _has_upstream_commit_since(prev_full_v, hi)
+                )
+                for pass_i in range(0 if skip_main_decompile else n_passes):
+                    if ckpt.remainder_units == 0:
+                        break
+                    rec = _call_peel_step(
+                        ckpt, x, cfg=band_cfg, decompile_cfg=tier_dcfg,
+                        pos_mask=pos_mask, layer_range=(lo, hi),
+                        x_stream=x_stream, stream_stats=stream_stats,
+                        decode_token=decode_token, encode_token=encode_token,
+                        tokenizer=tokenizer, device=dev, dtype=dt,
+                        _cache=loop_cache,
                     )
-                if cur_rec_kl >= pcfg.max_cum_kl * 0.95:
-                    hit_budget = True
-                    band_hit_cap = True
-                    break
-                if cur_rec_kl >= band_cfg.max_cum_kl * 0.95:
-                    band_hit_cap = True
-                    break
-                if n_c == 0:
-                    break
+                    touched_p: set[int] = set()
+                    dead_info = prune_dead_remainder(
+                        ckpt.remainder,
+                        touched_out=touched_p,
+                        keep_router_sites=_site_rr_router_sites(ckpt),
+                    )
+                    if touched_p:
+                        # 0-ULP lossless dead-unit cascade never alters committed circuits or bridges!
+                        ckpt.invalidate_remainder_units(invalidate_cache=False)
+                    if loop_cache.prep_rem is not None and touched_p:
+                        np_p = loop_cache.prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
+                        for tl in touched_p:
+                            loop_cache.prep_rem.layers[tl] = np_p.layers[tl]
+                    tot_dead_ov += dead_info["dead_ov_channels"]
+                    tot_dead_mlp += dead_info["dead_mlp_units"]
+                    tot_dead_heads += dead_info["dead_heads"]
+                    tot_dead_routers += dead_info.get("dead_routers", 0)
+                    rec["pruned_dead"] = dead_info
+                    rec["band_pass"] = pass_i + 1
+                    rec["band_max_cum_kl"] = round(float(band_cfg.max_cum_kl), 5)
+                    rec["band_max_cum_tail_kl"] = round(float(band_cfg.max_cum_tail_kl), 5)
+                    if sched_tier is not None:
+                        rec["schedule_tier"] = sched_tier
+                    band_recs.append(rec)
+                    n_c = len(rec.get("committed", ()))
+                    band_rej_r2 += int(rec.get("tier1_rejected_r2", 0))
+                    band_rej_budget += int(rec.get("tier1_rejected_budget", 0))
+                    band_commits += n_c
+                    tier_commits += n_c
+                    outer_commits += n_c
+                    if n_c > 0:
+                        _record_dirty(lo)
+                    cur_rec_kl = float(rec.get("cum_kl", 0.0))
+                    if verbose:
+                        t_tag = f" t{sched_tier}" if sched_tier is not None else ""
+                        print(
+                            f"  [peel_loop r{outer + 1}{t_tag}] L{lo:02d}..{hi:02d}: +{n_c} circuits "
+                            f"(peeled={len(ckpt.peeled_units)}, rej_ma={rec.get('tier1_rejected_mean_ablate', 0)}, "
+                            f"rej_b={rec.get('tier1_rejected_budget', 0)}) | cum_kl={cur_rec_kl:.4f} | {rec.get('elapsed_s', 0.0):.1f}s",
+                            flush=True,
+                        )
+                    if cur_rec_kl >= pcfg.max_cum_kl * 0.95:
+                        hit_budget = True
+                        hit_budget_outer = True
+                        band_hit_cap = True
+                        break
+                    if cur_rec_kl >= band_cfg.max_cum_kl * 0.95:
+                        band_hit_cap = True
+                        break
+                    if n_c == 0:
+                        break
+                if (
+                    not skip_main_decompile
+                    and not pass_used_backbone_only
+                    and not band_hit_cap
+                    and (sched_tier != 1 or (band_rej_r2 == 0 and band_rej_budget == 0))
+                ):
+                    band_last_full_ver[(lo, hi)] = commit_ver
 
-            # Stratified rare-tail peeling across ALL layers in `[lo, hi)` (decoupled from `(hi - lo) == 1`!)
-            if (
-                pcfg.peel_rare_tail
-                and x_stream is not None
-                and stream_stats is not None
-                and ckpt.remainder_units > 0
-                and not hit_budget
-                and not band_hit_cap
-            ):
-                sm_mod = stream_mine
-                if sm_mod is None:
-                    from tga_algzoo.analysis import stream_mine as sm_mod
-                build_rare_fn = getattr(sm_mod, "build_rare_unit_batches", None)
-                if build_rare_fn is not None:
-                    if loop_cache.prep_rem is None:
-                        loop_cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
-                    prep_o_loop = _ensure_prep_orig(loop_cache, ckpt, dev, dt)
-                    if use_hidden_kl_loop:
-                        if loop_cache.orig_ent_val is None or loop_cache.orig_expw_val is None:
-                            orig_hid_g = _interpret_logits_chunked(
-                                ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
-                                prepared=prep_o_loop, return_hidden=True,
-                            )
-                            loop_cache.orig_ent_val, loop_cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
-                                orig_hid_g, prep_o_loop.reads, cand_reads=loop_cache.prep_rem.reads,
-                            )
-                    else:
-                        if loop_cache.orig_logits_val is None:
-                            loop_cache.orig_logits_val = _interpret_logits_chunked(
-                                ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
-                                prepared=prep_o_loop,
-                            )
-                        if loop_cache.orig_lse_val is None and loop_cache.orig_logits_val.shape[-1] > 1:
-                            loop_cache.orig_lse_val = _precompute_lse(loop_cache.orig_logits_val)
+                # Stratified rare-tail peeling across ALL layers in `[lo, hi)` (deferred to Pass 2 when two-tier active)
+                if (
+                    tier_cfg.peel_rare_tail
+                    and x_stream is not None
+                    and stream_stats is not None
+                    and ckpt.remainder_units > 0
+                    and not hit_budget
+                    and not band_hit_cap
+                ):
+                    sm_mod = stream_mine
+                    if sm_mod is None:
+                        from tga_algzoo.analysis import stream_mine as sm_mod
+                    build_rare_fn = getattr(sm_mod, "build_rare_unit_batches", None)
+                    if build_rare_fn is not None:
+                        if loop_cache.prep_rem is None:
+                            loop_cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+                        prep_o_loop = _ensure_prep_orig(loop_cache, ckpt, dev, dt)
+                        if use_hidden_kl_loop:
+                            if loop_cache.orig_ent_val is None or loop_cache.orig_expw_val is None:
+                                orig_hid_g = _interpret_logits_chunked(
+                                    ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                                    prepared=prep_o_loop, return_hidden=True,
+                                )
+                                loop_cache.orig_ent_val, loop_cache.orig_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
+                                    orig_hid_g, prep_o_loop.reads, cand_reads=loop_cache.prep_rem.reads,
+                                )
+                        else:
+                            if loop_cache.orig_logits_val is None:
+                                loop_cache.orig_logits_val = _interpret_logits_chunked(
+                                    ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                                    prepared=prep_o_loop,
+                                )
+                            if loop_cache.orig_lse_val is None and loop_cache.orig_logits_val.shape[-1] > 1:
+                                loop_cache.orig_lse_val = _precompute_lse(loop_cache.orig_logits_val)
 
-                    orig_lg_g = loop_cache.orig_logits_val
-                    orig_lse_g = loop_cache.orig_lse_val
-                    orig_ent_g = loop_cache.orig_ent_val
-                    orig_expw_g = loop_cache.orig_expw_val
-                    rare_has_excl = "excluded_units" in inspect.signature(build_rare_fn).parameters
-
-                    for l_rare in range(lo, hi):
-                        if ckpt.remainder_units == 0 or hit_budget or band_hit_cap:
-                            break
-                        rare_kw: dict[str, Any] = {
-                            "max_fire_rate": pcfg.rare_max_fire_rate,
-                            "batch_docs": min(64, int(x_stream.shape[0])),
-                            "max_batches": pcfg.rare_max_batches,
-                            "seed": pcfg.seed + l_rare,
-                        }
-                        if rare_has_excl:
-                            rare_kw["excluded_units"] = ckpt.peeled_units
-                        rare_batches = build_rare_fn(x_stream, stream_stats, l_rare, **rare_kw)
+                        orig_lg_g = loop_cache.orig_logits_val
+                        orig_lse_g = loop_cache.orig_lse_val
+                        orig_ent_g = loop_cache.orig_ent_val
+                        orig_expw_g = loop_cache.orig_expw_val
+                        rare_batches = _pack_band_rare_batches(
+                            x_stream, stream_stats, ckpt.remainder, lo, hi,
+                            max_fire_rate=pcfg.rare_max_fire_rate,
+                            batch_docs=min(64, int(x_stream.shape[0])),
+                            max_batches=pcfg.rare_max_batches,
+                            seed=pcfg.seed,
+                            excluded_units=ckpt.peeled_units,
+                            build_rare_fn=build_rare_fn,
+                        )
                         for rb_idx, (rare_units, x_strat) in enumerate(rare_batches):
                             if ckpt.remainder_units == 0 or hit_budget or band_hit_cap:
                                 break
@@ -545,6 +928,16 @@ def peel_loop(
                                 rare_expw_val = orig_expw_s
                                 x_guard_arg = None
 
+                            if (
+                                x_guard_arg is not None
+                                and loop_cache.hyb_guard_run is None
+                                and loop_cache.cached_hyb_run is not None
+                                and loop_cache.cached_hyb_run.logits is not None
+                                and int(loop_cache.cached_hyb_run.logits.shape[0]) == int(x.shape[0])
+                            ):
+                                loop_cache.hyb_guard_run = _slice_hyb_run_batch(loop_cache.cached_hyb_run, vs, int(x.shape[0]))
+                                loop_cache.hyb_guard_logits = loop_cache.hyb_guard_run.logits
+
                             rare_cache = _PeelCache(
                                 orig_logits_val=rare_orig_val,
                                 orig_lse_val=rare_lse_val,
@@ -561,7 +954,7 @@ def peel_loop(
                             )
                             rec_r = _call_peel_step(
                                 ckpt, x_strat, cfg=band_cfg, decompile_cfg=decompile_cfg,
-                                layer_range=(l_rare, l_rare + 1), x_eval_guard=x_guard_arg,
+                                layer_range=(lo, hi), x_eval_guard=x_guard_arg,
                                 stream_stats=stream_stats,
                                 decode_token=decode_token, encode_token=encode_token,
                                 tokenizer=tokenizer, device=dev, dtype=dt,
@@ -575,7 +968,11 @@ def peel_loop(
                             loop_cache.hyb_guard_logits = rare_cache.hyb_guard_logits
 
                             touched_r: set[int] = set()
-                            dead_r = prune_dead_remainder(ckpt.remainder, touched_out=touched_r)
+                            dead_r = prune_dead_remainder(
+                                ckpt.remainder,
+                                touched_out=touched_r,
+                                keep_router_sites=_site_rr_router_sites(ckpt),
+                            )
                             if touched_r:
                                 ckpt.invalidate_remainder_units(invalidate_cache=False)
                             if loop_cache.prep_rem is not None and touched_r:
@@ -591,77 +988,115 @@ def peel_loop(
                             rec_r["rare_target_units"] = list(rare_units)
                             rec_r["band_max_cum_kl"] = round(float(band_cfg.max_cum_kl), 5)
                             rec_r["band_max_cum_tail_kl"] = round(float(band_cfg.max_cum_tail_kl), 5)
+                            if sched_tier is not None:
+                                rec_r["schedule_tier"] = sched_tier
                             band_recs.append(rec_r)
 
                             n_cr = len(rec_r.get("committed", ()))
                             if n_cr > 0:
                                 band_commits += n_cr
+                                tier_commits += n_cr
                                 outer_commits += n_cr
+                                _record_dirty(lo)
                                 loop_cache.cached_hyb_run = None
                                 loop_cache.cached_relp = None
                                 loop_cache.cur_fid = None
                                 loop_cache.ev_val_env = None
                             cur_rk = float(rec_r.get("cum_kl", 0.0))
-                            if cur_rk >= pcfg.max_cum_kl * 0.95:
-                                hit_budget = True
-                                band_hit_cap = True
+                            if cur_rk >= band_cfg.max_cum_kl * 0.95 or cur_rk >= pcfg.max_cum_kl * 0.95:
+                                # Only abort the outer `peel_loop` if GENERAL-val `guard_kl` hit budget!
+                                guard_kl_eff: float | None = (
+                                    float(rec_r["guard_kl"]) if rec_r.get("guard_kl") is not None else None
+                                )
+                                if guard_kl_eff is None:
+                                    if n_cr == 0 and loop_cache.cur_fid is not None:
+                                        guard_kl_eff = float(loop_cache.cur_fid.get("cum_kl", 0.0))
+                                    else:
+                                        fid_g_chk = ckpt.eval_cumulative_fidelity(
+                                            x_val_general,
+                                            orig_logits=orig_lg_g, orig_lse=orig_lse_g,
+                                            orig_ent=orig_ent_g, orig_expw=orig_expw_g,
+                                            pos_mask=(None if pos_mask is None else pos_mask[vs:]),
+                                            device=dev, dtype=dt,
+                                            prepared_rem=loop_cache.prep_rem, prepared_orig=prep_o_loop,
+                                            encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                                            compute_program_dof=False,
+                                        )
+                                        loop_cache.cur_fid = fid_g_chk
+                                        guard_kl_eff = float(fid_g_chk.get("cum_kl", 0.0))
+                                rec_r["guard_kl"] = round(float(guard_kl_eff), 5)
+                                if guard_kl_eff >= pcfg.max_cum_kl * 0.95:
+                                    hit_budget = True
+                                    hit_budget_outer = True
+                                    band_hit_cap = True
                                 break
-                            if cur_rk >= band_cfg.max_cum_kl * 0.95:
-                                band_hit_cap = True
-                                break
 
-            # Refresh `cached_rs_lenses` whenever >= 15% of this band's live units were peeled!
-            band_peeled_units = len(ckpt.peeled_units) - peeled_before_band
-            if band_live_before > 0 and band_peeled_units >= max(1, int(math.ceil(0.15 * band_live_before))):
-                _refresh_rs_lenses_if_needed(force=True)
+                bands_since_simp += 1
+                commits_since_simp += band_commits
+                cur_kl_hint_b = float(band_recs[-1].get("cum_kl", 0.0)) if band_recs else 0.0
+                remine_min_removed = max(16, int(0.05 * band_live_before))
+                if simp_every is not None and bands_since_simp >= simp_every:
+                    bands_since_simp = 0
+                    if commits_since_simp > 0 and ckpt.remainder_units > 0 and not hit_budget:
+                        commits_since_simp = 0
+                        s_mid = _tight_simplify_remainder(layers=(lo, hi), cur_kl_hint=cur_kl_hint_b)
+                        mid_simplifies.append({"after_band": [lo, hi], **s_mid})
+                        if s_mid.get("accepted"):
+                            _record_dirty(lo)
+                            if x_stream is not None and s_mid.get("removed_ov_mlp", 0) >= remine_min_removed:
+                                stream_stats = _remine_stream_after_band(stream_stats, hi)
+                elif run_simplify_remainder and band_commits > 0 and ckpt.remainder_units > 0 and not hit_budget:
+                    # Fast band-local `simplify(..., layers=(lo, hi), compact=False)` frees dead Q/K/B_h/alpha/beta!
+                    if "layers" in inspect.signature(simp_mod.simplify).parameters:
+                        s_band = _tight_simplify_remainder(layers=(lo, hi), cur_kl_hint=cur_kl_hint_b)
+                        mid_simplifies.append({"after_band": [lo, hi], **s_band})
+                        if s_band.get("accepted"):
+                            _record_dirty(lo)
+                            if x_stream is not None and s_band.get("removed_ov_mlp", 0) >= remine_min_removed:
+                                stream_stats = _remine_stream_after_band(stream_stats, hi)
+                if hit_budget:
+                    break
 
-            bands_since_simp += 1
-            commits_since_simp += band_commits
-            cur_kl_hint_b = float(band_recs[-1].get("cum_kl", 0.0)) if band_recs else 0.0
-            remine_min_removed = max(16, int(0.05 * band_live_before))
-            if simp_every is not None and bands_since_simp >= simp_every:
-                bands_since_simp = 0
-                if commits_since_simp > 0 and ckpt.remainder_units > 0 and not hit_budget:
-                    commits_since_simp = 0
-                    s_mid = _tight_simplify_remainder(layers=(lo, hi), cur_kl_hint=cur_kl_hint_b)
-                    mid_simplifies.append({"after_band": [lo, hi], **s_mid})
-                    if s_mid.get("accepted") and x_stream is not None and s_mid.get("removed_ov_mlp", 0) >= remine_min_removed:
-                        stream_stats = _remine_stream_after_band(stream_stats, hi)
-            elif run_simplify_remainder and band_commits > 0 and ckpt.remainder_units > 0 and not hit_budget:
-                # Fast band-local `simplify(..., layers=(lo, hi), compact=False)` frees dead Q/K/B_h/alpha/beta!
-                if "layers" in inspect.signature(simp_mod.simplify).parameters:
-                    s_band = _tight_simplify_remainder(layers=(lo, hi), cur_kl_hint=cur_kl_hint_b)
-                    mid_simplifies.append({"after_band": [lo, hi], **s_band})
-                    if s_band.get("accepted") and x_stream is not None and s_band.get("removed_ov_mlp", 0) >= remine_min_removed:
-                        stream_stats = _remine_stream_after_band(stream_stats, hi)
-            if hit_budget:
-                break
+            simp_info: dict[str, Any] | None = None
+            if run_simplify_remainder and tier_commits > 0 and ckpt.remainder_units > 0 and not mid_simplifies:
+                cur_kl_hint_end = float(band_recs[-1].get("cum_kl", 0.0)) if band_recs else 0.0
+                simp_info = _tight_simplify_remainder(cur_kl_hint=cur_kl_hint_end)
+                if simp_info.get("accepted"):
+                    _record_dirty(0)
+                if (
+                    simp_info.get("accepted")
+                    and x_stream is not None
+                    and (sched_tier == 1 or outer + 1 < max(1, int(max_outer_rounds)))
+                    and simp_info.get("removed_ov_mlp", 0) >= max(16, int(0.05 * max(1, ckpt.live_after_simplify_units)))
+                ):
+                    stream_stats = _mine_stream()
 
-        simp_info: dict[str, Any] | None = None
-        if run_simplify_remainder and outer_commits > 0 and ckpt.remainder_units > 0 and not mid_simplifies:
-            cur_kl_hint_end = float(band_recs[-1].get("cum_kl", 0.0)) if band_recs else 0.0
-            simp_info = _tight_simplify_remainder(cur_kl_hint=cur_kl_hint_end)
-            if (
-                simp_info.get("accepted")
-                and x_stream is not None
-                and outer + 1 < max(1, int(max_outer_rounds))
-                and simp_info.get("removed_ov_mlp", 0) >= max(16, int(0.05 * max(1, ckpt.live_after_simplify_units)))
-            ):
-                stream_stats = _mine_stream()
+            comp = compact_checkpoint(ckpt)
+            sw_entry: dict[str, Any] = {
+                "outer_round": outer + 1,
+                "committed_count": tier_commits,
+                "bands": band_recs,
+                "mid_band_simplifies": mid_simplifies,
+                "simplify_remainder": simp_info,
+                "compact": comp,
+            }
+            if sched_tier is not None:
+                sw_entry["schedule_tier"] = sched_tier
+            sweep_logs.append(sw_entry)
+            if loop_cache.cur_fid is not None:
+                last_kl_t = float(loop_cache.cur_fid.get("cum_kl", 0.0))
+            else:
+                last_gen_rec = next((r for r in reversed(band_recs) if "rare_tail_batch" not in r), None)
+                if last_gen_rec is not None:
+                    last_kl_t = float(last_gen_rec.get("cum_kl", 0.0))
+                elif band_recs:
+                    last_kl_t = float(band_recs[-1].get("guard_kl", band_recs[-1].get("cum_kl", 0.0)))
+                else:
+                    last_kl_t = 0.0
+            if last_kl_t >= pcfg.max_cum_kl * 0.95:
+                hit_budget_outer = True
 
-        comp = compact_checkpoint(ckpt)
-        sweep_logs.append({
-            "outer_round": outer + 1,
-            "committed_count": outer_commits,
-            "bands": band_recs,
-            "mid_band_simplifies": mid_simplifies,
-            "simplify_remainder": simp_info,
-            "compact": comp,
-        })
-        if outer_commits == 0 or ckpt.remainder_units == 0:
-            break
-        last_kl = float(band_recs[-1].get("cum_kl", 0.0)) if band_recs else 0.0
-        if last_kl >= pcfg.max_cum_kl * 0.95:
+        if outer_commits == 0 or ckpt.remainder_units == 0 or hit_budget_outer:
             break
 
     if loop_cache.cur_fid is not None:
@@ -692,6 +1127,10 @@ def peel_loop(
         _state_out["stream_stats"] = stream_stats
         _state_out["rs_lenses"] = loop_cache.cached_rs_lenses
         _state_out["rs_peeled_at_fit"] = loop_cache.rs_peeled_at_fit
+        _state_out["orig_logits_val"] = loop_cache.orig_logits_val
+        _state_out["orig_lse_val"] = loop_cache.orig_lse_val
+        _state_out["orig_ent_val"] = loop_cache.orig_ent_val
+        _state_out["orig_expw_val"] = loop_cache.orig_expw_val
     return {
         "final": final_fid,
         "simplify_initial": simplify_initial_info,
@@ -726,6 +1165,7 @@ def peel_with_probes(
     dtype: torch.dtype | None = None,
     verbose: bool = False,
     _state_out: dict[str, Any] | None = None,
+    _orig_refs_in: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Discover algorithmic circuits on targeted domain probes (`code`, `math`, `structured`,
     `induction`, `multilingual`, `syntax`) while verifying every commit against BOTH the probe's
@@ -758,7 +1198,10 @@ def peel_with_probes(
         sm_mod = stream_mine
         if sm_mod is None:
             from tga_algzoo.analysis import stream_mine as sm_mod
-        has_pre_bridges_p = any((not _is_post_draft(c)) and c.bridges for c in ckpt.circuits)
+        has_pre_bridges_p = any(
+            ((not _is_post_draft(c)) or _has_site_r_refine_bridges(c)) and c.bridges
+            for c in ckpt.circuits
+        )
         mine_kw_p: dict[str, Any] = {
             "prepared": shared_prep_rem,
             "chunk_size": max(32, int(pcfg.chunk_size)),
@@ -770,14 +1213,15 @@ def peel_with_probes(
                 (lambda s, e: ckpt.eval_inject_chunk(
                     x_stream[s:e], max_one_hot=pcfg.max_discrete_table,
                     encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+                    prepared_rem=shared_prep_rem,
                 ))
                 if has_pre_bridges_p
                 else None
             )
         elif has_pre_bridges_p:
-            _, inj_st = ckpt._get_cached_env_and_inject(
+            inj_st = ckpt.eval_inject_chunk(
                 x_stream, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-                inj_dev=torch.device("cpu"), inj_dt=torch.float32,
+                inj_dev=torch.device("cpu"), inj_dt=dt, prepared_rem=shared_prep_rem,
             )
             mine_kw_p["inject_resid"] = inj_st or None
         else:
@@ -788,19 +1232,40 @@ def peel_with_probes(
     orig_lse_guard: torch.Tensor | None = None
     orig_ent_guard: torch.Tensor | None = None
     orig_expw_guard: torch.Tensor | None = None
+    n_g_guard = int(x_guard.shape[0])
     if use_hidden_kl_p:
-        orig_hid_guard = _interpret_logits_chunked(
-            ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
-            prepared=shared_prep_orig, return_hidden=True,
-        )
-        orig_ent_guard, orig_expw_guard = rslens_kl.precompute_hidden_kl_ref_from_hidden(
-            orig_hid_guard, shared_prep_orig.reads, cand_reads=shared_prep_rem.reads,
-        )
+        in_ent = _orig_refs_in.get("orig_ent_val") if _orig_refs_in else None
+        in_expw = _orig_refs_in.get("orig_expw_val") if _orig_refs_in else None
+        if (
+            in_ent is not None and in_expw is not None
+            and int(in_ent.shape[0]) >= n_g_guard
+            and int(in_expw.shape[0]) >= n_g_guard
+        ):
+            orig_ent_guard = in_ent[:n_g_guard]
+            orig_expw_guard = in_expw[:n_g_guard]
+        else:
+            orig_hid_guard = _interpret_logits_chunked(
+                ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                prepared=shared_prep_orig, return_hidden=True,
+            )
+            orig_ent_guard, orig_expw_guard = rslens_kl.precompute_hidden_kl_ref_from_hidden(
+                orig_hid_guard, shared_prep_orig.reads, cand_reads=shared_prep_rem.reads,
+            )
     else:
-        orig_logits_guard = _interpret_logits_chunked(
-            ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt, prepared=shared_prep_orig,
-        )
-        orig_lse_guard = _precompute_lse(orig_logits_guard)
+        in_lg = _orig_refs_in.get("orig_logits_val") if _orig_refs_in else None
+        in_lse = _orig_refs_in.get("orig_lse_val") if _orig_refs_in else None
+        if in_lg is not None and int(in_lg.shape[0]) >= n_g_guard:
+            orig_logits_guard = in_lg[:n_g_guard]
+            orig_lse_guard = (
+                in_lse[:n_g_guard]
+                if (in_lse is not None and int(in_lse.shape[0]) >= n_g_guard)
+                else _precompute_lse(orig_logits_guard)
+            )
+        else:
+            orig_logits_guard = _interpret_logits_chunked(
+                ckpt.orig, x_guard, chunk_size=pcfg.chunk_size, device=dev, dtype=dt, prepared=shared_prep_orig,
+            )
+            orig_lse_guard = _precompute_lse(orig_logits_guard)
     shared_io: dict[str, Any] = {}
     shared_hyb_guard_run: interp.Run | None = None
     shared_hyb_guard_logits: torch.Tensor | None = None
@@ -817,9 +1282,10 @@ def peel_with_probes(
         T_g = int(x_general.shape[1])
         n_rs_docs = min(max(1, vs_gen), 16)
         n_rs_seq = min(T_g, 128)
-        _, inj_gen = ckpt._get_cached_env_and_inject(
+        inj_gen = ckpt.eval_inject_chunk(
             x_general[:n_rs_docs, :n_rs_seq], max_one_hot=pcfg.max_discrete_table,
             encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+            prepared_rem=shared_prep_rem,
         )
         n_probes_rs = min(ckpt.remainder.d, 128) if ckpt.remainder.d >= 256 else None
         shared_rs_lenses = lens.fit_rs_lenses(
@@ -832,6 +1298,7 @@ def peel_with_probes(
             max_seq=n_rs_seq,
             inject_resid=inj_gen or None,
             n_probes=n_probes_rs,
+            prepared=shared_prep_rem,
         )
         rs_peeled_at_fit = len(ckpt.peeled_units)
         shared_metric_cache.clear()
@@ -847,6 +1314,9 @@ def peel_with_probes(
     tot_dead_ov = tot_dead_mlp = tot_dead_heads = tot_dead_routers = 0
     same_gen_guard = int(x_general[vs_gen:].shape[0]) == int(x_guard.shape[0])
     prev_gen_tail_kl: float | None = None
+    last_gen_fid_cached: dict[str, Any] | None = None
+    probe_step_cfg = copy.copy(pcfg)
+    probe_step_cfg.min_tier1_r2 = max(float(pcfg.min_tier1_r2), 0.25)
 
     for dom, x_probe in probe_batches.items():
         if x_probe.ndim != 2 or x_probe.shape[0] < 2:
@@ -929,15 +1399,43 @@ def peel_with_probes(
             shared_io=shared_io,
         )
 
+        # Populate `dom_cache.cached_hyb_run` ONCE on full `x_probe` scoped to Band 0 layers
+        # and slice `[vs_p:]` for `probe_base_kl_dom` (0 redundant forward passes on Band 0!)
+        dom_b0_cl: set[int] | None = None
+        dom_resid_only = not bands
+        if bands:
+            _b0_set = set(range(bands[0][0], bands[0][1]))
+            if len(_b0_set) < L:
+                dom_b0_cl = _b0_set
+        dom_hyb_full = ckpt.run_hybrid(
+            x_probe, device=dev, dtype=dt, logits_only=False, return_hidden=use_hidden_kl_p,
+            prepared_rem=shared_prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+            resid_only=dom_resid_only, cache_layers=dom_b0_cl,
+        )
+        dom_cache.cached_hyb_run = dom_hyb_full
+        hyb_probe_base = dom_hyb_full.logits[vs_p:]
+        if use_hidden_kl_p:
+            assert orig_ent_p is not None and orig_expw_p is not None
+            probe_base_kl_dom, _ = _kl_tail_hidden(
+                orig_ent_p, orig_expw_p, hyb_probe_base, shared_prep_rem.reads, None,
+            )
+        elif ckpt.orig.out == 1:
+            assert orig_probe_val is not None
+            probe_base_kl_dom = max(0.0, 1.0 - _scalar_r2(orig_probe_val, hyb_probe_base, None))
+        else:
+            assert orig_probe_val is not None
+            probe_base_kl_dom, _ = _kl_tail(orig_probe_val, hyb_probe_base, None, base_lse=orig_lse_p)
+
         dom_recs: list[dict[str, Any]] = []
         dom_commits: list[str] = []
         for lo, hi in bands:
             if ckpt.remainder_units == 0:
                 break
             rec = _call_peel_step(
-                ckpt, x_probe, cfg=pcfg, decompile_cfg=decompile_cfg,
+                ckpt, x_probe, cfg=probe_step_cfg, decompile_cfg=decompile_cfg,
                 layer_range=(lo, hi), x_eval_guard=x_guard,
                 stream_stats=stream_stats,
+                probe_base_kl=probe_base_kl_dom,
                 decode_token=decode_token, encode_token=encode_token,
                 tokenizer=tokenizer, device=dev, dtype=dt,
                 _cache=dom_cache,
@@ -949,9 +1447,13 @@ def peel_with_probes(
                 shared_rs_lenses = dom_cache.cached_rs_lenses
                 rs_peeled_at_fit = dom_cache.rs_peeled_at_fit
             touched_p: set[int] = set()
-            dead_info = prune_dead_remainder(ckpt.remainder, touched_out=touched_p)
+            dead_info = prune_dead_remainder(
+                ckpt.remainder,
+                touched_out=touched_p,
+                keep_router_sites=_site_rr_router_sites(ckpt),
+            )
             if touched_p:
-                ckpt.invalidate_remainder_units(invalidate_cache=False)
+                ckpt.invalidate_remainder_units(invalidate_cache=False, touched_layers=touched_p)
             if shared_prep_rem is not None and touched_p:
                 np_sp = shared_prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
                 for tl in touched_p:
@@ -963,17 +1465,29 @@ def peel_with_probes(
             rec["pruned_dead"] = dead_info
             dom_recs.append(rec)
             dom_commits.extend(rec.get("committed", ()))
+            rec_guard_kl = rec.get("guard_kl")
+            rec_probe_kl = rec.get("probe_kl")
             if verbose:
+                g_str = f"guard_kl={float(rec_guard_kl):.4f}" if rec_guard_kl is not None else f"cum_kl={float(rec.get('cum_kl', 0.0)):.4f}"
+                p_str = (
+                    f" probe_kl={float(rec_probe_kl):.4f} (base={probe_base_kl_dom:.4f})"
+                    if rec_probe_kl is not None
+                    else ""
+                )
                 print(
                     f"  [probe:{dom}] L{lo:02d}..{hi:02d}: +{len(rec.get('committed', ()))} "
                     f"(rej_ma={rec.get('tier1_rejected_mean_ablate', 0)}, rej_b={rec.get('tier1_rejected_budget', 0)}) "
-                    f"| cum_kl={float(rec.get('cum_kl', 0.0)):.4f} | {rec.get('elapsed_s', 0.0):.1f}s",
+                    f"| {g_str}{p_str} | {rec.get('elapsed_s', 0.0):.1f}s",
                     flush=True,
                 )
-            if float(rec.get("cum_kl", 0.0)) >= pcfg.max_cum_kl * 0.95:
+            if rec_guard_kl is not None and float(rec_guard_kl) >= pcfg.max_cum_kl * 0.95:
+                break
+            if rec_probe_kl is not None and float(rec_probe_kl) >= probe_base_kl_dom + pcfg.probe_max_kl_inc * 0.95:
+                break
+            if rec_guard_kl is None and rec_probe_kl is None and float(rec.get("cum_kl", 0.0)) >= pcfg.max_cum_kl * 0.95:
                 break
 
-        # Strict post-domain guard on full held-out `x_general[vs_gen:]` (catches T_probe != T_general or dilution)
+        # Strict post-domain guard on full held-out `x_general[vs_gen:]` (reusing `dom_recs[-1]` when `same_gen_guard`!)
         if (
             dom_commits
             or len(ckpt.circuits) != len(snap_circuits)
@@ -981,18 +1495,52 @@ def peel_with_probes(
             or ckpt.remainder_units != snap_rem_u
             or ckpt.simplified_removed_units != snap_simp_removed
         ):
-            gen_fid_dom = ckpt.eval_cumulative_fidelity(
-                x_general[vs_gen:],
-                orig_logits=(orig_logits_guard if same_gen_guard else None),
-                orig_lse=(orig_lse_guard if same_gen_guard else None),
-                orig_ent=(orig_ent_guard if same_gen_guard else None),
-                orig_expw=(orig_expw_guard if same_gen_guard else None),
-                hyb_logits=(shared_hyb_guard_logits if (same_gen_guard and not use_hidden_kl_p) else None),
-                hyb_hidden=(shared_hyb_guard_logits if (same_gen_guard and use_hidden_kl_p) else None),
-                device=dev, dtype=dt, prepared_rem=shared_prep_rem, prepared_orig=shared_prep_orig,
-                encode_token=encode_token, chunk_size=pcfg.chunk_size,
-                compute_program_dof=False,
-            )
+            last_dom_rec = dom_recs[-1] if dom_recs else None
+            if (
+                same_gen_guard
+                and last_dom_rec is not None
+                and last_dom_rec.get("guard_kl") is not None
+                and last_dom_rec.get("guard_tail_kl") is not None
+            ):
+                g_kl_d = float(last_dom_rec["guard_kl"])
+                g_tkl_d = float(last_dom_rec["guard_tail_kl"])
+                gen_fid_dom: dict[str, Any] = {
+                    "round": ckpt.round_idx,
+                    "n_circuits": len(ckpt.circuits),
+                    "simplified_removed_units": ckpt.simplified_removed_units,
+                    "live_after_simplify_units": ckpt.live_after_simplify_units,
+                    "peeled_units": len(ckpt.peeled_units),
+                    "peeled_routers": len(ckpt.peeled_routers),
+                    "router_circuits": ckpt.router_circuits,
+                    "remainder_units": ckpt.remainder_units,
+                    "total_units": ckpt._total_orig_units,
+                    "peeled_fraction": ckpt.peeled_fraction,
+                    "peeled_of_orig": ckpt.peeled_of_orig,
+                    "explained_fraction": ckpt.explained_fraction,
+                    "total_explained_fraction": ckpt.total_explained_fraction,
+                    "hole_fraction": ckpt.hole_fraction,
+                    "cum_kl": round(g_kl_d, 5),
+                    "cum_tail_kl": round(g_tkl_d, 5),
+                    "program_dof": int(sum(int(c.expr_dof) for c in ckpt.circuits)),
+                }
+                if ckpt.orig.out == 1:
+                    gen_fid_dom["cum_r2"] = round(max(0.0, 1.0 - g_kl_d), 4)
+            else:
+                if x_probe.shape[1] != x_guard.shape[1]:
+                    shared_hyb_guard_run = None
+                    shared_hyb_guard_logits = None
+                gen_fid_dom = ckpt.eval_cumulative_fidelity(
+                    x_general[vs_gen:],
+                    orig_logits=(orig_logits_guard if same_gen_guard else None),
+                    orig_lse=(orig_lse_guard if same_gen_guard else None),
+                    orig_ent=(orig_ent_guard if same_gen_guard else None),
+                    orig_expw=(orig_expw_guard if same_gen_guard else None),
+                    hyb_logits=(shared_hyb_guard_logits if (same_gen_guard and not use_hidden_kl_p) else None),
+                    hyb_hidden=(shared_hyb_guard_logits if (same_gen_guard and use_hidden_kl_p) else None),
+                    device=dev, dtype=dt, prepared_rem=shared_prep_rem, prepared_orig=shared_prep_orig,
+                    encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                    compute_program_dof=False,
+                )
             if ckpt.orig.out == 1:
                 gen_ok = float(gen_fid_dom.get("cum_r2", 1.0 - gen_fid_dom["cum_kl"])) >= pcfg.min_cum_r2
             else:
@@ -1027,6 +1575,7 @@ def peel_with_probes(
                 }
             else:
                 prev_gen_tail_kl = float(gen_fid_dom["cum_tail_kl"])
+                last_gen_fid_cached = dict(gen_fid_dom)
                 domain_logs[dom] = {
                     "committed": dom_commits,
                     "rolled_back": False,
@@ -1035,19 +1584,75 @@ def peel_with_probes(
                     "bands": dom_recs,
                 }
         else:
+            if (
+                same_gen_guard
+                and last_gen_fid_cached is None
+                and dom_recs
+                and dom_recs[-1].get("guard_kl") is not None
+                and dom_recs[-1].get("guard_tail_kl") is not None
+            ):
+                g_kl_0 = float(dom_recs[-1]["guard_kl"])
+                g_tkl_0 = float(dom_recs[-1]["guard_tail_kl"])
+                last_gen_fid_cached = {
+                    "round": ckpt.round_idx,
+                    "n_circuits": len(ckpt.circuits),
+                    "simplified_removed_units": ckpt.simplified_removed_units,
+                    "live_after_simplify_units": ckpt.live_after_simplify_units,
+                    "peeled_units": len(ckpt.peeled_units),
+                    "peeled_routers": len(ckpt.peeled_routers),
+                    "router_circuits": ckpt.router_circuits,
+                    "remainder_units": ckpt.remainder_units,
+                    "total_units": ckpt._total_orig_units,
+                    "peeled_fraction": ckpt.peeled_fraction,
+                    "peeled_of_orig": ckpt.peeled_of_orig,
+                    "explained_fraction": ckpt.explained_fraction,
+                    "total_explained_fraction": ckpt.total_explained_fraction,
+                    "hole_fraction": ckpt.hole_fraction,
+                    "cum_kl": round(g_kl_0, 5),
+                    "cum_tail_kl": round(g_tkl_0, 5),
+                }
+                if ckpt.orig.out == 1:
+                    last_gen_fid_cached["cum_r2"] = round(max(0.0, 1.0 - g_kl_0), 4)
             domain_logs[dom] = {"committed": dom_commits, "rolled_back": False, "bands": dom_recs}
 
-    final_gen = ckpt.eval_cumulative_fidelity(
-        x_general[vs_gen:],
-        orig_logits=(orig_logits_guard if same_gen_guard else None),
-        orig_lse=(orig_lse_guard if same_gen_guard else None),
-        orig_ent=(orig_ent_guard if same_gen_guard else None),
-        orig_expw=(orig_expw_guard if same_gen_guard else None),
-        hyb_logits=(shared_hyb_guard_logits if (same_gen_guard and not use_hidden_kl_p) else None),
-        hyb_hidden=(shared_hyb_guard_logits if (same_gen_guard and use_hidden_kl_p) else None),
-        device=dev, dtype=dt, prepared_rem=shared_prep_rem, prepared_orig=shared_prep_orig,
-        encode_token=encode_token, chunk_size=pcfg.chunk_size,
-    )
+        # Evict probe-specific cached env/inject tensors so completed probe domains don't linger in RAM
+        ckpt.evict_tensor_caches(x_probe)
+        ckpt.evict_tensor_caches(x_probe[vs_p:])
+        if dom_cache.cached_x_val is not None:
+            ckpt.evict_tensor_caches(dom_cache.cached_x_val)
+        dom_cache.cached_hyb_run = None
+        dom_cache.cached_x_val = None
+        dom_cache.ev_val_env = None
+        del dom_hyb_full, dom_cache
+
+    if same_gen_guard and last_gen_fid_cached is not None:
+        final_gen = dict(last_gen_fid_cached)
+        final_gen["round"] = ckpt.round_idx
+        final_gen["n_circuits"] = len(ckpt.circuits)
+        final_gen["simplified_removed_units"] = ckpt.simplified_removed_units
+        final_gen["live_after_simplify_units"] = ckpt.live_after_simplify_units
+        final_gen["peeled_units"] = len(ckpt.peeled_units)
+        final_gen["peeled_routers"] = len(ckpt.peeled_routers)
+        final_gen["router_circuits"] = ckpt.router_circuits
+        final_gen["remainder_units"] = ckpt.remainder_units
+        final_gen["peeled_fraction"] = ckpt.peeled_fraction
+        final_gen["peeled_of_orig"] = ckpt.peeled_of_orig
+        final_gen["explained_fraction"] = ckpt.explained_fraction
+        final_gen["total_explained_fraction"] = ckpt.total_explained_fraction
+        final_gen["hole_fraction"] = ckpt.hole_fraction
+        final_gen["program_dof"] = shrdlu.program_dof(ckpt.build_program(simplify=True))
+    else:
+        final_gen = ckpt.eval_cumulative_fidelity(
+            x_general[vs_gen:],
+            orig_logits=(orig_logits_guard if same_gen_guard else None),
+            orig_lse=(orig_lse_guard if same_gen_guard else None),
+            orig_ent=(orig_ent_guard if same_gen_guard else None),
+            orig_expw=(orig_expw_guard if same_gen_guard else None),
+            hyb_logits=(shared_hyb_guard_logits if (same_gen_guard and not use_hidden_kl_p) else None),
+            hyb_hidden=(shared_hyb_guard_logits if (same_gen_guard and use_hidden_kl_p) else None),
+            device=dev, dtype=dt, prepared_rem=shared_prep_rem, prepared_orig=shared_prep_orig,
+            encode_token=encode_token, chunk_size=pcfg.chunk_size,
+        )
     if _state_out is not None:
         _state_out["stream_stats"] = stream_stats
         _state_out["rs_lenses"] = shared_rs_lenses
@@ -1218,7 +1823,10 @@ def peel_from_prompt(
         rec_done["elapsed_s"] = round(time.perf_counter() - t0, 3)
         return rec_done
 
-    has_pre_bridges_p = any((not _is_post_draft(c)) and c.bridges for c in ckpt.circuits)
+    has_pre_bridges_p = any(
+        ((not _is_post_draft(c)) or _has_site_r_refine_bridges(c)) and c.bridges
+        for c in ckpt.circuits
+    )
     if ckpt.remainder.n_layers >= 1:
         need_rs = (
             p_cache.cached_rs_lenses is None
@@ -1233,6 +1841,7 @@ def peel_from_prompt(
                 ckpt.eval_inject_chunk(
                     x_rs, max_one_hot=pcfg.max_discrete_table,
                     encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+                    prepared_rem=prep_rem,
                 )
                 if has_pre_bridges_p
                 else None
@@ -1248,6 +1857,7 @@ def peel_from_prompt(
                 max_seq=n_rs_seq,
                 inject_resid=(inj_rs or None),
                 n_probes=n_probes_rs,
+                prepared=prep_rem,
             )
             p_cache.rs_peeled_at_fit = len(ckpt.peeled_units)
             p_cache.shared_io["_rs_corpus_id"] = id(x_corpus)
@@ -1256,6 +1866,7 @@ def peel_from_prompt(
         ckpt.eval_inject_chunk(
             x_prompt_1, max_one_hot=pcfg.max_discrete_table,
             encode_token=encode_token, inj_dev=dev, inj_dt=dt,
+            prepared_rem=prep_rem,
         )
         if has_pre_bridges_p
         else None
@@ -1301,9 +1912,7 @@ def peel_from_prompt(
         )
 
     def _make_ev_from_cache() -> shrdlu.EvalResult:
-        env_d, _ = ckpt._get_cached_env_and_inject(
-            x_corpus, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token, need_env=True,
-        )
+        env_d = ckpt._get_cached_env(x_corpus, encode_token=encode_token)
         return shrdlu.EvalResult(
             value=next(iter(env_d.values())) if env_d else shrdlu.StreamVal(torch.zeros((int(x_corpus.shape[0]), T_c)), "real"),
             preds=torch.zeros((int(x_corpus.shape[0]), T_c), dtype=torch.int64),
@@ -1336,17 +1945,28 @@ def peel_from_prompt(
     promoted: list[str] = []
     hyb_c: interp.Run | None = None
     if cand_sites and ckpt.remainder_units > 0:
+        cand_layers_all = {sl for (_, sl, _, _, _) in cand_sites}
+        cand_cache_layers: set[int] | None = (
+            cand_layers_all if len(cand_layers_all) < ckpt.remainder.n_layers else None
+        )
         hyb_key = (id(x_corpus), tuple(x_corpus.shape), ckpt._version, ckpt._circuits_version)
+        cached_cl_p = (
+            getattr(p_cache.cached_hyb_run, "_cache_layers", None)
+            if p_cache.cached_hyb_run is not None
+            else None
+        )
         if (
             p_cache.cached_hyb_run is not None
             and bool(p_cache.cached_hyb_run.layers)
             and p_cache.shared_io.get("_hyb_run_key") == hyb_key
+            and (cached_cl_p is None or cand_layers_all.issubset(cached_cl_p))
         ):
             hyb_c = p_cache.cached_hyb_run
         else:
             hyb_c = ckpt.run_hybrid(
                 x_corpus, device=dev, dtype=dt, logits_only=False, return_hidden=use_hidden_kl,
                 prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                cache_layers=cand_cache_layers,
             )
             if _cache is not None:
                 p_cache.cached_hyb_run = hyb_c
@@ -1375,8 +1995,9 @@ def peel_from_prompt(
         cur_tail_kl = float(fid0_p.get("cum_tail_kl", 0.0))
         cur_kl_local, cur_tail_local = _compute_local_kl(hyb_c, cur_kl, cur_tail_kl)
         ev_c = _make_ev_from_cache()
+        hyb_c_dirty = False
 
-        for pv, sl, ssub, raw_s_units, _ in cand_sites:
+        for idx_cs, (pv, sl, ssub, raw_s_units, _) in enumerate(cand_sites):
             if len(promoted) >= pcfg.max_commits_per_step or ckpt.remainder_units == 0:
                 break
             s_units = [u for u in raw_s_units if u not in ckpt.peeled_units]
@@ -1385,6 +2006,23 @@ def peel_from_prompt(
             ukey = frozenset(s_units)
             if ukey in p_cache.failed_unit_sets:
                 continue
+            if hyb_c_dirty or hyb_c is None:
+                rem_layers = {
+                    sl_r
+                    for (_, sl_r, _, raw_u_r, _) in cand_sites[idx_cs:]
+                    if any(u not in ckpt.peeled_units for u in raw_u_r)
+                }
+                rem_cl: set[int] | None = (
+                    rem_layers if len(rem_layers) < ckpt.remainder.n_layers else None
+                )
+                hyb_c = ckpt.run_hybrid(
+                    x_corpus, device=dev, dtype=dt, logits_only=False, return_hidden=use_hidden_kl,
+                    prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
+                    cache_layers=rem_cl,
+                )
+                cur_kl_local, cur_tail_local = _compute_local_kl(hyb_c, cur_kl, cur_tail_kl)
+                ev_c = _make_ev_from_cache()
+                hyb_c_dirty = False
             hs = Hotspot(
                 layer=sl, sublayer=ssub, units=s_units,
                 relp_score=float(pv.get("relp_score", 1.0)),
@@ -1416,17 +2054,10 @@ def peel_from_prompt(
                 if ok:
                     promoted.append(str(c_met_p.get("committed_name", cand.name)))
                     p_cache.failed_unit_sets.clear()
-                    hyb_c = ckpt.run_hybrid(
-                        x_corpus, device=dev, dtype=dt, logits_only=False, return_hidden=use_hidden_kl,
-                        prepared_rem=prep_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
-                    )
-                    if _cache is not None:
-                        p_cache.cached_hyb_run = hyb_c
-                        p_cache.shared_io["_hyb_run_key"] = (
-                            id(x_corpus), tuple(x_corpus.shape), ckpt._version, ckpt._circuits_version,
-                        )
-                    cur_kl_local, cur_tail_local = _compute_local_kl(hyb_c, cur_kl, cur_tail_kl)
-                    ev_c = _make_ev_from_cache()
+                    hyb_c_dirty = True
+                    hyb_c = None
+                    if not use_guard:
+                        cur_kl_local, cur_tail_local = cur_kl, cur_tail_kl
                 else:
                     p_cache.failed_unit_sets.add(ukey)
             else:
@@ -1445,6 +2076,9 @@ def peel_from_prompt(
             p_cache.shared_io["_cur_fid_key"] = fid_key
 
     if promoted:
+        hyb_c = None
+        p_cache.cached_hyb_run = None
+        p_cache.shared_io.pop("_hyb_run_key", None)
         p_cache.cached_relp = None
         p_cache.cur_fid = None
         p_cache.ev_val_env = None
@@ -1452,7 +2086,11 @@ def peel_from_prompt(
         p_cache.hyb_guard_logits = None
 
     touched_p: set[int] = set()
-    dead_info = prune_dead_remainder(ckpt.remainder, touched_out=touched_p)
+    dead_info = prune_dead_remainder(
+        ckpt.remainder,
+        touched_out=touched_p,
+        keep_router_sites=_site_rr_router_sites(ckpt),
+    )
     if touched_p:
         ckpt.invalidate_remainder_units(invalidate_cache=False)
         np_p = prep_rem.with_layers(touched_p, ckpt.remainder, logits_only=False)
@@ -1535,17 +2173,20 @@ def _select_active_prompts_by_residual(
     T_b = int(batch.shape[1])
     prep = prep_rem if prep_rem is not None else interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
     use_hidden = ckpt.orig.out >= 4096
-    has_pre_bridges = any((not _is_post_draft(c)) and c.bridges for c in ckpt.circuits)
+    has_pre_bridges = any(
+        ((not _is_post_draft(c)) or _has_site_r_refine_bridges(c)) and c.bridges
+        for c in ckpt.circuits
+    )
     prog_b = ckpt.build_program(simplify=False, seq_len=T_b) if has_pre_bridges else None
     doc_scores = np.zeros(n_docs, dtype=np.float64)
-    cs = max(1, int(chunk_size))
+    cs = max(1, min(int(chunk_size), max(1, 8192 // max(1, T_b))))
     for s in range(0, n_docs, cs):
         e = min(n_docs, s + cs)
         inj_c = (
             _expand_inject_for_br(
                 ckpt.eval_inject_chunk(
                     batch[s:e], max_one_hot=max_one_hot, encode_token=encode_token,
-                    inj_dev=dev, inj_dt=dt, prog=prog_b,
+                    inj_dev=dev, inj_dt=dt, prog=prog_b, prepared_rem=prep,
                 ),
                 ckpt.remainder, e - s, T_b,
             )
@@ -1560,6 +2201,8 @@ def _select_active_prompts_by_residual(
             prepared=prep,
             logits_only=False,
             return_hidden=use_hidden,
+            defer_units=False,
+            writes_only=True,
             inject_resid=(inj_c or None),
         )
         chunk_sc = torch.zeros(e - s, dtype=torch.float32, device=dev)
@@ -1692,9 +2335,9 @@ def peel_active_discover(
             return {"accepted": False, "skipped": True, "reason": "low_kl_headroom", "removed_ov_mlp": 0}
         before_u = ckpt.remainder_units
         x_cal = x_general[: min(vs, max(1, int(pcfg.chunk_size)))]
-        _, inj_cal = ckpt._get_cached_env_and_inject(
+        inj_cal = ckpt.eval_inject_chunk(
             x_cal, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token,
-            inj_dev=dev, inj_dt=dt,
+            inj_dev=dev, inj_dt=dt, prepared_rem=disc_cache.prep_rem,
         )
         simp_params = inspect.signature(simp_mod.simplify).parameters
         simp_kw: dict[str, Any] = {
@@ -1830,6 +2473,12 @@ def peel_active_discover(
         phase_a_cfg = copy.copy(pcfg)
         if probe_batches and ckpt.orig.out > 1 and r_idx == 0:
             phase_a_cfg.max_cum_kl = float(pcfg.max_cum_kl) * 0.85
+        phase_a_orig_in: dict[str, Any] = {
+            "orig_logits_val": disc_cache.orig_logits_val,
+            "orig_lse_val": disc_cache.orig_lse_val,
+            "orig_ent_val": disc_cache.orig_ent_val,
+            "orig_expw_val": disc_cache.orig_expw_val,
+        }
         phase_a_state: dict[str, Any] = {}
         t_pa = time.perf_counter()
         corpus_res = peel_loop(
@@ -1851,12 +2500,21 @@ def peel_active_discover(
             dtype=dt,
             verbose=verbose,
             _state_out=phase_a_state,
+            _orig_refs_in=phase_a_orig_in,
         )
         if phase_a_state.get("stream_stats") is not None:
             shared_stream_stats = phase_a_state["stream_stats"]
         if phase_a_state.get("rs_lenses") is not None:
             shared_rs_lenses = phase_a_state["rs_lenses"]
             shared_rs_peeled_at_fit = int(phase_a_state.get("rs_peeled_at_fit", len(ckpt.peeled_units)))
+        # Thread Phase A's computed orig refs across Phases B, C, D, and final eval (0 redundant orig forwards!)
+        if phase_a_state.get("orig_ent_val") is not None and phase_a_state.get("orig_expw_val") is not None:
+            disc_cache.orig_ent_val = phase_a_state["orig_ent_val"]
+            disc_cache.orig_expw_val = phase_a_state["orig_expw_val"]
+            cached_rem_reads = ckpt.remainder.reads.copy()
+        if phase_a_state.get("orig_logits_val") is not None:
+            disc_cache.orig_logits_val = phase_a_state["orig_logits_val"]
+            disc_cache.orig_lse_val = phase_a_state.get("orig_lse_val")
         corpus_commits = sum(int(sw.get("committed_count", 0)) for sw in corpus_res.get("sweeps", ()))
         dead_a = corpus_res.get("pruned_dead_total", {})
         dead_removed_r += int(dead_a.get("dead_ov_channels", 0)) + int(dead_a.get("dead_mlp_units", 0))
@@ -1884,6 +2542,12 @@ def peel_active_discover(
         ):
             t_pb = time.perf_counter()
             phase_b_state: dict[str, Any] = {}
+            phase_b_orig_in: dict[str, Any] = {
+                "orig_logits_val": disc_cache.orig_logits_val,
+                "orig_lse_val": disc_cache.orig_lse_val,
+                "orig_ent_val": disc_cache.orig_ent_val,
+                "orig_expw_val": disc_cache.orig_expw_val,
+            }
             probes_res = peel_with_probes(
                 ckpt,
                 x_general,
@@ -1902,6 +2566,7 @@ def peel_active_discover(
                 dtype=dt,
                 verbose=verbose,
                 _state_out=phase_b_state,
+                _orig_refs_in=phase_b_orig_in,
             )
             if phase_b_state.get("rs_lenses") is not None:
                 shared_rs_lenses = phase_b_state["rs_lenses"]

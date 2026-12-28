@@ -728,6 +728,16 @@ def _enumerate_bounded_candidates(
             and v_sv.kind == "int"
             and ((v_sv.domain or 0) > max_discrete_table or (v_p == "in" and is_large_vocab))
         )
+        v_is_scalar = (
+            isinstance(v_sv, shrdlu.StreamVal)
+            and v_sv.data.ndim == 2
+            and v_sv.kind in ("bool", "real", "int")
+        )
+        v_default: Any = (
+            False
+            if (isinstance(v_sv, shrdlu.StreamVal) and v_sv.kind == "bool")
+            else (0.0 if (isinstance(v_sv, shrdlu.StreamVal) and v_sv.kind == "real") else "'none")
+        )
         for qp in q_ps[:2]:
             for kp in k_ps[:2]:
                 sq, sk = env[qp], env[kp]
@@ -736,19 +746,21 @@ def _enumerate_bounded_candidates(
                 if sq.data.ndim != 2 or sk.data.ndim != 2:
                     continue
                 if sq.kind == "bool" and sk.kind == "bool":
-                    v_real_j: Any = 1.0 if v_is_large else ["real", ["at", "j", v_p]]
-                    v_hard_j: Any = 1 if v_is_large else ["at", "j", v_p]
+                    use_unit_val = v_is_large or not v_is_scalar
+                    v_real_j: Any = 1.0 if use_unit_val else ["real", ["at", "j", v_p]]
+                    v_hard_j: Any = 1 if use_unit_val else ["at", "j", v_p]
+                    v_hard_def: Any = 0 if use_unit_val else v_default
                     _add(
                         ["attend~", ["j"], ["if", ["and", qp, ["at", "j", kp]], 1.0, 0.0], v_real_j],
                         "define",
                     )
                     _add(
-                        ["attend", ["j"], ["if", ["and", qp, ["at", "j", kp]], 0, float("-inf")], v_hard_j, 0 if v_is_large else "'none"],
+                        ["attend", ["j"], ["if", ["and", qp, ["at", "j", kp]], 0, float("-inf")], v_hard_j, v_hard_def],
                         "define",
                     )
-                elif sq.kind == "int" and sk.kind == "int" and not v_is_large:
+                elif sq.kind == "int" and sk.kind == "int" and not v_is_large and v_is_scalar:
                     _add(
-                        ["attend", ["j"], ["if", ["=", qp, ["at", "j", kp]], 0, float("-inf")], ["at", "j", v_p], "'none"],
+                        ["attend", ["j"], ["if", ["=", qp, ["at", "j", kp]], 0, float("-inf")], ["at", "j", v_p], v_default],
                         "define",
                     )
                     _add(
@@ -756,8 +768,8 @@ def _enumerate_bounded_candidates(
                         "define",
                     )
                     if can_cur_pos:
-                        _add(["lookup-last", kp, v_p, qp, "'none"], "define")
-        if not v_is_large:
+                        _add(["lookup-last", kp, v_p, qp, v_default], "define")
+        if not v_is_large and v_is_scalar:
             _add(["mean", v_p], "define")
         elif is_large_vocab and len(found_tok_preds) >= 1:
             # Binary split-Q/K presence attend over discovered token predicate (1D scalar output -> 1xd bridge!)
@@ -812,6 +824,8 @@ def bounded_circuit_search(
     pcfg = _resolve_peel_cfg(cfg, ckpt.orig)
     dev, dt = resolve_eval_device_dtype(device or pcfg.device, dtype or pcfg.dtype, fallback_device=x.device, work_size=x.numel() * ckpt.orig.d)
     B, T = x.shape
+    if B < 2:
+        raise ValueError(f"bounded_circuit_search requires B >= 2 for held-out train/val split, got B={B}")
     vs = B // 2
     pm_val = None if pos_mask is None else pos_mask[vs:].to(dev)
     rng = np.random.default_rng(pcfg.seed + hotspot.layer * 31 + len(ckpt.circuits))
@@ -821,6 +835,7 @@ def bounded_circuit_search(
     if hyb_run is None:
         hyb_run = ckpt.run_hybrid(
             x, device=dev, dtype=dt, logits_only=False, return_hidden=use_hidden_kl,
+            cache_layers={hotspot.layer},
             prepared_rem=prepared_rem, encode_token=encode_token, chunk_size=pcfg.chunk_size,
         )
     act_all_k, W_k = _bank_act_and_W_from_run(ckpt.remainder, hyb_run, hotspot.units, hotspot.layer, hotspot.sublayer)
@@ -835,10 +850,7 @@ def bounded_circuit_search(
     # Evaluate (or reuse cached) existing committed symbolic program on `x` to obtain parent StreamVals
     x_cpu = x.detach().cpu()
     if base_ev is None:
-        env_all, _ = ckpt._get_cached_env_and_inject(
-            x, max_one_hot=pcfg.max_discrete_table, encode_token=encode_token, need_env=True,
-        )
-        base_env = env_all
+        base_env = ckpt._get_cached_env(x, encode_token=encode_token)
     else:
         base_env = base_ev.env
     cands = _enumerate_bounded_candidates(

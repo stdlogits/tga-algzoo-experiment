@@ -29,9 +29,13 @@ from .bridges import (
     _PostDraftEntry,
     PeeledCircuit,
     _is_post_draft,
+    _has_site_r_refine_bridges,
     _is_v4_score_expr,
     _extract_v4_score_terms,
     PeelConfig,
+    _effective_simplify_budgets,
+    _site_bar_weight,
+    _tier1_max_ma_ratio,
     _effective_tail_cap,
     _band_peel_cfg,
     _resolve_peel_cfg,
@@ -46,6 +50,7 @@ from .bridges import (
     _load_listing_npz,
     _cond_int_domain,
     _extract_bank_Wv_basis,
+    _extract_bank_Wo_basis,
     _eval_vec_ema_proj_features,
     _eval_tok_proj_features,
     _eval_bridge_delta,
@@ -54,6 +59,9 @@ from .bridges import (
     _stream_to_features,
     _isin_tensor,
     _draft_top1_from_hidden,
+    _draft_top1_and_margin_from_hidden,
+    _draft_stats_from_hidden,
+    _margin_pred_mask,
     _apply_post_draft_hidden,
     _project_hidden_to_logits,
     _build_site_metric_factors,
@@ -69,6 +77,8 @@ from .bridges import (
 )
 from .checkpoint import (
     DecompileCheckpoint,
+    _apply_weight_deltas_inplace,
+    _restore_weight_snapshot_inplace,
     _recalibrate_site_bridges,
     _build_ckpt_seed_streams_and_inject,
     compact_checkpoint,
@@ -84,6 +94,8 @@ from .search import (
 from .commit import (
     _align_mask_to_kl_shape,
     _check_mean_ablate_beat,
+    _check_weight_space_double_gate,
+    _build_permuted_control_inject,
     _Tier1Candidate,
     _CommitBatchState,
     _record_site_commit,
@@ -94,6 +106,10 @@ from .commit import (
     _ensure_prep_orig,
 )
 from .step import (
+    _is_plain_lexical_kind,
+    _fit_operator_wo_peel,
+    _fit_vec_ema_operator_wo_peel,
+    _fit_subspace_wo_peel,
     peel_step,
 )
 from .loop import (

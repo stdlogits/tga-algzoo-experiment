@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 import weakref
 from dataclasses import dataclass, field
@@ -361,15 +360,50 @@ class Program:
             vocab=self.vocab,
             out=self.out,
             readout=self.readout,
-            body=copy.deepcopy(self.body),
+            body=_deep_copy_expr(self.body),
             bidirectional=self.bidirectional,
             ape=self.ape,
             out_kind=self.out_kind,
             out_labels=self.out_labels,
             blocks=self.blocks,
             tokenizer=self.tokenizer,
-            macros=copy.deepcopy(self.macros),
+            macros=_deep_copy_expr(self.macros),
         )
+
+
+def _deep_copy_expr(expr: Any) -> Any:
+    """Iterative deep copy for s-expression lists and macro dicts (safe at depth 1200+)."""
+    if not isinstance(expr, (list, dict)):
+        return expr
+    root: Any = [] if isinstance(expr, list) else {}
+    stack: list[tuple[Any, Any]] = [(expr, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, list):
+            for item in src:
+                if isinstance(item, list):
+                    child: Any = []
+                    dst.append(child)
+                    stack.append((item, child))
+                elif isinstance(item, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((item, child))
+                else:
+                    dst.append(item)
+        else:
+            for k, v in src.items():
+                if isinstance(v, list):
+                    child = []
+                    dst[k] = child
+                    stack.append((v, child))
+                elif isinstance(v, dict):
+                    child = {}
+                    dst[k] = child
+                    stack.append((v, child))
+                else:
+                    dst[k] = v
+    return root
 
 
 def _read_shrdlu(text: str) -> list[Any]:
@@ -607,28 +641,70 @@ def _try_flat(expr: Any, budget: int) -> str | None:
 
 
 def format_expr(expr: Any, indent: int = 0, width: int = 96) -> str:
-    """Format a shrdlu s-expression cleanly in O(N) time."""
-    if not isinstance(expr, list):
-        return _fmt_atom(expr)
-    if not expr:
-        return "()"
-    flat = _try_flat(expr, width - indent)
-    if flat is not None:
-        return flat
-    head = format_expr(expr[0], 0, width)
-    if head in ("define", "let", "let*", "cond", "case", "attend", "attend~", "vec-of", "->"):
-        sub_indent = indent + 2
-        pad = "\n" + " " * sub_indent
-        if head in ("define", "attend", "attend~", "vec-of") and len(expr) >= 3:
-            first = format_expr(expr[1], 0, width)
-            rest = [format_expr(e, sub_indent, width) for e in expr[2:]]
-            return f"({head} {first}{pad}" + pad.join(rest) + ")"
-        rest = [format_expr(e, sub_indent, width) for e in expr[1:]]
-        return f"({head}{pad}" + pad.join(rest) + ")"
-    sub_indent = indent + len(head) + 2
-    pad = "\n" + " " * sub_indent
-    rest = [format_expr(e, sub_indent, width) for e in expr[1:]]
-    return f"({head} " + pad.join(rest) + ")"
+    """Format a shrdlu s-expression cleanly in O(N) time (iterative, arbitrary AST depth)."""
+    _BLOCK_HEADS = frozenset({"define", "let", "let*", "cond", "case", "attend", "attend~", "vec-of", "->"})
+    _PAIR_HEADS = frozenset({"define", "attend", "attend~", "vec-of"})
+
+    work: list[tuple[Any, ...]] = [("eval", expr, indent)]
+    results: list[str] = []
+
+    while work:
+        task = work.pop()
+        tag = task[0]
+        if tag == "eval":
+            node, ind = task[1], task[2]
+            if not isinstance(node, list):
+                results.append(_fmt_atom(node))
+                continue
+            if not node:
+                results.append("()")
+                continue
+            flat = _try_flat(node, width - ind)
+            if flat is not None:
+                results.append(flat)
+                continue
+            head_node = node[0]
+            head = _fmt_atom(head_node) if not isinstance(head_node, list) else format_expr(head_node, 0, width)
+            if head in _BLOCK_HEADS:
+                sub_indent = ind + 2
+                pad = "\n" + " " * sub_indent
+                if head in _PAIR_HEADS and len(node) >= 3:
+                    rest_nodes = node[2:]
+                    work.append(("build_pair", head, pad, len(rest_nodes)))
+                    for child in reversed(rest_nodes):
+                        work.append(("eval", child, sub_indent))
+                    work.append(("eval", node[1], 0))
+                else:
+                    rest_nodes = node[1:]
+                    work.append(("build_block", head, pad, len(rest_nodes)))
+                    for child in reversed(rest_nodes):
+                        work.append(("eval", child, sub_indent))
+            else:
+                sub_indent = ind + len(head) + 2
+                pad = "\n" + " " * sub_indent
+                rest_nodes = node[1:]
+                work.append(("build_call", head, pad, len(rest_nodes)))
+                for child in reversed(rest_nodes):
+                    work.append(("eval", child, sub_indent))
+        elif tag == "build_pair":
+            head, pad, n_rest = task[1], task[2], task[3]
+            total = 1 + n_rest
+            vals = results[-total:]
+            del results[-total:]
+            results.append(f"({head} {vals[0]}{pad}" + pad.join(vals[1:]) + ")")
+        elif tag == "build_block":
+            head, pad, n_rest = task[1], task[2], task[3]
+            vals = results[-n_rest:] if n_rest else []
+            if n_rest:
+                del results[-n_rest:]
+            results.append(f"({head}{pad}" + pad.join(vals) + ")")
+        elif tag == "build_call":
+            head, pad, n_rest = task[1], task[2], task[3]
+            vals = results[-n_rest:] if n_rest else []
+            if n_rest:
+                del results[-n_rest:]
+            results.append(f"({head} " + pad.join(vals) + ")")
+    return results[0]
 
 
 def format_program(prog: Program, width: int = 96) -> str:
