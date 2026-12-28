@@ -150,26 +150,6 @@ def _build_corpus_ngram_table(
     return corp_keys, corp_cnts.astype(np.int64, copy=False), is_int64
 
 
-def _needs_full_prepare(prep: interp.PreparedListing) -> bool:
-    for pl in prep.layers:
-        if pl.mixer_alive:
-            if pl.B is None or pl.Wo is None:
-                return True
-            if pl.mixer == "btga" and (pl.W_qg is None or pl.W_kv is None or pl.gamma is None):
-                return True
-            if pl.mixer == "bgdn" and (
-                pl.W_all is None
-                or pl.W_g is None
-                or pl.qkv_conv is None
-                or pl.A_log is None
-                or pl.dt_bias_1d is None
-            ):
-                return True
-        if pl.mlp_alive and (pl.W_mlp_gu is None or pl.W_mlp_d is None):
-            return True
-    return False
-
-
 def _compute_thresholds_from_moments(
     mu: torch.Tensor,
     std: torch.Tensor,
@@ -250,14 +230,14 @@ def _slice_inject_resid(
     use_br = lst.routing_block_size > 0
     out: dict[tuple[int, str], torch.Tensor] = {}
     for k, v in inject_resid.items():
-        if v.ndim >= 1 and int(v.shape[0]) == 1:
-            t = v
-        elif pre_sliced and v.ndim >= 1 and int(v.shape[0]) == Bc:
-            t = v
-        elif v.ndim >= 1 and int(v.shape[0]) >= e and (s != 0 or e != int(v.shape[0])):
-            t = v[s:e]
-        elif v.ndim >= 1 and int(v.shape[0]) == n_docs_raw:
-            t = v[s:e]
+        if v.ndim == 3:
+            b0 = int(v.shape[0])
+            if b0 == 1 or (pre_sliced and b0 == Bc):
+                t = v
+            elif (b0 >= e and (s != 0 or e != b0)) or b0 == n_docs_raw:
+                t = v[s:e]
+            else:
+                t = v
         else:
             t = v
         if t.device != dev or t.dtype != dt:
@@ -339,6 +319,10 @@ def mine_streaming_corpus(
     """Stream `x_stream` `[N_docs, T]` through `lst` and mine memory-bounded stats & lag-`0..3` triggers."""
     if x_stream.ndim != 2:
         raise ValueError(f"x_stream must be 2D [N_docs, T], got shape {tuple(x_stream.shape)}")
+    if x_stream.is_floating_point() or x_stream.dtype == torch.bool:
+        raise ValueError(
+            f"x_stream must contain integer token IDs for discrete streaming mining, got dtype={x_stream.dtype}"
+        )
 
     n_docs_raw, seq_len = int(x_stream.shape[0]), int(x_stream.shape[1])
     if max_tokens is not None and seq_len > 0:
@@ -442,6 +426,7 @@ def mine_streaming_corpus(
 
     sum1: dict[tuple[int, str], torch.Tensor] = {}
     sum2: dict[tuple[int, str], torch.Tensor] = {}
+    shift: dict[tuple[int, str], torch.Tensor | None] = {}
     max_abs: dict[tuple[int, str], torch.Tensor] = {}
     n_seen: dict[tuple[int, str], int] = {}
     fire_any_cnt: dict[tuple[int, str], torch.Tensor] = {}
@@ -461,6 +446,7 @@ def mine_streaming_corpus(
         key = (l, kind)
         sum1[key] = torch.zeros(U, dtype=acc_dt, device=dev)
         sum2[key] = torch.zeros(U, dtype=acc_dt, device=dev)
+        shift[key] = None
         max_abs[key] = torch.zeros(U, dtype=torch.float32, device=dev)
         n_seen[key] = 0
         fire_any_cnt[key] = torch.zeros(U, dtype=torch.int64, device=dev)
@@ -561,6 +547,9 @@ def mine_streaming_corpus(
         cal_s2 = {
             (l, kind): torch.zeros(U, dtype=acc_dt, device=dev) for l, kind, U, _ in site_specs
         }
+        cal_shift: dict[tuple[int, str], torch.Tensor | None] = {
+            (l, kind): None for l, kind, _, _ in site_specs
+        }
         cal_min = {
             (l, kind): torch.full((U,), float("inf"), dtype=torch.float32, device=dev)
             for l, kind, U, _ in site_specs
@@ -593,11 +582,17 @@ def mine_streaming_corpus(
                     continue
                 a_flat = a_bt.reshape(-1, U)
                 key = (l, kind)
-                cal_s1[key].add_(a_flat.sum(dim=0, dtype=acc_dt))
-                cal_s2[key].add_(a_flat.square().sum(dim=0, dtype=acc_dt))
-                torch.minimum(cal_min[key], a_flat.amin(dim=0), out=cal_min[key])
-                torch.maximum(cal_max[key], a_flat.amax(dim=0), out=cal_max[key])
-                cal_n[key] += int(a_flat.shape[0])
+                if a_flat.shape[0] > 0:
+                    sh_c = cal_shift[key]
+                    if sh_c is None:
+                        sh_c = a_flat.mean(dim=0, dtype=acc_dt)
+                        cal_shift[key] = sh_c
+                    diff_c = a_flat.to(acc_dt) - sh_c
+                    cal_s1[key].add_(diff_c.sum(dim=0))
+                    cal_s2[key].add_(diff_c.square().sum(dim=0))
+                    torch.minimum(cal_min[key], a_flat.amin(dim=0), out=cal_min[key])
+                    torch.maximum(cal_max[key], a_flat.amax(dim=0), out=cal_max[key])
+                    cal_n[key] += int(a_flat.shape[0])
                 del a_bt
             del run_c
 
@@ -605,8 +600,11 @@ def mine_streaming_corpus(
             key = (l, kind)
             nc = cal_n[key]
             if nc > 0:
-                mu_c = (cal_s1[key] / float(nc)).float()
-                var_c = ((cal_s2[key] / float(nc)) - (cal_s1[key] / float(nc)).square()).clamp_min(0.0)
+                sh_c = cal_shift[key]
+                assert sh_c is not None
+                mean_diff_c = cal_s1[key] / float(nc)
+                mu_c = (sh_c + mean_diff_c).float()
+                var_c = ((cal_s2[key] / float(nc)) - mean_diff_c.square()).clamp_min(0.0)
                 std_c = var_c.sqrt().float()
                 thresholds[key] = _compute_thresholds_from_moments(
                     mu_c, std_c, cal_min[key], cal_max[key], fire_z, live_mask
@@ -654,9 +652,15 @@ def mine_streaming_corpus(
                 a_flat = a_bt.reshape(N_c, U)
                 last_only_site = (lst.readout == "last" and Tq == 1 and seq_len > 1)
 
-                # Keep running moments purely on-device (ZERO per-chunk GPU->CPU sync!)
-                sum1[key].add_(a_flat.sum(dim=0, dtype=acc_dt))
-                sum2[key].add_(a_flat.square().sum(dim=0, dtype=acc_dt))
+                # Keep shifted running moments purely on-device (ZERO per-chunk GPU->CPU sync!)
+                if N_c > 0:
+                    sh_k = shift[key]
+                    if sh_k is None:
+                        sh_k = a_flat.mean(dim=0, dtype=acc_dt)
+                        shift[key] = sh_k
+                    diff = a_flat.to(acc_dt) - sh_k
+                    sum1[key].add_(diff.sum(dim=0))
+                    sum2[key].add_(diff.square().sum(dim=0))
                 torch.maximum(max_abs[key], a_flat.abs().amax(dim=0), out=max_abs[key])
                 n_seen[key] += N_c
 
@@ -814,6 +818,13 @@ def mine_streaming_corpus(
     if site_specs:
         sum1_all = torch.cat([sum1[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float64, copy=False)
         sum2_all = torch.cat([sum2[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float64, copy=False)
+        shift_all = torch.cat(
+            [
+                shift[(l, k)] if shift[(l, k)] is not None else torch.zeros(U, dtype=acc_dt, device=dev)
+                for l, k, U, _ in site_specs
+            ],
+            dim=0,
+        ).cpu().numpy().astype(np.float64, copy=False)
         ma_all = torch.cat([max_abs[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.float32, copy=False)
         fa_all = torch.cat([fire_any_cnt[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy().astype(np.int64, copy=False)
         ids_all = torch.cat([top_doc_ids[(l, k)] for l, k, _, _ in site_specs], dim=0).cpu().numpy()
@@ -824,6 +835,7 @@ def mine_streaming_corpus(
         ).cpu().numpy()
         sum1.clear()
         sum2.clear()
+        shift.clear()
         max_abs.clear()
         fire_any_cnt.clear()
         top_doc_ids.clear()
@@ -837,14 +849,16 @@ def mine_streaming_corpus(
         ns = max(1, n_seen[key])
         s1_np = sum1_all[site_u_off : site_u_off + U]
         s2_np = sum2_all[site_u_off : site_u_off + U]
+        sh_np = shift_all[site_u_off : site_u_off + U]
         ma_np = ma_all[site_u_off : site_u_off + U].copy()
         fa_np = fa_all[site_u_off : site_u_off + U]
         ids_np = ids_all[site_u_off : site_u_off + U]
         vals_np = vals_all[site_u_off : site_u_off + U]
         site_u_off += U
 
-        mu_np = (s1_np / ns).astype(np.float32)
-        var_np = np.maximum(0.0, (s2_np / ns) - (s1_np / ns) ** 2)
+        mean_diff_np = s1_np / ns
+        mu_np = (sh_np + mean_diff_np).astype(np.float32)
+        var_np = np.maximum(0.0, (s2_np / ns) - mean_diff_np ** 2)
         std_np = np.sqrt(var_np).astype(np.float32)
         fr_np = (fa_np.astype(np.float64) / ns).astype(np.float32)
 

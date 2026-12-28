@@ -113,8 +113,7 @@ def _lift_rlens_draft_refinement(
         if r_write_dvec is not None:
             return r_write_dvec(li, site, v_d)
         if rs_lenses is not None:
-            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
-            return R @ v_d.astype(np.float64)
+            return rs_lenses.r_write_dvec(li, site, v_d, W_U_dt)
         return v_d.astype(np.float64)
 
     def _mat(sn: str) -> None:

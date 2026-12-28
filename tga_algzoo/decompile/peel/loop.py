@@ -1686,6 +1686,7 @@ def peel_active_discover(
         disc_cache.shared_io["_orig_ref_guard_wref"] = None
 
     def _run_guarded_simplify_round(cur_kl_hint: float, cur_tail_hint: float | None) -> dict[str, Any]:
+        nonlocal cached_rem_reads
         rem_kl_headroom = max(0.0, float(pcfg.max_cum_kl) - cur_kl_hint)
         if ckpt.orig.out > 1 and rem_kl_headroom < 0.002:
             return {"accepted": False, "skipped": True, "reason": "low_kl_headroom", "removed_ov_mlp": 0}
@@ -1714,33 +1715,59 @@ def peel_active_discover(
         s_res = simp_mod.simplify(ckpt.remainder, x_cal, **simp_kw)
         old_rem = ckpt.remainder
         reads_changed = not np.array_equal(s_res.listing.reads, old_rem.reads)
-        ckpt.remainder = s_res.listing
         _ensure_disc_orig_refs()
         prep_orig_s = _ensure_prep_orig(disc_cache, ckpt, dev, dt)
-        fid_s = ckpt.eval_cumulative_fidelity(
-            x_val_general,
-            orig_logits=disc_cache.orig_logits_val,
-            orig_lse=disc_cache.orig_lse_val,
-            orig_ent=disc_cache.orig_ent_val,
-            orig_expw=(None if reads_changed else disc_cache.orig_expw_val),
-            device=dev,
-            dtype=dt,
-            prepared_orig=prep_orig_s,
-            encode_token=encode_token,
-            chunk_size=pcfg.chunk_size,
-            compute_program_dof=False,
-        )
+        cand_prep_rem = interp.prepare_listing(s_res.listing, dev, dt, logits_only=False)
+        cand_ent_val = disc_cache.orig_ent_val
+        cand_expw_val = disc_cache.orig_expw_val
+        if use_hidden_kl and reads_changed:
+            orig_hid_g = _interpret_logits_chunked(
+                ckpt.orig, x_val_general, chunk_size=pcfg.chunk_size, device=dev, dtype=dt,
+                prepared=prep_orig_s, return_hidden=True,
+            )
+            cand_ent_val, cand_expw_val = rslens_kl.precompute_hidden_kl_ref_from_hidden(
+                orig_hid_g, prep_orig_s.reads, cand_reads=cand_prep_rem.reads,
+            )
+            del orig_hid_g
+        ckpt.remainder = s_res.listing
+        try:
+            fid_s = ckpt.eval_cumulative_fidelity(
+                x_val_general,
+                orig_logits=disc_cache.orig_logits_val,
+                orig_lse=disc_cache.orig_lse_val,
+                orig_ent=cand_ent_val,
+                orig_expw=cand_expw_val,
+                device=dev,
+                dtype=dt,
+                prepared_rem=cand_prep_rem,
+                prepared_orig=prep_orig_s,
+                encode_token=encode_token,
+                chunk_size=pcfg.chunk_size,
+                compute_program_dof=False,
+            )
+        except Exception:
+            ckpt.remainder = old_rem
+            raise
         if ckpt.orig.out == 1:
             fid_ok = float(fid_s.get("cum_r2", 1.0 - fid_s["cum_kl"])) >= pcfg.min_cum_r2
         else:
             eff_tail_cap = _effective_tail_cap(pcfg.max_cum_tail_kl, cur_tail_hint)
             fid_ok = (fid_s["cum_kl"] <= pcfg.max_cum_kl) and (fid_s["cum_tail_kl"] <= eff_tail_cap)
         if fid_ok:
-            if reads_changed:
-                disc_cache.orig_expw_val = None
             removed_u = max(0, before_u - ckpt.remainder_units)
             ckpt.simplified_removed_units += removed_u
-            disc_cache.prep_rem = interp.prepare_listing(ckpt.remainder, dev, dt, logits_only=False)
+            disc_cache.prep_rem = cand_prep_rem
+            if use_hidden_kl and reads_changed:
+                disc_cache.orig_ent_val = cand_ent_val
+                disc_cache.orig_expw_val = cand_expw_val
+            cached_rem_reads = ckpt.remainder.reads.copy()
+            disc_cache.shared_io["_orig_ref_key"] = (
+                id(x_general),
+                None,
+                tuple(x_val_general.shape),
+                int(ckpt.remainder.reads.ctypes.data),
+                float(ckpt.remainder.reads.sum()),
+            )
             disc_cache.cached_rs_lenses = None
             disc_cache.rs_peeled_at_fit = -1
             disc_cache.cached_hyb_run = None

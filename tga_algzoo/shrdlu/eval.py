@@ -26,7 +26,7 @@ from .ast import (
     _is_sym,
     _load_hf_tokenizer,
 )
-from .check import _TypeChecker, expand_macros
+from .check import _TypeChecker, _classify_scan_dict_decay, _eval_pure_const_int, expand_macros
 
 _MISSING = object()
 
@@ -427,6 +427,8 @@ def eval_program(
     static_ints: dict[str, int] = {"n": T}
     if eff_out is not None:
         static_ints["out"] = eff_out
+    dec_classes: dict[str, str] = {"n": "real", "out": "real", "in": "real", "x": "real", "pos": "real"}
+    const_sints: dict[str, int] = {}
 
     def _try_eval_static_int(
         expr: Any, env: MutableMapping[str, StreamVal], sints: dict[str, int], *, allow_eval: bool = True
@@ -569,7 +571,19 @@ def eval_program(
                 d = d.unsqueeze(2).expand(B, T, T) if side == "q" else d.unsqueeze(1).expand(B, T, T)
                 if nm is not None:
                     nm = nm.unsqueeze(2).expand(B, T, T) if side == "q" else nm.unsqueeze(1).expand(B, T, T)
-        return StreamVal(d, sv.kind, is_none=nm, domain=sv.domain, elem=sv.elem)
+        return StreamVal(
+            d,
+            sv.kind,
+            is_none=nm,
+            domain=sv.domain,
+            elem=sv.elem,
+            dict_state=sv.dict_state,
+            dict_val_kind=sv.dict_val_kind,
+            dict_val_elem=sv.dict_val_elem,
+            dict_val_len=sv.dict_val_len,
+            dict_val_domain=sv.dict_val_domain,
+            dict_mode=sv.dict_mode,
+        )
 
     def _align_grid(a: StreamVal, b: StreamVal, in_grid: bool) -> tuple[StreamVal, StreamVal]:
         if not in_grid:
@@ -657,17 +671,25 @@ def eval_program(
                     other = cond[1]
                 if other is not None:
                     tok = eval_expr(other, env, sints, jvar)
-                    use_real = force_real or (isinstance(hi_e, float) and not hi_e.is_integer()) or (
-                        isinstance(lo_e, float) and not lo_e.is_integer()
-                    )
+                    use_real = force_real or isinstance(hi_e, float) or isinstance(lo_e, float)
                     out_dt = dtype if use_real else torch.long
                     out_el = "real" if use_real else "int"
                     shape = (*tok.data.shape, C)
                     res = torch.full(shape, float(lo_e) if use_real else int(lo_e), dtype=out_dt, device=dev)
-                    valid = (tok.data >= 0) & (tok.data < C)
+                    if tok.kind == "real":
+                        tok_f = tok.as_float()
+                        tok_round = torch.round(tok_f)
+                        is_int = torch.isfinite(tok_f) & torch.isclose(
+                            tok_f, tok_round, atol=1e-7, rtol=1e-6
+                        )
+                        tok_i = torch.where(is_int, tok_round, torch.zeros_like(tok_round)).to(torch.long)
+                        valid = is_int & (tok_i >= 0) & (tok_i < C)
+                    else:
+                        tok_i = tok.data.to(torch.long)
+                        valid = (tok_i >= 0) & (tok_i < C)
                     if tok.is_none is not None:
                         valid = valid & (~tok.is_none)
-                    idx = tok.data.clamp(0, max(C - 1, 0)).unsqueeze(-1)
+                    idx = tok_i.clamp(0, max(C - 1, 0)).unsqueeze(-1)
                     src = torch.where(
                         valid.unsqueeze(-1),
                         torch.full_like(idx, float(hi_e) if use_real else int(hi_e), dtype=out_dt),
@@ -680,16 +702,23 @@ def eval_program(
             if _is_num(hi_e) and _is_num(lo_e):
                 targets_expr = _match_expanded_in_set(cond, ivar)
                 if targets_expr is not None:
-                    use_real = force_real or (isinstance(hi_e, float) and not hi_e.is_integer()) or (
-                        isinstance(lo_e, float) and not lo_e.is_integer()
-                    )
+                    use_real = force_real or isinstance(hi_e, float) or isinstance(lo_e, float)
                     out_dt = dtype if use_real else torch.long
                     out_el = "real" if use_real else "int"
                     lit_v = _try_eval_const_lit_vec(targets_expr)
                     if lit_v is not None:
-                        tids_1d, _, tnone_1d = lit_v
-                        tids_1d = tids_1d.to(torch.long)
-                        valid_1d = (tids_1d >= 0) & (tids_1d < C)
+                        tids_raw, v_elem, tnone_1d = lit_v
+                        if v_elem == "real" or tids_raw.is_floating_point():
+                            tids_f = tids_raw.to(torch.float64)
+                            tids_round = torch.round(tids_f)
+                            is_int = torch.isfinite(tids_f) & torch.isclose(
+                                tids_f, tids_round, atol=1e-7, rtol=1e-6
+                            )
+                            tids_1d = torch.where(is_int, tids_round, torch.zeros_like(tids_round)).to(torch.long)
+                            valid_1d = is_int & (tids_1d >= 0) & (tids_1d < C)
+                        else:
+                            tids_1d = tids_raw.to(torch.long)
+                            valid_1d = (tids_1d >= 0) & (tids_1d < C)
                         if tnone_1d is not None:
                             valid_1d = valid_1d & (~tnone_1d)
                         row = torch.full((C,), float(lo_e) if use_real else int(lo_e), dtype=out_dt, device=dev)
@@ -698,15 +727,29 @@ def eval_program(
                         return StreamVal(row.view(1, 1, C).expand(B, T, C), "vec", elem=out_el)
                     tvec = eval_expr(targets_expr, env, sints, jvar)
                     base_shape = tvec.data.shape[:-1]
-                    res = torch.full((*base_shape, C), float(lo_e) if use_real else int(lo_e), dtype=out_dt, device=dev)
-                    tids = tvec.data.to(torch.long)
-                    valid = (tids >= 0) & (tids < C)
+                    if tvec.elem == "real":
+                        tids_f = tvec.as_float()
+                        tids_round = torch.round(tids_f)
+                        is_int = torch.isfinite(tids_f) & torch.isclose(
+                            tids_f, tids_round, atol=1e-7, rtol=1e-6
+                        )
+                        tids = torch.where(is_int, tids_round, torch.zeros_like(tids_round)).to(torch.long)
+                        valid = is_int & (tids >= 0) & (tids < C)
+                    else:
+                        tids = tvec.data.to(torch.long)
+                        valid = (tids >= 0) & (tids < C)
                     if tvec.is_none is not None:
                         valid = valid & (~tvec.is_none)
                     clamped = tids.clamp(0, max(C - 1, 0))
-                    hi_val = torch.full_like(clamped, float(hi_e) if use_real else int(hi_e), dtype=out_dt)
-                    lo_val = torch.full_like(clamped, float(lo_e) if use_real else int(lo_e), dtype=out_dt)
-                    res.scatter_(-1, clamped, torch.where(valid, hi_val, lo_val))
+                    hits = torch.zeros((*base_shape, C), dtype=torch.long, device=dev)
+                    hits.scatter_add_(-1, clamped, valid.to(torch.long))
+                    hi_s = float(hi_e) if use_real else int(hi_e)
+                    lo_s = float(lo_e) if use_real else int(lo_e)
+                    res = torch.where(
+                        hits > 0,
+                        torch.full((*base_shape, C), hi_s, dtype=out_dt, device=dev),
+                        torch.full((*base_shape, C), lo_s, dtype=out_dt, device=dev),
+                    )
                     return StreamVal(res, "vec", elem=out_el)
         return None
 
@@ -815,7 +858,7 @@ def eval_program(
                 return StreamVal(torch.zeros(x_sv.data.shape, dtype=torch.bool, device=dev), "bool")
             if x_sv.kind == "real" or v_elem == "real":
                 xd = x_sv.as_float().unsqueeze(-1)
-                vd = vals_1d.to(dtype)
+                vd = vals_1d.to(torch.float64)
                 eq = torch.isclose(xd, vd, atol=1e-7, rtol=1e-6)
                 if x_sv.is_none is not None or none_1d is not None:
                     na = x_sv.is_none.unsqueeze(-1).expand_as(eq) if x_sv.is_none is not None else torch.zeros_like(eq)
@@ -915,16 +958,38 @@ def eval_program(
             top_map: dict[str, StreamVal] = env.maps[0] if isinstance(env, ChainMap) else env  # type: ignore[assignment]
             saved_e: dict[str, Any] = {}
             saved_s: dict[str, Any] = {}
+            saved_d: dict[str, Any] = {}
+            saved_c: dict[str, Any] = {}
             try:
                 if h == "let":
                     vals = [eval_expr(b[1], env, sints, jvar) for b in expr[1]]
                     sis = [_try_eval_static_int(b[1], env, sints, allow_eval=False) for b in expr[1]]
-                    for b, v, si in zip(expr[1], vals, sis):
+                    cis = [
+                        _eval_pure_const_int(b[1], const_sints) if v.kind == "int" else None
+                        for b, v in zip(expr[1], vals)
+                    ]
+                    dcs = [
+                        _classify_scan_dict_decay(
+                            b[1],
+                            v.kind,
+                            lambda e: _eval_pure_const_int(e, const_sints),
+                            var_classes=dec_classes,
+                        )
+                        for b, v in zip(expr[1], vals)
+                    ]
+                    for b, v, si, ci, dc in zip(expr[1], vals, sis, cis, dcs):
                         nm = b[0]
                         if nm not in saved_e:
                             saved_e[nm] = top_map.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_d[nm] = dec_classes.get(nm, _MISSING)
+                            saved_c[nm] = const_sints.get(nm, _MISSING)
                         top_map[nm] = v
+                        dec_classes[nm] = dc
+                        if ci is not None:
+                            const_sints[nm] = ci
+                        else:
+                            const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
                         elif isinstance(b[1], list) and b[1][:1] in (["len"], ["domain"]) and v.kind == "int":
@@ -936,10 +1001,24 @@ def eval_program(
                         nm = b[0]
                         v = eval_expr(b[1], env, sints, jvar)
                         si = _try_eval_static_int(b[1], env, sints, allow_eval=False)
+                        ci = _eval_pure_const_int(b[1], const_sints) if v.kind == "int" else None
+                        dc = _classify_scan_dict_decay(
+                            b[1],
+                            v.kind,
+                            lambda e: _eval_pure_const_int(e, const_sints),
+                            var_classes=dec_classes,
+                        )
                         if nm not in saved_e:
                             saved_e[nm] = top_map.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_d[nm] = dec_classes.get(nm, _MISSING)
+                            saved_c[nm] = const_sints.get(nm, _MISSING)
                         top_map[nm] = v
+                        dec_classes[nm] = dc
+                        if ci is not None:
+                            const_sints[nm] = ci
+                        else:
+                            const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
                         elif isinstance(b[1], list) and b[1][:1] in (["len"], ["domain"]) and v.kind == "int":
@@ -962,6 +1041,16 @@ def eval_program(
                         sints.pop(nm, None)
                     else:
                         sints[nm] = old
+                for nm, old in saved_d.items():
+                    if old is _MISSING:
+                        dec_classes.pop(nm, None)
+                    else:
+                        dec_classes[nm] = old
+                for nm, old in saved_c.items():
+                    if old is _MISSING:
+                        const_sints.pop(nm, None)
+                    else:
+                        const_sints[nm] = old
 
         # Honest hole
         if h == "?":
@@ -1099,17 +1188,54 @@ def eval_program(
             return StreamVal(out, "real")
 
         if h in ("scan-dict", "scan-dict~"):
-            dec = eval_expr(expr[1], env, sints, jvar).as_float()
+            dec_sv = eval_expr(expr[1], env, sints, jvar)
+            dec = dec_sv.as_float().to(dtype)
             key_sv = eval_expr(expr[2], env, sints, jvar)
             val_sv = eval_expr(expr[3], env, sints, jvar)
             mode = expr[4].lstrip("'") if len(expr) == 5 else "overwrite"
             val_is_vec = val_sv.kind == "vec"
             key_is_vec = key_sv.kind == "vec"
             val_len = int(val_sv.data.shape[-1]) if val_is_vec else None
-            use_real = (h == "scan-dict~") or (mode == "flip") or val_sv.is_real_like()
-            out_v_kind = "vec" if val_is_vec else ("real" if use_real else val_sv.kind)
-            out_v_elem = ("real" if use_real else val_sv.elem) if val_is_vec else None
-            v_t = val_sv.as_float() if use_real else val_sv.data
+            dec_cls = _classify_scan_dict_decay(
+                expr[1],
+                dec_sv.kind,
+                lambda e: _eval_pure_const_int(e, const_sints),
+                var_classes=dec_classes,
+            )
+            use_real = (
+                (h == "scan-dict~")
+                or (mode == "flip")
+                or val_sv.is_real_like()
+                or (dec_cls == "real")
+            )
+            promote_bool_to_int = (not use_real) and (
+                mode == "add" or dec_cls == "unit_signed"
+            )
+            if val_is_vec:
+                out_v_kind = "vec"
+                out_v_elem = (
+                    "real"
+                    if use_real
+                    else ("int" if (promote_bool_to_int and val_sv.elem == "bool") else val_sv.elem)
+                )
+            else:
+                out_v_kind = (
+                    "real"
+                    if use_real
+                    else ("int" if (promote_bool_to_int and val_sv.kind == "bool") else val_sv.kind)
+                )
+                out_v_elem = None
+            if use_real:
+                v_t = val_sv.as_float().to(dtype)
+            elif promote_bool_to_int and (val_sv.kind == "bool" or (val_is_vec and val_sv.elem == "bool")):
+                v_t = val_sv.data.to(torch.long)
+            else:
+                v_t = val_sv.data
+            out_v_dom = (
+                None
+                if (use_real or mode == "add" or (promote_bool_to_int and val_sv.kind == "bool"))
+                else val_sv.domain
+            )
 
             # Fast vectorized tensor path for scalar keys & scalar/1D-vec values
             if not key_is_vec and val_sv.kind != "dict":
@@ -1137,7 +1263,7 @@ def eval_program(
                     dict_val_kind=out_v_kind,
                     dict_val_elem=out_v_elem,
                     dict_val_len=val_len,
-                    dict_val_domain=val_sv.domain,
+                    dict_val_domain=out_v_dom,
                     dict_mode=mode,
                 )
 
@@ -1157,7 +1283,8 @@ def eval_program(
                     if dt == 0.0:
                         state = {}
                     elif dt != 1.0:
-                        state = {kk: vv * dt for kk, vv in state.items()}
+                        scale: float | int = int(dt) if (not use_real and dt == -1.0) else dt
+                        state = {kk: vv * scale for kk, vv in state.items()}
                     # Extract key and check `'none` (or vec containing `'none`)
                     skip = False
                     if key_is_vec:
@@ -1197,7 +1324,7 @@ def eval_program(
                 dict_val_kind=out_v_kind,
                 dict_val_elem=out_v_elem,
                 dict_val_len=val_len,
-                dict_val_domain=val_sv.domain,
+                dict_val_domain=out_v_dom,
                 dict_mode=mode,
             )
 
@@ -1353,6 +1480,10 @@ def eval_program(
             top_map = env.maps[0] if isinstance(env, ChainMap) else env  # type: ignore[assignment]
             prev_e = top_map.get(ivar, _MISSING)
             prev_s = sints.get(ivar, _MISSING)
+            prev_d = dec_classes.get(ivar, _MISSING)
+            prev_c = const_sints.get(ivar, _MISSING)
+            dec_classes[ivar] = "real"
+            const_sints.pop(ivar, None)
             items = []
             try:
                 for ci in range(C):
@@ -1368,6 +1499,14 @@ def eval_program(
                     sints.pop(ivar, None)
                 else:
                     sints[ivar] = prev_s
+                if prev_d is _MISSING:
+                    dec_classes.pop(ivar, None)
+                else:
+                    dec_classes[ivar] = prev_d
+                if prev_c is _MISSING:
+                    const_sints.pop(ivar, None)
+                else:
+                    const_sints[ivar] = prev_c
             in_g = any(it.data.ndim == 3 for it in items)
             if in_g:
                 items = [_expand_to_grid(it, "q") if it.data.ndim == 2 else it for it in items]
@@ -1390,10 +1529,10 @@ def eval_program(
             cont = eval_expr(expr[1], env, sints, jvar)
             key = eval_expr(expr[2], env, sints, jvar)
             if cont.kind == "vec":
+                if jvar is not None:
+                    cont, key = _align_grid(cont, key, True)
                 L = cont.data.shape[-1]
                 k_idx = key.data.to(torch.long).clamp(0, max(L - 1, 0)).unsqueeze(-1)
-                if cont.data.ndim == 4 and k_idx.ndim == 3:
-                    k_idx = k_idx.unsqueeze(2).expand(B, T, T, 1)
                 picked = cont.data.gather(-1, k_idx).squeeze(-1)
                 nm = cont.is_none.gather(-1, k_idx).squeeze(-1) if cont.is_none is not None else None
                 if key.is_none is not None:
@@ -1412,15 +1551,58 @@ def eval_program(
                     else default_for(vkind, elem=velem, length=vlen, domain=vdom)
                 )
                 if mode in ("add", "flip"):
-                    def_sv = default_for("vec" if vkind == "vec" else "real", elem="real", length=vlen)
+                    if mode == "add" and vkind == "int":
+                        def_sv = make_const_scalar(0, "int", domain=vdom, is_none_flag=False)
+                    elif mode == "add" and vkind == "vec" and velem == "int":
+                        def_sv = StreamVal(
+                            torch.zeros((B, T, vlen or 0), dtype=torch.long, device=dev),
+                            "vec",
+                            elem="int",
+                        )
+                    else:
+                        def_sv = default_for("vec" if vkind == "vec" else "real", elem="real", length=vlen)
+
+                if vkind == "vec":
+                    if def_sv.kind != "vec":
+                        raise ValueError(
+                            f"`ref` default for vec dict must be a vec of length {vlen}, got {def_sv.kind}"
+                        )
+                    if vlen is not None and int(def_sv.data.shape[-1]) != vlen:
+                        raise ValueError(
+                            f"`ref` default vec length {int(def_sv.data.shape[-1])} does not match dict value length {vlen}"
+                        )
+                elif def_sv.kind in ("vec", "dict"):
+                    raise ValueError(f"`ref` default for {vkind} dict must be scalar, got {def_sv.kind}")
 
                 k_is_vec = key.kind == "vec"
+                key_is_grid = (key.data.ndim == 4) if k_is_vec else (key.data.ndim == 3)
+                dict_on_j = cont.data.ndim == 3
+                def_is_grid = (def_sv.data.ndim == 4) if (vkind == "vec") else (def_sv.data.ndim == 3)
+                out_is_grid = key_is_grid or dict_on_j or def_is_grid
+                if out_is_grid:
+                    if not key_is_grid:
+                        key = _expand_to_grid(key, "q")
+                    if not def_is_grid:
+                        def_sv = _expand_to_grid(def_sv, "q")
+
+                want_real = (vkind == "real") or (vkind == "vec" and velem == "real")
+                want_int = (vkind == "int") or (vkind == "vec" and velem == "int")
+                out_dtype = dtype if want_real else (torch.long if want_int else torch.bool)
+                def_data = def_sv.data.to(device=dev, dtype=out_dtype)
+                if (not want_int) and def_sv.is_none is not None:
+                    def_data = torch.where(
+                        def_sv.is_none.to(dev),
+                        torch.full_like(def_data, 0.0 if want_real else False),
+                        def_data,
+                    )
+                def_none = def_sv.is_none.to(dev) if (want_int and def_sv.is_none is not None) else None
+
                 if isinstance(cont.dict_state, _ScalarDictState) and not k_is_vec:
                     st = cont.dict_state
-                    out_d = def_sv.data.to(dev).clone()
+                    out_d = def_data.clone()
                     out_n = (
-                        def_sv.is_none.to(dev).clone()
-                        if def_sv.is_none is not None
+                        def_none.clone()
+                        if def_none is not None
                         else (torch.zeros_like(out_d, dtype=torch.bool) if vkind == "int" else None)
                     )
                     if B == 0 or T == 0:
@@ -1440,6 +1622,118 @@ def eval_program(
                     causal = (t_idx[:, None] >= t_idx[None, :]).unsqueeze(0)
                     s_rank = (t_idx + 1).view(1, 1, T)
                     calc_dt = st.dec.dtype
+
+                    if out_is_grid:
+                        q_work = q_long.transpose(1, 2) if dict_on_j else q_long
+                        qv_work = None if q_valid is None else (q_valid.transpose(1, 2) if dict_on_j else q_valid)
+                        od_work = out_d.transpose(1, 2).contiguous() if dict_on_j else out_d
+                        on_work = None if out_n is None else (out_n.transpose(1, 2).contiguous() if dict_on_j else out_n)
+                        b_step = max(1, 4_000_000 // max(1, T * T))
+                        for bs in range(0, B, b_step):
+                            be = min(B, bs + b_step)
+                            Bc = be - bs
+                            kc = k_long[bs:be]
+                            seg_c = seg[bs:be]
+                            vc = v_t[bs:be]
+                            base_valid = causal & (seg_c[:, :, None] == seg_c[:, None, :])
+                            if k_valid is not None:
+                                base_valid = base_valid & k_valid[bs:be, None, :]
+                            W_c = None if all_01 else st._get_wmat(bs, be)
+                            if W_c is not None and W_c.device != dev:
+                                W_c = W_c.to(dev)
+                            j_step = max(1, 4_000_000 // max(1, Bc * T * T))
+                            for js in range(0, T, j_step):
+                                je = min(T, js + j_step)
+                                Jc = je - js
+                                qc_j = q_work[bs:be, :, js:je]
+                                match = (kc[:, None, None, :] == qc_j[:, :, :, None]) & base_valid[:, :, None, :]
+                                if qv_work is not None:
+                                    match = match & qv_work[bs:be, :, js:je, None]
+                                has_match = match.any(dim=-1)
+                                if not bool(has_match.any().item()):
+                                    continue
+
+                                if st.mode == "overwrite":
+                                    last_s = (match.to(torch.int64) * s_rank.unsqueeze(2)).argmax(dim=-1)
+                                    b_idx = torch.arange(Bc, device=dev)[:, None, None].expand(Bc, T, Jc)
+                                    if v_none is not None:
+                                        hit = has_match & (~v_none[bs:be][b_idx, last_s])
+                                    else:
+                                        hit = has_match
+                                    gathered = vc[b_idx, last_s]
+                                    if W_c is not None:
+                                        fac = W_c[b_idx, t_idx[None, :, None].expand(Bc, T, Jc), last_s]
+                                        if st.val_is_vec:
+                                            gathered = gathered.to(calc_dt) * fac.unsqueeze(-1)
+                                        else:
+                                            gathered = gathered.to(calc_dt) * fac
+                                    if (not st.use_real) and gathered.is_floating_point() and od_work.dtype == torch.long:
+                                        gathered = torch.round(gathered)
+                                    hit_m = hit.unsqueeze(-1) if st.val_is_vec else hit
+                                    od_work[bs:be, :, js:je] = torch.where(
+                                        hit_m, gathered.to(od_work.dtype), od_work[bs:be, :, js:je]
+                                    )
+                                    if on_work is not None:
+                                        on_work[bs:be, :, js:je] = torch.where(hit_m, False, on_work[bs:be, :, js:je])
+                                elif st.mode == "add":
+                                    if all_01:
+                                        if (not st.use_real) and vc.dtype == torch.long and (not st.val_is_vec):
+                                            summed = (match.to(torch.long) * vc[:, None, None, :]).sum(dim=-1)
+                                        elif st.val_is_vec:
+                                            summed = torch.bmm(
+                                                match.to(calc_dt).reshape(Bc, T * Jc, T), vc.to(calc_dt)
+                                            ).reshape(Bc, T, Jc, vc.shape[-1])
+                                        else:
+                                            summed = (match.to(calc_dt) * vc.to(calc_dt)[:, None, None, :]).sum(dim=-1)
+                                    else:
+                                        assert W_c is not None
+                                        w = torch.where(match, W_c[:, :, None, :], torch.zeros((), dtype=calc_dt, device=dev))
+                                        if st.val_is_vec:
+                                            summed = torch.bmm(
+                                                w.reshape(Bc, T * Jc, T), vc.to(calc_dt)
+                                            ).reshape(Bc, T, Jc, vc.shape[-1])
+                                        else:
+                                            summed = (w * vc.to(calc_dt)[:, None, None, :]).sum(dim=-1)
+                                    if (not st.use_real) and summed.is_floating_point() and od_work.dtype == torch.long:
+                                        summed = torch.round(summed)
+                                    hit_m = has_match.unsqueeze(-1) if st.val_is_vec else has_match
+                                    od_work[bs:be, :, js:je] = torch.where(
+                                        hit_m, summed.to(od_work.dtype), od_work[bs:be, :, js:je]
+                                    )
+                                    if on_work is not None:
+                                        on_work[bs:be, :, js:je] = torch.where(hit_m, False, on_work[bs:be, :, js:je])
+                                elif st.mode == "flip":
+                                    after_cnt = match.to(torch.int64).flip(-1).cumsum(-1).flip(-1) - 1
+                                    sign = torch.where((after_cnt & 1) == 0, 2.0, -2.0).to(calc_dt)
+                                    if all_01:
+                                        w = torch.where(match, sign, torch.zeros((), dtype=calc_dt, device=dev))
+                                    else:
+                                        assert W_c is not None
+                                        w = torch.where(
+                                            match, W_c[:, :, None, :] * sign, torch.zeros((), dtype=calc_dt, device=dev)
+                                        )
+                                    if st.val_is_vec:
+                                        summed = torch.bmm(
+                                            w.reshape(Bc, T * Jc, T), vc.to(calc_dt)
+                                        ).reshape(Bc, T, Jc, vc.shape[-1])
+                                    else:
+                                        summed = (w * vc.to(calc_dt)[:, None, None, :]).sum(dim=-1)
+                                    hit_m = has_match.unsqueeze(-1) if st.val_is_vec else has_match
+                                    od_work[bs:be, :, js:je] = torch.where(
+                                        hit_m, summed.to(od_work.dtype), od_work[bs:be, :, js:je]
+                                    )
+                                    if on_work is not None:
+                                        on_work[bs:be, :, js:je] = torch.where(hit_m, False, on_work[bs:be, :, js:je])
+                        if dict_on_j:
+                            out_d = od_work.transpose(1, 2).contiguous()
+                            out_n = None if on_work is None else on_work.transpose(1, 2).contiguous()
+                        return StreamVal(
+                            out_d,
+                            vkind,
+                            is_none=out_n,
+                            domain=vdom,
+                            elem=velem,
+                        )
 
                     b_step = max(1, 4_000_000 // max(1, T * T))
                     for bs in range(0, B, b_step):
@@ -1476,6 +1770,8 @@ def eval_program(
                                     gathered = gathered.to(calc_dt) * fac.unsqueeze(-1)
                                 else:
                                     gathered = gathered.to(calc_dt) * fac
+                            if (not st.use_real) and gathered.is_floating_point() and out_d.dtype == torch.long:
+                                gathered = torch.round(gathered)
                             hit_m = hit.unsqueeze(-1) if st.val_is_vec else hit
                             out_d[bs:be] = torch.where(hit_m, gathered.to(out_d.dtype), out_d[bs:be])
                             if out_n is not None:
@@ -1497,6 +1793,8 @@ def eval_program(
                                     summed = torch.bmm(w, vc.to(calc_dt))
                                 else:
                                     summed = (w * vc.to(calc_dt)[:, None, :]).sum(dim=-1)
+                            if (not st.use_real) and summed.is_floating_point() and out_d.dtype == torch.long:
+                                summed = torch.round(summed)
                             hit_m = has_match.unsqueeze(-1) if st.val_is_vec else has_match
                             out_d[bs:be] = torch.where(hit_m, summed.to(out_d.dtype), out_d[bs:be])
                             if out_n is not None:
@@ -1529,8 +1827,8 @@ def eval_program(
 
                 q_cpu = key.data.detach().cpu().tolist()
                 qn_cpu = key.is_none.detach().cpu().tolist() if key.is_none is not None else None
-                def_cpu = def_sv.data.detach().cpu()
-                defn_cpu = def_sv.is_none.detach().cpu() if def_sv.is_none is not None else None
+                def_cpu = def_data.detach().cpu()
+                defn_cpu = def_none.detach().cpu() if def_none is not None else None
 
                 out_d = def_cpu.clone()
                 out_n = (
@@ -1539,22 +1837,46 @@ def eval_program(
                     else (torch.zeros_like(out_d, dtype=torch.bool) if vkind == "int" else None)
                 )
                 hist = cont.dict_state
-                for b in range(B):
-                    for t in range(T):
-                        miss = False
-                        if k_is_vec:
-                            if qn_cpu is not None and any(qn_cpu[b][t]):
-                                miss = True
-                            qtup = tuple(int(z) for z in q_cpu[b][t])
-                        else:
-                            if qn_cpu is not None and qn_cpu[b][t]:
-                                miss = True
-                            qtup = int(q_cpu[b][t])
-                        if not miss and qtup in hist[b][t]:
-                            val_t = hist[b][t][qtup]
-                            out_d[b, t] = val_t.to(out_d.dtype)
-                            if out_n is not None:
-                                out_n[b, t] = False
+                if out_is_grid:
+                    for b in range(B):
+                        for t in range(T):
+                            for j in range(T):
+                                miss = False
+                                if k_is_vec:
+                                    if qn_cpu is not None and any(qn_cpu[b][t][j]):
+                                        miss = True
+                                    qtup = tuple(int(z) for z in q_cpu[b][t][j])
+                                else:
+                                    if qn_cpu is not None and qn_cpu[b][t][j]:
+                                        miss = True
+                                    qtup = int(q_cpu[b][t][j])
+                                state_bt = hist[b][j] if dict_on_j else hist[b][t]
+                                if not miss and qtup in state_bt:
+                                    val_t = state_bt[qtup]
+                                    if (not out_d.is_floating_point()) and val_t.is_floating_point():
+                                        val_t = torch.round(val_t)
+                                    out_d[b, t, j] = val_t.to(out_d.dtype)
+                                    if out_n is not None:
+                                        out_n[b, t, j] = False
+                else:
+                    for b in range(B):
+                        for t in range(T):
+                            miss = False
+                            if k_is_vec:
+                                if qn_cpu is not None and any(qn_cpu[b][t]):
+                                    miss = True
+                                qtup = tuple(int(z) for z in q_cpu[b][t])
+                            else:
+                                if qn_cpu is not None and qn_cpu[b][t]:
+                                    miss = True
+                                qtup = int(q_cpu[b][t])
+                            if not miss and qtup in hist[b][t]:
+                                val_t = hist[b][t][qtup]
+                                if (not out_d.is_floating_point()) and val_t.is_floating_point():
+                                    val_t = torch.round(val_t)
+                                out_d[b, t] = val_t.to(out_d.dtype)
+                                if out_n is not None:
+                                    out_n[b, t] = False
                 return StreamVal(
                     out_d.to(dev),
                     vkind,
@@ -1610,7 +1932,8 @@ def eval_program(
             if expr[2] == "'none":
                 a = eval_expr(expr[1], env, sints, jvar)
                 if a.kind != "int":
-                    return StreamVal(torch.zeros(a.data.shape[: (3 if a.data.ndim >= 3 and a.kind != "vec" else 2)], dtype=torch.bool, device=dev), "bool")
+                    out_shape = a.data.shape[:-1] if a.kind == "vec" else a.data.shape
+                    return StreamVal(torch.zeros(out_shape, dtype=torch.bool, device=dev), "bool")
                 if a.is_none is None:
                     return StreamVal(torch.zeros_like(a.data, dtype=torch.bool), "bool")
                 return StreamVal(a.is_none.clone(), "bool")
@@ -1648,13 +1971,25 @@ def eval_program(
 
         if h == "=~":
             a, b = _align_grid(eval_expr(expr[1], env, sints, jvar), eval_expr(expr[2], env, sints, jvar), jvar is not None)
-            w = eval_expr(expr[3], env, sints, jvar).as_float() if len(expr) == 4 else 1.0
+            if len(expr) == 4:
+                w_sv = eval_expr(expr[3], env, sints, jvar)
+                a, w_sv = _align_grid(a, w_sv, jvar is not None)
+                b, w_sv = _align_grid(b, w_sv, jvar is not None)
+                w = w_sv.as_float()
+            else:
+                w = 1.0
             diff = (a.as_float() - b.as_float()) / w
             return StreamVal(torch.exp(-(diff * diff)), "real")
 
         if h == "<~":
             a, b = _align_grid(eval_expr(expr[1], env, sints, jvar), eval_expr(expr[2], env, sints, jvar), jvar is not None)
-            w = eval_expr(expr[3], env, sints, jvar).as_float() if len(expr) == 4 else 1.0
+            if len(expr) == 4:
+                w_sv = eval_expr(expr[3], env, sints, jvar)
+                a, w_sv = _align_grid(a, w_sv, jvar is not None)
+                b, w_sv = _align_grid(b, w_sv, jvar is not None)
+                w = w_sv.as_float()
+            else:
+                w = 1.0
             return StreamVal(torch.sigmoid((b.as_float() - a.as_float()) / w), "real")
 
         if h == "paired?":
@@ -1800,9 +2135,23 @@ def eval_program(
             return StreamVal(out_d, "int", is_none=out_n, domain=dom)
 
         if h == "if~":
-            g = eval_expr(expr[1], env, sints, jvar).as_float().clamp(0.0, 1.0)
+            g_sv = eval_expr(expr[1], env, sints, jvar)
             a = eval_expr(expr[2], env, sints, jvar)
             b = eval_expr(expr[3], env, sints, jvar)
+            if jvar is not None:
+                is_g = (
+                    (g_sv.data.ndim == 3)
+                    or ((a.data.ndim == 4) if a.kind == "vec" else (a.data.ndim == 3))
+                    or ((b.data.ndim == 4) if b.kind == "vec" else (b.data.ndim == 3))
+                )
+                if is_g:
+                    if g_sv.data.ndim == 2:
+                        g_sv = _expand_to_grid(g_sv, "q")
+                    if (a.data.ndim == 3 if a.kind == "vec" else a.data.ndim == 2):
+                        a = _expand_to_grid(a, "q")
+                    if (b.data.ndim == 3 if b.kind == "vec" else b.data.ndim == 2):
+                        b = _expand_to_grid(b, "q")
+            g = g_sv.as_float().clamp(0.0, 1.0)
             if a.kind == "vec" and b.kind == "vec":
                 return StreamVal(g.unsqueeze(-1) * a.as_float() + (1.0 - g.unsqueeze(-1)) * b.as_float(), "vec", elem="real")
             return StreamVal(g * a.as_float() + (1.0 - g) * b.as_float(), "real")
@@ -1825,11 +2174,24 @@ def eval_program(
         if isinstance(stmt, list) and stmt[:1] == ["define"]:
             v = eval_expr(stmt[2], env, sints, None)
             env[stmt[1]] = v
+            dec_classes[stmt[1]] = _classify_scan_dict_decay(
+                stmt[2],
+                v.kind,
+                lambda e: _eval_pure_const_int(e, const_sints),
+                var_classes=dec_classes,
+            )
+            ci = _eval_pure_const_int(stmt[2], const_sints) if v.kind == "int" else None
+            if ci is not None:
+                const_sints[stmt[1]] = ci
+            else:
+                const_sints.pop(stmt[1], None)
             si = _try_eval_static_int(stmt[2], env, sints, allow_eval=False)
             if si is not None:
                 sints[stmt[1]] = si
             elif isinstance(stmt[2], list) and stmt[2][:1] in (["len"], ["domain"]) and v.kind == "int":
                 sints[stmt[1]] = int(v.data[0, 0].item())
+            else:
+                sints.pop(stmt[1], None)
         else:
             last_sv = eval_expr(stmt, env, sints, None)
     assert last_sv is not None

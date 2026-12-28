@@ -269,8 +269,9 @@ def test_signed_unit_edge_per_position_non_cancellation():
     """P0-1: `_sparse_unit_signed_scores` splits positive/negative flow per position BEFORE
     summing over sequence positions so bimodal `+10 / -9.5` edges keep `pos_frac ~ 0.5`, NOT `1.0`."""
     import numpy as np
-    from tga_algzoo.etaoin.asm import Layer, Listing
+
     from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
 
     n, d, H, D, M = 2, 4, 1, 2, 1
     embed = np.zeros((2, d), dtype=np.float32)
@@ -325,8 +326,9 @@ def test_block_attnres_router_mps_outgoing_edges_and_bt1():
     emits connected outgoing `route_bank` edges with `include_routers=True`, stays nonzero at `B=1, T=1`,
     and captures `target_site` through the routed residual bank."""
     import numpy as np
-    from tga_algzoo.etaoin.asm import Layer, Listing
+
     from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
 
     rng = np.random.default_rng(123)
     n, d, H, D, M, V = 4, 8, 2, 4, 4, 6
@@ -404,8 +406,9 @@ def test_uncentered_positional_l0_writers_and_b1_unrouted_bgdn_key():
     """P0-3: Positional `L0+` writers (zero batch variance) and `B==1` / constant unrouted bGDN keys
     are NOT zeroed out by `mean(dim=0)` centering, and `val_bias` is tracked as `"bias"`."""
     import numpy as np
-    from tga_algzoo.etaoin.asm import Layer, Listing
+
     from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
 
     # Part A: Positional L0 MLP writer (identical across batch elements, varies across positions)
     n, d, H, D, M = 4, 4, 1, 2, 1
@@ -477,7 +480,8 @@ def test_uncentered_positional_l0_writers_and_b1_unrouted_bgdn_key():
         A_log=np.full((H,), -2.0, dtype=np.float32),
         dt_bias=np.zeros((H,), dtype=np.float32),
     )
-    ly_g.q[0, 0, 0] = 3.0       # constant accumulator query reading val_bias
+    # Make K 0.0 genuinely unrouted (Q 0.0 is dead) while Q 0.1 & K 0.1 are live so K 0.0 acts
+    # via the delta-rule erasure/write WY tangent path at both B=8 and B=1!
     ly_g.k[0, 0, 0] = 3.0       # constant accumulator key reading val_bias!
     ly_g.ov[0, 0, 0, 0] = 3.0   # gate open
     ly_g.ov[0, 0, 1, 1] = 2.0   # V reads x
@@ -485,8 +489,8 @@ def test_uncentered_positional_l0_writers_and_b1_unrouted_bgdn_key():
     ly_g.ov[0, 1, 0, 0] = 2.0
     ly_g.ov[0, 1, 1, 0] = 1.0   # ballast channel so output_norm doesn't cancel single-channel sign
     ly_g.ov[0, 1, 2, 3] = 0.5
-    ly_g.q[0, 1, 0] = 1.0
-    ly_g.k[0, 1, 0] = 1.0
+    ly_g.q[0, 1, 0] = 3.0
+    ly_g.k[0, 1, 0] = 2.0
     reads_g = np.zeros((1, d), dtype=np.float32)
     reads_g[0, 2] = 4.0
     lst_g = Listing(
@@ -494,12 +498,10 @@ def test_uncentered_positional_l0_writers_and_b1_unrouted_bgdn_key():
         heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=1,
         embed=embed_g, val_bias=val_bias, pos=None, layers=[ly_g], reads=reads_g, conv_size=K_c,
     )
-    # Budget out Q so K 0.0 is traced via the unrouted-K WY tangent path, at both B=8 and B=1!
     for B_test in (8, 1):
         xg = torch.randn((B_test, n), generator=torch.Generator().manual_seed(9))
         gg = trace_listing(
-            lst_g, xg, scalar=True, min_edge=0.01,
-            unit_budget={"q": 0}, dtype=torch.float64,
+            lst_g, xg, scalar=True, min_edge=0.01, dtype=torch.float64,
         )
         k_route = [
             e for e in gg["edges"]
@@ -514,8 +516,9 @@ def test_exact_rmsnorm_readout_temperature_neuron_and_gate_radial_cancellation()
     """P1-4A/4B: Exact RMSNorm radial-projection Jacobian gives nonzero `'output'` edge to a
     `W_U`-nullspace temperature neuron AND cancels radial ballast edges into `g_pre`."""
     import numpy as np
-    from tga_algzoo.etaoin.asm import Layer, Listing
+
     from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
 
     # Part A: W_U-nullspace temperature neuron gets nonzero "output" edge
     n, d, H, D, M, V = 2, 4, 1, 2, 2, 2
@@ -1120,6 +1123,288 @@ def test_bgdn_qk_l2_norm_denominator_ballast_relp():
     sc_k_mb = relp_attribution(lst_k, x_k, scalar=True, dtype=torch.float64, microbatch=2)
     assert sc_k_single["k"][0, 0, 0] == pytest.approx(k_ref, rel=1e-10, abs=1e-12)
     assert sc_k_mb["k"][0, 0, 0] == pytest.approx(k_ref, rel=1e-10, abs=1e-12)
+
+
+def test_budgeted_bgdn_k_has_q_and_tot_r_no_spurious_edges_or_inflation():
+    """Budgeting out a live Q wired to K does not emit spurious K->OV edges or double-count `tot_r`,
+    and budgeting out a truly-unrouted live K still keeps it in `tot_r`."""
+    import numpy as np
+
+    from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin.asm import Layer, Listing
+
+    n, d, H, D, K_c = 4, 4, 1, 2, 2
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    conv_id = np.zeros((H, D, K_c), dtype=np.float32)
+    conv_id[:, :, -1] = 1.0
+    reads = np.zeros((1, d), dtype=np.float32)
+    reads[0, 2] = 4.0
+
+    def _mk(q0_live: bool) -> Listing:
+        ly = Layer(
+            mixer="bgdn",
+            q=np.zeros((H, D, d), dtype=np.float32),
+            k=np.zeros((H, D, d), dtype=np.float32),
+            B=np.broadcast_to(np.eye(D, dtype=np.float32), (H, D, D)).copy(),
+            ov=np.zeros((H, D, 3, d), dtype=np.float32),
+            mlp=np.zeros((0, 3, d), dtype=np.float32),
+            q_conv=conv_id.copy(),
+            k_conv=conv_id.copy(),
+            v_conv=conv_id.copy(),
+            a_read=np.zeros((H, d), dtype=np.float32),
+            b_read=np.zeros((H, d), dtype=np.float32),
+            A_log=np.full((H,), -2.0, dtype=np.float32),
+            dt_bias=np.zeros((H,), dtype=np.float32),
+        )
+        if q0_live:
+            ly.q[0, 0, 0] = 3.0
+        ly.k[0, 0, 0] = 3.0
+        ly.q[0, 1, 0] = 3.0
+        ly.k[0, 1, 0] = 2.0
+        ly.ov[0, 0, 0, 0] = 3.0
+        ly.ov[0, 0, 1, 1] = 2.0
+        ly.ov[0, 0, 2, 2] = 3.0
+        ly.ov[0, 1, 0, 0] = 2.0
+        ly.ov[0, 1, 1, 0] = 1.0
+        ly.ov[0, 1, 2, 3] = 0.5
+        return Listing(
+            arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+            heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=1,
+            embed=embed, val_bias=val_bias, pos=None, layers=[ly], reads=reads, conv_size=K_c,
+        )
+
+    x = torch.randn((8, n), generator=torch.Generator().manual_seed(9))
+
+    # 1. Q 0.0 is live and wired to K 0.0: budgeting out Q must NOT emit a spurious K 0.0 -> OV route edge!
+    lst_routed = _mk(q0_live=True)
+    g_bud_q = trace_listing(lst_routed, x, scalar=True, min_edge=0.01, unit_budget={"q": 0}, dtype=torch.float64)
+    spurious = [e for e in g_bud_q["edges"] if e["source"] == "L0 K 0.0" and e["side"] == "route"]
+    assert spurious == [], f"Unexpected spurious K->OV route edge when Q 0.0 is live: {spurious}"
+
+    # 2. K 0.0 is truly unrouted (Q 0.0 dead): budgeting out K keeps K 0.0 in `tot_r` so Q 0.1 share is uninflated!
+    lst_unrouted = _mk(q0_live=False)
+    g_full = trace_listing(lst_unrouted, x, scalar=True, min_edge=0.01, dtype=torch.float64)
+    g_bud_k = trace_listing(lst_unrouted, x, scalar=True, min_edge=0.01, unit_budget={"k": 0}, dtype=torch.float64)
+    sh_full = next(
+        e["share"] for e in g_full["edges"]
+        if e["source"] == "L0 Q 0.1" and e["target"] == "L0 OV 0.0" and e["side"] == "route"
+    )
+    sh_bud_k = next(
+        e["share"] for e in g_bud_k["edges"]
+        if e["source"] == "L0 Q 0.1" and e["target"] == "L0 OV 0.0" and e["side"] == "route"
+    )
+    assert sh_bud_k == pytest.approx(sh_full, rel=1e-10, abs=1e-12)
+
+
+def test_relp_and_unit_graph_bf16_fp16_stability():
+    """`relp_attribution` and `trace_listing` stay finite in FP16/BF16 even when `|r| > 300`."""
+    import numpy as np
+
+    from tga_algzoo.analysis.relp import relp_attribution
+    from tga_algzoo.analysis.unit_graph import trace_listing
+    from tga_algzoo.etaoin import asm
+    from tga_algzoo.models import ModelConfig, build_model
+
+    for arch in ("btga", "bgdn"):
+        cfg = ModelConfig(
+            task="hist" if arch == "btga" else "induction",
+            seq_len=6, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=12,
+            causal=(arch == "bgdn"), pos_embed=(arch == "btga"), input_range=6, readout="all",
+        )
+        lst = asm.disassemble(build_model(cfg, seed=5), np.eye(cfg.d_model, dtype=np.float32))
+        # Scale embeddings to |r| ~ 400 (where FP16 r.pow(2) overflows 65504!)
+        lst.embed = lst.embed * 400.0
+        x = torch.randint(0, 6, (4, 6), generator=torch.Generator().manual_seed(3))
+        for dt in (torch.float16, torch.bfloat16):
+            sc = relp_attribution(lst, x, dtype=dt, device="cpu")
+            for k_name, arr in sc.items():
+                assert np.isfinite(arr).all(), f"{arch} {dt} {k_name} had non-finite RelP scores"
+            g = trace_listing(lst, x, min_edge=0.02, dtype=dt, device="cpu")
+            assert len(g["edges"]) > 0
+            for e in g["edges"]:
+                assert np.isfinite(e["share"]) and np.isfinite(e["score"])
+
+
+def test_relp_tail_agg_overflow_negative_and_nan():
+    """`_tail_agg_tensor` and `_StreamingTailAgg` handle overflow, underflow, negatives, and NaN."""
+    from tga_algzoo.analysis.relp import _StreamingTailAgg, _tail_agg_tensor
+
+    # Large finite values that overflow float32 pow(2), subnormal values, and negative values
+    pb = torch.tensor(
+        [
+            [1e30, 1e-25, -1e30, float("nan"), float("inf")],
+            [1e30, 1e-25, -1e30, 1.0, 1.0],
+            [1e30, 1e-25, -1e30, 2.0, 2.0],
+            [1e30, 1e-25, -1e30, 3.0, 3.0],
+            [1e30, 1e-25, -1e30, 4.0, 4.0],
+            [1e30, 1e-25, -1e30, 5.0, 5.0],
+        ],
+        dtype=torch.float32,
+    )
+    out = _tail_agg_tensor(pb)
+    assert out[0].item() == pytest.approx(1.5e30, rel=1e-5)
+    assert out[1].item() == pytest.approx(1.5e-25, rel=1e-5)
+    assert out[2].item() == pytest.approx(1.5e30, rel=1e-5)
+    assert torch.isnan(out[3])
+    assert torch.isinf(out[4]) and out[4].item() > 0
+
+    agg = _StreamingTailAgg(pb.shape[0])
+    agg.update(pb[:3])
+    agg.update(pb[3:])
+    out_s = agg.finalize_tensor()
+    assert out_s[0].item() == pytest.approx(1.5e30, rel=1e-5)
+    assert out_s[1].item() == pytest.approx(1.5e-25, rel=1e-5)
+    assert out_s[2].item() == pytest.approx(1.5e30, rel=1e-5)
+    assert torch.isnan(out_s[3])
+    assert torch.isinf(out_s[4]) and out_s[4].item() > 0
+
+
+def test_relp_tail_agg_large_fp32_fp64_and_multi_inf():
+    """`_tail_agg_tensor` and `_StreamingTailAgg` avoid intermediate `sqrt(B_chunk) * c_max` overflow
+    in float32, scale float64 overflow/underflow cleanly, and preserve `+inf`/`nan` with multiple `±inf`."""
+    from tga_algzoo.analysis.relp import _StreamingTailAgg, _tail_agg_tensor
+
+    # 1. float32 where sqrt(B_chunk) * c_max = 8 * 5e37 = 4e38 > FLT_MAX (3.4e38)
+    big_f32 = torch.full((64, 2), 5e37, dtype=torch.float32)
+    out_f32 = _tail_agg_tensor(big_f32)
+    assert torch.isfinite(out_f32).all()
+    assert out_f32[0].item() == pytest.approx(7.5e37, rel=1e-5)
+    assert out_f32[1].item() == pytest.approx(7.5e37, rel=1e-5)
+
+    for splits in ((64,), (32, 32), (16, 48)):
+        agg = _StreamingTailAgg(big_f32.shape[0])
+        off = 0
+        for sz in splits:
+            agg.update(big_f32[off : off + sz])
+            off += sz
+        got = agg.finalize_tensor()
+        assert torch.isfinite(got).all(), f"overflow on splits={splits}: {got}"
+        assert got[0].item() == pytest.approx(7.5e37, rel=1e-5)
+        assert got[1].item() == pytest.approx(7.5e37, rel=1e-5)
+
+    # 2. float64 overflow (`1e200`) and underflow (`1e-200`) for both k=1 (B=10) and k=0 (B=4)
+    for val, B_n, mult in ((1e200, 10, 1.5), (1e-200, 10, 1.5), (1e200, 4, 1.0), (1e-200, 4, 1.0)):
+        t64 = torch.full((B_n, 2), val, dtype=torch.float64)
+        exp = mult * val
+        out64 = _tail_agg_tensor(t64)
+        assert torch.isfinite(out64).all()
+        assert out64[0].item() == pytest.approx(exp, rel=1e-12)
+        assert out64[1].item() == pytest.approx(exp, rel=1e-12)
+
+        agg64 = _StreamingTailAgg(B_n)
+        agg64.update(t64[: B_n // 2])
+        agg64.update(t64[B_n // 2 :])
+        got64 = agg64.finalize_tensor()
+        assert torch.isfinite(got64).all()
+        assert got64[0].item() == pytest.approx(exp, rel=1e-12)
+        assert got64[1].item() == pytest.approx(exp, rel=1e-12)
+
+    # 3. Multiple `±inf` entries (`[+inf, +inf]`, `[-inf, -inf]`) return `+inf`, and `[+inf, nan]` returns `nan`
+    for dt in (torch.float32, torch.float64):
+        for rows in (
+            [[float("inf"), float("-inf"), float("inf")], [float("inf"), float("-inf"), float("nan")]],
+            [
+                [float("inf"), float("-inf"), float("inf")],
+                [float("inf"), float("-inf"), float("nan")],
+                [1.0, 1.0, 1.0],
+                [2.0, 2.0, 2.0],
+                [3.0, 3.0, 3.0],
+                [4.0, 4.0, 4.0],
+            ],
+        ):
+            pb_inf = torch.tensor(rows, dtype=dt)
+            out_inf = _tail_agg_tensor(pb_inf)
+            assert torch.isinf(out_inf[0]) and out_inf[0].item() > 0
+            assert torch.isinf(out_inf[1]) and out_inf[1].item() > 0
+            assert torch.isnan(out_inf[2])
+
+            # Single-chunk and split-chunk streaming
+            for split_idx in (None, 1):
+                agg_inf = _StreamingTailAgg(pb_inf.shape[0])
+                if split_idx is None:
+                    agg_inf.update(pb_inf)
+                else:
+                    agg_inf.update(pb_inf[:split_idx])
+                    agg_inf.update(pb_inf[split_idx:])
+                got_inf = agg_inf.finalize_tensor()
+                assert torch.isinf(got_inf[0]) and got_inf[0].item() > 0
+                assert torch.isinf(got_inf[1]) and got_inf[1].item() > 0
+                assert torch.isnan(got_inf[2])
+
+
+def test_relp_readout_last_target_site_and_pos_mask():
+    """`relp_attribution`/`relp_trace` with `readout='last'` handle `target_site=(L-1, T-1, d)` and `pos_mask`."""
+    import numpy as np
+
+    from tga_algzoo.analysis.relp import relp_attribution, relp_trace
+    from tga_algzoo.etaoin import asm
+    from tga_algzoo.models import ModelConfig, build_model
+
+    cfg = ModelConfig(
+        task="longest_cycle", seq_len=4, arch="btga", d_model=8, n_layers=2, n_heads=2,
+        mlp_dim=8, input_range=4, readout="last",
+    )
+    lst = asm.disassemble(build_model(cfg, seed=2), np.eye(cfg.d_model, dtype=np.float32))
+    x = torch.randint(0, 4, (4, 4), generator=torch.Generator().manual_seed(7))
+    z_dir = torch.randn(lst.d, dtype=torch.float64, generator=torch.Generator().manual_seed(11))
+
+    # target_site at (L-1, T-1, z_dir) must NOT raise IndexError when readout='last'
+    sc_last, tr_last = relp_trace(lst, x, target_site=(lst.n_layers - 1, 3, z_dir), dtype=torch.float64)
+    sc_neg1 = relp_attribution(lst, x, target_site=(lst.n_layers - 1, -1, z_dir), dtype=torch.float64)
+    assert np.allclose(sc_last["ov"], sc_neg1["ov"], atol=1e-12)
+    assert float(sc_last["ov"].sum()) > 0.0
+    assert tr_last["logits"] is not None
+
+    # pos_mask[:, -1] must actually mask out examples when readout='last'
+    zero_mask = torch.zeros((4, 4), dtype=torch.float64)
+    sc_zero = relp_attribution(lst, x, pos_mask=zero_mask, dtype=torch.float64)
+    assert float(np.max(np.abs(sc_zero["ov"]))) == 0.0
+    assert float(np.max(np.abs(sc_zero["mlp"]))) == 0.0
+
+    # Masking only half the batch matches running on that half (up to B scaling) and differs from unmasked
+    half_mask = torch.zeros((4, 4), dtype=torch.float64)
+    half_mask[:2, -1] = 1.0
+    sc_half = relp_attribution(lst, x, pos_mask=half_mask, dtype=torch.float64)
+    sc_full = relp_attribution(lst, x, dtype=torch.float64)
+    assert float(sc_half["ov"].sum()) > 0.0
+    assert not np.allclose(sc_half["ov"], sc_full["ov"])
+
+
+def test_readout_report_constant_scalar_output_no_nan():
+    """`readout_report` clamps `ref.std()` so a constant scalar model does not return NaN/inf."""
+    import numpy as np
+
+    from tga_algzoo.analysis.unit_graph import readout_report
+    from tga_algzoo.etaoin import asm
+    from tga_algzoo.models import ModelConfig, build_model
+
+    cfg = ModelConfig(
+        task="running_max", seq_len=4, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=8
+    )
+    lst = asm.disassemble(build_model(cfg, seed=1), np.eye(cfg.d_model, dtype=np.float32))
+    lst.reads[:] = 0.0  # force identically zero scalar output -> ref.std() == 0
+    x = torch.randn((8, 4), generator=torch.Generator().manual_seed(2))
+    tok = torch.zeros((8, 4), dtype=torch.long)
+    rep = readout_report(lst, cfg, x, tok, 4)
+    assert "self" in rep and np.isfinite(rep["self"]["block_l0_changed"])
+
+
+def test_make_probe_batches_max_rows_one():
+    """`probes.make_probe_batches(..., max_rows=1)` returns 1-row tensors rather than `{}`."""
+    from tga_algzoo.analysis import probes
+
+    encode_fn = lambda s: [ord(ch) % 64 for ch in s]
+    doms = list(probes.PROBE_TEXTS.keys())[:2]
+    b1 = probes.make_probe_batches(encode_fn, seq_len=8, domains=doms, max_rows=1)
+    assert set(b1.keys()) == set(doms)
+    for d_name in doms:
+        assert b1[d_name].shape == (1, 8)
+
+    b3 = probes.make_probe_batches(encode_fn, seq_len=8, domains=[doms[0]], max_rows=3)
+    assert b3[doms[0]].shape == (2, 8)
+
 
 
 

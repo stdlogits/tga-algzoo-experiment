@@ -852,8 +852,10 @@ def _extract_final_readout(
             bin_sc = _derive_1d_bin_readout(sq_tr * float(lst.n), base_lg_3[tr_sl], ["*", name, "n"], C)
             if bin_sc is not None:
                 b_ex = bin_sc[0]
+                sc_va = sq_va * float(lst.n)
+                s_va_eff = -sc_va if (isinstance(b_ex[1], list) and b_ex[1][0] == "-") else sc_va
                 cuts_v = b_ex[2][1:]
-                ag_va = float((np.digitize(sq_va * float(lst.n), cuts_v) == base_pred[va_sl]).mean())
+                ag_va = float((np.digitize(s_va_eff, cuts_v) == base_pred[va_sl]).mean())
                 if ag_va >= cfg.min_causal_agree:
                     return (b_ex, "int", f"scaled 1D bin readout (* {name} n, agree={ag_va:.3f})", False)
 

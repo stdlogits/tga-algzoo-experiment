@@ -151,6 +151,8 @@ def inspect_model(
         b, t, h, d_h = lc.q.shape
         h_kv = lc.k.shape[2]
         attn_mod = model.blocks[layer_idx].attn
+        h_v = int(getattr(attn_mod, "n_v_heads", h))
+        d_v = int(getattr(attn_mod, "v_head_dim", d_h))
         raw_b = getattr(attn_mod, "qk_bilinear", None)
         b_mat = (
             raw_b
@@ -165,7 +167,7 @@ def inspect_model(
             lc.k.reshape(b * t, h_kv, d_h), generator=rot_gen, per_head=True
         )
         ov_stats = unit_cleanliness(
-            lc.ov_units.reshape(b * t, h, d_h), generator=rot_gen, per_head=True
+            lc.ov_units.reshape(b * t, h_v, d_v), generator=rot_gen, per_head=True
         )
         dot_stats = qk_dot_concentration(
             lc.q, lc.k, generator=rot_gen, qk_bilinear=b_mat

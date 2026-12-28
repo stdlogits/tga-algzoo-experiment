@@ -532,3 +532,152 @@ def test_dbc_multiblock_and_block_routing_cache_and_batched_parity(readout, n_bl
     out_b = bm(x_s)
     assert torch.allclose(out_b[0], out0, atol=1e-5)
     assert torch.allclose(out_b[1], models[1](x), atol=1e-5)
+
+
+@pytest.mark.parametrize("readout", ["last", "all"])
+@pytest.mark.parametrize("n_kv_heads", [2, 1])
+def test_batched_btga_custom_q_dim_and_gqa(readout, n_kv_heads):
+    """Regression: _BatchedBTGAAttention uses q_dim (not d_model) when btga_head_dim != d_model // n_heads."""
+    from tga_algzoo.models.batched import BatchedModel
+
+    cfg = ModelConfig(
+        task="hist",
+        seq_len=5,
+        arch="btga",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        n_kv_heads=n_kv_heads,
+        btga_head_dim=6,  # q_dim = 12 != d_model = 8
+        mlp_dim=16,
+        readout=readout,
+    )
+    models = [build_model(cfg, seed=s).eval() for s in (0, 1)]
+    x, _ = sample_batch("hist", 5, 10, generator=step_generator(19, 0))
+    bm = BatchedModel(cfg, models).eval()
+    out_b = bm(torch.stack([x, x], dim=0))
+    for s, m in enumerate(models):
+        assert torch.allclose(out_b[s], m(x), atol=1e-5)
+
+    # Verify backward parity too.
+    bm.train()
+    loss_b = bm(torch.stack([x, x], dim=0)).square().sum()
+    loss_b.backward()
+    for p in bm.parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        bm_mps = BatchedModel(cfg, models).to(mps).eval()
+        out_mps = bm_mps(torch.stack([x, x], dim=0).to(mps)).cpu()
+        for s, m in enumerate(models):
+            assert torch.allclose(out_mps[s], m(x), atol=1e-4)
+
+
+@pytest.mark.parametrize("arch", ["hybrid", "bgdn"])
+@pytest.mark.parametrize("readout", ["last", "all"])
+@pytest.mark.parametrize("gdn_v_heads,gdn_v_head_dim", [(4, 4), (2, 6), (4, 6)])
+def test_batched_bgdn_gva_parity(arch, readout, gdn_v_heads, gdn_v_head_dim):
+    """Regression: _BatchedGatedDeltaNet supports GVA (gdn_v_heads != gdn_heads, gdn_v_head_dim != gdn_head_dim)."""
+    from tga_algzoo.models.batched import BatchedModel
+
+    cfg = ModelConfig(
+        task="hist",
+        seq_len=5,
+        arch=arch,
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        gdn_heads=2,
+        gdn_head_dim=4,
+        gdn_v_heads=gdn_v_heads,
+        gdn_v_head_dim=gdn_v_head_dim,
+        mlp_dim=16,
+        readout=readout,
+    )
+    models = [build_model(cfg, seed=s).eval() for s in (0, 1)]
+    x, _ = sample_batch("hist", 5, 10, generator=step_generator(23, 0))
+    bm = BatchedModel(cfg, models).eval()
+    out_b = bm(torch.stack([x, x], dim=0))
+    for s, m in enumerate(models):
+        assert torch.allclose(out_b[s], m(x), atol=1e-5)
+
+    # Verify export_state_dicts round-trips cleanly.
+    exported = bm.export_state_dicts()
+    for s, m in enumerate(models):
+        m_copy = build_model(cfg, seed=99).eval()
+        m_copy.load_state_dict(exported[s])
+        assert torch.allclose(m_copy(x), m(x), atol=1e-6)
+
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        bm_mps = BatchedModel(cfg, models).to(mps).eval()
+        out_mps = bm_mps(torch.stack([x, x], dim=0).to(mps)).cpu()
+        for s, m in enumerate(models):
+            assert torch.allclose(out_mps[s], m(x), atol=1e-4)
+
+
+def test_train_batched_respects_base_train_cfg_compile_mode(tmp_path, monkeypatch):
+    """Regression: train_batched uses base_train_cfg.compile_mode when compile_mode kwarg is omitted."""
+    import tga_algzoo.models.batched as batched_mod
+    from tga_algzoo.models.train import TrainConfig
+
+    seen: dict[str, str] = {}
+    orig_build_opts = batched_mod.build_batched_optimizers
+
+    def spy_build_opts(model, **kwargs):
+        seen["opt_compile_mode"] = kwargs["compile_mode"]
+        return orig_build_opts(model, **{**kwargs, "compile": False})
+
+    def spy_compile(mod, *, mode="default", **kwargs):
+        seen["model_compile_mode"] = mode
+        return mod
+
+    monkeypatch.setattr(batched_mod, "build_batched_optimizers", spy_build_opts)
+    monkeypatch.setattr(torch, "compile", spy_compile)
+
+    cfg = ModelConfig(task="2nd_argmax", seq_len=3, arch="btga", d_model=4, n_layers=1, n_heads=1, mlp_dim=4)
+    tc = TrainConfig(
+        steps=1,
+        batch_size=4,
+        eval_every=1,
+        eval_samples=4,
+        device="cpu",
+        compile=True,
+        compile_mode="reduce-overhead",
+    )
+    batched_mod.train_batched(cfg, [0, 1], tc, [tmp_path / "s0", tmp_path / "s1"])
+    assert seen["opt_compile_mode"] == "reduce-overhead"
+    assert seen["model_compile_mode"] == "reduce-overhead"
+
+
+def test_zoo_and_census_train_one_batch_indexed_cuda(tmp_path, monkeypatch):
+    """Regression: zoo.train_one and census.train_one recognize indexed devices like 'cuda:1'."""
+    from tga_algzoo.models import census, zoo
+
+    zoo_calls: list[str] = []
+    census_calls: list[str] = []
+
+    def fake_zoo_batched(cfg, seeds, tc, dirs, **kwargs):
+        zoo_calls.append(tc.device)
+        return [{"eval_metrics": {"accuracy": 1.0}} for _ in seeds]
+
+    def fake_census_batched(cfg, seeds, tc, dirs, **kwargs):
+        census_calls.append(tc.device)
+        return [{"eval_metrics": {"accuracy": 1.0}} for _ in seeds]
+
+    monkeypatch.setattr(zoo, "train_batched", fake_zoo_batched)
+    monkeypatch.setattr(census, "train_batched", fake_census_batched)
+    monkeypatch.setattr(census, "worker_device", lambda default="cpu": "cuda:1")
+
+    # d_model=32 (> 16) only uses train_batched if GPU device check succeeds.
+    zoo_msg = zoo.train_one(
+        ("2nd_argmax", 32, 3, (0, 1), str(tmp_path / "zoo"), "cuda:1", 1, 10, "hybrid", False, "default", "none")
+    )
+    assert "batched" in zoo_msg and zoo_calls == ["cuda:1"]
+
+    entry = census.entries()[0]
+    census_msg = census.train_one(
+        (entry.name, "l", (0, 1), str(tmp_path / "census"), False, "default", "none")
+    )
+    assert "batched" in census_msg and census_calls == ["cuda:1"]

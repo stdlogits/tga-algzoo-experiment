@@ -836,7 +836,7 @@ def peel_step(
                 and 0 <= sl < rs_l.S_attn.shape[0]
                 and rs_l.S_attn.shape[1] == d_m
             ):
-                S_l = (rs_l.S_attn[sl] if ssub == "attn" else rs_l.S_mlp[sl]).astype(np.float64)
+                S_l = rs_l.s_write_basis(sl, ssub)
                 R_l = (rs_l.R_attn[sl] if ssub == "attn" else rs_l.R_mlp[sl]).astype(np.float64)
                 B2_tr = B0_tr @ S_l.T
                 B2_va = B0_va @ S_l.T

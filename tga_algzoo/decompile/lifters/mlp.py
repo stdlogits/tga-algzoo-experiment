@@ -119,14 +119,15 @@ def _lift_split_swiglu_circuits(
     def _sw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
         if s_write_dvec is not None:
             return s_write_dvec(li, site, v_d)
+        if rs_lenses is not None:
+            return rs_lenses.s_write_dvec(li, site, v_d, W_E_dt)
         return v_d.astype(np.float64)
 
     def _rw_d(li: int, site: str, v_d: np.ndarray) -> np.ndarray:
         if r_write_dvec is not None:
             return r_write_dvec(li, site, v_d)
         if rs_lenses is not None:
-            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
-            return R @ v_d.astype(np.float64)
+            return rs_lenses.r_write_dvec(li, site, v_d, W_U_dt)
         return v_d.astype(np.float64)
 
     def _mat(sn: str) -> None:
@@ -1679,8 +1680,7 @@ def _lift_subspace_coop_banks(
         if r_write_dvec is not None:
             return r_write_dvec(li, site, v_d)
         if rs_lenses is not None:
-            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
-            return R @ v_d.astype(np.float64)
+            return rs_lenses.r_write_dvec(li, site, v_d, W_U_dt)
         return v_d.astype(np.float64)
 
     def _mat(sn: str) -> None:

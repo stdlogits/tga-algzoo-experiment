@@ -333,3 +333,37 @@ def test_bilinear_matrices_are_hyperball_and_move_off_identity(arch, expected_b)
         assert torch.allclose(p.detach().norm(dim=(-2, -1)), r0, rtol=1e-5, atol=1e-6)
     eye = torch.eye(cfg.head_dim).unsqueeze(0).expand(cfg.n_heads, -1, -1)
     assert all(not torch.allclose(p, eye, atol=1e-4) for p in b_params)
+
+
+def test_build_optimizers_from_named_forwards_compile_to_nadam(monkeypatch):
+    """Regression: build_optimizers_from_named passes compile & compile_mode to NAdam too."""
+    from tga_algzoo.models import optim as optim_mod
+
+    seen: list[tuple[str, bool, str]] = []
+    orig_nm = optim_mod.NorMuonH
+    orig_na = optim_mod.NAdam
+
+    def spy_nm(groups, **kwargs):
+        seen.append(("NorMuonH", kwargs["compile"], kwargs["compile_mode"]))
+        return orig_nm(groups, **{**kwargs, "compile": False})
+
+    def spy_na(groups, **kwargs):
+        seen.append(("NAdam", kwargs["compile"], kwargs["compile_mode"]))
+        return orig_na(groups, **{**kwargs, "compile": False})
+
+    monkeypatch.setattr(optim_mod, "NorMuonH", spy_nm)
+    monkeypatch.setattr(optim_mod, "NAdam", spy_na)
+
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=8)
+    model = build_model(cfg, seed=0)
+    opts = optim_mod.build_optimizers_from_named(
+        model.named_parameters(),
+        lr=1e-3,
+        compile=True,
+        compile_mode="reduce-overhead",
+    )
+    assert len(opts) == 2
+    assert seen == [
+        ("NorMuonH", True, "reduce-overhead"),
+        ("NAdam", True, "reduce-overhead"),
+    ]

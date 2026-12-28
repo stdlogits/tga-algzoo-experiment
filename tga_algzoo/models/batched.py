@@ -153,6 +153,8 @@ class _BatchedBTGAAttention(nn.Module):
         self.n_heads = m0.n_heads
         self.n_kv_heads = m0.n_kv_heads
         self.head_dim = m0.head_dim
+        self.q_dim = m0.q_dim
+        self.kv_dim = m0.kv_dim
         self.kv_repeat = m0.kv_repeat
         self.causal = m0.causal
         self.eps = m0.eps
@@ -181,7 +183,7 @@ class _BatchedBTGAAttention(nn.Module):
     def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
         S, B, T, _ = x.shape
         H, H_kv, D_h = self.n_heads, self.n_kv_heads, self.head_dim
-        kv_dim = H_kv * D_h
+        q_dim, kv_dim = self.q_dim, self.kv_dim
         b_mat = self.qk_bilinear.view(S, H, D_h, D_h).float()  # [S, H, D_h, D_h]
 
         if last_only:
@@ -192,7 +194,7 @@ class _BatchedBTGAAttention(nn.Module):
 
             x_last = x[:, :, -1:]
             qg = _blinear(x_last, torch.cat((self.q_proj, self.gate_proj), dim=1))
-            q_pre, g_pre = qg.split((self.d_model, self.d_model), dim=-1)
+            q_pre, g_pre = qg.split((q_dim, q_dim), dim=-1)
             q_pre = q_pre.view(S, B, 1, H, D_h)
 
             q = F.rms_norm(F.silu(q_pre.float().contiguous()), (D_h,), None, self.eps) * self.q_norm.float().view(
@@ -218,7 +220,7 @@ class _BatchedBTGAAttention(nn.Module):
                 torch.bmm(F.softmax(scores, dim=-1), v_h)
                 .view(S, B, H, 1, D_h)
                 .transpose(2, 3)
-                .reshape(S, B, 1, self.d_model)
+                .reshape(S, B, 1, q_dim)
                 .to(x.dtype)
             )
             attn_gate = torch.sigmoid(g_pre.float().contiguous()).to(x.dtype)
@@ -228,7 +230,7 @@ class _BatchedBTGAAttention(nn.Module):
             x, torch.cat((self.q_proj, self.k_proj, self.v_proj, self.gate_proj), dim=1)
         )
         if H_kv == H:
-            qk_pre, v, g_pre = qkvg.split((2 * self.d_model, kv_dim, self.d_model), dim=-1)
+            qk_pre, v, g_pre = qkvg.split((2 * q_dim, kv_dim, q_dim), dim=-1)
             qk_norm = F.rms_norm(
                 F.silu(qk_pre.float().contiguous()).view(S, B, T, 2 * H, D_h), (D_h,), None, self.eps
             )
@@ -236,7 +238,7 @@ class _BatchedBTGAAttention(nn.Module):
             q = q_base * self.q_norm.float().view(S, 1, 1, H, D_h)
         else:
             q_pre, k_pre, v, g_pre = qkvg.split(
-                (self.d_model, kv_dim, kv_dim, self.d_model), dim=-1
+                (q_dim, kv_dim, kv_dim, q_dim), dim=-1
             )
             q = F.rms_norm(
                 F.silu(q_pre.float().contiguous()).view(S, B, T, H, D_h), (D_h,), None, self.eps
@@ -266,7 +268,7 @@ class _BatchedBTGAAttention(nn.Module):
                 torch.bmm(F.softmax(scores, dim=-1), v_sh.reshape(n_shb, T, D_h))
                 .view(S, H, B, T, D_h)
                 .permute(0, 2, 3, 1, 4)
-                .reshape(S, B, T, self.d_model)
+                .reshape(S, B, T, q_dim)
                 .to(x.dtype)
             )
         else:
@@ -282,7 +284,7 @@ class _BatchedBTGAAttention(nn.Module):
                     enable_gqa=(self.kv_repeat > 1),
                 )
                 .transpose(1, 2)
-                .reshape(S, B, T, self.d_model)
+                .reshape(S, B, T, q_dim)
                 .to(x.dtype)
             )
         return _blinear(attn_gate * attn_out, self.o_proj)
@@ -295,6 +297,11 @@ class _BatchedGatedDeltaNet(nn.Module):
         self.d_model = m0.d_model
         self.n_heads = m0.n_heads
         self.head_dim = m0.head_dim
+        self.n_v_heads = m0.n_v_heads
+        self.v_head_dim = m0.v_head_dim
+        self.v_repeat = m0.v_repeat
+        self.key_dim = m0.key_dim
+        self.value_dim = m0.value_dim
         self.projection_size = m0.projection_size
         self.conv_size = m0.conv_size
         self.eps = m0.eps
@@ -335,19 +342,19 @@ class _BatchedGatedDeltaNet(nn.Module):
         ]
 
     def _fused_causal_conv(self, qkv: torch.Tensor) -> torch.Tensor:
-        """Batched causal depthwise conv on [S, B, T, 3*d_model]."""
+        """Batched causal depthwise conv on [S, B, T, 2*key_dim + value_dim]."""
         S, B, T, C3 = qkv.shape
         K = self.conv_size
-        w_cat = torch.cat((self.q_conv, self.k_conv, self.v_conv), dim=1)  # [S, 3*d, 1, K]
+        w_cat = torch.cat((self.q_conv, self.k_conv, self.v_conv), dim=1)  # [S, C3, 1, K]
         if K == 1:
             return qkv * w_cat.reshape(S, 1, 1, C3)
         if qkv.device.type in ("mps", "cuda"):
-            # Pack seed and channel dims into grouped conv1d: [B, S*3*d, T]
+            # Pack seed and channel dims into grouped conv1d: [B, S*C3, T]
             x_bct = qkv.permute(1, 0, 3, 2).reshape(B, S * C3, T)
             w_grp = w_cat.reshape(S * C3, 1, K)
             y_bct = F.conv1d(x_bct, w_grp, padding=K - 1, groups=S * C3)[:, :, :T]
             return y_bct.view(B, S, C3, T).permute(1, 0, 3, 2)
-        wf = w_cat.squeeze(2).permute(2, 0, 1).unsqueeze(2).unsqueeze(3)  # [K, S, 1, 1, 3*d]
+        wf = w_cat.squeeze(2).permute(2, 0, 1).unsqueeze(2).unsqueeze(3)  # [K, S, 1, 1, C3]
         xp = F.pad(qkv, (0, 0, K - 1, 0))
         out = xp[:, :, K - 1 :] * wf[K - 1]
         for lag in range(1, K):
@@ -356,14 +363,16 @@ class _BatchedGatedDeltaNet(nn.Module):
 
     def forward(self, x: torch.Tensor, *, last_only: bool = False) -> torch.Tensor:
         S, B, T, _ = x.shape
-        H, D_h = self.n_heads, self.head_dim
-        proj = self.projection_size
+        H_k, D_k = self.n_heads, self.head_dim
+        H_v, D_v = self.n_v_heads, self.v_head_dim
+        k_dim, v_dim = self.key_dim, self.value_dim
+        qkv_dim = 2 * k_dim + v_dim
 
         if last_only:
             qkvab = _blinear(
                 x, torch.cat((self.q_proj, self.k_proj, self.v_proj, self.a_proj, self.b_proj), dim=1)
             )
-            qkv, raw_decay, b_logits = qkvab.split((3 * proj, H, H), dim=-1)
+            qkv, raw_decay, b_logits = qkvab.split((qkv_dim, H_v, H_v), dim=-1)
             gate_logits = _blinear(x[:, :, -1:], self.g_proj)
         else:
             qkvabg = _blinear(
@@ -374,58 +383,63 @@ class _BatchedGatedDeltaNet(nn.Module):
                 ),
             )
             qkv, raw_decay, b_logits, gate_logits = qkvabg.split(
-                (3 * proj, H, H, proj), dim=-1
+                (qkv_dim, H_v, H_v, v_dim), dim=-1
             )
 
         rec_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.float32
-        b_mat = self.qk_bilinear.view(S, H, D_h, D_h).to(rec_dtype)
-        decay = -self.A_log.float().exp().view(S, 1, 1, H) * F.softplus(
-            raw_decay.float() + self.dt_bias.float().view(S, 1, 1, H)
+        b_mat = self.qk_bilinear.view(S, H_k, D_k, D_k).to(rec_dtype)
+        decay = -self.A_log.float().exp().view(S, 1, 1, H_v) * F.softplus(
+            raw_decay.float() + self.dt_bias.float().view(S, 1, 1, H_v)
         )
         beta = 2.0 * torch.sigmoid(b_logits.float())
         out_t = 1 if last_only else T
 
         if qkv.device.type in ("mps", "cuda") and self.conv_size > 1:
             K = self.conv_size
-            C3 = 3 * proj
             w_cat = torch.cat((self.q_conv, self.k_conv, self.v_conv), dim=1)
-            x_bct = qkv.permute(1, 0, 3, 2).reshape(B, S * C3, T)
-            y_bct = F.conv1d(x_bct, w_cat.reshape(S * C3, 1, K), padding=K - 1, groups=S * C3)[:, :, :T]
+            x_bct = qkv.permute(1, 0, 3, 2).reshape(B, S * qkv_dim, T)
+            y_bct = F.conv1d(x_bct, w_cat.reshape(S * qkv_dim, 1, K), padding=K - 1, groups=S * qkv_dim)[:, :, :T]
             y_act = F.silu(y_bct.float())
-            # Rearrange directly to contiguous [3, S, B, H, T, D_h] for fast L2Norm & recurrence.
-            qkv_h = y_act.view(B, S, 3, H, D_h, T).permute(2, 1, 0, 3, 5, 4).contiguous()
-            qk_norm = _l2norm(qkv_h[:2], self.eps)
+            qk_act_b, v_act_b = y_act.view(B, S, qkv_dim, T).split((2 * k_dim, v_dim), dim=2)
+            qk_h = qk_act_b.view(B, S, 2, H_k, D_k, T).permute(2, 1, 0, 3, 5, 4).contiguous()
+            qk_norm = _l2norm(qk_h, self.eps)
             q_src = qk_norm[0][:, :, :, -1:] if last_only else qk_norm[0]
-            q_sh = q_src.to(rec_dtype).transpose(1, 2).reshape(S * H, B * out_t, D_h)
+            q_sh = q_src.to(rec_dtype).transpose(1, 2).reshape(S * H_k, B * out_t, D_k)
             q_h = (
-                torch.bmm(q_sh, (b_mat * (D_h**-0.5)).reshape(S * H, D_h, D_h))
-                .view(S, H, B, out_t, D_h)
+                torch.bmm(q_sh, (b_mat * (D_k**-0.5)).reshape(S * H_k, D_k, D_k))
+                .view(S, H_k, B, out_t, D_k)
                 .transpose(1, 2)
-                .reshape(S * B, H, out_t, D_h)
+                .reshape(S * B, H_k, out_t, D_k)
             )
-            k_h = qk_norm[1].to(rec_dtype).reshape(S * B, H, T, D_h)
-            v_h = qkv_h[2].to(rec_dtype).reshape(S * B, H, T, D_h)
+            k_h = qk_norm[1].to(rec_dtype).reshape(S * B, H_k, T, D_k)
+            v_h = (
+                v_act_b.view(B, S, H_v, D_v, T)
+                .permute(1, 0, 2, 4, 3)
+                .contiguous()
+                .to(rec_dtype)
+                .reshape(S * B, H_v, T, D_v)
+            )
         else:
             qkv_pre = self._fused_causal_conv(qkv)
             qkv_act = F.silu(qkv_pre.float())
-            qk_act, v_act = qkv_act.split((2 * proj, proj), dim=-1)
-            qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H, D_h), self.eps)
-            q_f_unit, k_f = qk_norm.split((H, H), dim=3)
-            k_h = k_f.to(rec_dtype).transpose(2, 3).reshape(S * B, H, T, D_h)
-            v_h = v_act.to(rec_dtype).reshape(S, B, T, H, D_h).transpose(2, 3).reshape(S * B, H, T, D_h)
+            qk_act, v_act = qkv_act.split((2 * k_dim, v_dim), dim=-1)
+            qk_norm = _l2norm(qk_act.view(S, B, T, 2 * H_k, D_k), self.eps)
+            q_f_unit, k_f = qk_norm.split((H_k, H_k), dim=3)
+            k_h = k_f.to(rec_dtype).transpose(2, 3).reshape(S * B, H_k, T, D_k)
+            v_h = v_act.to(rec_dtype).reshape(S, B, T, H_v, D_v).transpose(2, 3).reshape(S * B, H_v, T, D_v)
             if last_only:
                 q_h = torch.matmul(
                     q_f_unit[:, :, -1:].to(rec_dtype).transpose(2, 3),
-                    (b_mat * (D_h**-0.5)).unsqueeze(1),
-                ).reshape(S * B, H, 1, D_h)
+                    (b_mat * (D_k**-0.5)).unsqueeze(1),
+                ).reshape(S * B, H_k, 1, D_k)
             else:
                 q_h = torch.matmul(
                     q_f_unit.to(rec_dtype).transpose(2, 3),
-                    (b_mat * (D_h**-0.5)).unsqueeze(1),
-                ).reshape(S * B, H, T, D_h)
+                    (b_mat * (D_k**-0.5)).unsqueeze(1),
+                ).reshape(S * B, H_k, T, D_k)
 
-        decay_h = decay.transpose(2, 3).reshape(S * B, H, T)
-        beta_h = beta.transpose(2, 3).reshape(S * B, H, T)
+        decay_h = decay.transpose(2, 3).reshape(S * B, H_v, T)
+        beta_h = beta.transpose(2, 3).reshape(S * B, H_v, T)
 
         out_bhtd, _ = gdn_recurrence(
             q_h,
@@ -434,18 +448,18 @@ class _BatchedGatedDeltaNet(nn.Module):
             None,
             beta_h,
             decay_h=decay_h,
-            b_logits=b_logits.reshape(S * B, T, H),
+            b_logits=b_logits.reshape(S * B, T, H_v),
             last_only=last_only,
             return_bhtd=True,
         )
-        # Apply RMSNorm on contiguous [S, B, H, out_t, D_h] before transposing H and T.
+        # Apply RMSNorm on contiguous [S, B, H_v, out_t, D_v] before transposing H_v and T.
         normalized = (
-            F.rms_norm(out_bhtd.view(S, B, H, out_t, D_h).float(), (D_h,), None, self.eps)
-            * self.output_norm.float().view(S, 1, 1, 1, D_h)
+            F.rms_norm(out_bhtd.view(S, B, H_v, out_t, D_v).float(), (D_v,), None, self.eps)
+            * self.output_norm.float().view(S, 1, 1, 1, D_v)
         ).transpose(2, 3).to(x.dtype)
         gate_logits_c = gate_logits if last_only else gate_logits.contiguous()
-        attn_gate = torch.sigmoid(gate_logits_c.view(S, B, out_t, H, D_h).float()).to(x.dtype)
-        ov_units = (normalized * attn_gate).reshape(S, B, out_t, proj)
+        attn_gate = torch.sigmoid(gate_logits_c.view(S, B, out_t, H_v, D_v).float()).to(x.dtype)
+        ov_units = (normalized * attn_gate).reshape(S, B, out_t, v_dim)
         return _blinear(ov_units, self.o_proj)
 
 
@@ -825,7 +839,7 @@ def train_batched(
     base_train_cfg: TrainConfig,
     run_dirs: list[str | Path],
     *,
-    compile_mode: str = "default",
+    compile_mode: str | None = None,
     verbose: bool = False,
 ) -> list[dict]:
     """Train S seeds of the same ``ModelConfig`` together, writing standard per-seed checkpoints."""
@@ -834,6 +848,7 @@ def train_batched(
     if dev.type == "cuda":
         configure_cuda_backend(dev)
     amp_dt = parse_amp_dtype(base_train_cfg.amp_dtype)
+    eff_compile_mode = base_train_cfg.compile_mode if compile_mode is None else compile_mode
     S = len(seeds)
 
     single_models = [build_model(model_cfg, seed=s) for s in seeds]
@@ -845,7 +860,9 @@ def train_batched(
     run_paths = [Path(d) for d in run_dirs]
     for s, rp in zip(seeds, run_paths):
         rp.mkdir(parents=True, exist_ok=True)
-        tc_s = TrainConfig(**{**base_train_cfg.to_dict(), "seed": s, "data_seed": s})
+        tc_s = TrainConfig(
+            **{**base_train_cfg.to_dict(), "seed": s, "data_seed": s, "compile_mode": eff_compile_mode}
+        )
         per_seed_tcs.append(tc_s)
         config_doc = {
             "model_config": model_cfg.to_dict(),
@@ -856,16 +873,16 @@ def train_batched(
         (rp / "config.json").write_text(json.dumps(config_doc, indent=2) + "\n")
 
     use_compile = bool(base_train_cfg.compile) and dev.type in ("cuda", "cpu")
-    use_cudagraph = use_compile and dev.type == "cuda" and compile_mode == "reduce-overhead"
+    use_cudagraph = use_compile and dev.type == "cuda" and eff_compile_mode == "reduce-overhead"
     optimizers = build_batched_optimizers(
         raw_model,
         lr=base_train_cfg.lr,
         compile=use_compile,
-        compile_mode=compile_mode,
+        compile_mode=eff_compile_mode,
         bf16_ns=(dev.type == "cuda" and amp_dt == torch.bfloat16),
     )
     model: nn.Module = (
-        torch.compile(raw_model, mode=compile_mode) if use_compile else raw_model
+        torch.compile(raw_model, mode=eff_compile_mode) if use_compile else raw_model
     )
     schedule = WSDSchedule(
         total_steps=base_train_cfg.steps,

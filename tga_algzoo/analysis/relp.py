@@ -38,7 +38,7 @@ import torch.nn.functional as F
 from relp.ops import relp_bar_router, relp_half, relp_rms_norm, relp_silu
 from relp.rules import HALF_RULE_BETA
 from relp.spec import RouterSpec
-from sprout.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence
+from sprout.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence, l2norm
 
 from tga_algzoo.etaoin.asm import EPS, Listing, PreparedListing
 from tga_algzoo.runtime import configure_cuda_backend
@@ -70,23 +70,30 @@ if _HAS_TRITON:
         row_ptr = x_ptr + offs.to(tl.int64)
         scale = tl.zeros((BLOCK_N,), dtype=tl.float32)
         sum_sq = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        has_nan = tl.zeros((BLOCK_N,), dtype=tl.int1)
+        has_inf = tl.zeros((BLOCK_N,), dtype=tl.int1)
         for _ in range(B):
             v = tl.load(row_ptr, mask=mask, other=0.0).to(tl.float32)
             row_ptr += stride_b
+            has_nan = has_nan | (v != v)  # noqa: PLR0124
             av = tl.abs(v)
-            gt = av > scale
+            is_inf = av == float("inf")
+            has_inf = has_inf | is_inf
+            is_fin_pos = (av > 0.0) & (av < float("inf"))
+            gt = is_fin_pos & (av > scale)
             safe_av = tl.where(gt, av, 1.0)
             safe_sc = tl.where(scale > 0.0, scale, 1.0)
             r_up = scale / safe_av
-            r_dn = av / safe_sc
+            r_dn = tl.where(is_fin_pos, av, 0.0) / safe_sc
             sum_sq = tl.where(
                 gt,
                 sum_sq * (r_up * r_up) + 1.0,
-                tl.where(scale > 0.0, sum_sq + r_dn * r_dn, sum_sq),
+                tl.where(is_fin_pos & (scale > 0.0), sum_sq + r_dn * r_dn, sum_sq),
             )
             scale = tl.where(gt, av, scale)
         rms = tl.sqrt(sum_sq * inv_B) * scale
         res = rms + 0.5 * scale if ADD_HALF_MAX else rms
+        res = tl.where(has_nan, float("nan"), tl.where(has_inf, float("inf"), res))
         tl.store(out_ptr + offs, res, mask=mask)
 
 
@@ -186,35 +193,40 @@ def _tail_agg_tensor(per_batch: torch.Tensor) -> torch.Tensor:
         out_flat = torch.empty(N, dtype=torch.float32, device=pb.device)
         block_n = 256 if N >= 1024 else 128
         grid = ((N + block_n - 1) // block_n,)
-        _tail_agg_lassq_kernel[grid](
-            pb2,
-            out_flat,
-            B,
-            N,
-            pb2.stride(0),
-            1.0 / float(B),
-            ADD_HALF_MAX=(k == 1),
-            BLOCK_N=block_n,
-        )
+        with torch.cuda.device(pb.device):
+            _tail_agg_lassq_kernel[grid](
+                pb2,
+                out_flat,
+                B,
+                N,
+                pb2.stride(0),
+                1.0 / float(B),
+                ADD_HALF_MAX=(k == 1),
+                BLOCK_N=block_n,
+            )
         res = out_flat.view(out_shape)
         if k > 1:
-            return res + 0.5 * _topk_mean_dim0(pb, k, acc_dt)
+            return res + 0.5 * _topk_mean_dim0(pb.abs(), k, acc_dt)
         return res
 
     # Fast pure-PyTorch path (CPU / MPS / float64 / non-Triton / small-N large-B):
     # `vector_norm` reads bf16/fp16 directly into fp32 without materializing intermediate copies.
     rms = torch.linalg.vector_norm(pb, dim=0, dtype=acc_dt) * (1.0 / math.sqrt(B))
-    need_scale = (k == 1) or (acc_dt == torch.float32 and pb.device.type == "cpu")
-    scale = pb.amax(dim=0).to(acc_dt) if need_scale else None
-    if acc_dt == torch.float32 and pb.device.type == "cpu" and scale is not None:
-        bad = (~torch.isfinite(rms)) | ((scale > 0) & (rms == 0))
+    pb_abs = pb.abs() if k >= 1 else None
+    scale = pb_abs.amax(dim=0).to(acc_dt) if (k == 1 and pb_abs is not None) else None
+    if acc_dt in (torch.float32, torch.float64) and bool(((~torch.isfinite(rms)) | (rms == 0)).any().item()):
+        if pb_abs is None:
+            pb_abs = pb.abs()
+        if scale is None:
+            scale = pb_abs.amax(dim=0).to(acc_dt)
+        bad = torch.isfinite(scale) & ((~torch.isfinite(rms)) | ((scale > 0) & (rms == 0)))
         if bool(bad.any().item()):
-            pos_s = scale > 0
-            s_nz = torch.where(pos_s, scale, torch.ones_like(scale))
+            fin_pos = torch.isfinite(scale) & (scale > 0)
+            s_nz = torch.where(fin_pos, scale, torch.ones_like(scale))
             scaled_pb = torch.where(
-                pos_s.unsqueeze(0),
-                pb.float() / s_nz.unsqueeze(0),
-                torch.zeros_like(pb, dtype=torch.float32),
+                fin_pos.unsqueeze(0),
+                pb_abs.to(acc_dt) / s_nz.unsqueeze(0),
+                torch.zeros_like(pb_abs, dtype=acc_dt),
             )
             rms_fb = scaled_pb.pow(2).mean(dim=0).sqrt() * scale
             rms = torch.where(bad, rms_fb, rms)
@@ -224,7 +236,8 @@ def _tail_agg_tensor(per_batch: torch.Tensor) -> torch.Tensor:
     if k == 1:
         assert scale is not None
         return rms + 0.5 * scale
-    return rms + 0.5 * _topk_mean_dim0(pb, k, acc_dt)
+    assert pb_abs is not None
+    return rms + 0.5 * _topk_mean_dim0(pb_abs, k, acc_dt)
 
 
 def _tail_agg(per_batch: torch.Tensor) -> np.ndarray:
@@ -255,36 +268,53 @@ class _StreamingTailAgg:
     def update(self, chunk: torch.Tensor) -> None:
         pb = chunk.detach()
         acc_dt = torch.float32 if pb.dtype in (torch.float16, torch.bfloat16) else pb.dtype
-        c_max = pb.amax(dim=0).to(acc_dt)
+        pb_abs = pb.abs()
+        c_max = pb_abs.amax(dim=0).to(acc_dt)
         c_norm = torch.linalg.vector_norm(pb, dim=0, dtype=acc_dt)
-        if acc_dt == torch.float32 and pb.device.type == "cpu":
-            bad = (~torch.isfinite(c_norm)) | ((c_max > 0) & (c_norm == 0))
+        fin_pos_c = torch.isfinite(c_max) & (c_max > 0)
+        s_c = torch.where(fin_pos_c, c_max, torch.ones_like(c_max))
+        c_norm_scaled = torch.where(
+            torch.isnan(c_max),
+            c_max,
+            torch.where(
+                torch.isinf(c_max),
+                torch.ones_like(c_norm),
+                torch.where(fin_pos_c, c_norm / s_c, torch.zeros_like(c_norm)),
+            ),
+        )
+        if acc_dt in (torch.float32, torch.float64):
+            bad = fin_pos_c & ((~torch.isfinite(c_norm)) | (c_norm == 0))
             if bool(bad.any().item()):
-                pos_c = c_max > 0
-                s_nz = torch.where(pos_c, c_max, torch.ones_like(c_max))
                 scaled_pb = torch.where(
-                    pos_c.unsqueeze(0),
-                    pb.float() / s_nz.unsqueeze(0),
-                    torch.zeros_like(pb, dtype=torch.float32),
+                    fin_pos_c.unsqueeze(0),
+                    pb_abs.to(acc_dt) / s_c.unsqueeze(0),
+                    torch.zeros_like(pb_abs, dtype=acc_dt),
                 )
-                c_norm = torch.where(bad, scaled_pb.pow(2).sum(dim=0).sqrt() * c_max, c_norm)
+                c_norm_scaled_fb = scaled_pb.pow(2).sum(dim=0).sqrt()
+                c_norm_scaled = torch.where(bad, c_norm_scaled_fb, c_norm_scaled)
         if self._scale is None:
             self._scale = c_max
-            pos_s = c_max > 0
-            s_nz = torch.where(pos_s, c_max, torch.ones_like(c_max))
-            r_init = torch.where(pos_s, c_norm / s_nz, torch.zeros_like(c_norm))
-            self._sum_sq_scaled = r_init * r_init
+            self._sum_sq_scaled = c_norm_scaled * c_norm_scaled
         else:
             new_scale = torch.maximum(self._scale, c_max)
-            pos_s = new_scale > 0
-            s_nz = torch.where(pos_s, new_scale, torch.ones_like(new_scale))
-            r_old = torch.where(pos_s, self._scale / s_nz, torch.zeros_like(c_norm))
-            r_new = torch.where(pos_s, c_norm / s_nz, torch.zeros_like(c_norm))
+            fin_pos_new = torch.isfinite(new_scale) & (new_scale > 0)
+            inf_new = torch.isinf(new_scale)
+            s_nz = torch.where(fin_pos_new, new_scale, torch.ones_like(new_scale))
+            r_old = torch.where(
+                inf_new,
+                torch.where(torch.isinf(self._scale), torch.ones_like(c_norm_scaled), torch.zeros_like(c_norm_scaled)),
+                torch.where(fin_pos_new, self._scale / s_nz, torch.zeros_like(c_norm_scaled)),
+            )
+            r_new = torch.where(
+                inf_new,
+                torch.where(torch.isinf(c_max), torch.ones_like(c_norm_scaled), torch.zeros_like(c_norm_scaled)),
+                torch.where(fin_pos_new, c_norm_scaled * (c_max / s_nz), torch.zeros_like(c_norm_scaled)),
+            )
             self._sum_sq_scaled = self._sum_sq_scaled * (r_old * r_old) + r_new * r_new
             self._scale = new_scale
         if self.k > 1:
             ck = min(self.k, pb.shape[0])
-            self._top_chunks.append(_topk_vals_dim0(pb, ck, acc_dt))
+            self._top_chunks.append(_topk_vals_dim0(pb_abs, ck, acc_dt))
 
     def finalize_tensor(self) -> torch.Tensor:
         assert self._scale is not None and self._sum_sq_scaled is not None
@@ -430,19 +460,21 @@ def _conv_tap_attribution(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact unsigned per-tap bGDN conv attribution `[B, Hl, D, K]` for `(q_conv, k_conv, v_conv)`."""
     B, T, C3 = g_pre.shape
-    if w_conv.dtype != g_pre.dtype:
-        w_conv = w_conv.to(g_pre.dtype)
-    K_c = w_conv.shape[-1]
-    tap_b = torch.zeros((B, C3, K_c), dtype=g_pre.dtype, device=g_pre.device)
+    acc_dt = torch.float32 if g_pre.dtype in (torch.float16, torch.bfloat16) else g_pre.dtype
+    x_acc = x_lin.to(acc_dt)
+    g_acc = g_pre.to(acc_dt)
+    w_acc = w_conv.to(acc_dt)
+    K_c = w_acc.shape[-1]
+    tap_b = torch.zeros((B, C3, K_c), dtype=acc_dt, device=g_pre.device)
     for k_idx in range(K_c):
         lag = K_c - 1 - k_idx
         if lag == 0:
-            s_t = (x_lin * g_pre).abs().sum(dim=1)
+            s_t = (x_acc * g_acc).abs().sum(dim=1)
         elif lag < T:
-            s_t = (x_lin[:, : T - lag, :] * g_pre[:, lag:, :]).abs().sum(dim=1)
+            s_t = (x_acc[:, : T - lag, :] * g_acc[:, lag:, :]).abs().sum(dim=1)
         else:
             continue
-        tap_b[:, :, k_idx] = s_t * w_conv[:, k_idx].abs().unsqueeze(0)
+        tap_b[:, :, k_idx] = s_t * w_acc[:, k_idx].abs().unsqueeze(0)
     qc_b, kc_b, vc_b = tap_b.view(B, 3, Hl, D, K_c).unbind(dim=1)
     return qc_b, kc_b, vc_b
 
@@ -621,8 +653,8 @@ def _relp_pass(
         else:
             Hl = len(lh)
             HlD = Hl * D
-            inv_rms_a = torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
-            nr = r * inv_rms_a
+            inv_rms_a = torch.rsqrt(r.detach().to(acc_dt).pow(2).mean(-1, keepdim=True) + EPS)
+            nr = (r.to(acc_dt) * inv_rms_a).to(dtype) if dtype != acc_dt else (r * inv_rms_a)
             if collect_trace:
                 lt["inv_rms_attn"] = inv_rms_a
                 lt["r_attn"] = r.detach()
@@ -665,18 +697,20 @@ def _relp_pass(
                 qs.retain_grad()
                 ks.retain_grad()
                 # Q/K norms keep their true derivative (neuron-lens: include_qk_norms=False)
-                q = qs * torch.rsqrt(qs.pow(2).mean(-1, keepdim=True) + EPS) * gamma_t
-                k = ks * torch.rsqrt(ks.pow(2).mean(-1, keepdim=True) + EPS)
+                qs_acc = qs.to(acc_dt) if dtype != acc_dt else qs
+                ks_acc = ks.to(acc_dt) if dtype != acc_dt else ks
+                q = (qs_acc * torch.rsqrt(qs_acc.pow(2).mean(-1, keepdim=True) + EPS)).to(dtype) * gamma_t
+                k = (ks_acc * torch.rsqrt(ks_acc.pow(2).mean(-1, keepdim=True) + EPS)).to(dtype)
                 q.retain_grad()
                 k.retain_grad()
 
-                # Bilinear scores and softmax keep their true derivative
+                # Bilinear scores and softmax keep their true derivative (promoted to acc_dt for FP16/BF16 stability)
                 q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
                 q_routed_h.retain_grad()
-                scores = torch.matmul(q_routed_h, k.permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
+                scores = torch.matmul(q_routed_h.to(acc_dt), k.to(acc_dt).permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
                 if lst.causal:
                     scores = scores.masked_fill(causal[at], float("-inf"))
-                A = scores.softmax(-1)
+                A = scores.softmax(-1).to(dtype)
 
                 v = v_f.reshape(B, T, Hl, D)
                 g = torch.sigmoid(g_pre)
@@ -780,8 +814,8 @@ def _relp_pass(
                 v_act = v_act.reshape(B, T, Hl, D)
 
                 # L2 norms, alpha/beta, and the delta-rule recurrence keep their true derivative
-                q_full = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + EPS)
-                k = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + EPS)
+                q_full = l2norm(q_act, eps=EPS)
+                k = l2norm(k_act, eps=EPS)
                 q = q_full[:, at]
                 q.retain_grad()
                 k.retain_grad()
@@ -809,7 +843,7 @@ def _relp_pass(
                 # head-channel basis, matching Q/K norms) so denominator-ballast OV channels receive
                 # exact RelP; output gate takes the true product rule with true sigmoid.
                 out_raw.retain_grad()
-                o = F.rms_norm(out_raw, (D,), None, EPS)
+                o = F.rms_norm(out_raw.to(acc_dt), (D,), None, EPS)
                 if o.dtype != dtype:
                     o = o.to(dtype)
                 g = torch.sigmoid(g_pre)
@@ -827,7 +861,7 @@ def _relp_pass(
                 ov_acts.append(act_ov)
                 out_raw_list.append(out_raw)
                 if collect_trace:
-                    inv_rms_o = torch.rsqrt(out_raw.detach().pow(2).mean(-1, keepdim=True) + EPS)
+                    inv_rms_o = torch.rsqrt(out_raw.detach().to(acc_dt).pow(2).mean(-1, keepdim=True) + EPS)
                     lt.update({
                         "qkv_lin": qkv_lin,
                         "raw_a": raw_a,
@@ -880,8 +914,8 @@ def _relp_pass(
         live_mlp_per_layer.append(lm)
         if M > 0 and lm:
             Ml = len(lm)
-            inv_rms_m = torch.rsqrt(r.pow(2).mean(-1, keepdim=True) + EPS).detach()
-            nrm = r * inv_rms_m
+            inv_rms_m = torch.rsqrt(r.detach().to(acc_dt).pow(2).mean(-1, keepdim=True) + EPS)
+            nrm = (r.to(acc_dt) * inv_rms_m).to(dtype) if dtype != acc_dt else (r * inv_rms_m)
             if pl is not None and pl.W_mlp_gu_sub is not None and pl.W_mlp_d_sub is not None:
                 W_gu = pl.W_mlp_gu_sub
                 W_d = pl.W_mlp_d_sub
@@ -954,7 +988,7 @@ def _relp_pass(
     if collect_trace:
         r_out_det = r.detach()
         nr_out_det = nr_out.detach()
-        inv_rms_out = torch.rsqrt(r_out_det.pow(2).mean(-1, keepdim=True) + EPS)
+        inv_rms_out = torch.rsqrt(r_out_det.to(acc_dt).pow(2).mean(-1, keepdim=True) + EPS)
 
     logits: torch.Tensor | None = None
     preds: torch.Tensor | None = None
@@ -979,7 +1013,8 @@ def _relp_pass(
         _z_l, z_pos, z_dir = target_site
         z_dir_t = z_dir.to(device=dev, dtype=dtype)
         z_r = zooid_r if zooid_r is not None else r
-        obj = (z_r[:, z_pos] @ z_dir_t).sum()
+        z_idx = 0 if (z_r.shape[1] == 1 and last and z_pos in (-1, T - 1)) else z_pos
+        obj = (z_r[:, z_idx] @ z_dir_t).sum()
         if collect_trace:
             with torch.no_grad():
                 if need_logits:
@@ -997,8 +1032,17 @@ def _relp_pass(
             nr_det = nr_out.detach()
             nr_eff = nr_det[:, -1:] if (last and nr_det.shape[1] > 1) else nr_det
             nr_flat = nr_eff.reshape(-1, d)
-            if pos_mask is not None and not last:
-                pm = pos_mask.to(device=dev, dtype=acc_dt).reshape(-1)
+            if pos_mask is not None:
+                if last:
+                    if pos_mask.ndim >= 2:
+                        pm_src = pos_mask[:, -1]
+                    elif pos_mask.shape[0] == B:
+                        pm_src = pos_mask
+                    else:
+                        pm_src = pos_mask[-1:].expand(B)
+                    pm = pm_src.to(device=dev, dtype=acc_dt).reshape(-1)
+                else:
+                    pm = pos_mask.to(device=dev, dtype=acc_dt).reshape(-1)
                 nz = pm > 0
                 nr_work = nr_flat[nz]
                 pm_w: torch.Tensor | None = pm[nz]
@@ -1128,18 +1172,18 @@ def _relp_pass(
                 Hl = len(lh)
                 stream_state["lh"][l] = lh
                 ov_g = _g(ov_acts[l])
-                ov_abs = (ov_acts[l].detach() * ov_g).abs()
+                ov_abs = (ov_acts[l].detach().to(acc_dt) * ov_g.to(acc_dt)).abs()
                 if out_raw_list[l] is not None:
                     or_t = out_raw_list[l]
-                    or_abs = (or_t.detach() * _g(or_t)).abs().reshape_as(ov_abs)
+                    or_abs = (or_t.detach().to(acc_dt) * _g(or_t).to(acc_dt)).abs().reshape_as(ov_abs)
                     ov_abs = torch.maximum(ov_abs, or_abs)
                 ov_b = ov_abs.sum(dim=1)
                 stream_state["ov"].setdefault(l, _StreamingTailAgg(total_B)).update(ov_b)
 
-                q_d, g_q = q_list[l].detach(), _g(q_list[l])
+                q_d, g_q = q_list[l].detach().to(acc_dt), _g(q_list[l]).to(acc_dt)
                 q_abs = (q_d * g_q).abs()
                 if qs_list[l] is not None:
-                    qs_d, g_qs = qs_list[l].detach(), _g(qs_list[l])
+                    qs_d, g_qs = qs_list[l].detach().to(acc_dt), _g(qs_list[l]).to(acc_dt)
                     q_abs = torch.maximum(q_abs, (qs_d * g_qs).abs())
                 elif ly.mixer == "bgdn":
                     qg = q_d * g_q
@@ -1147,11 +1191,11 @@ def _relp_pass(
                     q_abs = torch.maximum(q_abs, q_pre_relp.abs())
                 stream_state["q"].setdefault(l, _StreamingTailAgg(total_B)).update(q_abs.sum(dim=1))
 
-                k_d, g_k = k_list[l].detach(), _g(k_list[l])
+                k_d, g_k = k_list[l].detach().to(acc_dt), _g(k_list[l]).to(acc_dt)
                 k_eff = (k_d - k_d.mean(dim=1, keepdim=True)) if ly.mixer == "btga" else k_d
                 k_abs = (k_eff * g_k).abs()
                 if ks_list[l] is not None:
-                    ks_d, g_ks = ks_list[l].detach(), _g(ks_list[l])
+                    ks_d, g_ks = ks_list[l].detach().to(acc_dt), _g(ks_list[l]).to(acc_dt)
                     k_abs = torch.maximum(k_abs, (ks_d * g_ks).abs())
                 elif ly.mixer == "bgdn":
                     kg = k_d * g_k
@@ -1159,7 +1203,7 @@ def _relp_pass(
                     k_abs = torch.maximum(k_abs, k_pre_relp.abs())
                 stream_state["k"].setdefault(l, _StreamingTailAgg(total_B)).update(k_abs.sum(dim=1))
 
-                g_qr = _g(qr_list[l])
+                g_qr = _g(qr_list[l]).to(acc_dt)
                 Tq_l = q_d.shape[1]
                 qa_flat = q_d.abs().transpose(1, 2).reshape(B * Hl, Tq_l, D)
                 ga_flat = g_qr.abs().reshape(B * Hl, Tq_l, D)
@@ -1205,7 +1249,7 @@ def _relp_pass(
                 lm = live_mlp_per_layer[l]
                 stream_state["lm"][l] = lm
                 m_g = _g(mlp_acts[l])
-                m_b = (mlp_acts[l].detach() * m_g).abs().sum(dim=1)
+                m_b = (mlp_acts[l].detach().to(acc_dt) * m_g.to(acc_dt)).abs().sum(dim=1)
                 stream_state["mlp"].setdefault(l, _StreamingTailAgg(total_B)).update(m_b)
         return {}, None
 
@@ -1215,18 +1259,19 @@ def _relp_pass(
         if lh and ov_acts[l] is not None:
             Hl = len(lh)
             ov_g = _g(ov_acts[l])
-            ov_abs = (ov_acts[l].detach() * ov_g).abs()
+            ov_abs = (ov_acts[l].detach().to(acc_dt) * ov_g.to(acc_dt)).abs()
             if out_raw_list[l] is not None:
                 or_t = out_raw_list[l]
-                or_abs = (or_t.detach() * _g(or_t)).abs().reshape_as(ov_abs)
+                or_abs = (or_t.detach().to(acc_dt) * _g(or_t).to(acc_dt)).abs().reshape_as(ov_abs)
                 ov_abs = torch.maximum(ov_abs, or_abs)
             ov_b = ov_abs.sum(dim=1)
             _enqueue("ov", l, lh, _tail_agg_tensor(ov_b), (Hl, D))
 
-            q_d, g_q = q_list[l].detach(), _g(q_list[l])
+            q_d_raw = q_list[l].detach()
+            q_d, g_q = q_d_raw.to(acc_dt), _g(q_list[l]).to(acc_dt)
             q_abs = (q_d * g_q).abs()
             if qs_list[l] is not None:
-                qs_d, g_qs = qs_list[l].detach(), _g(qs_list[l])
+                qs_d, g_qs = qs_list[l].detach().to(acc_dt), _g(qs_list[l]).to(acc_dt)
                 q_abs = torch.maximum(q_abs, (qs_d * g_qs).abs())
             elif ly.mixer == "bgdn":
                 qg = q_d * g_q
@@ -1234,7 +1279,8 @@ def _relp_pass(
                 q_abs = torch.maximum(q_abs, q_pre_relp.abs())
             _enqueue("q", l, lh, _tail_agg_tensor(q_abs.sum(dim=1)), (Hl, D))
 
-            k_d, g_k = k_list[l].detach(), _g(k_list[l])
+            k_d_raw = k_list[l].detach()
+            k_d, g_k = k_d_raw.to(acc_dt), _g(k_list[l]).to(acc_dt)
             if ly.mixer == "btga":
                 # Softmax is shift-invariant across keys: centering k scores key-constant channels at 0
                 # while keeping static positional keys nonzero.
@@ -1244,7 +1290,7 @@ def _relp_pass(
                 k_eff = k_d
             k_abs = (k_eff * g_k).abs()
             if ks_list[l] is not None:
-                ks_d, g_ks = ks_list[l].detach(), _g(ks_list[l])
+                ks_d, g_ks = ks_list[l].detach().to(acc_dt), _g(ks_list[l]).to(acc_dt)
                 k_abs = torch.maximum(k_abs, (ks_d * g_ks).abs())
             elif ly.mixer == "bgdn":
                 kg = k_d * g_k
@@ -1252,7 +1298,7 @@ def _relp_pass(
                 k_abs = torch.maximum(k_abs, k_pre_relp.abs())
             _enqueue("k", l, lh, _tail_agg_tensor(k_abs.sum(dim=1)), (Hl, D))
 
-            g_qr = _g(qr_list[l])  # [B, Hl, Tq, D]
+            g_qr = _g(qr_list[l]).to(acc_dt)  # [B, Hl, Tq, D]
             Tq_l = q_d.shape[1]
             qa_flat = q_d.abs().transpose(1, 2).reshape(B * Hl, Tq_l, D)
             ga_flat = g_qr.abs().reshape(B * Hl, Tq_l, D)
@@ -1306,8 +1352,8 @@ def _relp_pass(
                 lt["ov_grad"] = ov_g.reshape(B, -1, Hl, D)
                 if out_raw_list[l] is not None:
                     lt["out_raw_grad"] = _g(out_raw_list[l])
-                lt["q"] = q_d
-                lt["k"] = k_d
+                lt["q"] = q_d_raw
+                lt["k"] = k_d_raw
                 if ly.mixer == "btga":
                     lt["g_q_pre"] = _g(lt.pop("q_pre"))
                     lt["g_k_pre"] = _g(lt.pop("k_pre"))
@@ -1331,7 +1377,7 @@ def _relp_pass(
         if M > 0 and mlp_acts[l] is not None:
             lm = live_mlp_per_layer[l]
             m_g = _g(mlp_acts[l])
-            m_b = (mlp_acts[l].detach() * m_g).abs().sum(dim=1)
+            m_b = (mlp_acts[l].detach().to(acc_dt) * m_g.to(acc_dt)).abs().sum(dim=1)
             _enqueue("mlp", l, None if len(lm) == M else lm, _tail_agg_tensor(m_b), (len(lm),))
             if collect_trace:
                 lt = layer_traces[l]

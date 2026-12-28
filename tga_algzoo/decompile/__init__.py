@@ -34,10 +34,6 @@ from .dual_lens import (
     EPS,
     _kl_stats,
     _kl_on_off_masked,
-    _precompute_hidden_kl_ref,
-    _precompute_hidden_kl_ref_from_hidden,
-    _kl_stats_hidden,
-    _kl_on_off_masked_hidden,
     _RESERVED_SHRDLU_NAMES,
     _lift_dual_lens_pass,
 )
@@ -341,7 +337,7 @@ def decompile(
     if can_run_ledger:
         ledger_res, verified_ledger_streams = _lift_ledger_peel_loop(
             lst,
-            x,
+            x.to(dev),
             cfg=cfg,
             dt=dt,
             ug_edges=ug_edges,

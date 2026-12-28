@@ -1230,7 +1230,7 @@ def _build_site_metric_factors(
     """Build cached eigendecomposition `(lam [d], Q [d, d])` of downstream importance metric `M_site`.
 
     Combines:
-      1. R-lens readout pullback `R_l^T (W̄_U^T W̄_U) R_l` (reusing `rs_lenses._gram_cache`)
+      1. R-lens readout pullback `R_l^T (W̄_U^T W̄_U) R_l` (reusing `rs_lenses.readout_gram_for`)
       2. Downstream live layer read rows (immediate next sublayer MLP/OV/QK reads)
       3. Downstream live Block AttnRes `router_q` outer products
 
@@ -1243,11 +1243,7 @@ def _build_site_metric_factors(
     if sublayer not in ("attn", "mlp"):
         return None
     W_U_eff = lst.reads if W_U is None else W_U
-    w_key = rs_lenses._w_cache_key(W_U_eff)
-    gram = rs_lenses._gram_cache.get(w_key)
-    if gram is None:
-        gram = lens.readout_gram(W_U_eff)
-        rs_lenses._gram_cache[w_key] = gram
+    gram = rs_lenses.readout_gram_for(W_U_eff)
 
     R = (rs_lenses.R_attn[layer] if sublayer == "attn" else rs_lenses.R_mlp[layer]).astype(np.float64)
     M_r = R.T @ gram.astype(np.float64) @ R

@@ -920,3 +920,268 @@ def test_cli_detranspile_and_transpile(tmp_path):
     _assert_pure_v4(p_rt)
     x, y = sample_batch("prefix_parity", 8, 16, generator=step_generator(91, 0), input_range=2)
     assert torch.equal(shrdlu.eval_program(p_rt, x).preds, y)
+
+
+def test_detranspile_sparse_dict_vadd_vsub_vdiv_regression():
+    """`_vadd`/`_vsub`/`_vdiv` preserve scalar-left + dict-right and dict-left + dict-right semantics."""
+    ns: dict = {}
+    for name in ("_sdiv", "_vadd", "_vsub", "_vdiv"):
+        exec(detranspile._HELPER_DEFS[name], ns)
+    _vadd, _vsub, _vdiv = ns["_vadd"], ns["_vsub"], ns["_vdiv"]
+
+    # _vadd: scalar + dict, dict + scalar, dict + dict
+    assert _vadd(2.0, {"a": 1.0, "b": 3.0}) == {"a": 3.0, "b": 5.0}
+    assert _vadd({"a": 1.0, "b": 3.0}, 2.0) == {"a": 3.0, "b": 5.0}
+    assert _vadd({"a": 1.0}, {"a": 2.0, "b": 4.0}) == {"a": 3.0, "b": 4.0}
+
+    # _vsub: scalar - dict, dict - scalar, dict - dict
+    assert _vsub(10.0, {"a": 1.0, "b": 3.0}) == {"a": 9.0, "b": 7.0}
+    assert _vsub({"a": 1.0, "b": 3.0}, 2.0) == {"a": -1.0, "b": 1.0}
+    assert _vsub({"a": 5.0}, {"a": 2.0, "b": 4.0}) == {"a": 3.0, "b": -4.0}
+
+    # _vdiv: scalar / dict, dict / scalar, dict / dict
+    assert _vdiv(12.0, {"a": 2.0, "b": 4.0}) == {"a": 6.0, "b": 3.0}
+    assert _vdiv({"a": 6.0, "b": 8.0}, 2.0) == {"a": 3.0, "b": 4.0}
+    assert _vdiv({"a": 6.0, "c": 1.0}, {"a": 2.0, "b": 5.0}) == {"a": 3.0}
+
+    # End-to-end tokenizer-backed sparse-out program using scalar-left `+`, `-`, `/` on sparse score dicts
+    src_sp = """(hybrid (n 4) (tokenizer "gpt2") (readout all)
+      (define v (vote (= in "a") (vec "b") 2.0))
+      (define s1 (+ 1.0 v))
+      (define s2 (- 10.0 s1))
+      (/ 14.0 s2))"""
+    p_sp = shrdlu.parse_program(src_sp)
+    py_code = detranspile.detranspile(p_sp, func_name="sparse_ops")
+    fn = detranspile.exec_detranspiled(py_code, func_name="sparse_ops")
+    out = fn(["a", "x"])
+    # At t=0 ("a"): v={"b": 2.0} -> s1={"b": 3.0} -> s2={"b": 7.0} -> 14.0/7.0 = 2.0
+    assert abs(out[0]["b"] - 2.0) < 1e-9
+    assert out[1] == {}
+
+
+def test_detranspile_none_propagation_vadd_vsub_vmul_vdiv_regression():
+    """`_vadd`/`_vsub`/`_vmul`/`_vdiv`/`_vneg` guard `None` elements and scalars in all `list` and `dict` branches."""
+    ns: dict = {}
+    for name in ("_sdiv", "_vadd", "_vsub", "_vmul", "_vdiv", "_vneg"):
+        exec(detranspile._HELPER_DEFS[name], ns)
+    _vadd, _vsub, _vmul, _vdiv, _vneg = ns["_vadd"], ns["_vsub"], ns["_vmul"], ns["_vdiv"], ns["_vneg"]
+
+    # List branches with None elements and None scalars
+    assert _vdiv([None, 6.0], [2.0, None]) == [None, None]
+    assert _vdiv([None, 6.0], 2.0) == [None, 3.0]
+    assert _vdiv([4.0, 6.0], None) == [None, None]
+    assert _vdiv(12.0, [None, 3.0]) == [None, 4.0]
+    assert _vdiv(None, [2.0, 3.0]) == [None, None]
+    assert _vdiv(None, 2.0) is None
+    assert _vdiv(2.0, None) is None
+
+    # Sparse dict branches with None values and None scalars
+    for fn in (_vadd, _vsub, _vmul, _vdiv):
+        assert fn({"a": None, "b": 4.0}, 2.0)["a"] is None
+        assert fn({"a": 2.0}, None) == {"a": None}
+        assert fn(2.0, {"a": None, "b": 4.0})["a"] is None
+        assert fn(None, {"a": 2.0}) == {"a": None}
+        assert fn({"a": None, "b": 4.0}, {"a": 2.0, "b": None}) == {"a": None, "b": None}
+    assert _vneg({"a": None, "b": 3.0}) == {"a": None, "b": -3.0}
+
+    # End-to-end detranspiled program dividing vec containing `'none` and dividing by `'none` scalar
+    src = """(hybrid (n 4) (in 4) (out real) (readout all)
+      (define p (prev in))
+      (define v1 (/ (vec p 4) 2))
+      (define v2 (/ (vec 4 8) (if (none? p) 2 p)))
+      (define v3 (/ 4 (vec (if (none? p) 2 p) 2)))
+      (+ (ref v1 1) (+ (ref v2 0) (ref v3 1))))"""
+    p = shrdlu.parse_program(src)
+    assert shrdlu.check_program(p) == []
+    x = torch.tensor([[1, 2, 1, 2]], dtype=torch.long)
+    rep = detranspile.verify_detranspiled(p, x, atol=1e-6)
+    assert rep["exact"], f"None div mismatch: {rep['agree']} err={rep['max_abs_err']}\n{rep['code']}"
+
+
+def test_detranspile_safe_sdiv_and_recursive_dict_ops_regression():
+    """`_sdiv` matches IEEE-754 masked zero division and `_vadd`/`_vsub`/`_vmul`/`_vdiv`/`_vneg` recurse on nested dict values."""
+    import math
+
+    ns: dict = {}
+    for name in ("_sdiv", "_vadd", "_vsub", "_vmul", "_vdiv", "_vneg"):
+        exec(detranspile._HELPER_DEFS[name], ns)
+    _sdiv, _vadd, _vsub, _vmul, _vdiv, _vneg = (
+        ns["_sdiv"], ns["_vadd"], ns["_vsub"], ns["_vmul"], ns["_vdiv"], ns["_vneg"],
+    )
+
+    # 1. `_sdiv` IEEE-754 edge cases
+    assert _sdiv(1.0, 0.0) == float("inf")
+    assert _sdiv(-1.0, 0.0) == float("-inf")
+    assert math.isnan(_sdiv(0.0, 0.0))
+    assert math.isnan(_sdiv(float("nan"), 0.0))
+    assert _sdiv(None, 0.0) is None
+    assert _sdiv(1.0, None) is None
+    assert _sdiv(6.0, 2.0) == 3.0
+
+    # 2. End-to-end masked-out zero denominator matches `shrdlu.eval_program` without ZeroDivisionError
+    src_masked_div = """(hybrid (n 4) (in 4) (out real) (readout all)
+      (define z (/ 1.0 (real in)))
+      (if (= in 0) 0.0 z))"""
+    p_md = shrdlu.parse_program(src_masked_div)
+    assert shrdlu.check_program(p_md) == []
+    x_md = torch.tensor([[0, 1, 2, 0], [2, 0, 3, 1]], dtype=torch.long)
+    rep_md = detranspile.verify_detranspiled(p_md, x_md, atol=1e-6)
+    assert rep_md["exact"], f"Masked zero div mismatch: {rep_md['agree']} err={rep_md['max_abs_err']}\n{rep_md['code']}"
+
+    # 3. Vector division with masked-out zero denominator
+    src_vdiv_zero = """(hybrid (n 4) (in 4) (out real) (readout all)
+      (define v (/ (vec 1.0 2.0) (real in)))
+      (if (= in 0) 0.0 (ref v 1)))"""
+    p_vd = shrdlu.parse_program(src_vdiv_zero)
+    assert shrdlu.check_program(p_vd) == []
+    rep_vd = detranspile.verify_detranspiled(p_vd, x_md, atol=1e-6)
+    assert rep_vd["exact"], f"Masked vec zero div mismatch: {rep_vd['agree']} err={rep_vd['max_abs_err']}\n{rep_vd['code']}"
+
+    # 4. Recursive dict-of-list operations in `_vadd`, `_vsub`, `_vmul`, `_vdiv`, `_vneg`
+    d1 = {"a": [1.0, 2.0], "c": [3.0, None]}
+    d2 = {"a": [4.0, 5.0], "b": [6.0, -7.0]}
+    assert _vadd(d1, d2) == {"a": [5.0, 7.0], "c": [3.0, None], "b": [6.0, -7.0]}
+    assert _vadd(d1, 10.0) == {"a": [11.0, 12.0], "c": [13.0, None]}
+    assert _vadd(10.0, d2) == {"a": [14.0, 15.0], "b": [16.0, 3.0]}
+    assert _vsub(d1, d2) == {"a": [-3.0, -3.0], "c": [3.0, None], "b": [-6.0, 7.0]}
+    assert _vsub(d1, 1.0) == {"a": [0.0, 1.0], "c": [2.0, None]}
+    assert _vsub(10.0, d2) == {"a": [6.0, 5.0], "b": [4.0, 17.0]}
+    assert _vmul(d1, d2) == {"a": [4.0, 10.0]}
+    assert _vmul(d1, 2.0) == {"a": [2.0, 4.0], "c": [6.0, None]}
+    assert _vmul(2.0, d2) == {"a": [8.0, 10.0], "b": [12.0, -14.0]}
+    assert _vdiv({"a": [8.0, 10.0]}, {"a": [2.0, 5.0], "b": [1.0, 1.0]}) == {"a": [4.0, 2.0]}
+    assert _vdiv({"a": [8.0, 1.0]}, {"a": [2.0, 0.0]}) == {"a": [4.0, float("inf")]}
+    assert _vdiv(12.0, {"a": [3.0, 4.0]}) == {"a": [4.0, 3.0]}
+    assert _vdiv({"a": [6.0, None]}, 2.0) == {"a": [3.0, None]}
+    assert _vneg(d1) == {"a": [-1.0, -2.0], "c": [-3.0, None]}
+
+
+def test_transpile_detranspile_sdiv_roundtrip_regression():
+    """`transpile(detranspile(prog))` recognizes `_sdiv` for dynamic and zero scalar division."""
+    cases = [
+        # Dynamic scalar denominator (may be zero, masked out)
+        """(hybrid (n 4) (in 4) (out real) (readout all)
+          (define z (/ 1.0 (real in)))
+          (if (= in 0) 0.0 z))""",
+        # Literal zero denominator masked out
+        """(hybrid (n 4) (in 4) (out real) (readout all)
+          (define z (/ (real in) 0.0))
+          (if (= in 0) 0.0 (if (< in 4) (real in) z)))""",
+    ]
+    x = torch.tensor([[0, 1, 2, 0], [2, 0, 3, 1]], dtype=torch.long)
+    for src in cases:
+        orig = shrdlu.parse_program(src)
+        assert shrdlu.check_program(orig) == []
+        py_code = detranspile.detranspile(orig)
+        assert "_sdiv(" in py_code
+        rt = transpile.transpile(py_code)
+        _assert_pure_v4(rt)
+        assert shrdlu.check_program(rt) == []
+        ev_orig = shrdlu.eval_program(orig, x)
+        ev_rt = shrdlu.eval_program(rt, x)
+        assert torch.allclose(ev_orig.preds, ev_rt.preds, atol=1e-6)
+
+
+def test_transpile_streaming_loop_vec_of_roundtrip_regression():
+    """Round-5 regression: `vec-of`, `one-hot`, and `scan-dict` refs inside streaming loops round-trip cleanly."""
+    cases = [
+        # `_sdiv` inside `vec-of` referencing `in` (`tok`) in streaming loop
+        """(hybrid (n 6) (in 4) (out 4) (readout all)
+          (vec-of (c 4) (if (= in 0) 0.0 (/ (real c) (real in)))))""",
+        # `_vdiv` on `one-hot` with dynamic divisor in streaming loop
+        """(hybrid (n 6) (in 4) (out 4) (readout all)
+          (if (= in 0) (vec 0.0 0.0 0.0 0.0) (/ (one-hot in 4) in)))""",
+        # `vec-of` reading a `scan-dict` inside streaming loop
+        """(hybrid (n 6) (in 4) (out 4) (readout all)
+          (define d (scan-dict 1 in 1.0))
+          (vec-of (c 4) (ref d c 0.0)))""",
+    ]
+    x = torch.tensor([[0, 1, 2, 3, 1, 0], [2, 1, 0, 3, 2, 1]], dtype=torch.long)
+    for src in cases:
+        orig = shrdlu.parse_program(src)
+        assert shrdlu.check_program(orig) == []
+        py_code = detranspile.detranspile(orig)
+        rt = transpile.transpile(py_code)
+        _assert_pure_v4(rt)
+        assert shrdlu.check_program(rt) == []
+        ev_orig = shrdlu.eval_program(orig, x)
+        ev_rt = shrdlu.eval_program(rt, x)
+        assert torch.allclose(ev_orig.value.data, ev_rt.value.data, atol=1e-6)
+
+    # Nested cross-dict read inside `vec-of`: `d1.get(d2.get(c, 0), 0.0)`
+    src_nested_dict = """
+    @shrdlu_program(arch="hybrid", n=6, vocab=4, out=4, readout="all")
+    def nested_dict_fn(tokens):
+        d1 = {}
+        d2 = {}
+        outputs = []
+        for t, tok in enumerate(tokens):
+            d1[tok] = float(t + 10)
+            d2[tok] = (tok + 1) % 4
+            v = [d1.get(d2.get(c, 0), 0.0) for c in range(4)]
+            outputs.append(v)
+        return outputs
+    """
+    p_nd = transpile.transpile(src_nested_dict)
+    _assert_pure_v4(p_nd)
+    assert shrdlu.check_program(p_nd) == []
+    ev_nd = shrdlu.eval_program(p_nd, x)
+    # Round-trip through detranspile -> transpile as well
+    p_nd_rt = transpile.transpile(detranspile.detranspile(p_nd))
+    assert shrdlu.check_program(p_nd_rt) == []
+    assert torch.allclose(ev_nd.value.data, shrdlu.eval_program(p_nd_rt, x).value.data, atol=1e-6)
+
+    # Comprehension binder shadowing a score-dict variable `c` in `sc_c`
+    src_shadow_sc = """
+    @shrdlu_program(arch="hybrid", n=6, vocab=4, out=4, readout="all")
+    def shadow_sc_fn(tokens):
+        outputs = []
+        for t, tok in enumerate(tokens):
+            c = {}
+            c[tok] = c.get(tok, 0.0) + 1.0
+            v = [float(c) for c in range(4)]
+            outputs.append(v)
+        return outputs
+    """
+    p_sc = transpile.transpile(src_shadow_sc)
+    _assert_pure_v4(p_sc)
+    assert shrdlu.check_program(p_sc) == []
+    ev_sc = shrdlu.eval_program(p_sc, x)
+    assert ev_sc.value.data[0, 0].tolist() == [0.0, 1.0, 2.0, 3.0]
+
+    # Round-7: positional list-comp, generator, and lambda shadowing outer `t`
+    x4 = torch.tensor([[0, 1, 2, 1]], dtype=torch.long)
+    src_pos_lc = """
+    @shrdlu_program(arch="btga", n=4, vocab=4, out=4, readout="all", bidirectional=True, ape=True)
+    def pos_lc_shadow(tokens):
+        n = len(tokens)
+        return [[float(tokens[t]) for t in range(4)] for t in range(n)]
+    """
+    p_plc = transpile.transpile(src_pos_lc)
+    assert shrdlu.check_program(p_plc) == []
+    assert shrdlu.eval_program(p_plc, x4).value.data[0].tolist() == [[0.0, 1.0, 2.0, 1.0]] * 4
+
+    src_pos_sum = """
+    @shrdlu_program(arch="btga", n=4, vocab=4, out="real", readout="all", bidirectional=True, ape=True)
+    def pos_sum_shadow(tokens):
+        n = len(tokens)
+        return [float(sum(tokens[t] for t in range(n))) for t in range(n)]
+    """
+    p_ps = transpile.transpile(src_pos_sum)
+    assert shrdlu.check_program(p_ps) == []
+    assert shrdlu.eval_program(p_ps, x4).value.data[0].tolist() == [4.0, 4.0, 4.0, 4.0]
+
+    src_pos_lam = """
+    @shrdlu_program(arch="btga", n=4, vocab=4, out=4, readout="all", bidirectional=True, ape=True)
+    def pos_lam_shadow(tokens):
+        n = len(tokens)
+        return [max(range(4), key=lambda t: tokens[t]) for t in range(n)]
+    """
+    p_pl = transpile.transpile(src_pos_lam)
+    assert shrdlu.check_program(p_pl) == []
+    assert shrdlu.eval_program(p_pl, x4).preds[0].tolist() == [2, 2, 2, 2]
+
+
+
+
+

@@ -1470,7 +1470,7 @@ def _lift_ledger_pass(
             if not wr_vecs:
                 continue
             sr_sc = max(_peak_ratio(rs_lenses.s_read(pl_i, psub, rv, W_E_np)) for rv in rd_vecs)
-            rr_sc = max(_peak_ratio(rs_lenses.r_read(pl_i, psub, rv, W_U_np_b)) for rv in rd_vecs)
+            rr_sc = max(_peak_ratio(rs_lenses.r_draft_read(pl_i, psub, rv, W_U_np_b)) for rv in rd_vecs)
             sw_sc = max(_peak_ratio(rs_lenses.s_write(pl_i, psub, wv, W_E_np)) for wv in wr_vecs)
             rw_sc = max(_peak_ratio(rs_lenses.r_write(pl_i, psub, wv, W_U_np_b)) for wv in wr_vecs)
             s_rd_th = max(0.25, 2.0 / max(2, lst.vocab))

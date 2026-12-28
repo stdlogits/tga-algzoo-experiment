@@ -961,3 +961,45 @@ def test_relp_a1_output_gate_radial_invariance(arch):
     assert sc["ov"][1, 0, 0] > 0.2
     assert sc["mlp"][0, 0] < 1e-4 * sc["ov"][1, 0, 0]
 
+
+def test_canonical_frame_and_with_mats_streaming_large_d():
+    """Regression: canonical_frame delegates to canonical_frame_with_imp, and
+    canonical_frame_with_mats streams 1D diagonal shares for d >= 128 without [K, d, d] allocation."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=4, arch="hybrid", d_model=128, n_layers=2, n_heads=2, mlp_dim=32)
+    model = build_model(cfg, seed=5).eval()
+    x = frame.inputs(cfg, 8)
+    own = asm.disassemble(model, np.eye(128))
+    sc = relp.relp_attribution(own, x, dtype=torch.float32, device="cpu")
+    run_cpu = asm.interpret(own, x, dtype=torch.float32, device="cpu", slim_cache=True)
+
+    Q_imp, _ = frame.canonical_frame_with_imp(own, x, run=run_cpu, scores=sc, device="cpu")
+    Q_cf = frame.canonical_frame(own, x, run=run_cpu, scores=sc, device="cpu")
+    assert np.array_equal(Q_cf, Q_imp)
+
+    Q_m, W_sh, R_sh = frame.canonical_frame_with_mats(own, x, run=run_cpu, scores=sc, device="cpu")
+    assert np.array_equal(Q_m, Q_imp)
+    assert len(W_sh) > 0 and len(R_sh) > 0
+    W_ref, R_ref = frame.channel_matrices(own, run_cpu, x=x, scores=sc, device="cpu")
+    assert set(W_sh) == set(W_ref) and set(R_sh) == set(R_ref)
+    for k, sh in W_sh.items():
+        assert sh.shape == (128,)
+        assert np.allclose(sh, np.diag(Q_m.T @ W_ref[k] @ Q_m), atol=1e-5)
+    for k, sh in R_sh.items():
+        assert sh.shape == (128,)
+        assert np.allclose(sh, np.diag(Q_m.T @ R_ref[k] @ Q_m), atol=1e-5)
+
+    # _slot_comments_from_mats & disassembly consume streamed 1D shares cleanly!
+    comments = frame._slot_comments_from_mats(W_sh, R_sh, 128)
+    assert comments.count("; (d ") == 128
+
+    gpu_dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else None)
+    if gpu_dev is not None:
+        run_gpu = asm.interpret(own, x, dtype=torch.float32, device=gpu_dev, slim_cache=True)
+        Q_g_imp, _ = frame.canonical_frame_with_imp(own, x, run=run_gpu, scores=sc, device=gpu_dev)
+        Q_g_cf = frame.canonical_frame(own, x, run=run_gpu, scores=sc, device=gpu_dev)
+        Q_g_m, W_g, R_g = frame.canonical_frame_with_mats(own, x, run=run_gpu, scores=sc, device=gpu_dev)
+        assert np.array_equal(Q_g_cf, Q_g_imp)
+        assert np.array_equal(Q_g_m, Q_g_imp)
+        for _k, sh in (*W_g.items(), *R_g.items()):
+            assert sh.shape == (128,) and np.isclose(float(sh.sum()), 1.0, atol=1e-4)
+

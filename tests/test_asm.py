@@ -685,3 +685,242 @@ def test_prepare_listing_slim_prep(cfg, dt):
             assert torch.allclose(sl["mlp write"], rl["mlp write"], atol=1e-12 if dt == torch.float64 else tol, rtol=tol)
             assert torch.allclose(sl["mlp_mu"], rl["mlp_mu"], atol=1e-5, rtol=1e-4)
             assert torch.allclose(sl["mlp_sd"], rl["mlp_sd"], atol=1e-5, rtol=1e-4)
+
+
+def test_parse_nope_continuous_btga_val_bias_roundtrip():
+    """Regression: parse() accepts (bias ...) emitted for NoPE continuous btga listings."""
+    cfg = ModelConfig(
+        task="2nd_argmax",
+        seq_len=4,
+        arch="btga",
+        d_model=6,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        pos_embed=False,
+    )
+    model = build_model(cfg, seed=7).eval()
+    assert model.val_embed is not None and model.val_embed.bias is not None
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    assert lst.val_bias is not None and lst.val_bias.any()
+
+    text = asm.format_listing(lst)
+    assert "(bias " in text
+    parsed = asm.parse(text)
+    assert parsed.val_bias is not None
+    assert np.allclose(parsed.val_bias, lst.val_bias, atol=1e-6)
+
+    rebuilt = asm.assemble(parsed, "2nd_argmax")
+    x = _batch(cfg, 32)
+    with torch.no_grad():
+        assert torch.allclose(rebuilt(x), model(x), atol=1e-5)
+        assert torch.allclose(asm.interpret(parsed, x).logits.float(), model(x), atol=1e-5)
+
+
+def test_disassemble_organism_config_compat_and_guards():
+    """Regression: _listing handles sprout OrganismConfig (vocab_size, use_bilinear=False)
+    and raises clear ValueError for unsupported qk_silu=False or use_bar=False."""
+    from sprout.models import BGDNTransformer as SproutBGDN
+    from sprout.models import BTGATransformer as SproutBTGA
+    from sprout.models import OrganismConfig
+
+    org_btga = OrganismConfig(
+        arch="btga",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        input_type="discrete",
+        vocab_size=5,
+        output_size=4,
+        seq_len=4,
+        use_bilinear=False,
+    )
+    m_btga = SproutBTGA(org_btga).eval()
+    lst_btga = asm.disassemble(m_btga, np.eye(8))
+    assert lst_btga.vocab == 5
+    for ly in lst_btga.layers:
+        assert np.allclose(ly.B, np.broadcast_to(np.eye(4), (2, 4, 4)))
+    x_disc = torch.randint(0, 5, (16, 4), generator=torch.Generator().manual_seed(3))
+    with torch.no_grad():
+        assert torch.allclose(asm.interpret(lst_btga, x_disc).logits.float(), m_btga(x_disc), atol=1e-5)
+
+    org_bgdn = OrganismConfig(
+        arch="bgdn",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        input_type="discrete",
+        vocab_size=5,
+        output_size=4,
+        seq_len=4,
+        use_bilinear=False,
+    )
+    m_bgdn = SproutBGDN(org_bgdn).eval()
+    lst_bgdn = asm.disassemble(m_bgdn, np.eye(8))
+    assert lst_bgdn.vocab == 5
+    with torch.no_grad():
+        assert torch.allclose(asm.interpret(lst_bgdn, x_disc).logits.float(), m_bgdn(x_disc), atol=1e-5)
+
+    m_no_silu = SproutBTGA(OrganismConfig(arch="btga", d_model=8, n_layers=1, n_heads=2, qk_silu=False)).eval()
+    with pytest.raises(ValueError, match="qk_silu"):
+        asm.disassemble(m_no_silu, np.eye(8))
+
+    m_no_bar = SproutBTGA(OrganismConfig(arch="btga", d_model=8, n_layers=1, n_heads=2, use_bar=False)).eval()
+    with pytest.raises(ValueError, match="use_bar"):
+        asm.disassemble(m_no_bar, np.eye(8))
+
+
+@pytest.mark.parametrize("readout", ["all", "last"])
+@pytest.mark.parametrize("nonzero_routers", [False, True])
+def test_bar_residual_patch_routes_through_bank(readout, nonzero_routers):
+    """Regression: residual patch= on BAR models perturbs the writer's owning bank/partial and
+    re-routes via _route_bank (not subtracting 1.0 * delta_write from the routed residual)."""
+    from tga_algzoo.etaoin.interp import _route_bank
+
+    # 3-layer, K_br=2 model: block 0 = L0+L1 (closed bank 1), block 1 = L2 (closed bank 2).
+    cfg = ModelConfig(
+        task="hist",
+        seq_len=4,
+        arch="btga",
+        d_model=6,
+        n_layers=4,
+        n_heads=2,
+        mlp_dim=4,
+        n_blocks=2,
+        layers_per_block=2,
+        readout=readout,
+    )
+    model = build_model(cfg, seed=11).eval()
+    if nonzero_routers:
+        gen = torch.Generator().manual_seed(99)
+        with torch.no_grad():
+            for blk in model.blocks:
+                if blk.attn_router is not None:
+                    blk.attn_router.query.normal_(0, 0.8, generator=gen)
+                    blk.attn_router.bias.normal_(0, 0.5, generator=gen)
+                if blk.mlp_router is not None:
+                    blk.mlp_router.query.normal_(0, 0.8, generator=gen)
+                    blk.mlp_router.bias.normal_(0, 0.5, generator=gen)
+            assert model.readout_router is not None
+            model.readout_router.query.normal_(0, 0.8, generator=gen)
+            model.readout_router.bias.normal_(0, 0.5, generator=gen)
+
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 12)
+    base = asm.interpret(lst, x, dtype=torch.float64)
+    at_out = slice(-1, None) if readout == "last" else slice(None)
+
+    # 1. Patching L0 OV 0.0 -> 0 at ("output", "read"): writer L0 belongs to bank 1 (1 + 0 // 2).
+    p_out = asm.interpret(
+        lst, x, dtype=torch.float64,
+        patch={("output", "read"): {"L0 OV 0.0": torch.zeros(cfg.d_model, dtype=torch.float64)}},
+    )
+    # Explicit reference: subtract L0 OV 0.0 write from bank 1 and re-route readout banks!
+    banks_out = [
+        base.br_banks[k][:, at_out] if (at_out != slice(None) and base.br_banks[k].shape[1] > 1) else base.br_banks[k]
+        for k in range(3)
+    ]
+    banks_out[1] = banks_out[1] - base.writes["L0 OV 0.0"][:, at_out]
+    rq = torch.as_tensor(lst.readout_router[0], dtype=torch.float64)
+    rb = torch.as_tensor(lst.readout_router[1], dtype=torch.float64)
+    r_ref = _route_bank(banks_out, rq, rb)
+    nr_ref = torch.nn.functional.rms_norm(r_ref, (cfg.d_model,), None, asm.EPS)
+    lg_ref = nr_ref @ torch.as_tensor(lst.reads, dtype=torch.float64).T
+    lg_ref = lg_ref[:, -1] if readout == "last" else lg_ref
+    assert torch.allclose(p_out.logits, lg_ref, atol=1e-11)
+
+    # Confirm the old bug (r - 1.0 * delta) disagrees cleanly!
+    r_buggy = base.resid["output"] - base.writes["L0 OV 0.0"][:, at_out]
+    lg_buggy = torch.nn.functional.rms_norm(r_buggy, (cfg.d_model,), None, asm.EPS) @ torch.as_tensor(lst.reads, dtype=torch.float64).T
+    lg_buggy = lg_buggy[:, -1] if readout == "last" else lg_buggy
+    assert not torch.allclose(p_out.logits, lg_buggy, atol=1e-3)
+
+    # 2. Patching L0 OV 0.0 -> 0 at an intra-block open partial read (L1 attn, same block 0):
+    #    comparing single-unit patch vs explicitly zeroing L0 OV 0.0 ONLY inside L1 attn's cell_partial!
+    p_l1 = asm.interpret(
+        lst, x, dtype=torch.float64,
+        patch={("L1 Q 0.0", "q"): {"L0 OV 0.0": torch.zeros(cfg.d_model, dtype=torch.float64)}},
+    )
+    n_fin1, cp1 = base.br_state["L1 attn"]
+    assert n_fin1 == 1 and cp1 is not None
+    rq1 = torch.as_tensor(lst.layers[1].attn_router[0], dtype=torch.float64)
+    rb1 = torch.as_tensor(lst.layers[1].attn_router[1], dtype=torch.float64)
+    r_l1_ref = _route_bank([base.br_banks[0], cp1 - base.writes["L0 OV 0.0"]], rq1, rb1)
+    q_pre_ref = torch.nn.functional.rms_norm(r_l1_ref, (cfg.d_model,), None, asm.EPS) @ torch.as_tensor(lst.layers[1].q[0, 0], dtype=torch.float64)
+    # Reconstruct L1 Q 0.0 pre-norm activation by checking L1 Q 0.0 unit directly!
+    q_act_all = torch.nn.functional.silu(
+        torch.nn.functional.rms_norm(base.resid["L1 attn"], (cfg.d_model,), None, asm.EPS)
+        @ torch.as_tensor(lst.layers[1].q.reshape(6, cfg.d_model), dtype=torch.float64).T
+    ).reshape(x.shape[0], x.shape[1], 2, 3)
+    q_act_all[:, :, 0, 0] = torch.nn.functional.silu(q_pre_ref)
+    q_ref = torch.nn.functional.rms_norm(q_act_all, (3,), None, asm.EPS) * torch.as_tensor(lst.layers[1].gamma, dtype=torch.float64)
+    assert torch.allclose(p_l1.units["L1 Q 0.0"], q_ref[:, :, 0, 0], atol=1e-11)
+
+    # 3. Patching L0 OV 0.0 -> 0 at L2 MLP (L0 is in closed bank 1, while L2 attn is in cell_partial):
+    p_l2m = asm.interpret(
+        lst, x, dtype=torch.float64,
+        patch={("L2 MLP 0", "gate"): {"L0 OV 0.0": torch.zeros(cfg.d_model, dtype=torch.float64)}},
+    )
+    n_fin2m, cp2m = base.br_state["L2 mlp"]
+    assert n_fin2m == 2 and cp2m is not None
+    rq2m = torch.as_tensor(lst.layers[2].mlp_router[0], dtype=torch.float64)
+    rb2m = torch.as_tensor(lst.layers[2].mlp_router[1], dtype=torch.float64)
+    r_l2m_ref = _route_bank([base.br_banks[0], base.br_banks[1] - base.writes["L0 OV 0.0"], cp2m], rq2m, rb2m)
+    nr_l2m_ref = torch.nn.functional.rms_norm(r_l2m_ref, (cfg.d_model,), None, asm.EPS)
+    g_ref = nr_l2m_ref @ torch.as_tensor(lst.layers[2].mlp[0, 0], dtype=torch.float64)
+    u_ref = torch.nn.functional.rms_norm(base.resid["L2 mlp"], (cfg.d_model,), None, asm.EPS) @ torch.as_tensor(lst.layers[2].mlp[0, 1], dtype=torch.float64)
+    assert torch.allclose(p_l2m.units["L2 MLP 0"], torch.nn.functional.silu(g_ref) * u_ref, atol=1e-11)
+
+
+def test_bar_patch_future_block_writer_raises():
+    """Regression (Round-2 P2): patching a future-block BAR writer must raise ValueError rather
+    than clamping its bank index into the current open block."""
+    cfg = ModelConfig(
+        task="hist",
+        seq_len=4,
+        arch="btga",
+        d_model=6,
+        n_layers=4,
+        n_heads=2,
+        mlp_dim=4,
+        n_blocks=2,
+        layers_per_block=2,
+        readout="all",
+    )
+    lst = asm.disassemble(build_model(cfg, seed=17).eval(), np.eye(cfg.d_model))
+    x = _batch(cfg, 8)
+    base = asm.interpret(lst, x, dtype=torch.float32)
+
+    # At ("L0 MLP 0", "gate"), bank 0 is embed and open block 0 (idx 1) holds L0 attn;
+    # both future-block writers (L2 OV 0.0) and same-open-block future/unwritten writers
+    # (L0 MLP 0, L1 OV 0.0, L1 MLP 0) must raise ValueError.
+    for bad_site, bad_writer in (
+        (("L0 MLP 0", "gate"), "L2 OV 0.0"),
+        (("L0 MLP 0", "gate"), "L1 OV 0.0"),
+        (("L0 MLP 0", "gate"), "L0 MLP 0"),
+        (("L1 Q 0.0", "q"), "L1 OV 0.0"),
+        (("L1 Q 0.0", "q"), "L1 MLP 0"),
+    ):
+        with pytest.raises(ValueError, match="has not written before site"):
+            asm.interpret(
+                lst,
+                x,
+                base=base,
+                logits_only=True,
+                dtype=torch.float32,
+                patch={bad_site: {bad_writer: torch.zeros(cfg.d_model, dtype=torch.float32)}},
+            )
+
+    # Sanity check: patching current open block writer L0 OV 0.0 at ("L0 MLP 0", "gate") still works.
+    out_ok = asm.interpret(
+        lst,
+        x,
+        base=base,
+        logits_only=True,
+        dtype=torch.float32,
+        patch={("L0 MLP 0", "gate"): {"L0 OV 0.0": torch.zeros(cfg.d_model, dtype=torch.float32)}},
+    )
+    assert out_ok.logits.shape == base.logits.shape
+

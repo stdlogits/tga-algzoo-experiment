@@ -161,7 +161,7 @@ def train_one(job: tuple[str, str, tuple[int, ...], str, bool, str, str]) -> str
         "compile_mode": compile_mode,
         "amp_dtype": amp_dtype,
     }
-    if len(missing) > 1 and (dev in ("mps", "cuda") or cfg.d_model <= 16):
+    if len(missing) > 1 and (dev.startswith(("mps", "cuda")) or cfg.d_model <= 16):
         m_seeds = [s for s, _ in missing]
         m_dirs = [rd for _, rd in missing]
         tc = TrainConfig(**base_kwargs)

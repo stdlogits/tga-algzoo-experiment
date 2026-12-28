@@ -1172,6 +1172,46 @@ def interpret(
             iv_attn_layers.add(li)
             patch_route_by_l.setdefault(li, []).append((ph, pc, val))
 
+    def _patched_resid(
+        r_slice: torch.Tensor,
+        swap: dict,
+        at: slice,
+        *,
+        cur_site_idx: int,
+        router: tuple[torch.Tensor, torch.Tensor] | None = None,
+        extra: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        for s_name in swap:
+            if s_name.startswith("L"):
+                w_site = _site(s_name)
+                if w_site not in order or order[w_site] >= cur_site_idx:
+                    raise ValueError(
+                        f"Writer {s_name!r} has not written before site {sites_list[cur_site_idx]!r}"
+                    )
+        if not use_br:
+            return r_slice - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+        srcs = [s_b[:, at] if (at != every and s_b.shape[1] > 1) else s_b for s_b in bank_sources]
+        if extra is not None:
+            srcs.append(extra[:, at] if (at != every and extra.shape[1] > 1) else extra)
+        deltas: dict[int, torch.Tensor] = {}
+        for s_name, w_val in swap.items():
+            if s_name in ("token", "x", "bias", "pos"):
+                idx = 0
+            elif s_name.startswith("L"):
+                l_w = int(s_name.split()[0][1:])
+                idx = 1 + l_w // K_br
+            else:
+                raise ValueError(f"Unknown residual writer {s_name!r} for BAR patch")
+            if idx >= len(srcs):
+                raise ValueError(f"Writer {s_name!r} is not present in BAR sources at this site")
+            delta = _get_write(s_name, at) - _at(w_val, at)
+            deltas[idx] = delta if idx not in deltas else (deltas[idx] + delta)
+        for idx, delta in deltas.items():
+            srcs[idx] = srcs[idx] - delta
+        if router is not None:
+            return _route_bank(srcs, router[0], router[1])
+        return sum(srcs[1:], srcs[0])
+
     def reads(
         r_: torch.Tensor,
         nr: torch.Tensor,
@@ -1179,14 +1219,25 @@ def interpret(
         l_idx: int,
         specs: list[tuple[str, str, int]],
         at: slice,
+        *,
+        router: tuple[torch.Tensor, torch.Tensor] | None = None,
+        extra: torch.Tensor | None = None,
     ) -> torch.Tensor:
         out = nr[:, at] @ W.T
         if patch_buckets:
             for kind, side, col_off in specs:
                 entries = patch_buckets.get((l_idx, kind, side))
                 if entries:
+                    cur_site_idx = order[f"L{l_idx} {'mlp' if kind == 'MLP' else 'attn'}"]
                     for u, swap in entries:
-                        rp = r_[:, at] - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+                        rp = _patched_resid(
+                            r_[:, at],
+                            swap,
+                            at,
+                            cur_site_idx=cur_site_idx,
+                            router=router,
+                            extra=extra,
+                        )
                         out[..., col_off + u] = norm(rp) @ W[col_off + u]
         return out
 
@@ -1324,6 +1375,7 @@ def interpret(
                 else:
                     run.layers.append({})
         else:
+            attn_router_t: tuple[torch.Tensor, torch.Tensor] | None = None
             if use_br:
                 if not logits_only:
                     run.br_state[f"L{l} attn"] = (len(bank_sources), cell_partial)
@@ -1335,6 +1387,7 @@ def interpret(
                     else:
                         rq = _to_tensor(ly.attn_router[0], dev, rt_b_dt)
                     rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, rt_b_dt)
+                    attn_router_t = (rq, rb)
                     r = _route_bank(
                         bank_sources,
                         rq,
@@ -1756,8 +1809,13 @@ def interpret(
                     gamma_t = pl.gamma if (pl is not None and pl.gamma is not None) else T_(ly.gamma)
                     Wo = pl.Wo if (pl is not None and pl.Wo is not None) else T_(ly.ov[:, :, 2].reshape(HD, d))
 
-                    q_pre, g_pre = reads(r, nr, W_qg, l, [("Q", "q", 0), ("OV", "gate", HD)], at).split(HD, -1)
-                    k_pre, v = reads(r, nr, W_kv, l, [("K", "k", 0), ("OV", "v", HD)], every).split(HD, -1)
+                    attn_extra = None if opens else cell_partial
+                    q_pre, g_pre = reads(
+                        r, nr, W_qg, l, [("Q", "q", 0), ("OV", "gate", HD)], at, router=attn_router_t, extra=attn_extra
+                    ).split(HD, -1)
+                    k_pre, v = reads(
+                        r, nr, W_kv, l, [("K", "k", 0), ("OV", "v", HD)], every, router=attn_router_t, extra=attn_extra
+                    ).split(HD, -1)
 
                     q_act = F.silu(q_pre.reshape(B, Tq, H, D))
                     q = F.rms_norm(q_act, (D,), None, EPS) * gamma_t
@@ -1858,6 +1916,7 @@ def interpret(
                     dt_b_t = pl.dt_bias_1d if (pl is not None and pl.dt_bias_1d is not None) else _to_tensor(ly.dt_bias, dev, gate_dt)
                     Wo = pl.Wo if (pl is not None and pl.Wo is not None) else T_(ly.ov[:, :, 2].reshape(HD, d))
 
+                    attn_extra = None if opens else cell_partial
                     all_lin = reads(
                         r,
                         nr,
@@ -1865,9 +1924,11 @@ def interpret(
                         l,
                         [("Q", "q", 0), ("K", "k", HD), ("OV", "v", 2 * HD), ("ALPHA", "a", 3 * HD), ("BETA", "b", 3 * HD + H)],
                         every,
+                        router=attn_router_t,
+                        extra=attn_extra,
                     )
                     qkv_lin, raw_a, raw_b = all_lin.split((3 * HD, H, H), dim=-1)
-                    g_pre = reads(r, nr, W_g, l, [("OV", "gate", 0)], at)
+                    g_pre = reads(r, nr, W_g, l, [("OV", "gate", 0)], at, router=attn_router_t, extra=attn_extra)
 
                     q_full, k, v_act = fused_qkv_conv_silu_l2norm(
                         qkv_lin, qkv_conv_t, n_heads=H, head_dim=D, eps=EPS
@@ -2018,6 +2079,7 @@ def interpret(
                     else:
                         run.layers[l].update({k: v for k, v in base.layers[l].items() if k.startswith("mlp")})
             else:
+                mlp_router_t: tuple[torch.Tensor, torch.Tensor] | None = None
                 if use_br:
                     if not logits_only:
                         run.br_state[f"L{l} mlp"] = (len(bank_sources), cell_partial)
@@ -2029,6 +2091,7 @@ def interpret(
                         else:
                             rq = _to_tensor(ly.mlp_router[0], dev, rt_b_dt)
                         rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, rt_b_dt)
+                        mlp_router_t = (rq, rb)
                         r = _route_bank(
                             bank_sources,
                             rq,
@@ -2131,7 +2194,9 @@ def interpret(
                             ly.mlp[:, :2].transpose(1, 0, 2).reshape(2 * M_l, d)
                         )
                         Wd = pl.W_mlp_d if (pl is not None and pl.W_mlp_d is not None) else T_(ly.mlp[:, 2])
-                        gate, up = reads(r, norm(r), W, l, [("MLP", "gate", 0), ("MLP", "up", M_l)], at).split(M_l, -1)
+                        gate, up = reads(
+                            r, norm(r), W, l, [("MLP", "gate", 0), ("MLP", "up", M_l)], at, router=mlp_router_t, extra=cell_partial
+                        ).split(M_l, -1)
                         act = F.silu(gate) * up
                         for ui, name in ablate_buckets.get((l, "MLP"), ()):
                             act[..., ui] = ablated(name, (B, Tq))
@@ -2172,6 +2237,7 @@ def interpret(
                     _append_bank(cell_partial)
                     cell_partial = None
 
+    readout_router_t: tuple[torch.Tensor, torch.Tensor] | None = None
     if use_br:
         if not logits_only:
             run.br_state["output"] = (len(bank_sources), cell_partial)
@@ -2185,6 +2251,7 @@ def interpret(
             else:
                 rq = _to_tensor(lst.readout_router[0], dev, rt_b_dt)
             rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, rt_b_dt)
+            readout_router_t = (rq, rb)
             r = _route_bank(bank_sources, rq, rb, cached=_get_bank_cached(at_f))
         else:
             final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
@@ -2195,7 +2262,7 @@ def interpret(
     swap = patch.get(("output", "read"))
     if swap:
         at = slice(-1, None) if last else every
-        r = r - sum(_get_write(s, at) - _at(w, at) for s, w in swap.items())
+        r = _patched_resid(r, swap, at, cur_site_idx=order["output"], router=readout_router_t, extra=None)
     nr_out = norm(r)
     if return_hidden:
         run.logits = nr_out if lst.readout == "all" else nr_out[:, -1:]

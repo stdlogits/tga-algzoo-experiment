@@ -11,6 +11,8 @@ Delegates all core math to ``stdlogits/core``:
 
 from __future__ import annotations
 
+import weakref
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -112,6 +114,30 @@ def btga_pair_credits(
     """Exact per-``(Q_i, K_j)`` attention-neuron pair credits ``[H, D, D]`` via ``sprout.diagnostics``."""
     assert ly.mixer == "btga"
     B_h = torch.as_tensor(np.ascontiguousarray(ly.B), dtype=q.dtype, device=A.device)
+    if q.shape[1] == 1 and k.shape[1] > 1:
+        dev = A.device
+        w_dt = torch.float64 if (q.dtype == torch.float64 and dev.type != "mps") else torch.float32
+        B, _, H, D = q.shape
+        qf = q.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H, 1, D]
+        kf = k.to(device=dev, dtype=w_dt).permute(0, 2, 1, 3)  # [B, H_kv, T_k, D]
+        if kf.shape[1] != H:
+            if kf.shape[1] < 1 or H % kf.shape[1] != 0:
+                raise ValueError(f"q heads ({H}) must be divisible by k heads ({kf.shape[1]})")
+            kf = kf.repeat_interleave(H // kf.shape[1], dim=1)
+        Af = A.to(device=dev, dtype=w_dt)  # [B, H, 1, T_k]
+        Bf = B_h.to(device=dev, dtype=w_dt)
+        # A single final-position query sees all T_k keys (causal or non-causal), so the uniform
+        # mean over shifted keys is identically zero.
+        kf_shifted = kf - kf.mean(dim=2, keepdim=True)
+        k_mean = torch.matmul(Af, kf_shifted)  # [B, H, 1, D]
+        k2_mean = torch.matmul(Af, kf_shifted.square())
+        k_dev2 = (k2_mean - k_mean.square()).clamp_min(0.0) + k_mean.square()
+        scale = D**-0.5
+        pair_ms = torch.einsum("bhti,bhtj->hij", qf.square(), k_dev2) / max(1, B)
+        rms_credit = (Bf.abs() * scale) * pair_ms.clamp_min(0.0).sqrt()
+        lift = torch.einsum("bhti,bhtj->hij", qf, k_mean) / max(1, B)
+        signed_credit = (Bf * scale) * lift
+        return rms_credit, signed_credit
     return _sprout_btga_pair_credits(q, k, A, qk_bilinear=B_h, causal=causal)
 
 
@@ -151,19 +177,17 @@ def read_metric_matrix(
 ) -> np.ndarray:
     """``[d, d]`` float64 zero-tuning Hessian-floored R-lens read metric via ``rslens.metric.read_metric_matrix``.
 
-    Rescales ``G`` to unit mean diagonal (``tr(G)/d == 1``) so the metric stays strictly
+    Converts raw residual covariance ``S_cov`` to the SPD residual metric ``S = Sigma^{1/2}`` via
+    :func:`rslens.metric.from_cov` before delegating to ``rslens.metric.read_metric_matrix``, then
+    rescales ``G`` to unit mean diagonal (``tr(G)/d == 1``) so the metric stays strictly
     equivariant under arbitrary orthogonal reframings ``Q``.
     """
     Jt = torch.as_tensor(np.ascontiguousarray(J), dtype=torch.float64)
     St = torch.as_tensor(np.ascontiguousarray(S_cov), dtype=torch.float64)
     Gt = torch.as_tensor(np.ascontiguousarray(gram), dtype=torch.float64)
     Ht = torch.as_tensor(np.ascontiguousarray(sigma_in), dtype=torch.float64)
-    # Apply the 1e-4 * mean floor to covariance S_cov for numerical stability on rank-deficient sites,
-    # then delegate the Hessian-floored SPD read metric to rslens.metric.read_metric_matrix.
-    St = 0.5 * (St + St.T)
-    mean_eig = float(St.diagonal().mean().item())
-    St_reg = St + max(1e-12, 1e-4 * max(mean_eig, 0.0)) * torch.eye(St.shape[0], dtype=torch.float64)
-    G = rslens_metric.read_metric_matrix(Jt, St_reg, Gt, Ht, device=device)
+    S_spd, _, _ = rslens_metric.from_cov(St, device=device)
+    G = rslens_metric.read_metric_matrix(Jt, S_spd, Gt, Ht, device=device)
     md = G.diagonal().mean()
     if float(md.item()) > 1e-12:
         G = G / md
@@ -236,6 +260,26 @@ def listing_to_spec(
                 wo = pl.Wo.T
                 gamma_t = pl.gamma
                 B_t = pl.B
+            elif (
+                pl is not None
+                and len(pl.live_q_cols) == D
+                and len(pl.live_k_cols) == D
+                and len(pl.live_ov_cols) == D
+                and pl.W_q_sub is not None
+                and pl.W_k_sub is not None
+                and pl.W_g_sub is not None
+                and pl.W_v_sub is not None
+                and pl.Wo_sub is not None
+                and pl.gamma_sub is not None
+                and pl.B_sub is not None
+            ):
+                wq = pl.W_q_sub
+                wk = pl.W_k_sub
+                w_gate = pl.W_g_sub
+                wv = pl.W_v_sub
+                wo = pl.Wo_sub.T
+                gamma_t = pl.gamma_sub
+                B_t = pl.B_sub
             else:
                 wq = T_(ly.q[lh].reshape(HlD, d))
                 wk = T_(ly.k[lh].reshape(HlD, d))
@@ -377,11 +421,9 @@ def listing_to_spec(
             )
         )
 
-    embed_w = (
-        (prepared.embed if (use_prep and prepared is not None) else T_(lst.embed))
-        if lst.vocab is not None
-        else None
-    )
+    # Always expose the listing's embed weight (even [1, d] for continuous listings) so rslens
+    # preserves `(dev, dt)` when layer 0 has no live mixer or MLP.
+    embed_w = prepared.embed if (use_prep and prepared is not None) else T_(lst.embed)
     pos_w = (
         (prepared.pos if (use_prep and prepared is not None and prepared.pos is not None) else T_(lst.pos))
         if lst.pos_embed
@@ -405,14 +447,22 @@ def listing_to_spec(
     )
 
 
+_W_CACHE_MAX: int = 8
+
+
 @dataclass
 class RSLenses:
     """RelP-linearized dual S-lens (input space) and R-lens (output space) per sublayer.
 
     Exposes float64 NumPy Jacobian/covariance arrays matching ``tga_algzoo``'s decompiler/peeler
-    conventions while delegating all polar, Gram, and read-metric math to ``rslens.metric``:
-    - ``S_attn[l]`` / ``S_mlp[l]``: forward Jacobians ``embed -> L attn/mlp input``
-    - ``R_attn[l]`` / ``R_mlp[l]``: reverse Jacobians ``L attn/mlp output -> final pre-norm``
+    conventions while delegating all polar, Gram, and read-metric math to ``rslens.metric`` and
+    aligning site pairing strictly with :class:`rslens.metric.RSLenses`:
+    - ``S_attn[l]`` (``in[l]``) / ``S_mlp[l]`` (``mid[l]``) / ``S_out_all[l]`` (``out[l]``):
+      forward Jacobians from embedding space to layer ``l``'s attn input, MLP input (attn output),
+      and MLP output.
+    - ``R_in[l]`` / ``R_attn[l]`` / ``R_mid[l]`` / ``R_mlp[l]`` (``out[l]``):
+      reverse Jacobians from layer ``l``'s attn input, attn output, MLP input, and MLP output to
+      final pre-norm.
     """
 
     S_attn: np.ndarray
@@ -436,120 +486,480 @@ class RSLenses:
     HS_mlp_in: np.ndarray | None = None
     HS_out_out: np.ndarray | None = None
     HS_out_in: np.ndarray | None = None
+    S_out_all: np.ndarray | None = None
+    R_in: np.ndarray | None = None
+    R_mid: np.ndarray | None = None
+    HR_in_out: np.ndarray | None = None
+    HR_in_in: np.ndarray | None = None
+    HR_mid_out: np.ndarray | None = None
+    HR_mid_in: np.ndarray | None = None
+    HS_out_all_out: np.ndarray | None = None
+    HS_out_all_in: np.ndarray | None = None
+    is_bar: bool = False
     mean_readout_rw: np.ndarray | None = None
     mean_attn_rw: list[np.ndarray | None] = field(default_factory=list)
     mean_mlp_rw: list[np.ndarray | None] = field(default_factory=list)
     _core: rslens_metric.RSLenses | None = field(default=None, repr=False)
-    _s_cond_cache: dict[tuple[int, str], np.ndarray] = field(default_factory=dict, repr=False)
-    _r_cond_cache: dict[tuple[int, str], np.ndarray] = field(default_factory=dict, repr=False)
-    _polar_cache: dict[tuple[int, str, Any], np.ndarray] = field(default_factory=dict, repr=False)
-    _gram_cache: dict[Any, np.ndarray] = field(default_factory=dict, repr=False)
-    _embed_gram_cache: dict[Any, np.ndarray] = field(default_factory=dict, repr=False)
-    _read_metric_cache: dict[tuple[int, str, Any], np.ndarray] = field(default_factory=dict, repr=False)
+    _s_cond_cache: dict[tuple[str, int], np.ndarray] = field(default_factory=dict, repr=False)
+    _r_cond_cache: dict[tuple[str, int], np.ndarray] = field(default_factory=dict, repr=False)
+    _polar_cache: OrderedDict[
+        tuple[Any, ...],
+        tuple[weakref.ref[torch.Tensor], dict[tuple[str, int], np.ndarray]],
+    ] = field(default_factory=OrderedDict, repr=False)
+    _gram_cache: OrderedDict[
+        tuple[Any, ...],
+        tuple[weakref.ref[torch.Tensor], np.ndarray],
+    ] = field(default_factory=OrderedDict, repr=False)
+    _embed_gram_cache: OrderedDict[
+        tuple[Any, ...],
+        tuple[weakref.ref[torch.Tensor], np.ndarray],
+    ] = field(default_factory=OrderedDict, repr=False)
+    _read_metric_cache: OrderedDict[
+        tuple[Any, ...],
+        tuple[weakref.ref[torch.Tensor], dict[tuple[str, int], np.ndarray]],
+    ] = field(default_factory=OrderedDict, repr=False)
+
+    def clear_caches(self) -> None:
+        self._s_cond_cache.clear()
+        self._r_cond_cache.clear()
+        self._polar_cache.clear()
+        self._gram_cache.clear()
+        self._embed_gram_cache.clear()
+        self._read_metric_cache.clear()
+
+    @property
+    def n_layers(self) -> int:
+        return int(self.S_attn.shape[0])
 
     @staticmethod
-    def _w_cache_key(W: np.ndarray | torch.Tensor) -> tuple[Any, ...]:
+    def _w_cache_key(W: np.ndarray | torch.Tensor) -> tuple[Any, ...] | None:
         if isinstance(W, torch.Tensor):
-            return (id(W), int(W.data_ptr()), int(W._version), tuple(int(s) for s in W.shape), str(W.device), str(W.dtype))
-        if isinstance(W, np.ndarray):
-            return (id(W), int(W.ctypes.data), tuple(int(s) for s in W.shape), str(W.dtype))
-        return (id(W),)
+            return (
+                id(W),
+                int(W.data_ptr()),
+                int(W._version),
+                tuple(int(s) for s in W.shape),
+                str(W.device),
+                str(W.dtype),
+            )
+        return None
 
-    def _mat_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    def _make_w_ref(
+        self,
+        w_key: tuple[Any, ...],
+        W: torch.Tensor,
+    ) -> weakref.ref[torch.Tensor] | None:
+        self_ref = weakref.ref(self)
+
+        def _evict(r: weakref.ref[torch.Tensor]) -> None:
+            owner = self_ref()
+            if owner is not None:
+                for cache in (
+                    owner._gram_cache,
+                    owner._embed_gram_cache,
+                    owner._read_metric_cache,
+                    owner._polar_cache,
+                ):
+                    cur = cache.get(w_key)
+                    if cur is not None and (cur[0] is r or cur[0]() is None):
+                        cache.pop(w_key, None)
+
+        try:
+            return weakref.ref(W, _evict)
+        except TypeError:
+            return None
+
+    def _bucket_for(
+        self,
+        cache: OrderedDict[
+            tuple[Any, ...],
+            tuple[weakref.ref[torch.Tensor], dict[tuple[str, int], np.ndarray]],
+        ],
+        w_key: tuple[Any, ...] | None,
+        W: np.ndarray | torch.Tensor,
+    ) -> dict[tuple[str, int], np.ndarray] | None:
+        if w_key is None or not isinstance(W, torch.Tensor):
+            return None
+        entry = cache.get(w_key)
+        if entry is not None:
+            ref, bucket = entry
+            if ref() is W:
+                cache.move_to_end(w_key)
+                return bucket
+            cache.pop(w_key, None)
+        ref_new = self._make_w_ref(w_key, W)
+        if ref_new is None:
+            return None
+        bucket: dict[tuple[str, int], np.ndarray] = {}
+        cache[w_key] = (ref_new, bucket)
+        cache.move_to_end(w_key)
+        while len(cache) > _W_CACHE_MAX:
+            cache.popitem(last=False)
+        return bucket
+
+    @staticmethod
+    def _resolve_read_point(site: str) -> str:
+        if site in ("attn", "in"):
+            return "in"
+        if site in ("mlp", "mid"):
+            return "mid"
+        if site == "out":
+            return "out"
+        raise ValueError(f"Unknown read site {site!r}; expected 'attn', 'mlp', 'in', 'mid', or 'out'")
+
+    @staticmethod
+    def _resolve_s_write_point(site: str) -> str:
+        if site in ("attn", "mid"):
+            return "mid"
+        if site in ("mlp", "out"):
+            return "out"
+        if site == "in":
+            return "in"
+        raise ValueError(f"Unknown S-write site {site!r}; expected 'attn', 'mlp', 'in', 'mid', or 'out'")
+
+    @staticmethod
+    def _resolve_r_write_point(site: str) -> str:
         if site == "attn":
-            return self.S_attn[l], self.R_attn[l], (None if self.cov_attn is None else self.cov_attn[l])
-        return self.S_mlp[l], self.R_mlp[l], (None if self.cov_mlp is None else self.cov_mlp[l])
+            return "attn"
+        if site == "mid":
+            return "mid"
+        if site in ("mlp", "out"):
+            return "out"
+        if site == "in":
+            return "in"
+        raise ValueError(f"Unknown R-write site {site!r}; expected 'attn', 'mlp', 'in', 'mid', or 'out'")
 
-    def _hs_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray]:
+    def _canon_s_key(self, point: str, l: int) -> tuple[str, int]:
+        li = int(l)
+        if point == "in" and li > 0:
+            return ("out", li - 1)
+        return (point, li)
+
+    def _canon_r_key(self, point: str, l: int) -> tuple[str, int]:
+        li = int(l)
+        if point == "in" and li > 0:
+            has_own_r = self.R_in is not None and li < int(self.R_in.shape[0])
+            has_own_h = self.HR_in_out is not None and li < int(self.HR_in_out.shape[0])
+            if (not has_own_r) and (not has_own_h):
+                return ("out", li - 1)
+        if point == "attn" and (not self.is_bar):
+            return ("mid", li)
+        return (point, li)
+
+    def _s_at(self, point: str, l: int) -> np.ndarray:
+        li = int(l)
+        L = self.n_layers
+        if point == "in":
+            return self.S_attn[li]
+        if point == "mid":
+            return self.S_mlp[li]
+        if point == "out":
+            if self.S_out_all is not None:
+                return self.S_out_all[li]
+            if li + 1 < L:
+                return self.S_attn[li + 1]
+            if self.S_out is not None:
+                return self.S_out
+            return self.S_mlp[li]
+        raise ValueError(f"Unknown S-lens point {point!r}; expected 'in', 'mid', or 'out'")
+
+    def _hs_at(self, point: str, l: int) -> tuple[np.ndarray, np.ndarray]:
+        li = int(l)
+        L = self.n_layers
         d = int(self.S_attn.shape[-1])
         z = np.zeros((d, d), dtype=np.float64)
-        if site == "attn":
-            so = z if self.HS_attn_out is None else self.HS_attn_out[l]
-            si = z if self.HS_attn_in is None else self.HS_attn_in[l]
+        if point == "in":
+            so = z if self.HS_attn_out is None else self.HS_attn_out[li]
+            si = z if self.HS_attn_in is None else self.HS_attn_in[li]
             return so, si
-        so = z if self.HS_mlp_out is None else self.HS_mlp_out[l]
-        si = z if self.HS_mlp_in is None else self.HS_mlp_in[l]
-        return so, si
+        if point == "mid":
+            so = z if self.HS_mlp_out is None else self.HS_mlp_out[li]
+            si = z if self.HS_mlp_in is None else self.HS_mlp_in[li]
+            return so, si
+        if point == "out":
+            if self.HS_out_all_out is not None and self.HS_out_all_in is not None:
+                return self.HS_out_all_out[li], self.HS_out_all_in[li]
+            if li + 1 < L:
+                so = z if self.HS_attn_out is None else self.HS_attn_out[li + 1]
+                si = z if self.HS_attn_in is None else self.HS_attn_in[li + 1]
+                return so, si
+            so = z if self.HS_out_out is None else self.HS_out_out
+            si = z if self.HS_out_in is None else self.HS_out_in
+            return so, si
+        raise ValueError(f"Unknown S-Hessian point {point!r}; expected 'in', 'mid', or 'out'")
 
-    def _hr_pair(self, l: int, site: str) -> tuple[np.ndarray, np.ndarray]:
+    def _r_at(self, point: str, l: int) -> np.ndarray:
+        li = int(l)
+        if point == "in":
+            if self.R_in is not None and li < int(self.R_in.shape[0]):
+                return self.R_in[li]
+            if li > 0:
+                return self.R_mlp[li - 1]
+            return self.R_attn[0]
+        if point == "attn":
+            return self.R_attn[li]
+        if point == "mid":
+            if self.R_mid is not None:
+                return self.R_mid[li]
+            return self.R_attn[li]
+        if point == "out":
+            return self.R_mlp[li]
+        raise ValueError(f"Unknown R-lens point {point!r}; expected 'in', 'attn', 'mid', or 'out'")
+
+    def _hr_at(self, point: str, l: int) -> tuple[np.ndarray, np.ndarray]:
+        li = int(l)
         d = int(self.R_attn.shape[-1])
         z = np.zeros((d, d), dtype=np.float64)
-        if site == "attn":
-            so = z if self.HR_attn_out is None else self.HR_attn_out[l]
-            si = z if self.HR_attn_in is None else self.HR_attn_in[l]
+        if point == "in":
+            if self.HR_in_out is not None and self.HR_in_in is not None and li < int(self.HR_in_out.shape[0]):
+                return self.HR_in_out[li], self.HR_in_in[li]
+            if li > 0:
+                so = z if self.HR_mlp_out is None else self.HR_mlp_out[li - 1]
+                si = z if self.HR_mlp_in is None else self.HR_mlp_in[li - 1]
+                return so, si
+            so = z if self.HR_attn_out is None else self.HR_attn_out[0]
+            si = z if self.HR_attn_in is None else self.HR_attn_in[0]
             return so, si
-        so = z if self.HR_mlp_out is None else self.HR_mlp_out[l]
-        si = z if self.HR_mlp_in is None else self.HR_mlp_in[l]
-        return so, si
+        if point == "attn":
+            so = z if self.HR_attn_out is None else self.HR_attn_out[li]
+            si = z if self.HR_attn_in is None else self.HR_attn_in[li]
+            return so, si
+        if point == "mid":
+            if self.HR_mid_out is not None and self.HR_mid_in is not None:
+                return self.HR_mid_out[li], self.HR_mid_in[li]
+            so = z if self.HR_attn_out is None else self.HR_attn_out[li]
+            si = z if self.HR_attn_in is None else self.HR_attn_in[li]
+            return so, si
+        if point == "out":
+            so = z if self.HR_mlp_out is None else self.HR_mlp_out[li]
+            si = z if self.HR_mlp_in is None else self.HR_mlp_in[li]
+            return so, si
+        raise ValueError(f"Unknown R-Hessian point {point!r}; expected 'in', 'attn', 'mid', or 'out'")
 
-    def _s_cond_for(self, l: int, site: str, W_ref: np.ndarray | torch.Tensor) -> np.ndarray:
-        key = (l, site)
+    def _cov_at(self, point: str, l: int) -> np.ndarray:
+        li = int(l)
+        L = self.n_layers
+        if point == "in":
+            if li == L:
+                return self.cov_out if self.cov_out is not None else np.diag(self.s2_out**2)
+            return self.cov_attn[li] if self.cov_attn is not None else np.diag(self.s2_attn[li] ** 2)
+        if point in ("mid", "attn"):
+            return self.cov_mlp[li] if self.cov_mlp is not None else np.diag(self.s2_mlp[li] ** 2)
+        if point == "out":
+            return self._cov_at("in", li + 1)
+        raise ValueError(f"Unknown covariance point {point!r}; expected 'in', 'attn', 'mid', or 'out'")
+
+    def _embed_gram_for(self, W_E: np.ndarray | torch.Tensor) -> tuple[tuple[Any, ...] | None, np.ndarray]:
+        w_key = self._w_cache_key(W_E)
+        if w_key is None or not isinstance(W_E, torch.Tensor):
+            return None, embed_gram(W_E)
+        entry = self._embed_gram_cache.get(w_key)
+        if entry is not None:
+            ref, gE = entry
+            if ref() is W_E:
+                self._embed_gram_cache.move_to_end(w_key)
+                return w_key, gE
+            self._embed_gram_cache.pop(w_key, None)
+            self._polar_cache.pop(w_key, None)
+        gE = embed_gram(W_E)
+        ref_new = self._make_w_ref(w_key, W_E)
+        if ref_new is not None:
+            self._embed_gram_cache[w_key] = (ref_new, gE)
+            self._embed_gram_cache.move_to_end(w_key)
+            while len(self._embed_gram_cache) > _W_CACHE_MAX:
+                evicted_k, _ = self._embed_gram_cache.popitem(last=False)
+                self._polar_cache.pop(evicted_k, None)
+        return w_key, gE
+
+    def readout_gram_for(self, W_U: torch.Tensor | np.ndarray) -> np.ndarray:
+        """Bounded-cached ``[d, d]`` float64 centred unembedding Gram ``readout_gram(W_U)``."""
+        w_key = self._w_cache_key(W_U)
+        if w_key is None or not isinstance(W_U, torch.Tensor):
+            return readout_gram(W_U)
+        entry = self._gram_cache.get(w_key)
+        if entry is not None:
+            ref, gram = entry
+            if ref() is W_U:
+                self._gram_cache.move_to_end(w_key)
+                return gram
+            self._gram_cache.pop(w_key, None)
+            self._read_metric_cache.pop(w_key, None)
+        gram = readout_gram(W_U)
+        ref_new = self._make_w_ref(w_key, W_U)
+        if ref_new is not None:
+            self._gram_cache[w_key] = (ref_new, gram)
+            self._gram_cache.move_to_end(w_key)
+            while len(self._gram_cache) > _W_CACHE_MAX:
+                evicted_k, _ = self._gram_cache.popitem(last=False)
+                self._read_metric_cache.pop(evicted_k, None)
+        return gram
+
+    def _s_cond_for(self, l: int, point: str, W_ref: np.ndarray | torch.Tensor) -> np.ndarray:
+        key = self._canon_s_key(point, l)
         Sc = self._s_cond_cache.get(key)
         if Sc is None:
-            S, _, _ = self._mat_pair(l, site)
-            so, si = self._hs_pair(l, site)
+            S = self._s_at(key[0], key[1])
+            so, si = self._hs_at(key[0], key[1])
             eigh_dev = W_ref.device if (isinstance(W_ref, torch.Tensor) and W_ref.device.type == "cuda") else None
-            Sc = rslens_hessian.condition_trace_floor(
-                torch.as_tensor(np.ascontiguousarray(S), dtype=torch.float64),
-                torch.as_tensor(np.ascontiguousarray(so), dtype=torch.float64),
-                torch.as_tensor(np.ascontiguousarray(si), dtype=torch.float64),
-                sides="both",
-                power=0.5,
-                device=eigh_dev,
-            ).cpu().numpy()
+            Sc = (
+                rslens_hessian.condition_trace_floor(
+                    torch.as_tensor(np.ascontiguousarray(S), dtype=torch.float64),
+                    torch.as_tensor(np.ascontiguousarray(so), dtype=torch.float64),
+                    torch.as_tensor(np.ascontiguousarray(si), dtype=torch.float64),
+                    sides="both",
+                    power=0.5,
+                    device=eigh_dev,
+                )
+                .cpu()
+                .numpy()
+            )
             self._s_cond_cache[key] = Sc
         return Sc
 
-    def _r_cond_for(self, l: int, site: str, W_ref: np.ndarray | torch.Tensor) -> np.ndarray:
-        key = (l, site)
+    def _r_cond_for(self, l: int, point: str, W_ref: np.ndarray | torch.Tensor) -> np.ndarray:
+        key = self._canon_r_key(point, l)
         Rc = self._r_cond_cache.get(key)
         if Rc is None:
-            _, R, _ = self._mat_pair(l, site)
-            so, si = self._hr_pair(l, site)
+            R = self._r_at(key[0], key[1])
+            so, si = self._hr_at(key[0], key[1])
             eigh_dev = W_ref.device if (isinstance(W_ref, torch.Tensor) and W_ref.device.type == "cuda") else None
-            Rc = rslens_hessian.condition_trace_floor(
-                torch.as_tensor(np.ascontiguousarray(R), dtype=torch.float64),
-                torch.as_tensor(np.ascontiguousarray(so), dtype=torch.float64),
-                torch.as_tensor(np.ascontiguousarray(si), dtype=torch.float64),
-                sides="both",
-                power=0.5,
-                device=eigh_dev,
-            ).cpu().numpy()
+            Rc = (
+                rslens_hessian.condition_trace_floor(
+                    torch.as_tensor(np.ascontiguousarray(R), dtype=torch.float64),
+                    torch.as_tensor(np.ascontiguousarray(so), dtype=torch.float64),
+                    torch.as_tensor(np.ascontiguousarray(si), dtype=torch.float64),
+                    sides="both",
+                    power=0.5,
+                    device=eigh_dev,
+                )
+                .cpu()
+                .numpy()
+            )
             self._r_cond_cache[key] = Rc
         return Rc
 
-    def _polar_for(self, l: int, site: str, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        w_key = self._w_cache_key(W_E)
-        gE = self._embed_gram_cache.get(w_key)
-        if gE is None:
-            gE = embed_gram(W_E)
-            self._embed_gram_cache[w_key] = gE
-        p_key = (l, site, w_key)
-        P = self._polar_cache.get(p_key)
+    def _polar_for(self, l: int, point: str, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
+        w_key, gE = self._embed_gram_for(W_E)
+        bucket = self._bucket_for(self._polar_cache, w_key, W_E)
+        site_key = self._canon_s_key(point, l)
+        P = None if bucket is None else bucket.get(site_key)
         if P is None:
-            S, _, _ = self._mat_pair(l, site)
-            so, _ = self._hs_pair(l, site)
+            S = self._s_at(site_key[0], site_key[1])
+            so, _ = self._hs_at(site_key[0], site_key[1])
             eigh_dev = W_E.device if (isinstance(W_E, torch.Tensor) and W_E.device.type == "cuda") else None
             P = polar_matrix(S, gE, so, device=eigh_dev)
-            self._polar_cache[p_key] = P
+            if bucket is not None:
+                bucket[site_key] = P
         return P
 
-    def _read_metric_for(self, l: int, site: str, W_U: np.ndarray | torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
-        _, R, cov = self._mat_pair(l, site)
+    def _read_metric_for(self, l: int, point: str, W_U: np.ndarray | torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+        site_key = self._canon_r_key(point, l)
+        R = self._r_at(site_key[0], site_key[1])
+        gram = self.readout_gram_for(W_U)
         w_key = self._w_cache_key(W_U)
-        gram = self._gram_cache.get(w_key)
-        if gram is None:
-            gram = readout_gram(W_U)
-            self._gram_cache[w_key] = gram
-        m_key = (l, site, w_key)
-        G = self._read_metric_cache.get(m_key)
+        bucket = self._bucket_for(self._read_metric_cache, w_key, W_U)
+        G = None if bucket is None else bucket.get(site_key)
         if G is None:
-            S_cov = cov if cov is not None else np.diag((self.s2_attn[l] if site == "attn" else self.s2_mlp[l]) ** 2)
-            _, si = self._hr_pair(l, site)
+            S_cov = self._cov_at(site_key[0], site_key[1])
+            _, si = self._hr_at(site_key[0], site_key[1])
             eigh_dev = W_U.device if (isinstance(W_U, torch.Tensor) and W_U.device.type == "cuda") else None
             G = read_metric_matrix(R, S_cov, gram, si, device=eigh_dev)
-            self._read_metric_cache[m_key] = G
+            if bucket is not None:
+                bucket[site_key] = G
         return R, G
+
+    def r_conditioned(self, layer: int, site: str, W_U: torch.Tensor | np.ndarray) -> np.ndarray:
+        """``[d, d]`` float64 two-sided trace-floor conditioned R-lens at ``(layer, site)``."""
+        pt = self._resolve_r_write_point(site)
+        return self._r_cond_for(layer, pt, W_U)
+
+    def s_write_basis(self, layer: int, site: str) -> np.ndarray:
+        """``[d, d]`` float64 post-sublayer S-lens matrix for a writer at ``(layer, site)``."""
+        pt = self._resolve_s_write_point(site)
+        return self._s_at(pt, layer)
+
+    def s_write_dvec(
+        self,
+        layer: int,
+        site: str,
+        vec_d: np.ndarray,
+        W_E: torch.Tensor | np.ndarray,
+    ) -> np.ndarray:
+        """Transport writer residual vector(s) ``vec_d`` (``[d]`` or ``[..., d]``) to embedding space."""
+        pt = self._resolve_s_write_point(site)
+        S_post = self._s_at(pt, layer)
+        P_post = self._polar_for(layer, pt, W_E)
+        v = np.asarray(vec_d, dtype=np.float64)
+        if v.ndim == 1:
+            return S_post.T @ (P_post @ v)
+        return (v @ P_post.T) @ S_post
+
+    def r_write_dvec(
+        self,
+        layer: int,
+        site: str,
+        vec_d: np.ndarray,
+        W_U: torch.Tensor | np.ndarray,
+    ) -> np.ndarray:
+        """Transport writer residual vector(s) ``vec_d`` (``[d]`` or ``[..., d]``) to readout space."""
+        Rc = self.r_conditioned(layer, site, W_U)
+        v = np.asarray(vec_d, dtype=np.float64)
+        if v.ndim == 1:
+            return Rc @ v
+        return v @ Rc.T
+
+    def _resolve_r_draft_point(self, layer: int, site: str) -> tuple[int, str]:
+        """Resolve the pre-sublayer residual-stream (bypass-carrying) R-lens point entering ``(layer, site)``.
+
+        On standard residual stacks this matches :meth:`_resolve_read_point`. On Block AttnRes
+        (``is_bar=True``), ``R_in[l]`` and ``R_mid[l]`` are branch-only Jacobians through ``attn[l]``
+        and ``mlp[l]`` with zero residual bypass, whereas ``R_out[l - 1]`` (for ``attn[l]``, ``l > 0``)
+        and ``R_attn[l]`` (for ``mlp[l]``) carry the pre-sublayer residual stream to readout.
+        """
+        li = int(layer)
+        if site in ("attn", "in"):
+            if self.is_bar:
+                return (li - 1, "out") if li > 0 else (0, "attn")
+            return (li, "in")
+        if site in ("mlp", "mid"):
+            return (li, "attn") if self.is_bar else (li, "mid")
+        if site == "out":
+            return (li, "out")
+        raise ValueError(f"Unknown draft read site {site!r}; expected 'attn', 'mlp', 'in', 'mid', or 'out'")
+
+    def r_draft_conditioned(
+        self,
+        layer: int,
+        site: str,
+        W_U: torch.Tensor | np.ndarray,
+    ) -> np.ndarray:
+        """Conditioned residual-stream R-lens ``[d, d]`` entering ``(layer, site)`` (bypass-carrying on BAR)."""
+        dl, dpt = self._resolve_r_draft_point(layer, site)
+        return self.r_conditioned(dl, dpt, W_U)
+
+    def r_draft_read(
+        self,
+        l: int,
+        site: str,
+        w_read: np.ndarray,
+        W_U: np.ndarray | torch.Tensor,
+    ) -> np.ndarray:
+        """Residual-stream draft R-lens read projection ``[d] -> [V]`` entering ``(l, site)``."""
+        dl, dpt = self._resolve_r_draft_point(l, site)
+        R, G = self._read_metric_for(dl, dpt, W_U)
+        return self._proj(W_U, R @ (G @ np.asarray(w_read, dtype=np.float64)))
+
+    def r_draft_read_batch_tensor(
+        self,
+        l: int,
+        site: str,
+        W_read: np.ndarray,
+        W_U: np.ndarray | torch.Tensor,
+    ) -> torch.Tensor:
+        """Batched residual-stream draft R-lens read projection ``[K, d] -> [K, V]`` entering ``(l, site)``."""
+        dl, dpt = self._resolve_r_draft_point(l, site)
+        R, G = self._read_metric_for(dl, dpt, W_U)
+        return self._proj_batch_tensor(W_U, (np.asarray(W_read, dtype=np.float64) @ G.T) @ R.T)
 
     @staticmethod
     def _proj(W: np.ndarray | torch.Tensor, v: np.ndarray) -> np.ndarray:
@@ -579,35 +989,38 @@ class RSLenses:
         return torch.from_numpy((V.astype(np.float64) @ W.astype(np.float64).T).astype(np.float32))
 
     def s_read(self, l: int, site: str, w_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        Sc = self._s_cond_for(l, site, W_E)
-        return self._proj(W_E, Sc.T @ w_read.astype(np.float64))
+        pt = self._resolve_read_point(site)
+        Sc = self._s_cond_for(l, pt, W_E)
+        return self._proj(W_E, Sc.T @ np.asarray(w_read, dtype=np.float64))
 
     def s_read_batch(self, l: int, site: str, W_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        Sc = self._s_cond_for(l, site, W_E)
+        pt = self._resolve_read_point(site)
+        Sc = self._s_cond_for(l, pt, W_E)
         return self._proj_batch(W_E, np.asarray(W_read, dtype=np.float64) @ Sc)
 
     def s_read_batch_tensor(self, l: int, site: str, W_read: np.ndarray, W_E: np.ndarray | torch.Tensor) -> torch.Tensor:
-        Sc = self._s_cond_for(l, site, W_E)
+        pt = self._resolve_read_point(site)
+        Sc = self._s_cond_for(l, pt, W_E)
         return self._proj_batch_tensor(W_E, np.asarray(W_read, dtype=np.float64) @ Sc)
 
     def s_write(self, l: int, site: str, w_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        S, _, _ = self._mat_pair(l, site)
-        P = self._polar_for(l, site, W_E)
-        return self._proj(W_E, S.T @ (P @ w_write.astype(np.float64)))
+        return self._proj(W_E, self.s_write_dvec(l, site, w_write, W_E))
 
     def s_write_batch(self, l: int, site: str, W_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> np.ndarray:
-        S, _, _ = self._mat_pair(l, site)
-        P = self._polar_for(l, site, W_E)
-        return self._proj_batch(W_E, (np.asarray(W_write, dtype=np.float64) @ P.T) @ S)
+        return self._proj_batch(W_E, self.s_write_dvec(l, site, W_write, W_E))
 
     def s_write_batch_tensor(self, l: int, site: str, W_write: np.ndarray, W_E: np.ndarray | torch.Tensor) -> torch.Tensor:
-        S, _, _ = self._mat_pair(l, site)
-        P = self._polar_for(l, site, W_E)
-        return self._proj_batch_tensor(W_E, (np.asarray(W_write, dtype=np.float64) @ P.T) @ S)
+        return self._proj_batch_tensor(W_E, self.s_write_dvec(l, site, W_write, W_E))
 
     def r_read(self, l: int, site: str, w_read: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
-        R, G = self._read_metric_for(l, site, W_U)
-        return self._proj(W_U, R @ (G @ w_read.astype(np.float64)))
+        pt = self._resolve_read_point(site)
+        R, G = self._read_metric_for(l, pt, W_U)
+        return self._proj(W_U, R @ (G @ np.asarray(w_read, dtype=np.float64)))
+
+    def r_read_batch(self, l: int, site: str, W_read: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
+        pt = self._resolve_read_point(site)
+        R, G = self._read_metric_for(l, pt, W_U)
+        return self._proj_batch(W_U, (np.asarray(W_read, dtype=np.float64) @ G.T) @ R.T)
 
     def r_read_batch_tensor(
         self,
@@ -616,20 +1029,18 @@ class RSLenses:
         W_read: np.ndarray,
         W_U: np.ndarray | torch.Tensor,
     ) -> torch.Tensor:
-        R, G = self._read_metric_for(l, site, W_U)
+        pt = self._resolve_read_point(site)
+        R, G = self._read_metric_for(l, pt, W_U)
         return self._proj_batch_tensor(W_U, (np.asarray(W_read, dtype=np.float64) @ G.T) @ R.T)
 
     def r_write(self, l: int, site: str, w_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
-        Rc = self._r_cond_for(l, site, W_U)
-        return self._proj(W_U, Rc @ w_write.astype(np.float64))
+        return self._proj(W_U, self.r_write_dvec(l, site, w_write, W_U))
 
     def r_write_batch(self, l: int, site: str, W_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> np.ndarray:
-        Rc = self._r_cond_for(l, site, W_U)
-        return self._proj_batch(W_U, np.asarray(W_write, dtype=np.float64) @ Rc.T)
+        return self._proj_batch(W_U, self.r_write_dvec(l, site, W_write, W_U))
 
     def r_write_batch_tensor(self, l: int, site: str, W_write: np.ndarray, W_U: np.ndarray | torch.Tensor) -> torch.Tensor:
-        Rc = self._r_cond_for(l, site, W_U)
-        return self._proj_batch_tensor(W_U, np.asarray(W_write, dtype=np.float64) @ Rc.T)
+        return self._proj_batch_tensor(W_U, self.r_write_dvec(l, site, W_write, W_U))
 
     def s_read_router(
         self,
@@ -639,26 +1050,10 @@ class RSLenses:
         W_E: np.ndarray | torch.Tensor,
     ) -> np.ndarray:
         if sub == "readout" or l is None or l < 0:
-            key = (-1, "readout")
-            Sc = self._s_cond_cache.get(key)
-            if Sc is None:
-                S = self.S_out if self.S_out is not None else self.S_mlp[-1]
-                d = int(S.shape[-1])
-                z = np.zeros((d, d), dtype=np.float64)
-                so = z if self.HS_out_out is None else self.HS_out_out
-                si = z if self.HS_out_in is None else self.HS_out_in
-                eigh_dev = W_E.device if (isinstance(W_E, torch.Tensor) and W_E.device.type == "cuda") else None
-                Sc = rslens_hessian.condition_trace_floor(
-                    torch.as_tensor(np.ascontiguousarray(S), dtype=torch.float64),
-                    torch.as_tensor(np.ascontiguousarray(so), dtype=torch.float64),
-                    torch.as_tensor(np.ascontiguousarray(si), dtype=torch.float64),
-                    sides="both",
-                    power=0.5,
-                    device=eigh_dev,
-                ).cpu().numpy()
-                self._s_cond_cache[key] = Sc
-            return self._proj(W_E, Sc.T @ router_q.astype(np.float64))
-        return self.s_read(l, "attn" if sub == "attn" else "mlp", router_q, W_E)
+            return self.s_read(self.n_layers - 1, "out", router_q, W_E)
+        if sub == "attn":
+            return self.s_read(l, "in", router_q, W_E)
+        return self.s_read(l, "mid", router_q, W_E)
 
     def r_read_router(
         self,
@@ -669,22 +1064,23 @@ class RSLenses:
     ) -> np.ndarray:
         if sub == "readout" or l is None or l < 0:
             d = int(self.s2_out.shape[0])
+            gram = self.readout_gram_for(W_U)
             w_key = self._w_cache_key(W_U)
-            gram = self._gram_cache.get(w_key)
-            if gram is None:
-                gram = readout_gram(W_U)
-                self._gram_cache[w_key] = gram
-            m_key = (-1, "readout", w_key)
-            G = self._read_metric_cache.get(m_key)
+            bucket = self._bucket_for(self._read_metric_cache, w_key, W_U)
+            site_key = ("readout", -1)
+            G = None if bucket is None else bucket.get(site_key)
             if G is None:
-                S_cov = self.cov_out if self.cov_out is not None else np.diag(self.s2_out**2)
+                S_cov = self._cov_at("in", self.n_layers)
                 eigh_dev = W_U.device if (isinstance(W_U, torch.Tensor) and W_U.device.type == "cuda") else None
                 G = read_metric_matrix(
                     np.eye(d, dtype=np.float64), S_cov, gram, np.zeros((d, d), dtype=np.float64), device=eigh_dev
                 )
-                self._read_metric_cache[m_key] = G
-            return self._proj(W_U, G @ router_q.astype(np.float64))
-        return self.r_read(l, "attn" if sub == "attn" else "mlp", router_q, W_U)
+                if bucket is not None:
+                    bucket[site_key] = G
+            return self._proj(W_U, G @ np.asarray(router_q, dtype=np.float64))
+        if sub == "attn":
+            return self.r_read(l, "in", router_q, W_U)
+        return self.r_read(l, "mid", router_q, W_U)
 
 
 @torch.no_grad()
@@ -713,16 +1109,12 @@ def fit_rs_lenses(
     x_sub = x[:max_docs, :max_seq].to(dev)
     B, T = int(x_sub.shape[0]), int(x_sub.shape[1])
     d = lst.d
-    # For causal models, dropping the final token before the primal is exact and saves work.
-    # For bidirectional models, earlier tokens attend to position T-1, so run the full primal
-    # and mask position T-1 out of the Jacobian source/target/seed/read rows instead.
-    drop_last = lst.causal and (T > 1)
-    T_eff = (T - 1) if (T > 1) else T
+    # For causal every-token models, dropping the final token before the primal is exact and saves
+    # work. For bidirectional models and `readout == "last"` models, keep all T positions and leave
+    # row masks as None so rslens accumulates full Hessians aligned with cov_callback.
+    drop_last = lst.causal and (lst.readout != "last") and (T > 1)
+    T_eff = (T - 1) if drop_last else T
     eff_skip = min(int(skip_first), max(0, T_eff - 1))
-    bidir_row_mask: torch.Tensor | None = None
-    if not lst.causal and T > 1:
-        bidir_row_mask = torch.ones(T - eff_skip, dtype=torch.bool, device=dev)
-        bidir_row_mask[-1] = False
 
     spec = listing_to_spec(lst, prepared=prepared, device=dev, dtype=eff_dt)
 
@@ -763,27 +1155,33 @@ def fit_rs_lenses(
         penultimate_r=penultimate_r,
         inject_resid=inj_clean,
         n_probes=n_probes,
-        source_rows=bidir_row_mask,
-        target_rows=bidir_row_mask,
-        seed_rows=bidir_row_mask,
-        read_rows=bidir_row_mask,
+        source_rows=None,
+        target_rows=None,
+        seed_rows=None,
+        read_rows=None,
         acc_device="cpu",
     )
-
-    S_attn = core_rs.S_attn.detach().cpu().numpy().astype(np.float64)
-    S_mlp = core_rs.S_mid.detach().cpu().numpy().astype(np.float64)
-    S_out = core_rs.S_out[-1].detach().cpu().numpy().astype(np.float64)
-    R_attn_t = core_rs.R_attn if core_rs.R_attn is not None else core_rs.R_mid
-    R_attn = R_attn_t.detach().cpu().numpy().astype(np.float64)
-    R_mlp = core_rs.R_out.detach().cpu().numpy().astype(np.float64)
 
     def _np64(t: torch.Tensor) -> np.ndarray:
         return t.detach().cpu().numpy().astype(np.float64)
 
-    HR_attn_out = _np64(core_rs.HR_attn_out if core_rs.HR_attn_out is not None else core_rs.HR_mid_out)
-    HR_attn_in = _np64(core_rs.HR_attn_in if core_rs.HR_attn_in is not None else core_rs.HR_mid_in)
+    S_attn = _np64(core_rs.S_attn)
+    S_mlp = _np64(core_rs.S_mid)
+    S_out_all = _np64(core_rs.S_out)
+    S_out = S_out_all[-1]
+    R_mid = _np64(core_rs.R_mid)
+    R_attn = _np64(core_rs.R_attn) if core_rs.R_attn is not None else R_mid
+    R_mlp = _np64(core_rs.R_out)
+    R_in = None if core_rs.R_in is None else _np64(core_rs.R_in)
+
+    HR_mid_out = _np64(core_rs.HR_mid_out)
+    HR_mid_in = _np64(core_rs.HR_mid_in)
+    HR_attn_out = _np64(core_rs.HR_attn_out) if core_rs.HR_attn_out is not None else HR_mid_out
+    HR_attn_in = _np64(core_rs.HR_attn_in) if core_rs.HR_attn_in is not None else HR_mid_in
     HR_mlp_out = _np64(core_rs.HR_out_out)
     HR_mlp_in = _np64(core_rs.HR_out_in)
+    HR_in_out = None if core_rs.HR_in_out is None else _np64(core_rs.HR_in_out)
+    HR_in_in = None if core_rs.HR_in_in is None else _np64(core_rs.HR_in_in)
 
     z0 = np.zeros((1, d, d), dtype=np.float64)
     HS_out_all_out = _np64(core_rs.HS_out_out)
@@ -795,27 +1193,17 @@ def fit_rs_lenses(
     HS_out_out = HS_out_all_out[-1]
     HS_out_in = HS_out_all_in[-1]
 
-    cov_in = core_rs.cov_in.detach().cpu().numpy().astype(np.float64)
+    cov_in = _np64(core_rs.cov_in)
     cov_attn = cov_in[:-1]
     cov_out = cov_in[-1]
-    cov_mlp = core_rs.cov_mid.detach().cpu().numpy().astype(np.float64)
+    cov_mlp = _np64(core_rs.cov_mid)
     s2_attn = np.sqrt(np.maximum(np.diagonal(cov_attn, axis1=-2, axis2=-1), 0.0))
     s2_mlp = np.sqrt(np.maximum(np.diagonal(cov_mlp, axis1=-2, axis2=-1), 0.0))
     s2_out = np.sqrt(np.maximum(np.diag(cov_out), 0.0))
 
-    mean_ro_rw = (
-        None
-        if core_rs.mean_readout_rw is None
-        else core_rs.mean_readout_rw.detach().cpu().numpy().astype(np.float64)
-    )
-    mean_attn_rw = [
-        None if t is None else t.detach().cpu().numpy().astype(np.float64)
-        for t in core_rs.mean_attn_rw
-    ]
-    mean_mlp_rw = [
-        None if t is None else t.detach().cpu().numpy().astype(np.float64)
-        for t in core_rs.mean_mlp_rw
-    ]
+    mean_ro_rw = None if core_rs.mean_readout_rw is None else _np64(core_rs.mean_readout_rw)
+    mean_attn_rw = [None if t is None else _np64(t) for t in core_rs.mean_attn_rw]
+    mean_mlp_rw = [None if t is None else _np64(t) for t in core_rs.mean_mlp_rw]
 
     return RSLenses(
         S_attn=S_attn,
@@ -839,6 +1227,16 @@ def fit_rs_lenses(
         HS_mlp_in=HS_mlp_in,
         HS_out_out=HS_out_out,
         HS_out_in=HS_out_in,
+        S_out_all=S_out_all,
+        R_in=R_in,
+        R_mid=R_mid,
+        HR_in_out=HR_in_out,
+        HR_in_in=HR_in_in,
+        HR_mid_out=HR_mid_out,
+        HR_mid_in=HR_mid_in,
+        HS_out_all_out=HS_out_all_out,
+        HS_out_all_in=HS_out_all_in,
+        is_bar=bool(core_rs.is_bar),
         mean_readout_rw=mean_ro_rw,
         mean_attn_rw=mean_attn_rw,
         mean_mlp_rw=mean_mlp_rw,

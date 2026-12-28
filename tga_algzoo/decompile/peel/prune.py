@@ -187,7 +187,14 @@ def prune_dead_remainder(
     }
 
 
-def _unit_site(uid: str) -> tuple[int, str] | None:
+def _unit_site(uid: str, *, include_routers: bool = False) -> tuple[int, str] | None:
+    if include_routers:
+        rt = _parse_router_unit(uid)
+        if rt is not None:
+            l_rt, kind_rt = rt
+            if l_rt is not None:
+                return (l_rt, "attn" if kind_rt == "attn_router" else "mlp")
+            return None
     parts = str(uid).rstrip("+-").split()
     if len(parts) != 3 or not parts[0].startswith("L"):
         return None
@@ -275,12 +282,17 @@ def _refresh_prep_rem_layers(
     units: list[str],
     touched: set[int],
 ) -> None:
-    """Refresh only the touched `(layer, sublayer)` slices in `prepared_rem` in-place."""
-    if prepared_rem is None or not touched:
+    """Refresh only the touched `(layer, sublayer)` slices and readout router in `prepared_rem` in-place."""
+    if prepared_rem is None:
         return
+    has_readout_router = False
     edit_parts: dict[int, str] = {}
     for u in units:
-        st_u = _unit_site(u)
+        rt = _parse_router_unit(u)
+        if rt is not None and rt[1] == "readout_router":
+            has_readout_router = True
+            continue
+        st_u = _unit_site(u, include_routers=True)
         if st_u is None or st_u[0] not in touched:
             continue
         lu, subu = st_u
@@ -288,6 +300,12 @@ def _refresh_prep_rem_layers(
         edit_parts[lu] = subu if prev_p is None else (prev_p if prev_p == subu else "both")
     for tl in touched:
         edit_parts.setdefault(tl, "both")
-    new_prep = prepared_rem.with_layers(edit_parts, rem, logits_only=False)
-    for tl in touched:
-        prepared_rem.layers[tl] = new_prep.layers[tl]
+    if edit_parts:
+        new_prep = prepared_rem.with_layers(edit_parts, rem, logits_only=False)
+        for tl in edit_parts:
+            prepared_rem.layers[tl] = new_prep.layers[tl]
+    if has_readout_router:
+        new_rr = prepared_rem.with_readout_router(rem.readout_router)
+        prepared_rem.readout_router_q = new_rr.readout_router_q
+        prepared_rem.readout_router_q_acc = new_rr.readout_router_q_acc
+        prepared_rem.readout_router_b = new_rr.readout_router_b

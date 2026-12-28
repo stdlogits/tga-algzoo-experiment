@@ -604,3 +604,90 @@ def test_ngram_void_fallback_matches_int64_end_to_end(monkeypatch):
 
     _assert_stream_stats_equal(st_i64, st_void)
     assert st_void.ngram_triggers[(0, "mlp", 4, 1, (2, 1, 0))][0][0] == (2, 4, 5)
+
+
+def test_slice_inject_resid_preserves_1d_and_2d_tensors():
+    """`_slice_inject_resid` slices only 3D `[B, T, d]` tensors and never mangles 1D `(d,)` or 2D `(T, d)`."""
+    lst = _make_ngram_detector_listing(vocab=8, seq_len=12)
+    v1 = torch.arange(lst.d, dtype=torch.float32)
+    v2 = torch.arange(12 * lst.d, dtype=torch.float32).reshape(12, lst.d)
+    v3 = torch.arange(20 * 12 * lst.d, dtype=torch.float32).reshape(20, 12, lst.d)
+    inj = {(0, "attn"): v1, (0, "mlp"): v2, (1, "attn"): v3}
+
+    sliced = stream_mine._slice_inject_resid(
+        inj, lst, s=2, e=6, n_docs_raw=20, seq_len=12, dev=torch.device("cpu"), dt=torch.float32
+    )
+    assert sliced is not None
+    assert sliced[(0, "attn")].shape == (lst.d,)
+    assert torch.equal(sliced[(0, "attn")], v1)
+    assert sliced[(0, "mlp")].shape == (12, lst.d)
+    assert torch.equal(sliced[(0, "mlp")], v2)
+    assert sliced[(1, "attn")].shape == (4, 12, lst.d)
+    assert torch.equal(sliced[(1, "attn")], v3[2:6])
+
+
+def test_mine_streaming_corpus_shifted_moments_high_dc_fp32():
+    """Shifted-moment accumulation avoids FP32 catastrophic cancellation on high-DC units."""
+    import math
+
+    from tga_algzoo.etaoin import interp
+
+    lst = _make_ngram_detector_listing(vocab=8, seq_len=8)
+    rng = np.random.default_rng(707)
+    x_np = rng.integers(0, 8, size=(64, 8), dtype=np.int64)
+    x_stream = torch.from_numpy(x_np)
+
+    # Build a unit with constant-norm embeddings so channel 8 is exact constant after RMSNorm
+    # and channel 4 gives a small O(1) variation on top of a ~50,000 DC mean (mean/std > 1e4).
+    lst_dc = copy.deepcopy(lst)
+    lst_dc.embed[:] = 0.0
+    lst_dc.embed[:, 8] = 1.0
+    lst_dc.embed[:, 9] = 1.0
+    eps_sig = 1e-2
+    lst_dc.embed[5, 4] = eps_sig
+    lst_dc.embed[5, 9] = math.sqrt(1.0 - eps_sig * eps_sig)
+    lst_dc.layers[0].ov[:] = 0.0
+    lst_dc.layers[0].mlp[:] = 0.0
+    lst_dc.layers[0].mlp[0, 0, 8] = 80.0
+    lst_dc.layers[0].mlp[0, 1, 8] = 80.0
+    lst_dc.layers[0].mlp[0, 1, 4] = 0.1
+    lst_dc.layers[0].mlp[0, 2, 14] = 1.0
+
+    run_ref = interp.interpret(lst_dc, x_stream, dtype=torch.float32)
+    a_ref = run_ref.layers[0]["mlp"][:, :, 0].double()
+    ref_mean = float(a_ref.mean().item())
+    ref_std = float(a_ref.std(correction=0).item())
+    assert ref_mean > 10_000.0 and ref_mean / ref_std > 1e4
+
+    st = stream_mine.mine_streaming_corpus(
+        lst_dc, x_stream, chunk_size=16, fire_z=2.0, device="cpu", dtype=torch.float32
+    )
+    assert abs(float(st.mlp_mean[0][0]) - ref_mean) / ref_mean < 1e-5
+    assert abs(float(st.mlp_std[0][0]) - ref_std) / ref_std < 1e-3
+
+    # Also test actual FP32 accumulation on MPS if available (and verify shifted vs naive FP32)
+    if torch.backends.mps.is_available():
+        st_mps = stream_mine.mine_streaming_corpus(
+            lst_dc, x_stream, chunk_size=16, fire_z=2.0, device="mps", dtype=torch.float32
+        )
+        assert abs(float(st_mps.mlp_mean[0][0]) - ref_mean) / ref_mean < 1e-5
+        assert abs(float(st_mps.mlp_std[0][0]) - ref_std) / ref_std < 1e-2
+
+    a_f32 = a_ref.float().reshape(-1)
+    naive_var = float(((a_f32.square().mean()) - a_f32.mean().square()).item())
+    sh = a_f32[:128].mean()
+    diff = a_f32 - sh
+    shifted_std = float(((diff.square().mean()) - diff.mean().square()).clamp_min(0.0).sqrt().item())
+    assert abs(shifted_std - ref_std) / ref_std < 1e-3
+    assert abs(math.sqrt(max(naive_var, 0.0)) - ref_std) / ref_std > 0.5
+
+
+def test_mine_streaming_corpus_rejects_float_x_stream():
+    """`mine_streaming_corpus` raises a clear ValueError on floating-point `x_stream`."""
+    import pytest
+
+    lst = _make_ngram_detector_listing(vocab=8, seq_len=8)
+    x_float = torch.randn((8, 8), dtype=torch.float32)
+    with pytest.raises(ValueError, match="integer token IDs"):
+        stream_mine.mine_streaming_corpus(lst, x_float, device="cpu")
+

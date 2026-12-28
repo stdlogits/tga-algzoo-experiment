@@ -2070,5 +2070,234 @@ def test_rename_expr_handles_cond_and_case_clause_heads():
     assert ren_case == ["case", "feat-colon", ["k2", "feat-colon"], ["else", 0]]
 
 
+def test_refresh_prep_rem_layers_handles_routers_and_dtypes():
+    """`_unit_site` & `_refresh_prep_rem_layers` refresh attn/mlp/readout routers cleanly across dtypes."""
+    from tga_algzoo.decompile.peel.prune import (
+        _refresh_prep_rem_layers,
+        _unit_site,
+        _zero_units_inplace,
+        prune_dead_remainder,
+    )
+
+    assert _unit_site("L0 attn_router") is None
+    assert _unit_site("L0 attn_router", include_routers=True) == (0, "attn")
+    assert _unit_site("L1 mlp_router", include_routers=True) == (1, "mlp")
+    assert _unit_site("readout_router", include_routers=True) is None
+
+    # Build a 2-layer BAR listing with non-zero attn_router, mlp_router, and readout_router
+    d, V, n = 8, 4, 4
+    rng = np.random.default_rng(77)
+    layers = []
+    for li in range(2):
+        ly = asm.Layer(
+            mixer="btga",
+            q=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.3,
+            k=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.3,
+            B=np.eye(2, dtype=np.float32)[None],
+            ov=rng.standard_normal((1, 2, 3, d)).astype(np.float32) * 0.3,
+            mlp=rng.standard_normal((2, 3, d)).astype(np.float32) * 0.3,
+            gamma=np.ones((1, 2), dtype=np.float32),
+            attn_router=(
+                (rng.standard_normal(d).astype(np.float32), np.zeros(2, dtype=np.float32))
+                if li == 1
+                else None
+            ),
+            mlp_router=(rng.standard_normal(d).astype(np.float32), np.zeros(2, dtype=np.float32)),
+        )
+        layers.append(ly)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=rng.standard_normal((V, d)).astype(np.float32),
+        pos=None,
+        layers=layers,
+        reads=rng.standard_normal((V, d)).astype(np.float32),
+        routing_block_size=2,
+        readout_router=(rng.standard_normal(d).astype(np.float32), np.zeros(2, dtype=np.float32)),
+    )
+    x = torch.randint(0, V, (4, n), generator=torch.Generator().manual_seed(79))
+
+    for dt in (torch.float64, torch.bfloat16):
+        rem = copy.deepcopy(lst)
+        prep = interp.prepare_listing(rem, device="cpu", dtype=dt, logits_only=False)
+        units = ["L0 OV 0.0", "L0 mlp_router", "L1 attn_router", "readout_router"]
+        touched = _zero_units_inplace(rem, units)
+        _refresh_prep_rem_layers(prep, rem, units, touched)
+
+        assert prep.layers[0].mlp_router_q is not None and float(prep.layers[0].mlp_router_q.abs().max()) == 0.0
+        assert prep.layers[0].mlp_router_q_acc is not None and float(prep.layers[0].mlp_router_q_acc.abs().max()) == 0.0
+        assert prep.layers[1].attn_router_q is not None and float(prep.layers[1].attn_router_q.abs().max()) == 0.0
+        assert prep.readout_router_q is not None and float(prep.readout_router_q.abs().max()) == 0.0
+        assert prep.readout_router_q_acc is not None and float(prep.readout_router_q_acc.abs().max()) == 0.0
+
+        lg_prep = interp.interpret(rem, x, dtype=dt, prepared=prep).logits
+        lg_fresh = interp.interpret(rem, x, dtype=dt).logits
+        assert torch.allclose(lg_prep.float(), lg_fresh.float(), atol=1e-4)
+
+    # Also verify `prune_dead_remainder` -> `_refresh_prep_rem_layers(prep, rem, [], touched)` refreshes routers
+    rem2 = copy.deepcopy(lst)
+    prep2 = interp.prepare_listing(rem2, device="cpu", dtype=torch.float64, logits_only=False)
+    rem2.layers[0].mlp[:, 2, :] = 0.0
+    touched2: set[int] = set()
+    info2 = prune_dead_remainder(rem2, touched_out=touched2)
+    assert info2["dead_routers"] >= 1 and 0 in touched2
+    _refresh_prep_rem_layers(prep2, rem2, [], touched2)
+    assert prep2.layers[0].mlp_router_q is not None and float(prep2.layers[0].mlp_router_q.abs().max()) == 0.0
+
+
+def test_guarded_simplify_round_preserves_cache_on_reject(monkeypatch):
+    """Rejected simplify candidate in `_run_guarded_simplify_round` must not corrupt `disc_cache` or `ckpt.remainder`,
+    and accepted simplify reuses its prepared remainder without redundant recomputation."""
+    from types import SimpleNamespace
+
+    from tga_algzoo.decompile.peel import loop as loop_mod
+    from tga_algzoo.etaoin import simplify as simp_mod
+
+    d, V, n = 8, 4, 4
+    rng = np.random.default_rng(131)
+    ly = asm.Layer(
+        mixer="btga",
+        q=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.2,
+        k=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.2,
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=rng.standard_normal((1, 2, 3, d)).astype(np.float32) * 0.5,
+        mlp=rng.standard_normal((2, 3, d)).astype(np.float32) * 0.5,
+        gamma=np.ones((1, 2), dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=rng.standard_normal((V, d)).astype(np.float32),
+        pos=None, layers=[ly],
+        reads=rng.standard_normal((V, d)).astype(np.float32) * 2.0,
+    )
+    x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(132))
+    ckpt = peel.DecompileCheckpoint(lst)
+    orig_reads_copy = ckpt.remainder.reads.copy()
+
+    def _fake_peel_loop(ckpt_arg, *_a, **_kw):
+        # Simulate 1 corpus commit so Phase D triggers `_run_guarded_simplify_round`.
+        return {
+            "sweeps": [{"committed_count": 1}],
+            "pruned_dead_total": {"dead_ov_channels": 0, "dead_mlp_units": 0},
+            "final": {"cum_kl": 0.0, "cum_tail_kl": 0.0},
+        }
+
+    # 1. Rejection: mutated reads must NOT overwrite `ckpt.remainder` or `disc_cache.prep_rem`
+    def _bad_simplify(listing, *_a, **_kw):
+        bad = copy.deepcopy(listing)
+        bad.reads = -bad.reads
+        return SimpleNamespace(
+            listing=bad,
+            report={"raw": {"units": 4}, "simplified": {"units": 4}, "kl": 5.0, "tail_kl": 5.0},
+            log=[],
+        )
+
+    captured_caches: list = []
+    orig_cache_cls = loop_mod._PeelCache
+
+    def _capture_cache(*a, **kw):
+        c = orig_cache_cls(*a, **kw)
+        captured_caches.append(c)
+        return c
+
+    monkeypatch.setattr(loop_mod, "peel_loop", _fake_peel_loop)
+    monkeypatch.setattr(loop_mod, "_PeelCache", _capture_cache)
+    monkeypatch.setattr(simp_mod, "simplify", _bad_simplify)
+    pcfg = peel.PeelConfig(
+        max_cum_kl=0.05, max_cum_tail_kl=0.25, simplify_first=False, device="cpu", dtype=torch.float32,
+    )
+    out = peel.peel_active_discover(
+        ckpt, x, cfg=pcfg, max_rounds=1, simplify_between_rounds=True, verbose=False,
+    )
+    simp_info = out["rounds"][0]["simplify_round"]
+    assert simp_info is not None and simp_info["accepted"] is False
+    assert np.array_equal(ckpt.remainder.reads, orig_reads_copy)
+    # `disc_cache.prep_rem` must still hold `orig_reads_copy` (NOT the rejected candidate's `-reads`!)
+    assert len(captured_caches) == 1 and captured_caches[0].prep_rem is not None
+    assert np.allclose(captured_caches[0].prep_rem.reads.cpu().numpy(), orig_reads_copy)
+
+    # 2. Acceptance: `_run_guarded_simplify_round` prepares `cand_prep_rem` ONCE and passes it to `eval_cumulative_fidelity`
+    prepped_for_cand: list = []
+    fid_preps_seen: list = []
+    good_ref: dict = {}
+    orig_prep = interp.prepare_listing
+    orig_eval_fid = ckpt.eval_cumulative_fidelity
+
+    def _spy_prep(listing_arg, *a, **kw):
+        pl = orig_prep(listing_arg, *a, **kw)
+        if listing_arg is good_ref.get("lst"):
+            prepped_for_cand.append(pl)
+        return pl
+
+    def _spy_eval_fid(*a, **kw):
+        if kw.get("compute_program_dof") is False:
+            fid_preps_seen.append(kw.get("prepared_rem"))
+        return orig_eval_fid(*a, **kw)
+
+    def _good_simplify(listing, *_a, **_kw):
+        good = copy.deepcopy(listing)
+        good.reads = good.reads * 1.0001
+        good_ref["lst"] = good
+        return SimpleNamespace(
+            listing=good,
+            report={"raw": {"units": 4}, "simplified": {"units": 4}, "kl": 0.0, "tail_kl": 0.0},
+            log=[],
+        )
+
+    captured_caches.clear()
+    monkeypatch.setattr(simp_mod, "simplify", _good_simplify)
+    monkeypatch.setattr(interp, "prepare_listing", _spy_prep)
+    monkeypatch.setattr(ckpt, "eval_cumulative_fidelity", _spy_eval_fid)
+    out_ok = peel.peel_active_discover(
+        ckpt, x, cfg=pcfg, max_rounds=1, max_prompts_per_domain=0, simplify_between_rounds=True, verbose=False,
+    )
+    assert out_ok["rounds"][0]["simplify_round"]["accepted"] is True
+    assert captured_caches[0].prep_rem is not None
+    assert np.allclose(captured_caches[0].prep_rem.reads.cpu().numpy(), ckpt.remainder.reads)
+    # `_run_guarded_simplify_round` passed its locally prepared `cand_prep_rem` into `eval_cumulative_fidelity`
+    # and reused it into `disc_cache.prep_rem` without re-preparing inside the simplify round!
+    assert len(fid_preps_seen) >= 1 and fid_preps_seen[-1] is prepped_for_cand[0]
+
+
+def test_bridges_uses_public_readout_gram_for():
+    """`_build_site_metric_factors` uses public `rs_lenses.readout_gram_for` without touching private `_gram_cache`."""
+    from tga_algzoo.analysis import lens
+    from tga_algzoo.decompile.peel.bridges import _build_site_metric_factors
+
+    d, V, n = 40, 8, 4
+    rng = np.random.default_rng(193)
+    ly = asm.Layer(
+        mixer="btga",
+        q=rng.standard_normal((1, 4, d)).astype(np.float32) * 0.1,
+        k=rng.standard_normal((1, 4, d)).astype(np.float32) * 0.1,
+        B=np.eye(4, dtype=np.float32)[None],
+        ov=rng.standard_normal((1, 4, 3, d)).astype(np.float32) * 0.2,
+        mlp=rng.standard_normal((4, 3, d)).astype(np.float32) * 0.2,
+        gamma=np.ones((1, 4), dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=4, mlp_dim=4, d=d, vocab=V, out=V,
+        embed=rng.standard_normal((V, d)).astype(np.float32),
+        pos=None, layers=[ly],
+        reads=rng.standard_normal((V, d)).astype(np.float32),
+    )
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(194))
+    rs = lens.fit_rs_lenses(lst, x)
+    called = {"n": 0}
+    orig_fn = rs.readout_gram_for
+
+    def _spy(W_U):
+        called["n"] += 1
+        return orig_fn(W_U)
+
+    rs.readout_gram_for = _spy  # type: ignore[method-assign]
+    fac = _build_site_metric_factors(lst, rs, 0, "attn", min_d=33)
+    assert fac is not None and called["n"] == 1
+    assert fac[0].shape == (d,) and fac[1].shape == (d, d)
+
+
+
 
 

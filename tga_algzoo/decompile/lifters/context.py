@@ -1405,7 +1405,7 @@ def _r_read_batch_tensor_for_layer(
     if rs_lenses is None:
         vt = torch.as_tensor(np.ascontiguousarray(W_read * bank_w, dtype=np.float32), device=dev, dtype=dt)
         return vt @ W_U_dt.T
-    return rs_lenses.r_read_batch_tensor(l, site, W_read, W_U_dt)
+    return rs_lenses.r_draft_read_batch_tensor(l, site, W_read, W_U_dt)
 
 
 # --- Single-Site Delta Skip Helpers --------------------------------------------------------------

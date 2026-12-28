@@ -217,15 +217,12 @@ def decompile_prompt(
 
     def _r_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
-            Rc = rs_lenses._r_cond_for(l, site, W_U_dev)
-            return (Rc @ vec_d.astype(np.float64)).astype(np.float32)
+            return rs_lenses.r_write_dvec(l, site, vec_d, W_U_dev).astype(np.float32)
         return (vec_d * _bank_rw(l)).astype(np.float32)
 
     def _s_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
         if rs_lenses is not None:
-            S_l, _, _ = rs_lenses._mat_pair(l, site)
-            P_l = rs_lenses._polar_for(l, site, W_E_dev)
-            return (S_l.T @ (P_l @ vec_d.astype(np.float64))).astype(np.float32)
+            return rs_lenses.s_write_dvec(l, site, vec_d, W_E_dev).astype(np.float32)
         return vec_d.astype(np.float32)
 
     # --- Step 3: Siphonophore Zooid Discovery & Tracing ---
@@ -246,10 +243,8 @@ def decompile_prompt(
             p_idx = min(t_pos, int(r_l.shape[0]) - 1)
             r_vec = r_l[p_idx].to(dev)
             if rs_lenses is not None:
-                R_m = torch.as_tensor(
-                    np.ascontiguousarray(rs_lenses._r_cond_for(l + 1, "attn", W_U_dev), dtype=np.float32),
-                    device=dev,
-                )
+                R_np = rs_lenses.r_draft_conditioned(l + 1, "in", W_U_dev)
+                R_m = torch.as_tensor(np.ascontiguousarray(R_np, dtype=np.float32), device=dev)
                 spine_R_mats[l] = R_m
                 v_sp = r_vec @ R_m.T
             else:

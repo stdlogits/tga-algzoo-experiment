@@ -209,8 +209,7 @@ def _lift_btga_routing_circuits(
         if r_write_dvec is not None:
             return r_write_dvec(li, site, v_d)
         if rs_lenses is not None:
-            R = rs_lenses.R_attn[li] if site == "attn" else rs_lenses.R_mlp[li]
-            return R @ v_d.astype(np.float64)
+            return rs_lenses.r_write_dvec(li, site, v_d, W_U_dt)
         return v_d.astype(np.float64)
 
     def _mat(sn: str) -> None:
@@ -370,7 +369,11 @@ def _lift_btga_routing_circuits(
                         if valid_d.any():
                             b_v, t_v, tok_v = b_i[valid_d], t_i[valid_d], dtok_tr[valid_d]
                             Wo_sel = ly.ov[h, unclaimed_chs, 2].astype(np.float64)
-                            Wo_eff = (Wo_sel @ rs_lenses.R_attn[l].T) if rs_lenses is not None else Wo_sel
+                            Wo_eff = (
+                                Wo_sel @ rs_lenses.r_conditioned(l, "attn", W_U_dt).T
+                                if rs_lenses is not None
+                                else Wo_sel
+                            )
                             u_d = lst.reads[tok_v].astype(np.float64)
                             ov_sel = ov_tr_l[b_v, t_v][:, [h * D + c for c in unclaimed_chs]].astype(np.float64)
                             dots = ov_sel * (u_d @ Wo_eff.T)

@@ -752,78 +752,98 @@ _HELPER_DEFS: dict[str, str] = {
         "    z = (float(b) - float(a)) / float(w)\n"
         "    return 1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, z))))"
     ),
+    "_sdiv": (
+        "def _sdiv(a, b):\n"
+        "    if a is None or b is None:\n"
+        "        return None\n"
+        "    if b == 0:\n"
+        "        return float('inf') if a > 0 else (float('-inf') if a < 0 else float('nan'))\n"
+        "    return a / b"
+    ),
     "_vadd": (
         "def _vadd(a, b):\n"
-        "    if isinstance(a, dict) or isinstance(b, dict):\n"
-        "        out = dict(a) if isinstance(a, dict) else {}\n"
-        "        if isinstance(b, dict):\n"
-        "            for k, v in b.items():\n"
-        "                out[k] = out.get(k, 0.0) + v\n"
-        "        else:\n"
-        "            for k in out:\n"
-        "                out[k] += b\n"
+        "    if isinstance(a, dict) and isinstance(b, dict):\n"
+        "        out = dict(a)\n"
+        "        for k, v in b.items():\n"
+        "            if k in out:\n"
+        "                out[k] = _vadd(out[k], v)\n"
+        "            else:\n"
+        "                z = [0.0] * len(v) if isinstance(v, list) else ({} if isinstance(v, dict) else 0.0)\n"
+        "                out[k] = _vadd(z, v)\n"
         "        return out\n"
+        "    if isinstance(a, dict):\n"
+        "        return {k: _vadd(v, b) for k, v in a.items()}\n"
+        "    if isinstance(b, dict):\n"
+        "        return {k: _vadd(a, v) for k, v in b.items()}\n"
         "    if isinstance(a, list) and isinstance(b, list):\n"
-        "        return [None if (x is None or y is None) else x + y for x, y in zip(a, b)]\n"
+        "        return [_vadd(x, y) for x, y in zip(a, b)]\n"
         "    if isinstance(a, list):\n"
-        "        return [None if (x is None or b is None) else x + b for x in a]\n"
+        "        return [_vadd(x, b) for x in a]\n"
         "    if isinstance(b, list):\n"
-        "        return [None if (a is None or y is None) else a + y for y in b]\n"
+        "        return [_vadd(a, y) for y in b]\n"
         "    return None if (a is None or b is None) else a + b"
     ),
     "_vsub": (
         "def _vsub(a, b):\n"
-        "    if isinstance(a, dict) or isinstance(b, dict):\n"
-        "        out = dict(a) if isinstance(a, dict) else {}\n"
-        "        if isinstance(b, dict):\n"
-        "            for k, v in b.items():\n"
-        "                out[k] = out.get(k, 0.0) - v\n"
-        "        else:\n"
-        "            for k in out:\n"
-        "                out[k] -= b\n"
+        "    if isinstance(a, dict) and isinstance(b, dict):\n"
+        "        out = dict(a)\n"
+        "        for k, v in b.items():\n"
+        "            if k in out:\n"
+        "                out[k] = _vsub(out[k], v)\n"
+        "            else:\n"
+        "                z = [0.0] * len(v) if isinstance(v, list) else ({} if isinstance(v, dict) else 0.0)\n"
+        "                out[k] = _vsub(z, v)\n"
         "        return out\n"
+        "    if isinstance(a, dict):\n"
+        "        return {k: _vsub(v, b) for k, v in a.items()}\n"
+        "    if isinstance(b, dict):\n"
+        "        return {k: _vsub(a, v) for k, v in b.items()}\n"
         "    if isinstance(a, list) and isinstance(b, list):\n"
-        "        return [None if (x is None or y is None) else x - y for x, y in zip(a, b)]\n"
+        "        return [_vsub(x, y) for x, y in zip(a, b)]\n"
         "    if isinstance(a, list):\n"
-        "        return [None if (x is None or b is None) else x - b for x in a]\n"
+        "        return [_vsub(x, b) for x in a]\n"
         "    if isinstance(b, list):\n"
-        "        return [None if (a is None or y is None) else a - y for y in b]\n"
+        "        return [_vsub(a, y) for y in b]\n"
         "    return None if (a is None or b is None) else a - b"
     ),
     "_vmul": (
         "def _vmul(a, b):\n"
         "    if isinstance(a, dict) and isinstance(b, dict):\n"
-        "        return {k: a[k] * b[k] for k in a if k in b}\n"
+        "        return {k: _vmul(a[k], b[k]) for k in a if k in b}\n"
         "    if isinstance(a, dict):\n"
-        "        return {k: v * b for k, v in a.items()}\n"
+        "        return {k: _vmul(v, b) for k, v in a.items()}\n"
         "    if isinstance(b, dict):\n"
-        "        return {k: a * v for k, v in b.items()}\n"
+        "        return {k: _vmul(a, v) for k, v in b.items()}\n"
         "    if isinstance(a, list) and isinstance(b, list):\n"
-        "        return [None if (x is None or y is None) else x * y for x, y in zip(a, b)]\n"
+        "        return [_vmul(x, y) for x, y in zip(a, b)]\n"
         "    if isinstance(a, list):\n"
-        "        return [None if (x is None or b is None) else x * b for x in a]\n"
+        "        return [_vmul(x, b) for x in a]\n"
         "    if isinstance(b, list):\n"
-        "        return [None if (a is None or y is None) else a * y for y in b]\n"
+        "        return [_vmul(a, y) for y in b]\n"
         "    return None if (a is None or b is None) else a * b"
     ),
     "_vdiv": (
         "def _vdiv(a, b):\n"
+        "    if isinstance(a, dict) and isinstance(b, dict):\n"
+        "        return {k: _vdiv(a[k], b[k]) for k in a if k in b}\n"
         "    if isinstance(a, dict):\n"
-        "        return {k: v / b for k, v in a.items()}\n"
+        "        return {k: _vdiv(v, b) for k, v in a.items()}\n"
+        "    if isinstance(b, dict):\n"
+        "        return {k: _vdiv(a, v) for k, v in b.items()}\n"
         "    if isinstance(a, list) and isinstance(b, list):\n"
-        "        return [x / y for x, y in zip(a, b)]\n"
+        "        return [_vdiv(x, y) for x, y in zip(a, b)]\n"
         "    if isinstance(a, list):\n"
-        "        return [x / b for x in a]\n"
+        "        return [_vdiv(x, b) for x in a]\n"
         "    if isinstance(b, list):\n"
-        "        return [a / y for y in b]\n"
-        "    return None if (a is None or b is None) else a / b"
+        "        return [_vdiv(a, y) for y in b]\n"
+        "    return _sdiv(a, b)"
     ),
     "_vneg": (
         "def _vneg(a):\n"
         "    if isinstance(a, dict):\n"
-        "        return {k: -v for k, v in a.items()}\n"
+        "        return {k: _vneg(v) for k, v in a.items()}\n"
         "    if isinstance(a, list):\n"
-        "        return [None if x is None else -x for x in a]\n"
+        "        return [_vneg(x) for x in a]\n"
         "    return None if a is None else -a"
     ),
     "_vmax": (
@@ -978,6 +998,8 @@ class _Detranspiler:
             if name == "_soft_if":
                 self._use_helper("_vadd")
                 self._use_helper("_vmul")
+            if name == "_vdiv":
+                self._use_helper("_sdiv")
             self.helpers.append(_HELPER_DEFS[name])
         return name
 
@@ -2705,9 +2727,12 @@ class _Detranspiler:
             if at.kind == "vec" or bt.kind == "vec":
                 self._use_helper("_vdiv")
                 return f"_vdiv({a_py}, {b_py})"
-            if at.nullable or bt.nullable:
-                return self._nullable_binop(a_py, b_py, at, bt, "/")
-            return f"({a_py} / {b_py})"
+            if shrdlu._is_num(expr[2]) and math.isfinite(float(expr[2])) and float(expr[2]) != 0.0:
+                if at.nullable:
+                    return self._nullable_binop(a_py, b_py, at, bt, "/")
+                return f"({a_py} / {b_py})"
+            self._use_helper("_sdiv")
+            return f"_sdiv({a_py}, {b_py})"
 
         if h == "div":
             at = self.ti.infer(expr[1], cur_t, cur_s)

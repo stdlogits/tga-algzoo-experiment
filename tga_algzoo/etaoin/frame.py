@@ -1552,13 +1552,14 @@ def canonical_frame_with_mats(
     device: torch.device | str | None = None,
     prepared: PreparedListing | None = None,
 ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Compute canonical frame `Q` together with rotated `(W_rot, R_rot)` in one pass."""
+    """Compute canonical frame `Q` together with rotated `(W_rot, R_rot)` in one pass.
+
+    For `d >= 128`, delegates `Q` to `canonical_frame_with_imp` (using GPU-packed streaming on
+    CUDA/MPS) and streams 1D diagonal slot shares `q_i^T A q_i` per writer/reader instead of
+    allocating `[K, d, d]` rotated matrices.
+    """
     if run is None:
         run = interpret(lst, x, dtype=dtype, device=device, defer_units=False, prepared=prepared)
-    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device, prepared=prepared)
-    As = [*W.values(), *R.values()]
-    Q = joint_diagonalize(As) if As else np.eye(lst.d)
-    Q = _order(Q, run, W, lst.d)
     eff_dev = (
         torch.device(device)
         if device is not None
@@ -1568,6 +1569,38 @@ def canonical_frame_with_mats(
             else (next(iter(run.resid.values())).device if run.resid else torch.device("cpu"))
         )
     )
+    if lst.d >= 128:
+        if scores is None and x is not None and lst.reads.any():
+            with torch.enable_grad():
+                scores = relp_attribution(
+                    lst, x, scalar=(lst.out == 1), dtype=dtype, device=eff_dev, prepared=prepared
+                )
+        use_relp = scores is not None and any(
+            float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
+        )
+        Q, _ = canonical_frame_with_imp(
+            lst, x, run=run, scores=scores, dtype=dtype, device=eff_dev, prepared=prepared
+        )
+        vt_dt = torch.float32 if eff_dev.type in ("cuda", "mps") else torch.float64
+        W_rot: dict[str, np.ndarray] = {}
+        R_rot: dict[str, np.ndarray] = {}
+        with torch.no_grad():
+            Q_w = torch.as_tensor(np.ascontiguousarray(Q), dtype=vt_dt, device=eff_dev)
+            for is_writer, _kind, name, m, _raw_w in _iter_channel_matrices_gpu(
+                lst, run, scores, use_relp, eff_dev, vt_dt, prepared
+            ):
+                share = (Q_w * (m @ Q_w)).sum(dim=0).cpu().to(torch.float64).numpy()
+                del m
+                if is_writer:
+                    W_rot[name] = share
+                else:
+                    R_rot[name] = share
+        return Q, W_rot, R_rot
+
+    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device, prepared=prepared)
+    As = [*W.values(), *R.values()]
+    Q = joint_diagonalize(As) if As else np.eye(lst.d)
+    Q = _order(Q, run, W, lst.d)
     all_items = [*W.items(), *R.items()]
     if all_items and eff_dev.type == "cuda":
         Q_t = torch.as_tensor(np.ascontiguousarray(Q), dtype=torch.float64, device=eff_dev)
@@ -1599,12 +1632,9 @@ def canonical_frame(
     """The rotation whose slots make every writer's write matrix and every reader's read matrix as
     diagonal as possible at once, ordered by first writer, then by the residual's energy, and
     signed so the residual's mean (or skew) along each is positive."""
-    if run is None:
-        run = interpret(lst, x, dtype=dtype, device=device, defer_units=False, prepared=prepared)
-    W, R = channel_matrices(lst, run, x=x, scores=scores, dtype=dtype, device=device, prepared=prepared)
-    As = [*W.values(), *R.values()]
-    Q = joint_diagonalize(As) if As else np.eye(lst.d)
-    return _order(Q, run, W, lst.d)
+    return canonical_frame_with_imp(
+        lst, x, run=run, scores=scores, dtype=dtype, device=device, prepared=prepared
+    )[0]
 
 
 def slot_map(
@@ -1635,7 +1665,11 @@ def _slot_comments_from_mats(
 ) -> str:
     names = [*W, *R]
     n_w = len(W)
-    M = _shares(np.eye(d), {**W, **R})
+    cols = [
+        v.astype(np.float64, copy=False) if v.ndim == 1 else np.diag(v).astype(np.float64, copy=False)
+        for v in (*W.values(), *R.values())
+    ]
+    M = np.stack(cols, axis=1) if cols else np.zeros((d, 0), dtype=np.float64)
     floor = min(0.1, 4 / d) if floor is None else floor
     lines = []
     for i, row in enumerate(M):

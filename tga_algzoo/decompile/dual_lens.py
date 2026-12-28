@@ -129,86 +129,6 @@ def _kl_on_off_masked(
     return kl_on, kl_off
 
 
-@torch.no_grad()
-def _precompute_hidden_kl_ref(
-    ref_logits: torch.Tensor,
-    W_U: torch.Tensor,
-    *,
-    chunk_size: int = 256,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Legacy wrapper returning `(-H_ref, expw)` for callers (e.g. `peel.py`) expecting `ent + lse - dot`.
-
-    Internal `decompile.py` code calls `rslens.kl.precompute_hidden_kl_ref*` directly (positive `H_ref`).
-    """
-    h_ref, expw = rslens_kl.precompute_hidden_kl_ref(ref_logits, W_U, pos_chunk=chunk_size)
-    return -h_ref, expw
-
-
-@torch.no_grad()
-def _precompute_hidden_kl_ref_from_hidden(
-    hid: torch.Tensor,
-    W_U_dt: torch.Tensor,
-    *,
-    W_U_f32: torch.Tensor | None = None,
-    lead_shape: tuple[int, ...] | None = None,
-    chunk_size: int = 256,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Legacy wrapper returning `(-H_ref, expw)` from post-norm hidden states (zero `[B, T, V]` alloc)."""
-    h_ref, expw = rslens_kl.precompute_hidden_kl_ref_from_hidden(
-        hid, W_U_dt, pos_chunk=chunk_size
-    )
-    if lead_shape is not None:
-        h_ref = h_ref.reshape(lead_shape)
-        expw = expw.reshape(*lead_shape, -1)
-    return -h_ref, expw
-
-
-@torch.no_grad()
-def _kl_stats_hidden(
-    ref_ent: torch.Tensor,
-    ref_expected_w: torch.Tensor,
-    alt_hidden: torch.Tensor,
-    W_U_dt: torch.Tensor,
-    *,
-    need_tail: bool = True,
-    pos_mask: torch.Tensor | np.ndarray | None = None,
-    chunk_size: int = 256,
-) -> tuple[float, float]:
-    """Legacy wrapper accepting negative-entropy `ref_ent = -H_ref`."""
-    return rslens_kl.kl_stats_hidden(
-        alt_hidden,
-        -ref_ent,
-        ref_expected_w,
-        W_U_dt,
-        pos_mask=_as_bool_mask(pos_mask),
-        pos_chunk=chunk_size,
-    )
-
-
-@torch.no_grad()
-def _kl_on_off_masked_hidden(
-    ref_ent: torch.Tensor,
-    ref_expected_w: torch.Tensor,
-    alt_hidden: torch.Tensor,
-    W_U_dt: torch.Tensor,
-    mask_np: np.ndarray | torch.Tensor,
-    *,
-    chunk_size: int = 256,
-) -> tuple[float, float]:
-    """Legacy wrapper accepting negative-entropy `ref_ent = -H_ref`."""
-    mask_t = _as_bool_mask(mask_np)
-    assert mask_t is not None
-    _, _, kl_on, kl_off = rslens_kl.kl_on_off_masked_hidden(
-        alt_hidden,
-        -ref_ent,
-        ref_expected_w,
-        W_U_dt,
-        mask_t,
-        pos_chunk=chunk_size,
-    )
-    return kl_on, kl_off
-
-
 _RESERVED_SHRDLU_NAMES: frozenset[str] = frozenset(
     {
         "in", "out", "pos", "x", "n", "lg", "draft", "top", "uniform",
@@ -480,16 +400,10 @@ def _lift_dual_lens_pass(
                 )
             else:
                 assert base_logits_val is not None
-                base_h_val, base_expw_val = rslens_kl.precompute_hidden_kl_ref(base_logits_val, W_U_dev)
+                base_h_val, base_expw_val = rslens_kl.precompute_hidden_kl_ref(base_logits_val, W_U_dt)
         else:
             assert base_logits_val is not None
-            _lse_dt = torch.float64 if (base_logits_val.device.type == "cpu" and C < 4096) else torch.float32
-            _bl_flat = base_logits_val.reshape(-1, C)
-            _lse_flat = torch.empty((_bl_flat.shape[0], 1), dtype=_lse_dt, device=base_logits_val.device)
-            for _s in range(0, int(_bl_flat.shape[0]), 256):
-                _e = min(int(_bl_flat.shape[0]), _s + 256)
-                _lse_flat[_s:_e] = torch.logsumexp(_bl_flat[_s:_e].to(_lse_dt), dim=-1, keepdim=True)
-            base_lse_val = _lse_flat.reshape(*base_logits_val.shape[:-1], 1)
+            base_lse_val = rslens_kl.precompute_lse(base_logits_val, chunk_size=256)
 
     _site_ord = interp._site_order(L, lst.mlp_dim)
     _site_names = list(_site_ord)
@@ -720,19 +634,14 @@ def _lift_dual_lens_pass(
         return (W_U_dev @ (c_t * _bank_readout_w(l))).detach().cpu().numpy()
 
     def _s_write_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
-        v64 = vec_d.astype(np.float64)
         if rs_lenses is None:
-            return v64
-        S = rs_lenses.S_attn[l] if site == "attn" else rs_lenses.S_mlp[l]
-        P = rs_lenses._polar_for(l, site, W_E_dev)
-        return S.T @ (P @ v64)
+            return vec_d.astype(np.float64)
+        return rs_lenses.s_write_dvec(l, site, vec_d, W_E_dev)
 
     def _r_write_dvec(l: int, site: str, vec_d: np.ndarray) -> np.ndarray:
-        v64 = vec_d.astype(np.float64)
         if rs_lenses is None:
-            return v64 * _bank_readout_w(l)
-        Rc = rs_lenses._r_cond_for(l, site, W_U_dev)
-        return Rc @ v64
+            return vec_d.astype(np.float64) * _bank_readout_w(l)
+        return rs_lenses.r_write_dvec(l, site, vec_d, W_U_dev)
 
     def _s_read_batch_tensor(l: int, site: str, W_cov: np.ndarray) -> torch.Tensor:
         if rs_lenses is not None:
@@ -781,10 +690,8 @@ def _lift_dual_lens_pass(
             return draft_top1_cache[key]
         r_site = base_run.resid[f"L{l} {site}"].detach().to(device=dev, dtype=dt)
         if rs_lenses is not None:
-            R_m = torch.as_tensor(
-                np.ascontiguousarray(rs_lenses.R_attn[l] if site == "attn" else rs_lenses.R_mlp[l]),
-                device=dev, dtype=dt,
-            )
+            R_np = rs_lenses.r_draft_conditioned(l, site, W_U_dev)
+            R_m = torch.as_tensor(np.ascontiguousarray(R_np), device=dev, dtype=dt)
             r_eff = r_site @ R_m.T
         else:
             r_eff = r_site * _bank_readout_w(l)
@@ -1791,7 +1698,11 @@ def _lift_dual_lens_pass(
                         if has_kv_tr.any() and top_ovs:
                             ov_tr_kv = _layer_act_cpu(l, "ov")[:vs, :, h * D : (h + 1) * D].astype(np.float64)
                             Wo_sel = ly.ov[h, top_ovs, 2].astype(np.float64)
-                            Wo_kv = (Wo_sel @ rs_lenses.R_attn[l].T) if rs_lenses is not None else (Wo_sel * _bank_readout_w(l))
+                            Wo_kv = (
+                                Wo_sel @ rs_lenses.r_conditioned(l, "attn", W_U_dev).T
+                                if rs_lenses is not None
+                                else (Wo_sel * _bank_readout_w(l))
+                            )
                             b_i, t_i = np.where(has_kv_tr)
                             ret_tok = vt_tr[b_i, last_m_tr[b_i, t_i]]
                             val_m = (ret_tok >= 0) & (ret_tok < C)
@@ -2010,7 +1921,11 @@ def _lift_dual_lens_pass(
                 b_v, t_v, tok_v = b_i[valid_c], t_i[valid_c], copied_tok_tr[valid_c]
                 u_cop = W_U_np[tok_v]
                 Wo_h = ly.ov[h, :, 2].astype(np.float64)
-                Wo_eff = (Wo_h @ rs_lenses.R_attn[l].T) if rs_lenses is not None else Wo_h
+                Wo_eff = (
+                    Wo_h @ rs_lenses.r_conditioned(l, "attn", W_U_dev).T
+                    if rs_lenses is not None
+                    else (Wo_h * _bank_readout_w(l))
+                )
                 per_ch_dot = ov_tr_h[b_v, t_v, :] * (u_cop @ Wo_eff.T)
                 ch_mean = per_ch_dot.mean(axis=0)
                 for c in range(D):
@@ -2103,7 +2018,11 @@ def _lift_dual_lens_pass(
                 b_v, t_v, tok_v = b_i[valid_d], t_i[valid_d], dup_tok_tr[valid_d]
                 u_dup = W_U_np[tok_v]
                 Wo_h = ly.ov[h, :, 2].astype(np.float64)
-                Wo_eff = (Wo_h @ rs_lenses.R_attn[l].T) if rs_lenses is not None else Wo_h
+                Wo_eff = (
+                    Wo_h @ rs_lenses.r_conditioned(l, "attn", W_U_dev).T
+                    if rs_lenses is not None
+                    else (Wo_h * _bank_readout_w(l))
+                )
                 per_ch_dot = ov_tr_h[b_v, t_v, :] * (u_dup @ Wo_eff.T)
                 ch_mean = per_ch_dot.mean(axis=0)
                 for c in range(D):

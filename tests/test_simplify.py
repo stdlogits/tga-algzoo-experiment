@@ -1777,6 +1777,280 @@ def test_simplify_round5_adversarial_regressions(monkeypatch):
     assert ok_g_cpu(pruned_g_cpu)
 
 
+def test_eval_round1_audit_regressions(monkeypatch):
+    """Regressions for Round-1 audit fixes in simplify/eval.py:
+    - _FastEval.__init__ honors ref_reads on scalar=True and out < 4096 (even when d_ref != lst.d),
+    - _step_skipped_layer_resid guards dead-write MLP (non-zero gate/up reads, zero down writes),
+    - _logsumexp_f32 & kl_divergence delegate to rslens.kl, 0*(-inf) produces finite KL (no NaN),
+      and _FastEval._orig_W_U does not pin a full FP32 copy when running in BF16 on V >= 4096,
+    - _FastEval.check uses with_reads / with_readout_router fast-path on start_site='output'
+      even after Listing.copy() creates a new readout_router tuple.
+    """
+    import math
+    import rslens.kl as rslens_kl
+    from tga_algzoo.etaoin.simplify import eval as eval_mod
+
+    # 1. Delegation identity + 0*(-inf) NaN guard in kl_divergence and _FastEval
+    assert eval_mod._logsumexp_f32 is rslens_kl.logsumexp_f32
+    ref_ext = torch.tensor([[10.0, -1e9, 0.0], [0.0, 10.0, -1e9]], dtype=torch.float32)
+    cand_ext = torch.tensor([[10.0, float("-inf"), 0.0], [0.0, 10.0, float("-inf")]], dtype=torch.float32)
+    mkl_ext, tkl_ext = simp.kl_divergence(ref_ext, cand_ext)
+    assert math.isfinite(mkl_ext) and math.isfinite(tkl_ext) and mkl_ext < 1e-5
+
+    # 2. _FastEval.__init__ honors ref_reads on scalar=True and out < 4096 (including d_ref != lst.d!)
+    cfg_sc = ModelConfig(task="median", seq_len=3, arch="btga", d_model=4, n_layers=1, n_heads=1, mlp_dim=4)
+    lst_sc = asm.disassemble(build_model(cfg_sc, seed=1).eval(), np.eye(4))
+    x_sc = torch.randn(8, 3, generator=torch.Generator().manual_seed(1))
+    ref_h_wide = torch.randn(8, 1, 6, generator=torch.Generator().manual_seed(2))
+    ref_reads_sc = torch.randn(1, 6, generator=torch.Generator().manual_seed(3))
+    ev_sc = simp._FastEval(
+        lst_sc, x_sc, max_kl=None, max_tail_kl=None, min_score=0.5, scalar=True,
+        device=torch.device("cpu"), dtype=torch.float32,
+        ref_hidden=ref_h_wide, ref_reads=ref_reads_sc,
+    )
+    assert torch.allclose(ev_sc.ref_logits, (ref_h_wide @ ref_reads_sc.T)[:, -1], atol=1e-6)
+
+    cfg_cls = ModelConfig(task="hist", seq_len=3, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=4)
+    lst_cls = asm.disassemble(build_model(cfg_cls, seed=2).eval(), np.eye(4))
+    x_cls = torch.randint(0, 3, (8, 3), generator=torch.Generator().manual_seed(4))
+    ref_h_cls = torch.randn(8, 3, 6, generator=torch.Generator().manual_seed(5))
+    ref_reads_cls = torch.randn(lst_cls.out, 6, generator=torch.Generator().manual_seed(6))
+    ev_cls = simp._FastEval(
+        lst_cls, x_cls, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+        ref_hidden=ref_h_cls, ref_reads=ref_reads_cls,
+    )
+    assert torch.allclose(ev_cls.ref_logits, ref_h_cls @ ref_reads_cls.T, atol=1e-6)
+
+    # Also verify _FastEval.metrics / _eval_logits guard 0*(-inf) without NaN
+    ev_nan = simp._FastEval(
+        lst_cls, x_cls, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+        ref_logits=torch.full((8, 3, lst_cls.out), -1e9, dtype=torch.float32).scatter_(-1, torch.zeros((8, 3, 1), dtype=torch.long), 10.0),
+    )
+    cand_inf = torch.full((8, 3, lst_cls.out), float("-inf"), dtype=torch.float32).scatter_(-1, torch.zeros((8, 3, 1), dtype=torch.long), 10.0)
+    _, m_nan, t_nan = ev_nan.metrics(cand_inf)
+    assert math.isfinite(m_nan) and math.isfinite(t_nan) and m_nan < 1e-5
+    assert ev_nan._eval_logits(cand_inf, None, frac=1.0, start_site=None, edit_layer=None, prep_c=None)
+
+    # 3. _step_skipped_layer_resid does not crash on dead-write MLP (mlp[:, :2] != 0, mlp[:, 2] == 0)
+    for use_bar_k in (2, 0):
+        lst_dw = lst_cls.copy()
+        lst_dw.routing_block_size = use_bar_k
+        if use_bar_k == 0:
+            lst_dw.readout_router = None
+            for ly in lst_dw.layers:
+                ly.attn_router = None
+                ly.mlp_router = None
+        lst_dw.layers[0].mlp[:, 2] = 0.0  # zero down writes while keeping gate/up reads nonzero!
+        assert lst_dw.layers[0].mlp.any() and not lst_dw.layers[0].mlp[:, 2].any()
+        ev_dw = simp._FastEval(
+            lst_dw, x_cls, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+            device=torch.device("cpu"), dtype=torch.float32,
+        )
+        prep_dw = ev_dw.ensure_prep(lst_dw, logits_only=True)
+        assert not prep_dw.layers[0].mlp_alive and prep_dw.layers[0].W_mlp_gu_sub is None
+        r0 = eval_mod._init_resid_0(lst_dw, x_cls, prep_dw)
+        r_after, banks_after, partial_after = eval_mod._step_skipped_layer_resid(
+            lst_dw, ev_dw, 0,
+            None if use_bar_k else r0,
+            [r0] if use_bar_k else [],
+            None,
+            None,
+            dirty_resid=True,
+        )
+        ref_dw = asm.interpret(lst_dw, x_cls, dtype=torch.float32)
+        if use_bar_k:
+            assert partial_after is not None
+            assert torch.allclose(partial_after, ref_dw.br_state["L1 attn"][1], atol=1e-5)
+        else:
+            assert r_after is not None
+            assert torch.allclose(r_after, ref_dw.resid["L1 attn"], atol=1e-5)
+
+    # 4. _FastEval.check start_site='output' uses with_reads & with_readout_router after Listing.copy()
+    ev_out = simp._FastEval(
+        lst_cls, x_cls, max_kl=10.0, max_tail_kl=20.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    ev_out.ensure_run(lst_cls)
+
+    def _forbid_prepare_listing(*args, **kwargs):
+        raise AssertionError("prepare_listing should not be called on output fast-path!")
+
+    monkeypatch.setattr(eval_mod, "prepare_listing", _forbid_prepare_listing)
+    cand_r = lst_cls.copy()
+    assert cand_r.readout_router is not lst_cls.readout_router  # copy() creates a fresh tuple!
+    cand_r.reads = cand_r.reads * np.float32(0.95)
+    assert ev_out.check(cand_r, start_site="output")
+    assert ev_out._last_ok is not None
+    assert torch.allclose(
+        ev_out._last_ok[1],
+        asm.interpret(cand_r, x_cls, dtype=torch.float32).logits,
+        atol=1e-5,
+    )
+    # Also compose with_reads + with_readout_router when BOTH changed!
+    cand_both = lst_cls.copy()
+    cand_both.reads = cand_both.reads * np.float32(0.9)
+    cand_both.readout_router = (
+        cand_both.readout_router[0] + np.float32(0.25),
+        cand_both.readout_router[1] + np.float32(0.1),
+    )
+    assert ev_out.check(cand_both, start_site="output")
+    assert ev_out._last_ok is not None
+    assert torch.allclose(
+        ev_out._last_ok[1],
+        asm.interpret(cand_both, x_cls, dtype=torch.float32).logits,
+        atol=1e-5,
+    )
+
+    # 5. BF16 V=4096 _FastEval does not pin a full FP32 W_U copy in _orig_W_U
+    monkeypatch.undo()
+    V_bf, d_bf = 4096, 4
+    ly_bf = _btga_layer(1, 2, 0, d_bf)
+    ly_bf.ov[0, 0, 0, 0] = 4.0
+    ly_bf.ov[0, 0, 1, 1] = 1.0
+    ly_bf.ov[0, 0, 2, 2] = 1.0
+    rng_bf = np.random.default_rng(77)
+    lst_bf = _btga_listing(
+        n=3, d=d_bf, H=1, D=2, M=0, layers=[ly_bf],
+        embed=rng_bf.normal(size=(V_bf, d_bf)).astype(np.float32),
+        pos=np.zeros((3, d_bf), dtype=np.float32),
+        reads=rng_bf.normal(scale=0.5, size=(V_bf, d_bf)).astype(np.float32),
+        vocab=V_bf, out=V_bf, readout="last", pos_embed=False,
+    )
+    x_bf = torch.randint(0, V_bf, (8, 3), generator=torch.Generator().manual_seed(77))
+    ev_bf = simp._FastEval(
+        lst_bf, x_bf, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.bfloat16,
+    )
+    assert ev_bf._orig_W_U is not None and ev_bf._orig_W_U.dtype == torch.bfloat16
+    assert ev_bf._orig_W_U is ev_bf.cur_prep.reads
+    cand_bf = lst_bf.copy(layers=(), copy_io=True)
+    cand_bf.reads = cand_bf.reads * np.float32(0.97)
+    assert ev_bf.check(cand_bf)
+    assert ev_bf._last_metrics[1] is not None and math.isfinite(ev_bf._last_metrics[1])
+
+
+@pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16])
+def test_eval_round2_chunked_hidden_kl_low_precision(dt):
+    """Regression (Round-2 P1): BF16/FP16 chunked hidden-KL (`V >= 4096`) uses consistent FP32
+    matmul precision across `ref_ent`, `ref_expected_w`, `_ref_logits_chunk`, and `lse` without
+    pinning a full FP32 `[V, d]` copy in `_orig_W_U`."""
+    from tga_algzoo.etaoin.simplify.eval import _project_logits_f32
+
+    V, d = 4096, 32
+    rng = np.random.default_rng(2026)
+    ly = _btga_layer(2, 16, 0, d)
+    ly.q[:] = rng.normal(scale=0.3, size=ly.q.shape).astype(np.float32)
+    ly.k[:] = rng.normal(scale=0.3, size=ly.k.shape).astype(np.float32)
+    ly.ov[:] = rng.normal(scale=0.3, size=ly.ov.shape).astype(np.float32)
+    lst = _btga_listing(
+        n=4, d=d, H=2, D=16, M=0, layers=[ly],
+        embed=rng.normal(scale=0.5, size=(V, d)).astype(np.float32),
+        pos=np.zeros((4, d), dtype=np.float32),
+        reads=rng.normal(scale=2.0, size=(V, d)).astype(np.float32),
+        vocab=V, out=V, readout="all", pos_embed=False,
+    )
+    x = torch.randint(0, V, (8, 4), generator=torch.Generator().manual_seed(42))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=dt,
+    )
+    assert ev._chunked_kl
+    assert ev._orig_W_U is not None and ev._orig_W_U.dtype == dt
+
+    # Identical listing via reads_same=True and reads_same=False must have near-zero KL floor.
+    assert ev.check(lst, start_site="output")
+    _, mkl_same, tkl_same = ev._last_metrics
+    assert mkl_same is not None and tkl_same is not None
+    assert mkl_same < 1e-5 and tkl_same < 1e-4
+
+    assert ev.check(lst.copy(), start_site="output")
+    _, mkl_copy, tkl_copy = ev._last_metrics
+    assert mkl_copy is not None and tkl_copy is not None
+    assert mkl_copy < 1e-5 and tkl_copy < 1e-4
+
+    # Perturbed candidate matches exact FP32 KL tightly across both reads_same branches and vocab chunking.
+    cand_same = lst.copy(layers=(0,), copy_io=False)
+    cand_same.layers[0].ov = cand_same.layers[0].ov * np.float32(0.85)
+    ev_loose = simp._FastEval(
+        lst, x, max_kl=10.0, max_tail_kl=50.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=dt,
+    )
+    assert ev_loose.check(cand_same)
+    _, m_pert_same, t_pert_same = ev_loose._last_metrics
+    cand_diff = lst.copy(layers=(0,), copy_io=True)
+    cand_diff.layers[0].ov = cand_diff.layers[0].ov * np.float32(0.85)
+    assert ev_loose.check(cand_diff)
+    _, m_pert_diff, t_pert_diff = ev_loose._last_metrics
+
+    h_ref = asm.interpret(lst, x, dtype=dt, logits_only=True, return_hidden=True).logits
+    h_cnd = asm.interpret(cand_same, x, dtype=dt, logits_only=True, return_hidden=True).logits
+    W_U = ev_loose._orig_W_U
+    lg_ref = _project_logits_f32(h_ref.reshape(-1, d), W_U, v_chunk=1024)
+    lg_cnd = _project_logits_f32(h_cnd.reshape(-1, d), W_U, v_chunk=1024)
+    m_exact, t_exact = simp.kl_divergence(lg_ref, lg_cnd)
+    assert abs(m_pert_same - m_exact) < 5e-5 and abs(t_pert_same - t_exact) < 2e-4
+    assert abs(m_pert_diff - m_exact) < 5e-5 and abs(t_pert_diff - t_exact) < 2e-4
+
+
+def test_eval_round2_nonchunked_fp16_upcast():
+    """Regression (Round-2 P2): non-chunked `_FastEval` upcasts `float16` (not just `bfloat16`)
+    to FP32 for reference probs, log-softmax, KL, and scalar RMSE."""
+    V, d = 8, 16
+    rng = np.random.default_rng(2027)
+    ly = _btga_layer(2, 8, 8, d)
+    ly.q[:] = rng.normal(scale=0.4, size=ly.q.shape).astype(np.float32)
+    ly.k[:] = rng.normal(scale=0.4, size=ly.k.shape).astype(np.float32)
+    ly.ov[:] = rng.normal(scale=0.4, size=ly.ov.shape).astype(np.float32)
+    ly.mlp[:] = rng.normal(scale=0.4, size=ly.mlp.shape).astype(np.float32)
+    lst = _btga_listing(
+        n=6, d=d, H=2, D=8, M=8, layers=[ly],
+        embed=rng.normal(scale=0.6, size=(V, d)).astype(np.float32),
+        pos=np.zeros((6, d), dtype=np.float32),
+        reads=rng.normal(scale=3.0, size=(V, d)).astype(np.float32),
+        vocab=V, out=V, readout="all", pos_embed=False,
+    )
+    x = torch.randint(0, V, (16, 6), generator=torch.Generator().manual_seed(99))
+    ev = simp._FastEval(
+        lst, x, max_kl=10.0, max_tail_kl=50.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float16,
+    )
+    assert not ev._chunked_kl
+    assert ev.ref_logits.dtype == torch.float32
+    assert ev.ref_p.dtype == torch.float32 and ev.ref_ent.dtype == torch.float32
+
+    cand = lst.copy()
+    cand.layers[0].ov = cand.layers[0].ov * np.float32(0.8)
+    lg_ref = asm.interpret(lst, x, dtype=torch.float16, logits_only=True).logits
+    lg_cnd = asm.interpret(cand, x, dtype=torch.float16, logits_only=True).logits
+    m_exact, t_exact = simp.kl_divergence(lg_ref, lg_cnd)
+
+    _, m_met, t_met = ev.metrics(lg_cnd)
+    assert abs(m_met - m_exact) < 1e-5 and abs(t_met - t_exact) < 1e-4
+
+    assert ev.check(cand)
+    _, m_chk, t_chk = ev._last_metrics
+    assert abs(m_chk - m_exact) < 1e-5 and abs(t_chk - t_exact) < 1e-4
+
+    # Scalar FP16 path also stores ref_logits in FP32 and matches scalar_score closely.
+    cfg_sc = ModelConfig(task="median", seq_len=3, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=4)
+    lst_sc = asm.disassemble(build_model(cfg_sc, seed=5).eval(), np.eye(8))
+    x_sc = torch.randn(16, 3, generator=torch.Generator().manual_seed(5))
+    ev_sc = simp._FastEval(
+        lst_sc, x_sc, max_kl=None, max_tail_kl=None, min_score=-10.0, scalar=True,
+        device=torch.device("cpu"), dtype=torch.float16,
+    )
+    assert ev_sc.ref_logits.dtype == torch.float32
+    cand_sc = lst_sc.copy()
+    cand_sc.layers[0].ov = cand_sc.layers[0].ov * np.float32(0.85)
+    lg_sc_ref = asm.interpret(lst_sc, x_sc, dtype=torch.float16, logits_only=True).logits
+    lg_sc_cnd = asm.interpret(cand_sc, x_sc, dtype=torch.float16, logits_only=True).logits
+    assert ev_sc.check(cand_sc)
+    assert abs(ev_sc._last_metrics[0] - simp.scalar_score(lg_sc_ref, lg_sc_cnd)) < 1e-5
+
+
+
 
 
 

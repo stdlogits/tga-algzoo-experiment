@@ -837,7 +837,7 @@ def make_probe_batches(
                 cap -= 1
             rows = rows[:cap]
 
-        if len(rows) % 2 == 1:
+        if len(rows) > 1 and len(rows) % 2 == 1:
             rows = rows[:-1]
 
         if rows:

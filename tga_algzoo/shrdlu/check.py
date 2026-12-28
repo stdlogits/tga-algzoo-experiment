@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Callable
 
 from ..etaoin import asm
 from .ast import (
@@ -755,6 +755,158 @@ def expand_macros(prog: Program) -> Program:
 
 # --- Static typechecker & architecture legality validator ----------------------------------------
 
+
+def _eval_pure_const_int(expr: Any, const_sints: dict[str, int]) -> int | None:
+    """Evaluate a pure compile-time integer constant without consulting `n`, `out`, loop vars, or type-peeking."""
+    if _is_int_val(expr):
+        return int(expr)
+    if isinstance(expr, str):
+        return const_sints.get(expr)
+    if isinstance(expr, list) and expr:
+        h = expr[0]
+        if h == "+" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None else a + b
+        if h == "-" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None else a - b
+        if h == "-" and len(expr) == 2:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            return None if a is None else -a
+        if h == "*" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None else a * b
+        if h in ("div", "//") and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None or b == 0 else a // b
+        if h == "%" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None or b == 0 else a % b
+        if h == "min" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None else min(a, b)
+        if h == "max" and len(expr) == 3:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            if a is None:
+                return None
+            b = _eval_pure_const_int(expr[2], const_sints)
+            return None if b is None else max(a, b)
+        if h == "abs" and len(expr) == 2:
+            a = _eval_pure_const_int(expr[1], const_sints)
+            return None if a is None else abs(a)
+        if h == "if" and len(expr) == 4:
+            if expr[1] == "#t":
+                return _eval_pure_const_int(expr[2], const_sints)
+            if expr[1] == "#f":
+                return _eval_pure_const_int(expr[3], const_sints)
+        if h == "len" and len(expr) == 2:
+            inner = expr[1]
+            if isinstance(inner, list) and inner and inner[0] == "vec":
+                return len(inner) - 1
+    return None
+
+
+def _classify_scan_dict_decay(
+    expr: Any,
+    dt_kind: str,
+    static_int_fn: Callable[[Any], int | None],
+    var_classes: dict[str, str] | None = None,
+) -> str:
+    """Classify a `scan-dict` decay expression identically for static checking and runtime eval.
+
+    Returns:
+      - ``"unit_nonneg"``: statically guaranteed in ``{0, 1}`` (exact, preserves ``bool``/``int``)
+      - ``"unit_signed"``: statically guaranteed in ``{-1, 0, 1}`` and may be ``-1`` (exact, promotes ``bool`` -> ``int``)
+      - ``"real"``: float or not statically bounded to ``{-1, 0, 1}`` (promotes to ``real``)
+    """
+    if dt_kind == "real":
+        return "real"
+    if dt_kind == "bool":
+        return "unit_nonneg"
+
+    def _combine(a: str, b: str) -> str:
+        if a == "real" or b == "real":
+            return "real"
+        if a == "unit_signed" or b == "unit_signed":
+            return "unit_signed"
+        return "unit_nonneg"
+
+    def _from_int(iv: int) -> str:
+        if iv in (0, 1):
+            return "unit_nonneg"
+        if iv == -1:
+            return "unit_signed"
+        return "real"
+
+    def _rec(e: Any, vc: dict[str, str], shadowed: bool) -> str:
+        if _is_bool_lit(e):
+            return "unit_nonneg"
+        if _is_num(e):
+            return _from_int(int(e)) if _is_int_val(e) else "real"
+        if isinstance(e, str):
+            if e in vc:
+                return vc[e]
+            if not shadowed:
+                si = static_int_fn(e)
+                if si is not None:
+                    return _from_int(si)
+            return "real"
+        if not isinstance(e, list) or not e:
+            return "real"
+        h = e[0]
+        if h == "if" and len(e) == 4:
+            if e[1] == "#t":
+                return _rec(e[2], vc, shadowed)
+            if e[1] == "#f":
+                return _rec(e[3], vc, shadowed)
+            return _combine(_rec(e[2], vc, shadowed), _rec(e[3], vc, shadowed))
+        if h in ("let", "let*") and len(e) >= 3 and isinstance(e[1], list):
+            sub_vc = dict(vc)
+            if h == "let":
+                new_cls = [
+                    (b[0], _rec(b[1], vc, shadowed))
+                    for b in e[1]
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str)
+                ]
+                for nm, cls in new_cls:
+                    sub_vc[nm] = cls
+            else:
+                for b in e[1]:
+                    if isinstance(b, list) and len(b) == 2 and isinstance(b[0], str):
+                        sub_vc[b[0]] = _rec(b[1], sub_vc, True)
+            return _rec(e[-1], sub_vc, True)
+        if not shadowed:
+            si = static_int_fn(e)
+            if si is not None:
+                return _from_int(si)
+        if h == "-" and len(e) == 2:
+            c = _rec(e[1], vc, shadowed)
+            return "unit_signed" if c in ("unit_nonneg", "unit_signed") else "real"
+        if h in ("=", "<", "<=", ">", ">=", "<>", "not", "and", "or", "in?", "none?", "paired?", "between?", "ngram?"):
+            return "unit_nonneg"
+        return "real"
+
+    return _rec(expr, var_classes if var_classes is not None else {}, False)
+
+
 class _TypeChecker:
     def __init__(self, prog: Program, vocab_size: int | None = None) -> None:
         self.prog = prog
@@ -774,6 +926,8 @@ class _TypeChecker:
         self.static_ints: dict[str, int] = {"n": prog.n}
         if self.out_size is not None:
             self.static_ints["out"] = self.out_size
+        self._dec_classes: dict[str, str] = {"n": "real", "out": "real", "in": "real", "x": "real", "pos": "real"}
+        self._const_sints: dict[str, int] = {}
 
     def _err(self, msg: str) -> None:
         self.issues.append(msg)
@@ -831,6 +985,8 @@ class _TypeChecker:
     def check_body(self, body: list[Any]) -> Type:
         env = dict(self.env)
         sints = dict(self.static_ints)
+        self._dec_classes = {"n": "real", "out": "real", "in": "real", "x": "real", "pos": "real"}
+        self._const_sints = {}
         last_t = T_REAL
         for i, form in enumerate(body):
             if isinstance(form, list) and form[:1] == ["define"]:
@@ -841,9 +997,22 @@ class _TypeChecker:
                     self._err("program body cannot end with a define")
                 t = self.infer(form[2], env, sints, set(), False)
                 env[form[1]] = t
+                self._dec_classes[form[1]] = _classify_scan_dict_decay(
+                    form[2],
+                    t.kind,
+                    lambda e: _eval_pure_const_int(e, self._const_sints),
+                    var_classes=self._dec_classes,
+                )
+                ci = _eval_pure_const_int(form[2], self._const_sints) if t.kind == "int" else None
+                if ci is not None:
+                    self._const_sints[form[1]] = ci
+                else:
+                    self._const_sints.pop(form[1], None)
                 si = self._static_int(form[2], sints, env)
                 if si is not None:
                     sints[form[1]] = si
+                else:
+                    sints.pop(form[1], None)
             else:
                 last_t = self.infer(form, env, sints, set(), False)
         self._check_output_type(last_t)
@@ -939,16 +1108,38 @@ class _TypeChecker:
                 return T_REAL
             saved_e: dict[str, Any] = {}
             saved_s: dict[str, Any] = {}
+            saved_d: dict[str, Any] = {}
+            saved_c: dict[str, Any] = {}
             try:
                 if h == "let":
                     vals = [self.infer(b[1], env, sints, j_handles, in_score) for b in expr[1]]
                     sis = [self._static_int(b[1], sints, env) for b in expr[1]]
-                    for b, vt, si in zip(expr[1], vals, sis):
+                    cis = [
+                        _eval_pure_const_int(b[1], self._const_sints) if vt.kind == "int" else None
+                        for b, vt in zip(expr[1], vals)
+                    ]
+                    dcs = [
+                        _classify_scan_dict_decay(
+                            b[1],
+                            vt.kind,
+                            lambda e: _eval_pure_const_int(e, self._const_sints),
+                            var_classes=self._dec_classes,
+                        )
+                        for b, vt in zip(expr[1], vals)
+                    ]
+                    for b, vt, si, ci, dc in zip(expr[1], vals, sis, cis, dcs):
                         nm = b[0]
                         if nm not in saved_e:
                             saved_e[nm] = env.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_d[nm] = self._dec_classes.get(nm, _MISSING)
+                            saved_c[nm] = self._const_sints.get(nm, _MISSING)
                         env[nm] = vt
+                        self._dec_classes[nm] = dc
+                        if ci is not None:
+                            self._const_sints[nm] = ci
+                        else:
+                            self._const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
                         elif nm in sints:
@@ -958,10 +1149,24 @@ class _TypeChecker:
                         nm = b[0]
                         vt = self.infer(b[1], env, sints, j_handles, in_score)
                         si = self._static_int(b[1], sints, env)
+                        ci = _eval_pure_const_int(b[1], self._const_sints) if vt.kind == "int" else None
+                        dc = _classify_scan_dict_decay(
+                            b[1],
+                            vt.kind,
+                            lambda e: _eval_pure_const_int(e, self._const_sints),
+                            var_classes=self._dec_classes,
+                        )
                         if nm not in saved_e:
                             saved_e[nm] = env.get(nm, _MISSING)
                             saved_s[nm] = sints.get(nm, _MISSING)
+                            saved_d[nm] = self._dec_classes.get(nm, _MISSING)
+                            saved_c[nm] = self._const_sints.get(nm, _MISSING)
                         env[nm] = vt
+                        self._dec_classes[nm] = dc
+                        if ci is not None:
+                            self._const_sints[nm] = ci
+                        else:
+                            self._const_sints.pop(nm, None)
                         if si is not None:
                             sints[nm] = si
                         elif nm in sints:
@@ -981,6 +1186,16 @@ class _TypeChecker:
                         sints.pop(nm, None)
                     else:
                         sints[nm] = old
+                for nm, old in saved_d.items():
+                    if old is _MISSING:
+                        self._dec_classes.pop(nm, None)
+                    else:
+                        self._dec_classes[nm] = old
+                for nm, old in saved_c.items():
+                    if old is _MISSING:
+                        self._const_sints.pop(nm, None)
+                    else:
+                        self._const_sints[nm] = old
 
         # Honest hole
         if h == "?":
@@ -1101,11 +1316,25 @@ class _TypeChecker:
                 self._err(f"`{h}` 'flip mode requires real or vec of real values, got {vt}")
             if mode == "add" and vt.kind == "dict":
                 self._err(f"`{h}` 'add mode does not accept dict values")
-            out_vt = (
-                (t_vec(vt.length, "real") if vt.kind == "vec" else T_REAL)
-                if (h == "scan-dict~" or mode == "flip")
-                else vt
+            dec_cls = _classify_scan_dict_decay(
+                expr[1],
+                dt.kind,
+                lambda e: _eval_pure_const_int(e, self._const_sints),
+                var_classes=self._dec_classes,
             )
+            use_real = (h == "scan-dict~") or (mode == "flip") or vt.is_real_like() or (dec_cls == "real")
+            promote_bool_to_int = (not use_real) and (mode == "add" or dec_cls == "unit_signed")
+            if use_real:
+                out_vt = t_vec(vt.length, "real") if vt.kind == "vec" else T_REAL
+            elif promote_bool_to_int:
+                if vt.kind == "vec":
+                    out_vt = t_vec(vt.length, "int" if vt.elem == "bool" else vt.elem)
+                elif vt.kind == "bool":
+                    out_vt = t_int()
+                else:
+                    out_vt = vt
+            else:
+                out_vt = vt
             return t_dict(kt, out_vt, mode)
 
         if h == "scan-group":
@@ -1187,8 +1416,12 @@ class _TypeChecker:
             c_val = self._static_int(bound, sints, env)
             prev_e = env.get(ivar, _MISSING)
             prev_s = sints.get(ivar, _MISSING)
+            prev_d = self._dec_classes.get(ivar, _MISSING)
+            prev_c = self._const_sints.get(ivar, _MISSING)
             env[ivar] = t_int(c_val)
             sints[ivar] = 0
+            self._dec_classes[ivar] = "real"
+            self._const_sints.pop(ivar, None)
             try:
                 bt = self.infer(expr[2], env, sints, j_handles, in_score)
             finally:
@@ -1200,6 +1433,14 @@ class _TypeChecker:
                     sints.pop(ivar, None)
                 else:
                     sints[ivar] = prev_s
+                if prev_d is _MISSING:
+                    self._dec_classes.pop(ivar, None)
+                else:
+                    self._dec_classes[ivar] = prev_d
+                if prev_c is _MISSING:
+                    self._const_sints.pop(ivar, None)
+                else:
+                    self._const_sints[ivar] = prev_c
             if bt.kind in ("vec", "dict"):
                 self._err(f"vec-of body must be scalar, got {bt}")
             return t_vec(c_val, bt.kind if bt.kind in ("real", "bool", "int") else "real")
@@ -1219,6 +1460,45 @@ class _TypeChecker:
                 return Type(ct.elem or "real")
             if ct.kind == "dict":
                 if ct.val_type is not None:
+                    if dt is not None:
+                        vt = ct.val_type
+                        is_none_def = expr[3] == "'none"
+                        if vt.kind == "vec":
+                            if is_none_def or dt.kind != "vec":
+                                self._err(
+                                    f"(ref dict key default) for {vt} dict requires a vec default, got {expr[3]!r} ({dt})"
+                                )
+                            elif vt.length is not None and dt.length is not None and vt.length != dt.length:
+                                self._err(
+                                    f"(ref dict key default) vec length mismatch: dict expects {vt}, got {dt}"
+                                )
+                            elif vt.elem == "bool" and dt.elem != "bool":
+                                self._err(
+                                    f"(ref dict key default) for {vt} dict requires a bool vec default, got {expr[3]!r} ({dt})"
+                                )
+                            elif vt.elem == "int" and dt.elem not in ("int", "bool"):
+                                self._err(
+                                    f"(ref dict key default) for {vt} dict requires an int/bool vec default, got {expr[3]!r} ({dt})"
+                                )
+                            elif vt.elem == "real" and dt.elem not in ("real", "int", "bool"):
+                                self._err(
+                                    f"(ref dict key default) for {vt} dict requires a numeric vec default, got {expr[3]!r} ({dt})"
+                                )
+                        elif vt.kind == "bool":
+                            if is_none_def or dt.kind != "bool":
+                                self._err(
+                                    f"(ref dict key default) for bool dict requires a bool default, got {expr[3]!r} ({dt})"
+                                )
+                        elif vt.kind == "real":
+                            if is_none_def or not dt.is_numeric_scalar():
+                                self._err(
+                                    f"(ref dict key default) for real dict requires a numeric scalar default (not 'none), got {expr[3]!r} ({dt})"
+                                )
+                        elif vt.kind == "int":
+                            if not is_none_def and dt.kind not in ("int", "bool"):
+                                self._err(
+                                    f"(ref dict key default) for int dict requires an int/'none default, got {expr[3]!r} ({dt})"
+                                )
                     return ct.val_type
                 return dt if dt is not None else T_REAL
             self._err(f"`ref` requires vec or dict, got {ct}")

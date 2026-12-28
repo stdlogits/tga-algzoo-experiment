@@ -1442,8 +1442,7 @@ class _ScanMixin:
 
         # Signed scalar latch
         slot = self._alloc(1)[0]
-        if not soft and abs(decay - 1.0) < 1e-6:
-            self._small_write_slots.add(slot)
+        self._small_write_slots.add(slot)
         vv = self._vec_of(val_s)
         ref_amp = 20.0
         w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp

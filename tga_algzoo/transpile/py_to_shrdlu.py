@@ -1635,8 +1635,17 @@ class _Transpiler:
                 else:
                     placeholder_subs[rd.placeholder] = ["ref", target_d, q_e]
 
-        # Substitute placeholders in all previously emitted defines, then topologically sort defines!
+        # Transitively resolve cross-dict placeholders (e.g. `d1.get(d2.get(c, 0), 0.0)`) before applying.
         if placeholder_subs:
+            for _ in range(len(placeholder_subs)):
+                changed = False
+                for ph_k, ph_v in list(placeholder_subs.items()):
+                    nv = _replace_ident(ph_v, placeholder_subs)
+                    if nv != ph_v:
+                        placeholder_subs[ph_k] = nv
+                        changed = True
+                if not changed:
+                    break
             for d in self.defines:
                 d[2] = _replace_ident(d[2], placeholder_subs)
         self._toposort_defines()
@@ -2166,6 +2175,10 @@ class _Transpiler:
                 return sc_c[node.id].to_expr()
             if node.id in env_c:
                 return copy.deepcopy(env_c[node.id])
+            if t_var is not None and node.id == t_var:
+                return self._cur_pos()
+            if tok_var is not None and node.id == tok_var:
+                return self.in_sym
             if node.id in self.len_aliases:
                 return "n"
             if node.id == "out":
@@ -2272,7 +2285,27 @@ class _Transpiler:
         if isinstance(node, ast.Call) and _call_name(node.func) == "d4_mul" and len(node.args) == 2:
             return ["_d4_mul", _rec(node.args[0]), _rec(node.args[1])]
 
-        return self._lower_common_expr(node, _rec, t_var=t_var, hist_lists=hist_lists)
+        def _rec_with_env(sub: ast.AST, extra_env: dict[str, Any]) -> Any:
+            shadowed = set(extra_env)
+            return self._lower_stream_expr(
+                sub,
+                {**env_c, **extra_env},
+                {k: v for k, v in dict_states.items() if k not in shadowed},
+                {k: v for k, v in sc_c.items() if k not in shadowed},
+                {k: v for k, v in hist_lists.items() if k not in shadowed},
+                None if t_var in shadowed else t_var,
+                None if tok_var in shadowed else tok_var,
+            )
+
+        return self._lower_common_expr(
+            node,
+            _rec,
+            t_var=t_var,
+            tok_var=tok_var,
+            local_env=env_c,
+            hist_lists=hist_lists,
+            lower_with_env=_rec_with_env,
+        )
 
     def _lower_pos_expr(
         self,
@@ -2378,8 +2411,14 @@ class _Transpiler:
                 g1, g2 = node.args[0].generators[0], node.args[1].generators[0]
                 if isinstance(g1.target, ast.Name) and isinstance(g2.target, ast.Name):
                     jh = self._fresh_name(g1.target.id)
-                    sc_e = self._lower_pos_expr(node.args[0].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map={**jmap, g1.target.id: jh}, attend_pairs=apairs)
-                    vl_e = self._lower_pos_expr(node.args[1].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map={**jmap, g2.target.id: jh}, attend_pairs=apairs)
+                    sc_e = self._lower_with_j(
+                        node.args[0].elt, g1.target.id, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs,
+                    )
+                    vl_e = self._lower_with_j(
+                        node.args[1].elt, g2.target.id, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=jmap, attend_pairs=apairs,
+                    )
                     def_e = _rec(node.args[2])
                     head = "attend" if fn_nm == "_attend_hard" else "attend~"
                     return [head, [jh], sc_e, vl_e, def_e]
@@ -2429,6 +2468,7 @@ class _Transpiler:
         j_map: dict[str, str] | None = None,
         attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None = None,
         hist_lists: dict[str, Any] | None = None,
+        lower_with_env: Callable[[ast.AST, dict[str, Any]], Any] | None = None,
     ) -> Any:
         # Unary ops
         if isinstance(node, ast.UnaryOp):
@@ -2492,20 +2532,24 @@ class _Transpiler:
                             return ["window", bnd_e, hist_lists[src_name]]
                     # General `(vec-of (i C) body)`
                     iv_sh = self._fresh_name(iv)
-                    loc2 = dict(local_env or {})
-                    loc2[iv] = iv_sh
-                    body_e = self._lower_pos_expr(
-                        node.elt, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs
-                    )
+                    if lower_with_env is not None:
+                        body_e = lower_with_env(node.elt, {iv: iv_sh})
+                    else:
+                        body_e = self._lower_with_local(
+                            node.elt, iv, iv_sh,
+                            t_var=t_var, tok_var=tok_var, local_env=local_env or {}, j_map=j_map, attend_pairs=attend_pairs,
+                        )
                     return ["vec-of", [iv_sh, bnd_e], body_e]
                 # Elementwise vector map: `[expr(v) for v in vec_expr]` -> `(vec-of (_i (len vec)) expr((ref vec _i)))`
                 vec_e = _rec(gen.iter)
                 iv_sh = self._fresh_name("i")
-                loc2 = dict(local_env or {})
-                loc2[iv] = ["ref", vec_e, iv_sh]
-                body_e = self._lower_pos_expr(
-                    node.elt, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs
-                )
+                if lower_with_env is not None:
+                    body_e = lower_with_env(node.elt, {iv: ["ref", vec_e, iv_sh]})
+                else:
+                    body_e = self._lower_with_local(
+                        node.elt, iv, ["ref", vec_e, iv_sh],
+                        t_var=t_var, tok_var=tok_var, local_env=local_env or {}, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                 return ["vec-of", [iv_sh, ["len", vec_e]], body_e]
 
         # Calls (builtins, math, detranspiler helpers, user shrdlu helpers)
@@ -2750,7 +2794,7 @@ class _Transpiler:
             return ["-", _rec(node.args[0]), _rec(node.args[1])]
         if short == "_vmul" and len(node.args) == 2:
             return ["*", _rec(node.args[0]), _rec(node.args[1])]
-        if short == "_vdiv" and len(node.args) == 2:
+        if short in ("_vdiv", "_sdiv") and len(node.args) == 2:
             return ["/", _rec(node.args[0]), _rec(node.args[1])]
         if short == "_vneg" and len(node.args) == 1:
             return ["-", _rec(node.args[0])]
@@ -3041,6 +3085,48 @@ class _Transpiler:
                 return "window", lo_arg
         return "none", None
 
+    def _lower_with_j(
+        self,
+        sub: ast.AST,
+        j_py: str,
+        jh: str,
+        *,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str],
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None,
+    ) -> Any:
+        return self._lower_pos_expr(
+            sub,
+            t_var=None if t_var == j_py else t_var,
+            tok_var=None if tok_var == j_py else tok_var,
+            local_env={k: v for k, v in local_env.items() if k != j_py},
+            j_map={**j_map, j_py: jh},
+            attend_pairs=attend_pairs,
+        )
+
+    def _lower_with_local(
+        self,
+        sub: ast.AST,
+        var_py: str,
+        expr_sh: Any,
+        *,
+        t_var: str | None,
+        tok_var: str | None,
+        local_env: dict[str, Any],
+        j_map: dict[str, str] | None,
+        attend_pairs: dict[tuple[str, str], tuple[str, Any, Any]] | None,
+    ) -> Any:
+        return self._lower_pos_expr(
+            sub,
+            t_var=None if t_var == var_py else t_var,
+            tok_var=None if tok_var == var_py else tok_var,
+            local_env={**local_env, var_py: expr_sh},
+            j_map=None if j_map is None else {k: v for k, v in j_map.items() if k != var_py},
+            attend_pairs=attend_pairs,
+        )
+
     def _try_lower_mean_div(
         self,
         node: ast.BinOp,
@@ -3081,14 +3167,20 @@ class _Transpiler:
             return None
         j_py = gen.target.id
         jh = self._fresh_name(j_py)
-        sub_j = {**j_map, j_py: jh}
-        elt_e = self._lower_pos_expr(
-            node.left.args[0].elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs
+        elt_e = self._lower_with_j(
+            node.left.args[0].elt, j_py, jh,
+            t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
         )
         if gen.ifs:
             pred_e = _bin_fold(
                 "and",
-                [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                [
+                    self._lower_with_j(
+                        c, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
+                    for c in gen.ifs
+                ],
             )
             return ["attend", [jh], 0, ["if", pred_e, ["real", elt_e], 0.0]]
         return ["attend", [jh], 0, ["real", elt_e]]
@@ -3119,8 +3211,10 @@ class _Transpiler:
                 if kind in ("full", "strict_past", "window"):
                     j_py = kw_key.args.args[0].arg
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    sc_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    sc_e = self._lower_with_j(
+                        kw_key.body, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     val_e = ["at", jh, self.streams[node.value.id]]
                     return self._build_ranged_attend(kind, lo_ast, jh, sc_e, val_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
 
@@ -3144,13 +3238,24 @@ class _Transpiler:
                 if kind != "none":
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    sc_e = self._lower_pos_expr(ge.elt.elts[0], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
-                    vl_e = self._lower_pos_expr(ge.elt.elts[1], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    sc_e = self._lower_with_j(
+                        ge.elt.elts[0], j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
+                    vl_e = self._lower_with_j(
+                        ge.elt.elts[1], j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     if gen.ifs:
                         pred_e = _bin_fold(
                             "and",
-                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                            [
+                                self._lower_with_j(
+                                    c, j_py, jh,
+                                    t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                                )
+                                for c in gen.ifs
+                            ],
                         )
                         sc_e = ["if", pred_e, sc_e, float("-inf")]
                     return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
@@ -3167,8 +3272,10 @@ class _Transpiler:
                 if kind in ("full", "strict_past", "window"):
                     j_py = kw_key.args.args[0].arg
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    sc_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    sc_e = self._lower_with_j(
+                        kw_key.body, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     vl_e = ["at", jh, self._cur_pos()]
                     return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
 
@@ -3181,13 +3288,21 @@ class _Transpiler:
                 if kind != "none":
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    vl_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    vl_e = self._lower_with_j(
+                        ge.elt, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     sc_e: Any = vl_e
                     if gen.ifs:
                         pred_e = _bin_fold(
                             "and",
-                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                            [
+                                self._lower_with_j(
+                                    c, j_py, jh,
+                                    t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                                )
+                                for c in gen.ifs
+                            ],
                         )
                         sc_e = ["if", pred_e, sc_e, float("-inf")]
                     return self._build_ranged_attend(kind, lo_ast, jh, sc_e, vl_e, None, t_var, tok_var, local_env, j_map, attend_pairs)
@@ -3201,8 +3316,10 @@ class _Transpiler:
                 if kind != "none":
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    vl_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    vl_e = self._lower_with_j(
+                        ge.elt, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     def_e = (
                         self._lower_pos_expr(node.args[1], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
                         if len(node.args) == 2
@@ -3212,7 +3329,13 @@ class _Transpiler:
                     if gen.ifs:
                         pred_e = _bin_fold(
                             "and",
-                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                            [
+                                self._lower_with_j(
+                                    c, j_py, jh,
+                                    t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                                )
+                                for c in gen.ifs
+                            ],
                         )
                         sc_e: Any = ["if", pred_e, base_sc, float("-inf")]
                     else:
@@ -3229,8 +3352,10 @@ class _Transpiler:
                 if kind in ("full", "strict_past", "window"):
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    pred_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    pred_e = self._lower_with_j(
+                        ge.elt, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     sc_e = ["if", pred_e, 0, float("-inf")]
                     return self._build_ranged_attend(kind, lo_ast, jh, sc_e, "#t", "#f", t_var, tok_var, local_env, j_map, attend_pairs)
 
@@ -3243,13 +3368,21 @@ class _Transpiler:
                 if kind == "full":
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    elt_e = self._lower_pos_expr(ge.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    elt_e = self._lower_with_j(
+                        ge.elt, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     is_int_count = isinstance(ge.elt, ast.Constant) and isinstance(ge.elt.value, int) and not isinstance(ge.elt.value, bool)
                     if gen.ifs:
                         pred_e = _bin_fold(
                             "and",
-                            [self._lower_pos_expr(c, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs) for c in gen.ifs],
+                            [
+                                self._lower_with_j(
+                                    c, j_py, jh,
+                                    t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                                )
+                                for c in gen.ifs
+                            ],
                         )
                         avg = ["attend", [jh], 0, ["if", pred_e, ["real", elt_e], 0.0]]
                     else:
@@ -3266,8 +3399,10 @@ class _Transpiler:
                 if kind == "full":
                     j_py = gen.target.id
                     jh = self._fresh_name(j_py)
-                    sub_j = {**j_map, j_py: jh}
-                    elt_e = self._lower_pos_expr(lc.elt, t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=sub_j, attend_pairs=attend_pairs)
+                    elt_e = self._lower_with_j(
+                        lc.elt, j_py, jh,
+                        t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                    )
                     return ["attend", [jh], 0, ["real", elt_e]]
 
         # Pattern 9: `max(range(C), key=lambda c: sum(1 for j in rng if s[j] == c))` -> `(mode s)`
@@ -3283,8 +3418,10 @@ class _Transpiler:
                 cv = kw_key.args.args[0].arg
                 c_bound = self._lower_pos_expr(node.args[0].args[0], t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs)
                 cv_sh = self._fresh_name(cv)
-                loc2 = {**local_env, cv: cv_sh}
-                body_e = self._lower_pos_expr(kw_key.body, t_var=t_var, tok_var=tok_var, local_env=loc2, j_map=j_map, attend_pairs=attend_pairs)
+                body_e = self._lower_with_local(
+                    kw_key.body, cv, cv_sh,
+                    t_var=t_var, tok_var=tok_var, local_env=local_env, j_map=j_map, attend_pairs=attend_pairs,
+                )
                 return ["argmax", ["vec-of", [cv_sh, c_bound], body_e]]
 
         return None

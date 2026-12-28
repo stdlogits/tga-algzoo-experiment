@@ -1246,3 +1246,110 @@ def test_levers_1_to_5_composite_operators_prenorm_and_peel_loop():
         )
 
 
+def test_ledger_scaled_1d_bin_readout_decreasing_negation_regression():
+    """Decreasing scaled 1D bin readout (`bin_sc`) negates validation values to match training cuts."""
+    from tga_algzoo.decompile.ledger import LedgerStream
+    from tga_algzoo.decompile.ledger.local import _extract_final_readout
+    from tga_algzoo.etaoin import interp
+
+    d, C, n = 4, 4, 50
+    B, vs = 40, 20
+    rng = np.random.default_rng(311)
+    # Construct classes 0..3 strictly DECREASING in `sq`, with raw `sq` tiny enough (< 0.08) that
+    # unscaled `_derive_1d_bin_readout` fails rounding, while scaled `sq * n` has clean cuts!
+    cls = rng.integers(0, C, size=(B, 1))
+    # cls=0 -> sq ~ -0.01 (sq*50 = -0.5), cls=1 -> -0.03 (-1.5), cls=2 -> -0.05 (-2.5), cls=3 -> -0.07 (-3.5)
+    sq = -(0.01 + 0.02 * cls) + rng.normal(0.0, 1e-4, size=(B, 1))
+    logits = np.full((B, 1, C), -5.0, dtype=np.float32)
+    for b in range(B):
+        logits[b, 0, int(cls[b, 0])] = 5.0
+
+    ly = asm.Layer(
+        mixer="btga",
+        q=np.zeros((1, 2, d), dtype=np.float32),
+        k=np.zeros((1, 2, d), dtype=np.float32),
+        B=np.eye(2, dtype=np.float32)[None],
+        ov=np.zeros((1, 2, 3, d), dtype=np.float32),
+        mlp=np.zeros((1, 3, d), dtype=np.float32),
+        gamma=np.ones((1, 2), dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="last", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=1, d=d, vocab=C, out=C,
+        embed=np.eye(C, d, dtype=np.float32), pos=None, layers=[ly],
+        reads=np.eye(C, d, dtype=np.float32),
+    )
+    base_run = interp.Run(
+        logits=torch.as_tensor(logits[:, 0, :]),
+        resid={"output": torch.ones((B, 1, d), dtype=torch.float32)},
+        layers=[{}],
+        writes={},
+        units={},
+    )
+    delta = np.repeat(sq[:, :, None].astype(np.float32), d, axis=-1)
+    ledger = {
+        "s0": LedgerStream(name="s0", kind="real", expr="s0", delta=delta, sym=sq.astype(np.float64)),
+    }
+    ex, kind, note, _ = _extract_final_readout(
+        lst, base_run, ledger, np.eye(d, dtype=np.float64), vs, torch.zeros((B, n), dtype=torch.long),
+        DecompileConfig(),
+    )
+    assert kind == "int"
+    assert "scaled 1D bin readout" in note
+    assert ex[0] == "bin" and ex[1] == ["-", ["*", "s0", "n"]]
+
+
+def test_dead_negative_entropy_wrappers_removed_and_prompt_uses_public_rslenses():
+    """Dead negative-entropy wrappers are removed, and `decompile_prompt` uses public `RSLenses` methods."""
+    import tga_algzoo.decompile as dec_pkg
+    from tga_algzoo.decompile import dual_lens as dl_mod, prompt as prompt_mod
+    from tga_algzoo.analysis import lens
+
+    for dead_name in (
+        "_precompute_hidden_kl_ref",
+        "_precompute_hidden_kl_ref_from_hidden",
+        "_kl_stats_hidden",
+        "_kl_on_off_masked_hidden",
+    ):
+        assert not hasattr(dec_pkg, dead_name), f"{dead_name} still exported from decompile"
+        assert not hasattr(dl_mod, dead_name), f"{dead_name} still defined in dual_lens"
+
+    # Verify `decompile_prompt` invokes `r_conditioned`, `r_write_dvec`, `s_write_dvec` cleanly
+    d, V, n = 8, 6, 4
+    rng = np.random.default_rng(401)
+    layers = [
+        asm.Layer(
+            mixer="btga",
+            q=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.2,
+            k=rng.standard_normal((1, 2, d)).astype(np.float32) * 0.2,
+            B=np.eye(2, dtype=np.float32)[None],
+            ov=rng.standard_normal((1, 2, 3, d)).astype(np.float32) * 0.3,
+            mlp=rng.standard_normal((2, 3, d)).astype(np.float32) * 0.3,
+            gamma=np.ones((1, 2), dtype=np.float32),
+        )
+        for _ in range(2)
+    ]
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=rng.standard_normal((V, d)).astype(np.float32),
+        pos=None, layers=layers,
+        reads=rng.standard_normal((V, d)).astype(np.float32),
+    )
+    x = torch.randint(0, V, (4, n), generator=torch.Generator().manual_seed(402))
+    rs = lens.fit_rs_lenses(lst, x)
+    seen_sites: list[tuple[int, str]] = []
+    orig_rc = rs.r_conditioned
+
+    def _spy_rc(layer, site, W_U):
+        seen_sites.append((layer, site))
+        return orig_rc(layer, site, W_U)
+
+    rs.r_conditioned = _spy_rc  # type: ignore[method-assign]
+    out = prompt_mod.decompile_prompt(lst, x[:1], rs_lenses=rs, x_bg=x)
+    assert out.rep_graph is not None and "spine" in out.rep_graph
+    # Spine read for layer 0 (`L1 attn` input) must NEVER query `(1, "attn")` (post-L1-attn)!
+    assert seen_sites[0] == ((0, "out") if rs.is_bar else (1, "in"))
+
+
+
