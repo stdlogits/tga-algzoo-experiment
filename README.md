@@ -161,8 +161,7 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
 ## Layout
 
 - `tga_algzoo/models/`: architectures, tasks, optimizers, and training:
-  - `arch.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU, condition `DB`), `HybridTransformer` (bGDN + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer`, `forward_with_cache`, `pretrain-experiment` scaling init, and reference `AlgZooRNN`.
-  - `gdn_ops.py`: shared bGDN kernels (causal depthwise conv, fused QKV conv+SiLU+L2Norm, decay gate, parallel chunked WY recurrence, sequential reference recurrence, cached masks, and optional CUDA FLA dispatch).
+  - `arch.py`: `BTGATransformer` (default; bilinear TGA + SwiGLU, condition `DB`), `HybridTransformer` (bGDN + final-layer NoPE bTGA, condition `DBC`), `BGDNTransformer`, `forward_with_cache`, `pretrain-experiment` scaling init, and reference `AlgZooRNN` (delegating core blocks and bGDN kernels to `sprout`).
   - `optim.py`: `NorMuonH` (Hyperball + free-norm control), constant-momentum `NAdam`, parameter grouping, and `WSDSchedule` (`1 − √u` cooldown).
   - `tasks.py`: AlgZoo task registry, census sequence tasks, online batch sampling, and exact enumeration.
   - `train.py` & `batched.py`: training loop, paired seeding, checkpointing, evaluation, and multi-seed batched training (`BatchedModel`).
@@ -172,11 +171,11 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
   - `interp.py`: unit-by-unit etaoin interpreter (`interpret`, `PreparedListing`, `Run`, `Lazy`, `unit_means`, `write_means`) with ablation, patching, suffix caching, and CUDA FLA / Flash SDPA fast paths.
   - `frame.py`: RelP-weighted writer/reader joint diagonalization canonical frame and slot comments.
   - `simplify/`: modular multi-round `etaoin -> etaoin` simplifier (`eval.py`, `gauge.py`, `drop.py`, `bgdn_drop.py`, `snap.py`, `merge.py`, `compact.py`, `__init__.py`).
-- `tga_algzoo/analysis/`: mechanistic attribution, circuit graphs, and inspection:
+- `tga_algzoo/analysis/`: mechanistic attribution, circuit graphs, lenses, and inspection:
   - `relp.py`: single-pass RelP attribution scoring K, Q, `B_h`, bGDN α/β controls, depthwise conv taps, OV units, and MLP units with `CVaR_99` tail aggregation.
   - `unit_graph.py`: unit circuits traced directly on simplified etaoin listings via single-pass RelP attribution, node profiles, and readout diagnostics.
-  - `inspect.py`: per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot share, gate sparsity, top-activating inputs).
-- `tga_algzoo/cli.py`, `runtime.py`, `metrics_kl.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`), shared device/AMP/pool runtime helpers, and KL/tail-KL metrics.
+  - `lens.py`, `inspect.py`: dual RelP-linearized S/R lenses (`rslens`) and per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot share, gate sparsity, top-activating inputs).
+- `tga_algzoo/cli.py`, `runtime.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`) and shared device/AMP/pool runtime helpers (KL/tail-KL metrics live in `rslens.kl`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and every twin seed's circuit.
 - `tests/`: portable contract tests.
 
