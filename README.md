@@ -108,12 +108,13 @@ lc5.etaoin --task longest_cycle --out circuit.png`.
 
 Disassemble a `btga`, `hybrid`, or `bgdn` model into etaoin, an assembly language that writes the
 model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), simplify it
-([docs/simplifier.md](docs/simplifier.md)), and assemble a listing back into a checkpoint. The
-disassembler writes the residual in a RelP-weighted canonical frame and comments each slot with the
-units that write and read it. [docs/shrdlu.md](docs/shrdlu.md) is a draft of shrdlu, the circuit
-language above etaoin, and [docs/decompiler.md](docs/decompiler.md) sketches the decompiler
-(neither is built on `main` yet). `etaoin shrdlu` is the first two columns of a Linotype keyboard,
-and Winograd's SHRDLU, a Lisp AI program, took its name from them:
+([docs/simplifier.md](docs/simplifier.md)), compile from the circuit language shrdlu
+([docs/shrdlu.md](docs/shrdlu.md), [docs/compiler.md](docs/compiler.md)), transpile between Python
+and shrdlu ([docs/transpiler.md](docs/transpiler.md)), and assemble a listing back into a checkpoint.
+The disassembler writes the residual in a RelP-weighted canonical frame and comments each slot with
+the units that write and read it. [docs/decompiler.md](docs/decompiler.md) sketches the decompiler
+(being redesigned on a separate branch). `etaoin shrdlu` is the first two columns of a Linotype
+keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
 ```bash
 tga-algzoo disasm runs/lc5_btga_d8/checkpoint.pt --out lc5.etaoin
@@ -175,7 +176,11 @@ tga-algzoo census export --workers 6 --threads 1 --out export/tga-algzoo
   - `relp.py`: single-pass RelP attribution scoring K, Q, `B_h`, bGDN α/β controls, depthwise conv taps, OV units, and MLP units with `CVaR_99` tail aggregation.
   - `unit_graph.py`: unit circuits traced directly on simplified etaoin listings via single-pass RelP attribution, node profiles, and readout diagnostics.
   - `lens.py`, `inspect.py`: dual RelP-linearized S/R lenses (`rslens`) and per-unit cleanliness reads (kurtosis vs. orthogonal rotation, QK dot share, gate sparsity, top-activating inputs).
-- `tga_algzoo/cli.py`, `runtime.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `zoo`, `census`) and shared device/AMP/pool runtime helpers (KL/tail-KL metrics live in `rslens.kl`).
+- `tga_algzoo/shrdlu/`: shrdlu v4 language, optimizer, and compiler:
+  - `ast.py`, `check.py`, `eval.py`, `opt.py`: parser, formatter, type/legality checker, interpreter, and exact algebraic optimizer/linter.
+  - `compile/`: modular `shrdlu -> etaoin` compiler (`ir.py`, `alloc.py`, `lower.py`, `scans.py`, `attend.py`, `passes.py`).
+- `tga_algzoo/transpile/`: Python ↔ shrdlu transpiler (`py_to_shrdlu.py`, `shrdlu_to_py.py`).
+- `tga_algzoo/cli.py`, `runtime.py`: `tga-algzoo` CLI (`train`, `eval`, `inspect`, `circuit`, `disasm`, `asm`, `simplify`, `eval-shrdlu`, `compile`, `transpile`, `detranspile`, `zoo`, `census`) and shared device/AMP/pool runtime helpers (KL/tail-KL metrics live in `rslens.kl`).
 - `data/summary/`: ARC's reference numbers, the twin plan and selection, and every twin seed's circuit.
 - `tests/`: portable contract tests.
 

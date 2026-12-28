@@ -182,6 +182,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_simp.add_argument("--out", type=str, default=None, help="Write the simplified listing here instead of printing it.")
     p_simp.add_argument("--json", type=str, default=None, help="Optional JSON path for the per-stage simplification report.")
 
+    p_ev_s = sub.add_parser("eval-shrdlu", help="Check a shrdlu program and optionally evaluate it against a task or etaoin listing.")
+    p_ev_s.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_ev_s.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="Optional task to evaluate exact accuracy/R^2 on.")
+    p_ev_s.add_argument("--etaoin", type=str, default=None, help="Optional .etaoin listing to compare predictions against.")
+    p_ev_s.add_argument("--n-samples", type=int, default=256)
+    p_ev_s.add_argument("--seed", type=int, default=0)
+
+    p_comp = sub.add_parser("compile", help="Mechanistically compile a shrdlu program into an etaoin listing.")
+    p_comp.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_comp.add_argument("--conv-size", type=int, default=4, help="Causal conv width for hybrid/bgdn models.")
+    p_comp.add_argument("--out", type=str, default=None, help="Write the compiled .etaoin listing here instead of printing it.")
+    p_comp.add_argument("--verify", action="store_true", help="Verify compiled listing against shrdlu.eval_program.")
+    p_comp.add_argument("--n-samples", type=int, default=128)
+    p_comp.add_argument("--seed", type=int, default=0)
+
+    p_det = sub.add_parser("detranspile", help="Detranspile a .shrdlu program into standalone, runnable Python source.")
+    p_det.add_argument("program", type=str, help="Path to a .shrdlu program.")
+    p_det.add_argument("-o", "--out", type=str, default=None, help="Write the .py file here instead of printing it.")
+    p_det.add_argument("--func-name", type=str, default="run", help="Name of the emitted Python function.")
+    p_det.add_argument("--harden", action="store_true", help="Lower disjoint mutually-exclusive rule groups into if/elif chains.")
+    p_det.add_argument("--no-simplify", action="store_true", help="Skip shrdlu_opt simplification before emitting Python.")
+    p_det.add_argument("--no-decorator", action="store_true", help="Omit the @shrdlu_program(...) decorator.")
+
+    p_tr = sub.add_parser("transpile", help="Transpile a @shrdlu_program Python file into .shrdlu (and optionally compile to .etaoin).")
+    p_tr.add_argument("source", type=str, help="Path to a Python file defining a @shrdlu_program function.")
+    p_tr.add_argument("-o", "--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
+    p_tr.add_argument("--compile", dest="compile_out", type=str, default=None, help="Also compile to an .etaoin listing at this path.")
+    p_tr.add_argument("--no-simplify", action="store_true", help="Skip shrdlu_opt simplification after lowering.")
+
     return parser
 
 
@@ -381,6 +410,163 @@ def main(argv: list[str] | None = None) -> None:
                   f"{fid_s}; wrote {args.out}")
         else:
             print(text, end="")
+        return
+
+    if args.command == "eval-shrdlu":
+        import torch
+
+        from .etaoin import asm
+        from . import shrdlu
+        from .models.tasks import sample_batch
+
+        prog = shrdlu.parse_program(Path(args.program).read_text())
+        issues = shrdlu.check_program(prog)
+        dof = shrdlu.program_dof(prog)
+        if issues:
+            print(f"INVALID ({len(issues)} issues): " + "; ".join(issues))
+            raise SystemExit(1)
+        ran_check = False
+        if args.task is not None:
+            g = torch.Generator().manual_seed(args.seed)
+            x, y = sample_batch(args.task, prog.n, args.n_samples, generator=g, input_range=prog.vocab)
+            res = shrdlu.eval_program(prog, x)
+            is_scalar = prog.out_kind == "real" or prog.out == 1
+            if is_scalar:
+                yv = y.float().reshape(-1)
+                pv = res.preds.float().reshape(-1)
+                r2 = float(1.0 - ((yv - pv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
+                print(f"ok (dof={dof}, holes={res.has_holes}): task {args.task} R2={r2:.5f}")
+            else:
+                acc = float((res.preds == y).float().mean().item())
+                print(f"ok (dof={dof}, holes={res.has_holes}): task {args.task} acc={acc:.5f}")
+            ran_check = True
+        if args.etaoin is not None:
+            lst = asm.parse(Path(args.etaoin).read_text())
+            eff_vocab = prog.vocab
+            exp_out = 1 if prog.out_kind == "real" else prog.out
+            if prog.tokenizer is not None:
+                tok_vocab: int | None = None
+                _res_tok = getattr(shrdlu, "resolve_tokenizer", None)
+                tok_obj = (
+                    _res_tok(prog.tokenizer)
+                    if callable(_res_tok)
+                    else shrdlu._load_hf_tokenizer(prog.tokenizer)
+                )
+                if tok_obj is not None:
+                    tok_vocab = int(getattr(tok_obj, "vocab_size", 0) or len(tok_obj))
+                if eff_vocab is None:
+                    eff_vocab = lst.vocab if lst.vocab is not None else tok_vocab
+                if prog.out_kind == "tokenizer" and exp_out is None:
+                    exp_out = lst.out if lst.out is not None else eff_vocab
+            if (lst.readout, lst.n, lst.vocab, lst.out) != (prog.readout, prog.n, eff_vocab, exp_out):
+                raise SystemExit(
+                    f"program/listing mismatch: shrdlu has (readout={prog.readout}, n={prog.n}, "
+                    f"vocab={eff_vocab}, out={exp_out}) vs etaoin (readout={lst.readout}, "
+                    f"n={lst.n}, vocab={lst.vocab}, out={lst.out})"
+                )
+            if prog.tokenizer is not None and eff_vocab is None:
+                raise SystemExit(
+                    f"cannot resolve vocabulary size for tokenized program (tokenizer={prog.tokenizer!r})"
+                )
+            g = torch.Generator().manual_seed(args.seed)
+            x = (
+                torch.randint(0, eff_vocab, (args.n_samples, prog.n), generator=g)
+                if eff_vocab is not None
+                else torch.randn(args.n_samples, prog.n, generator=g)
+            )
+            res = shrdlu.eval_program(prog, x, vocab_size=exp_out)
+            run = asm.interpret(lst, x)
+            if prog.out_kind == "real" or exp_out == 1:
+                mv = run.logits.float().reshape(-1)
+                pv = res.preds.float().reshape(-1)
+                r2 = float(1.0 - ((mv - pv) ** 2).sum() / (((mv - mv.mean()) ** 2).sum() + 1e-12))
+                print(f"ok (dof={dof}, holes={res.has_holes}): vs {args.etaoin} R2={r2:.5f}")
+            else:
+                acc = float((res.preds == run.logits.argmax(-1)).float().mean().item())
+                print(f"ok (dof={dof}, holes={res.has_holes}): vs {args.etaoin} agree={acc:.5f}")
+            ran_check = True
+        if not ran_check:
+            print(f"ok ({prog.arch}, n={prog.n}, out={prog.out}, dof={dof})")
+        return
+
+    if args.command == "compile":
+        import sys
+        import torch
+
+        from .etaoin import asm
+        from . import shrdlu
+        from .shrdlu.compile import compile_program
+
+        prog = shrdlu.parse_program(Path(args.program).read_text())
+        lst = compile_program(prog, conv_size=args.conv_size)
+        text = asm.format_listing(lst)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+            print(f"compiled {args.program} -> {args.out} (arch={lst.arch}, L={lst.n_layers}, d={lst.d}, H={lst.heads}, D={lst.head_dim}, M={lst.mlp_dim})")
+        else:
+            print(text, end="")
+        if args.verify:
+            g = torch.Generator().manual_seed(args.seed)
+            x = (
+                torch.randint(0, prog.vocab, (args.n_samples, prog.n), generator=g)
+                if prog.vocab is not None
+                else torch.randn(args.n_samples, prog.n, generator=g)
+            )
+            ev = shrdlu.eval_program(prog, x)
+            run = asm.interpret(lst, x)
+            v_stream = sys.stdout if args.out else sys.stderr
+            if prog.out_kind == "real" or prog.out == 1:
+                yv = ev.preds.float().reshape(-1)
+                mv = run.logits.float().reshape(-1)
+                r2 = float(1.0 - ((yv - mv) ** 2).sum() / (((yv - yv.mean()) ** 2).sum() + 1e-12))
+                print(f"verify: R2={r2:.5f}", file=v_stream)
+            else:
+                agree = float((ev.preds == run.logits.argmax(-1)).float().mean().item())
+                print(f"verify: agree={agree:.5f}", file=v_stream)
+        return
+
+    if args.command == "detranspile":
+        from .transpile.shrdlu_to_py import detranspile
+        from .shrdlu import parse_program
+
+        prog = parse_program(Path(args.program).read_text())
+        py_src = detranspile(
+            prog,
+            simplify=not args.no_simplify,
+            func_name=args.func_name,
+            include_decorator=not args.no_decorator,
+            harden=args.harden,
+        )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(py_src)
+            print(f"detranspiled {args.program} -> {args.out} ({len(py_src.splitlines())} lines)")
+        else:
+            print(py_src, end="")
+        return
+
+    if args.command == "transpile":
+        from .shrdlu.compile import compile_program
+        from .shrdlu import format_program
+        from .transpile.py_to_shrdlu import transpile
+
+        src = Path(args.source).read_text()
+        prog = transpile(src, simplify=not args.no_simplify)
+        text = format_program(prog)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text)
+            print(f"transpiled {args.source} -> {args.out}")
+        elif not args.compile_out:
+            print(text, end="")
+        if args.compile_out:
+            from .etaoin.asm import format_listing
+
+            lst = compile_program(prog)
+            Path(args.compile_out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.compile_out).write_text(format_listing(lst))
+            print(f"compiled {args.source} -> {args.compile_out}")
         return
 
     if args.command == "census":
