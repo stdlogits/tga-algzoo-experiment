@@ -138,7 +138,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_cen = sub.add_parser("census", help="Train or export the census: small models on tasks chosen to cover what shrdlu can say.")
     p_cen.add_argument("action", choices=["train", "export"])
-    p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (default all).")
+    p_cen.add_argument("--batches", type=int, nargs="*", default=None, help="Census batches (1=btga, 2=hybrid, 3=khybrid; default all).")
     p_cen.add_argument("--mps", type=int, default=None, help="MPS workers (train default 3; export default 0).")
     p_cen.add_argument("--cpu", type=int, default=8, help="CPU training workers.")
     p_cen.add_argument("--cuda", type=int, default=0, help="CUDA workers (train batches seeds; export runs simplify/graph on CUDA).")

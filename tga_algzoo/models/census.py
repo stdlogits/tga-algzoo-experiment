@@ -58,13 +58,53 @@ class Entry:
         return f"{self.name}_{width}_s{seed}"
 
     def export_path(self, width: str) -> str:
-        """Uniform HF repo folder path: `<task>/h<d>_n<n>[_v<vocab>][_L<layers>][_c]`."""
+        """Uniform HF repo folder path: `<task>/h<d>_n<n>[_v<vocab>][_L<layers>][_c]`
+        for primary arms (`btga`, `hybrid`), and `<arch>/<task>/...` for parallel arms (`khybrid`, etc.)."""
         d = WIDTHS[width]["d_model"]
         v = "" if self.vocab is None else f"_v{self.vocab}"
         L = "" if self.layers == 2 else f"_L{self.layers}"
         c = "_c" if (self.arch == "btga" and self.causal) else ""
-        return f"{self.task}/h{d}_n{self.n}{v}{L}{c}"
+        base = f"{self.task}/h{d}_n{self.n}{v}{L}{c}"
+        if self.arch in ("btga", "hybrid"):
+            return base
+        return f"{self.arch}/{base}"
 
+
+_HYBRID_ENTRIES: list[Entry] = [
+    # hybrid (bGDN + bTGA NoPE) arm: every task where causal hybrid is applicable
+    # continuous selection & order statistics (includes AlgZoo RNN tasks)
+    Entry("argmax", 8, "hybrid: selection", arch="hybrid"),
+    Entry("2nd_argmax", 8, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
+    Entry("argmedian", 7, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
+    Entry("median", 5, "hybrid: soft against hard (AlgZoo RNN)", arch="hybrid"),
+    Entry("argoutlier", 6, "hybrid: per-position abs outlier", arch="hybrid"),
+    # causal and last-token aggregation & comparison
+    Entry("mode", 6, "hybrid: aggregation then selection", arch="hybrid"),
+    Entry("count_distinct", 6, "hybrid: two-level aggregation", arch="hybrid"),
+    Entry("inversions", 6, "hybrid: pair comparisons summed", arch="hybrid"),
+    Entry("prefix_count", 8, "hybrid: aggregation under j <= i", arch="hybrid"),
+    Entry("prefix_parity", 8, "hybrid: mod 2 of a count (negative eigenvalues)", arch="hybrid"),
+    Entry("count_prev", 6, "hybrid: aggregation under j < i", arch="hybrid"),
+    Entry("greater_before", 6, "hybrid: comparison under j < i", arch="hybrid"),
+    # causal state, automata, and stacks
+    Entry("flip_flop", 8, "hybrid: latest write to a register", arch="hybrid"),
+    Entry("since_zero", 8, "hybrid: distance to the latest reset", arch="hybrid"),
+    Entry("dyck", 8, "hybrid: running depth counter", arch="hybrid"),
+    Entry("dyck2", 8, "hybrid: two-bracket stack", arch="hybrid"),
+    Entry("dyck2", 8, "hybrid: two-bracket stack, given a third layer", layers=3, arch="hybrid"),
+    Entry("s3_compose", 8, "hybrid: non-Abelian S_3 group state tracking", arch="hybrid"),
+    # causal lookup and associative memory
+    Entry("induction", 6, "hybrid: gather after a match", arch="hybrid"),
+    Entry("prev_same", 8, "hybrid: `last` under an equality", arch="hybrid"),
+    Entry("nearest_smaller", 6, "hybrid: `last` under a comparison", arch="hybrid"),
+    Entry("nearest_smaller", 6, "hybrid: `last` under a comparison, given a third layer", layers=3, arch="hybrid"),
+    Entry("window_argmax", 8, "hybrid: `argmax` over a causal window", arch="hybrid"),
+    Entry("kv_overwrite", 13, "hybrid: multi-key associative store with overwrites (K <= d_h)", arch="hybrid"),
+    Entry("kv_overflow", 21, "hybrid: capacity-overflow recall (K > d_h at d=8, bTGA handoff)", arch="hybrid"),
+    Entry("bracket_match", 8, "hybrid: asymmetric labeled bracket payload retrieval", arch="hybrid"),
+    # continuous causal state
+    Entry("running_max", 8, "hybrid: continuous causal running maximum", arch="hybrid"),
+]
 
 BATCHES: dict[int, list[Entry]] = {
     1: [
@@ -87,40 +127,19 @@ BATCHES: dict[int, list[Entry]] = {
         # 2-token per-position arithmetic
         Entry("modadd", 2, "per-position functions: (a + b) mod 17"),
     ],
-    2: [
-        # hybrid (bGDN + bTGA NoPE) arm: every task where causal hybrid is applicable
-        # continuous selection & order statistics (includes AlgZoo RNN tasks)
-        Entry("argmax", 8, "hybrid: selection", arch="hybrid"),
-        Entry("2nd_argmax", 8, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
-        Entry("argmedian", 7, "hybrid: selection (AlgZoo RNN)", arch="hybrid"),
-        Entry("median", 5, "hybrid: soft against hard (AlgZoo RNN)", arch="hybrid"),
-        Entry("argoutlier", 6, "hybrid: per-position abs outlier", arch="hybrid"),
-        # causal and last-token aggregation & comparison
-        Entry("mode", 6, "hybrid: aggregation then selection", arch="hybrid"),
-        Entry("count_distinct", 6, "hybrid: two-level aggregation", arch="hybrid"),
-        Entry("inversions", 6, "hybrid: pair comparisons summed", arch="hybrid"),
-        Entry("prefix_count", 8, "hybrid: aggregation under j <= i", arch="hybrid"),
-        Entry("prefix_parity", 8, "hybrid: mod 2 of a count (negative eigenvalues)", arch="hybrid"),
-        Entry("count_prev", 6, "hybrid: aggregation under j < i", arch="hybrid"),
-        Entry("greater_before", 6, "hybrid: comparison under j < i", arch="hybrid"),
-        # causal state, automata, and stacks
-        Entry("flip_flop", 8, "hybrid: latest write to a register", arch="hybrid"),
-        Entry("since_zero", 8, "hybrid: distance to the latest reset", arch="hybrid"),
-        Entry("dyck", 8, "hybrid: running depth counter", arch="hybrid"),
-        Entry("dyck2", 8, "hybrid: two-bracket stack", arch="hybrid"),
-        Entry("dyck2", 8, "hybrid: two-bracket stack, given a third layer", layers=3, arch="hybrid"),
-        Entry("s3_compose", 8, "hybrid: non-Abelian S_3 group state tracking", arch="hybrid"),
-        # causal lookup and associative memory
-        Entry("induction", 6, "hybrid: gather after a match", arch="hybrid"),
-        Entry("prev_same", 8, "hybrid: `last` under an equality", arch="hybrid"),
-        Entry("nearest_smaller", 6, "hybrid: `last` under a comparison", arch="hybrid"),
-        Entry("nearest_smaller", 6, "hybrid: `last` under a comparison, given a third layer", layers=3, arch="hybrid"),
-        Entry("window_argmax", 8, "hybrid: `argmax` over a causal window", arch="hybrid"),
-        Entry("kv_overwrite", 13, "hybrid: multi-key associative store with overwrites (K <= d_h)", arch="hybrid"),
-        Entry("kv_overflow", 21, "hybrid: capacity-overflow recall (K > d_h at d=8, bTGA handoff)", arch="hybrid"),
-        Entry("bracket_match", 8, "hybrid: asymmetric labeled bracket payload retrieval", arch="hybrid"),
-        # continuous causal state
-        Entry("running_max", 8, "hybrid: continuous causal running maximum", arch="hybrid"),
+    2: _HYBRID_ENTRIES,
+    3: [
+        # khybrid (bKDA + bTGA NoPE) parallel arm mirroring Batch 2 task-for-task
+        Entry(
+            e.task,
+            e.n,
+            e.question.replace("hybrid:", "khybrid:", 1),
+            vocab=e.vocab,
+            layers=e.layers,
+            causal=e.causal,
+            arch="khybrid",
+        )
+        for e in _HYBRID_ENTRIES
     ],
 }
 
@@ -288,19 +307,71 @@ def _export_seed_one(job: tuple[str, str, int, str, str, int, str]) -> dict:
     metric_val = float(eval_m[metric])
     n_params = count_parameters(model)
 
+    raw_required = ("model.safetensors", "config.json", "model.etaoin")
+    was_raw_cached = all((sd / f).exists() for f in raw_required)
+
     sd.mkdir(parents=True, exist_ok=True)
-    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
+    if not (sd / "model.safetensors").exists():
+        save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(sd / "model.safetensors"))
 
     raw_lst = asm.disassemble(model, np.eye(cfg.d_model))
-    x_cal = frame.inputs(cfg, simplify.default_cal_samples(cfg))
-    simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
-    g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
-    g["run"] = run
+    if not (sd / "model.etaoin").exists():
+        (sd / "model.etaoin").write_text(
+            f"; {rel_path}, seed {seed}, in etaoin ({ETAOIN_DOC})\n"
+            + frame.disassembly(model, dtype=eval_dt or torch.float32, device=dev)
+        )
 
-    (sd / "model.etaoin").write_text(
-        f"; {rel_path}, seed {seed}, in etaoin ({ETAOIN_DOC})\n"
-        + frame.disassembly(model, dtype=eval_dt or torch.float32, device=dev)
-    )
+    x_cal = frame.inputs(cfg, simplify.default_cal_samples(cfg))
+    try:
+        simp = simplify.simplify(raw_lst, x_cal, scalar=(cfg.task_type == "scalar"), dtype=eval_dt, device=dev)
+        g = unit_graph.circuit_report(simp, cfg, raw_listing=raw_lst, dtype=eval_dt, device=dev)
+    except NotImplementedError:
+        # Architectures without RelP/simplify support (e.g. bkda/khybrid) export weights,
+        # canonical-frame listing, and config now, and upgrade in place once RelP lands.
+        raw_units = int(simplify.listing_stats(raw_lst)["units"])
+        if not (sd / "config.json").exists():
+            (sd / "config.json").write_text(
+                json.dumps(
+                    {
+                        "cell": cell_label,
+                        "entry": entry_name,
+                        "slug": slug,
+                        "task": e.task,
+                        "arch": e.arch,
+                        "width": width,
+                        "seed": seed,
+                        "params": n_params,
+                        "model_config": cfg.to_dict(),
+                        "train": payload.get("train_config", {**TRAIN, "seed": seed, "data_seed": seed}),
+                        metric: metric_val,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+        return {
+            "entry": entry_name,
+            "slug": slug,
+            "width": width,
+            "seed": seed,
+            "run": run,
+            "metric": metric,
+            "metric_value": metric_val,
+            "params": n_params,
+            "raw_units": raw_units,
+            "simplified_units": None,
+            "circuit_units": None,
+            "circuit_kl": None,
+            "circuit_tail_kl": None,
+            "circuit_score": None,
+            "kl": None,
+            "tail_kl": None,
+            "score": None,
+            "path": f"{rel_path}/seed{seed}",
+            "cached": was_raw_cached,
+        }
+
+    g["run"] = run
     (sd / "simplified.etaoin").write_text(
         f"; {rel_path}, seed {seed}, simplified etaoin ({ETAOIN_DOC})\n"
         + simp.text(x_cal, dtype=eval_dt or torch.float32, device=dev)
@@ -386,6 +457,8 @@ def export(
     def _fmt_row(row: dict) -> str:
         if row["cached"]:
             return "cached"
+        if row.get("simplified_units") is None:
+            return f"{row['raw_units']}u (raw)"
         if row.get("circuit_score") is not None:
             fid = f"score={row['circuit_score']:.3f}"
         elif row.get("circuit_kl") is not None:
@@ -460,7 +533,15 @@ def export(
             summary_rows.append(meta)
 
     Path(out).mkdir(parents=True, exist_ok=True)
-    (Path(out) / "census_index.json").write_text(json.dumps(summary_rows, indent=2) + "\n")
+    idx_path = Path(out) / "census_index.json"
+    if batches is not None and idx_path.exists():
+        existing = json.loads(idx_path.read_text())
+        merged = {r["path"]: r for r in existing}
+        for r in summary_rows:
+            merged[r["path"]] = r
+        idx_path.write_text(json.dumps(list(merged.values()), indent=2) + "\n")
+    else:
+        idx_path.write_text(json.dumps(summary_rows, indent=2) + "\n")
     if (Path(out) / "index.json").exists():
         from .zoo import refresh_card
 
