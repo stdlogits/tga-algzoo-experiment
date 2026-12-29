@@ -250,3 +250,72 @@ def test_cli_khybrid_train_disasm_asm_inspect(tmp_path):
     main(["inspect", str(rebuilt_ckpt), "--n-samples", "32", "--top-examples", "1", "--top-units", "1"])
 
 
+def test_census_khybrid_batch3_wiring_and_raw_export(tmp_path):
+    """Batch 3 mirrors Batch 2 with arch='khybrid', namespaces export paths cleanly,
+    exports raw artifacts when simplify/RelP is unavailable, and merges census_index.json."""
+    import json
+    from tga_algzoo.models import census, zoo
+
+    b2 = census.BATCHES[2]
+    b3 = census.BATCHES[3]
+    assert len(b3) == len(b2)
+    b2_paths = {e.export_path(w) for e in b2 for w in census.WIDTHS}
+    b3_paths = {e.export_path(w) for e in b3 for w in census.WIDTHS}
+    assert b2_paths.isdisjoint(b3_paths)
+    for e2, e3 in zip(b2, b3):
+        assert (e3.task, e3.n, e3.vocab, e3.layers) == (e2.task, e2.n, e2.vocab, e2.layers)
+        assert e3.arch == "khybrid"
+        assert e3.export_path("s").startswith(f"khybrid/{e3.task}/")
+        assert census.find_entry(e3.run("s", 0)) == e3
+        cfg_s = e3.config("s")
+        assert cfg_s.arch == "khybrid" and cfg_s.causal is True and cfg_s.pos_embed is False
+
+    # Train 1 tiny khybrid Batch 3 entry (1 step, 1 seed) and export into a dir with a pre-existing index.
+    e = next(x for x in b3 if x.task == "flip_flop")
+    runs_dir = tmp_path / "runs"
+    out_dir = tmp_path / "export"
+    out_dir.mkdir()
+    existing_row = {
+        "path": "flip_flop/h8_n8",
+        "task": "flip_flop",
+        "arch": "hybrid",
+        "d_model": 8,
+        "seq_len": 8,
+        "layers": 2,
+        "params": 1000,
+        "metric": "accuracy",
+        "best_seed": 0,
+        "metric_value": 1.0,
+        "raw_units": 64,
+        "simplified_units": 12,
+        "circuit_units": 12,
+        "seeds": [{"seed": 0}],
+    }
+    (out_dir / "census_index.json").write_text(json.dumps([existing_row]) + "\n")
+
+    tc = TrainConfig(steps=1, batch_size=16, eval_every=1, eval_samples=32, seed=0, data_seed=0, device="cpu")
+    train(e.config("s"), tc, runs_dir / e.run("s", 0), verbose=False)
+
+    rows = census.export(batches=[3], out=str(out_dir), runs_dir=str(runs_dir), workers=1, threads=1)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["path"] == "khybrid/flip_flop/h8_n8"
+    assert row["simplified_units"] is None and row["raw_units"] > 0
+
+    cell_dir = out_dir / row["path"]
+    assert (cell_dir / "cell.json").exists()
+    assert (cell_dir / "seed0" / "model.safetensors").exists()
+    assert (cell_dir / "seed0" / "model.etaoin").exists()
+    assert (cell_dir / "seed0" / "config.json").exists()
+
+    m_loaded, cfg_loaded = zoo.load_twin(cell_dir)
+    assert cfg_loaded.arch == "khybrid" and m_loaded.cfg.arch == "khybrid"
+
+    # Partial batch export preserves pre-existing Batch 1/2 rows and renders cleanly in card.
+    merged = json.loads((out_dir / "census_index.json").read_text())
+    assert {r["path"] for r in merged} == {"flip_flop/h8_n8", "khybrid/flip_flop/h8_n8"}
+    sec = zoo._census_section(out_dir)
+    assert "`khybrid`" in sec and "(raw)" in sec and "khybrid/flip_flop/h8_n8" in sec
+
+
+

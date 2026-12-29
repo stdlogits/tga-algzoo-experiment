@@ -767,12 +767,17 @@ def _census_section(out: str | Path) -> str:
         "| Task | Arch | d_model | n | L | Params | Best seed | Units (raw → simplified) | Folder |",
         "|---|---|---:|---:|---:|---:|---:|---:|---|",
     ]
-    for g in sorted(groups, key=lambda r: (r["task"], r.get("layers", 2), r.get("d_model", 0), r["seq_len"])):
+    for g in sorted(groups, key=lambda r: (r["task"], r.get("arch", ""), r.get("layers", 2), r.get("d_model", 0), r["seq_len"])):
         val = f"{g['metric_value']:.4f}" if g["metric"] == "rmse" else f"{100 * g['metric_value']:.1f}%"
         d_val = g.get("d_model", 8 if g.get("width") == "s" else 32)
+        units_str = (
+            f"{g['raw_units']} → {g['simplified_units']}"
+            if g.get("simplified_units") is not None
+            else f"{g['raw_units']} (raw)"
+        )
         lines.append(
             f"| `{g['task']}` | `{g['arch']}` | {d_val} | {g['seq_len']} | {g['layers']} | {g['params']:,} | "
-            f"{val} (seed {g['best_seed']}) | {g['raw_units']} → {g['simplified_units']} | "
+            f"{val} (seed {g['best_seed']}) | {units_str} | "
             f"[{g['path']}]({g['path']}) |"
         )
     return "\n".join(lines) + "\n"
