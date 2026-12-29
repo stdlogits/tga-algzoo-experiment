@@ -26,7 +26,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="Train a small model organism.")
     p_train.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_train.add_argument("--seq-len", type=int, required=True)
-    p_train.add_argument("--arch", choices=("btga", "hybrid", "bgdn", "rnn"), default="btga")
+    p_train.add_argument("--arch", choices=("btga", "hybrid", "bgdn", "bkda", "khybrid", "rnn"), default="btga")
     p_train.add_argument("--d-model", type=int, default=8)
     p_train.add_argument("--n-layers", type=int, default=2)
     p_train.add_argument("--n-heads", type=int, default=2)
@@ -38,7 +38,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--gdn-conv-size",
         type=int,
         default=4,
-        help="Depthwise causal conv width for bGDN layers (--arch hybrid or bgdn).",
+        help="Depthwise causal conv width for bGDN/bKDA layers (--arch hybrid, khybrid, bgdn, or bkda).",
+    )
+    p_train.add_argument(
+        "--kda-decay-lower-bound",
+        type=float,
+        default=None,
+        help="Optional negative log-decay lower bound for bKDA layers (e.g. -5.0).",
+    )
+    p_train.add_argument(
+        "--kda-safe-gate",
+        action="store_true",
+        help="Zero-init A_log for lower-bounded bKDA gates.",
     )
     p_train.add_argument("--n-blocks", type=int, default=None)
     p_train.add_argument("--layers-per-block", type=int, default=None)
@@ -104,7 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_zoo = sub.add_parser("zoo", help="Parameter-matched twins of ARC's AlgZoo models.")
     p_zoo.add_argument("action", choices=["plan", "train", "select", "circuits", "export"])
-    p_zoo.add_argument("--arch", choices=["auto", "btga", "hybrid"], default="auto",
+    p_zoo.add_argument("--arch", choices=["auto", "btga", "hybrid", "khybrid", "bkda", "bgdn"], default="auto",
                        help="Twin architecture (auto: hybrid for RNN families, btga for longest_cycle).")
     p_zoo.add_argument("--tasks", nargs="*", default=None)
     p_zoo.add_argument("--cells", nargs="*", default=None, help="Only these cells, e.g. zoo_2nd_argmax_h8_n4 (train, select).")
@@ -155,7 +166,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_circ.add_argument("--device", type=str, default="cpu", help="Compute device (cpu, mps, cuda, auto).")
     p_circ.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
 
-    p_dis = sub.add_parser("disasm", help="Disassemble a bTGA/Hybrid/bGDN checkpoint into an etaoin listing in the canonical "
+    p_dis = sub.add_parser("disasm", help="Disassemble a bTGA/Hybrid/bGDN/bKDA/kHybrid checkpoint into an etaoin listing in the canonical "
                                           "frame, each slot commented with its writers and readers (docs/etaoin.md).")
     p_dis.add_argument("checkpoint", type=str)
     p_dis.add_argument("--n-samples", type=int, default=4096, help="Inputs the frame and slot comments run on.")
@@ -163,7 +174,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dis.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"], help="Evaluation dtype.")
     p_dis.add_argument("--out", type=str, default=None, help="Write the listing here instead of printing it.")
 
-    p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a bTGA/Hybrid/bGDN checkpoint.")
+    p_asm = sub.add_parser("asm", help="Assemble an etaoin listing into a bTGA/Hybrid/bGDN/bKDA/kHybrid checkpoint.")
     p_asm.add_argument("listing", type=str)
     p_asm.add_argument("--task", choices=sorted(TASK_REGISTRY), required=True)
     p_asm.add_argument("--out", type=str, required=True, help="Checkpoint path.")
@@ -201,6 +212,8 @@ def main(argv: list[str] | None = None) -> None:
             gdn_heads=args.gdn_heads,
             gdn_head_dim=args.gdn_head_dim,
             gdn_conv_size=args.gdn_conv_size,
+            kda_decay_lower_bound=args.kda_decay_lower_bound,
+            kda_safe_gate=args.kda_safe_gate,
             n_blocks=args.n_blocks,
             layers_per_block=args.layers_per_block,
             causal=args.causal,

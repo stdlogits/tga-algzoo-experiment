@@ -421,6 +421,8 @@ def canonicalize_gauge(
     - MLP: `||up||=1`, positive dominant write sign.
     - Readout: mean-centered rows for classification (`out > 1`).
     """
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError("canonicalize_gauge does not yet support bkda layers")
     layer_idx = None if layers is None else set(layers)
     out = lst if in_place else lst.copy(layers=layer_idx, copy_io=_copy_io)
     M = out.mlp_dim

@@ -515,6 +515,8 @@ def _relp_pass(
     stream_state: dict | None = None,
     inject_resid: dict[tuple[int | None, str], torch.Tensor] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict | None]:
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError("relp_attribution does not yet support bkda layers")
     if prepared is not None and device is None:
         dev = prepared.device
     else:
@@ -1523,6 +1525,8 @@ def relp_attribution(
 ) -> dict[str, np.ndarray]:
     """Single forward + RelP backward pass (automatically microbatched on large models) ranking
     every K, Q, B_h, alpha, beta, OV, and MLP unit."""
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError("relp_attribution does not yet support bkda layers")
     if prepared is not None and device is None:
         dev = prepared.device
     else:

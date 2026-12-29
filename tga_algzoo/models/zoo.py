@@ -68,7 +68,7 @@ def tga_params(cfg: ModelConfig) -> int:
 def twin_config(task: str, h: int, n: int, arch: str = "btga") -> ModelConfig:
     """Width-matched twin config: d_model = h, mlp_dim = 2h, n_heads = 2 (1 when h < 4 or odd)."""
     heads = 2 if (h >= 4 and h % 2 == 0) else 1
-    extra = {"causal": True, "pos_embed": False} if arch in ("hybrid", "bgdn") else {}
+    extra = {"causal": True, "pos_embed": False} if arch in ("hybrid", "bgdn", "bkda", "khybrid") else {}
     return ModelConfig(
         task=task,
         seq_len=n,
@@ -112,7 +112,9 @@ class Cell:
 
 
 def cells(tasks=None, names=None, *, arch: str = "auto") -> list[Cell]:
-    default_tasks = HYBRID_FAMILIES if (tasks is None and arch == "hybrid") else tuple(FAMILIES)
+    default_tasks = (
+        HYBRID_FAMILIES if (tasks is None and arch in ("hybrid", "khybrid", "bgdn", "bkda")) else tuple(FAMILIES)
+    )
     selected = default_tasks if tasks is None else tasks
     return [
         c
@@ -329,7 +331,7 @@ def select_best(tasks=None, *, names=None, arch: str = "auto", steps: int = ZOO_
             loaded_models.append(model)
         if not loaded_models or cfg is None:
             continue
-        if len(loaded_models) > 1 and cfg.arch in ("btga", "hybrid", "bgdn"):
+        if len(loaded_models) > 1 and cfg.arch in ("btga", "hybrid", "bgdn", "bkda", "khybrid"):
             batched = BatchedModel(cfg, loaded_models).to(dev)
             evs = evaluate_batched(batched, cfg, n_samples=n_eval, device=dev)
             evals = list(zip(loaded_seeds, evs))

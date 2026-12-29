@@ -48,7 +48,7 @@ class Entry:
         return f"census_{self.arch}_{self.task}_n{self.n}{v}_L{self.layers}"
 
     def config(self, width: str) -> ModelConfig:
-        if self.arch in ("hybrid", "bgdn"):
+        if self.arch in ("hybrid", "bgdn", "bkda", "khybrid"):
             return ModelConfig(task=self.task, seq_len=self.n, arch=self.arch, n_layers=self.layers,
                                input_range=self.vocab, causal=True, pos_embed=False, **WIDTHS[width])
         return ModelConfig(task=self.task, seq_len=self.n, arch=self.arch, n_layers=self.layers,
@@ -208,7 +208,7 @@ def train_batches(
     # so GPU workers pull from the heavy front and CPU workers pull from the light back.
     def _job_weight(j: tuple) -> tuple:
         e = find_entry(f"{j[0]}_{j[1]}_s0")
-        return (j[1] != "l", e.arch != "hybrid", -e.layers, -e.n)
+        return (j[1] != "l", e.arch not in ("hybrid", "khybrid", "bgdn", "bkda"), -e.layers, -e.n)
 
     jobs.sort(key=_job_weight)
     devices = ["cuda"] * cuda + ["mps"] * mps + ["cpu"] * cpu

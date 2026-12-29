@@ -19,6 +19,21 @@ CONFIGS = [
     ModelConfig(task="dyck", seq_len=6, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
     ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
     ModelConfig(task="count_prev", seq_len=5, arch="bgdn", d_model=6, n_layers=2, n_heads=2, mlp_dim=0),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="khybrid", d_model=4, n_layers=2, n_heads=1, mlp_dim=0),
+    ModelConfig(task="dyck", seq_len=6, arch="khybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="2nd_argmax", seq_len=5, arch="bkda", d_model=4, n_layers=2, n_heads=2, mlp_dim=4),
+    ModelConfig(task="count_prev", seq_len=5, arch="bkda", d_model=6, n_layers=2, n_heads=2, mlp_dim=0),
+    ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch="bkda",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=4,
+        kda_decay_lower_bound=-5.0,
+        kda_safe_gate=True,
+    ),
 ]
 
 
@@ -28,7 +43,10 @@ def _batch(cfg, n=128):
 
 
 def _listings_equal(a: asm.Listing, b: asm.Listing) -> bool:
-    for attr in ("arch", "n", "readout", "causal", "pos_embed", "heads", "head_dim", "mlp_dim", "d", "vocab", "out", "conv_size"):
+    for attr in (
+        "arch", "n", "readout", "causal", "pos_embed", "heads", "head_dim",
+        "mlp_dim", "d", "vocab", "out", "conv_size", "kda_decay_lower_bound", "kda_safe_gate",
+    ):
         if getattr(a, attr) != getattr(b, attr):
             return False
     for arr in ("embed", "pos", "reads"):
@@ -923,4 +941,236 @@ def test_bar_patch_future_block_writer_raises():
         patch={("L0 MLP 0", "gate"): {"L0 OV 0.0": torch.zeros(cfg.d_model, dtype=torch.float32)}},
     )
     assert out_ok.logits.shape == base.logits.shape
+
+
+def test_bkda_interp_channel_alpha_ablation_unroll_and_relp_guards():
+    from tga_algzoo.analysis import lens, relp, unit_graph
+    from tga_algzoo.etaoin import simplify
+
+    cfg = ModelConfig(task="flip_flop", seq_len=6, arch="khybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
+    model = _perturb_B(build_model(cfg, seed=5).eval())
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 16)
+
+    names = asm.unit_names(lst)
+    assert "L0 ALPHA 0.0" in names and "L0 ALPHA 1.3" in names and "L0 BETA 0" in names
+    run = asm.interpret(lst, x, dtype=torch.float64)
+    assert run.units["L0 ALPHA 0.0"].shape == (16, 6)
+    assert run.layers[0]["alpha"].shape == (16, 6, 2, 4)
+
+    # Per-channel alpha ablation changes logits deterministically.
+    ab = asm.interpret(lst, x, ablate={"L0 ALPHA 0.1": 1.0}, dtype=torch.float64)
+    assert not torch.allclose(ab.logits, run.logits, atol=1e-6)
+    assert torch.allclose(ab.units["L0 ALPHA 0.1"], torch.ones(16, 6, dtype=torch.float64))
+
+    # Unrolling matches exact interpreter recurrence pre-norm output.
+    un = lens.unroll_bkda_layer(lst.layers[0], run.resid["L0 attn"])
+    assert torch.allclose(un.o_raw, run.layers[0]["out_raw"], atol=1e-5)
+
+    # RelP-dependent tools fail cleanly until bKDA RelP support is added (even with dead bkda heads).
+    with pytest.raises(NotImplementedError):
+        relp.relp_attribution(lst, x)
+    with pytest.raises(NotImplementedError):
+        simplify.simplify(lst, x)
+    with pytest.raises(NotImplementedError):
+        simplify.canonicalize_gauge(lst)
+    with pytest.raises(NotImplementedError):
+        unit_graph.unit_graph(lst, cfg, x=x)
+    with pytest.raises(NotImplementedError):
+        lens.listing_to_spec(lst)
+    lst_dead = lst.copy()
+    lst_dead.layers[0].ov[:] = 0.0
+    with pytest.raises(NotImplementedError):
+        lens.listing_to_spec(lst_dead)
+
+    # active_units, unit_head, and unit_key handle per-channel bkda ALPHA units cleanly.
+    au = unit_graph.active_units(lst)
+    assert "L0 ALPHA 0.0" in au and "L0 ALPHA 1.3" in au and "L0 BETA 0" in au
+    assert unit_graph.unit_head("L0 ALPHA 1.3") == 1
+    assert unit_graph.unit_key("L0 ALPHA 1.3", 4) == ["alpha", 0, 1, 3]
+    assert unit_graph.unit_head("L0 BETA 1") == 1
+    assert unit_graph.unit_key("L0 BETA 1", 4) == ["beta", 0, 1]
+
+
+def test_bkda_interp_patch_ablate_slim_and_frame():
+    """Regression: bkda head-level/channel ALPHA patching & ablation (incl. T=1), slim_prep,
+    logits_only, pruned/dead heads, and canonical frame fallback."""
+    from tga_algzoo.etaoin import frame
+
+    cfg = ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch="khybrid",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        kda_decay_lower_bound=-4.0,
+        kda_safe_gate=True,
+    )
+    model = _perturb_B(build_model(cfg, seed=8).eval())
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 8)
+    base = asm.interpret(lst, x, dtype=torch.float64)
+    zero_w = torch.zeros(cfg.d_model, dtype=torch.float64)
+
+    # 1. Head-level ALPHA patch on bkda expands to all D channels of that head, not head 0!
+    p_head = asm.interpret(lst, x, dtype=torch.float64, patch={("L0 ALPHA 1", "a"): {"token": zero_w}})
+    p_all_ch = asm.interpret(
+        lst,
+        x,
+        dtype=torch.float64,
+        patch={(f"L0 ALPHA 1.{c}", "a"): {"token": zero_w} for c in range(4)},
+    )
+    assert torch.allclose(p_head.logits, p_all_ch.logits, atol=1e-12)
+    assert torch.allclose(p_head.layers[0]["alpha"][:, :, 0, :], base.layers[0]["alpha"][:, :, 0, :], atol=1e-12)
+    assert not torch.allclose(p_head.layers[0]["alpha"][:, :, 1, :], base.layers[0]["alpha"][:, :, 1, :], atol=1e-6)
+
+    # Single-channel ALPHA patch touches only that channel.
+    p_ch = asm.interpret(lst, x, dtype=torch.float64, patch={("L0 ALPHA 0.2", "a"): {"token": zero_w}})
+    assert not torch.allclose(p_ch.units["L0 ALPHA 0.2"], base.units["L0 ALPHA 0.2"], atol=1e-6)
+    assert torch.allclose(p_ch.units["L0 ALPHA 0.0"], base.units["L0 ALPHA 0.0"], atol=1e-12)
+
+    # Dotted BETA and dotted ALPHA on bgdn raise ValueError.
+    with pytest.raises(ValueError, match="BETA"):
+        asm.interpret(lst, x, patch={("L0 BETA 0.1", "b"): {"token": zero_w}})
+    with pytest.raises(ValueError, match="BETA"):
+        asm.interpret(lst, x, ablate={"L0 BETA 0.1": 1.0})
+    cfg_gdn = ModelConfig(task="flip_flop", seq_len=6, arch="hybrid", d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
+    lst_gdn = asm.disassemble(build_model(cfg_gdn, seed=1).eval(), np.eye(8))
+    with pytest.raises(ValueError, match="bkda"):
+        asm.interpret(lst_gdn, x, ablate={"L0 ALPHA 0.1": 0.5})
+    with pytest.raises(ValueError, match="bkda"):
+        asm.interpret(lst_gdn, x, patch={("L0 ALPHA 0.1", "a"): {"token": zero_w}})
+
+    # 2. Head-wide bkda ALPHA ablation with [T], [B, T], [B, 1], [D], and T=1 ([1, D], [B, 1]).
+    ab_t = asm.interpret(lst, x, dtype=torch.float64, ablate={"L0 ALPHA 0": torch.linspace(0.2, 0.8, 6, dtype=torch.float64)})
+    assert torch.allclose(ab_t.layers[0]["alpha"][0, :, 0, 0], torch.linspace(0.2, 0.8, 6, dtype=torch.float64))
+    bt_val = torch.full((8, 6), 0.42, dtype=torch.float64)
+    ab_bt = asm.interpret(lst, x, dtype=torch.float64, ablate={"L0 ALPHA 0": bt_val})
+    assert torch.allclose(ab_bt.layers[0]["alpha"][:, :, 0, :], torch.full((8, 6, 4), 0.42, dtype=torch.float64))
+    b1_val = torch.linspace(0.1, 0.8, 8, dtype=torch.float64).unsqueeze(1)
+    ab_b1 = asm.interpret(lst, x, dtype=torch.float64, ablate={"L0 ALPHA 0": b1_val})
+    assert torch.allclose(ab_b1.layers[0]["alpha"][:, :, 0, :], b1_val.unsqueeze(-1).expand(8, 6, 4))
+
+    x1 = x[:, :1]
+    ch_vec = torch.tensor([[0.1, 0.2, 0.3, 0.4]], dtype=torch.float64)
+    ab_t1 = asm.interpret(lst, x1, dtype=torch.float64, ablate={"L0 ALPHA 0": ch_vec})
+    assert torch.allclose(ab_t1.layers[0]["alpha"][0, 0, 0, :], ch_vec[0])
+
+    # 3. slim_prep + slim_cache + logits_only on unpruned, partially pruned, and all-dead-head bkda.
+    for variant in ("full", "partial", "dead"):
+        lv = lst.copy()
+        if variant == "partial":
+            lv.layers[0].ov[1] = 0.0
+        elif variant == "dead":
+            lv.layers[0].ov[:] = 0.0
+        ref = asm.interpret(lv, x, dtype=torch.float32)
+        prep_lo = asm.prepare_listing(lv, device="cpu", dtype=torch.float32, logits_only=True)
+        prep_sl = asm.prepare_listing(lv, device="cpu", dtype=torch.float32, slim_prep=True)
+        r_lo = asm.interpret(lv, x, prepared=prep_lo, logits_only=True)
+        r_sl = asm.interpret(lv, x, prepared=prep_sl, slim_cache=True)
+        assert torch.allclose(r_lo.logits, ref.logits, atol=1e-5)
+        assert torch.allclose(r_sl.logits, ref.logits, atol=1e-5)
+
+    # 4. Canonical frame fallback runs cleanly on bkda/khybrid and preserves model logits.
+    lst_can = asm.parse(frame.disassembly(model, x=x))
+    with torch.no_grad():
+        assert torch.allclose(asm.interpret(lst_can, x).logits.float(), model(x), atol=1e-5)
+
+    # 5. Bounded-decay unroll_bkda_layer + bkda_slot_to_ov_energy and T == 0 BAR safety.
+    from tga_algzoo.analysis import lens
+
+    un_lb = lens.unroll_bkda_layer(
+        lst.layers[0], base.resid["L0 attn"], decay_lower_bound=lst.kda_decay_lower_bound
+    )
+    assert torch.allclose(un_lb.o_raw, base.layers[0]["out_raw"], atol=1e-5)
+    energy = lens.bkda_slot_to_ov_energy(un_lb)
+    assert energy.shape == (lst.layers[0].heads, lst.layers[0].head_dim, lst.layers[0].head_dim)
+    assert torch.isfinite(energy).all()
+
+    r_t0 = asm.interpret(lst, torch.zeros((2, 0), dtype=torch.long), dtype=torch.float64)
+    assert r_t0.logits.shape == (2, 0, cfg.output_size)
+
+
+def test_bkda_asm_header_validation_and_heterogeneous_roundtrip():
+    """Regression: decay_lb/safe_gate header validation, heterogeneous khybrid heads/head_dim,
+    and sprout OrganismConfig(arch='hybrid', linear_mixer='bkda') disassembly."""
+    from sprout.models import HybridTransformer as SproutHybrid
+    from sprout.models import OrganismConfig
+
+    # 1. Heterogeneous khybrid (d=16 -> bkda 4x4, btga 2x8) preserves heads/head_dim across text round-trip.
+    cfg16 = ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch="khybrid",
+        d_model=16,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=16,
+        kda_decay_lower_bound=-4.5,
+        kda_safe_gate=True,
+    )
+    m16 = build_model(cfg16, seed=3).eval()
+    lst16 = asm.disassemble(m16, np.eye(16))
+    txt16 = asm.format_listing(lst16)
+    p16 = asm.parse(txt16)
+    assert (p16.heads, p16.head_dim) == (lst16.heads, lst16.head_dim) == (2, 8)
+    assert p16.kda_decay_lower_bound == pytest.approx(-4.5) and p16.kda_safe_gate is True
+    x = _batch(cfg16, 12)
+    with torch.no_grad():
+        assert torch.allclose(asm.assemble(p16, "flip_flop")(x), m16(x), atol=1e-5)
+
+    # 2. Custom-head pure bkda preserves heads/head_dim across text round-trip.
+    cfg_bk = ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch="bkda",
+        d_model=16,
+        n_layers=2,
+        n_heads=2,
+        gdn_heads=4,
+        gdn_head_dim=4,
+        mlp_dim=16,
+    )
+    lst_bk = asm.disassemble(build_model(cfg_bk, seed=2).eval(), np.eye(16))
+    p_bk = asm.parse(asm.format_listing(lst_bk))
+    assert (p_bk.heads, p_bk.head_dim) == (lst_bk.heads, lst_bk.head_dim) == (4, 4)
+
+    # 3. Direct sprout HybridTransformer(arch="hybrid", linear_mixer="bkda") disassembles as "khybrid".
+    org = OrganismConfig(
+        arch="hybrid",
+        linear_mixer="bkda",
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        input_type="discrete",
+        vocab_size=3,
+        output_size=2,
+        seq_len=6,
+    )
+    m_org = SproutHybrid(org).eval()
+    lst_org = asm.disassemble(m_org, np.eye(8))
+    assert lst_org.arch == "khybrid"
+    p_org = asm.parse(asm.format_listing(lst_org))
+    assert p_org.arch == "khybrid"
+    x_org = torch.randint(0, 3, (12, 6), generator=torch.Generator().manual_seed(7))
+    with torch.no_grad():
+        assert torch.allclose(asm.interpret(p_org, x_org).logits.float(), m_org(x_org), atol=1e-5)
+
+    # 4. Header validation rejects invalid decay_lb / safe_gate combinations.
+    base_txt = asm.format_listing(lst_org)
+    with pytest.raises(SyntaxError, match="safe_gate"):
+        asm.parse(base_txt.replace("(readout last)", "(readout last) safe_gate", 1))
+    with pytest.raises(SyntaxError, match="decay_lb"):
+        asm.parse(base_txt.replace("(readout last)", "(readout last) (decay_lb 1.0)", 1))
+    with pytest.raises(SyntaxError, match="safe_gate"):
+        asm.parse(base_txt.replace("(readout last)", "(readout last) (decay_lb -6.0) safe_gate", 1))
+
+    btga_cfg = ModelConfig(task="flip_flop", seq_len=6, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=8)
+    btga_txt = asm.format_listing(asm.disassemble(build_model(btga_cfg, seed=0).eval(), np.eye(8)))
+    with pytest.raises(SyntaxError, match="decay_lb"):
+        asm.parse(btga_txt.replace("(readout all)", "(readout all) (decay_lb -5.0)", 1))
+
 

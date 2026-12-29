@@ -6,10 +6,12 @@ from tga_algzoo.etaoin import interp
 from tga_algzoo import runtime
 from tga_algzoo.models import (
     BGDNTransformer,
+    BKDATransformer,
     BTGAAttention,
     BTGATransformer,
     GatedDeltaNet,
     HybridTransformer,
+    KimiDeltaAttention,
     ModelConfig,
     build_model,
     count_parameters,
@@ -420,7 +422,7 @@ def test_btga_bilinear_routing_and_cache_parity(readout):
             assert torch.allclose(lc.q_routed, expected_qr, atol=1e-6)
 
 
-@pytest.mark.parametrize("arch", ["hybrid", "bgdn"])
+@pytest.mark.parametrize("arch", ["hybrid", "bgdn", "khybrid", "bkda"])
 @pytest.mark.parametrize("n_layers", [2, 3])
 @pytest.mark.parametrize("readout", ["last", "all"])
 def test_hybrid_and_bgdn_bilinear_routing_and_cache_parity(arch, n_layers, readout):
@@ -435,11 +437,19 @@ def test_hybrid_and_bgdn_bilinear_routing_and_cache_parity(arch, n_layers, reado
         mlp_dim=12,
     )
     model = build_model(cfg, seed=19).eval()
-    assert isinstance(model, HybridTransformer if arch == "hybrid" else BGDNTransformer)
+    if arch in ("hybrid", "khybrid"):
+        assert isinstance(model, HybridTransformer)
+    elif arch == "bgdn":
+        assert isinstance(model, BGDNTransformer)
+    else:
+        assert isinstance(model, BKDATransformer)
 
+    is_kda = arch in ("bkda", "khybrid")
     for li, blk in enumerate(model.blocks):
-        if arch == "hybrid" and li == n_layers - 1:
+        if arch in ("hybrid", "khybrid") and li == n_layers - 1:
             assert blk.mixer == "btga" and isinstance(blk.attn, BTGAAttention)
+        elif is_kda:
+            assert blk.mixer == "bkda" and isinstance(blk.attn, KimiDeltaAttention)
         else:
             assert blk.mixer == "bgdn" and isinstance(blk.attn, GatedDeltaNet)
         assert len(blk.attn.qk_bilinear) == 2
@@ -574,7 +584,7 @@ def test_batched_btga_custom_q_dim_and_gqa(readout, n_kv_heads):
             assert torch.allclose(out_mps[s], m(x), atol=1e-4)
 
 
-@pytest.mark.parametrize("arch", ["hybrid", "bgdn"])
+@pytest.mark.parametrize("arch", ["hybrid", "bgdn", "khybrid", "bkda"])
 @pytest.mark.parametrize("readout", ["last", "all"])
 @pytest.mark.parametrize("gdn_v_heads,gdn_v_head_dim", [(4, 4), (2, 6), (4, 6)])
 def test_batched_bgdn_gva_parity(arch, readout, gdn_v_heads, gdn_v_head_dim):
@@ -681,3 +691,138 @@ def test_zoo_and_census_train_one_batch_indexed_cuda(tmp_path, monkeypatch):
         (entry.name, "l", (0, 1), str(tmp_path / "census"), False, "default", "none")
     )
     assert "batched" in census_msg and census_calls == ["cuda:1"]
+
+
+@pytest.mark.parametrize("arch", ["bkda", "khybrid"])
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+def test_bkda_and_khybrid_batched_train_parity(tmp_path, arch, lower_bound):
+    from tga_algzoo.models.batched import train_batched
+    from tga_algzoo.models.train import TrainConfig, load_checkpoint, train
+
+    cfg = ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch=arch,
+        d_model=8,
+        n_layers=2,
+        n_heads=2,
+        mlp_dim=8,
+        kda_decay_lower_bound=lower_bound,
+        kda_safe_gate=(lower_bound is not None),
+    )
+    base_tc = TrainConfig(steps=6, batch_size=32, lr=1e-3, eval_every=6, eval_samples=64, device="cpu")
+    batched_dirs = [tmp_path / f"b_{s}" for s in (0, 1)]
+    train_batched(cfg, [0, 1], base_tc, batched_dirs, verbose=False)
+    for s, bdir in enumerate(batched_dirs):
+        sdir = tmp_path / f"s_{s}"
+        tc = TrainConfig(steps=6, batch_size=32, lr=1e-3, eval_every=6, eval_samples=64, seed=s, data_seed=s, device="cpu")
+        train(cfg, tc, sdir, verbose=False)
+        m_b, _, _ = load_checkpoint(bdir / "checkpoint.pt", device="cpu")
+        m_s, _, _ = load_checkpoint(sdir / "checkpoint.pt", device="cpu")
+        x, _ = sample_batch("flip_flop", 6, 16, generator=step_generator(42, 0), input_range=cfg.input_range)
+        with torch.no_grad():
+            assert torch.allclose(m_b(x), m_s(x), atol=1e-4)
+
+
+@pytest.mark.parametrize("readout", ["last", "all"])
+def test_khybrid_multiblock_t0_and_mps_grad_parity(readout):
+    """Regression: multi-block khybrid BatchedModel parity, T=0 safety, and MPS grad parity."""
+    from tga_algzoo.models.batched import BatchedModel
+
+    task = "hist" if readout == "all" else "2nd_argmax"
+    cfg = ModelConfig(
+        task=task,
+        seq_len=5,
+        arch="khybrid",
+        d_model=16,
+        n_blocks=2,
+        layers_per_block=2,
+        n_heads=2,
+        mlp_dim=16,
+        kda_decay_lower_bound=-5.0,
+        kda_safe_gate=True,
+    )
+    models = [build_model(cfg, seed=s).eval() for s in (0, 1)]
+    x, _ = sample_batch(task, 5, 8, generator=step_generator(13, 0))
+    bm = BatchedModel(cfg, models).eval()
+    out_b = bm(torch.stack([x, x], dim=0))
+    for s, m in enumerate(models):
+        assert torch.allclose(out_b[s], m(x), atol=1e-5)
+
+    # T == 0 safety on batched KDA and bTGA layers directly (both last_only=False and True).
+    h0 = torch.empty((2, 4, 0, cfg.d_model))
+    assert bm.blocks[0].attn(h0).shape == (2, 4, 0, cfg.d_model)
+    assert bm.blocks[0].attn(h0, last_only=True).shape == (2, 4, 0, cfg.d_model)
+    assert bm.blocks[1].attn(h0).shape == (2, 4, 0, cfg.d_model)
+    assert bm.blocks[1].attn(h0, last_only=True).shape == (2, 4, 0, cfg.d_model)
+
+    # MPS autograd parity (exercises rec_last_only=False guard on last-readout MPS training).
+    if torch.backends.mps.is_available():
+        mps = torch.device("mps")
+        bm_mps = BatchedModel(cfg, [build_model(cfg, seed=s) for s in (0, 1)]).to(mps).train()
+        m0_mps = build_model(cfg, seed=0).to(mps).train()
+        x_mps = x.to(mps)
+        loss_b = bm_mps(torch.stack([x_mps, x_mps], dim=0))[0].square().sum()
+        loss_b.backward()
+        loss_s = m0_mps(x_mps).square().sum()
+        loss_s.backward()
+        assert torch.allclose(loss_b.detach().cpu(), loss_s.detach().cpu(), atol=1e-4, rtol=1e-4)
+        assert torch.allclose(
+            bm_mps.blocks[0].attn.f_proj.grad[0].cpu(),
+            m0_mps.blocks[0].attn.f_proj.weight.grad.cpu(),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+
+def test_batched_amp_bf16_and_use_bilinear_false_parity():
+    """Regression: BatchedModel derives rec_dtype from autocasted qkv (matching single-seed
+    BKDAMixer/BGDNMixer under bf16 autocast) and handles use_bilinear=False across all mixers."""
+    from sprout.models import BKDATransformer as SproutBKDA
+    from sprout.models import BTGATransformer as SproutBTGA
+    from sprout.models import HybridTransformer as SproutHybrid
+    from sprout.models import OrganismConfig
+    from tga_algzoo.models.batched import BatchedModel
+
+    for arch in ("hybrid", "khybrid"):
+        cfg = ModelConfig(task="flip_flop", seq_len=6, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
+        models = [build_model(cfg, seed=s).eval() for s in (0, 1)]
+        bm = BatchedModel(cfg, models).eval()
+        x, _ = sample_batch("flip_flop", 6, 8, generator=step_generator(5, 0), input_range=cfg.input_range)
+        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+            out_b = bm(torch.stack([x, x], dim=0))
+            for s, m in enumerate(models):
+                assert torch.allclose(out_b[s].float(), m(x).float(), atol=5e-2, rtol=5e-2)
+
+    x_disc = torch.randint(0, 4, (6, 5), generator=torch.Generator().manual_seed(9))
+    for cls, arch, lm in (
+        (SproutBTGA, "btga", "bgdn"),
+        (SproutBKDA, "bkda", "bkda"),
+        (SproutHybrid, "hybrid", "bkda"),
+    ):
+        org = OrganismConfig(
+            arch=arch,
+            linear_mixer=lm,
+            d_model=8,
+            n_layers=2,
+            n_heads=2,
+            mlp_dim=8,
+            input_type="discrete",
+            vocab_size=4,
+            output_size=4,
+            seq_len=5,
+            use_bilinear=False,
+        )
+        ms = [cls(org).eval() for _ in range(2)]
+        bm = BatchedModel(org, ms).eval()
+        with torch.no_grad():
+            out_b = bm(torch.stack([x_disc, x_disc], dim=0))
+            for s, m in enumerate(ms):
+                assert torch.allclose(out_b[s], m(x_disc), atol=1e-5)
+        exported = bm.export_state_dicts()
+        m_copy = cls(org).eval()
+        m_copy.load_state_dict(exported[0])
+        with torch.no_grad():
+            assert torch.allclose(m_copy(x_disc), ms[0](x_disc), atol=1e-6)
+
+

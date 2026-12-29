@@ -367,3 +367,29 @@ def test_build_optimizers_from_named_forwards_compile_to_nadam(monkeypatch):
         ("NorMuonH", True, "reduce-overhead"),
         ("NAdam", True, "reduce-overhead"),
     ]
+
+
+@pytest.mark.parametrize("arch", ["bkda", "khybrid"])
+def test_bkda_parameter_partitioning_single_and_batched(arch):
+    from tga_algzoo.models.batched import BatchedModel, build_batched_optimizers
+
+    cfg = ModelConfig(task="flip_flop", seq_len=6, arch=arch, d_model=8, n_layers=2, n_heads=2, mlp_dim=8)
+    model = build_model(cfg, seed=0)
+    groups = split_parameters(model)
+    by_id = {id(p): g for g, ps in groups.items() for p in ps}
+    named = dict(model.named_parameters())
+    assert len(by_id) == len(named)
+    for name, p in named.items():
+        if name.endswith((".f_proj.weight", ".b_proj.weight", ".g_proj.weight", ".gate_proj.weight")) and ".mlp." not in name:
+            assert by_id[id(p)] == FREE_CONTROL_GROUP, f"{name} -> {by_id[id(p)]}"
+        elif name.endswith((".A_log", ".dt_bias", ".q_conv.weight", ".k_conv.weight", ".v_conv.weight")):
+            assert by_id[id(p)] == "nadam_gain", f"{name} -> {by_id[id(p)]}"
+        elif name.endswith(".qk_bilinear"):
+            assert by_id[id(p)] == "normuonh", f"{name} -> {by_id[id(p)]}"
+
+    # BatchedModel optimizer grouping should put the same canonical names into the same rate groups.
+    bm = BatchedModel(cfg, [model, build_model(cfg, seed=1)])
+    b_opts = build_batched_optimizers(bm, lr=1e-3)
+    b_by_id = {id(p): g["rate_name"] for opt in b_opts for g in opt.param_groups for p in g["params"]}
+    for name, p in bm.canonical_parameters():
+        assert b_by_id[id(p)] == by_id[id(named[name])], f"Batched mismatch on {name}"
