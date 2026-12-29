@@ -281,26 +281,6 @@ def lift_local_candidate(
                 _propose(["int", ["+", st.name]], "int", K + 1, notes=f"mlp vec-int-sum({st.name})")
             _propose(["max", st.name], "real", None, notes=f"mlp vec-max({st.name})")
             _propose(["min", st.name], "real", None, notes=f"mlp vec-min({st.name})")
-            # 2nd-largest index on a lifted `(window K x)` vector (general order-stat over a lifted vec!)
-            if 3 <= K <= 6 and C == K and Tq == 1:
-                # 2nd-largest element index in a small lifted vec `v` (in chronological 0..K-1 order)
-                # Note: `(window K x)` stores `[x_t, x_{t-1}, ..., x_{t-K+1}]`, so index `K-1-i` is pos `i`
-                rk_ex = [
-                    "vec-of", ["p", K],
-                    ["+", ["vec-of", ["q", K], ["if", [">", ["ref", st.name, "q"], ["ref", st.name, "p"]], 1, 0]]],
-                ]
-                ex_2nd_rev = [
-                    "let", [["_rk", rk_ex]],
-                    ["argmax", ["vec-of", ["p", K], ["if", ["=", ["ref", "_rk", ["-", K - 1, "p"]], 1], 1.0, 0.0]]],
-                ]
-                _propose(ex_2nd_rev, "int", K, notes=f"mlp 2nd-largest-idx({st.name})")
-                if K % 2 == 1:
-                    med_r = K // 2
-                    ex_med_rev = [
-                        "let", [["_rk", rk_ex]],
-                        ["argmax", ["vec-of", ["p", K], ["if", ["=", ["ref", "_rk", ["-", K - 1, "p"]], med_r], 1.0, 0.0]]],
-                    ]
-                    _propose(ex_med_rev, "int", K, notes=f"mlp median-idx({st.name})")
             # `cumsum` sort when `pos` is in ledger and `st` is a histogram of length C
             pos_st = next((p for p in state.ledger.values() if p.is_pos_clock), None)
             if pos_st is not None and K == C and Tq == T and C <= cfg.max_discrete_table:
@@ -691,6 +671,19 @@ def extract_final_readout(
                             _consider(["if", ["none?", sa.name], sb.name, sa.name], "int")
                         if sb.is_none is not None:
                             _consider(["if", ["none?", sb.name], sa.name, sb.name], "int")
+                    # General 2-bool -> 3-state cond (any 3-class decision tree over 2 lifted booleans!)
+                    if sa.kind == "bool" and sb.kind == "bool" and C == 3:
+                        ba_t, _ = _sym_sl(sa, tr_sl)
+                        bb_t, _ = _sym_sl(sb, tr_sl)
+                        ma = ba_t > 0.5
+                        mb = (~ma) & (bb_t > 0.5)
+                        mc = (~ma) & (~mb)
+                        if ma.any() and mb.any() and mc.any():
+                            ca = int(np.bincount(base_pred[tr_sl][ma].ravel(), minlength=3).argmax())
+                            cb = int(np.bincount(base_pred[tr_sl][mb].ravel(), minlength=3).argmax())
+                            cc = int(np.bincount(base_pred[tr_sl][mc].ravel(), minlength=3).argmax())
+                            if len({ca, cb, cc}) == 3:
+                                _consider(["cond", [sa.name, ca], [sb.name, cb], ["else", cc]], "int")
                     # Bool × Int -> 3-state cond (e.g. lifted depth + lifted `prefix-any? (< depth 0)`!)
                     if C == 3:
                         for b_st, i_st in ((sa, sb), (sb, sa)):

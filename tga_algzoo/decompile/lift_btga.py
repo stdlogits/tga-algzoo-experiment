@@ -94,13 +94,23 @@ def _factor_discrete_table(
         if float(np.median(mgs)) > 0.25 * span:
             out.append((["=", at_v, c0], True, f"const-col({c0})"))
 
-    # 2. Bijective / permutation peak per row
+    # 2. Bijective / permutation peak per row (and single-exclusion BOS/sink-skipping equality!)
     if len(seen_r) >= 2:
         mgs = [float(M[r, pk] - max(M[r, c] for c in seen_c if c != pk)) for r, pk in zip(seen_r, row_argmax)]
         med_mg = float(np.median(mgs))
         if med_mg > 0.18 * span:
-            if sum(1 for r, pk in zip(seen_r, row_argmax) if pk == r) >= 0.85 * len(seen_r):
+            n_eq = sum(1 for r, pk in zip(seen_r, row_argmax) if pk == r)
+            if n_eq >= 0.85 * len(seen_r):
                 out.append((["=", u_name, at_v], True, "eq"))
+            elif len(seen_r) >= 3 and n_eq == len(seen_r) - 1:
+                # Single excluded token (e.g. BOS / sink / readout token skipped by this lookup circuit)
+                skip_rs = [int(r) for r, pk in zip(seen_r, row_argmax) if pk != r]
+                match_mgs = [
+                    float(M[r, pk] - max(M[r, c] for c in seen_c if c != pk))
+                    for r, pk in zip(seen_r, row_argmax) if pk == r
+                ]
+                if len(skip_rs) == 1 and float(np.median(match_mgs)) > 0.20 * span:
+                    out.append((["and", ["<>", u_name, skip_rs[0]], ["=", u_name, at_v]], True, f"eq-skip({skip_rs[0]})"))
             if u_is_pos and v_is_pos:
                 if sum(1 for r, pk in zip(seen_r, row_argmax) if pk == (n_seq - 1 - r)) >= 0.85 * len(seen_r):
                     out.append((["=", ["-", ["-", "n", 1], u_name], at_v], True, "reverse-pos"))
@@ -140,17 +150,6 @@ def _factor_discrete_table(
             if mask_w.any() and (~mask_w).any():
                 if corr_1d(Ms, mask_w.astype(np.float64)) >= 0.78:
                     out.append((["between?", ["-", u_name, w - 1], at_v, u_name], True, f"win({w})"))
-
-    # 5. Sparse finite pairing `(paired? (vec ks...) (vec vs...) u (at j v))`
-    if not out and len(seen_r) >= 2 and U <= 16 and V <= 16:
-        ks_p, vs_p = [], []
-        for r, pk in zip(seen_r, row_argmax):
-            others = [M[r, c] for c in seen_c if c != pk]
-            if float(M[r, pk] - max(others)) > 0.35 * span:
-                ks_p.append(int(r))
-                vs_p.append(int(pk))
-        if 2 <= len(ks_p) <= 8:
-            out.append((["paired?", ["vec", *ks_p], ["vec", *vs_p], u_name, at_v], True, "paired"))
 
     return out
 
@@ -326,8 +325,6 @@ def _derive_kernel_scores_from_surface(
                                 if float((argm_a[has_eq] == last_all[has_eq]).mean()) >= 0.80:
                                     _add(["if", sc_d, ["at", "j", cp_ex], float("-inf")], True, True, f"lookup-last-{nt}")
                         _add(["if", sc_d, 0, float("-inf")], True, True, f"disc-{nt}")
-                        if not is_hard_global:
-                            _add(["if", sc_d, 1.0, 0.0], False, True, f"disc-soft-{nt}")
                     else:
                         _add(sc_d, is_hard_global, False, f"disc-{nt}")
 
@@ -454,16 +451,17 @@ def _derive_kernels_from_Bh(
     cand: CircuitCandidate,
     ledger: dict[str, Stream],
     valid_mask: np.ndarray,
+    w_eff: np.ndarray,
     vs: int,
     Tq: int,
     T: int,
     cfg: DecompileConfig,
 ) -> list[tuple[Any, bool, bool, str]]:
-    """Derive bilinear score kernels directly from `(q_h, k_h, B_h)` via SVD additive decomposition.
+    """Circuit-level bilinear score derivation from `(q_h, k_h, B_h)` via SVD additive decomposition.
 
-    Separates positional/recency singular modes `S_pos` from semantic match/order modes `S_match = S - S_pos`
-    directly in pre-softmax `B_h` space (unlocking composite `(match + recency)` kernels like `prev-same`,
-    `lookup-last`, `nearest-smaller`, and key-channel U-shaped curves like `argoutlier` without softmax bias).
+    Combines pre-softmax score surfaces across all heads in `cand.heads` using the exact per-position
+    gated write weights `w_eff [B, Tq, H_c]`, separates positional/recency singular modes `S_pos` from
+    semantic match/order modes `S_match = S_total - S_pos`, and factors `S_match` once at circuit level.
     """
     if "q" not in l_run or "k" not in l_run or not cand.heads:
         return []
@@ -502,117 +500,122 @@ def _derive_kernels_from_Bh(
         (vs, Tq, T),
     )
     rel_grid = p_k_grid - p_q_grid
-    vm_any = bool(valid_mask.any())
-    if not vm_any:
+    if not bool(valid_mask.any()):
         return []
 
     D = ly.head_dim
     scale_d = 1.0 / math.sqrt(float(D))
 
-    for hi in cand.heads[:2]:
+    # 1. Combine `S_total` and positional singular modes `S_pos` across all heads in `cand.heads`
+    S_total_c = np.zeros((vs, Tq, T), dtype=np.float64)
+    S_pos_c = np.zeros((vs, Tq, T), dtype=np.float64)
+    pos_sign = 0.0
+    n_pos_modes = 0
+    has_any_bh = False
+
+    for idx_h, hi in enumerate(cand.heads):
         B_h = ly.B[hi].astype(np.float64)
         if float(np.abs(B_h).max()) < 1e-6:
             continue
-        q_h = tensor_to_np(l_run["q"][:vs, :, hi, :], np.float64)  # [B, Tq_raw, D]
+        q_h = tensor_to_np(l_run["q"][:vs, :, hi, :], np.float64)
         if Tq == 1 and q_h.shape[1] > 1:
             q_h = q_h[:, -1:, :]
-        k_h = tensor_to_np(l_run["k"][:vs, :, hi, :], np.float64)  # [B, T, D]
+        k_h = tensor_to_np(l_run["k"][:vs, :, hi, :], np.float64)
         try:
             U_b, s_b, Vt_b = np.linalg.svd(B_h, full_matrices=False)
         except np.linalg.LinAlgError:
             continue
         if len(s_b) == 0 or float(s_b[0]) < 1e-6:
             continue
-
-        # 1. Separate positional/recency singular modes from semantic match modes
-        S_total = np.zeros((vs, Tq, T), dtype=np.float64)
-        S_pos = np.zeros((vs, Tq, T), dtype=np.float64)
-        pos_sign = 0.0
-        n_pos_modes = 0
+        has_any_bh = True
+        wh = w_eff[:, :, idx_h : idx_h + 1]  # [B, Tq, 1]
         for r in range(min(len(s_b), 8)):
             if float(s_b[r]) < 0.05 * float(s_b[0]):
                 break
-            qu_r = q_h @ U_b[:, r]        # [B, Tq]
-            kv_r = k_h @ Vt_b[r, :]       # [B, T]
+            qu_r = q_h @ U_b[:, r]
+            kv_r = k_h @ Vt_b[r, :]
             S_r = (float(s_b[r]) * scale_d) * (qu_r[:, :, None] * kv_r[:, None, :])
-            S_total += S_r
+            S_total_c += wh * S_r
             c_pk = corr_1d(S_r[valid_mask], p_k_grid[valid_mask])
             c_rel = corr_1d(S_r[valid_mask], rel_grid[valid_mask])
             if max(abs(c_pk), abs(c_rel)) >= 0.72:
-                S_pos += S_r
+                S_pos_c += wh * S_r
                 pos_sign += (c_pk if abs(c_pk) >= abs(c_rel) else c_rel)
                 n_pos_modes += 1
 
-        S_match = _row_center(S_total - S_pos, valid_mask)
-        has_recency = n_pos_modes > 0 and pos_sign > 0.0 and cp_ex is not None
+    if not has_any_bh:
+        return []
 
-        # 2. Factor de-biased match surface `S_match` on discrete (qs, ks) pairs
-        if n_pos_modes > 0 and float(np.var(S_match[valid_mask])) > 1e-6:
-            for qs in q_cands:
-                if qs.kind not in ("int", "bool") or qs.sym.ndim != 2:
-                    continue
-                U_dom = 2 if qs.kind == "bool" else (qs.domain or 0)
-                if not (2 <= U_dom <= cfg.max_discrete_table):
-                    continue
-                qu = np.rint(qs.sym[:vs, -1:] if (Tq == 1 and qs.sym.shape[1] > 1) else qs.sym[:vs]).astype(np.int64)
-                for ks in k_cands:
-                    if ks.kind not in ("int", "bool") or ks.sym.ndim != 2:
-                        continue
-                    V_dom = 2 if ks.kind == "bool" else (ks.domain or 0)
-                    if not (2 <= V_dom <= cfg.max_discrete_table):
-                        continue
-                    kv = np.rint(ks.sym[:vs]).astype(np.int64)
-                    qu_b = np.broadcast_to(qu[:, :, None], (vs, Tq, T))
-                    kv_b = np.broadcast_to(kv[:, None, :], (vs, Tq, T))
-                    vm = valid_mask & (qu_b >= 0) & (qu_b < U_dom) & (kv_b >= 0) & (kv_b < V_dom)
-                    if int(vm.sum()) < 16:
-                        continue
-                    M_sum = np.zeros((U_dom, V_dom), dtype=np.float64)
-                    M_cnt = np.zeros((U_dom, V_dom), dtype=np.float64)
-                    np.add.at(M_sum, (qu_b[vm], kv_b[vm]), S_match[vm])
-                    np.add.at(M_cnt, (qu_b[vm], kv_b[vm]), 1.0)
-                    M_avg = np.where(M_cnt > 0, M_sum / np.maximum(M_cnt, 1.0), 0.0)
-                    for sc_d, is_b, nt in _factor_discrete_table(M_avg, M_cnt, qs.name, ks.name, qs.is_pos, ks.is_pos, T):
-                        if is_b and has_recency:
-                            if lst.causal and Tq == T:
-                                cond_sp = ["and", ["<", ["at", "j", cp_ex], cp_ex], sc_d]
-                                _add(["if", cond_sp, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-last-past-{nt}")
-                            _add(["if", sc_d, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-lookup-last-{nt}")
-                        elif is_b:
-                            _add(["if", sc_d, 0, float("-inf")], True, True, f"Bh-svd-{nt}")
+    S_match = _row_center(S_total_c - S_pos_c, valid_mask)
+    has_recency = n_pos_modes > 0 and pos_sign > 0.0 and cp_ex is not None
 
-            # Continuous order comparison on de-biased `S_match` (`nearest-smaller` / `nearest-greater`!)
-            for qs in q_cands:
-                if qs.kind != "real" or qs.sym.ndim != 2:
+    # 2. Factor circuit-level de-biased match surface `S_match` on discrete (qs, ks) pairs
+    if n_pos_modes > 0 and float(np.var(S_match[valid_mask])) > 1e-6:
+        for qs in q_cands:
+            if qs.kind not in ("int", "bool") or qs.sym.ndim != 2:
+                continue
+            U_dom = 2 if qs.kind == "bool" else (qs.domain or 0)
+            if not (2 <= U_dom <= cfg.max_discrete_table):
+                continue
+            qu = np.rint(qs.sym[:vs, -1:] if (Tq == 1 and qs.sym.shape[1] > 1) else qs.sym[:vs]).astype(np.int64)
+            for ks in k_cands:
+                if ks.kind not in ("int", "bool") or ks.sym.ndim != 2:
                     continue
-                qu = qs.sym[:vs, -1:] if (Tq == 1 and qs.sym.shape[1] > 1) else qs.sym[:vs]
-                for ks in k_cands:
-                    if ks.kind != "real" or ks.sym.ndim != 2:
-                        continue
-                    kv = ks.sym[:vs]
-                    diff = kv[:, None, :] - qu[:, :, None]
-                    c_lt = corr_1d((diff < 0).astype(np.float64)[valid_mask], S_match[valid_mask])
-                    if abs(c_lt) >= 0.65:
-                        op_c = "<" if c_lt > 0 else ">"
-                        if has_recency and lst.causal and Tq == T:
-                            cond_n = ["and", ["<", ["at", "j", cp_ex], cp_ex], [op_c, ["at", "j", ks.name], qs.name]]
-                            _add(["if", cond_n, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-nearest-{op_c}")
-                        _add(["if", [op_c, ["at", "j", ks.name], qs.name], 0, float("-inf")], True, True, f"Bh-svd-ord-{op_c}")
+                V_dom = 2 if ks.kind == "bool" else (ks.domain or 0)
+                if not (2 <= V_dom <= cfg.max_discrete_table):
+                    continue
+                kv = np.rint(ks.sym[:vs]).astype(np.int64)
+                qu_b = np.broadcast_to(qu[:, :, None], (vs, Tq, T))
+                kv_b = np.broadcast_to(kv[:, None, :], (vs, Tq, T))
+                vm = valid_mask & (qu_b >= 0) & (qu_b < U_dom) & (kv_b >= 0) & (kv_b < V_dom)
+                if int(vm.sum()) < 16:
+                    continue
+                M_sum = np.zeros((U_dom, V_dom), dtype=np.float64)
+                M_cnt = np.zeros((U_dom, V_dom), dtype=np.float64)
+                np.add.at(M_sum, (qu_b[vm], kv_b[vm]), S_match[vm])
+                np.add.at(M_cnt, (qu_b[vm], kv_b[vm]), 1.0)
+                M_avg = np.where(M_cnt > 0, M_sum / np.maximum(M_cnt, 1.0), 0.0)
+                for sc_d, is_b, nt in _factor_discrete_table(M_avg, M_cnt, qs.name, ks.name, qs.is_pos, ks.is_pos, T):
+                    if is_b and has_recency:
+                        if lst.causal and Tq == T:
+                            cond_sp = ["and", ["<", ["at", "j", cp_ex], cp_ex], sc_d]
+                            _add(["if", cond_sp, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-last-past-{nt}")
+                        _add(["if", sc_d, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-lookup-last-{nt}")
+                    elif is_b:
+                        _add(["if", sc_d, 0, float("-inf")], True, True, f"Bh-svd-{nt}")
 
-        # 3. Direct key-side U-shaped / quadratic curve check from pre-softmax `S_total` (`argoutlier`!)
-        s_k = _row_center(S_total, valid_mask).mean(axis=1)  # [B, T]
-        if float(np.var(s_k)) > 1e-6:
+        # Continuous order comparison on de-biased `S_match` (`nearest-smaller` / `nearest-greater`!)
+        for qs in q_cands:
+            if qs.kind != "real" or qs.sym.ndim != 2:
+                continue
+            qu = qs.sym[:vs, -1:] if (Tq == 1 and qs.sym.shape[1] > 1) else qs.sym[:vs]
             for ks in k_cands:
                 if ks.kind != "real" or ks.sym.ndim != 2:
                     continue
                 kv = ks.sym[:vs]
-                kv_c = kv - kv.mean(axis=1, keepdims=True)
-                c_abs = corr_1d(np.abs(kv_c), s_k)
-                c_sq = corr_1d(kv_c * kv_c, s_k)
-                if max(c_abs, c_sq) >= 0.78:
-                    _add(["abs", ["-", ["at", "j", ks.name], ["mean", ks.name]]], True, False, f"Bh-key-outlier({ks.name})")
-                elif min(c_abs, c_sq) <= -0.78:
-                    _add(["-", ["abs", ["-", ["at", "j", ks.name], ["mean", ks.name]]]], True, False, f"Bh-key-inlier({ks.name})")
+                diff = kv[:, None, :] - qu[:, :, None]
+                c_lt = corr_1d((diff < 0).astype(np.float64)[valid_mask], S_match[valid_mask])
+                if abs(c_lt) >= 0.65:
+                    op_c = "<" if c_lt > 0 else ">"
+                    if has_recency and lst.causal and Tq == T:
+                        cond_n = ["and", ["<", ["at", "j", cp_ex], cp_ex], [op_c, ["at", "j", ks.name], qs.name]]
+                        _add(["if", cond_n, ["at", "j", cp_ex], float("-inf")], True, True, f"Bh-svd-nearest-{op_c}")
+                    _add(["if", [op_c, ["at", "j", ks.name], qs.name], 0, float("-inf")], True, True, f"Bh-svd-ord-{op_c}")
+
+    # 3. Direct key-side U-shaped / quadratic curve check from circuit-level pre-softmax `S_total_c`
+    s_k = _row_center(S_total_c, valid_mask).mean(axis=1)  # [B, T]
+    if float(np.var(s_k)) > 1e-6:
+        for ks in k_cands:
+            if ks.kind != "real" or ks.sym.ndim != 2:
+                continue
+            kv = ks.sym[:vs]
+            kv_c = kv - kv.mean(axis=1, keepdims=True)
+            c_abs = corr_1d(np.abs(kv_c), s_k)
+            c_sq = corr_1d(kv_c * kv_c, s_k)
+            if max(c_abs, c_sq) >= 0.78:
+                _add(["abs", ["-", ["at", "j", ks.name], ["mean", ks.name]]], True, False, f"Bh-key-outlier({ks.name})")
+            elif min(c_abs, c_sq) <= -0.78:
+                _add(["-", ["abs", ["-", ["at", "j", ks.name], ["mean", ks.name]]]], True, False, f"Bh-key-inlier({ks.name})")
 
     return out
 
@@ -678,6 +681,7 @@ def lift_btga_candidate(
     hw = np.asarray(h_weights, dtype=np.float64)
     hw = hw / hw.sum()
     if len(hs) == 1:
+        w_eff = np.ones((vs, Tq, 1), dtype=np.float64)
         A_comb = A_all[:, hs[0]]
     else:
         w_sum = w_bh.sum(axis=-1, keepdims=True)
@@ -695,7 +699,7 @@ def lift_btga_candidate(
         S_comb = np.einsum("bqd,bkd->bqk", qr, kh) / math.sqrt(float(ly.head_dim))
 
     kernels = _derive_kernel_scores_from_surface(lst, A_comb, S_comb, valid_mask, state.ledger, cand, vs, cfg)
-    bh_kernels = _derive_kernels_from_Bh(lst, ly, l_run, cand, state.ledger, valid_mask, vs, Tq, T, cfg)
+    bh_kernels = _derive_kernels_from_Bh(lst, ly, l_run, cand, state.ledger, valid_mask, w_eff, vs, Tq, T, cfg)
     if bh_kernels:
         seen_k = {f"{shrdlu.format_expr(sc, width=10_000)}|{int(ih)}" for sc, ih, _, _ in kernels}
         for k_item in bh_kernels:
@@ -763,12 +767,20 @@ def lift_btga_candidate(
                         _propose(["attend~", ["j"], sc_ex, ["at", "j", vs_st.name]], "real", notes=f"btga soft {k_note} -> {vs_st.name}")
                     elif vs_st.kind == "int" and vs_st.domain is not None and vs_st.domain <= cfg.max_discrete_table:
                         _propose(["attend~", ["j"], sc_ex, ["one-hot", ["at", "j", vs_st.name], vs_st.domain]], "vec", vs_st.domain, notes=f"btga soft {k_note} one-hot")
-                    elif vs_st.kind == "bool":
-                        _propose(["attend~", ["j"], sc_ex, ["if", ["at", "j", vs_st.name], 1.0, 0.0]], "real", notes=f"btga soft {k_note} bool")
             # Existence / count on boolean-filter kernel
             if is_bool_f and is_hard and isinstance(sc_ex, list) and sc_ex[:1] == ["if"] and len(sc_ex) == 4:
                 pred_f = sc_ex[1]
                 _propose(["attend", ["j"], ["if", pred_f, 0, float("-inf")], True, False], "bool", 2, notes=f"btga exists? {k_note}")
+
+        # General cross-stream discrete equality pooled uniformly (`frac (= a b)` for any two same-domain streams!)
+        if is_unif:
+            disc_vs = [st for st in val_streams if st.kind == "int" and st.domain is not None and 2 <= st.domain <= cfg.max_discrete_table]
+            for ia in range(len(disc_vs)):
+                for ib in range(ia + 1, len(disc_vs)):
+                    sa, sb = disc_vs[ia], disc_vs[ib]
+                    if sa.domain == sb.domain:
+                        _propose(["frac", ["=", sa.name, sb.name]], "real", notes=f"btga uniform frac({sa.name}={sb.name})")
+                        _propose(["frac", ["=", sa.name, sb.name]], "real", notes=f"btga uniform frac-curve({sa.name}={sb.name})", feat_mode="curve")
 
         # Continuous `x`-gated uniform/proximity OV -> `(rank x)` / `(rank (- x))`!
         if any(gs.kind == "real" for gs in g_streams) and (is_unif or "prox" in k_note or "ord" in k_note):
@@ -794,15 +806,7 @@ def lift_btga_candidate(
                 if st_o.name != "in" and st_o.kind == "int" and st_o.domain == p and st_o.sym.ndim == 2:
                     ov_o = np.clip(np.rint(st_o.sym[:vs, -1:] if (Tq == 1 and st_o.sym.shape[1] > 1) else st_o.sym[:vs]).astype(np.int64), 0, p - 1)
                     other_cands.append((st_o.name, ov_o))
-            # Companion streams: either already in ledger, or fetched via a derived hard kernel / other-pos
-            if T == 2 and (lst.pos_embed or lst.arch != "btga"):
-                if Tq == 1:
-                    g0_ex: Any = ["gather", "in", 0] if lst.arch == "btga" else ["prev", "in", 1]
-                    other_cands.append((g0_ex, iv[:, 0:1]))
-                elif lst.arch == "btga" and lst.pos_embed and not lst.causal:
-                    rev_ex: Any = ["attend", ["j"], ["if", ["=", ["-", ["-", "n", 1], "pos"], ["at", "j", "pos"]], 0, float("-inf")], ["at", "j", "in"]]
-                    other_cands.append((rev_ex, iv[:, ::-1]))
-            # Also any hard kernel that cleanly selects a distinct token position
+            # Companion streams: strictly from Ledger streams or derived hard attention kernels (no T == 2 special case)
             for sc_ex, is_hard, is_bool_f, _ in kernels:
                 if is_hard and sc_ex != 0 and len(other_cands) < 4:
                     ex_k: Any = ["attend", ["j"], sc_ex, ["at", "j", "in"], "'none"] if is_bool_f else ["attend", ["j"], sc_ex, ["at", "j", "in"]]

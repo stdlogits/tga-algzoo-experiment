@@ -197,7 +197,9 @@ REAL_EXPORT_CASES = [
     ("2nd_argmax/h3_n2", "2nd_argmax", 0.98, 0.0),
     ("2nd_argmax/h6_n2", "2nd_argmax", 0.98, 0.0),
     ("2nd_argmax/h32_n2", "2nd_argmax", 0.98, 0.0),
+    ("2nd_argmax/h3_n3", "2nd_argmax", 0.98, 0.0),
     ("2nd_argmax/h32_n3", "2nd_argmax", 0.98, 0.0),
+    ("argmedian/h32_n3", "argmedian", 0.98, 0.0),
     ("median/h2_n2", "median", 0.98, 0.0),
     ("kv_overwrite/h32_n13", "kv_overwrite", 0.98, 0.0),
     ("prefix_parity/h8_n8", "prefix_parity", 0.98, 0.0),
@@ -303,3 +305,25 @@ def test_large_vocab_hidden_space_kl_path() -> None:
     assert res.stats["units_lifted"] == 1
     assert res.stats["remainder_units"] == 0
     assert res.stats["hybrid_kl"] < 0.05
+
+
+def test_universal_physics_primitives() -> None:
+    """Verify guarded discrete equality, 2-tap sum/diff conv classification, and no flat paired?."""
+    from tga_algzoo.decompile.discover import classify_conv_taps
+    from tga_algzoo.decompile.lift_btga import _factor_discrete_table
+
+    # 1. Single-exclusion guarded equality (e.g. BOS / sentinel skipping)
+    M = np.full((4, 4), -4.0, dtype=np.float64)
+    for u in range(3):
+        M[u, u] = 4.0
+    M[3, :] = 0.0
+    cnt = np.full((4, 4), 20.0, dtype=np.float64)
+    out = _factor_discrete_table(M, cnt, "in", "pos", False, True, 4)
+    exprs = [shrdlu.format_expr(ex, width=200) for ex, _, _ in out]
+    assert "(and (<> in 3) (= in (at j pos)))" in exprs
+    assert all("paired?" not in s for s in exprs)
+
+    # 2. Asymmetric 2-tap convs (2nd tap >= 30% of 1st) classify as diff/sum, not single
+    assert classify_conv_taps(np.array([0.0, 0.0, 0.752, 0.366])) == ("sum", (0, 1))
+    assert classify_conv_taps(np.array([0.0, 0.0, 1.063, -0.423])) == ("diff", (0, 1))
+    assert classify_conv_taps(np.array([0.0, 0.0, 1.0, 0.1])) == ("single", (1,))

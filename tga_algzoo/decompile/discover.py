@@ -254,6 +254,7 @@ def classify_conv_taps(taps: np.ndarray, eps: float = 1e-4) -> tuple[str, tuple[
       - `("zero", ())`
       - `("single", (k,))` when one tap carries >= 80% of L2 energy
       - `("diff", (k1, k2))` when two opposite-signed taps carry >= 80% of energy
+      - `("sum", (k1, k2))` when two same-signed taps carry >= 80% of energy
       - `("multi", (k_active...))` for general multi-tap filters (e.g. 4-tap window contrast)
     """
     K = int(taps.shape[-1])
@@ -262,13 +263,16 @@ def classify_conv_taps(taps: np.ndarray, eps: float = 1e-4) -> tuple[str, tuple[
     if tot <= eps * eps:
         return "zero", ()
     # Convert array index i -> lag (K - 1 - i)
+    # Note: e = taps**2, so 0.92 energy corresponds to 2nd tap < ~29% of 1st tap's amplitude
     order = np.argsort(e)[::-1]
-    if float(e[order[0]]) >= 0.80 * tot:
+    if float(e[order[0]]) >= 0.92 * tot:
         return "single", (int(K - 1 - order[0]),)
     if K >= 2 and float(e[order[0]] + e[order[1]]) >= 0.80 * tot:
+        l1, l2 = int(K - 1 - order[0]), int(K - 1 - order[1])
+        pair = (min(l1, l2), max(l1, l2))
         if float(taps[order[0]] * taps[order[1]]) < 0.0:
-            l1, l2 = int(K - 1 - order[0]), int(K - 1 - order[1])
-            return "diff", (min(l1, l2), max(l1, l2))
+            return "diff", pair
+        return "sum", pair
     active = tuple(sorted(int(K - 1 - i) for i in range(K) if float(e[i]) >= 0.05 * tot))
     return "multi", active
 
@@ -1168,13 +1172,14 @@ def discover_frontier_circuits(
                                 notes=f"coupled L{l} attn({len(ac.ov_channels)})+mlp({len(coupled_mlps)}) circuit",
                             ))
 
-    # Order candidates: earliest layer first, then attn before mlp, then coupled joint after standalone sublayers
+    # Order candidates: earliest layer first, attn before mlp; try cross-head / clean sub-head splits
+    # before coarse whole-head fits (anti-FM3: prevents noisy whole-head fits from swallowing clean sub-heads!)
     gran_prio = {
         "router": 0, "nullspace_temp": 0, "cross_head": 1, "mlp_joint": 1,
-        "head": 2, "head_dyn": 2, "mlp_bank": 2,
-        "subhead_pos": 3, "subhead_route": 3, "subhead_open": 3, "subhead_gated": 3, "subhead_pass": 3,
-        "subhead_recur": 3, "subhead_conv": 3, "const_v_local": 3,
-        "subhead_split": 4, "mlp_subbank": 4,
+        "subhead_pos": 2, "subhead_route": 2, "subhead_open": 2, "subhead_gated": 2, "subhead_pass": 2,
+        "subhead_recur": 2, "subhead_conv": 2, "const_v_local": 2,
+        "mlp_bank": 2,
+        "head": 3, "head_dyn": 3, "subhead_split": 4, "mlp_subbank": 4,
         "subhead_chan": 5, "head_full": 5,
         "joint_attn_mlp": 6,
     }

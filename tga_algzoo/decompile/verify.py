@@ -236,6 +236,9 @@ def verify_and_build_circuit(
     r2_floor = cfg.min_sparse_r2 if is_sparse_lm else cfg.min_local_r2
     if cand.sublayer == "joint":
         r2_floor = max(r2_floor, 0.80)
+    # Soft `attend~` requires a strictly higher local-R^2 bar so vague soft averages cannot pass (anti-FM1)
+    if isinstance(prop.expr, list) and prop.expr and prop.expr[0] == "attend~":
+        r2_floor = max(r2_floor, 0.85)
     if local_r2 < r2_floor:
         return VerificationReport(
             False, f"local_r2({local_r2:.3f}<{r2_floor:.2f})",

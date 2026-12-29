@@ -303,6 +303,7 @@ def lift_bgdn_candidate(
     # Inspect ALL THREE convs across cand's heads (fixes the `v_conv`-only blind spot!)
     active_lags_all: set[int] = set()
     diff_pairs_all: set[tuple[int, int]] = set()
+    sum_pairs_all: set[tuple[int, int]] = set()
     q_diff_pairs: set[tuple[int, int]] = set()
     k_diff_pairs: set[tuple[int, int]] = set()
     v_multi_lags: set[int] = set()
@@ -315,12 +316,16 @@ def lift_bgdn_candidate(
                 if ck == "diff" and len(lags) == 2:
                     diff_pairs_all.add(lags)
                     q_diff_pairs.add(lags)
+                elif ck == "sum" and len(lags) == 2:
+                    sum_pairs_all.add(lags)
             if ly.k_conv is not None and float(np.abs(ly.k[hi, ci]).max()) > cfg.active_eps:
                 ck, lags = classify_conv_taps(ly.k_conv[hi, ci], cfg.active_eps)
                 active_lags_all.update(lags)
                 if ck == "diff" and len(lags) == 2:
                     diff_pairs_all.add(lags)
                     k_diff_pairs.add(lags)
+                elif ck == "sum" and len(lags) == 2:
+                    sum_pairs_all.add(lags)
         for hi_o, ci_o in cand.ov_channels:
             if hi_o != hi or ly.v_conv is None:
                 continue
@@ -328,6 +333,8 @@ def lift_bgdn_candidate(
             active_lags_all.update(lags)
             if ck == "diff" and len(lags) == 2:
                 diff_pairs_all.add(lags)
+            elif ck == "sum" and len(lags) == 2:
+                sum_pairs_all.add(lags)
             elif ck == "multi":
                 v_multi_lags.update(lags)
 
@@ -347,8 +354,7 @@ def lift_bgdn_candidate(
                     if st.kind == "int":
                         _propose(["if", gate_pred_expr, ex_p, "'none"], "int", st.domain, notes=f"bgdn W_g-gated prev(lag={lag}, none)")
 
-    # 2b. 2-tap differences & sign comparators in ANY of v_conv, q_conv, OR k_conv!
-    #     Directly lifts `2nd_argmax/{h2,h3,h4,h5,h8,h16}_n2`!
+    # 2b. 2-tap differences, one-sided SiLU hinges, & 2-tap smoothing sums across q/k/v convs
     for st in cand_parents:
         if st.kind != "real" or st.sym.ndim != 2:
             continue
@@ -358,6 +364,9 @@ def lift_bgdn_candidate(
             e1: Any = st.name if l1 == 0 else ["prev", st.name, l1]
             e2: Any = ["prev", st.name, l2]
             _propose(["-", e1, e2], "real", notes=f"bgdn conv diff({l1},{l2})")
+            _propose(["-", e1, e2], "real", notes=f"bgdn conv diff-curve({l1},{l2})", feat_mode="curve")
+            _propose(["max", 0.0, ["-", e1, e2]], "real", notes=f"bgdn conv hinge+({l1},{l2})")
+            _propose(["max", 0.0, ["-", e2, e1]], "real", notes=f"bgdn conv hinge-({l1},{l2})")
             _propose(["<", e1, e2], "bool", 2, notes=f"bgdn conv cmp<({l1},{l2})")
             _propose([">", e1, e2], "bool", 2, notes=f"bgdn conv cmp>({l1},{l2})")
             # Guarded causal boundary (`t < l2` -> `#f`) for `readout="all"` or `step-index` consistency
@@ -370,47 +379,51 @@ def lift_bgdn_candidate(
                     ["if", ["<", ["step-index"], l2], False, [">", e1, e2]],
                     "bool", 2, notes=f"bgdn conv guarded cmp>({l1},{l2})",
                 )
+        for l1, l2 in sorted(sum_pairs_all):
+            if l2 >= T:
+                continue
+            e1 = st.name if l1 == 0 else ["prev", st.name, l1]
+            e2 = ["prev", st.name, l2]
+            _propose(["+", e1, e2], "real", notes=f"bgdn conv sum({l1},{l2})")
+            _propose(["+", e1, e2], "real", notes=f"bgdn conv sum-curve({l1},{l2})", feat_mode="curve")
+            if l1 == 0 and l2 == 1 and len(cand.ov_channels) >= 2:
+                _propose(["window", 2, st.name], "vec", 2, notes="bgdn 2-tap linear window basis")
 
-    # 2c. Bilinear `k_conv × q_conv` sign-product / 3-element middle comparator (`2nd_argmax/h32_n3`!)
-    if q_diff_pairs and k_diff_pairs:
+    # 2c. Bilinear `q_t · k_{t-s}` and DeltaNet Householder `k_t · k_{t-1}` sign-product XOR comparators
+    # (pure 1-channel bGDN recurrence physics: `S_t = alpha S_{t-1}(I - beta k_t k_t^T) + beta v_t k_t^T`)
+    if q_diff_pairs or k_diff_pairs:
         for st in cand_parents:
             if st.kind != "real" or st.sym.ndim != 2:
                 continue
             for (ql1, ql2) in sorted(q_diff_pairs):
+                if ql2 >= T:
+                    continue
+                qe1: Any = st.name if ql1 == 0 else ["prev", st.name, ql1]
+                qe2: Any = ["prev", st.name, ql2]
+                cmp_q = ["<", qe1, qe2]
                 for (kl1, kl2) in sorted(k_diff_pairs):
-                    if max(ql2, kl2) >= T or (ql1, ql2) == (kl1, kl2):
-                        continue
-                    qe1: Any = st.name if ql1 == 0 else ["prev", st.name, ql1]
-                    qe2: Any = ["prev", st.name, ql2]
-                    ke1: Any = st.name if kl1 == 0 else ["prev", st.name, kl1]
-                    ke2: Any = ["prev", st.name, kl2]
-                    # XOR of two pairwise comparisons: detects whether shared element is strictly between the other two!
-                    cmp_q = ["<", qe1, qe2]
-                    cmp_k = ["<", ke1, ke2]
-                    _propose(["<>", cmp_q, cmp_k], "bool", 2, notes=f"bgdn bilinear k*q XOR ({ql1},{ql2})x({kl1},{kl2})")
-                    # 3-way arg-median / 2nd-largest on the 3-tap window `[t, t-1, t-2]` when lags span {0, 1, 2}!
-                    lags_3 = sorted({ql1, ql2, kl1, kl2})
-                    if len(lags_3) == 3 and lags_3[-1] < T:
-                        a_e: Any = st.name if lags_3[0] == 0 else ["prev", st.name, lags_3[0]]
-                        b_e: Any = ["prev", st.name, lags_3[1]]
-                        c_e: Any = ["prev", st.name, lags_3[2]]
-                        # Direct 3-case comparator on the 3 conv-visible lags (0 task knowledge, pure 3-way order!)
-                        med3_pos = [
-                            "cond",
-                            [["<>", ["<", a_e, b_e], ["<", a_e, c_e]], lags_3[0]],
-                            [["<>", ["<", b_e, a_e], ["<", b_e, c_e]], lags_3[1]],
-                            ["else", lags_3[2]],
-                        ]
-                        _propose(med3_pos, "int", 3, notes="bgdn bilinear 3-tap middle-lag selector")
-                        # Also reversed indexing (0 = oldest, 2 = newest) for readout="last" at n=3
-                        if T == 3 and lags_3 == [0, 1, 2]:
-                            med3_idx = [
-                                "cond",
-                                [["<>", ["<", c_e, b_e], ["<", c_e, a_e]], 0],
-                                [["<>", ["<", b_e, c_e], ["<", b_e, a_e]], 1],
-                                ["else", 2],
-                            ]
-                            _propose(med3_idx, "int", 3, notes="bgdn bilinear 3-tap middle-index")
+                    # Direct readout `q_t · k_{t-s}` shifts `k_conv` lags by `s in {0, 1}`
+                    for shift_k in (0, 1):
+                        sk1, sk2 = kl1 + shift_k, kl2 + shift_k
+                        if sk2 >= T or (ql1, ql2) == (sk1, sk2):
+                            continue
+                        ke1: Any = st.name if sk1 == 0 else ["prev", st.name, sk1]
+                        ke2: Any = ["prev", st.name, sk2]
+                        cmp_k = ["<", ke1, ke2]
+                        _propose(["<>", cmp_q, cmp_k], "bool", 2, notes=f"bgdn bilinear q_t*k_{{t-{shift_k}}} XOR ({ql1},{ql2})x({sk1},{sk2})")
+            # Householder delta-rule reflection `k_t · k_{t-1}` compares `k_conv` at `t` vs `t-1`
+            for (kl1, kl2) in sorted(k_diff_pairs):
+                if kl2 + 1 >= T:
+                    continue
+                ke1_0: Any = st.name if kl1 == 0 else ["prev", st.name, kl1]
+                ke2_0: Any = ["prev", st.name, kl2]
+                ke1_1: Any = ["prev", st.name, kl1 + 1]
+                ke2_1: Any = ["prev", st.name, kl2 + 1]
+                _propose(
+                    ["<>", ["<", ke1_0, ke2_0], ["<", ke1_1, ke2_1]],
+                    "bool", 2,
+                    notes=f"bgdn delta-rule k_t*k_{{t-1}} XOR ({kl1},{kl2})x({kl1+1},{kl2+1})",
+                )
 
     # 2d. Multi-channel linear window contrast basis (`(window K x)`) (`2nd_argmax/h3_n4`!)
     if len(cand.ov_channels) >= 2 and (len(v_multi_lags) >= 3 or len(active_lags_all) >= 3):
