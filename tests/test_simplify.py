@@ -2050,7 +2050,1915 @@ def test_eval_round2_nonchunked_fp16_upcast():
     assert abs(ev_sc._last_metrics[0] - simp.scalar_score(lg_sc_ref, lg_sc_cnd)) < 1e-5
 
 
+def test_simplify_constant_output_scalar_preserved():
+    """Regression #1: constant-output scalar model (`ref_sd == 0`) scores `-inf` (not `1.0`)
+    when logits deviate, and `simplify(..., scalar=True)` preserves the constant output."""
+    ref = torch.full((32, 1), 4.25, dtype=torch.float32)
+    assert simp.scalar_score(ref, ref.clone()) == 1.0
+    assert simp.scalar_score(ref, ref + 0.1) == -float("inf")
+    assert simp.scalar_score(ref, torch.zeros_like(ref)) == -float("inf")
 
+    n, d, H, D, M, V = 4, 4, 1, 2, 2, 3
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 2.0  # identical across all tokens -> strictly constant scalar output
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.mlp[0, 0, 0] = 4.0
+    ly.mlp[0, 1, 0] = 1.0
+    ly.mlp[0, 2, 1] = 2.0
+    reads = np.zeros((1, d), dtype=np.float32)
+    reads[0, 0] = 3.0
+    reads[0, 1] = 1.5
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=1, readout="last", pos_embed=False,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(101))
+    ref_lg = asm.interpret(lst, x, dtype=torch.float64).logits
+    assert float(ref_lg.std().item()) == 0.0
+
+    ev = simp._FastEval(
+        lst, x, max_kl=None, max_tail_kl=None, min_score=0.985, scalar=True,
+        device=torch.device("cpu"), dtype=torch.float64,
+    )
+    assert ev.ref_sd == 0.0
+    assert ev.metrics(ref_lg + 0.05)[0] == -float("inf")
+    assert ev.metrics(torch.zeros_like(ref_lg))[0] == -float("inf")
+
+    res = simp.simplify(lst, x, scalar=True, min_score=0.985, dtype=torch.float64)
+    new_lg = asm.interpret(res.listing, x, dtype=torch.float64).logits
+    assert res.report["score"] == 1.0
+    assert res.listing.reads.any()
+    assert torch.allclose(new_lg, ref_lg, atol=1e-5)
+
+
+def test_canonicalize_gauge_exact_logspace_dt_bias_fold():
+    """Regression #2: exact log-space `dt_bias` fold for `dt_bias = -80, A_log = 75` produces
+    0-KL / bit-close output (old `max(dt_b, -50)` corrupted `alpha` to 0)."""
+    import math
+
+    expected_dtb = math.log(math.expm1(math.exp(-5.0)))
+    folded_dtb = simp._folded_bgdn_dt_bias(75.0, -80.0)
+    assert abs(folded_dtb - expected_dtb) < 1e-6
+
+    n, d, H, D, K = 5, 4, 1, 2, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    ly = _bgdn_layer(H, D, 0, d, K)
+    ly.A_log[0] = 75.0
+    ly.dt_bias[0] = -80.0
+    ly.k[0, 0, 0] = 1.0
+    ly.k_conv[0, 0, -1] = 2.0
+    ly.q[0, 0, 0] = 1.0
+    ly.q_conv[0, 0, -1] = 2.0
+    ly.ov[0, 0, 0, 0] = 5.0
+    ly.ov[0, 0, 1, 1] = 1.0
+    ly.ov[0, 0, 2, 2] = 6.0
+    ly.v_conv[0, 0, -1] = 2.0
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0, 2] = 5.0
+    reads[1, 2] = -5.0
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=2,
+        embed=embed, pos=None, layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
+    )
+    x = torch.randn(64, n, generator=torch.Generator().manual_seed(102))
+    run_ref = asm.interpret(lst, x)
+    canon = simp.canonicalize_gauge(lst)
+    run_new = asm.interpret(canon, x)
+
+    assert float(canon.layers[0].A_log[0]) == 0.0
+    assert abs(float(canon.layers[0].dt_bias[0]) - expected_dtb) < 1e-4
+    assert torch.allclose(run_ref.layers[0]["alpha"], run_new.layers[0]["alpha"], atol=1e-5)
+    assert torch.allclose(run_ref.logits, run_new.logits, atol=1e-5)
+    mkl, tkl = simp.kl_divergence(run_ref.logits, run_new.logits)
+    assert mkl < 1e-7 and tkl < 1e-7
+
+
+def test_simplify_bgdn_zombie_v_conv_cleanup():
+    """Regression #3: `_stage_reframe_slots` (after `_zero_slots`) and `_stage_sparsify_compact`
+    (when `w_tol` rejects) leave zero zombie `v_conv` units (`ov[h, u] == 0` with `v_conv[h, u] != 0`)."""
+    n, d, H, D, K, V = 4, 4, 1, 2, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 3.0
+    embed[0, 1] = 2.0
+    embed[1, 1] = -2.0
+    embed[2, 1] = 1.0
+    embed[3, 1] = -1.0
+    # Slot 3 is completely isolated from slots 0..2 and negligible -> dropped by `_zero_slots`
+    ly = _bgdn_layer(H, D, 0, d, K)
+    ly.dt_bias[0] = -1.0
+    ly.q[0, 0, 0] = 1.0; ly.q_conv[0, 0, -1] = 2.0
+    ly.k[0, 0, 0] = 1.0; ly.k_conv[0, 0, -1] = 2.0
+    ly.ov[0, 0, 0, 0] = 5.0; ly.ov[0, 0, 1, 1] = 1.0; ly.ov[0, 0, 2, 2] = 6.0
+    ly.v_conv[0, 0, -1] = 2.0
+    # Unit 1 lives solely in dead slot 3 so zeroing slot 3 wipes ov[0, 1] while v_conv[0, 1] was nonzero
+    ly.ov[0, 1, 0, 3] = 1.0; ly.ov[0, 1, 1, 3] = 1.0; ly.ov[0, 1, 2, 3] = 1e-4
+    ly.v_conv[0, 1, -1] = 1.5
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0, 2] = 5.0
+    reads[1, 2] = -5.0
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=V, out=2,
+        embed=embed, pos=None, layers=[ly], reads=reads, conv_size=K,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(103))
+    ref_lg = asm.interpret(lst, x).logits
+
+    def _has_zombie(cur: asm.Listing) -> bool:
+        for l_c in cur.layers:
+            if l_c.mixer == "bgdn":
+                if ((~l_c.ov.any(axis=(-2, -1))) & l_c.v_conv.any(axis=-1)).any():
+                    return True
+        return False
+
+    # 1a. `_stage_reframe_slots` via `_FastEval`
+    ev = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    rf_fast = simp._stage_reframe_slots(lst, x, ev.bind(0.95), force_reframe=True)
+    assert simp.listing_stats(rf_fast)["slots"] < d
+    assert not _has_zombie(rf_fast)
+
+    # 1b. `_stage_reframe_slots` via CPU callable
+    ok_cpu = lambda c: simp.kl_divergence(ref_lg, asm.interpret(c, x).logits)[0] <= 0.05
+    rf_cpu = simp._stage_reframe_slots(lst, x, ok_cpu, force_reframe=True)
+    assert simp.listing_stats(rf_cpu)["slots"] < d
+    assert not _has_zombie(rf_cpu)
+
+    # 2. `_stage_sparsify_compact` when `w_tol` rejects (both `_FastEval` and CPU fallback)
+    lst_z = lst.copy()
+    lst_z.layers[0].ov[0, 1] = 0.0
+    lst_z.layers[0].v_conv[0, 1] = [0.0, 0.0, 0.0, 1.5]
+    assert _has_zombie(lst_z)
+
+    ev_tight = simp._FastEval(
+        lst_z, x, max_kl=-1.0, max_tail_kl=-1.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    sp_fast = simp._stage_sparsify_compact(lst_z, ev_tight.bind(0.95), compact=True)
+    assert not _has_zombie(sp_fast)
+
+    sp_cpu = simp._stage_sparsify_compact(lst_z, lambda _c: False, compact=True)
+    assert not _has_zombie(sp_cpu)
+
+
+def test_simplify_router_failed_cache_invalidated_after_stage2b():
+    """Regression #4: a router that fails Stage 2a simplification (populating `router_failed_cache`)
+    IS still simplified in Stage 3a after Stage 2b prunes upstream structure."""
+    n, d, H, D, V = 4, 4, 1, 2, 2
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[0] = [2.0, 1.0, 0.0, 0.0]
+    embed[1] = [2.0, -1.0, 0.0, 0.0]
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0] = [0.0, 2.0, 0.0, 4.0]
+    reads[1] = [0.0, -2.0, 0.0, -4.0]
+
+    # Bank 0 = embed, Bank 1 = L0 attn.
+    # - ov[0,0]: load-bearing on tok 1 (writes slot 3 = +6, flipping class -> KL(drop L0) > 2.0), so Stage 2a keeps L0 alive.
+    # - ov[0,1]: fires ONLY on tok 0, writing slot 2 = -8 (killing Bank 1 router weight on tok 0!)
+    #   and slot 1 = -20. While ov[0,1] is live, dropping readout_router gives KL > 3.0 -> fails Stage 2a
+    #   and caches frac=0.8 in `router_failed_cache`.
+    # - Stage 2b drops ov[0,1] (KL ~ 0.017 <= 0.04) while keeping ov[0,0]. Once ov[0,1] is gone,
+    #   slot 2 is identically 0 so readout_router is 0-KL equivalent to (0,0); Stage 3a MUST clear
+    #   `router_failed_cache` and simplify readout_router to (0, 0)!
+    ly0 = _btga_layer(H, D, 0, d)
+    ly0.ov[0, 0, 0] = [-4.0, -10.0, 0.0, 0.0]
+    ly0.ov[0, 0, 1] = [1.0, 0.0, 0.0, 0.0]
+    ly0.ov[0, 0, 2] = [0.0, 0.0, 0.0, 6.0]
+    ly0.ov[0, 1, 0] = [-4.0, 10.0, 0.0, 0.0]
+    ly0.ov[0, 1, 1] = [1.0, 0.0, 0.0, 0.0]
+    ly0.ov[0, 1, 2] = [0.0, -20.0, -8.0, 0.0]
+
+    ro_rt = (
+        np.array([0.0, 0.0, 6.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0], dtype=np.float32),
+    )
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly0], reads=reads,
+        routing_block_size=1, readout_router=ro_rt,
+    )
+    x = torch.cat([torch.zeros((64, n), dtype=torch.long), torch.ones((64, n), dtype=torch.long)], dim=0)
+
+    # Confirm Stage 2a at frac=0.8 fails and caches >= 0.8 (matching Stage 3a's frac=0.8!)
+    ev = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    failed_cache: dict = {}
+    after_2a_rt = simp._simplify_routers(lst, x, ev.bind(0.8), failed_cache=failed_cache)
+    assert simp._router_is_nondefault(after_2a_rt.readout_router)
+    assert any(v >= 0.8 for v in failed_cache.values())
+
+    # Full Round-1 simplify with coarse_frac_r0=0.8: Stage 2a caches 0.8 and keeps L0 (ov=2),
+    # Stage 2b drops ov[0,1] (ov=1), and Stage 3a invalidates the stale cache and zeroes readout_router!
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, max_rounds=1, coarse_frac_r0=0.8)
+    by_stage = {row["stage"]: row for row in res.report["stages"]}
+    assert by_stage["r1_2a_coarse_drop"]["ov"] == 2
+    assert by_stage["r1_2b_unit_drop"]["ov"] == 1
+    assert by_stage["r1_3a_snap_units"]["nnz"] < by_stage["r1_2b_unit_drop"]["nnz"]
+    assert not simp._router_is_nondefault(res.listing.readout_router)
+    assert res.report["kl"] <= 0.05
+    assert res.report["tail_kl"] <= 0.5
+
+
+def test_simplify_bgdn_chained_case1_head_folding():
+    """Regression #5: chained bGDN Case-1 head folding (`h1 -> h0 -> h2`) recomputes folded writes
+    from live `out` so `h1`'s writes folded into `h0` are NOT dropped when `h0` folds into `h2`."""
+    n, d, H, D, K = 5, 6, 3, 2, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.array([5.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    ly = _bgdn_layer(H, D, 0, d, K)
+    # h0 & h1 share identical q/k/v/alpha/beta (err(dst=0, src=1) == 0.0 -> folds FIRST: h1 -> h0!).
+    # All 3 heads share the same u1 v/v_conv (identical RMSNorm_D scaling), while h2 has a tiny
+    # dt_bias offset (err(dst=2, src=0) ~ 1e-4 > 0 -> folds SECOND: h0 -> h2!) AND an independent
+    # live write on u1 (slot 3) so h2 cannot fold into h0/h1.
+    for h in (0, 1, 2):
+        ly.dt_bias[h] = -1.5 if h < 2 else -1.52
+        ly.q[h, 0, 0] = 1.0; ly.q_conv[h, 0, -1] = 2.0
+        ly.k[h, 0, 0] = 1.0; ly.k_conv[h, 0, -1] = 2.0
+        ly.ov[h, 0, 0, 0] = 5.0
+        ly.ov[h, 0, 1, 1] = 1.0
+        ly.v_conv[h, 0, -1] = 2.0
+        # u1 ballast on h0/h1 (write=0), live independent unit on h2 (write=5 on slot 3)
+        ly.ov[h, 1, 1, 0] = 1.0
+        ly.v_conv[h, 1, -1] = 1.0
+    ly.ov[0, 0, 2, 2] = 2.0   # smaller write on h0
+    ly.ov[1, 0, 2, 2] = 8.0   # HUGE load-bearing write on h1 (must survive chain h1 -> h0 -> h2!)
+    ly.ov[2, 0, 2, 2] = 1.0
+    ly.ov[2, 1, 0, 1] = 6.0
+    ly.ov[2, 1, 2, 3] = 5.0
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 4.0, 3.0, 0.0, 0.0]
+    reads[1] = -reads[0]
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=2,
+        embed=embed, pos=None, layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
+    )
+    x = torch.randn(128, n, generator=torch.Generator().manual_seed(105))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    merged = simp._stage_merge_heads(lst, x, ev.bind(0.95))
+    ly_m = merged.layers[0]
+    assert simp.listing_stats(merged)["heads"] == 1
+    assert not simp._head_alive(ly_m, 0) and not simp._head_alive(ly_m, 1)
+    assert simp._head_alive(ly_m, 2)
+    # h2 must carry the full sum (~11.0 in original RMS scale, > 8.0), NOT just h0+h2 (~3.0)!
+    assert abs(float(ly_m.ov[2, 0, 2, 2])) > 8.0
+    mkl, tkl = simp.kl_divergence(asm.interpret(lst, x).logits, asm.interpret(merged, x).logits)
+    assert mkl <= 0.02 and tkl <= 0.2
+
+
+def test_simplify_bgdn_multi_merge_ov_no_ratio_double_scaling():
+    """Regression #6: multi-merge bGDN OV (both within-head multi-pair and Extended Stage 3d
+    cross-head collinear OV merge) merges multiple units cleanly without `ratio` double-scaling."""
+    n, d, H, D, K, V = 4, 8, 2, 4, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 5.0
+    for v in range(V):
+        embed[v, 1 + (v % 3)] = 2.0 if v < 3 else -2.0
+    embed[3, 2] = 1.5
+    embed[3, 3] = -1.5
+
+    # Part A: Extended Stage 3d cross-head collinear OV merge (2 collinear pairs across h0 & h1,
+    # while all units within each head are orthogonal so main Stage 3d leaves them to Extended 3d;
+    # h1 keeps a 3rd independent unit so RMSNorm_D denominator changes sharply!).
+    ly_x = _bgdn_layer(H, D, 0, d, K)
+    for h in (0, 1):
+        ly_x.dt_bias[h] = -1.5
+        ly_x.q[h, 0, 0] = 1.0; ly_x.q_conv[h, 0, -1] = 2.0
+        ly_x.k[h, 0, 0] = 1.0; ly_x.k_conv[h, 0, -1] = 2.0
+    # Shared collinear pair 0: h0.u0 & h1.u0 reading slot 1
+    for h in (0, 1):
+        ly_x.ov[h, 0, 0, 0] = 6.0; ly_x.ov[h, 0, 1, 1] = 1.0; ly_x.ov[h, 0, 2, 4] = 4.0
+        ly_x.v_conv[h, 0, -1] = 2.0
+    # Shared collinear pair 1: h0.u1 & h1.u1 reading slot 2
+    for h in (0, 1):
+        ly_x.ov[h, 1, 0, 0] = 6.0; ly_x.ov[h, 1, 1, 2] = 1.0; ly_x.ov[h, 1, 2, 5] = 4.0
+        ly_x.v_conv[h, 1, -1] = 2.0
+    # Orthogonal unique unit in h0 & h1: identical v (slot 3) so RMSNorm_D denominator matches
+    # exactly across h0 & h1 (making both shared pairs exact err == 0!), while opposite gates make
+    # h0.u2 and h1.u2 non-collinear so h1.u2 survives and experiences the RMSNorm_D shift!
+    ly_x.ov[0, 2, 0] = [0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly_x.ov[0, 2, 1, 3] = 1.0; ly_x.ov[0, 2, 2, 6] = 4.0
+    ly_x.v_conv[0, 2, -1] = 2.0
+    ly_x.ov[1, 2, 0] = [0.0, -6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ly_x.ov[1, 2, 1, 3] = 1.0; ly_x.ov[1, 2, 2, 7] = 5.0
+    ly_x.v_conv[1, 2, -1] = 2.0
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 4] = 4.0; reads[1, 5] = 4.0; reads[2, 6] = 4.0; reads[3, 7] = 4.0
+    lst_x = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly_x], reads=reads, conv_size=K,
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(106))
+    ref_x = asm.interpret(lst_x, x).logits
+    ev_x = simp._FastEval(
+        lst_x, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    merged_x = simp._stage_merge_units(lst_x, x, ev_x.bind(0.95))
+    assert simp.listing_stats(merged_x)["ov"] <= 4  # both cross-head pairs merged (6 -> 4)!
+    mkl_x, tkl_x = simp.kl_divergence(ref_x, asm.interpret(merged_x, x).logits)
+    assert mkl_x <= 0.02 and tkl_x <= 0.2
+
+    # Part B: Same-head multi-pair bGDN OV merge (2 collinear pairs + 1 independent unit in 1 head)
+    ly_s = _bgdn_layer(1, 5, 0, d, K)
+    ly_s.dt_bias[0] = -1.5
+    ly_s.q[0, 0, 0] = 1.0; ly_s.q_conv[0, 0, -1] = 2.0
+    ly_s.k[0, 0, 0] = 1.0; ly_s.k_conv[0, 0, -1] = 2.0
+    for u in (0, 1):
+        ly_s.ov[0, u, 0, 0] = 6.0; ly_s.ov[0, u, 1, 1] = 1.0; ly_s.ov[0, u, 2, 4] = 3.0
+        ly_s.v_conv[0, u, -1] = 2.0
+    for u in (2, 3):
+        ly_s.ov[0, u, 0, 0] = 6.0; ly_s.ov[0, u, 1, 2] = 1.0; ly_s.ov[0, u, 2, 5] = 3.0
+        ly_s.v_conv[0, u, -1] = 2.0
+    ly_s.ov[0, 4, 0, 0] = 6.0; ly_s.ov[0, 4, 1, 3] = 1.0; ly_s.ov[0, 4, 2, 6] = 4.0
+    ly_s.v_conv[0, 4, -1] = 2.0
+    lst_s = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=1, head_dim=5, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly_s], reads=reads, conv_size=K,
+    )
+    ref_s = asm.interpret(lst_s, x).logits
+    ev_s = simp._FastEval(
+        lst_s, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    merged_s = simp._stage_merge_units(lst_s, x, ev_s.bind(0.95))
+    assert simp.listing_stats(merged_s)["ov"] == 3  # 5 -> 3 (both pairs merged cleanly!)
+    mkl_s, tkl_s = simp.kl_divergence(ref_s, asm.interpret(merged_s, x).logits)
+    assert mkl_s <= 0.02 and tkl_s <= 0.2
+
+
+def test_drop_tail_adaptive_cancelling_pair_and_relp_outlier():
+    """Regression #7: `_drop_tail_adaptive` on `N = 24` drops all 20 items `4..23` across a
+    tail cancelling pair `(22, 23)`, and pins a single tail RelP outlier at `23` while dropping
+    all 19 dead items `4..22`."""
+    N = 24
+
+    # Case A: 0..3 required, 4..21 dead, (22, 23) cancelling pair (either alone fails, both dropped passes)
+    calls_a = [0]
+
+    def try_cancel(mask: np.ndarray):
+        calls_a[0] += 1
+        if bool(mask[:4].all()) and (bool(mask[22]) == bool(mask[23])):
+            return mask.copy()
+        return None
+
+    m_a, res_a = simp._drop_tail_adaptive(N, try_cancel, min_keep=0)
+    assert m_a is not None and res_a is not None
+    expected_a = np.zeros(N, dtype=bool)
+    expected_a[:4] = True
+    assert np.array_equal(m_a, expected_a)
+    assert int((~m_a).sum()) == 20
+    assert calls_a[0] <= 16
+
+    # Case B: 0..3 and 23 (RelP blind spot at the very bottom!) required, 4..22 dead
+    calls_b = [0]
+
+    def try_outlier(mask: np.ndarray):
+        calls_b[0] += 1
+        if bool(mask[:4].all()) and bool(mask[23]):
+            return mask.copy()
+        return None
+
+    m_b, res_b = simp._drop_tail_adaptive(N, try_outlier, min_keep=0)
+    assert m_b is not None and res_b is not None
+    expected_b = np.zeros(N, dtype=bool)
+    expected_b[:4] = True
+    expected_b[23] = True
+    assert np.array_equal(m_b, expected_b)
+    assert bool(m_b[23]) and int((~m_b).sum()) == 19
+    assert calls_b[0] <= 16
+
+
+def test_accept_split_batch_and_stage3d_head_of_line_isolation():
+    """Regression #8: head-of-line isolation in `_accept_split_batch` and Stage 3d — pool of
+    `len = 8` (> 4) where index `0` fails while `1..7` succeed accepts all 7 valid items/merges."""
+    # 1. Direct `_accept_split_batch` unit test on pool of 8 where index 0 fails
+    committed: list[int] = []
+
+    def try_b(sub: list[int]):
+        return None if 0 in sub else list(sub)
+
+    def commit_b(sub: list[int], res: list[int]):
+        committed.extend(res)
+
+    n_acc = simp._accept_split_batch(list(range(8)), try_b, commit_b)
+    assert n_acc == 7
+    assert sorted(committed) == [1, 2, 3, 4, 5, 6, 7]
+
+    # 2. End-to-end Stage 3d test: M = 16 MLP units = 8 disjoint pairs where pair 0 has lowest
+    # RelP-weighted error (sorts at index 0!) yet breaks tight KL when merged, while pairs 1..7
+    # are exact duplicates and must ALL 7 be merged!
+    n, d, M, V = 4, 4, 16, 2
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[0] = [4.0, 2.0, 0.0, 0.0]
+    embed[1] = [4.0, -2.0, 0.0, 0.0]
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 0.8, 1.5]
+    reads[1] = [0.0, 0.0, -0.8, -1.5]
+
+    ly = _btga_layer(1, 2, M, d)
+    # Pair 0 (units 0, 1): misaligned gates (g_res ~ 0.25 < 0.30, err < 0.35), writes to slot 3 ->
+    # merging Pair 0 shifts unsaturated logits noticeably (KL > 1e-2 >> 1e-4)!
+    ly.mlp[0, 0] = [2.0, 1.0, 0.0, 0.0]; ly.mlp[0, 1] = [0.0, 1.0, 0.0, 0.0]; ly.mlp[0, 2, 3] = 2.0
+    ly.mlp[1, 0] = [2.0, -1.0, 0.0, 0.0]; ly.mlp[1, 1] = [0.0, 1.0, 0.0, 0.0]; ly.mlp[1, 2, 3] = 2.0
+    # Pairs 1..7 (units 2..15): 7 exact duplicate pairs (each pair has distinct gate slope so pairs stay disjoint!)
+    for p in range(7):
+        u1, u2 = 2 + 2 * p, 3 + 2 * p
+        g_vec = [4.0 + 0.15 * p, 0.5 * (p - 3), 0.0, 0.0]
+        for u in (u1, u2):
+            ly.mlp[u, 0] = g_vec
+            ly.mlp[u, 1] = [0.0, 1.0, 0.0, 0.0]
+            ly.mlp[u, 2, 2] = 0.25
+
+    lst = _btga_listing(
+        n=n, d=d, H=1, D=2, M=M, layers=[ly],
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32), reads=reads,
+        vocab=V, out=V, readout="all", pos_embed=False,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(108))
+    # Force Pair 0 to sort strictly at index 0 via tiny RelP score on units 0 & 1!
+    fake_scores = {"mlp": np.array([[1e-9, 1e-9] + [10.0] * 14], dtype=np.float64)}
+    ev = simp._FastEval(
+        lst, x, max_kl=1e-4, max_tail_kl=1e-3, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    merged = simp._stage_merge_units(lst, x, ev.bind(0.95), scores=fake_scores)
+    # Pair 0 preserved (2 units), all 7 valid duplicate pairs merged (14 -> 7) => 9 surviving MLP units!
+    assert simp.listing_stats(merged)["mlp"] == 9
+    assert merged.layers[0].mlp[0].any() and merged.layers[0].mlp[1].any()
+    assert simp.kl_divergence(asm.interpret(lst, x).logits, asm.interpret(merged, x).logits)[0] <= 1e-4
+
+
+def test_gram_prefilter_gate_no_constant_open_starvation():
+    """Regression #9: > 100 constant-open columns (> 4950 constant pairs) do NOT starve
+    genuine varying-gate duplicate pairs in `_gram_prefilter_gate`."""
+    rng = np.random.default_rng(109)
+    N, n_const = 256, 104  # 104 * 103 / 2 = 5356 > 4096 constant pairs!
+    G_const = np.ones((N, n_const), dtype=np.float64)
+
+    # 3 genuine varying-gate duplicate pairs with small noise (res_sq ~ 0.01 > 0 of constant pairs)
+    var_cols = []
+    for _ in range(3):
+        base = np.maximum(0.0, rng.standard_normal(N)) + 0.05
+        dup = base + 0.08 * rng.standard_normal(N) * base.std()
+        var_cols.extend([base, dup])
+    G = np.concatenate([G_const, np.stack(var_cols, axis=1)], axis=1)
+    expected_pairs = {(n_const + 2 * k, n_const + 2 * k + 1) for k in range(3)}
+
+    for inp in (G, torch.from_numpy(G.astype(np.float32))):
+        iu, ju, alpha = simp._gram_prefilter_gate(inp)
+        assert len(iu) == 4096
+        assert len(alpha) == 4096
+        found = set(zip(iu.tolist(), ju.tolist()))
+        assert expected_pairs.issubset(found)
+
+
+def test_sparsify_linf_dimension_invariant_high_d():
+    """Regression #10: `L∞`-relative Stage 4b sparsification at `d = 256` preserves dense uniform
+    rows under `w_tol = 0.25`, prunes small off-entries (`< w_tol * max`) across convs & vectors,
+    and `_streaming_sparsify_forward` matches `_thresh_listing`."""
+    d, H, D, M, n, V, K = 256, 1, 2, 2, 4, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    # Row 0: dense uniform vector (every entry == 1.0; L2-relative would have wiped all 256 entries!)
+    embed[0, :] = 1.0
+    # Rows 1..3: dominant slot + small off-entries (0.10 < 0.25 * 1.0 -> must be pruned!)
+    for v in range(1, V):
+        embed[v, 0] = 1.0
+        embed[v, v] = 1.0
+        embed[v, 10:20] = 0.10
+
+    ly_g = _bgdn_layer(H, D, M, d, K)
+    ly_g.dt_bias[0] = -1.0
+    ly_g.q[0, 0, :] = 1.0  # dense uniform row
+    ly_g.k[0, 0, 0] = 1.0; ly_g.k[0, 0, 1:5] = 0.10  # small off-entries
+    ly_g.q_conv[0, 0] = [0.10, 0.10, 0.10, 1.0]
+    ly_g.k_conv[0, 0] = [0.10, 0.10, 0.10, 1.0]
+    ly_g.v_conv[0, 0] = [0.10, 0.10, 0.10, 1.0]
+    ly_g.ov[0, 0, 0, :] = 1.0
+    ly_g.ov[0, 0, 1, :] = 1.0
+    ly_g.ov[0, 0, 2, 0] = 1.0; ly_g.ov[0, 0, 2, 1:8] = 0.10
+    ly_g.a_read[0, 0] = 1.0; ly_g.a_read[0, 1:5] = 0.10
+    ly_g.b_read[0, 0] = 1.0; ly_g.b_read[0, 1:5] = 0.10
+    ly_g.mlp[0, 0, :] = 1.0
+    ly_g.mlp[0, 1, :] = 1.0
+    ly_g.mlp[0, 2, :] = 1.0
+    ly_g.mlp[1, 0, 0] = 1.0; ly_g.mlp[1, 0, 1:5] = 0.10
+    ly_g.mlp[1, 1, 0] = 1.0; ly_g.mlp[1, 1, 1:5] = 0.10
+    ly_g.mlp[1, 2, 0] = 1.0; ly_g.mlp[1, 2, 1:5] = 0.10
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, :] = 1.0
+    for v in range(1, V):
+        reads[v, v] = 1.0
+        reads[v, 20:30] = 0.10
+
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=M, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly_g], reads=reads, conv_size=K,
+    )
+    th = simp._thresh_listing(lst, 0.25)
+    # Dense uniform rows at d = 256 are completely preserved (NOT wiped!)
+    assert np.all(th.embed[0] == 1.0)
+    assert np.all(th.reads[0] == 1.0)
+    assert np.all(th.layers[0].q[0, 0] == 1.0)
+    assert np.all(th.layers[0].ov[0, 0, 0] == 1.0)
+    assert np.all(th.layers[0].mlp[0, 0] == 1.0)
+    # Small off-entries (< 0.25 * max) ARE pruned across vectors and convs!
+    assert not th.embed[1:, 10:20].any()
+    assert not th.reads[1:, 20:30].any()
+    assert not th.layers[0].k[0, 0, 1:5].any()
+    assert not th.layers[0].ov[0, 0, 2, 1:8].any()
+    assert not th.layers[0].a_read[0, 1:5].any()
+    assert not th.layers[0].b_read[0, 1:5].any()
+    assert not th.layers[0].q_conv[0, 0, :3].any() and th.layers[0].q_conv[0, 0, 3] == 1.0
+    assert not th.layers[0].k_conv[0, 0, :3].any() and th.layers[0].k_conv[0, 0, 3] == 1.0
+    assert not th.layers[0].v_conv[0, 0, :3].any() and th.layers[0].v_conv[0, 0, 3] == 1.0
+    assert not th.layers[0].mlp[1, 0, 1:5].any()
+
+    # Streaming sparsify forward matches `_thresh_listing` bit-closely!
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(110))
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.float32, logits_only=True)
+    norms = simp._prepare_sparsify_norms(lst, prep)
+    lg_stream, _ = simp._streaming_sparsify_forward(lst, x, prep, 0.25, norms, return_hidden=False)
+    lg_exact = asm.interpret(th, x, dtype=torch.float32).logits
+    assert torch.allclose(lg_stream, lg_exact, atol=1e-5, rtol=1e-5)
+
+
+def test_stage3b_realign_subsets_zero_mean_embed():
+    """Regression #11: Stage 3b `_stage_realign_subsets` SVD-realigns constant-open OV and MLP
+    subsets even when Layer-0 embeddings have zero mean (no Layer-0 `one_slot`, and even when
+    the constant gate direction spans two varying slots so `_site_constant_slot` is `None`)."""
+    rng = np.random.default_rng(111)
+    n, d, H, D, M, V = 4, 8, 1, 4, 4, 64
+    # Strictly zero-mean discrete embeddings with near-constant per-token RMS:
+    # slots 0 & 1 carry opposite +-1.5 (cv > 0.10 after L0 bias), slot 2 carries +-1.5,
+    # slots 3..5 carry small independent Gaussian signal (unprivileged for SVD realignment!).
+    half = V // 2
+    z = np.where(np.arange(half) % 2 == 0, 1.5, -1.5)
+    g_sig = rng.normal(scale=0.2, size=(half, 3))
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:half, 0] = z
+    embed[half:, 0] = -z
+    embed[:half, 1] = -z
+    embed[half:, 1] = z
+    embed[:half, 2] = 1.5
+    embed[half:, 2] = -1.5
+    embed[:half, 3:6] = g_sig
+    embed[half:, 3:6] = -g_sig
+    assert np.allclose(embed.mean(axis=0), 0.0, atol=1e-6)
+
+    # Layer 0 MLP constructs a constant sum `slot 0 + slot 1 == const` via two opposite SwiGLU units
+    # reading slot 2 (which is +-1.5 everywhere), while individual slots 0 & 1 keep +-1.5 (cv > 0.10)!
+    ly0 = _btga_layer(H, D, M, d)
+    ly0.mlp[0, 0, 2] = 6.0; ly0.mlp[0, 1, 2] = 1.0; ly0.mlp[0, 2, 0] = 0.4; ly0.mlp[0, 2, 1] = 0.4
+    ly0.mlp[1, 0, 2] = -6.0; ly0.mlp[1, 1, 2] = -1.0; ly0.mlp[1, 2, 0] = 0.4; ly0.mlp[1, 2, 1] = 0.4
+
+    # Layer 1 has 3 rank-1 redundant constant-open OV units (gate along slot 0 + slot 1!)
+    # and 3 rank-1 redundant constant-open MLP units (gate along slot 0 + slot 1!).
+    ly1 = _btga_layer(H, D, M, d)
+    g_const = np.array([3.5, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    for u in range(3):
+        ly1.ov[0, u, 0] = g_const
+        ly1.ov[0, u, 1, 3] = 1.0
+        ly1.ov[0, u, 2, 6] = 0.5
+        ly1.mlp[u, 0] = g_const
+        ly1.mlp[u, 1, 4] = 1.0
+        ly1.mlp[u, 2, 7] = 1.0
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 6.0]
+    reads[1] = -reads[0]
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly0, ly1],
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32), reads=reads,
+        vocab=V, out=2, readout="all", pos_embed=False,
+    )
+    x = torch.randint(0, V, (256, n), generator=torch.Generator().manual_seed(111))
+    run0 = asm.interpret(lst, x)
+    assert simp._constant_anchor_slot(run0, d) is None
+    assert simp._site_constant_slot(simp._norm_resid(run0, "L1 attn")) is None
+
+    ev = simp._FastEval(
+        lst, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    realigned = simp._stage_realign_subsets(lst, x, ev.bind(0.95), allow_same_rank=True)
+    # All 3 constant-open OV units collapse to 1, and all 3 constant-open MLP units in L1 collapse to 1!
+    assert int(realigned.layers[1].ov[0, :, 2].any(axis=-1).sum()) == 1
+    assert int(realigned.layers[1].mlp[:, 2].any(axis=-1).sum()) == 1
+    mkl, tkl = simp.kl_divergence(run0.logits, asm.interpret(realigned, x).logits)
+    assert mkl <= 0.02 and tkl <= 0.2
+
+
+def test_basis_is_unprivileged_two_sided_kurtosis_guard():
+    """Regression #12: two-sided kurtosis guard protects sub-Gaussian independent `±1` Bernoulli
+    binary features (`kurtosis ≈ -2`) as privileged (`False`), while isotropic Gaussian is `True`."""
+    g = torch.Generator().manual_seed(112)
+    bern = (2 * torch.randint(0, 2, (2048, 8), generator=g) - 1).double()
+    assert simp._basis_is_unprivileged(bern) is False
+
+    gauss = torch.randn(2048, 8, dtype=torch.float64, generator=g)
+    assert simp._basis_is_unprivileged(gauss) is True
+
+    # Super-Gaussian one-hot sparse basis remains protected too
+    onehot = torch.nn.functional.one_hot(torch.randint(0, 8, (2048,), generator=g), 8).double()
+    assert simp._basis_is_unprivileged(onehot) is False
+
+
+def test_stage2a_drops_high_relp_cancelling_sublayer_pairs():
+    """Regression #13: Stage 2a drops high-RelP (`> median`) cancelling sublayer pairs via
+    negative write cosine — both non-adjacent (`L0 attn` + `L2 attn`) and adjacent (`L0 attn` + `L0 mlp`)."""
+    n, d, H, D, M, V = 4, 6, 1, 2, 1, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 20.0
+    embed[0, 1] = 2.0; embed[0, 2] = 1.0
+    embed[1, 1] = -2.0; embed[1, 2] = 1.0
+    embed[2, 1] = 1.0; embed[2, 2] = -2.0
+    embed[3, 1] = -1.0; embed[3, 2] = -2.0
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 2.0, 0.0, 10.0, 2.0, 60.0]
+    reads[1] = -reads[0]
+
+    # Case A: Non-adjacent high-RelP cancelling pair (L0 attn + L2 attn) with live L1 attn & L1 mlp between them
+    ly0 = _btga_layer(H, D, M, d)
+    ly1 = _btga_layer(H, D, M, d)
+    ly2 = _btga_layer(H, D, M, d)
+    # L0 attn: large write to slot 5 (high RelP > median!)
+    ly0.ov[0, 0, 0, 0] = 6.0; ly0.ov[0, 0, 1, 1] = 1.0; ly0.ov[0, 0, 2, 5] = 6.0
+    # L1 attn & L1 mlp: load-bearing writes to slots 3 & 4 (lower RelP than L0/L2 cancelling pair,
+    # while L1 attn is strong enough not to be dropped individually!)
+    ly1.ov[0, 0, 0, 0] = 6.0; ly1.ov[0, 0, 1, 2] = 1.0; ly1.ov[0, 0, 2, 3] = 8.0
+    ly1.mlp[0, 0, 0] = 6.0; ly1.mlp[0, 1, 1] = 1.0; ly1.mlp[0, 2, 4] = 0.25
+    # L2 attn: exact opposite write to slot 5 (calibrated from run0)
+    ly2.ov[0, 0, 0, 0] = 6.0; ly2.ov[0, 0, 1, 1] = 1.0; ly2.ov[0, 0, 2, 5] = -6.0
+
+    lst_nonadj = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly0, ly1, ly2],
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32), reads=reads,
+        vocab=V, out=2, readout="all", pos_embed=False,
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(113))
+    run0 = asm.interpret(lst_nonadj, x)
+    w_l0 = run0.layers[0]["attn write"][..., 5]
+    w_l2 = run0.layers[2]["attn write"][..., 5]
+    scale_l2 = float((w_l0 * w_l2).sum().item() / (w_l2 * w_l2).sum().item())
+    lst_nonadj.layers[2].ov[0, 0, 2, 5] = np.float32(float(lst_nonadj.layers[2].ov[0, 0, 2, 5]) * (-scale_l2))
+
+    # Verify both L0 attn and L2 attn have high RelP > median and cannot be dropped individually
+    scores_na = simp.relp_attribution(lst_nonadj, x)
+    sub_relps = [
+        float(scores_na["ov"][0].sum()),
+        float(scores_na["ov"][1].sum()),
+        float(scores_na["mlp"][1].sum()),
+        float(scores_na["ov"][2].sum()),
+    ]
+    med_na = float(np.median(sub_relps))
+    assert sub_relps[0] > med_na and sub_relps[3] > med_na
+    c_solo = lst_nonadj.copy()
+    simp._zero_mixer(c_solo.layers[0])
+    assert simp.kl_divergence(asm.interpret(lst_nonadj, x).logits, asm.interpret(c_solo, x).logits)[0] > 0.5
+
+    ev_na = simp._FastEval(
+        lst_nonadj, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    dropped_na = simp._stage_coarse_drop(lst_nonadj, scores_na, ev_na.bind(0.5))
+    assert not simp._mixer_alive(dropped_na.layers[0])
+    assert not simp._mixer_alive(dropped_na.layers[2])
+    assert simp._mixer_alive(dropped_na.layers[1])
+    assert simp.kl_divergence(asm.interpret(lst_nonadj, x).logits, asm.interpret(dropped_na, x).logits)[0] <= 0.05
+
+    # Case B: Adjacent high-RelP cancelling pair (L0 attn + L0 mlp) with lower-RelP L1 attn & L1 mlp
+    ly_a0 = _btga_layer(H, D, M, d)
+    ly_a1 = _btga_layer(H, D, M, d)
+    ly_a0.ov[0, 0, 0, 0] = 6.0; ly_a0.ov[0, 0, 1, 0] = 1.0; ly_a0.ov[0, 0, 2, 5] = 4.0
+    ly_a0.mlp[0, 0, 0] = 6.0; ly_a0.mlp[0, 1, 0] = 1.0; ly_a0.mlp[0, 2, 5] = -1.0
+    ly_a1.ov[0, 0, 0, 0] = 6.0; ly_a1.ov[0, 0, 1, 2] = 1.0; ly_a1.ov[0, 0, 2, 3] = 1.5
+    ly_a1.mlp[0, 0, 0] = 6.0; ly_a1.mlp[0, 1, 1] = 1.0; ly_a1.mlp[0, 2, 4] = 0.25
+
+    lst_adj = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly_a0, ly_a1],
+        embed=embed, pos=np.zeros((n, d), dtype=np.float32), reads=reads,
+        vocab=V, out=2, readout="all", pos_embed=False,
+    )
+    run_a = asm.interpret(lst_adj, x)
+    wa_0 = run_a.layers[0]["attn write"][..., 5]
+    wm_0 = run_a.layers[0]["mlp write"][..., 5]
+    scale_m0 = float((wa_0 * wm_0).sum().item() / (wm_0 * wm_0).sum().item())
+    lst_adj.layers[0].mlp[0, 2, 5] = np.float32(float(lst_adj.layers[0].mlp[0, 2, 5]) * (-scale_m0))
+
+    scores_adj = simp.relp_attribution(lst_adj, x)
+    adj_relps = [
+        float(scores_adj["ov"][0].sum()),
+        float(scores_adj["mlp"][0].sum()),
+        float(scores_adj["ov"][1].sum()),
+        float(scores_adj["mlp"][1].sum()),
+    ]
+    med_adj = float(np.median(adj_relps))
+    assert adj_relps[0] > med_adj and adj_relps[1] > med_adj
+
+    ev_adj = simp._FastEval(
+        lst_adj, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    dropped_adj = simp._stage_coarse_drop(lst_adj, scores_adj, ev_adj.bind(0.5))
+    assert not simp._mixer_alive(dropped_adj.layers[0])
+    assert not dropped_adj.layers[0].mlp.any()
+    assert simp.kl_divergence(asm.interpret(lst_adj, x).logits, asm.interpret(dropped_adj, x).logits)[0] <= 0.05
+
+
+def test_stage3c_bgdn_unit_level_cross_head_ov_folding():
+    """Regression #14: Stage 3c folds a single shared OV unit from `h1` into `h0` while keeping
+    `h1`'s unique OV unit intact (even when `h0` has no free slots for Case-2 head packing)."""
+    n, d, H, D, K, V = 4, 8, 2, 2, 4, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 5.0
+    embed[0, 1] = 2.0; embed[0, 2] = 0.5; embed[0, 3] = -1.0
+    embed[1, 1] = -2.0; embed[1, 2] = 2.0; embed[1, 3] = 0.5
+    embed[2, 1] = 1.0; embed[2, 2] = -2.0; embed[2, 3] = 2.0
+    embed[3, 1] = -1.0; embed[3, 2] = -0.5; embed[3, 3] = -2.0
+
+    ly = _bgdn_layer(H, D, 0, d, K)
+    for h in (0, 1):
+        ly.dt_bias[h] = -1.5
+        ly.q[h, 0, 0] = 1.0; ly.q_conv[h, 0, -1] = 2.0
+        ly.k[h, 0, 0] = 1.0; ly.k_conv[h, 0, -1] = 2.0
+    # h0 fills all D=2 slots: u0 reads slot 1 (shared with h1.u0!), u1 reads slot 2 (unique to h0)
+    ly.ov[0, 0, 0, 0] = 6.0; ly.ov[0, 0, 1, 1] = 1.0; ly.ov[0, 0, 2, 4] = 4.0; ly.v_conv[0, 0, -1] = 2.0
+    ly.ov[0, 1, 0, 0] = 6.0; ly.ov[0, 1, 1, 2] = 1.0; ly.ov[0, 1, 2, 5] = 4.0; ly.v_conv[0, 1, -1] = 2.0
+    # h1 has u0 spanned by h0.u0 AND u1 unique (reads slot 3 -> writes slot 6)
+    ly.ov[1, 0, 0, 0] = 6.0; ly.ov[1, 0, 1, 1] = 1.0; ly.ov[1, 0, 2, 4] = 4.0; ly.v_conv[1, 0, -1] = 2.0
+    ly.ov[1, 1, 0, 0] = 6.0; ly.ov[1, 1, 1, 3] = 1.0; ly.ov[1, 1, 2, 6] = 6.0; ly.v_conv[1, 1, -1] = 2.0
+
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 4] = 4.0; reads[1, 5] = 4.0; reads[2, 6] = 4.0; reads[3, 4] = -4.0
+    lst = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly], reads=reads, conv_size=K,
+    )
+    x = torch.randint(0, V, (128, n), generator=torch.Generator().manual_seed(114))
+    ref_lg = asm.interpret(lst, x).logits
+    ev = simp._FastEval(
+        lst, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    merged = simp._stage_merge_heads(lst, x, ev.bind(0.95))
+    ly_m = merged.layers[0]
+    # Both heads remain alive, shared unit folded (4 -> 3 OV units), unique units intact!
+    assert simp.listing_stats(merged)["heads"] == 2
+    assert simp.listing_stats(merged)["ov"] == 3
+    assert int(ly_m.ov[0, :, 2].any(axis=-1).sum()) == 2 or int(ly_m.ov[1, :, 2].any(axis=-1).sum()) == 2
+    assert int(ly_m.ov[0, :, 2].any(axis=-1).sum()) + int(ly_m.ov[1, :, 2].any(axis=-1).sum()) == 3
+    mkl, tkl = simp.kl_divergence(ref_lg, asm.interpret(merged, x).logits)
+    assert mkl <= 0.02 and tkl <= 0.2
+
+
+def test_simplify_x_val_and_no_alpha_half_snap():
+    """Regression #15: `simplify(..., x_val=x_val)` populates `val_kl`/`val_tail_kl` (and
+    `val_score` for scalar), and bGDN heads with `alpha ≈ 0.5` are NOT arbitrarily snapped
+    to `(0, 0, 0)` when `a_read` is load-bearing or constant at `alpha ≈ 0.48`."""
+    import math
+
+    # 1. Held-out `x_val` on classification and scalar models
+    cfg_cls = ModelConfig(task="hist", seq_len=4, arch="btga", d_model=6, n_layers=1, n_heads=1, mlp_dim=4)
+    m_cls = build_model(cfg_cls, seed=115).eval()
+    x_cal = _batch(cfg_cls, 64, seed=10)
+    x_val = _batch(cfg_cls, 64, seed=11)
+    res_cls, _ = simp.simplify_model(m_cls, x=x_cal, x_val=x_val, max_kl=0.05, max_tail_kl=0.5)
+    assert "val_kl" in res_cls.report and "val_tail_kl" in res_cls.report
+    assert math.isfinite(res_cls.report["val_kl"]) and res_cls.report["val_kl"] >= 0.0
+    assert math.isfinite(res_cls.report["val_tail_kl"]) and res_cls.report["val_tail_kl"] >= 0.0
+    raw_cls = asm.disassemble(m_cls, np.eye(cfg_cls.d_model))
+    vk_exact, vtk_exact = simp.kl_divergence(
+        asm.interpret(raw_cls, x_val).logits, asm.interpret(res_cls.listing, x_val).logits
+    )
+    assert abs(res_cls.report["val_kl"] - vk_exact) < 1e-5
+    assert abs(res_cls.report["val_tail_kl"] - vtk_exact) < 1e-5
+
+    cfg_sc = ModelConfig(task="median", seq_len=4, arch="btga", d_model=4, n_layers=1, n_heads=1, mlp_dim=4)
+    m_sc = build_model(cfg_sc, seed=116).eval()
+    x_cal_sc = _batch(cfg_sc, 64, seed=12)
+    x_val_sc = _batch(cfg_sc, 64, seed=13)
+    res_sc, _ = simp.simplify_model(m_sc, x=x_cal_sc, x_val=x_val_sc, min_score=0.95)
+    assert "val_score" in res_sc.report and math.isfinite(res_sc.report["val_score"])
+    raw_sc = asm.disassemble(m_sc, np.eye(cfg_sc.d_model))
+    vs_exact = simp.scalar_score(
+        asm.interpret(raw_sc, x_val_sc).logits, asm.interpret(res_sc.listing, x_val_sc).logits
+    )
+    assert abs(res_sc.report["val_score"] - vs_exact) < 1e-5
+
+    # 2. Dropped arbitrary `alpha = 0.5` snap on bGDN:
+    # - Head 0: constant alpha ≈ 0.48 (`a_read = 0, A_log = 0, dt_bias = 0.08`) under generous KL
+    #   must NOT be snapped to `dt_bias = 0.0`!
+    # - Head 1: load-bearing dynamic `a_read` with mean alpha ≈ 0.50 under tight KL
+    #   must NOT be snapped to `(0, 0, 0)`!
+    n, d, H, D, K = 5, 6, 2, 2, 4
+    embed = np.zeros((1, d), dtype=np.float32)
+    embed[0, 1] = 1.0
+    val_bias = np.array([4.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    ly = _bgdn_layer(H, D, 0, d, K)
+    # Head 0: constant alpha = exp(-softplus(0.08)) ≈ 0.480
+    ly.dt_bias[0] = 0.08
+    ly.q[0, 0, 0] = 1.0; ly.q_conv[0, 0, -1] = 2.0
+    ly.k[0, 0, 0] = 1.0; ly.k_conv[0, 0, -1] = 2.0
+    ly.ov[0, 0, 0, 0] = 5.0; ly.ov[0, 0, 1, 1] = 1.0; ly.ov[0, 0, 2, 2] = 2.0; ly.v_conv[0, 0, -1] = 2.0
+
+    # Head 1: load-bearing dynamic alpha centered near ~0.50 (beta != 1 so alpha actively decays
+    # state on the 1D key subspace, and 2nd OV channel preserves magnitude across RMSNorm_D!)
+    ly.a_read[1, 1] = 8.0
+    ly.dt_bias[1] = 0.0
+    ly.b_read[1, 0] = -1.5
+    ly.q[1, 0, 0] = 1.0; ly.q_conv[1, 0, -1] = 2.0
+    ly.k[1, 0, 0] = 1.0; ly.k_conv[1, 0, -1] = 2.0
+    ly.ov[1, 0, 0, 0] = 5.0; ly.ov[1, 0, 1, 1] = 1.0; ly.ov[1, 0, 2, 3] = 5.0; ly.v_conv[1, 0, -1] = 2.0
+    ly.ov[1, 1, 0, 0] = 5.0; ly.ov[1, 1, 1, 0] = 1.0; ly.ov[1, 1, 2, 4] = 1.0; ly.v_conv[1, 1, -1] = 1.5
+
+    reads = np.zeros((2, d), dtype=np.float32)
+    reads[0] = [0.0, 0.0, 0.5, 2.0, 0.5, 0.0]
+    reads[1] = -reads[0]
+    lst_a = asm.Listing(
+        arch="bgdn", n=n, readout="all", causal=True, pos_embed=False,
+        heads=H, head_dim=D, mlp_dim=0, d=d, vocab=None, out=2,
+        embed=embed, pos=None, layers=[ly], reads=reads, conv_size=K, val_bias=val_bias,
+    )
+    x_a = torch.randn(128, n, generator=torch.Generator().manual_seed(117))
+    run_a = asm.interpret(lst_a, x_a)
+    a_means = run_a.layers[0]["alpha"].mean(dim=(0, 1)).tolist()
+    assert 0.45 < a_means[0] < 0.50
+    assert 0.40 < a_means[1] < 0.60
+
+    # Tight KL on full model preserves load-bearing Head 1 `a_read`, and generous KL on Head 0
+    # alone STILL leaves Head 0's `dt_bias == 0.08` untouched (no arbitrary `alpha = 0.5` snap!).
+    ev_tight = simp._FastEval(
+        lst_a, x_a, max_kl=0.01, max_tail_kl=0.1, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    pruned_t = simp._prune_bgdn_controls_and_convs(lst_a, x_a, ev_tight.bind(0.95))
+    assert pruned_t.layers[0].a_read[1].any()
+    assert np.isclose(float(pruned_t.layers[0].dt_bias[0]), 0.08, atol=1e-6)
+
+    ev_loose = simp._FastEval(
+        lst_a, x_a, max_kl=0.5, max_tail_kl=2.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    pruned_l = simp._prune_bgdn_controls_and_convs(lst_a, x_a, ev_loose.bind(0.95))
+    assert np.isclose(float(pruned_l.layers[0].dt_bias[0]), 0.08, atol=1e-6)
+
+
+def test_fast_eval_rejects_nan_and_inf_candidates():
+    """Round 1 audit fix #1: `_FastEval.check` rejects NaN/Inf candidates across FP32, FP16
+    overflow, `_chunked_kl` (`V = 4096`), and `scalar=True` paths."""
+    rng = np.random.default_rng(201)
+    n, d, H, D, M, V = 4, 4, 1, 2, 1, 4
+    embed = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.mlp[0, 0, 0] = 2.0
+    ly.mlp[0, 1, 1] = 1.0
+    ly.mlp[0, 2, 2] = 1.5
+    reads = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
+    )
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(201))
+    cpu = torch.device("cpu")
+
+    # 1a. FP32 NaN / Inf candidate rejection
+    ev32 = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=cpu, dtype=torch.float32,
+    )
+    c_nan = lst.copy()
+    c_nan.reads[0, 0] = np.nan
+    assert ev32.check(c_nan) is False
+    assert ev32.check(c_nan, start_site="output") is False
+    c_inf = lst.copy()
+    c_inf.reads[0, 0] = np.inf
+    assert ev32.check(c_inf) is False
+
+    # 1b. FP16 overflow (`reads[:] = 1e6` overflows float16 max 65504 -> inf/nan)
+    ev16 = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=cpu, dtype=torch.float16,
+    )
+    c_ovf = lst.copy()
+    c_ovf.reads[:] = 1e6
+    assert ev16.check(c_ovf) is False
+
+    # 1c. `_chunked_kl` (`V = 4096`) NaN rejection (both `reads_same=False` and `reads_same=True`)
+    reads_4k = rng.normal(scale=0.3, size=(4096, d)).astype(np.float32)
+    lst_4k = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly.copy()],
+        embed=embed, pos=pos, reads=reads_4k, vocab=V, out=4096,
+    )
+    ev_ck = simp._FastEval(
+        lst_4k, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=cpu, dtype=torch.float32,
+    )
+    assert ev_ck._chunked_kl is True
+    c_ck_reads = lst_4k.copy()
+    c_ck_reads.reads[0, 0] = np.nan
+    assert ev_ck.check(c_ck_reads) is False
+    c_ck_hid = lst_4k.copy(layers={0}, copy_io=False)
+    c_ck_hid.layers[0].mlp[0, 2, 0] = np.nan
+    assert ev_ck.check(c_ck_hid) is False
+
+    # 1d. `scalar=True` NaN / Inf rejection
+    lst_sc = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly.copy()],
+        embed=np.array([[1.0, 0.5, 0.0, 0.0]], dtype=np.float32),
+        pos=pos, reads=np.array([[0.0, 0.0, 2.0, 0.0]], dtype=np.float32),
+        vocab=None, out=1, readout="last",
+    )
+    x_sc = torch.randn(8, n, generator=torch.Generator().manual_seed(202))
+    ev_sc = simp._FastEval(
+        lst_sc, x_sc, max_kl=None, max_tail_kl=None, min_score=0.95, scalar=True,
+        device=cpu, dtype=torch.float32,
+    )
+    c_sc_nan = lst_sc.copy()
+    c_sc_nan.reads[0, 0] = np.nan
+    assert ev_sc.check(c_sc_nan) is False
+    c_sc_inf = lst_sc.copy()
+    c_sc_inf.reads[0, 0] = np.inf
+    assert ev_sc.check(c_sc_inf) is False
+
+
+def test_simplify_single_prediction_scalar_preserves_live_units():
+    """Round 1 audit fix #2: `simplify(lst, x[:1], scalar=True)` on a single prediction
+    (`B=1, readout="last"`) yields a finite score and does not wipe live units to 0."""
+    import math
+
+    n, d, H, D, M = 4, 4, 1, 2, 2
+    embed = np.array([[1.0, 0.5, 0.0, 0.0]], dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0, 0, 0] = 6.0
+    ly.ov[0, 0, 1, 1] = 1.0
+    ly.ov[0, 0, 2, 2] = 3.0
+    ly.mlp[0, 0, 0] = 6.0
+    ly.mlp[0, 1, 2] = 1.0
+    ly.mlp[0, 2, 3] = 4.0
+    reads = np.array([[0.0, 0.0, 0.0, 5.0]], dtype=np.float32)
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=None, reads=reads, vocab=None, out=1, readout="last", pos_embed=False,
+    )
+    x = torch.randn(4, n, generator=torch.Generator().manual_seed(203))
+    x1 = x[:1]
+    ref_out = asm.interpret(lst, x1).logits
+    assert abs(float(ref_out.item())) > 0.5
+
+    res = simp.simplify(lst, x1, scalar=True, min_score=0.985)
+    assert math.isfinite(res.report["score"])
+    assert res.report["score"] >= 0.985
+    st = res.report["simplified"]
+    assert st["ov"] == 1 and st["mlp"] == 1
+    new_out = asm.interpret(res.listing, x1).logits
+    assert torch.allclose(ref_out, new_out, atol=1e-5)
+
+
+def test_simplify_preserves_ape_pos_beyond_t_cal():
+    """Round 1 audit fix #3: simplifying an `n=8` APE listing on `T=4` calibration inputs
+    preserves `pos[4:]` untouched (exact equality) and keeps `val_kl` low on `T=8`."""
+    n, d, H, D, M, V = 8, 2, 1, 1, 1, 3
+    embed = np.array([[4.0, 2.0], [4.0, 0.0], [4.0, -2.0]], dtype=np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    pos[:4, 1] = np.array([1e-4, -1e-4, 1e-4, -1e-4], dtype=np.float32)
+    pos[4:, 1] = np.array([1.5, -1.5, 2.5, -2.5], dtype=np.float32)
+
+    ly = _btga_layer(H, D, M, d)
+    ly.mlp[0, 0, 1] = 8.0
+    ly.mlp[0, 1, 1] = 1.0
+    ly.mlp[0, 2, 0] = 6.0
+    reads = np.array([[4.0, 4.0], [-4.0, 0.0], [4.0, -4.0]], dtype=np.float32)
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V, causal=True, pos_embed=True,
+    )
+    x_cal = torch.tensor([[0, 1, 2, 1], [2, 1, 0, 1]] * 32, dtype=torch.long)
+    x_val = torch.randint(0, V, (64, 8), generator=torch.Generator().manual_seed(204))
+
+    res = simp.simplify(lst, x_cal, x_val=x_val, max_kl=0.05, max_tail_kl=0.5)
+    assert not res.listing.pos[:4].any()
+    assert np.array_equal(res.listing.pos[4:], lst.pos[4:])
+    assert res.report["val_kl"] <= 0.05
+    assert res.report["val_tail_kl"] <= 0.5
+
+    # Confirm `pos[4:]` is load-bearing on `T=8` (wiping it causes large KL)
+    wiped = res.listing.copy()
+    wiped.pos[4:] = 0.0
+    kl_wiped, _ = simp.kl_divergence(asm.interpret(lst, x_val).logits, asm.interpret(wiped, x_val).logits)
+    assert kl_wiped > 0.1
+
+
+def test_drop_tail_adaptive_min_keep_one_with_pinned_tail():
+    """Round 1 audit fix #4: `_drop_tail_adaptive(..., min_keep=1)` drops dead prefix items
+    even when the essential item sits at the tail and gets pinned."""
+    m2, _ = simp._drop_tail_adaptive(2, lambda m: m if bool(m[1]) else None, min_keep=1)
+    assert m2 is not None
+    assert m2.tolist() == [False, True]
+
+    m4, _ = simp._drop_tail_adaptive(4, lambda m: m if bool(m[3]) else None, min_keep=1)
+    assert m4 is not None
+    assert m4.tolist() == [False, False, False, True]
+
+
+def test_accept_split_batch_order_aware_scaling():
+    """Round 1 audit fix #5: order-aware `_accept_split_batch` exits fast on all-fail,
+    accepts full passing prefixes, and isolates a single bad head item in <= 4 evals."""
+    def _run(n: int, passing: set[int]) -> tuple[int, int, list[int]]:
+        evals = 0
+        committed: list[int] = []
+
+        def _try(sub: list[int]):
+            nonlocal evals
+            evals += 1
+            return True if all(i in passing for i in sub) else None
+
+        def _commit(sub: list[int], _res) -> None:
+            committed.extend(sub)
+
+        acc = simp._accept_split_batch(list(range(n)), _try, _commit)
+        return acc, evals, committed
+
+    acc0, ev0, comm0 = _run(64, set())
+    assert acc0 == 0 and ev0 <= 6 and comm0 == []
+
+    acc50, _, comm50 = _run(64, set(range(50)))
+    assert acc50 == 50 and comm50 == list(range(50))
+
+    acc63, ev63, comm63 = _run(64, set(range(1, 64)))
+    assert acc63 == 63 and ev63 <= 4 and comm63 == list(range(1, 64))
+
+
+def test_canonicalize_gauge_zeroes_dead_v_conv_bgdn_head():
+    """Round 1 audit fix #6: zeroing `v_conv[0]` on a 2-head bGDN listing causes
+    `canonicalize_gauge` to cleanly zero the entire dead head (`q`, `k`, `a_read`, `b_read`)."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=1, n_heads=2, mlp_dim=0)
+    model = build_model(cfg, seed=205).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    ly0 = lst.layers[0]
+    assert ly0.q[0].any() and ly0.k[0].any() and ly0.a_read[0].any() and ly0.b_read[0].any()
+
+    ly0.v_conv[0] = 0.0
+    x = _batch(cfg, 64, seed=205)
+    ref_probs = asm.interpret(lst, x).logits.softmax(-1)
+
+    canon = simp.canonicalize_gauge(lst)
+    c_ly = canon.layers[0]
+    assert not c_ly.q[0].any()
+    assert not c_ly.k[0].any()
+    assert not c_ly.a_read[0].any()
+    assert not c_ly.b_read[0].any()
+    assert not c_ly.ov[0].any()
+    assert not c_ly.q_conv[0].any()
+    assert not c_ly.k_conv[0].any()
+    assert not c_ly.v_conv[0].any()
+    assert c_ly.ov[1, :, 2].any()
+    assert torch.allclose(ref_probs, asm.interpret(canon, x).logits.softmax(-1), atol=1e-5)
+
+
+def test_finalize_stage_gauge_syncs_cur_prep_after_stage_snap_units():
+    """Round 1 audit fix #7: calling `_stage_snap_units` directly with `_BoundOk` syncs
+    `ev.cur_prep` to the in-place canonicalized `out` weights via `_finalize_stage_gauge`."""
+    n, d, H, D, V = 4, 4, 1, 2, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 5.0
+    for v in range(V):
+        embed[v, 1] = float(v - 1.5)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
+    # Unit 0: live OV with non-canonical gauge (||v|| = 2.0, negative dominant write = -3.0)
+    ly.ov[0, 0, 0, 1] = 2.0
+    ly.ov[0, 0, 1, 1] = 2.0
+    ly.ov[0, 0, 2, 2] = -3.0
+    # Unit 1: always-closed OV so `_stage_snap_units` edits layer 0 and accepts it via `_BoundOk`
+    ly.ov[0, 1, 0, 0] = -10.0
+    ly.ov[0, 1, 1, 1] = 1.0
+    ly.ov[0, 1, 2, 3] = 2.0
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 2] = 4.0
+    reads[1, 2] = -4.0
+    reads[2, 1] = 3.0
+    reads[3, 1] = -3.0
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=0, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=V, out=V,
+    )
+    x = torch.randint(0, V, (64, n), generator=torch.Generator().manual_seed(206))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    out = simp._stage_snap_units(lst, x, ev.bind(0.95))
+    assert out is not lst
+    assert ev.cur_lst is out
+    assert ev.cur_prep is not None
+    # Verify `_finalize_stage_gauge` actually canonicalized unit 0 in place
+    assert not out.layers[0].ov[0, 1].any()
+    assert np.isclose(np.linalg.norm(out.layers[0].ov[0, 0, 1]), 1.0, atol=1e-5)
+    assert float(out.layers[0].ov[0, 0, 2, 2]) > 0.0
+    # Verify `ev.cur_prep` layer 0 tensors match freshly prepared canonicalized `out`
+    fresh = asm.prepare_listing(out, device=ev.device, dtype=ev.dtype, logits_only=True)
+    pl_ev = ev.cur_prep.layers[0]
+    pl_fr = fresh.layers[0]
+    assert torch.equal(pl_ev.W_v_sub, pl_fr.W_v_sub)
+    assert torch.equal(pl_ev.Wo_sub, pl_fr.Wo_sub)
+    assert torch.equal(pl_ev.W_g_sub, pl_fr.W_g_sub)
+    assert ev.cur_layer_valid_upto < ev.order["L0 attn"]
+
+
+def test_chunked_hidden_kl_and_final_logit_diff_reads_same_false_parity():
+    """Round 1 audit fix #8: on `V = 4096` with modified `reads` (`reads_same=False`),
+    vocab-outer `_chunked_hidden_kl` and `final_logit_diff` match exact full-logit
+    `kl_divergence` and `(cand_logits - ref_logits).abs()` within `1e-5`."""
+    rng = np.random.default_rng(207)
+    n, d, H, D, M, vocab, V = 4, 8, 1, 2, 1, 8, 4096
+    embed = rng.normal(scale=0.5, size=(vocab, d)).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0] = rng.normal(scale=0.4, size=(3, d)).astype(np.float32)
+    ly.mlp[0] = rng.normal(scale=0.4, size=(3, d)).astype(np.float32)
+    reads = rng.normal(scale=0.3, size=(V, d)).astype(np.float32)
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=vocab, out=V,
+    )
+    x = torch.randint(0, vocab, (8, n), generator=torch.Generator().manual_seed(207))
+    cpu = torch.device("cpu")
+
+    ev = simp._FastEval(
+        lst, x, max_kl=5.0, max_tail_kl=20.0, min_score=None, scalar=False,
+        device=cpu, dtype=torch.float32,
+    )
+    assert ev._chunked_kl is True
+
+    cand = lst.copy()
+    cand.reads = (lst.reads + rng.normal(scale=0.1, size=lst.reads.shape)).astype(np.float32)
+    cand.layers[0].mlp[0, 2] = (cand.layers[0].mlp[0, 2] + rng.normal(scale=0.1, size=d)).astype(np.float32)
+
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32).logits
+    cand_lg = asm.interpret(cand, x, dtype=torch.float32).logits
+    exact_mkl, exact_tkl = simp.kl_divergence(ref_lg, cand_lg)
+    diff = (cand_lg - ref_lg).abs()
+    exact_mae = float(diff.mean().item())
+    exact_max = float(diff.max().item())
+
+    prep_c = asm.prepare_listing(cand, device=cpu, dtype=torch.float32, logits_only=True)
+    cand_hid = asm.interpret(cand, x, prepared=prep_c, logits_only=True, return_hidden=True).logits
+    _, ck_mkl, ck_tkl = ev._chunked_hidden_kl(cand_hid, prep_c.reads, reads_same=False)
+    assert abs(ck_mkl - exact_mkl) < 1e-5
+    assert abs(ck_tkl - exact_tkl) < 1e-5
+
+    ev.set_current(cand)
+    _, cur_mkl, cur_tkl = ev.current_metrics(cand)
+    assert ev.cur_hidden is not None and ev.cur_logits is None
+    ck_mae, ck_max = ev.final_logit_diff(cand)
+    assert abs(cur_mkl - exact_mkl) < 1e-5
+    assert abs(cur_tkl - exact_tkl) < 1e-5
+    assert abs(ck_mae - exact_mae) < 1e-5
+    assert abs(ck_max - exact_max) < 1e-5
+
+
+def test_bf16_bgdn_canonicalize_and_simplify_respects_kl_budget():
+    """Round 2 audit fix #1: under BF16 evaluation, `canonicalize_gauge(..., rescale=False)` and
+    guarded stage canonicalization/compaction keep a 4-layer bGDN strictly within `max_kl`/`max_tail_kl`."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=6, arch="bgdn", d_model=8, n_layers=4, n_heads=2, mlp_dim=4)
+    model = build_model(cfg, seed=301).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 64, seed=301)
+
+    ref_lg = asm.interpret(lst, x, dtype=torch.bfloat16).logits.float()
+    res = simp.simplify(
+        lst,
+        x,
+        max_kl=0.05,
+        max_tail_kl=0.5,
+        max_rounds=1,
+        dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+    )
+    out_lg = asm.interpret(res.listing, x, dtype=torch.bfloat16).logits.float()
+    mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert mkl <= 0.05 + 1e-4, f"BF16 4-layer bGDN exceeded max_kl: {mkl}"
+    assert tkl <= 0.5 + 1e-3, f"BF16 4-layer bGDN exceeded max_tail_kl: {tkl}"
+    # Stage 0 itself must not blow up KL via continuous-norm mantissa re-quantization
+    s0 = res.report["stages"][0]
+    assert s0["stage"] == "0_canonicalize"
+    assert s0["kl"] is not None and s0["kl"] <= 0.01
+
+
+def test_scalar_true_multi_output_preserves_exact_score():
+    """Round 2 audit fix #2: `scalar=True` with `out > 1` reads channel 0 directly (not shift-invariant);
+    Stage 0, Stage 4a `center_reads`, Stage 4b `const_cols`, and bGDN centering must never corrupt it."""
+    rng = np.random.default_rng(302)
+    n, d, H, D, M, vocab, out_dim = 4, 4, 1, 2, 2, 6, 4
+    embed = rng.normal(scale=0.6, size=(vocab, d)).astype(np.float32)
+    embed[:, 0] = 2.0
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0, 0, 0] = 4.0
+    ly.ov[0, 0, 1, 1] = 1.5
+    ly.ov[0, 0, 2, 2] = 2.0
+    ly.mlp[0, 0, 0] = 3.0
+    ly.mlp[0, 1, 2] = 1.5
+    ly.mlp[0, 2, 3] = 2.0
+    # Channel 0 and all other channels share a large non-zero mean on slot 0 and slot 3
+    reads = np.zeros((out_dim, d), dtype=np.float32)
+    reads[:, 0] = 3.5  # identical across all out rows (const_col!) — critical for scalar channel 0
+    reads[:, 3] = 2.0
+    reads[0, 2] = 1.5
+    reads[1:, 2] = -0.5
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=vocab, out=out_dim, readout="last",
+    )
+    x = torch.randint(0, vocab, (64, n), generator=torch.Generator().manual_seed(302))
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32).logits
+
+    res = simp.simplify(
+        lst,
+        x,
+        min_score=0.98,
+        max_kl=None,
+        scalar=True,
+        max_rounds=1,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    out_lg = asm.interpret(res.listing, x, dtype=torch.float32).logits
+    sc = simp.scalar_score(ref_lg, out_lg)
+    assert sc >= 0.98 - 1e-4, f"scalar=True with out=4 corrupted score: {sc}"
+    s0_sc = res.report["stages"][0]
+    assert s0_sc["score"] is not None and s0_sc["score"] >= 0.999
+
+
+def test_chunked_hidden_kl_early_abort_does_not_poison_router_failed_cache():
+    """Round 2 audit fix #3: `_chunked_hidden_kl` finite early-abort returns `tkl = None` (not `inf`),
+    so a coarse `frac=0.02` router check does not poison `failed_cache` to `1.0` for `frac=0.80`."""
+    rng = np.random.default_rng(303)
+    V, d, n, B = 4096, 4, 16, 64  # B * n = 1024 >= 4 * 256 so early-abort is active!
+    embed = rng.normal(scale=0.5, size=(16, d)).astype(np.float32)
+    ly0 = _btga_layer(1, 2, 0, d)
+    ly0.ov[0, 0, 0, 0] = 4.0
+    ly0.ov[0, 0, 1, 1] = 1.5
+    ly0.ov[0, 0, 2, 2] = 2.0
+    ly1 = _btga_layer(1, 2, 0, d)
+    ly1.ov[0, 0, 0, 0] = 4.0
+    ly1.ov[0, 0, 1, 2] = 1.5
+    ly1.ov[0, 0, 2, 3] = 2.0
+    # Modest router bias: dropping it gives KL ~ 0.005..0.02 -> fails frac=0.02 (0.001), passes frac=0.80 (0.04)
+    ly1.attn_router = (
+        np.array([0.0, 0.35, -0.35, 0.0], dtype=np.float32),
+        np.array([-0.25, 0.25], dtype=np.float32),
+    )
+    reads = rng.normal(scale=0.4, size=(V, d)).astype(np.float32)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=0, d=d, vocab=16, out=V,
+        embed=embed, pos=None, layers=[ly0, ly1], reads=reads,
+        routing_block_size=1,
+    )
+    x = torch.randint(0, 16, (B, n), generator=torch.Generator().manual_seed(303))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=1.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    assert ev._chunked_kl is True
+
+    # Confirm the router drop actually has KL between 0.001 (frac=0.02) and 0.04 (frac=0.80)
+    cand = lst.copy(layers={1}, copy_io=False)
+    cand.layers[1].attn_router = (np.zeros(d, dtype=np.float32), np.zeros(2, dtype=np.float32))
+    assert not ev.check(cand, frac=0.02)
+    assert ev._last_metrics[2] is None  # finite early-abort returns tkl=None, NOT inf!
+    assert ev.check(cand, frac=0.80)
+
+    failed_cache: dict = {}
+    out_coarse = simp._simplify_routers(lst, x, ev.bind(0.02), failed_cache=failed_cache)
+    assert out_coarse is lst
+    # Failed cache must NOT be poisoned to >= 0.80
+    for v_frac in failed_cache.values():
+        assert v_frac < 0.80, f"failed_cache poisoned to {v_frac}"
+
+    out_mid = simp._simplify_routers(lst, x, ev.bind(0.80), failed_cache=failed_cache)
+    assert not out_mid.layers[1].attn_router[0].any() and not out_mid.layers[1].attn_router[1].any()
+
+
+def test_m0_inject_resid_mlp_matches_interpret_exact():
+    """Round 2 audit fix #4: `M == 0` models with `inject_resid[(l, 'mlp')]` match exact `interpret()`
+    across attention fast paths in `drop`, `bgdn_drop`, `merge`, and `eval`."""
+    for arch in ("btga", "bgdn"):
+        cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch=arch, d_model=4, n_layers=2, n_heads=2, mlp_dim=0)
+        model = build_model(cfg, seed=304).eval()
+        lst = asm.disassemble(model, np.eye(cfg.d_model))
+        x = _batch(cfg, 32, seed=304)
+        gen = torch.Generator().manual_seed(304)
+        inj = {
+            (0, "attn"): torch.randn(32, 5, 4, generator=gen) * 0.5,
+            (0, "mlp"): torch.randn(32, 5, 4, generator=gen) * 1.2,
+            (1, "mlp"): torch.randn(32, 1, 4, generator=gen) * 1.0,
+        }
+        ref_lg = asm.interpret(lst, x, dtype=torch.float32, inject_resid=inj).logits
+        res = simp.simplify(
+            lst,
+            x,
+            max_kl=0.05,
+            max_tail_kl=0.5,
+            max_rounds=1,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            inject_resid=inj,
+        )
+        out_lg = asm.interpret(res.listing, x, dtype=torch.float32, inject_resid=inj).logits
+        mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+        assert mkl <= 0.05 + 1e-4, f"{arch} M=0 inject_resid(mlp) exceeded max_kl: {mkl}"
+        assert tkl <= 0.5 + 1e-3, f"{arch} M=0 inject_resid(mlp) exceeded max_tail_kl: {tkl}"
+
+
+def test_bf16_prepared_vs_unprepared_router_parity():
+    """Round 2 audit fix #5: prepared and unprepared `interpret()` match identically on Block AttnRes
+    routers under BF16 (no double-quantization of `*_router_q_acc`)."""
+    rng = np.random.default_rng(305)
+    d, n, V = 8, 5, 8
+    embed = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    reads = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    layers = []
+    for l in range(3):
+        ly = _btga_layer(2, 2, 2, d)
+        ly.q = rng.normal(scale=0.4, size=ly.q.shape).astype(np.float32)
+        ly.k = rng.normal(scale=0.4, size=ly.k.shape).astype(np.float32)
+        ly.ov = rng.normal(scale=0.4, size=ly.ov.shape).astype(np.float32)
+        ly.mlp = rng.normal(scale=0.4, size=ly.mlp.shape).astype(np.float32)
+        n_a = l + 1
+        ly.attn_router = (
+            rng.normal(scale=0.7, size=d).astype(np.float32),
+            rng.normal(scale=0.3, size=n_a).astype(np.float32),
+        )
+        ly.mlp_router = (
+            rng.normal(scale=0.7, size=d).astype(np.float32),
+            rng.normal(scale=0.3, size=n_a + 1).astype(np.float32),
+        )
+        layers.append(ly)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=2, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=layers, reads=reads,
+        routing_block_size=1,
+        readout_router=(
+            rng.normal(scale=0.7, size=d).astype(np.float32),
+            rng.normal(scale=0.3, size=4).astype(np.float32),
+        ),
+    )
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(305))
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.bfloat16, logits_only=True)
+    lg_unprep = asm.interpret(lst, x, dtype=torch.bfloat16, logits_only=True).logits
+    lg_prep = asm.interpret(lst, x, prepared=prep, logits_only=True).logits
+    assert torch.equal(lg_unprep, lg_prep)
+
+
+def test_ensure_run_resid_only_and_topdown_routers_resume():
+    """Round 2 audit fix #6: `ensure_run(..., cache_mode='resid_only')` retains empty `run.layers`,
+    and `_simplify_routers` walks top-down so `can_resume` stays valid without recomputing earlier layers."""
+    rng = np.random.default_rng(306)
+    d, n, V = 4, 4, 4
+    embed = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    reads = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    layers = []
+    for l in range(3):
+        ly = _btga_layer(1, 2, 2, d)
+        ly.ov[0, 0] = rng.normal(scale=0.5, size=(3, d)).astype(np.float32)
+        ly.mlp[0] = rng.normal(scale=0.5, size=(3, d)).astype(np.float32)
+        ly.attn_router = (np.full(d, 0.001, dtype=np.float32), np.zeros(l + 1, dtype=np.float32))
+        ly.mlp_router = (np.full(d, 0.001, dtype=np.float32), np.zeros(l + 2, dtype=np.float32))
+        layers.append(ly)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=layers, reads=reads,
+        routing_block_size=1,
+        readout_router=(np.full(d, 0.001, dtype=np.float32), np.zeros(4, dtype=np.float32)),
+    )
+    x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(306))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.1, max_tail_kl=1.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    run_r = ev.ensure_run(lst, resid_site="output", cache_mode="resid_only")
+    assert all(len(ld) == 0 for ld in run_r.layers)
+    assert "output" in run_r.resid and "L2 mlp" in run_r.br_state
+
+    # Top-down `_simplify_routers`: every router check should accept without needing full recomputes
+    out = simp._simplify_routers(lst, x, ev.bind(0.8))
+    assert not out.readout_router[0].any()
+    for l in range(3):
+        assert not out.layers[l].attn_router[0].any()
+        assert not out.layers[l].mlp_router[0].any()
+    assert ev.cur_run is not None
+    assert all(len(ld) == 0 for ld in ev.cur_run.layers)
+
+
+def test_bf16_finalize_stage_gauge_and_strict_zero_kl():
+    """Round 3 audit fixes #1 & #5: BF16 `_finalize_stage_gauge` imports `_ok`/`_accept` cleanly,
+    and `max_kl=0.0` with `B_h = 1 + 1e-5` never violates the zero-KL budget."""
+    # 1. BF16 Stage 3a edit hitting `_finalize_stage_gauge`
+    n, d, H, D, V = 4, 4, 1, 2, 4
+    embed = np.zeros((V, d), dtype=np.float32)
+    embed[:, 0] = 5.0
+    for v in range(V):
+        embed[v, 1] = float(v - 1.5)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
+    ly.ov[0, 0, 0, 1] = 2.0; ly.ov[0, 0, 1, 1] = 2.0; ly.ov[0, 0, 2, 2] = -3.0
+    ly.ov[0, 1, 0, 0] = -10.0; ly.ov[0, 1, 1, 1] = 1.0; ly.ov[0, 1, 2, 3] = 2.0
+    reads = np.zeros((V, d), dtype=np.float32)
+    reads[0, 2] = 4.0; reads[1, 2] = -4.0; reads[2, 1] = 3.0; reads[3, 1] = -3.0
+    lst = _btga_listing(n=n, d=d, H=H, D=D, M=0, layers=[ly], embed=embed, pos=pos, reads=reads, vocab=V, out=V)
+    x = torch.randint(0, V, (32, n), generator=torch.Generator().manual_seed(310))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.bfloat16,
+    )
+    out = simp._stage_snap_units(lst, x, ev.bind(0.95))
+    assert out is not lst
+    assert not out.layers[0].ov[0, 1].any()
+
+    # 2. Strict max_kl=0.0 with B_h diagonal 1 + 1e-5
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=1, n_heads=1, mlp_dim=0)
+    model = build_model(cfg, seed=311).eval()
+    lst_z = asm.disassemble(model, np.eye(cfg.d_model))
+    lst_z.layers[0].B[0] = np.eye(lst_z.head_dim, dtype=np.float32) * np.float32(1.0 + 1e-5)
+    x_z = _batch(cfg, 32, seed=311)
+    ref_z = asm.interpret(lst_z, x_z, dtype=torch.float32).logits
+    res_z = simp.simplify(lst_z, x_z, max_kl=0.0, max_tail_kl=0.0, max_rounds=1, dtype=torch.float32, device="cpu")
+    out_z = asm.interpret(res_z.listing, x_z, dtype=torch.float32).logits
+    mkl_z, tkl_z = simp.kl_divergence(ref_z, out_z)
+    assert mkl_z == 0.0 and tkl_z == 0.0
+
+
+def test_ensure_run_resid_only_resets_layer_cache_and_checks_output():
+    """Round 3 audit fixes #2 & #4: resuming `ensure_run(..., cache_mode='resid_only')` resets
+    `cur_layer_valid_upto`/`cur_cache_mode`, and `resid_site=None` still checks `'output' in resid`."""
+    rng = np.random.default_rng(312)
+    d, n, V = 4, 4, 4
+    embed = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    reads = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    layers = []
+    for l in range(2):
+        ly = _btga_layer(1, 2, 0, d)
+        ly.ov[0, 0] = rng.normal(scale=0.5, size=(3, d)).astype(np.float32)
+        ly.attn_router = (np.zeros(d, dtype=np.float32), np.zeros(l + 1, dtype=np.float32))
+        layers.append(ly)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=layers, reads=reads,
+        routing_block_size=1,
+        readout_router=(np.full(d, 0.01, dtype=np.float32), np.zeros(3, dtype=np.float32)),
+    )
+    x = torch.randint(0, V, (16, n), generator=torch.Generator().manual_seed(312))
+    ev = simp._FastEval(
+        lst, x, max_kl=0.5, max_tail_kl=5.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    ev.ensure_run(lst, cache_mode="full")
+    assert ev.cur_cache_mode == "full" and "A" in ev.cur_run.layers[0]
+
+    # Edit layer 1, then run resid_only resume -> must reset cur_layer_valid_upto = -1
+    cand1 = lst.copy(layers={1}, copy_io=False)
+    cand1.layers[1].ov[0, 0, 2] *= np.float32(0.99)
+    assert ev.check(cand1, start_site="L1 attn", edit_layer=1)
+    ev.set_current(cand1, start_site="L1 attn")
+    ev.ensure_run(cand1, resid_site="output", cache_mode="resid_only")
+    assert ev.cur_cache_mode == "resid_only" and ev.cur_layer_valid_upto == -1
+    # Subsequent full request must repopulate layer 0 (no KeyError: 'A')
+    run_full = ev.ensure_run(cand1, cache_mode="full")
+    assert "A" in run_full.layers[0] and "A" in run_full.layers[1]
+
+    # Edit readout router (pops 'output' from resid), then ensure_run(cache_mode='resid_only') must restore 'output'
+    cand2 = cand1.copy(layers=(), copy_io=False)
+    new_rr = (np.zeros(d, dtype=np.float32), np.zeros(3, dtype=np.float32))
+    cand2.readout_router = new_rr
+    assert ev.check_routers(cand2, [(None, "readout", new_rr)], start_site="output")
+    ev.set_current(cand2, start_site="output")
+    assert "output" not in ev.cur_run.resid
+    run_ro = ev.ensure_run(cand2, cache_mode="resid_only")
+    assert "output" in run_ro.resid
+
+
+def test_inject_resid_1d_and_2d_readout_last():
+    """Round 3 audit fix #3: 1D `(d,)` and 2D `(T, d)` `inject_resid` work on `readout='last'`
+    without Block AttnRes across `interpret`, `simplify`, and `_streaming_sparsify_forward`."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=2)
+    model = build_model(cfg, seed=313).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 16, seed=313)
+    gen = torch.Generator().manual_seed(313)
+    inj = {
+        (0, "attn"): torch.randn(4, generator=gen) * 0.5,          # 1D (d,)
+        (1, "attn"): torch.randn(5, 4, generator=gen) * 0.5,       # 2D (T, d)
+        (1, "mlp"): torch.randn(4, generator=gen) * 0.5,           # 1D (d,)
+    }
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32, inject_resid=inj).logits
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.float32, logits_only=True)
+    norms = simp._prepare_sparsify_norms(lst, prep)
+    stream_lg, _ = simp._streaming_sparsify_forward(lst, x, prep, 0.0, norms, inject_resid=inj)
+    assert torch.allclose(ref_lg, stream_lg, atol=1e-5)
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, max_rounds=1, dtype=torch.float32, device="cpu", inject_resid=inj)
+    out_lg = asm.interpret(res.listing, x, dtype=torch.float32, inject_resid=inj).logits
+    mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert mkl <= 0.05 + 1e-4 and tkl <= 0.5 + 1e-3
+
+
+def test_zero_cache_mode_full_and_zero_layer_merge_units(monkeypatch):
+    """Round 3 audit perf #1 & bug #8: `simplify()` never calls `ensure_run(..., cache_mode='full')`,
+    and `_stage_merge_units` handles 0-layer (`L == 0`) listings without `KeyError`."""
+    orig_ensure = simp._FastEval.ensure_run
+    full_calls: list[str] = []
+
+    def _spy(self, lst, *, resid_site=None, cache_mode=None):
+        eff = ("resid_only" if resid_site is not None else "full") if cache_mode is None else cache_mode
+        if eff == "full":
+            full_calls.append(f"{lst.arch}:{resid_site}:{cache_mode}")
+        return orig_ensure(self, lst, resid_site=resid_site, cache_mode=cache_mode)
+
+    monkeypatch.setattr(simp._FastEval, "ensure_run", _spy)
+    for arch in ("btga", "hybrid", "bgdn"):
+        cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch=arch, d_model=4, n_layers=2, n_heads=2, mlp_dim=2)
+        model = build_model(cfg, seed=314).eval()
+        lst = asm.disassemble(model, np.eye(cfg.d_model))
+        x = _batch(cfg, 32, seed=314)
+        simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, max_rounds=1, dtype=torch.float32, device="cpu")
+    assert full_calls == [], f"Unexpected 32-layer cache_mode='full' calls: {full_calls}"
+
+    # 0-layer listing in _stage_merge_units
+    lst0 = asm.Listing(
+        arch="btga", n=4, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=0, d=4, vocab=4, out=4,
+        embed=np.eye(4, dtype=np.float32), pos=None, layers=[], reads=np.eye(4, dtype=np.float32),
+    )
+    x0 = torch.randint(0, 4, (8, 4), generator=torch.Generator().manual_seed(315))
+    ev0 = simp._FastEval(lst0, x0, max_kl=0.1, max_tail_kl=1.0, min_score=None, scalar=False, device=torch.device("cpu"), dtype=torch.float32)
+    assert simp._stage_merge_units(lst0, x0, ev0.bind(0.9)) is lst0
+
+
+def test_router_failed_cache_invalidated_when_lower_router_succeeds():
+    """Round 3 audit fix #7: accepting a lower router during top-down `_simplify_routers` invalidates
+    cached failures for routers strictly above it."""
+    rng = np.random.default_rng(316)
+    d, n, V = 4, 4, 4
+    embed = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    reads = rng.normal(scale=0.6, size=(V, d)).astype(np.float32)
+    ly0 = _btga_layer(1, 2, 0, d)
+    ly0.ov[0, 0] = rng.normal(scale=0.5, size=(3, d)).astype(np.float32)
+    ly0.attn_router = (np.full(d, 0.0005, dtype=np.float32), np.array([0.0], dtype=np.float32))
+    ly1 = _btga_layer(1, 2, 0, d)
+    ly1.ov[0, 0] = rng.normal(scale=0.5, size=(3, d)).astype(np.float32)
+    # Layer 1 router is strong (fails at frac=0.5), layer 0 router is tiny (succeeds!)
+    ly1.attn_router = (np.array([0.0, 4.0, -4.0, 0.0], dtype=np.float32), np.array([-3.0, 3.0], dtype=np.float32))
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=0, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=[ly0, ly1], reads=reads,
+        routing_block_size=1,
+        readout_router=(np.array([4.0, -4.0, 0.0, 0.0], dtype=np.float32), np.array([-3.0, 0.0, 3.0], dtype=np.float32)),
+    )
+    x = torch.randint(0, V, (32, n), generator=torch.Generator().manual_seed(316))
+    ev = simp._FastEval(lst, x, max_kl=0.02, max_tail_kl=0.2, min_score=None, scalar=False, device=torch.device("cpu"), dtype=torch.float32)
+    fc: dict = {}
+    out = simp._simplify_routers(lst, x, ev.bind(0.5), failed_cache=fc)
+    assert not out.layers[0].attn_router[0].any()
+    # Higher sites ('output' and L1 attn) must have been evicted from failed_cache when L0 attn succeeded!
+    assert all(k[0] == 0 and k[1] == "attn" for k in fc), f"Stale higher router keys remained: {fc}"
+
+
+def test_scalar_true_multi_output_evaluates_all_channels():
+    """Round 4 audit fix #1: `scalar=True` with `out > 1` evaluates and attributes ALL output
+    channels (not just channel 0), preserving layer 0 units read by channels 1..out-1."""
+    n, d, H, D, M, vocab, out_dim = 4, 6, 1, 2, 2, 6, 3
+    rng = np.random.default_rng(401)
+    embed = np.zeros((vocab, d), dtype=np.float32)
+    embed[:, 0] = rng.normal(scale=1.5, size=vocab).astype(np.float32)
+    embed[:, 1] = 2.5
+    embed[:, 2] = rng.normal(scale=1.5, size=vocab).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0, 0, 1] = 5.0; ly.ov[0, 0, 1, 2] = 2.0; ly.ov[0, 0, 2, 4] = 3.0
+    ly.mlp[0, 0, 1] = 4.0; ly.mlp[0, 1, 0] = 2.0; ly.mlp[0, 2, 5] = 3.0
+    reads = np.zeros((out_dim, d), dtype=np.float32)
+    reads[0, 0] = 4.0   # channel 0 reads input directly
+    reads[1, 4] = 5.0   # channel 1 depends on L0 attn
+    reads[2, 5] = 5.0   # channel 2 depends on L0 mlp
+    lst = _btga_listing(
+        n=n, d=d, H=H, D=D, M=M, layers=[ly],
+        embed=embed, pos=pos, reads=reads, vocab=vocab, out=out_dim, readout="last",
+    )
+    x = torch.randint(0, vocab, (64, n), generator=torch.Generator().manual_seed(401))
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32).logits
+
+    res = simp.simplify(
+        lst, x, min_score=0.99, max_kl=None, scalar=True, max_rounds=1,
+        dtype=torch.float32, device="cpu",
+    )
+    out_lg = asm.interpret(res.listing, x, dtype=torch.float32).logits
+    assert simp.scalar_score(ref_lg, out_lg) >= 0.99 - 1e-4
+    # Channels 1 and 2 must NOT be destroyed!
+    assert float((out_lg[:, 1:] - ref_lg[:, 1:]).abs().max().item()) < 0.5
+    st = simp.listing_stats(res.listing)
+    assert st["ov"] >= 1 and st["mlp"] >= 1
+
+
+def test_bf16_stage_merge_units_rejects_budget_violating_mlp_pair():
+    """Round 4 audit fix #2: under BF16, `_stage_merge_units` verifies fast-path commits against
+    exact `interpret()` so near-cancelling MLP merges cannot silently violate `max_kl`."""
+    rng = np.random.default_rng(402)
+    n, d, H, D, M, vocab = 4, 4, 1, 2, 2, 6
+    embed = rng.normal(scale=0.7, size=(vocab, d)).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    # Near-cancelling MLP pair with large opposing write norms (amplifies BF16 cancellation drift)
+    ly.mlp[0, 0] = [1.2, -0.5, 0.4, 0.3]; ly.mlp[0, 1] = [0.6, 1.1, -0.3, 0.2]; ly.mlp[0, 2] = [500.0, 0.0, 0.0, 0.0]
+    ly.mlp[1, 0] = [1.2, -0.5, 0.4, 0.3]; ly.mlp[1, 1] = [0.6, 1.1, -0.3, 0.2]; ly.mlp[1, 2] = [-499.0, 0.0, 0.0, 0.0]
+    reads = rng.normal(scale=1.5, size=(vocab, d)).astype(np.float32)
+    lst = _btga_listing(n=n, d=d, H=H, D=D, M=M, layers=[ly], embed=embed, pos=pos, reads=reads, vocab=vocab, out=vocab)
+    x = torch.randint(0, vocab, (32, n), generator=torch.Generator().manual_seed(402))
+    ref_lg = asm.interpret(lst, x, dtype=torch.bfloat16).logits.float()
+
+    ev = simp._FastEval(
+        lst, x, max_kl=0.005, max_tail_kl=0.05, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.bfloat16,
+    )
+    out = simp._stage_merge_units(lst, x, ev.bind(1.0))
+    out_lg = asm.interpret(out, x, dtype=torch.bfloat16).logits.float()
+    mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert mkl <= 0.005 + 1e-6, f"BF16 _stage_merge_units exceeded max_kl: {mkl}"
+    assert tkl <= 0.05 + 1e-5, f"BF16 _stage_merge_units exceeded max_tail_kl: {tkl}"
+
+
+def test_finalize_stage_gauge_clears_stale_cur_hidden_and_clamps_resid():
+    """Round 4 audit fix #3: `_finalize_stage_gauge` clears `ev.cur_logits`/`ev.cur_hidden` and
+    clamps `ev.cur_resid_valid_upto` so subsequent `V>=4096` output checks never read stale `cur_hidden`."""
+    rng = np.random.default_rng(403)
+    n, d, H, D, M, vocab, V = 4, 4, 1, 2, 1, 8, 4096
+    embed = rng.normal(scale=0.6, size=(vocab, d)).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, M, d)
+    ly.ov[0, 0, 0] = [2.0, 0.5, 0.0, 0.0]; ly.ov[0, 0, 1] = [0.0, 3.0, 1.0, 0.0]; ly.ov[0, 0, 2] = [0.0, 0.0, -2.5, 1.0]
+    ly.mlp[0, 0] = [1.0, 1.0, 0.0, 0.0]; ly.mlp[0, 1] = [0.0, 2.5, 1.0, 0.0]; ly.mlp[0, 2] = [0.0, 0.0, 0.0, -3.0]
+    reads = rng.normal(scale=0.3, size=(V, d)).astype(np.float32)
+    lst = _btga_listing(n=n, d=d, H=H, D=D, M=M, layers=[ly], embed=embed, pos=pos, reads=reads, vocab=vocab, out=V)
+    x = torch.randint(0, vocab, (8, n), generator=torch.Generator().manual_seed(403))
+
+    ev = simp._FastEval(
+        lst, x, max_kl=0.5, max_tail_kl=5.0, min_score=None, scalar=False,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    ev.ensure_run(lst, resid_site="L0 mlp", cache_mode="resid_only")
+    assert ev.cur_resid_valid_upto == ev.order["L0 mlp"]
+
+    # Edit only L0 mlp, then call _finalize_stage_gauge
+    cand = lst.copy(layers={0}, copy_io=False)
+    cand.layers[0].mlp[0, 2] *= np.float32(0.99)
+    assert ev.check(cand, start_site="L0 mlp", edit_layer=0)
+    ev.set_current(cand, start_site="L0 mlp")
+    res = simp._finalize_stage_gauge(lst, cand, lst, ok_fn=ev.bind(0.9))
+    assert ev.cur_hidden is None and ev.cur_logits is None
+    assert ev.cur_resid_valid_upto <= ev.order["L0 attn"]
+    assert ev._metrics_stale is True
+
+
+def test_strict_tail_kl_zero_and_non_fast_stage4b_gating():
+    """Round 4 audit fix #4: `max_kl=None, max_tail_kl=0.0` never leaks Stage 0 gauge drift,
+    and non-`_FastEval` `_stage_sparsify_compact` respects an exact `max_diff == 0.0` gate."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=1, n_heads=1, mlp_dim=2)
+    model = build_model(cfg, seed=404).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 32, seed=404)
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32).logits
+
+    res = simp.simplify(lst, x, max_kl=None, max_tail_kl=0.0, max_rounds=1, dtype=torch.float32, device="cpu")
+    out_lg = asm.interpret(res.listing, x, dtype=torch.float32).logits
+    _, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert tkl == 0.0
+
+    strict_ok = lambda c: float((asm.interpret(c, x, dtype=torch.float32).logits - ref_lg).abs().max().item()) == 0.0
+    out_4b = simp._stage_sparsify_compact(lst, strict_ok, compact=True)
+    assert strict_ok(out_4b)
+
+
+def test_stop_site_output_inject_fp64_cache_and_drop_l0():
+    """Round 4 audit fixes #5, #6, #7 & perf P1-1:
+    - `interpret(..., stop_site='L1 attn')` matches full `interpret` `resid['L1 attn']` and stops early,
+    - `(None, 'output')` `inject_resid` works identically in `interpret` and `_streaming_sparsify_forward`,
+    - FP64 `_layer_attn_cache` matches FP64 `interpret` to `< 1e-13`,
+    - `_stage_unit_drop` handles `L == 0` listings with populated `ev.cur_run` cleanly."""
+    # 1. stop_site & (None, "output") inject_resid
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=2)
+    model = build_model(cfg, seed=405).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    x = _batch(cfg, 16, seed=405)
+
+    full_run = asm.interpret(lst, x, dtype=torch.float32, defer_units=False, slim_cache=True)
+    stop_run = asm.interpret(lst, x, dtype=torch.float32, defer_units=False, slim_cache=True, cache_layers=frozenset(), stop_site="L1 attn")
+    assert stop_run.logits is None
+    assert "L1 attn" in stop_run.resid and "output" not in stop_run.resid
+    assert torch.allclose(stop_run.resid["L1 attn"], full_run.resid["L1 attn"], atol=1e-6)
+
+    inj_out = {(None, "output"): torch.randn(4, generator=torch.Generator().manual_seed(405)) * 1.5}
+    lg_no_inj = asm.interpret(lst, x, dtype=torch.float32).logits
+    lg_inj = asm.interpret(lst, x, dtype=torch.float32, inject_resid=inj_out).logits
+    assert not torch.allclose(lg_no_inj, lg_inj, atol=1e-3)
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.float32, logits_only=True)
+    norms = simp._prepare_sparsify_norms(lst, prep)
+    lg_stream, _ = simp._streaming_sparsify_forward(lst, x, prep, 0.0, norms, inject_resid=inj_out)
+    assert torch.allclose(lg_inj, lg_stream, atol=1e-5)
+
+    # 2. FP64 _layer_attn_cache parity on bgdn
+    from tga_algzoo.etaoin.simplify.eval import _layer_attn_cache
+    cfg_g = ModelConfig(task="2nd_argmax", seq_len=5, arch="bgdn", d_model=4, n_layers=1, n_heads=2, mlp_dim=0)
+    lst_g = asm.disassemble(build_model(cfg_g, seed=406).eval(), np.eye(4))
+    x_g = _batch(cfg_g, 16, seed=406)
+    run64 = asm.interpret(lst_g, x_g, dtype=torch.float64, defer_units=False)
+    prep64 = asm.prepare_listing(lst_g, device="cpu", dtype=torch.float64, logits_only=True)
+    ld64 = _layer_attn_cache(lst_g, prep64.layers[0], 0, run64.resid["L0 attn"])
+    assert float((ld64["attn write"] - run64.layers[0]["attn write"]).abs().max().item()) < 1e-13
+    assert float((ld64["alpha"] - run64.layers[0]["alpha"]).abs().max().item()) < 1e-13
+
+    # 3. L == 0 in _stage_unit_drop with populated cur_run
+    lst0 = asm.Listing(
+        arch="btga", n=4, readout="all", causal=False, pos_embed=False,
+        heads=1, head_dim=2, mlp_dim=0, d=4, vocab=4, out=4,
+        embed=np.eye(4, dtype=np.float32), pos=None, layers=[], reads=np.eye(4, dtype=np.float32),
+    )
+    x0 = torch.randint(0, 4, (8, 4), generator=torch.Generator().manual_seed(407))
+    ev0 = simp._FastEval(lst0, x0, max_kl=0.1, max_tail_kl=1.0, min_score=None, scalar=False, device=torch.device("cpu"), dtype=torch.float32)
+    ev0.ensure_run(lst0, cache_mode="full")
+    assert simp._stage_unit_drop(lst0, x0, {}, ev0.bind(0.8)) is lst0
+
+
+def test_hybrid_heterogeneous_gdn_heads_through_stage3a():
+    """Round 5 audit fix #1: `hybrid` models with `gdn_heads != n_heads` survive Stage 3a
+    `_bgdn_layer_alpha_beta` without slicing errors or shape mismatch."""
+    cfg = ModelConfig(
+        task="hist", seq_len=8, arch="hybrid", d_model=16, n_layers=4, n_heads=2,
+        mlp_dim=16, readout="all", layers_per_block=2, n_blocks=2,
+    )
+    model = build_model(cfg, seed=501).eval()
+    lst = asm.disassemble(model, np.eye(cfg.d_model))
+    assert lst.layers[0].mixer == "bgdn" and lst.layers[0].heads != lst.heads
+    x = _batch(cfg, 16, seed=501)
+    res = simp.simplify(lst, x, max_kl=0.0, max_tail_kl=0.0, max_rounds=1, dtype=torch.float32, device="cpu")
+    ref_lg = asm.interpret(lst, x, dtype=torch.float32).logits
+    out_lg = asm.interpret(res.listing, x, dtype=torch.float32).logits
+    mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert mkl == 0.0 and tkl == 0.0
+
+
+def test_subdim_btga_rmsnorm_bf16_fp16_parity_and_no_fp16_overflow():
+    """Round 5 audit fix #2: pruned bTGA (`Ql < D`, `Kl < D`) accumulates RMSNorm in FP32 under
+    BF16/FP16 across `interp.py`, `eval.py`, and `compact.py` (no FP16 `.pow(2)` overflow)."""
+    rng = np.random.default_rng(502)
+    n, d, H, D, V = 6, 8, 2, 4, 8
+    embed = rng.normal(scale=1.5, size=(V, d)).astype(np.float32)
+    pos = np.zeros((n, d), dtype=np.float32)
+    ly = _btga_layer(H, D, 0, d)
+    # Only channels 0, 1 alive (Ql = Kl = 2 < D = 4) with large scale (> 256 in FP16!)
+    ly.q[:, :2] = rng.normal(scale=40.0, size=(H, 2, d)).astype(np.float32)
+    ly.k[:, :2] = rng.normal(scale=40.0, size=(H, 2, d)).astype(np.float32)
+    ly.ov[:, :2] = rng.normal(scale=0.5, size=(H, 2, 3, d)).astype(np.float32)
+    reads = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    lst = _btga_listing(n=n, d=d, H=H, D=D, M=0, layers=[ly], embed=embed, pos=pos, reads=reads, vocab=V, out=V, readout="all")
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(502))
+    for dt in (torch.bfloat16, torch.float16):
+        prep = asm.prepare_listing(lst, device="cpu", dtype=dt, logits_only=True)
+        lg_unprep = asm.interpret(lst, x, dtype=dt, logits_only=False).logits
+        lg_prep_lo = asm.interpret(lst, x, prepared=prep, logits_only=True).logits
+        assert torch.isfinite(lg_prep_lo).all()
+        assert float((lg_unprep.float() - lg_prep_lo.float()).abs().max().item()) <= 1e-2
+        norms = simp._prepare_sparsify_norms(lst, prep)
+        lg_stream, _ = simp._streaming_sparsify_forward(lst, x, prep, 0.0, norms)
+        assert torch.equal(lg_prep_lo, lg_stream)
+
+
+def test_bf16_stage_unit_drop_refreshes_writes_no_drift():
+    """Round 5 audit fix #3: under BF16, `_stage_unit_drop` refreshes exact layer writes from
+    `ev.cur_prep` so opposing-write layers cannot drift `r_cur` and exceed `max_kl` downstream."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=8, n_layers=4, n_heads=2, mlp_dim=0)
+    lst = asm.disassemble(build_model(cfg, seed=503).eval(), np.eye(8))
+    # Inject large opposing OV pair in layer 0
+    lst.layers[0].ov[0, 0, 2] *= np.float32(100.0)
+    lst.layers[0].ov[0, 1] = lst.layers[0].ov[0, 0].copy()
+    lst.layers[0].ov[0, 1, 2] *= np.float32(-1.0)
+    x = _batch(cfg, 32, seed=503)
+    ref_lg = asm.interpret(lst, x, dtype=torch.bfloat16).logits.float()
+    res = simp.simplify(lst, x, max_kl=1e-4, max_tail_kl=1e-3, max_rounds=1, dtype=torch.bfloat16, device="cpu")
+    out_lg = asm.interpret(res.listing, x, dtype=torch.bfloat16).logits.float()
+    mkl, tkl = simp.kl_divergence(ref_lg, out_lg)
+    assert mkl <= 1e-4 + 1e-6, f"BF16 4L btga exceeded max_kl: {mkl}"
+    assert tkl <= 1e-3 + 1e-5, f"BF16 4L btga exceeded max_tail_kl: {tkl}"
+
+
+def test_output_inject_resid_resume_and_nan_ref_safety():
+    """Round 5 audit fixes #5 & #6: `interpret(..., base=..., inject_resid={(None, 'output'): v})`
+    resumes without `KeyError`, and `NaN` reference logits propagate as `NaN` (never `KL = 0.0`)."""
+    cfg = ModelConfig(task="2nd_argmax", seq_len=5, arch="btga", d_model=4, n_layers=2, n_heads=1, mlp_dim=2)
+    lst = asm.disassemble(build_model(cfg, seed=504).eval(), np.eye(4))
+    x = _batch(cfg, 16, seed=504)
+    v_out = torch.randn(4, generator=torch.Generator().manual_seed(504))
+    run0 = asm.interpret(lst, x, dtype=torch.float32, defer_units=False)
+    run_res = asm.interpret(lst, x, base=run0, inject_resid={(None, "output"): v_out}, dtype=torch.float32)
+    run_fresh = asm.interpret(lst, x, inject_resid={(None, "output"): v_out}, dtype=torch.float32)
+    assert torch.allclose(run_res.logits, run_fresh.logits, atol=1e-6)
+
+    # NaN reference logits must NOT collapse to KL = 0.0 and allow wiping the model
+    lst_nan = lst.copy()
+    lst_nan.layers[0].mlp[0, 0, 0] = np.float32("nan")
+    ev_nan = simp._FastEval(lst_nan, x, max_kl=0.05, max_tail_kl=0.5, min_score=None, scalar=False, device=torch.device("cpu"), dtype=torch.float32)
+    cand_zero = lst_nan.copy()
+    cand_zero.layers[0].mlp[:] = 0.0
+    assert not ev_nan.check(cand_zero, frac=1.0)
+
+
+def test_bf16_streaming_sparsify_router_q_acc_and_scalar_finalize_gate():
+    """Round 5 audit fixes #4 & #7: BF16 `_streaming_sparsify_forward` uses `*_router_q_acc` for
+    exact parity with `interpret()`, and `_finalize_stage_gauge` gates tight `scalar` `min_score`."""
+    rng = np.random.default_rng(505)
+    d, n, V = 8, 5, 8
+    embed = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    reads = rng.normal(scale=0.5, size=(V, d)).astype(np.float32)
+    layers = []
+    for l in range(2):
+        ly = _btga_layer(2, 2, 2, d)
+        ly.q = rng.normal(scale=0.4, size=ly.q.shape).astype(np.float32)
+        ly.k = rng.normal(scale=0.4, size=ly.k.shape).astype(np.float32)
+        ly.ov = rng.normal(scale=0.4, size=ly.ov.shape).astype(np.float32)
+        ly.mlp = rng.normal(scale=0.4, size=ly.mlp.shape).astype(np.float32)
+        ly.attn_router = (rng.normal(scale=0.7, size=d).astype(np.float32), rng.normal(scale=0.3, size=l + 1).astype(np.float32))
+        ly.mlp_router = (rng.normal(scale=0.7, size=d).astype(np.float32), rng.normal(scale=0.3, size=l + 2).astype(np.float32))
+        layers.append(ly)
+    lst = asm.Listing(
+        arch="btga", n=n, readout="all", causal=False, pos_embed=False,
+        heads=2, head_dim=2, mlp_dim=2, d=d, vocab=V, out=V,
+        embed=embed, pos=None, layers=layers, reads=reads, routing_block_size=1,
+        readout_router=(rng.normal(scale=0.7, size=d).astype(np.float32), rng.normal(scale=0.3, size=3).astype(np.float32)),
+    )
+    x = torch.randint(0, V, (8, n), generator=torch.Generator().manual_seed(505))
+    prep = asm.prepare_listing(lst, device="cpu", dtype=torch.bfloat16, logits_only=True)
+    norms = simp._prepare_sparsify_norms(lst, prep)
+    lg_stream, _ = simp._streaming_sparsify_forward(lst, x, prep, 0.0, norms)
+    lg_ref = asm.interpret(lst, x, dtype=torch.bfloat16, logits_only=True).logits
+    assert torch.equal(lg_stream, lg_ref)
+
+    # Scalar _finalize_stage_gauge tight-margin gate
+    ev_sc = simp._FastEval(lst, x, max_kl=None, max_tail_kl=None, min_score=0.99999, scalar=True, device=torch.device("cpu"), dtype=torch.float32)
+    cand = lst.copy(layers={0}, copy_io=False)
+    cand.layers[0].mlp[0, 1] *= np.float32(3.7)
+    cand.layers[0].mlp[0, 2] /= np.float32(3.7)
+    assert ev_sc.check(cand, start_site="L0 mlp", edit_layer=0)
+    ev_sc.set_current(cand, start_site="L0 mlp")
+    res_g = simp._finalize_stage_gauge(lst, cand, lst, ok_fn=ev_sc.bind(1.0))
+    sc_true = simp.scalar_score(asm.interpret(lst, x, dtype=torch.float32).logits, asm.interpret(res_g, x, dtype=torch.float32).logits)
+    assert sc_true >= 0.99999
+
+
+def test_stage4a_reframe_fp16_overflow_and_nan_jacobi_safe():
+    """Round 6 audit fix: FP16 residual overflow on finite listings and `NaN` Jacobi inputs
+    never crash `frame.joint_diagonalize` or Stage 4a `_stage_reframe_slots`."""
+    from tga_algzoo.etaoin import frame as eta_frame
+
+    A = np.eye(8, dtype=np.float64)
+    A[0, 1] = A[1, 0] = np.nan
+    Q_nan = eta_frame.joint_diagonalize([A])
+    assert np.all(np.isfinite(Q_nan))
+    assert np.allclose(Q_nan.T @ Q_nan, np.eye(8), atol=1e-6)
+
+    cfg = ModelConfig(task="modadd", seq_len=4, arch="btga", d_model=8, n_layers=1, n_heads=2, mlp_dim=4)
+    lst = asm.disassemble(build_model(cfg, seed=601).eval())
+    lst.embed[0, 0] = np.float32(1e5)  # finite FP32 weight, overflows FP16 (65504)
+    x = torch.randint(0, lst.vocab, (4, 4), generator=torch.Generator().manual_seed(601))
+    x[0, 0] = 0
+    res = simp.simplify(lst, x, max_kl=0.1, max_rounds=1, dtype=torch.float16, device="cpu")
+    assert res.listing is not None
 
 
 

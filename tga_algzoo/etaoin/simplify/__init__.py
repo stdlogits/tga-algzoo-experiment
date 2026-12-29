@@ -40,7 +40,7 @@ from ..asm import (
 )
 from ..interp import PreparedLayer, _route_bank, br_state_with_delta
 
-from .bgdn_drop import _drop_units_with_mean_absorb, _fold_bgdn_const_alpha, _folded_bgdn_dt_bias, _prune_bgdn_controls_and_convs
+from .bgdn_drop import _drop_units_with_mean_absorb, _prune_bgdn_controls_and_convs
 from .compact import (
     _compact_units,
     _layer_needs_compact,
@@ -64,7 +64,9 @@ from .drop import (
     _stage_unit_drop,
 )
 from .eval import (
+    _accept_split_batch,
     _bisect_step_tol,
+    _drop_tail_adaptive,
     _init_resid_0,
     _route_br_sublayer,
     _silu_f32,
@@ -95,8 +97,11 @@ from .gauge import (
     _constant_anchor_slot,
     _constant_anchor_slot_from_resid,
     _diagonalize_B_head,
+    _embed_bias_absorb_allowed,
     _eye_row,
     _finalize_stage_gauge,
+    _fold_bgdn_const_alpha,
+    _folded_bgdn_dt_bias,
     _head_alive,
     _is_snapped_open_gate,
     _mixer_alive,
@@ -104,6 +109,7 @@ from .gauge import (
     _prune_bgdn_ov_layer,
     _prune_k_head,
     _prune_q_head,
+    _site_constant_slot,
     _zero_btga_qk,
     _zero_head,
     _zero_k_unit,
@@ -146,6 +152,7 @@ def simplify(
     ref_logits: torch.Tensor | None = None,
     ref_hidden: torch.Tensor | None = None,
     ref_reads: torch.Tensor | None = None,
+    x_val: torch.Tensor | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ) -> Simplified:
@@ -172,6 +179,8 @@ def simplify(
       every evaluation (e.g. committed `peel.py` bridges during mid-loop remainder simplification).
     - `ref_logits` / `ref_hidden`: optional external reference outputs/post-norm hidden states to
       measure KL / scalar score against instead of `lst`'s own initial outputs.
+    - `x_val`: optional held-out validation batch; when provided, evaluates `lst` vs. final `out`
+      on `x_val` and records `val_score` (scalar) or `val_kl`/`val_tail_kl` (classification) in `report`.
     - `dtype`/`device`: compute backend for candidate evaluation & RelP (defaults to `float32` on
       `x.device`; pass `device="auto"`/`"mps"`/`"cuda"` for GPU acceleration).
     """
@@ -219,25 +228,51 @@ def simplify(
         stages.append(row)
         return st
 
-    # Stage 0: Exact gauge canonicalization (0-loss)
-    out = canonicalize_gauge(lst, center_reads=(layer_set is None), _copy_io=False, layers=layer_set)
-    ev.cur_lst = out
-    ev.cur_prep = None
-    # Canonicalization changes per-unit gauges (v/up norms, signs, B_h perms), so invalidate
-    # per-layer unit caches while preserving exact residuals and logits!
-    ev.cur_layer_valid_upto = -1
+    # Stage 0: Exact gauge canonicalization (0-loss in FP32/FP64; gated under BF16/FP16 or strict/tight budgets)
+    low_prec = dt in (torch.bfloat16, torch.float16)
+    strict_gate = (
+        low_prec
+        or (max_kl is not None and (max_kl <= 0.0 or max_kl < 1e-4))
+        or (eff_tail_kl is not None and (eff_tail_kl <= 0.0 or eff_tail_kl < 1e-4))
+        or (min_score is not None and min_score >= 1.0)
+        or (scalar and min_score is not None and (1.0 - min_score) < 1e-4)
+        or (ref_logits is not None)
+        or (ref_hidden is not None)
+    )
+    cand_0 = canonicalize_gauge(
+        lst,
+        center_reads=(layer_set is None and not scalar),
+        rescale=(not low_prec),
+        _copy_io=False,
+        layers=layer_set,
+    )
+    if strict_gate:
+        if ev._chunked_kl:
+            ev.release_prep(drop_io=False)
+        if ev.check(cand_0, frac=1.0):
+            ev.set_current(cand_0)
+            out = cand_0
+        else:
+            out = lst
+    else:
+        out = cand_0
+        if out is not lst:
+            ev.set_current(out)
     record("0_canonicalize", out)
 
-    # Iterative simplification loop until (units, b_nnz, slots, nnz) converges
+    def _stats_key(st: dict[str, int]) -> tuple[int, int, int, int, int, int]:
+        return (st["layers"], st["heads"], st["units"], st["b_nnz"], st["slots"], st["nnz"])
+
+    # Iterative simplification loop until (layers, heads, units, b_nnz, slots, nnz) converges
     rounds_run = 0
     for rnd in range(max(1, max_rounds)):
         if layer_set is not None and not layer_set:
             break
         rounds_run = rnd + 1
         before = listing_stats(out, _io_cache=io_stats_cache)
-        key_before = (before["units"], before["b_nnz"], before["slots"], before["nnz"])
+        key_before = _stats_key(before)
 
-        f_coarse = (0.02 if coarse_frac_r0 is None else float(coarse_frac_r0)) if rnd == 0 else 0.95
+        f_coarse = (0.02 if coarse_frac_r0 is None else float(coarse_frac_r0)) if rnd == 0 else 0.50
         f_mid = 0.8 if rnd == 0 else 0.95
         f_late = 0.95
         tag = f"r{rnd + 1}"
@@ -264,15 +299,17 @@ def simplify(
         scores_key = key_before
 
         # Stage 2a: Coarse drop (pos -> sublayers -> uniform bTGA heads -> dead heads -> routers)
+        before_2a = out
         router_failed_cache: dict[tuple[int | None, str, bytes], float] = {}
         out = _stage_coarse_drop(out, scores, ok_coarse, layer_set=layer_set)
         out = _simplify_routers(out, ev.x, ok_coarse, failed_cache=router_failed_cache, layer_set=layer_set)
         st_2a = record(f"{tag}_2a_coarse_drop", out)
+        after_2a = out
 
         # Stage 2b: Per-sublayer RelP unit drop (MLP, K, Q, B_h wires, OV)
-        if st_2a["units"] != before["units"]:
-            # M7: drop cached `cur_run` & bank cache BEFORE re-RelP so old activations don't overlap!
-            ev.invalidate_run()
+        # Drop any Stage 2a `cur_run` & bank cache unconditionally before re-RelP / Stage 2b.
+        ev.invalidate_run()
+        if out is not before_2a:
             scores = relp_attribution(
                 out,
                 ev.x,
@@ -282,8 +319,31 @@ def simplify(
                 prepared=ev.ensure_prep(out, logits_only=True),
                 inject_resid=ev.inject_resid,
             )
-            scores_key = (st_2a["units"], st_2a["b_nnz"], st_2a["slots"], st_2a["nnz"])
-        out = _stage_unit_drop(out, ev.x, scores, ok_mid, probe_last=(rnd > 0), layer_set=layer_set)
+            scores_key = _stats_key(st_2a)
+        if rnd == 0:
+            if layer_set is not None:
+                target_ls = sorted(layer_set)
+                if len(target_ls) > 1:
+                    rank = {li: idx for idx, li in enumerate(target_ls)}
+                    r0_layer_frac = lambda l, _r=rank, _nl=len(target_ls): 0.25 + 0.55 * (_r[l] + 1) / _nl
+                else:
+                    r0_layer_frac = None
+            elif out.n_layers > 1:
+                n_layers_out = out.n_layers
+                r0_layer_frac = lambda l, _nl=n_layers_out: 0.25 + 0.55 * (l + 1) / _nl
+            else:
+                r0_layer_frac = None
+        else:
+            r0_layer_frac = None
+        out = _stage_unit_drop(
+            out,
+            ev.x,
+            scores,
+            ok_mid,
+            probe_last=(rnd > 0),
+            layer_set=layer_set,
+            layer_frac_fn=r0_layer_frac,
+        )
         record(f"{tag}_2b_unit_drop", out)
 
         # Stage 3a: Snap units (always-closed, key-constant K, constant-open OV/MLP, constant Q/V/up,
@@ -291,9 +351,10 @@ def simplify(
         nxt = _stage_snap_units(out, ev.x, ok_mid, layer_set=layer_set)
         if nxt is not out:
             out = nxt
-            ev.cur_lst = out
-            ev.cur_prep = None
-            ev.cur_layer_valid_upto = -1
+            if ev.cur_lst is not out:
+                ev.set_current(out)
+        if out is not after_2a:
+            router_failed_cache.clear()
         out = _simplify_routers(out, ev.x, ok_mid, failed_cache=router_failed_cache, layer_set=layer_set)
         record(f"{tag}_3a_snap_units", out)
 
@@ -301,39 +362,62 @@ def simplify(
         nxt = _stage_realign_subsets(out, ev.x, ok_mid, allow_same_rank=(rnd == 0), layer_set=layer_set)
         if nxt is not out:
             out = nxt
-            ev.cur_lst = out
-            ev.cur_prep = None
-            ev.cur_layer_valid_upto = -1
+            if ev.cur_lst is not out:
+                ev.set_current(out)
         record(f"{tag}_3b_realign_subsets", out)
 
         # Stage 3c: Generalized twin-head merge on bTGA & bGDN layers
         nxt = _stage_merge_heads(out, ev.x, ok_mid, tv_tol=tv_tol, layer_set=layer_set)
         if nxt is not out:
             out = nxt
-            ev.cur_lst = out
-            ev.cur_prep = None
-            ev.cur_layer_valid_upto = -1
-        record(f"{tag}_3c_merge_heads", out)
+            if ev.cur_lst is not out:
+                ev.set_current(out)
+        st_3c = record(f"{tag}_3c_merge_heads", out)
+        key_3c = _stats_key(st_3c)
 
         # Stage 3d: Within-head OV / K / Q merges, cross-head OV merges, and within-layer MLP merges
-        nxt = _stage_merge_units(out, ev.x, ok_mid, layer_set=layer_set)
+        # Drop any Stage 3c `cur_run` & bank cache unconditionally before re-RelP / Stage 3d.
+        ev.invalidate_run()
+        if key_3c != scores_key:
+            scores = relp_attribution(
+                out,
+                ev.x,
+                scalar=scalar,
+                dtype=dt,
+                device=dev,
+                prepared=ev.ensure_prep(out, logits_only=True),
+                inject_resid=ev.inject_resid,
+            )
+            scores_key = key_3c
+        nxt = _stage_merge_units(out, ev.x, ok_mid, scores=scores, layer_set=layer_set)
         if nxt is not out:
             out = nxt
-            ev.cur_lst = out
-            ev.cur_prep = None
-            ev.cur_layer_valid_upto = -1
+            if ev.cur_lst is not out:
+                ev.set_current(out)
         st_3d = record(f"{tag}_3d_merge_units", out)
 
         # Stage 4a: RelP-weighted reframe, downstream-nullspace write pruning & dead-slot elimination
         # (Skip coordinate reframing when external `inject_resid` bridges or `layers` band is live.)
-        key_3d = (st_3d["units"], st_3d["b_nnz"], st_3d["slots"], st_3d["nnz"])
+        key_3d = _stats_key(st_3d)
         if not has_inject and layer_set is None:
+            if key_3d != scores_key:
+                ev.invalidate_run()
+                scores = relp_attribution(
+                    out,
+                    ev.x,
+                    scalar=scalar,
+                    dtype=dt,
+                    device=dev,
+                    prepared=ev.ensure_prep(out, logits_only=True),
+                    inject_resid=ev.inject_resid,
+                )
+                scores_key = key_3d
             out = _stage_reframe_slots(
                 out,
                 ev.x,
                 ok_late,
                 force_reframe=(rnd == 0),
-                scores=scores if key_3d == scores_key else None,
+                scores=scores,
                 probe_last=(rnd > 0),
                 io_cache=io_stats_cache,
             )
@@ -343,16 +427,17 @@ def simplify(
         # Stage 4b: Weight sparsification & optional exact index compaction
         ev.invalidate_run()
         out = _stage_sparsify_compact(out, ok_late, compact=eff_compact, layer_set=layer_set)
-        ev.cur_lst = out
-        ev.cur_prep = None
-        ev.invalidate_run()
-        ev.cur_logits = None
-        ev.cur_hidden = None
-        ev._metrics_stale = True
+        if ev.cur_lst is not out or ev._metrics_stale:
+            ev.cur_lst = out
+            ev.cur_prep = None
+            ev.invalidate_run()
+            ev.cur_logits = None
+            ev.cur_hidden = None
+            ev._metrics_stale = True
         after = record(f"{tag}_4b_sparsify_compact", out)
 
-        key_after = (after["units"], after["b_nnz"], after["slots"], after["nnz"])
-        # Always allow Round 1 (`f_coarse = 0.95`) after Round 0's conservative `f_coarse = 0.02`!
+        key_after = _stats_key(after)
+        # Always allow Round 1 (`f_coarse = 0.50`) after Round 0's conservative `f_coarse = 0.02`!
         if rnd > 0 and key_after >= key_before:
             break
 
@@ -382,6 +467,42 @@ def simplify(
         "simplified": final_stats,
         "stages": stages,
     }
+    if x_val is not None:
+        xv = x_val.to(dev) if x_val.device != dev else x_val
+        chunked_kl = ev._chunked_kl
+        if chunked_kl:
+            ev.invalidate_run()
+            ev.release_prep(drop_io=True)
+            # Release all references to `ev` (including closure/BoundOk refs) BEFORE uploading `ev_val`.
+            del ok_final, record
+            ok_coarse = ok_mid = ok_late = None
+            del ev
+            ev_val = _FastEval(
+                lst,
+                xv,
+                max_kl=max_kl,
+                max_tail_kl=eff_tail_kl,
+                min_score=min_score,
+                scalar=False,
+                device=dev,
+                dtype=dt,
+            )
+            ev_val.release_prep(drop_io=True)
+            _, val_kl, val_tail_kl = ev_val.current_metrics(out)
+            del ev_val
+            report["val_kl"] = val_kl
+            report["val_tail_kl"] = val_tail_kl
+        else:
+            ref_val = interpret(lst, xv, logits_only=True, dtype=dt, device=dev).logits
+            out_val = interpret(
+                out, xv, logits_only=True, prepared=ev.ensure_prep(out, logits_only=True)
+            ).logits
+            if scalar:
+                report["val_score"] = scalar_score(ref_val, out_val)
+            else:
+                val_kl, val_tail_kl = kl_divergence(ref_val, out_val)
+                report["val_kl"] = val_kl
+                report["val_tail_kl"] = val_tail_kl
     return Simplified(listing=out, report=report)
 
 
@@ -394,6 +515,7 @@ def simplify_model(
     min_score: float | None = 0.985,
     prune_width: bool = True,
     x: torch.Tensor | None = None,
+    x_val: torch.Tensor | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ) -> tuple[Simplified, torch.Tensor]:
@@ -410,6 +532,7 @@ def simplify_model(
         min_score=min_score,
         scalar=(cfg.task_type == "scalar"),
         prune_width=prune_width,
+        x_val=x_val,
         dtype=dtype,
         device=device,
     )

@@ -82,7 +82,8 @@ def _route_bank(
     eps: float = EPS,
     *,
     cached: (
-        tuple[torch.Tensor, torch.Tensor]
+        tuple[list[torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, int, int]
         | None
@@ -91,11 +92,36 @@ def _route_bank(
 ) -> torch.Tensor:
     """Single-head softmax routing over a banked list of `[B, T, d]` residual sources.
 
-    Fast path: `cached=(vals_btnd, normed_btnd, B, T)` with contiguous `[B*T, N_bank, d]` bank
-    tensors (plus pre-cast `query`/`bias` in `acc_dt`) runs contiguous `matmul` + `bmm` with zero
-    `einsum`, zero `permute`, and zero `.to(acc_dt)` on `query`/`bias`.
+    Fast path: `cached=(inv_list,)` caches only `[B, T]` FP32 `inv_rms` per bank (~1 MiB at 300M)
+    and computes `(s_k @ q) * inv_k` + in-place `addcmul_` without stacking `[B, T, N_b, d]` banks.
     """
     if cached is not None:
+        if len(cached) == 1:
+            (inv_list,) = cached
+            out_dt = sources[0].dtype
+            acc_dt = inv_list[0].dtype
+            q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
+            b_acc = bias if bias.dtype == acc_dt else bias.to(acc_dt)
+            n_src = len(sources) + (1 if extra is not None else 0)
+            B_c, T_c, _ = sources[0].shape
+            logits = torch.empty((B_c, T_c, n_src), dtype=acc_dt, device=sources[0].device)
+            for k_i, (s_k, inv_k) in enumerate(zip(sources, inv_list)):
+                s_acc = s_k if s_k.dtype == acc_dt else s_k.to(acc_dt)
+                logits[..., k_i] = torch.matmul(s_acc, q_acc) * inv_k
+            if extra is not None:
+                e_acc = extra if extra.dtype == acc_dt else extra.to(acc_dt)
+                e_inv = torch.rsqrt(e_acc.square().mean(dim=-1) + eps)
+                logits[..., -1] = torch.matmul(e_acc, q_acc) * e_inv
+            w = (logits + b_acc).softmax(dim=-1)
+            if w.dtype != out_dt:
+                w = w.to(out_dt)
+            out = sources[0] * w[..., 0:1]
+            for k_i in range(1, len(sources)):
+                out.addcmul_(sources[k_i], w[..., k_i : k_i + 1])
+            if extra is not None:
+                out.addcmul_(extra, w[..., -1:])
+            return out
+
         if len(cached) == 4:
             vals_btnd, normed_btnd, B_c, T_c = cached
             d_c = vals_btnd.shape[-1]
@@ -294,7 +320,7 @@ def _resume(
     for key in inject_resid.keys() | binject.keys():
         if not _same(inject_resid.get(key), binject.get(key)):
             l_i, kind_i = key
-            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and lst.mlp_dim > 0) else f"L{l_i} attn"
+            site_i = "output" if kind_i == "output" else (f"L{l_i} mlp" if (kind_i == "mlp" and lst.mlp_dim > 0) else f"L{l_i} attn")
             first = min(first, order[site_i])
     return first
 
@@ -489,7 +515,7 @@ class PreparedListing:
         else:
             rt_b_dt = torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
             rt_q = _to_tensor(router[0], self.device, self.dtype)
-            rt_q_acc = rt_q if self.dtype == rt_b_dt else rt_q.to(rt_b_dt)
+            rt_q_acc = rt_q if self.dtype == rt_b_dt else _to_tensor(router[0], self.device, rt_b_dt)
             rt_b = _to_tensor(router[1], self.device, rt_b_dt)
         new_layers = list(self.layers)
         old_pl = self.layers[layer_idx]
@@ -522,7 +548,7 @@ class PreparedListing:
         else:
             rt_b_dt = torch.float32 if self.dtype in (torch.float16, torch.bfloat16) else self.dtype
             rr_q = _to_tensor(rt[0], self.device, self.dtype)
-            rr_q_acc = rr_q if self.dtype == rt_b_dt else rr_q.to(rt_b_dt)
+            rr_q_acc = rr_q if self.dtype == rt_b_dt else _to_tensor(rt[0], self.device, rt_b_dt)
             rr_b = _to_tensor(rt[1], self.device, rt_b_dt)
         return PreparedListing(
             device=self.device,
@@ -876,7 +902,7 @@ def prepare_layer(
             pl.attn_router_b = reuse_attn.attn_router_b
         else:
             pl.attn_router_q = _to_tensor(ly.attn_router[0], device, dtype)
-            pl.attn_router_q_acc = pl.attn_router_q if dtype == rt_b_dt else pl.attn_router_q.to(rt_b_dt)
+            pl.attn_router_q_acc = pl.attn_router_q if dtype == rt_b_dt else _to_tensor(ly.attn_router[0], device, rt_b_dt)
             pl.attn_router_b = _to_tensor(ly.attn_router[1], device, rt_b_dt)
     if ly.mlp_router is not None:
         if reuse_mlp is not None and reuse_mlp.mlp_router_q is not None and reuse_mlp.mlp_router_b is not None:
@@ -884,12 +910,12 @@ def prepare_layer(
             pl.mlp_router_q_acc = (
                 reuse_mlp.mlp_router_q_acc
                 if reuse_mlp.mlp_router_q_acc is not None
-                else (reuse_mlp.mlp_router_q if dtype == rt_b_dt else reuse_mlp.mlp_router_q.to(rt_b_dt))
+                else (reuse_mlp.mlp_router_q if dtype == rt_b_dt else _to_tensor(ly.mlp_router[0], device, rt_b_dt))
             )
             pl.mlp_router_b = reuse_mlp.mlp_router_b
         else:
             pl.mlp_router_q = _to_tensor(ly.mlp_router[0], device, dtype)
-            pl.mlp_router_q_acc = pl.mlp_router_q if dtype == rt_b_dt else pl.mlp_router_q.to(rt_b_dt)
+            pl.mlp_router_q_acc = pl.mlp_router_q if dtype == rt_b_dt else _to_tensor(ly.mlp_router[0], device, rt_b_dt)
             pl.mlp_router_b = _to_tensor(ly.mlp_router[1], device, rt_b_dt)
     return pl
 
@@ -940,7 +966,7 @@ def prepare_listing(
             rr_q_acc = rr_q if dtype == rt_b_dt else rr_q.to(rt_b_dt)
     else:
         rr_q = T_(lst.readout_router[0])
-        rr_q_acc = rr_q if dtype == rt_b_dt else rr_q.to(rt_b_dt)
+        rr_q_acc = rr_q if dtype == rt_b_dt else _to_tensor(lst.readout_router[0], dev, rt_b_dt)
         rr_b = _to_tensor(lst.readout_router[1], dev, rt_b_dt)
 
     return PreparedListing(
@@ -983,10 +1009,11 @@ def interpret(
     drop_writes: bool = False,
     writes_only: bool = False,
     start_site: str | None = None,
+    stop_site: str | None = None,
     prepared: PreparedListing | None = None,
     r_init: torch.Tensor | None = None,
     br_init: tuple[list[torch.Tensor], torch.Tensor | None] | None = None,
-    br_bank_cache: tuple[list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, int, int]] | None = None,
+    br_bank_cache: list[torch.Tensor] | tuple[list[torch.Tensor], tuple[torch.Tensor, torch.Tensor, int, int]] | None = None,
     slot_mask: torch.Tensor | None = None,
     inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
 ) -> Run:
@@ -1068,6 +1095,7 @@ def interpret(
     order = _site_order(L, M)
     sites_list = list(order)
     start = 0
+    stop_idx = order[stop_site] if (stop_site is not None and not logits_only) else order["output"]
     if use_br:
         if r_init is not None:
             raise ValueError("r_init is unsupported for listings with block-routing")
@@ -1090,7 +1118,7 @@ def interpret(
                     for key in inj_cur.keys() | binject.keys():
                         if not _same(inj_cur.get(key), binject.get(key)):
                             l_i, kind_i = key
-                            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                            site_i = "output" if kind_i == "output" else (f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn")
                             start = min(start, order[site_i])
         else:
             res_start = _resume(
@@ -1123,7 +1151,7 @@ def interpret(
                     for key in inj_cur.keys() | binject.keys():
                         if not _same(inj_cur.get(key), binject.get(key)):
                             l_i, kind_i = key
-                            site_i = f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn"
+                            site_i = "output" if kind_i == "output" else (f"L{l_i} mlp" if (kind_i == "mlp" and M > 0) else f"L{l_i} attn")
                             start = min(start, order[site_i])
         else:
             res_start = _resume(
@@ -1396,54 +1424,36 @@ def interpret(
     br_acc_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
 
     bank_sources: list[torch.Tensor] = []
-    bank_normed: list[torch.Tensor] = []
-    bank_stacked: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
+    bank_inv_rms: list[torch.Tensor] = []
     cell_partial: torch.Tensor | None = None
 
     def _append_bank(s: torch.Tensor) -> None:
-        nonlocal bank_stacked
         s_acc = s if s.dtype == br_acc_dt else s.to(br_acc_dt)
         s_inv = torch.rsqrt(s_acc.square().mean(dim=-1) + EPS)
         bank_sources.append(s)
-        bank_normed.append(s_acc * s_inv.unsqueeze(-1))
+        bank_inv_rms.append(s_inv)
         if not logits_only:
             run.br_banks[len(bank_sources) - 1] = s
-        bank_stacked = None
 
-    def _get_bank_cached(at_s: slice) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-        nonlocal bank_stacked
+    def _route_cached_banks(
+        at_s: slice,
+        rq: torch.Tensor,
+        rb: torch.Tensor,
+        *,
+        extra: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if at_s == every:
-            if bank_stacked is None:
-                vals_btnd = torch.stack(bank_sources, dim=-2)
-                B_b, T_b, N_b, d_b = vals_btnd.shape
-                norm_btnd = torch.stack(bank_normed, dim=-2)
-                bank_stacked = (
-                    vals_btnd.reshape(B_b * T_b, N_b, d_b),
-                    norm_btnd.reshape(B_b * T_b, N_b, d_b),
-                    B_b,
-                    T_b,
-                )
-            return bank_stacked
+            return _route_bank(bank_sources, rq, rb, cached=(bank_inv_rms,), extra=extra)
         s_sl = [s[:, at_s] if s.shape[1] > 1 else s for s in bank_sources]
-        n_sl = [n[:, at_s] if n.shape[1] > 1 else n for n in bank_normed]
-        vals_btnd = torch.stack(s_sl, dim=-2)
-        B_b, T_b, N_b, d_b = vals_btnd.shape
-        norm_btnd = torch.stack(n_sl, dim=-2)
-        return (
-            vals_btnd.reshape(B_b * T_b, N_b, d_b),
-            norm_btnd.reshape(B_b * T_b, N_b, d_b),
-            B_b,
-            T_b,
-        )
+        inv_sl = [iv[:, at_s] if iv.shape[1] > 1 else iv for iv in bank_inv_rms]
+        return _route_bank(s_sl, rq, rb, cached=(inv_sl,), extra=extra)
 
     if use_br:
         if br_init is not None:
             init_banks, init_partial = br_init
-            if br_bank_cache is not None and sm_t is None:
-                cached_normed, cached_stacked = br_bank_cache
+            if isinstance(br_bank_cache, list) and sm_t is None and len(br_bank_cache) == len(init_banks):
                 bank_sources.extend(init_banks)
-                bank_normed.extend(cached_normed)
-                bank_stacked = cached_stacked
+                bank_inv_rms.extend(br_bank_cache)
                 if not logits_only:
                     for k_b, b_t in enumerate(init_banks):
                         run.br_banks[k_b] = b_t
@@ -1465,11 +1475,19 @@ def interpret(
         elif start > 0:
             assert base is not None
             n_fin, cp_base = base.br_state[sites_list[start]]
-            for k_b in range(n_fin):
-                b_t = base.br_banks[k_b]
-                if b_t.device != dev or b_t.dtype != dtype:
-                    b_t = b_t.to(device=dev, dtype=dtype)
-                _append_bank(b_t)
+            if isinstance(br_bank_cache, list) and sm_t is None and len(br_bank_cache) == n_fin:
+                for k_b in range(n_fin):
+                    b_t = base.br_banks[k_b]
+                    bank_sources.append(b_t)
+                    if not logits_only:
+                        run.br_banks[k_b] = b_t
+                bank_inv_rms.extend(br_bank_cache)
+            else:
+                for k_b in range(n_fin):
+                    b_t = base.br_banks[k_b]
+                    if b_t.device != dev or b_t.dtype != dtype:
+                        b_t = b_t.to(device=dev, dtype=dtype)
+                    _append_bank(b_t)
             if cp_base is not None:
                 cell_partial = (
                     cp_base
@@ -1548,13 +1566,7 @@ def interpret(
                         rq = _to_tensor(ly.attn_router[0], dev, rt_b_dt)
                     rb = pl.attn_router_b if (pl is not None and pl.attn_router_b is not None) else _to_tensor(ly.attn_router[1], dev, rt_b_dt)
                     attn_router_t = (rq, rb)
-                    r = _route_bank(
-                        bank_sources,
-                        rq,
-                        rb,
-                        cached=_get_bank_cached(every),
-                        extra=None if opens else cell_partial,
-                    )
+                    r = _route_cached_banks(every, rq, rb, extra=None if opens else cell_partial)
                 else:
                     attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
                     r = sum(attn_srcs[1:], attn_srcs[0])
@@ -1563,6 +1575,9 @@ def interpret(
             r_attn_in = r
             if not logits_only:
                 run.resid[f"L{l} attn"] = r
+                if attn_site_idx >= stop_idx:
+                    run.layers.append({})
+                    break
             mixer_alive = pl.mixer_alive if pl is not None else bool(ly.ov[:, :, 2].any())
 
             if fast_attn_l and not mixer_alive:
@@ -1591,18 +1606,21 @@ def interpret(
                         if Ql == D:
                             q = F.rms_norm(q_act, (D,), None, EPS) * pl_eff.gamma_sub
                         else:
-                            q = q_act * torch.rsqrt(q_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS) * pl_eff.gamma_sub
+                            q_f = q_act.float() if q_act.dtype in (torch.bfloat16, torch.float16) else q_act
+                            q = (q_f * torch.rsqrt(q_f.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)).to(q_act.dtype) * pl_eff.gamma_sub
                         k_act = F.silu((nr @ pl_eff.W_k_sub.T).reshape(B, T, Hl, Kl))
                         if Kl == D:
                             k = F.rms_norm(k_act, (D,), None, EPS)
                         else:
-                            k = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)
+                            k_f = k_act.float() if k_act.dtype in (torch.bfloat16, torch.float16) else k_act
+                            k = (k_f * torch.rsqrt(k_f.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)).to(k_act.dtype)
                         q_h = q.transpose(1, 2) if pl_eff.B_is_eye else torch.matmul(q.transpose(1, 2), pl_eff.B_sub)
                         if (
-                            dev.type == "cuda"
-                            and dtype in (torch.bfloat16, torch.float16)
+                            (
+                                (dev.type == "cuda" and dtype in (torch.bfloat16, torch.float16))
+                                or (dev.type == "mps" and dtype == torch.float32)
+                            )
                             and not is_last_only
-                            and Kl == Ol
                             and T >= 32
                         ):
                             o = F.scaled_dot_product_attention(
@@ -1845,12 +1863,14 @@ def interpret(
                             if Ql == D:
                                 q_sub = F.rms_norm(q_act, (D,), None, EPS) * pl.gamma_sub
                             else:
-                                q_sub = q_act * torch.rsqrt(q_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS) * pl.gamma_sub
+                                q_f = q_act.float() if q_act.dtype in (torch.bfloat16, torch.float16) else q_act
+                                q_sub = (q_f * torch.rsqrt(q_f.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)).to(q_act.dtype) * pl.gamma_sub
                             k_act = F.silu((nr @ pl.W_k_sub.T).reshape(B, T, Hl, Kl))
                             if Kl == D:
                                 k_sub = F.rms_norm(k_act, (D,), None, EPS)
                             else:
-                                k_sub = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)
+                                k_f = k_act.float() if k_act.dtype in (torch.bfloat16, torch.float16) else k_act
+                                k_sub = (k_f * torch.rsqrt(k_f.pow(2).sum(-1, keepdim=True) * (1.0 / D) + EPS)).to(k_act.dtype)
                             q_h = q_sub.transpose(1, 2) if pl.B_is_eye else torch.matmul(q_sub.transpose(1, 2), pl.B_sub)
                             scores = torch.matmul(q_h, k_sub.permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
                             if lst.causal:
@@ -2402,6 +2422,10 @@ def interpret(
                 inj_a = inject_resid[(l, "attn")]
                 if inj_a.device != dev or inj_a.dtype != dtype:
                     inj_a = inj_a.to(device=dev, dtype=dtype)
+                if inj_a.ndim == 1:
+                    inj_a = inj_a.view(1, 1, int(inj_a.shape[0]))
+                elif inj_a.ndim == 2:
+                    inj_a = inj_a.unsqueeze(0)
                 if inj_a.shape[1] != Tq and Tq == 1:
                     inj_a = inj_a[:, -1:]
                 if sm_t is not None:
@@ -2472,13 +2496,7 @@ def interpret(
                             rq = _to_tensor(ly.mlp_router[0], dev, rt_b_dt)
                         rb = pl.mlp_router_b if (pl is not None and pl.mlp_router_b is not None) else _to_tensor(ly.mlp_router[1], dev, rt_b_dt)
                         mlp_router_t = (rq, rb)
-                        r = _route_bank(
-                            bank_sources,
-                            rq,
-                            rb,
-                            cached=_get_bank_cached(at),
-                            extra=cell_partial,
-                        )
+                        r = _route_cached_banks(at, rq, rb, extra=cell_partial)
                     else:
                         mlp_srcs = [*[s[:, at] for s in bank_sources], cell_partial]
                         r = sum(mlp_srcs[1:], mlp_srcs[0])
@@ -2486,6 +2504,8 @@ def interpret(
                         r = r * sm_t
                 if not logits_only:
                     run.resid[f"L{l} mlp"] = r
+                    if mlp_site_idx >= stop_idx:
+                        break
                 mlp_alive = pl.mlp_alive if pl is not None else bool(ly.mlp[:, 2].any())
                 if not (fast_mlp_l and not mlp_alive):
                     if fast_mlp_l and l not in iv_mlp_layers:
@@ -2635,6 +2655,10 @@ def interpret(
                 inj_m = inject_resid[(l, "mlp")]
                 if inj_m.device != dev or inj_m.dtype != dtype:
                     inj_m = inj_m.to(device=dev, dtype=dtype)
+                if inj_m.ndim == 1:
+                    inj_m = inj_m.view(1, 1, int(inj_m.shape[0]))
+                elif inj_m.ndim == 2:
+                    inj_m = inj_m.unsqueeze(0)
                 if inj_m.shape[1] != Tq and Tq == 1:
                     inj_m = inj_m[:, -1:]
                 if sm_t is not None:
@@ -2656,6 +2680,11 @@ def interpret(
                     _append_bank(cell_partial)
                     cell_partial = None
 
+    if stop_site is not None and not logits_only and stop_idx < order["output"]:
+        while len(run.layers) < L:
+            run.layers.append({})
+        return run
+
     readout_router_t: tuple[torch.Tensor, torch.Tensor] | None = None
     if use_br:
         if not logits_only:
@@ -2671,7 +2700,7 @@ def interpret(
                 rq = _to_tensor(lst.readout_router[0], dev, rt_b_dt)
             rb = prepared.readout_router_b if (prepared is not None and prepared.readout_router_b is not None) else _to_tensor(lst.readout_router[1], dev, rt_b_dt)
             readout_router_t = (rq, rb)
-            r = _route_bank(bank_sources, rq, rb, cached=_get_bank_cached(at_f))
+            r = _route_cached_banks(at_f, rq, rb)
         else:
             final_srcs = [s[:, at_f] if s.shape[1] > 1 and at_f != every else s for s in bank_sources]
             r = sum(final_srcs[1:], final_srcs[0])
@@ -2680,6 +2709,24 @@ def interpret(
 
     if not logits_only:
         run.resid["output"] = r
+    if inject_resid:
+        for out_key in ((None, "output"), (-1, "output")):
+            inj_o = inject_resid.get(out_key)
+            if inj_o is not None:
+                if inj_o.device != dev or inj_o.dtype != dtype:
+                    inj_o = inj_o.to(device=dev, dtype=dtype)
+                if inj_o.ndim == 1:
+                    inj_o = inj_o.view(1, 1, int(inj_o.shape[0]))
+                elif inj_o.ndim == 2:
+                    inj_o = inj_o.unsqueeze(0)
+                Tq_o = int(r.shape[1])
+                if inj_o.shape[1] != Tq_o and Tq_o == 1:
+                    inj_o = inj_o[:, -1:]
+                if sm_t is not None:
+                    inj_o = inj_o * sm_t
+                r = r + inj_o
+                if sm_t is not None:
+                    r = r * sm_t
     swap = patch.get(("output", "read"))
     if swap:
         at = slice(-1, None) if last else every
