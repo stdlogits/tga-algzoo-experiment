@@ -79,7 +79,7 @@ def test_every_token_readout(tmp_path):
 
 
 def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
-    for arch, n_layers in (("btga", 1), ("hybrid", 2), ("bgdn", 1), ("rnn", 1)):
+    for arch, n_layers in (("btga", 1), ("hybrid", 2), ("bgdn", 1), ("khybrid", 2), ("bkda", 1), ("rnn", 1)):
         model_cfg = ModelConfig(
             task="2nd_argmax",
             seq_len=4,
@@ -115,6 +115,16 @@ def test_train_eval_inspect_smoke_continuous_and_rnn(tmp_path):
             )
         if arch == "bgdn":
             assert "L0" in text and "GDN:" in text and "L0 B_h:" in text
+        if arch == "khybrid":
+            assert (
+                "L0(bkda)" in text
+                and "L1(btga)" in text
+                and "KDA:" in text
+                and "L0 B_h:" in text
+                and "L1 B_h:" in text
+            )
+        if arch == "bkda":
+            assert "L0" in text and "KDA:" in text and "L0 B_h:" in text
 
 
 @pytest.mark.parametrize(
@@ -155,10 +165,15 @@ def test_batched_multi_seed_matches_single_seed(tmp_path, arch: str, task: str, 
 
 
 def test_inspect_model_gva_bgdn_and_hybrid():
-    """`inspect_model` supports GVA bGDN / hybrid models where `n_v_heads != n_heads` or `v_head_dim != head_dim`."""
+    """`inspect_model` supports GVA bGDN/bKDA/hybrid/khybrid and multi-block `format_report`."""
     from tga_algzoo.models import build_model
 
-    for arch, v_dim in (("bgdn", 4), ("hybrid", 6)):
+    for arch, v_dim, tag in (
+        ("bgdn", 4, "GDN:"),
+        ("hybrid", 6, "GDN:"),
+        ("bkda", 4, "KDA:"),
+        ("khybrid", 6, "KDA:"),
+    ):
         cfg = ModelConfig(
             task="induction",
             seq_len=6,
@@ -177,5 +192,61 @@ def test_inspect_model_gva_bgdn_and_hybrid():
         rep = inspect_model(m, cfg, n_samples=64, top_examples=2, top_units=2)
         assert len(rep["layers"]) == 2
         text = format_report(rep)
-        assert "GDN:" in text
+        assert tag in text
+
+    cfg_mb = ModelConfig(
+        task="flip_flop",
+        seq_len=6,
+        arch="khybrid",
+        d_model=8,
+        n_blocks=2,
+        layers_per_block=2,
+        n_heads=2,
+        mlp_dim=8,
+        kda_decay_lower_bound=-4.0,
+        kda_safe_gate=True,
+    )
+    rep_mb = inspect_model(build_model(cfg_mb, seed=0), cfg_mb, n_samples=32, top_examples=1, top_units=1)
+    txt_mb = format_report(rep_mb)
+    assert "2 bKDA + 2 bTGA NoPE" in txt_mb and "decay_lb=-4.0 (safe_gate)" in txt_mb
+
+
+def test_cli_khybrid_train_disasm_asm_inspect(tmp_path):
+    """CLI smoke test for khybrid with bounded decay: train -> disasm -> asm -> inspect."""
+    from tga_algzoo.cli import main
+
+    run_dir = tmp_path / "khyb_run"
+    lst_path = tmp_path / "khyb.etaoin"
+    rebuilt_ckpt = tmp_path / "rebuilt.pt"
+
+    main([
+        "train",
+        "--task", "flip_flop",
+        "--seq-len", "6",
+        "--arch", "khybrid",
+        "--d-model", "8",
+        "--n-layers", "2",
+        "--n-heads", "2",
+        "--mlp-dim", "8",
+        "--kda-decay-lower-bound", "-4.5",
+        "--kda-safe-gate",
+        "--steps", "2",
+        "--batch-size", "16",
+        "--eval-every", "2",
+        "--eval-samples", "32",
+        "--device", "cpu",
+        "--run", str(run_dir),
+    ])
+    ckpt = run_dir / "checkpoint.pt"
+    assert ckpt.exists()
+
+    main(["disasm", str(ckpt), "--n-samples", "32", "--out", str(lst_path)])
+    txt = lst_path.read_text()
+    assert "(khybrid" in txt and "(decay_lb -4.5) safe_gate" in txt
+
+    main(["asm", str(lst_path), "--task", "flip_flop", "--out", str(rebuilt_ckpt)])
+    assert rebuilt_ckpt.exists()
+
+    main(["inspect", str(rebuilt_ckpt), "--n-samples", "32", "--top-examples", "1", "--top-units", "1"])
+
 

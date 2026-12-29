@@ -27,6 +27,12 @@ from sprout.gdn_ops import (
     l2norm,
     should_use_fla_gdn,
 )
+from sprout.kda_ops import (
+    fla_kda_recurrence,
+    kda_decay,
+    kda_recurrence,
+    should_use_fla_kda,
+)
 from tga_algzoo.models.arch import MixerType
 from tga_algzoo.runtime import configure_cuda_backend
 
@@ -43,8 +49,13 @@ def _layer_names(
     """Unit names for layer l: (k_names, q_names, alpha_names, beta_names, ov_names, mlp_names)."""
     k_names = [f"L{l} K {h}.{c}" for h in range(H) for c in range(D)]
     q_names = [f"L{l} Q {h}.{c}" for h in range(H) for c in range(D)]
-    a_names = [f"L{l} ALPHA {h}" for h in range(H)] if mixer == "bgdn" else []
-    b_names = [f"L{l} BETA {h}" for h in range(H)] if mixer == "bgdn" else []
+    if mixer == "bgdn":
+        a_names = [f"L{l} ALPHA {h}" for h in range(H)]
+    elif mixer == "bkda":
+        a_names = [f"L{l} ALPHA {h}.{c}" for h in range(H) for c in range(D)]
+    else:
+        a_names = []
+    b_names = [f"L{l} BETA {h}" for h in range(H)] if mixer in ("bgdn", "bkda") else []
     ov_names = [f"L{l} OV {h}.{c}" for h in range(H) for c in range(D)]
     mlp_names = [f"L{l} MLP {c}" for c in range(M)]
     return k_names, q_names, a_names, b_names, ov_names, mlp_names
@@ -87,12 +98,13 @@ def _route_bank(
     if cached is not None:
         if len(cached) == 4:
             vals_btnd, normed_btnd, B_c, T_c = cached
+            d_c = vals_btnd.shape[-1]
             acc_dt = normed_btnd.dtype
             q_acc = query if query.dtype == acc_dt else query.to(acc_dt)
             b_acc = bias if bias.dtype == acc_dt else bias.to(acc_dt)
             logits_bank = torch.matmul(normed_btnd, q_acc)  # [B*T, N_bank]
             if extra is not None:
-                e_flat = extra.reshape(B_c * T_c, -1)
+                e_flat = extra.reshape(B_c * T_c, d_c)
                 e_acc = e_flat if e_flat.dtype == acc_dt else e_flat.to(acc_dt)
                 e_inv = torch.rsqrt(e_acc.square().mean(dim=-1) + eps)
                 e_logit = torch.matmul(e_acc, q_acc) * e_inv  # [B*T]
@@ -102,11 +114,11 @@ def _route_bank(
                     w = w.to(vals_btnd.dtype)
                 out = torch.bmm(w[:, :-1].unsqueeze(1), vals_btnd).squeeze(1)
                 out.addcmul_(w[:, -1:], e_flat)
-                return out.view(B_c, T_c, -1)
+                return out.view(B_c, T_c, d_c)
             w = (logits_bank + b_acc).softmax(dim=-1)
             if w.dtype != vals_btnd.dtype:
                 w = w.to(vals_btnd.dtype)
-            return torch.bmm(w.unsqueeze(1), vals_btnd).squeeze(1).view(B_c, T_c, -1)
+            return torch.bmm(w.unsqueeze(1), vals_btnd).squeeze(1).view(B_c, T_c, d_c)
 
         if len(cached) == 2:
             vals_st, normed_st = cached
@@ -715,20 +727,22 @@ def prepare_layer(
                                     pl.B = pl.B_sub
                         else:
                             pl.B_sub = T_(B_lh[:, list(live_q)][:, :, list(live_k)])
-            else:  # bgdn
+            else:  # bgdn or bkda
+                is_kda = ly.mixer == "bkda"
                 gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
                 eye_D = np.eye(D, dtype=ly.B.dtype)
                 B_lh = ly.B if all_h else ly.B[lh]
                 pl.B_is_eye = bool(np.array_equal(B_lh, np.broadcast_to(eye_D, (Hl, D, D))))
                 if all_h:
                     # Single upload; when slim_prep=True keep only `_sub` tensors (full attrs stay None).
+                    a_flat_full = ly.a_read.reshape(HD, d) if is_kda else ly.a_read
                     W_all_t = T_(
                         np.concatenate(
                             [
                                 ly.q.reshape(HD, d),
                                 ly.k.reshape(HD, d),
                                 ly.ov[:, :, 1].reshape(HD, d),
-                                ly.a_read,
+                                a_flat_full,
                                 ly.b_read,
                             ],
                             axis=0,
@@ -766,6 +780,7 @@ def prepare_layer(
                         pl.dt_bias_1d = dt_bias_t
                 else:
                     if not skip_full:
+                        a_flat_full = ly.a_read.reshape(HD, d) if is_kda else ly.a_read
                         pl.Wo = T_(ly.ov[:, :, 2].reshape(HD, d))
                         pl.W_all = T_(
                             np.concatenate(
@@ -773,7 +788,7 @@ def prepare_layer(
                                     ly.q.reshape(HD, d),
                                     ly.k.reshape(HD, d),
                                     ly.ov[:, :, 1].reshape(HD, d),
-                                    ly.a_read,
+                                    a_flat_full,
                                     ly.b_read,
                                 ],
                                 axis=0,
@@ -793,13 +808,14 @@ def prepare_layer(
                         pl.A_log = _to_tensor(ly.A_log, device, gate_dt)
                         pl.dt_bias_1d = _to_tensor(ly.dt_bias, device, gate_dt)
                     HlD = Hl * D
+                    a_flat_sub = ly.a_read[lh].reshape(HlD, d) if is_kda else ly.a_read[lh]
                     pl.W_all_sub = T_(
                         np.concatenate(
                             [
                                 ly.q[lh].reshape(HlD, d),
                                 ly.k[lh].reshape(HlD, d),
                                 ly.ov[lh, :, 1].reshape(HlD, d),
-                                ly.a_read[lh],
+                                a_flat_sub,
                                 ly.b_read[lh],
                             ],
                             axis=0,
@@ -1194,8 +1210,22 @@ def interpret(
             if kind == "MLP":
                 iv_mlp_layers.add(li)
                 ablate_buckets.setdefault((li, kind), []).append((int(parts[2]), name))
-            elif kind in ("ALPHA", "BETA"):
+            elif kind == "ALPHA":
                 iv_attn_layers.add(li)
+                if "." in parts[2]:
+                    if lst.layers[li].mixer != "bkda":
+                        raise ValueError(
+                            f"Per-channel ALPHA ablation {name!r} is only valid on bkda layers "
+                            f"(layer {li} is {lst.layers[li].mixer})"
+                        )
+                    hi, ci = map(int, parts[2].split("."))
+                    ablate_buckets.setdefault((li, kind), []).append((hi, ci, name))
+                else:
+                    ablate_buckets.setdefault((li, kind), []).append((int(parts[2]), name))
+            elif kind == "BETA":
+                iv_attn_layers.add(li)
+                if "." in parts[2]:
+                    raise ValueError(f"BETA ablation takes a head index, not per-channel {name!r}")
                 ablate_buckets.setdefault((li, kind), []).append((int(parts[2]), name))
             else:
                 iv_attn_layers.add(li)
@@ -1211,15 +1241,34 @@ def interpret(
             kind = parts[1]
             if kind == "MLP":
                 iv_mlp_layers.add(li)
-                idx = int(parts[2])
-            elif kind in ("ALPHA", "BETA"):
+                patch_buckets.setdefault((li, kind, side), []).append((int(parts[2]), swap))
+            elif kind == "ALPHA":
                 iv_attn_layers.add(li)
-                idx = int(parts[2])
+                ly_i = lst.layers[li]
+                if "." in parts[2]:
+                    if ly_i.mixer != "bkda":
+                        raise ValueError(
+                            f"Per-channel ALPHA patch {uname!r} is only valid on bkda layers "
+                            f"(layer {li} is {ly_i.mixer})"
+                        )
+                    hi, ci = map(int, parts[2].split("."))
+                    patch_buckets.setdefault((li, kind, side), []).append((hi * ly_i.head_dim + ci, swap))
+                elif ly_i.mixer == "bkda":
+                    hi = int(parts[2])
+                    for ci in range(ly_i.head_dim):
+                        patch_buckets.setdefault((li, kind, side), []).append((hi * ly_i.head_dim + ci, swap))
+                else:
+                    patch_buckets.setdefault((li, kind, side), []).append((int(parts[2]), swap))
+            elif kind == "BETA":
+                iv_attn_layers.add(li)
+                if "." in parts[2]:
+                    raise ValueError(f"BETA patch takes a head index, not per-channel {uname!r}")
+                patch_buckets.setdefault((li, kind, side), []).append((int(parts[2]), swap))
             else:
                 iv_attn_layers.add(li)
                 hi, ci = map(int, parts[2].split("."))
                 idx = hi * lst.layers[li].head_dim + ci
-            patch_buckets.setdefault((li, kind, side), []).append((idx, swap))
+                patch_buckets.setdefault((li, kind, side), []).append((idx, swap))
 
     if block:
         iv_attn_layers.update(block.keys())
@@ -1292,20 +1341,26 @@ def interpret(
     ) -> torch.Tensor:
         out = nr[:, at] @ W.T
         if patch_buckets:
+            nrp_cache: dict[int, torch.Tensor] = {}
             for kind, side, col_off in specs:
                 entries = patch_buckets.get((l_idx, kind, side))
                 if entries:
                     cur_site_idx = order[f"L{l_idx} {'mlp' if kind == 'MLP' else 'attn'}"]
                     for u, swap in entries:
-                        rp = _patched_resid(
-                            r_[:, at],
-                            swap,
-                            at,
-                            cur_site_idx=cur_site_idx,
-                            router=router,
-                            extra=extra,
-                        )
-                        out[..., col_off + u] = norm(rp) @ W[col_off + u]
+                        sid = id(swap)
+                        nrp = nrp_cache.get(sid)
+                        if nrp is None:
+                            rp = _patched_resid(
+                                r_[:, at],
+                                swap,
+                                at,
+                                cur_site_idx=cur_site_idx,
+                                router=router,
+                                extra=extra,
+                            )
+                            nrp = norm(rp)
+                            nrp_cache[sid] = nrp
+                        out[..., col_off + u] = nrp @ W[col_off + u]
         return out
 
     def ablated(name: str, shape: tuple, target_dtype: torch.dtype | None = None) -> torch.Tensor:
@@ -1314,8 +1369,26 @@ def interpret(
         vt = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=tdt, device=dev)
         if vt.device != dev or vt.dtype != tdt:
             vt = vt.to(device=dev, dtype=tdt)
-        if vt.ndim == 2 and len(shape) >= 2 and shape[1] == 1 and vt.shape[1] > 1:
+        if len(shape) == 2 and vt.ndim == 2 and shape[1] == 1 and vt.shape[1] > 1:
             vt = vt[:, -1:]
+        elif len(shape) == 3:
+            # Head-wide bkda ALPHA ablation with shape (B, T, D): accept scalar, [D], [T],
+            # [B, T], [T, D], [B, 1, D], or [B, T, D] (prefer explicit 3D when B == T == D).
+            B_s, T_s, D_s = shape
+            if vt.ndim == 1:
+                if vt.shape[0] == D_s or vt.shape[0] == 1:
+                    vt = vt.view(1, 1, vt.shape[0])
+                elif vt.shape[0] == T_s:
+                    vt = vt.view(1, T_s, 1)
+            elif vt.ndim == 2:
+                if vt.shape[0] in (1, B_s) and vt.shape[1] in (1, T_s):
+                    vt = vt.unsqueeze(-1)
+                elif vt.shape[0] in (1, T_s) and vt.shape[1] == D_s:
+                    vt = vt.unsqueeze(0)
+                elif T_s == 1 and vt.shape[0] in (1, B_s) and vt.shape[1] > 1:
+                    vt = vt[:, -1:].unsqueeze(-1)
+            elif vt.ndim == 3 and T_s == 1 and vt.shape[1] > 1:
+                vt = vt[:, -1:]
         return vt.expand(shape).clone()
 
     cmask = causal_mask(T, dev) if lst.causal else None
@@ -1554,54 +1627,108 @@ def interpret(
                         r = r * sm_t
                     if not logits_only:
                         run.layers.append({"attn write": attn_write_br} if (writes_only and keep_layer_l) else {})
-                else:  # bgdn
+                else:  # bgdn or bkda
+                    is_kda = ly.mixer == "bkda"
                     HlD = Hl * D
+                    a_dim = HlD if is_kda else Hl
                     all_lin = nr @ pl_eff.W_all_sub.T
-                    qkv_lin, raw_a, raw_b = all_lin.split((3 * HlD, Hl, Hl), dim=-1)
+                    qkv_lin, raw_a_flat, raw_b = all_lin.split((3 * HlD, a_dim, Hl), dim=-1)
                     g_pre = nr[:, at] @ pl_eff.W_g_sub.T
                     q_full, k, v_act = fused_qkv_conv_silu_l2norm(
                         qkv_lin, pl_eff.qkv_conv_sub, n_heads=Hl, head_dim=D, eps=EPS
                     )
-                    if (not is_last_only) and dtype != torch.float64 and should_use_fla_gdn(dev, T, D):
-                        if pl_eff.B_is_eye:
-                            q_routed = q_full
+                    if is_kda:
+                        raw_a = raw_a_flat.reshape(B, T, Hl, D)
+                        if (not is_last_only) and dtype != torch.float64 and should_use_fla_kda(dev, T, D):
+                            if pl_eff.B_is_eye:
+                                q_routed = q_full
+                            else:
+                                B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q_full.dtype else pl_eff.B_sub.to(q_full.dtype)
+                                q_routed = torch.matmul(q_full.transpose(1, 2), B_q).transpose(1, 2)
+                            out_raw, _ = fla_kda_recurrence(
+                                q=q_routed,
+                                k=k,
+                                v=v_act,
+                                scale=D**-0.5,
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl_eff.A_log_sub,
+                                dt_bias=pl_eff.dt_bias_sub,
+                                lower_bound=lst.kda_decay_lower_bound,
+                                safe_gate=lst.kda_safe_gate,
+                                output_final_state=False,
+                            )
                         else:
-                            B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q_full.dtype else pl_eff.B_sub.to(q_full.dtype)
-                            q_routed = torch.matmul(q_full.transpose(1, 2), B_q).transpose(1, 2)
-                        out_raw, _ = fla_gdn_recurrence(
-                            q=q_routed,
-                            k=k,
-                            v=v_act,
-                            scale=D**-0.5,
-                            b_logits=raw_b,
-                            raw_decay=raw_a,
-                            A_log=pl_eff.A_log_sub,
-                            dt_bias=pl_eff.dt_bias_sub,
-                            output_final_state=False,
-                        )
+                            q = q_full[:, at]
+                            decay = kda_decay(raw_a, pl_eff.A_log_sub, pl_eff.dt_bias_sub, lower_bound=lst.kda_decay_lower_bound)
+                            beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
+                            q_t = q.transpose(1, 2)
+                            if pl_eff.B_is_eye:
+                                q_h = q_t
+                            else:
+                                B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q.dtype else pl_eff.B_sub.to(q.dtype)
+                                q_h = torch.matmul(q_t, B_q)
+                            out_raw, _ = kda_recurrence(
+                                q_h,
+                                k.transpose(1, 2),
+                                v_act.transpose(1, 2),
+                                None,
+                                beta.transpose(1, 2),
+                                scale=D**-0.5,
+                                decay_h=decay.transpose(1, 2),
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl_eff.A_log_sub,
+                                dt_bias=pl_eff.dt_bias_sub,
+                                lower_bound=lst.kda_decay_lower_bound,
+                                safe_gate=lst.kda_safe_gate,
+                                last_only=is_last_only,
+                                allow_fla=False,
+                            )
                     else:
-                        q = q_full[:, at]
-                        decay = gdn_decay(raw_a, pl_eff.A_log_sub, pl_eff.dt_bias_sub)
-                        beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
-                        q_t = q.transpose(1, 2)
-                        if pl_eff.B_is_eye:
-                            q_h = q_t * (D**-0.5)
+                        raw_a = raw_a_flat
+                        if (not is_last_only) and dtype != torch.float64 and should_use_fla_gdn(dev, T, D):
+                            if pl_eff.B_is_eye:
+                                q_routed = q_full
+                            else:
+                                B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q_full.dtype else pl_eff.B_sub.to(q_full.dtype)
+                                q_routed = torch.matmul(q_full.transpose(1, 2), B_q).transpose(1, 2)
+                            out_raw, _ = fla_gdn_recurrence(
+                                q=q_routed,
+                                k=k,
+                                v=v_act,
+                                scale=D**-0.5,
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl_eff.A_log_sub,
+                                dt_bias=pl_eff.dt_bias_sub,
+                                output_final_state=False,
+                            )
                         else:
-                            B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q.dtype else pl_eff.B_sub.to(q.dtype)
-                            q_h = torch.matmul(q_t, B_q) * (D**-0.5)
-                        out_raw, _ = gdn_recurrence(
-                            q_h,
-                            k.transpose(1, 2),
-                            v_act.transpose(1, 2),
-                            None,
-                            beta.transpose(1, 2),
-                            decay_h=decay.transpose(1, 2),
-                            b_logits=raw_b,
-                            raw_decay=raw_a,
-                            A_log=pl_eff.A_log_sub,
-                            dt_bias=pl_eff.dt_bias_sub,
-                            last_only=is_last_only,
-                        )
+                            q = q_full[:, at]
+                            decay = gdn_decay(raw_a, pl_eff.A_log_sub, pl_eff.dt_bias_sub)
+                            beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
+                            q_t = q.transpose(1, 2)
+                            if pl_eff.B_is_eye:
+                                q_h = q_t
+                            else:
+                                B_q = pl_eff.B_sub if pl_eff.B_sub.dtype == q.dtype else pl_eff.B_sub.to(q.dtype)
+                                q_h = torch.matmul(q_t, B_q)
+                            out_raw, _ = gdn_recurrence(
+                                q_h,
+                                k.transpose(1, 2),
+                                v_act.transpose(1, 2),
+                                None,
+                                beta.transpose(1, 2),
+                                scale=D**-0.5,
+                                decay_h=decay.transpose(1, 2),
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl_eff.A_log_sub,
+                                dt_bias=pl_eff.dt_bias_sub,
+                                last_only=is_last_only,
+                                allow_fla=False,
+                            )
                     o = F.rms_norm(out_raw, (D,), None, EPS)
                     if o.dtype != dtype:
                         o = o.to(dtype)
@@ -1619,7 +1746,7 @@ def interpret(
                 and (not logits_only)
                 and (l not in iv_attn_layers)
                 and (pl is not None)
-                and ((ly.mixer == "btga" and pl.W_qg is None) or (ly.mixer == "bgdn" and pl.W_all is None))
+                and ((ly.mixer == "btga" and pl.W_qg is None) or (ly.mixer in ("bgdn", "bkda") and pl.W_all is None))
             ):
                 if not pl.mixer_alive:
                     write = torch.zeros_like(r[:, at])
@@ -1649,9 +1776,10 @@ def interpret(
                             if not drop_writes:
                                 ly_a["attn write"] = write
                             run.layers.append(ly_a)
-                    else:  # bgdn
+                    else:  # bgdn or bkda
+                        is_kda = ly.mixer == "bkda"
                         gate_dt = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
-                        alpha = torch.zeros((B, T, H), dtype=gate_dt, device=dev)
+                        alpha = torch.zeros((B, T, H, D) if is_kda else (B, T, H), dtype=gate_dt, device=dev)
                         beta = torch.zeros((B, T, H), dtype=gate_dt, device=dev)
                         o = torch.zeros((B, Tq, H, D), dtype=dtype, device=dev)
                         out_raw_e2 = torch.zeros((B, Tq, H), dtype=torch.float32, device=dev)
@@ -1674,7 +1802,7 @@ def interpret(
                             run.layers.append({"attn write": write})
                         else:
                             ly_a = {
-                                "mixer": "bgdn",
+                                "mixer": ly.mixer,
                                 "A": None,
                                 "alpha": alpha,
                                 "beta": beta,
@@ -1799,39 +1927,64 @@ def interpret(
                         r = r[:, at] + write
                         if sm_t is not None:
                             r = r * sm_t
-                    else:  # bgdn
+                    else:  # bgdn or bkda
+                        is_kda = ly.mixer == "bkda"
                         HlD = Hl * D
+                        a_dim = HlD if is_kda else Hl
                         all_lin = nr @ pl.W_all_sub.T
-                        qkv_lin, raw_a, raw_b = all_lin.split((3 * HlD, Hl, Hl), dim=-1)
+                        qkv_lin, raw_a_flat, raw_b = all_lin.split((3 * HlD, a_dim, Hl), dim=-1)
                         g_pre = nr[:, at] @ pl.W_g_sub.T
                         q_full, k_sub, v_act = fused_qkv_conv_silu_l2norm(
                             qkv_lin, pl.qkv_conv_sub, n_heads=Hl, head_dim=D, eps=EPS
                         )
                         q_sub = q_full[:, at]
-                        decay = gdn_decay(raw_a, pl.A_log_sub, pl.dt_bias_sub)
-                        alpha_sub = decay.exp()
                         beta_sub = 2.0 * torch.sigmoid(
                             raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
                         )
                         q_t = q_sub.transpose(1, 2)
                         if pl.B_is_eye:
-                            q_h = q_t * (D**-0.5)
+                            q_h = q_t
                         else:
                             B_q = pl.B_sub if pl.B_sub.dtype == q_sub.dtype else pl.B_sub.to(q_sub.dtype)
-                            q_h = torch.matmul(q_t, B_q) * (D**-0.5)
-                        out_raw_sub, _ = gdn_recurrence(
-                            q_h,
-                            k_sub.transpose(1, 2),
-                            v_act.transpose(1, 2),
-                            alpha_sub.transpose(1, 2),
-                            beta_sub.transpose(1, 2),
-                            decay_h=decay.transpose(1, 2),
-                            b_logits=raw_b,
-                            raw_decay=raw_a,
-                            A_log=pl.A_log_sub,
-                            dt_bias=pl.dt_bias_sub,
-                            last_only=is_last_only,
-                        )
+                            q_h = torch.matmul(q_t, B_q)
+                        if is_kda:
+                            raw_a = raw_a_flat.reshape(B, T, Hl, D)
+                            decay = kda_decay(raw_a, pl.A_log_sub, pl.dt_bias_sub, lower_bound=lst.kda_decay_lower_bound)
+                            alpha_sub = decay.exp()
+                            out_raw_sub, _ = kda_recurrence(
+                                q_h,
+                                k_sub.transpose(1, 2),
+                                v_act.transpose(1, 2),
+                                alpha_sub.transpose(1, 2),
+                                beta_sub.transpose(1, 2),
+                                scale=D**-0.5,
+                                decay_h=decay.transpose(1, 2),
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl.A_log_sub,
+                                dt_bias=pl.dt_bias_sub,
+                                lower_bound=lst.kda_decay_lower_bound,
+                                safe_gate=lst.kda_safe_gate,
+                                last_only=is_last_only,
+                            )
+                        else:
+                            raw_a = raw_a_flat
+                            decay = gdn_decay(raw_a, pl.A_log_sub, pl.dt_bias_sub)
+                            alpha_sub = decay.exp()
+                            out_raw_sub, _ = gdn_recurrence(
+                                q_h,
+                                k_sub.transpose(1, 2),
+                                v_act.transpose(1, 2),
+                                alpha_sub.transpose(1, 2),
+                                beta_sub.transpose(1, 2),
+                                scale=D**-0.5,
+                                decay_h=decay.transpose(1, 2),
+                                b_logits=raw_b,
+                                raw_decay=raw_a,
+                                A_log=pl.A_log_sub,
+                                dt_bias=pl.dt_bias_sub,
+                                last_only=is_last_only,
+                            )
                         o_sub = F.rms_norm(out_raw_sub, (D,), None, EPS)
                         if o_sub.dtype != dtype:
                             o_sub = o_sub.to(dtype)
@@ -1845,7 +1998,7 @@ def interpret(
                             alpha, beta, o, out_raw_e2, act = alpha_sub, beta_sub, o_sub, out_raw_e2_sub, act_sub
                         else:
                             lh_idx = torch.as_tensor(pl.live_heads, dtype=torch.long, device=dev)
-                            alpha = torch.zeros((B, T, H), dtype=alpha_sub.dtype, device=dev)
+                            alpha = torch.zeros((B, T, H, D) if is_kda else (B, T, H), dtype=alpha_sub.dtype, device=dev)
                             alpha[:, :, lh_idx] = alpha_sub
                             beta = torch.zeros((B, T, H), dtype=beta_sub.dtype, device=dev)
                             beta[:, :, lh_idx] = beta_sub
@@ -1872,11 +2025,19 @@ def interpret(
                                     run.units.defer(name, _head_ch, q_sub, h_map[h], c)
                                 else:
                                     run.units.defer(name, _zero_tensor, (B, Tq), dtype, dev)
-                            for h, name in enumerate(a_names):
-                                if h in h_map:
-                                    run.units.defer(name, _head_scalar, alpha_sub, h_map[h])
-                                else:
-                                    run.units.defer(name, _zero_tensor, (B, T), alpha_sub.dtype, dev)
+                            if is_kda:
+                                for u, name in enumerate(a_names):
+                                    h, c = divmod(u, D)
+                                    if h in h_map:
+                                        run.units.defer(name, _head_ch, alpha_sub, h_map[h], c)
+                                    else:
+                                        run.units.defer(name, _zero_tensor, (B, T), alpha_sub.dtype, dev)
+                            else:
+                                for h, name in enumerate(a_names):
+                                    if h in h_map:
+                                        run.units.defer(name, _head_scalar, alpha_sub, h_map[h])
+                                    else:
+                                        run.units.defer(name, _zero_tensor, (B, T), alpha_sub.dtype, dev)
                             for h, name in enumerate(b_names):
                                 if h in h_map:
                                     run.units.defer(name, _head_scalar, beta_sub, h_map[h])
@@ -1901,7 +2062,7 @@ def interpret(
                             run.layers.append({"attn write": write})
                         else:
                             ly_a = {
-                                "mixer": "bgdn",
+                                "mixer": ly.mixer,
                                 "A": None,
                                 "alpha": alpha,
                                 "beta": beta,
@@ -2027,14 +2188,17 @@ def interpret(
                     r = r[:, at] + write
                     if sm_t is not None:
                         r = r * sm_t
-                else:  # bgdn
+                else:  # bgdn or bkda
+                    is_kda = ly.mixer == "bkda"
+                    a_dim = HD if is_kda else H
+                    a_flat = ly.a_read.reshape(HD, d) if is_kda else ly.a_read
                     W_all = pl.W_all if (pl is not None and pl.W_all is not None) else T_(
                         np.concatenate(
                             [
                                 ly.q.reshape(HD, d),
                                 ly.k.reshape(HD, d),
                                 ly.ov[:, :, 1].reshape(HD, d),
-                                ly.a_read,
+                                a_flat,
                                 ly.b_read,
                             ],
                             axis=0,
@@ -2066,12 +2230,12 @@ def interpret(
                         nr,
                         W_all,
                         l,
-                        [("Q", "q", 0), ("K", "k", HD), ("OV", "v", 2 * HD), ("ALPHA", "a", 3 * HD), ("BETA", "b", 3 * HD + H)],
+                        [("Q", "q", 0), ("K", "k", HD), ("OV", "v", 2 * HD), ("ALPHA", "a", 3 * HD), ("BETA", "b", 3 * HD + a_dim)],
                         every,
                         router=attn_router_t,
                         extra=attn_extra,
                     )
-                    qkv_lin, raw_a, raw_b = all_lin.split((3 * HD, H, H), dim=-1)
+                    qkv_lin, raw_a_flat, raw_b = all_lin.split((3 * HD, a_dim, H), dim=-1)
                     g_pre = reads(r, nr, W_g, l, [("OV", "gate", 0)], at, router=attn_router_t, extra=attn_extra)
 
                     q_full, k, v_act = fused_qkv_conv_silu_l2norm(
@@ -2085,7 +2249,12 @@ def interpret(
                     if ab_k:
                         k = k.clone()
 
-                    decay = gdn_decay(raw_a, A_log_t, dt_b_t)
+                    raw_a = raw_a_flat.reshape(B, T, H, D) if is_kda else raw_a_flat
+                    decay = (
+                        kda_decay(raw_a, A_log_t, dt_b_t, lower_bound=lst.kda_decay_lower_bound)
+                        if is_kda
+                        else gdn_decay(raw_a, A_log_t, dt_b_t)
+                    )
                     alpha = decay.exp()
                     beta = 2.0 * torch.sigmoid(raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b)
 
@@ -2098,8 +2267,16 @@ def interpret(
                         for hi, ci, name in ab_q:
                             q[:, :, hi, ci] = ablated(name, (B, Tq))
                     if ab_a:
-                        for hi, name in ab_a:
-                            alpha[:, :, hi] = ablated(name, (B, T), target_dtype=alpha.dtype)
+                        for entry in ab_a:
+                            if len(entry) == 3:
+                                hi, ci, name = entry
+                                alpha[:, :, hi, ci] = ablated(name, (B, T), target_dtype=alpha.dtype)
+                            else:
+                                hi, name = entry
+                                if is_kda:
+                                    alpha[:, :, hi, :] = ablated(name, (B, T, D), target_dtype=alpha.dtype)
+                                else:
+                                    alpha[:, :, hi] = ablated(name, (B, T), target_dtype=alpha.dtype)
                         alpha_ablated = True
                     if ab_b:
                         for hi, name in ab_b:
@@ -2109,20 +2286,38 @@ def interpret(
                     B_q = B_mat if B_mat.dtype == q.dtype else B_mat.to(q.dtype)
                     q_routed_h = torch.matmul(q.transpose(1, 2), B_q)
                     q_routed = q_routed_h.transpose(1, 2)
-                    q_h = q_routed_h * (D**-0.5)
-                    out_raw, _ = gdn_recurrence(
-                        q_h,
-                        k.transpose(1, 2),
-                        v_act.transpose(1, 2),
-                        alpha.transpose(1, 2),
-                        beta.transpose(1, 2),
-                        decay_h=None if alpha_ablated else decay.transpose(1, 2),
-                        b_logits=None if beta_ablated else raw_b,
-                        raw_decay=None if alpha_ablated else raw_a,
-                        A_log=None if alpha_ablated else A_log_t,
-                        dt_bias=None if alpha_ablated else dt_b_t,
-                        last_only=is_last_only,
-                    )
+                    if is_kda:
+                        out_raw, _ = kda_recurrence(
+                            q_routed_h,
+                            k.transpose(1, 2),
+                            v_act.transpose(1, 2),
+                            alpha.transpose(1, 2),
+                            beta.transpose(1, 2),
+                            scale=D**-0.5,
+                            decay_h=None if alpha_ablated else decay.transpose(1, 2),
+                            b_logits=None if beta_ablated else raw_b,
+                            raw_decay=None if alpha_ablated else raw_a,
+                            A_log=None if alpha_ablated else A_log_t,
+                            dt_bias=None if alpha_ablated else dt_b_t,
+                            lower_bound=lst.kda_decay_lower_bound,
+                            safe_gate=lst.kda_safe_gate,
+                            last_only=is_last_only,
+                        )
+                    else:
+                        out_raw, _ = gdn_recurrence(
+                            q_routed_h,
+                            k.transpose(1, 2),
+                            v_act.transpose(1, 2),
+                            alpha.transpose(1, 2),
+                            beta.transpose(1, 2),
+                            scale=D**-0.5,
+                            decay_h=None if alpha_ablated else decay.transpose(1, 2),
+                            b_logits=None if beta_ablated else raw_b,
+                            raw_decay=None if alpha_ablated else raw_a,
+                            A_log=None if alpha_ablated else A_log_t,
+                            dt_bias=None if alpha_ablated else dt_b_t,
+                            last_only=is_last_only,
+                        )
                     o = F.rms_norm(out_raw, (D,), None, EPS)
                     if o.dtype != dtype:
                         o = o.to(dtype)
@@ -2149,8 +2344,13 @@ def interpret(
                             for u, name in enumerate(q_names):
                                 h, c = divmod(u, D)
                                 run.units.defer(name, _head_ch, q, h, c)
-                            for h, name in enumerate(a_names):
-                                run.units.defer(name, _head_scalar, alpha, h)
+                            if is_kda:
+                                for u, name in enumerate(a_names):
+                                    h, c = divmod(u, D)
+                                    run.units.defer(name, _head_ch, alpha, h, c)
+                            else:
+                                for h, name in enumerate(a_names):
+                                    run.units.defer(name, _head_scalar, alpha, h)
                             for h, name in enumerate(b_names):
                                 run.units.defer(name, _head_scalar, beta, h)
                             for u, name in enumerate(ov_names):
@@ -2165,7 +2365,7 @@ def interpret(
                             run.layers.append({"attn write": write})
                         elif slim_cache:
                             ly_a = {
-                                "mixer": "bgdn",
+                                "mixer": ly.mixer,
                                 "A": None,
                                 "alpha": alpha,
                                 "beta": beta,
@@ -2178,7 +2378,7 @@ def interpret(
                             run.layers.append(ly_a)
                         else:
                             ly_a = {
-                                "mixer": "bgdn",
+                                "mixer": ly.mixer,
                                 "A": None,
                                 "q": q,
                                 "q_routed": q_routed,

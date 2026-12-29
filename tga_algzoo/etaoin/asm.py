@@ -23,6 +23,7 @@ import torch
 
 from tga_algzoo.models.arch import (
     BGDNTransformer,
+    BKDATransformer,
     BTGATransformer,
     HybridTransformer,
     MixerType,
@@ -32,7 +33,7 @@ from tga_algzoo.models.arch import (
 
 EPS = 1e-6
 WIDTH = 100
-ARCHES = ("btga", "hybrid", "bgdn")
+ARCHES = ("btga", "hybrid", "bgdn", "bkda", "khybrid")
 
 
 # --- s-expressions -------------------------------------------------------------------------------
@@ -125,10 +126,12 @@ class Layer:
     `btga`-only:
       gamma: [H, D]      per-channel query norm gain (default 1)
 
-    `bgdn`-only:
+    `bgdn` / `bkda`-only:
       q_conv, k_conv, v_conv: [H, D, K]  depthwise causal conv weights (oldest tap to lag 0)
-      a_read, b_read:         [H, d]     decay and write-rate control reads
-      A_log, dt_bias:         [H]        scalar decay parameters
+      a_read:                 [H, d] (`bgdn`) or [H, D, d] (`bkda`) decay control reads
+      b_read:                 [H, d]     write-rate control reads
+      A_log:                  [H]        head decay scale
+      dt_bias:                [H] (`bgdn`) or [H, D] (`bkda`) decay bias
     """
 
     mixer: MixerType
@@ -186,7 +189,7 @@ class Listing:
     is folded into OV writes.
     """
 
-    arch: str                   # "btga", "hybrid", or "bgdn"
+    arch: str                   # "btga", "hybrid", "bgdn", "bkda", or "khybrid"
     n: int
     readout: str                # "last" or "all"
     causal: bool
@@ -201,10 +204,12 @@ class Listing:
     pos: np.ndarray             # [n, d] (zeros when pos_embed is False)
     layers: list[Layer]
     reads: np.ndarray           # [out, d]: the readout
-    conv_size: int = 0          # bGDN conv width (> 0 for hybrid/bgdn, 0 for btga)
+    conv_size: int = 0          # bGDN/bKDA conv width (> 0 for linear-mixer models, 0 for btga)
     val_bias: np.ndarray | None = None  # [d] learned constant token vector for continuous NoPE models
     routing_block_size: int = 0         # block period K (defaults to n_layers = 1 block)
     readout_router: tuple[np.ndarray, np.ndarray] | None = None  # (query [d], bias [N_banks])
+    kda_decay_lower_bound: float | None = None
+    kda_safe_gate: bool = False
 
     def __post_init__(self) -> None:
         L = len(self.layers)
@@ -265,6 +270,8 @@ class Listing:
                 None if self.readout_router is None
                 else (self.readout_router[0].copy(), self.readout_router[1].copy())
             ),
+            kda_decay_lower_bound=self.kda_decay_lower_bound,
+            kda_safe_gate=self.kda_safe_gate,
         )
 
 
@@ -367,15 +374,18 @@ def _expected_mixers(
         return ["btga"] * L
     if arch == "bgdn":
         return ["bgdn"] * L
-    if arch == "hybrid":
+    if arch == "bkda":
+        return ["bkda"] * L
+    if arch in ("hybrid", "khybrid"):
+        lin: MixerType = "bkda" if arch == "khybrid" else "bgdn"
         if L < 2:
-            raise SyntaxError(f"hybrid requires at least 2 layers, got {L}")
+            raise SyntaxError(f"{arch} requires at least 2 layers, got {L}")
         period = block_size if block_size > 0 else routing_block_size
         if period > 0:
             if period < 2:
-                raise SyntaxError(f"hybrid block size must be >= 2, got {period}")
-            return ["btga" if (l + 1) % period == 0 else "bgdn" for l in range(L)]
-        return ["bgdn"] * (L - 1) + ["btga"]
+                raise SyntaxError(f"{arch} block size must be >= 2, got {period}")
+            return ["btga" if (l + 1) % period == 0 else lin for l in range(L)]
+        return [lin] * (L - 1) + ["btga"]
     raise SyntaxError(f"unknown architecture {arch!r}")
 
 
@@ -390,6 +400,22 @@ def _empty_layer(mixer: MixerType, H: int, D: int, M: int, d: int, K: int) -> La
             ov=np.zeros((H, D, 3, d)),
             mlp=np.zeros((M, 3, d)),
             gamma=np.ones((H, D)),
+        )
+    if mixer == "bkda":
+        return Layer(
+            mixer="bkda",
+            q=np.zeros((H, D, d)),
+            k=np.zeros((H, D, d)),
+            B=eye_B,
+            ov=np.zeros((H, D, 3, d)),
+            mlp=np.zeros((M, 3, d)),
+            q_conv=np.zeros((H, D, K)),
+            k_conv=np.zeros((H, D, K)),
+            v_conv=np.zeros((H, D, K)),
+            a_read=np.zeros((H, D, d)),
+            b_read=np.zeros((H, d)),
+            A_log=np.zeros((H,)),
+            dt_bias=np.zeros((H, D)),
         )
     return Layer(
         mixer="bgdn",
@@ -409,17 +435,26 @@ def _empty_layer(mixer: MixerType, H: int, D: int, M: int, d: int, K: int) -> La
 
 
 def parse(text: str) -> Listing:
-    """Parse etaoin source into a Listing (supports btga, hybrid, and bgdn)."""
+    """Parse etaoin source into a Listing (supports btga, hybrid, bgdn, khybrid, and bkda)."""
+    from sprout.kda_ops import _validate_lower_bound
+
     forms = read(text)
     if not forms or not isinstance(forms[0], list) or not forms[0] or forms[0][0] not in ARCHES:
         raise SyntaxError(f"a listing starts with one of {ARCHES}, got {forms[0][:1] if forms else None!r}")
     arch = forms[0][0]
     _HEADER_ARITY = {
-        "n": 2, "readout": 2, "h": 3, "bgdn": 3, "btga": 3,
+        "n": 2, "readout": 2, "h": 3, "bgdn": 3, "bkda": 3, "btga": 3,
         "mlp": 2, "out": 2, "d": 2, "in": 2, "conv": 2,
         "blocks": 3,
     }
-    _HEADER_FLAGS = {"val", "bidirectional", "ape"} if arch == "btga" else {"val"}
+    if arch in ("bkda", "khybrid"):
+        _HEADER_ARITY["decay_lb"] = 2
+    if arch == "btga":
+        _HEADER_FLAGS = {"val", "bidirectional", "ape"}
+    elif arch in ("bkda", "khybrid"):
+        _HEADER_FLAGS = {"val", "safe_gate"}
+    else:
+        _HEADER_FLAGS = {"val"}
     head = {}
     for f in forms[0][1:]:
         if isinstance(f, str):
@@ -438,8 +473,8 @@ def parse(text: str) -> Listing:
     for key in ("n", "readout", "blocks", "mlp", "out", "d"):
         if key not in head:
             raise SyntaxError(f"the {arch} form needs ({key} ...)")
-    if not any(k in head for k in ("h", "bgdn", "btga")):
-        raise SyntaxError(f"the {arch} form needs (h H D) or per-mixer (bgdn H D) / (btga H D)")
+    if not any(k in head for k in ("h", "bgdn", "bkda", "btga")):
+        raise SyntaxError(f"the {arch} form needs (h H D) or per-mixer (bgdn|bkda H D) / (btga H D)")
     if ("in" in head) == ("val" in head):
         raise SyntaxError(f"the {arch} form needs one of (in V) or val")
     n = _int(head["n"][1], "n")
@@ -457,12 +492,16 @@ def parse(text: str) -> Listing:
 
     default_hd = _parse_hd(head["h"], "h") if "h" in head else None
     mixer_hd: dict[str, tuple[int, int]] = {}
-    for mk in ("bgdn", "btga"):
+    for mk in ("bgdn", "bkda", "btga"):
         if mk in head:
             mixer_hd[mk] = _parse_hd(head[mk], mk)
         elif default_hd is not None:
             mixer_hd[mk] = default_hd
-    H, D = default_hd if default_hd is not None else next(iter(mixer_hd.values()))
+    H, D = (
+        default_hd
+        if default_hd is not None
+        else mixer_hd.get("btga", next(iter(mixer_hd.values())))
+    )
     M = _int(head["mlp"][1], "mlp")
     vocab = _int(head["in"][1], "in") if "in" in head else None
     if vocab is not None and vocab < 1:
@@ -478,12 +517,20 @@ def parse(text: str) -> Listing:
     blocks_k = _int(head["blocks"][2], "layers per block")
     if blocks_b < 1 or blocks_k < 1:
         raise SyntaxError(f"(blocks B K) needs B >= 1 and K >= 1, got {blocks_b} {blocks_k}")
-    if arch == "hybrid" and blocks_k < 2:
-        raise SyntaxError(f"hybrid (blocks B K) requires K >= 2, got {blocks_k}")
+    if arch in ("hybrid", "khybrid") and blocks_k < 2:
+        raise SyntaxError(f"{arch} (blocks B K) requires K >= 2, got {blocks_k}")
     routing_block_size = blocks_k
 
-    has_bgdn = arch in ("hybrid", "bgdn")
-    if has_bgdn:
+    has_linear = arch in ("hybrid", "bgdn", "khybrid", "bkda")
+    kda_decay_lower_bound = _float(head["decay_lb"][1], "decay_lb") if "decay_lb" in head else None
+    if "safe_gate" in head and kda_decay_lower_bound is None:
+        raise SyntaxError("safe_gate requires (decay_lb <val>)")
+    kda_safe_gate = "safe_gate" in head
+    try:
+        _validate_lower_bound(kda_decay_lower_bound, safe_gate=kda_safe_gate, name="decay_lb")
+    except ValueError as e:
+        raise SyntaxError(str(e)) from e
+    if has_linear:
         if "conv" not in head or len(head["conv"]) != 2:
             raise SyntaxError(f"the {arch} form needs (conv K)")
         K = _int(head["conv"][1], "conv")
@@ -506,9 +553,9 @@ def parse(text: str) -> Listing:
     mixers = _expected_mixers(arch, L, routing_block_size, blocks_k)
     # First resolve any explicit per-layer mixer tags (for custom non-periodic hybrid schedules)
     for f in layer_forms:
-        if len(f) >= 3 and f[2] in ("btga", "bgdn"):
+        if len(f) >= 3 and f[2] in ("btga", "bgdn", "bkda"):
             li = _int(f[1], "layer")
-            if arch == "hybrid":
+            if arch in ("hybrid", "khybrid"):
                 mixers[li] = f[2]
     layer_hd: list[tuple[int, int]] = []
     for mx in mixers:
@@ -517,7 +564,7 @@ def parse(text: str) -> Listing:
         layer_hd.append(mixer_hd[mx])
     # Allow optional per-layer `(geom H_l D_l)` override if a bespoke listing varies within one mixer kind
     for f in layer_forms:
-        if len(f) >= 3 and f[2] in ("btga", "bgdn", "attn"):
+        if len(f) >= 3 and f[2] in ("btga", "bgdn", "bkda", "attn"):
             li = _int(f[1], "layer")
             for item in f[3:]:
                 if isinstance(item, list) and item[:1] == ["geom"]:
@@ -600,8 +647,8 @@ def parse(text: str) -> Listing:
                 else:
                     raise SyntaxError(f"unexpected {g!r} in embed")
         elif f[0] == "L":
-            if len(f) < 3 or f[2] not in ("btga", "bgdn", "attn", "mlp"):
-                raise SyntaxError(f"a layer form is (L l btga|bgdn|attn|mlp ...), got {f[:3]!r}")
+            if len(f) < 3 or f[2] not in ("btga", "bgdn", "bkda", "attn", "mlp"):
+                raise SyntaxError(f"a layer form is (L l btga|bgdn|bkda|attn|mlp ...), got {f[:3]!r}")
             l = _int(f[1], "layer")
             ly = layers[l]
             if f[2] == "mlp":
@@ -651,7 +698,7 @@ def parse(text: str) -> Listing:
                                 ly.ov[h, c] = [vec.vector(e) for e in ops]
                             else:
                                 raise SyntaxError(f"unexpected {g!r} in btga head {h}")
-                        else:  # bgdn
+                        elif ly.mixer == "bgdn":
                             if tag == "alpha":
                                 if len(g) != 4:
                                     raise SyntaxError(f"expected (alpha read A_log dt_bias), got {g!r}")
@@ -682,6 +729,39 @@ def parse(text: str) -> Listing:
                                 ly.v_conv[h, c] = _parse_conv(cv, K)
                             else:
                                 raise SyntaxError(f"unexpected {g!r} in bgdn head {h}")
+                        else:  # bkda
+                            if tag == "A_log":
+                                if len(g) != 2:
+                                    raise SyntaxError(f"expected (A_log val), got {g!r}")
+                                ly.A_log[h] = _float(g[1], "A_log")
+                            elif tag == "alpha":
+                                c, (ar, dtb) = unit(g, "alpha", lD, 2)
+                                ly.a_read[h, c] = vec.vector(ar)
+                                ly.dt_bias[h, c] = _float(dtb, "dt_bias")
+                            elif tag == "beta":
+                                if len(g) != 2:
+                                    raise SyntaxError(f"expected (beta read), got {g!r}")
+                                ly.b_read[h] = vec.vector(g[1])
+                            elif tag == "k":
+                                c, (kr, cv) = unit(g, "k", lD, 2)
+                                ly.k[h, c] = vec.vector(kr)
+                                ly.k_conv[h, c] = _parse_conv(cv, K)
+                            elif tag == "q":
+                                if len(g) not in (4, 5):
+                                    raise SyntaxError(f"expected (q c read (conv ...) [route]), got {g!r}")
+                                c = _int(g[1], "q")
+                                if c >= lD:
+                                    raise SyntaxError(f"q {c} is out of range (size {lD})")
+                                ly.q[h, c] = vec.vector(g[2])
+                                ly.q_conv[h, c] = _parse_conv(g[3], K)
+                                if len(g) == 5:
+                                    ly.B[h, c] = kvec.vector(g[4])
+                            elif tag == "ov":
+                                c, (gr, vr, cv, wr) = unit(g, "ov", lD, 4)
+                                ly.ov[h, c] = [vec.vector(gr), vec.vector(vr), vec.vector(wr)]
+                                ly.v_conv[h, c] = _parse_conv(cv, K)
+                            else:
+                                raise SyntaxError(f"unexpected {g!r} in bkda head {h}")
         elif f[0] == "readout":
             for g in f[1:]:
                 if isinstance(g, list) and g[:1] == ["router"]:
@@ -739,6 +819,8 @@ def parse(text: str) -> Listing:
         val_bias=f32(val_bias),
         routing_block_size=routing_block_size,
         readout_router=f32_r(readout_router),
+        kda_decay_lower_bound=kda_decay_lower_bound,
+        kda_safe_gate=kda_safe_gate,
     )
 
 
@@ -787,6 +869,10 @@ def format_listing(lst: Listing) -> str:
             flags += " bidirectional"
         if lst.pos_embed:
             flags += " ape"
+    if lst.arch in ("bkda", "khybrid") and lst.kda_decay_lower_bound is not None:
+        flags += f" (decay_lb {num(lst.kda_decay_lower_bound)})"
+        if lst.kda_safe_gate:
+            flags += " safe_gate"
     inp = f"(in {lst.vocab})" if lst.vocab is not None else "val"
     conv_part = f" (conv {lst.conv_size})" if lst.conv_size else ""
     indent_hdr = " " * (len(lst.arch) + 2)
@@ -804,9 +890,9 @@ def format_listing(lst: Listing) -> str:
     B_u = lst.n_layers // K_u
     blocks_part = f" (blocks {B_u} {K_u})"
     periodic_attn = (
-        lst.arch == "hybrid"
+        lst.arch in ("hybrid", "khybrid")
         and K_u >= 2
-        and [ly.mixer for ly in lst.layers] == (["bgdn"] * (K_u - 1) + ["btga"]) * B_u
+        and [ly.mixer for ly in lst.layers] == (["bkda" if lst.arch == "khybrid" else "bgdn"] * (K_u - 1) + ["btga"]) * B_u
     )
 
     # Declare per-mixer-kind geometry once in the header when mixers differ (e.g. `(bgdn 4 4) (btga 2 8)`),
@@ -819,11 +905,11 @@ def format_listing(lst: Listing) -> str:
         else:
             H0, D0 = H, D
         hd_part = f"(h {H0} {D0})"
-        for mx in ("bgdn", "btga"):
+        for mx in ("bgdn", "bkda", "btga"):
             mixer_hd_hdr[mx] = (H0, D0)
     else:
         parts = []
-        for mx in ("bgdn", "btga"):
+        for mx in ("bgdn", "bkda", "btga"):
             mx_hds = [(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == mx]
             if mx_hds:
                 # Pick most common (H, D) for this mixer kind as the header declaration
@@ -879,9 +965,16 @@ def format_listing(lst: Listing) -> str:
                 for c in range(lD):
                     if ly.ov[h, c].any():
                         units.append(_form(f"ov {c}", [V(e) for e in ly.ov[h, c]], 4))
-            else:  # bgdn
-                if ly.a_read[h].any() or float(ly.A_log[h]) != 0.0 or float(ly.dt_bias[h]) != 0.0:
-                    units.append(_form("alpha", [V(ly.a_read[h]), num(ly.A_log[h]), num(ly.dt_bias[h])], 4))
+            else:  # bgdn or bkda
+                if ly.mixer == "bgdn":
+                    if ly.a_read[h].any() or float(ly.A_log[h]) != 0.0 or float(ly.dt_bias[h]) != 0.0:
+                        units.append(_form("alpha", [V(ly.a_read[h]), num(ly.A_log[h]), num(ly.dt_bias[h])], 4))
+                else:  # bkda
+                    if float(ly.A_log[h]) != 0.0:
+                        units.append(_form("A_log", [num(ly.A_log[h])], 4))
+                    for c in range(lD):
+                        if ly.a_read[h, c].any() or float(ly.dt_bias[h, c]) != 0.0:
+                            units.append(_form(f"alpha {c}", [V(ly.a_read[h, c]), num(ly.dt_bias[h, c])], 4))
                 if ly.b_read[h].any():
                     units.append(_form("beta", [V(ly.b_read[h])], 4))
                 for c in range(lD):
@@ -935,11 +1028,11 @@ def config(lst: Listing, task: str) -> ModelConfig:
     n_blocks = L // layers_per_block
 
     btga_hds = {(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == "btga"}
-    bgdn_hds = {(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer == "bgdn"}
+    lin_hds = {(ly.heads, ly.head_dim) for ly in lst.layers if ly.mixer in ("bgdn", "bkda")}
     if len(btga_hds) > 1:
         raise ValueError(f"ModelConfig requires uniform btga head geometry, got {sorted(btga_hds)}")
-    if len(bgdn_hds) > 1:
-        raise ValueError(f"ModelConfig requires uniform bgdn head geometry, got {sorted(bgdn_hds)}")
+    if len(lin_hds) > 1:
+        raise ValueError(f"ModelConfig requires uniform linear-mixer head geometry, got {sorted(lin_hds)}")
 
     btga_head_dim: int | None = None
     if btga_hds:
@@ -947,14 +1040,14 @@ def config(lst: Listing, task: str) -> ModelConfig:
         if n_heads * d_btga != lst.d:
             btga_head_dim = d_btga
     else:
-        n_heads, d_btga = next(iter(bgdn_hds)) if bgdn_hds else (lst.heads, lst.head_dim)
+        n_heads, d_btga = next(iter(lin_hds)) if lin_hds else (lst.heads, lst.head_dim)
         if n_heads * d_btga != lst.d:
             btga_head_dim = d_btga
 
     gdn_heads: int | None = None
     gdn_head_dim: int | None = None
-    if bgdn_hds:
-        gdn_heads, gdn_head_dim = next(iter(bgdn_hds))
+    if lin_hds:
+        gdn_heads, gdn_head_dim = next(iter(lin_hds))
 
     exp_mix = _expected_mixers(lst.arch, L, lst.routing_block_size, layers_per_block)
     got_mix = [ly.mixer for ly in lst.layers]
@@ -972,6 +1065,8 @@ def config(lst: Listing, task: str) -> ModelConfig:
         gdn_heads=gdn_heads,
         gdn_head_dim=gdn_head_dim,
         gdn_conv_size=lst.conv_size if lst.conv_size else 4,
+        kda_decay_lower_bound=lst.kda_decay_lower_bound,
+        kda_safe_gate=lst.kda_safe_gate,
         n_blocks=n_blocks,
         layers_per_block=layers_per_block,
         branch_scale=1.0,
@@ -989,7 +1084,7 @@ def config(lst: Listing, task: str) -> ModelConfig:
     return cfg
 
 
-def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | BGDNTransformer:
+def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | BGDNTransformer | BKDATransformer:
     """Build the exact model a listing describes, slot j at coordinate j and folded norm gains = 1."""
     model = build_model(config(lst, task))
     T = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=torch.float32)
@@ -1023,10 +1118,14 @@ def assemble(lst: Listing, task: str) -> BTGATransformer | HybridTransformer | B
                 a.q_conv.weight.copy_(T(ly.q_conv.reshape(lHD, 1, lst.conv_size)))
                 a.k_conv.weight.copy_(T(ly.k_conv.reshape(lHD, 1, lst.conv_size)))
                 a.v_conv.weight.copy_(T(ly.v_conv.reshape(lHD, 1, lst.conv_size)))
-                a.a_proj.weight.copy_(T(ly.a_read))
+                if ly.mixer == "bgdn":
+                    a.a_proj.weight.copy_(T(ly.a_read))
+                    a.dt_bias.copy_(T(ly.dt_bias))
+                else:
+                    a.f_proj.weight.copy_(T(ly.a_read.reshape(lHD, d)))
+                    a.dt_bias.copy_(T(ly.dt_bias.reshape(lHD)))
                 a.b_proj.weight.copy_(T(ly.b_read))
                 a.A_log.copy_(T(ly.A_log))
-                a.dt_bias.copy_(T(ly.dt_bias))
                 a.output_norm.weight.fill_(1.0)
             if blk.attn_router is not None and ly.attn_router is not None:
                 blk.attn_router.query.copy_(T(ly.attn_router[0]))
@@ -1059,7 +1158,7 @@ def _rotate(a: np.ndarray, Q: np.ndarray, *, is_eye: bool | None = None) -> np.n
 
 
 def disassemble(
-    model: BTGATransformer | HybridTransformer | BGDNTransformer,
+    model: BTGATransformer | HybridTransformer | BGDNTransformer | BKDATransformer,
     Q: np.ndarray | None = None,
     *,
     x: torch.Tensor | None = None,
@@ -1092,12 +1191,12 @@ def _listing(model, Q: np.ndarray) -> Listing:
         raise ValueError("etaoin requires qk_silu=True")
     if cfg.n_kv_heads != cfg.n_heads:
         raise ValueError("etaoin does not yet support grouped-query heads (n_kv_heads < n_heads)")
-    if cfg.arch in ("hybrid", "bgdn") and (
+    if cfg.arch in ("hybrid", "bgdn", "khybrid", "bkda") and (
         (cfg.gdn_v_heads is not None and cfg.gdn_v_heads != cfg.gdn_heads)
         or (cfg.gdn_v_head_dim is not None and cfg.gdn_v_head_dim != cfg.gdn_head_dim)
     ):
         raise ValueError(
-            "etaoin does not yet support grouped-value bGDN heads "
+            "etaoin does not yet support grouped-value bGDN/bKDA heads "
             "(gdn_v_heads != gdn_heads or gdn_v_head_dim != gdn_head_dim)"
         )
     if cfg.eps != EPS:
@@ -1120,8 +1219,8 @@ def _listing(model, Q: np.ndarray) -> Listing:
     if model.embed is None and model.val_embed.bias is not None:
         val_bias = f32(rot(W(model.val_embed.bias)[None, :])[0])
     pos = W(model.pos_embed.weight) if model.pos_embed is not None else np.zeros((cfg.seq_len, d))
-    has_bgdn = cfg.arch in ("hybrid", "bgdn")
-    K = cfg.gdn_conv_size if has_bgdn else 0
+    has_linear = cfg.arch in ("hybrid", "bgdn", "khybrid", "bkda")
+    K = cfg.gdn_conv_size if has_linear else 0
 
     def rot_router(rt) -> tuple[np.ndarray, np.ndarray] | None:
         if rt is None:
@@ -1186,7 +1285,7 @@ def _listing(model, Q: np.ndarray) -> Listing:
                     mlp_router=mlp_rt,
                 )
             )
-        else:
+        elif blk.mixer == "bgdn":
             layers.append(
                 Layer(
                     mixer="bgdn",
@@ -1206,6 +1305,26 @@ def _listing(model, Q: np.ndarray) -> Listing:
                     mlp_router=mlp_rt,
                 )
             )
+        else:  # bkda
+            layers.append(
+                Layer(
+                    mixer="bkda",
+                    q=f32(q_w),
+                    k=f32(k_w),
+                    B=f32(B_w),
+                    ov=f32(ov),
+                    mlp=f32(mlp),
+                    q_conv=f32(W(a.q_conv.weight).reshape(lH, lD, K)),
+                    k_conv=f32(W(a.k_conv.weight).reshape(lH, lD, K)),
+                    v_conv=f32(W(a.v_conv.weight).reshape(lH, lD, K)),
+                    a_read=f32(rot(W(a.f_proj.weight) * g).reshape(lH, lD, d)),
+                    b_read=f32(rot(W(a.b_proj.weight) * g)),
+                    A_log=f32(W(a.A_log)),
+                    dt_bias=f32(W(a.dt_bias).reshape(lH, lD)),
+                    attn_router=attn_rt,
+                    mlp_router=mlp_rt,
+                )
+            )
 
     mup_r = float(getattr(cfg, "mup_ratio", 1.0))
     reads = rot(W(model.unembed.weight) * W(model.final_norm.weight) * mup_r)
@@ -1216,14 +1335,29 @@ def _listing(model, Q: np.ndarray) -> Listing:
         vocab = int(raw_vocab) if raw_vocab is not None else int(model.embed.num_embeddings)
     else:
         vocab = None
+    arch = (
+        "khybrid"
+        if cfg.arch == "hybrid" and getattr(cfg, "linear_mixer", "bgdn") == "bkda"
+        else cfg.arch
+    )
+    btga_ly = next((ly for ly in layers if ly.mixer == "btga"), None)
+    if btga_ly is not None:
+        lst_H, lst_D = btga_ly.heads, btga_ly.head_dim
+    elif layers:
+        lst_H, lst_D = layers[0].heads, layers[0].head_dim
+    else:
+        lst_H, lst_D = H, D
+    has_bkda = arch in ("bkda", "khybrid")
+    kda_lb = getattr(cfg, "kda_decay_lower_bound", None) if has_bkda else None
+    kda_sg = bool(getattr(cfg, "kda_safe_gate", False)) if (has_bkda and kda_lb is not None) else False
     return Listing(
-        arch=cfg.arch,
+        arch=arch,
         n=cfg.seq_len,
         readout=cfg.readout,
         causal=cfg.causal,
         pos_embed=model.pos_embed is not None,
-        heads=H,
-        head_dim=D,
+        heads=lst_H,
+        head_dim=lst_D,
         mlp_dim=M,
         d=d,
         vocab=vocab,
@@ -1236,6 +1370,8 @@ def _listing(model, Q: np.ndarray) -> Listing:
         val_bias=val_bias,
         routing_block_size=cfg.routing_block_size,
         readout_router=rot_router(getattr(model, "readout_router", None)),
+        kda_decay_lower_bound=kda_lb,
+        kda_safe_gate=kda_sg,
     )
 
 
@@ -1391,4 +1527,6 @@ def reframe(lst: Listing, Q: np.ndarray, *, device: torch.device | str | None = 
         val_bias=None if lst.val_bias is None else rot(lst.val_bias[None, :])[0],
         routing_block_size=lst.routing_block_size,
         readout_router=rot_r(lst.readout_router),
+        kda_decay_lower_bound=lst.kda_decay_lower_bound,
+        kda_safe_gate=lst.kda_safe_gate,
     )

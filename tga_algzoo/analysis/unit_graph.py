@@ -49,19 +49,22 @@ def unit_kind(name: str) -> tuple[str, int]:
 def unit_head(name: str) -> int | None:
     """Head index for K/Q/OV/ALPHA/BETA units, or None for MLP/embeddings/output."""
     kind, _ = unit_kind(name)
-    if kind in ("k", "q", "ov"):
+    if kind in ("k", "q", "ov", "alpha"):
         return int(name.split()[2].split(".")[0])
-    if kind in ("alpha", "beta"):
+    if kind == "beta":
         return int(name.split()[2])
     return None
 
 
 def unit_key(name: str, dh: int) -> list:
-    """The JSON key of a unit: ["k"|"q", l, h, c], ["alpha"|"beta", l, h], ["ov", l, h*dh+c], ["mlp", l, u]."""
+    """The JSON key of a unit: ["k"|"q"|"alpha", l, h, c], ["alpha"|"beta", l, h], ["ov", l, h*dh+c], ["mlp", l, u]."""
     kind, layer = unit_kind(name)
     idx = name.split()[2]
     if kind == "mlp":
         return ["mlp", layer, int(idx)]
+    if kind == "alpha" and "." in idx:
+        h, c = map(int, idx.split("."))
+        return ["alpha", layer, h, c]
     if kind in ("alpha", "beta"):
         return [kind, layer, int(idx)]
     h, c = map(int, idx.split("."))
@@ -98,6 +101,12 @@ def active_units(lst: Listing) -> list[str]:
             q_live_m = head_alive[:, None] & q_any
             ov_live_m = ov_w
             a_live = b_live = None
+        elif ly.mixer == "bkda":
+            k_live_m = k_any & ly.k_conv.any(axis=-1)
+            q_live_m = head_alive[:, None] & q_any & ly.q_conv.any(axis=-1)
+            ov_live_m = head_alive[:, None] & ly.ov[:, :, 1].any(axis=-1) & ly.v_conv.any(axis=-1)
+            a_live = head_alive[:, None] & ly.a_read.any(axis=-1)
+            b_live = head_alive & ly.b_read.any(axis=-1)
         else:
             k_live_m = k_any & ly.k_conv.any(axis=-1)
             q_live_m = head_alive[:, None] & q_any & ly.q_conv.any(axis=-1)
@@ -106,12 +115,15 @@ def active_units(lst: Listing) -> list[str]:
             b_live = head_alive & ly.b_read.any(axis=-1)
 
         for h in range(H):
-            if a_live is not None and a_live[h]:
+            if a_live is not None and a_live.ndim == 1 and a_live[h]:
                 out.append(f"L{li} ALPHA {h}")
             if b_live is not None and b_live[h]:
                 out.append(f"L{li} BETA {h}")
             kl_h, ql_h, ol_h = k_live_m[h], q_live_m[h], ov_live_m[h]
+            al_h = a_live[h] if (a_live is not None and a_live.ndim == 2) else None
             for c in range(D):
+                if al_h is not None and al_h[c]:
+                    out.append(f"L{li} ALPHA {h}.{c}")
                 if kl_h[c]:
                     out.append(f"L{li} K {h}.{c}")
                 if ql_h[c]:
@@ -2956,6 +2968,8 @@ def unit_graph(
     """Trace every active unit and `neuron-lens`-style causal edge (share >= min_edge) of a
     simplified listing: direct RelP residual pushes, bilinear `K -> Q` (`B_h`) wires, and
     first-order intra-head `Q / ALPHA / BETA -> OV` routing edges."""
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError("unit_graph does not yet support bkda layers (waiting on RelP support)")
     if x is None:
         x, _ = sample_batch(
             cfg.task,
@@ -3101,6 +3115,12 @@ def unit_profiles(
             if ly.mixer == "bgdn":
                 for ctrl in (f"L{li} ALPHA {h}", f"L{li} BETA {h}"):
                     prof[ctrl] = ("tok", _group_means(run.units[ctrl][:, :n].cpu(), tg, n_tok))
+            elif ly.mixer == "bkda":
+                b_ctrl = f"L{li} BETA {h}"
+                prof[b_ctrl] = ("tok", _group_means(run.units[b_ctrl][:, :n].cpu(), tg, n_tok))
+                for c in range(D):
+                    a_ctrl = f"L{li} ALPHA {h}.{c}"
+                    prof[a_ctrl] = ("tok", _group_means(run.units[a_ctrl][:, :n].cpu(), tg, n_tok))
             for c in range(D):
                 k_name = f"L{li} K {h}.{c}"
                 q_name = f"L{li} Q {h}.{c}"

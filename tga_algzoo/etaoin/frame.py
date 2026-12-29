@@ -30,7 +30,7 @@ import torch.nn.functional as F
 try:
     import numba as _numba
 
-    _HAS_NUMBA = True
+    _HAS_NUMBA = not bool(_numba.config.DISABLE_JIT)
     _njit = _numba.njit(cache=True)
     _njit_par = _numba.njit(parallel=True, fastmath=True, cache=True)
     _prange = _numba.prange
@@ -119,7 +119,7 @@ def _max_channel_matrices(lst: Listing, run: Run) -> int:
     for ly_cfg in lst.layers:
         n += 1 + (1 if lst.mlp_dim else 0)  # writers: mixer + optional mlp
         n += 4  # readers: q, k, gate, v
-        if ly_cfg.mixer == "bgdn":
+        if ly_cfg.mixer in ("bgdn", "bkda"):
             n += 2  # alpha, beta
         if ly_cfg.attn_router is not None:
             n += 1
@@ -277,7 +277,7 @@ def _iter_channel_matrices_gpu(
                 q_rms = (np.linalg.norm(ly_cfg.q.reshape(-1, d), axis=1) > 0).astype(np.float64)
                 k_rms = (np.linalg.norm(ly_cfg.k.reshape(-1, d), axis=1) > 0).astype(np.float64)
             qi = q_rms * B_row_norm
-            ki = k_rms * (np.maximum(B_col_norm, 1.0) if ly_cfg.mixer == "bgdn" else B_col_norm)
+            ki = k_rms * (np.maximum(B_col_norm, 1.0) if ly_cfg.mixer in ("bgdn", "bkda") else B_col_norm)
             oi = rms_g(ly["ov"]) * np.linalg.norm(ly_cfg.ov[:, :, 2].reshape(-1, d), axis=1)
             reader_specs_fb: list[tuple[str, np.ndarray, np.ndarray]] = [
                 (f"L{layer} q", ly_cfg.q, qi),
@@ -285,6 +285,11 @@ def _iter_channel_matrices_gpu(
             ]
             if ly_cfg.mixer == "bgdn":
                 ai = _np64(ly["alpha"].float().reshape(-1, ly_cfg.heads).std(0))
+                bi = _np64(ly["beta"].float().reshape(-1, ly_cfg.heads).std(0))
+                reader_specs_fb.append((f"L{layer} alpha", ly_cfg.a_read, ai))
+                reader_specs_fb.append((f"L{layer} beta", ly_cfg.b_read, bi))
+            elif ly_cfg.mixer == "bkda":
+                ai = _np64(ly["alpha"].float().reshape(-1, ly_cfg.heads * ly_cfg.head_dim).std(0))
                 bi = _np64(ly["beta"].float().reshape(-1, ly_cfg.heads).std(0))
                 reader_specs_fb.append((f"L{layer} alpha", ly_cfg.a_read, ai))
                 reader_specs_fb.append((f"L{layer} beta", ly_cfg.b_read, bi))
@@ -372,9 +377,10 @@ def _channel_matrices_with_meta(
     """Build trace-1 `(W, R)` channel matrices together with `(kind, raw_weight)` metadata for
     non-equalized `slot_imp` scoring."""
     d = lst.d
-    if scores is None and x is not None and lst.reads.any():
+    has_bkda = any(ly.mixer == "bkda" for ly in lst.layers)
+    if scores is None and x is not None and lst.reads.any() and not has_bkda:
         scores = relp_attribution(lst, x, scalar=(lst.out == 1), dtype=dtype, device=device, prepared=prepared)
-    use_relp = scores is not None and any(
+    use_relp = (not has_bkda) and scores is not None and any(
         float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
     )
 
@@ -492,12 +498,17 @@ def _channel_matrices_with_meta(
                 q_rms = (np.linalg.norm(ly_cfg.q.reshape(-1, d), axis=1) > 0).astype(np.float64)
                 k_rms = (np.linalg.norm(ly_cfg.k.reshape(-1, d), axis=1) > 0).astype(np.float64)
             qi = q_rms * B_row_norm
-            ki = k_rms * (np.maximum(B_col_norm, 1.0) if ly_cfg.mixer == "bgdn" else B_col_norm)
+            ki = k_rms * (np.maximum(B_col_norm, 1.0) if ly_cfg.mixer in ("bgdn", "bkda") else B_col_norm)
             oi = rms(ly["ov"]) * np.linalg.norm(ly_cfg.ov[:, :, 2].reshape(-1, d), axis=1)
             add_mat(R_raw, "layer", f"L{layer} q", ly_cfg.q, qi)
             add_mat(R_raw, "layer", f"L{layer} k", ly_cfg.k, ki)
             if ly_cfg.mixer == "bgdn":
                 ai = _np64(ly["alpha"].float().reshape(-1, ly_cfg.heads).std(0))
+                bi = _np64(ly["beta"].float().reshape(-1, ly_cfg.heads).std(0))
+                add_mat(R_raw, "layer", f"L{layer} alpha", ly_cfg.a_read, ai)
+                add_mat(R_raw, "layer", f"L{layer} beta", ly_cfg.b_read, bi)
+            elif ly_cfg.mixer == "bkda":
+                ai = _np64(ly["alpha"].float().reshape(-1, ly_cfg.heads * ly_cfg.head_dim).std(0))
                 bi = _np64(ly["beta"].float().reshape(-1, ly_cfg.heads).std(0))
                 add_mat(R_raw, "layer", f"L{layer} alpha", ly_cfg.a_read, ai)
                 add_mat(R_raw, "layer", f"L{layer} beta", ly_cfg.b_read, bi)
@@ -1358,10 +1369,11 @@ def _canonical_frame_with_imp_gpu_packed(
     at `d=1024`), on-the-fly overflow-safe `A_raw_sum` accumulation, and a lightweight writer-only
     projection pass for `_order` (zero stored `W_gpu` buffer)."""
     d = lst.d
-    if scores is None and x is not None and lst.reads.any():
+    has_bkda = any(ly.mixer == "bkda" for ly in lst.layers)
+    if scores is None and x is not None and lst.reads.any() and not has_bkda:
         with torch.enable_grad():
             scores = relp_attribution(lst, x, scalar=(lst.out == 1), dtype=dtype, device=eff_dev, prepared=prepared)
-    use_relp = scores is not None and any(
+    use_relp = (not has_bkda) and scores is not None and any(
         float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
     )
 
@@ -1570,12 +1582,13 @@ def canonical_frame_with_mats(
         )
     )
     if lst.d >= 128:
-        if scores is None and x is not None and lst.reads.any():
+        has_bkda = any(ly.mixer == "bkda" for ly in lst.layers)
+        if scores is None and x is not None and lst.reads.any() and not has_bkda:
             with torch.enable_grad():
                 scores = relp_attribution(
                     lst, x, scalar=(lst.out == 1), dtype=dtype, device=eff_dev, prepared=prepared
                 )
-        use_relp = scores is not None and any(
+        use_relp = (not has_bkda) and scores is not None and any(
             float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta")
         )
         Q, _ = canonical_frame_with_imp(

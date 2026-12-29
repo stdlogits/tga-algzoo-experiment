@@ -175,6 +175,8 @@ def simplify(
     - `dtype`/`device`: compute backend for candidate evaluation & RelP (defaults to `float32` on
       `x.device`; pass `device="auto"`/`"mps"`/`"cuda"` for GPU acceleration).
     """
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError("simplify does not yet support bkda layers (waiting on RelP support)")
     scalar = bool(scalar or lst.out == 1)
     eff_tail_kl = None if scalar else resolve_tail_kl(max_kl, max_tail_kl)
     dev, dt = _resolve_device_dtype(lst, x, device, dtype)

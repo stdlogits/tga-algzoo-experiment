@@ -23,6 +23,7 @@ from torch import nn
 from tga_algzoo.models.arch import (
     AlgZooRNN,
     BGDNTransformer,
+    BKDATransformer,
     BTGATransformer,
     HybridTransformer,
     ModelConfig,
@@ -146,7 +147,7 @@ def inspect_model(
         }
         return report
 
-    assert isinstance(model, (BTGATransformer, HybridTransformer, BGDNTransformer))
+    assert isinstance(model, (BTGATransformer, HybridTransformer, BGDNTransformer, BKDATransformer))
     for layer_idx, lc in enumerate(cache.layers):
         b, t, h, d_h = lc.q.shape
         h_kv = lc.k.shape[2]
@@ -204,6 +205,27 @@ def inspect_model(
                 "alpha_mean": lc.gdn_alpha.float().mean().item(),
                 "beta_mean": lc.gdn_beta.float().mean().item(),
                 "neg_eig_frac": (lc.gdn_beta > 1.0).float().mean().item(),
+            }
+        if lc.kda_alpha is not None and lc.kda_beta is not None:
+            ka = lc.kda_alpha.float()  # [B, T, H_v, D_k]
+            # Per-channel mean across (B, T) -> std across D_k inside each head measures slot differentiation
+            ch_means = ka.mean(dim=(0, 1))  # [H_v, D_k]
+            within_head_ch_std = (
+                ch_means.std(dim=-1, unbiased=False).mean().item() if ch_means.shape[-1] > 1 else 0.0
+            )
+            # Instantaneous within-head channel std across D_k at each (b, t, h)
+            inst_ch_std = (
+                ka.std(dim=-1, unbiased=False).mean().item() if ka.shape[-1] > 1 else 0.0
+            )
+            layer_entry["kda"] = {
+                "alpha_mean": ka.mean().item(),
+                "alpha_std": ka.std(unbiased=False).item(),
+                "alpha_ch_mean_std": within_head_ch_std,
+                "alpha_inst_ch_std": inst_ch_std,
+                "alpha_gt_09": (ka > 0.9).float().mean().item(),
+                "alpha_lt_01": (ka < 0.1).float().mean().item(),
+                "beta_mean": lc.kda_beta.float().mean().item(),
+                "neg_eig_frac": (lc.kda_beta > 1.0).float().mean().item(),
             }
 
         if lc.mlp_units is not None:
@@ -316,15 +338,28 @@ def format_report(report: dict) -> str:
     ev_str = ", ".join(f"{k}={v:.4f}" for k, v in ev.items())
     if cfg["arch"] == "btga":
         arch_desc = f"btga (d={cfg['d_model']}, L={cfg['n_layers']}, H={cfg['n_heads']}, mlp={cfg['mlp_dim']})"
-    elif cfg["arch"] == "hybrid":
+    elif cfg["arch"] in ("hybrid", "khybrid"):
+        lin_lbl = "bKDA" if cfg["arch"] == "khybrid" else "bGDN"
+        n_lin = sum(1 for ly in report["layers"] if ly.get("mixer") in ("bgdn", "bkda"))
+        n_attn = sum(1 for ly in report["layers"] if ly.get("mixer") == "btga")
+        extra = ""
+        if cfg["arch"] == "khybrid" and cfg.get("kda_decay_lower_bound") is not None:
+            extra = f", decay_lb={cfg['kda_decay_lower_bound']}"
+            if cfg.get("kda_safe_gate"):
+                extra += " (safe_gate)"
         arch_desc = (
-            f"hybrid (d={cfg['d_model']}, L={cfg['n_layers']} [{cfg['n_layers'] - 1} bGDN + 1 bTGA NoPE], "
-            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
+            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']} [{n_lin} {lin_lbl} + {n_attn} bTGA NoPE], "
+            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)}{extra})"
         )
-    elif cfg["arch"] == "bgdn":
+    elif cfg["arch"] in ("bgdn", "bkda"):
+        extra = ""
+        if cfg["arch"] == "bkda" and cfg.get("kda_decay_lower_bound") is not None:
+            extra = f", decay_lb={cfg['kda_decay_lower_bound']}"
+            if cfg.get("kda_safe_gate"):
+                extra += " (safe_gate)"
         arch_desc = (
-            f"bgdn (d={cfg['d_model']}, L={cfg['n_layers']}, "
-            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)})"
+            f"{cfg['arch']} (d={cfg['d_model']}, L={cfg['n_layers']}, "
+            f"H={cfg['n_heads']}, mlp={cfg['mlp_dim']}, conv={cfg.get('gdn_conv_size', 4)}{extra})"
         )
     else:
         arch_desc = f"rnn (h={cfg['d_model']})"
@@ -358,7 +393,7 @@ def format_report(report: dict) -> str:
             if "mlp" in ly
             else "-"
         )
-        layer_lbl = f"L{ly['layer']}({ly['mixer']})" if cfg["arch"] == "hybrid" else f"L{ly['layer']}"
+        layer_lbl = f"L{ly['layer']}({ly['mixer']})" if cfg["arch"] in ("hybrid", "khybrid") else f"L{ly['layer']}"
         lines.append(
             f"| {layer_lbl} "
             f"| {q['kurt_med']:.2f} ({q['rot_kurt_med']:.2f}) "
@@ -389,6 +424,14 @@ def format_report(report: dict) -> str:
             lines.append(
                 f"L{ly['layer']} GDN: alpha_mean={g['alpha_mean']:.3f}, "
                 f"beta_mean={g['beta_mean']:.3f}, neg_eig(beta>1)={100*g['neg_eig_frac']:.1f}%"
+            )
+        if "kda" in ly:
+            kd = ly["kda"]
+            lines.append(
+                f"L{ly['layer']} KDA: alpha_mean={kd['alpha_mean']:.3f} "
+                f"(ch_std={kd['alpha_ch_mean_std']:.3f}, inst_ch_std={kd['alpha_inst_ch_std']:.3f}, "
+                f">0.9:{100*kd['alpha_gt_09']:.0f}%, <0.1:{100*kd['alpha_lt_01']:.0f}%), "
+                f"beta_mean={kd['beta_mean']:.3f}, neg_eig(beta>1)={100*kd['neg_eig_frac']:.1f}%"
             )
 
     for ly in report["layers"]:

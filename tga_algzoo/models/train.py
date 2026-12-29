@@ -356,18 +356,30 @@ def train(
                 f"btga (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
                 f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim})"
             )
-        elif model_cfg.arch == "hybrid":
+        elif model_cfg.arch in ("hybrid", "khybrid"):
             blk_s = f"{model_cfg.n_blocks}x{model_cfg.layers_per_block}"
+            lin_name = "bkda" if model_cfg.arch == "khybrid" else "bgdn"
+            extra = ""
+            if model_cfg.arch == "khybrid" and model_cfg.kda_decay_lower_bound is not None:
+                extra = f", decay_lb={model_cfg.kda_decay_lower_bound:g}"
+                if model_cfg.kda_safe_gate:
+                    extra += " (safe_gate)"
             arch_desc = (
-                f"hybrid (d={model_cfg.d_model}, blocks={blk_s}, "
-                f"bgdn={model_cfg.gdn_heads}x{model_cfg.gdn_head_dim}, "
+                f"{model_cfg.arch} (d={model_cfg.d_model}, blocks={blk_s}, "
+                f"{lin_name}={model_cfg.gdn_heads}x{model_cfg.gdn_head_dim}, "
                 f"btga={model_cfg.n_heads}x{model_cfg.head_dim}, "
-                f"mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
+                f"mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size}{extra})"
             )
-        elif model_cfg.arch == "bgdn":
+        elif model_cfg.arch in ("bgdn", "bkda"):
+            extra = ""
+            if model_cfg.arch == "bkda" and model_cfg.kda_decay_lower_bound is not None:
+                extra = f", decay_lb={model_cfg.kda_decay_lower_bound:g}"
+                if model_cfg.kda_safe_gate:
+                    extra += " (safe_gate)"
             arch_desc = (
-                f"bgdn (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
-                f"H={model_cfg.n_heads}, mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size})"
+                f"{model_cfg.arch} (d={model_cfg.d_model}, L={model_cfg.n_layers}, "
+                f"H={model_cfg.gdn_heads}x{model_cfg.gdn_head_dim}, "
+                f"mlp={model_cfg.mlp_dim}, conv={model_cfg.gdn_conv_size}{extra})"
             )
         else:
             arch_desc = f"rnn (h={model_cfg.d_model})"

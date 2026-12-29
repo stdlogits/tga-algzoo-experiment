@@ -34,11 +34,15 @@ from rslens import metric as rslens_metric
 from rslens import transport as rslens_transport
 from sprout.diagnostics import (
     UnrolledBGDN,
+    UnrolledBKDA,
     bgdn_slot_to_ov_energy,
+    bkda_slot_to_ov_energy,
     unroll_bgdn,
+    unroll_bkda,
 )
 from sprout.diagnostics import btga_pair_credits as _sprout_btga_pair_credits
 from sprout.gdn_ops import causal_depthwise_conv, gdn_decay
+from sprout.kda_ops import kda_decay
 
 from tga_algzoo.etaoin import asm
 from tga_algzoo.runtime import configure_cuda_backend
@@ -100,6 +104,73 @@ def unroll_bgdn_layer(
     g_pre = nr @ T_(ly.ov[:, :, 0].reshape(HD, d)).T
 
     return unroll_bgdn(q_routed, k_h, v_h, decay, beta, g_pre=g_pre, eps=eps)
+
+
+@torch.no_grad()
+def unroll_bkda_layer(
+    ly: asm.Layer,
+    r_in: torch.Tensor,
+    *,
+    eps: float = EPS,
+    decay_lower_bound: float | None = None,
+) -> UnrolledBKDA:
+    """Unroll one etaoin ``bKDA`` layer via :func:`sprout.diagnostics.unroll_bkda`.
+
+    Pass ``decay_lower_bound=lst.kda_decay_lower_bound`` when unrolling a listing trained
+    with a bounded decay gate, since :class:`asm.Layer` does not carry listing-level flags.
+    """
+    assert ly.mixer == "bkda"
+    dev = r_in.device
+    calc_dt = torch.float64 if (r_in.dtype == torch.float64 and dev.type != "mps") else torch.float32
+    B, T, d = r_in.shape
+    H, D = ly.heads, ly.head_dim
+    HD = H * D
+
+    def T_(a: np.ndarray) -> torch.Tensor:
+        return torch.as_tensor(np.ascontiguousarray(a), dtype=calc_dt, device=dev)
+
+    nr = F.rms_norm(r_in.to(calc_dt), (d,), None, eps)
+    W_all = T_(
+        np.concatenate(
+            [
+                ly.q.reshape(HD, d),
+                ly.k.reshape(HD, d),
+                ly.ov[:, :, 1].reshape(HD, d),
+                ly.a_read.reshape(HD, d),
+                ly.b_read,
+                ly.ov[:, :, 0].reshape(HD, d),
+            ],
+            axis=0,
+        )
+    )
+    qkv_conv = T_(
+        np.concatenate(
+            [
+                ly.q_conv.reshape(HD, -1),
+                ly.k_conv.reshape(HD, -1),
+                ly.v_conv.reshape(HD, -1),
+            ],
+            axis=0,
+        )
+    )
+    qkv_lin, raw_f_flat, raw_b, g_pre = (nr @ W_all.T).split((3 * HD, HD, H, HD), dim=-1)
+    qkv_pre = causal_depthwise_conv(qkv_lin, qkv_conv)
+    q_pre, k_pre, v_pre = qkv_pre.split(HD, dim=-1)
+    q_act = F.silu(q_pre).reshape(B, T, H, D)
+    k_act = F.silu(k_pre).reshape(B, T, H, D)
+    v_act = F.silu(v_pre).reshape(B, T, H, D)
+
+    q_u = q_act * torch.rsqrt(q_act.square().sum(dim=-1, keepdim=True) + eps)
+    k_u = k_act * torch.rsqrt(k_act.square().sum(dim=-1, keepdim=True) + eps)
+    q_routed = torch.matmul(q_u.transpose(1, 2), T_(ly.B))
+    k_h = k_u.transpose(1, 2)
+    v_h = v_act.transpose(1, 2)
+
+    raw_f = raw_f_flat.reshape(B, T, H, D)
+    decay = kda_decay(raw_f, T_(ly.A_log), T_(ly.dt_bias), lower_bound=decay_lower_bound).transpose(1, 2)
+    beta = 2.0 * torch.sigmoid(raw_b).transpose(1, 2)
+
+    return unroll_bkda(q_routed, k_h, v_h, decay, beta, g_pre=g_pre, eps=eps)
 
 
 @torch.no_grad()
@@ -202,6 +273,10 @@ def listing_to_spec(
     dtype: torch.dtype | None = None,
 ) -> StackSpec:
     """Zero-copy adapter from an etaoin :class:`Listing` (+ optional :class:`PreparedListing`) to :class:`relp.StackSpec`."""
+    if any(ly.mixer == "bkda" for ly in lst.layers):
+        raise NotImplementedError(
+            "listing_to_spec does not yet support bkda layers (relp-lm has no KDASpec)"
+        )
     if prepared is not None and device is None:
         dev = prepared.device
     else:
@@ -303,6 +378,10 @@ def listing_to_spec(
                 qk_silu=True,
                 B=B_t,
                 causal=lst.causal,
+            )
+        elif ly.mixer == "bkda":
+            raise NotImplementedError(
+                "listing_to_spec does not yet support bkda layers (relp-lm has no KDASpec)"
             )
         else:
             Hl = len(lh)
@@ -1248,7 +1327,9 @@ __all__ = [
     "EPS",
     "RSLenses",
     "UnrolledBGDN",
+    "UnrolledBKDA",
     "bgdn_slot_to_ov_energy",
+    "bkda_slot_to_ov_energy",
     "btga_pair_credits",
     "embed_gram",
     "fit_rs_lenses",
@@ -1257,4 +1338,5 @@ __all__ = [
     "read_metric_matrix",
     "readout_gram",
     "unroll_bgdn_layer",
+    "unroll_bkda_layer",
 ]
