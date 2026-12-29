@@ -12,7 +12,7 @@ from ..analysis import unit_graph
 from ..etaoin import asm
 from ..runtime import resolve_eval_device_dtype
 from .driver import decompile
-from .state import live_writer_units, prune_dead_remainder, zero_units_inplace
+from .state import live_writer_units, prune_dead_remainder, relp_unit_score, zero_units_inplace
 from .types import DecompileConfig, DecompileResult
 
 
@@ -61,10 +61,11 @@ def decompile_prompt(
         ) or (lst.readout_router is not None),
     )
 
-    zooid = copy.deepcopy(lst)
+    zooid = copy.copy(lst)
+    zooid.layers = copy.deepcopy(lst.layers)
     all_writers = live_writer_units(zooid)
     if isinstance(scores, dict) and scores:
-        abs_scores = {str(u): abs(float(scores.get(u, 0.0))) for u in all_writers}
+        abs_scores = {str(u): abs(relp_unit_score(scores, u)) for u in all_writers}
         max_sc = max(abs_scores.values(), default=0.0)
         if max_sc > 0.0:
             thresh = float(min_unit_score) * max_sc
@@ -73,7 +74,14 @@ def decompile_prompt(
                 zero_units_inplace(zooid, drop_units)
                 prune_dead_remainder(zooid)
 
-    x_eval = x_background if x_background is not None else xp
+    if x_background is not None:
+        xb = x_background if x_background.ndim == 2 else x_background.unsqueeze(0)
+        if int(xb.shape[1]) == T:
+            x_eval = torch.cat([xp, xb], dim=0)
+        else:
+            x_eval = xb
+    else:
+        x_eval = xp
     if int(x_eval.shape[0]) < 4:
         # Repeat prompt batch to satisfy train/val split when only a single prompt is passed
         reps = max(4, (4 + int(x_eval.shape[0]) - 1) // int(x_eval.shape[0]))

@@ -10,6 +10,7 @@ import torch
 
 from .. import shrdlu
 from ..etaoin import asm
+from .discover import compute_router_weights
 from .state import DecompileState, kl_and_tail, only_last_active
 from .types import (
     CircuitCandidate,
@@ -19,6 +20,7 @@ from .types import (
     SiteBridge,
     features_from_sym,
     fit_linear_map,
+    normalize_kind,
     r2_multi,
     tensor_to_np,
 )
@@ -51,13 +53,12 @@ def _compute_cand_site_deltas(
     out: list[tuple[str, np.ndarray]] = []
     if cand.ov_channels:
         D = ly.head_dim
-        ov_t = tensor_to_np(l_run["ov"], np.float64)
         cols = [h * D + c for h, c in cand.ov_channels]
-        act = ov_t[:, :, cols]
+        act = tensor_to_np(l_run["ov"][:, :, cols], np.float64)
         W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
         out.append(("attn", act @ W_o))
     if cand.mlp_units:
-        act = tensor_to_np(l_run["mlp"], np.float64)[:, :, cand.mlp_units]
+        act = tensor_to_np(l_run["mlp"][:, :, cand.mlp_units], np.float64)
         W_o = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
         out.append(("mlp", act @ W_o))
     return out
@@ -94,6 +95,8 @@ def verify_and_build_circuit(
     pos_mask_val: torch.Tensor | None = None,
     reads_ref: torch.Tensor | None = None,
     ref_hidden_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+    inj_val_base: dict[tuple[int, str], torch.Tensor] | None = None,
+    site_deltas_full: list[tuple[str, np.ndarray]] | None = None,
 ) -> VerificationReport:
     """Strictly verify a proposed circuit on held-out `x[vs:]` against all 4 anti-FM1 gates:
 
@@ -110,7 +113,7 @@ def verify_and_build_circuit(
     is_scalar = state.orig.out == 1
     use_hidden = state.orig.out >= 4096
 
-    # 0. Dynamic router verification (verify gate mask directly; no residual delta bridge needed)
+    # 0. Dynamic router verification (verify held-out router gate fidelity on `x[vs:]`)
     if cand.sublayer == "router":
         expr_dof = shrdlu.expr_dof(prop.expr)
         if cfg.strict_dof and expr_dof >= cand.bank_dof:
@@ -118,8 +121,29 @@ def verify_and_build_circuit(
         sv_all = state.eval_stream_for_batch(prop.expr, x)
         if sv_all is None:
             return VerificationReport(False, "eval_failed")
+        r_acc = 0.0
+        if 0 <= cand.layer < lst.n_layers:
+            ly_r = lst.layers[cand.layer]
+            site_nm = None
+            rt_vec = None
+            u0_low = cand.units[0].lower() if cand.units else ""
+            if "attn_router" in u0_low and ly_r.attn_router is not None:
+                site_nm, rt_vec = f"L{cand.layer} attn", ly_r.attn_router
+            elif "mlp_router" in u0_low and ly_r.mlp_router is not None:
+                site_nm, rt_vec = f"L{cand.layer} mlp", ly_r.mlp_router
+            if site_nm is not None and rt_vec is not None:
+                w_va = compute_router_weights(hyb_run_all, site_nm, rt_vec, b_slice=val_sl)
+                if w_va is not None and w_va.shape[0] >= 2:
+                    gt_va = w_va[-1] > 0.5
+                    pred_va = sv_all.data[vs:].detach().cpu().numpy() > 0.5
+                    if gt_va.shape[1] == 1 and pred_va.shape[1] > 1:
+                        pred_va = pred_va[:, -1:]
+                    if gt_va.shape == pred_va.shape:
+                        r_acc = float(np.mean(gt_va == pred_va))
+        if r_acc < 0.90:
+            return VerificationReport(False, f"router_acc({r_acc:.3f}<0.90)", local_r2=r_acc, expr_dof=expr_dof)
         cc = CommittedCircuit(
-            name=state.next_name("rt"),
+            name="_cand",
             kind="bool",
             expr=prop.expr,
             units=list(cand.units),
@@ -131,7 +155,7 @@ def verify_and_build_circuit(
             bank_dof=cand.bank_dof,
             expr_dof=expr_dof,
             bridge_dof=0,
-            local_r2=1.0,
+            local_r2=r_acc,
             causal_kl=0.0,
             causal_tail_kl=0.0,
             ctrl_kl=0.0,
@@ -140,7 +164,7 @@ def verify_and_build_circuit(
             notes=prop.notes,
         )
         return VerificationReport(
-            True, "ok_router", local_r2=1.0, expr_dof=expr_dof,
+            True, "ok_router", local_r2=r_acc, expr_dof=expr_dof,
             circuit=cc, sv_all=sv_all,
             delta_actual_all=np.zeros((B, T, lst.d), dtype=np.float32),
         )
@@ -150,7 +174,8 @@ def verify_and_build_circuit(
     if sv_all is None:
         return VerificationReport(False, "eval_failed")
 
-    site_deltas_full = _compute_cand_site_deltas(lst, hyb_run_all, cand)
+    if site_deltas_full is None:
+        site_deltas_full = _compute_cand_site_deltas(lst, hyb_run_all, cand)
     if not site_deltas_full or site_deltas_full[0][1].shape[0] != B:
         return VerificationReport(False, "delta_shape_mismatch")
     delta_full = site_deltas_full[0][1].copy()
@@ -173,16 +198,19 @@ def verify_and_build_circuit(
     if sym_all.shape[:2] != (B, Tq):
         return VerificationReport(False, "sym_shape_mismatch")
 
+    eff_kind = normalize_kind(prop.kind or sv_all.kind)
     eff_dom = prop.domain if prop.domain is not None else sv_all.domain
     feats_all, feat_kind, br_dom = features_from_sym(
         sym_all,
-        prop.kind,
+        eff_kind,
         eff_dom,
         isn_all,
         max_one_hot=cfg.max_discrete_table,
         max_features=cfg.max_bridge_features,
         feat_mode=prop.feat_mode,
         embed_table=state.orig.embed,
+        is_pos=prop.is_pos,
+        fit_slice=vs,
     )
     F_dim = int(feats_all.shape[-1])
     if F_dim == 0 or F_dim > cfg.max_bridge_features:
@@ -190,15 +218,10 @@ def verify_and_build_circuit(
 
     # 2. Gate 1: Strict MDL / DOF compression (anti-FM1)
     expr_dof = shrdlu.expr_dof(prop.expr)
-    # Charge feature-width DOF honestly:
-    # - 1D scalar / 2-state bool / model-own embed basis: 0 extra bridge DOF
-    # - 3-basis clock [u, u^2, exp(-3u)]: 1 extra DOF
-    # - K-class one-hot lookup table (K > 2): charge (F_dim - 2) so a high-cardinality
-    #   count/table cannot masquerade as a low-DOF binary/scalar rule (FM1).
     if feat_kind == "scalar":
         bridge_dof = max(0, F_dim - 1)
     elif feat_kind == "embed":
-        bridge_dof = 0
+        bridge_dof = max(1, min(F_dim, 4))
     elif feat_kind == "clock":
         bridge_dof = 1
     elif feat_kind == "curve":
@@ -232,7 +255,7 @@ def verify_and_build_circuit(
 
     # 4. Gate 2: Held-out local downstream-metric R^2_{M_down} (anti-FM1!)
     local_r2 = r2_multi(Y_va, Y_pred_va, M_sqrt)
-    is_sparse_lm = (state.orig.out > cfg.max_discrete_table) and (prop.kind == "bool")
+    is_sparse_lm = (state.orig.out > cfg.max_discrete_table) and (eff_kind == "bool")
     r2_floor = cfg.min_sparse_r2 if is_sparse_lm else cfg.min_local_r2
     if cand.sublayer == "joint":
         r2_floor = max(r2_floor, 0.80)
@@ -246,7 +269,7 @@ def verify_and_build_circuit(
         )
 
     # 5. Gate 3 & 4: Subspace-targeted causal patching vs. freedom-matched permuted control on `x[vs:]`!
-    has_n_br = isn_all is not None and bool(np.any(isn_all))
+    has_n_br = isn_all is not None and bool(np.any(isn_all[:vs]))
     bridges = [
         SiteBridge(
             layer=cand.layer,
@@ -261,7 +284,7 @@ def verify_and_build_circuit(
     ]
     cc_tmp = CommittedCircuit(
         name="_cand",
-        kind=prop.kind,
+        kind=eff_kind,
         expr=prop.expr,
         units=list(cand.units),
         dep_units=list(cand.dep_units),
@@ -287,6 +310,7 @@ def verify_and_build_circuit(
         extra_circuits=[(cc_tmp, sv_all)],
         extra_ablate=cand.units,
         b_slice=val_sl,
+        base_inj=inj_val_base,
     )
     out_patch = run_patch.logits
     causal_kl, causal_tail_kl, _ = kl_and_tail(
@@ -295,9 +319,55 @@ def verify_and_build_circuit(
         ref_hidden_stats=ref_hidden_stats, return_hidden=use_hidden,
     )
 
+    # Compute KL caps early so guaranteed-fail proposals skip the expensive `run_ctrl` pass!
+    has_live_downstream = False
+    if cand.sublayer == "attn":
+        ly_cur = lst.layers[cand.layer]
+        if ly_cur.mlp.shape[0] > 0 and float(np.abs(ly_cur.mlp[:, 2]).max()) > cfg.active_eps:
+            has_live_downstream = True
+    if not has_live_downstream:
+        for l2 in range(cand.layer + 1, lst.n_layers):
+            ly2 = lst.layers[l2]
+            if (ly2.ov.size > 0 and float(np.abs(ly2.ov[:, :, 2]).max()) > cfg.active_eps) or (
+                ly2.mlp.shape[0] > 0 and float(np.abs(ly2.mlp[:, 2]).max()) > cfg.active_eps
+            ):
+                has_live_downstream = True
+                break
+    is_intermediate = has_live_downstream
+
+    kl_cap = float(cfg.max_cum_kl if cfg.max_cum_kl is not None else cfg.max_causal_kl)
+    if is_scalar:
+        kl_cap = min(kl_cap, 0.05)
+    raw_tail_cap = float(cfg.max_causal_tail_kl) if cfg.max_causal_tail_kl is not None else (5.56 * kl_cap)
+    tail_cap = min(raw_tail_cap, 12.0 * kl_cap) if is_scalar else raw_tail_cap
+
+    max_possible_kl = kl_cap
+    max_possible_tail = tail_cap
+    if not is_scalar and local_r2 >= 0.85 and causal_kl <= 0.5 * kl_cap:
+        # Sharp-logit final layers with very low mean KL and high local R^2 can still have 1%-tail
+        # spikes from upstream bridge quantization; let `ctrl_kl` verify them before rejecting!
+        max_possible_tail = max(max_possible_tail, min(8.0, float(cfg.max_intermediate_tail_kl)))
+    if is_intermediate and not is_scalar and local_r2 >= 0.78:
+        max_possible_tail = max(max_possible_tail, float(cfg.max_intermediate_tail_kl))
+        if local_r2 >= 0.80:
+            max_possible_kl = max(kl_cap, min(0.65, max(kl_cap, 3.0 * kl_cap)))
+
+    if causal_kl > max_possible_kl:
+        return VerificationReport(
+            False, f"kl_early({causal_kl:.3f}>{max_possible_kl:.3f},r2={local_r2:.2f})",
+            local_r2=local_r2, causal_kl=causal_kl, causal_tail_kl=causal_tail_kl,
+            expr_dof=expr_dof, bridge_dof=bridge_dof,
+        )
+    if causal_tail_kl > max_possible_tail:
+        return VerificationReport(
+            False, f"tail_kl_early({causal_tail_kl:.2f}>{max_possible_tail:.2f},kl={causal_kl:.3f},r2={local_r2:.2f})",
+            local_r2=local_r2, causal_kl=causal_kl, causal_tail_kl=causal_tail_kl,
+            expr_dof=expr_dof, bridge_dof=bridge_dof,
+        )
+
     # 5b. Freedom-matched permuted control in the EXACT SAME subspace!
-    # For batch-invariant / positional streams (e.g. `(step-index)` where every batch row is identical),
-    # permuting along the batch axis would be a no-op; permute along the sequence axis `T` instead!
+    # For batch-invariant / positional streams (e.g. `(step-index)`), permute along `T` using
+    # INDEPENDENT permutations on train vs val so invertible one-hot maps cannot un-permute `W`.
     ft_tr = feats_all[:vs]
     tot_fv = float(np.var(ft_tr))
     bm_fv = float(np.var(ft_tr.mean(axis=0, keepdims=True))) if ft_tr.shape[0] > 1 else 0.0
@@ -305,13 +375,16 @@ def verify_and_build_circuit(
 
     if is_batch_invariant and feats_all.shape[1] > 1:
         T_f = feats_all.shape[1]
-        perm_t = rng.permutation(T_f)
-        if np.array_equal(perm_t, np.arange(T_f)):
-            perm_t = np.roll(perm_t, 1)
-        X_ctrl_tr = feats_all[:vs, perm_t, :].reshape(-1, F_dim)
+        perm_t_tr = rng.permutation(T_f)
+        if np.array_equal(perm_t_tr, np.arange(T_f)):
+            perm_t_tr = np.roll(perm_t_tr, 1)
+        perm_t_va = rng.permutation(T_f)
+        if np.array_equal(perm_t_va, perm_t_tr):
+            perm_t_va = np.roll(perm_t_va, 1)
+        X_ctrl_tr = feats_all[:vs, perm_t_tr, :].reshape(-1, F_dim)
         sv_ctrl_data = sv_all.data.clone()
         T_sv = int(sv_ctrl_data.shape[1])
-        perm_t_sv = perm_t if T_sv == T_f else np.roll(np.arange(T_sv), 1)
+        perm_t_sv = perm_t_va if T_sv == T_f else np.roll(np.arange(T_sv), 1)
         sv_ctrl_data[vs:] = sv_ctrl_data[vs:][:, torch.as_tensor(perm_t_sv, dtype=torch.long)]
         sv_ctrl_none = None
         if sv_all.is_none is not None:
@@ -319,7 +392,12 @@ def verify_and_build_circuit(
             sv_ctrl_none[vs:] = sv_ctrl_none[vs:][:, torch.as_tensor(perm_t_sv, dtype=torch.long)]
     else:
         perm_tr = rng.permutation(vs)
-        perm_va = rng.permutation(B - vs)
+        if vs > 1 and np.array_equal(perm_tr, np.arange(vs)):
+            perm_tr = np.roll(perm_tr, 1)
+        n_va = B - vs
+        perm_va = rng.permutation(n_va)
+        if n_va > 1 and np.array_equal(perm_va, np.arange(n_va)):
+            perm_va = np.roll(perm_va, 1)
         X_ctrl_tr = feats_all[:vs][perm_tr].reshape(-1, F_dim)
         sv_ctrl_data = sv_all.data.clone()
         sv_ctrl_data[vs:] = sv_ctrl_data[vs:][torch.as_tensor(perm_va, dtype=torch.long)]
@@ -341,14 +419,15 @@ def verify_and_build_circuit(
         ))
     sv_ctrl = shrdlu.StreamVal(sv_ctrl_data, sv_all.kind, is_none=sv_ctrl_none, domain=sv_all.domain, elem=sv_all.elem)
     cc_ctrl = CommittedCircuit(
-        name="_ctrl", kind=prop.kind, expr=prop.expr, units=list(cand.units),
-        layer=cand.layer, sublayer=cand.sublayer, bank=cand.bank, bridges=ctrl_bridges,
+        name="_ctrl", kind=eff_kind, expr=prop.expr, units=list(cand.units),
+        layer=cand.layer, sublayer=cand.sublayer, bank=cand.bank, is_pos=prop.is_pos, bridges=ctrl_bridges,
     )
     run_ctrl = state.run_hybrid(
         x_val, dev=dev, dt=dt, logits_only=True, return_hidden=use_hidden,
         extra_circuits=[(cc_ctrl, sv_ctrl)],
         extra_ablate=cand.units,
         b_slice=val_sl,
+        base_inj=inj_val_base,
     )
     out_ctrl = run_ctrl.logits
     ctrl_kl, _, _ = kl_and_tail(
@@ -357,28 +436,15 @@ def verify_and_build_circuit(
         ref_hidden_stats=ref_hidden_stats, return_hidden=use_hidden,
     )
 
-    # Check if the candidate bank has a non-trivial causal effect (`ctrl_kl > 1e-4`);
-    # if it is causally dead (`ctrl_kl <= 1e-4` and `causal_kl <= 1e-4`), still require high `local_r2 >= 0.85`!
-    is_intermediate = (cand.layer < state.orig.n_layers - 1) or (cand.sublayer == "attn" and state.orig.mlp_dim > 0)
-    kl_cap = float(cfg.max_cum_kl if cfg.max_cum_kl is not None else cfg.max_causal_kl)
-    if is_scalar:
-        # For scalar regression (C=1), div = MSE / (2 * var) = (1 - R^2) / 2; cap at 0.05 (R^2 >= 0.90)
-        # so rough approximations (e.g. `mean` for `median`) cannot peel exact scalar circuits!
-        kl_cap = min(kl_cap, 0.05)
-    tail_cap = float(cfg.max_causal_tail_kl or (5.56 * kl_cap))
-
-    # Principled intermediate-layer tail-KL relaxation:
-    # When an intermediate circuit feeds an unpeeled sharp downstream softmax, 1%-tail quantization
-    # spikes can occur even on a mechanistically exact lift (`local_r2 >= 0.78`, `ctrl_kl >= 3 * causal_kl`).
+    # Principled tail-KL relaxation (never relaxes scalar regression `is_scalar`!):
     eff_kl_cap = kl_cap
     eff_tail_cap = tail_cap
-    if is_intermediate and local_r2 >= 0.78 and ctrl_kl >= max(3.0 * causal_kl, 0.20):
-        eff_tail_cap = max(tail_cap, float(cfg.max_intermediate_tail_kl))
-        # Also allow slightly higher intermediate KL when local_r2 >= 0.80 and control is >= 4x worse
-        if local_r2 >= 0.90 and ctrl_kl >= max(5.0 * causal_kl, 1.0):
-            eff_kl_cap = max(kl_cap, min(1.25, 0.25 * ctrl_kl))
-        elif local_r2 >= 0.80 and ctrl_kl >= max(4.0 * causal_kl, 0.50):
-            eff_kl_cap = max(kl_cap, min(0.65, 0.25 * ctrl_kl))
+    if not is_scalar and local_r2 >= 0.85 and causal_kl <= 0.5 * kl_cap and ctrl_kl >= max(5.0 * causal_kl, 0.50):
+        eff_tail_cap = max(eff_tail_cap, min(8.0, float(cfg.max_intermediate_tail_kl)))
+    if is_intermediate and not is_scalar and local_r2 >= 0.78 and ctrl_kl >= max(3.0 * causal_kl, 0.20):
+        eff_tail_cap = max(eff_tail_cap, float(cfg.max_intermediate_tail_kl))
+        if local_r2 >= 0.80 and ctrl_kl >= max(4.0 * causal_kl, 0.50):
+            eff_kl_cap = max(kl_cap, min(0.65, 0.25 * ctrl_kl, max(kl_cap, 3.0 * kl_cap)))
 
     if causal_kl > eff_kl_cap:
         return VerificationReport(
@@ -392,7 +458,7 @@ def verify_and_build_circuit(
             local_r2=local_r2, causal_kl=causal_kl, causal_tail_kl=causal_tail_kl, ctrl_kl=ctrl_kl,
             expr_dof=expr_dof, bridge_dof=bridge_dof,
         )
-    if ctrl_kl > 1e-3 and causal_kl > (ctrl_kl / max(cfg.min_ctrl_ratio, 1.01)):
+    if max(ctrl_kl, causal_kl) > 1e-3 and causal_kl > (ctrl_kl / max(cfg.min_ctrl_ratio, 1.01)):
         return VerificationReport(
             False, f"ctrl_beat({causal_kl:.3f} vs ctrl={ctrl_kl:.3f})",
             local_r2=local_r2, causal_kl=causal_kl, causal_tail_kl=causal_tail_kl, ctrl_kl=ctrl_kl,

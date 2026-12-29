@@ -27,6 +27,7 @@ from .types import (
     r2_1d,
     r2_multi,
     round_clean,
+    slice_env,
     tensor_to_np,
     tok_lit,
 )
@@ -43,13 +44,12 @@ def _cand_local_delta_tr(
     total: np.ndarray | None = None
     if cand.ov_channels:
         D = ly.head_dim
-        ov_t = tensor_to_np(l_run["ov"][:vs], np.float64)
         cols = [h * D + c for h, c in cand.ov_channels]
-        act = ov_t[:, :, cols]
+        act = tensor_to_np(l_run["ov"][:vs, :, cols], np.float64)
         W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
         total = act @ W_o
     if cand.mlp_units:
-        act_m = tensor_to_np(l_run["mlp"][:vs], np.float64)[:, :, cand.mlp_units]
+        act_m = tensor_to_np(l_run["mlp"][:vs, :, cand.mlp_units], np.float64)
         W_m = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
         d_m = act_m @ W_m
         total = d_m if total is None else (total + d_m)
@@ -195,15 +195,24 @@ def lift_local_candidate(
         rw = compute_router_weights(run, site_r, rt_pair, b_slice=slice(0, vs))
         if rw is None or rw.shape[0] < 2:
             return []
-        w_last = rw[-1]  # [B, T]
+        w_last = rw[-1]  # [B, Tq]
         mask_r = w_last > 0.5
         out_r: list[LiftProposal] = []
         for nm in cand.read_streams:
             st = state.ledger.get(nm)
             if st is None:
                 continue
+            if w_last.shape[1] == 1 and st.sym.shape[1] > 1:
+                st_use = Stream(
+                    name=st.name, kind=st.kind, expr=st.expr, delta=st.delta,
+                    sym=st.sym[:, -1:], domain=st.domain,
+                    is_none=(st.is_none[:, -1:] if st.is_none is not None else None),
+                    is_pos=st.is_pos, is_pos_clock=st.is_pos_clock,
+                )
+            else:
+                st_use = st
             rp = _derive_binary_pred_on_stream(
-                mask_r, st, vs, use_str=use_str,
+                mask_r, st_use, vs, use_str=use_str,
                 decode_token=state.decode_token, encode_token=state.encode_token,
                 max_set=cfg.max_set_tokens,
             )
@@ -233,14 +242,24 @@ def lift_local_candidate(
     except np.linalg.LinAlgError:
         pc1 = delta_tr[:, :, 0]
 
-    # Collect attributed parent streams
+    # Collect attributed parent streams (strictly upstream of `cand`!)
+    def _is_upstream_st(st: Stream) -> bool:
+        if st.layer < 0:
+            return True
+        if st.layer < cand.layer:
+            return True
+        if st.layer == cand.layer and cand.sublayer == "mlp" and st.sublayer == "attn":
+            return True
+        return False
+
     parents: list[Stream] = [
-        state.ledger[nm] for nm in cand.read_streams if nm in state.ledger and nm != "one"
+        state.ledger[nm] for nm in cand.read_streams
+        if nm in state.ledger and nm != "one" and _is_upstream_st(state.ledger[nm])
     ]
     if not parents:
-        # Fallback to most recent non-trivial ledger streams if read_streams was empty
+        # Fallback to most recent strictly upstream non-trivial ledger streams if read_streams was empty
         for st in reversed(list(state.ledger.values())):
-            if st.name != "one" and st.bank <= cand.bank:
+            if st.name != "one" and st.bank <= cand.bank and _is_upstream_st(st):
                 parents.append(st)
                 if len(parents) >= 3:
                     break
@@ -265,7 +284,7 @@ def lift_local_candidate(
             expr=ex, kind=kind, domain=dom, notes=notes, score_expr=score_expr, feat_mode=feat_mode,
         ))
 
-    W_U = lst.reads.astype(np.float64)
+    W_U_small: np.ndarray | None = lst.reads.astype(np.float64) if (2 <= C <= 32) else None
 
     # --- C. 1-Stream Local Geometry ---
     for st in parents[:4]:
@@ -281,8 +300,8 @@ def lift_local_candidate(
                 _propose(["int", ["+", st.name]], "int", K + 1, notes=f"mlp vec-int-sum({st.name})")
             _propose(["max", st.name], "real", None, notes=f"mlp vec-max({st.name})")
             _propose(["min", st.name], "real", None, notes=f"mlp vec-min({st.name})")
-            # `cumsum` sort when `pos` is in ledger and `st` is a histogram of length C
-            pos_st = next((p for p in state.ledger.values() if p.is_pos_clock), None)
+            # `cumsum` sort when strictly upstream `pos` is in ledger and `st` is a histogram of length C
+            pos_st = next((p for p in state.ledger.values() if p.is_pos_clock and _is_upstream_st(p)), None)
             if pos_st is not None and K == C and Tq == T and C <= cfg.max_discrete_table:
                 clauses = [[["<", pos_st.name, ["*", ["ref", "_cdf", k], "n"]], k] for k in range(C - 1)]
                 clauses.append(["else", C - 1])
@@ -305,8 +324,8 @@ def lift_local_candidate(
                 _propose(["<", st.name, 0], "bool", 2, notes=f"mlp zero-lt({st.name})")
                 _propose([">", st.name, 0], "bool", 2, notes=f"mlp zero-gt({st.name})")
                 _propose(["=", st.name, 0], "bool", 2, notes=f"mlp zero-eq({st.name})")
-            if cand.layer == lst.n_layers - 1 and 2 <= C <= 32:
-                lg_d = delta_tr @ W_U.T
+            if cand.layer == lst.n_layers - 1 and W_U_small is not None:
+                lg_d = delta_tr @ W_U_small.T
                 br = _derive_1d_bin_readout(sym, lg_d, st.name, C)
                 if br is not None:
                     _propose(br[0], "int", C, notes=f"mlp 1d-bin({st.name}, ag={br[1]:.2f})")
@@ -325,8 +344,8 @@ def lift_local_candidate(
                     )
                     if bp is not None:
                         _propose(bp[0], "bool", 2, notes=f"mlp discrete-pred({st.name})")
-                if cand.layer == lst.n_layers - 1 and 2 <= C <= 32:
-                    lg_d = delta_tr @ W_U.T
+                if cand.layer == lst.n_layers - 1 and W_U_small is not None:
+                    lg_d = delta_tr @ W_U_small.T
                     br = _derive_1d_bin_readout(sym, lg_d, st.name, C)
                     if br is not None:
                         _propose(br[0], "int", C, notes=f"mlp int-bin({st.name}, ag={br[1]:.2f})")
@@ -344,18 +363,18 @@ def lift_local_candidate(
                     top_ts = [int(toks[i]) for i in ord_t[: cfg.max_set_tokens] if int(cnts[i]) >= 2]
                     if top_ts:
                         pred_t = in_set_expr("in", top_ts, use_str=use_str, decode_token=state.decode_token, encode_token=state.encode_token)
-                        # Check sparse W_U readout vote if final / high-kurtosis write
+                        # Exact average logit shift on active sites (`W_U @ mean(delta_tr[hi_m])`, O(V*d) float32)
                         sc_v = None
-                        if C <= 131072 and len(cand.mlp_units) >= 1:
-                            w_sum = np.sum([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
-                            if C <= 4096:
-                                lg_w = W_U @ w_sum
-                                top_o = np.argsort(lg_w)[::-1][: min(8, C)]
-                                sd_l = float(np.std(lg_w))
-                                sharp_o = [int(t) for t in top_o if float(lg_w[t] - lg_w.mean()) > 4.0 * max(sd_l, 1e-6)]
-                                if sharp_o:
-                                    w_mag = round_clean(float(lg_w[sharp_o[0]] * np.mean(z[hi_m])), 2)
-                                    sc_v = ["vote", pred_t, ["vec", *(_tlit(t) for t in sharp_o)], w_mag]
+                        if C <= 131072 and len(cand.mlp_units) >= 1 and lst.reads.size > 0:
+                            mean_d = delta_tr[hi_m].mean(axis=0).astype(lst.reads.dtype)
+                            lg_w = (lst.reads @ mean_d).astype(np.float64)
+                            top_o = np.argsort(lg_w)[::-1][: min(8, C)]
+                            sd_l = float(np.std(lg_w))
+                            mu_l = float(lg_w.mean())
+                            sharp_o = [int(t) for t in top_o if float(lg_w[t] - mu_l) > 4.0 * max(sd_l, 1e-6)]
+                            if sharp_o:
+                                w_mag = round_clean(float(lg_w[sharp_o[0]] - mu_l), 2)
+                                sc_v = ["vote", pred_t, ["vec", *(_tlit(t) for t in sharp_o)], w_mag]
                         _propose(pred_t, "bool", 2, notes=f"mlp sparse token-set ({len(top_ts)} toks)", score_expr=sc_v)
 
         elif st.kind == "bool":
@@ -422,9 +441,15 @@ def lift_local_candidate(
     scored: list[tuple[float, LiftProposal]] = []
     half = max(1, vs // 2)
     Y0 = delta_tr[:half].reshape(-1, lst.d)
-    Y1 = delta_tr[half:].reshape(-1, lst.d)
+    # Rank proposals on train split in M_down metric (reusing sliced `env_tr` + state AST cache!)
+    scored: list[tuple[float, LiftProposal]] = []
+    use_split = vs >= 2
+    half = vs // 2 if use_split else vs
+    Y0 = (delta_tr[:half] if use_split else delta_tr).reshape(-1, lst.d)
+    Y1 = (delta_tr[half:] if use_split else delta_tr).reshape(-1, lst.d)
+    env_tr = slice_env(state.ledger_env, slice(0, vs)) if state.ledger_env else None
     for prop in proposals:
-        sv = state.eval_stream_for_batch(prop.expr, x_tr)
+        sv = state.eval_stream_for_batch(prop.expr, x_tr, env=env_tr)
         if sv is None:
             continue
         sym = sv.data.detach().cpu().numpy().astype(np.float64)
@@ -438,10 +463,11 @@ def lift_local_candidate(
         feats, _, _ = features_from_sym(
             sym, prop.kind, prop.domain if prop.domain is not None else sv.domain, isn,
             max_one_hot=cfg.max_discrete_table, max_features=cfg.max_bridge_features,
-            feat_mode=prop.feat_mode, embed_table=lst.embed,
+            feat_mode=prop.feat_mode, embed_table=lst.embed, is_pos=prop.is_pos,
+            fit_slice=(half if use_split else None),
         )
-        X0 = feats[:half].reshape(-1, feats.shape[-1])
-        X1 = feats[half:].reshape(-1, feats.shape[-1])
+        X0 = (feats[:half] if use_split else feats).reshape(-1, feats.shape[-1])
+        X1 = (feats[half:] if use_split else feats).reshape(-1, feats.shape[-1])
         W, b = fit_linear_map(X0, Y0)
         r2_s = r2_multi(Y1, X1 @ W + b, M_sqrt)
         if r2_s >= 0.45:
@@ -585,7 +611,9 @@ def extract_final_readout(
 
         if s_tr.ndim != 2:
             continue
-        _consider(st.name, st.kind)
+        # Only emit a stream directly as output when its type matches the task (avoid raw `real` on discrete tasks!)
+        if is_scalar or st.kind in ("int", "bool"):
+            _consider(st.name, st.kind)
         if not is_scalar:
             if st.kind == "bool" and C == 2:
                 _consider(["not", st.name], "bool")

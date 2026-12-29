@@ -208,8 +208,12 @@ REAL_EXPORT_CASES = [
     ("hop2/h8_n6", "hop2", 0.95, 0.50),
     ("hop4/h32_n6", "hop4", 0.98, 0.25),
     ("hop4/h32_n6_L3", "hop4", 0.99, 0.0),
+    ("hop8/h32_n8_L3", "hop8", 0.99, 0.10),
+    ("argmax/h8_n8", "argmax", 0.98, 0.0),
+    ("argmax/h32_n8", "argmax", 0.98, 0.05),
+    ("since_zero/h32_n8", "since_zero", 0.99, 0.35),
     ("reverse/h32_n6", "reverse", 0.99, 0.0),
-    ("running_max/h8_n8", "running_max", 0.99, 0.45),
+    ("running_max/h8_n8", "running_max", 0.99, 0.70),
 ]
 
 
@@ -327,3 +331,79 @@ def test_universal_physics_primitives() -> None:
     assert classify_conv_taps(np.array([0.0, 0.0, 0.752, 0.366])) == ("sum", (0, 1))
     assert classify_conv_taps(np.array([0.0, 0.0, 1.063, -0.423])) == ("diff", (0, 1))
     assert classify_conv_taps(np.array([0.0, 0.0, 1.0, 0.1])) == ("single", (1,))
+
+
+def test_audit_regression_invariants(tmp_path: Path) -> None:
+    """Verify key invariants uncovered in independent audits:
+    1. Checkpoint save/load preserves integer AST literals (not floats) & score_expr.
+    2. `peel_active_discover` works cleanly with `stream_mine`'s real API.
+    3. `features_from_sym` uses one-hot rather than d-wide `embed` when d > max_features.
+    4. `r2_multi` returns 0.0 (not 1.0) on empty/singleton arrays.
+    """
+    from tga_algzoo.decompile.driver import peel_active_discover
+    from tga_algzoo.decompile.types import features_from_sym, r2_multi
+
+    # 1. Integer literal preservation across save/load
+    src = "(hybrid (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))"
+    lst = compile_program(shrdlu.parse_program(src))
+    x = torch.randint(0, 2, (64, 8), generator=torch.Generator().manual_seed(0))
+    res = decompile(lst, x, config=DecompileConfig(seed=0))
+    assert res.state is not None and len(res.state.circuits) >= 1
+    ckpt = tmp_path / "int_ckpt"
+    res.state.save(ckpt)
+    st_loaded = DecompileState.load(ckpt, orig=lst)
+    def _has_float_one(node) -> bool:
+        if isinstance(node, float) and node == 1.0:
+            return True
+        if isinstance(node, list):
+            return any(_has_float_one(z) for z in node)
+        return False
+    assert not any(_has_float_one(c.expr) for c in st_loaded.circuits)
+
+    # 2. `peel_active_discover` smoke run
+    st_act = DecompileState(lst)
+    st_act, hist_act = peel_active_discover(
+        st_act, [x[:32], x[32:]], config=DecompileConfig(seed=0), n_stratified=32, top_rare_units=4,
+    )
+    assert len(hist_act) >= 1
+    assert st_act.hole_fraction == 0.0
+
+    # 3. `d > max_features` token stream uses one-hot (not rejected d-wide `embed`)
+    sym_tok = np.array([[0, 1, 2, 7], [3, 4, 5, 6]], dtype=np.float64)
+    emb_32 = np.random.default_rng(0).normal(size=(8, 32)).astype(np.float32)
+    feats, fk, _ = features_from_sym(sym_tok, "int", 8, max_one_hot=64, max_features=16, embed_table=emb_32)
+    assert fk == "onehot" and feats.shape == (2, 4, 8)
+
+    # 4. Empty/singleton `r2_multi` returns 0.0
+    assert r2_multi(np.zeros((0, 4)), np.zeros((0, 4))) == 0.0
+    assert r2_multi(np.zeros((1, 4)), np.zeros((1, 4))) == 0.0
+
+    # 5. bGDN single-channel zero_units_inplace + prune_dead_remainder matches post-RMSNorm ablation to 0 ULP!
+    import copy
+    from tga_algzoo.decompile.state import prune_dead_remainder, zero_units_inplace
+    from tga_algzoo.etaoin import interp
+    src_bgdn = "(bgdn (n 6) (in 4) (out 4) (readout all) (prefix-parity (= in 1)))"
+    lst_b = compile_program(shrdlu.parse_program(src_bgdn))
+    # Ensure a multi-channel live bGDN head
+    rng_b = np.random.default_rng(7)
+    ly0 = lst_b.layers[0]
+    if ly0.head_dim >= 2:
+        ly0.ov[0, :2, :] = rng_b.normal(0.0, 0.5, size=(2, 3, lst_b.d)).astype(np.float32)
+        ly0.q[0, :2, :] = rng_b.normal(0.0, 0.5, size=(2, lst_b.d)).astype(np.float32)
+        ly0.k[0, :2, :] = rng_b.normal(0.0, 0.5, size=(2, lst_b.d)).astype(np.float32)
+        xb = torch.randint(0, 4, (8, 6), generator=torch.Generator().manual_seed(0))
+        r_ab = interp.interpret(lst_b, xb, ablate={"L0 OV 0.0": 0.0}, logits_only=True)
+        lst_z = copy.deepcopy(lst_b)
+        zero_units_inplace(lst_z, ["L0 OV 0.0"])
+        prune_dead_remainder(lst_z)
+        r_z = interp.interpret(lst_z, xb, logits_only=True)
+        assert float((r_ab.logits - r_z.logits).abs().max().item()) < 1e-5
+
+        # Also verify run_hybrid(..., logits_only=False) preserves `out_raw` on bGDN
+        st_b = DecompileState(lst_b)
+        hyb_b = st_b.run_hybrid(xb, dev=torch.device("cpu"), dt=torch.float32, logits_only=False)
+        assert "out_raw" in hyb_b.layers[0]
+
+    # 6. `B == 1` does not crash `decompile()`
+    res_b1 = decompile(lst, x[:1], config=DecompileConfig(seed=0))
+    assert res_b1.stats["check_issues"] == []

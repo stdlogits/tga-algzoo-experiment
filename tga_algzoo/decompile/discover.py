@@ -10,7 +10,7 @@ import torch
 
 from ..analysis import lens
 from ..etaoin import asm, interp
-from .state import DecompileState
+from .state import DecompileState, relp_unit_score
 from .types import (
     EPS,
     CircuitCandidate,
@@ -28,17 +28,24 @@ def compute_router_weights(
     b_slice: slice | None = None,
 ) -> np.ndarray | None:
     """Compute exact Block AttnRes softmax weights `[N_bank, B, T]` at `site_name`."""
-    if router is None or not hasattr(run, "bank_sources") or site_name not in getattr(run, "bank_sources", {}):
+    if router is None or not run.br_state or site_name not in run.br_state:
         return None
-    srcs = run.bank_sources[site_name]
+    n_fin, cp = run.br_state[site_name]
+    srcs: list[torch.Tensor] = [run.br_banks[k] for k in range(int(n_fin)) if k in run.br_banks]
+    if cp is not None:
+        srcs.append(cp)
     if not srcs:
         return None
     q_np, b_np = router
     q_v = np.asarray(q_np, dtype=np.float64)
     b_v = np.asarray(b_np, dtype=np.float64)
+    min_t = min(int(s_t.shape[1]) for s_t in srcs)
     logits = []
     for i, s_t in enumerate(srcs):
-        s = tensor_to_np(s_t[b_slice] if b_slice is not None else s_t, np.float64)
+        s_sl = s_t[b_slice] if b_slice is not None else s_t
+        if int(s_sl.shape[1]) > min_t and min_t == 1:
+            s_sl = s_sl[:, -1:]
+        s = tensor_to_np(s_sl, np.float64)
         rms = np.sqrt(np.mean(s * s, axis=-1) + EPS)
         logits.append((s @ q_v) / rms + (float(b_v[i]) if i < len(b_v) else 0.0))
     L_arr = np.stack(logits, axis=0)  # [N_bank, B, T]
@@ -57,70 +64,92 @@ def build_downstream_metric(
 ) -> np.ndarray:
     """Build factored downstream-reader PSD metric `M_sqrt [r, d]` for writes at `(layer, sublayer)`.
 
-    Combines centered readout `W_U` (when this bank reaches readout) and all still-live downstream
-    unit read vectors (`q`, `k`, `v`, `g`, `a`, `b`, `gate`, `up`), plus R-lens Jacobian rows when
-    available. Guarantees `M = M_sqrt^T @ M_sqrt` measures write directions that actually matter
-    downstream while zeroing causally inert nullspace directions.
+    Combines RelP-linearized R-lens readout transport (`R_attn[l]` / `R_mlp[l]`), centered readout
+    `W_U`, and all still-live downstream unit read vectors (`q`, `k`, `v`, `g`, `a`, `b`, `gate`, `up`).
+    Accumulates directly in `[d, d]` Gram space so large layers/vocabs never materialize `[N, d]` matrices.
     """
     d = lst.d
-    rows: list[np.ndarray] = []
+    G = np.zeros((d, d), dtype=np.float64)
 
-    # 1. R-lens readout transport if available
-    if rs_lenses is not None:
-        site_key = f"L{layer} {sublayer}"
-        R_map = getattr(rs_lenses, "R", None)
-        if isinstance(R_map, dict) and site_key in R_map and R_map[site_key] is not None:
-            R_mat = np.asarray(R_map[site_key], dtype=np.float64)
-            if R_mat.ndim == 2 and R_mat.shape[-1] == d:
-                rows.append(R_mat)
+    def _add_rows(M_rows: np.ndarray) -> None:
+        nonlocal G
+        if M_rows.size == 0:
+            return
+        A = np.asarray(M_rows, dtype=np.float64)
+        if A.ndim == 1:
+            A = A[None, :]
+        G += A.T @ A
+
+    # 1. R-lens readout transport (`R_attn[l]` / `R_mlp[l]`) if available
+    if rs_lenses is not None and 0 <= layer < lst.n_layers:
+        R_arr = rs_lenses.R_attn if sublayer == "attn" else rs_lenses.R_mlp
+        if R_arr is not None and layer < int(R_arr.shape[0]):
+            R_mat = np.asarray(R_arr[layer], dtype=np.float64)
+            if R_mat.ndim == 2 and R_mat.shape == (d, d):
+                # Compose with readout Gram when available so R-lens projects onto logit-relevant directions
+                if lst.out >= 2 and lst.reads.size > 0:
+                    try:
+                        G_out = rs_lenses.readout_gram_for(lst.reads)
+                        G_r = R_mat.T @ G_out @ R_mat
+                        tr = float(np.trace(G_r))
+                        if tr > 1e-12:
+                            G += G_r * (float(d) / tr)
+                    except Exception:
+                        nrm_r = float(np.linalg.norm(R_mat))
+                        if nrm_r > 1e-8:
+                            _add_rows(R_mat / nrm_r)
+                else:
+                    nrm_r = float(np.linalg.norm(R_mat))
+                    if nrm_r > 1e-8:
+                        _add_rows(R_mat / nrm_r)
 
     # 2. Direct readout W_U (centered for C >= 2 so constant logit shift is nullspace!)
-    W_U = lst.reads.astype(np.float64)
     if lst.out >= 2 and lst.out <= 256:
+        W_U = lst.reads.astype(np.float64)
         W_Uc = W_U - W_U.mean(axis=0, keepdims=True)
         nrm = float(np.linalg.norm(W_Uc))
         if nrm > 1e-8:
-            rows.append(W_Uc / max(1.0, math.sqrt(float(lst.out))))
+            _add_rows(W_Uc / max(1.0, math.sqrt(float(lst.out))))
     elif lst.out == 1:
-        rows.append(W_U)
+        _add_rows(lst.reads.astype(np.float64))
+    elif lst.out > 256 and rs_lenses is None and lst.reads.size > 0:
+        # Chunked centered Gram of W_U for large vocab without materializing float64 [V, d]
+        W_f = lst.reads
+        mu_u = W_f.mean(axis=0, dtype=np.float64)
+        G_u = np.zeros((d, d), dtype=np.float64)
+        for i0 in range(0, W_f.shape[0], 4096):
+            blk = W_f[i0 : i0 + 4096].astype(np.float64) - mu_u[None, :]
+            G_u += blk.T @ blk
+        tr_u = float(np.trace(G_u))
+        if tr_u > 1e-12:
+            G += G_u / float(lst.out)
 
-    # 3. Direct downstream active unit read vectors in later sites
+    # 3. Direct downstream active unit read vectors in later sites (vectorized BLAS)
     for l2 in range(layer, lst.n_layers):
         ly2 = lst.layers[l2]
         include_attn = l2 > layer
         include_mlp = (l2 > layer) or (l2 == layer and sublayer == "attn")
-        if include_attn:
-            for h in range(ly2.heads):
-                ov_alive = np.abs(ly2.ov[h, :, 2]).max(axis=-1) > eps
-                if not ov_alive.any():
-                    continue
-                for c in np.flatnonzero(ov_alive):
-                    for port in (0, 1):
-                        v = ly2.ov[h, c, port].astype(np.float64)
-                        if float(np.linalg.norm(v)) > eps:
-                            rows.append(v[None, :])
-                for c in range(ly2.head_dim):
-                    if float(np.abs(ly2.q[h, c]).max()) > eps:
-                        rows.append(ly2.q[h, c].astype(np.float64)[None, :])
-                    if float(np.abs(ly2.k[h, c]).max()) > eps:
-                        rows.append(ly2.k[h, c].astype(np.float64)[None, :])
-                if ly2.a_read is not None and float(np.abs(ly2.a_read[h]).max()) > eps:
-                    rows.append(ly2.a_read[h].astype(np.float64)[None, :])
-                if ly2.b_read is not None and float(np.abs(ly2.b_read[h]).max()) > eps:
-                    rows.append(ly2.b_read[h].astype(np.float64)[None, :])
+        if include_attn and ly2.heads > 0 and ly2.ov.size > 0:
+            ov_alive = np.abs(ly2.ov[:, :, 2]).max(axis=-1) > eps  # [H, D]
+            head_alive = ov_alive.any(axis=-1)  # [H]
+            if head_alive.any():
+                if ov_alive.any():
+                    _add_rows(ly2.ov[ov_alive, :2].reshape(-1, d))
+                q_live = ly2.q[head_alive].reshape(-1, d)
+                k_live = ly2.k[head_alive].reshape(-1, d)
+                _add_rows(q_live[np.abs(q_live).max(axis=-1) > eps])
+                _add_rows(k_live[np.abs(k_live).max(axis=-1) > eps])
+                if ly2.a_read is not None:
+                    ar = ly2.a_read[head_alive]
+                    _add_rows(ar[np.abs(ar).max(axis=-1) > eps])
+                if ly2.b_read is not None:
+                    br = ly2.b_read[head_alive]
+                    _add_rows(br[np.abs(br).max(axis=-1) > eps])
         if include_mlp and ly2.mlp.shape[0] > 0:
             m_alive = np.abs(ly2.mlp[:, 2]).max(axis=-1) > eps
-            for m in np.flatnonzero(m_alive):
-                for port in (0, 1):
-                    v = ly2.mlp[m, port].astype(np.float64)
-                    if float(np.linalg.norm(v)) > eps:
-                        rows.append(v[None, :])
+            if m_alive.any():
+                _add_rows(ly2.mlp[m_alive, :2].reshape(-1, d))
 
-    if not rows:
-        return np.eye(d, dtype=np.float64)
-    A = np.concatenate(rows, axis=0)
-    # Compact via Gram eigendecomposition into [r, d] (r <= d)
-    G = A.T @ A
     evals, evecs = np.linalg.eigh(0.5 * (G + G.T))
     max_ev = float(evals.max()) if evals.size else 0.0
     if max_ev <= 1e-12:
@@ -159,10 +188,29 @@ def build_nr_map_tr(
                 if float(mw[bi]) < 0.01:
                     dead_banks.add(bi)
 
+    # Parse target `(layer, sublayer)` from `site_name` (e.g. "L0 mlp") to enforce strict causal precedence!
+    tgt_layer: int | None = None
+    tgt_sub: str | None = None
+    if site_name is not None:
+        ps = site_name.split()
+        if len(ps) >= 2 and ps[0].startswith("L"):
+            try:
+                tgt_layer = int(ps[0][1:])
+                tgt_sub = ps[1].lower()
+            except ValueError:
+                tgt_layer = None
+
     nr_map: dict[str, np.ndarray] = {}
     for nm, st in ledger.items():
         if st.bank < 0 or st.bank in dead_banks:
             continue
+        # Strict causal precedence: a site at `(tgt_layer, tgt_sub)` can only read strictly upstream streams!
+        if tgt_layer is not None and st.layer >= 0:
+            if st.layer > tgt_layer:
+                continue
+            if st.layer == tgt_layer:
+                if tgt_sub == "attn" or st.sublayer != "attn":
+                    continue
         ds = st.delta[:vs, -1:] if (Tq == 1 and st.delta.shape[1] > 1) else st.delta[:vs]
         if ds.shape[1] != Tq:
             continue
@@ -237,8 +285,8 @@ def attribute_vector(
         res_act = res_act - float(np.dot(res_act, best_u)) * best_u
 
     if not scored and W_E is not None and "in" in nr_map:
-        # Large-vocab sparse lexical fallback via direct embedding projection kurtosis
-        proj = W_E.astype(np.float64) @ wv
+        # Large-vocab sparse lexical fallback via direct embedding projection kurtosis (no float64 copy of W_E!)
+        proj = (W_E @ wv.astype(W_E.dtype)).astype(np.float64)
         sd = float(np.std(proj))
         if sd > 1e-6:
             z_max = float(np.max(np.abs(proj - proj.mean())) / sd)
@@ -328,16 +376,20 @@ def _cluster_indices_by_subspace(
         if ra != rb:
             parent[rb] = ra
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            same_tgt = False
-            if relp_targets is not None and relp_targets[i] and relp_targets[j]:
-                # Share at least one non-"output" specific downstream unit, or both target output with aligned write
-                ti, tj = relp_targets[i] - {"output"}, relp_targets[j] - {"output"}
-                if ti and tj and (len(ti & tj) / max(1, min(len(ti), len(tj)))) >= 0.5:
-                    same_tgt = True
-            if (valid[i] and valid[j] and float(C[i, j]) >= cos_thresh) or same_tgt:
-                _union(i, j)
+    # Vectorized cosine adjacency (avoids O(n^2) Python loop when n is large!)
+    valid_pair = valid[:, None] & valid[None, :]
+    cos_edges = np.argwhere(np.triu((C >= cos_thresh) & valid_pair, k=1))
+    for i_e, j_e in cos_edges.tolist():
+        _union(i_e, j_e)
+    if relp_targets is not None:
+        non_empty = [(i, relp_targets[i] - {"output"}) for i in range(n) if relp_targets[i]]
+        non_empty = [(i, t) for i, t in non_empty if t]
+        for ai in range(len(non_empty)):
+            i, ti = non_empty[ai]
+            for bi in range(ai + 1, len(non_empty)):
+                j, tj = non_empty[bi]
+                if (len(ti & tj) / max(1, min(len(ti), len(tj)))) >= 0.5:
+                    _union(i, j)
 
     groups: dict[int, list[int]] = {}
     for i in range(n):
@@ -361,6 +413,7 @@ def discover_frontier_circuits(
     ug_edges: list[dict[str, Any]] | None = None,
     rs_lenses: lens.RSLenses | None = None,
     layer_range: tuple[int, int] | None = None,
+    metric_cache: dict[tuple[int, str], np.ndarray] | None = None,
 ) -> list[CircuitCandidate]:
     """Discover pre-naming `CircuitCandidate`s on the current frontier of `state.remainder`.
 
@@ -388,15 +441,18 @@ def discover_frontier_circuits(
     def _unit_relp(u: str) -> float:
         if relp_scores is None:
             return 1.0
-        parts = u.split()
-        l_i = int(parts[0][1:])
-        role = parts[1].lower()
-        if role == "mlp":
-            return float(relp_scores["mlp"][l_i, int(parts[2])])
-        if role == "ov":
-            h_i, c_i = (int(z) for z in parts[2].split(".", 1))
-            return float(relp_scores["ov"][l_i, h_i, c_i])
-        return 0.0
+        return abs(relp_unit_score(relp_scores, u))
+
+    def _is_known_src(src: str, tgt_layer: int) -> bool:
+        if src in known_sources or src.startswith("bridge:"):
+            return True
+        # Intra-head / same-layer Q, K, ALPHA, BETA deps belong to this layer's own circuit,
+        # not an unpeeled upstream layer.
+        if src.startswith(f"L{tgt_layer} "):
+            parts_s = src.split()
+            if len(parts_s) >= 2 and parts_s[1].upper() in ("Q", "K", "ALPHA", "BETA"):
+                return True
+        return False
 
     def _is_frontier_unit(u: str, l_i: int, earliest_live_l: int) -> bool:
         if u in state.deferred_units:
@@ -412,7 +468,7 @@ def discover_frontier_circuits(
         known = sum(
             float(e.get("share", 0.0))
             for e in eds
-            if str(e["source"]).rstrip("+-") in known_sources
+            if _is_known_src(str(e["source"]).rstrip("+-"), l_i)
         )
         return (known / tot) >= cfg.frontier_known_frac
 
@@ -437,14 +493,6 @@ def discover_frontier_circuits(
         return []
 
     W_E = lst.embed if lst.vocab is not None else None
-    W_U = lst.reads.astype(np.float64)
-    # Precompute W_U row-space projector for final-layer nullspace temperature check
-    W_Uc = (W_U - W_U.mean(axis=0, keepdims=True)) if lst.out >= 2 else W_U
-    try:
-        _, s_u, Vt_u = np.linalg.svd(W_Uc, full_matrices=False)
-        U_wu = Vt_u[s_u > 1e-5 * float(s_u[0])] if s_u.size and s_u[0] > 1e-8 else np.zeros((0, lst.d))
-    except np.linalg.LinAlgError:
-        U_wu = np.zeros((0, lst.d))
 
     candidates: list[CircuitCandidate] = []
     cid_counter = 0
@@ -454,18 +502,28 @@ def discover_frontier_circuits(
         cid_counter += 1
         return f"{prefix}_{cid_counter}"
 
+    m_cache = metric_cache if metric_cache is not None else {}
+
+    def _m_for(layer_i: int, sub_i: str) -> np.ndarray:
+        mk = (layer_i, sub_i)
+        if mk not in m_cache:
+            m_cache[mk] = build_downstream_metric(lst, layer_i, sub_i, rs_lenses=rs_lenses, eps=eps)
+        return m_cache[mk]
+
     # Sweep layers from earliest_live_l up to hi_l (prioritizing earliest layers first)
     for l in range(earliest_live_l, hi_l):
         ly = lst.layers[l]
         l_run = run.layers[l]
+        if l_run is None:
+            continue
         bank_l = _bank_for_layer(lst, l)
         site_attn = f"L{l} attn"
         site_mlp = f"L{l} mlp"
         r_attn = run.resid.get(site_attn)
         r_mlp = run.resid.get(site_mlp)
 
-        M_attn = build_downstream_metric(lst, l, "attn", rs_lenses=rs_lenses, eps=eps)
-        M_mlp = build_downstream_metric(lst, l, "mlp", rs_lenses=rs_lenses, eps=eps)
+        M_attn = _m_for(l, "attn")
+        M_mlp = _m_for(l, "mlp")
 
         ejected_local_ov: list[tuple[int, int, str, list[str]]] = []
 
@@ -483,7 +541,7 @@ def discover_frontier_circuits(
             if rw is not None and float(rw.std(axis=(1, 2)).max()) > 0.05:
                 r_ten = r_attn if r_sub == "attn" else r_mlp
                 if r_ten is not None:
-                    nr_m, nr_t = build_nr_map_tr(lst, run, state.ledger, vs, r_ten)
+                    nr_m, nr_t = build_nr_map_tr(lst, run, state.ledger, vs, r_ten, site_name=site_r)
                     q_attr = attribute_vector(rt_pair[0], nr_m, nr_t, read_var_frac=cfg.read_var_frac, W_E=W_E)
                     if q_attr:
                         candidates.append(CircuitCandidate(
@@ -610,6 +668,9 @@ def discover_frontier_circuits(
                         # Also offer full head if needed
                         sub_groups.append(("head_full", ch_info))
 
+                    head_dep_dof = units_dof(lst, [], deps_h, eps=eps)
+                    n_head_live = max(1, len(ch_info))
+
                     def _make_bgdn_cand(tag: str, grp: list[dict[str, Any]], hs: list[int], extra_deps: list[str] | None = None) -> CircuitCandidate:
                         ov_chs = [(h, ci["c"]) for ci in grp] if len(hs) == 1 else []
                         u_list = [ci["uid"] for ci in grp]
@@ -621,6 +682,10 @@ def discover_frontier_circuits(
                                 if nm_s not in r_streams:
                                     r_streams.append(nm_s)
                         deps_use = list(deps_h) + list(extra_deps or ())
+                        # Prorate shared head dep DOF across sub-head splits (prevents multi-counting Q/K/alpha/beta!)
+                        ov_only_dof = units_dof(lst, u_list, eps=eps)
+                        prorated_dep = int(round(head_dep_dof * (len(grp) / float(n_head_live))))
+                        cand_dof = ov_only_dof + prorated_dep
                         return CircuitCandidate(
                             cid=_next_cid(f"L{l}_bgdn_{tag}"),
                             layer=l,
@@ -635,7 +700,7 @@ def discover_frontier_circuits(
                                 "v": v_all[:4], "g": g_all[:4], "q": q_reads_h[:4],
                                 "k": k_reads_h[:4], "a": a_reads_h[:2], "b": b_reads_h[:2],
                             },
-                            bank_dof=units_dof(lst, u_list, deps_use, eps=eps),
+                            bank_dof=max(1, cand_dof),
                             relp_score=sum(ci["relp"] for ci in grp),
                             bank=bank_l,
                             granularity=tag,
@@ -717,6 +782,27 @@ def discover_frontier_circuits(
                 ov_all = tensor_to_np(l_run["ov"][:vs], np.float64)  # [B, Tq, H*D]
                 btga_head_entries: list[dict[str, Any]] = []
 
+                # Hoist local-input subspace basis `U_loc` once per layer (outside `for h in range(ly.heads)`)
+                U_loc_layer: np.ndarray | None = None
+                if nr_map_a:
+                    local_keys = [k for k in ("in", "pos", "x") if k in nr_map_a]
+                    if local_keys:
+                        Tq_ov = ov_all.shape[1]
+                        X_loc = np.concatenate(
+                            [
+                                (nr_map_a[k][:, -1:] if (Tq_ov == 1 and nr_map_a[k].shape[1] > 1) else nr_map_a[k]).reshape(-1, lst.d)
+                                for k in local_keys
+                            ],
+                            axis=-1,
+                        )
+                        try:
+                            U_l, S_l, _ = np.linalg.svd(X_loc, full_matrices=False)
+                            keep_r = int(np.sum(S_l > 1e-4 * max(float(S_l[0]), 1e-8)))
+                            if keep_r > 0:
+                                U_loc_layer = U_l[:, : min(keep_r, 16)]
+                        except np.linalg.LinAlgError:
+                            U_loc_layer = None
+
                 for h in range(ly.heads):
                     active_cs = [
                         c for c in range(ly.head_dim)
@@ -788,46 +874,29 @@ def discover_frontier_circuits(
                             for idxs in cls_m:
                                 sub_b.append(("subhead_split", [ch_meta[i] for i in idxs]))
 
-                    # Mixed-head pass-through vs routing split (separates W_g pass-through channels
-                    # linearly explained by local inputs from true A_h-routed channels, e.g. rotate/argsort!)
-                    if len(ch_meta) >= 3 and nr_map_a:
-                        local_keys = [k for k in ("in", "pos", "x") if k in nr_map_a]
-                        if local_keys:
-                            Tq_ov = ov_all.shape[1]
-                            X_loc = np.concatenate(
-                                [
-                                    (nr_map_a[k][:, -1:] if (Tq_ov == 1 and nr_map_a[k].shape[1] > 1) else nr_map_a[k]).reshape(-1, lst.d)
-                                    for k in local_keys
-                                ],
-                                axis=-1,
-                            )
-                            # Project X_loc onto its top principal directions (fast, rank <= 2*d)
-                            try:
-                                U_loc, S_loc, _ = np.linalg.svd(X_loc, full_matrices=False)
-                                keep_r = int(np.sum(S_loc > 1e-4 * max(float(S_loc[0]), 1e-8)))
-                                U_loc = U_loc[:, : min(keep_r, 16)]
-                            except np.linalg.LinAlgError:
-                                U_loc = np.zeros((X_loc.shape[0], 0), dtype=np.float64)
-                            if U_loc.shape[1] > 0:
-                                pass_ch: list[dict[str, Any]] = []
-                                route_ch: list[dict[str, Any]] = []
-                                for cm in ch_meta:
-                                    y_c = ov_all[:, :, h * ly.head_dim + cm["c"]].reshape(-1)
-                                    yc = y_c - y_c.mean()
-                                    v_tot = float(np.dot(yc, yc))
-                                    if v_tot < 1e-12:
-                                        route_ch.append(cm)
-                                        continue
-                                    proj = U_loc @ (U_loc.T @ yc)
-                                    r2_loc = float(np.dot(proj, proj) / v_tot)
-                                    if r2_loc >= 0.78:
-                                        pass_ch.append(cm)
-                                    elif r2_loc < 0.65:
-                                        route_ch.append(cm)
-                                if pass_ch and route_ch:
-                                    sub_b.append(("subhead_route", route_ch))
-                                    sub_b.append(("subhead_pass", pass_ch))
+                    # Mixed-head pass-through vs routing split (uses hoisted layer-level `U_loc_layer`)
+                    if len(ch_meta) >= 3 and U_loc_layer is not None and U_loc_layer.shape[1] > 0:
+                        pass_ch: list[dict[str, Any]] = []
+                        route_ch: list[dict[str, Any]] = []
+                        for cm in ch_meta:
+                            y_c = ov_all[:, :, h * ly.head_dim + cm["c"]].reshape(-1)
+                            yc = y_c - y_c.mean()
+                            v_tot = float(np.dot(yc, yc))
+                            if v_tot < 1e-12:
+                                route_ch.append(cm)
+                                continue
+                            proj = U_loc_layer @ (U_loc_layer.T @ yc)
+                            r2_loc = float(np.dot(proj, proj) / v_tot)
+                            if r2_loc >= 0.78:
+                                pass_ch.append(cm)
+                            elif r2_loc < 0.65:
+                                route_ch.append(cm)
+                        if pass_ch and route_ch:
+                            sub_b.append(("subhead_route", route_ch))
+                            sub_b.append(("subhead_pass", pass_ch))
 
+                    btga_dep_dof = units_dof(lst, [], deps_h, eps=eps)
+                    n_btga_live = max(1, len(ch_meta))
                     seen_bu: set[tuple[str, ...]] = set()
                     for tag, grp in sub_b:
                         ku = tuple(sorted(cm["uid"] for cm in grp))
@@ -842,6 +911,8 @@ def discover_frontier_circuits(
                             for nm_s, _ in lr:
                                 if nm_s not in r_streams:
                                     r_streams.append(nm_s)
+                        ov_only_dof = units_dof(lst, u_list, eps=eps)
+                        prorated_dep = int(round(btga_dep_dof * (len(grp) / float(n_btga_live))))
                         candidates.append(CircuitCandidate(
                             cid=_next_cid(f"L{l}_btga_{tag}"),
                             layer=l,
@@ -853,7 +924,7 @@ def discover_frontier_circuits(
                             ov_channels=[(h, cm["c"]) for cm in grp],
                             read_streams=r_streams,
                             port_reads={"q": q_reads_h[:4], "k": k_reads_h[:4], "v": v_all[:4], "g": g_all[:4]},
-                            bank_dof=units_dof(lst, u_list, deps_h, eps=eps),
+                            bank_dof=max(1, ov_only_dof + prorated_dep),
                             relp_score=sum(cm["relp"] for cm in grp),
                             bank=bank_l,
                             granularity=tag,
@@ -890,7 +961,8 @@ def discover_frontier_circuits(
                             shared_in = bool(ei["streams"] & ej["streams"]) or (not ei["streams"] and not ej["streams"])
                             cos_w = _subspace_cos(ei["W"], ej["W"], M_attn)
                             ti, tj = ei["targets"] - {"output"}, ej["targets"] - {"output"}
-                            shared_tgt = bool(ti & tj) or ("output" in ei["targets"] and "output" in ej["targets"])
+                            # Require write-subspace alignment in M_down or a shared concrete downstream unit (not generic "output")
+                            shared_tgt = bool(ti & tj)
                             if shared_in and (cos_w >= cfg.merge_subspace_cos or shared_tgt):
                                 ri, rj = _fb(i), _fb(j)
                                 if ri != rj:
@@ -929,30 +1001,47 @@ def discover_frontier_circuits(
                             notes=f"btga cross-head h={hs_m}",
                         ))
 
-        # --- C. Local MLP + Ejected Constant-v OV Frontier Discovery ---
-        if r_mlp is not None and (ly.mlp.shape[0] > 0 or ejected_local_ov):
+        # --- C0. Ejected Constant-v OV units (independent of whether layer has MLPs!) ---
+        if ejected_local_ov:
+            by_er: dict[tuple[str, ...], list[tuple[int, int, str]]] = {}
+            for h_e, c_e, u_e, rs_e in ejected_local_ov:
+                by_er.setdefault(tuple(sorted(rs_e)), []).append((h_e, c_e, u_e))
+            for r_key, grp_e in by_er.items():
+                u_e_list = [u for _, _, u in grp_e]
+                candidates.append(CircuitCandidate(
+                    cid=_next_cid(f"L{l}_constv_ov"),
+                    layer=l,
+                    sublayer="attn",
+                    mixer="mlp",
+                    units=u_e_list,
+                    ov_channels=[(h_e, c_e) for h_e, c_e, _ in grp_e],
+                    read_streams=list(r_key),
+                    bank_dof=units_dof(lst, u_e_list, eps=eps),
+                    relp_score=sum(_unit_relp(u) for u in u_e_list),
+                    bank=bank_l,
+                    granularity="const_v_local",
+                    notes=f"ejected constant-v OV local bank ({len(u_e_list)} units, reads={list(r_key)})",
+                ))
+
+        # --- C. Local MLP Frontier Discovery ---
+        if r_mlp is not None and ly.mlp.shape[0] > 0:
             nr_map_m, nr_tot_m = build_nr_map_tr(
                 lst, run, state.ledger, vs, r_mlp, site_name=site_mlp, router=ly.mlp_router,
             )
             mlp_items: list[dict[str, Any]] = []
-            nullspace_ms: list[int] = []
 
-            if ly.mlp.shape[0] > 0:
+            m_alive_idxs = np.flatnonzero(np.abs(ly.mlp[:, 2]).max(axis=-1) > eps).tolist()
+            m_frontier = [m for m in m_alive_idxs if _is_frontier_unit(f"L{l} MLP {m}", l, earliest_live_l)]
+            # Respect RelP top-k MLP budget on large layers (prevents O(M^2) clustering blowups at 300M!)
+            if len(m_frontier) > cfg.top_k_mlp_units and relp_scores is not None:
+                m_frontier.sort(key=lambda m: -_unit_relp(f"L{l} MLP {m}"))
+                m_frontier = m_frontier[: cfg.top_k_mlp_units]
+
+            if m_frontier:
                 mlp_act = tensor_to_np(l_run["mlp"][:vs], np.float64)  # [B, Tq, M]
-                for m in range(ly.mlp.shape[0]):
+                for m in m_frontier:
                     uid = f"L{l} MLP {m}"
-                    if float(np.abs(ly.mlp[m, 2]).max()) <= eps:
-                        continue
-                    if not _is_frontier_unit(uid, l, earliest_live_l):
-                        continue
                     w_o = ly.mlp[m, 2].astype(np.float64)
-                    # Check final-layer W_U-nullspace temperature scaling units
-                    if l == L - 1 and lst.out >= 2 and U_wu.shape[0] > 0:
-                        proj_nrm = float(np.linalg.norm(U_wu @ w_o))
-                        tot_nrm = float(np.linalg.norm(w_o))
-                        if tot_nrm > 1e-6 and (proj_nrm / tot_nrm) < 0.12:
-                            nullspace_ms.append(m)
-                            continue
                     rg = attribute_vector(ly.mlp[m, 0], nr_map_m, nr_tot_m, read_var_frac=cfg.read_var_frac, W_E=W_E)
                     ru = attribute_vector(ly.mlp[m, 1], nr_map_m, nr_tot_m, read_var_frac=cfg.read_var_frac, W_E=W_E)
                     r_set = sorted({nm for nm, _ in rg} | {nm for nm, _ in ru})
@@ -971,23 +1060,6 @@ def discover_frontier_circuits(
                         "targets": out_targets.get(uid, set()),
                         "relp": _unit_relp(uid),
                     })
-
-            if nullspace_ms:
-                u_ns = [f"L{l} MLP {m}" for m in nullspace_ms]
-                candidates.append(CircuitCandidate(
-                    cid=_next_cid(f"L{l}_nullspace_temp"),
-                    layer=l,
-                    sublayer="mlp",
-                    mixer="mlp",
-                    units=u_ns,
-                    mlp_units=list(nullspace_ms),
-                    read_streams=[],
-                    bank_dof=units_dof(lst, u_ns, eps=eps),
-                    relp_score=sum(_unit_relp(u) for u in u_ns),
-                    bank=bank_l,
-                    granularity="nullspace_temp",
-                    notes=f"W_U-nullspace temperature bank ({len(nullspace_ms)} MLPs)",
-                ))
 
             # Group MLP units by shared read-stream signature, then cluster by M_down write subspace
             by_reads: dict[tuple[str, ...], list[dict[str, Any]]] = {}
@@ -1087,28 +1159,6 @@ def discover_frontier_circuits(
                                 granularity="mlp_subbank",
                                 notes=f"mlp write-cluster ({len(sub_its)} units, reads={list(r_key)})",
                             ))
-
-            # Ejected constant-v OV units as local banks
-            if ejected_local_ov:
-                by_er: dict[tuple[str, ...], list[tuple[int, int, str]]] = {}
-                for h_e, c_e, u_e, rs_e in ejected_local_ov:
-                    by_er.setdefault(tuple(sorted(rs_e)), []).append((h_e, c_e, u_e))
-                for r_key, grp_e in by_er.items():
-                    u_e_list = [u for _, _, u in grp_e]
-                    candidates.append(CircuitCandidate(
-                        cid=_next_cid(f"L{l}_constv_ov"),
-                        layer=l,
-                        sublayer="attn",
-                        mixer="mlp",
-                        units=u_e_list,
-                        ov_channels=[(h_e, c_e) for h_e, c_e, _ in grp_e],
-                        read_streams=list(r_key),
-                        bank_dof=units_dof(lst, u_e_list, eps=eps),
-                        relp_score=sum(_unit_relp(u) for u in u_e_list),
-                        bank=bank_l,
-                        granularity="const_v_local",
-                        notes=f"ejected constant-v OV local bank ({len(u_e_list)} units, reads={list(r_key)})",
-                    ))
 
             # --- D. Coupled `(L attn + L mlp)` Joint Frontier Circuits (anti-FM3 across sublayers!) ---
             # When an attention circuit writes a soft/curved representation and layer `l`'s MLP bank

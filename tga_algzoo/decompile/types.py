@@ -29,6 +29,7 @@ class DecompileConfig:
     max_intermediate_tail_kl: float = 15.0    # relaxed tail KL for high-R^2 intermediate circuits feeding sharp unpeeled layers
     max_cum_kl: float | None = None           # None -> defaults to max_causal_kl (or kl_frac * H(p_orig))
     kl_frac: float | None = None              # optional dimensionless dial: max_cum_kl = kl_frac * H(p_orig)
+    val_frac: float = 0.5                     # held-out validation split fraction for causal gating
     min_local_r2: float = 0.70                # minimum R^2_{M_down} for algebraic/continuous circuits (anti-FM1)
     min_sparse_r2: float = 0.55               # minimum R^2_{M_down} for sparse LM token/n-gram features
     min_ctrl_ratio: float = 2.0               # require ctrl_kl >= min_ctrl_ratio * causal_kl (when ctrl_kl is non-trivial)
@@ -420,16 +421,7 @@ def tok_lit(
     encode_token: Any | None = None,
 ) -> Any:
     if use_str and decode_token is not None:
-        try:
-            s = str(decode_token(int(tid)))
-            if encode_token is not None:
-                ids = encode_token(s)
-                if len(ids) == 1 and int(ids[0]) == int(tid):
-                    return asm.StrLit(s)
-            else:
-                return asm.StrLit(s)
-        except Exception:
-            pass
+        return shrdlu.token_literal(int(tid), decode_token=decode_token, encode_token=encode_token)
     return int(tid)
 
 
@@ -469,6 +461,8 @@ def r2_multi(Y_true: np.ndarray, Y_pred: np.ndarray, M_sqrt: np.ndarray | None =
     if yt.ndim == 1:
         yt = yt[:, None]
         yp = yp[:, None]
+    if yt.shape[0] < 2:
+        return 0.0
     if M_sqrt is not None and yt.shape[-1] == M_sqrt.shape[-1]:
         yt = yt @ M_sqrt.T
         yp = yp @ M_sqrt.T
@@ -536,86 +530,119 @@ def features_from_sym(
     max_features: int = 64,
     feat_mode: str = "auto",
     embed_table: np.ndarray | None = None,
+    is_pos: bool = False,
+    force_has_none: bool | None = None,
+    fit_slice: int | None = None,
 ) -> tuple[np.ndarray, str, int | None]:
     """Convert a symbolic value array `[B, T]` or `[B, T, K]` into linear bridge features `[B, T, F]`.
 
     Returns `(feats [B, T, F], feat_kind, eff_domain)`.
+    When `fit_slice` is provided, inferred scale/domain/`has_none` statistics are computed strictly
+    on `[:fit_slice]` to avoid train/val leakage.
     """
-    arr = np.asarray(sym, dtype=np.float64)
+    arr = np.nan_to_num(np.asarray(sym, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     kind = normalize_kind(kind)
+    arr_fit = arr[:fit_slice] if (fit_slice is not None and fit_slice > 0) else arr
+    isn_fit = (
+        is_none[:fit_slice]
+        if (is_none is not None and fit_slice is not None and fit_slice > 0)
+        else is_none
+    )
+    if force_has_none is not None:
+        has_n = bool(force_has_none)
+    else:
+        has_n = isn_fit is not None and bool(np.any(isn_fit))
+    isn_arr = is_none if is_none is not None else np.zeros(arr.shape[:2], dtype=bool)
+
     if feat_mode == "clock":
-        scale = float(max(domain - 1, 1)) if (domain is not None and domain > 1) else max(float(arr.max()), 1.0)
-        u = np.nan_to_num(arr, nan=0.0) / scale
-        feats = np.stack([u, u * u, np.exp(-3.0 * u)], axis=-1)
+        scale = float(max(domain - 1, 1)) if (domain is not None and domain > 1) else max(float(arr_fit.max()) if arr_fit.size else 1.0, 1.0)
+        u = arr / scale
+        feats = np.stack([u, u * u, np.exp(-3.0 * np.clip(u, 0.0, 4.0))], axis=-1)
         return feats, "clock", domain
     if feat_mode == "curve":
-        a = np.nan_to_num(arr, nan=0.0)
-        has_n = is_none is not None and bool(np.any(is_none))
         if domain is not None and domain > 1:
-            u = a / float(domain - 1)
+            u = arr / float(domain - 1)
             cols = [u, u * u, np.exp(-3.0 * np.clip(u, 0.0, 4.0))]
         else:
-            cols = [a, np.tanh(a), a / np.sqrt(1.0 + a * a)]
+            cols = [arr, np.tanh(arr), arr / np.sqrt(1.0 + arr * arr)]
         if has_n:
-            cols = [np.where(is_none, 0.0, c) for c in cols]
-            cols.append(is_none.astype(np.float64))
+            cols = [np.where(isn_arr, 0.0, c) for c in cols]
+            cols.append(isn_arr.astype(np.float64))
         return np.stack(cols, axis=-1), "curve", domain
     if feat_mode == "scalar":
-        has_n = is_none is not None and bool(np.any(is_none))
         if has_n:
-            v_clean = np.where(is_none, 0.0, np.nan_to_num(arr, nan=0.0))
-            return np.stack([v_clean, is_none.astype(np.float64)], axis=-1), "scalar", domain
-        return np.nan_to_num(arr, nan=0.0)[..., None], "scalar", domain
+            v_clean = np.where(isn_arr, 0.0, arr)
+            return np.stack([v_clean, isn_arr.astype(np.float64)], axis=-1), "scalar", domain
+        return arr[..., None], "scalar", domain
     if kind == "vec" and arr.ndim == 3:
         K = arr.shape[-1]
         if K > max_features:
             return arr[..., :max_features], "vec", max_features
         return arr, "vec", K
-    if kind == "bool":
+    if kind == "bool" and feat_mode != "onehot":
         f = (arr > 0.5).astype(np.float64)[..., None]
         return f, "scalar", 2
-    if kind == "int":
-        iv = np.rint(np.nan_to_num(arr, nan=0.0)).astype(np.int64)
+    if kind == "int" or feat_mode in ("onehot", "embed"):
+        iv = np.rint(arr).astype(np.int64)
+        iv_fit = np.rint(arr_fit).astype(np.int64)
         dom = domain
         if dom is None:
-            valid = iv[~is_none] if is_none is not None else iv
-            dom = int(valid.max()) + 1 if valid.size > 0 and valid.min() >= 0 else 0
-        has_n = is_none is not None and bool(np.any(is_none))
+            valid_f = iv_fit[~isn_fit] if isn_fit is not None else iv_fit
+            dom = int(valid_f.max()) + 1 if valid_f.size > 0 and valid_f.min() >= 0 else 0
+        # Use frozen token embedding table ONLY for genuine non-positional token-domain streams
+        # whose width fits within `max_features` (prevents bridge_width rejection on d > 16 and 1.6GB casts!)
         if (
             embed_table is not None
+            and not is_pos
             and dom is not None
             and embed_table.ndim == 2
             and int(embed_table.shape[0]) == int(dom)
-            and (feat_mode == "embed" or (feat_mode == "auto" and dom > 6))
+            and int(embed_table.shape[1]) + (1 if has_n else 0) <= max_features
+            and (feat_mode == "embed" or (feat_mode == "auto" and dom > min(max_one_hot, max_features)))
         ):
-            emb = np.asarray(embed_table, dtype=np.float64)
-            valid_m = (~is_none) if is_none is not None else np.ones(iv.shape, dtype=bool)
+            valid_m = ~isn_arr
             clipped = np.clip(iv, 0, dom - 1)
-            ef = emb[clipped]
+            ef = np.asarray(embed_table[clipped], dtype=np.float64)
+            ef = np.where(valid_m[..., None], ef, 0.0)
             if has_n:
-                ef = np.where(valid_m[..., None], ef, 0.0)
-                ef = np.concatenate([ef, is_none.astype(np.float64)[..., None]], axis=-1)
+                ef = np.concatenate([ef, isn_arr.astype(np.float64)[..., None]], axis=-1)
             return ef, "embed", dom
-        if dom is not None and 2 <= dom <= min(max_one_hot, max_features):
+        if dom is not None and 2 <= dom and (dom + (1 if has_n else 0)) <= min(max_one_hot, max_features):
             oh = np.zeros((*iv.shape, dom + (1 if has_n else 0)), dtype=np.float64)
-            valid_m = (~is_none) if is_none is not None else np.ones(iv.shape, dtype=bool)
+            valid_m = ~isn_arr
             clipped = np.clip(iv, 0, dom - 1)
             idx_b, idx_t = np.nonzero(valid_m)
             oh[idx_b, idx_t, clipped[idx_b, idx_t]] = 1.0
             if has_n:
-                nb, nt = np.nonzero(is_none)
+                nb, nt = np.nonzero(isn_arr)
                 oh[nb, nt, dom] = 1.0
             return oh, "onehot", dom
         # Large or signed integer: 1D scalar + optional is_none indicator
+        v_clean = np.where(isn_arr, 0.0, arr)
         if has_n:
-            v_clean = np.where(is_none, 0.0, arr)
-            return np.stack([v_clean, is_none.astype(np.float64)], axis=-1), "scalar", dom
-        return arr[..., None], "scalar", dom
+            return np.stack([v_clean, isn_arr.astype(np.float64)], axis=-1), "scalar", dom
+        return v_clean[..., None], "scalar", dom
     # Default: real scalar (+ optional is_none indicator)
-    if is_none is not None and bool(np.any(is_none)):
-        v_clean = np.where(is_none, 0.0, arr)
-        return np.stack([v_clean, is_none.astype(np.float64)], axis=-1), "scalar", None
-    return np.nan_to_num(arr, nan=0.0)[..., None], "scalar", None
+    v_clean = np.where(isn_arr, 0.0, arr)
+    if has_n:
+        return np.stack([v_clean, isn_arr.astype(np.float64)], axis=-1), "scalar", None
+    return v_clean[..., None], "scalar", None
+
+
+def slice_env(
+    env: dict[str, shrdlu.StreamVal],
+    b_slice: slice,
+) -> dict[str, shrdlu.StreamVal]:
+    """Zero-copy batch slice of a `ledger_env` mapping so `eval_expr_in_env` keeps `use_env=True`."""
+    out: dict[str, shrdlu.StreamVal] = {}
+    for k, sv in env.items():
+        out[k] = shrdlu.StreamVal(
+            sv.data[b_slice],
+            sv.kind,
+            domain=sv.domain,
+            is_none=(sv.is_none[b_slice] if sv.is_none is not None else None),
+        )
+    return out
 
 
 def shift_array(arr: np.ndarray, lag: int, pad: float = 0.0) -> np.ndarray:

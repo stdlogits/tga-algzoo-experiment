@@ -25,6 +25,7 @@ from .types import (
     r2_multi,
     round_clean,
     shift_array,
+    slice_env,
     tensor_to_np,
     tok_lit,
 )
@@ -81,34 +82,56 @@ def _derive_binary_pred_on_stream(
         if float(((~b) == mask_2d).mean()) >= 0.92:
             return ["not", st.name], ~b
         return None
-    if st.kind == "int" and st.domain is not None and 2 <= st.domain <= 64:
+    if st.kind == "int" and st.domain is not None and st.domain >= 2:
         iv = np.rint(sym).astype(np.int64)
-        on_toks: list[int] = []
-        off_toks: list[int] = []
-        for v in range(st.domain):
-            mv = iv == v
-            if int(mv.sum()) < 3:
-                continue
-            r = float(mask_2d[mv].mean())
-            if r >= 0.85:
-                on_toks.append(v)
-            elif r <= 0.15:
-                off_toks.append(v)
-        if not on_toks or not off_toks:
+        valid_mask = (~st.is_none[:vs]) if (st.is_none is not None and st.is_none[:vs].shape == iv.shape) else np.ones(iv.shape, dtype=bool)
+        if st.domain <= 64:
+            on_toks: list[int] = []
+            off_toks: list[int] = []
+            for v in range(st.domain):
+                mv = (iv == v) & valid_mask
+                if int(mv.sum()) < 3:
+                    continue
+                r = float(mask_2d[mv].mean())
+                if r >= 0.85:
+                    on_toks.append(v)
+                elif r <= 0.15:
+                    off_toks.append(v)
+            if not on_toks or not off_toks:
+                return None
+            pred_m = np.isin(iv, on_toks) & valid_mask
+            if float((pred_m == mask_2d).mean()) < 0.90:
+                return None
+            # Prefer compact range inequalities `<` / `>=` when contiguous
+            if on_toks == list(range(0, max(on_toks) + 1)) and max(on_toks) + 1 < st.domain:
+                return ["<", st.name, max(on_toks) + 1], pred_m
+            if on_toks == list(range(min(on_toks), st.domain)) and min(on_toks) > 0:
+                return [">=", st.name, min(on_toks)], pred_m
+            if len(on_toks) <= max_set:
+                return in_set_expr(st.name, on_toks, use_str=use_str, decode_token=decode_token, encode_token=encode_token), pred_m
+            if len(off_toks) <= max_set:
+                return ["not", in_set_expr(st.name, off_toks, use_str=use_str, decode_token=decode_token, encode_token=encode_token)], pred_m
             return None
-        pred_m = np.isin(iv, on_toks)
-        if float((pred_m == mask_2d).mean()) < 0.90:
+        else:
+            # Large-vocab LM sparse token-set derivation from observed tokens on `mask_2d` (zero O(V) loop!)
+            on_vals = iv[mask_2d & valid_mask]
+            if on_vals.size < 3:
+                return None
+            uniq_on, cnt_on = np.unique(on_vals, return_counts=True)
+            ord_on = np.argsort(cnt_on)[::-1]
+            on_toks = []
+            for idx in ord_on[: max_set * 2]:
+                tok = int(uniq_on[idx])
+                mv = (iv == tok) & valid_mask
+                if int(mv.sum()) >= 3 and float(mask_2d[mv].mean()) >= 0.85:
+                    on_toks.append(tok)
+                    if len(on_toks) >= max_set:
+                        break
+            if on_toks:
+                pred_m = np.isin(iv, on_toks) & valid_mask
+                if float((pred_m == mask_2d).mean()) >= 0.90:
+                    return in_set_expr(st.name, on_toks, use_str=use_str, decode_token=decode_token, encode_token=encode_token), pred_m
             return None
-        # Prefer compact range inequalities `<` / `>=` when contiguous
-        if on_toks == list(range(0, max(on_toks) + 1)) and max(on_toks) + 1 < st.domain:
-            return ["<", st.name, max(on_toks) + 1], pred_m
-        if on_toks == list(range(min(on_toks), st.domain)) and min(on_toks) > 0:
-            return [">=", st.name, min(on_toks)], pred_m
-        if len(on_toks) <= max_set:
-            return in_set_expr(st.name, on_toks, use_str=use_str, decode_token=decode_token, encode_token=encode_token), pred_m
-        if len(off_toks) <= max_set:
-            return ["not", in_set_expr(st.name, off_toks, use_str=use_str, decode_token=decode_token, encode_token=encode_token)], pred_m
-        return None
     if st.kind == "real":
         # 1D threshold sweep on sorted quantiles
         vals = sym.ravel()
@@ -139,9 +162,18 @@ def _score_expr_on_delta(
     cfg: DecompileConfig,
     *,
     feat_mode: str = "auto",
+    is_pos: bool = False,
+    env_tr: dict[str, shrdlu.StreamVal] | None = None,
+    sv_cache: dict[str, Any] | None = None,
 ) -> float:
     """Fast train-split internal CV R^2_{M_down} score for ranking proposals within a candidate."""
-    sv = state.eval_stream_for_batch(expr, x_tr)
+    if sv_cache is not None:
+        ekey = shrdlu.format_expr(expr, width=10_000)
+        if ekey not in sv_cache:
+            sv_cache[ekey] = state.eval_stream_for_batch(expr, x_tr, env=env_tr)
+        sv = sv_cache[ekey]
+    else:
+        sv = state.eval_stream_for_batch(expr, x_tr, env=env_tr)
     if sv is None:
         return -1.0
     sym = sv.data.detach().cpu().numpy().astype(np.float64)
@@ -153,16 +185,18 @@ def _score_expr_on_delta(
             isn = isn[:, -1:]
     if sym.shape[:2] != (B_tr, Tq):
         return -1.0
+    use_split = B_tr >= 2
+    half = B_tr // 2 if use_split else B_tr
     feats, _, _ = features_from_sym(
         sym, kind, domain if domain is not None else sv.domain, isn,
         max_one_hot=cfg.max_discrete_table, max_features=cfg.max_bridge_features,
-        feat_mode=feat_mode, embed_table=state.orig.embed,
+        feat_mode=feat_mode, embed_table=state.orig.embed, is_pos=is_pos,
+        fit_slice=(half if use_split else None),
     )
-    half = max(1, B_tr // 2)
-    X0 = feats[:half].reshape(-1, feats.shape[-1])
-    X1 = feats[half:].reshape(-1, feats.shape[-1])
-    Y0 = delta_tr[:half].reshape(-1, d)
-    Y1 = delta_tr[half:].reshape(-1, d)
+    X0 = (feats[:half] if use_split else feats).reshape(-1, feats.shape[-1])
+    X1 = (feats[half:] if use_split else feats).reshape(-1, feats.shape[-1])
+    Y0 = (delta_tr[:half] if use_split else delta_tr).reshape(-1, d)
+    Y1 = (delta_tr[half:] if use_split else delta_tr).reshape(-1, d)
     W, b = fit_linear_map(X0, Y0)
     return r2_multi(Y1, X1 @ W + b, M_sqrt)
 
@@ -198,7 +232,6 @@ def lift_bgdn_candidate(
     alpha_all = tensor_to_np(l_run["alpha"][:vs], np.float64)    # [B, T, H]
     beta_all = tensor_to_np(l_run["beta"][:vs], np.float64)      # [B, T, H]
     k_all = tensor_to_np(l_run["k"][:vs], np.float64)            # [B, T, H, D]
-    q_all = tensor_to_np(l_run["q_routed"][:vs], np.float64)     # [B, T, H, D]
     o_all = tensor_to_np(l_run["o"][:vs], np.float64)            # [B, T, H, D]
     out_raw_all = tensor_to_np(l_run["out_raw"][:vs], np.float64) if "out_raw" in l_run else None
 
@@ -231,7 +264,7 @@ def lift_bgdn_candidate(
             feat_mode=feat_mode,
         ))
 
-    # --- Compute true DeltaNet effective recurrence across cand's heads ---
+    # --- Compute true DeltaNet effective recurrence across ALL cand's heads (anti-FM3!) ---
     h0 = hs[0]
     a_h = alpha_all[:, :, h0]
     b_h = beta_all[:, :, h0]
@@ -243,6 +276,18 @@ def lift_bgdn_candidate(
     alpha_med = float(np.median(a_h))
     beta_med = float(np.median(b_h))
     beta_q90 = float(np.quantile(b_h, 0.90))
+    if len(hs) >= 2:
+        # Aggregate regime indicators across all heads in cross-head circuit
+        rho_list = []
+        for hi in hs:
+            ai, bi = alpha_all[:, :, hi], beta_all[:, :, hi]
+            ki = k_all[:, :, hi, :]
+            kdi = np.sum(ki[:, 1:] * ki[:, :-1], axis=-1) if T >= 2 else np.ones((vs, 1))
+            rho_i = float(np.median(ai[:, 1:] * (1.0 - bi[:, 1:] * (kdi ** 2)))) if T >= 2 else float(np.median(ai))
+            rho_list.append(rho_i)
+            alpha_med = max(alpha_med, float(np.median(ai)))
+            beta_q90 = max(beta_q90, float(np.quantile(bi, 0.90)))
+        rho_eff = max(rho_list, key=lambda r: abs(r))
 
     # Collect candidate parent streams from read_streams + fallback to input stream
     cand_parents: list[Stream] = [
@@ -283,10 +328,11 @@ def lift_bgdn_candidate(
         pos_mean = delta_tr.mean(axis=0, keepdims=True)
         pos_r2 = float(np.var(pos_mean) / max(tot_v, 1e-12))
         if pos_r2 >= 0.80 and Tq == T:
-            # Check nearest-centroid position distinguishability -> `(step-index)`
+            # Check nearest-centroid position distinguishability -> `(step-index)` via O(vs*T^2) GEMM (avoids [vs,T,T,d] OOM!)
             centroids = pos_mean[0]  # [T, d]
-            dists = np.sum((delta_tr[:, :, None, :] - centroids[None, None, :, :]) ** 2, axis=-1)
-            pos_acc = float((np.argmin(dists, axis=-1) == np.arange(T)[None, :]).mean())
+            c_norm2 = np.sum(centroids * centroids, axis=-1)  # [T]
+            scores_pos = (2.0 * (delta_tr.reshape(-1, lst.d) @ centroids.T) - c_norm2[None, :]).reshape(vs, T, T)
+            pos_acc = float((np.argmax(scores_pos, axis=-1) == np.arange(T)[None, :]).mean())
             if pos_acc >= 0.85:
                 _propose(["step-index"], "int", T, is_pos=True, is_pos_clock=True, notes=f"bgdn NoPE step-index (acc={pos_acc:.2f})", feat_mode="clock")
                 if T <= 10:
@@ -656,6 +702,8 @@ def lift_bgdn_candidate(
                         best_pa: tuple[float, int] | None = None
                         for v in range(V_d):
                             pa_v = np.maximum.accumulate((iv == v).astype(np.float64), axis=1)
+                            if oc.shape[1] == 1 and pa_v.shape[1] > 1:
+                                pa_v = pa_v[:, -1:]
                             cc = abs(corr_1d(oc, pa_v))
                             if cc >= 0.75 and (best_pa is None or cc > best_pa[0]):
                                 best_pa = (cc, v)
@@ -679,7 +727,8 @@ def lift_bgdn_candidate(
                                 _propose(["prefix-parity", ["=", st.name, 0]], "bool", 2, notes="bgdn neg-eig binary parity(0)")
                     # Multi-channel vector histogram / distinct-set indicator vector
                     if len(cand.ov_channels) >= 2 and V_d <= 16:
-                        _propose(["hist", st.name], "vec", V_d, notes="bgdn causal hist")
+                        if lst.arch != "bgdn":
+                            _propose(["hist", st.name], "vec", V_d, notes="bgdn causal hist")
                         _propose(["prefix-sum", ["one-hot", st.name, V_d]], "vec", V_d, notes="bgdn causal prefix-sum one-hot")
                         _propose(
                             ["vec-of", ["i", V_d], ["if", ["prefix-any?", ["=", st.name, "i"]], 1.0, 0.0]],
@@ -868,10 +917,15 @@ def lift_bgdn_candidate(
                     "vec", st_k.domain, notes="bgdn set-membership scan-dict vec",
                 )
 
-    # Rank proposals on train split using M_down-weighted CV R^2 and MDL tiebreaking
+    # Rank proposals on train split using M_down-weighted CV R^2 and MDL tiebreaking (reusing `env_tr` + AST cache!)
+    env_tr = slice_env(state.ledger_env, slice(0, vs)) if state.ledger_env else None
+    sv_cache: dict[str, Any] = {}
     scored: list[tuple[float, LiftProposal]] = []
     for prop in proposals:
-        r2_s = _score_expr_on_delta(state, x_tr, prop.expr, prop.kind, prop.domain, delta_tr, M_sqrt, cfg, feat_mode=prop.feat_mode)
+        r2_s = _score_expr_on_delta(
+            state, x_tr, prop.expr, prop.kind, prop.domain, delta_tr, M_sqrt, cfg,
+            feat_mode=prop.feat_mode, is_pos=prop.is_pos, env_tr=env_tr, sv_cache=sv_cache,
+        )
         if r2_s >= 0.45:
             dom_pen = 0.0
             if prop.kind == "int" and prop.feat_mode not in ("scalar", "embed", "clock", "curve") and prop.domain is not None and prop.domain > 2:

@@ -22,6 +22,7 @@ from .types import (
     in_set_expr,
     r2_multi,
     round_clean,
+    slice_env,
     tensor_to_np,
 )
 
@@ -194,8 +195,8 @@ def _derive_kernel_scores_from_surface(
     S_c = _row_center(S_comb if S_comb is not None else logA, valid_mask)
     logA_c = _row_center(logA, valid_mask)
 
-    # Identify known positional stream (APE `pos` or lifted NoPE `step-index`)
-    pos_st = next((st for st in ledger.values() if st.is_pos_clock), None)
+    # Identify known strictly-upstream positional stream (APE `pos` or lifted NoPE `step-index`)
+    pos_st = next((st for st in ledger.values() if st.is_pos_clock and st.layer < cand.layer), None)
     can_cur_pos = (lst.arch != "btga") or lst.pos_embed
     cp_ex: Any = pos_st.name if pos_st is not None else ("pos" if (lst.arch == "btga" and lst.pos_embed) else (["cur-pos"] if can_cur_pos else None))
 
@@ -229,9 +230,9 @@ def _derive_kernel_scores_from_surface(
     for nm, _ in cand.port_reads.get("k", ()):
         if nm in ledger and nm != "one" and ledger[nm] not in k_cands:
             k_cands.append(ledger[nm])
-    # Always include all non-trivial ledger streams if port_reads was sparse (e.g. merged heads)
+    # Always include all strictly upstream non-trivial ledger streams if port_reads was sparse (e.g. merged heads)
     for st in ledger.values():
-        if st.name == "one" or st.sym.ndim != 2:
+        if st.name == "one" or st.sym.ndim != 2 or st.layer >= cand.layer:
             continue
         if st not in q_cands and len(q_cands) < 5:
             q_cands.append(st)
@@ -383,7 +384,6 @@ def _derive_kernel_scores_from_surface(
             if abs(c_lt) >= 0.72:
                 op_c = "<" if c_lt > 0 else ">"
                 if lst.causal and cp_ex is not None and Tq == T:
-                    past_m = (np.arange(T)[None, None, :] < np.arange(T)[None, :, None]) & ((dv < 0) if c_lt > 0 else (dv > 0))
                     # Check nearest-smaller/greater (strictly from the `op_c` geometry!)
                     mask_2d = (kv[:, None, :] < qu[:, :, None]) if c_lt > 0 else (kv[:, None, :] > qu[:, :, None])
                     mask_p = mask_2d & (np.arange(T)[None, None, :] < np.arange(T)[None, :, None])
@@ -465,20 +465,20 @@ def _derive_kernels_from_Bh(
     """
     if "q" not in l_run or "k" not in l_run or not cand.heads:
         return []
-    pos_st = next((st for st in ledger.values() if st.is_pos_clock), None)
+    pos_st = next((st for st in ledger.values() if st.is_pos_clock and st.layer < cand.layer), None)
     can_cur_pos = (lst.arch != "btga") or lst.pos_embed
     cp_ex: Any = pos_st.name if pos_st is not None else ("pos" if (lst.arch == "btga" and lst.pos_embed) else (["cur-pos"] if can_cur_pos else None))
 
     q_cands: list[Stream] = []
     k_cands: list[Stream] = []
     for nm, _ in cand.port_reads.get("q", ()):
-        if nm in ledger and nm != "one" and ledger[nm] not in q_cands:
+        if nm in ledger and nm != "one" and ledger[nm].layer < cand.layer and ledger[nm] not in q_cands:
             q_cands.append(ledger[nm])
     for nm, _ in cand.port_reads.get("k", ()):
-        if nm in ledger and nm != "one" and ledger[nm] not in k_cands:
+        if nm in ledger and nm != "one" and ledger[nm].layer < cand.layer and ledger[nm] not in k_cands:
             k_cands.append(ledger[nm])
     for st in ledger.values():
-        if st.name == "one" or st.sym.ndim != 2:
+        if st.name == "one" or st.sym.ndim != 2 or st.layer >= cand.layer:
             continue
         if st not in q_cands and len(q_cands) < 5:
             q_cands.append(st)
@@ -568,6 +568,11 @@ def _derive_kernels_from_Bh(
                 qu_b = np.broadcast_to(qu[:, :, None], (vs, Tq, T))
                 kv_b = np.broadcast_to(kv[:, None, :], (vs, Tq, T))
                 vm = valid_mask & (qu_b >= 0) & (qu_b < U_dom) & (kv_b >= 0) & (kv_b < V_dom)
+                if qs.is_none is not None:
+                    q_ok = ~qs.is_none[:vs, -1:] if (Tq == 1 and qs.is_none.shape[1] > 1) else ~qs.is_none[:vs]
+                    vm = vm & q_ok[:, :, None]
+                if ks.is_none is not None:
+                    vm = vm & (~ks.is_none[:vs])[:, None, :]
                 if int(vm.sum()) < 16:
                     continue
                 M_sum = np.zeros((U_dom, V_dom), dtype=np.float64)
@@ -643,12 +648,13 @@ def lift_btga_candidate(
         delta_tr = delta_tr[:, -1:]
     Tq = delta_tr.shape[1]
 
-    A_all = tensor_to_np(l_run["A"][:vs], np.float64)  # [B, H, Tq_raw, T]
-    if Tq == 1 and A_all.shape[2] > 1:
-        A_all = A_all[:, :, -1:, :]
     hs = cand.heads
     if not hs:
         return []
+    # Slice only candidate heads on-device before converting to NumPy (avoids copying all H heads!)
+    A_sub = tensor_to_np(l_run["A"][:vs, hs], np.float64)  # [B, len(hs), Tq_raw, T]
+    if Tq == 1 and A_sub.shape[2] > 1:
+        A_sub = A_sub[:, :, -1:, :]
 
     # Build valid-key mask
     if lst.causal:
@@ -660,33 +666,30 @@ def lift_btga_candidate(
         valid_mask = np.ones((vs, Tq, T), dtype=bool)
 
     # Combine attention matrices across heads weighted by each head's per-position gated OV write norm in M_down!
-    # For split-head gated lookups (where W_g activates each head on its own query partition),
-    # weighting A_h(b, q, :) by ||(ov_h(b, q) @ W_o) @ M_sqrt^T||_2 recovers the exact unified routing surface!
     D = ly.head_dim
-    ov_all = tensor_to_np(l_run["ov"][:vs], np.float64)
-    if Tq == 1 and ov_all.shape[1] > 1:
-        ov_all = ov_all[:, -1:, :]
     h_weights = []
     w_bh = np.zeros((vs, Tq, len(hs)), dtype=np.float64)
+    ov_ten = l_run["ov"][:vs, -1:] if (Tq == 1 and l_run["ov"].shape[1] > 1) else l_run["ov"][:vs]
     for i, hi in enumerate(hs):
         cs_h = [c for h2, c in cand.ov_channels if h2 == hi]
         if cs_h:
             cols_h = [hi * D + c for c in cs_h]
             W_h = np.stack([ly.ov[hi, c, 2].astype(np.float64) for c in cs_h], axis=0)
-            h_weights.append(max(1e-6, float(np.linalg.norm(W_h @ M_sqrt.T))))
-            d_h = (ov_all[:, :, cols_h] @ W_h) @ M_sqrt.T
-            w_bh[:, :, i] = np.linalg.norm(d_h, axis=-1)
+            W_hM = W_h @ M_sqrt.T  # [k_h, r_M] — skips [B, T, d] intermediate!
+            h_weights.append(max(1e-6, float(np.linalg.norm(W_hM))))
+            ov_h = tensor_to_np(ov_ten[:, :, cols_h], np.float64)
+            w_bh[:, :, i] = np.linalg.norm(ov_h @ W_hM, axis=-1)
         else:
             h_weights.append(1e-6)
     hw = np.asarray(h_weights, dtype=np.float64)
     hw = hw / hw.sum()
     if len(hs) == 1:
         w_eff = np.ones((vs, Tq, 1), dtype=np.float64)
-        A_comb = A_all[:, hs[0]]
+        A_comb = A_sub[:, 0]
     else:
         w_sum = w_bh.sum(axis=-1, keepdims=True)
         w_eff = np.where(w_sum > 1e-8, w_bh / np.maximum(w_sum, 1e-8), hw[None, None, :])
-        A_comb = sum(w_eff[:, :, i : i + 1] * A_all[:, hi] for i, hi in enumerate(hs))  # [B, Tq, T]
+        A_comb = np.einsum("bqh,bhqk->bqk", w_eff, A_sub)
 
     # Single-head exact bilinear score surface `S_h` when len(hs) == 1
     S_comb: np.ndarray | None = None
@@ -708,13 +711,13 @@ def lift_btga_candidate(
                 seen_k.add(kk)
                 kernels.append(k_item)
 
-    # Collect candidate value streams from v port reads + ledger
+    # Collect candidate value streams from v port reads + strictly upstream ledger streams
     val_streams: list[Stream] = []
     for nm, _ in cand.port_reads.get("v", ()):
-        if nm in state.ledger and nm != "one" and state.ledger[nm] not in val_streams:
+        if nm in state.ledger and nm != "one" and state.ledger[nm].layer < cand.layer and state.ledger[nm] not in val_streams:
             val_streams.append(state.ledger[nm])
     for st in state.ledger.values():
-        if st.name != "one" and st.sym.ndim == 2 and st not in val_streams and len(val_streams) < 5:
+        if st.name != "one" and st.sym.ndim == 2 and st.layer < cand.layer and st not in val_streams and len(val_streams) < 5:
             val_streams.append(st)
 
     # Check shared W_g gate stream for gated-OV patterns (disjoint `count-of`, continuous `rank`, or harmonic quadrature!)
@@ -795,55 +798,60 @@ def lift_btga_candidate(
     # Derived directly from 2D discrete Fourier spectral energy of `delta_tr(a, b)` when `W_g` and `W_v`
     # read the same cyclic discrete stream `in` (zero `T == 2` task hack: checks spectral concentration
     # on sum-frequency `k*(a + b) mod p` vs difference-frequency `k*(a - b) mod p`!)
+    env_tr = slice_env(state.ledger_env, slice(0, vs)) if state.ledger_env else None
     if len(cand.ov_channels) >= 2 and "in" in state.ledger:
         in_st = state.ledger["in"]
         p = in_st.domain
         if p is not None and 3 <= p <= cfg.max_discrete_table and in_st.sym.ndim == 2:
-            # Check if a shifted/gathered companion stream `s_other` exists, OR `A_comb` cleanly fetches another position
+            # Check if a shifted/gathered strictly-upstream companion stream `s_other` exists, OR `A_comb` cleanly fetches another position
             iv = np.clip(np.rint(in_st.sym[:vs]).astype(np.int64), 0, p - 1)
             other_cands: list[tuple[Any, np.ndarray]] = []
             for st_o in state.ledger.values():
-                if st_o.name != "in" and st_o.kind == "int" and st_o.domain == p and st_o.sym.ndim == 2:
+                if st_o.name != "in" and st_o.layer < cand.layer and st_o.kind == "int" and st_o.domain == p and st_o.sym.ndim == 2:
                     ov_o = np.clip(np.rint(st_o.sym[:vs, -1:] if (Tq == 1 and st_o.sym.shape[1] > 1) else st_o.sym[:vs]).astype(np.int64), 0, p - 1)
                     other_cands.append((st_o.name, ov_o))
             # Companion streams: strictly from Ledger streams or derived hard attention kernels (no T == 2 special case)
             for sc_ex, is_hard, is_bool_f, _ in kernels:
                 if is_hard and sc_ex != 0 and len(other_cands) < 4:
                     ex_k: Any = ["attend", ["j"], sc_ex, ["at", "j", "in"], "'none"] if is_bool_f else ["attend", ["j"], sc_ex, ["at", "j", "in"]]
-                    sv_k = state.eval_stream_for_batch(ex_k, x_tr)
+                    sv_k = state.eval_stream_for_batch(ex_k, x_tr, env=env_tr)
                     if sv_k is not None and sv_k.kind == "int":
                         ko = np.clip(np.rint(sv_k.data.detach().cpu().numpy()).astype(np.int64), 0, p - 1)
                         if Tq == 1 and ko.shape[1] > 1:
                             ko = ko[:, -1:]
                         other_cands.append((ex_k, ko))
             cur_iv = iv[:, -1:] if Tq == 1 else iv
+            half_b = max(1, vs // 2) if vs >= 2 else 0
             for o_ex, o_iv in other_cands:
-                if o_iv.shape != cur_iv.shape:
+                if o_iv.shape != cur_iv.shape or vs < 2:
                     continue
                 # Spectral test: does `(cur_iv + o_iv) % p` explain `delta_tr` in M_down with much higher R^2 than `(cur_iv - o_iv) % p`?
-                s_sum = ((cur_iv + o_iv) % p).ravel()
-                s_dif = ((cur_iv - o_iv) % p).ravel()
+                s_sum = (cur_iv + o_iv) % p
+                s_dif = (cur_iv - o_iv) % p
                 if len(np.unique(s_sum)) >= min(p, 4):
-                    oh_s = np.eye(p, dtype=np.float64)[s_sum]
-                    oh_d = np.eye(p, dtype=np.float64)[s_dif]
-                    Y_f = delta_tr.reshape(-1, lst.d)
-                    half = max(1, len(Y_f) // 2)
-                    Ws, bs = fit_linear_map(oh_s[:half], Y_f[:half])
-                    Wd, bd = fit_linear_map(oh_d[:half], Y_f[:half])
-                    r2_s = r2_multi(Y_f[half:], oh_s[half:] @ Ws + bs, M_sqrt)
-                    r2_d = r2_multi(Y_f[half:], oh_d[half:] @ Wd + bd, M_sqrt)
+                    oh_s0 = np.eye(p, dtype=np.float64)[s_sum[:half_b].ravel()]
+                    oh_s1 = np.eye(p, dtype=np.float64)[s_sum[half_b:].ravel()]
+                    oh_d0 = np.eye(p, dtype=np.float64)[s_dif[:half_b].ravel()]
+                    oh_d1 = np.eye(p, dtype=np.float64)[s_dif[half_b:].ravel()]
+                    Yf0 = delta_tr[:half_b].reshape(-1, lst.d)
+                    Yf1 = delta_tr[half_b:].reshape(-1, lst.d)
+                    Ws, bs = fit_linear_map(oh_s0, Yf0)
+                    Wd, bd = fit_linear_map(oh_d0, Yf0)
+                    r2_s = r2_multi(Yf1, oh_s1 @ Ws + bs, M_sqrt)
+                    r2_d = r2_multi(Yf1, oh_d1 @ Wd + bd, M_sqrt)
                     if r2_s >= 0.65 and r2_s > r2_d + 0.30:
                         _propose(["%", ["+", o_ex, "in"], p], "int", p, notes=f"btga Fourier quadrature Z_{p} (r2={r2_s:.2f})")
                     elif r2_d >= 0.65 and r2_d > r2_s + 0.30:
                         _propose(["%", ["-", "in", o_ex], p], "int", p, notes=f"btga Fourier diff Z_{p} (r2={r2_d:.2f})")
 
-    # Rank proposals on train split in M_down metric
+    # Rank proposals on train split in M_down metric (reusing sliced `env_tr` + state AST cache!)
     scored: list[tuple[float, LiftProposal]] = []
-    half = max(1, vs // 2)
-    Y0 = delta_tr[:half].reshape(-1, lst.d)
-    Y1 = delta_tr[half:].reshape(-1, lst.d)
+    use_split = vs >= 2
+    half = vs // 2 if use_split else vs
+    Y0 = (delta_tr[:half] if use_split else delta_tr).reshape(-1, lst.d)
+    Y1 = (delta_tr[half:] if use_split else delta_tr).reshape(-1, lst.d)
     for prop in proposals:
-        sv = state.eval_stream_for_batch(prop.expr, x_tr)
+        sv = state.eval_stream_for_batch(prop.expr, x_tr, env=env_tr)
         if sv is None:
             continue
         sym = sv.data.detach().cpu().numpy().astype(np.float64)
@@ -857,10 +865,11 @@ def lift_btga_candidate(
         feats, _, _ = features_from_sym(
             sym, prop.kind, prop.domain if prop.domain is not None else sv.domain, isn,
             max_one_hot=cfg.max_discrete_table, max_features=cfg.max_bridge_features,
-            feat_mode=prop.feat_mode, embed_table=lst.embed,
+            feat_mode=prop.feat_mode, embed_table=lst.embed, is_pos=prop.is_pos,
+            fit_slice=(half if use_split else None),
         )
-        X0 = feats[:half].reshape(-1, feats.shape[-1])
-        X1 = feats[half:].reshape(-1, feats.shape[-1])
+        X0 = (feats[:half] if use_split else feats).reshape(-1, feats.shape[-1])
+        X1 = (feats[half:] if use_split else feats).reshape(-1, feats.shape[-1])
         W, b = fit_linear_map(X0, Y0)
         r2_s = r2_multi(Y1, X1 @ W + b, M_sqrt)
         if r2_s >= 0.45:

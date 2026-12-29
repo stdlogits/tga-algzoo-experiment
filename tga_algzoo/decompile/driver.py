@@ -36,7 +36,7 @@ from .types import (
     prune_dead_bindings,
     tensor_to_np,
 )
-from .verify import verify_and_build_circuit
+from .verify import _compute_cand_site_deltas, verify_and_build_circuit
 
 
 def _sync_state_batch(
@@ -44,38 +44,39 @@ def _sync_state_batch(
     x: torch.Tensor,
     dev: torch.device,
     dt: torch.dtype,
+    *,
+    base_run: interp.Run | None = None,
 ) -> interp.Run:
     """Ensure `state` has Layer-0 input ledger and evaluated committed streams for batch `x`."""
     B, T = int(x.shape[0]), int(x.shape[1])
-    base_run = state.init_input_ledger(x, dev, dt)
+    if base_run is None or state._ledger_x_key != state._batch_key(x) or not state.ledger:
+        base_run = state.init_input_ledger(x, dev, dt)
     if state.circuits:
+        from .types import Stream, features_from_sym, normalize_kind
         for cc in state.circuits:
-            sv = state.eval_stream_for_batch(cc.expr, x)
+            sv = state.ledger_env.get(cc.name)
+            if sv is None or int(sv.data.shape[0]) != B or int(sv.data.shape[1]) != T:
+                sv = state.eval_stream_for_batch(cc.expr, x)
             if sv is not None:
                 state.ledger_env[cc.name] = sv
-                if cc.name in state.ledger:
-                    state.ledger[cc.name].sym = sv.data.detach().cpu().numpy().astype(np.float64)
-                    state.ledger[cc.name].is_none = (
-                        sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
-                    )
+                sym_np = sv.data.detach().cpu().numpy().astype(np.float64)
+                isn_np = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
+                if cc.name in state.ledger and state.ledger[cc.name].sym.shape[:2] == (B, T):
+                    state.ledger[cc.name].sym = sym_np
+                    state.ledger[cc.name].is_none = isn_np
                 else:
-                    # Reconstruct lightweight Stream entry (e.g. after DecompileState.load)
-                    sym_np = sv.data.detach().cpu().numpy().astype(np.float64)
-                    isn_np = sv.is_none.detach().cpu().numpy() if sv.is_none is not None else None
-                    # Reconstruct delta from fitted bridges for downstream read attribution
+                    # Reconstruct total bridge delta across ALL bridges (handles joint attn+mlp circuits too!)
                     delta = np.zeros((B, T, state.orig.d), dtype=np.float32)
-                    if cc.bridges:
-                        inj_c = state.build_inject_resid(
-                            x, dev=torch.device("cpu"), dt=torch.float32,
-                            extra_circuits=[],
-                        )
-                        # Compute just this circuit's bridge contribution
-                        from .types import features_from_sym
-                        br = cc.bridges[0]
+                    eff_kind = normalize_kind(cc.kind or sv.kind)
+                    for br in cc.bridges:
+                        fmode = br.feat_kind if br.feat_kind in ("scalar", "onehot", "embed", "clock", "curve") else "auto"
+                        emb_tab = state.orig.embed if (fmode == "embed" and state.orig.embed is not None) else None
                         feats, _, _ = features_from_sym(
-                            sym_np, sv.kind, br.domain if br.domain is not None else sv.domain,
+                            sym_np, eff_kind, br.domain if br.domain is not None else sv.domain,
                             isn_np, max_one_hot=max(64, int(br.W.shape[0])),
                             max_features=max(64, int(br.W.shape[0])),
+                            feat_mode=fmode, embed_table=emb_tab,
+                            is_pos=cc.is_pos, force_has_none=br.has_none,
                         )
                         F_w = int(br.W.shape[0])
                         if feats.shape[-1] < F_w:
@@ -85,13 +86,12 @@ def _sync_state_batch(
                             feats = feats[..., :F_w]
                         d_br = (feats @ br.W.astype(np.float64) + br.b.astype(np.float64)).astype(np.float32)
                         if d_br.shape[:2] == (B, T):
-                            delta = d_br
+                            delta = delta + d_br
                         elif d_br.shape[1] == 1:
-                            delta[:, -1:] = d_br
-                    from .types import Stream, normalize_kind
+                            delta[:, -1:] = delta[:, -1:] + d_br
                     state.ledger[cc.name] = Stream(
                         name=cc.name,
-                        kind=normalize_kind(cc.kind),
+                        kind=eff_kind,
                         expr=cc.expr,
                         delta=delta,
                         sym=sym_np,
@@ -117,7 +117,7 @@ def _propose_for_candidate(
     cfg: DecompileConfig,
 ) -> list[LiftProposal]:
     """Dispatch a frontier candidate to its physics lifter (no search menus)."""
-    if cand.sublayer in ("router", "mlp"):
+    if cand.sublayer in ("router", "mlp") or cand.mixer == "mlp":
         return lift_local_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
     ly = state.remainder.layers[cand.layer]
     if cand.sublayer == "joint":
@@ -170,20 +170,15 @@ def peel_step(
     dev, dt = resolve_eval_device_dtype(cfg.device, cfg.dtype, fallback_device=torch.device("cpu"))
     rng = rng or np.random.default_rng(cfg.seed + state.round_idx * 997)
     B, T = int(x.shape[0]), int(x.shape[1])
-    frac = 0.5 if cfg.kl_frac is None else float(cfg.kl_frac)
-    vs = max(1, min(B - 1, int(round(B * (1.0 - frac))))) if B >= 2 else 1
+    vfrac = float(np.clip(cfg.val_frac, 0.1, 0.9))
+    vs = max(1, min(B - 1, int(round(B * (1.0 - vfrac))))) if B >= 2 else 1
+    val_sl = slice(vs, B) if B >= 2 else slice(0, B)
     x_tr = x[:vs]
-    x_val = x[vs:]
+    x_val = x[val_sl]
     is_scalar = state.orig.out == 1
     use_hidden = state.orig.out >= 4096
 
-    if base_run is None or not state.ledger:
-        base_run = _sync_state_batch(state, x, dev, dt)
-    else:
-        # Ensure newly loaded circuits have ledger_env entries matching `x`
-        first_key = "in" if state.orig.vocab is not None else "x"
-        if first_key not in state.ledger or state.ledger[first_key].sym.shape[:2] != (B, T):
-            base_run = _sync_state_batch(state, x, dev, dt)
+    base_run = _sync_state_batch(state, x, dev, dt, base_run=base_run)
 
     if state.remainder_units == 0:
         return {
@@ -191,6 +186,7 @@ def peel_step(
             "committed": [],
             "rejected": [],
             "edges_traced": 0,
+            "edges": [],
             "remainder_units": 0,
             "hole_fraction": 0.0,
         }
@@ -198,70 +194,144 @@ def peel_step(
     prep_orig, prep_rem = state.ensure_prepared(dev, dt)
     reads_ref: torch.Tensor | None = None
     if use_hidden:
-        reads_ref = torch.as_tensor(state.orig.reads, device=dev, dtype=dt)
-    ref_out_val = base_run.logits[vs:]
+        reads_ref = prep_orig.reads if prep_orig.reads is not None else torch.as_tensor(state.orig.reads, device=dev, dtype=dt)
+    ref_out_val = base_run.logits[val_sl]
     if use_hidden and ref_hidden_stats is None and reads_ref is not None:
         ref_hidden_stats = rslens_kl.precompute_hidden_kl_ref_from_hidden(ref_out_val, reads_ref)
-    pos_mask_val = pos_mask[vs:] if (pos_mask is not None and pos_mask.shape[0] == B) else pos_mask
+    pos_mask_val = pos_mask[val_sl] if (pos_mask is not None and pos_mask.shape[0] == B) else pos_mask
 
-    # 1. Run current hybrid model `M_rem + committed bridges` to get live activations
-    hyb_run = state.run_hybrid(x, dev=dev, dt=dt, logits_only=False, return_hidden=use_hidden)
-    inj_all = state.build_inject_resid(x, dev=dev, dt=dt)
+    # Apply dimensionless `kl_frac` dial (`max_cum_kl = kl_frac * H(p_orig)`) for BOTH standard & hidden-space LM!
+    eff_cfg = cfg
+    if cfg.kl_frac is not None and not is_scalar:
+        h_orig = 0.0
+        if use_hidden and ref_hidden_stats is not None:
+            ent_t = ref_hidden_stats[0].float()
+            if pos_mask_val is not None and pos_mask_val.shape == ent_t.shape:
+                ent_t = ent_t[pos_mask_val.to(ent_t.device)]
+            if ent_t.numel() > 0:
+                h_orig = float(ent_t.mean().item())
+        elif not use_hidden:
+            p0 = torch.softmax(ref_out_val.float(), dim=-1)
+            ent_t = -(p0 * torch.log(p0.clamp_min(1e-12))).sum(dim=-1)
+            if pos_mask_val is not None and pos_mask_val.shape == ent_t.shape:
+                ent_t = ent_t[pos_mask_val.to(ent_t.device)]
+            if ent_t.numel() > 0:
+                h_orig = float(ent_t.mean().item())
+        if h_orig > 1e-6:
+            import dataclasses
+            eff_cfg = dataclasses.replace(cfg, max_cum_kl=max(1e-4, float(cfg.kl_frac) * h_orig))
 
-    # 2. Signed RelP attribution + causal unit graph on the live remainder
-    relp_scores: dict[str, float] | None = None
-    ug_edges: list[tuple[str, str, float]] | None = None
-    edges_traced = 0
-    try:
-        g_out, scores = unit_graph.trace_listing(
-            state.remainder,
-            x.to(dev),
-            scalar=is_scalar,
-            min_edge=0.01,
-            dtype=dt,
-            device=dev,
-            return_scores=True,
-            signed=True,
-            prepared=prep_rem,
-            inject_resid=inj_all or None,
-            include_routers=any(
-                (ly.attn_router is not None or ly.mlp_router is not None) for ly in state.remainder.layers
-            ) or (state.remainder.readout_router is not None),
+    # Reuse round telemetry (`inj_all`, `hyb_run`, `relp_scores`, `ug_edges`, `rs_lenses`, `metric_cache`)
+    # across unchanged deferred-retry rounds (eliminates ~48% wasted recomputations bit-exactly!).
+    cache_key = (state._batch_key(x), len(state.circuits), layer_range, cfg.trace_edges, cfg.fit_rs_lens)
+    rc = state._round_cache
+    if rc is not None and rc.get("key") == cache_key:
+        inj_all = rc["inj_all"]
+        hyb_run = rc["hyb_run"]
+        relp_scores = rc["relp_scores"]
+        ug_edges = rc["ug_edges"]
+        edges_traced = rc["edges_traced"]
+        rs_lenses = rc["rs_lenses"]
+        metric_cache = rc["metric_cache"]
+    else:
+        # 1. Build committed bridge injections ONCE and run current hybrid model `M_rem + committed bridges`
+        inj_all = state.build_inject_resid(x, dev=dev, dt=dt)
+        c_layers = set(range(max(0, layer_range[0]), min(state.remainder.n_layers, layer_range[1]))) if layer_range is not None else None
+        hyb_run = state.run_hybrid(
+            x, dev=dev, dt=dt, logits_only=False, return_hidden=use_hidden,
+            inject_resid=inj_all, cache_layers=c_layers,
         )
-        if isinstance(scores, dict):
-            relp_scores = {str(k): float(v) for k, v in scores.items()}
-        if isinstance(g_out, dict):
-            raw_edges = g_out.get("edges") or []
-            ug_edges = []
-            for e in raw_edges:
-                if isinstance(e, dict):
-                    ug_edges.append((str(e.get("src", "")), str(e.get("dst", "")), float(e.get("weight", 0.0))))
-                elif isinstance(e, (list, tuple)) and len(e) >= 3:
-                    ug_edges.append((str(e[0]), str(e[1]), float(e[2])))
-            edges_traced = len(ug_edges)
-    except Exception:
+
+        # Count how many layers still have live writer units (skips redundant R-lens / edge passes on 1-layer remainders!)
+        live_layers = [
+            l for l, ly in enumerate(state.remainder.layers)
+            if (ly.ov.size > 0 and float(np.abs(ly.ov[:, :, 2]).max()) > cfg.active_eps)
+            or (ly.mlp.shape[0] > 0 and float(np.abs(ly.mlp[:, 2]).max()) > cfg.active_eps)
+        ]
+
+        # 2. Signed RelP attribution + causal unit graph strictly on TRAIN split `[:vs]` (zero val leakage!)
         relp_scores = None
         ug_edges = None
-
-    # 3. Dual S/R-lenses on the live remainder (for downstream metric M_down)
-    rs_lenses = None
-    try:
-        n_lens = min(B, 32)
-        inj_lens = {k: v[:n_lens] for k, v in inj_all.items()} if inj_all else None
-        rs_lenses = rs_lens_mod.fit_rs_lenses(
-            state.remainder,
-            x[:n_lens].to(dev),
-            device=dev,
-            dtype=dt,
-            max_docs=n_lens,
-            max_seq=min(T, 128),
-            inject_resid=inj_lens,
-            prepared=prep_rem,
+        edges_traced = 0
+        need_trace = cfg.trace_edges and (
+            len(live_layers) >= 2
+            or state.remainder_units > (cfg.top_k_ov_units + cfg.top_k_mlp_units)
         )
-    except Exception:
-        rs_lenses = None
+        if need_trace:
+            try:
+                u_budget = None
+                if state.remainder_units > (cfg.top_k_ov_units + cfg.top_k_mlp_units):
+                    u_budget = {
+                        "ov": cfg.top_k_ov_units,
+                        "mlp": cfg.top_k_mlp_units,
+                        "q": cfg.top_k_qk_units,
+                        "k": cfg.top_k_qk_units,
+                        "alpha": cfg.top_k_ctrl_units,
+                        "beta": cfg.top_k_ctrl_units,
+                    }
+                n_tr_ug = min(vs, max(cfg.chunk_size, 64)) if state.orig.d >= 128 else vs
+                inj_ug = {k: v[:n_tr_ug] for k, v in inj_all.items()} if inj_all else None
+                g_out, scores = unit_graph.trace_listing(
+                    state.remainder,
+                    x[:n_tr_ug].to(dev),
+                    scalar=is_scalar,
+                    min_edge=cfg.min_relp_edge,
+                    unit_budget=u_budget,
+                    dtype=dt,
+                    device=dev,
+                    return_scores=True,
+                    signed=True,
+                    prepared=prep_rem,
+                    inject_resid=inj_ug,
+                    include_routers=any(
+                        (ly.attn_router is not None or ly.mlp_router is not None) for ly in state.remainder.layers
+                    ) or (state.remainder.readout_router is not None),
+                )
+                if isinstance(scores, dict):
+                    relp_scores = scores
+                if isinstance(g_out, dict):
+                    raw_edges = g_out.get("edges") or []
+                    ug_edges = [e for e in raw_edges if isinstance(e, dict) and "source" in e and "target" in e]
+                    edges_traced = len(ug_edges)
+            except Exception:
+                relp_scores = None
+                ug_edges = None
 
-    # 4. Circuit-first frontier discovery (splits multiplexed heads, merges cooperative units)
+        # 3. Dual S/R-lenses strictly on TRAIN split `[:vs]` when >= 2 live layers remain (with `n_probes` cap at d>64!)
+        rs_lenses = None
+        if cfg.fit_rs_lens and len(live_layers) >= 2:
+            try:
+                n_lens = min(vs, 16)
+                inj_lens = {k: v[:n_lens] for k, v in inj_all.items()} if inj_all else None
+                n_probes = min(64, state.orig.d) if state.orig.d > 64 else None
+                rs_lenses = rs_lens_mod.fit_rs_lenses(
+                    state.remainder,
+                    x[:n_lens].to(dev),
+                    device=dev,
+                    dtype=dt,
+                    max_docs=n_lens,
+                    max_seq=min(T, 128),
+                    n_probes=n_probes,
+                    inject_resid=inj_lens,
+                    prepared=prep_rem,
+                )
+            except Exception:
+                rs_lenses = None
+        metric_cache: dict[tuple[int, str], np.ndarray] = {}
+        state._round_cache = {
+            "key": cache_key,
+            "inj_all": inj_all,
+            "hyb_run": hyb_run,
+            "relp_scores": relp_scores,
+            "ug_edges": ug_edges,
+            "edges_traced": edges_traced,
+            "rs_lenses": rs_lenses,
+            "metric_cache": metric_cache,
+        }
+
+    inj_val_base = {k: v[val_sl] for k, v in inj_all.items()} if inj_all else None
+
+    # 4. Circuit-first frontier discovery (sharing `metric_cache` — zero duplicate metric builds!)
     candidates = discover_frontier_circuits(
         state,
         hyb_run,
@@ -271,9 +341,8 @@ def peel_step(
         ug_edges=ug_edges,
         rs_lenses=rs_lenses,
         layer_range=layer_range,
+        metric_cache=metric_cache,
     )
-
-    metric_cache: dict[tuple[int, str], np.ndarray] = {}
 
     def _get_metric(layer: int, sublayer: str) -> np.ndarray:
         key = (layer, sublayer)
@@ -286,11 +355,18 @@ def peel_step(
     committed_round: list[dict[str, Any]] = []
     rejected_round: list[dict[str, Any]] = []
     used_units_round: set[str] = set()
+    earliest_commit_site: tuple[int, int] | None = None
+    _site_ord = {"router": 0, "attn": 1, "mlp": 2, "joint": 2}
 
     for cand in candidates:
         if max_commits is not None and len(committed_round) >= max_commits:
             break
         if any(u in used_units_round for u in cand.units):
+            continue
+        # Once an earlier site commits this round, defer strictly downstream sites to the next round
+        # so they see a fresh `hyb_run` and newly committed streams in `read_streams`!
+        c_site = (cand.layer, _site_ord.get(cand.sublayer, 1))
+        if earliest_commit_site is not None and c_site > earliest_commit_site:
             continue
 
         M_sqrt = _get_metric(cand.layer, "mlp" if cand.sublayer == "joint" else cand.sublayer)
@@ -306,6 +382,11 @@ def peel_step(
 
         best_rep = None
         last_reason = "no_verified"
+        cand_site_deltas = (
+            _compute_cand_site_deltas(state.remainder, hyb_run, cand)
+            if cand.sublayer != "router"
+            else None
+        )
         for prop in proposals:
             rep = verify_and_build_circuit(
                 state,
@@ -318,11 +399,13 @@ def peel_step(
                 M_sqrt,
                 dev=dev,
                 dt=dt,
-                cfg=cfg,
+                cfg=eff_cfg,
                 rng=rng,
                 pos_mask_val=pos_mask_val,
                 reads_ref=reads_ref,
                 ref_hidden_stats=ref_hidden_stats,
+                inj_val_base=inj_val_base,
+                site_deltas_full=cand_site_deltas,
             )
             if rep.accepted and rep.circuit is not None:
                 if best_rep is None:
@@ -345,7 +428,15 @@ def peel_step(
                 prefix = "step" if cc.is_pos_clock else ("rt" if cc.sublayer == "router" else "s")
                 cc.name = state.next_name(prefix)
             state.commit_circuit(cc, best_rep.sv_all, best_rep.delta_actual_all)
+            # True O(1) incremental update of cached validation-split bridge injections!
+            inj_val_base = state.build_inject_resid(
+                x_val, dev=dev, dt=dt, b_slice=val_sl,
+                base_inj=inj_val_base,
+                extra_circuits=[(cc, best_rep.sv_all)] if cc.bridges else None,
+            )
             used_units_round.update(cc.units)
+            if earliest_commit_site is None or c_site < earliest_commit_site:
+                earliest_commit_site = c_site
             committed_round.append({
                 "name": cc.name,
                 "expr": shrdlu.format_expr(cc.expr),
@@ -385,6 +476,7 @@ def peel_step(
         "committed": committed_round,
         "rejected": rejected_round,
         "edges_traced": edges_traced,
+        "edges": list(ug_edges or ()),
         "remainder_units": state.remainder_units,
         "hole_fraction": state.hole_fraction,
     }
@@ -399,6 +491,7 @@ def peel_loop(
     layer_range: tuple[int, int] | None = None,
     checkpoint_dir: str | Path | None = None,
     pos_mask: torch.Tensor | None = None,
+    base_run: interp.Run | None = None,
 ) -> tuple[DecompileState, list[dict[str, Any]]]:
     """Run iterative frontier peeling rounds on `state` until convergence or `max_rounds`."""
     cfg = config or DecompileConfig()
@@ -406,13 +499,14 @@ def peel_loop(
     dev, dt = resolve_eval_device_dtype(cfg.device, cfg.dtype, fallback_device=torch.device("cpu"))
     rng = np.random.default_rng(cfg.seed)
 
-    base_run = _sync_state_batch(state, x, dev, dt)
+    base_run = _sync_state_batch(state, x, dev, dt, base_run=base_run)
     B = int(x.shape[0])
-    frac = 0.5 if cfg.kl_frac is None else float(cfg.kl_frac)
-    vs = max(1, min(B - 1, int(round(B * (1.0 - frac))))) if B >= 2 else 1
+    vfrac = float(np.clip(cfg.val_frac, 0.1, 0.9))
+    vs = max(1, min(B - 1, int(round(B * (1.0 - vfrac))))) if B >= 2 else 1
     ref_hidden_stats = None
     if state.orig.out >= 4096:
-        reads_ref = torch.as_tensor(state.orig.reads, device=dev, dtype=dt)
+        prep_orig, _ = state.ensure_prepared(dev, dt)
+        reads_ref = prep_orig.reads if prep_orig.reads is not None else torch.as_tensor(state.orig.reads, device=dev, dtype=dt)
         ref_hidden_stats = rslens_kl.precompute_hidden_kl_ref_from_hidden(base_run.logits[vs:], reads_ref)
 
     history: list[dict[str, Any]] = []
@@ -457,20 +551,42 @@ def peel_with_probes(
 ) -> tuple[DecompileState, list[dict[str, Any]]]:
     """Run corpus peeling followed by targeted probe batches (induction, brackets, copies, etc.).
 
-    Every circuit discovered on a probe batch is still verified against `corpus_x` before
-    remaining in the state, preventing probe-overfit bridges on large LMs.
+    Interleaves corpus rows symmetrically into both train and validation halves of each probe
+    batch, and verifies cumulative KL on held-out `corpus_x` after each probe (rolling back
+    if probe-discovered bridges regress corpus KL beyond `max_cum_kl`).
     """
+    import copy
     cfg = config or DecompileConfig()
+    dev, dt = resolve_eval_device_dtype(cfg.device, cfg.dtype, fallback_device=torch.device("cpu"))
     all_hist: list[dict[str, Any]] = []
     _, h0 = peel_loop(state, corpus_x, config=cfg, checkpoint_dir=checkpoint_dir)
     all_hist.extend(h0)
+
+    # Precompute corpus reference logits for post-probe rollback verification
+    use_hidden = state.orig.out >= 4096
+    B_c = int(corpus_x.shape[0])
+    vfrac = float(np.clip(cfg.val_frac, 0.1, 0.9))
+    vs_c = max(1, min(B_c - 1, int(round(B_c * (1.0 - vfrac))))) if B_c >= 2 else 1
+    corpus_base = state._base_run if state._ledger_x_key == state._batch_key(corpus_x) else state.init_input_ledger(corpus_x, dev, dt)
+    prep_orig, _ = state.ensure_prepared(dev, dt)
+    reads_ref = (prep_orig.reads if prep_orig.reads is not None else torch.as_tensor(state.orig.reads, device=dev, dtype=dt)) if use_hidden else None
+    kl_cap = float(cfg.max_cum_kl if cfg.max_cum_kl is not None else cfg.max_causal_kl)
+
     for pname, px in probe_batches.items():
         if state.remainder_units == 0 or px.numel() == 0:
             break
-        # Concatenate a small corpus anchor slice with the probe batch so bridges stay grounded on corpus
-        n_anc = min(int(corpus_x.shape[0]), max(4, int(px.shape[0]) // 2))
-        if px.shape[1] == corpus_x.shape[1]:
-            mix_x = torch.cat([px, corpus_x[:n_anc]], dim=0)
+        # Snapshot pre-probe state (including ledger/env!) so any corpus regression rolls back cleanly
+        snap_circuits = list(state.circuits)
+        snap_committed = set(state.committed_units)
+        snap_rem_layers = copy.deepcopy(state.remainder.layers)
+        snap_counter = state._stream_counter
+
+        # Interleave corpus anchors strictly from `corpus_x[:vs_c]` (no held-out `corpus_x[vs_c:]` leakage!)
+        if int(px.shape[1]) == int(corpus_x.shape[1]):
+            n_anc = min(vs_c, max(2, int(px.shape[0]) // 2))
+            hp_p = max(1, int(px.shape[0]) // 2)
+            hp_c = max(1, n_anc // 2)
+            mix_x = torch.cat([px[:hp_p], corpus_x[:hp_c], px[hp_p:], corpus_x[hp_c:n_anc]], dim=0)
         else:
             mix_x = px
         state.deferred_units.clear()
@@ -479,11 +595,36 @@ def peel_with_probes(
             mix_x,
             config=cfg,
             max_rounds=max_rounds_per_probe,
-            checkpoint_dir=checkpoint_dir,
+            checkpoint_dir=None,
         )
+        # Verify newly committed probe circuits do not degrade held-out `corpus_x[vs_c:]`
+        if len(state.circuits) > len(snap_circuits) and corpus_base is not None:
+            hyb_c = state.run_hybrid(corpus_x[vs_c:], dev=dev, dt=dt, logits_only=True, return_hidden=use_hidden)
+            c_kl, _, _ = kl_and_tail(
+                corpus_base.logits[vs_c:], hyb_c.logits,
+                is_scalar=(state.orig.out == 1), reads_ref=reads_ref, return_hidden=use_hidden,
+            )
+            eff_probe_cap = min(kl_cap, 0.05) if state.orig.out == 1 else kl_cap
+            if c_kl > eff_probe_cap:
+                # Roll back probe commits AND clear ghost ledger/env entries
+                state.circuits = snap_circuits
+                state.committed_units = snap_committed
+                state.remainder.layers = snap_rem_layers
+                state._stream_counter = snap_counter
+                state.ledger.clear()
+                state.ledger_env.clear()
+                state._ledger_x_key = None
+                state._sv_cache.clear()
+                state._invalidate_rem_cache()
+                for rec in hp:
+                    rec["rolled_back_corpus_kl"] = round(c_kl, 4)
         for rec in hp:
             rec["probe"] = pname
         all_hist.extend(hp)
+        if checkpoint_dir is not None:
+            state.save(checkpoint_dir, write_etaoin=False)
+    if checkpoint_dir is not None:
+        state.save(checkpoint_dir, write_etaoin=True)
     return state, all_hist
 
 
@@ -500,29 +641,61 @@ def peel_active_discover(
     """LM-scale streaming discovery: mine rare-unit activating contexts via `stream_mine`, then peel."""
     cfg = config or DecompileConfig()
     dev, dt = resolve_eval_device_dtype(cfg.device, cfg.dtype, fallback_device=torch.device("cpu"))
+    chunks: list[torch.Tensor] = []
+    if isinstance(stream_batches, torch.Tensor):
+        chunks.append(stream_batches)
+    else:
+        for bi, b in enumerate(stream_batches):
+            if bi >= max_batches:
+                break
+            if isinstance(b, torch.Tensor) and b.numel() > 0:
+                chunks.append(b if b.ndim == 2 else b.unsqueeze(0))
+    if not chunks:
+        return state, []
+    x_stream = torch.cat(chunks, dim=0)
+    _, prep_rem = state.ensure_prepared(dev, dt)
+    inj_fn = (
+        (lambda s, e: state.build_inject_resid(x_stream[s:e], dev=dev, dt=dt))
+        if state.circuits
+        else None
+    )
     stats = stream_mine.mine_streaming_corpus(
         state.remainder,
-        stream_batches,
-        max_batches=max_batches,
-        device=str(dev),
+        x_stream,
+        prepared=prep_rem,
+        inject_fn=inj_fn,
+        chunk_size=cfg.chunk_size,
+        device=dev,
         dtype=dt,
     )
     all_hist: list[dict[str, Any]] = []
-    strat_x = stream_mine.build_stratified_batch(stats, n_seqs=n_stratified)
-    if strat_x is not None and strat_x.numel() > 0:
-        _, h0 = peel_loop(state, strat_x, config=cfg, checkpoint_dir=checkpoint_dir)
-        all_hist.extend(h0)
-    rare_batches = stream_mine.build_rare_unit_batches(stats, top_k_units=top_rare_units)
-    for uname, rx in rare_batches.items():
-        if state.remainder_units == 0 or rx.numel() == 0:
+    # Peel layer-by-layer from earliest live layer using stratified + rare-unit balanced batches
+    for l in range(state.remainder.n_layers):
+        if state.remainder_units == 0:
             break
-        state.deferred_units.clear()
-        _, hr = peel_loop(
-            state, rx, config=cfg, max_rounds=2, checkpoint_dir=checkpoint_dir,
+        strat_x = stream_mine.build_stratified_batch(
+            x_stream, stats, l, max_docs=n_stratified, seed=cfg.seed + l,
         )
-        for rec in hr:
-            rec["rare_unit"] = uname
-        all_hist.extend(hr)
+        if strat_x is not None and strat_x.numel() > 0:
+            _, h0 = peel_loop(state, strat_x, config=cfg, layer_range=(l, l + 1), checkpoint_dir=checkpoint_dir)
+            all_hist.extend(h0)
+        rare_batches = stream_mine.build_rare_unit_batches(
+            x_stream, stats, l,
+            batch_docs=n_stratified,
+            max_batches=max(1, top_rare_units // 4),
+            seed=cfg.seed + l,
+            excluded_units=state.committed_units,
+        )
+        for covered_units, rx in rare_batches:
+            if state.remainder_units == 0 or rx.numel() == 0:
+                break
+            state.deferred_units.clear()
+            _, hr = peel_loop(
+                state, rx, config=cfg, max_rounds=2, layer_range=(l, l + 1), checkpoint_dir=checkpoint_dir,
+            )
+            for rec in hr:
+                rec["rare_units"] = list(covered_units)
+            all_hist.extend(hr)
     return state, all_hist
 
 
@@ -550,7 +723,7 @@ def _evaluate_program_agreement(
                 return None, {"status": "has_hole"}
             stack.extend(cur)
     try:
-        ev = shrdlu.eval_program(prog, x_val.detach().cpu(), encode_token=encode_token)
+        ev = shrdlu.eval_program(prog, x_val.detach().cpu(), encode_token=encode_token, vocab_size=lst.vocab)
         sv = ev.value
     except Exception as exc:
         return None, {"status": f"eval_error:{type(exc).__name__}:{exc}"}
@@ -610,12 +783,22 @@ def decompile(
     cfg = config or DecompileConfig()
     dev, dt = resolve_eval_device_dtype(cfg.device, cfg.dtype, fallback_device=torch.device("cpu"))
     B, T = int(x.shape[0]), int(x.shape[1])
-    frac = 0.5 if cfg.kl_frac is None else float(cfg.kl_frac)
-    vs = max(1, min(B - 1, int(round(B * (1.0 - frac))))) if B >= 2 else 1
+    vfrac = float(np.clip(cfg.val_frac, 0.1, 0.9))
+    vs = max(1, min(B - 1, int(round(B * (1.0 - vfrac))))) if B >= 2 else 1
 
     work_lst = lst
     if cfg.simplify_first:
-        work_lst, _ = simplify_listing(lst, x[:min(B, 256)], dtype=dt, device=dev)
+        # Simplify strictly on the training split `[:vs]` (zero held-out leakage!)
+        work_lst, _ = simplify_listing(
+            lst,
+            x[: min(vs, 256)],
+            max_kl=float(cfg.simplify_max_kl if cfg.simplify_max_kl is not None else 0.025),
+            max_tail_kl=float(cfg.simplify_max_tail_kl if cfg.simplify_max_tail_kl is not None else 0.20),
+            min_score=float(cfg.simplify_min_score),
+            max_rounds=int(cfg.simplify_max_rounds),
+            dtype=dt,
+            device=dev,
+        )
 
     state = DecompileState(
         work_lst,
@@ -627,40 +810,53 @@ def decompile(
     orig_units = len(state.orig_live_units)
     bank_dof = state.orig_bank_dof
 
-    # Run unified iterative frontier peeling loop
-    _, history = peel_loop(state, x, config=cfg)
+    # Run unified iterative frontier peeling loop (reusing `base_run` — no double forward pass!)
+    _, history = peel_loop(state, x, config=cfg, base_run=base_run)
 
-    # Compute final hybrid remainder KL on held-out split
+    # Compute final hybrid remainder KL on held-out split (reuse cached `hyb_run` if nothing committed since!)
+    val_sl = slice(vs, B) if B >= 2 else slice(0, B)
     use_hidden = state.orig.out >= 4096
-    reads_ref = torch.as_tensor(state.orig.reads, device=dev, dtype=dt) if use_hidden else None
-    final_hyb = state.run_hybrid(x[vs:], dev=dev, dt=dt, logits_only=True, return_hidden=use_hidden, b_slice=slice(vs, B))
+    prep_orig, _ = state.ensure_prepared(dev, dt)
+    reads_ref = (prep_orig.reads if prep_orig.reads is not None else torch.as_tensor(state.orig.reads, device=dev, dtype=dt)) if use_hidden else None
+    rc_fin = state._round_cache
+    if rc_fin is not None and rc_fin.get("hyb_run") is not None and rc_fin["hyb_run"].logits is not None and len(rc_fin["key"]) >= 2 and rc_fin["key"][1] == len(state.circuits):
+        final_hyb_logits = rc_fin["hyb_run"].logits[val_sl]
+    else:
+        final_hyb = state.run_hybrid(x[val_sl], dev=dev, dt=dt, logits_only=True, return_hidden=use_hidden, b_slice=val_sl)
+        final_hyb_logits = final_hyb.logits
     final_kl, final_tail_kl, hyb_agree = kl_and_tail(
-        base_run.logits[vs:],
-        final_hyb.logits,
+        base_run.logits[val_sl],
+        final_hyb_logits,
         is_scalar=(state.orig.out == 1),
         reads_ref=reads_ref,
         return_hidden=use_hidden,
     )
 
-    # Extract final readout from lifted streams (or honest hole if unlifted remainder still drives output)
-    if use_hidden:
-        # Large-vocab LM: emit concrete readout only if 100% of units peeled; otherwise honest hole
-        from_refs = [c.name for c in state.circuits[-4:]] or (["in"] if state.orig.vocab is not None else ["x"])
-        final_expr: Any = hole_expr(from_refs, ["vec", "out"])
-        readout_kind = "vec"
+    # Extract final readout from lifted streams (never bypass a 100%-unpeeled model with a fake hole-free fit!)
+    if state.remainder_units > 0 and len(state.circuits) == 0:
+        out_type: Any = "real" if state.orig.out == 1 else ["vec", "out"]
+        from_refs = ["in"] if state.orig.vocab is not None else ["x"]
+        final_expr: Any = hole_expr(from_refs, out_type)
+        readout_kind = "real" if state.orig.out == 1 else "vec"
         readout_score: float | None = None
         has_none_out = False
-        readout_notes = "lm_hidden_readout"
+        readout_notes = "unpeeled_remainder_hole"
     else:
         final_expr, readout_kind, readout_score, has_none_out = extract_final_readout(
             state, base_run.logits, x, vs, cfg=cfg
         )
-        readout_notes = f"kind={readout_kind}"
+        readout_notes = "lm_hidden_readout" if use_hidden else f"kind={readout_kind}"
 
-    # Assemble program (prune dead bindings when readout is concrete; keep lifted circuits when output is a hole
-    # so the user can inspect everything that WAS cleanly lifted!)
+    # Recursively detect any `?` hole inside `final_expr` (covers both `(? ...)` and LM `(-> vote (+ (? ...)))`)
+    def _contains_hole(node: Any) -> bool:
+        if isinstance(node, list):
+            if node and node[0] == "?":
+                return True
+            return any(_contains_hole(z) for z in node)
+        return False
+
     bindings = state.current_bindings()
-    is_output_hole = isinstance(final_expr, list) and len(final_expr) > 0 and final_expr[0] == "?"
+    is_output_hole = _contains_hole(final_expr)
     if not is_output_hole:
         body = prune_dead_bindings(bindings, final_expr)
     else:
@@ -684,7 +880,7 @@ def decompile(
         sym_eval = {"status": "lm_hidden"}
     else:
         eval_agree, sym_eval = _evaluate_program_agreement(
-            prog, state.orig, base_run.logits[vs:], x[vs:],
+            prog, state.orig, base_run.logits[val_sl], x[val_sl],
             tokenizer=tokenizer, encode_token=encode_token,
         )
 
@@ -696,6 +892,7 @@ def decompile(
         hole_frac = 1.0 / float(orig_units + 1)
 
     edges_traced = sum(int(h.get("edges_traced", 0)) for h in history)
+    last_edges = list(history[-1].get("edges") or ()) if history else []
     provenance: list[dict[str, Any]] = [
         {
             "name": c.name,
@@ -744,5 +941,6 @@ def decompile(
         eval_agree=eval_agree,
         hole_fraction=hole_frac,
         stats=stats,
+        edges=last_edges,
         state=state,
     )
