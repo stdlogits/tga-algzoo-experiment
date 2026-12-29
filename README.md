@@ -112,8 +112,8 @@ model one unit per line in s-expressions ([docs/etaoin.md](docs/etaoin.md)), sim
 ([docs/shrdlu.md](docs/shrdlu.md), [docs/compiler.md](docs/compiler.md)), transpile between Python
 and shrdlu ([docs/transpiler.md](docs/transpiler.md)), and assemble a listing back into a checkpoint.
 The disassembler writes the residual in a RelP-weighted canonical frame and comments each slot with
-the units that write and read it. [docs/decompiler.md](docs/decompiler.md) sketches the decompiler
-(being redesigned on a separate branch). `etaoin shrdlu` is the first two columns of a Linotype
+the units that write and read it, and `tga-algzoo decompile` lifts listings into `shrdlu` programs
+([docs/decompiler.md](docs/decompiler.md)). `etaoin shrdlu` is the first two columns of a Linotype
 keyboard, and Winograd's SHRDLU, a Lisp AI program, took its name from them:
 
 ```bash

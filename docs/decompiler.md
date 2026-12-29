@@ -1,181 +1,90 @@
-# Decompiler design (`clean.etaoin → shrdlu`)
+# Mechanistic Decompiler (`etaoin -> shrdlu`)
 
-*Status: design draft (updated for `btga`, `hybrid`, and `bgdn`). `etaoin`, `relp.py`, `frame.py`, `simplify.py`, and `unit_graph.py` are built across all three architectures; the decompiler itself is not yet implemented.*
+`tga_algzoo/decompile/` turns an `etaoin` listing (`btga`, `hybrid`, or `bgdn`, including
+Block AttnRes and heterogeneous layer widths) into a standalone `shrdlu` v4 program
+([docs/shrdlu.md](shrdlu.md)) via a single unified, circuit-centric iterative pipeline.
 
-The **decompiler** translates a simplified [etaoin](etaoin.md) listing (`btga`, `hybrid`, or `bgdn`) into a symbolic [shrdlu](shrdlu.md) circuit program:
+## Architecture: One Scale-Invariant Loop (`M = P_sym + M_rem`)
 
-```text
-weights --disassembler--> raw.etaoin --simplifier--> clean.etaoin --decompiler--> prog.shrdlu
+Both small algorithmic models (3–100 units) and 300M-parameter language models run through the
+same iterative decomposition state (`DecompileState`), maintaining an exact hybrid model
+`M(x) = P_sym(x) + M_rem(x)`:
+
+1. **Trace & Metrics (`analysis/unit_graph.py`, `analysis/lens.py`, `discover.py`).**
+   Run the current hybrid remainder (`M_rem` with committed symbolic bridges injected at each
+   peeled site), compute signed RelP attribution and causal edges, and fit the downstream
+   read metric $M_{\text{down}} = J_{\text{down}}^T J_{\text{down}}$ from the R-lens and live
+   downstream readers.
+2. **Circuit-First Frontier Discovery (`discover.py`).**
+   Before naming anything, group active units into candidate **circuits** — minimal cooperating
+   groups whose inputs and output are each one coherent quantity:
+   - **Sub-head splitting:** Split multiplexed `bGDN` heads across channels whenever `v_conv`
+     taps, `W_g` gate reads, or downstream write subspaces diverge; split `bTGA` heads when
+     channel-level `W_v`/`W_g` reads or write targets diverge (including constant-`v` scalar
+     ejection).
+   - **Cross-head & multi-unit merging:** Merge channels across heads (and MLP units across
+     same-polarity banks) whenever they read compatible streams and write into a shared
+     downstream subspace under $M_{\text{down}}$.
+   - **Block AttnRes routers & `W_U`-nullspace temperature banks:** Detect dynamic routers
+     and variance-modulating banks explicitly as frontier candidates.
+3. **Physics-Based Derivation (`lift_bgdn.py`, `lift_btga.py`, `lift_local.py`).**
+   Derive candidate `shrdlu` expressions directly from model physics — no task-shaped recipe
+   menus and no combinatorial template searches:
+   - **`bGDN` (`lift_bgdn.py`):** NoPE clocks (`step-index`), joint `q_conv`/`k_conv`/`v_conv`
+     lags and contrasts (`prev`, 2-tap diffs, bilinear `k_conv × q_conv` comparisons, multi-tap
+     windows), continuous Householder `(scan -1 x)`, spectral matrix-operator parity and finite
+     group scans (`prefix-parity`, `scan-group`), `alpha`-reset `since`/`latch`, `beta`-gated
+     `prefix-any?`/`prefix-count`/salience, weight-derived signed `+1/-1` balance scans,
+     per-channel multi-token `prefix-any?` vectors, EMAs, and single-/cross-head associative
+     `dict-lookup` / `scan-dict`.
+   - **`bTGA` (`lift_btga.py`):** Per-position gate/write-weighted combined routing surfaces
+     across merged heads, discrete `U × V` bilinear score factoring (`=`, `<>`, reverse, lag,
+     cyclic shift, `<`/`<=`/`between?`, `lookup-last`, `prev-same`), large-vocab LM-safe
+     equality/induction without $V \times V$ tables, continuous `=~`/`<`/nearest/`*`, mixed
+     positional-real kernels (`window-argmax`, `rank`-to-`pos`), `W_g`-gated `count-of`/`rank`,
+     and grouped Fourier quadrature OV banks.
+   - **Local & Readout (`lift_local.py`):** Dynamic routers, 1D curves (`<`, `>`, `between?`,
+     `abs`, `sq`, `bin`), discrete indicators & sparse LM `vote` rules, 2-stream geometry
+     (`+`, `-`, `*`, `min`, `max`, `if`, `%`, `ref`, `vec` reductions), and final readout
+     extraction.
+4. **Anti-FM1 Verification & Peeling (`verify.py`, `state.py`).**
+   Every candidate circuit must pass four strict gates on held-out `x[vs:]` before committing:
+   - **Strict MDL compression:** `expr_dof + bridge_dof < bank_dof`, charging both expression
+     complexity and multi-column/one-hot bridge width honestly.
+   - **High local downstream-metric fidelity:** Held-out $R^2_{M_{\text{down}}} \ge 0.70$
+     (sparse LM gates $\ge 0.55$).
+   - **Subspace-targeted causal patching vs. freedom-matched control:** Replacing the
+     candidate units with the symbolic bridge must stay within the KL / tail-KL budget and beat
+     a freedom-matched batch-permuted control in the exact same subspace.
+   - **Honest holes:** Units that fail verification remain in `M_rem` and count honestly toward
+     `hole_fraction` (with `(? (from ...) (type ...))` emitted whenever unlifted units are
+     still needed). Committed units are zeroed in `M_rem` with exact 0-ULP dead-unit cascade
+     (`prune_dead_remainder`), exposing the next frontier round.
+
+## Modules
+
+- `types.py`: `DecompileConfig`, `DecompileResult`, `Stream`, `CircuitCandidate`,
+  `CommittedCircuit`, `LiftProposal`, `SiteBridge`, DOF and math helpers.
+- `state.py`: `DecompileState` (live ledger + `save()`/`load()` checkpoints), `kl_and_tail`
+  (using `rslens.kl` with hidden-space KL for `out >= 4096`), `zero_units_inplace`,
+  `prune_dead_remainder`.
+- `discover.py`: `build_downstream_metric`, read attribution, conv tap classification,
+  `discover_frontier_circuits`.
+- `lift_bgdn.py`, `lift_btga.py`, `lift_local.py`: Physics lifters and final readout extractor.
+- `verify.py`: Held-out MDL + $R^2_{M_{\text{down}}}$ + causal patching vs. permuted control.
+- `driver.py`: `decompile`, `peel_step`, `peel_loop`, `peel_with_probes`, `peel_active_discover`.
+- `prompt.py`: `decompile_prompt` (single-prompt active subgraph extractor).
+
+## CLI Usage
+
+```bash
+# Decompile a checkpoint or simplified listing
+tga-algzoo decompile runs/my_run/checkpoint.pt --out program.shrdlu
+tga-algzoo decompile simplified.etaoin --task 2nd_argmax --out program.shrdlu
+
+# Batch-decompile an exported zoo/census folder
+tga-algzoo decompile-export --export-dir export/tga-algzoo --best-only --workers 4
+
+# Multi-session LM peeling with checkpoints
+tga-algzoo decompile-lm model.etaoin --checkpoint ckpt_peel --tokens batch.pt --rounds 4
 ```
-
-Its core design constraint is **derivation-first, zero search**: it does not enumerate a menu of candidate `shrdlu` expressions and pick whichever correlates best with activations. Instead, it follows the weights, conv taps, `B_h` wires, `alpha`/`beta` controls, and unit geometry directly — projecting read vectors onto upstream writers, grouping cooperating units into sub-head or cross-head circuits *before* naming them, deriving each circuit's symbolic form algebraically from its score surface, state transitions, or 1D/2D response geometry, and using subspace-targeted causal patching strictly as a **falsification gate**. Anything that cannot be derived cleanly or fails verification is emitted honestly as `(?)`.
-
----
-
-## Non-negotiable invariants
-
-1. **No candidate-menu sweeps.** Enumerating template expressions against activations fails to generalize to unseen circuits and explodes combinatorially with depth and width (especially toward ~300M-parameter models). Weights tell you which 1–2 upstream streams a unit reads; geometry tells you what function a unit bank computes.
-2. **Circuit-centric, neither head-centric nor unit-assembly.** Cooperating unit banks are formed from weight/gate/subspace structure across heads and inside heads *before* lifting. Two independent OV jobs inside one head split into two circuits; a logical operation split across heads unifies into one.
-3. **Strict DOF compression.** A lifted `shrdlu` expression is valid only if it has strictly fewer degrees of freedom than the `etaoin` unit bank it explains. A 1:1 re-encoding of MLP units as `max(0, w·x + b)` lines, raw `bGDN` matrix recurrences, or opaque truth tables is rejected and emitted as `(?)`.
-4. **Label-free.** Task targets are never read during decompilation. Readout geometry comes solely from `W_U` (`reads`) and forward traces on unlabeled inputs.
-5. **Pre-gate vs. post-gate separation.** Both `bTGA` and `bGDN` use per-channel sigmoid output gates that routinely mix a query-side gate `g(r̂_i)` with a clean transported or recurrent quantity `o` (e.g., in `dyck`, pre-gate `o` matches prefix balance cleanly while post-gate `g · o` mixes query conditions; in `modadd`, pre-gate `o` carries `tok[0]` while post-gate `g · o` computes Fourier quadrature). OV units must factor `w_g` and pre-gate `o` separately before combining (and on `bGDN`, account for per-head `output_norm` `RMSNorm_D` normalizing sparse head outputs).
-
----
-
-## The 5-stage pipeline
-
-```mermaid
-flowchart LR
-    A["clean.etaoin"] --> B["1. Stream Ledger<br/>(per-writer Δ_s)"]
-    B --> C["2. Read Attribution<br/>(w · shift_k Δ_s / ρ)"]
-    C --> D["3. Type, Pole-Split & Group<br/>(bTGA / bGDN / OV / MLP)"]
-    D --> E["4. Causal Gate<br/>(subspace patch vs. control + DOF)"]
-    E -->|"pass"| F["5. Prune & Fold<br/>(prog.shrdlu + sidecar)"]
-    E -->|"fail"| G["Honest hole (?)"]
-    G --> F
-```
-
-### Stage 1: Typed Stream Ledger
-
-Walking layers `0 → L-1`, the decompiler maintains a ledger of known streams `s`, each recording:
-
-- Its `shrdlu` name and structural type (`real`, `bool`, `enum`/`pos`, `vec`, `phase`, `store`, `logits`).
-- Its **exact residual contribution** `Δ_s(x) ∈ R^{B × T × d}` produced by its writer bank (plus discrete prototypes `E_s` for `enum`/`pos`/`vec`, 1D direction + affine calibration for `real`/`bool`, 2D planes for `phase`, or key/value stream specs for `store`).
-
-At Layer 0:
-- When `pos_embed` is present (`btga` without `nope`), the ledger starts with `{tok (or x), pos, one}` read directly from `embed` and `pos`.
-- Under `nope` (`hybrid`, `bgdn`, or NoPE `btga`), the ledger starts with `{tok (or x), one}` only — `pos` is **not** assumed; it enters the ledger only if a `bGDN` layer synthesizes a position clock (`step-index`) that passes Stage 4.
-
-After each sublayer, every verified circuit appends its `Δ_new(x)` to the ledger. Tracking per-writer contributions `Δ_s(x)` rather than assuming orthogonal static residual slots handles slot reuse cleanly (e.g., when L0 writes a running count or state back into a slot shared with `tok`).
-
-*Scaling to ~300M models:* Nothing in Stages 2–5 assumes a small discrete vocabulary. At LM scale, Layer 0's ledger swaps in `neuron-lens` / sparse feature streams without changing the rest of the pipeline.
-
----
-
-### Stage 2: Weight-Driven Read Attribution
-
-Before interpreting any unit weight vector `w ∈ R^d` (`w_q`, `w_k`, `w_g`, `w_v`, `w_u`, plus `bGDN` `w_a` and `w_b`), compute its effective read variance `Var(w · (Δ_s(x) / ρ(x)))` across every stream `s` currently in the ledger (where `ρ(x)` is the pre-sublayer RMSNorm scale).
-
-- For `bTGA`, MLP, and `bGDN` gate/`alpha`/`beta` reads, this immediately narrows `w` from all `d` residual dimensions down to the **1–2 upstream streams** it actually reads (plus `one`), in $O(N_{\text{units}} \cdot K_{\text{streams}})$ linear algebra with zero search.
-- For `bGDN` conv-filtered reads (`q`, `k`, `v`), first inspect the 1D conv tap weights `c[0..K-1]` (indexed `[t-(K-1) .. t]`):
-  - **Single dominant tap `k`** (`>80%` tap energy): attribute `w` to `(shift k s)` (`k = 0` is bare `s`).
-  - **Two opposite-signed taps `(k1, k2)`**: attribute to local finite difference `(- (shift k1 s) (shift k2 s))` (`2nd_argmax` L0).
-  - **Multi-tap same-sign smoothing**: record smoothed `(s, taps)` for Stage 3b.
-
----
-
-### Stage 3: Unit Typing, Pole-Splitting, and Circuit Grouping
-
-Cooperating units are grouped into candidate circuits *before* lifting, and each circuit's symbolic form is derived algebraically from its weights, convs, `B_h` wires, controls, and response geometry.
-
-#### 3a. `bTGA` Bilinear Attention Kernels (Algebraic Factoring of `S_h`)
-
-Inside a `bTGA` head `h`, K neurons and Q neurons are separate units coupled by the bilinear routing matrix `B_h`. Partition all active pairs `(i, j)` with `|B_{h,ij}| > 0` by their `(query_stream, key_stream)` pair from Stage 2 and sum each group into its **head-summed bilinear score surface**:
-
-$$F(u, v) = \sum_{(i, j) \in \text{group}} \gamma_i \, B_{h,ij} \, q_i(u) \, k_j(v)$$
-
-Summing over `(i, j)` handles rectangular/asymmetric `B_h` banks (`14 Q × 2 K` in `sort`, `10 Q × 5 K` in `reverse`) and low-rank bilinear matching (`D < V`) automatically without inspecting single wires in isolation. Factor `F(u, v)` directly by its structure:
-
-| Structure of `F(u, v)` | Derived `shrdlu` score factor |
-|---|---|
-| 0 active wires, or `Var_v(F) ≈ 0` | `uniform` |
-| Constant in `u` (`Var_u(F) ≈ 0`) | `(key f(v))` — 1D function of key stream `v` |
-| Discrete × discrete: single peak per row `argmax_v F(u, v) = π(u)` with clean margin | `(= u (key v))` if `π = id`; `(= (expr u) (key v))` for simple affine/mod `π` (`n - 1 - pos`, `pos - 1`, `(pos + c) mod n`); `(= (key pos) c_0)` for constant `π` |
-| Discrete × discrete: unique minimum per row on `π(u)` | `(<> u (key v))` (or `-select` when paired with negated OV write) |
-| Discrete × discrete: triangular step (`v < u`, `v <= u`) or band (`u - w <= v <= u`) | `(< (key v) u)`, `(<= (key v) u)`, `(<= (- u w) (key v) u)` |
-| Discrete × discrete: `log A(i, j)` linear in `i - j` | `(ema~ lam)` |
-| Discrete × discrete: rank-1 binary outer product `a(u) · b(v)` | `(when a(u) (key b(v)))` |
-| Continuous × continuous: rotate to `(u - v, u + v)` — ridge peaked at `u - v ≈ 0` | `(=~ u (key v))` (width from peak FWHM); inverted ridge → `(<>~ u (key v))` |
-| Continuous × continuous: monotone ramp/step in `v - u` | `(<~ u (key v))` / `(>~ u (key v))` |
-| Unstructured | `(?)` |
-
-For **multi-factor heads** (`S_h = F_1 + F_2 + ...`), compare dynamic ranges `Δ(F_1)` vs. `Δ(F_2)`:
-- Dominant binary `F_1` (`Δ(F_1) ≫ Δ(F_2)`) → `(where F_1 F_2)` when empty-`F_1` routes to a sink (BOS / self) or closes the OV gate, or `(lex F_1 F_2)` for pure priority tie-breaking.
-- Comparable soft scales → `(+ F_1 (* F_2 c))`.
-
-**Hard vs. soft & polarity:** Read directly from `A_h`'s concentration (mass on argmax/tie-set vs. smooth entropy) and whether `A_h` places mass `≈ 0` on `argmax(score)` while its OV write carries negative alignment with the transported subspace (`-select` / `-select~`).
-
-#### 3b. `bGDN` Shifts, Controls, and Recurrent State Lifting
-
-Inside a `bGDN` head `h`, the state update is $S_t = \alpha_t S_{t-1}(I - \beta_t k_t k_t^\top) + \beta_t v_t k_t^\top$ with routed readout $o_t = \mathrm{RMSNorm}_D(S_t (B_h^\top q_t))$. Derive the head's mechanism directly from its `alpha`/`beta` control regime (with upstream trigger streams from Stage 2), conv lags, and `(q, B_h, k)` geometry:
-
-1. **Stateless causal shift (`α ≈ 0` everywhere, or single-step memory):** When `max(α) ≪ 1` and `k`, `q` carry no cross-step key structure, the recurrence collapses to `o_t ∝ v_t` — lift directly from `v_conv` as `(shift k val)` or `(- (shift k1 val) (shift k2 val))` (`kv_overflow` L0).
-2. **Accumulation, latches, and NoPE position clocks (`β ≤ 1` or reset-paired `α ∈ {0, 1}` with rank-1 / constant `k`, `q`):**
-   - Constant `α ≈ 1` with constant `v` → `(step-index)` (when feeding positional queries/readouts under NoPE) or `(prefix-sum val)` (`dyck`, `prefix_count`).
-   - Binary reset `α ≈ 0` on predicate `reset?` and `α ≈ 1` otherwise → `(reset-count reset?)` (when `val` increments on `not reset?`, as in `since_zero`) or `(latch reset? val)` (when `β` writes only on `reset?`, as in `flip_flop`).
-   - Continuous/constant `α ∈ (0, 1)` → `(accum~ decay val)` or salience-gated `(latch~ gate val)` (`running_max`).
-3. **Associative key-value store (`α` near `1` or gentle decay, `β ≈ 1`, multi-channel distinct keys `k(u)` wired via `B_h` to `q(u')`):**
-   - Project `k` and `B_h^T q` onto Stage 2's conv-attributed streams `(k_stream, q_stream)` and verify diagonal/bijective matching `q_routed(u) · k(u') ≈ δ_{u, u'}`.
-   - Lift as `(kv-get (kv-store k_stream v_stream [decay]) q_stream [default])`, preserving any conv lag on `k_stream`, `v_stream`, and `q_stream` (e.g., `(shift 2 tok)` / `(shift 1 tok)` in `kv_overwrite`, `(shift 1 tok)` / `tok` in 1-layer `induction`, or `(shift 1 ...)` on both `k` and `v` for strictly-past-only lookup).
-   - If `β ≈ 0` on a subset of tokens/positions (e.g. non-key steps), emit the write guard `(if write? k_stream 'none)`.
-4. **Negative-eigenvalue reflections & finite-group actions (`β` crossing `1`, approaching `2` so `α(1 - β) < 0`):**
-   - **1D sign-flipping state:** `α ≈ 1`, `β ≈ 2` on trigger predicate `flip?`, 1 active OV channel normalized by head `RMSNorm_D` to `±√D` → `(toggle flip?)` (`prefix_parity`).
-   - **Finite-group transition algebra:** For discrete tokens `g ∈ 0..G-1`, test whether the mean transition matrices $T_g = \alpha_g (I - \beta_g k_g k_g^\top)$ act faithfully as a small named finite group (`S_3`, `D_4`, `Z_p`, etc.) on the readout subspace → `(scan-group op elem)` (`s3_compose`).
-   - **Unstructured or superposed `β > 1` dynamics** (e.g. shallow erase-on-pop stack hacks that do not compress to a clean rule) → emit `(?)`.
-5. **OV gate & `RMSNorm_D` factoring:** Factor each `bGDN` OV unit's sigmoid gate `w_g` separately from `o_h` (e.g., wrapping guarded writes in `(if pred ...)`), and treat constant-`v` / zero-`o` units alongside MLP units in Stage 3d.
-
-#### 3c. `bTGA` OV Typing & Sub-Head / Cross-Head Grouping
-
-Type each active `bTGA` OV unit by factoring `w_g` and pre-gate `o_c = A_h @ (w_v · r̂)` separately:
-
-1. **Constant-`v` local sigmoids** (`Var(o_c) ≈ 0`): eject from attention and merge into the Stage 3d local-circuit pool.
-2. **Destructive writers** (`w_o` strongly negatively aligned with an existing upstream stream `s` while `w_v` reads `s`): lift as `(- s (fetch K s))` (`high-pass~`, `exclude-self`).
-3. **Group remaining OV units across all heads in layer `l`** sharing a functionally equivalent kernel `K`:
-   - **Co-gated multi-D bundle** (open or shared gate, writing into a shared subspace `U_B`): lifts to `(fetch K val)` — including `vec` fetches such as `(mean (one-hot tok))` and rank-compressed simplex codes (`reverse`, `hop4`), verified via `E_s → O_bank` and downstream readability rather than requiring full-rank `O_bank → one_hot`. A shared `pos`-only gate wraps the circuit in `(at pos-pred ...)`; a predicate gate wraps it in `(if pred ...)`.
-   - **Disjoint binary-gated bank** (`Σ_c g_c ≈ 1` partitioning discrete stream `by`, writing to one shared output subspace): lifts to `(gated-pool K by fn)` (`hist`, `count_prev`).
-   - **Continuously gated bilinear bank:**
-     - Staggered `x`-gated OV over `(=~ x (key x))` writing a 1D rank-correlated scalar → `(rank~ x)`.
-     - Periodic `(cos, sin)` quadrature pairs writing into a shared subspace → `(% (+ a b) p)` (`modadd`).
-     - Single named query stream `q` multiplying a single named fetched stream `v` → `(* q (fetch K v))`.
-
-Two differently gated OV bundles inside one head writing to orthogonal subspaces automatically split into two circuits; split or twin heads implementing one bundle unify into one.
-
-#### 3d. MLP Pole-Splitting & Response-Geometry Derivation
-
-1. **`W_U`-null-space temperature units (final layer):** Measure `‖P_{W_U} w_o‖ / ‖w_o‖` from the SVD of `W_U`. Null-space writers whose causal effect runs through final RMSNorm `ρ` lift to `(scale-temp logits T)`.
-2. **Pole-split bipolar SwiGLU MLPs:** Split every MLP unit whose `up` changes sign while `gate > 0` into `+up` and `-up` poles before grouping.
-3. **Group MLP poles + constant-`v` OV units** by shared `(read_streams, write_subspace)` (or shared downstream reader / `W_U` projection), then derive each bank's symbolic function directly from its response geometry:
-   - **Identity readout cleanup:** Reads only one already-known discrete stream `s` and its `W_U` projection preserves `s`'s class map (`hop4` L1 MLPs, `reverse` L1 MLPs) → mark as readout decoding of `s`, not a new computation.
-   - **1D scalar `f(s)`** (curve sorted along `s`):
-     - Single monotone step → `(< s θ)` / `(> s θ)` (read `θ` at crossing).
-     - Single bump/notch → `(< lo s hi)` (read `lo, hi` at half-max crossings).
-     - Symmetric U-shape vs. V-shape around `c` (second derivative vs. constant `|f'|`) → `(sq (- s c))` vs. `(abs (- s c))`.
-     - 1D → `C`-class readout with contiguous intervals → `(bin s (c_1 ... c_k))` (read `c_m` directly from adjacent class-logit crossover points).
-   - **2-stream `f(s1, s2)`:**
-     - Linear → fold into affine `+`, `-`, `(* s c)`.
-     - Half-space threshold `a·s1 + b·s2 > c` → `<` / `and` / `or`.
-     - Pure cross-term (`∂²f / ∂s1 ∂s2 ≈ const`, vanishes on axes) → `(* s1 s2)` (or `xor` on booleans).
-     - Piecewise-linear crease along `s1 == s2` → `(min s1 s2)` / `(max s1 s2)`.
-     - Periodic harmonics `cos/sin(ω(s1 + s2))` → `(% (+ s1 s2) p)` (read `p` from `ω`).
-   - **`vec` stream `v` → `C`-class readout:**
-     - Output argmax/argmin matches `argmax_k v_k` / `argmin_k v_k` → `(argmax-vec v)` / `(argmin-vec v)`.
-     - Class crossings along `pos` align with `cumsum(v)_k = pos / n` → `cond` over `(cumsum-vec v)` (1-layer `sort`).
-   - **Sparse readout-only rules (LM regime):** High sparsity/kurtosis in `W_U @ w_o` (targeting 1–2 named symbols/classes) → `(combine (boost/suppress/copy ...))`.
-   - **Anything else** → `(?)`.
-
----
-
-### Stage 4: Subspace-Targeted Causal Verification & DOF Gate
-
-Before a derived circuit bank `B` (output subspace `U_B`, idealized symbolic value `Y_sym`) is promoted to the Stream Ledger, it must pass three gates; failure emits an honest `(? (in ...) (out ...))`:
-
-1. **Strict DOF compression:** `DOF(shrdlu_expr) < DOF(etaoin_bank_B)`.
-2. **Subspace-targeted causal patch:** In `asm.interpret` (which supports `patch`, `patch_B`, `patch_route`, and `bGDN` conv-aware patching across `btga`, `hybrid`, and `bgdn`), replace *only* bank `B`'s contribution inside `U_B` with the linear projection of `Y_sym` into `U_B`, leaving all other units and orthogonal subspaces untouched, and measure agreement and KL on the model's final logits.
-3. **Freedom-matched control:** Beat a control with the same degrees of freedom patched into the same subspace `U_B` (e.g. wrong-stream threshold, permuted discrete kernel, wrong conv lag, or mean-ablated patch).
-
----
-
-### Stage 5: Dead-Stream Pruning & Macro Folding
-
-Walk backwards from `readout` to drop lifted streams unused by the final output, collapse identity cleanup MLPs (`hop4`, `reverse`), fold core forms into standard macros (`diff`, `prefix-sum`, `step-index`, `reset-count`, `latch`, `latch~`, `mean`, `frac`, `hist-of`, `quantize`, `causal-count`, `gather`, `exists?`, `prefix-or`, `prefix-or~`, `first-where`, `last-where`, `argmax-of`, `max-of`, `max~`, `high-pass~`, `cov~`, `exclude-self`, `sq`, `even?`, `odd?`), and emit:
-
-- The standalone `.shrdlu` program (containing no layer, head, unit, or slot references).
-- An optional provenance sidecar mapping each `shrdlu` binding back to its `etaoin` unit IDs, subspace basis `U_B`, DOF ratio, and causal verification scores.
-
----
-
-## Open design forks (to resolve when implementing)
-
-1. **Read-side attribution weighting (`RMSNorm`):** Using `Var(w · (Δ_s / ρ))` accounts for RMSNorm exactly and avoids cancellation errors between correlated writers, whereas pure weight inner products (`W_read · W_write`) are data-free. Combining weight inner products with `Δ_s / ρ` variance verification is the default plan.
-2. **Multi-layer gradual refinement:** When a deep model refines a single continuous quantity across multiple layers (e.g. refining `rank~` across L0 → L1 → L2, or refining a NoPE position clock across two `bGDN` layers), decide whether Stage 5 emits each layer's verified step or collapses redundant refinement steps whenever one expression causally explains the combined subspace.
-3. **Default `(?)` strictness:** Pick default causal-patch thresholds (e.g. `KL <= 0.10`, agreement `>= 0.95`, and clear margin over the freedom-matched control) plus a diagnostic mode to inspect borderline derivations.

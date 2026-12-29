@@ -211,6 +211,40 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--compile", dest="compile_out", type=str, default=None, help="Also compile to an .etaoin listing at this path.")
     p_tr.add_argument("--no-simplify", action="store_true", help="Skip shrdlu_opt simplification after lowering.")
 
+    p_dec = sub.add_parser("decompile", help="Mechanistically decompile a checkpoint or .etaoin listing into a .shrdlu program.")
+    p_dec.add_argument("source", type=str, help="A checkpoint (.pt) or .etaoin listing (with --task).")
+    p_dec.add_argument("--task", choices=sorted(TASK_REGISTRY), default=None, help="Task name (required for a raw .etaoin listing).")
+    p_dec.add_argument("--n-samples", type=int, default=256)
+    p_dec.add_argument("--seed", type=int, default=0)
+    p_dec.add_argument("--simplify", action="store_true", help="Simplify the listing before decompiling.")
+    p_dec.add_argument("--device", type=str, default="cpu")
+    p_dec.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"])
+    p_dec.add_argument("--out", type=str, default=None, help="Write the .shrdlu program here instead of printing it.")
+    p_dec.add_argument("--json", type=str, default=None, help="Optional JSON path for stats and provenance.")
+
+    p_dex = sub.add_parser("decompile-export", help="Batch-decompile an exported zoo/census directory into program.shrdlu + program.py + decompile_index.json.")
+    p_dex.add_argument("--export-dir", type=str, default="export/tga-algzoo")
+    p_dex.add_argument("--n-samples", type=int, default=256)
+    p_dex.add_argument("--seed", type=int, default=0)
+    p_dex.add_argument("--best-only", action="store_true", help="Decompile only each cell's best seed.")
+    p_dex.add_argument("--overwrite", action="store_true")
+    p_dex.add_argument("--workers", type=int, default=4)
+    p_dex.add_argument("--threads", type=int, default=1)
+    p_dex.add_argument("--device", type=str, default="cpu")
+    p_dex.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"])
+    p_dex.add_argument("--tasks", nargs="*", default=None)
+
+    p_dlm = sub.add_parser("decompile-lm", help="Run multi-session iterative circuit peeling on a language model .etaoin listing.")
+    p_dlm.add_argument("listing", type=str, help="Path to an .etaoin listing.")
+    p_dlm.add_argument("--checkpoint", type=str, required=True, help="Directory to load/save DecompileState checkpoint.")
+    p_dlm.add_argument("--tokens", type=str, required=True, help="Path to a .pt or .npy integer token batch [B, T].")
+    p_dlm.add_argument("--rounds", type=int, default=4, help="Maximum peeling rounds for this session.")
+    p_dlm.add_argument("--layer-start", type=int, default=None)
+    p_dlm.add_argument("--layer-end", type=int, default=None)
+    p_dlm.add_argument("--tokenizer", type=str, default=None)
+    p_dlm.add_argument("--device", type=str, default="cpu")
+    p_dlm.add_argument("--dtype", type=str, default="fp32", choices=["fp32", "fp64", "bf16"])
+
     return parser
 
 
@@ -567,6 +601,118 @@ def main(argv: list[str] | None = None) -> None:
             Path(args.compile_out).parent.mkdir(parents=True, exist_ok=True)
             Path(args.compile_out).write_text(format_listing(lst))
             print(f"compiled {args.source} -> {args.compile_out}")
+        return
+
+    if args.command == "decompile":
+        import torch
+        from .decompile import DecompileConfig, decompile
+        from .etaoin import asm
+        from .models.tasks import sample_inputs
+
+        src_path = Path(args.source)
+        task = args.task
+        if src_path.suffix == ".pt":
+            model, cfg, _ = load_checkpoint(src_path, device="cpu")
+            task = task or cfg.task
+            lst = asm.disassemble(model)
+            seq_len = cfg.seq_len
+            input_range = cfg.input_range
+        else:
+            lst = asm.parse(src_path.read_text())
+            seq_len = lst.n
+            input_range = lst.vocab
+
+        g = torch.Generator(device="cpu").manual_seed(args.seed)
+        if task and task in TASK_REGISTRY:
+            x, _, _ = sample_inputs(task, seq_len, args.n_samples, generator=g, input_range=input_range)
+        elif input_range is not None:
+            x = torch.randint(0, int(input_range), (args.n_samples, seq_len), dtype=torch.long, generator=g)
+        else:
+            x = torch.randn((args.n_samples, seq_len), dtype=torch.float32, generator=g)
+
+        eval_dt = parse_eval_dtype(args.dtype) or torch.float32
+        res = decompile(
+            lst,
+            x,
+            config=DecompileConfig(
+                simplify_first=args.simplify,
+                seed=args.seed,
+                dtype=eval_dt,
+                device=args.device,
+            ),
+        )
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(res.text)
+        else:
+            print(res.text, end="")
+        if args.json:
+            Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+            doc = {
+                "eval_agree": res.eval_agree,
+                "hole_fraction": res.hole_fraction,
+                "stats": res.stats,
+                "provenance": res.provenance,
+            }
+            Path(args.json).write_text(json.dumps(doc, indent=2) + "\n")
+        return
+
+    if args.command == "decompile-export":
+        from .models.decompile_export import export_decompile_all
+
+        summary = export_decompile_all(
+            args.export_dir,
+            n_samples=args.n_samples,
+            seed=args.seed,
+            dtype=args.dtype,
+            device=args.device,
+            best_only=args.best_only,
+            overwrite=args.overwrite,
+            workers=args.workers,
+            threads=args.threads,
+            tasks=args.tasks,
+        )
+        print(json.dumps(summary.get("summary", summary), indent=2))
+        return
+
+    if args.command == "decompile-lm":
+        import torch
+        from .decompile import DecompileConfig, DecompileState, peel_loop
+        from .etaoin import asm
+
+        lst = asm.parse(Path(args.listing).read_text())
+        ckpt_dir = Path(args.checkpoint)
+        if (ckpt_dir / "checkpoint.json").exists():
+            state = DecompileState.load(ckpt_dir, orig=lst)
+        else:
+            state = DecompileState(lst, tokenizer=args.tokenizer)
+
+        tok_path = Path(args.tokens)
+        if tok_path.suffix == ".npy":
+            x = torch.as_tensor(np.load(tok_path), dtype=torch.long)
+        else:
+            x = torch.load(tok_path, map_location="cpu", weights_only=True)
+        eval_dt = parse_eval_dtype(args.dtype) or torch.float32
+        layer_range = None
+        if args.layer_start is not None or args.layer_end is not None:
+            layer_range = (
+                0 if args.layer_start is None else int(args.layer_start),
+                lst.n_layers if args.layer_end is None else int(args.layer_end),
+            )
+        state, hist = peel_loop(
+            state,
+            x,
+            config=DecompileConfig(dtype=eval_dt, device=args.device),
+            max_rounds=args.rounds,
+            layer_range=layer_range,
+            checkpoint_dir=ckpt_dir,
+        )
+        print(json.dumps({
+            "rounds_run": len(hist),
+            "circuits_total": len(state.circuits),
+            "remainder_units": state.remainder_units,
+            "hole_fraction": round(state.hole_fraction, 4),
+        }, indent=2))
         return
 
     if args.command == "census":
