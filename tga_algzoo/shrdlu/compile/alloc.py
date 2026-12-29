@@ -7,8 +7,11 @@ from typing import Any, Callable
 
 import numpy as np
 
+from dataclasses import replace
+
 from ... import shrdlu
 from ...etaoin import asm
+from .analysis import analyze_program, simplify_program_body
 from .ir import (
     BIAS_AMP,
     STEP_GAIN,
@@ -17,7 +20,6 @@ from .ir import (
     LinearStream,
     _HeadSpec,
     _LayerBuilder,
-    _analyze_input_usage,
     _etf_frame,
     _hypercube_frame,
     _pad_vec,
@@ -63,7 +65,7 @@ class _AllocMixin:
             raise CompileError("cannot determine output dimension (pass vocab_size or (out ...))")
 
         try:
-            self.prog = shrdlu.expand_macros(prog)
+            expanded = shrdlu.expand_macros(prog)
         except SyntaxError as exc:
             raise CompileError(f"invalid shrdlu program: {exc}") from exc
 
@@ -71,7 +73,11 @@ class _AllocMixin:
         if issues:
             raise CompileError("invalid shrdlu program: " + "; ".join(issues))
 
-        self._usage = _analyze_input_usage(self.prog, self.eff_vocab)
+        # Stage 1: Pure algebraic AST simplification before usage analysis & lowering
+        self.prog = replace(expanded, body=simplify_program_body(expanded.body))
+        self._usage = analyze_program(self.prog, self.eff_vocab)
+        self._cse_cache: dict[Any, LinearStream] = {}
+        self._val_embed_amp = VAL_EMBED_AMP
         self._bias_amp = BIAS_AMP
         self.d = 1  # slot 0 = anchor
         self.layers: list[_LayerBuilder] = []
@@ -128,7 +134,7 @@ class _AllocMixin:
         fourier_p = self._usage["tok_fourier_p"]
         group_2d = self._usage["tok_group_2d"]
         quot = self._usage["tok_quotient"]
-        ff3 = self._usage["tok_flip_flop_3"]
+        latch_k = self._usage["tok_latch_k"]
 
         sig_sq = 0.0
         if has_tok:
@@ -178,36 +184,42 @@ class _AllocMixin:
                     group_2d_kind=group_2d, group_f_w=f_w, group_su_w=su_w,
                 )
                 sig_sq += amp_f ** 2 + 0.5 * (0.15 ** 2)
-            elif ff3:
-                # Special 3-class quotient `{0}, {1}, {2..V-1}` with aligned `(val, is_write)` slots!
-                # Enables 1-channel bGDN latch + dynamic Block AttnRes readout router in d = 3!
-                v_slot, w_slot = self._alloc(2)
+            elif latch_k is not None and latch_k >= 2:
+                # General K-class latch quotient `{0}, ..., {K-1}, {K..V-1}` with aligned
+                # `(K-1 simplex value slots, is_write slot)`!
+                # Enables (K-1)-channel bGDN latch + dynamic Block AttnRes readout router in d = K + 1
+                # for ANY K >= 2 (`(< in 2)` -> d=3, ov=1; `(< in 3)` -> d=4, ov=2; `(< in 4)` -> d=5, ov=3)!
+                K_l = latch_k
+                S_l = _simplex_frame(K_l)  # [K_l, K_l - 1], exact unit L2 norm on every vertex!
+                v_slots = self._alloc(K_l - 1)
+                w_slot = self._alloc(1)[0]
                 amp = 0.45
                 self.embed_vecs = np.zeros((V, self.d), dtype=np.float64)
                 self.embed_vecs[:, 0] = self._bias_amp
-                self.embed_vecs[0, v_slot] = -amp
-                self.embed_vecs[0, w_slot] = +amp
-                self.embed_vecs[1, v_slot] = +amp
-                self.embed_vecs[1, w_slot] = +amp
-                for t in range(2, V):
-                    self.embed_vecs[t, v_slot] = 0.0
+                for c in range(K_l):
+                    self.embed_vecs[c, v_slots] = amp * S_l[c]
+                    self.embed_vecs[c, w_slot] = +amp
+                for t in range(K_l, V):
+                    self.embed_vecs[t, v_slots] = 0.0
                     self.embed_vecs[t, w_slot] = -amp
-                # Exact 0/1 indicator rows for classes 0, 1, and {2..V-1}
+                # Exact 0/1 indicator rows for classes 0..K_l-1 and ignore {K_l..V-1}
                 W_tok = np.zeros((V, self.d), dtype=np.float64)
-                # is_write_01 = 0.5 * (r[w_slot]/amp + 1)
                 w01 = np.zeros(self.d, dtype=np.float64)
                 w01[w_slot] = 0.5 / amp
                 w01[0] = 0.5 / self._bias_amp
-                v_unit = np.zeros(self.d, dtype=np.float64)
-                v_unit[v_slot] = 1.0 / amp
-                W_tok[0] = 0.5 * (w01 - v_unit)
-                W_tok[1] = 0.5 * (w01 + v_unit)
+                for c in range(K_l):
+                    row = np.zeros(self.d, dtype=np.float64)
+                    row[v_slots] = ((K_l - 1.0) / K_l) * (S_l[c] / amp)
+                    row += (1.0 / K_l) * w01
+                    W_tok[c] = row
                 w_ign = self._anchor(1.0) - w01
-                for t in range(2, V):
-                    W_tok[t] = w_ign / max(1, V - 2)
-                self._ff_val_slot = v_slot
-                self._ff_write_slot = w_slot
-                self._ff_amp = amp
+                for t in range(K_l, V):
+                    W_tok[t] = w_ign / max(1, V - K_l)
+                self._latch_k = K_l
+                self._latch_v_slots = tuple(v_slots)
+                self._latch_w_slot = w_slot
+                self._latch_amp = amp
+                self._latch_simplex = S_l
                 self.env["in"] = LinearStream(
                     kind="int", W=W_tok, domain=V, from_bank0=True,
                     quotient_classes=quot,
@@ -330,13 +342,14 @@ class _AllocMixin:
                 self.env["in"] = LinearStream(kind="int", W=W_tok, domain=1, scalar_w=sw_tok, from_bank0=True)
         else:
             x_slot = self._alloc(1)[0]
-            self.val_embed_slots[x_slot] = VAL_EMBED_AMP
+            v_amp = self._val_embed_amp
+            self.val_embed_slots[x_slot] = v_amp
             if not self.prog.ape:
                 self.val_bias_slots[0] = self._bias_amp
             W_x = np.zeros((1, self.d), dtype=np.float64)
-            W_x[0, x_slot] = 1.0 / VAL_EMBED_AMP
+            W_x[0, x_slot] = 1.0 / v_amp
             self.env["x"] = LinearStream(kind="real", W=W_x, from_bank0=True)
-            sig_sq += VAL_EMBED_AMP ** 2
+            sig_sq += v_amp ** 2
 
         if has_pos:
             # 1. 2D circle `pos` `(cos θ_t, sin θ_t)` (`θ_t = 2π(t+0.5)/n`):
@@ -373,6 +386,7 @@ class _AllocMixin:
                 (not use_pos_circle)
                 and (not use_pos_val_circle)
                 and (not use_pos_bin)
+                and (not self._usage["uses_prev_btga"])
                 and pos_cat
                 and (n >= 7)
                 and (m_pos_etf + (1 if pos_scalar else 0) < n - 1)
@@ -603,6 +617,7 @@ class _AllocMixin:
             exact_logits=s.exact_logits,
             is_nonneg=(s.is_nonneg and c >= 0.0),
             is_nondecreasing=(s.is_nondecreasing and c >= 0.0),
+            unit_w=s.unit_w,
         )
 
     def _materialize_lag(self, s: LinearStream) -> LinearStream:
@@ -836,7 +851,7 @@ class _AllocMixin:
     def _emit_sq_mlp_collinear(self, l: int, a_vec: np.ndarray, out_slot: int, scale: float = 1.0) -> tuple[float, np.ndarray]:
         """1-unit collinear SwiGLU square: writes `((a + c) / c)^2` (~O(1) amplitude, zero RMSNorm blowup!)
         into `out_slot` and returns `(read_scale, linear_corr)` so `read_scale * slot + linear_corr == scale * a^2`."""
-        c = max(12.0, float(self.prog.n) + 10.0)
+        c = 8.0
         z = _pad_vec(a_vec, self.d) + self._anchor(c)
         w_out = np.zeros(self.d, dtype=np.float64)
         w_out[out_slot] = 1.0 / (c * c)

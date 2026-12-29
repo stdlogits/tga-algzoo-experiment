@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from ...etaoin import asm
+from .gauge import normalize_hyperball_gauge
 from .ir import (
     WRITE_SCALE,
     _HeadSpec,
@@ -55,6 +56,8 @@ class _PassesMixin:
                     wset.update(np.flatnonzero(np.abs(w_v) > 1e-12).tolist())
             for _, _, d_v in lb.mlps:
                 wset.update(np.flatnonzero(np.abs(d_v) > 1e-12).tolist())
+        # Ensure no later layer inside the final block writes on top of a readout slot or reads `bank_0`
+        # if `ro_cols` were written before the final layer `n_l - 1`.
         if ro_cols.issubset(final_written) and not (ro_cols & earlier_written):
             self._overwrite_readout_bank_only = True
             if self.prog.arch == "btga" and n_l >= 2:
@@ -62,6 +65,16 @@ class _PassesMixin:
 
     # --- Head packing, Q/K fusion & liveness-based slot packing ---
     def _merge_compatible_heads(self) -> None:
+        # Compute cross-layer `(max_H, max_nonunif_D)` for `btga` so merging uniform heads
+        # never inflates `D_btga` beyond the non-uniform heads when spare head slots exist!
+        btga_layers = [lb for lb in self.layers if lb.mixer == "btga"]
+        max_btga_H = max((len(lb.heads) for lb in btga_layers), default=1)
+        max_btga_nonunif_D = 1
+        for lb in btga_layers:
+            for hd in lb.heads:
+                if hd.q_reads or hd.k_reads:
+                    max_btga_nonunif_D = max(max_btga_nonunif_D, len(hd.q_reads), len(hd.k_reads), len(hd.ov_units))
+
         for lb in self.layers:
             if len(lb.heads) <= 1:
                 continue
@@ -70,19 +83,25 @@ class _PassesMixin:
             buckets: dict[tuple[Any, ...], list[Any]] = {}
             zero_d = np.zeros(self.d, dtype=np.float64)
             for hd in lb.heads:
-                if is_bgdn and any(r == 100 for r in hd.ov_rho_pow):
+                # For bGDN heads, allow true multi-channel head multiplexing whenever both heads
+                # carry an explicit norm-reference channel (`bgdn_ref_ch`) or use non-normed writes!
+                if is_bgdn and any(r == 100 for r in hd.ov_rho_pow) and hd.bgdn_ref_ch is None:
                     merged.append(hd)
                     continue
                 q_pad = [_pad_vec(a, self.d) for a in hd.q_reads]
                 k_pad = [_pad_vec(a, self.d) for a in hd.k_reads]
+                is_unif_btga = (not is_bgdn) and (not q_pad) and (not k_pad)
                 ar_h = (zero_d if hd.a_read is None else _pad_vec(hd.a_read, self.d)) if is_bgdn else None
                 br_h = (zero_d if hd.b_read is None else _pad_vec(hd.b_read, self.d)) if is_bgdn else None
                 b_key = tuple(sorted((qi, ki, round(bv, 6)) for qi, ki, bv in hd.B_entries))
-                sig = (len(q_pad), len(k_pad), len(b_key), b_key)
+                sig = (len(q_pad), len(k_pad), len(b_key), b_key, hd.bgdn_ref_ch is not None)
                 cands = buckets.get(sig)
                 placed = False
                 if cands is not None:
                     for tgt, t_qpad, t_kpad, ar_t, br_t in cands:
+                        if is_unif_btga and max_btga_H > 1 and len(lb.heads) <= max_btga_H:
+                            if len(tgt.ov_units) + len(hd.ov_units) > max_btga_nonunif_D:
+                                continue
                         if is_bgdn:
                             if abs(tgt.A_log - hd.A_log) > 1e-6 or abs(tgt.dt_bias - hd.dt_bias) > 1e-6:
                                 continue
@@ -103,6 +122,25 @@ class _PassesMixin:
                             and all(np.allclose(a, b, atol=1e-6) for a, b in zip(tgt.k_convs, hd.k_convs))
                         ):
                             continue
+                        if is_bgdn and hd.bgdn_ref_ch is not None and tgt.bgdn_ref_ch is not None:
+                            # Deduplicate the shared norm-reference OV channel and rescale incoming writes!
+                            # Cap multiplexed channels per head (<= 5 signal channels) so shared ref_amp stays accurate.
+                            if len(tgt.ov_units) + len(hd.ov_units) - 1 > 6:
+                                continue
+                            ref_t = tgt.bgdn_ref_amp or 1.0
+                            ref_h = hd.bgdn_ref_amp or 1.0
+                            # Ensure matching ref conv kernel before deduplicating
+                            if not np.allclose(tgt.v_convs[tgt.bgdn_ref_ch], hd.v_convs[hd.bgdn_ref_ch], atol=1e-5):
+                                continue
+                            w_sc = ref_t / max(ref_h, 1e-9)
+                            for ci, ((g_v, v_v, w_v), rp) in enumerate(zip(hd.ov_units, hd.ov_rho_pow)):
+                                if ci == hd.bgdn_ref_ch:
+                                    continue
+                                tgt.ov_units.append((g_v.copy(), v_v.copy(), w_v * w_sc))
+                                tgt.ov_rho_pow.append(rp)
+                                tgt.v_convs.append(hd.v_convs[ci].copy())
+                            placed = True
+                            break
                         tgt.ov_units.extend(hd.ov_units)
                         tgt.ov_rho_pow.extend(hd.ov_rho_pow)
                         if is_bgdn:
@@ -115,8 +153,8 @@ class _PassesMixin:
                     buckets.setdefault(sig, []).append(entry)
             lb.heads = merged
             # Z-transform inverse-filter merge: fold stateless spherical-code lag-`k` bGDN shift head(s)
-            # into an existing constant-decay (`r = 1 - beta`) bGDN head in the same layer via
-            # `v_conv = [..., -r, +1, ...]` (eliminates a whole bGDN head -> `kv_overflow: H=2, u=14`!)!
+            # into an existing constant-decay (`r = 1 - beta`) bGDN head ONLY when the shifted slots are
+            # read exclusively by scale-invariant attention Q/K (never by linear OV/MLP/if/readout)!
             if is_bgdn and len(lb.heads) >= 2:
                 decay_targets = [h for h in lb.heads if h.z_decay_beta is not None]
                 if decay_targets:
@@ -124,11 +162,27 @@ class _PassesMixin:
                     beta_d = float(tgt.z_decay_beta)
                     r_d = 1.0 - beta_d
                     alpha_z = 0.002
+                    # Collect every slot read by non-QK consumers (OV gate/v, MLP gate/up, a_read/b_read)
+                    non_qk_slots: set[int] = set()
+                    for lb2 in self.layers:
+                        for h2 in lb2.heads:
+                            for rv in (h2.a_read, h2.b_read):
+                                if rv is not None:
+                                    non_qk_slots.update(np.flatnonzero(np.abs(rv) > 1e-12).tolist())
+                            for g_v, v_v, _ in h2.ov_units:
+                                non_qk_slots.update(np.flatnonzero(np.abs(g_v) > 1e-12).tolist())
+                                non_qk_slots.update(np.flatnonzero(np.abs(v_v) > 1e-12).tolist())
+                        for g_v, u_v, _ in lb2.mlps:
+                            non_qk_slots.update(np.flatnonzero(np.abs(g_v) > 1e-12).tolist())
+                            non_qk_slots.update(np.flatnonzero(np.abs(u_v) > 1e-12).tolist())
                     kept: list[_HeadSpec] = []
                     for hd in lb.heads:
                         if hd is not tgt and hd.z_shift_meta is not None:
                             k_sh, alpha_old = hd.z_shift_meta
-                            if k_sh + 1 < self.conv_size:
+                            wr_slots: set[int] = set()
+                            for _, _, w_v in hd.ov_units:
+                                wr_slots.update(np.flatnonzero(np.abs(w_v) > 1e-12).tolist())
+                            if k_sh + 1 < self.conv_size and wr_slots and not (wr_slots & non_qk_slots):
                                 c_z = np.zeros(self.conv_size, dtype=np.float64)
                                 c_z[self.conv_size - 1 - k_sh] = 1.0
                                 c_z[self.conv_size - 1 - (k_sh + 1)] = -r_d
@@ -443,7 +497,12 @@ class _PassesMixin:
             phys_bank.append(0)
         n_live_embed = len(phys_last_use)
 
-        is_cls_readout = (not self._scalar_readout) and (not getattr(self, "_exact_logits_readout", False)) and (self.out_dim >= 2)
+        is_cls_readout = (
+            (not self._scalar_readout)
+            and (not getattr(self, "_exact_logits_readout", False))
+            and (not getattr(self, "_has_small_tiebreak_readout", False))
+            and (self.out_dim >= 2)
+        )
         ro_coalesced: list[tuple[int, float, float]] = []
 
         def _ro_worst_pert_le(cand_list: list[tuple[int, float, float]], limit: float) -> bool:
@@ -496,23 +555,24 @@ class _PassesMixin:
                 and all(use_sites[s] == {t_ro} for s in gl)
                 and not any(s in self._soft_margin_slots for s in gl)
             )
-            # Only apply high-gain coalescing / overwrite if written in the FINAL sublayer (or final block with no later writes)
-            is_final_sublayer = dt_g >= max(1, 2 * L - 1) or (self._overwrite_readout_bank_only and is_ro_grp and all(
-                not (use_sites[s] - {t_ro}) for s in gl
-            ))
+            is_final_sublayer = dt_g >= max(1, 2 * L - 1) or (
+                self._overwrite_readout_bank_only and is_ro_grp and all(not (use_sites[s] - {t_ro}) for s in gl)
+            )
 
             placed_grp = False
             if self._overwrite_readout_bank_only and is_ro_grp and is_final_sublayer:
-                if ro_overwrite_next_p + len(gl) <= n_live_embed:
+                # Only overwrite `bank_0` slots that are dead by `dt_g` (never clobber slots read at `dt_g`!)
+                free_b0_all = [p for p in range(ro_overwrite_next_p, n_live_embed) if phys_last_use[p] <= dt_g]
+                if len(free_b0_all) >= len(gl):
                     # Exact 0-interference full-width overwrite into `bank_B`!
-                    for s in gl:
-                        phys_of[s] = ro_overwrite_next_p
+                    for s, p in zip(gl, free_b0_all[: len(gl)]):
+                        phys_of[s] = p
                         w_scale_of[s] = 1.0
-                        ro_overwrite_next_p += 1
+                        ro_overwrite_next_p = max(ro_overwrite_next_p, p + 1)
                     placed_grp = True
                 else:
                     # Spill remaining slots into dead small-write slots of the final block (e.g. `argmax`!)
-                    free_b0 = list(range(ro_overwrite_next_p, n_live_embed))
+                    free_b0 = free_b0_all
                     dead_mid = [
                         p for p in range(n_live_embed, len(phys_last_use))
                         if (not phys_locked[p]) and phys_last_use[p] <= dt_g and phys_bg_amp[p] <= 0.02
@@ -620,7 +680,7 @@ class _PassesMixin:
                     dropped_banks = {phys_bank[p] for p in chosen_p}
                     lu_g = max((max(use_sites[s]) for s in gl if use_sites[s]), default=t_ro)
                     reuses_b0 = any(p < n_live_embed for p in chosen_p)
-                    ws_g = 15.0 if reuses_b0 else (0.008 if any(s in self._small_write_slots for s in gl) else WRITE_SCALE)
+                    ws_g = 15.0 if reuses_b0 else (0.01 if any(s in self._small_write_slots for s in gl) else WRITE_SCALE)
                     for s, p in zip(gl, chosen_p):
                         phys_of[s] = p
                         w_scale_of[s] = ws_g
@@ -637,7 +697,7 @@ class _PassesMixin:
                         for b_old in dropped_banks:
                             if b_old < len(self.layers[w_layer].mlp_router_bias):
                                 self.layers[w_layer].mlp_router_bias[b_old] = -15.0
-                    first_future_l = (w_blk + 1) * K_br_eff
+                    first_future_l = w_layer + 1
                     for li_future in range(first_future_l, L):
                         n_b_f = 1 + (li_future // K_br_eff)
                         n_src_a_f = n_b_f if (li_future % K_br_eff == 0) else (n_b_f + 1)
@@ -687,7 +747,7 @@ class _PassesMixin:
                     p = len(phys_last_use)
                     phys_of[s] = p
                     if s in self._small_write_slots:
-                        ws = 0.008
+                        ws = 0.01
                     elif self._scalar_readout and use_sites[s] == {t_ro}:
                         ws = 0.03
                     else:
@@ -893,7 +953,7 @@ class _PassesMixin:
                         ov[h_i, ci, 0] = _pad_vec(g_v, d) * rho_attn
                         ov[h_i, ci, 1] = _pad_vec(v_v, d)
                         ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
-                    non_small_ovs = sum(1 for _, _, w_v in hd.ov_units if float(np.abs(w_v).max()) > 0.025)
+                    non_small_ovs = sum(1 for _, _, w_v in hd.ov_units if float(np.abs(w_v).max()) > 0.06)
                     if non_small_ovs:
                         attn_write_sq += (WRITE_SCALE ** 2) * max(1, non_small_ovs // 4)
                 ly = asm.Layer(mixer="btga", q=q, k=k, B=B_arr, ov=ov, mlp=mlp, gamma=gamma)
@@ -931,7 +991,7 @@ class _PassesMixin:
                         else:
                             ov[h_i, ci, 2] = _pad_vec(w_v, d) * (rho_attn ** rp)
                         v_conv[h_i, ci] = vc
-                    non_small_ovs = sum(1 for _, _, w_v in hd.ov_units if float(np.abs(w_v).max()) > 0.025)
+                    non_small_ovs = sum(1 for _, _, w_v in hd.ov_units if float(np.abs(w_v).max()) > 0.06)
                     if non_small_ovs:
                         attn_write_sq += (WRITE_SCALE ** 2) * max(1, non_small_ovs // 4)
                 ly = asm.Layer(
@@ -1015,7 +1075,7 @@ class _PassesMixin:
         else:
             ro_router = (z_q.copy(), np.zeros(n_ro_banks, dtype=np.float32))
 
-        return asm.Listing(
+        raw_lst = asm.Listing(
             arch=self.prog.arch,
             n=self.prog.n,
             readout=self.prog.readout,
@@ -1035,6 +1095,11 @@ class _PassesMixin:
             val_bias=val_bias,
             routing_block_size=K_br,
             readout_router=ro_router,
+        )
+        return normalize_hyperball_gauge(
+            raw_lst,
+            exact_logits=bool(getattr(self, "_exact_logits_readout", False)),
+            is_scalar_out=self._scalar_readout,
         )
 
 

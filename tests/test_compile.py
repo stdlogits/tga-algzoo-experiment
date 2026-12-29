@@ -30,6 +30,7 @@ from tga_algzoo.shrdlu.compile import (
     compile_file,
     compile_program,
     project_combine_targets,
+    realism_diagnostics,
     verify_compiled,
 )
 
@@ -311,9 +312,9 @@ def test_dbc_hardware_optimizations():
 
     lst_rk = compile_program("(btga (n 6) val (out 6) (readout all) bidirectional ape (rank x))")
     st_rk = simplify.listing_stats(lst_rk)
-    assert lst_rk.n_layers == 2 and lst_rk.d == 9 and st_rk["units"] == 44 and st_rk["mlp"] == 4
-    assert lst_rk.layers[1].mlp_router is not None and float(lst_rk.layers[1].mlp_router[1][1]) < -10.0
-    assert lst_rk.readout_router is not None and float(lst_rk.readout_router[1][1]) < -10.0
+    assert lst_rk.n_layers == 2 and lst_rk.d == 11 and st_rk["units"] == 30 and st_rk["mlp"] == 0
+    assert lst_rk.head_dim == 2
+    assert lst_rk.readout_router is not None and float(lst_rk.readout_router[1][-1]) > 10.0
 
     lst_s3 = compile_program("(hybrid (n 8) (in 6) (out 6) (readout all) (scan-group s3-mul in))")
     st_s3 = simplify.listing_stats(lst_s3)
@@ -343,7 +344,7 @@ def test_dbc_hardware_optimizations():
 
     src_sq = "(btga (n 6) val (out real) (readout all) bidirectional ape (* x x))"
     lst_sq = compile_program(src_sq)
-    assert simplify.listing_stats(lst_sq)["mlp"] == 2
+    assert simplify.listing_stats(lst_sq)["mlp"] == 1
     assert verify_compiled(src_sq, lst_sq)["r2"] > 0.99
 
     lst_bgdn = compile_program("(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))")
@@ -534,3 +535,165 @@ def test_compile_errors_and_compile_file(tmp_path):
     p.write_text("(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))\n")
     lst = compile_file(p)
     assert verify_compiled(p.read_text(), lst)["agree"] == 1.0
+
+
+# --- 6. Anti-FM1/FM2/FM3, Hyperball realism, polish, and roundtrip tests -------------------------
+
+def test_no_fm2_cliffs():
+    """Small semantic perturbations must degrade smoothly instead of hitting 3-8x cliffs."""
+    # 1. `modadd + 1` (constant offset -> 0 extra units!), `modsub`, and 3-arg `modadd`
+    src_m1 = "(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape (% (+ (+ (gather in 0) in) 1) 17))"
+    lst_m1 = compile_program(src_m1)
+    st_m1 = simplify.listing_stats(lst_m1)
+    assert lst_m1.d == 6 and st_m1["ov"] == 2 and st_m1["mlp"] == 4 and st_m1["units"] == 8
+    assert verify_compiled(src_m1, lst_m1, n_samples=256)["agree"] == 1.0
+
+    src_msub = "(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape (% (- in (gather in 0)) 17))"
+    lst_msub = compile_program(src_msub)
+    st_msub = simplify.listing_stats(lst_msub)
+    assert lst_msub.d == 6 and st_msub["ov"] == 2 and st_msub["mlp"] == 4
+    assert verify_compiled(src_msub, lst_msub, n_samples=256)["agree"] == 1.0
+
+    src_m3 = "(btga (n 3) (in 17) (out 17) (readout last) bidirectional ape (% (+ (gather in 0) (+ (gather in 1) in)) 17))"
+    lst_m3 = compile_program(src_m3)
+    st_m3 = simplify.listing_stats(lst_m3)
+    assert lst_m3.d <= 10 and st_m3["ov"] <= 4 and st_m3["mlp"] == 8
+    assert verify_compiled(src_m3, lst_m3, n_samples=256)["agree"] == 1.0
+
+    # 2. Arbitrary-k peeling: `kth-largest 4` stays 0-MLP and d = 5 (no cliff at k = 4!)
+    src_k4 = "(btga (n 8) val (out 8) (readout last) bidirectional ape (kth-largest 4 x))"
+    lst_k4 = compile_program(src_k4)
+    st_k4 = simplify.listing_stats(lst_k4)
+    assert lst_k4.n_layers == 4 and lst_k4.d == 5 and st_k4["mlp"] == 0
+    assert verify_compiled(src_k4, lst_k4, n_samples=512)["agree"] >= 0.98
+
+    # 3. General K-class simplex latch + dynamic Block AttnRes router: `(< in 3)` -> d=4, ov=2, mlp=0
+    src_ff3 = "(hybrid (n 8) (in 8) (out 3 none) (readout all) (latch (< in 3) in 'none))"
+    lst_ff3 = compile_program(src_ff3)
+    st_ff3 = simplify.listing_stats(lst_ff3)
+    assert lst_ff3.d == 4 and st_ff3["ov"] == 2 and st_ff3["mlp"] == 0
+    assert lst_ff3.readout_router is not None and bool(lst_ff3.readout_router[0].any())
+    assert verify_compiled(src_ff3, lst_ff3, n_samples=256)["agree"] == 1.0
+
+    # 4. Wrapped `s3_compose` with dead identity branch `(if (= in 0) in in)` preserves mlp == 1
+    src_s3w = """(hybrid (n 8) (in 6) (out 6) (readout all)
+      (define g (if (= in 0) in in))
+      (scan-group s3-mul g))"""
+    lst_s3w = compile_program(src_s3w)
+    st_s3w = simplify.listing_stats(lst_s3w)
+    assert st_s3w["mlp"] == 1
+    assert verify_compiled(src_s3w, lst_s3w, n_samples=256)["agree"] >= 0.995
+
+    # 5. Zero-MLP `bGDN` conv-difference comparison + bilinear XNOR (`2nd_argmax` on n = 3 in pure `bgdn`)
+    src_2nd_bgdn = """(bgdn (n 3) val (out 3) (readout last)
+      (define c01 (< (prev x 2) (prev x 1)))
+      (define c02 (< (prev x 2) x))
+      (define c12 (< (prev x 1) x))
+      (define is2 (not (= c02 c12)))
+      (define is1 (= c01 c12))
+      (define is0 (not (= c01 c02)))
+      (argmax (vec (real is0) (real is1) (real is2))))"""
+    lst_2nd_bgdn = compile_program(src_2nd_bgdn)
+    st_2nd_bgdn = simplify.listing_stats(lst_2nd_bgdn)
+    assert st_2nd_bgdn["mlp"] == 0
+    assert verify_compiled(src_2nd_bgdn, lst_2nd_bgdn, n_samples=512)["agree"] >= 0.98
+
+
+def test_distribution_free_rank_and_soft_proximity():
+    """FM1 check: `rank` and `=~` must not depend on a hardcoded N(0, 1) quantile grid."""
+    src_rk = "(btga (n 6) val (out 6) (readout all) bidirectional ape (rank x))"
+    prog_rk = shrdlu.parse_program(src_rk)
+    lst_rk = compile_program(prog_rk)
+    g = torch.Generator().manual_seed(7)
+    dists = {
+        "N(0,1)": torch.randn(512, 6, generator=g),
+        "N(5,2)": torch.randn(512, 6, generator=g) * 2.0 + 5.0,
+        "N(-20,3)": torch.randn(512, 6, generator=g) * 3.0 - 20.0,
+        "Unif[-10,10]": torch.rand(512, 6, generator=g) * 20.0 - 10.0,
+        "Unif[0,1]": torch.rand(512, 6, generator=g),
+        "Clustered[0,0.2]": torch.rand(512, 6, generator=g) * 0.2,
+    }
+    for dname, x in dists.items():
+        v = verify_compiled(prog_rk, lst_rk, x)
+        assert v["agree"] >= 0.99, f"rank failed on {dname}: {v}"
+
+
+def test_fm3_bgdn_multiplexing_and_cse():
+    """FM3 check: compatible bGDN scans multiplex into 1 head, and duplicate pure expressions CSE."""
+    src_mux = "(bgdn (n 8) val (out real) (readout all) (+ (scan 0.5 x) (scan 0.5 (* 2.0 x))))"
+    lst_mux = compile_program(src_mux)
+    assert simplify.listing_stats(lst_mux)["heads"] == 1
+    assert verify_compiled(src_mux, lst_mux, n_samples=256)["r2"] > 0.995
+
+    src_one = "(bgdn (n 8) val (out real) (readout all) (scan 0.5 x))"
+    src_dup = "(bgdn (n 8) val (out real) (readout all) (+ (scan 0.5 x) (scan 0.5 x)))"
+    lst_one = compile_program(src_one)
+    lst_dup = compile_program(src_dup)
+    assert simplify.listing_stats(lst_dup)["units"] == simplify.listing_stats(lst_one)["units"]
+    assert verify_compiled(src_dup, lst_dup, n_samples=256)["r2"] > 0.995
+
+
+def test_hyperball_realism_frame_and_polish():
+    """Verify exact ||B_h||_F == sqrt(D) across all benchmarks, realistic_frame, and optional polish."""
+    for task, _n, _v, src, _min_sc in BENCHMARK_TASKS:
+        prog = shrdlu.parse_program(src)
+        lst = compile_program(prog)
+        diag = realism_diagnostics(lst)
+        assert diag["max_B_frob_err"] < 1e-5, f"{task}: ||B_h||_F != sqrt(D): {diag}"
+        if prog.out_kind != "real":
+            assert diag["max_reads"] <= 24.5, f"{task}: reads scale unnormalized: {diag}"
+
+    # `realistic_frame=True`: exact O(d) rotation removes 1-hot slot coordinates with zero accuracy loss
+    src_maj = "(btga (n 7) (in 2) (out 2) (readout last) bidirectional ape (> (* (count (= in 1)) 2) n))"
+    lst_rot = compile_program(src_maj, realistic_frame=True, frame_seed=42)
+    assert realism_diagnostics(lst_rot)["write_1hot_frac"] == 0.0
+    assert realism_diagnostics(lst_rot)["max_B_frob_err"] < 1e-5
+    assert verify_compiled(src_maj, lst_rot, n_samples=256)["agree"] == 1.0
+
+    # `polish=True`: frozen-mask Hyperball calibration preserves accuracy and Hyperball invariant
+    src_par = "(bgdn (n 8) (in 2) (out 2) (readout all) (prefix-parity (= in 1)))"
+    lst_pol = compile_program(src_par, polish=True, polish_steps=20)
+    assert realism_diagnostics(lst_pol)["max_B_frob_err"] < 1e-5
+    assert verify_compiled(src_par, lst_pol, n_samples=256)["agree"] == 1.0
+
+
+def test_audit_edge_case_regressions():
+    """Regressions from independent fresh-eyes audit (CSE UIDs, sints shadowing, alloc padding,
+    multi-block bank dropping, SiLU negative monotonicity, mod non-Fourier, ties, and prev pad)."""
+    cases = [
+        # CSE memory-address reuse across 32 vec-of iterations + int/float kind separation
+        ("(btga (n 4) val (out real) (readout last) bidirectional ape (+ (vec-of (i 32) (+ x (real i)))))", "r2", 0.995, None),
+        ("(btga (n 4) (in 4) (out 2) (readout all) bidirectional ape (let ((a (if (= in 0) 1.0 0.0))) (< (if (= in 0) 1 0) 1)))", "agree", 1.0, None),
+        # Shadowed sints in let
+        ("(btga (n 4) (in 4) (out real) (readout all) bidirectional ape (define v (vec 10.0 20.0 30.0 40.0)) (define k 0) (let ((k in)) (ref v k)))", "r2", 0.999, None),
+        ("(btga (n 4) (in 4) (out 5) (readout all) bidirectional ape (define k 1) (let ((k in)) (+ k 1)))", "agree", 1.0, None),
+        # _alloc padding in local =~, vec =, and cond scalar materialization
+        ("(btga (n 6) (in 4) (out 2) (readout all) bidirectional ape (= (vec in 1) (vec 1 in)))", "agree", 1.0, None),
+        ("(btga (n 6) (in 4) (out 5) (readout all) bidirectional ape (+ (cond ((= in 0) 1) ((= in 1) 2) (else 3)) 1))", "agree", 1.0, None),
+        # Multi-block hybrid partial-bank drop inside block
+        ("(hybrid (n 6) val (out real) (readout all) (define m (max-of x)) (define s (prefix-sum m)) (mean s))", "r2", 0.99, None),
+        # Shifted negative continuous distribution (no SiLU fold-back)
+        ("(hybrid (n 8) val (out 8) (readout last) (argmax-of x (step-index)))", "agree", 0.99, torch.randn(256, 8, generator=torch.Generator().manual_seed(9)) - 6.0),
+        # Unary/offset/non-Fourier mod
+        ("(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape (% (+ in 1) 17))", "agree", 1.0, None),
+        ("(btga (n 2) (in 10) (out 5) (readout last) bidirectional ape (% (+ in 1) 5))", "agree", 1.0, None),
+        ("(btga (n 2) (in 17) (out 17) (readout last) bidirectional ape (% (- in) 17))", "agree", 1.0, None),
+        ("(btga (n 2) (in 10) (out 5) (readout last) bidirectional ape (% (- in (gather in 0)) 5))", "agree", 1.0, None),
+        # K-class latch guard, discrete rank ties, rank+1 shifted, bGDN XNOR/conv-diff edge cases
+        ("(hybrid (n 8) (in 8) (out 3 none) (readout all) (define u1 (= in 1)) (latch (or (= in 0) (= in 2)) in 'none))", "agree", 1.0, None),
+        ("(btga (n 6) (in 4) (out 6) (readout all) bidirectional ape (rank in))", "agree", 1.0, None),
+        ("(btga (n 6) val (out 7) (readout all) bidirectional ape (+ (rank x) 1))", "agree", 0.99, torch.randn(256, 6, generator=torch.Generator().manual_seed(11)) * 3.0 - 20.0),
+        ("(bgdn (n 6) (in 2) (out 2) (readout all) (= (prev (= in 1) 1) (= in 1)))", "agree", 1.0, None),
+        ("(bgdn (n 6) val (out 2) (readout all) (not (< (prev x 2) (prev x 1))))", "agree", 1.0, None),
+        # Superposed prev & if
+        ("(btga (n 8) (in 4) (out 4) (readout all) bidirectional ape (prev in 1 0))", "agree", 1.0, None),
+        ("(btga (n 6) (in 14) (out 14) (readout all) bidirectional ape (if (< pos 3) in 0))", "agree", 1.0, None),
+        # Large-amplitude & multi-scan bGDN multiplexing
+        ("(bgdn (n 8) val (out real) (readout all) (scan 0.5 (* 15.0 x)))", "r2", 0.98, None),
+    ]
+    for src, metric, min_val, x in cases:
+        lst = compile_program(src)
+        v = verify_compiled(src, lst, x, n_samples=256)
+        assert v[metric] >= min_val, f"regression failed for {src}: {v}"
+
+

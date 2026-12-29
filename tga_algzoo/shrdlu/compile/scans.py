@@ -35,17 +35,6 @@ class _ScanMixin:
             if not self.prog.ape:
                 raise CompileError("prev requires `ape` on btga")
             # Lower `(prev expr k [pad])` to exact `bTGA` gather `(= (- pos k) (at j pos))`!
-            jvar = "_jp"
-            pos_e = ["=", ["-", "pos", k], ["at", jvar, "pos"]]
-            def_s = pad
-            if def_s is None:
-                if src.kind == "int":
-                    def_s = self._const_stream(0.0, kind="int", is_none=True)
-                elif src.kind == "bool":
-                    def_s = self._const_stream(0.0, kind="bool", domain=2)
-                else:
-                    def_s = self._const_stream(0.0, kind="real")
-            # Compile directly via attention head with positional permutation `j = i - k`
             hd = _HeadSpec(mixer="btga")
             pos_s = env["pos"]
             Wp = self._mat_of(pos_s)
@@ -64,12 +53,18 @@ class _ScanMixin:
             Wp = _pad_vec(Wp, self.d)
             W_val = _pad_vec(W_val, self.d)
             W_out = np.zeros((K_w, self.d), dtype=np.float64)
-            # Gate off positions `i < k` cleanly using `pos >= k`!
+            # Gate off positions `i < k` cleanly using `pos >= k` (works on both exact AND superposed `pos`!)
             g_valid = np.zeros(self.d, dtype=np.float64)
+            have_linear_valid = False
             if not pos_s.superposed:
                 for t in range(k, n):
                     g_valid += Wp[t]
                 g_vec = 20.0 * (g_valid - self._anchor(0.5))
+                have_linear_valid = True
+            elif pos_s.scalar_w is not None:
+                # Superposed `pos` with linear scalar view (e.g. hypercube `pos`): `pos >= k` iff `pos - (k - 0.5) > 0`!
+                v_pos_sc = _pad_vec(pos_s.scalar_w[0], self.d)
+                g_vec = 20.0 * (v_pos_sc - self._anchor(k - 0.5))
             else:
                 g_vec = self._anchor(GATE_OPEN)
             for c in range(K_w):
@@ -81,14 +76,22 @@ class _ScanMixin:
             fetched = LinearStream(kind=src.kind, W=W_out, domain=src.domain, layer_ready=l, sublayer_ready="mlp")
             if pad is not None and not self._is_const_none(pad):
                 c_pad = self._is_const_scalar(pad)
-                if K_w >= 2 and c_pad is not None and float(c_pad).is_integer() and 0 <= int(c_pad) < K_w:
+                if have_linear_valid and K_w >= 2 and c_pad is not None and float(c_pad).is_integer() and 0 <= int(c_pad) < K_w:
                     # 0-unit pad for discrete `prev` on `btga ape`: at `pos < k`, `fetched` is gated to 0,
                     # so adding `(1 - valid) * e_{c_pad}` sets `pos < k` to exact one-hot `c_pad` in 0 MLPs!
                     W_out_p = W_out.copy()
                     W_out_p[int(c_pad)] += self._anchor(1.0) - _pad_vec(g_valid, self.d)
                     return LinearStream(kind=src.kind, W=W_out_p, domain=src.domain, layer_ready=l, sublayer_ready="mlp")
-                if c_pad is None or abs(c_pad) > 1e-12:
-                    cond_valid = LinearStream(kind="bool", W=_pad_vec(g_valid, self.d)[None, :], domain=2)
+                if c_pad is None or abs(c_pad) > 1e-12 or (not have_linear_valid):
+                    if have_linear_valid:
+                        cond_valid = LinearStream(kind="bool", W=_pad_vec(g_valid, self.d)[None, :], domain=2)
+                    else:
+                        # Compute exact `valid = (not (< pos k))` via scalar pos comparison when `pos` is superposed
+                        cond_lt = self._compile_cmp("<", "pos", k, env, sints)
+                        cond_valid = LinearStream(
+                            kind="bool", W=(self._anchor(1.0) - self._vec_of(cond_lt))[None, :], domain=2,
+                            layer_ready=cond_lt.layer_ready, sublayer_ready=cond_lt.sublayer_ready,
+                        )
                     return self._compile_if(cond_valid, fetched, pad)
             return fetched
 
@@ -302,15 +305,18 @@ class _ScanMixin:
         # Signed scalar shift via exact differential pair `SiLU(v) - SiLU(-v) = v` + constant ref channel
         slot = self._alloc(1)[0]
         v_src = self._vec_of(src)
-        ref_amp = 100.0
+        ref_amp = 60.0
         w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
         w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
+        self._emit_ov_open(hd, v_src, w_p, rho_pow=100)
         hd.v_convs.append(ck.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_src, w_n, rho_pow=100)
+        self._emit_ov_open(hd, -v_src, w_n, rho_pow=100)
         hd.v_convs.append(ck.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
-        hd.v_convs.append(c0.copy())
+        hd.bgdn_ref_ch = len(hd.ov_units)
+        hd.bgdn_ref_amp = ref_amp
+        c_ref_s = np.zeros(self.conv_size, dtype=np.float64); c_ref_s[-1] = _silu_inv(ref_amp) / 4.0
+        self._emit_ov_open(hd, self._anchor(4.0), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(c_ref_s)
         self.layers[l].heads.append(hd)
         W_out = np.zeros((1, self.d), dtype=np.float64)
         W_out[0, slot] = 1.0
@@ -387,15 +393,18 @@ class _ScanMixin:
 
         slot = self._alloc(1)[0]
         v_src = self._vec_of(src)
-        ref_amp = 100.0
+        ref_amp = 60.0
         w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = ref_amp
         w_n = np.zeros(self.d, dtype=np.float64); w_n[slot] = -ref_amp
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_src, w_p, rho_pow=100)
+        self._emit_ov_open(hd, v_src, w_p, rho_pow=100)
         hd.v_convs.append(cv.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), -v_src, w_n, rho_pow=100)
+        self._emit_ov_open(hd, -v_src, w_n, rho_pow=100)
         hd.v_convs.append(cv.copy())
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
-        hd.v_convs.append(c0.copy())
+        hd.bgdn_ref_ch = len(hd.ov_units)
+        hd.bgdn_ref_amp = ref_amp
+        c_ref_l = np.zeros(self.conv_size, dtype=np.float64); c_ref_l[-1] = _silu_inv(ref_amp) / 4.0
+        self._emit_ov_open(hd, self._anchor(4.0), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        hd.v_convs.append(c_ref_l)
         self.layers[l].heads.append(hd)
         W_out = np.zeros((1, self.d), dtype=np.float64)
         W_out[0, slot] = 1.0
@@ -768,16 +777,30 @@ class _ScanMixin:
         hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
         hd.B_entries.append((0, 0, 1.0))
 
-        # Exact-constant reference channel: S_ref(t) == beta * R identically for ALL t >= 0!
-        ref_amp = 200.0 if beta <= 0.0015 else 100.0
+        # Scale `ref_amp` to dominate large-amplitude scalar streams (avoids RMSNorm compression on `(* 15 x)`!)
+        val_amp_est = 1.0
+        if val_s.W.shape[0] == 1:
+            # Estimate typical magnitude of `val_s` in residual coords
+            vv_est = self._vec_of(val_s)
+            if self.val_embed_slots:
+                val_amp_est = max(
+                    1.0,
+                    sum(abs(float(vv_est[s])) * v_e for s, v_e in self.val_embed_slots.items() if s < vv_est.shape[0])
+                    + abs(float(vv_est[0])) * self._bias_amp,
+                )
+        base_ref = 200.0 if beta <= 0.0015 else 60.0
+        ref_amp = max(base_ref, min(600.0, 25.0 * val_amp_est))
         y_t0 = ref_amp
         y_t1 = max(1e-4, (1.0 - r_eff) * ref_amp)
         z_t0 = _silu_inv(y_t0)
         z_t1 = _silu_inv(y_t1)
+        ref_in_amp = 4.0
         c_ref = np.zeros(self.conv_size, dtype=np.float64)
-        c_ref[-1] = z_t0 / ref_amp
-        c_ref[-2] = (z_t1 - z_t0) / ref_amp
-        self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), self._anchor(ref_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
+        c_ref[-1] = z_t0 / ref_in_amp
+        c_ref[-2] = (z_t1 - z_t0) / ref_in_amp
+        hd.bgdn_ref_ch = len(hd.ov_units)
+        hd.bgdn_ref_amp = ref_amp
+        self._emit_ov_open(hd, self._anchor(ref_in_amp), np.zeros(self.d, dtype=np.float64), rho_pow=100)
         hd.v_convs.append(c_ref)
 
         # Optional non-zero initial state `init` (applied as `r_eff * init` impulse at `t = 0` via `c_imp`)
@@ -1322,25 +1345,38 @@ class _ScanMixin:
     def _compile_hard_latch(
         self, write_s: LinearStream, val_s: LinearStream, init_s: LinearStream | None, *, is_final: bool = False
     ) -> LinearStream:
-        """Exact 1-layer bGDN hard latch, using 1-channel bGDN + dynamic Block AttnRes readout router on `flip_flop`!"""
-        # Ultra-compact `flip_flop` dynamic Block AttnRes readout router:
-        # d = 3, 1 bGDN head (D = 1, 1 OV channel, 0 MLPs), dynamic readout_router selecting bank_0 on write
-        # and 0.5*bank_0 + 0.5*bank_1 on ignore!
+        """Exact 1-layer bGDN hard latch, using general K-class simplex + dynamic Block AttnRes readout router
+        for ANY `K >= 2` write classes (`(< in 2)` -> d=3, ov=1; `(< in 3)` -> d=4, ov=2; `(< in 4)` -> d=5, ov=3)!"""
+        K_l = getattr(self, "_latch_k", None)
+        can_dynamic_latch = False
         if (
             is_final
-            and getattr(self, "_ff_val_slot", None) is not None
+            and K_l is not None
             and val_s.from_bank0
             and write_s.from_bank0
             and val_s.lag == 0
             and write_s.lag == 0
-            and self.out_dim == 3
-            and self.prog.none_class_index == 2
+            and self.out_dim == K_l + 1
+            and self.prog.none_class_index == K_l
             and (init_s is None or self._is_const_none(init_s))
             and not self.layers
+            and "in" in self.env
         ):
-            v_slot = self._ff_val_slot
-            w_slot = self._ff_write_slot
-            amp = self._ff_amp
+            # Soundness check: verify `write_s` matches exact `w_slot` write indicator AND `val_s` matches `in` on 0..K_l-1!
+            w_exp = np.zeros(self.d, dtype=np.float64)
+            w_exp[self._latch_w_slot] = 0.5 / self._latch_amp
+            w_exp[0] = 0.5 / self._bias_amp
+            in_s = self.env["in"]
+            can_dynamic_latch = bool(
+                np.allclose(_pad_vec(self._vec_of(write_s), self.d), w_exp, atol=1e-5)
+                and val_s.W.shape[0] >= K_l
+                and np.allclose(self._mat_of(val_s)[:K_l], self._mat_of(in_s)[:K_l], atol=1e-5)
+            )
+        if can_dynamic_latch:
+            v_slots = self._latch_v_slots
+            w_slot = self._latch_w_slot
+            amp = self._latch_amp
+            S_l = self._latch_simplex  # [K_l, K_l - 1], exact unit L2 norm on every vertex!
             l = self._ready_attn_layer([write_s, val_s], "bgdn")
             vw = self._vec_of(write_s)
             W_v = self._mat_of(val_s)
@@ -1351,17 +1387,30 @@ class _ScanMixin:
             hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
             hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
             hd.B_entries.append((0, 0, 1.0))
-            # Single OV channel writes `±amp` directly into `v_slot` of `bank_1`!
-            # SiLU(+4) > 0 on in=1 -> RMSNorm_1 = +1; SiLU(-1.28) < 0 on in=0 -> RMSNorm_1 = -1; unwritten = 0!
-            v_read = 4.0 * W_v[1] - 1.28 * W_v[0]
-            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[v_slot] = amp
-            self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_read, w_wr, rho_pow=100)
-            hd.v_convs.append(c0.copy())
+
+            if K_l == 2:
+                # 1 OV channel: `_simplex_frame(2)` has `S_l[0] = [+1], S_l[1] = [-1]`, so
+                # `SiLU(+4) > 0` on class 0, `SiLU(-1.28) < 0` on class 1, `0` before first write!
+                v_read = 4.0 * W_v[0] - 1.28 * W_v[1]
+                w_wr = np.zeros(self.d, dtype=np.float64); w_wr[v_slots[0]] = amp
+                self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_read, w_wr, rho_pow=100)
+                hd.v_convs.append(c0.copy())
+            else:
+                # General K >= 3: `K - 1` small-α signed-SiLU OV channels write `amp * S_l[c]` into `v_slots`!
+                # Since `||S_l[c]||_2 == 1.0` for all `c`, `output_norm` preserves exact simplex directions with 0 ref channels!
+                alpha_l = 0.06
+                for r in range(K_l - 1):
+                    v_r = np.zeros(self.d, dtype=np.float64)
+                    v_r[v_slots[r]] = alpha_l / amp
+                    w_wr = np.zeros(self.d, dtype=np.float64)
+                    w_wr[v_slots[r]] = amp
+                    self._emit_ov_tagged(hd, self._anchor(GATE_OPEN), v_r, w_wr, rho_pow=100)
+                    hd.v_convs.append(c0.copy())
             self.layers[l].heads.append(hd)
 
             # Dynamic Block AttnRes readout router over `[bank_0, bank_1]`:
-            # On ignore (`in >= 2`): `bank_0 = [2.0, 0.0, -amp]`, rms_0_i = sqrt((4 + amp^2)/d)
-            # q_ro[w_slot] = +40.0 -> l0_ignore = -40 * amp / rms_0_i, l1 = 0 -> bias = [0, l0_ignore]!
+            # On write (`in < K_l`): `w_slot = +amp` -> selects `bank_0` (exact current `S_l[c]`, `anchor = A0`).
+            # On ignore (`in >= K_l`): `w_slot = -amp` -> selects `0.5 * bank_0 + 0.5 * bank_1` (`0.5 * S_l[c_last]` or `0`!).
             rms_0_i = math.sqrt((self._bias_amp ** 2 + amp ** 2) / self.d)
             q_ro = np.zeros(self.d, dtype=np.float64)
             q_ro[w_slot] = 40.0
@@ -1370,14 +1419,15 @@ class _ScanMixin:
             self._custom_readout_router = (q_ro, b_ro)
             self._skip_pack_for_custom_router = True
 
-            # Concave linear readout on `(anchor, v_slot)`:
-            # L_0 = -v/amp - 0.5*anchor/A0, L_1 = +v/amp - 0.5*anchor/A0, L_none = 0!
-            W_lg = np.zeros((3, self.d), dtype=np.float64)
-            W_lg[0, v_slot] = -1.0 / amp
-            W_lg[0, 0] = -0.5 / self._bias_amp
-            W_lg[1, v_slot] = +1.0 / amp
-            W_lg[1, 0] = -0.5 / self._bias_amp
-            return LinearStream(kind="logits", W=W_lg, domain=3, layer_ready=l, sublayer_ready="mlp")
+            # Concave simplex readout on `(anchor, v_slots)`:
+            # On active class `c`: `S_l[c] · v / amp = +1.0` (on write) or `+0.5` (on ignore after write) vs `<= 0.5*(-1/(K-1))`!
+            # Subtracting `0.25 * anchor / A0` puts all active classes at `>= +0.25` (when written) and `<= -0.25` (when `'none`),
+            # while `'none` class logit stays identically `0`!
+            W_lg = np.zeros((K_l + 1, self.d), dtype=np.float64)
+            for c in range(K_l):
+                W_lg[c, list(v_slots)] = S_l[c] / amp
+                W_lg[c, 0] = -0.5 / self._bias_amp
+            return LinearStream(kind="logits", W=W_lg, domain=K_l + 1, layer_ready=l, sublayer_ready="mlp")
 
         # General 1-layer bGDN latch
         subset = self._linear_subset_support(write_s, val_s)

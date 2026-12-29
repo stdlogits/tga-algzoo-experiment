@@ -9,6 +9,7 @@ import numpy as np
 
 from ... import shrdlu
 from ...etaoin import asm
+from .analysis import expr_cse_key, extract_mod_additive_terms
 from .ir import (
     GATE_OPEN,
     CompileError,
@@ -52,10 +53,11 @@ class _LowerMixin:
             reads[0] = -8.0 * (w - a)
             reads[1] = 8.0 * (w - a)
         elif last_val.W.shape[0] == 1 and C >= 2:
-            # 0-unit exact concave quadratic distance readout `2*c*s - c^2` for integer scalar `s ∈ 0..C-1`!
+            # 0-unit exact concave quadratic distance readout `2*c*s - c^2 * unit` for integer scalar `s ∈ 0..C-1`!
             w = self._vec_of(last_val)
+            u_ref = self._anchor(1.0) if last_val.unit_w is None else _pad_vec(last_val.unit_w, self.d)
             for c in range(C):
-                reads[c] = 6.0 * (2.0 * c * w - (c * c) * self._anchor(1.0))
+                reads[c] = 6.0 * (2.0 * c * w - (c * c) * u_ref)
         elif last_val.W.shape[0] < C:
             if self.prog.none_class_index is not None and last_val.W.shape[0] == C - 1:
                 reads[: C - 1, : last_val.W.shape[1]] = last_val.W * 8.0
@@ -69,6 +71,7 @@ class _LowerMixin:
             raise CompileError(f"cannot map output stream of width {last_val.W.shape[0]} to (out {C})")
 
         self._exact_logits_readout: bool = False
+        self._has_small_tiebreak_readout: bool = last_val.argmax_src is not None
         if not last_val.exact_logits:
             self._maybe_enable_overwrite_routers(reads)
         else:
@@ -187,12 +190,17 @@ class _LowerMixin:
             if h == "let":
                 new_ls: dict[str, tuple[int | None, int | None]] = {}
                 new_ss: dict[str, int] = {}
+                drop_ss: set[str] = set()
                 for b in expr[1]:
                     new_ls[b[0]] = self._static_shape_of(b[1], env, sints, local_shapes)
                     si = self._try_static_int(b[1], sints, env, local_shapes)
                     if si is not None:
                         new_ss[b[0]] = si
+                    else:
+                        drop_ss.add(b[0])
                 ls.update(new_ls)
+                for k_d in drop_ss:
+                    ss.pop(k_d, None)
                 ss.update(new_ss)
             else:
                 for b in expr[1]:
@@ -200,6 +208,8 @@ class _LowerMixin:
                     si = self._try_static_int(b[1], ss, env, ls)
                     if si is not None:
                         ss[b[0]] = si
+                    else:
+                        ss.pop(b[0], None)
             return self._static_shape_of(expr[-1], env, ss, ls)
         return None, None
 
@@ -281,6 +291,28 @@ class _LowerMixin:
         if not isinstance(expr, list) or not expr:
             raise CompileError(f"cannot compile {expr!r}")
 
+        # Hash-consed scope-safe CSE: reuse already-compiled identical pure subexpressions
+        cse_k = expr_cse_key(expr, env, sints)
+        full_cse_k = None
+        if cse_k is not None:
+            full_cse_k = (
+                cse_k,
+                bool(is_final),
+                bool(getattr(self, "_in_attend_score", False)),
+                bool(getattr(self, "_in_argmax_hist", False)),
+            )
+            cached_s = self._cse_cache.get(full_cse_k)
+            if cached_s is not None:
+                return cached_s
+
+        res = self._compile_expr_uncached(expr, env, sints, is_final=is_final)
+        if full_cse_k is not None and isinstance(res, LinearStream):
+            self._cse_cache[full_cse_k] = res
+        return res
+
+    def _compile_expr_uncached(
+        self, expr: list[Any], env: dict[str, Any], sints: dict[str, int], *, is_final: bool = False
+    ) -> Any:
         h = expr[0]
 
         # --- Bindings ---
@@ -290,6 +322,8 @@ class _LowerMixin:
             si = self._try_static_int(expr[2], sints, env)
             if si is not None:
                 sints[expr[1]] = si
+            else:
+                sints.pop(expr[1], None)
             return val
 
         if h in ("let", "let*"):
@@ -301,6 +335,8 @@ class _LowerMixin:
                     si = self._try_static_int(b[1], sints, env)
                     if si is not None:
                         sub_sints[b[0]] = si
+                    else:
+                        sub_sints.pop(b[0], None)
                 sub_env.update(vals)
             else:
                 for b in expr[1]:
@@ -308,6 +344,8 @@ class _LowerMixin:
                     si = self._try_static_int(b[1], sub_sints, sub_env)
                     if si is not None:
                         sub_sints[b[0]] = si
+                    else:
+                        sub_sints.pop(b[0], None)
             out = None
             for i_b, bdy in enumerate(expr[2:]):
                 out = self._compile_expr(bdy, sub_env, sub_sints, is_final=(is_final and i_b == len(expr) - 3))
@@ -383,7 +421,7 @@ class _LowerMixin:
                 is_none_w=s.is_none_w, layer_ready=s.layer_ready, sublayer_ready=s.sublayer_ready,
                 lag=s.lag, from_bank0=s.from_bank0, lazy_scalar_fn=s.lazy_scalar_fn,
                 superposed=s.superposed, code_mat=s.code_mat, code_slots=s.code_slots,
-                code_is_binary=s.code_is_binary,
+                code_is_binary=s.code_is_binary, unit_w=s.unit_w,
             )
 
         # --- Local history: `(prev expr [k] [pad])` ---
@@ -477,6 +515,23 @@ class _LowerMixin:
             cont = self._materialize_lag(cont)
             if key_s.W.shape[0] < 2:
                 raise CompileError("dynamic vec ref requires discrete key stream")
+            # 0-MLP linear lookup when `cont` is a constant vector and `key_s` is discrete non-superposed!
+            if not key_s.superposed:
+                c_elems = [
+                    self._is_const_scalar(
+                        LinearStream(kind=cont.elem or "real", W=cont.W[ci : ci + 1])
+                    )
+                    for ci in range(cont.W.shape[0])
+                ]
+                if all(ce is not None for ce in c_elems):
+                    Wk = self._mat_of(key_s)
+                    K = min(Wk.shape[0], len(c_elems))
+                    w_out = sum(float(c_elems[c]) * Wk[c] for c in range(K))
+                    return LinearStream(
+                        kind=cont.elem or "real", W=w_out[None, :],
+                        layer_ready=key_s.layer_ready, sublayer_ready=key_s.sublayer_ready,
+                        from_bank0=key_s.from_bank0,
+                    )
             l = self._ready_mlp_layer([cont, key_s])
             slot = self._alloc(1)[0]
             Wk = self._mat_of(key_s)
@@ -640,10 +695,23 @@ class _LowerMixin:
                     exact_logits=b.exact_logits,
                 )
             va, vb = self._vec_of(a), self._vec_of(b)
-            w = (va + vb) if h == "+" else (va - vb)
+            # Propagate distribution-free `unit_w` when adding/subtracting a constant scalar!
+            ca_s, cb_s = self._is_const_scalar(a), self._is_const_scalar(b)
+            unit_out = None
+            if a.unit_w is not None and cb_s is not None:
+                u_a = _pad_vec(a.unit_w, self.d)
+                w = va + (cb_s * u_a if h == "+" else -cb_s * u_a)
+                unit_out = u_a
+            elif b.unit_w is not None and ca_s is not None:
+                u_b = _pad_vec(b.unit_w, self.d)
+                w = (ca_s * u_b + vb) if h == "+" else (ca_s * u_b - vb)
+                unit_out = u_b
+            else:
+                w = (va + vb) if h == "+" else (va - vb)
             rk = "real" if ("real" in (a.kind, b.kind)) else "int"
             return LinearStream(
                 kind=rk, W=w[None, :], layer_ready=lr, sublayer_ready=sr, lag=common_lag, from_bank0=fb0,
+                unit_w=unit_out,
             )
 
         if h == "*":
@@ -809,11 +877,10 @@ class _LowerMixin:
                 return LinearStream(kind="real", W=W, layer_ready=l_a, sublayer_ready="mlp")
             # `=~`: exp(-((a - b)/w)^2) ≈ 4 * σ(k*z) * (1 - σ(k*z)) with k = 1.72 (max error < 0.035!)
             l_a = self._ready_attn_layer([a, b], "btga" if self.prog.arch == "btga" else "bgdn")
-            s_slot = self._alloc(1)[0]
+            s_slot, out_slot = self._alloc(2)
             self._emit_const_v_ov_sigmoid(l_a, (va - vb) / cw, s_slot, sharp=1.72)
             sv = np.zeros(self.d, dtype=np.float64)
             sv[s_slot] = 1.0
-            out_slot = self._alloc(1)[0]
             self._emit_mul_mlp(l_a, 4.0 * sv, self._anchor(1.0) - sv, out_slot, scale=1.0)
             W = np.zeros((1, self.d), dtype=np.float64)
             W[0, out_slot] = 1.0
@@ -1253,9 +1320,24 @@ class _LowerMixin:
                 exact_logits=vec_s.exact_logits,
             )
 
-        # Scalar * Scalar: exact 2-unit SwiGLU (`SiLU(a)*b + SiLU(-a)*(-b) == a*b`, zero `c^2` cancellation!)
+        # Scalar * Scalar: 1-MLP collinear square when `a` and `b` are collinear (`b == c * a`)!
         l = self._ready_mlp_layer([a, b])
         va, vb = self._vec_of(a), self._vec_of(b)
+        na = float(np.linalg.norm(va))
+        nb = float(np.linalg.norm(vb))
+        if na > 1e-12 and nb > 1e-12:
+            cos_ab = float(np.dot(va, vb)) / (na * nb)
+            if abs(abs(cos_ab) - 1.0) < 1e-7:
+                ratio = (nb / na) * (1.0 if cos_ab > 0.0 else -1.0)
+                slot = self._alloc(1)[0]
+                rd_sc, corr = self._emit_sq_mlp_collinear(l, va, slot, scale=ratio)
+                W = np.zeros((1, self.d), dtype=np.float64)
+                W[0, slot] = rd_sc
+                W[0] += _pad_vec(corr, self.d)
+                rk = "real" if "real" in (a.kind, b.kind) else "int"
+                return LinearStream(kind=rk, W=W, layer_ready=l + 1, sublayer_ready="attn")
+
+        # General Scalar * Scalar: exact 2-unit SwiGLU (`SiLU(a)*b + SiLU(-a)*(-b) == a*b`)
         slot = self._alloc(1)[0]
         self._emit_mul_mlp(l, va, vb, slot, scale=1.0)
         W = np.zeros((1, self.d), dtype=np.float64)
@@ -1427,51 +1509,84 @@ class _LowerMixin:
         return None
 
     def _compile_mod(self, a_expr: Any, p: int, env: dict[str, Any], sints: dict[str, int]) -> LinearStream:
-        # 1. Single-harmonic `k = 1` Fourier circle + 6-MLP exact Karatsuba for `(% (+ a b) p)`!
-        if isinstance(a_expr, list) and len(a_expr) == 3 and a_expr[0] == "+":
-            sa = self._compile_expr(a_expr[1], env, sints)
-            sb = self._compile_expr(a_expr[2], env, sints)
-            sa = self._materialize_lag(sa)
-            sb = self._materialize_lag(sb)
-            can_fourier_a = (sa.fourier_p == p and sa.fourier_slots is not None) or (sa.W.shape[0] == p and not sa.superposed)
-            can_fourier_b = (sb.fourier_p == p and sb.fourier_slots is not None) or (sb.W.shape[0] == p and not sb.superposed)
-            if can_fourier_a and can_fourier_b:
-                l = self._ready_mlp_layer([sa, sb])
+        # 1. General arbitrary-arity + constant-offset cyclic Fourier circle for `(% (+ e1 ... ek c) p)` / `(% (- a b) p)`!
+        terms, const_off = extract_mod_additive_terms(a_expr, p)
+        if len(terms) >= 2 or (len(terms) == 1 and (const_off != 0 or terms[0][0] < 0)):
+            compiled_terms = [
+                (sgn, self._materialize_lag(self._compile_expr(t_e, env, sints)))
+                for sgn, t_e in terms
+            ]
+            # Any non-superposed discrete stream of arbitrary domain `V >= 2` projects linearly mod `p` in 0 units!
+            all_fourier_ok = all(
+                (s.fourier_p == p and s.fourier_slots is not None) or (s.W.shape[0] >= 2 and not s.superposed)
+                for _, s in compiled_terms
+            )
+            if all_fourier_ok and len(compiled_terms) >= 1:
                 angles = 2.0 * math.pi * np.arange(p, dtype=np.float64) / p
-                if sa.fourier_p == p and sa.fourier_slots is not None:
-                    amp_a = 0.45 if sa.from_bank0 else 1.0
-                    ca = np.zeros(self.d, dtype=np.float64); ca[sa.fourier_slots[0]] = 1.0 / amp_a
-                    sa_v = np.zeros(self.d, dtype=np.float64); sa_v[sa.fourier_slots[1]] = 1.0 / amp_a
-                else:
-                    Wa = self._mat_of(sa)
-                    ca, sa_v = np.cos(angles) @ Wa, np.sin(angles) @ Wa
-                if sb.fourier_p == p and sb.fourier_slots is not None:
-                    amp_b = 0.45 if sb.from_bank0 else 1.0
-                    cb = np.zeros(self.d, dtype=np.float64); cb[sb.fourier_slots[0]] = 1.0 / amp_b
-                    sb_v = np.zeros(self.d, dtype=np.float64); sb_v[sb.fourier_slots[1]] = 1.0 / amp_b
-                else:
-                    Wb = self._mat_of(sb)
-                    cb, sb_v = np.cos(angles) @ Wb, np.sin(angles) @ Wb
-                sc_slot, ss_slot = self._alloc(2)
-                ca, sa_v, cb, sb_v = _pad_vec(ca, self.d), _pad_vec(sa_v, self.d), _pad_vec(cb, self.d), _pad_vec(sb_v, self.d)
-                # 4-MLP high-bias Karatsuba complex multiplication (`c = 14.0`):
-                # p1 = SiLU(c + ca)*cb -> (+sc, -ss); p2 = SiLU(c + sa)*sb -> (-sc, -ss);
-                # p3 = SiLU(c + ca + sa)*(cb + sb) -> (+ss) (bias cancels identically in `ss`!);
-                # p4 = SiLU(c)*(sb - cb) -> (+sc) (cancels `c*(cb - sb)` in `sc` under overwrite router!).
-                c_k = 14.0
-                silu_ck = c_k / (1.0 + math.exp(-c_k))
-                w_p1 = np.zeros(self.d, dtype=np.float64); w_p1[sc_slot] = +1.0; w_p1[ss_slot] = -1.0
-                self._emit_mlp_tagged(l, ca + self._anchor(c_k), cb, w_p1, rho_pow=2)
-                w_p2 = np.zeros(self.d, dtype=np.float64); w_p2[sc_slot] = -1.0; w_p2[ss_slot] = -1.0
-                self._emit_mlp_tagged(l, sa_v + self._anchor(c_k), sb_v, w_p2, rho_pow=2)
-                w_p3 = np.zeros(self.d, dtype=np.float64); w_p3[ss_slot] = +1.0
-                self._emit_mlp_tagged(l, ca + sa_v + self._anchor(c_k), cb + sb_v, w_p3, rho_pow=2)
-                w_p4 = np.zeros(self.d, dtype=np.float64); w_p4[sc_slot] = c_k / silu_ck
-                self._emit_mlp_tagged(l, self._anchor(c_k), sb_v - cb, w_p4, rho_pow=2)
-                W_logits = np.zeros((p, self.d), dtype=np.float64)
-                W_logits[:, sc_slot] = np.cos(angles)
-                W_logits[:, ss_slot] = np.sin(angles)
-                return LinearStream(kind="logits", W=W_logits, domain=p, layer_ready=l + 1, sublayer_ready="attn")
+
+                def _term_cos_sin(sgn: int, s: LinearStream) -> tuple[np.ndarray, np.ndarray]:
+                    if s.fourier_p == p and s.fourier_slots is not None:
+                        amp_s = 0.45 if s.from_bank0 else 1.0
+                        vc = np.zeros(self.d, dtype=np.float64)
+                        vs = np.zeros(self.d, dtype=np.float64)
+                        vc[s.fourier_slots[0]] = 1.0 / amp_s
+                        vs[s.fourier_slots[1]] = float(sgn) / amp_s
+                        return vc, vs
+                    Ws = self._mat_of(s)
+                    # Project arbitrary discrete domain `K` onto residues `0..p-1` in 0 units!
+                    W_mod = np.zeros((p, self.d), dtype=np.float64)
+                    for c_i in range(Ws.shape[0]):
+                        W_mod[c_i % p] += Ws[c_i]
+                    return np.cos(angles) @ W_mod, float(sgn) * (np.sin(angles) @ W_mod)
+
+                # For 1 discrete non-Fourier term (`(% (+ in 1) 5)` or `(% (- in) 5)`): 0-unit exact residue permutation!
+                if len(compiled_terms) == 1:
+                    sgn0, s0 = compiled_terms[0]
+                    if s0.W.shape[0] >= 2 and not s0.superposed and s0.fourier_p is None:
+                        W0 = self._mat_of(s0)
+                        W_out = np.zeros((p, self.d), dtype=np.float64)
+                        for c_i in range(W0.shape[0]):
+                            W_out[(sgn0 * c_i + const_off) % p] += W0[c_i]
+                        sw = np.sum(W_out * np.arange(p, dtype=np.float64)[:, None], axis=0, keepdims=True)
+                        return LinearStream(
+                            kind="int", W=W_out, domain=p, scalar_w=sw,
+                            layer_ready=s0.layer_ready, sublayer_ready=s0.sublayer_ready,
+                            from_bank0=s0.from_bank0,
+                        )
+
+                # Chain 4-MLP high-bias Karatsuba complex rotation across all `k` terms!
+                cur_c, cur_s = _term_cos_sin(compiled_terms[0][0], compiled_terms[0][1])
+                cur_deps = [compiled_terms[0][1]]
+                cur_l, cur_sub = cur_deps[0].layer_ready, cur_deps[0].sublayer_ready
+                for sgn_next, s_next in compiled_terms[1:]:
+                    l = self._ready_mlp_layer([*cur_deps, s_next])
+                    cb, sb_v = _term_cos_sin(sgn_next, s_next)
+                    sc_slot, ss_slot = self._alloc(2)
+                    ca = _pad_vec(cur_c, self.d)
+                    sa_v = _pad_vec(cur_s, self.d)
+                    cb = _pad_vec(cb, self.d)
+                    sb_v = _pad_vec(sb_v, self.d)
+                    c_k = 14.0
+                    silu_ck = c_k / (1.0 + math.exp(-c_k))
+                    w_p1 = np.zeros(self.d, dtype=np.float64); w_p1[sc_slot] = +1.0; w_p1[ss_slot] = -1.0
+                    self._emit_mlp_tagged(l, ca + self._anchor(c_k), cb, w_p1, rho_pow=2)
+                    w_p2 = np.zeros(self.d, dtype=np.float64); w_p2[sc_slot] = -1.0; w_p2[ss_slot] = -1.0
+                    self._emit_mlp_tagged(l, sa_v + self._anchor(c_k), sb_v, w_p2, rho_pow=2)
+                    w_p3 = np.zeros(self.d, dtype=np.float64); w_p3[ss_slot] = +1.0
+                    self._emit_mlp_tagged(l, ca + sa_v + self._anchor(c_k), cb + sb_v, w_p3, rho_pow=2)
+                    w_p4 = np.zeros(self.d, dtype=np.float64); w_p4[sc_slot] = c_k / silu_ck
+                    self._emit_mlp_tagged(l, self._anchor(c_k), sb_v - cb, w_p4, rho_pow=2)
+                    cur_c = np.zeros(self.d, dtype=np.float64); cur_c[sc_slot] = 1.0
+                    cur_s = np.zeros(self.d, dtype=np.float64); cur_s[ss_slot] = 1.0
+                    cur_l, cur_sub = l + 1, "attn"
+                    cur_deps = [LinearStream(kind="real", W=cur_c[None, :], layer_ready=cur_l, sublayer_ready=cur_sub)]
+
+                # Apply arbitrary constant offset `+ const_off (mod p)` in 0 units via exact angle shift!
+                cur_c = _pad_vec(cur_c, self.d)
+                cur_s = _pad_vec(cur_s, self.d)
+                shifted_angles = angles - (2.0 * math.pi * const_off / p)
+                W_logits = np.cos(shifted_angles)[:, None] * cur_c[None, :] + np.sin(shifted_angles)[:, None] * cur_s[None, :]
+                return LinearStream(kind="logits", W=W_logits, domain=p, layer_ready=cur_l, sublayer_ready=cur_sub)
 
         # 2. Direct discrete residue grouping (0 units!)
         sa = self._compile_expr(a_expr, env, sints)
@@ -1490,9 +1605,13 @@ class _LowerMixin:
                 lag=sa.lag, from_bank0=sa.from_bank0,
             )
 
-        # 3. General bounded integer scalar `a ∈ [-M, M]` -> exact `a - p * floor(a / p)`
+        # 3. General bounded integer scalar -> exact `a - p * floor(a / p)` with domain-aware bounds!
         sa = self._materialize_lag(sa)
-        return self._emit_bounded_mod_mlp(sa, p, lo=-self.prog.n, hi=self.prog.n * 2)
+        dom_span = max(self.prog.n, self.eff_vocab or 0, self.out_dim, p)
+        n_terms = max(1, len(terms))
+        bound_hi = n_terms * dom_span + abs(const_off) + p
+        bound_lo = -bound_hi
+        return self._emit_bounded_mod_mlp(sa, p, lo=bound_lo, hi=bound_hi)
 
     def _emit_bounded_mod_mlp(self, sa: LinearStream, p: int, lo: int, hi: int) -> LinearStream:
         """Exact `a % p = a - p * floor(a / p)` over bounded integers `a ∈ [lo, hi]`:
@@ -1698,10 +1817,95 @@ class _LowerMixin:
             a = self._materialize_lag(a)
             b = self._materialize_lag(b)
             va, vb = self._vec_of(a), self._vec_of(b)
-            diff = vb - va
+            # Only apply 0.5 discrete midpoint pad when BOTH sides are exact integers/booleans
+            # (never when comparing a real fraction/scaled count against an int like `majority`!)
+            both_disc = (a.kind in ("int", "bool")) and (b.kind in ("int", "bool"))
+            diff = vb - va - (self._anchor(0.5) if both_disc else 0.0)
             W_lg = np.stack([-diff, diff], axis=0)
             lr, sr = self._join_ready([a, b])
             return LinearStream(kind="logits", W=W_lg, domain=2, layer_ready=lr, sublayer_ready=sr)
+
+        # Zero-MLP `bGDN` conv-difference comparison for `(< (prev x l_a) (prev x l_b))` on `bgdn`/`hybrid`!
+        # Computes `1[x_{t-l_a} < x_{t-l_b}]` directly in `v_conv` + `output_norm` without materializing `(prev x)`!
+        if (
+            op == "<"
+            and self.prog.arch in ("hybrid", "bgdn")
+            and a.kind == "real"
+            and b.kind == "real"
+            and a.W.shape[0] == 1
+            and b.W.shape[0] == 1
+            and a.lag != b.lag
+            and max(a.lag, b.lag) < self.conv_size
+            and a.is_none_w is None
+            and b.is_none_w is None
+            and np.allclose(_pad_vec(a.W, self.d), _pad_vec(b.W, self.d), atol=1e-9)
+        ):
+            l_cmp = self._ready_attn_layer([a, b], "bgdn")
+            hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)
+            hd.a_read = np.zeros(self.d, dtype=np.float64)
+            hd.b_read = np.zeros(self.d, dtype=np.float64)
+            c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+            c_diff = np.zeros(self.conv_size, dtype=np.float64)
+            c_diff[self.conv_size - 1 - b.lag] += 1.0
+            c_diff[self.conv_size - 1 - a.lag] -= 1.0
+            hd.k_reads.append(self._anchor(1.0)); hd.k_convs.append(c0.copy())
+            hd.q_reads.append(self._anchor(1.0)); hd.q_convs.append(c0.copy())
+            hd.B_entries.append((0, 0, 1.0))
+            slot = self._alloc(1)[0]
+            vx = _pad_vec(self._vec_of(a), self.d)
+            G_cmp = 60.0
+            # `v_0` active (+sqrt(D)) iff `diff > 0`, `v_1` active (+sqrt(D)) iff `diff < 0`, both 0 on tie `diff == 0`!
+            # Writing ONLY `v_0` into `slot` gives exact `1.0` for `diff > 0` and `0.0` for `diff <= 0` (incl. t=0 & ties)!
+            w_p = np.zeros(self.d, dtype=np.float64); w_p[slot] = 1.0
+            w_z = np.zeros(self.d, dtype=np.float64)
+            self._emit_ov_open(hd, G_cmp * vx, w_p, rho_pow=100)
+            hd.v_convs.append(c_diff.copy())
+            self._emit_ov_open(hd, -G_cmp * vx, w_z, rho_pow=100)
+            hd.v_convs.append(c_diff.copy())
+            self.layers[l_cmp].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64)
+            W_out[0, slot] = 1.0
+            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l_cmp, sublayer_ready="mlp")
+
+        # Zero-MLP `bGDN` bilinear boolean equality `(= bool_a bool_b)` via `q_hat @ B_h @ k_hat^T`!
+        # Require `lag == 0` on both operands (conv zero-padding at `t < lag` would zero `q_hat`/`k_hat`).
+        if (
+            op == "="
+            and self.prog.arch in ("hybrid", "bgdn")
+            and a.kind == "bool"
+            and b.kind == "bool"
+            and a.W.shape[0] == 1
+            and b.W.shape[0] == 1
+            and a.lag == 0
+            and b.lag == 0
+            and a.is_none_w is None
+            and b.is_none_w is None
+        ):
+            l_eq = self._ready_attn_layer([a, b], "bgdn")
+            hd = _HeadSpec(mixer="bgdn", A_log=3.0, dt_bias=5.0)
+            hd.a_read = np.zeros(self.d, dtype=np.float64)
+            hd.b_read = np.zeros(self.d, dtype=np.float64)
+            c0 = np.zeros(self.conv_size, dtype=np.float64); c0[-1] = 1.0
+            ca_c = np.zeros(self.conv_size, dtype=np.float64); ca_c[self.conv_size - 1 - a.lag] = 1.0
+            cb_c = np.zeros(self.conv_size, dtype=np.float64); cb_c[self.conv_size - 1 - b.lag] = 1.0
+            va_b = _pad_vec(self._vec_of(a), self.d)
+            vb_b = _pad_vec(self._vec_of(b), self.d)
+            # 2-channel orthogonal indicator for bool `a` (q) and `b` (k) with signed XNOR `B_h = [[+1,-1],[-1,+1]]`:
+            # `q_hat @ B_h @ k_hat^T = +1` iff `a == b` else `-1` -> exact ±0.5 write under `output_norm`!
+            hd.q_reads.append(12.0 * (va_b - self._anchor(0.5))); hd.q_convs.append(ca_c.copy())
+            hd.q_reads.append(12.0 * (self._anchor(0.5) - va_b)); hd.q_convs.append(ca_c.copy())
+            hd.k_reads.append(12.0 * (vb_b - self._anchor(0.5))); hd.k_convs.append(cb_c.copy())
+            hd.k_reads.append(12.0 * (self._anchor(0.5) - vb_b)); hd.k_convs.append(cb_c.copy())
+            hd.B_entries.extend([(0, 0, 1.0), (0, 1, -1.0), (1, 0, -1.0), (1, 1, 1.0)])
+            slot = self._alloc(1)[0]
+            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[slot] = 0.5
+            self._emit_ov_open(hd, self._anchor(4.0), w_wr, rho_pow=100)
+            hd.v_convs.append(c0.copy())
+            self.layers[l_eq].heads.append(hd)
+            W_out = np.zeros((1, self.d), dtype=np.float64)
+            W_out[0, slot] = 1.0
+            W_out[0] += self._anchor(0.5)
+            return LinearStream(kind="bool", W=W_out, domain=2, layer_ready=l_eq, sublayer_ready="mlp")
 
         a = self._materialize_lag(a)
         b = self._materialize_lag(b)
@@ -1710,8 +1914,8 @@ class _LowerMixin:
         if op == "=" and a.kind == "vec" and b.kind == "vec":
             L = a.W.shape[0]
             l = self._ready_mlp_layer([a, b])
-            Wa, Wb = self._mat_of(a), self._mat_of(b)
             sum_slot = self._alloc(1)[0]
+            Wa, Wb = self._mat_of(a), self._mat_of(b)
             for i in range(L):
                 self._emit_step_mlp_cal(l, Wa[i] - Wb[i] + self._anchor(0.5), sum_slot, scale=1.0, delta=0.15)
                 self._emit_step_mlp_cal(l, Wa[i] - Wb[i] - self._anchor(0.5), sum_slot, scale=-1.0, delta=0.15)
@@ -2043,10 +2247,9 @@ class _LowerMixin:
         def _materialize_cond_mlp() -> LinearStream:
             l_w = self._ready_mlp_layer(preds)
             M_cl = len(val_ints)
+            slots = self._alloc(M_cl)
             W_lg = np.zeros((self.out_dim, self.d), dtype=np.float64)
             p_vecs = [self._vec_of(p) for p in preds]
-            slots = self._alloc(M_cl)
-            W_lg = _pad_vec(W_lg, self.d)
             for i, pv in enumerate(p_vecs):
                 prev_sum = sum(p_vecs[:i]) if i > 0 else np.zeros(self.d, dtype=np.float64)
                 self._emit_step_mlp_cal(l_w, pv - 2.0 * prev_sum - self._anchor(0.5), slots[i], scale=1.0, delta=0.2)
@@ -2136,6 +2339,42 @@ class _LowerMixin:
             return LinearStream(kind="logits", W=W_lg, domain=self.out_dim, layer_ready=lr, sublayer_ready=sr)
 
         l = self._ready_mlp_layer([cond, t_s, f_s])
+        # Promote discrete-vs-const-int `(if cond discrete_stream c)` cleanly (including superposed codes!)
+        if t_s.W.shape[0] > 1 and f_s.W.shape[0] == 1 and cf is not None and float(cf).is_integer():
+            ci_f = int(round(cf))
+            if 0 <= ci_f < t_s.W.shape[0]:
+                if t_s.code_mat is not None and t_s.code_slots is not None:
+                    C_code = t_s.code_mat
+                    m_c = C_code.shape[1]
+                    row_norm = math.sqrt(float(m_c)) if t_s.code_is_binary else 1.0
+                    amp_in = (0.45 / row_norm) if t_s.from_bank0 else 1.0
+                    out_slots = self._alloc(m_c)
+                    vc = self._vec_of(cond)
+                    for r in range(m_c):
+                        vt_r = np.zeros(self.d, dtype=np.float64); vt_r[t_s.code_slots[r]] = 1.0 / amp_in
+                        vf_r = self._anchor(float(C_code[ci_f, r]))
+                        self._emit_mul_mlp(l, vc, vt_r - vf_r, out_slots[r], scale=1.0)
+                    W_out = np.zeros((t_s.W.shape[0], self.d), dtype=np.float64)
+                    for c_i in range(t_s.W.shape[0]):
+                        for r in range(m_c):
+                            w_r = np.zeros(self.d, dtype=np.float64)
+                            w_r[out_slots[r]] = 1.0
+                            w_r += self._anchor(float(C_code[ci_f, r]))
+                            W_out[c_i] += (float(C_code[c_i, r]) / (row_norm ** 2)) * w_r
+                    return LinearStream(
+                        kind=t_s.kind, W=W_out, domain=t_s.domain, layer_ready=l + 1, sublayer_ready="attn",
+                        superposed=True,
+                    )
+                W_f_oh = np.zeros((t_s.W.shape[0], self.d), dtype=np.float64)
+                W_f_oh[ci_f] = self._anchor(1.0)
+                f_s = LinearStream(kind=t_s.kind, W=W_f_oh, domain=t_s.domain, layer_ready=f_s.layer_ready, sublayer_ready=f_s.sublayer_ready)
+        elif f_s.W.shape[0] > 1 and t_s.W.shape[0] == 1 and ct is not None and float(ct).is_integer():
+            ci_t = int(round(ct))
+            if 0 <= ci_t < f_s.W.shape[0]:
+                W_t_oh = np.zeros((f_s.W.shape[0], self.d), dtype=np.float64)
+                W_t_oh[ci_t] = self._anchor(1.0)
+                t_s = LinearStream(kind=f_s.kind, W=W_t_oh, domain=f_s.domain, layer_ready=t_s.layer_ready, sublayer_ready=t_s.sublayer_ready)
+
         # Vector branches
         if t_s.W.shape[0] > 1 and t_s.W.shape[0] == f_s.W.shape[0]:
             K = t_s.W.shape[0]

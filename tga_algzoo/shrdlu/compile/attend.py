@@ -115,7 +115,7 @@ class _AttendMixin:
             return None
         c_e, rk_raw = (pred[2], pred[1]) if a_has else (pred[1], pred[2])
         target_k = self._try_static_int(c_e, sints, env)
-        if target_k not in (1, 2):
+        if target_k is None or target_k < 1 or target_k >= self.prog.n:
             return None
         rk_e = self._strip_at_j(rk_raw, jvar)
         if rk_e is None:
@@ -172,10 +172,11 @@ class _AttendMixin:
         score_s = self._materialize_lag(self._compile_expr(score_e, env, sints))
         val_s = self._materialize_lag(self._compile_expr(k_val_e, env, sints))
 
-        # Iterative `x_max`-masked peeling (`target_k + 1` bTGA layers, 0 MLPs!)
-        G_mask = 3000.0
-        eps_mask = 0.0012
-        gamma_peel = 60000.0
+        # General iterative `x_max`-masked peeling (`target_k + 1` bTGA layers, 0 MLPs, ANY `k >= 2`!)
+        # Uses moderate key scaling (`0.25 * vx`) and realistic margins instead of 10^5-10^6 gains!
+        G_mask = 2000.0
+        eps_mask = 0.0010
+        gamma_peel = 15000.0
         prev_max_s: LinearStream | None = None
         for _step in range(target_k):
             deps_p = [score_s] + ([prev_max_s] if prev_max_s is not None else [])
@@ -185,7 +186,7 @@ class _AttendMixin:
             hd.q_reads.append(self._anchor(4.0))
             hd.gammas.append(gamma_peel)
             hd.gamma_inv_sqrt_D.append(False)
-            hd.k_reads.append(0.05 * vx)
+            hd.k_reads.append(0.25 * vx + self._anchor(1.0))
             hd.k_ref_channels.add(len(hd.k_reads))
             hd.k_reads.append(self._anchor(1.0))
             hd.B_entries.append((0, 0, 1.0))
@@ -210,7 +211,7 @@ class _AttendMixin:
         hd_f.q_reads.append(self._anchor(4.0))
         hd_f.gammas.append(gamma_peel)
         hd_f.gamma_inv_sqrt_D.append(False)
-        hd_f.k_reads.append(0.05 * vx_f)
+        hd_f.k_reads.append(0.25 * vx_f + self._anchor(1.0))
         hd_f.k_ref_channels.add(len(hd_f.k_reads))
         hd_f.k_reads.append(self._anchor(1.0))
         hd_f.k_reads.append(G_mask * (vx_f - vm_f + self._anchor(eps_mask)))
@@ -730,150 +731,195 @@ class _AttendMixin:
     def _compile_staggered_rank_ov(
         self, q_s: LinearStream, k_s: LinearStream, *, less_than: bool
     ) -> LinearStream:
-        """Coarse-to-fine quantile-binned rank lowering for `(attend (j) 0 (if (< (at j x) x) 1.0 0.0))`:
-        - L0 `bTGA` (`0 Q/K, B-1 OV, 0 MLP`): Gaussian quantile indicators `I_m = sigmoid(S * (x - θ_m))`.
-        - L1 `bTGA`: uniform coarse strictly-lower/upper bin sum + same-bin count `c_same` + hypercube-coded
-          same-bin `x_max_bin` / `x_min_bin` heads (`b = ceil(log2 B)` bits).
-        - L1 MLP (`4 MLPs`, 0 extra slots): exact within-bin tie-break
-          `0.5 * (c_same - 1) * (1 + 1[x > x_min + eps] - 1[x < x_max - eps])` (exact for up to 3 items/bin!).
+        """Distribution-free exact pairwise comparison lowering for `(attend (j) 0 (if (< (at j k) q) 1.0 0.0))`:
+        - When `n <= 20` and `pos` is available (`btga ape`):
+          L0 broadcasts `k_0..k_{n-1}` (via `n` 1-channel `D=1` gather heads) plus 1 self-copy head
+          (so both `q_i` and `k_c` share the exact same L0 RMSNorm monotonicity!).
+          L1 computes `sum_{c=0}^{n-1} sigmoid(S * (q_i - k_c)) / n` in 1 uniform head (0 Q/K, `n` OVs, 0 MLPs!).
+          100% distribution-free (works on N(0,1), shifted N(mu, sigma), Uniform, skewed, clustered) with 0 MLPs!
+        - When `n > 20` or `NoPE`: runtime-centered empirical-mean quantile comparison (never assumes mean=0!).
         """
         vq = self._vec_of(q_s)
         vk = self._vec_of(k_s)
         same_stream = bool(np.allclose(vq, vk, atol=1e-9))
+        n = self.prog.n
 
-        B_bins = 8
+        # Path 1: Distribution-free exact pairwise broadcast + OV sigmoids (0 MLPs!)
+        pos_s = self.env.get("pos")
+        if (
+            self.prog.arch == "btga"
+            and self.prog.ape
+            and self.prog.bidirectional
+            and n <= 20
+            and pos_s is not None
+            and pos_s.W.shape[0] == n
+        ):
+            l0 = self._ready_attn_layer([q_s, k_s, pos_s], "btga")
+            k_slots = self._alloc(n)
+            self_slot = self._alloc(1)[0]
+            # Continuous broadcast slots must stay exact (`self_slot == k_slots[i]` with zero bank_0 overlap!)
+            self._soft_margin_slots.update(k_slots)
+            self._soft_margin_slots.add(self_slot)
+            vk_p = _pad_vec(vk, self.d)
+            vq_p = _pad_vec(vq, self.d)
+
+            # L0 broadcast heads `c = 0..n-1`: D=1 exact positional gather of `k_c` into `k_slots[c]`
+            if pos_s.is_circle and pos_s.circle_slots is not None:
+                c0_sl, c1_sl = pos_s.circle_slots
+                amp_p = 0.45
+                thetas = 2.0 * math.pi * (np.arange(n, dtype=np.float64) + 0.5) / n
+                cos_sep = math.cos(2.0 * math.pi / n)
+                thresh = 0.5 * (1.0 + cos_sep)
+                g_pos = 18.0 / max(1e-3, 1.0 - thresh)
+                for c in range(n):
+                    hd_c = _HeadSpec(mixer="btga")
+                    dot_c = np.zeros(self.d, dtype=np.float64)
+                    dot_c[c0_sl] = math.cos(float(thetas[c])) / amp_p
+                    dot_c[c1_sl] = math.sin(float(thetas[c])) / amp_p
+                    hd_c.q_reads.append(self._anchor(4.0))
+                    hd_c.gammas.append(24.0)
+                    hd_c.gamma_inv_sqrt_D.append(False)
+                    hd_c.k_reads.append(g_pos * (dot_c - self._anchor(thresh)))
+                    hd_c.B_entries.append((0, 0, 1.0))
+                    w_c = np.zeros(self.d, dtype=np.float64); w_c[k_slots[c]] = 1.0
+                    self._emit_ov_open(hd_c, vk_p, w_c, rho_pow=1)
+                    self.layers[l0].heads.append(hd_c)
+                # Self-copy head (`j == i` via 2D circle `B = I_2`): puts `q_i` through exact same L0 RMSNorm!
+                hd_self = _HeadSpec(mixer="btga")
+                alpha_c = 0.08
+                gm_self = 28.0 / max(1e-3, 1.0 - cos_sep)
+                for idx_r, sl_p in enumerate((c0_sl, c1_sl)):
+                    v_p = np.zeros(self.d, dtype=np.float64); v_p[sl_p] = alpha_c / amp_p
+                    hd_self.q_reads.append(v_p)
+                    hd_self.gammas.append(gm_self)
+                    hd_self.gamma_inv_sqrt_D.append(False)
+                    hd_self.k_reads.append(v_p.copy())
+                    hd_self.B_entries.append((idx_r, idx_r, 1.0))
+                w_self = np.zeros(self.d, dtype=np.float64); w_self[self_slot] = 1.0
+                self._emit_ov_open(hd_self, vq_p, w_self, rho_pow=1)
+                self.layers[l0].heads.append(hd_self)
+            else:
+                Wp = self._mat_of(pos_s)
+                thresh = (1.0 - 1.0 / pos_s.code_mat.shape[1]) if (pos_s.code_mat is not None) else 0.5
+                g_pos = 18.0 / max(1e-3, 1.0 - thresh)
+                for c in range(n):
+                    hd_c = _HeadSpec(mixer="btga")
+                    hd_c.q_reads.append(self._anchor(4.0))
+                    hd_c.gammas.append(24.0)
+                    hd_c.gamma_inv_sqrt_D.append(False)
+                    hd_c.k_reads.append(g_pos * (_pad_vec(Wp[c], self.d) - self._anchor(thresh)))
+                    hd_c.B_entries.append((0, 0, 1.0))
+                    w_c = np.zeros(self.d, dtype=np.float64); w_c[k_slots[c]] = 1.0
+                    self._emit_ov_open(hd_c, vk_p, w_c, rho_pow=1)
+                    self.layers[l0].heads.append(hd_c)
+                hd_self = _HeadSpec(mixer="btga")
+                if pos_s.code_mat is not None and pos_s.code_slots is not None:
+                    self._emit_hypercube_eq_qk(hd_self, pos_s, pos_s, scale=28.0)
+                else:
+                    for c in range(n):
+                        rv = 4.0 * _pad_vec(Wp[c], self.d)
+                        hd_self.q_reads.append(rv)
+                        hd_self.gammas.append(24.0)
+                        hd_self.gamma_inv_sqrt_D.append(False)
+                        hd_self.k_reads.append(rv.copy())
+                        hd_self.B_entries.append((c, c, 1.0))
+                w_self = np.zeros(self.d, dtype=np.float64); w_self[self_slot] = 1.0
+                self._emit_ov_open(hd_self, vq_p, w_self, rho_pow=1)
+                self.layers[l0].heads.append(hd_self)
+
+            # L1 uniform heads (0 Q/K, `n` pairwise const-v OV sigmoids + 1 scale-matched unit OV, 0 MLPs!):
+            # Split across `ceil((n+1)/2)` heads of width `D = 2` (matching L0's `D = 2` self-copy head!)
+            # Both `rk_slot` and `unit_slot` share the exact same `mean_j(rho_1 / rms_1(x_j))` factor, so
+            # the factor cancels identically across ALL input distributions (N(0,1), shifted N(mu,sigma), Uniform)!
+            l1 = self._ready_attn_layer(
+                [LinearStream("real", np.zeros((1, self.d)), layer_ready=l0, sublayer_ready="mlp")], "btga"
+            )
+            rk_slot, unit_slot = self._alloc(2)
+            is_disc_rank = q_s.kind in ("int", "bool") or k_s.kind in ("int", "bool")
+            S_cmp = 40.0 if is_disc_rank else 520.0
+            w_rk = np.zeros(self.d, dtype=np.float64); w_rk[rk_slot] = 1.0 / float(n)
+            v_self = np.zeros(self.d, dtype=np.float64); v_self[self_slot] = 1.0
+            ov_items: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            for c in range(n):
+                v_kc = np.zeros(self.d, dtype=np.float64); v_kc[k_slots[c]] = 1.0
+                diff_c = (v_self - v_kc) if less_than else (v_kc - v_self)
+                if is_disc_rank:
+                    # Exact discrete strict inequality `k < q  <==>  q - k - 0.5 > 0` (handles ALL ties cleanly!)
+                    diff_c = diff_c - self._anchor(0.5)
+                ov_items.append((S_cmp * diff_c, self._anchor(1.0), w_rk))
+            w_u = np.zeros(self.d, dtype=np.float64); w_u[unit_slot] = 1.0
+            ov_items.append((np.zeros(self.d, dtype=np.float64), self._anchor(1.0), 2.0 * w_u))
+            chunk_d = 2 if (pos_s.is_circle and pos_s.circle_slots is not None) else max(2, len(ov_items))
+            for i_st in range(0, len(ov_items), chunk_d):
+                hd1 = _HeadSpec(mixer="btga")
+                for g_v, v_v, w_v in ov_items[i_st : i_st + chunk_d]:
+                    self._emit_ov_tagged(hd1, g_v, v_v, w_v, rho_pow=1)
+                self.layers[l1].heads.append(hd1)
+            self._int_margin_slots.add(rk_slot)
+            self._int_margin_slots.add(unit_slot)
+            W_out = np.zeros((1, self.d), dtype=np.float64)
+            W_out[0, rk_slot] = 1.0
+            u_vec = np.zeros(self.d, dtype=np.float64)
+            u_vec[unit_slot] = 1.0
+            if same_stream and not is_disc_rank:
+                W_out[0, unit_slot] = -0.5 / float(n)
+            return LinearStream(kind="real", W=W_out, layer_ready=l1, sublayer_ready="mlp", unit_w=u_vec)
+
+        # Path 2 (`n > 20` or NoPE): runtime-centered quantile comparison (subtracts empirical `mean(k)` in L0!)
+        l0_m = self._ready_attn_layer([k_s], "btga")
+        mu_slot = self._alloc(1)[0]
+        hd_mu = _HeadSpec(mixer="btga")
+        w_mu = np.zeros(self.d, dtype=np.float64); w_mu[mu_slot] = 1.0
+        self._emit_ov_open(hd_mu, _pad_vec(vk, self.d), w_mu, rho_pow=1)
+        self.layers[l0_m].heads.append(hd_mu)
+        v_mu = np.zeros(self.d, dtype=np.float64); v_mu[mu_slot] = 1.0
+        vk_c = _pad_vec(vk, self.d) - v_mu
+        vq_c = _pad_vec(vq, self.d) - v_mu
+
+        B_bins = 12
         M_cuts = B_bins - 1
         thetas = np.array([_normal_quantile((m + 1.0) / B_bins) for m in range(M_cuts)], dtype=np.float64)
-
-        # L0 bTGA: emit `M_cuts` Gaussian quantile indicators via const-v OV sigmoids (0 L0 MLPs!)
-        l0 = self._ready_attn_layer([k_s], "btga")
+        l_q = self._ready_attn_layer(
+            [LinearStream("real", np.zeros((1, self.d)), layer_ready=l0_m, sublayer_ready="mlp")], "btga"
+        )
         gt_slots = self._alloc(M_cuts)
         self._small_write_slots.update(gt_slots)
-        vk = _pad_vec(vk, self.d)
-        hd0 = _HeadSpec(mixer="btga")
+        hd_q = _HeadSpec(mixer="btga")
         for m, th in enumerate(thetas):
-            g_m = 20000.0 * (vk - self._anchor(float(th)))
+            g_m = 400.0 * (_pad_vec(vk_c, self.d) - self._anchor(float(th)))
             w_m = np.zeros(self.d, dtype=np.float64); w_m[gt_slots[m]] = 1.0
-            self._emit_ov_tagged(hd0, g_m, self._anchor(1.0), w_m, rho_pow=1)
-        self.layers[l0].heads.append(hd0)
+            self._emit_ov_tagged(hd_q, g_m, self._anchor(1.0), w_m, rho_pow=1)
+        self.layers[l_q].heads.append(hd_q)
 
-        l1 = self._ready_attn_layer(
-            [q_s, LinearStream("real", np.zeros((1, self.d)), layer_ready=l0, sublayer_ready="mlp")], "btga"
+        l_agg = self._ready_attn_layer(
+            [q_s, LinearStream("real", np.zeros((1, self.d)), layer_ready=l_q, sublayer_ready="mlp")], "btga"
         )
-        # Build exact linear bin indicators `bin_w[0..B-1]` from `gt_slots` (0 units!)
         bin_w: list[np.ndarray] = []
         for m in range(B_bins):
             bw = np.zeros(self.d, dtype=np.float64)
             if m == 0:
-                bw += self._anchor(1.0)
-                bw[gt_slots[0]] -= 1.0
+                bw += self._anchor(1.0); bw[gt_slots[0]] -= 1.0
             elif m == B_bins - 1:
                 bw[gt_slots[M_cuts - 1]] += 1.0
             else:
-                bw[gt_slots[m - 1]] += 1.0
-                bw[gt_slots[m]] -= 1.0
+                bw[gt_slots[m - 1]] += 1.0; bw[gt_slots[m]] -= 1.0
             bin_w.append(bw)
-
-        if not same_stream:
-            # General cross-stream `(attend (j) 0 (if (< (at j k) q) 1 0))`: 0 MLPs!
-            hd_c = _HeadSpec(mixer="btga")
-            rk_slot = self._alloc(1)[0]
-            w_wr = np.zeros(self.d, dtype=np.float64); w_wr[rk_slot] = 1.0
-            vq_p = _pad_vec(vq, self.d)
-            for m in range(M_cuts):
-                if less_than:
-                    g_m = 20000.0 * (vq_p - self._anchor(float(thetas[m])))
-                    v_m = _pad_vec(bin_w[m], self.d)
-                else:
-                    g_m = 20000.0 * (self._anchor(float(thetas[m])) - vq_p)
-                    v_m = _pad_vec(bin_w[m + 1], self.d)
-                self._emit_ov_tagged(hd_c, g_m, v_m, w_wr, rho_pow=1)
-            self.layers[l1].heads.append(hd_c)
-            self._soft_margin_slots.add(rk_slot)
-            W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, rk_slot] = 1.0
-            return LinearStream(kind="real", W=W_out, layer_ready=l1, sublayer_ready="mlp")
-
-        # L1 Head 0 (uniform, 0 Q/K): coarse strictly-lower/upper bin fraction + same-bin count fraction `c_same / n`
-        coarse_slot, csame_slot = self._alloc(2)
-        hd_u = _HeadSpec(mixer="btga")
-        w_coarse = np.zeros(self.d, dtype=np.float64); w_coarse[coarse_slot] = 1.0
-        w_csame = np.zeros(self.d, dtype=np.float64); w_csame[csame_slot] = 1.0
+        hd_agg = _HeadSpec(mixer="btga")
+        rk_slot = self._alloc(1)[0]
+        w_wr = np.zeros(self.d, dtype=np.float64); w_wr[rk_slot] = 1.0
+        vq_cp = _pad_vec(vq_c, self.d)
         for m in range(M_cuts):
-            e_gt = np.zeros(self.d, dtype=np.float64); e_gt[gt_slots[m]] = 1.0
             if less_than:
-                g_c = 20.0 * (e_gt - self._anchor(0.5))
-                v_c = _pad_vec(bin_w[m], self.d)
+                g_m = 400.0 * (vq_cp - self._anchor(float(thetas[m])))
+                v_m = _pad_vec(bin_w[m], self.d)
             else:
-                g_c = 20.0 * (self._anchor(0.5) - e_gt)
-                v_c = _pad_vec(bin_w[m + 1], self.d)
-            self._emit_ov_tagged(hd_u, g_c, v_c, w_coarse, rho_pow=1)
-        for m in range(B_bins):
-            bw_p = _pad_vec(bin_w[m], self.d)
-            g_s = 20.0 * (bw_p - self._anchor(0.5))
-            self._emit_ov_tagged(hd_u, g_s, bw_p, w_csame, rho_pow=1)
-        self.layers[l1].heads.append(hd_u)
-
-        # L1 Heads 1 & 2: hypercube-coded same-bin `x_max_bin` and `x_min_bin` (`b = 3` bits + 1 scalar x channel!)
-        C_bin = _hypercube_frame(B_bins)
-        b_bits = C_bin.shape[1]
-        bit_w: list[np.ndarray] = []
-        for r in range(b_bits):
-            br = np.zeros(self.d, dtype=np.float64)
-            for m in range(B_bins):
-                br += C_bin[m, r] * _pad_vec(bin_w[m], self.d)
-            bit_w.append(br)
-
-        xmax_slot, xmin_slot = self._alloc(2)
-        self._small_write_slots.add(xmax_slot)
-        self._small_write_slots.add(xmin_slot)
-        vx_p = _pad_vec(vk, self.d)
-        for out_sl, sgn_x in ((xmax_slot, +1.0), (xmin_slot, -1.0)):
-            hd_ext = _HeadSpec(mixer="btga")
-            for r in range(b_bits):
-                br_p = 0.08 * _pad_vec(bit_w[r], self.d)
-                hd_ext.q_reads.append(br_p)
-                hd_ext.gammas.append(12000.0)
-                hd_ext.gamma_inv_sqrt_D.append(False)
-                hd_ext.q_amps.append(0.08)
-                hd_ext.k_reads.append(br_p.copy())
-                hd_ext.k_amps.append(0.08)
-                hd_ext.B_entries.append((r, r, 1.0))
-            hd_ext.q_reads.append(self._anchor(0.08))
-            hd_ext.gammas.append(12000.0)
-            hd_ext.gamma_inv_sqrt_D.append(False)
-            hd_ext.q_amps.append(0.08)
-            hd_ext.k_reads.append(0.005 * vx_p)
-            hd_ext.k_amps.append(0.08)
-            hd_ext.B_entries.append((b_bits, b_bits, sgn_x * 12.0))
-            w_ext = np.zeros(self.d, dtype=np.float64); w_ext[out_sl] = 1.0
-            self._emit_ov_open(hd_ext, vx_p, w_ext, rho_pow=1)
-            self.layers[l1].heads.append(hd_ext)
-
-        # L1 MLP (4 MLPs, 0 extra slots): exact within-bin tie-break reading `x` directly (zero `bank_1` reads!)
-        u_vec = np.zeros(self.d, dtype=np.float64)
-        u_vec[csame_slot] = 0.5
-        u_vec -= self._anchor((0.5 - 0.002) / float(self.prog.n))
-        v_xmin = np.zeros(self.d, dtype=np.float64); v_xmin[xmin_slot] = 1.0
-        v_xmax = np.zeros(self.d, dtype=np.float64); v_xmax[xmax_slot] = 1.0
-
-        eps_tb = 0.002
-        delta_tb = 0.0015
-        G_tb = 12.0 / delta_tb
-        sgn_tb = 1.0 if less_than else -1.0
-        w_add = np.zeros(self.d, dtype=np.float64); w_add[coarse_slot] = sgn_tb / (G_tb * delta_tb)
-        z1 = vx_p - v_xmin - self._anchor(eps_tb)
-        self._emit_mlp_tagged(l1, G_tb * (z1 + 0.5 * delta_tb * self._anchor(1.0)), u_vec, w_add, rho_pow=2)
-        self._emit_mlp_tagged(l1, G_tb * (z1 - 0.5 * delta_tb * self._anchor(1.0)), u_vec, -w_add, rho_pow=2)
-        z2 = v_xmax - vx_p - self._anchor(eps_tb)
-        self._emit_mlp_tagged(l1, G_tb * (z2 + 0.5 * delta_tb * self._anchor(1.0)), u_vec, -w_add, rho_pow=2)
-        self._emit_mlp_tagged(l1, G_tb * (z2 - 0.5 * delta_tb * self._anchor(1.0)), u_vec, w_add, rho_pow=2)
-
-        self._soft_margin_slots.add(coarse_slot)
-        self._soft_margin_slots.add(csame_slot)
-        W_out = np.zeros((1, self.d), dtype=np.float64)
-        W_out[0, coarse_slot] = 1.0
-        W_out[0] += u_vec
-        return LinearStream(kind="real", W=W_out, layer_ready=l1 + 1, sublayer_ready="attn")
+                g_m = 400.0 * (self._anchor(float(thetas[m])) - vq_cp)
+                v_m = _pad_vec(bin_w[m + 1], self.d)
+            self._emit_ov_tagged(hd_agg, g_m, v_m, w_wr, rho_pow=1)
+        self.layers[l_agg].heads.append(hd_agg)
+        self._soft_margin_slots.add(rk_slot)
+        W_out = np.zeros((1, self.d), dtype=np.float64); W_out[0, rk_slot] = 1.0
+        return LinearStream(kind="real", W=W_out, layer_ready=l_agg, sublayer_ready="mlp")
 
     # --- Attention score lowering (`_lower_score_into_head`, `_add_score_factor`) ---
     def _lower_score_into_head(
@@ -1431,7 +1477,9 @@ class _AttendMixin:
             self._emit_key_scalar_score(hd, v, scale=scale, soft=soft)
             return
 
-        # 11. Soft proximity `(=~ q (at j k) [w])` and soft order `(<~ a b [w])` in score
+        # 11. Soft proximity `(=~ q (at j k) [w])` and soft order `(<~ a b [w])` in score:
+        #     Runtime-centered by empirical `mean(k)` in a preceding uniform OV (never hardcoded to mean 0!)
+        #     and spanning `[-5*w, +5*w]` around the empirical center!
         if isinstance(expr, list) and len(expr) in (3, 4) and expr[0] in ("=~", "<~"):
             op_s = expr[0]
             w_val = float(_as_num(expr[3])) if len(expr) == 4 and _as_num(expr[3]) is not None else 1.0
@@ -1442,17 +1490,27 @@ class _AttendMixin:
                 if k_e is not None:
                     q_s = self._materialize_lag(self._compile_expr(q_e, env, sints))
                     k_s = self._materialize_lag(self._compile_expr(k_e, env, sints))
-                    deps_out.extend([q_s, k_s])
-                    # Staggered Q/K bands across [-3, 3]
+                    # Subtract runtime empirical `mean(k)` so `=~`/`<~` is shift-invariant across distributions!
+                    l_c = self._ready_attn_layer([k_s], "btga")
+                    mu_slot = self._alloc(1)[0]
+                    hd_mu = _HeadSpec(mixer="btga")
+                    w_mu = np.zeros(self.d, dtype=np.float64); w_mu[mu_slot] = 1.0
+                    self._emit_ov_open(hd_mu, _pad_vec(self._vec_of(k_s), self.d), w_mu, rho_pow=1)
+                    self.layers[l_c].heads.append(hd_mu)
+                    mu_s = LinearStream("real", np.zeros((1, self.d)), layer_ready=l_c, sublayer_ready="mlp")
+                    deps_out.extend([q_s, k_s, mu_s])
+                    v_mu = np.zeros(self.d, dtype=np.float64); v_mu[mu_slot] = 1.0
+                    vq = _pad_vec(self._vec_of(q_s), self.d) - v_mu
+                    vk = _pad_vec(self._vec_of(k_s), self.d) - v_mu
                     M_b = 12
-                    grid = np.linspace(-2.5, 2.5, M_b)
+                    span = max(3.0, 3.0 * w_val)
+                    grid = np.linspace(-span, span, M_b)
                     q0, k0 = len(hd.q_reads), len(hd.k_reads)
-                    vq, vk = self._vec_of(q_s), self._vec_of(k_s)
                     for m in range(M_b):
-                        hd.q_reads.append(8.0 * (vq - self._anchor(float(grid[m]))))
+                        hd.q_reads.append(6.0 * (vq - self._anchor(float(grid[m]))))
                         hd.gammas.append(abs(scale))
                         hd.gamma_inv_sqrt_D.append(soft)
-                        hd.k_reads.append(8.0 * (vk - self._anchor(float(grid[m]))))
+                        hd.k_reads.append(6.0 * (vk - self._anchor(float(grid[m]))))
                     sgn = 1.0 if scale >= 0 else -1.0
                     for i_g in range(M_b):
                         for j_g in range(M_b):
@@ -1522,19 +1580,21 @@ class _AttendMixin:
             hd.B_entries.append((qi, ki + 1, -s_sign))
             return
 
-        # Hard `argmax-of` / tie-breaker: 2-K `[SiLU(0.05*v), SiLU(1.0)]` (or 1-K if constant-norm keys exist!)
+        # Hard `argmax-of` / tie-breaker: shifted `SiLU(0.15 * v + 2.0)` + norm-ref `SiLU(4.0)`!
+        # Stays strictly monotone increasing down to `v > -21.8` (eliminates SiLU fold-back on N(-6, 1)!)
         has_other_k = len(hd.k_reads) > 0
         if not has_other_k:
-            a_v = 0.05
+            a_v = 0.15
+            c_v = 2.0
             hd.q_reads.append(self._anchor(4.0))
-            hd.gammas.append(1500.0 * abs(scale))
+            hd.gammas.append(2500.0 * abs(scale))
             hd.gamma_inv_sqrt_D.append(False)
             hd.q_amps.append(4.0)
-            hd.k_reads.append(a_v * v)
-            hd.k_amps.append(0.731)
+            hd.k_reads.append(a_v * v + self._anchor(c_v))
+            hd.k_amps.append(2.0)
             hd.k_ref_channels.add(len(hd.k_reads))
-            hd.k_reads.append(self._anchor(1.0))
-            hd.k_amps.append(0.731)
+            hd.k_reads.append(self._anchor(4.0))
+            hd.k_amps.append(4.0)
             hd.B_entries.append((qi, ki, s_sign))
         else:
             # Keep scalar tie-break amplitude well below existing key norm so it never distorts masks!

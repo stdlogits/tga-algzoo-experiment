@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -22,11 +23,17 @@ except ImportError:  # pragma: no cover
     _scipy_eigh = None
 
 BIAS_AMP = 2.0
-VAL_EMBED_AMP = 0.04
+VAL_EMBED_AMP = 0.05
 WRITE_SCALE = 0.12
 GATE_OPEN = 10.0
-STEP_GAIN = 24.0
-ATTN_SHARP = 80.0
+STEP_GAIN = 20.0
+ATTN_SHARP = 40.0
+
+_STREAM_UID_COUNTER = itertools.count(1)
+
+
+def _next_stream_uid() -> int:
+    return next(_STREAM_UID_COUNTER)
 
 
 class CompileError(ValueError):
@@ -238,363 +245,6 @@ def _mentions_var(expr: Any, var: str) -> bool:
     return False
 
 
-# --- AST Usage & Equivalence-Class Analysis (v4) -------------------------------------------------
-
-def _analyze_input_usage(prog: shrdlu.Program, vocab: int | None) -> dict[str, Any]:
-    """Analyze expanded v4 AST to choose optimal input representations:
-    - equivalence-class quotient for `in` (e.g. `flip_flop` -> {0},{1},{2..7}; `since_zero` -> {0},{1..3})
-    - direct Fourier circle embedding for `modadd` (`(% (+ (gather in 0) in) p)`)
-    - binary hypercube `{-1,+1}^b` vs regular simplex vs Welch ETF for `in` and `pos`
-    - dead-input elimination for unused `pos`
-    """
-    info: dict[str, Any] = {
-        "pos_cat": False,
-        "pos_scalar": False,
-        "pos_needs_nonid_B": False,
-        "pos_used_as_val": False,
-        "pos_in_score": False,
-        "pos_has_lt": False,
-        "uses_prev_btga": False,
-        "pos_causal_logit_only": False,
-        "tok_exact_linear": False,
-        "tok_scalar": False,
-        "tok_fourier_p": None,
-        "tok_group_2d": None,       # "s3-mul" | "d4-mul" when `in` is ONLY used in scan-group
-        "tok_quotient": None,       # list[list[int]] if quotient < V
-        "tok_flip_flop_3": False,   # special 3-class {0},{1},{2..V-1} layout for dynamic router
-        "uses_mod": False,
-        "uses_paired": False,
-        "only_gather_and_mod": True,
-    }
-    body = prog.body
-
-    # 1. Check `tok_fourier_p`: is `in` ONLY used in `(% (+ (attend ... in) in) p)`?
-    mod_ps: set[int] = set()
-    non_fourier_in = False
-
-    def _walk_fourier(e: Any, in_mod_add: bool = False) -> None:
-        nonlocal non_fourier_in
-        if e == "in":
-            if not in_mod_add:
-                non_fourier_in = True
-            return
-        if not isinstance(e, list) or not e:
-            return
-        h = e[0]
-        if h == "%" and len(e) == 3 and _as_num(e[2]) is not None:
-            p = int(_as_num(e[2]))
-            info["uses_mod"] = True
-            mod_ps.add(p)
-            if isinstance(e[1], list) and len(e[1]) == 3 and e[1][0] == "+":
-                _walk_fourier(e[1][1], in_mod_add=True)
-                _walk_fourier(e[1][2], in_mod_add=True)
-                return
-        if h == "attend" and in_mod_add and len(e) >= 4:
-            # Allow `(gather in 0)` inside mod-add
-            _walk_fourier(e[2], in_mod_add=False)
-            _walk_fourier(e[3], in_mod_add=True)
-            return
-        if h == "at" and len(e) == 3:
-            _walk_fourier(e[2], in_mod_add=in_mod_add)
-            return
-        if h == "define" and len(e) == 3:
-            _walk_fourier(e[2], in_mod_add=in_mod_add)
-            return
-        for sub in e[1:]:
-            _walk_fourier(sub, in_mod_add=False)
-
-    for stmt in body:
-        _walk_fourier(stmt)
-    if (
-        vocab is not None
-        and not non_fourier_in
-        and len(mod_ps) == 1
-        and next(iter(mod_ps)) == vocab
-        and vocab >= 5
-    ):
-        info["tok_fourier_p"] = vocab
-
-    # 1b. Check `tok_group_2d`: is `in` ONLY used as the element of `(scan-group s3-mul/d4-mul in)`?
-    grp_kinds: set[str] = set()
-    non_grp_in = False
-
-    def _walk_grp(e: Any) -> None:
-        nonlocal non_grp_in
-        if e == "in":
-            non_grp_in = True
-            return
-        if not isinstance(e, list) or not e:
-            return
-        h = e[0]
-        if h == "scan-group" and len(e) >= 3 and e[1] in ("s3-mul", "d4-mul") and e[2] == "in":
-            grp_kinds.add(e[1])
-            for sub in e[3:]:
-                _walk_grp(sub)
-            return
-        if h == "define" and len(e) == 3:
-            _walk_grp(e[2])
-            return
-        for sub in e[1:]:
-            _walk_grp(sub)
-
-    for stmt in body:
-        _walk_grp(stmt)
-    if (
-        vocab is not None
-        and not non_grp_in
-        and len(grp_kinds) == 1
-        and ((next(iter(grp_kinds)) == "s3-mul" and vocab == 6) or (next(iter(grp_kinds)) == "d4-mul" and vocab == 8))
-    ):
-        info["tok_group_2d"] = next(iter(grp_kinds))
-
-    # 1c. Check `pos_causal_logit_only`: on causal `btga ape`, is `pos` ONLY used in `(* (attend (j) 0 ...) (+ pos 1))`?
-    if prog.arch == "btga" and prog.causal and prog.ape:
-        saw_pos_len_mul = False
-        non_len_pos = False
-
-        def _is_pos_plus_1(x: Any) -> bool:
-            return isinstance(x, list) and len(x) == 3 and x[0] == "+" and (
-                (x[1] == "pos" and _as_num(x[2]) == 1.0) or (x[2] == "pos" and _as_num(x[1]) == 1.0)
-            )
-
-        def _is_uniform_attend(x: Any) -> bool:
-            return isinstance(x, list) and len(x) == 4 and x[0] == "attend" and _as_num(x[2]) == 0.0
-
-        def _walk_pos_logit(e: Any) -> None:
-            nonlocal saw_pos_len_mul, non_len_pos
-            if e == "pos":
-                non_len_pos = True
-                return
-            if not isinstance(e, list) or not e:
-                return
-            h = e[0]
-            if h == "*" and len(e) == 3:
-                if _is_pos_plus_1(e[2]) and _is_uniform_attend(e[1]):
-                    saw_pos_len_mul = True
-                    _walk_pos_logit(e[1])
-                    return
-                if _is_pos_plus_1(e[1]) and _is_uniform_attend(e[2]):
-                    saw_pos_len_mul = True
-                    _walk_pos_logit(e[2])
-                    return
-            if h == "define" and len(e) == 3:
-                _walk_pos_logit(e[2])
-                return
-            for sub in e[1:]:
-                _walk_pos_logit(sub)
-
-        for stmt in body:
-            _walk_pos_logit(stmt)
-        if saw_pos_len_mul and not non_len_pos:
-            info["pos_causal_logit_only"] = True
-
-    # 2. Scan `pos` and `in` usage patterns
-    def _walk_usage(e: Any, in_score: bool = False) -> None:
-        if e == "pos":
-            info["pos_cat"] = True
-            if in_score:
-                info["pos_in_score"] = True
-            else:
-                info["pos_used_as_val"] = True
-            return
-        if not isinstance(e, list) or not e:
-            return
-        h = e[0]
-        if not isinstance(h, str):
-            for sub in e:
-                _walk_usage(sub, in_score)
-            return
-        if h == "prev" and prog.arch == "btga":
-            info["pos_cat"] = True
-            info["pos_in_score"] = True
-            info["pos_needs_nonid_B"] = True
-            info["uses_prev_btga"] = True
-        if h == "paired?":
-            info["uses_paired"] = True
-            info["tok_exact_linear"] = True
-        if h == "scan-group":
-            info["tok_exact_linear"] = True
-        if h == "vec-of":
-            if _mentions_var(e[2], "in"):
-                info["tok_exact_linear"] = True
-            _walk_usage(e[2], in_score)
-            return
-        if h in ("attend", "attend~"):
-            _walk_usage(e[2], in_score=True)
-            _walk_usage(e[3], in_score=False)
-            if len(e) == 5:
-                _walk_usage(e[4], in_score=False)
-            return
-        if h == "at" and len(e) == 3:
-            if in_score and e[2] == "pos":
-                info["pos_cat"] = True
-                info["pos_in_score"] = True
-            else:
-                _walk_usage(e[2], in_score=in_score)
-            return
-        if h == "=" and len(e) == 3 and (e[1] == "'none" or e[2] == "'none"):
-            other = e[2] if e[1] == "'none" else e[1]
-            if other == "pos" or (isinstance(other, list) and len(other) == 3 and other[0] == "at" and other[2] == "pos"):
-                return
-        if h in ("=", "<") and in_score:
-            if h == "<" and (_mentions_var(e[1], "pos") or _mentions_var(e[2], "pos")):
-                info["pos_cat"] = True
-                info["pos_needs_nonid_B"] = True
-                info["pos_has_lt"] = True
-            if h == "=":
-                # Non-trivial arithmetic on pos (e.g. reverse `(- (- n 1) pos)`) needs non-diagonal B_h
-                for side in (e[1], e[2]):
-                    if isinstance(side, list) and side and side[0] in ("+", "-", "%", "div") and _mentions_var(side, "pos"):
-                        info["pos_cat"] = True
-                        info["pos_needs_nonid_B"] = True
-            for sub in e[1:]:
-                _walk_usage(sub, in_score=in_score)
-            return
-        if h in ("+", "-", "*", "/", "div", "%", "max", "<", "=~", "<~"):
-            for sub in e[1:]:
-                if sub == "pos":
-                    if not in_score:
-                        info["pos_scalar"] = True
-                elif sub == "in":
-                    info["tok_scalar"] = True
-                    if h in ("div", "%"):
-                        info["tok_exact_linear"] = True
-                else:
-                    _walk_usage(sub, in_score=in_score)
-            return
-        if h == "=" and not in_score:
-            # Check `(= in (at j in))` in `count-of` -> gated OV needs exact linear basis!
-            if _mentions_var(e[1], "in") or _mentions_var(e[2], "in"):
-                info["tok_exact_linear"] = True
-        for sub in e[1:]:
-            _walk_usage(sub, in_score=in_score)
-
-    for stmt in body:
-        _walk_usage(stmt)
-
-    # 3. Automatic equivalence-class quotient for `in` when `vocab >= 3` and not Fourier
-    if vocab is not None and vocab >= 3 and info["tok_fourier_p"] is None:
-        quot = _compute_tok_quotient(body, vocab)
-        if quot is not None and len(quot) < vocab:
-            info["tok_quotient"] = quot
-            if len(quot) == 3 and quot[0] == [0] and quot[1] == [1] and quot[2] == list(range(2, vocab)):
-                info["tok_flip_flop_3"] = True
-
-    return info
-
-
-def _compute_tok_quotient(body: list[Any], V: int) -> list[list[int]] | None:
-    """Compute sound equivalence-class partition of `0..V-1` for `in`.
-
-    Merges tokens `u, v` only when every occurrence of `in` in `body` produces the exact same
-    output on `u` and `v`. Returns `None` if all `V` tokens may be distinguished.
-    """
-    # Map each token v in 0..V-1 to a signature tuple; tokens with equal signature form one class.
-    sigs: list[list[Any]] = [[] for _ in range(V)]
-    full_split = False
-
-    def _split_pred(pred_fn: Callable[[int], bool]) -> None:
-        for v in range(V):
-            sigs[v].append(pred_fn(v))
-
-    def _split_subset(allowed: Callable[[int], bool]) -> None:
-        for v in range(V):
-            sigs[v].append(v if allowed(v) else -1)
-
-    def _eval_tok_pred(e: Any) -> Callable[[int], bool] | None:
-        """If `e` is a pure predicate of `in`, return `v -> bool`."""
-        if not isinstance(e, list) or not e:
-            return None
-        h = e[0]
-        if h == "=" and len(e) == 3:
-            if e[1] == "in" and _as_num(e[2]) is not None:
-                c = int(_as_num(e[2]))
-                return lambda v, c=c: v == c
-            if e[2] == "in" and _as_num(e[1]) is not None:
-                c = int(_as_num(e[1]))
-                return lambda v, c=c: v == c
-        if h == "<" and len(e) == 3:
-            if e[1] == "in" and _as_num(e[2]) is not None:
-                c = float(_as_num(e[2]))
-                return lambda v, c=c: v < c
-            if e[2] == "in" and _as_num(e[1]) is not None:
-                c = float(_as_num(e[1]))
-                return lambda v, c=c: c < v
-        if h == "not" and len(e) == 2:
-            sub = _eval_tok_pred(e[1])
-            return None if sub is None else (lambda v, sub=sub: not sub(v))
-        if h == "and" and len(e) == 3:
-            p1, p2 = _eval_tok_pred(e[1]), _eval_tok_pred(e[2])
-            if p1 is not None and p2 is not None:
-                return lambda v, p1=p1, p2=p2: p1(v) and p2(v)
-        return None
-
-    def _walk(e: Any) -> None:
-        nonlocal full_split
-        if full_split:
-            return
-        if e == "in":
-            full_split = True
-            return
-        if not isinstance(e, list) or not e:
-            return
-        h = e[0]
-        if h == "define" and len(e) == 3:
-            _walk(e[2])
-            return
-        if h in ("let", "let*") and len(e) >= 3:
-            for b in e[1]:
-                _walk(b[1])
-            for sub in e[2:]:
-                _walk(sub)
-            return
-        # Pure predicate on `in` (e.g. `(= in 0)`, `(< in 2)`)
-        p = _eval_tok_pred(e)
-        if p is not None:
-            _split_pred(p)
-            return
-        # Guarded `scan-dict`: `(scan-dict dec (if pred key 'none) in)` -> only tokens satisfying `pred` matter!
-        if h in ("scan-dict", "scan-dict~") and len(e) >= 4:
-            _walk(e[1])
-            k_e, v_e = e[2], e[3]
-            if (
-                v_e == "in"
-                and isinstance(k_e, list)
-                and len(k_e) == 4
-                and k_e[0] == "if"
-                and k_e[3] == "'none"
-            ):
-                kp = _eval_tok_pred(k_e[1])
-                if kp is not None and not _mentions_var(k_e[2], "in"):
-                    _split_pred(kp)
-                    _split_subset(kp)
-                    return
-            _walk(k_e)
-            _walk(v_e)
-            return
-        # Guarded `if`: `(if pred in other)`
-        if h == "if" and len(e) == 4 and e[2] == "in":
-            kp = _eval_tok_pred(e[1])
-            if kp is not None:
-                _split_pred(kp)
-                _split_subset(kp)
-                _walk(e[3])
-                return
-        for sub in e[1:]:
-            _walk(sub)
-
-    for stmt in body:
-        _walk(stmt)
-    if full_split:
-        return None
-    buckets: dict[tuple[Any, ...], list[int]] = {}
-    for v in range(V):
-        k = tuple(sigs[v])
-        buckets.setdefault(k, []).append(v)
-    groups = list(buckets.values())
-    return groups if len(groups) < V else None
-
-
 # --- Internal compiler IR ------------------------------------------------------------------------
 
 @dataclass
@@ -648,6 +298,10 @@ class LinearStream:
     is_nondecreasing: bool = False
     # True when `is_none_w` came solely from subset narrowing on a hypercube (`k_c ≈ 0` on `'none`)
     subset_exact_none: bool = False
+    # Optional scale-matched constant-1 vector for distribution-free integer quadratic readouts
+    unit_w: np.ndarray | None = None
+    # Monotonic identity for scope-safe CSE (immune to CPython memory-address reuse)
+    uid: int = field(default_factory=_next_stream_uid)
 
 
 @dataclass
@@ -661,6 +315,7 @@ class CompiledDict:
     soft: bool
     env_snapshot: dict[str, Any]
     sints_snapshot: dict[str, int]
+    uid: int = field(default_factory=_next_stream_uid)
 
 
 @dataclass
@@ -687,6 +342,9 @@ class _HeadSpec:
     # Z-transform inverse-filter merge metadata for stateless spherical-code lag-`k` bGDN shift heads
     z_shift_meta: tuple[int, float] | None = None  # (lag_k, alpha_s)
     z_decay_beta: float | None = None              # constant beta of a constant-decay bGDN head
+    # Explicit bGDN output_norm multiplexing metadata (enables true multi-channel bGDN head packing!)
+    bgdn_ref_ch: int | None = None                 # index of zero-write norm-ref OV channel in `ov_units`
+    bgdn_ref_amp: float | None = None              # amplitude of that norm-ref channel (approx ||out_raw||_2)
 
 
 @dataclass
