@@ -40,25 +40,41 @@ class VerificationReport:
     delta_actual_all: np.ndarray | None = None
 
 
-def _compute_cand_delta_all(
+def _compute_cand_site_deltas(
     lst: asm.Listing,
     run: Any,
     cand: CircuitCandidate,
-) -> np.ndarray:
+) -> list[tuple[str, np.ndarray]]:
+    """Return per-sublayer residual writes `[('attn', d_a)]`, `[('mlp', d_m)]`, or both for joint circuits."""
     ly = lst.layers[cand.layer]
     l_run = run.layers[cand.layer]
-    if cand.mlp_units:
-        act = tensor_to_np(l_run["mlp"], np.float64)[:, :, cand.mlp_units]
-        W_o = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
-        return act @ W_o
+    out: list[tuple[str, np.ndarray]] = []
     if cand.ov_channels:
         D = ly.head_dim
         ov_t = tensor_to_np(l_run["ov"], np.float64)
         cols = [h * D + c for h, c in cand.ov_channels]
         act = ov_t[:, :, cols]
         W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
-        return act @ W_o
-    return np.zeros((1, 1, lst.d), dtype=np.float64)
+        out.append(("attn", act @ W_o))
+    if cand.mlp_units:
+        act = tensor_to_np(l_run["mlp"], np.float64)[:, :, cand.mlp_units]
+        W_o = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
+        out.append(("mlp", act @ W_o))
+    return out
+
+
+def _compute_cand_delta_all(
+    lst: asm.Listing,
+    run: Any,
+    cand: CircuitCandidate,
+) -> np.ndarray:
+    sites = _compute_cand_site_deltas(lst, run, cand)
+    if not sites:
+        return np.zeros((1, 1, lst.d), dtype=np.float64)
+    total = sites[0][1].copy()
+    for _, d_s in sites[1:]:
+        total = total + d_s
+    return total
 
 
 def verify_and_build_circuit(
@@ -134,10 +150,18 @@ def verify_and_build_circuit(
     if sv_all is None:
         return VerificationReport(False, "eval_failed")
 
-    delta_full = _compute_cand_delta_all(lst, hyb_run_all, cand)
-    if delta_full.shape[0] != B:
+    site_deltas_full = _compute_cand_site_deltas(lst, hyb_run_all, cand)
+    if not site_deltas_full or site_deltas_full[0][1].shape[0] != B:
         return VerificationReport(False, "delta_shape_mismatch")
-    delta_all = delta_full[:, -1:] if (only_last_active(lst, cand.layer) and delta_full.shape[1] > 1) else delta_full
+    delta_full = site_deltas_full[0][1].copy()
+    for _, d_s in site_deltas_full[1:]:
+        delta_full = delta_full + d_s
+    use_last_only = only_last_active(lst, cand.layer) and delta_full.shape[1] > 1
+    site_deltas = [
+        (sub_k, d_s[:, -1:] if use_last_only else d_s)
+        for sub_k, d_s in site_deltas_full
+    ]
+    delta_all = delta_full[:, -1:] if use_last_only else delta_full
     Tq = delta_all.shape[1]
 
     sym_all = sv_all.data.detach().cpu().numpy().astype(np.float64)
@@ -177,31 +201,41 @@ def verify_and_build_circuit(
         bridge_dof = 0
     elif feat_kind == "clock":
         bridge_dof = 1
+    elif feat_kind == "curve":
+        bridge_dof = 2
     elif feat_kind == "onehot":
         bridge_dof = max(0, F_dim - 2) if F_dim > 2 else 0
     else:
         bridge_dof = max(0, F_dim - 1)
+    if len(site_deltas) > 1:
+        bridge_dof += 1
     if cfg.strict_dof and (expr_dof + bridge_dof) >= cand.bank_dof:
         return VerificationReport(
             False, f"dof({expr_dof}+{bridge_dof}>={cand.bank_dof})",
             expr_dof=expr_dof, bridge_dof=bridge_dof,
         )
 
-    # 3. Fit linear bridge strictly on TRAIN split `[:vs]`
+    # 3. Fit linear bridge(s) strictly on TRAIN split `[:vs]`
     X_tr = feats_all[:vs].reshape(-1, F_dim)
-    Y_tr = delta_all[:vs].reshape(-1, lst.d)
     X_va = feats_all[vs:].reshape(-1, F_dim)
     Y_va = delta_all[vs:].reshape(-1, lst.d)
     if float(np.var(X_tr)) < 1e-12:
         return VerificationReport(False, "const_feature")
 
-    W_br, b_br = fit_linear_map(X_tr, Y_tr)
+    fitted_sites: list[tuple[str, np.ndarray, np.ndarray]] = []
+    Y_pred_va = np.zeros_like(Y_va)
+    for sub_k, d_s in site_deltas:
+        Ys_tr = d_s[:vs].reshape(-1, lst.d)
+        Ws, bs = fit_linear_map(X_tr, Ys_tr)
+        fitted_sites.append((sub_k, Ws, bs))
+        Y_pred_va = Y_pred_va + (X_va @ Ws + bs)
 
     # 4. Gate 2: Held-out local downstream-metric R^2_{M_down} (anti-FM1!)
-    Y_pred_va = X_va @ W_br + b_br
     local_r2 = r2_multi(Y_va, Y_pred_va, M_sqrt)
     is_sparse_lm = (state.orig.out > cfg.max_discrete_table) and (prop.kind == "bool")
     r2_floor = cfg.min_sparse_r2 if is_sparse_lm else cfg.min_local_r2
+    if cand.sublayer == "joint":
+        r2_floor = max(r2_floor, 0.80)
     if local_r2 < r2_floor:
         return VerificationReport(
             False, f"local_r2({local_r2:.3f}<{r2_floor:.2f})",
@@ -209,15 +243,19 @@ def verify_and_build_circuit(
         )
 
     # 5. Gate 3 & 4: Subspace-targeted causal patching vs. freedom-matched permuted control on `x[vs:]`!
-    br = SiteBridge(
-        layer=cand.layer,
-        sublayer=cand.sublayer,
-        feat_kind=feat_kind,
-        domain=br_dom,
-        W=W_br.astype(np.float32),
-        b=b_br.astype(np.float32),
-        has_none=(isn_all is not None and bool(np.any(isn_all))),
-    )
+    has_n_br = isn_all is not None and bool(np.any(isn_all))
+    bridges = [
+        SiteBridge(
+            layer=cand.layer,
+            sublayer=sub_k,
+            feat_kind=feat_kind,
+            domain=br_dom,
+            W=Ws.astype(np.float32),
+            b=bs.astype(np.float32),
+            has_none=has_n_br,
+        )
+        for sub_k, Ws, bs in fitted_sites
+    ]
     cc_tmp = CommittedCircuit(
         name="_cand",
         kind=prop.kind,
@@ -234,7 +272,7 @@ def verify_and_build_circuit(
         expr_dof=expr_dof,
         bridge_dof=bridge_dof,
         local_r2=local_r2,
-        bridges=[br],
+        bridges=bridges,
         round_added=state.round_idx,
         notes=prop.notes,
         score_expr=prop.score_expr,
@@ -268,7 +306,6 @@ def verify_and_build_circuit(
         if np.array_equal(perm_t, np.arange(T_f)):
             perm_t = np.roll(perm_t, 1)
         X_ctrl_tr = feats_all[:vs, perm_t, :].reshape(-1, F_dim)
-        W_ctrl, b_ctrl = fit_linear_map(X_ctrl_tr, Y_tr)
         sv_ctrl_data = sv_all.data.clone()
         T_sv = int(sv_ctrl_data.shape[1])
         perm_t_sv = perm_t if T_sv == T_f else np.roll(np.arange(T_sv), 1)
@@ -281,26 +318,28 @@ def verify_and_build_circuit(
         perm_tr = rng.permutation(vs)
         perm_va = rng.permutation(B - vs)
         X_ctrl_tr = feats_all[:vs][perm_tr].reshape(-1, F_dim)
-        W_ctrl, b_ctrl = fit_linear_map(X_ctrl_tr, Y_tr)
         sv_ctrl_data = sv_all.data.clone()
         sv_ctrl_data[vs:] = sv_ctrl_data[vs:][torch.as_tensor(perm_va, dtype=torch.long)]
         sv_ctrl_none = None
         if sv_all.is_none is not None:
             sv_ctrl_none = sv_all.is_none.clone()
             sv_ctrl_none[vs:] = sv_ctrl_none[vs:][torch.as_tensor(perm_va, dtype=torch.long)]
-    br_ctrl = SiteBridge(
-        layer=cand.layer,
-        sublayer=cand.sublayer,
-        feat_kind=feat_kind,
-        domain=br_dom,
-        W=W_ctrl.astype(np.float32),
-        b=b_ctrl.astype(np.float32),
-        has_none=br.has_none,
-    )
+    ctrl_bridges = []
+    for sub_k, d_s in site_deltas:
+        W_c, b_c = fit_linear_map(X_ctrl_tr, d_s[:vs].reshape(-1, lst.d))
+        ctrl_bridges.append(SiteBridge(
+            layer=cand.layer,
+            sublayer=sub_k,
+            feat_kind=feat_kind,
+            domain=br_dom,
+            W=W_c.astype(np.float32),
+            b=b_c.astype(np.float32),
+            has_none=has_n_br,
+        ))
     sv_ctrl = shrdlu.StreamVal(sv_ctrl_data, sv_all.kind, is_none=sv_ctrl_none, domain=sv_all.domain, elem=sv_all.elem)
     cc_ctrl = CommittedCircuit(
         name="_ctrl", kind=prop.kind, expr=prop.expr, units=list(cand.units),
-        layer=cand.layer, sublayer=cand.sublayer, bank=cand.bank, bridges=[br_ctrl],
+        layer=cand.layer, sublayer=cand.sublayer, bank=cand.bank, bridges=ctrl_bridges,
     )
     run_ctrl = state.run_hybrid(
         x_val, dev=dev, dt=dt, logits_only=True, return_hidden=use_hidden,
@@ -319,6 +358,10 @@ def verify_and_build_circuit(
     # if it is causally dead (`ctrl_kl <= 1e-4` and `causal_kl <= 1e-4`), still require high `local_r2 >= 0.85`!
     is_intermediate = (cand.layer < state.orig.n_layers - 1) or (cand.sublayer == "attn" and state.orig.mlp_dim > 0)
     kl_cap = float(cfg.max_cum_kl if cfg.max_cum_kl is not None else cfg.max_causal_kl)
+    if is_scalar:
+        # For scalar regression (C=1), div = MSE / (2 * var) = (1 - R^2) / 2; cap at 0.05 (R^2 >= 0.90)
+        # so rough approximations (e.g. `mean` for `median`) cannot peel exact scalar circuits!
+        kl_cap = min(kl_cap, 0.05)
     tail_cap = float(cfg.max_causal_tail_kl or (5.56 * kl_cap))
 
     # Principled intermediate-layer tail-KL relaxation:

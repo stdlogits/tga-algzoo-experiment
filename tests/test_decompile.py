@@ -205,6 +205,9 @@ REAL_EXPORT_CASES = [
     ("count_distinct/h32_n6", "count_distinct", 0.98, 0.45),
     ("hop2/h8_n6", "hop2", 0.95, 0.50),
     ("hop4/h32_n6", "hop4", 0.98, 0.25),
+    ("hop4/h32_n6_L3", "hop4", 0.99, 0.0),
+    ("reverse/h32_n6", "reverse", 0.99, 0.0),
+    ("running_max/h8_n8", "running_max", 0.99, 0.45),
 ]
 
 

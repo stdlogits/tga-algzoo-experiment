@@ -36,17 +36,25 @@ def _cand_delta_tr(
     cand: CircuitCandidate,
     vs: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(delta_tr [B, Tq, d], act_tr [B, Tq, k])` for `cand`'s OV channels."""
+    """Return `(delta_tr [B, Tq, d], act_tr [B, Tq, k])` for `cand` (including coupled MLP units when `joint`)."""
     ly = lst.layers[cand.layer]
+    l_run = run.layers[cand.layer]
     D = ly.head_dim
-    ov_t = tensor_to_np(run.layers[cand.layer]["ov"][:vs], np.float64)
+    ov_t = tensor_to_np(l_run["ov"][:vs], np.float64)
     cols = [h * D + c for h, c in cand.ov_channels]
     if not cols:
         B_tr, Tq = ov_t.shape[0], ov_t.shape[1]
-        return np.zeros((B_tr, Tq, lst.d), dtype=np.float64), np.zeros((B_tr, Tq, 0), dtype=np.float64)
-    act = ov_t[:, :, cols]
-    W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
-    return act @ W_o, act
+        delta = np.zeros((B_tr, Tq, lst.d), dtype=np.float64)
+        act = np.zeros((B_tr, Tq, 0), dtype=np.float64)
+    else:
+        act = ov_t[:, :, cols]
+        W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
+        delta = act @ W_o
+    if cand.mlp_units:
+        m_act = tensor_to_np(l_run["mlp"][:vs], np.float64)[:, :, cand.mlp_units]
+        W_m = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
+        delta = delta + (m_act @ W_m)
+    return delta, act
 
 
 def _derive_binary_pred_on_stream(
@@ -524,6 +532,7 @@ def lift_bgdn_candidate(
                 if rp is not None:
                     pred_r, _ = rp
                     _propose(["since", pred_r], "int", T + 1, notes="bgdn alpha-reset since")
+                    _propose(["since", pred_r], "int", T + 1, notes="bgdn alpha-reset since-curve", feat_mode="curve")
                     for st_v in cand_parents:
                         if st_v.sym.ndim == 2:
                             def_l: Any = "'none" if st_v.kind == "int" else (0.0 if st_v.kind == "real" else False)
@@ -609,13 +618,23 @@ def lift_bgdn_candidate(
                                 "int", None, notes=f"bgdn weight-derived signed balance ({pos_t} vs {neg_t})",
                             )
                             _propose(
+                                ["prefix-sum", ["if", p_pos, 1, -1]],
+                                "int", None, notes=f"bgdn weight-derived signed balance-curve ({pos_t} vs {neg_t})",
+                                feat_mode="curve",
+                            )
+                            _propose(
                                 ["prefix-count", p_pos],
                                 "int", T + 1, notes=f"bgdn weight-derived prefix-count ({pos_t})", feat_mode="scalar",
+                            )
+                            _propose(
+                                ["prefix-count", p_pos],
+                                "int", T + 1, notes=f"bgdn weight-derived prefix-count-curve ({pos_t})", feat_mode="curve",
                             )
                         # Single-token / small-subset presence (`prefix-any?` via `output_norm`!)
                         top_v = int(seen_idx[int(np.argmax(np.abs(sv_seen)))])
                         _propose(["prefix-any?", ["=", st.name, top_v]], "bool", 2, notes=f"bgdn output_norm prefix-any?({top_v})")
                         _propose(["prefix-count", ["=", st.name, top_v]], "int", T + 1, notes=f"bgdn prefix-count({top_v})", feat_mode="scalar")
+                        _propose(["prefix-count", ["=", st.name, top_v]], "int", T + 1, notes=f"bgdn prefix-count-curve({top_v})", feat_mode="curve")
                     # Also check per-token `prefix-any?` from channel activation peaks (covers `beta`-gated single-token channels!)
                     if len(cand.ov_channels) == 1 and V_d <= 16:
                         hi_o, ci_o = cand.ov_channels[0]
@@ -654,16 +673,113 @@ def lift_bgdn_candidate(
                             "vec", V_d, notes="bgdn seen-token indicator vec",
                         )
 
-        # 4e. Moderate effective-decay EMAs (`0.12 <= rho_eff < 0.90`)
-        if 0.12 <= rho_eff < 0.92:
+        # 4e. Moderate effective-decay EMAs & decayed indicator scans (`0.12 <= rho_eff < 0.94`)
+        if 0.12 <= rho_eff < 0.94:
             dec_r = round_clean(rho_eff, 3)
             for st in cand_parents:
                 if st.kind == "real" and st.sym.ndim == 2:
                     _propose(["ema", dec_r, st.name], "real", notes=f"bgdn ema({dec_r})")
+                    _propose(["scan~", dec_r, st.name], "real", notes=f"bgdn scan~({dec_r})")
                 elif st.kind == "bool" and st.sym.ndim == 2:
                     _propose(["ema", dec_r, ["if", st.name, 1.0, 0.0]], "real", notes=f"bgdn bool ema({dec_r})")
-                elif st.kind == "int" and st.domain is not None and 2 <= st.domain <= 16 and len(cand.ov_channels) >= 2:
-                    _propose(["ema", dec_r, ["one-hot", st.name, st.domain]], "vec", st.domain, notes=f"bgdn vec ema({dec_r})")
+                    _propose(["scan~", dec_r, ["if", st.name, 1.0, 0.0]], "real", notes=f"bgdn bool scan~({dec_r})")
+                elif st.kind == "int" and st.domain is not None and 2 <= st.domain <= 16:
+                    if len(cand.ov_channels) >= 2:
+                        _propose(["ema", dec_r, ["one-hot", st.name, st.domain]], "vec", st.domain, notes=f"bgdn vec ema({dec_r})")
+                    if st.domain <= 4:
+                        for v in range(st.domain):
+                            _propose(["scan~", dec_r, ["if", ["=", st.name, v], 1.0, 0.0]], "real", notes=f"bgdn decayed count({v}, rho={dec_r})")
+                            _propose(["prefix-count", ["=", st.name, v]], "int", T + 1, notes=f"bgdn decayed prefix-count-curve({v})", feat_mode="curve")
+
+        # 4f. Direct Linear State-Space Operator Fitting `S_t ≈ A_g S_{t-1} + b_g` (anti-FM2/FM3!)
+        # Extracts counters/balances (`A_g ≈ I, rank-1 b_g`), parity flips (`det(A_g) < 0`), and
+        # rotated/multi-head finite-group representations (`s3-mul`, `d4-mul`, `mod+ G`) directly
+        # from the candidate's empirical state trajectory without assuming a single unrotated head!
+        if Tq == T and T >= 3 and cand.ov_channels:
+            S_src = out_raw_all if out_raw_all is not None else o_all
+            S_ch = np.stack([S_src[:, :, hi_o, ci_o] for hi_o, ci_o in cand.ov_channels], axis=-1)  # [B, T, K]
+            K_s = S_ch.shape[-1]
+            # Project onto top principal state directions (rank <= 6) for fast, well-conditioned fitting
+            S_flat = S_ch.reshape(-1, K_s)
+            S_mu = S_flat.mean(axis=0, keepdims=True)
+            S_c = S_flat - S_mu
+            if float(np.sum(S_c * S_c)) > 1e-10:
+                try:
+                    _, s_sv, Vt_s = np.linalg.svd(S_c, full_matrices=False)
+                    r_eff = max(1, min(6, int(np.sum(s_sv > 0.05 * float(s_sv[0])))))
+                    Z = (S_c @ Vt_s[:r_eff].T).reshape(vs, T, r_eff)  # [B, T, r]
+                except np.linalg.LinAlgError:
+                    Z = None
+                if Z is not None:
+                    Z_prev = Z[:, :-1, :]  # [B, T-1, r]
+                    Z_next = Z[:, 1:, :]   # [B, T-1, r]
+                    r_d = Z.shape[-1]
+                    eye_r = np.eye(r_d, dtype=np.float64)
+                    for st in cand_parents:
+                        if st.kind != "int" or st.domain is None or not (2 <= st.domain <= 8) or st.sym.ndim != 2:
+                            continue
+                        V_d = int(st.domain)
+                        iv_next = np.clip(np.rint(st.sym[:vs, 1:]).astype(np.int64), 0, V_d - 1)
+                        A_ops: dict[int, np.ndarray] = {}
+                        b_ops: dict[int, np.ndarray] = {}
+                        r2_ops: list[float] = []
+                        for g in range(V_d):
+                            mg = iv_next == g
+                            if int(mg.sum()) < max(10, 2 * r_d + 2):
+                                continue
+                            Xg = Z_prev[mg]  # [N_g, r]
+                            Yg = Z_next[mg]  # [N_g, r]
+                            Wg, bg = fit_linear_map(Xg, Yg, ridge=1e-3)
+                            A_g = Wg.T  # [r, r] such that y ≈ A_g x + b_g
+                            pred_g = Xg @ Wg + bg
+                            ss_t = float(np.sum((Yg - Yg.mean(axis=0, keepdims=True)) ** 2))
+                            ss_r = float(np.sum((Yg - pred_g) ** 2))
+                            if ss_t > 1e-10:
+                                r2_ops.append(1.0 - ss_r / ss_t)
+                            A_ops[g] = A_g
+                            b_ops[g] = bg
+                        if len(A_ops) < 2 or (r2_ops and float(np.mean(r2_ops)) < 0.70):
+                            continue
+                        seen_g = sorted(A_ops)
+                        # Regime A: Additive counter / signed balance (`A_g ≈ I` and `b_g` rank-1)
+                        id_err = float(np.mean([np.linalg.norm(A_ops[g] - eye_r) / math.sqrt(r_d) for g in seen_g]))
+                        B_mat = np.stack([b_ops[g] for g in seen_g], axis=0)  # [G, r]
+                        B_c = B_mat - B_mat.mean(axis=0, keepdims=True)
+                        b_energy = float(np.sum(B_c * B_c))
+                        if id_err <= 0.45 and b_energy > 1e-8:
+                            _, sb_b, Vtb = np.linalg.svd(B_c, full_matrices=False)
+                            if (float(sb_b[0]) ** 2) / b_energy >= 0.78:
+                                proj_b = B_mat @ Vtb[0]
+                                mx_b = float(np.max(np.abs(proj_b)))
+                                pos_g = [g for g, pv in zip(seen_g, proj_b) if pv > 0.25 * mx_b]
+                                neg_g = [g for g, pv in zip(seen_g, proj_b) if pv < -0.25 * mx_b]
+                                if pos_g and neg_g:
+                                    p_pos = in_set_expr(st.name, pos_g)
+                                    if len(pos_g) + len(neg_g) == len(seen_g):
+                                        ex_bal = ["prefix-sum", ["if", p_pos, 1, -1]]
+                                    else:
+                                        p_neg = in_set_expr(st.name, neg_g)
+                                        ex_bal = ["prefix-sum", ["if", p_pos, 1, ["if", p_neg, -1, 0]]]
+                                    _propose(ex_bal, "int", None, notes=f"bgdn ssm rank-1 balance({pos_g} vs {neg_g})")
+                                    _propose(ex_bal, "int", None, notes=f"bgdn ssm rank-1 balance-curve({pos_g} vs {neg_g})", feat_mode="curve")
+
+                        # Regime B: Orthogonal / finite-group / parity operator (`A_g^T A_g ≈ I`)
+                        orth_err = float(np.mean([np.linalg.norm(A_ops[g].T @ A_ops[g] - eye_r) / math.sqrt(r_d) for g in seen_g]))
+                        if orth_err <= 0.40:
+                            odd_g = [g for g in seen_g if float(np.linalg.det(A_ops[g])) < 0.0]
+                            if 0 < len(odd_g) < len(seen_g):
+                                _propose(["prefix-parity", in_set_expr(st.name, odd_g)], "bool", 2, notes=f"bgdn ssm det(A_g)<0 parity({odd_g})")
+                            if len(seen_g) == V_d:
+                                max_comm = max(
+                                    float(np.linalg.norm(A_ops[i] @ A_ops[j] - A_ops[j] @ A_ops[i]))
+                                    for ii, i in enumerate(seen_g) for j in seen_g[ii + 1 :]
+                                )
+                                if max_comm <= 0.20:
+                                    _propose(["scan-group", ["mod+", V_d], st.name], "int", V_d, notes=f"bgdn ssm Abelian mod+{V_d}")
+                                elif V_d == 6:
+                                    _propose(["scan-group", "s3-mul", st.name], "int", 6, notes="bgdn ssm non-Abelian S3")
+                                elif V_d == 8:
+                                    _propose(["scan-group", "d4-mul", st.name], "int", 8, notes="bgdn ssm non-Abelian D4")
 
     # --- 5. Associative Key-Value Dict (`dict-lookup` / `scan-dict` / `scan-dict~`) ---
     # Works on BOTH single-head AND cross-head merged `bGDN` dicts (`kv_overwrite`, `induction/h32`, LM recall!)
@@ -745,7 +861,7 @@ def lift_bgdn_candidate(
         r2_s = _score_expr_on_delta(state, x_tr, prop.expr, prop.kind, prop.domain, delta_tr, M_sqrt, cfg, feat_mode=prop.feat_mode)
         if r2_s >= 0.45:
             dom_pen = 0.0
-            if prop.kind == "int" and prop.feat_mode not in ("scalar", "embed", "clock") and prop.domain is not None and prop.domain > 2:
+            if prop.kind == "int" and prop.feat_mode not in ("scalar", "embed", "clock", "curve") and prop.domain is not None and prop.domain > 2:
                 dom_pen = 0.008 * min(prop.domain - 2, 16)
             scored.append((r2_s - dom_pen, prop))
     scored.sort(key=lambda z: (-z[0], shrdlu.expr_dof(z[1].expr)))

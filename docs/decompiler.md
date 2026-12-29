@@ -19,12 +19,17 @@ same iterative decomposition state (`DecompileState`), maintaining an exact hybr
    Before naming anything, group active units into candidate **circuits** — minimal cooperating
    groups whose inputs and output are each one coherent quantity:
    - **Sub-head splitting:** Split multiplexed `bGDN` heads across channels whenever `v_conv`
-     taps, `W_g` gate reads, or downstream write subspaces diverge; split `bTGA` heads when
-     channel-level `W_v`/`W_g` reads or write targets diverge (including constant-`v` scalar
-     ejection).
-   - **Cross-head & multi-unit merging:** Merge channels across heads (and MLP units across
-     same-polarity banks) whenever they read compatible streams and write into a shared
-     downstream subspace under $M_{\text{down}}$.
+     taps, dynamical regime, `W_g` gate reads, or downstream write subspaces diverge; split `bTGA`
+     heads when channel-level `W_v`/`W_g` reads, local pass-through vs. routing variance, or write
+     targets diverge (including constant-`v` scalar ejection).
+   - **Cross-head, multi-unit, & coupled `(L attn + L mlp)` merging:** Merge channels across heads
+     and MLP units across compatible read sets whenever they write into a shared downstream
+     subspace under $M_{\text{down}}$; form coupled `(L attn + L mlp)` joint frontier circuits
+     (verified with dual `SiteBridge`s and combined `bank_dof`) when an attention bank and its
+     downstream MLP jointly compute one coherent quantity.
+   - **Subspace-orthogonal attribution:** Attribute read vectors greedily by incremental variance
+     explained, orthogonalizing against already-selected streams so correlated upstream inputs do
+     not mask newly peeled derived streams.
    - **Block AttnRes routers & `W_U`-nullspace temperature banks:** Detect dynamic routers
      and variance-modulating banks explicitly as frontier candidates.
 3. **Physics-Based Derivation (`lift_bgdn.py`, `lift_btga.py`, `lift_local.py`).**
@@ -32,21 +37,23 @@ same iterative decomposition state (`DecompileState`), maintaining an exact hybr
    menus and no combinatorial template searches:
    - **`bGDN` (`lift_bgdn.py`):** NoPE clocks (`step-index`), joint `q_conv`/`k_conv`/`v_conv`
      lags and contrasts (`prev`, 2-tap diffs, bilinear `k_conv × q_conv` comparisons, multi-tap
-     windows), continuous Householder `(scan -1 x)`, spectral matrix-operator parity and finite
-     group scans (`prefix-parity`, `scan-group`), `alpha`-reset `since`/`latch`, `beta`-gated
-     `prefix-any?`/`prefix-count`/salience, weight-derived signed `+1/-1` balance scans,
-     per-channel multi-token `prefix-any?` vectors, EMAs, and single-/cross-head associative
-     `dict-lookup` / `scan-dict`.
+     `(window K s)` contrast bases), continuous Householder `(scan -1 x)`, spectral & empirical
+     state-space operator fitting (`S_t ≈ A_g S_{t-1} + b_g` for rank-1 signed balances,
+     `det(A_g) < 0` parity, and Abelian/non-Abelian finite groups), `alpha`-reset `since`/`latch`,
+     `beta`-gated `prefix-any?`/`prefix-count`/salience, per-channel multi-token `prefix-any?`
+     vectors, EMAs & decayed indicator scans, and single-/cross-head `dict-lookup` / `scan-dict`.
    - **`bTGA` (`lift_btga.py`):** Per-position gate/write-weighted combined routing surfaces
-     across merged heads, discrete `U × V` bilinear score factoring (`=`, `<>`, reverse, lag,
-     cyclic shift, `<`/`<=`/`between?`, `lookup-last`, `prev-same`), large-vocab LM-safe
-     equality/induction without $V \times V$ tables, continuous `=~`/`<`/nearest/`*`, mixed
-     positional-real kernels (`window-argmax`, `rank`-to-`pos`), `W_g`-gated `count-of`/`rank`,
-     and grouped Fourier quadrature OV banks.
+     across merged heads, `B_h` SVD additive decomposition separating positional/recency modes
+     from semantic match/order modes (`S_match = S - S_pos`), discrete `U × V` bilinear score
+     factoring (`=`, `<>`, reverse, lag, cyclic shift, `<`/`<=`/`between?`, `lookup-last`,
+     `prev-same`), large-vocab LM-safe equality/induction without $V \times V$ tables, continuous
+     `=~`/`<`/nearest/`*`, key-side U-shaped contrast curves, mixed positional-real kernels
+     (`window-argmax`, `rank`-to-`pos`), `W_g`-gated `count-of`/`rank`, and grouped Fourier
+     quadrature OV banks.
    - **Local & Readout (`lift_local.py`):** Dynamic routers, 1D curves (`<`, `>`, `between?`,
-     `abs`, `sq`, `bin`), discrete indicators & sparse LM `vote` rules, 2-stream geometry
-     (`+`, `-`, `*`, `min`, `max`, `if`, `%`, `ref`, `vec` reductions), and final readout
-     extraction.
+     `abs`, `sq`, `bin`, smooth 1D curve calibration), discrete indicators & sparse LM `vote` rules,
+     2-stream geometry (`+`, `-`, `*`, `min`, `max`, `if`, `%`, `ref`, `vec` reductions including
+     `+` / `(int (+ v))`), and final readout extraction.
 4. **Anti-FM1 Verification & Peeling (`verify.py`, `state.py`).**
    Every candidate circuit must pass four strict gates on held-out `x[vs:]` before committing:
    - **Strict MDL compression:** `expr_dof + bridge_dof < bank_dof`, charging both expression

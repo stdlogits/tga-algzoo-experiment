@@ -40,18 +40,20 @@ def _cand_local_delta_tr(
 ) -> np.ndarray:
     ly = lst.layers[cand.layer]
     l_run = run.layers[cand.layer]
-    if cand.mlp_units:
-        act = tensor_to_np(l_run["mlp"][:vs], np.float64)[:, :, cand.mlp_units]
-        W_o = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
-        return act @ W_o
+    total: np.ndarray | None = None
     if cand.ov_channels:
         D = ly.head_dim
         ov_t = tensor_to_np(l_run["ov"][:vs], np.float64)
         cols = [h * D + c for h, c in cand.ov_channels]
         act = ov_t[:, :, cols]
         W_o = np.stack([ly.ov[h, c, 2].astype(np.float64) for h, c in cand.ov_channels], axis=0)
-        return act @ W_o
-    return np.zeros((vs, 1, lst.d), dtype=np.float64)
+        total = act @ W_o
+    if cand.mlp_units:
+        act_m = tensor_to_np(l_run["mlp"][:vs], np.float64)[:, :, cand.mlp_units]
+        W_m = np.stack([ly.mlp[m, 2].astype(np.float64) for m in cand.mlp_units], axis=0)
+        d_m = act_m @ W_m
+        total = d_m if total is None else (total + d_m)
+    return total if total is not None else np.zeros((vs, 1, lst.d), dtype=np.float64)
 
 
 def _derive_1d_curve_proposals(
@@ -246,12 +248,22 @@ def lift_local_candidate(
     proposals: list[LiftProposal] = []
     seen_ex: set[str] = set()
 
-    def _propose(ex: Any, kind: str, dom: int | None = None, *, notes: str = "", score_expr: Any = None) -> None:
-        key = shrdlu.format_expr(ex, width=10_000)
+    def _propose(
+        ex: Any,
+        kind: str,
+        dom: int | None = None,
+        *,
+        notes: str = "",
+        score_expr: Any = None,
+        feat_mode: str = "auto",
+    ) -> None:
+        key = shrdlu.format_expr(ex, width=10_000) + f"|{feat_mode}"
         if key in seen_ex:
             return
         seen_ex.add(key)
-        proposals.append(LiftProposal(expr=ex, kind=kind, domain=dom, notes=notes, score_expr=score_expr))
+        proposals.append(LiftProposal(
+            expr=ex, kind=kind, domain=dom, notes=notes, score_expr=score_expr, feat_mode=feat_mode,
+        ))
 
     W_U = lst.reads.astype(np.float64)
 
@@ -300,8 +312,10 @@ def lift_local_candidate(
         if sym.ndim != 2:
             continue
 
-        # 1. Identity readout / cleanup decoding of a single already-known stream
+        # 1. Identity readout / smooth 1D calibration decoding of an already-known stream
         _propose(st.name, st.kind, st.domain, notes=f"mlp cleanup/pass({st.name})")
+        if st.kind == "real" or (st.kind == "int" and (st.domain is None or st.domain >= 3)):
+            _propose(st.name, st.kind, st.domain, notes=f"mlp 1d-curve calibration({st.name})", feat_mode="curve")
 
         # 2. Continuous `real` (and unbounded signed `int`) 1D curves + crossover binning
         if st.kind == "real" or (st.kind == "int" and st.domain is None):

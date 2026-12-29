@@ -203,7 +203,7 @@ class LiftProposal:
     units_override: list[str] | None = None
     dep_units_override: list[str] | None = None
     prefer_prenorm: bool = False
-    feat_mode: str = "auto"                   # "auto" | "scalar" | "onehot" | "embed" | "clock"
+    feat_mode: str = "auto"                   # "auto" | "scalar" | "onehot" | "embed" | "clock" | "curve"
 
 
 @dataclass
@@ -548,6 +548,18 @@ def features_from_sym(
         u = np.nan_to_num(arr, nan=0.0) / scale
         feats = np.stack([u, u * u, np.exp(-3.0 * u)], axis=-1)
         return feats, "clock", domain
+    if feat_mode == "curve":
+        a = np.nan_to_num(arr, nan=0.0)
+        has_n = is_none is not None and bool(np.any(is_none))
+        if domain is not None and domain > 1:
+            u = a / float(domain - 1)
+            cols = [u, u * u, np.exp(-3.0 * np.clip(u, 0.0, 4.0))]
+        else:
+            cols = [a, np.tanh(a), a / np.sqrt(1.0 + a * a)]
+        if has_n:
+            cols = [np.where(is_none, 0.0, c) for c in cols]
+            cols.append(is_none.astype(np.float64))
+        return np.stack(cols, axis=-1), "curve", domain
     if feat_mode == "scalar":
         has_n = is_none is not None and bool(np.any(is_none))
         if has_n:

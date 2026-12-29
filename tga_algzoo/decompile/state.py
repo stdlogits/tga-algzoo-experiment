@@ -412,7 +412,7 @@ class DecompileState:
                 sym = sym[b_sl]
                 if isn is not None:
                     isn = isn[b_sl]
-            fmode = br.feat_kind if br.feat_kind in ("scalar", "onehot", "embed", "clock") else "auto"
+            fmode = br.feat_kind if br.feat_kind in ("scalar", "onehot", "embed", "clock", "curve") else "auto"
             emb_tab = self.orig.embed if (fmode == "embed" and self.orig.embed is not None) else None
             feats, _, _ = features_from_sym(
                 sym,

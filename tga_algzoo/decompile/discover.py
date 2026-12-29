@@ -193,15 +193,49 @@ def attribute_vector(
     tot_var = float(np.var(tot_act))
     if tot_var < 1e-10:
         return []
-    scored: list[tuple[str, float]] = []
+    # Greedy subspace-orthogonal attribution: select up to 3 streams by incremental variance
+    # explained on `tot_act`, orthogonalizing against already-selected streams so correlated
+    # upstream inputs do not mask a newly-peeled derived stream's unique contribution!
+    cand_vecs: dict[str, np.ndarray] = {}
     for nm, nr_s in nr_map.items():
         if nm == "one":
             continue
-        v = float(np.var(nr_s @ wv))
-        frac = v / max(tot_var, 1e-12)
-        if frac >= read_var_frac:
-            scored.append((nm, frac))
-    scored.sort(key=lambda z: -z[1])
+        p_s = (nr_s @ wv).reshape(-1)
+        p_s = p_s - p_s.mean()
+        v = float(np.dot(p_s, p_s)) / max(1, p_s.size)
+        if v / max(tot_var, 1e-12) >= read_var_frac:
+            cand_vecs[nm] = p_s
+
+    scored: list[tuple[str, float]] = []
+    res_act = (tot_act.reshape(-1) - float(tot_act.mean())).copy()
+    tot_ss = max(float(np.dot(res_act, res_act)), 1e-12)
+    basis: list[np.ndarray] = []
+    for _ in range(3):
+        best_nm: str | None = None
+        best_inc = 0.0
+        best_u: np.ndarray | None = None
+        for nm, vec in cand_vecs.items():
+            if any(nm == s_nm for s_nm, _ in scored):
+                continue
+            u = vec.copy()
+            for q_b in basis:
+                u = u - float(np.dot(u, q_b)) * q_b
+            nrm = float(np.linalg.norm(u))
+            if nrm < 1e-8:
+                continue
+            u_hat = u / nrm
+            proj = float(np.dot(res_act, u_hat))
+            inc = (proj * proj) / tot_ss
+            if inc > best_inc:
+                best_inc = inc
+                best_nm = nm
+                best_u = u_hat
+        if best_nm is None or best_inc < read_var_frac or best_u is None:
+            break
+        scored.append((best_nm, best_inc))
+        basis.append(best_u)
+        res_act = res_act - float(np.dot(res_act, best_u)) * best_u
+
     if not scored and W_E is not None and "in" in nr_map:
         # Large-vocab sparse lexical fallback via direct embedding projection kurtosis
         proj = W_E.astype(np.float64) @ wv
@@ -548,6 +582,14 @@ def discover_frontier_circuits(
                             if len(cls_list) > 1:
                                 for idxs in cls_list:
                                     sub_groups.append(("subhead_split", [dyn_ch[i] for i in idxs]))
+                            # Also split by conv-tap dynamical regime (pure 0-lag recurrence vs multi-tap conv filter)
+                            by_ck: dict[str, list[dict[str, Any]]] = {}
+                            for ci in dyn_ch:
+                                ck_key = "recur" if ci["conv_sig"] in (("single", (0,)), ("zero", ())) else "conv"
+                                by_ck.setdefault(ck_key, []).append(ci)
+                            if len(by_ck) > 1:
+                                for ck_k, grp_ck in by_ck.items():
+                                    sub_groups.append((f"subhead_{ck_k}", grp_ck))
                             # Also check individual channels when distinct v_read or distinct single-token peaks
                             if len(dyn_ch) <= 4 and len(cls_list) == 1:
                                 # Emit per-channel candidates too if channels have low pairwise activation corr
@@ -728,7 +770,7 @@ def discover_frontier_circuits(
                             "relp": _unit_relp(uid),
                         })
 
-                    # Whole-head OV bank + sub-head splits when open/gated or orthogonal M_down writes exist
+                    # Whole-head OV bank + sub-head splits when open/gated, pass-through vs routing, or orthogonal M_down writes exist
                     sub_b: list[tuple[str, list[dict[str, Any]]]] = [("head", ch_meta)]
                     open_ch = [cm for cm in ch_meta if cm["is_open"]]
                     gated_ch = [cm for cm in ch_meta if not cm["is_open"]]
@@ -741,6 +783,46 @@ def discover_frontier_circuits(
                         if len(cls_m) > 1:
                             for idxs in cls_m:
                                 sub_b.append(("subhead_split", [ch_meta[i] for i in idxs]))
+
+                    # Mixed-head pass-through vs routing split (separates W_g pass-through channels
+                    # linearly explained by local inputs from true A_h-routed channels, e.g. rotate/argsort!)
+                    if len(ch_meta) >= 3 and nr_map_a:
+                        local_keys = [k for k in ("in", "pos", "x") if k in nr_map_a]
+                        if local_keys:
+                            Tq_ov = ov_all.shape[1]
+                            X_loc = np.concatenate(
+                                [
+                                    (nr_map_a[k][:, -1:] if (Tq_ov == 1 and nr_map_a[k].shape[1] > 1) else nr_map_a[k]).reshape(-1, lst.d)
+                                    for k in local_keys
+                                ],
+                                axis=-1,
+                            )
+                            # Project X_loc onto its top principal directions (fast, rank <= 2*d)
+                            try:
+                                U_loc, S_loc, _ = np.linalg.svd(X_loc, full_matrices=False)
+                                keep_r = int(np.sum(S_loc > 1e-4 * max(float(S_loc[0]), 1e-8)))
+                                U_loc = U_loc[:, : min(keep_r, 16)]
+                            except np.linalg.LinAlgError:
+                                U_loc = np.zeros((X_loc.shape[0], 0), dtype=np.float64)
+                            if U_loc.shape[1] > 0:
+                                pass_ch: list[dict[str, Any]] = []
+                                route_ch: list[dict[str, Any]] = []
+                                for cm in ch_meta:
+                                    y_c = ov_all[:, :, h * ly.head_dim + cm["c"]].reshape(-1)
+                                    yc = y_c - y_c.mean()
+                                    v_tot = float(np.dot(yc, yc))
+                                    if v_tot < 1e-12:
+                                        route_ch.append(cm)
+                                        continue
+                                    proj = U_loc @ (U_loc.T @ yc)
+                                    r2_loc = float(np.dot(proj, proj) / v_tot)
+                                    if r2_loc >= 0.78:
+                                        pass_ch.append(cm)
+                                    elif r2_loc < 0.65:
+                                        route_ch.append(cm)
+                                if pass_ch and route_ch:
+                                    sub_b.append(("subhead_route", route_ch))
+                                    sub_b.append(("subhead_pass", pass_ch))
 
                     seen_bu: set[tuple[str, ...]] = set()
                     for tag, grp in sub_b:
@@ -1024,7 +1106,78 @@ def discover_frontier_circuits(
                         notes=f"ejected constant-v OV local bank ({len(u_e_list)} units, reads={list(r_key)})",
                     ))
 
-    # Order candidates: earliest layer first, then attn before mlp, then cross-head / larger RelP first
-    gran_prio = {"router": 0, "nullspace_temp": 0, "cross_head": 1, "mlp_joint": 1, "head": 2, "head_dyn": 2, "mlp_bank": 2, "subhead_pos": 3, "subhead_open": 3, "subhead_gated": 3, "subhead_split": 4, "subhead_chan": 5, "mlp_subbank": 4, "const_v_local": 3, "head_full": 5}
-    candidates.sort(key=lambda c: (c.layer, 0 if c.sublayer in ("router", "attn") else 1, gran_prio.get(c.granularity, 5), -c.relp_score))
+            # --- D. Coupled `(L attn + L mlp)` Joint Frontier Circuits (anti-FM3 across sublayers!) ---
+            # When an attention circuit writes a soft/curved representation and layer `l`'s MLP bank
+            # immediately sharpens or decodes it, neither lifts cleanly alone; verifying them jointly
+            # with two SiteBridges and combined bank_dof solves soft-attn + cleanup-MLP blocks cleanly.
+            if mlp_items:
+                attn_cands_l = [
+                    c for c in candidates
+                    if c.layer == l and c.sublayer == "attn" and c.ov_channels
+                    and c.granularity in ("cross_head", "head", "head_dyn", "subhead_route", "subhead_open", "subhead_gated")
+                ]
+                attn_cands_l.sort(key=lambda c: (-len(c.units), -c.relp_score))
+                seen_joint: set[tuple[str, ...]] = set()
+                for ac in attn_cands_l[:2]:
+                    ac_u_set = set(ac.units)
+                    W_ac = np.stack([ly.ov[h_i, c_i, 2].astype(np.float64) for h_i, c_i in ac.ov_channels], axis=0)
+                    # Orthonormal basis of attn write subspace
+                    try:
+                        _, s_ac, Vt_ac = np.linalg.svd(W_ac, full_matrices=False)
+                        r_ac = max(1, int(np.sum(s_ac > 1e-4 * max(float(s_ac[0]), 1e-8))))
+                        Q_ac = Vt_ac[:r_ac]
+                    except np.linalg.LinAlgError:
+                        Q_ac = np.zeros((0, lst.d), dtype=np.float64)
+                    coupled_mlps: list[dict[str, Any]] = []
+                    for it in mlp_items:
+                        m_idx = it["m"]
+                        has_edge = any(it["uid"] in out_targets.get(u_a, ()) for u_a in ac_u_set)
+                        has_align = False
+                        if Q_ac.shape[0] > 0:
+                            for p_idx in (0, 1):
+                                wm = ly.mlp[m_idx, p_idx].astype(np.float64)
+                                wn = float(np.linalg.norm(wm))
+                                if wn > 1e-6 and float(np.linalg.norm(Q_ac @ wm)) / wn >= 0.22:
+                                    has_align = True
+                                    break
+                        if has_edge or has_align:
+                            coupled_mlps.append(it)
+                    if coupled_mlps:
+                        ju_all = list(ac.units) + [it["uid"] for it in coupled_mlps]
+                        jk = tuple(sorted(ju_all))
+                        if jk not in seen_joint:
+                            seen_joint.add(jk)
+                            j_reads = sorted(set(ac.read_streams) | set().union(*(it["reads"] for it in coupled_mlps)))
+                            candidates.append(CircuitCandidate(
+                                cid=_next_cid(f"L{l}_joint_am"),
+                                layer=l,
+                                sublayer="joint",
+                                mixer=ly.mixer,
+                                units=ju_all,
+                                dep_units=list(ac.dep_units),
+                                heads=list(ac.heads),
+                                ov_channels=list(ac.ov_channels),
+                                mlp_units=[it["m"] for it in coupled_mlps],
+                                poles=[p for it in coupled_mlps for p in it["poles"]],
+                                read_streams=j_reads,
+                                port_reads=dict(ac.port_reads),
+                                bank_dof=units_dof(lst, ju_all, ac.dep_units, eps=eps),
+                                relp_score=ac.relp_score + sum(it["relp"] for it in coupled_mlps),
+                                bank=bank_l,
+                                granularity="joint_attn_mlp",
+                                notes=f"coupled L{l} attn({len(ac.ov_channels)})+mlp({len(coupled_mlps)}) circuit",
+                            ))
+
+    # Order candidates: earliest layer first, then attn before mlp, then coupled joint after standalone sublayers
+    gran_prio = {
+        "router": 0, "nullspace_temp": 0, "cross_head": 1, "mlp_joint": 1,
+        "head": 2, "head_dyn": 2, "mlp_bank": 2,
+        "subhead_pos": 3, "subhead_route": 3, "subhead_open": 3, "subhead_gated": 3, "subhead_pass": 3,
+        "subhead_recur": 3, "subhead_conv": 3, "const_v_local": 3,
+        "subhead_split": 4, "mlp_subbank": 4,
+        "subhead_chan": 5, "head_full": 5,
+        "joint_attn_mlp": 6,
+    }
+    sub_order = {"router": 0, "attn": 1, "mlp": 2, "joint": 3}
+    candidates.sort(key=lambda c: (c.layer, sub_order.get(c.sublayer, 2), gran_prio.get(c.granularity, 5), -c.relp_score))
     return candidates

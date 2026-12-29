@@ -120,6 +120,21 @@ def _propose_for_candidate(
     if cand.sublayer in ("router", "mlp"):
         return lift_local_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
     ly = state.remainder.layers[cand.layer]
+    if cand.sublayer == "joint":
+        props_m = (
+            lift_bgdn_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
+            if ly.mixer == "bgdn"
+            else lift_btga_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
+        )
+        props_l = lift_local_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
+        seen: set[str] = set()
+        merged: list[LiftProposal] = []
+        for p in (*props_m, *props_l):
+            k = shrdlu.format_expr(p.expr, width=10_000) + f"|{p.feat_mode}"
+            if k not in seen:
+                seen.add(k)
+                merged.append(p)
+        return merged[:8]
     if ly.mixer == "bgdn":
         props = lift_bgdn_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg=cfg)
         # If bGDN has stateless/0-conv pointwise OV units that didn't produce a recurrence proposal,
@@ -278,7 +293,7 @@ def peel_step(
         if any(u in used_units_round for u in cand.units):
             continue
 
-        M_sqrt = _get_metric(cand.layer, cand.sublayer)
+        M_sqrt = _get_metric(cand.layer, "mlp" if cand.sublayer == "joint" else cand.sublayer)
         proposals = _propose_for_candidate(state, hyb_run, cand, x_tr, M_sqrt, cfg)
         if not proposals:
             rejected_round.append({
