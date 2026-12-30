@@ -38,7 +38,7 @@ import torch.nn.functional as F
 from relp.ops import relp_bar_router, relp_half, relp_rms_norm, relp_silu
 from relp.rules import HALF_RULE_BETA
 from relp.spec import RouterSpec
-from sprout.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence, l2norm
+from sprout.gdn_ops import causal_depthwise_conv, causal_mask, gdn_decay, gdn_recurrence, l2norm, should_use_fla_gdn
 
 from tga_algzoo.etaoin.asm import EPS, Listing, PreparedListing
 from tga_algzoo.runtime import configure_cuda_backend
@@ -268,30 +268,21 @@ class _StreamingTailAgg:
     def update(self, chunk: torch.Tensor) -> None:
         pb = chunk.detach()
         acc_dt = torch.float32 if pb.dtype in (torch.float16, torch.bfloat16) else pb.dtype
-        pb_abs = pb.abs()
-        c_max = pb_abs.amax(dim=0).to(acc_dt)
-        c_norm = torch.linalg.vector_norm(pb, dim=0, dtype=acc_dt)
+        pb_abs = pb.abs().to(acc_dt)
+        c_max = pb_abs.amax(dim=0)
         fin_pos_c = torch.isfinite(c_max) & (c_max > 0)
         s_c = torch.where(fin_pos_c, c_max, torch.ones_like(c_max))
+        # Branchless overflow/underflow-proof scaled L2 norm (0 GPU->CPU syncs per call)
+        scaled_norm = (pb_abs / s_c.unsqueeze(0)).square().sum(dim=0).sqrt()
         c_norm_scaled = torch.where(
             torch.isnan(c_max),
             c_max,
             torch.where(
                 torch.isinf(c_max),
-                torch.ones_like(c_norm),
-                torch.where(fin_pos_c, c_norm / s_c, torch.zeros_like(c_norm)),
+                torch.ones_like(scaled_norm),
+                torch.where(fin_pos_c, scaled_norm, torch.zeros_like(scaled_norm)),
             ),
         )
-        if acc_dt in (torch.float32, torch.float64):
-            bad = fin_pos_c & ((~torch.isfinite(c_norm)) | (c_norm == 0))
-            if bool(bad.any().item()):
-                scaled_pb = torch.where(
-                    fin_pos_c.unsqueeze(0),
-                    pb_abs.to(acc_dt) / s_c.unsqueeze(0),
-                    torch.zeros_like(pb_abs, dtype=acc_dt),
-                )
-                c_norm_scaled_fb = scaled_pb.pow(2).sum(dim=0).sqrt()
-                c_norm_scaled = torch.where(bad, c_norm_scaled_fb, c_norm_scaled)
         if self._scale is None:
             self._scale = c_max
             self._sum_sq_scaled = c_norm_scaled * c_norm_scaled
@@ -479,20 +470,62 @@ def _conv_tap_attribution(
     return qc_b, kc_b, vc_b
 
 
-def _estimate_relp_bytes_per_sample(lst: Listing, T: int, dtype: torch.dtype) -> int:
-    """Estimate autograd activation + gradient memory per batch element for microbatch sizing."""
+def _estimate_relp_bytes_per_sample(
+    lst: Listing,
+    T: int,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+) -> int:
+    """Estimate actual autograd saved-tensor + retained-grad memory per batch element for microbatch
+    sizing (including FP32 saved tensors under BF16/FP16, Block AttnRes `O(L^2 / K_br)` router
+    stacks, and non-FLA WY recurrence intermediates)."""
     elem = torch.empty((), dtype=dtype).element_size()
+    acc_elem = 4 if dtype in (torch.bfloat16, torch.float16) else elem
     d, M = lst.d, lst.mlp_dim
-    total_elems = 0
-    for ly in lst.layers:
+    use_sdpa = (
+        device is not None
+        and T >= 32
+        and (
+            (device.type == "cuda" and dtype in (torch.bfloat16, torch.float16))
+            or (device.type == "mps" and dtype == torch.float32)
+        )
+    )
+    total_bytes = 0
+    K_br = lst.routing_block_size
+    n_banks = 1
+    for l_i, ly in enumerate(lst.layers):
         H, D = ly.heads, ly.head_dim
         hd = H * D
         if ly.mixer == "btga":
-            total_elems += 12 * T * hd + 4 * H * T * T
+            # Saved activations + retained grads (native + FP32 phi/norm intermediates)
+            total_bytes += (14 * T * hd) * elem + (6 * T * hd) * acc_elem
+            if not use_sdpa:
+                total_bytes += (4 * H * T * T) * acc_elem
         else:
-            total_elems += 18 * T * hd
-        total_elems += 4 * T * d + 8 * T * M
-    return max(1, total_elems * elem)
+            # bGDN: saved conv/silu/l2norm/out_raw + retained grads (mostly FP32 phi/l2norm/rms)
+            total_bytes += (18 * T * hd) * elem + (14 * T * hd) * acc_elem
+            use_fla = (
+                device is not None
+                and dtype != torch.float64
+                and should_use_fla_gdn(device, T, D)
+            )
+            if not use_fla:
+                # `gdn_recurrence_wy` saves ~39 * T * hd FP32 chunk factors per layer
+                total_bytes += (40 * T * hd) * acc_elem
+        # MLP (relp_silu FP32 phi + gate/up/act + grads) + layer residual stream
+        total_bytes += (6 * T * M + 4 * T * d) * elem + (4 * T * M) * acc_elem
+        if K_br > 0:
+            opens = (l_i % K_br) == 0
+            s_attn = n_banks + (0 if opens else 1)
+            if s_attn >= 2 and ly.attn_router is not None:
+                total_bytes += s_attn * T * d * acc_elem
+            if M > 0 and ly.mlp_router is not None:
+                total_bytes += (n_banks + 1) * T * d * acc_elem
+            if (l_i + 1) % K_br == 0 or l_i == lst.n_layers - 1:
+                n_banks += 1
+    if K_br > 0 and lst.readout_router is not None and n_banks >= 2:
+        total_bytes += n_banks * T * d * acc_elem
+    return max(1, total_bytes)
 
 
 @torch.enable_grad()
@@ -671,22 +704,50 @@ def _relp_pass(
                     and pl.B is not None
                     and pl.Wo is not None
                 ):
-                    W_qg = pl.W_qg
-                    W_kv = pl.W_kv
+                    W_q, W_g = pl.W_qg.split(HlD, dim=0)
                     gamma_t = pl.gamma
                     B_mat = pl.B
                     Wo_t = pl.Wo
+                    k_pre_f, v_f = (nr @ pl.W_kv.T).split(HlD, dim=-1)
+                elif (
+                    pl is not None
+                    and not pl.all_uniform
+                    and len(pl.live_q_cols) == D
+                    and len(pl.live_k_cols) == D
+                    and len(pl.live_ov_cols) == D
+                    and pl.W_q_sub is not None
+                    and pl.W_g_sub is not None
+                    and pl.W_k_sub is not None
+                    and pl.W_v_sub is not None
+                    and pl.gamma_sub is not None
+                    and pl.B_sub is not None
+                    and pl.Wo_sub is not None
+                ):
+                    W_q = pl.W_q_sub
+                    W_g = pl.W_g_sub
+                    gamma_t = pl.gamma_sub
+                    B_mat = pl.B_sub
+                    Wo_t = pl.Wo_sub
+                    k_pre_f = nr @ pl.W_k_sub.T
+                    v_f = nr @ pl.W_v_sub.T
                 else:
-                    W_qg = T_(np.concatenate([ly.q[lh].reshape(HlD, d), ly.ov[lh, :, 0].reshape(HlD, d)], axis=0))
-                    W_kv = T_(np.concatenate([ly.k[lh].reshape(HlD, d), ly.ov[lh, :, 1].reshape(HlD, d)], axis=0))
-                    gamma_t = T_(ly.gamma[lh])
-                    B_mat = T_(ly.B[lh])
-                    Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
-                W_q, W_g = W_qg.split(HlD, dim=0)
+                    btga_cache = stream_state.setdefault("btga_w", {}) if stream_state is not None else None
+                    cached_w = btga_cache.get(l) if btga_cache is not None else None
+                    if cached_w is not None:
+                        W_q, W_g, W_kv, gamma_t, B_mat, Wo_t = cached_w
+                    else:
+                        W_q = T_(ly.q[lh].reshape(HlD, d))
+                        W_g = T_(ly.ov[lh, :, 0].reshape(HlD, d))
+                        W_kv = T_(np.concatenate([ly.k[lh].reshape(HlD, d), ly.ov[lh, :, 1].reshape(HlD, d)], axis=0))
+                        gamma_t = T_(ly.gamma[lh])
+                        B_mat = T_(ly.B[lh])
+                        Wo_t = T_(ly.ov[lh, :, 2].reshape(HlD, d))
+                        if btga_cache is not None:
+                            btga_cache[l] = (W_q, W_g, W_kv, gamma_t, B_mat, Wo_t)
+                    k_pre_f, v_f = (nr @ W_kv.T).split(HlD, dim=-1)
                 q_pre_f = nr[:, at] @ W_q.T
                 nr_g = _exact_norm(r[:, at])
                 g_pre = nr_g @ W_g.T
-                k_pre_f, v_f = (nr @ W_kv.T).split(HlD, dim=-1)
                 if collect_trace:
                     lt["nr_exact"] = nr_g.detach()
                     q_pre_f.retain_grad()
@@ -709,14 +770,30 @@ def _relp_pass(
                 # Bilinear scores and softmax keep their true derivative (promoted to acc_dt for FP16/BF16 stability)
                 q_routed_h = torch.matmul(q.transpose(1, 2), B_mat)
                 q_routed_h.retain_grad()
-                scores = torch.matmul(q_routed_h.to(acc_dt), k.to(acc_dt).permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
-                if lst.causal:
-                    scores = scores.masked_fill(causal[at], float("-inf"))
-                A = scores.softmax(-1).to(dtype)
-
                 v = v_f.reshape(B, T, Hl, D)
                 g = torch.sigmoid(g_pre)
-                o_h = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
+                if (
+                    (not collect_trace)
+                    and (not is_last_only)
+                    and T >= 32
+                    and (
+                        (dev.type == "cuda" and dtype in (torch.bfloat16, torch.float16))
+                        or (dev.type == "mps" and dtype == torch.float32)
+                    )
+                ):
+                    o_h = F.scaled_dot_product_attention(
+                        q_routed_h,
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        is_causal=lst.causal,
+                        scale=1.0 / math.sqrt(D),
+                    ).transpose(1, 2)
+                else:
+                    scores = torch.matmul(q_routed_h.to(acc_dt), k.to(acc_dt).permute(0, 2, 3, 1)) * (1.0 / math.sqrt(D))
+                    if lst.causal:
+                        scores = scores.masked_fill(causal[at], float("-inf"))
+                    A = scores.softmax(-1).to(dtype)
+                    o_h = torch.matmul(A, v.transpose(1, 2)).transpose(1, 2)
                 o = o_h.reshape(B, Tq, HlD)
                 act_ov = o * g
                 act_ov.retain_grad()
@@ -1075,12 +1152,31 @@ def _relp_pass(
                     g_work = g_work * pm_w.unsqueeze(-1)
                 logits_chunks = None
                 preds_chunks = None
-            elif scalar or V == 1:
+            elif V == 1:
                 w_dir = W_U_t[0].to(acc_dt)
                 g_work = w_dir.unsqueeze(0).expand(N_work, d)
                 if pm_w is not None:
                     g_work = g_work * pm_w.unsqueeze(-1)
                 logits_chunks = None
+                preds_chunks = None
+            elif scalar:
+                # Multi-output scalar regression (`V > 1`): attribute across ALL V output channels
+                # via the unit-norm output gradient `d||y||_2 / d(nr)` (never collapsing to channel 0).
+                g_work = torch.empty((N_work, d), dtype=acc_dt, device=dev)
+                chunk = 256
+                W_U_acc = W_U_t.to(acc_dt)
+                W_U_acc_T = W_U_acc.T
+                for s in range(0, N_work, chunk):
+                    e = min(N_work, s + chunk)
+                    h_acc = nr_work[s:e].to(acc_dt)
+                    y_c = h_acc @ W_U_acc_T
+                    if logits_chunks is not None:
+                        logits_chunks.append(y_c.to(dtype))
+                    y_nrm = torch.sqrt(y_c.square().sum(dim=-1, keepdim=True) + 1e-12)
+                    g_c = (y_c / y_nrm) @ W_U_acc
+                    if pm_w is not None:
+                        g_c = g_c * pm_w[s:e].unsqueeze(-1)
+                    g_work[s:e] = g_c
                 preds_chunks = None
             else:
                 assert C_U is not None
@@ -1548,7 +1644,13 @@ def relp_attribution(
         mb = B
     else:
         target_bytes = int(1.5 * 1024 * 1024 * 1024)
-        est_per_sample = _estimate_relp_bytes_per_sample(lst, T, eff_dt)
+        if dev.type == "cuda":
+            try:
+                free_b, _ = torch.cuda.mem_get_info(dev)
+                target_bytes = max(target_bytes, min(8 * 1024 * 1024 * 1024, int(0.40 * free_b)))
+            except Exception:
+                pass
+        est_per_sample = _estimate_relp_bytes_per_sample(lst, T, eff_dt, device=dev)
         mb = max(1, min(B, target_bytes // est_per_sample))
 
     if mb >= B or B <= 1:
@@ -1601,6 +1703,7 @@ def relp_attribution(
             prepared=prepared, precomputed_C_U=C_U, precomputed_W_U=W_U_t,
             stream_state=stream_state, inject_resid=inj_mb,
         )
+    stream_state.pop("btga_w", None)
 
     L, M = lst.n_layers, lst.mlp_dim
     max_H = max((ly.heads for ly in lst.layers), default=lst.heads)

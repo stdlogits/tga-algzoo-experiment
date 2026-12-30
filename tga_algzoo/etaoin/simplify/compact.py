@@ -40,10 +40,24 @@ from ..asm import (
 )
 from ..interp import PreparedLayer, _route_bank, br_state_with_delta
 
-from .eval import _FastEval, _accept, _get_run, _np32, _np64, _ok, _to_like
+from .eval import (
+    _BoundOk,
+    _FastEval,
+    _accept,
+    _accept_split_batch,
+    _drop_tail_adaptive,
+    _get_run,
+    _init_resid_0,
+    _np32,
+    _np64,
+    _ok,
+    _to_like,
+)
 from .gauge import (
     _center_router,
     _cleanup_dead_kq,
+    _constant_anchor_slot_from_resid,
+    _diagonalize_B_head,
     _head_alive,
     _mixer_alive,
     _norm_resid,
@@ -52,9 +66,8 @@ from .gauge import (
     _zero_mixer,
     _zero_router,
     canonicalize_gauge,
+    listing_stats,
 )
-from .eval import _BoundOk, _init_resid_0
-from .gauge import _constant_anchor_slot_from_resid, _diagonalize_B_head, listing_stats
 
 def _zero_slots(lst: Listing, dead: np.ndarray) -> None:
     """Zero residual coordinates `dead` across every embedding, read, and write vector."""
@@ -107,28 +120,59 @@ def _simplify_routers(
     step_cap_r = ok_fn.max_step_kl if isinstance(ok_fn, _BoundOk) else None
 
     # Step 0: exact 0-KL cleanup on dead sublayers
-    dead_fix = False
+    dead_layers: set[int] = set()
     for l, ly in enumerate(out.layers):
         if layer_set is not None and l not in layer_set:
             continue
         if _router_is_nondefault(ly.attn_router) and not _mixer_alive(ly):
-            dead_fix = True
+            dead_layers.add(l)
         if _router_is_nondefault(ly.mlp_router) and not (M > 0 and ly.mlp[:, 2].any()):
-            dead_fix = True
-    if dead_fix:
-        c = out.copy(layers=layer_set, copy_io=False)
-        for l, ly in enumerate(c.layers):
-            if layer_set is not None and l not in layer_set:
-                continue
-            if ly.attn_router is not None and not _mixer_alive(ly):
-                ly.attn_router = _zero_router(ly.attn_router)
-            if ly.mlp_router is not None and not (M > 0 and ly.mlp[:, 2].any()):
-                ly.mlp_router = _zero_router(ly.mlp_router)
+            dead_layers.add(l)
+    if dead_layers:
+        c = out.copy(layers=dead_layers, copy_io=False)
+        dead_updates: list[tuple[int, str, tuple[np.ndarray, np.ndarray]]] = []
+        for l in sorted(dead_layers):
+            ly = c.layers[l]
+            if _router_is_nondefault(ly.attn_router) and not _mixer_alive(ly):
+                z_rt = _zero_router(ly.attn_router)
+                assert z_rt is not None
+                ly.attn_router = z_rt
+                dead_updates.append((l, "attn", z_rt))
+            if _router_is_nondefault(ly.mlp_router) and not (M > 0 and ly.mlp[:, 2].any()):
+                z_rt = _zero_router(ly.mlp_router)
+                assert z_rt is not None
+                ly.mlp_router = z_rt
+                dead_updates.append((l, "mlp", z_rt))
+        prev_out = out
         out = c
-        _accept(ok_fn, out)
+        if ev is not None and ev.cur_lst is prev_out:
+            ev.cur_lst = out
+            if ev.cur_prep is not None:
+                prep_d = ev.cur_prep
+                if hasattr(prep_d, "with_router"):
+                    for l_d, kind_d, z_rt in dead_updates:
+                        prep_d = prep_d.with_router(l_d, kind_d, z_rt)
+                else:
+                    prep_d = prep_d.with_layers(dead_layers, out, logits_only=True)
+                ev.cur_prep = prep_d
+                ev._io_ref = ev._io_only_ref(out, prep_d)
+        else:
+            _accept(ok_fn, out)
 
     def _router_key(l_idx: int | None, kind: str, rt: tuple[np.ndarray, np.ndarray]) -> tuple[int | None, str, bytes]:
         return (l_idx, kind, rt[0].tobytes() + rt[1].tobytes())
+
+    def _site_rank(l_i: int | None, k_i: str) -> tuple[int, int]:
+        if k_i == "readout" or l_i is None:
+            return (L, 2)
+        return (l_i, 0 if k_i == "attn" else 1)
+
+    def _invalidate_higher_cache(l_i: int | None, k_i: str) -> None:
+        if not failed_cache:
+            return
+        acc_rank = _site_rank(l_i, k_i)
+        for fk in [fk for fk in failed_cache if _site_rank(fk[0], fk[1]) > acc_rank]:
+            failed_cache.pop(fk, None)
 
     def _check_rt(
         cand: Listing,
@@ -176,6 +220,7 @@ def _simplify_routers(
         first_site = live_rts[0][3]
         if _check_rt(c_all0, updates_all, first_site):
             _accept(ok_fn, c_all0, start_site=first_site)
+            _invalidate_higher_cache(live_rts[0][0], live_rts[0][1])
             return c_all0
 
     run: Run | None = None
@@ -185,7 +230,7 @@ def _simplify_routers(
     ) -> tuple[np.ndarray, float] | None:
         nonlocal run
         if ev is not None:
-            run = ev.ensure_run(cur, resid_site=site)
+            run = ev.ensure_run(cur, resid_site=site, cache_mode="resid_only")
         elif run is None:
             run = _get_run(ok_fn, cur, x)
         if not run.br_banks or site not in run.br_state:
@@ -205,8 +250,7 @@ def _simplify_routers(
         for k_i, bk in enumerate(banks):
             bk_s = bk[:, -1:] if (T_min == 1 and bk.shape[1] > 1) else bk
             bk_f = bk_s.float()
-            bk_n = bk_f * torch.rsqrt(bk_f.square().mean(dim=-1, keepdim=True) + EPS)
-            scores_list.append((bk_n * q_t).sum(dim=-1) + b_t[k_i])
+            scores_list.append((bk_f @ q_t) * torch.rsqrt(bk_f.square().mean(dim=-1) + EPS) + b_t[k_i])
         logits_r = torch.stack(scores_list, dim=-1)
         w = F.softmax(logits_r, dim=-1)
         w_flat = w.reshape(-1, len(banks))
@@ -250,27 +294,47 @@ def _simplify_routers(
             return c
 
         el = None if kind == "readout" else l_idx
-        all_over_full = ev is not None and not ev.scalar and ev.max_kl is not None
+        min_fail_frac: float | None = 1.0 if (ev is not None and not ev.scalar and ev.max_kl is not None) else None
 
         def _track_fail() -> None:
-            nonlocal all_over_full
-            if not all_over_full or ev is None:
+            nonlocal min_fail_frac
+            if min_fail_frac is None or ev is None:
                 return
             mkl_f = ev._last_metrics[1]
             tkl_f = ev._last_metrics[2]
-            over_kl = ev.max_kl is not None and mkl_f is not None and mkl_f > ev.max_kl
-            over_tail = ev.max_tail_kl is not None and tkl_f is not None and tkl_f > ev.max_tail_kl
-            if not (over_kl or over_tail):
-                all_over_full = False
+            cand_f = 0.0
+            if ev.max_kl is not None and mkl_f is not None:
+                if not math.isfinite(mkl_f):
+                    cand_f = 1.0 if not math.isnan(mkl_f) else 0.0
+                elif mkl_f > ev.max_kl:
+                    cand_f = 1.0
+                elif ev.max_kl > 0.0 and mkl_f > 0.0:
+                    cand_f = min(1.0 - 1e-9, mkl_f / ev.max_kl)
+            if ev.max_tail_kl is not None and tkl_f is not None:
+                if not math.isfinite(tkl_f):
+                    cand_tf = 1.0 if not math.isnan(tkl_f) else 0.0
+                elif tkl_f > ev.max_tail_kl:
+                    cand_tf = 1.0
+                elif ev.max_tail_kl > 0.0 and tkl_f > 0.0:
+                    cand_tf = min(1.0 - 1e-9, tkl_f / ev.max_tail_kl)
+                else:
+                    cand_tf = 0.0
+                cand_f = max(cand_f, cand_tf)
+            min_fail_frac = min(min_fail_frac, cand_f)
+
+        def _commit_router(cand_r: Listing) -> Listing:
+            nonlocal run
+            _accept(ok_fn, cand_r, start_site=site, edit_layer=el)
+            _invalidate_higher_cache(l_idx, kind)
+            if ev is None:
+                run = None
+            return cand_r
 
         # 1. Try uniform default (0, 0) — exact residual sum, omitted from .etaoin!
         z_rt = (np.zeros_like(q_r), np.zeros_like(b_r))
         c0 = _make_cand(z_rt)
         if _check_rt(c0, [(l_idx, kind, z_rt)], site):
-            _accept(ok_fn, c0, start_site=site, edit_layer=el)
-            if ev is None:
-                run = None
-            return c0
+            return _commit_router(c0)
         _track_fail()
 
         # 2. Try hard single-bank pick (q=0, one-hot bias with finite -30 floor), gated on max(w_mean) > 0.85
@@ -286,10 +350,7 @@ def _simplify_routers(
                 hard_rt = (np.zeros_like(q_r), b_hard)
                 c_hard = _make_cand(hard_rt)
                 if _check_rt(c_hard, [(l_idx, kind, hard_rt)], site):
-                    _accept(ok_fn, c_hard, start_site=site, edit_layer=el)
-                    if ev is None:
-                        run = None
-                    return c_hard
+                    return _commit_router(c_hard)
                 _track_fail()
 
         # 3. Try static constant weights (q=0, centered log-mean bias or existing bias), gated on low w_std < 0.15
@@ -306,10 +367,7 @@ def _simplify_routers(
                 stat_rt = (np.zeros_like(q_r), b_try)
                 c_stat = _make_cand(stat_rt)
                 if _check_rt(c_stat, [(l_idx, kind, stat_rt)], site):
-                    _accept(ok_fn, c_stat, start_site=site, edit_layer=el)
-                    if ev is None:
-                        run = None
-                    return c_stat
+                    return _commit_router(c_stat)
                 _track_fail()
 
         # 4. If q is still live and b is non-zero, try dropping b -> 0
@@ -317,26 +375,33 @@ def _simplify_routers(
             nob_rt = (q_r.copy(), np.zeros_like(b_r))
             c_nob = _make_cand(nob_rt)
             if _check_rt(c_nob, [(l_idx, kind, nob_rt)], site):
-                _accept(ok_fn, c_nob, start_site=site, edit_layer=el)
-                if ev is None:
-                    run = None
-                return c_nob
+                return _commit_router(c_nob)
             _track_fail()
 
         if failed_cache is not None:
-            eff_f = 1.0 if all_over_full else (frac_r if step_cap_r is None else min(frac_r, 0.01))
+            base_f = frac_r if step_cap_r is None else min(frac_r, 0.01)
+            eff_f = max(base_f, min_fail_frac) if min_fail_frac is not None else base_f
             failed_cache[rt_key] = max(failed_cache.get(rt_key, -1.0), eff_f)
         return cur
 
-    # Process routers bottom-up (layers 0..L-1 then readout)
-    for l in range(L):
-        if layer_set is not None and l not in layer_set:
-            continue
-        out = _try_router_site(out, l, "attn")
-        if M > 0:
-            out = _try_router_site(out, l, "mlp")
+    # Pre-populate a `resid_only` run up to the highest uncached router so top-down probing gets
+    # `can_resume=True` for every router in 1 pass (editing a higher site preserves all earlier ones).
+    uncached_rts = [
+        rt_info for rt_info in live_rts
+        if failed_cache is None or failed_cache.get(_router_key(rt_info[0], rt_info[1], rt_info[2]), -1.0) < frac_r
+    ]
+    if ev is not None and uncached_rts and ev.order[uncached_rts[-1][3]] > 0:
+        run = ev.ensure_run(out, resid_site=uncached_rts[-1][3], cache_mode="resid_only")
+
+    # Process routers top-down (readout, then layers L-1..0 with mlp before attn)
     if layer_set is None:
         out = _try_router_site(out, None, "readout")
+    for l in range(L - 1, -1, -1):
+        if layer_set is not None and l not in layer_set:
+            continue
+        if M > 0:
+            out = _try_router_site(out, l, "mlp")
+        out = _try_router_site(out, l, "attn")
     return out
 
 
@@ -378,6 +443,8 @@ def _prune_downstream_nullspace_writes(
     if layer_set is not None and not layer_set:
         return out
     min_target_l = min(layer_set) if layer_set is not None else 0
+    ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
+    run_ensured = False
 
     for l in range(L - 1, -1, -1):
         if l < min_target_l:
@@ -390,28 +457,30 @@ def _prune_downstream_nullspace_writes(
                 null_m = ~down_mask
                 null_m_idx = np.flatnonzero(null_m & ly.mlp[:, 2].any(axis=0))
                 if len(null_m_idx) > 0:
+                    if ev is not None and not run_ensured:
+                        ev.ensure_run(out, resid_site=f"L{l} mlp", cache_mode="resid_only")
+                        run_ensured = True
+                    m_e = np.linalg.norm(ly.mlp[:, 2, null_m_idx].astype(np.float64), axis=0)
+                    null_m_idx = null_m_idx[np.argsort(m_e, kind="stable")]
+
                     def _clean_mlp_zombies(c_ly: Layer) -> None:
                         dead_m = ~c_ly.mlp[:, 2].any(axis=-1)
                         if dead_m.any():
                             c_ly.mlp[dead_m] = 0.0
 
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[:, 2, null_m_idx] = 0.0
-                    _clean_mlp_zombies(c.layers[l])
-                    if _ok(ok_fn, c, start_site=f"L{l} mlp", edit_layer=l):
+                    def _try_mlp_null(sub: list[int], _l: int = l) -> Listing | None:
+                        c = out.copy(layers={_l}, copy_io=False)
+                        c.layers[_l].mlp[:, 2, sub] = 0.0
+                        _clean_mlp_zombies(c.layers[_l])
+                        return c if _ok(ok_fn, c, start_site=f"L{_l} mlp", edit_layer=_l) else None
+
+                    def _commit_mlp_null(_sub: list[int], c: Listing, _l: int = l) -> None:
+                        nonlocal out, ly
                         out = c
-                        _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
-                        ly = out.layers[l]
-                    elif len(null_m_idx) > 1:
-                        # Per-slot fallback so one RMSNorm-ballast slot doesn't block all other dead coords
-                        for s_i in null_m_idx.tolist():
-                            c2 = out.copy(layers={l}, copy_io=False)
-                            c2.layers[l].mlp[:, 2, s_i] = 0.0
-                            _clean_mlp_zombies(c2.layers[l])
-                            if _ok(ok_fn, c2, start_site=f"L{l} mlp", edit_layer=l):
-                                out = c2
-                                _accept(ok_fn, out, start_site=f"L{l} mlp", edit_layer=l)
-                                ly = out.layers[l]
+                        _accept(ok_fn, out, start_site=f"L{_l} mlp", edit_layer=_l)
+                        ly = out.layers[_l]
+
+                    _accept_split_batch(null_m_idx.tolist(), _try_mlp_null, _commit_mlp_null)
             down_mask |= _layer_reads_mask(ly, include_attn=False, include_mlp=True)
 
         # L{l} attn writes -> read by L{l} mlp, layers > l, and readout (down_mask)
@@ -420,6 +489,14 @@ def _prune_downstream_nullspace_writes(
                 null_a = ~down_mask
                 null_a_idx = np.flatnonzero(null_a & ly.ov[:, :, 2].any(axis=(0, 1)))
                 if len(null_a_idx) > 0:
+                    if ev is not None and not run_ensured:
+                        ev.ensure_run(out, resid_site=f"L{l} attn", cache_mode="resid_only")
+                        run_ensured = True
+                    a_e = np.linalg.norm(
+                        ly.ov[:, :, 2, null_a_idx].astype(np.float64).reshape(-1, len(null_a_idx)), axis=0
+                    )
+                    null_a_idx = null_a_idx[np.argsort(a_e, kind="stable")]
+
                     def _clean_attn_zombies(c_ly: Layer) -> None:
                         dead_ov = ~c_ly.ov[:, :, 2].any(axis=-1)
                         if dead_ov.any():
@@ -433,22 +510,19 @@ def _prune_downstream_nullspace_writes(
                             if not _head_alive(c_ly, h_i):
                                 _zero_head(c_ly, h_i)
 
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].ov[:, :, 2, null_a_idx] = 0.0
-                    _clean_attn_zombies(c.layers[l])
-                    if _ok(ok_fn, c, start_site=f"L{l} attn", edit_layer=l):
+                    def _try_attn_null(sub: list[int], _l: int = l) -> Listing | None:
+                        c = out.copy(layers={_l}, copy_io=False)
+                        c.layers[_l].ov[:, :, 2, sub] = 0.0
+                        _clean_attn_zombies(c.layers[_l])
+                        return c if _ok(ok_fn, c, start_site=f"L{_l} attn", edit_layer=_l) else None
+
+                    def _commit_attn_null(_sub: list[int], c: Listing, _l: int = l) -> None:
+                        nonlocal out, ly
                         out = c
-                        _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
-                        ly = out.layers[l]
-                    elif len(null_a_idx) > 1:
-                        for s_i in null_a_idx.tolist():
-                            c2 = out.copy(layers={l}, copy_io=False)
-                            c2.layers[l].ov[:, :, 2, s_i] = 0.0
-                            _clean_attn_zombies(c2.layers[l])
-                            if _ok(ok_fn, c2, start_site=f"L{l} attn", edit_layer=l):
-                                out = c2
-                                _accept(ok_fn, out, start_site=f"L{l} attn", edit_layer=l)
-                                ly = out.layers[l]
+                        _accept(ok_fn, out, start_site=f"L{_l} attn", edit_layer=_l)
+                        ly = out.layers[_l]
+
+                    _accept_split_batch(null_a_idx.tolist(), _try_attn_null, _commit_attn_null)
             down_mask |= _layer_reads_mask(ly, include_attn=True, include_mlp=False)
 
     # Embed / pos / val_bias writes in slots unread by ANY live unit/router/readout
@@ -461,26 +535,39 @@ def _prune_downstream_nullspace_writes(
             emb_any = emb_any | out.val_bias.astype(bool)
         null_e_idx = np.flatnonzero(null_emb & emb_any)
         if len(null_e_idx) > 0:
-            c = out.copy(layers=set(), copy_io=True)
-            c.embed[..., null_e_idx] = 0.0
-            if c.pos_embed and c.pos is not None:
-                c.pos[..., null_e_idx] = 0.0
-            if c.val_bias is not None:
-                c.val_bias[..., null_e_idx] = 0.0
-            if _ok(ok_fn, c):
+            e_sq = np.zeros(len(null_e_idx), dtype=np.float64)
+            if out.embed.size > 0:
+                emb_2d = out.embed.reshape(-1, d)
+                for r0 in range(0, emb_2d.shape[0], 8192):
+                    sub_e = emb_2d[r0 : r0 + 8192, null_e_idx].astype(np.float64)
+                    e_sq += np.square(sub_e).sum(axis=0)
+            if out.pos_embed and out.pos is not None and out.pos.size > 0:
+                sub_p = out.pos[..., null_e_idx].reshape(-1, len(null_e_idx)).astype(np.float64)
+                e_sq += np.square(sub_p).sum(axis=0)
+            if out.val_bias is not None and out.val_bias.size > 0:
+                sub_v = out.val_bias[..., null_e_idx].reshape(-1, len(null_e_idx)).astype(np.float64)
+                e_sq += np.square(sub_v).sum(axis=0)
+            null_e_idx = null_e_idx[np.argsort(e_sq, kind="stable")]
+
+            def _try_emb_null(sub: list[int]) -> Listing | None:
+                c = out.copy(layers=set(), copy_io=False)
+                if out.embed[..., sub].any():
+                    c.embed = out.embed.copy()
+                    c.embed[..., sub] = 0.0
+                if c.pos_embed and c.pos is not None and c.pos[..., sub].any():
+                    c.pos = out.pos.copy()
+                    c.pos[..., sub] = 0.0
+                if c.val_bias is not None and c.val_bias[..., sub].any():
+                    c.val_bias = out.val_bias.copy()
+                    c.val_bias[..., sub] = 0.0
+                return c if _ok(ok_fn, c) else None
+
+            def _commit_emb_null(_sub: list[int], c: Listing) -> None:
+                nonlocal out
                 out = c
                 _accept(ok_fn, out)
-            elif len(null_e_idx) > 1 and (out.vocab is None or out.vocab <= 256):
-                for s_i in null_e_idx.tolist():
-                    c2 = out.copy(layers=set(), copy_io=True)
-                    c2.embed[..., s_i] = 0.0
-                    if c2.pos_embed and c2.pos is not None:
-                        c2.pos[..., s_i] = 0.0
-                    if c2.val_bias is not None:
-                        c2.val_bias[..., s_i] = 0.0
-                    if _ok(ok_fn, c2):
-                        out = c2
-                        _accept(ok_fn, out)
+
+            _accept_split_batch(null_e_idx.tolist(), _try_emb_null, _commit_emb_null)
 
     return out
 
@@ -566,49 +653,44 @@ def _prune_width_d(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     if d <= 1:
         return lst
     used = np.zeros(d, dtype=bool)
-    energy = np.zeros(d, dtype=np.float64)
 
-    def _acc(arr: np.ndarray | None) -> None:
-        if arr is None or arr.size == 0:
+    def _acc_used(arr: np.ndarray | None) -> None:
+        if arr is None or arr.size == 0 or used.all():
             return
         nz = arr != 0
         if arr.ndim > 1:
-            axes = tuple(range(arr.ndim - 1))
-            used[:] |= nz.any(axis=axes)
-            energy[:] += np.square(arr.astype(np.float64)).sum(axis=axes)
+            used[:] |= nz.any(axis=tuple(range(arr.ndim - 1)))
         else:
             used[:] |= nz
-            energy[:] += np.square(arr.astype(np.float64))
 
-    _acc(lst.embed)
+    # Scan smaller arrays first so dense models short-circuit before touching huge [V, d] tables
     if lst.pos_embed:
-        _acc(lst.pos)
-    _acc(lst.val_bias)
-    _acc(lst.reads)
+        _acc_used(lst.pos)
+    _acc_used(lst.val_bias)
     if lst.readout_router is not None:
-        _acc(lst.readout_router[0])
+        _acc_used(lst.readout_router[0])
     for ly in lst.layers:
+        if used.all():
+            break
         if _mixer_alive(ly):
-            _acc(ly.q)
-            _acc(ly.k)
-            _acc(ly.ov)
+            _acc_used(ly.q)
+            _acc_used(ly.k)
+            _acc_used(ly.ov)
             if ly.mixer == "bgdn":
-                _acc(ly.a_read)
-                _acc(ly.b_read)
+                _acc_used(ly.a_read)
+                _acc_used(ly.b_read)
             if ly.attn_router is not None:
-                _acc(ly.attn_router[0])
+                _acc_used(ly.attn_router[0])
         if lst.mlp_dim > 0 and ly.mlp[:, 2].any():
-            _acc(ly.mlp)
+            _acc_used(ly.mlp)
             if ly.mlp_router is not None:
-                _acc(ly.mlp_router[0])
+                _acc_used(ly.mlp_router[0])
+    _acc_used(lst.reads)
+    _acc_used(lst.embed)
 
     live = np.flatnonzero(used)
     if len(live) == 0:
         live = np.array([0], dtype=np.int64)
-
-    # M6 + W2c: fast early-out for large-vocab models when all slots are live (skip anchor + full forward!)
-    if len(live) == d and lst.vocab is not None and lst.vocab > 256:
-        return lst
 
     # Compute constant anchor `one_slot` directly from the input embedding residual (zero transformer layers!).
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
@@ -633,18 +715,68 @@ def _prune_width_d(lst: Listing, x: torch.Tensor, ok_fn) -> Listing:
     except Exception:
         one_slot = None
 
-    order_list = sorted(live.tolist(), key=lambda i: (-energy[i], i))
-    if one_slot is not None and one_slot in order_list:
-        order_list.remove(one_slot)
-        order_list.insert(0, one_slot)
+    if len(live) == d:
+        if one_slot is None or one_slot == 0:
+            return lst
+        keep = np.array([one_slot] + [i for i in range(d) if i != one_slot], dtype=np.int64)
+    else:
+        energy = np.zeros(len(live), dtype=np.float64)
 
-    keep = np.array(order_list, dtype=np.int64)
-    if len(keep) == d and (np.array_equal(keep, np.arange(d)) or (lst.vocab is not None and lst.vocab > 256)):
+        def _acc_energy(arr: np.ndarray | None) -> None:
+            if arr is None or arr.size == 0:
+                return
+            if arr.ndim == 1:
+                sub = arr[live].astype(np.float64)
+                energy[:] += np.square(sub)
+                return
+            flat = arr.reshape(-1, arr.shape[-1])
+            n_rows = flat.shape[0]
+            if n_rows > 4096:
+                for r0 in range(0, n_rows, 4096):
+                    sub = flat[r0 : r0 + 4096, live].astype(np.float64)
+                    energy[:] += np.square(sub).sum(axis=0)
+            else:
+                sub = flat[:, live].astype(np.float64)
+                energy[:] += np.square(sub).sum(axis=0)
+
+        _acc_energy(lst.embed)
+        if lst.pos_embed:
+            _acc_energy(lst.pos)
+        _acc_energy(lst.val_bias)
+        _acc_energy(lst.reads)
+        if lst.readout_router is not None:
+            _acc_energy(lst.readout_router[0])
+        for ly in lst.layers:
+            if _mixer_alive(ly):
+                _acc_energy(ly.q)
+                _acc_energy(ly.k)
+                _acc_energy(ly.ov)
+                if ly.mixer == "bgdn":
+                    _acc_energy(ly.a_read)
+                    _acc_energy(ly.b_read)
+                if ly.attn_router is not None:
+                    _acc_energy(ly.attn_router[0])
+            if lst.mlp_dim > 0 and ly.mlp[:, 2].any():
+                _acc_energy(ly.mlp)
+                if ly.mlp_router is not None:
+                    _acc_energy(ly.mlp_router[0])
+
+        energy_by_slot = {int(s): float(energy[i]) for i, s in enumerate(live.tolist())}
+        order_list = sorted(live.tolist(), key=lambda i: (-energy_by_slot[i], i))
+        if one_slot is not None and one_slot in order_list:
+            order_list.remove(one_slot)
+            order_list.insert(0, one_slot)
+        keep = np.array(order_list, dtype=np.int64)
+
+    if len(keep) == d and np.array_equal(keep, np.arange(d)):
         return lst
 
+    low_prec = ev is not None and ev.dtype in (torch.bfloat16, torch.float16)
     cand = _shrink_width_d(lst, keep)
-    cand = canonicalize_gauge(cand, center_reads=False, _copy_io=False, in_place=True)
-    if ev is not None and len(keep) < d:
+    cand = canonicalize_gauge(
+        cand, center_reads=False, rescale=(not low_prec), _copy_io=False, in_place=True
+    )
+    if ev is not None:
         ev.invalidate_run()
         ev.release_prep(drop_io=True)
     if _ok(ok_fn, cand):
@@ -660,10 +792,11 @@ def _stage_reframe_slots(
     *,
     force_reframe: bool = True,
     scores: dict[str, np.ndarray] | None = None,
-    probe_last: bool = False,
+    probe_last: bool = False,  # deprecated/ignored (kept for backwards compatibility)
     io_cache: dict[int, tuple[np.ndarray, int, np.ndarray]] | None = None,
 ) -> Listing:
     """Stage 4a: RelP-weighted canonical re-framing of the active circuit + dead-slot elimination."""
+    del probe_last
     out = lst
     d = out.d
     cur_slots = listing_stats(out, _io_cache=io_cache)["slots"]
@@ -672,6 +805,7 @@ def _stage_reframe_slots(
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
     dev = ev.device if ev is not None else x.device
     dt = ev.dtype if ev is not None else None
+    low_prec = ev is not None and ev.dtype in (torch.bfloat16, torch.float16)
     x_eval = ev.x if ev is not None else x
 
     if ev is not None and scores is None and out.reads.any():
@@ -686,19 +820,81 @@ def _stage_reframe_slots(
             inject_resid=ev.inject_resid,
         )
 
-    run = _get_run(ok_fn, out, x)
     prep_4a = ev.ensure_prep(out, logits_only=True) if ev is not None else None
+    use_relp_4a = scores is not None and any(
+        float(scores[k].sum()) > 0.0 for k in ("q", "k", "ov", "mlp", "alpha", "beta") if k in scores
+    )
+    all_layers_dead_4a = all(
+        (not _mixer_alive(ly)) and (not (out.mlp_dim > 0 and ly.mlp[:, 2].any()))
+        for ly in out.layers
+    )
+    if use_relp_4a or all_layers_dead_4a:
+        # Release any cached `cur_run` BEFORE Jacobi diagonalization so activations don't sit in VRAM.
+        if ev is not None:
+            ev.invalidate_run()
+        # When RelP scores are present, `canonical_frame_with_imp` only reads pre-L0 embedding
+        # writes and `run.resid` (0 transformer layers!).
+        with torch.no_grad():
+            eff_dev = prep_4a.device if prep_4a is not None else dev
+            eff_dt = (
+                prep_4a.dtype
+                if prep_4a is not None
+                else (dt if dt is not None else (torch.float32 if eff_dev.type == "mps" else torch.float64))
+            )
+            x_0 = x_eval.to(eff_dev) if x_eval.device != eff_dev else x_eval
+            B_0, T_0 = int(x_0.shape[0]), int(x_0.shape[1])
+            run = Run()
+            emb_t = (
+                prep_4a.embed
+                if prep_4a is not None
+                else torch.as_tensor(np.ascontiguousarray(out.embed), dtype=eff_dt, device=eff_dev)
+            )
+            inp_key = "token" if out.vocab is not None else "x"
+            w_inp = emb_t[x_0] if out.vocab is not None else x_0.to(eff_dt)[..., None] * emb_t[0]
+            run.writes.put(inp_key, w_inp)
+            r0 = w_inp
+            if out.val_bias is not None:
+                vb_t = (
+                    prep_4a.val_bias
+                    if (prep_4a is not None and prep_4a.val_bias is not None)
+                    else torch.as_tensor(np.ascontiguousarray(out.val_bias), dtype=eff_dt, device=eff_dev)
+                )
+                w_bias = vb_t.expand(B_0, T_0, d)
+                run.writes.put("bias", w_bias)
+                r0 = r0 + w_bias
+            if out.pos_embed and out.pos is not None:
+                pos_t = (
+                    prep_4a.pos
+                    if (prep_4a is not None and prep_4a.pos is not None)
+                    else torch.as_tensor(np.ascontiguousarray(out.pos), dtype=eff_dt, device=eff_dev)
+                )
+                w_pos = pos_t[:T_0].expand(B_0, T_0, d)
+                run.writes.put("pos", w_pos)
+                r0 = r0 + w_pos
+            run.resid["L0 attn" if out.n_layers > 0 else "output"] = r0
+    else:
+        run = _get_run(ok_fn, out, x)
+        if ev is not None:
+            ev.invalidate_run()
     Q, slot_imp = frame.canonical_frame_with_imp(
         out, x_eval, run=run, scores=scores, dtype=dt, device=dev, prepared=prep_4a,
     )
     del run, prep_4a
-    if ev is not None:
-        ev.invalidate_run()
-    if not np.any(slot_imp):
+    if (
+        not np.all(np.isfinite(Q))
+        or not np.all(np.isfinite(slot_imp))
+        or not np.any(slot_imp)
+    ):
         return out
-    cand = canonicalize_gauge(asm.reframe(out, Q, device=dev), _copy_io=False, in_place=True)
+    cand = canonicalize_gauge(
+        asm.reframe(out, Q, device=dev),
+        center_reads=(not (ev is not None and ev.scalar)),
+        rescale=(not low_prec),
+        _copy_io=False,
+        in_place=True,
+    )
     s_order = np.argsort(-slot_imp)
-    lo, hi, best_s, best_cand = 1, d, d, cand
+    best_s, best_cand = d, cand
     any_ok = False
 
     if ev is not None:
@@ -711,89 +907,35 @@ def _stage_reframe_slots(
         if ev._chunked_kl:
             ev._sync_expected_w(cand.reads, prep_cand.reads)
         frac_s = ok_fn.frac
+        last_mask_metrics: tuple[float | None, float | None, float | None] | None = None
 
         def _restore_ref() -> None:
             if ev._chunked_kl:
                 ev.ref_expected_w, ev._ref_reads_arr, ev._ref_W_U = saved_ref
 
         def _check_dead_mask(dead_m: np.ndarray) -> bool:
+            nonlocal last_mask_metrics
             mask_np = (~dead_m).astype(np.float32)
             mask_t = torch.as_tensor(mask_np, dtype=ev.dtype, device=dev)
-            return ev.check_with_slot_mask(cand, prep_cand, mask_t, frac=frac_s)
+            if ev.check_with_slot_mask(cand, prep_cand, mask_t, frac=frac_s):
+                last_mask_metrics = ev._last_metrics
+                return True
+            return False
 
-        def _check_slots(mid_k: int) -> bool:
+        def _try_keep_mask(keep_m: np.ndarray) -> np.ndarray | None:
             dead_m = np.zeros(d, dtype=bool)
-            if mid_k < d:
-                dead_m[s_order[mid_k:]] = True
-            return _check_dead_mask(dead_m)
+            dead_m[s_order[~keep_m]] = True
+            return dead_m if _check_dead_mask(dead_m) else None
 
-        best_prefix = d
-        tested_fail_prefix: set[int] = set()
-        if probe_last and not force_reframe and cur_slots > 1:
-            mid = cur_slots - 1
-            if _check_slots(mid):
-                any_ok = True
-                best_prefix = mid
-                best_s = mid
-                hi = mid - 1
-            else:
-                tested_fail_prefix.add(mid)
-                best_prefix = cur_slots
-                best_s = cur_slots
-                lo = hi + 1
-        elif force_reframe and d >= 16:
-            # Probe `d - 1` first on large d so an all-live LM pays 1 forward instead of log2(d)!
-            if _check_slots(d - 1):
-                any_ok = True
-                best_prefix = d - 1
-                best_s = d - 1
-                hi = d - 2
-            else:
-                tested_fail_prefix.add(d - 1)
-                if _check_slots(d):
-                    any_ok = True
-                    best_prefix = d
-                    best_s = d
-                else:
-                    tested_fail_prefix.add(d)
-                lo = hi + 1
-
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if _check_slots(mid):
-                any_ok = True
-                best_prefix = mid
-                best_s = mid
-                hi = mid - 1
-            else:
-                tested_fail_prefix.add(mid)
-                lo = mid + 1
-
-        # Bounded O(16) skip-over over lowest surviving slots using zero-copy check_with_slot_mask
-        dead_slots = np.zeros(d, dtype=bool)
-        if best_prefix < d:
-            dead_slots[s_order[best_prefix:]] = True
-        if d not in tested_fail_prefix:
-            n_skip = min(16, best_prefix)
-            max_miss = 4 if d >= 64 else n_skip
-            consec_miss = 0
-            skip_dropped = False
-            for idx_s in range(best_prefix - 1, best_prefix - 1 - n_skip, -1):
-                if best_s <= 1 or consec_miss >= max_miss:
-                    break
-                if idx_s == best_prefix - 1 and (best_prefix - 1) in tested_fail_prefix and not skip_dropped:
-                    consec_miss += 1
-                    continue
-                trial_dead = dead_slots.copy()
-                trial_dead[s_order[idx_s]] = True
-                if _check_dead_mask(trial_dead):
-                    dead_slots = trial_dead
-                    any_ok = True
-                    best_s -= 1
-                    skip_dropped = True
-                    consec_miss = 0
-                else:
-                    consec_miss += 1
+        best_mask, dead_res = _drop_tail_adaptive(d, _try_keep_mask, min_keep=1)
+        if best_mask is not None and dead_res is not None:
+            dead_slots = dead_res
+            best_s = int(best_mask.sum())
+            any_ok = True
+        else:
+            dead_slots = np.zeros(d, dtype=bool)
+            best_s = d
+            any_ok = bool(force_reframe and _check_dead_mask(dead_slots))
 
         if not any_ok or (not force_reframe and best_s >= cur_slots):
             del prep_cand
@@ -803,13 +945,43 @@ def _stage_reframe_slots(
         if len(dead_idx) > 0:
             # M3: mutate freshly-created `cand` in place (avoid 3rd simultaneous 300M CPU Listing copy!)
             _zero_slots(cand, dead_idx)
+            canonicalize_gauge(
+                cand, center_reads=False, rescale=(not low_prec), _copy_io=False, in_place=True
+            )
             if ev._chunked_kl:
                 ev._ref_reads_arr = None
                 ev._ref_W_U = None
                 ev.ref_expected_w = None
             del prep_cand
-            best_cand = cand
-            ev.set_current(best_cand)
+            mask_metrics = last_mask_metrics if last_mask_metrics is not None else ev.cur_metrics
+            strict_gate = (
+                low_prec
+                or not ev._chunked_kl
+                or (ev.max_kl is not None and ev.max_kl <= 0.0)
+                or (ev.max_tail_kl is not None and ev.max_tail_kl <= 0.0)
+                or (ev.min_score is not None and ev.min_score >= 1.0)
+                or (ev._ext_ref_logits is not None)
+                or (ev._orig_W_U is not None and saved_ref[2] is not None and ev._orig_W_U is not saved_ref[2])
+                or (
+                    mask_metrics[1] is not None
+                    and ev.max_kl is not None
+                    and (ev.max_kl * frac_s - mask_metrics[1]) < 1e-4
+                )
+                or (
+                    mask_metrics[2] is not None
+                    and ev.max_tail_kl is not None
+                    and (ev.max_tail_kl * frac_s - mask_metrics[2]) < 1e-4
+                )
+            )
+            if strict_gate:
+                if not _ok(ok_fn, cand):
+                    _restore_ref()
+                    return out
+                best_cand = cand
+                _accept(ok_fn, best_cand)
+            else:
+                best_cand = cand
+                ev.set_current(best_cand)
         else:
             # Preserve already-uploaded `prep_cand` so Stage 4b avoids a redundant 300M re-upload!
             ev.set_current(best_cand)
@@ -817,58 +989,29 @@ def _stage_reframe_slots(
             ev._io_ref = ev._io_only_ref(best_cand, prep_cand)
         return best_cand
 
-    best_prefix = d
-    tested_fail_prefix_cpu: set[int] = set()
-    if probe_last and not force_reframe and cur_slots > 1:
-        mid = cur_slots - 1
+    def _try_keep_mask_cpu(keep_m: np.ndarray) -> Listing | None:
+        dead_idx = s_order[~keep_m]
         c = cand.copy()
-        _zero_slots(c, s_order[mid:])
-        if _ok(ok_fn, c):
+        if len(dead_idx) > 0:
+            _zero_slots(c, dead_idx)
+            canonicalize_gauge(
+                c, center_reads=False, rescale=(not low_prec), _copy_io=False, in_place=True
+            )
+        return c if _ok(ok_fn, c) else None
+
+    best_mask_cpu, best_res_cpu = _drop_tail_adaptive(d, _try_keep_mask_cpu, min_keep=1)
+    if best_mask_cpu is not None and best_res_cpu is not None:
+        best_cand = best_res_cpu
+        best_s = int(best_mask_cpu.sum())
+        any_ok = True
+    else:
+        best_s = d
+        if force_reframe and _ok(ok_fn, cand):
+            best_cand = cand
             any_ok = True
-            best_prefix = mid
-            best_s = mid
-            best_cand = c
-            hi = mid - 1
         else:
-            tested_fail_prefix_cpu.add(mid)
-            best_prefix = cur_slots
-            best_s = cur_slots
-            lo = hi + 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        dead = s_order[mid:]
-        c = cand.copy()
-        _zero_slots(c, dead)
-        if _ok(ok_fn, c):
-            any_ok = True
-            best_prefix = mid
-            best_s = mid
-            best_cand = c
-            hi = mid - 1
-        else:
-            tested_fail_prefix_cpu.add(mid)
-            lo = mid + 1
-    dead_slots_cpu = np.zeros(d, dtype=bool)
-    if best_prefix < d:
-        dead_slots_cpu[s_order[best_prefix:]] = True
-    if d not in tested_fail_prefix_cpu:
-        n_skip_cpu = min(16, best_prefix)
-        skip_dropped_cpu = False
-        for idx_s in range(best_prefix - 1, best_prefix - 1 - n_skip_cpu, -1):
-            if best_s <= 1:
-                break
-            if idx_s == best_prefix - 1 and (best_prefix - 1) in tested_fail_prefix_cpu and not skip_dropped_cpu:
-                continue
-            trial_dead = dead_slots_cpu.copy()
-            trial_dead[s_order[idx_s]] = True
-            c = cand.copy()
-            _zero_slots(c, np.flatnonzero(trial_dead))
-            if _ok(ok_fn, c):
-                dead_slots_cpu = trial_dead
-                best_cand = c
-                any_ok = True
-                best_s -= 1
-                skip_dropped_cpu = True
+            any_ok = False
+
     if not any_ok or (not force_reframe and best_s >= cur_slots):
         return out
     if best_cand is not out:
@@ -935,7 +1078,7 @@ def _layer_needs_compact(ly: Layer, M: int) -> bool:
                 b_rows = ly.B[h, :nq]
                 e_rows = eye_D[:nq]
                 is_one_e = (np.count_nonzero(b_rows, axis=-1) == 1) & np.all(
-                    np.isclose(b_rows, e_rows, atol=1e-6), axis=-1
+                    np.isclose(b_rows, e_rows, rtol=0.0, atol=1e-7), axis=-1
                 )
                 if is_one_e.any() and not np.array_equal(b_rows[is_one_e], e_rows[is_one_e]):
                     return True
@@ -1095,7 +1238,7 @@ def _compact_units(
                     b_rows = ly.B[h, :nq]
                     e_rows = eye_D[:nq]
                     is_one_e = (np.count_nonzero(b_rows, axis=-1) == 1) & np.all(
-                        np.isclose(b_rows, e_rows, atol=1e-6), axis=-1
+                        np.isclose(b_rows, e_rows, rtol=0.0, atol=1e-7), axis=-1
                     )
                     if is_one_e.any():
                         ly.B[h, np.flatnonzero(is_one_e)] = e_rows[is_one_e]
@@ -1130,9 +1273,11 @@ def _thresh_listing(
     *,
     layer_set: set[int] | None = None,
 ) -> Listing:
-    """Apply relative per-row weight thresholding `|w| < w_tol * ||row||` to a copy of `base`."""
+    """Apply L∞-relative per-row weight thresholding `|w| < w_tol * max(|row|)` to a copy of `base`."""
     def _thresh_arr(arr: np.ndarray) -> None:
-        nrm = np.linalg.norm(arr, axis=-1, keepdims=True)
+        if arr.size == 0:
+            return
+        nrm = np.max(np.abs(arr), axis=-1, keepdims=True)
         arr[np.abs(arr) < w_tol * nrm] = 0.0
 
     c = base.copy(layers=layer_set, copy_io=(layer_set is None))
@@ -1166,8 +1311,8 @@ def _thresh_listing(
                 for i in live_q:
                     _thresh_arr(ly.B[h, i])
             else:
-                # bGDN has no per-row gamma, so threshold live B_h rows against head max row norm
-                max_rn = max(float(np.linalg.norm(ly.B[h, i])) for i in live_q)
+                # bGDN has no per-row gamma, so threshold live B_h rows against head max entry
+                max_rn = max(float(np.max(np.abs(ly.B[h, i]))) for i in live_q)
                 if max_rn > 0.0:
                     thr = w_tol * max_rn
                     for i in live_q:
@@ -1195,18 +1340,32 @@ def _prepare_sparsify_norms(
     torch.Tensor | None,
     list[dict[str, torch.Tensor | None]],
 ]:
-    """Precompute per-row L2 norms for streaming Stage 4b weight-threshold trials."""
+    """Precompute per-row L∞ max norms for streaming Stage 4b weight-threshold trials."""
     dev = base_prep.device
 
     def _row_nrm(t: torch.Tensor | None) -> torch.Tensor | None:
-        return None if t is None else t.float().norm(dim=-1, keepdim=True)
+        if t is None or t.numel() == 0:
+            return None
+        if t.dtype in (torch.bfloat16, torch.float16) and t.ndim >= 2 and t.numel() > 4_000_000:
+            cols = int(t.shape[-1])
+            t_2d = t.reshape(-1, cols)
+            n_rows = int(t_2d.shape[0])
+            out_n = torch.empty((*t.shape[:-1], 1), dtype=torch.float32, device=t.device)
+            out_2d = out_n.reshape(n_rows, 1)
+            row_chunk = 4096
+            for r0 in range(0, n_rows, row_chunk):
+                r1 = min(n_rows, r0 + row_chunk)
+                out_2d[r0:r1] = t_2d[r0:r1].float().abs().amax(dim=-1, keepdim=True)
+            return out_n
+        return t.float().abs().amax(dim=-1, keepdim=True)
 
     if layer_set is None:
         emb_nrm = _row_nrm(base_prep.embed)
         pos_nrm = _row_nrm(base_prep.pos)
         vb_nrm = _row_nrm(base_prep.val_bias)
         reads_nrm = _row_nrm(base_prep.reads)
-        ro_q_nrm = _row_nrm(base_prep.readout_router_q)
+        ro_q_src = base_prep.readout_router_q_acc if base_prep.readout_router_q_acc is not None else base_prep.readout_router_q
+        ro_q_nrm = _row_nrm(ro_q_src)
     else:
         emb_nrm = pos_nrm = vb_nrm = reads_nrm = ro_q_nrm = None
 
@@ -1229,9 +1388,11 @@ def _prepare_sparsify_norms(
                 "W_d": None,
             })
             continue
+        ar_q_src = pl.attn_router_q_acc if pl.attn_router_q_acc is not None else pl.attn_router_q
+        mr_q_src = pl.mlp_router_q_acc if pl.mlp_router_q_acc is not None else pl.mlp_router_q
         info: dict[str, torch.Tensor | None] = {
-            "ar_q": _row_nrm(pl.attn_router_q),
-            "mr_q": _row_nrm(pl.mlp_router_q),
+            "ar_q": _row_nrm(ar_q_src),
+            "mr_q": _row_nrm(mr_q_src),
         }
         if pl.mixer_alive:
             if ly.mixer == "btga":
@@ -1243,14 +1404,19 @@ def _prepare_sparsify_norms(
                     info["W_k"] = _row_nrm(pl.W_k_sub)
                     lh = list(pl.live_heads)
                     lq = list(pl.live_q_cols)
-                    b_full_nrm = np.linalg.norm(ly.B[lh][:, lq], axis=-1, keepdims=True).astype(np.float32)
-                    info["B"] = torch.as_tensor(np.ascontiguousarray(b_full_nrm), dtype=torch.float32, device=dev)
+                    if lh and lq:
+                        b_full_nrm = np.max(np.abs(ly.B[lh][:, lq]), axis=-1, keepdims=True).astype(np.float32)
+                        info["B"] = torch.as_tensor(np.ascontiguousarray(b_full_nrm), dtype=torch.float32, device=dev)
+                    else:
+                        info["B"] = None
             else:
                 info["W_all"] = _row_nrm(pl.W_all_sub)
                 info["W_g"] = _row_nrm(pl.W_g_sub)
                 info["Wo"] = _row_nrm(pl.Wo_sub)
                 info["qkv_conv"] = _row_nrm(pl.qkv_conv_sub)
-                info["B_rn"] = None if pl.B_sub is None else pl.B_sub.float().norm(dim=-1)
+                info["B_rn"] = (
+                    None if (pl.B_sub is None or pl.B_sub.numel() == 0) else pl.B_sub.float().abs().amax(dim=-1)
+                )
         if pl.mlp_alive:
             info["W_gu"] = _row_nrm(pl.W_mlp_gu_sub)
             info["W_d"] = _row_nrm(pl.W_mlp_d_sub)
@@ -1274,7 +1440,7 @@ def _streaming_sparsify_forward(
     ],
     *,
     return_hidden: bool = False,
-    inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
+    inject_resid: dict[tuple[int | None, str], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """M2: streaming layer-by-layer weight-thresholded forward on GPU (peak extra VRAM = 1 layer)."""
     emb_nrm, pos_nrm, vb_nrm, reads_nrm, ro_q_nrm, layer_nrms = norms
@@ -1292,7 +1458,20 @@ def _streaming_sparsify_forward(
     def _t_mask(t: torch.Tensor | None, nrm: torch.Tensor | None) -> torch.Tensor | None:
         if t is None or nrm is None:
             return t
-        return torch.where(t.abs() < (w_tol * nrm).to(t.dtype), 0, t)
+        if t.dtype in (torch.bfloat16, torch.float16) and t.ndim >= 2 and t.numel() > 4_000_000:
+            cols = int(t.shape[-1])
+            t_2d = t.reshape(-1, cols)
+            nrm_2d = nrm.reshape(-1, 1)
+            n_rows = int(t_2d.shape[0])
+            out_t = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+            out_2d = out_t.reshape(n_rows, cols)
+            row_chunk = 4096
+            for r0 in range(0, n_rows, row_chunk):
+                r1 = min(n_rows, r0 + row_chunk)
+                tc = t_2d[r0:r1]
+                out_2d[r0:r1] = torch.where(tc.float().abs() < w_tol * nrm_2d[r0:r1], 0, tc)
+            return out_t
+        return torch.where(t.float().abs() < w_tol * nrm, 0, t)
 
     if lst.vocab is not None:
         r = _t_mask(base_prep.embed[x], emb_nrm[x] if emb_nrm is not None else None)
@@ -1312,43 +1491,27 @@ def _streaming_sparsify_forward(
         del pos_t
 
     bank_sources: list[torch.Tensor] = []
-    bank_normed: list[torch.Tensor] = []
-    bank_stacked: tuple[torch.Tensor, torch.Tensor, int, int] | None = None
+    bank_inv_rms: list[torch.Tensor] = []
     cell_partial: torch.Tensor | None = None
 
     def _append_bank_s(s_t: torch.Tensor) -> None:
-        nonlocal bank_stacked
         s_acc = s_t if s_t.dtype == br_acc_dt_s else s_t.to(br_acc_dt_s)
         s_inv = torch.rsqrt(s_acc.square().mean(dim=-1) + EPS)
         bank_sources.append(s_t)
-        bank_normed.append(s_acc * s_inv.unsqueeze(-1))
-        bank_stacked = None
+        bank_inv_rms.append(s_inv)
 
-    def _get_bank_cached_s(at_s: slice) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-        nonlocal bank_stacked
+    def _route_cached_s(
+        at_s: slice,
+        rq: torch.Tensor,
+        rb: torch.Tensor,
+        *,
+        extra: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if at_s == every_s:
-            if bank_stacked is None:
-                vals_btnd = torch.stack(bank_sources, dim=-2)
-                B_b, T_b, N_b, d_b = vals_btnd.shape
-                norm_btnd = torch.stack(bank_normed, dim=-2)
-                bank_stacked = (
-                    vals_btnd.reshape(B_b * T_b, N_b, d_b),
-                    norm_btnd.reshape(B_b * T_b, N_b, d_b),
-                    B_b,
-                    T_b,
-                )
-            return bank_stacked
+            return _route_bank(bank_sources, rq, rb, cached=(bank_inv_rms,), extra=extra)
         s_sl = [s_t[:, at_s] if s_t.shape[1] > 1 else s_t for s_t in bank_sources]
-        n_sl = [n_t[:, at_s] if n_t.shape[1] > 1 else n_t for n_t in bank_normed]
-        vals_btnd = torch.stack(s_sl, dim=-2)
-        B_b, T_b, N_b, d_b = vals_btnd.shape
-        norm_btnd = torch.stack(n_sl, dim=-2)
-        return (
-            vals_btnd.reshape(B_b * T_b, N_b, d_b),
-            norm_btnd.reshape(B_b * T_b, N_b, d_b),
-            B_b,
-            T_b,
-        )
+        inv_sl = [iv_t[:, at_s] if iv_t.shape[1] > 1 else iv_t for iv_t in bank_inv_rms]
+        return _route_bank(s_sl, rq, rb, cached=(inv_sl,), extra=extra)
 
     if use_br_s:
         _append_bank_s(r)
@@ -1362,17 +1525,12 @@ def _streaming_sparsify_forward(
         opens = use_br_s and (l_i % K_br_s == 0)
 
         if use_br_s:
-            if ly.attn_router is not None and pl.attn_router_q is not None and pl.attn_router_b is not None:
-                ar_q = _t_mask(pl.attn_router_q, info["ar_q"])
+            ar_q_base = pl.attn_router_q_acc if pl.attn_router_q_acc is not None else pl.attn_router_q
+            if ly.attn_router is not None and ar_q_base is not None and pl.attn_router_b is not None:
+                ar_q = _t_mask(ar_q_base, info["ar_q"])
                 assert ar_q is not None
                 rq = ar_q if ar_q.dtype == br_acc_dt_s else ar_q.to(br_acc_dt_s)
-                r = _route_bank(
-                    bank_sources,
-                    rq,
-                    pl.attn_router_b,
-                    cached=_get_bank_cached_s(every_s),
-                    extra=None if opens else cell_partial,
-                )
+                r = _route_cached_s(every_s, rq, pl.attn_router_b, extra=None if opens else cell_partial)
                 del ar_q, rq
             else:
                 attn_srcs = bank_sources if opens else [*bank_sources, cell_partial]
@@ -1408,12 +1566,14 @@ def _streaming_sparsify_forward(
                     if Ql == D_l:
                         q = F.rms_norm(q_act, (D_l,), None, EPS) * pl.gamma_sub
                     else:
-                        q = q_act * torch.rsqrt(q_act.pow(2).sum(-1, keepdim=True) * (1.0 / D_l) + EPS) * pl.gamma_sub
+                        q_f = q_act.float() if q_act.dtype in (torch.bfloat16, torch.float16) else q_act
+                        q = (q_f * torch.rsqrt(q_f.pow(2).sum(-1, keepdim=True) * (1.0 / D_l) + EPS)).to(q_act.dtype) * pl.gamma_sub
                     k_act = F.silu((nr @ W_k.T).reshape(B_s, T_s, Hl, Kl))
                     if Kl == D_l:
                         k = F.rms_norm(k_act, (D_l,), None, EPS)
                     else:
-                        k = k_act * torch.rsqrt(k_act.pow(2).sum(-1, keepdim=True) * (1.0 / D_l) + EPS)
+                        k_f = k_act.float() if k_act.dtype in (torch.bfloat16, torch.float16) else k_act
+                        k = (k_f * torch.rsqrt(k_f.pow(2).sum(-1, keepdim=True) * (1.0 / D_l) + EPS)).to(k_act.dtype)
                     if pl.B_sub is not None and info["B"] is not None:
                         q_live = (W_q.view(Hl, Ql, d_m) != 0).any(dim=-1, keepdim=True)
                         B_t = torch.where(
@@ -1427,10 +1587,11 @@ def _streaming_sparsify_forward(
                     q_h = torch.matmul(q.transpose(1, 2), B_t)
                     del B_t
                     if (
-                        dev.type == "cuda"
-                        and dt in (torch.bfloat16, torch.float16)
+                        (
+                            (dev.type == "cuda" and dt in (torch.bfloat16, torch.float16))
+                            or (dev.type == "mps" and dt == torch.float32)
+                        )
                         and not is_last_only
-                        and Kl == Ol
                         and T_s >= 32
                     ):
                         o = F.scaled_dot_product_attention(
@@ -1495,13 +1656,14 @@ def _streaming_sparsify_forward(
                         raw_b.float() if raw_b.dtype in (torch.float16, torch.bfloat16) else raw_b
                     )
                     B_q = B_t if B_t.dtype == q.dtype else B_t.to(q.dtype)
-                    q_h = torch.matmul(q.transpose(1, 2), B_q) * (D_l**-0.5)
+                    q_h = torch.matmul(q.transpose(1, 2), B_q)
                     out_raw, _ = gdn_recurrence(
                         q_h,
                         k.transpose(1, 2),
                         v_act.transpose(1, 2),
                         None,
                         beta.transpose(1, 2),
+                        scale=D_l**-0.5,
                         decay_h=decay.transpose(1, 2),
                         b_logits=raw_b,
                         raw_decay=raw_a,
@@ -1524,8 +1686,14 @@ def _streaming_sparsify_forward(
             inj_a = inject_resid[(l_i, "attn")]
             if inj_a.device != dev or inj_a.dtype != dt:
                 inj_a = inj_a.to(device=dev, dtype=dt)
+            if inj_a.ndim == 1:
+                inj_a = inj_a.view(1, 1, int(inj_a.shape[0]))
+            elif inj_a.ndim == 2:
+                inj_a = inj_a.unsqueeze(0)
             if inj_a.shape[1] != Tq and Tq == 1:
                 inj_a = inj_a[:, -1:]
+            if use_br_s and tuple(inj_a.shape[:2]) != (B_s, Tq):
+                inj_a = inj_a.expand(B_s, Tq, d_m)
             attn_write_br = inj_a if attn_write_br is None else (attn_write_br + inj_a)
             if not use_br_s:
                 r = r + inj_a
@@ -1537,17 +1705,12 @@ def _streaming_sparsify_forward(
         mlp_write_br: torch.Tensor | None = None
         if M_l:
             if use_br_s:
-                if ly.mlp_router is not None and pl.mlp_router_q is not None and pl.mlp_router_b is not None:
-                    mr_q = _t_mask(pl.mlp_router_q, info["mr_q"])
+                mr_q_base = pl.mlp_router_q_acc if pl.mlp_router_q_acc is not None else pl.mlp_router_q
+                if ly.mlp_router is not None and mr_q_base is not None and pl.mlp_router_b is not None:
+                    mr_q = _t_mask(mr_q_base, info["mr_q"])
                     assert mr_q is not None
                     rq = mr_q if mr_q.dtype == br_acc_dt_s else mr_q.to(br_acc_dt_s)
-                    r = _route_bank(
-                        bank_sources,
-                        rq,
-                        pl.mlp_router_b,
-                        cached=_get_bank_cached_s(at),
-                        extra=cell_partial,
-                    )
+                    r = _route_cached_s(at, rq, pl.mlp_router_b, extra=cell_partial)
                     del mr_q, rq
                 else:
                     mlp_srcs = [*[s_t[:, at] for s_t in bank_sources], cell_partial]
@@ -1566,8 +1729,14 @@ def _streaming_sparsify_forward(
             inj_m = inject_resid[(l_i, "mlp")]
             if inj_m.device != dev or inj_m.dtype != dt:
                 inj_m = inj_m.to(device=dev, dtype=dt)
+            if inj_m.ndim == 1:
+                inj_m = inj_m.view(1, 1, int(inj_m.shape[0]))
+            elif inj_m.ndim == 2:
+                inj_m = inj_m.unsqueeze(0)
             if inj_m.shape[1] != Tq and Tq == 1:
                 inj_m = inj_m[:, -1:]
+            if use_br_s and tuple(inj_m.shape[:2]) != (B_s, Tq):
+                inj_m = inj_m.expand(B_s, Tq, d_m)
             mlp_write_br = inj_m if mlp_write_br is None else (mlp_write_br + inj_m)
             if not use_br_s:
                 r = r + inj_m
@@ -1581,15 +1750,31 @@ def _streaming_sparsify_forward(
 
     if use_br_s:
         at_f = slice(-1, None) if last_s else every_s
-        if lst.readout_router is not None and base_prep.readout_router_q is not None and base_prep.readout_router_b is not None:
-            ro_q = _t_mask(base_prep.readout_router_q, ro_q_nrm)
+        ro_q_base = base_prep.readout_router_q_acc if base_prep.readout_router_q_acc is not None else base_prep.readout_router_q
+        if lst.readout_router is not None and ro_q_base is not None and base_prep.readout_router_b is not None:
+            ro_q = _t_mask(ro_q_base, ro_q_nrm)
             assert ro_q is not None
             rq = ro_q if ro_q.dtype == br_acc_dt_s else ro_q.to(br_acc_dt_s)
-            r = _route_bank(bank_sources, rq, base_prep.readout_router_b, cached=_get_bank_cached_s(at_f))
+            r = _route_cached_s(at_f, rq, base_prep.readout_router_b)
             del ro_q, rq
         else:
             final_srcs = [s_t[:, at_f] if s_t.shape[1] > 1 and at_f != every_s else s_t for s_t in bank_sources]
             r = sum(final_srcs[1:], final_srcs[0])
+
+    if inject_resid:
+        for out_key in ((None, "output"), (-1, "output")):
+            inj_o = inject_resid.get(out_key)
+            if inj_o is not None:
+                if inj_o.device != dev or inj_o.dtype != dt:
+                    inj_o = inj_o.to(device=dev, dtype=dt)
+                if inj_o.ndim == 1:
+                    inj_o = inj_o.view(1, 1, int(inj_o.shape[0]))
+                elif inj_o.ndim == 2:
+                    inj_o = inj_o.unsqueeze(0)
+                Tq_o = int(r.shape[1])
+                if inj_o.shape[1] != Tq_o and Tq_o == 1:
+                    inj_o = inj_o[:, -1:]
+                r = r + inj_o
 
     nr_out = F.rms_norm(r, (d_m,), None, EPS)
     reads_t = _t_mask(base_prep.reads, reads_nrm)
@@ -1612,19 +1797,47 @@ def _stage_sparsify_compact(
 ) -> Listing:
     """Stage 4b: Relative weight sparsification (vectors, live `B_h` rows, bGDN convs) + optional
     exact contiguous unit/head compaction."""
+    ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
+    low_prec = ev is not None and ev.dtype in (torch.bfloat16, torch.float16)
     # Before weight thresholding, prune softmax-invariant near-constant columns of `reads` (out > 1)
-    if layer_set is None and lst.out > 1 and lst.reads.any():
-        r_mu = lst.reads.mean(axis=0, dtype=np.float64)
-        r_sd = lst.reads.std(axis=0, dtype=np.float64)
-        const_cols = np.flatnonzero((np.abs(r_mu) > 1e-6) & (r_sd < 0.05 * np.abs(r_mu)))
+    if layer_set is None and not (ev is not None and ev.scalar) and lst.out > 1 and lst.reads.any():
+        if ev is not None and ev.cur_prep is not None and ev.cur_lst is lst:
+            r_t = ev.cur_prep.reads
+            n_r, d_r = int(r_t.shape[0]), int(r_t.shape[1])
+            r_dt = torch.float64 if r_t.device.type == "cuda" else torch.float32
+            r_sum = torch.zeros(d_r, dtype=r_dt, device=r_t.device)
+            for v0 in range(0, n_r, 8192):
+                r_sum += r_t[v0 : v0 + 8192].to(r_dt).sum(dim=0)
+            r_mu_t = r_sum / float(n_r)
+            r_ss = torch.zeros(d_r, dtype=r_dt, device=r_t.device)
+            for v0 in range(0, n_r, 8192):
+                diff_v = r_t[v0 : v0 + 8192].to(r_dt) - r_mu_t
+                r_ss += diff_v.square().sum(dim=0)
+            r_mu = r_mu_t.detach().cpu().to(torch.float64).numpy()
+            r_sd = (r_ss / float(n_r)).sqrt().detach().cpu().to(torch.float64).numpy()
+            del r_sum, r_mu_t, r_ss
+        else:
+            r_mu = lst.reads.mean(axis=0, dtype=np.float64)
+            r_sd = lst.reads.std(axis=0, dtype=np.float64)
+        abs_mu = np.abs(r_mu)
+        const_cols = np.flatnonzero((abs_mu > 1e-6) & (r_sd < 0.05 * abs_mu))
         if len(const_cols) > 0:
-            c_rc = lst.copy(layers=set(), copy_io=True)
-            c_rc.reads[:, const_cols] = 0.0
-            if _ok(ok_fn, c_rc, start_site="output"):
+            order_c = np.argsort(r_sd[const_cols] / abs_mu[const_cols], kind="stable")
+            const_cols = const_cols[order_c]
+
+            def _try_const_cols(sub: list[int]) -> Listing | None:
+                c_rc = lst.copy(layers=set(), copy_io=False)
+                c_rc.reads = lst.reads.copy()
+                c_rc.reads[:, sub] = 0.0
+                return c_rc if _ok(ok_fn, c_rc, start_site="output") else None
+
+            def _commit_const_cols(_sub: list[int], c_rc: Listing) -> None:
+                nonlocal lst
                 lst = c_rc
                 _accept(ok_fn, lst, start_site="output")
 
-    ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
+            _accept_split_batch(const_cols.tolist(), _try_const_cols, _commit_const_cols)
+
     if ev is not None:
         # Run all 7 bisection weight-threshold trials directly on GPU via streaming layer-masked
         # forward (peak extra VRAM = 1 layer, zero CPU Listing.copy()), applying CPU _thresh_listing ONCE!
@@ -1647,8 +1860,18 @@ def _stage_sparsify_compact(
             )
             if ev._chunked_kl:
                 assert reads_w is not None
+                reads_same_w = (reads_w is ev._ref_W_U) or (
+                    reads_w is base_prep.reads and lst.reads is ev._ref_reads_arr
+                )
                 ok_w = ev._eval_hidden(
-                    res_w, reads_w, None, reads_same=False, frac=frac_w, start_site=None, edit_layer=None, prep_c=None
+                    res_w,
+                    reads_w,
+                    None,
+                    reads_same=reads_same_w,
+                    frac=frac_w,
+                    start_site=None,
+                    edit_layer=None,
+                    prep_c=None,
                 )
             else:
                 ok_w = ev._eval_logits(
@@ -1673,7 +1896,12 @@ def _stage_sparsify_compact(
                 cand_w = None
                 cand_w = _thresh_listing(lst, best_tol * mult, layer_set=layer_set)
                 cand_w = canonicalize_gauge(
-                    cand_w, center_reads=False, _copy_io=False, in_place=True, layers=layer_set
+                    cand_w,
+                    center_reads=False,
+                    rescale=(not low_prec),
+                    _copy_io=False,
+                    in_place=True,
+                    layers=layer_set,
                 )
                 if compact:
                     cand_w = _compact_units(cand_w, in_place=True, layer_set=layer_set)
@@ -1685,7 +1913,30 @@ def _stage_sparsify_compact(
             if not accepted:
                 cand_w = None
         if not accepted:
-            best_w = _compact_units(lst, layer_set=layer_set) if compact else lst
+            cand_nc = canonicalize_gauge(
+                lst, center_reads=False, rescale=(not low_prec), _copy_io=False, layers=layer_set
+            )
+            if compact:
+                cand_nc = _compact_units(cand_nc, in_place=True, layer_set=layer_set)
+            ev.release_prep(drop_io=True)
+            if _ok(ok_fn, cand_nc):
+                best_w = cand_nc
+                _accept(ok_fn, best_w)
+            elif (
+                not low_prec
+                and not ev.scalar
+                and ev._ext_ref_logits is None
+                and ev.max_kl is not None
+                and ev.max_kl < 0.0
+                and ev._last_metrics[1] is not None
+                and ev._last_metrics[1] <= 1e-12
+                and (ev._last_metrics[2] is None or ev._last_metrics[2] <= 1e-12)
+            ):
+                # Impossible negative KL budget (used to disable all lossy `w_tol` trials):
+                # still allow exact 0-KL canonicalization/compaction cleanup.
+                best_w = cand_nc
+            else:
+                best_w = lst
         return best_w
 
     lo_w, hi_w, best_w = 0.0, 0.35, lst
@@ -1703,6 +1954,35 @@ def _stage_sparsify_compact(
             cand_w = _compact_units(cand_w, layer_set=layer_set)
         if _ok(ok_fn, cand_w):
             return cand_w
-        return _compact_units(best_w, layer_set=layer_set) if compact else best_w
-    return _compact_units(best_w, layer_set=layer_set) if compact else best_w
+        if compact:
+            cand_c = _compact_units(best_w, layer_set=layer_set)
+            if _ok(ok_fn, cand_c):
+                return cand_c
+        return best_w
+    cand_nc = canonicalize_gauge(lst, center_reads=False, _copy_io=False, layers=layer_set)
+    if compact:
+        cand_nc = _compact_units(cand_nc, in_place=True, layer_set=layer_set)
+    if _ok(ok_fn, cand_nc):
+        return cand_nc
+    if compact:
+        cand_c = _compact_units(lst, layer_set=layer_set)
+        if _ok(ok_fn, cand_c):
+            return cand_c
+    # Bit-exact 0-ULP zombie `v_conv` cleanup (dead `v_read == 0` produces identical 0.0 output).
+    z_layers = [
+        l_i
+        for l_i, ly in enumerate(lst.layers)
+        if (layer_set is None or l_i in layer_set)
+        and ly.mixer == "bgdn"
+        and ly.v_conv is not None
+        and ((~ly.ov[:, :, 1].any(axis=-1)) & ly.v_conv.any(axis=-1)).any()
+    ]
+    if z_layers:
+        out_z = lst.copy(layers=set(z_layers), copy_io=False)
+        for l_i in z_layers:
+            ly = out_z.layers[l_i]
+            dead_v = ~ly.ov[:, :, 1].any(axis=-1)
+            ly.v_conv[dead_v] = 0.0
+        return out_z
+    return lst
 

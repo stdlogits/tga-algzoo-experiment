@@ -40,8 +40,7 @@ from ..asm import (
 )
 from ..interp import PreparedLayer, _route_bank, br_state_with_delta
 
-from .eval import _np32, _np64
-from .eval import _to_like
+from .eval import _BoundOk, _accept, _np32, _np64, _ok, _to_like
 
 def _eye_row(D: int, c: int) -> np.ndarray:
     e = np.zeros(D, dtype=np.float32)
@@ -193,11 +192,14 @@ def _cleanup_dead_kq(ly: Layer, h: int, *, preserve_rmsnorm_ballast: bool = Fals
                 ly.q_conv[h, dead_q2] = 0.0
             q_any = q_any & (~dead_q2)
 
-        # On bTGA, K channels with zero column across all live Q rows never enter scores
-        if ly.mixer == "btga" and k_any.any():
+        # On bTGA, K channels with zero column across all live Q rows never enter scores;
+        # on bGDN, if ALL Q channels died, K channels can never be queried either.
+        if k_any.any():
             if not q_any.any():
                 ly.k[h, k_any] = 0.0
-            else:
+                if ly.mixer == "bgdn":
+                    ly.k_conv[h, k_any] = 0.0
+            elif ly.mixer == "btga":
                 dead_k2 = k_any & (~ly.B[h, q_any].any(axis=0))
                 if dead_k2.any():
                     ly.k[h, dead_k2] = 0.0
@@ -206,75 +208,102 @@ def _cleanup_dead_kq(ly: Layer, h: int, *, preserve_rmsnorm_ballast: bool = Fals
 def listing_stats(
     lst: Listing,
     *,
-    _io_cache: dict[int, tuple[np.ndarray, int, np.ndarray]] | None = None,
+    _io_cache: dict | None = None,
 ) -> dict[str, int]:
     """Structural size of a listing: active K/Q/OV/MLP units, active B_h wires, heads, layers,
-    residual slots, and nonzero parameters."""
+    residual slots, and nonzero parameters.
+
+    `_io_cache` keys by fixed slot names (`"embed"`, `"reads"`, `("layer", l)`) so superseded
+    arrays are evicted immediately (zero host RAM leak) and unchanged layers are O(1)."""
     M = lst.mlp_dim
     n_k = n_q = n_ov = n_mlp = n_b = n_heads = n_layers = nnz = 0
     used = np.zeros(lst.d, dtype=bool)
 
-    def _track(arr: np.ndarray | None, *, cacheable: bool = False) -> None:
+    def _track(arr: np.ndarray | None, *, cache_slot: str | None = None) -> None:
         nonlocal nnz
         if arr is None:
             return
-        if cacheable and _io_cache is not None and arr.size >= 65536:
-            key = id(arr)
-            hit = _io_cache.get(key)
+        if cache_slot is not None and _io_cache is not None and arr.size >= 65536:
+            hit = _io_cache.get(cache_slot)
             if hit is not None and hit[0] is arr:
                 nnz += hit[1]
                 used[:] |= hit[2]
                 return
             arr_nnz = int(np.count_nonzero(arr))
             arr_used = (arr != 0).any(axis=tuple(range(arr.ndim - 1)))
-            _io_cache[key] = (arr, arr_nnz, arr_used)
+            _io_cache[cache_slot] = (arr, arr_nnz, arr_used)
             nnz += arr_nnz
             used[:] |= arr_used
             return
         nnz += int(np.count_nonzero(arr))
         used[:] |= (arr != 0).any(axis=tuple(range(arr.ndim - 1)))
 
-    _track(lst.embed, cacheable=True)
+    _track(lst.embed, cache_slot="embed")
     if lst.pos_embed:
         _track(lst.pos)
     if lst.val_bias is not None:
         _track(lst.val_bias)
-    _track(lst.reads, cacheable=True)
+    _track(lst.reads, cache_slot="reads")
     if lst.readout_router is not None:
         _track(lst.readout_router[0])
         nnz += int(np.count_nonzero(lst.readout_router[1]))
 
-    for ly in lst.layers:
+    for l_idx, ly in enumerate(lst.layers):
+        l_key = ("layer", l_idx)
+        if _io_cache is not None:
+            l_hit = _io_cache.get(l_key)
+            if l_hit is not None and l_hit[0] is ly and l_hit[1] == lst.d:
+                _, _, l_nnz, l_used, l_nk, l_nq, l_nov, l_nmlp, l_nb, l_nh, l_live = l_hit
+                nnz += l_nnz
+                used[:] |= l_used
+                n_k += l_nk
+                n_q += l_nq
+                n_ov += l_nov
+                n_mlp += l_nmlp
+                n_b += l_nb
+                n_heads += l_nh
+                n_layers += l_live
+                continue
         lD = ly.head_dim
         eye_D = np.eye(lD, dtype=np.float32)
+        l_nnz = 0
+        l_used = np.zeros(lst.d, dtype=bool)
+
+        def _ltrack(arr: np.ndarray | None) -> None:
+            nonlocal l_nnz
+            if arr is None:
+                return
+            l_nnz += int(np.count_nonzero(arr))
+            l_used[:] |= (arr != 0).any(axis=tuple(range(arr.ndim - 1)))
+
         if ly.attn_router is not None:
-            _track(ly.attn_router[0])
-            nnz += int(np.count_nonzero(ly.attn_router[1]))
+            _ltrack(ly.attn_router[0])
+            l_nnz += int(np.count_nonzero(ly.attn_router[1]))
         if ly.mlp_router is not None:
-            _track(ly.mlp_router[0])
-            nnz += int(np.count_nonzero(ly.mlp_router[1]))
-        _track(ly.q)
-        _track(ly.k)
-        _track(ly.ov)
+            _ltrack(ly.mlp_router[0])
+            l_nnz += int(np.count_nonzero(ly.mlp_router[1]))
+        _ltrack(ly.q)
+        _ltrack(ly.k)
+        _ltrack(ly.ov)
         if M > 0:
-            _track(ly.mlp)
+            _ltrack(ly.mlp)
         if ly.mixer == "btga":
-            nnz += int(np.count_nonzero(ly.gamma != 1.0))
+            l_nnz += int(np.count_nonzero(ly.gamma != 1.0))
         else:
-            _track(ly.a_read)
-            _track(ly.b_read)
-            nnz += int(np.count_nonzero(ly.A_log))
-            nnz += int(np.count_nonzero(ly.dt_bias))
-            nnz += int(np.count_nonzero(ly.q_conv))
-            nnz += int(np.count_nonzero(ly.k_conv))
-            nnz += int(np.count_nonzero(ly.v_conv))
+            _ltrack(ly.a_read)
+            _ltrack(ly.b_read)
+            l_nnz += int(np.count_nonzero(ly.A_log))
+            l_nnz += int(np.count_nonzero(ly.dt_bias))
+            l_nnz += int(np.count_nonzero(ly.q_conv))
+            l_nnz += int(np.count_nonzero(ly.k_conv))
+            l_nnz += int(np.count_nonzero(ly.v_conv))
 
         q_any = ly.q.any(axis=-1)           # [H, D]
         k_any = ly.k.any(axis=-1)           # [H, D]
         ov_any = ly.ov.any(axis=(-2, -1))   # [H, D]
         row_eye = (ly.B == eye_D[None, :, :]).all(axis=-1)  # [H, D]
         if (~row_eye).any():
-            nnz += int(np.count_nonzero(ly.B[~row_eye]))
+            l_nnz += int(np.count_nonzero(ly.B[~row_eye]))
 
         if ly.mixer == "btga":
             head_live = ov_any.any(axis=-1)
@@ -290,17 +319,26 @@ def listing_stats(
             k_live = k_any | kc_any
             q_live = q_any | (~row_eye) | qc_any
 
-        n_heads += int(head_live.sum())
-        n_k += int(k_live.sum())
-        n_q += int(q_live.sum())
-        n_ov += int(ov_live.sum())
-        n_b += int(np.count_nonzero(ly.B & (q_any[:, :, None] & k_any[:, None, :]) if ly.B.dtype == bool else (ly.B != 0.0) & q_any[:, :, None] & k_any[:, None, :]))
+        l_nh = int(head_live.sum())
+        l_nk = int(k_live.sum())
+        l_nq = int(q_live.sum())
+        l_nov = int(ov_live.sum())
+        l_nb = int(np.count_nonzero((ly.B != 0.0) & q_any[:, :, None] & k_any[:, None, :]))
 
         mlp_live = ly.mlp.any(axis=(-2, -1)) if M > 0 else np.zeros(0, dtype=bool)
-        n_mlp_l = int(mlp_live.sum())
-        n_mlp += n_mlp_l
-        if bool(head_live.any()) or n_mlp_l > 0:
-            n_layers += 1
+        l_nmlp = int(mlp_live.sum())
+        l_live = 1 if (bool(head_live.any()) or l_nmlp > 0) else 0
+        if _io_cache is not None:
+            _io_cache[l_key] = (ly, lst.d, l_nnz, l_used, l_nk, l_nq, l_nov, l_nmlp, l_nb, l_nh, l_live)
+        nnz += l_nnz
+        used[:] |= l_used
+        n_k += l_nk
+        n_q += l_nq
+        n_ov += l_nov
+        n_mlp += l_nmlp
+        n_b += l_nb
+        n_heads += l_nh
+        n_layers += l_live
 
     return {
         "units": n_k + n_q + n_ov + n_mlp,
@@ -385,6 +423,51 @@ def _diagonalize_B_head(ly: Layer, h: int) -> None:
         ly.B[h, dead_q] = np.eye(D, dtype=np.float32)[dead_q]
 
 
+def _folded_bgdn_dt_bias(a_log_val: float, dt_b_val: float) -> float:
+    """Exact folded `dt_bias'` equivalent to `(A_log, dt_bias)` with `A_log' = 0.0`.
+    Computes in log-space for `dt_b_val < -20` so very negative `dt_bias` + large `A_log`
+    never suffers premature clamping distortion."""
+    if dt_b_val < -20.0:
+        log_g_abs = a_log_val + dt_b_val
+        if log_g_abs <= -23.025850929940457:  # g_abs <= 1e-10
+            return -25.0
+        if log_g_abs > 3.0:  # g_abs > ~20.08
+            return float(math.exp(min(log_g_abs, 50.0)))
+        g_abs = math.exp(log_g_abs)
+        return float(math.log(math.expm1(g_abs)))
+    sp = dt_b_val if dt_b_val > 20.0 else math.log1p(math.exp(dt_b_val))
+    g_abs = math.exp(min(a_log_val, 50.0)) * sp
+    if g_abs <= 1e-10:
+        return -25.0
+    if g_abs > 20.0:
+        return float(g_abs)
+    return float(math.log(math.expm1(g_abs)))
+
+
+def _fold_bgdn_const_alpha(ly: Layer, h: int) -> None:
+    """Exact 0-KL fold of `(A_log, dt_bias)` into `(0.0, dt_bias')` when `a_read[h] == 0`."""
+    if ly.a_read[h].any() or float(ly.A_log[h]) == 0.0:
+        return
+    ly.dt_bias[h] = np.float32(_folded_bgdn_dt_bias(float(ly.A_log[h]), float(ly.dt_bias[h])))
+    ly.A_log[h] = np.float32(0.0)
+
+
+def _embed_bias_absorb_allowed(embed: np.ndarray, delta: np.ndarray) -> bool:
+    """Principled nnz/size guard for folding a constant residual bias `delta` into a discrete
+    token table `embed [V, d]`: allowed when touched entries stay small (`<= 65536`) and either
+    `V <= 4 * d` or folding adds `<= 10%` new nonzeros to an already-populated table."""
+    V, d = embed.shape
+    active = np.abs(delta) > 1e-7
+    n_act = int(active.sum())
+    if n_act == 0 or V * n_act > 65536:
+        return False
+    if V <= 4 * d:
+        return True
+    cur_nnz = int(np.count_nonzero(embed))
+    added_nnz = int((embed[:, active] == 0.0).sum())
+    return cur_nnz > 0 and added_nnz <= int(0.10 * cur_nnz)
+
+
 def _zero_router(rt: tuple[np.ndarray, np.ndarray] | None) -> tuple[np.ndarray, np.ndarray] | None:
     if rt is None:
         return None
@@ -408,6 +491,7 @@ def canonicalize_gauge(
     lst: Listing,
     *,
     center_reads: bool = True,
+    rescale: bool = True,
     _copy_io: bool = True,
     in_place: bool = False,
     layers: Iterable[int] | None = None,
@@ -420,6 +504,10 @@ def canonicalize_gauge(
       disturbing `RMSNorm_D(out_raw)` on live heads.
     - MLP: `||up||=1`, positive dominant write sign.
     - Readout: mean-centered rows for classification (`out > 1`).
+
+    When `rescale=False` (used under low-precision BF16/FP16 evaluation), continuous-norm rescaling
+    is skipped to avoid mantissa re-quantization drift while preserving all exact dead-unit cleanup,
+    sign flips, channel permutations (`B_h` diagonalization), constant-alpha folding, and router cleanup.
     """
     if any(ly.mixer == "bkda" for ly in lst.layers):
         raise NotImplementedError("canonicalize_gauge does not yet support bkda layers")
@@ -450,15 +538,25 @@ def canonicalize_gauge(
                         nb_nz = nb[nz]
                         dom = np.argmax(np.abs(rows), axis=-1)
                         sgn = np.where(rows[np.arange(len(q_idx)), dom] >= 0.0, 1.0, -1.0)
-                        b_new = ((rows / nb_nz[:, None]) * sgn[:, None]).astype(np.float32)
+                        if rescale:
+                            b_new = ((rows / nb_nz[:, None]) * sgn[:, None]).astype(np.float32)
+                            g_scale = nb_nz * sgn
+                        else:
+                            b_new = (rows * sgn[:, None]).astype(np.float32)
+                            g_scale = sgn
+                        g_new = (ly.gamma[h, q_idx].astype(np.float64) * g_scale).astype(np.float32)
+                        ok_fin = np.isfinite(g_new) & np.all(np.isfinite(b_new), axis=-1)
+                        if not ok_fin.all():
+                            b_new = np.where(ok_fin[:, None], b_new, (rows * sgn[:, None]).astype(np.float32))
+                            g_new = np.where(ok_fin, g_new, (ly.gamma[h, q_idx].astype(np.float64) * sgn).astype(np.float32))
                         e_rows = eye_D[q_idx]
                         is_one_e = (np.count_nonzero(b_new, axis=-1) == 1) & np.all(
-                            np.isclose(b_new, e_rows, atol=1e-6), axis=-1
+                            np.isclose(b_new, e_rows, rtol=0.0, atol=1e-7), axis=-1
                         )
                         if is_one_e.any():
                             b_new[is_one_e] = e_rows[is_one_e]
                         ly.B[h, q_idx] = b_new
-                        ly.gamma[h, q_idx] = (ly.gamma[h, q_idx].astype(np.float64) * nb_nz * sgn).astype(np.float32)
+                        ly.gamma[h, q_idx] = g_new
 
                 v_h = ly.ov[h, :, 1]
                 w_h = ly.ov[h, :, 2]
@@ -472,9 +570,13 @@ def canonicalize_gauge(
                     wl = w_h[live_ov]
                     dom = np.argmax(np.abs(wl), axis=-1)
                     sgn = np.where(wl[np.arange(len(wl)), dom] >= 0.0, 1.0, -1.0)
-                    nvl = nv[live_ov]
-                    ly.ov[h, live_ov, 1] = ((v_h[live_ov].astype(np.float64) / nvl[:, None]) * sgn[:, None]).astype(np.float32)
-                    ly.ov[h, live_ov, 2] = ((wl.astype(np.float64) * nvl[:, None]) * sgn[:, None]).astype(np.float32)
+                    if rescale:
+                        nvl = nv[live_ov]
+                        ly.ov[h, live_ov, 1] = ((v_h[live_ov].astype(np.float64) / nvl[:, None]) * sgn[:, None]).astype(np.float32)
+                        ly.ov[h, live_ov, 2] = ((wl.astype(np.float64) * nvl[:, None]) * sgn[:, None]).astype(np.float32)
+                    else:
+                        ly.ov[h, live_ov, 1] = (v_h[live_ov].astype(np.float64) * sgn[:, None]).astype(np.float32)
+                        ly.ov[h, live_ov, 2] = (wl.astype(np.float64) * sgn[:, None]).astype(np.float32)
                 if not _head_alive(ly, h):
                     _zero_head(ly, h)
             else:  # bgdn
@@ -486,8 +588,12 @@ def canonicalize_gauge(
                     qc = ly.q_conv[h, q_idx]
                     dom_q = qc[np.arange(len(q_idx)), np.argmax(np.abs(qc), axis=-1)]
                     sgn_q = np.where(dom_q < 0.0, -1.0, 1.0)
-                    ly.q[h, q_idx] = ((ly.q[h, q_idx].astype(np.float64) / nq[q_idx, None]) * sgn_q[:, None]).astype(np.float32)
-                    ly.q_conv[h, q_idx] = ((qc.astype(np.float64) * nq[q_idx, None]) * sgn_q[:, None]).astype(np.float32)
+                    if rescale:
+                        ly.q[h, q_idx] = ((ly.q[h, q_idx].astype(np.float64) / nq[q_idx, None]) * sgn_q[:, None]).astype(np.float32)
+                        ly.q_conv[h, q_idx] = ((qc.astype(np.float64) * nq[q_idx, None]) * sgn_q[:, None]).astype(np.float32)
+                    else:
+                        ly.q[h, q_idx] = (ly.q[h, q_idx].astype(np.float64) * sgn_q[:, None]).astype(np.float32)
+                        ly.q_conv[h, q_idx] = (qc.astype(np.float64) * sgn_q[:, None]).astype(np.float32)
                 nk = np.linalg.norm(ly.k[h].astype(np.float64), axis=-1)
                 kl = nk > 0.0
                 if kl.any():
@@ -495,8 +601,12 @@ def canonicalize_gauge(
                     kc = ly.k_conv[h, k_idx]
                     dom_k = kc[np.arange(len(k_idx)), np.argmax(np.abs(kc), axis=-1)]
                     sgn_k = np.where(dom_k < 0.0, -1.0, 1.0)
-                    ly.k[h, k_idx] = ((ly.k[h, k_idx].astype(np.float64) / nk[k_idx, None]) * sgn_k[:, None]).astype(np.float32)
-                    ly.k_conv[h, k_idx] = ((kc.astype(np.float64) * nk[k_idx, None]) * sgn_k[:, None]).astype(np.float32)
+                    if rescale:
+                        ly.k[h, k_idx] = ((ly.k[h, k_idx].astype(np.float64) / nk[k_idx, None]) * sgn_k[:, None]).astype(np.float32)
+                        ly.k_conv[h, k_idx] = ((kc.astype(np.float64) * nk[k_idx, None]) * sgn_k[:, None]).astype(np.float32)
+                    else:
+                        ly.k[h, k_idx] = (ly.k[h, k_idx].astype(np.float64) * sgn_k[:, None]).astype(np.float32)
+                        ly.k_conv[h, k_idx] = (kc.astype(np.float64) * sgn_k[:, None]).astype(np.float32)
                 nv = np.linalg.norm(ly.ov[h, :, 1].astype(np.float64), axis=-1)
                 dead_v = (nv == 0.0) | (~ly.v_conv[h].any(axis=-1))
                 if dead_v.any():
@@ -508,23 +618,20 @@ def canonicalize_gauge(
                     vc = ly.v_conv[h, v_idx]
                     dom_v = vc[np.arange(len(v_idx)), np.argmax(np.abs(vc), axis=-1)]
                     sgn_v = np.where(dom_v < 0.0, -1.0, 1.0)
-                    ly.ov[h, v_idx, 1] = ((ly.ov[h, v_idx, 1].astype(np.float64) / nv[v_idx, None]) * sgn_v[:, None]).astype(np.float32)
-                    ly.v_conv[h, v_idx] = ((vc.astype(np.float64) * nv[v_idx, None]) * sgn_v[:, None]).astype(np.float32)
+                    if rescale:
+                        ly.ov[h, v_idx, 1] = ((ly.ov[h, v_idx, 1].astype(np.float64) / nv[v_idx, None]) * sgn_v[:, None]).astype(np.float32)
+                        ly.v_conv[h, v_idx] = ((vc.astype(np.float64) * nv[v_idx, None]) * sgn_v[:, None]).astype(np.float32)
+                    else:
+                        ly.ov[h, v_idx, 1] = (ly.ov[h, v_idx, 1].astype(np.float64) * sgn_v[:, None]).astype(np.float32)
+                        ly.v_conv[h, v_idx] = (vc.astype(np.float64) * sgn_v[:, None]).astype(np.float32)
                     zero_w = live_v & (~ly.ov[h, :, 2].any(axis=-1))
                     if zero_w.any():
                         ly.ov[h, zero_w, 0] = 0.0
                 # Exact 0-KL constant-alpha gauge: when a_read == 0, fold (A_log, dt_bias) into A_log = 0
                 if not ly.a_read[h].any() and float(ly.A_log[h]) != 0.0:
-                    dt_b = float(ly.dt_bias[h])
-                    sp = dt_b if dt_b > 20.0 else math.log1p(math.exp(max(dt_b, -50.0)))
-                    g_abs = math.exp(float(ly.A_log[h])) * sp
-                    ly.A_log[h] = np.float32(0.0)
-                    if g_abs <= 1e-10:
-                        ly.dt_bias[h] = np.float32(-25.0)
-                    elif g_abs > 20.0:
-                        ly.dt_bias[h] = np.float32(g_abs)
-                    else:
-                        ly.dt_bias[h] = np.float32(math.log(math.expm1(g_abs)))
+                    _fold_bgdn_const_alpha(ly, h)
+                if not _head_alive(ly, h):
+                    _zero_head(ly, h)
 
         if M > 0:
             ng = np.linalg.norm(ly.mlp[:, 0].astype(np.float64), axis=-1)
@@ -538,9 +645,13 @@ def canonicalize_gauge(
                 wm = ly.mlp[live_m, 2]
                 dom = np.argmax(np.abs(wm), axis=-1)
                 sgn = np.where(wm[np.arange(len(wm)), dom] >= 0.0, 1.0, -1.0)
-                nul = nu[live_m]
-                ly.mlp[live_m, 1] = ((ly.mlp[live_m, 1].astype(np.float64) / nul[:, None]) * sgn[:, None]).astype(np.float32)
-                ly.mlp[live_m, 2] = ((wm.astype(np.float64) * nul[:, None]) * sgn[:, None]).astype(np.float32)
+                if rescale:
+                    nul = nu[live_m]
+                    ly.mlp[live_m, 1] = ((ly.mlp[live_m, 1].astype(np.float64) / nul[:, None]) * sgn[:, None]).astype(np.float32)
+                    ly.mlp[live_m, 2] = ((wm.astype(np.float64) * nul[:, None]) * sgn[:, None]).astype(np.float32)
+                else:
+                    ly.mlp[live_m, 1] = (ly.mlp[live_m, 1].astype(np.float64) * sgn[:, None]).astype(np.float32)
+                    ly.mlp[live_m, 2] = (wm.astype(np.float64) * sgn[:, None]).astype(np.float32)
 
         # Diagonalize B_h on every live head (exact 0-KL Q/K-channel permutation)
         for h in range(H):
@@ -553,7 +664,7 @@ def canonicalize_gauge(
                         b_rows = ly.B[h, q_idx]
                         e_rows = eye_D[q_idx]
                         is_one_e = (np.count_nonzero(b_rows, axis=-1) == 1) & np.all(
-                            np.isclose(b_rows, e_rows, atol=1e-6), axis=-1
+                            np.isclose(b_rows, e_rows, rtol=0.0, atol=1e-7), axis=-1
                         )
                         if is_one_e.any():
                             ly.B[h, q_idx[is_one_e]] = e_rows[is_one_e]
@@ -574,7 +685,7 @@ def canonicalize_gauge(
                         b_rows = ly.B[h, q_idx]
                         e_rows = eye_D[q_idx]
                         is_one_e = (np.count_nonzero(b_rows, axis=-1) == 1) & np.all(
-                            np.isclose(b_rows, e_rows, atol=1e-6), axis=-1
+                            np.isclose(b_rows, e_rows, rtol=0.0, atol=1e-7), axis=-1
                         )
                         if is_one_e.any():
                             ly.B[h, q_idx[is_one_e]] = e_rows[is_one_e]
@@ -599,36 +710,107 @@ def canonicalize_gauge(
     return out
 
 
-def _finalize_stage_gauge(lst: Listing, out: Listing, init_out: Listing) -> Listing:
-    """Canonicalize ONLY layers modified by a stage (already private copies, never aliasing `init_out`)."""
+def _finalize_stage_gauge(lst: Listing, out: Listing, init_out: Listing, *, ok_fn=None) -> Listing:
+    """Canonicalize ONLY layers modified by a stage (already private copies, never aliasing `init_out`),
+    and sync `ev.cur_prep` / `ev.cur_layer_valid_upto` on edited layers when `ok_fn` is `_BoundOk`.
+    Under low-precision BF16/FP16 evaluation (or zero-budget strict gates), verifies acceptance on `ok_fn`."""
     if out is init_out:
         return lst
     edited = [l for l, ly in enumerate(out.layers) if ly is not init_out.layers[l]]
-    return canonicalize_gauge(out, center_reads=False, _copy_io=False, in_place=True, layers=edited)
+    if not edited:
+        return out
+    low_prec = isinstance(ok_fn, _BoundOk) and ok_fn.ev.dtype in (torch.bfloat16, torch.float16)
+    strict_gate = False
+    if isinstance(ok_fn, _BoundOk):
+        ev_g = ok_fn.ev
+        frac_g = ok_fn.frac
+        if (
+            ev_g._metrics_stale
+            or (ev_g.max_kl is not None and (ev_g.max_kl <= 0.0 or ev_g.max_kl * frac_g < 1e-4))
+            or (ev_g.max_tail_kl is not None and (ev_g.max_tail_kl <= 0.0 or ev_g.max_tail_kl * frac_g < 1e-4))
+            or (
+                ev_g.scalar
+                and ev_g.min_score is not None
+                and (ev_g.min_score >= 1.0 or (1.0 - ev_g.min_score) * frac_g < 1e-4)
+            )
+        ):
+            strict_gate = True
+        else:
+            cur_sc, cur_mkl, cur_tkl = ev_g.cur_metrics
+            if (
+                ev_g.max_kl is not None
+                and cur_mkl is not None
+                and (ev_g.max_kl * frac_g - cur_mkl) < 1e-4
+            ) or (
+                ev_g.max_tail_kl is not None
+                and cur_tkl is not None
+                and (ev_g.max_tail_kl * frac_g - cur_tkl) < 1e-4
+            ) or (
+                ev_g.scalar
+                and ev_g.min_score is not None
+                and cur_sc is not None
+                and (cur_sc - (1.0 - (1.0 - ev_g.min_score) * frac_g)) < 1e-4
+            ):
+                strict_gate = True
+    if low_prec or strict_gate:
+        cand = canonicalize_gauge(
+            out, center_reads=False, rescale=(not low_prec), _copy_io=False, in_place=False, layers=edited
+        )
+        site_min = f"L{min(edited)} attn"
+        if _ok(ok_fn, cand, start_site=site_min, edit_layers=edited):
+            _accept(ok_fn, cand, start_site=site_min)
+            return cand
+        return out
+    res = canonicalize_gauge(out, center_reads=False, _copy_io=False, in_place=True, layers=edited)
+    if isinstance(ok_fn, _BoundOk):
+        ev = ok_fn.ev
+        if ev.cur_lst is res:
+            if ev.cur_prep is not None:
+                ev.cur_prep = ev.cur_prep.with_layers(edited, res, logits_only=True)
+                ev._io_ref = ev._io_only_ref(res, ev.cur_prep)
+            min_si = ev.order[f"L{min(edited)} attn"]
+            ev.cur_resid_valid_upto = min(ev.cur_resid_valid_upto, min_si)
+            ev.cur_layer_valid_upto = min(ev.cur_layer_valid_upto, min_si - 1)
+            ev.cur_logits = None
+            ev.cur_hidden = None
+            ev._metrics_stale = True
+    return res
 
 
 def _constant_anchor_slot_from_resid(r_emb: torch.Tensor, d: int) -> int | None:
-    """Slot with a genuinely near-constant nonzero mean embedding (`one_slot`) from `[B, T, d]`."""
+    """Slot with a genuinely near-constant nonzero mean embedding (`one_slot`) from `[B, T, d]`.
+    Requires strict constancy (`sd < 0.2 * |mu|`) so varying input coordinates are never misread."""
     emb = r_emb.reshape(-1, d).float()
     mu = _np32(emb.mean(0))
-    sd = _np32(emb.std(0))
+    sd = _np32(emb.std(0, unbiased=False))
     abs_mu = np.abs(mu)
     max_rms = float(np.sqrt(np.mean(mu * mu + sd * sd)))
     if max_rms <= 1e-6:
         return None
     strong = abs_mu > 1e-3 * max_rms
-    # Prefer strictly near-constant slots (`sd < 0.2 * |mu|`), picking largest `|mu|`
     strict = strong & (sd < 0.2 * abs_mu)
     if strict.any():
         idx = np.flatnonzero(strict)
         return int(idx[int(np.argmax(abs_mu[idx]))])
-    # Mild fallback (`sd < 0.5 * |mu|`), maximizing signal-to-variation ratio
-    mild = strong & (sd < 0.5 * abs_mu)
-    if mild.any():
-        idx = np.flatnonzero(mild)
-        score = abs_mu[idx] / (sd[idx] + 0.1 * abs_mu[idx])
-        return int(idx[int(np.argmax(score))])
     return None
+
+
+def _site_constant_slot(nr_site: torch.Tensor) -> tuple[int, float] | None:
+    """Find a genuinely constant nonzero slot `(slot_idx, mean_val)` directly on a site's
+    post-RMSNorm residual `nr_site` (`[B, Tq, d]`). Checks both `|mean| >= 0.05` and
+    `std < 0.10 * |mean|` so slots overwritten with varying signal upstream are rejected, while
+    constant directions created by earlier layers (even on zero-mean embeddings) are discovered."""
+    flat = nr_site.reshape(-1, nr_site.shape[-1]).float()
+    mu = _np32(flat.mean(0))
+    sd = _np32(flat.std(0, unbiased=False))
+    abs_mu = np.abs(mu)
+    ok = (abs_mu >= 0.05) & (sd < 0.10 * abs_mu)
+    if not ok.any():
+        return None
+    idx = np.flatnonzero(ok)
+    cv = sd[idx] / abs_mu[idx]
+    best = idx[int(np.lexsort((-abs_mu[idx], np.round(cv, 3)))[0])]
+    return int(best), float(mu[best])
 
 
 def _constant_anchor_slot(run: Run, d: int) -> int | None:
@@ -687,9 +869,9 @@ def _prune_bgdn_ov_layer(
             kept_h = np.flatnonzero(was_live_m[h] & keep_m[h]).tolist()
             if kept_h:
                 was_live_h = np.flatnonzero(was_live_m[h]).tolist()
-                o_h = o_l[:, :, h]
-                tot = o_h[..., was_live_h].pow(2).sum(dim=-1).mean() * (1.0 / D)
-                kept_e = o_h[..., kept_h].pow(2).sum(dim=-1).mean() * (1.0 / D)
+                o_h = o_l[:, :, h].float()
+                tot = o_h[..., was_live_h].square().sum(dim=-1).mean() * (1.0 / D)
+                kept_e = o_h[..., kept_h].square().sum(dim=-1).mean() * (1.0 / D)
                 ratio = float(torch.sqrt((kept_e + EPS) / (tot + EPS)).item())
                 if ratio != 1.0:
                     w_live = kept_h
@@ -727,8 +909,8 @@ def _prune_k_head(
     if compensate and ly.mixer == "btga":
         nr = _norm_resid(run, f"L{l} attn") if nr_a is None else nr_a
         Wk = _to_like(ly.k[h], nr)
-        ks = F.silu(nr @ Wk.T)
-        ks_sq = ks.pow(2)
+        ks = F.silu(nr @ Wk.T).float()
+        ks_sq = ks.square()
         tot = ks_sq.mean()
         kept_sum = ks_sq[..., keep_idx].sum(dim=-1).mean() * (1.0 / D)
         comp = float(torch.sqrt((kept_sum + EPS) / (tot + EPS)).item())
@@ -776,8 +958,8 @@ def _prune_q_head(
         nr = _norm_resid(run, f"L{l} attn") if nr_a is None else nr_a
         at = slice(-1, None) if (out.readout == "last" and l == out.n_layers - 1) else slice(None)
         Wq = _to_like(ly.q[h], nr)
-        qs = F.silu(nr[:, at] @ Wq.T)
-        qs_sq = qs.pow(2)
+        qs = F.silu(nr[:, at] @ Wq.T).float()
+        qs_sq = qs.square()
         tot = qs_sq.mean()
         kept_sum = qs_sq[..., keep_idx].sum(dim=-1).mean() * (1.0 / D)
         comp = float(torch.sqrt((kept_sum + EPS) / (tot + EPS)).item())
@@ -794,37 +976,53 @@ def _prune_q_head(
     return out
 
 
-def _basis_is_unprivileged(acts: torch.Tensor, *, n_rot: int = 4) -> bool:
+def _basis_is_unprivileged(acts: torch.Tensor, *, n_rot: int = 8) -> bool:
     """Return True iff activations `[N, k]` show no excess-kurtosis basis privilege over
-    deterministic Haar orthogonal rotations (same metric as `inspect.py`)."""
+    deterministic Haar orthogonal rotations (two-sided: protects both super-Gaussian sparse bases
+    and sub-Gaussian binary/box bases such as `+-1` features). Subsamples rows to `<= 4096` and
+    rotates one Haar matrix at a time so wide MLP layers (`k = 2752`) stay under ~90 MB."""
     k = acts.shape[-1]
     if k <= 1:
         return True
-    acts_cpu = acts.detach().cpu().double()
-    raw_k = excess_kurtosis(acts_cpu)
+    a = acts.detach()
+    n_rows = int(a.shape[0])
+    if n_rows > 4096:
+        idx = torch.linspace(0, n_rows - 1, 4096, device=a.device).long()
+        a = a.index_select(0, idx)
+    use_dev = a.device if (a.device.type != "cpu" and k >= 32) else torch.device("cpu")
+    calc_dt = torch.float32 if (use_dev.type == "mps" or k >= 32) else torch.float64
+    a_work = a.to(device=use_dev, dtype=calc_dt)
+    raw_k = excess_kurtosis(a_work).cpu().double()
     raw_v = raw_k[~torch.isnan(raw_k)]
     if raw_v.numel() == 0:
         return True
     raw_med = float(torch.quantile(raw_v, 0.5).item())
     raw_p90 = float(torch.quantile(raw_v, 0.9).item())
     raw_max = float(raw_v.max().item())
+    raw_p10 = float(torch.quantile(raw_v, 0.1).item())
+    raw_min = float(raw_v.min().item())
 
-    gen = torch.Generator().manual_seed(0)
-    rots = [random_orthogonal(k, generator=gen) for _ in range(n_rot)]
-    R_all = torch.cat(rots, dim=1)
-    all_rk = excess_kurtosis(acts_cpu @ R_all).reshape(n_rot, k)
-    rot_meds, rot_p90s, rot_maxs = [], [], []
-    for ri in range(n_rot):
-        rv = all_rk[ri][~torch.isnan(all_rk[ri])]
+    gen = torch.Generator(device=use_dev if use_dev.type == "cuda" else "cpu").manual_seed(0)
+    rot_meds, rot_p90s, rot_maxs, rot_p10s, rot_mins = [], [], [], [], []
+    for _ in range(n_rot):
+        R = random_orthogonal(k, generator=gen, dtype=calc_dt, device=use_dev)
+        rk = excess_kurtosis(a_work @ R).cpu().double()
+        rv = rk[~torch.isnan(rk)]
         if rv.numel() == 0:
             continue
         rot_meds.append(float(torch.quantile(rv, 0.5).item()))
         rot_p90s.append(float(torch.quantile(rv, 0.9).item()))
         rot_maxs.append(float(rv.max().item()))
+        rot_p10s.append(float(torch.quantile(rv, 0.1).item()))
+        rot_mins.append(float(rv.min().item()))
     if not rot_meds:
         return True
     r_med = float(np.mean(rot_meds))
     r_p90 = float(np.mean(rot_p90s))
     r_max = float(np.mean(rot_maxs))
-    return (raw_med <= r_med + 0.25) and (raw_p90 <= r_p90 + 0.50) and (raw_max <= max(3.0, r_max + 1.5))
+    r_p10 = float(np.mean(rot_p10s))
+    r_min = float(np.mean(rot_mins))
+    super_ok = (raw_med <= r_med + 0.25) and (raw_p90 <= r_p90 + 0.50) and (raw_max <= max(3.0, r_max + 1.5))
+    sub_ok = (raw_med >= r_med - 0.25) and (raw_p10 >= r_p10 - 0.50) and (raw_min >= min(-0.5, r_min - 0.75))
+    return super_ok and sub_ok
 

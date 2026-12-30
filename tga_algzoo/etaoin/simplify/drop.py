@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -41,11 +41,27 @@ from ..asm import (
 from ..interp import PreparedLayer, _route_bank, br_state_with_delta
 
 from .bgdn_drop import _drop_units_with_mean_absorb, _prune_bgdn_controls_and_convs
-from .eval import _BoundOk, _FastEval, _accept, _get_run, _np32, _np64, _ok, _to_like
+from .eval import (
+    _BoundOk,
+    _FastEval,
+    _accept,
+    _bisect_step_tol,
+    _drop_tail_adaptive,
+    _get_run,
+    _init_resid_0,
+    _layer_attn_cache,
+    _np32,
+    _np64,
+    _ok,
+    _route_br_sublayer,
+    _silu_f32,
+    _step_attn_sublayer,
+    _step_skipped_layer_resid,
+    _to_like,
+)
 from .gauge import (
     _cleanup_dead_kq,
-    _constant_anchor_slot,
-    _constant_anchor_slot_from_resid,
+    _embed_bias_absorb_allowed,
     _eye_row,
     _head_alive,
     _mixer_alive,
@@ -53,6 +69,7 @@ from .gauge import (
     _prune_bgdn_ov_layer,
     _prune_k_head,
     _prune_q_head,
+    _site_constant_slot,
     _zero_btga_qk,
     _zero_head,
     _zero_k_unit,
@@ -60,7 +77,6 @@ from .gauge import (
     _zero_ov_unit,
     _zero_q_unit,
 )
-from .eval import _bisect_step_tol, _init_resid_0, _route_br_sublayer, _silu_f32, _step_attn_sublayer, _step_skipped_layer_resid
 
 def _stage_coarse_drop(
     lst: Listing,
@@ -68,70 +84,89 @@ def _stage_coarse_drop(
     ok_fn,
     *,
     layer_set: set[int] | None = None,
+    seq_len: int | None = None,
 ) -> Listing:
     """Stage 2a: RelP-ordered drop of unused `pos`, dead sublayers (including cancelling pairs),
-    uniform bTGA heads, dead heads, and depleted head-finish cleanup."""
+    uniform bTGA heads, constant-QK bGDN heads, and dead heads."""
     out = lst
     L, M = out.n_layers, out.mlp_dim
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
+    low_prec_2a = (ev is not None) and (ev.dtype in (torch.bfloat16, torch.float16))
     frac_c = ok_fn.frac if isinstance(ok_fn, _BoundOk) else 1.0
     max_step_kl_c = ok_fn.max_step_kl if isinstance(ok_fn, _BoundOk) else None
     use_br = out.routing_block_size > 0
 
-    if layer_set is None and out.pos_embed and out.pos.any():
-        c = out.copy(layers=(), copy_io=True)
-        c.pos[:] = 0.0
-        if _ok(ok_fn, c):
-            out = c
-            _accept(ok_fn, out)
-        elif out.vocab is not None:
-            # Constant positional bias on a discrete task folds cleanly into token embeddings
-            c = out.copy(layers=(), copy_io=True)
-            pos_mu = c.pos.astype(np.float64).mean(axis=0, keepdims=True)
-            c.embed = (c.embed.astype(np.float64) + pos_mu).astype(np.float32)
-            c.pos[:] = 0.0
+    if layer_set is None and out.pos_embed and out.pos is not None:
+        T_cal = min(
+            int(out.pos.shape[0]),
+            int(seq_len) if seq_len is not None else (int(ev.x.shape[1]) if ev is not None else int(out.pos.shape[0])),
+        )
+        if T_cal > 0 and out.pos[:T_cal].any():
+            c = out.copy(layers=(), copy_io=False)
+            c.pos = out.pos.copy()
+            c.pos[:T_cal] = 0.0
             if _ok(ok_fn, c):
                 out = c
                 _accept(ok_fn, out)
-        if out.pos.any():
-            # On compact discrete tasks, fold exact 0-KL median positional offset into `embed` so
-            # BOS/EOS-only models expose zero rows in `pos` before per-position pruning!
-            if out.vocab is not None and out.vocab <= 256:
-                pos_med = np.median(out.pos.astype(np.float64), axis=0, keepdims=True)
-                if np.abs(pos_med).max() > 1e-6:
-                    c_med = out.copy(layers=(), copy_io=True)
-                    c_med.embed = (c_med.embed.astype(np.float64) + pos_med).astype(np.float32)
-                    c_med.pos = (c_med.pos.astype(np.float64) - pos_med).astype(np.float32)
-                    c_med.pos[np.abs(c_med.pos) < 1e-6] = 0.0
-                    if (
-                        float(np.square(c_med.pos.astype(np.float64)).sum())
-                        < 0.99 * float(np.square(out.pos.astype(np.float64)).sum())
-                        and _ok(ok_fn, c_med)
-                    ):
-                        out = c_med
-                        _accept(ok_fn, out)
-            # Per-position pruning by ascending row norm (e.g. BOS-only pos[0] with pos[1:] -> 0)
-            live_p = np.flatnonzero(out.pos.any(axis=-1))
-            if len(live_p) > 1:
-                p_nrm = np.linalg.norm(out.pos[live_p].astype(np.float64), axis=-1)
-                ord_p = live_p[np.argsort(p_nrm, kind="stable")]
-                lo_p, hi_p, best_p = 1, len(ord_p) - 1, None
-                while lo_p <= hi_p:
-                    mid_p = (lo_p + hi_p) // 2
-                    c = out.copy(layers=(), copy_io=True)
-                    c.pos[ord_p[:mid_p]] = 0.0
+            elif out.vocab is not None:
+                # Constant positional bias on a discrete task folds cleanly into token embeddings
+                pos_view = out.pos[:T_cal]
+                pos_mu = pos_view.astype(np.float64).mean(axis=0, keepdims=True)
+                if _embed_bias_absorb_allowed(out.embed, pos_mu[0]):
+                    c = out.copy(layers=(), copy_io=False)
+                    c.embed = (out.embed.astype(np.float64) + pos_mu).astype(np.float32)
+                    c.pos = out.pos.copy()
+                    c.pos[:T_cal] = 0.0
                     if _ok(ok_fn, c):
-                        best_p = c
-                        lo_p = mid_p + 1
-                    else:
-                        hi_p = mid_p - 1
-                if best_p is not None:
-                    out = best_p
-                    _accept(ok_fn, out)
+                        out = c
+                        _accept(ok_fn, out)
+            if out.pos[:T_cal].any():
+                # Fold exact 0-KL median positional offset into `embed` when the nnz/size guard allows,
+                # exposing zero rows in `pos[:T_cal]` (e.g. BOS/EOS-only models) before per-position pruning.
+                if out.vocab is not None:
+                    pos_view = out.pos[:T_cal]
+                    pos_med = np.median(pos_view.astype(np.float64), axis=0, keepdims=True)
+                    if np.abs(pos_med).max() > 1e-6 and _embed_bias_absorb_allowed(out.embed, pos_med[0]):
+                        c_med = out.copy(layers=(), copy_io=False)
+                        c_med.embed = (out.embed.astype(np.float64) + pos_med).astype(np.float32)
+                        c_med.pos = out.pos.copy()
+                        c_med_view = (pos_view.astype(np.float64) - pos_med).astype(np.float32)
+                        c_med_view[np.abs(c_med_view) < 1e-6] = 0.0
+                        c_med.pos[:T_cal] = c_med_view
+                        if (
+                            float(np.square(c_med_view.astype(np.float64)).sum())
+                            < 0.99 * float(np.square(pos_view.astype(np.float64)).sum())
+                            and _ok(ok_fn, c_med)
+                        ):
+                            out = c_med
+                            _accept(ok_fn, out)
+                # Per-position pruning in descending norm order via `_drop_tail_adaptive` so a single
+                # small-norm load-bearing position at the tail never blocks dropping other dead positions.
+                live_p = np.flatnonzero(out.pos[:T_cal].any(axis=-1))
+                if len(live_p) > 1:
+                    p_nrm = np.linalg.norm(out.pos[live_p].astype(np.float64), axis=-1)
+                    ord_p = live_p[np.argsort(-p_nrm, kind="stable")]
+
+                    def _try_pos_mask(keep_m: np.ndarray) -> Listing | None:
+                        # All-zero `pos[:T_cal]` was already tried above; never waste an eval on `not keep_m.any()`.
+                        if not keep_m.any():
+                            return None
+                        drop_p = ord_p[~keep_m]
+                        if len(drop_p) == 0:
+                            return None
+                        c_p = out.copy(layers=(), copy_io=False)
+                        c_p.pos = out.pos.copy()
+                        c_p.pos[drop_p] = 0.0
+                        return c_p if _ok(ok_fn, c_p) else None
+
+                    _, best_p = _drop_tail_adaptive(len(ord_p), _try_pos_mask, min_keep=0)
+                    if best_p is not None:
+                        out = best_p
+                        _accept(ok_fn, out)
 
     if layer_set is None and out.val_bias is not None and out.val_bias.any():
-        c = out.copy(layers=(), copy_io=True)
-        c.val_bias[:] = 0.0
+        c = out.copy(layers=(), copy_io=False)
+        c.val_bias = np.zeros_like(out.val_bias)
         if _ok(ok_fn, c):
             out = c
             _accept(ok_fn, out)
@@ -144,7 +179,6 @@ def _stage_coarse_drop(
             sublayers.append((float(scores["ov"][l].sum()), l, "attn"))
         if M > 0 and ly.mlp.any():
             sublayers.append((float(scores["mlp"][l].sum()), l, "mlp"))
-    sublayers.sort(key=lambda t: (t[0], t[1]))
 
     def _zero_sub(c: Listing, l: int, kind: str) -> None:
         if kind == "mlp":
@@ -163,6 +197,7 @@ def _stage_coarse_drop(
             ev.cur_hidden = None
         ev.cur_metrics = met
         ev._metrics_stale = False
+        ev._last_ok = None
         if ev.cur_prep is not None:
             ev.cur_prep = ev.cur_prep.with_layer(l_idx, new_out.layers[l_idx], new_out, part=part, logits_only=True)
         if ev.cur_run is not None:
@@ -171,52 +206,93 @@ def _stage_coarse_drop(
             ev.cur_layer_valid_upto = min(ev.cur_layer_valid_upto, si - 1)
 
     run_2a: Run | None = None
-    for _, l, kind in sublayers:
-        ly = out.layers[l]
-        if (kind == "mlp" and not ly.mlp.any()) or (kind == "attn" and not _mixer_alive(ly)):
-            continue
-        site = f"L{l} {kind}"
-        if ev is not None:
-            if run_2a is None:
-                run_2a = ev.ensure_run(out)
-            w_key = "mlp write" if kind == "mlp" else "attn write"
-            if w_key in run_2a.layers[l]:
-                w_sub = run_2a.layers[l][w_key]
-                if use_br:
-                    next_site, br_cand = br_state_with_delta(out, run_2a, site, -w_sub)
-                    ok_s, res_s = ev.check_from_br(
-                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
-                    )
-                else:
-                    next_site = (
-                        f"L{l} mlp"
-                        if (kind == "attn" and M > 0)
-                        else (f"L{l + 1} attn" if l + 1 < L else "output")
-                    )
-                    at_l = slice(-1, None) if (kind == "attn" and out.readout == "last" and l == L - 1) else slice(None)
-                    r_next = run_2a.resid[site][:, at_l] if kind == "attn" else run_2a.resid[site]
-                    inj_s = ev._inject_at(l, kind, int(r_next.shape[1]))
-                    if inj_s is not None:
-                        r_next = r_next + inj_s
-                    ok_s, res_s = ev.check_from_resid(
-                        r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
-                    )
-                if ok_s:
-                    c = out.copy(layers={l}, copy_io=False)
-                    _zero_sub(c, l, kind)
-                    out = c
-                    _accept_fast_2a(out, res_s, ev._last_metrics, l, site, kind)
-                    run_2a = None
-                continue
-        c = out.copy(layers={l}, copy_io=False)
-        _zero_sub(c, l, kind)
-        if _ok(ok_fn, c, start_site=site, edit_layer=l):
-            out = c
-            _accept(ok_fn, out, start_site=site, edit_layer=l)
-            run_2a = None
+    if sublayers:
+        sublayers.sort(key=lambda t: (-t[0], t[1], 0 if t[2] == "attn" else 1))
 
-    # Multi-layer cancelling-pair check on surviving adjacent sublayers (O(L) forwards)
-    surv = []
+        def _try_sub_mask(keep_m: np.ndarray):
+            nonlocal run_2a
+            drop_idx = np.flatnonzero(~keep_m)
+            if len(drop_idx) == 0:
+                return None
+            dropped = [(sublayers[i][1], sublayers[i][2]) for i in drop_idx.tolist()]
+            if len(dropped) == 1 and ev is not None:
+                l_only, kind_only = dropped[0]
+                site_only = f"L{l_only} {kind_only}"
+                if run_2a is None:
+                    run_2a = ev.ensure_run(out, cache_mode="writes_only")
+                w_key = "mlp write" if kind_only == "mlp" else "attn write"
+                if w_key in run_2a.layers[l_only]:
+                    w_sub = run_2a.layers[l_only][w_key]
+                    if use_br:
+                        next_site, br_cand = br_state_with_delta(out, run_2a, site_only, -w_sub)
+                        ok_s, res_s = ev.check_from_br(
+                            br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
+                        )
+                    else:
+                        next_site = (
+                            f"L{l_only} mlp"
+                            if (kind_only == "attn" and M > 0)
+                            else (f"L{l_only + 1} attn" if l_only + 1 < L else "output")
+                        )
+                        at_l = (
+                            slice(-1, None)
+                            if (kind_only == "attn" and out.readout == "last" and l_only == L - 1)
+                            else slice(None)
+                        )
+                        r_next = run_2a.resid[site_only][:, at_l] if kind_only == "attn" else run_2a.resid[site_only]
+                        inj_s = (
+                            ev._inject_post_attn(l_only, M, int(r_next.shape[1]))
+                            if kind_only == "attn"
+                            else ev._inject_at(l_only, kind_only, int(r_next.shape[1]))
+                        )
+                        if inj_s is not None:
+                            r_next = r_next + inj_s
+                        ok_s, res_s = ev.check_from_resid(
+                            r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
+                        )
+                    if ok_s:
+                        return ("fast", l_only, kind_only, res_s, ev._last_metrics, site_only)
+                    return None
+            l_set = {l_i for l_i, _ in dropped}
+            min_l, min_kind = min(dropped, key=lambda lk: (lk[0], 0 if lk[1] == "attn" else 1))
+            site_p = f"L{min_l} {min_kind}"
+            c_p = out.copy(layers=l_set, copy_io=False)
+            ed_map: dict[int, str] = {}
+            for l_i, k_i in dropped:
+                _zero_sub(c_p, l_i, k_i)
+                prev_k = ed_map.get(l_i)
+                ed_map[l_i] = k_i if (prev_k is None or prev_k == k_i) else "both"
+            single_part_edit = len(l_set) == 1 and ed_map[min_l] != "both"
+            ed_kw = {"edit_layer": min_l} if single_part_edit else {"edit_layers": ed_map}
+            if _ok(ok_fn, c_p, start_site=site_p, **ed_kw):
+                return ("full", c_p, site_p, (min_l if single_part_edit else None))
+            return None
+
+        _, best_sub_res = _drop_tail_adaptive(len(sublayers), _try_sub_mask, min_keep=0)
+        if best_sub_res is not None:
+            if best_sub_res[0] == "fast":
+                _, l_only, kind_only, res_s, met_s, site_only = best_sub_res
+                c = out.copy(layers={l_only}, copy_io=False)
+                _zero_sub(c, l_only, kind_only)
+                if low_prec_2a:
+                    if _ok(ok_fn, c, start_site=site_only, edit_layer=l_only):
+                        out = c
+                        _accept(ok_fn, out, start_site=site_only, edit_layer=l_only)
+                        run_2a = None
+                else:
+                    out = c
+                    _accept_fast_2a(out, res_s, met_s, l_only, site_only, kind_only)
+                    run_2a = None
+            else:
+                _, c_p, site_p, edit_l_p = best_sub_res
+                out = c_p
+                _accept(ok_fn, out, start_site=site_p, edit_layer=edit_l_p)
+                run_2a = None
+
+    # Multi-layer cancelling-pair check on surviving sublayers (adjacent AND non-adjacent):
+    # detects anti-correlated write pairs `cos(w_i, w_j) < -0.5` (including high-RelP pairs!)
+    # capped at top 32 most negative pairs, with adjacent-pair fallback when run writes are unavailable.
+    surv: list[tuple[int, str, float]] = []
     for l, ly in enumerate(out.layers):
         if layer_set is not None and l not in layer_set:
             continue
@@ -225,15 +301,81 @@ def _stage_coarse_drop(
         if M > 0 and ly.mlp.any():
             surv.append((l, "mlp", float(scores["mlp"][l].sum())))
     if len(surv) >= 2:
-        med_s = float(np.median([s[2] for s in surv]))
-        for i in range(len(surv) - 1):
-            l1, k1, s1 = surv[i]
-            l2, k2, s2 = surv[i + 1]
-            if s1 > med_s and s2 > med_s:
-                continue
+        cand_pairs: list[tuple[float, tuple[int, str], tuple[int, str]]] = []
+        if ev is not None and run_2a is None:
+            run_2a = ev.ensure_run(out, cache_mode="writes_only")
+        writes_avail = run_2a is not None and all(
+            ("mlp write" if k == "mlp" else "attn write") in run_2a.layers[l]
+            for l, k, _ in surv
+        )
+        if writes_avail:
+            assert run_2a is not None
+            ws = [run_2a.layers[l]["mlp write" if k == "mlp" else "attn write"] for l, k, _ in surv]
+            S_n = len(ws)
+            full_idx = [i for i, w in enumerate(ws) if w.shape[1] > 1]
+            last_idx = [i for i, w in enumerate(ws) if w.shape[1] == 1]
+            if not full_idx:
+                full_idx = last_idx
+                last_idx = []
+            if len(full_idx) >= 2:
+                w0 = ws[full_idx[0]]
+                n_rows = int(w0.shape[0] * w0.shape[1])
+                d_w = int(w0.shape[2])
+                row_chunk = max(256, 2097152 // max(1, len(full_idx) * d_w))
+                G = torch.zeros((len(full_idx), len(full_idx)), dtype=torch.float32, device=w0.device)
+                flats = [ws[i].reshape(n_rows, d_w) for i in full_idx]
+                for r0 in range(0, n_rows, row_chunk):
+                    r1 = min(n_rows, r0 + row_chunk)
+                    X_c = torch.stack([f[r0:r1].reshape(-1).float() for f in flats], dim=0)
+                    G += X_c @ X_c.T
+                G_np = G.cpu().numpy()
+                norms = np.sqrt(np.maximum(np.diag(G_np), 0.0))
+                for a in range(len(full_idx)):
+                    if norms[a] <= 1e-12:
+                        continue
+                    for b in range(a + 1, len(full_idx)):
+                        if norms[b] <= 1e-12:
+                            continue
+                        cos_ab = float(G_np[a, b] / (norms[a] * norms[b]))
+                        if cos_ab < -0.5:
+                            rel_cancel = 1.0 + 2.0 * float(G_np[a, b]) / float(G_np[a, a] + G_np[b, b])
+                            ia, ib = full_idx[a], full_idx[b]
+                            cand_pairs.append((rel_cancel, (surv[ia][0], surv[ia][1]), (surv[ib][0], surv[ib][1])))
+            if last_idx:
+                X_last = torch.stack([ws[i][:, -1:].reshape(-1).float() for i in range(S_n)], dim=0)
+                G_last = (X_last @ X_last.T).cpu().numpy()
+                n_last = np.sqrt(np.maximum(np.diag(G_last), 0.0))
+                last_set = set(last_idx)
+                for i in range(S_n):
+                    if n_last[i] <= 1e-12:
+                        continue
+                    for j in range(i + 1, S_n):
+                        if (i not in last_set and j not in last_set) or n_last[j] <= 1e-12:
+                            continue
+                        cos_ij = float(G_last[i, j] / (n_last[i] * n_last[j]))
+                        if cos_ij < -0.5:
+                            rel_cancel = 1.0 + 2.0 * float(G_last[i, j]) / float(G_last[i, i] + G_last[j, j])
+                            cand_pairs.append((rel_cancel, (surv[i][0], surv[i][1]), (surv[j][0], surv[j][1])))
+            cand_pairs.sort(key=lambda t: t[0])
+            cand_pairs = cand_pairs[:32]
+        else:
+            for i in range(len(surv) - 1):
+                l1, k1, s1 = surv[i]
+                l2, k2, s2 = surv[i + 1]
+                cand_pairs.append((s1 + s2, (l1, k1), (l2, k2)))
+            cand_pairs.sort(key=lambda t: t[0])
+            cand_pairs = cand_pairs[:32]
+
+        for _, (l1, k1), (l2, k2) in cand_pairs:
+            if l1 > l2 or (l1 == l2 and k1 == "mlp" and k2 == "attn"):
+                l1, k1, l2, k2 = l2, k2, l1, k1
             ly1, ly2 = out.layers[l1], out.layers[l2]
-            if ((k1 == "mlp" and not ly1.mlp.any()) or (k1 == "attn" and not _mixer_alive(ly1)) or
-                    (k2 == "mlp" and not ly2.mlp.any()) or (k2 == "attn" and not _mixer_alive(ly2))):
+            if (
+                (k1 == "mlp" and not ly1.mlp.any())
+                or (k1 == "attn" and not _mixer_alive(ly1))
+                or (k2 == "mlp" and not ly2.mlp.any())
+                or (k2 == "attn" and not _mixer_alive(ly2))
+            ):
                 continue
             site = f"L{l1} {k1}"
             c = out.copy(layers={l1, l2}, copy_io=False)
@@ -245,82 +387,40 @@ def _stage_coarse_drop(
                 _accept(ok_fn, out, start_site=site)
                 run_2a = None
 
-    # Try uniform heads on bTGA layers (all Q/K dropped, B = I, gamma = 1)
+    # Try uniform heads on bTGA layers (all Q/K dropped, B = I, gamma = 1) via scale-agnostic `_drop_tail_adaptive`
     qk_heads = [
         (float(scores["q"][l, h, : ly.head_dim].sum() + scores["k"][l, h, : ly.head_dim].sum()), l, h)
         for l, ly in enumerate(out.layers) if ly.mixer == "btga" and (layer_set is None or l in layer_set)
         for h in range(ly.heads)
         if _head_alive(ly, h) and (ly.q[h].any() or ly.k[h].any())
     ]
-    qk_heads.sort(key=lambda t: (t[0], t[1]))
-    if len(qk_heads) < 16:
-        for _, l, h in qk_heads:
-            site = f"L{l} attn"
-            c = out.copy(layers={l}, copy_io=False)
-            _zero_btga_qk(c.layers[l], h)
-            if _ok(ok_fn, c, start_site=site, edit_layer=l):
-                out = c
-                _accept(ok_fn, out, start_site=site, edit_layer=l)
-                run_2a = None
-    else:
-        # W2b: RelP-ordered probe-1 + bisection + bounded max_miss=3 tail scan on large head counts
-        def _try_unif_prefix(pref: list[tuple[float, int, int]]) -> tuple[Listing, str] | None:
-            l_set = {l_i for _, l_i, _ in pref}
+    if qk_heads:
+        qk_heads.sort(key=lambda t: (-t[0], t[1], t[2]))
+
+        def _try_unif_mask(keep_m: np.ndarray) -> tuple[Listing, str, int | None] | None:
+            drop_idx = np.flatnonzero(~keep_m)
+            if len(drop_idx) == 0:
+                return None
+            l_set = {qk_heads[i][1] for i in drop_idx.tolist()}
             min_l = min(l_set)
             site_p = f"L{min_l} attn"
             c_p = out.copy(layers=l_set, copy_io=False)
-            for _, l_i, h_i in pref:
+            for i in drop_idx.tolist():
+                _, l_i, h_i = qk_heads[i]
                 _zero_btga_qk(c_p.layers[l_i], h_i)
             ed_kw = {"edit_layer": min_l} if len(l_set) == 1 else {"edit_layers": {l_i: "attn" for l_i in l_set}}
             if _ok(ok_fn, c_p, start_site=site_p, **ed_kw):
-                return c_p, site_p
+                return c_p, site_p, (min_l if len(l_set) == 1 else None)
             return None
 
-        best_k_u = 0
-        best_u_res: tuple[Listing, str] | None = None
-        failed_u_k: set[int] = set()
-        r1_u = _try_unif_prefix(qk_heads[:1])
-        if r1_u is not None:
-            best_k_u = 1
-            best_u_res = r1_u
-            lo_u, hi_u = 2, len(qk_heads)
-            while lo_u <= hi_u:
-                mid_u = (lo_u + hi_u) // 2
-                rm_u = _try_unif_prefix(qk_heads[:mid_u])
-                if rm_u is not None:
-                    best_k_u = mid_u
-                    best_u_res = rm_u
-                    lo_u = mid_u + 1
-                else:
-                    failed_u_k.add(mid_u)
-                    hi_u = mid_u - 1
-        else:
-            failed_u_k.add(1)
-        if best_k_u > 0 and best_u_res is not None:
-            out, site_u = best_u_res
-            _accept(ok_fn, out, start_site=site_u)
+        _, best_u_res = _drop_tail_adaptive(len(qk_heads), _try_unif_mask, min_keep=0)
+        if best_u_res is not None:
+            out, site_u, edit_l_u = best_u_res
+            _accept(ok_fn, out, start_site=site_u, edit_layer=edit_l_u)
             run_2a = None
-        misses_u = 0
-        for idx_u in range(best_k_u, len(qk_heads)):
-            if misses_u >= 3:
-                break
-            if idx_u == best_k_u and (best_k_u + 1) in failed_u_k:
-                misses_u += 1
-                continue
-            _, l, h = qk_heads[idx_u]
-            site = f"L{l} attn"
-            c = out.copy(layers={l}, copy_io=False)
-            _zero_btga_qk(c.layers[l], h)
-            if _ok(ok_fn, c, start_site=site, edit_layer=l):
-                out = c
-                _accept(ok_fn, out, start_site=site, edit_layer=l)
-                run_2a = None
-                misses_u = 0
-            else:
-                misses_u += 1
 
     # Try constant-QK / uniform-recurrence head collapse on bGDN layers (exact bGDN analogue of
-    # uniform bTGA heads: collapses entire Q/K/q_conv/k_conv/B_h to 1-channel `one_slot` pair!)
+    # uniform bTGA heads: collapses entire Q/K/q_conv/k_conv/B_h to 1-channel site-constant pair!)
     bgdn_qk_heads = [
         (float(scores["q"][l, h, : ly.head_dim].sum() + scores["k"][l, h, : ly.head_dim].sum()), l, h)
         for l, ly in enumerate(out.layers) if ly.mixer == "bgdn" and (layer_set is None or l in layer_set)
@@ -336,30 +436,48 @@ def _stage_coarse_drop(
         )
     ]
     if bgdn_qk_heads and ev is not None:
-        if run_2a is None:
-            run_2a = ev.ensure_run(out)
-        one_s_2a = _constant_anchor_slot(run_2a, out.d)
-        if one_s_2a is not None:
-            bgdn_qk_heads.sort(key=lambda t: (t[0], t[1]))
-            prefilter_qk = len(bgdn_qk_heads) > 16
-            bgdn_layer_cache: dict[int, tuple] = {}
-            misses_bgdn = 0
-            for _, l, h in bgdn_qk_heads:
-                if not _head_alive(out.layers[l], h):
-                    continue
-                site = f"L{l} attn"
-                if run_2a is None:
-                    run_2a = ev.ensure_run(out)
-                    bgdn_layer_cache.clear()
-                ly_l = out.layers[l]
-                D_l = ly_l.head_dim
-                is_last_l = out.readout == "last" and l == L - 1
-                at_l = slice(-1, None) if is_last_l else slice(None)
-                if l not in bgdn_layer_cache:
-                    pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
-                    lh = list(pl_l.live_heads)
-                    h_to_hi = {hh: idx for idx, hh in enumerate(lh)}
-                    nr_a_2a = _norm_resid(run_2a, site)
+        layer_qk_sum: dict[int, float] = {}
+        for sc_h, l_i, _ in bgdn_qk_heads:
+            layer_qk_sum[l_i] = layer_qk_sum.get(l_i, 0.0) + sc_h
+        bgdn_qk_heads.sort(key=lambda t: (layer_qk_sum[t[1]], t[1], t[0], t[2]))
+        bgdn_layer_cache: dict[int, tuple] = {}
+        if ev.cur_run is not None and ev.cur_cache_mode != "resid_only":
+            for ld_old in ev.cur_run.layers:
+                ld_old.clear()
+            ev.cur_layer_valid_upto = -1
+            ev.cur_cache_mode = "resid_only"
+        for _, l, h in bgdn_qk_heads:
+            if not _head_alive(out.layers[l], h):
+                continue
+            site = f"L{l} attn"
+            next_site_l = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
+            need_site_l = next_site_l if use_br else site
+            if (
+                run_2a is None
+                or ev.cur_resid_valid_upto < ev.order[need_site_l]
+                or need_site_l not in run_2a.resid
+            ):
+                run_2a = ev.ensure_run(out, resid_site=need_site_l, cache_mode="resid_only")
+                bgdn_layer_cache.clear()
+            elif l not in bgdn_layer_cache:
+                bgdn_layer_cache.clear()
+            ly_l = out.layers[l]
+            D_l = ly_l.head_dim
+            is_last_l = out.readout == "last" and l == L - 1
+            at_l = slice(-1, None) if is_last_l else slice(None)
+            if l not in bgdn_layer_cache:
+                pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
+                lh = list(pl_l.live_heads)
+                h_to_hi = {hh: idx for idx, hh in enumerate(lh)}
+                r_a_2a = run_2a.resid[site]
+                if r_a_2a.device != ev.device or r_a_2a.dtype != ev.dtype:
+                    r_a_2a = r_a_2a.to(device=ev.device, dtype=ev.dtype)
+                nr_a_2a = F.rms_norm(r_a_2a, (out.d,), None, EPS)
+                site_slot = _site_constant_slot(nr_a_2a)
+                if site_slot is None:
+                    bgdn_layer_cache[l] = (None,)
+                else:
+                    one_s_l, nr_one_l = site_slot
                     B_n, T_n = nr_a_2a.shape[0], nr_a_2a.shape[1]
                     Tq_n = 1 if is_last_l else T_n
                     Hl = len(lh)
@@ -370,141 +488,100 @@ def _stage_coarse_drop(
                         qkv_lin, pl_l.qkv_conv_sub, n_heads=Hl, head_dim=D_l, eps=EPS
                     )
                     sig_g_l = torch.sigmoid(nr_a_2a[:, at_l] @ pl_l.W_g_sub.T).reshape(B_n, Tq_n, Hl, D_l)
-                    q_var_l = _np32(1.0 - q_full_l[:, at_l].float().mean(dim=(0, 1)).square().sum(dim=-1))
-                    k_var_l = _np32(1.0 - k_full_l.float().mean(dim=(0, 1)).square().sum(dim=-1))
-                    nr_one_2a = float(nr_a_2a[..., one_s_2a].mean().item())
-                    bgdn_layer_cache[l] = (
-                        pl_l, h_to_hi, nr_a_2a, raw_a_l, raw_b_l, v_act_l, sig_g_l, q_var_l, k_var_l, nr_one_2a,
-                    )
-                pl_l, h_to_hi, nr_a_2a, raw_a_l, raw_b_l, v_act_l, sig_g_l, q_var_l, k_var_l, nr_one_2a = bgdn_layer_cache[l]
-                if h not in h_to_hi or abs(nr_one_2a) < 0.05:
-                    continue
-                hi = h_to_hi[h]
-                if prefilter_qk and (float(q_var_l[hi]) >= 0.5 or float(k_var_l[hi]) >= 0.5):
-                    continue
-                sgn_one = 1.0 if nr_one_2a >= 0.0 else -1.0
-                B_n, T_n = nr_a_2a.shape[0], nr_a_2a.shape[1]
-                Tq_n = 1 if is_last_l else T_n
-                ov_h = run_2a.layers[l]["ov"][:, :, h * D_l : (h + 1) * D_l]
-                Wo_h = pl_l.Wo_sub[hi * D_l : (hi + 1) * D_l]
-                write_old_h = ov_h @ Wo_h
-
-                q_act_0 = _silu_f32(nr_a_2a[..., one_s_2a] * (4.0 * sgn_one))
-                q_u_0 = l2norm(q_act_0.unsqueeze(-1), EPS).squeeze(-1)
-                q_1 = nr_a_2a.new_zeros(B_n, Tq_n, 1, D_l)
-                q_1[:, :, 0, 0] = q_u_0[:, at_l]
-                k_1 = nr_a_2a.new_zeros(B_n, T_n, 1, D_l)
-                k_1[:, :, 0, 0] = q_u_0
-                v_1 = v_act_l[:, :, hi : hi + 1]
-                raw_a_1 = raw_a_l[:, :, hi : hi + 1]
-                raw_b_1 = raw_b_l[:, :, hi : hi + 1]
-                A_log_1 = pl_l.A_log_sub[hi : hi + 1]
-                dt_b_1 = pl_l.dt_bias_sub[hi : hi + 1]
-                gate_dt = torch.float32 if nr_a_2a.dtype in (torch.float16, torch.bfloat16) else nr_a_2a.dtype
-                if (not is_last_l) and nr_a_2a.dtype != torch.float64 and should_use_fla_gdn(nr_a_2a.device, T_n, D_l):
-                    out_raw_1, _ = fla_gdn_recurrence(
-                        q=q_1, k=k_1, v=v_1, scale=D_l**-0.5,
-                        b_logits=raw_b_1, raw_decay=raw_a_1, A_log=A_log_1, dt_bias=dt_b_1, output_final_state=False,
-                    )
-                else:
-                    decay_1 = gdn_decay(raw_a_1, A_log_1, dt_b_1).transpose(1, 2)
-                    beta_1 = (2.0 * torch.sigmoid(raw_b_1.to(gate_dt))).transpose(1, 2)
-                    out_raw_1, _ = gdn_recurrence(
-                        (q_1 * (D_l**-0.5)).transpose(1, 2),
-                        k_1.transpose(1, 2),
-                        v_1.transpose(1, 2),
-                        None,
-                        beta_1,
-                        decay_h=decay_1,
-                        b_logits=raw_b_1,
-                        raw_decay=raw_a_1,
-                        A_log=A_log_1,
-                        dt_bias=dt_b_1,
-                        last_only=is_last_l,
-                    )
-                o_1 = F.rms_norm(out_raw_1, (D_l,), None, EPS).to(nr_a_2a.dtype)[:, :, 0]
-                write_new_h = (sig_g_l[:, :, hi] * o_1) @ Wo_h
-
-                accepted_h = False
-                for w_sign in (1.0, -1.0):
-                    delta_w = (write_new_h if w_sign > 0.0 else -write_new_h) - write_old_h
-                    if use_br:
-                        next_site, br_cand = br_state_with_delta(out, run_2a, site, delta_w)
-                        ok_h, res_h = ev.check_from_br(
-                            br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
-                        )
+                    # Scale-agnostic rank-1 dominance lambda_max(Q^T Q) / tr(Q^T Q) (handles antipodal Q/K!)
+                    q_mat = q_full_l[:, at_l].float().permute(2, 0, 1, 3).reshape(Hl, B_n * Tq_n, D_l)
+                    Gq = torch.bmm(q_mat.transpose(1, 2), q_mat)
+                    Gq_ev = Gq.cpu() if Gq.device.type == "mps" else Gq
+                    ev_q = torch.linalg.eigvalsh(Gq_ev)[:, -1]
+                    tr_q = Gq_ev.diagonal(dim1=-2, dim2=-1).sum(dim=-1).clamp_min(EPS)
+                    q_r1_l = _np32(ev_q / tr_q)
+                    k_mat = k_full_l.float().permute(2, 0, 1, 3).reshape(Hl, B_n * T_n, D_l)
+                    Gk = torch.bmm(k_mat.transpose(1, 2), k_mat)
+                    Gk_ev = Gk.cpu() if Gk.device.type == "mps" else Gk
+                    ev_k = torch.linalg.eigvalsh(Gk_ev)[:, -1]
+                    tr_k = Gk_ev.diagonal(dim1=-2, dim2=-1).sum(dim=-1).clamp_min(EPS)
+                    k_r1_l = _np32(ev_k / tr_k)
+                    if bool(((q_r1_l >= 0.5) & (k_r1_l >= 0.5)).any()):
+                        ac_2a = _layer_attn_cache(out, pl_l, l, r_a_2a, need_A=False)
+                        ov_2a_l = ac_2a["ov"]
+                        aw_2a_l = ac_2a["attn write"]
+                        del ac_2a
                     else:
-                        next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
-                        r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] + delta_w)
-                        inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
-                        if inj_a is not None:
-                            r_next = r_next + inj_a
-                        ok_h, res_h = ev.check_from_resid(
-                            r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c
-                        )
-                    if ok_h:
-                        c = out.copy(layers={l}, copy_io=False)
-                        c_ly = c.layers[l]
-                        c_ly.q[h] = 0.0
-                        c_ly.k[h] = 0.0
-                        c_ly.q_conv[h] = 0.0
-                        c_ly.k_conv[h] = 0.0
-                        c_ly.B[h] = np.eye(D_l, dtype=np.float32)
-                        c_ly.q[h, 0, one_s_2a] = np.float32(sgn_one)
-                        c_ly.k[h, 0, one_s_2a] = np.float32(sgn_one)
-                        c_ly.q_conv[h, 0, -1] = np.float32(4.0)
-                        c_ly.k_conv[h, 0, -1] = np.float32(4.0)
-                        if w_sign < 0.0:
-                            c_ly.ov[h, :, 2] = (-c_ly.ov[h, :, 2].astype(np.float64)).astype(np.float32)
-                        out = c
-                        _accept_fast_2a(out, res_h, ev._last_metrics, l, site, "attn")
-                        run_2a = None
-                        bgdn_layer_cache.clear()
-                        accepted_h = True
-                        misses_bgdn = 0
-                        break
-                if not accepted_h:
-                    misses_bgdn += 1
-                    if prefilter_qk and misses_bgdn >= 4:
-                        break
+                        ov_2a_l = None
+                        aw_2a_l = None
+                    bgdn_layer_cache[l] = (
+                        pl_l, h_to_hi, r_a_2a, nr_a_2a, raw_a_l, raw_b_l, v_act_l, sig_g_l,
+                        q_r1_l, k_r1_l, one_s_l, nr_one_l, ov_2a_l, aw_2a_l,
+                    )
+            cached_l = bgdn_layer_cache[l]
+            if cached_l[0] is None:
+                continue
+            (
+                pl_l, h_to_hi, r_a_2a, nr_a_2a, raw_a_l, raw_b_l, v_act_l, sig_g_l,
+                q_r1_l, k_r1_l, one_s_l, nr_one_l, ov_2a_l, aw_2a_l,
+            ) = cached_l
+            if h not in h_to_hi:
+                continue
+            hi = h_to_hi[h]
+            if float(q_r1_l[hi]) < 0.5 or float(k_r1_l[hi]) < 0.5:
+                continue
+            assert ov_2a_l is not None and aw_2a_l is not None
+            sgn_one = 1.0 if nr_one_l >= 0.0 else -1.0
+            B_n, T_n = nr_a_2a.shape[0], nr_a_2a.shape[1]
+            Tq_n = 1 if is_last_l else T_n
+            ov_h = ov_2a_l[:, :, h] if ov_2a_l.ndim == 4 else ov_2a_l[:, :, h * D_l : (h + 1) * D_l]
+            Wo_h = pl_l.Wo_sub[hi * D_l : (hi + 1) * D_l]
+            write_old_h = ov_h @ Wo_h
 
-    # Drop dead heads (both bTGA and bGDN) — zero-upload via check_from_br / check_from_resid
-    live_heads = [
-        (float(scores["ov"][l, h, : ly.head_dim].sum()), l, h)
-        for l, ly in enumerate(out.layers) if (layer_set is None or l in layer_set)
-        for h in range(ly.heads)
-        if _head_alive(ly, h)
-    ]
-    live_heads.sort(key=lambda t: (t[0], t[1]))
+            q_pre_0 = nr_a_2a[..., one_s_l] * (4.0 * sgn_one)
+            q_act_0 = F.silu(q_pre_0.float() if nr_a_2a.dtype in (torch.bfloat16, torch.float16) else q_pre_0)
+            q_u_0 = l2norm(q_act_0.unsqueeze(-1), EPS).squeeze(-1).to(nr_a_2a.dtype)
+            q_1 = nr_a_2a.new_zeros(B_n, Tq_n, 1, D_l)
+            q_1[:, :, 0, 0] = q_u_0[:, at_l]
+            k_1 = nr_a_2a.new_zeros(B_n, T_n, 1, D_l)
+            k_1[:, :, 0, 0] = q_u_0
+            v_1 = v_act_l[:, :, hi : hi + 1]
+            raw_a_1 = raw_a_l[:, :, hi : hi + 1]
+            raw_b_1 = raw_b_l[:, :, hi : hi + 1]
+            A_log_1 = pl_l.A_log_sub[hi : hi + 1]
+            dt_b_1 = pl_l.dt_bias_sub[hi : hi + 1]
+            gate_dt = torch.float32 if nr_a_2a.dtype in (torch.float16, torch.bfloat16) else nr_a_2a.dtype
+            if (not is_last_l) and nr_a_2a.dtype != torch.float64 and should_use_fla_gdn(nr_a_2a.device, T_n, D_l):
+                out_raw_1, _ = fla_gdn_recurrence(
+                    q=q_1, k=k_1, v=v_1, scale=D_l**-0.5,
+                    b_logits=raw_b_1, raw_decay=raw_a_1, A_log=A_log_1, dt_bias=dt_b_1, output_final_state=False,
+                )
+            else:
+                decay_1 = gdn_decay(raw_a_1, A_log_1, dt_b_1).transpose(1, 2)
+                beta_1 = (2.0 * torch.sigmoid(raw_b_1.to(gate_dt))).transpose(1, 2)
+                out_raw_1, _ = gdn_recurrence(
+                    q_1.transpose(1, 2),
+                    k_1.transpose(1, 2),
+                    v_1.transpose(1, 2),
+                    None,
+                    beta_1,
+                    scale=D_l**-0.5,
+                    decay_h=decay_1,
+                    b_logits=raw_b_1,
+                    raw_decay=raw_a_1,
+                    A_log=A_log_1,
+                    dt_bias=dt_b_1,
+                    last_only=is_last_l,
+                )
+            o_1 = F.rms_norm(out_raw_1, (D_l,), None, EPS).to(nr_a_2a.dtype)[:, :, 0]
+            write_new_h = (sig_g_l[:, :, hi] * o_1) @ Wo_h
 
-    def _try_drop_single_head(l: int, h: int) -> bool:
-        nonlocal out, run_2a
-        if not _head_alive(out.layers[l], h):
-            return False
-        site = f"L{l} attn"
-        if ev is not None:
-            if run_2a is None:
-                run_2a = ev.ensure_run(out)
-            if "ov" in run_2a.layers[l] and "attn write" in run_2a.layers[l]:
-                ly_l = out.layers[l]
-                D_l = ly_l.head_dim
-                ov_h = run_2a.layers[l]["ov"][:, :, h * D_l : (h + 1) * D_l]
-                prep_l = ev.ensure_prep(out, logits_only=True).layers[l]
-                if prep_l.Wo is not None:
-                    Wo_h = prep_l.Wo[h * D_l : (h + 1) * D_l]
-                else:
-                    Wo_h = _to_like(ly_l.ov[h, :, 2], ov_h)
-                write_h = ov_h @ Wo_h
+            for w_sign in (1.0, -1.0):
+                delta_w = (write_new_h if w_sign > 0.0 else -write_new_h) - write_old_h
                 if use_br:
-                    next_site, br_cand = br_state_with_delta(out, run_2a, site, -write_h)
+                    next_site, br_cand = br_state_with_delta(out, run_2a, site, delta_w)
                     ok_h, res_h = ev.check_from_br(
                         br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
                     )
                 else:
                     next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
-                    at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-                    r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] - write_h)
-                    inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
+                    r_next = r_a_2a[:, at_l] + (aw_2a_l + delta_w)
+                    inj_a = ev._inject_post_attn(l, M, int(r_next.shape[1]))
                     if inj_a is not None:
                         r_next = r_next + inj_a
                     ok_h, res_h = ev.check_from_resid(
@@ -512,196 +589,141 @@ def _stage_coarse_drop(
                     )
                 if ok_h:
                     c = out.copy(layers={l}, copy_io=False)
-                    _zero_head(c.layers[l], h)
-                    out = c
-                    _accept_fast_2a(out, res_h, ev._last_metrics, l, site, "attn")
-                    run_2a = None
-                    return True
-                return False
-        c = out.copy(layers={l}, copy_io=False)
-        _zero_head(c.layers[l], h)
-        if _ok(ok_fn, c, start_site=site, edit_layer=l):
-            out = c
-            _accept(ok_fn, out, start_site=site, edit_layer=l)
-            run_2a = None
-            return True
-        return False
-
-    if len(live_heads) < 16:
-        for _, l, h in live_heads:
-            _try_drop_single_head(l, h)
-    else:
-        # W2b: RelP-ordered probe-1 + bisection + bounded max_miss=3 tail scan on large head counts
-        start_idx_dh = 0
-        misses_dh = 0
-        failed_dh_k: set[int] = set()
-        if _try_drop_single_head(live_heads[0][1], live_heads[0][2]):
-            start_idx_dh = 1
-            rem_dh = live_heads[1:]
-
-            def _try_dead_prefix(pref: list[tuple[float, int, int]]) -> tuple[Listing, str] | None:
-                l_set = {l_i for _, l_i, _ in pref}
-                min_l = min(l_set)
-                site_p = f"L{min_l} attn"
-                c_p = out.copy(layers=l_set, copy_io=False)
-                for _, l_i, h_i in pref:
-                    _zero_head(c_p.layers[l_i], h_i)
-                ed_kw = {"edit_layer": min_l} if len(l_set) == 1 else {"edit_layers": {l_i: "attn" for l_i in l_set}}
-                if _ok(ok_fn, c_p, start_site=site_p, **ed_kw):
-                    return c_p, site_p
-                return None
-
-            best_k_dh = 0
-            best_dh_res: tuple[Listing, str] | None = None
-            if rem_dh:
-                lo_d, hi_d = 1, len(rem_dh)
-                while lo_d <= hi_d:
-                    mid_d = (lo_d + hi_d) // 2
-                    rm_d = _try_dead_prefix(rem_dh[:mid_d])
-                    if rm_d is not None:
-                        best_k_dh = mid_d
-                        best_dh_res = rm_d
-                        lo_d = mid_d + 1
-                    else:
-                        failed_dh_k.add(mid_d)
-                        hi_d = mid_d - 1
-            if best_k_dh > 0 and best_dh_res is not None:
-                out, site_d = best_dh_res
-                _accept(ok_fn, out, start_site=site_d)
-                run_2a = None
-            start_idx_dh = 1 + best_k_dh
-            for idx_d in range(start_idx_dh, len(live_heads)):
-                if misses_dh >= 3:
-                    break
-                if idx_d == start_idx_dh and (best_k_dh + 1) in failed_dh_k:
-                    misses_dh += 1
-                    continue
-                if _try_drop_single_head(live_heads[idx_d][1], live_heads[idx_d][2]):
-                    misses_dh = 0
-                else:
-                    misses_dh += 1
-        else:
-            misses_dh = 1
-            for idx_d in range(1, len(live_heads)):
-                if misses_dh >= 3:
-                    break
-                if _try_drop_single_head(live_heads[idx_d][1], live_heads[idx_d][2]):
-                    misses_dh = 0
-                else:
-                    misses_dh += 1
-
-    # Head-finish cleanup: when a head has >=50% of its OV channels already zeroed (e.g. peeled)
-    # and <=16 live OV channels left, explicitly test dropping the remaining live OV channels
-    # (raw zero-drop first, then mean-absorbed drop) as a single coarse move to free all Q/K/B/convs.
-    finish_heads: list[tuple[float, int, int]] = []
-    for l, ly in enumerate(out.layers):
-        if layer_set is not None and l not in layer_set:
-            continue
-        D_l = ly.head_dim
-        for h in range(ly.heads):
-            if not _head_alive(ly, h):
-                continue
-            n_live_ov = int(ly.ov[h, :, 2].any(axis=-1).sum())
-            if 0 < n_live_ov <= 16 and 2 * n_live_ov <= D_l:
-                finish_heads.append((float(scores["ov"][l, h, :D_l].sum()), l, h))
-    finish_heads.sort(key=lambda t: (t[0], t[1]))
-    if finish_heads:
-        for _, l, h in finish_heads:
-            if not _head_alive(out.layers[l], h):
-                continue
-            if _try_drop_single_head(l, h):
-                continue
-            # Mean-absorbed whole-head finish check
-            if ev is None:
-                continue
-            site = f"L{l} attn"
-            if run_2a is None:
-                run_2a = ev.ensure_run(out)
-            if "ov" not in run_2a.layers[l] or "attn write" not in run_2a.layers[l]:
-                continue
-            ly_l = out.layers[l]
-            H_l, D_l = ly_l.heads, ly_l.head_dim
-            ov_all_l = run_2a.layers[l]["ov"]
-            ov_h = ov_all_l[:, :, h * D_l : (h + 1) * D_l]
-            prep_l = ev.ensure_prep(out, logits_only=True).layers[l]
-            if prep_l.Wo is not None:
-                Wo_h = prep_l.Wo[h * D_l : (h + 1) * D_l]
-            else:
-                Wo_h = _to_like(ly_l.ov[h, :, 2], ov_h)
-            write_h = ov_h @ Wo_h
-            wh_mu_t = write_h.reshape(-1, out.d).float().mean(dim=0)
-            wh_mu_np = _np64(wh_mu_t)
-            if float(np.linalg.norm(wh_mu_np)) < 1e-4:
-                continue
-            # Fast GPU pre-check: if ideal mean-ablation of head h fails, skip carrier search!
-            delta_m = wh_mu_t.view(1, 1, out.d).to(write_h.dtype) - write_h
-            if use_br:
-                next_site, br_cand = br_state_with_delta(out, run_2a, site, delta_m)
-                ok_m, _ = ev.check_from_br(br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c)
-            else:
-                next_site = f"L{l} mlp" if M > 0 else (f"L{l + 1} attn" if l + 1 < L else "output")
-                at_l = slice(-1, None) if (out.readout == "last" and l == L - 1) else slice(None)
-                r_next = run_2a.resid[site][:, at_l] + (run_2a.layers[l]["attn write"] + delta_m)
-                inj_a = ev._inject_at(l, "attn", int(r_next.shape[1]))
-                if inj_a is not None:
-                    r_next = r_next + inj_a
-                ok_m, _ = ev.check_from_resid(r_next, next_site, frac=frac_c, max_step_kl=max_step_kl_c)
-            if not ok_m:
-                continue
-
-            c_drop = out.copy(layers={l}, copy_io=False)
-            _zero_head(c_drop.layers[l], h)
-            absorbed = False
-
-            # Target (a): same-layer constant-open surviving OV carrier in another head ch != h
-            if _mixer_alive(c_drop.layers[l]):
-                ov_f = ov_all_l.reshape(-1, H_l * D_l).float()
-                ov_mu = _np32(ov_f.mean(dim=0))
-                ov_sd = _np32(ov_f.std(dim=0))
-                live_m = c_drop.layers[l].ov[:, :, 2].any(axis=-1).reshape(-1)
-                abs_mu = np.abs(ov_mu)
-                ok_car = live_m & (abs_mu > 0.1) & (ov_sd < 0.05 * abs_mu)
-                if ok_car.any():
-                    cand_i = np.flatnonzero(ok_car)
-                    best_ci = int(cand_i[int(np.argmin(ov_sd[cand_i] / abs_mu[cand_i]))])
-                    ch, cu = best_ci // D_l, best_ci % D_l
-                    cmu = float(ov_mu[best_ci])
-                    cand = c_drop.copy(layers={l}, copy_io=False)
-                    cand.layers[l].ov[ch, cu, 2] = (
-                        cand.layers[l].ov[ch, cu, 2].astype(np.float64) + wh_mu_np / cmu
-                    ).astype(np.float32)
-                    if _ok(ok_fn, cand, start_site=site, edit_layer=l):
-                        out = cand
+                    c_ly = c.layers[l]
+                    c_ly.q[h] = 0.0
+                    c_ly.k[h] = 0.0
+                    c_ly.q_conv[h] = 0.0
+                    c_ly.k_conv[h] = 0.0
+                    c_ly.B[h] = np.eye(D_l, dtype=np.float32)
+                    c_ly.q[h, 0, one_s_l] = np.float32(sgn_one)
+                    c_ly.k[h, 0, one_s_l] = np.float32(sgn_one)
+                    c_ly.q_conv[h, 0, -1] = np.float32(4.0)
+                    c_ly.k_conv[h, 0, -1] = np.float32(4.0)
+                    if w_sign < 0.0:
+                        c_ly.ov[h, :, 2] = (-c_ly.ov[h, :, 2].astype(np.float64)).astype(np.float32)
+                    if low_prec_2a:
+                        if not _ok(ok_fn, c, start_site=site, edit_layer=l):
+                            continue
+                        out = c
                         _accept(ok_fn, out, start_site=site, edit_layer=l)
-                        run_2a = None
-                        absorbed = True
+                    else:
+                        out = c
+                        _accept_fast_2a(out, res_h, ev._last_metrics, l, site, "attn")
+                    run_2a = None
+                    bgdn_layer_cache.clear()
+                    break
+        bgdn_layer_cache.clear()
 
-            # Target (b): IO constant bias (only in full-model mode when `layer_set is None`)
-            if not absorbed and layer_set is None:
-                if out.vocab is not None and out.vocab <= 64:
-                    cand = c_drop.copy(layers=set(), copy_io=True)
-                    cand.embed = (cand.embed.astype(np.float64) + wh_mu_np[None, :]).astype(np.float32)
-                    if _ok(ok_fn, cand):
-                        out = cand
-                        _accept(ok_fn, out)
+    # Drop dead heads (both bTGA and bGDN) via scale-agnostic `_drop_tail_adaptive`
+    live_heads = [
+        (float(scores["ov"][l, h, : ly.head_dim].sum()), l, h)
+        for l, ly in enumerate(out.layers) if (layer_set is None or l in layer_set)
+        for h in range(ly.heads)
+        if _head_alive(ly, h)
+    ]
+    if live_heads:
+        live_heads.sort(key=lambda t: (-t[0], t[1], t[2]))
+        dead_layer_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+        def _try_dead_mask(keep_m: np.ndarray):
+            nonlocal run_2a
+            drop_idx = np.flatnonzero(~keep_m)
+            if len(drop_idx) == 0:
+                return None
+            dropped = [(live_heads[i][1], live_heads[i][2]) for i in drop_idx.tolist()]
+            l_set = {l_i for l_i, _ in dropped}
+            if len(l_set) == 1 and ev is not None:
+                l_only = next(iter(l_set))
+                site_l = f"L{l_only} attn"
+                next_site_l = f"L{l_only} mlp" if M > 0 else (f"L{l_only + 1} attn" if l_only + 1 < L else "output")
+                need_site_l = next_site_l if use_br else site_l
+                if (
+                    run_2a is None
+                    or ev.cur_resid_valid_upto < ev.order[need_site_l]
+                    or need_site_l not in run_2a.resid
+                ):
+                    run_2a = ev.ensure_run(out, resid_site=need_site_l, cache_mode="resid_only")
+                    dead_layer_cache.clear()
+                prep_l = ev.ensure_prep(out, logits_only=True).layers[l_only]
+                if l_only not in dead_layer_cache:
+                    dead_layer_cache.clear()
+                    r_a_l = run_2a.resid[site_l]
+                    if r_a_l.device != ev.device or r_a_l.dtype != ev.dtype:
+                        r_a_l = r_a_l.to(device=ev.device, dtype=ev.dtype)
+                    ac_l = _layer_attn_cache(out, prep_l, l_only, r_a_l, need_A=False)
+                    dead_layer_cache[l_only] = (r_a_l, ac_l["ov"], ac_l["attn write"])
+                    del ac_l
+                r_a_l, ov_l, aw_l = dead_layer_cache[l_only]
+                ly_l = out.layers[l_only]
+                D_l = ly_l.head_dim
+                lh_map = {hh: idx for idx, hh in enumerate(prep_l.live_heads)} if prep_l.Wo is None else None
+                write_drop: torch.Tensor | None = None
+                for _, h_i in dropped:
+                    ov_h = ov_l[:, :, h_i] if ov_l.ndim == 4 else ov_l[:, :, h_i * D_l : (h_i + 1) * D_l]
+                    if prep_l.Wo is not None:
+                        Wo_h = prep_l.Wo[h_i * D_l : (h_i + 1) * D_l]
+                    elif (
+                        lh_map is not None
+                        and h_i in lh_map
+                        and prep_l.Wo_sub is not None
+                        and (ly_l.mixer == "bgdn" or len(prep_l.live_ov_cols) == D_l)
+                    ):
+                        hi_s = lh_map[h_i]
+                        Wo_h = prep_l.Wo_sub[hi_s * D_l : (hi_s + 1) * D_l]
+                    else:
+                        Wo_h = _to_like(ly_l.ov[h_i, :, 2], ov_h)
+                    wh = ov_h @ Wo_h
+                    write_drop = wh if write_drop is None else (write_drop + wh)
+                assert write_drop is not None
+                if use_br:
+                    next_site, br_cand = br_state_with_delta(out, run_2a, site_l, -write_drop)
+                    ok_h, res_h = ev.check_from_br(
+                        br_cand, next_site, frac=frac_c, max_step_kl=max_step_kl_c
+                    )
+                else:
+                    at_l = slice(-1, None) if (out.readout == "last" and l_only == L - 1) else slice(None)
+                    r_next = r_a_l[:, at_l] + (aw_l - write_drop)
+                    inj_a = ev._inject_post_attn(l_only, M, int(r_next.shape[1]))
+                    if inj_a is not None:
+                        r_next = r_next + inj_a
+                    ok_h, res_h = ev.check_from_resid(
+                        r_next, next_site_l, frac=frac_c, max_step_kl=max_step_kl_c
+                    )
+                if ok_h:
+                    return ("fast", l_only, [h_i for _, h_i in dropped], res_h, ev._last_metrics, site_l)
+                return None
+            min_l = min(l_set)
+            site_p = f"L{min_l} attn"
+            c_p = out.copy(layers=l_set, copy_io=False)
+            for l_i, h_i in dropped:
+                _zero_head(c_p.layers[l_i], h_i)
+            ed_kw = {"edit_layer": min_l} if len(l_set) == 1 else {"edit_layers": {l_i: "attn" for l_i in l_set}}
+            if _ok(ok_fn, c_p, start_site=site_p, **ed_kw):
+                return ("full", c_p, site_p, (min_l if len(l_set) == 1 else None))
+            return None
+
+        _, best_dh_res = _drop_tail_adaptive(len(live_heads), _try_dead_mask, min_keep=0)
+        dead_layer_cache.clear()
+        if best_dh_res is not None:
+            if best_dh_res[0] == "fast":
+                _, l_only, drop_hs, res_h, met_h, site_l = best_dh_res
+                c = out.copy(layers={l_only}, copy_io=False)
+                for h_i in drop_hs:
+                    _zero_head(c.layers[l_only], h_i)
+                if low_prec_2a:
+                    if _ok(ok_fn, c, start_site=site_l, edit_layer=l_only):
+                        out = c
+                        _accept(ok_fn, out, start_site=site_l, edit_layer=l_only)
                         run_2a = None
-                        absorbed = True
-                elif out.val_bias is not None:
-                    cand = c_drop.copy(layers=set(), copy_io=True)
-                    cand.val_bias = (cand.val_bias.astype(np.float64) + wh_mu_np).astype(np.float32)
-                    if _ok(ok_fn, cand):
-                        out = cand
-                        _accept(ok_fn, out)
-                        run_2a = None
-                        absorbed = True
-                elif out.pos_embed and out.pos is not None and out.pos.any():
-                    cand = c_drop.copy(layers=set(), copy_io=True)
-                    cand.pos = (cand.pos.astype(np.float64) + wh_mu_np[None, :]).astype(np.float32)
-                    if _ok(ok_fn, cand):
-                        out = cand
-                        _accept(ok_fn, out)
-                        run_2a = None
-                        absorbed = True
+                else:
+                    out = c
+                    _accept_fast_2a(out, res_h, met_h, l_only, site_l, "attn")
+                    run_2a = None
+            else:
+                _, c_p, site_p, edit_l_p = best_dh_res
+                out = c_p
+                _accept(ok_fn, out, start_site=site_p, edit_layer=edit_l_p)
+                run_2a = None
 
     return out
 
@@ -843,20 +865,26 @@ def _stage_unit_drop(
     *,
     probe_last: bool = False,
     layer_set: set[int] | None = None,
+    layer_frac_fn: Callable[[int], float] | None = None,
 ) -> Listing:
-    """Stage 2b: Per-sublayer RelP bisection (bottom-up: attn K/Q/`B_h`/OV, then MLP).
+    """Stage 2b: Per-sublayer RelP adaptive tail dropping (bottom-up: attn K/Q/`B_h`/OV, then MLP).
 
     Walks `L0 -> L(L-1)` so pruned early units clean the residual stream before later layers
     are tested. When backed by `_FastEval` (for both standard and block-routed listings), steps
     `(r_cur, br_banks, br_partial)` forward locally one sublayer at a time on GPU (zero `O(L^2)`
     `ensure_run` suffix refreshes!), pools K/Q/`B_h` across all live heads in layer `l` into
     batched SDPA / bGDN WY launches, avoids `Layer.copy()` inside bisection loops, and uses
-    `step_tol = max(1, N // 128)` for large pools (`N > 256`).
+    scale-agnostic `_drop_tail_adaptive` across all unit pools.
     """
+    _ = probe_last  # retained for backwards compatibility
     out = lst
     L, M, d = out.n_layers, out.mlp_dim, out.d
+    if L == 0:
+        return out
     ev = ok_fn.ev if isinstance(ok_fn, _BoundOk) else None
+    low_prec = (ev is not None) and (ev.dtype in (torch.bfloat16, torch.float16))
     frac = ok_fn.frac if isinstance(ok_fn, _BoundOk) else 1.0
+    max_step_kl_base = ok_fn.max_step_kl if isinstance(ok_fn, _BoundOk) else None
     use_br = out.routing_block_size > 0
     K_br = out.routing_block_size
 
@@ -934,6 +962,52 @@ def _stage_unit_drop(
             ev.cur_hidden = None
         ev.cur_metrics = met
         ev._metrics_stale = False
+        ev._last_ok = None
+
+    def _flush_dirty_prep(cur_lst: Listing) -> None:
+        assert ev is not None
+        if ev.cur_prep is not None and dirty_parts:
+            ev.cur_prep = ev.cur_prep.with_layers(dirty_parts, cur_lst, logits_only=True)
+            ev._io_ref = ev._io_only_ref(cur_lst, ev.cur_prep)
+            dirty_parts.clear()
+
+    def _verify_and_accept_fast(
+        cand: Listing,
+        res_t: torch.Tensor,
+        met: tuple[float, float | None, float | None],
+        l_idx: int,
+        site: str,
+        part: str,
+        *,
+        frac_use: float,
+        mark_dirty: bool = True,
+        r_init: torch.Tensor | None = None,
+        br_init: tuple[list[torch.Tensor], torch.Tensor | None] | None = None,
+    ) -> bool:
+        """Accept a Stage 2b fast-path candidate; under BF16/FP16 (`low_prec`), verify `cand`
+        against exact `interpret` via `ev.check(...)` first so rounding drift can never commit
+        an out-of-budget listing."""
+        assert ev is not None
+        if low_prec:
+            _flush_dirty_prep(out)
+            if not ev.check(
+                cand,
+                frac=frac_use,
+                start_site=site,
+                edit_layer=l_idx,
+                max_step_kl=max_step_kl_base,
+                r_init=r_init,
+                br_init=br_init,
+            ):
+                return False
+            ev.set_current(cand, start_site=site, edit_layer=l_idx)
+            _note_edit(site)
+            return True
+        _record_fast_state(cand, res_t, met)
+        if mark_dirty:
+            _mark_dirty(l_idx, part)
+        _note_edit(site)
+        return True
 
     def _sync_fast_accept(
         new_out: Listing,
@@ -974,6 +1048,12 @@ def _stage_unit_drop(
         closes_l = use_br and (((l + 1) % K_br == 0) or (l == L - 1))
         kqb_changed = False
         attn_changed = False
+        layer_frac = float(layer_frac_fn(l)) if (layer_frac_fn is not None and ev is not None) else frac
+        ok_l = (
+            ev.bind(layer_frac, max_step_kl=max_step_kl_base)
+            if (layer_frac_fn is not None and ev is not None)
+            else ok_fn
+        )
 
         if ev is not None:
             pl_l = ev.ensure_prep(out, logits_only=True).layers[l]
@@ -996,16 +1076,24 @@ def _stage_unit_drop(
 
             B_n, T_n = r_a.shape[0], r_a.shape[1]
             Tq_n = 1 if is_last_only else T_n
-            inj_a_l = ev._inject_at(l, "attn", Tq_n)
+            inj_a_l = ev._inject_post_attn(l, M, Tq_n)
+            r_init_a = None if use_br else r_a
+            br_init_a = (br_banks_cur, None if opens else br_partial_cur) if use_br else None
 
             def _eval_attn_write(cand_aw: torch.Tensor) -> tuple[bool, torch.Tensor]:
                 aw_eff = cand_aw if inj_a_l is None else (cand_aw + inj_a_l)
                 if use_br:
                     cand_cp = aw_eff if opens else (br_partial_cur[:, at_l] + aw_eff)
                     if M == 0 and closes_l:
-                        return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_a, frac=frac)
-                    return ev.check_from_br((br_banks_cur, cand_cp), next_site_a, frac=frac)
-                return ev.check_from_resid(r_a[:, at_l] + aw_eff, next_site_a, frac=frac)
+                        return ev.check_from_br(
+                            ([*br_banks_cur, cand_cp], None), next_site_a, frac=layer_frac, max_step_kl=max_step_kl_base
+                        )
+                    return ev.check_from_br(
+                        (br_banks_cur, cand_cp), next_site_a, frac=layer_frac, max_step_kl=max_step_kl_base
+                    )
+                return ev.check_from_resid(
+                    r_a[:, at_l] + aw_eff, next_site_a, frac=layer_frac, max_step_kl=max_step_kl_base
+                )
 
             if not _mixer_alive(out.layers[l]):
                 attn_write_cur = r_a.new_zeros(B_n, Tq_n, d)
@@ -1017,7 +1105,7 @@ def _stage_unit_drop(
                 inv_sqrt_d = 1.0 / math.sqrt(D)
                 gate_dt = torch.float32 if r_a.dtype in (torch.float16, torch.bfloat16) else r_a.dtype
 
-                if not dirty_resid and run_cur is not None:
+                if not dirty_resid and run_cur is not None and "attn write" in run_cur.layers[l] and "ov" in run_cur.layers[l]:
                     attn_write_cur = run_cur.layers[l]["attn write"]
                     ov_run_l = run_cur.layers[l]["ov"]
                     ov_by_h: list[torch.Tensor | None] = [
@@ -1047,8 +1135,8 @@ def _stage_unit_drop(
                     for hi, h in enumerate(lh):
                         head_acts_btga[h] = ov_by_h[h]
 
-                    k_ch_e = _np64(k_silu_all.pow(2).mean(dim=(0, 1)) * (1.0 / D))  # [Hl, D]
-                    q_ch_e = _np64(q_silu_all.pow(2).mean(dim=(0, 1)) * (1.0 / D))  # [Hl, D]
+                    k_ch_e = _np64(k_silu_all.float().square().mean(dim=(0, 1)) * (1.0 / D))  # [Hl, D]
+                    q_ch_e = _np64(q_silu_all.float().square().mean(dim=(0, 1)) * (1.0 / D))  # [Hl, D]
 
                     def _eval_btga_layer(
                         ql_all: np.ndarray,
@@ -1070,8 +1158,10 @@ def _stage_unit_drop(
                             k_n = F.rms_norm(k_act, (D,), None, EPS)
                             q_h = torch.matmul(q_n.transpose(1, 2), _to_like(B_all, r_a))  # [B, Hl, Tq, D]
                             if (
-                                r_a.device.type == "cuda"
-                                and r_a.dtype in (torch.bfloat16, torch.float16)
+                                (
+                                    (r_a.device.type == "cuda" and r_a.dtype in (torch.bfloat16, torch.float16))
+                                    or (r_a.device.type == "mps" and r_a.dtype == torch.float32)
+                                )
                                 and not is_last_only
                                 and T_n >= 32
                             ):
@@ -1124,17 +1214,20 @@ def _stage_unit_drop(
                         ord_kh, ord_ku = kh_nz[k_perm], ku_nz[k_perm]
                         n_k = len(ord_kh)
                         k_tot_e = (k_ch_e * k_any_k).sum(axis=-1)  # [Hl]
-                        step_k = _bisect_step_tol(n_k)
-                        lo, hi = 0, n_k
-                        best_k = None
-                        best_mid_k = n_k
-                        tested_fail_k: set[int] = set()
+                        q_tot_e_k = (q_ch_e * q_any_k).sum(axis=-1)  # [Hl]
 
                         def _try_btga_k_mask(kl_try: np.ndarray):
                             ql_c, kl_c, B_c, gm_c = _cleanup_btga_all(q_any_k, kl_try, ly.B[lh], ly.gamma[lh])
-                            kept_e = (k_ch_e * kl_try).sum(axis=-1)
-                            ratios = np.sqrt((kept_e + EPS) / (k_tot_e + EPS))
-                            changed_h = (kl_try != k_any_k).any(axis=-1) & ql_c.any(axis=-1) & kl_c.any(axis=-1)
+                            kept_ke = (k_ch_e * kl_c).sum(axis=-1)
+                            kept_qe = (q_ch_e * ql_c).sum(axis=-1)
+                            ck = np.sqrt((kept_ke + EPS) / (k_tot_e + EPS))
+                            cq = np.sqrt((kept_qe + EPS) / (q_tot_e_k + EPS))
+                            ratios = cq * ck
+                            changed_h = (
+                                ((kl_c != k_any_k).any(axis=-1) | (ql_c != q_any_k).any(axis=-1))
+                                & ql_c.any(axis=-1)
+                                & kl_c.any(axis=-1)
+                            )
                             max_dev = float(np.abs(ratios[changed_h] - 1.0).max()) if changed_h.any() else 0.0
                             if max_dev >= 1e-3:
                                 gm_comp = gm_c.copy()
@@ -1153,68 +1246,33 @@ def _stage_unit_drop(
                             ok_l, act_l, aw_l, lg_l, met_l = _eval_btga_layer(ql_c, kl_c, gm_comp, B_c)
                             return (ql_c, kl_c, B_c, gm_comp, act_l, aw_l, lg_l, met_l) if ok_l else None
 
-                        def _try_btga_k_pool(mid_k: int):
+                        def _try_btga_k_keep(keep_m: np.ndarray):
                             kl_try = np.zeros((Hl, D), dtype=bool)
-                            if mid_k > 0:
-                                kl_try[ord_kh[:mid_k], ord_ku[:mid_k]] = True
+                            if keep_m.any():
+                                kl_try[ord_kh[keep_m], ord_ku[keep_m]] = True
                             return _try_btga_k_mask(kl_try)
 
-                        if (probe_last or n_k >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_k = _try_btga_k_pool(mid)
-                            if acc_k is not None:
-                                best_k = acc_k
-                                best_mid_k = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_k.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_k:
-                            mid = (lo + hi) // 2
-                            if mid == n_k:
-                                hi = mid - 1
-                                continue
-                            acc_k = _try_btga_k_pool(mid)
-                            if acc_k is not None:
-                                best_k = acc_k
-                                best_mid_k = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_k.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bTGA K units
-                        cur_kl = np.zeros((Hl, D), dtype=bool)
-                        if best_mid_k > 0:
-                            cur_kl[ord_kh[:best_mid_k], ord_ku[:best_mid_k]] = True
-                        n_skip_k = min(8, best_mid_k)
-                        max_miss_k = 2 if n_k >= 16 else n_skip_k
-                        consec_miss_k = 0
-                        skip_k_changed = False
-                        for idx_s in range(best_mid_k - 1, best_mid_k - 1 - n_skip_k, -1):
-                            if consec_miss_k >= max_miss_k:
-                                break
-                            if idx_s == best_mid_k - 1 and (best_mid_k - 1) in tested_fail_k and not skip_k_changed:
-                                consec_miss_k += 1
-                                continue
-                            trial_kl = cur_kl.copy()
-                            trial_kl[ord_kh[idx_s], ord_ku[idx_s]] = False
-                            acc_s = _try_btga_k_mask(trial_kl)
-                            if acc_s is not None:
-                                cur_kl = trial_kl
-                                best_k = acc_s
-                                skip_k_changed = True
-                                consec_miss_k = 0
-                            else:
-                                consec_miss_k += 1
+                        _, best_k = _drop_tail_adaptive(n_k, _try_btga_k_keep, min_keep=0)
                         if best_k is not None:
                             ql_c, kl_c, B_c, gm_c, act_l, aw_l, lg_l, met_l = best_k
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
-                            for hi, h in enumerate(lh):
-                                head_acts_btga[h] = act_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                            cand_k = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
+                            if _verify_and_accept_fast(
+                                cand_k,
+                                lg_l,
+                                met_l,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                mark_dirty=False,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_k
+                                for hi, h in enumerate(lh):
+                                    head_acts_btga[h] = act_l[:, :, hi]
+                                attn_write_cur = aw_l
+                                kqb_changed = True
 
                     # 2b. Pooled Q units across all live bTGA heads in layer l
                     ly = out.layers[l]
@@ -1227,17 +1285,20 @@ def _stage_unit_drop(
                         ord_qh, ord_qu = qh_nz[q_perm], qu_nz[q_perm]
                         n_q = len(ord_qh)
                         q_tot_e = (q_ch_e * q_any_q).sum(axis=-1)
-                        step_q = _bisect_step_tol(n_q)
-                        lo, hi = 0, n_q
-                        best_q = None
-                        best_mid_q = n_q
-                        tested_fail_q: set[int] = set()
+                        k_tot_e_q = (k_ch_e * k_any_q).sum(axis=-1)
 
                         def _try_btga_q_mask(ql_try: np.ndarray):
                             ql_c, kl_c, B_c, gm_c = _cleanup_btga_all(ql_try, k_any_q, ly.B[lh], ly.gamma[lh])
-                            kept_e = (q_ch_e * ql_try).sum(axis=-1)
-                            ratios = np.sqrt((kept_e + EPS) / (q_tot_e + EPS))
-                            changed_h = (ql_try != q_any_q).any(axis=-1) & ql_c.any(axis=-1) & kl_c.any(axis=-1)
+                            kept_qe = (q_ch_e * ql_c).sum(axis=-1)
+                            kept_ke = (k_ch_e * kl_c).sum(axis=-1)
+                            cq = np.sqrt((kept_qe + EPS) / (q_tot_e + EPS))
+                            ck = np.sqrt((kept_ke + EPS) / (k_tot_e_q + EPS))
+                            ratios = cq * ck
+                            changed_h = (
+                                ((ql_c != q_any_q).any(axis=-1) | (kl_c != k_any_q).any(axis=-1))
+                                & ql_c.any(axis=-1)
+                                & kl_c.any(axis=-1)
+                            )
                             max_dev = float(np.abs(ratios[changed_h] - 1.0).max()) if changed_h.any() else 0.0
                             if max_dev >= 1e-3:
                                 gm_comp = gm_c.copy()
@@ -1256,70 +1317,35 @@ def _stage_unit_drop(
                             ok_l, act_l, aw_l, lg_l, met_l = _eval_btga_layer(ql_c, kl_c, gm_comp, B_c)
                             return (ql_c, kl_c, B_c, gm_comp, act_l, aw_l, lg_l, met_l) if ok_l else None
 
-                        def _try_btga_q_pool(mid_q: int):
+                        def _try_btga_q_keep(keep_m: np.ndarray):
                             ql_try = np.zeros((Hl, D), dtype=bool)
-                            if mid_q > 0:
-                                ql_try[ord_qh[:mid_q], ord_qu[:mid_q]] = True
+                            if keep_m.any():
+                                ql_try[ord_qh[keep_m], ord_qu[keep_m]] = True
                             return _try_btga_q_mask(ql_try)
 
-                        if (probe_last or n_q >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_q = _try_btga_q_pool(mid)
-                            if acc_q is not None:
-                                best_q = acc_q
-                                best_mid_q = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_q.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_q:
-                            mid = (lo + hi) // 2
-                            if mid == n_q:
-                                hi = mid - 1
-                                continue
-                            acc_q = _try_btga_q_pool(mid)
-                            if acc_q is not None:
-                                best_q = acc_q
-                                best_mid_q = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_q.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bTGA Q units
-                        cur_ql = np.zeros((Hl, D), dtype=bool)
-                        if best_mid_q > 0:
-                            cur_ql[ord_qh[:best_mid_q], ord_qu[:best_mid_q]] = True
-                        n_skip_q = min(8, best_mid_q)
-                        max_miss_q = 2 if n_q >= 16 else n_skip_q
-                        consec_miss_q = 0
-                        skip_q_changed = False
-                        for idx_s in range(best_mid_q - 1, best_mid_q - 1 - n_skip_q, -1):
-                            if consec_miss_q >= max_miss_q:
-                                break
-                            if idx_s == best_mid_q - 1 and (best_mid_q - 1) in tested_fail_q and not skip_q_changed:
-                                consec_miss_q += 1
-                                continue
-                            trial_ql = cur_ql.copy()
-                            trial_ql[ord_qh[idx_s], ord_qu[idx_s]] = False
-                            acc_s = _try_btga_q_mask(trial_ql)
-                            if acc_s is not None:
-                                cur_ql = trial_ql
-                                best_q = acc_s
-                                skip_q_changed = True
-                                consec_miss_q = 0
-                            else:
-                                consec_miss_q += 1
+                        _, best_q = _drop_tail_adaptive(n_q, _try_btga_q_keep, min_keep=0)
                         if best_q is not None:
                             ql_c, kl_c, B_c, gm_c, act_l, aw_l, lg_l, met_l = best_q
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
-                            for hi, h in enumerate(lh):
-                                head_acts_btga[h] = act_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                            cand_q = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
+                            if _verify_and_accept_fast(
+                                cand_q,
+                                lg_l,
+                                met_l,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                mark_dirty=False,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_q
+                                for hi, h in enumerate(lh):
+                                    head_acts_btga[h] = act_l[:, :, hi]
+                                attn_write_cur = aw_l
+                                kqb_changed = True
 
-                    # 2c. Pooled B_h[i, j] wires across all live bTGA heads (sole-wire ballast weighted + skip-over!)
+                    # 2c. Pooled B_h[i, j] wires across all live bTGA heads (sole-wire ballast weighted!)
                     ly = out.layers[l]
                     q_live_b = ly.q[lh].any(axis=-1)
                     k_live_b = ly.k[lh].any(axis=-1)
@@ -1344,11 +1370,6 @@ def _stage_unit_drop(
                         n_k_before = k_live_b.sum(axis=-1)
                         q_tot_b = (q_ch_e * q_live_b).sum(axis=-1)
                         k_tot_b = (k_ch_e * k_live_b).sum(axis=-1)
-                        step_b = _bisect_step_tol(n_b)
-                        lo, hi = 0, n_b
-                        best_b = None
-                        best_mid_b = n_b
-                        tested_fail_b: set[int] = set()
 
                         def _try_btga_b_pool(drop_h: np.ndarray, drop_i: np.ndarray, drop_j: np.ndarray):
                             B_try = ly.B[lh].copy()
@@ -1371,72 +1392,49 @@ def _stage_unit_drop(
                             ok_l, act_l, aw_l, lg_l, met_l = _eval_btga_layer(ql_c, kl_c, gm_c, B_c)
                             return (ql_c, kl_c, B_c, gm_c, act_l, aw_l, lg_l, met_l) if ok_l else None
 
-                        if (probe_last or n_b >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_b = _try_btga_b_pool(ord_bh[mid : mid + 1], ord_bi[mid : mid + 1], ord_bj[mid : mid + 1])
-                            if acc_b is not None:
-                                best_b = acc_b
-                                best_mid_b = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_b.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_b:
-                            mid = (lo + hi) // 2
-                            if mid == n_b:
-                                hi = mid - 1
-                                continue
-                            acc_b = _try_btga_b_pool(ord_bh[mid:], ord_bi[mid:], ord_bj[mid:])
-                            if acc_b is not None:
-                                best_b = acc_b
-                                best_mid_b = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_b.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bTGA B_h wires
-                        cur_drop_b = np.zeros_like(wire_m)
-                        if best_mid_b < n_b:
-                            cur_drop_b[ord_bh[best_mid_b:], ord_bi[best_mid_b:], ord_bj[best_mid_b:]] = True
-                        n_skip_b = min(8, best_mid_b)
-                        max_miss_b = 2 if n_b >= 16 else n_skip_b
-                        consec_miss_b = 0
-                        skip_b_changed = False
-                        for idx_s in range(best_mid_b - 1, best_mid_b - 1 - n_skip_b, -1):
-                            if consec_miss_b >= max_miss_b:
-                                break
-                            if idx_s == best_mid_b - 1 and (best_mid_b - 1) in tested_fail_b and not skip_b_changed:
-                                consec_miss_b += 1
-                                continue
-                            trial_drop = cur_drop_b.copy()
-                            trial_drop[ord_bh[idx_s], ord_bi[idx_s], ord_bj[idx_s]] = True
-                            dh_s, di_s, dj_s = np.nonzero(trial_drop)
-                            acc_s = _try_btga_b_pool(dh_s, di_s, dj_s)
-                            if acc_s is not None:
-                                cur_drop_b = trial_drop
-                                best_b = acc_s
-                                skip_b_changed = True
-                                consec_miss_b = 0
-                            else:
-                                consec_miss_b += 1
+                        def _try_btga_b_keep(keep_m: np.ndarray):
+                            drop_m = ~keep_m
+                            return _try_btga_b_pool(ord_bh[drop_m], ord_bi[drop_m], ord_bj[drop_m])
+
+                        _, best_b = _drop_tail_adaptive(n_b, _try_btga_b_keep, min_keep=0)
                         if best_b is not None:
                             ql_c, kl_c, B_c, gm_c, act_l, aw_l, lg_l, met_l = best_b
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
-                            for hi, h in enumerate(lh):
-                                head_acts_btga[h] = act_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                            cand_b = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, gm_c)
+                            if _verify_and_accept_fast(
+                                cand_b,
+                                lg_l,
+                                met_l,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                mark_dirty=False,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_b
+                                for hi, h in enumerate(lh):
+                                    head_acts_btga[h] = act_l[:, :, hi]
+                                attn_write_cur = aw_l
+                                kqb_changed = True
+                    del v_all, sig_g_all, q_silu_all, k_silu_all, Wo_all, _eval_btga_layer
                 elif Hl > 0:  # bgdn: per-layer batched conv/SiLU/decay + query-independent WY cache across all Hl heads
                     HlD = Hl * D
                     all_lin = nr_a @ pl_l.W_all_sub.T
                     qkv_lin, raw_a_all, raw_b_all = all_lin.split((3 * HlD, Hl, Hl), dim=-1)
-                    qkv_conv_out = _silu_f32(_causal_depthwise_conv(qkv_lin, pl_l.qkv_conv_sub))
-                    q_act_full, k_act_all, v_act_all = (
+                    qkv_pre = _causal_depthwise_conv(qkv_lin, pl_l.qkv_conv_sub)
+                    # Keep float32 through BOTH SiLU and l2norm under BF16/FP16 to match `fused_qkv_conv_silu_l2norm`.
+                    qkv_conv_out = F.silu(qkv_pre.float() if low_prec else qkv_pre)
+                    del qkv_pre
+                    raw_a_all = raw_a_all.clone()
+                    raw_b_all = raw_b_all.clone()
+                    del all_lin, qkv_lin
+                    q_act_full, k_act_all, v_act_raw = (
                         t.reshape(B_n, T_n, Hl, D) for t in qkv_conv_out.split(HlD, dim=-1)
                     )
-                    q_act_all = q_act_full[:, at_l]  # [B, Tq, Hl, D]
+                    q_act_all = q_act_full[:, at_l]  # [B, Tq, Hl, D] (float32 when low_prec)
+                    v_act_all = v_act_raw.to(r_a.dtype) if v_act_raw.dtype != r_a.dtype else v_act_raw
+                    del v_act_raw
                     sig_g_all = torch.sigmoid(nr_a[:, at_l] @ pl_l.W_g_sub.T).reshape(B_n, Tq_n, Hl, D)
                     Wo_all = pl_l.Wo_sub  # [Hl*D, d]
                     decay_all = gdn_decay(raw_a_all, pl_l.A_log_sub, pl_l.dt_bias_sub).transpose(1, 2)  # [B, Hl, T]
@@ -1463,10 +1461,10 @@ def _stage_unit_drop(
                     def _eval_bgdn_k_layer(
                         ql_all: np.ndarray, kl_all: np.ndarray, B_all: np.ndarray
                     ) -> tuple[bool, torch.Tensor, torch.Tensor, torch.Tensor, tuple[float, float | None, float | None]]:
-                        q_a = q_act_all if ql_all.all() else q_act_all * _to_like(ql_all.astype(np.float32), r_a).view(1, 1, Hl, D)
-                        k_a = k_act_all if kl_all.all() else k_act_all * _to_like(kl_all.astype(np.float32), r_a).view(1, 1, Hl, D)
-                        q_u = l2norm(q_a, EPS)
-                        k_u = l2norm(k_a, EPS)
+                        q_a = q_act_all if ql_all.all() else q_act_all * _to_like(ql_all.astype(np.float32), q_act_all).view(1, 1, Hl, D)
+                        k_a = k_act_all if kl_all.all() else k_act_all * _to_like(kl_all.astype(np.float32), k_act_all).view(1, 1, Hl, D)
+                        q_u = l2norm(q_a, EPS).to(r_a.dtype)
+                        k_u = l2norm(k_a, EPS).to(r_a.dtype)
                         B_t = _to_like(B_all, q_u)
                         q_routed = torch.einsum("bthd,hde->bthe", q_u, B_t)
                         if use_fla_k:
@@ -1483,11 +1481,12 @@ def _stage_unit_drop(
                             )
                         else:
                             out_raw_all, _ = gdn_recurrence(
-                                (q_routed * inv_sqrt_d).transpose(1, 2),
+                                q_routed.transpose(1, 2),
                                 k_u.transpose(1, 2),
                                 v_h4_all,
                                 None,
                                 beta_all,
+                                scale=inv_sqrt_d,
                                 decay_h=decay_all,
                                 b_logits=raw_b_all,
                                 raw_decay=raw_a_all,
@@ -1516,104 +1515,44 @@ def _stage_unit_drop(
                         k_perm = np.argsort(-k_sc, kind="stable")
                         ord_kh, ord_ku = kh_nz[k_perm], ku_nz[k_perm]
                         n_k = len(ord_kh)
-                        step_k = _bisect_step_tol(n_k)
-                        lo, hi = 0, n_k
-                        best_k = None
-                        best_mid_k = n_k
-                        tested_fail_gk: set[int] = set()
 
                         def _try_bgdn_k_mask(kl_try: np.ndarray):
                             ql_c, kl_c, B_c = _cleanup_bgdn_all(q_any_k, kl_try, ly.B[lh])
                             ok_l, or_l, aw_l, lg_l, met_l = _eval_bgdn_k_layer(ql_c, kl_c, B_c)
                             return (ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l) if ok_l else None
 
-                        def _try_bgdn_k_pool(mid_k: int):
+                        def _try_bgdn_k_keep(keep_m: np.ndarray):
                             kl_try = pinned_k.copy()
-                            if mid_k > 0:
-                                kl_try[ord_kh[:mid_k], ord_ku[:mid_k]] = True
+                            if keep_m.any():
+                                kl_try[ord_kh[keep_m], ord_ku[keep_m]] = True
                             return _try_bgdn_k_mask(kl_try)
 
-                        if (probe_last or n_k >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_k = _try_bgdn_k_pool(mid)
-                            if acc_k is not None:
-                                best_k = acc_k
-                                best_mid_k = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gk.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_k:
-                            mid = (lo + hi) // 2
-                            if mid == n_k:
-                                hi = mid - 1
-                                continue
-                            acc_k = _try_bgdn_k_pool(mid)
-                            if acc_k is not None:
-                                best_k = acc_k
-                                best_mid_k = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gk.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bGDN K units
-                        cur_kl_g = pinned_k.copy()
-                        if best_mid_k > 0:
-                            cur_kl_g[ord_kh[:best_mid_k], ord_ku[:best_mid_k]] = True
-                        n_skip_gk = min(8, best_mid_k)
-                        max_miss_gk = 2 if n_k >= 16 else n_skip_gk
-                        consec_miss_gk = 0
-                        skip_gk_changed = False
-                        for idx_s in range(best_mid_k - 1, best_mid_k - 1 - n_skip_gk, -1):
-                            if consec_miss_gk >= max_miss_gk:
-                                break
-                            if idx_s == best_mid_k - 1 and (best_mid_k - 1) in tested_fail_gk and not skip_gk_changed:
-                                consec_miss_gk += 1
-                                continue
-                            trial_kl = cur_kl_g.copy()
-                            trial_kl[ord_kh[idx_s], ord_ku[idx_s]] = False
-                            acc_s = _try_bgdn_k_mask(trial_kl)
-                            if acc_s is not None:
-                                cur_kl_g = trial_kl
-                                best_k = acc_s
-                                skip_gk_changed = True
-                                consec_miss_gk = 0
-                            else:
-                                consec_miss_gk += 1
+                        _, best_k = _drop_tail_adaptive(n_k, _try_bgdn_k_keep, min_keep=0)
                         if best_k is not None:
                             ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l = best_k
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
-                            for hi, h in enumerate(lh):
-                                head_out_raw_bgdn[h] = or_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                            cand_k = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
+                            if _verify_and_accept_fast(
+                                cand_k,
+                                lg_l,
+                                met_l,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                mark_dirty=False,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_k
+                                for hi, h in enumerate(lh):
+                                    head_out_raw_bgdn[h] = or_l[:, :, hi]
+                                attn_write_cur = aw_l
+                                kqb_changed = True
 
-                    # Precompute query-independent WY chunk cache ONCE for ALL Hl heads in layer l!
+                    # Precompute query-independent WY chunk cache ONLY when Q or B dropping has candidates!
                     ly = out.layers[l]
                     qc_any_all = ly.q_conv[lh].any(axis=-1)
                     kc_any_all = ly.k_conv[lh].any(axis=-1)
-                    kl_final = ly.k[lh].any(axis=-1) & kc_any_all
-                    k_u_final = l2norm(
-                        k_act_all if kl_final.all() else k_act_all * _to_like(kl_final.astype(np.float32), r_a).view(1, 1, Hl, D),
-                        EPS,
-                    ).transpose(1, 2)  # [B, Hl, T, D]
-                    wy_cache_all = gdn_wy_precompute(k_u_final, v_h4_all, decay_all, beta_all, last_only=is_last_only)
-
-                    def _eval_bgdn_qb_layer(
-                        ql_all: np.ndarray, B_all: np.ndarray
-                    ) -> tuple[bool, torch.Tensor, torch.Tensor, torch.Tensor, tuple[float, float | None, float | None]]:
-                        q_a = q_act_all if ql_all.all() else q_act_all * _to_like(ql_all.astype(np.float32), r_a).view(1, 1, Hl, D)
-                        q_u = l2norm(q_a, EPS)
-                        q_r = torch.matmul(q_u.transpose(1, 2), _to_like(B_all, q_u)) * inv_sqrt_d
-                        out_raw_all = gdn_wy_query(q_r, wy_cache_all, last_only=is_last_only)
-                        o_all = F.rms_norm(out_raw_all, (D,), None, EPS).to(r_a.dtype)
-                        aw = (sig_g_all * o_all).reshape(B_n, Tq_n, HlD) @ Wo_all
-                        ok_l, lg_l = _eval_attn_write(aw)
-                        return ok_l, out_raw_all, aw, lg_l, ev._last_metrics
-
-                    # 2b. Pooled Q units across all live bGDN heads (pin top-1 live Q per head -> lo=1 invariant)
                     k_any_q = ly.k[lh].any(axis=-1)
                     q_any_q = ly.q[lh].any(axis=-1)
                     pinned_q = np.zeros((Hl, D), dtype=bool)
@@ -1624,197 +1563,199 @@ def _stage_unit_drop(
                             pinned_q[hi, u_pin] = True
                     drop_pool_q = q_any_q & (~pinned_q)
                     qh_nz, qu_nz = np.nonzero(drop_pool_q)
-                    if len(qh_nz) > 0:
-                        q_sc = scores["q"][l, np.asarray(lh)[qh_nz], qu_nz]
-                        q_perm = np.argsort(-q_sc, kind="stable")
-                        ord_qh, ord_qu = qh_nz[q_perm], qu_nz[q_perm]
-                        n_q = len(ord_qh)
-                        step_q = _bisect_step_tol(n_q)
-                        lo, hi = 0, n_q
-                        best_q = None
-                        best_mid_q = n_q
-                        tested_fail_gq: set[int] = set()
+                    wire_m_init = (ly.B[lh] != 0.0) & q_any_q[:, :, None] & k_any_q[:, None, :]
+                    has_b_drop = bool((wire_m_init.sum(axis=(-2, -1)) > 1).any())
 
-                        def _try_bgdn_q_mask(ql_try: np.ndarray):
-                            ql_c, kl_c, B_c = _cleanup_bgdn_all(ql_try, k_any_q, ly.B[lh])
-                            ok_l, or_l, aw_l, lg_l, met_l = _eval_bgdn_qb_layer(ql_c, B_c)
-                            return (ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l) if ok_l else None
+                    wy_cache_all = None
+                    if len(qh_nz) > 0 or has_b_drop:
+                        kl_final = k_any_q & kc_any_all
+                        k_u_final = l2norm(
+                            k_act_all if kl_final.all() else k_act_all * _to_like(kl_final.astype(np.float32), k_act_all).view(1, 1, Hl, D),
+                            EPS,
+                        ).to(r_a.dtype).transpose(1, 2)  # [B, Hl, T, D]
+                        wy_cache_all = gdn_wy_precompute(k_u_final, v_h4_all, decay_all, beta_all, last_only=is_last_only)
+                        del k_u_final
 
-                        def _try_bgdn_q_pool(mid_q: int):
-                            ql_try = pinned_q.copy()
-                            if mid_q > 0:
-                                ql_try[ord_qh[:mid_q], ord_qu[:mid_q]] = True
-                            return _try_bgdn_q_mask(ql_try)
+                        def _eval_bgdn_qb_layer(
+                            ql_all: np.ndarray, B_all: np.ndarray
+                        ) -> tuple[bool, torch.Tensor, torch.Tensor, torch.Tensor, tuple[float, float | None, float | None]]:
+                            q_a = q_act_all if ql_all.all() else q_act_all * _to_like(ql_all.astype(np.float32), q_act_all).view(1, 1, Hl, D)
+                            q_u = l2norm(q_a, EPS).to(r_a.dtype)
+                            q_r = torch.matmul(q_u.transpose(1, 2), _to_like(B_all, q_u)) * inv_sqrt_d
+                            out_raw_all = gdn_wy_query(q_r, wy_cache_all, last_only=is_last_only)
+                            o_all = F.rms_norm(out_raw_all, (D,), None, EPS).to(r_a.dtype)
+                            aw = (sig_g_all * o_all).reshape(B_n, Tq_n, HlD) @ Wo_all
+                            ok_l, lg_l = _eval_attn_write(aw)
+                            return ok_l, out_raw_all, aw, lg_l, ev._last_metrics
 
-                        if (probe_last or n_q >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_q = _try_bgdn_q_pool(mid)
-                            if acc_q is not None:
-                                best_q = acc_q
-                                best_mid_q = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gq.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_q:
-                            mid = (lo + hi) // 2
-                            if mid == n_q:
-                                hi = mid - 1
-                                continue
-                            acc_q = _try_bgdn_q_pool(mid)
-                            if acc_q is not None:
-                                best_q = acc_q
-                                best_mid_q = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gq.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bGDN Q units
-                        cur_ql_g = pinned_q.copy()
-                        if best_mid_q > 0:
-                            cur_ql_g[ord_qh[:best_mid_q], ord_qu[:best_mid_q]] = True
-                        n_skip_gq = min(8, best_mid_q)
-                        max_miss_gq = 2 if n_q >= 16 else n_skip_gq
-                        consec_miss_gq = 0
-                        skip_gq_changed = False
-                        for idx_s in range(best_mid_q - 1, best_mid_q - 1 - n_skip_gq, -1):
-                            if consec_miss_gq >= max_miss_gq:
-                                break
-                            if idx_s == best_mid_q - 1 and (best_mid_q - 1) in tested_fail_gq and not skip_gq_changed:
-                                consec_miss_gq += 1
-                                continue
-                            trial_ql = cur_ql_g.copy()
-                            trial_ql[ord_qh[idx_s], ord_qu[idx_s]] = False
-                            acc_s = _try_bgdn_q_mask(trial_ql)
-                            if acc_s is not None:
-                                cur_ql_g = trial_ql
-                                best_q = acc_s
-                                skip_gq_changed = True
-                                consec_miss_gq = 0
-                            else:
-                                consec_miss_gq += 1
-                        if best_q is not None:
-                            ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l = best_q
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
-                            for hi, h in enumerate(lh):
-                                head_out_raw_bgdn[h] = or_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                        # 2b. Pooled Q units across all live bGDN heads (pin top-1 live Q per head -> lo=1 invariant)
+                        if len(qh_nz) > 0:
+                            q_sc = scores["q"][l, np.asarray(lh)[qh_nz], qu_nz]
+                            q_perm = np.argsort(-q_sc, kind="stable")
+                            ord_qh, ord_qu = qh_nz[q_perm], qu_nz[q_perm]
+                            n_q = len(ord_qh)
 
-                    # 2c. Pooled B_h[i, j] wires across all live bGDN heads (sole-wire ballast weighted + skip-over!)
-                    ly = out.layers[l]
-                    qc_any_all = ly.q_conv[lh].any(axis=-1)
-                    kc_any_all = ly.k_conv[lh].any(axis=-1)
-                    q_live_b = ly.q[lh].any(axis=-1)
-                    k_live_b = ly.k[lh].any(axis=-1)
-                    wire_m = (ly.B[lh] != 0.0) & q_live_b[:, :, None] & k_live_b[:, None, :]
-                    row_cnt_g = wire_m.sum(axis=-1)
-                    pin_w_m = np.zeros_like(wire_m)
-                    for hi, h in enumerate(lh):
-                        wi_h, wj_h = np.nonzero(wire_m[hi])
-                        if len(wi_h) > 0:
-                            sc_h = scores["B"][l, h, wi_h, wj_h].copy()
-                            sq_h = row_cnt_g[hi, wi_h] == 1
-                            if sq_h.any():
-                                sc_h[sq_h] = np.maximum(sc_h[sq_h], scores["q"][l, h, wi_h[sq_h]])
-                            best_idx = int(np.argmax(sc_h))
-                            pin_w_m[hi, wi_h[best_idx], wj_h[best_idx]] = True
-                    drop_wire_m = wire_m & (~pin_w_m)
-                    wh_nz, wi_nz, wj_nz = np.nonzero(drop_wire_m)
-                    n_b = len(wh_nz)
-                    if n_b > 0:
-                        h_w = np.asarray(lh)[wh_nz]
-                        b_sc = scores["B"][l, h_w, wi_nz, wj_nz].copy()
-                        sole_q = row_cnt_g[wh_nz, wi_nz] == 1
-                        if sole_q.any():
-                            b_sc[sole_q] = np.maximum(b_sc[sole_q], scores["q"][l, h_w[sole_q], wi_nz[sole_q]])
-                        b_perm = np.argsort(-b_sc, kind="stable")
-                        ord_bh, ord_bi, ord_bj = wh_nz[b_perm], wi_nz[b_perm], wj_nz[b_perm]
-                        step_b = _bisect_step_tol(n_b)
-                        lo, hi = 0, n_b
-                        best_b = None
-                        best_mid_b = n_b
-                        tested_fail_gb: set[int] = set()
+                            def _try_bgdn_q_mask(ql_try: np.ndarray):
+                                ql_c, kl_c, B_c = _cleanup_bgdn_all(ql_try, k_any_q, ly.B[lh])
+                                ok_l, or_l, aw_l, lg_l, met_l = _eval_bgdn_qb_layer(ql_c, B_c)
+                                return (ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l) if ok_l else None
 
-                        def _try_bgdn_b_pool(drop_h: np.ndarray, drop_i: np.ndarray, drop_j: np.ndarray):
-                            B_try = ly.B[lh].copy()
-                            B_try[drop_h, drop_i, drop_j] = 0.0
-                            ql_c, kl_c, B_c = _cleanup_bgdn_all(q_live_b, k_live_b, B_try)
-                            ok_l, or_l, aw_l, lg_l, met_l = _eval_bgdn_qb_layer(ql_c, B_c)
-                            return (ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l) if ok_l else None
+                            def _try_bgdn_q_keep(keep_m: np.ndarray):
+                                ql_try = pinned_q.copy()
+                                if keep_m.any():
+                                    ql_try[ord_qh[keep_m], ord_qu[keep_m]] = True
+                                return _try_bgdn_q_mask(ql_try)
 
-                        if (probe_last or n_b >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            acc_b = _try_bgdn_b_pool(ord_bh[mid : mid + 1], ord_bi[mid : mid + 1], ord_bj[mid : mid + 1])
-                            if acc_b is not None:
-                                best_b = acc_b
-                                best_mid_b = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gb.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_b:
-                            mid = (lo + hi) // 2
-                            if mid == n_b:
-                                hi = mid - 1
-                                continue
-                            acc_b = _try_bgdn_b_pool(ord_bh[mid:], ord_bi[mid:], ord_bj[mid:])
-                            if acc_b is not None:
-                                best_b = acc_b
-                                best_mid_b = mid
-                                hi = mid - 1
-                            else:
-                                tested_fail_gb.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bGDN B_h wires
-                        cur_drop_gb = np.zeros_like(wire_m)
-                        if best_mid_b < n_b:
-                            cur_drop_gb[ord_bh[best_mid_b:], ord_bi[best_mid_b:], ord_bj[best_mid_b:]] = True
-                        n_skip_gb = min(8, best_mid_b)
-                        max_miss_gb = 2 if n_b >= 16 else n_skip_gb
-                        consec_miss_gb = 0
-                        skip_gb_changed = False
-                        for idx_s in range(best_mid_b - 1, best_mid_b - 1 - n_skip_gb, -1):
-                            if consec_miss_gb >= max_miss_gb:
-                                break
-                            if idx_s == best_mid_b - 1 and (best_mid_b - 1) in tested_fail_gb and not skip_gb_changed:
-                                consec_miss_gb += 1
-                                continue
-                            trial_drop = cur_drop_gb.copy()
-                            trial_drop[ord_bh[idx_s], ord_bi[idx_s], ord_bj[idx_s]] = True
-                            dh_s, di_s, dj_s = np.nonzero(trial_drop)
-                            acc_s = _try_bgdn_b_pool(dh_s, di_s, dj_s)
-                            if acc_s is not None:
-                                cur_drop_gb = trial_drop
-                                best_b = acc_s
-                                skip_gb_changed = True
-                                consec_miss_gb = 0
-                            else:
-                                consec_miss_gb += 1
-                        if best_b is not None:
-                            ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l = best_b
-                            out = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
-                            for hi, h in enumerate(lh):
-                                head_out_raw_bgdn[h] = or_l[:, :, hi]
-                            attn_write_cur = aw_l
-                            _record_fast_state(out, lg_l, met_l)
-                            _note_edit(site_a)
-                            kqb_changed = True
+                            _, best_q = _drop_tail_adaptive(n_q, _try_bgdn_q_keep, min_keep=0)
+                            if best_q is not None:
+                                ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l = best_q
+                                cand_q = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
+                                if _verify_and_accept_fast(
+                                    cand_q,
+                                    lg_l,
+                                    met_l,
+                                    l,
+                                    site_a,
+                                    "attn",
+                                    frac_use=layer_frac,
+                                    mark_dirty=False,
+                                    r_init=r_init_a,
+                                    br_init=br_init_a,
+                                ):
+                                    out = cand_q
+                                    for hi, h in enumerate(lh):
+                                        head_out_raw_bgdn[h] = or_l[:, :, hi]
+                                    attn_write_cur = aw_l
+                                    kqb_changed = True
+
+                        # 2c. Pooled B_h[i, j] wires across all live bGDN heads (sole-wire ballast weighted!)
+                        ly = out.layers[l]
+                        qc_any_all = ly.q_conv[lh].any(axis=-1)
+                        kc_any_all = ly.k_conv[lh].any(axis=-1)
+                        q_live_b = ly.q[lh].any(axis=-1)
+                        k_live_b = ly.k[lh].any(axis=-1)
+                        wire_m = (ly.B[lh] != 0.0) & q_live_b[:, :, None] & k_live_b[:, None, :]
+                        row_cnt_g = wire_m.sum(axis=-1)
+                        pin_w_m = np.zeros_like(wire_m)
+                        for hi, h in enumerate(lh):
+                            wi_h, wj_h = np.nonzero(wire_m[hi])
+                            if len(wi_h) > 0:
+                                sc_h = scores["B"][l, h, wi_h, wj_h].copy()
+                                sq_h = row_cnt_g[hi, wi_h] == 1
+                                if sq_h.any():
+                                    sc_h[sq_h] = np.maximum(sc_h[sq_h], scores["q"][l, h, wi_h[sq_h]])
+                                best_idx = int(np.argmax(sc_h))
+                                pin_w_m[hi, wi_h[best_idx], wj_h[best_idx]] = True
+                        drop_wire_m = wire_m & (~pin_w_m)
+                        wh_nz, wi_nz, wj_nz = np.nonzero(drop_wire_m)
+                        n_b = len(wh_nz)
+                        if n_b > 0:
+                            h_w = np.asarray(lh)[wh_nz]
+                            b_sc = scores["B"][l, h_w, wi_nz, wj_nz].copy()
+                            sole_q = row_cnt_g[wh_nz, wi_nz] == 1
+                            if sole_q.any():
+                                b_sc[sole_q] = np.maximum(b_sc[sole_q], scores["q"][l, h_w[sole_q], wi_nz[sole_q]])
+                            b_perm = np.argsort(-b_sc, kind="stable")
+                            ord_bh, ord_bi, ord_bj = wh_nz[b_perm], wi_nz[b_perm], wj_nz[b_perm]
+
+                            def _try_bgdn_b_pool(drop_h: np.ndarray, drop_i: np.ndarray, drop_j: np.ndarray):
+                                B_try = ly.B[lh].copy()
+                                B_try[drop_h, drop_i, drop_j] = 0.0
+                                ql_c, kl_c, B_c = _cleanup_bgdn_all(q_live_b, k_live_b, B_try)
+                                ok_l, or_l, aw_l, lg_l, met_l = _eval_bgdn_qb_layer(ql_c, B_c)
+                                return (ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l) if ok_l else None
+
+                            def _try_bgdn_b_keep(keep_m: np.ndarray):
+                                drop_m = ~keep_m
+                                return _try_bgdn_b_pool(ord_bh[drop_m], ord_bi[drop_m], ord_bj[drop_m])
+
+                            _, best_b = _drop_tail_adaptive(n_b, _try_bgdn_b_keep, min_keep=0)
+                            if best_b is not None:
+                                ql_c, kl_c, B_c, or_l, aw_l, lg_l, met_l = best_b
+                                cand_b = _apply_layer_kqb(out, l, lh, ql_c, kl_c, B_c, None)
+                                if _verify_and_accept_fast(
+                                    cand_b,
+                                    lg_l,
+                                    met_l,
+                                    l,
+                                    site_a,
+                                    "attn",
+                                    frac_use=layer_frac,
+                                    mark_dirty=False,
+                                    r_init=r_init_a,
+                                    br_init=br_init_a,
+                                ):
+                                    out = cand_b
+                                    for hi, h in enumerate(lh):
+                                        head_out_raw_bgdn[h] = or_l[:, :, hi]
+                                    attn_write_cur = aw_l
+                                    kqb_changed = True
+                        del _eval_bgdn_qb_layer
 
                     # Ensure we have final out_raw for all live heads for zero-recurrence OV bisection below
                     if any(head_out_raw_bgdn[h] is None for h in lh):
                         ly = out.layers[l]
                         ql_f = ly.q[lh].any(axis=-1) & ly.q_conv[lh].any(axis=-1)
                         q_u_f = l2norm(
-                            q_act_all if ql_f.all() else q_act_all * _to_like(ql_f.astype(np.float32), r_a).view(1, 1, Hl, D),
+                            q_act_all if ql_f.all() else q_act_all * _to_like(ql_f.astype(np.float32), q_act_all).view(1, 1, Hl, D),
                             EPS,
-                        )
-                        q_r_f = torch.matmul(q_u_f.transpose(1, 2), _to_like(ly.B[lh], q_u_f)) * inv_sqrt_d
-                        or_all_f = gdn_wy_query(q_r_f, wy_cache_all, last_only=is_last_only)
+                        ).to(r_a.dtype)
+                        if wy_cache_all is not None:
+                            q_r_f = torch.matmul(q_u_f.transpose(1, 2), _to_like(ly.B[lh], q_u_f)) * inv_sqrt_d
+                            or_all_f = gdn_wy_query(q_r_f, wy_cache_all, last_only=is_last_only)
+                        else:
+                            kl_f = ly.k[lh].any(axis=-1) & ly.k_conv[lh].any(axis=-1)
+                            k_u_f = l2norm(
+                                k_act_all if kl_f.all() else k_act_all * _to_like(kl_f.astype(np.float32), k_act_all).view(1, 1, Hl, D),
+                                EPS,
+                            ).to(r_a.dtype)
+                            q_routed_f = torch.einsum("bthd,hde->bthe", q_u_f, _to_like(ly.B[lh], q_u_f))
+                            if use_fla_k:
+                                or_all_f, _ = fla_gdn_recurrence(
+                                    q=q_routed_f,
+                                    k=k_u_f,
+                                    v=v_act_all,
+                                    scale=inv_sqrt_d,
+                                    b_logits=raw_b_all,
+                                    raw_decay=raw_a_all,
+                                    A_log=pl_l.A_log_sub,
+                                    dt_bias=pl_l.dt_bias_sub,
+                                    output_final_state=False,
+                                )
+                            else:
+                                or_all_f, _ = gdn_recurrence(
+                                    q_routed_f.transpose(1, 2),
+                                    k_u_f.transpose(1, 2),
+                                    v_h4_all,
+                                    None,
+                                    beta_all,
+                                    scale=inv_sqrt_d,
+                                    decay_h=decay_all,
+                                    b_logits=raw_b_all,
+                                    raw_decay=raw_a_all,
+                                    A_log=pl_l.A_log_sub,
+                                    dt_bias=pl_l.dt_bias_sub,
+                                    last_only=is_last_only,
+                                )
                         for hi, h in enumerate(lh):
                             head_out_raw_bgdn[h] = or_all_f[:, :, hi]
+
+                    del (
+                        wy_cache_all,
+                        qkv_conv_out,
+                        q_act_full,
+                        q_act_all,
+                        k_act_all,
+                        v_act_all,
+                        v_h4_all,
+                        raw_a_all,
+                        raw_b_all,
+                        decay_all,
+                        beta_all,
+                        sig_g_all,
+                        Wo_all,
+                        _eval_bgdn_k_layer,
+                    )
 
                 # 3. OV units across layer l (GPU-cached, zero attention / zero recurrence!)
                 ly = out.layers[l]
@@ -1829,9 +1770,6 @@ def _stage_unit_drop(
                     order_ov_u = ou_nz[ov_perm]
                     order_ov = list(zip(order_ov_h.tolist(), order_ov_u.tolist()))
                     n_ov = len(order_ov)
-                    step_ov = _bisect_step_tol(n_ov)
-                    lo, hi = 0, n_ov
-                    best_ov_res: tuple[int, bool, torch.Tensor, torch.Tensor, tuple[float, float | None, float | None]] | None = None
 
                     if ly.mixer == "btga":
                         act_parts = [
@@ -1843,72 +1781,53 @@ def _stage_unit_drop(
                         order_cols = (order_ov_h * D + order_ov_u).tolist()
                         act_ov_ord = act_ov_l[..., order_cols]
                         Wo_ord = Wo_l[order_cols]
+                        attn_write_orig = attn_write_cur
 
-                        def _try_btga_ov(mid_k: int) -> tuple[bool, torch.Tensor, torch.Tensor, tuple[float, float | None, float | None]]:
-                            aw_o = r_a.new_zeros(B_n, Tq_n, d) if mid_k == 0 else (act_ov_ord[..., :mid_k] @ Wo_ord[:mid_k])
+                        def _try_btga_ov_keep(keep_m: np.ndarray):
+                            if not keep_m.any():
+                                aw_o = r_a.new_zeros(B_n, Tq_n, d)
+                            else:
+                                idx_k = np.flatnonzero(keep_m)
+                                n_keep = len(idx_k)
+                                n_drop = n_ov - n_keep
+                                if n_drop == 0:
+                                    aw_o = attn_write_orig
+                                elif n_drop < n_keep:
+                                    idx_d = np.flatnonzero(~keep_m)
+                                    if idx_d[0] + n_drop == n_ov:
+                                        aw_o = attn_write_orig - (
+                                            act_ov_ord[..., int(idx_d[0]) :] @ Wo_ord[int(idx_d[0]) :]
+                                        )
+                                    else:
+                                        aw_o = attn_write_orig - (act_ov_ord[..., idx_d] @ Wo_ord[idx_d])
+                                elif n_keep == int(idx_k[-1]) + 1:
+                                    aw_o = act_ov_ord[..., :n_keep] @ Wo_ord[:n_keep]
+                                else:
+                                    aw_o = act_ov_ord[..., idx_k] @ Wo_ord[idx_k]
                             ok_o, lg_o = _eval_attn_write(aw_o)
-                            return ok_o, lg_o, aw_o, ev._last_metrics
+                            return (lg_o, aw_o, ev._last_metrics) if ok_o else None
 
-                        tested_fail_ov: set[int] = set()
-                        if (probe_last or n_ov >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            ok_o, lg_o, aw_o, met_o = _try_btga_ov(mid)
-                            if ok_o:
-                                best_ov_res = (mid, False, lg_o, aw_o, met_o)
-                                hi = mid - 1
-                            else:
-                                tested_fail_ov.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_ov:
-                            mid = (lo + hi) // 2
-                            if mid == n_ov:
-                                hi = mid - 1
-                                continue
-                            ok_o, lg_o, aw_o, met_o = _try_btga_ov(mid)
-                            if ok_o:
-                                best_ov_res = (mid, False, lg_o, aw_o, met_o)
-                                hi = mid - 1
-                            else:
-                                tested_fail_ov.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving OV units using cached act_ov_ord @ Wo_ord
-                        kept_ov_n = best_ov_res[0] if best_ov_res is not None else n_ov
-                        keep_ov_idx = list(range(kept_ov_n))
-                        cur_aw_ov = best_ov_res[3] if best_ov_res is not None else attn_write_cur
-                        best_ov_lg = best_ov_res[2] if best_ov_res is not None else None
-                        best_ov_met = best_ov_res[4] if best_ov_res is not None else None
-                        skip_ov_changed = False
-                        n_skip_ov = min(8, kept_ov_n)
-                        max_miss_ov = 2 if n_ov >= 16 else n_skip_ov
-                        consec_miss_ov = 0
-                        for idx_s in range(kept_ov_n - 1, kept_ov_n - 1 - n_skip_ov, -1):
-                            if consec_miss_ov >= max_miss_ov:
-                                break
-                            if idx_s == kept_ov_n - 1 and (kept_ov_n - 1) in tested_fail_ov and not skip_ov_changed:
-                                consec_miss_ov += 1
-                                continue
-                            if len(keep_ov_idx) == 1:
-                                aw_try = r_a.new_zeros(B_n, Tq_n, d)
-                            else:
-                                aw_try = cur_aw_ov - act_ov_ord[..., idx_s : idx_s + 1] @ Wo_ord[idx_s : idx_s + 1]
-                            ok_s, lg_s = _eval_attn_write(aw_try)
-                            if ok_s:
-                                keep_ov_idx.remove(idx_s)
-                                cur_aw_ov = aw_try
-                                best_ov_lg = lg_s
-                                best_ov_met = ev._last_metrics
-                                skip_ov_changed = True
-                                consec_miss_ov = 0
-                            else:
-                                consec_miss_ov += 1
-                        if best_ov_res is not None or skip_ov_changed:
-                            assert best_ov_lg is not None and best_ov_met is not None
-                            keep_set = {order_ov[i] for i in keep_ov_idx}
-                            out = _prune_bgdn_ov_layer(out, Run(), l, keep_set, compensate=False)
-                            _sync_fast_accept(out, best_ov_lg, best_ov_met, l, site_a, "attn")
-                            attn_write_cur = cur_aw_ov
-                            attn_changed = True
-                            kqb_changed = False
+                        best_ov_mask, best_ov_res = _drop_tail_adaptive(n_ov, _try_btga_ov_keep, min_keep=0)
+                        if best_ov_mask is not None and best_ov_res is not None:
+                            best_ov_lg, cur_aw_ov, best_ov_met = best_ov_res
+                            keep_set = {order_ov[i] for i in np.flatnonzero(best_ov_mask).tolist()}
+                            cand_ov = _prune_bgdn_ov_layer(out, Run(), l, keep_set, compensate=False)
+                            if _verify_and_accept_fast(
+                                cand_ov,
+                                best_ov_lg,
+                                best_ov_met,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_ov
+                                attn_write_cur = cur_aw_ov
+                                attn_changed = True
+                                kqb_changed = False
+                        del act_parts, act_ov_l, Wo_l, act_ov_ord, Wo_ord, attn_write_orig, _try_btga_ov_keep
                     else:  # bgdn: mask out_raw on GPU + exact RMSNorm_D compensation!
                         out_raw_l = torch.stack(
                             [
@@ -1925,9 +1844,14 @@ def _stage_unit_drop(
                             dim=2,
                         )  # [B, Tq, H, D]
                         o_norm_l = F.rms_norm(out_raw_l, (D,), None, EPS)
-                        o_sq_mean_ch_np = _np64(o_norm_l.pow(2).mean(dim=(0, 1)) * (1.0 / D))  # [H, D] on CPU
+                        o_sq_mean_ch_np = _np64(o_norm_l.float().square().mean(dim=(0, 1)) * (1.0 / D))  # [H, D] on CPU
                         o_sq_tot_h_np = (o_sq_mean_ch_np * ov_live_m).sum(axis=-1)              # [H] on CPU
                         Wo_hd = _to_like(ly.ov[:, :, 2], r_a)                                   # [H, D, d]
+                        Wo_hd_src = (
+                            torch.as_tensor(np.ascontiguousarray(ly.ov[:, :, 2]), dtype=torch.float32, device=r_a.device)
+                            if low_prec
+                            else Wo_hd
+                        )
                         ov_w_live = ly.ov[:, :, 2].any(axis=-1)                                 # [H, D]
 
                         def _try_bgdn_ov_mask(keep_m: np.ndarray):
@@ -1939,14 +1863,21 @@ def _stage_unit_drop(
                                 return ok_o, False, lg_o, aw_zero, ev._last_metrics
                             km_t = _to_like(eff_keep.astype(np.float32), out_raw_l)
                             o_m = F.rms_norm(out_raw_l * km_t, (D,), None, EPS).to(r_a.dtype)
-                            act_base = sig_g_l * o_m * km_t  # [B, Tq, H, D]
+                            km_t_r = km_t if km_t.dtype == r_a.dtype else km_t.to(r_a.dtype)
+                            act_base = sig_g_l * o_m * km_t_r  # [B, Tq, H, D]
                             dropped_h = (ov_live_m & (~eff_keep)).any(axis=-1) & head_surv
                             if dropped_h.any():
                                 kept_e_h_np = (o_sq_mean_ch_np * (ov_live_m & eff_keep)).sum(axis=-1)
                                 ratio_h_np = np.sqrt((kept_e_h_np + EPS) / (o_sq_tot_h_np + EPS))
-                                scale_h_np = np.where(dropped_h, ratio_h_np, 1.0).astype(np.float32)
-                                scale_h = _to_like(scale_h_np, r_a)
-                                aw_comp = (act_base * scale_h.view(1, 1, H, 1)).reshape(B_n, Tq_n, H * D) @ Wo_hd.reshape(H * D, d)
+                                scale_h_np = np.where(dropped_h, ratio_h_np, 1.0)
+                                scale_h_t = torch.as_tensor(
+                                    scale_h_np,
+                                    dtype=(torch.float32 if low_prec else r_a.dtype),
+                                    device=r_a.device,
+                                )
+                                # Pre-scale `Wo_eff` before `@` so BF16/FP16 matmul matches `_prune_bgdn_ov_layer`.
+                                Wo_eff = (Wo_hd_src * scale_h_t.view(H, 1, 1)).to(r_a.dtype)
+                                aw_comp = act_base.reshape(B_n, Tq_n, H * D) @ Wo_eff.reshape(H * D, d)
                                 ok_c, lg_c = _eval_attn_write(aw_comp)
                                 if ok_c:
                                     return True, True, lg_c, aw_comp, ev._last_metrics
@@ -1956,83 +1887,60 @@ def _stage_unit_drop(
                             ok_r, lg_r = _eval_attn_write(aw_raw)
                             return ok_r, False, lg_r, aw_raw, ev._last_metrics
 
-                        def _try_bgdn_ov(mid_k: int):
-                            keep_m = np.zeros((H, D), dtype=bool)
-                            if mid_k > 0:
-                                keep_m[order_ov_h[:mid_k], order_ov_u[:mid_k]] = True
-                            return _try_bgdn_ov_mask(keep_m)
+                        def _try_bgdn_ov_keep(keep_m: np.ndarray):
+                            km_hd = np.zeros((H, D), dtype=bool)
+                            if keep_m.any():
+                                km_hd[order_ov_h[keep_m], order_ov_u[keep_m]] = True
+                            ok_o, comp_o, lg_o, aw_o, met_o = _try_bgdn_ov_mask(km_hd)
+                            if ok_o and lg_o is not None and aw_o is not None and met_o is not None:
+                                return (km_hd, comp_o, lg_o, aw_o, met_o)
+                            return None
 
-                        tested_fail_gov: set[int] = set()
-                        if (probe_last or n_ov >= 16) and hi - lo >= 2:
-                            mid = hi - 1
-                            ok_o, comp_o, lg_o, aw_o, met_o = _try_bgdn_ov(mid)
-                            if ok_o and lg_o is not None and aw_o is not None and met_o is not None:
-                                best_ov_res = (mid, comp_o, lg_o, aw_o, met_o)
-                                hi = mid - 1
-                            else:
-                                tested_fail_gov.add(mid)
-                                lo = hi + 1
-                        while (hi - lo + 1) >= step_ov:
-                            mid = (lo + hi) // 2
-                            if mid == n_ov:
-                                hi = mid - 1
-                                continue
-                            ok_o, comp_o, lg_o, aw_o, met_o = _try_bgdn_ov(mid)
-                            if ok_o and lg_o is not None and aw_o is not None and met_o is not None:
-                                best_ov_res = (mid, comp_o, lg_o, aw_o, met_o)
-                                hi = mid - 1
-                            else:
-                                tested_fail_gov.add(mid)
-                                lo = mid + 1
-                        # Bounded O(8) skip-over on lowest surviving bGDN OV units
-                        kept_gov_n = best_ov_res[0] if best_ov_res is not None else n_ov
-                        cur_keep_m = np.zeros((H, D), dtype=bool)
-                        if kept_gov_n > 0:
-                            cur_keep_m[order_ov_h[:kept_gov_n], order_ov_u[:kept_gov_n]] = True
-                        best_gov_comp = best_ov_res[1] if best_ov_res is not None else False
-                        best_gov_lg = best_ov_res[2] if best_ov_res is not None else None
-                        best_gov_aw = best_ov_res[3] if best_ov_res is not None else None
-                        best_gov_met = best_ov_res[4] if best_ov_res is not None else None
-                        skip_gov_changed = False
-                        n_skip_gov = min(8, kept_gov_n)
-                        max_miss_gov = 2 if n_ov >= 16 else n_skip_gov
-                        consec_miss_gov = 0
-                        for idx_s in range(kept_gov_n - 1, kept_gov_n - 1 - n_skip_gov, -1):
-                            if consec_miss_gov >= max_miss_gov:
-                                break
-                            if idx_s == kept_gov_n - 1 and (kept_gov_n - 1) in tested_fail_gov and not skip_gov_changed:
-                                consec_miss_gov += 1
-                                continue
-                            trial_m = cur_keep_m.copy()
-                            trial_m[order_ov_h[idx_s], order_ov_u[idx_s]] = False
-                            ok_s, comp_s, lg_s, aw_s, met_s = _try_bgdn_ov_mask(trial_m)
-                            if ok_s and lg_s is not None and aw_s is not None and met_s is not None:
-                                cur_keep_m = trial_m
-                                best_gov_comp = comp_s
-                                best_gov_lg = lg_s
-                                best_gov_aw = aw_s
-                                best_gov_met = met_s
-                                skip_gov_changed = True
-                                consec_miss_gov = 0
-                            else:
-                                consec_miss_gov += 1
-                        if best_ov_res is not None or skip_gov_changed:
-                            assert best_gov_lg is not None and best_gov_aw is not None and best_gov_met is not None
+                        _, best_gov_res = _drop_tail_adaptive(n_ov, _try_bgdn_ov_keep, min_keep=0)
+                        if best_gov_res is not None:
+                            cur_keep_m, best_gov_comp, best_gov_lg, best_gov_aw, best_gov_met = best_gov_res
                             kh_f, ku_f = np.nonzero(cur_keep_m)
                             keep_set = set(zip(kh_f.tolist(), ku_f.tolist()))
                             run_fake = Run(layers=[{"o": o_norm_l} if idx_l == l else {} for idx_l in range(L)])
-                            out = _prune_bgdn_ov_layer(out, run_fake, l, keep_set, compensate=best_gov_comp)
-                            _sync_fast_accept(out, best_gov_lg, best_gov_met, l, site_a, "attn")
-                            attn_write_cur = best_gov_aw
-                            attn_changed = True
-                            kqb_changed = False
+                            cand_gov = _prune_bgdn_ov_layer(out, run_fake, l, keep_set, compensate=best_gov_comp)
+                            if _verify_and_accept_fast(
+                                cand_gov,
+                                best_gov_lg,
+                                best_gov_met,
+                                l,
+                                site_a,
+                                "attn",
+                                frac_use=layer_frac,
+                                r_init=r_init_a,
+                                br_init=br_init_a,
+                            ):
+                                out = cand_gov
+                                attn_write_cur = best_gov_aw
+                                attn_changed = True
+                                kqb_changed = False
+                        del out_raw_l, sig_g_l, o_norm_l, Wo_hd, Wo_hd_src, _try_bgdn_ov_mask, _try_bgdn_ov_keep
+
+                head_acts_btga.clear()
+                head_out_raw_bgdn.clear()
+                head_sig_g_bgdn.clear()
+                ov_by_h.clear()
+                del nr_a
 
                 if kqb_changed:
                     attn_changed = True
-                    _mark_dirty(l, "attn")
+                    if not low_prec:
+                        _mark_dirty(l, "attn")
 
                 if attn_changed:
                     dirty_resid = True
+                    if low_prec:
+                        pl_a_ex = ev.ensure_prep(out, logits_only=True).layers[l]
+                        if not _mixer_alive(out.layers[l]) or not pl_a_ex.mixer_alive:
+                            attn_write_cur = r_a.new_zeros(B_n, Tq_n, d)
+                        else:
+                            nr_a_ex = F.rms_norm(r_a, (d,), None, EPS)
+                            _, attn_write_cur = _step_attn_sublayer(out.layers[l], pl_a_ex, r_a, nr_a_ex, out, l)
+                            del nr_a_ex
 
             # Step state forward past L{l} attn locally (ZERO full-suffix ensure_run!)
             aw_step = attn_write_cur if inj_a_l is None else (attn_write_cur + inj_a_l)
@@ -2059,84 +1967,54 @@ def _stage_unit_drop(
 
                 # 2a. K units
                 alive_k = np.flatnonzero(ly.k[h].any(axis=-1)).tolist()
-                if alive_k:
+                min_keep_k = 0 if ly.mixer == "btga" else 1
+                if len(alive_k) > min_keep_k:
                     order_k = sorted(alive_k, key=lambda u: scores["k"][l, h, u], reverse=True)
-                    step_k = _bisect_step_tol(len(order_k))
-                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_k), out
                     comps = (True, False) if ly.mixer == "btga" else (False,)
-                    if (probe_last or len(order_k) >= 16) and hi - lo >= 2:
-                        mid = hi - 1
-                        accepted = None
+
+                    def _try_k_fb(keep_m: np.ndarray) -> Listing | None:
+                        if int(keep_m.sum()) < min_keep_k:
+                            return None
+                        keep_u = [order_k[i] for i in np.flatnonzero(keep_m).tolist()]
                         for comp in comps:
-                            cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
-                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                                accepted = cand
-                                break
-                        if accepted is not None:
-                            best_cand = accepted
-                            hi = mid - 1
-                        else:
-                            lo = hi + 1
-                    while (hi - lo + 1) >= step_k:
-                        mid = (lo + hi) // 2
-                        accepted = None
-                        for comp in comps:
-                            cand = _prune_k_head(out, run_cur, l, h, order_k[:mid], compensate=comp, nr_a=nr_a)
-                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                                accepted = cand
-                                break
-                        if accepted is not None:
-                            best_cand = accepted
-                            hi = mid - 1
-                        else:
-                            lo = mid + 1
-                    if best_cand is not out:
+                            cand = _prune_k_head(out, run_cur, l, h, keep_u, compensate=comp, nr_a=nr_a)
+                            if _ok(ok_l, cand, start_site=site_a, edit_layer=l):
+                                return cand
+                        return None
+
+                    _, best_cand = _drop_tail_adaptive(len(order_k), _try_k_fb, min_keep=min_keep_k)
+                    if best_cand is not None:
                         out = best_cand
-                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        _accept(ok_l, out, start_site=site_a, edit_layer=l)
                         kqb_changed = True
                         attn_changed = True
 
                 # 2b. Q units
                 ly = out.layers[l]
                 alive_q = np.flatnonzero(ly.q[h].any(axis=-1)).tolist()
-                if alive_q:
+                min_keep_q = 0 if ly.mixer == "btga" else 1
+                if len(alive_q) > min_keep_q:
                     order_q = sorted(alive_q, key=lambda u: scores["q"][l, h, u], reverse=True)
-                    step_q = _bisect_step_tol(len(order_q))
-                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), len(order_q), out
                     comps = (True, False) if ly.mixer == "btga" else (False,)
-                    if (probe_last or len(order_q) >= 16) and hi - lo >= 2:
-                        mid = hi - 1
-                        accepted = None
+
+                    def _try_q_fb(keep_m: np.ndarray) -> Listing | None:
+                        if int(keep_m.sum()) < min_keep_q:
+                            return None
+                        keep_u = [order_q[i] for i in np.flatnonzero(keep_m).tolist()]
                         for comp in comps:
-                            cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
-                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                                accepted = cand
-                                break
-                        if accepted is not None:
-                            best_cand = accepted
-                            hi = mid - 1
-                        else:
-                            lo = hi + 1
-                    while (hi - lo + 1) >= step_q:
-                        mid = (lo + hi) // 2
-                        accepted = None
-                        for comp in comps:
-                            cand = _prune_q_head(out, run_cur, l, h, order_q[:mid], compensate=comp, nr_a=nr_a)
-                            if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                                accepted = cand
-                                break
-                        if accepted is not None:
-                            best_cand = accepted
-                            hi = mid - 1
-                        else:
-                            lo = mid + 1
-                    if best_cand is not out:
+                            cand = _prune_q_head(out, run_cur, l, h, keep_u, compensate=comp, nr_a=nr_a)
+                            if _ok(ok_l, cand, start_site=site_a, edit_layer=l):
+                                return cand
+                        return None
+
+                    _, best_cand = _drop_tail_adaptive(len(order_q), _try_q_fb, min_keep=min_keep_q)
+                    if best_cand is not None:
                         out = best_cand
-                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        _accept(ok_l, out, start_site=site_a, edit_layer=l)
                         kqb_changed = True
                         attn_changed = True
 
-                # 2c. Individual B_h[i, j] wires (sole-wire ballast weighted + skip-over!)
+                # 2c. Individual B_h[i, j] wires (sole-wire ballast weighted!)
                 ly = out.layers[l]
                 q_live_b = ly.q[h].any(axis=-1)
                 k_live_b = ly.k[h].any(axis=-1)
@@ -2156,16 +2034,13 @@ def _stage_unit_drop(
                     b_perm = np.argsort(-b_sc, kind="stable")
                     ord_bi, ord_bj = wi_nz[b_perm], wj_nz[b_perm]
                     n_b = len(ord_bi)
-                    step_b = _bisect_step_tol(n_b)
-                    lo, hi, best_cand = (0 if ly.mixer == "btga" else 1), n_b, out
-                    best_mid_b_fb = n_b
-                    tested_fail_b_fb: set[int] = set()
+                    min_keep_b = 0 if ly.mixer == "btga" else 1
                     n_q_before = int(q_live_b.sum())
                     n_k_before = int(k_live_b.sum())
                     qs_sq_b = ks_sq_b = None
                     if ly.mixer == "btga" and nr_a is not None:
-                        qs_sq_b = F.silu(nr_a[:, at_l] @ _to_like(ly.q[h], nr_a).T).pow(2)
-                        ks_sq_b = F.silu(nr_a @ _to_like(ly.k[h], nr_a).T).pow(2)
+                        qs_sq_b = F.silu(nr_a[:, at_l] @ _to_like(ly.q[h], nr_a).T).float().square()
+                        ks_sq_b = F.silu(nr_a @ _to_like(ly.k[h], nr_a).T).float().square()
 
                     def _try_b_drop(drop_i: np.ndarray, drop_j: np.ndarray) -> Listing | None:
                         c_raw = out.copy(layers={l}, copy_io=False)
@@ -2184,145 +2059,54 @@ def _stage_unit_drop(
                                     c_comp.layers[l].gamma[h, keep_q] = (
                                         c_comp.layers[l].gamma[h, keep_q].astype(np.float64) * comp
                                     ).astype(np.float32)
-                                    if _ok(ok_fn, c_comp, start_site=site_a, edit_layer=l):
+                                    if _ok(ok_l, c_comp, start_site=site_a, edit_layer=l):
                                         return c_comp
-                        if _ok(ok_fn, c_raw, start_site=site_a, edit_layer=l):
+                        if _ok(ok_l, c_raw, start_site=site_a, edit_layer=l):
                             return c_raw
                         return None
 
-                    if (probe_last or n_b >= 16) and hi - lo >= 2:
-                        mid = hi - 1
-                        accepted = _try_b_drop(ord_bi[mid : mid + 1], ord_bj[mid : mid + 1])
-                        if accepted is not None:
-                            best_cand = accepted
-                            best_mid_b_fb = mid
-                            hi = mid - 1
-                        else:
-                            tested_fail_b_fb.add(mid)
-                            lo = hi + 1
-                    while (hi - lo + 1) >= step_b:
-                        mid = (lo + hi) // 2
-                        accepted = _try_b_drop(ord_bi[mid:], ord_bj[mid:])
-                        if accepted is not None:
-                            best_cand = accepted
-                            best_mid_b_fb = mid
-                            hi = mid - 1
-                        else:
-                            tested_fail_b_fb.add(mid)
-                            lo = mid + 1
-                    # Bounded O(8) skip-over on lowest surviving B_h wires
-                    cur_drop_b_fb = np.zeros_like(wire_m_h)
-                    if best_mid_b_fb < n_b:
-                        cur_drop_b_fb[ord_bi[best_mid_b_fb:], ord_bj[best_mid_b_fb:]] = True
-                    min_keep_b = 0 if ly.mixer == "btga" else 1
-                    n_skip_b_fb = min(8, max(0, best_mid_b_fb - min_keep_b))
-                    max_miss_b_fb = 2 if n_b >= 16 else n_skip_b_fb
-                    consec_miss_b_fb = 0
-                    skip_b_fb_changed = False
-                    for idx_s in range(best_mid_b_fb - 1, best_mid_b_fb - 1 - n_skip_b_fb, -1):
-                        if consec_miss_b_fb >= max_miss_b_fb:
-                            break
-                        if idx_s == best_mid_b_fb - 1 and (best_mid_b_fb - 1) in tested_fail_b_fb and not skip_b_fb_changed:
-                            consec_miss_b_fb += 1
-                            continue
-                        trial_drop = cur_drop_b_fb.copy()
-                        trial_drop[ord_bi[idx_s], ord_bj[idx_s]] = True
-                        di_s, dj_s = np.nonzero(trial_drop)
-                        accepted = _try_b_drop(di_s, dj_s)
-                        if accepted is not None:
-                            cur_drop_b_fb = trial_drop
-                            best_cand = accepted
-                            skip_b_fb_changed = True
-                            consec_miss_b_fb = 0
-                        else:
-                            consec_miss_b_fb += 1
-                    if best_cand is not out:
+                    def _try_b_fb(keep_m: np.ndarray) -> Listing | None:
+                        if int(keep_m.sum()) < min_keep_b:
+                            return None
+                        drop_m = ~keep_m
+                        return _try_b_drop(ord_bi[drop_m], ord_bj[drop_m])
+
+                    _, best_cand = _drop_tail_adaptive(n_b, _try_b_fb, min_keep=min_keep_b)
+                    if best_cand is not None:
                         out = best_cand
-                        _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                        _accept(ok_l, out, start_site=site_a, edit_layer=l)
                         kqb_changed = True
                         attn_changed = True
 
             # 3. OV units across layer l (fallback)
             ly = out.layers[l]
             if ly.ov.any() or (ly.mixer == "bgdn" and ly.v_conv.any()):
-                run_ov = _get_run(ok_fn, out, x) if (ly.mixer == "bgdn" and kqb_changed) else run_cur
+                run_ov = _get_run(ok_l, out, x) if (ly.mixer == "bgdn" and kqb_changed) else run_cur
                 ov_live_m = ly.ov.any(axis=(-2, -1))
                 if ly.mixer == "bgdn":
                     ov_live_m = ov_live_m | ly.v_conv.any(axis=-1)
                 oh_nz, ou_nz = np.nonzero(ov_live_m)
                 ov_perm = np.argsort(-scores["ov"][l, oh_nz, ou_nz], kind="stable")
                 order_ov = list(zip(oh_nz[ov_perm].tolist(), ou_nz[ov_perm].tolist()))
-                step_ov = _bisect_step_tol(len(order_ov))
-                lo, hi, best_cand = 0, len(order_ov), out
-                best_mid_ov = len(order_ov)
-                tested_fail_ov_fb: set[int] = set()
                 ov_comps = (True, False) if ly.mixer == "bgdn" else (False,)
-                if (probe_last or len(order_ov) >= 16) and hi - lo >= 2:
-                    mid = hi - 1
-                    keep_set = set(order_ov[:mid])
-                    accepted = None
+
+                def _try_ov_fb(keep_m: np.ndarray) -> Listing | None:
+                    keep_set = {order_ov[i] for i in np.flatnonzero(keep_m).tolist()}
                     for comp in ov_comps:
                         cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
-                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                            accepted = cand
-                            break
-                    if accepted is not None:
-                        best_cand = accepted
-                        best_mid_ov = mid
-                        hi = mid - 1
-                    else:
-                        tested_fail_ov_fb.add(mid)
-                        lo = hi + 1
-                while (hi - lo + 1) >= step_ov:
-                    mid = (lo + hi) // 2
-                    keep_set = set(order_ov[:mid])
-                    accepted = None
-                    for comp in ov_comps:
-                        cand = _prune_bgdn_ov_layer(out, run_ov, l, keep_set, compensate=comp)
-                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                            accepted = cand
-                            break
-                    if accepted is not None:
-                        best_cand = accepted
-                        best_mid_ov = mid
-                        hi = mid - 1
-                    else:
-                        tested_fail_ov_fb.add(mid)
-                        lo = mid + 1
-                # Bounded O(8) skip-over on lowest surviving OV units
-                keep_set_fb = set(order_ov[:best_mid_ov])
-                skip_fb_changed = False
-                n_skip_fb = min(8, best_mid_ov)
-                max_miss_ov_fb = 2 if len(order_ov) >= 16 else n_skip_fb
-                consec_miss_ov_fb = 0
-                for idx_s in range(best_mid_ov - 1, best_mid_ov - 1 - n_skip_fb, -1):
-                    if consec_miss_ov_fb >= max_miss_ov_fb:
-                        break
-                    if idx_s == best_mid_ov - 1 and (best_mid_ov - 1) in tested_fail_ov_fb and not skip_fb_changed:
-                        consec_miss_ov_fb += 1
-                        continue
-                    trial_set = keep_set_fb - {order_ov[idx_s]}
-                    dropped_s = False
-                    for comp in ov_comps:
-                        cand = _prune_bgdn_ov_layer(out, run_ov, l, trial_set, compensate=comp)
-                        if _ok(ok_fn, cand, start_site=site_a, edit_layer=l):
-                            best_cand = cand
-                            keep_set_fb = trial_set
-                            skip_fb_changed = True
-                            dropped_s = True
-                            break
-                    if dropped_s:
-                        consec_miss_ov_fb = 0
-                    else:
-                        consec_miss_ov_fb += 1
-                if best_cand is not out:
+                        if _ok(ok_l, cand, start_site=site_a, edit_layer=l):
+                            return cand
+                    return None
+
+                _, best_cand = _drop_tail_adaptive(len(order_ov), _try_ov_fb, min_keep=0)
+                if best_cand is not None:
                     out = best_cand
-                    _accept(ok_fn, out, start_site=site_a, edit_layer=l)
+                    _accept(ok_l, out, start_site=site_a, edit_layer=l)
                     attn_changed = True
 
             # Fallback refresh only when not backed by _FastEval
             if attn_changed and ((M > 0 and out.layers[l].mlp.any()) or l + 1 < L):
-                run_cur = _get_run(ok_fn, out, x)
+                run_cur = _get_run(ok_l, out, x)
 
         # 2. MLP units in layer l (bottom-up: sees post-attn-pruned residual stream!)
         ly = out.layers[l]
@@ -2366,7 +2150,6 @@ def _stage_unit_drop(
                     alive = np.flatnonzero(ly.mlp.any(axis=(-2, -1))).tolist()
                     order = sorted(alive, key=lambda u: scores["mlp"][l, u], reverse=True)
                     n_m = len(order)
-                    step_m = _bisect_step_tol(n_m)
                     Wd_ord = _to_like(ly.mlp[order, 2], r_m)
                     if not dirty_resid and run_cur is not None and "mlp" in run_cur.layers[l]:
                         act_ord = run_cur.layers[l]["mlp"][..., order]
@@ -2376,6 +2159,7 @@ def _stage_unit_drop(
                         W_gu_ord = _to_like(np.concatenate([ly.mlp[order, 0], ly.mlp[order, 1]], axis=0), r_m)
                         g_m, u_m = (nr_m @ W_gu_ord.T).split(n_m, dim=-1)
                         act_ord = F.silu(g_m) * u_m
+                        del nr_m, W_gu_ord, g_m, u_m
                         mlp_write_orig = act_ord @ Wd_ord
 
                     def _eval_mlp_write(cand_mw: torch.Tensor) -> tuple[bool, torch.Tensor]:
@@ -2384,81 +2168,74 @@ def _stage_unit_drop(
                             assert br_partial_cur is not None
                             cand_cp = br_partial_cur + mw_eff
                             if closes_l:
-                                return ev.check_from_br(([*br_banks_cur, cand_cp], None), next_site_m, frac=frac)
-                            return ev.check_from_br((br_banks_cur, cand_cp), next_site_m, frac=frac)
-                        return ev.check_from_resid(r_m + mw_eff, next_site_m, frac=frac)
+                                return ev.check_from_br(
+                                    ([*br_banks_cur, cand_cp], None), next_site_m, frac=layer_frac, max_step_kl=max_step_kl_base
+                                )
+                            return ev.check_from_br(
+                                (br_banks_cur, cand_cp), next_site_m, frac=layer_frac, max_step_kl=max_step_kl_base
+                            )
+                        return ev.check_from_resid(
+                            r_m + mw_eff, next_site_m, frac=layer_frac, max_step_kl=max_step_kl_base
+                        )
 
-                    lo, hi = 0, n_m
-                    best_mid: int | None = None
-                    best_lg_m: torch.Tensor | None = None
-                    best_mw_m: torch.Tensor | None = None
-                    best_met_m: tuple[float, float | None, float | None] | None = None
-                    tested_fail_m: set[int] = set()
-
-                    def _try_mlp_mid(mid_k: int):
-                        mw_c = r_m.new_zeros(r_m.shape) if mid_k == 0 else (act_ord[..., :mid_k] @ Wd_ord[:mid_k])
+                    def _try_mlp_keep(keep_m: np.ndarray):
+                        if not keep_m.any():
+                            mw_c = r_m.new_zeros(r_m.shape)
+                        else:
+                            idx_k = np.flatnonzero(keep_m)
+                            n_keep = len(idx_k)
+                            n_drop = n_m - n_keep
+                            if n_drop == 0:
+                                mw_c = mlp_write_orig
+                            elif n_drop < n_keep:
+                                idx_d = np.flatnonzero(~keep_m)
+                                if idx_d[0] + n_drop == n_m:
+                                    mw_c = mlp_write_orig - (
+                                        act_ord[..., int(idx_d[0]) :] @ Wd_ord[int(idx_d[0]) :]
+                                    )
+                                else:
+                                    mw_c = mlp_write_orig - (act_ord[..., idx_d] @ Wd_ord[idx_d])
+                            elif n_keep == int(idx_k[-1]) + 1:
+                                mw_c = act_ord[..., :n_keep] @ Wd_ord[:n_keep]
+                            else:
+                                mw_c = act_ord[..., idx_k] @ Wd_ord[idx_k]
                         ok_m, lg_m = _eval_mlp_write(mw_c)
-                        return ok_m, lg_m, mw_c, ev._last_metrics
+                        return (lg_m, mw_c, ev._last_metrics) if ok_m else None
 
-                    if (probe_last or n_m >= 16) and hi - lo >= 2:
-                        mid = hi - 1
-                        ok_m, lg_m, mw_m, met_m = _try_mlp_mid(mid)
-                        if ok_m:
-                            best_mid, best_lg_m, best_mw_m, best_met_m = mid, lg_m, mw_m, met_m
-                            hi = mid - 1
+                    best_m_mask, best_m_res = _drop_tail_adaptive(n_m, _try_mlp_keep, min_keep=0)
+                    if best_m_mask is not None and best_m_res is not None:
+                        best_lg_m, cur_mw, best_met_m = best_m_res
+                        drop_m_u = [order[i] for i in np.flatnonzero(~best_m_mask).tolist()]
+                        cand_m = out.copy(layers={l}, copy_io=False)
+                        cand_m.layers[l].mlp[drop_m_u] = 0.0
+                        if _verify_and_accept_fast(
+                            cand_m,
+                            best_lg_m,
+                            best_met_m,
+                            l,
+                            site_m,
+                            "mlp",
+                            frac_use=layer_frac,
+                            r_init=(None if use_br else r_m),
+                            br_init=((br_banks_cur, br_partial_cur) if use_br else None),
+                        ):
+                            out = cand_m
+                            if low_prec:
+                                pl_m_ex = ev.ensure_prep(out, logits_only=True).layers[l]
+                                if not pl_m_ex.mlp_alive or pl_m_ex.W_mlp_gu_sub is None or pl_m_ex.W_mlp_d_sub is None:
+                                    mlp_write_cur = r_m.new_zeros(B_n, Tq_n, d)
+                                else:
+                                    nr_m_ex = F.rms_norm(r_m, (d,), None, EPS)
+                                    Ml_ex = len(pl_m_ex.live_mlp)
+                                    g_ex, u_ex = (nr_m_ex @ pl_m_ex.W_mlp_gu_sub.T).split(Ml_ex, dim=-1)
+                                    mlp_write_cur = (F.silu(g_ex) * u_ex) @ pl_m_ex.W_mlp_d_sub
+                                    del nr_m_ex, g_ex, u_ex
+                            else:
+                                mlp_write_cur = cur_mw
+                            mlp_changed = True
+                            dirty_resid = True
                         else:
-                            tested_fail_m.add(mid)
-                            lo = hi + 1
-                    while (hi - lo + 1) >= step_m:
-                        mid = (lo + hi) // 2
-                        if mid == n_m:
-                            hi = mid - 1
-                            continue
-                        ok_m, lg_m, mw_m, met_m = _try_mlp_mid(mid)
-                        if ok_m:
-                            best_mid, best_lg_m, best_mw_m, best_met_m = mid, lg_m, mw_m, met_m
-                            hi = mid - 1
-                        else:
-                            tested_fail_m.add(mid)
-                            lo = mid + 1
-                    # Bounded O(8) skip-over on lowest surviving MLP units using cached act_ord @ Wd_ord
-                    kept_m_n = best_mid if best_mid is not None else n_m
-                    keep_m_idx = list(range(kept_m_n))
-                    cur_mw = best_mw_m if best_mw_m is not None else mlp_write_orig
-                    skip_m_changed = False
-                    n_skip_m = min(8, kept_m_n)
-                    max_miss_m = 2 if n_m >= 16 else n_skip_m
-                    consec_miss_m = 0
-                    for idx_s in range(kept_m_n - 1, kept_m_n - 1 - n_skip_m, -1):
-                        if consec_miss_m >= max_miss_m:
-                            break
-                        if idx_s == kept_m_n - 1 and (kept_m_n - 1) in tested_fail_m and not skip_m_changed:
-                            consec_miss_m += 1
-                            continue
-                        if len(keep_m_idx) == 1:
-                            mw_try = r_m.new_zeros(r_m.shape)
-                        else:
-                            mw_try = cur_mw - act_ord[..., idx_s : idx_s + 1] @ Wd_ord[idx_s : idx_s + 1]
-                        ok_s, lg_s = _eval_mlp_write(mw_try)
-                        if ok_s:
-                            keep_m_idx.remove(idx_s)
-                            cur_mw = mw_try
-                            best_lg_m = lg_s
-                            best_met_m = ev._last_metrics
-                            skip_m_changed = True
-                            consec_miss_m = 0
-                        else:
-                            consec_miss_m += 1
-                    if (best_mid is not None or skip_m_changed) and best_lg_m is not None and best_met_m is not None:
-                        keep_m_set = set(keep_m_idx)
-                        drop_m_u = [order[i] for i in range(n_m) if i not in keep_m_set]
-                        c = out.copy(layers={l}, copy_io=False)
-                        c.layers[l].mlp[drop_m_u] = 0.0
-                        out = c
-                        _sync_fast_accept(out, best_lg_m, best_met_m, l, site_m, "mlp")
-                        mlp_write_cur = cur_mw
-                        mlp_changed = True
-                        dirty_resid = True
+                            mlp_write_cur = mlp_write_orig
                     else:
                         mlp_write_cur = mlp_write_orig
 
@@ -2473,62 +2250,26 @@ def _stage_unit_drop(
                             br_partial_cur = cp_after_mlp
                     else:
                         r_cur = r_m + mw_step
+                    del act_ord, Wd_ord, mlp_write_orig, mlp_write_cur, mw_step, best_m_res, r_m, _eval_mlp_write, _try_mlp_keep
             elif ly.mlp.any():
                 alive = np.flatnonzero(ly.mlp.any(axis=(-2, -1))).tolist()
                 order = sorted(alive, key=lambda u: scores["mlp"][l, u], reverse=True)
-                step_m = _bisect_step_tol(len(order))
-                lo, hi, best_cand = 0, len(order), out
-                best_mid_m_fb = len(order)
-                tested_fail_m_fb: set[int] = set()
-                if (probe_last or len(order) >= 16) and hi - lo >= 2:
-                    mid = hi - 1
+
+                def _try_mlp_fb(keep_m: np.ndarray) -> Listing | None:
+                    drop_u = [order[i] for i in np.flatnonzero(~keep_m).tolist()]
                     c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[mid]] = 0.0
-                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
-                        best_cand = c
-                        best_mid_m_fb = mid
-                        hi = mid - 1
-                    else:
-                        tested_fail_m_fb.add(mid)
-                        lo = hi + 1
-                while (hi - lo + 1) >= step_m:
-                    mid = (lo + hi) // 2
-                    c = out.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[mid:]] = 0.0
-                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
-                        best_cand = c
-                        best_mid_m_fb = mid
-                        hi = mid - 1
-                    else:
-                        tested_fail_m_fb.add(mid)
-                        lo = mid + 1
-                # Bounded O(8) skip-over on lowest surviving MLP units
-                skip_m_fb_changed = False
-                n_skip_m_fb = min(8, best_mid_m_fb)
-                max_miss_m_fb = 2 if len(order) >= 16 else n_skip_m_fb
-                consec_miss_m_fb = 0
-                for idx_s in range(best_mid_m_fb - 1, best_mid_m_fb - 1 - n_skip_m_fb, -1):
-                    if consec_miss_m_fb >= max_miss_m_fb:
-                        break
-                    if idx_s == best_mid_m_fb - 1 and (best_mid_m_fb - 1) in tested_fail_m_fb and not skip_m_fb_changed:
-                        consec_miss_m_fb += 1
-                        continue
-                    c = best_cand.copy(layers={l}, copy_io=False)
-                    c.layers[l].mlp[order[idx_s]] = 0.0
-                    if _ok(ok_fn, c, start_site=site_m, edit_layer=l):
-                        best_cand = c
-                        skip_m_fb_changed = True
-                        consec_miss_m_fb = 0
-                    else:
-                        consec_miss_m_fb += 1
-                if best_cand is not out:
+                    c.layers[l].mlp[drop_u] = 0.0
+                    return c if _ok(ok_l, c, start_site=site_m, edit_layer=l) else None
+
+                _, best_cand = _drop_tail_adaptive(len(order), _try_mlp_fb, min_keep=0)
+                if best_cand is not None:
                     out = best_cand
-                    _accept(ok_fn, out, start_site=site_m, edit_layer=l)
+                    _accept(ok_l, out, start_site=site_m, edit_layer=l)
                     mlp_changed = True
 
                 # Fallback refresh only when not backed by _FastEval
                 if mlp_changed and l + 1 < L:
-                    run_cur = _get_run(ok_fn, out, x)
+                    run_cur = _get_run(ok_l, out, x)
 
     if ev is not None:
         if ev.cur_prep is not None and dirty_parts:
@@ -2541,9 +2282,13 @@ def _stage_unit_drop(
         ev._br_bank_cache = None
 
     # Extended Stage 2b passes covering ALL remaining components:
-    # 1. bGDN unqueried-K ballast, alpha/beta control pruning (RelP-ordered + bisected), and per-tap conv pruning.
-    out = _prune_bgdn_controls_and_convs(out, x, ok_fn, scores=scores, layer_set=layer_set)
+    # 1. bGDN unqueried-K ballast, alpha/beta control pruning (BFS split-batch), and per-tap conv pruning.
+    out = _prune_bgdn_controls_and_convs(
+        out, x, ok_fn, scores=scores, layer_set=layer_set, layer_frac_fn=layer_frac_fn
+    )
     # 2. Mild mean-write absorption (variance-ordered near-constant batch + whole-head + per-unit fallback).
-    out = _drop_units_with_mean_absorb(out, x, scores, ok_fn, layer_set=layer_set)
+    out = _drop_units_with_mean_absorb(
+        out, x, scores, ok_fn, layer_set=layer_set, layer_frac_fn=layer_frac_fn
+    )
     return out
 

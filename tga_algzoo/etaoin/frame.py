@@ -608,7 +608,7 @@ def _jacobi_numpy(A: np.ndarray, Q: np.ndarray, sweeps: int, gain: float) -> Non
                 g11 = float(np.dot(h1, h1))
                 t = (g00 - g11) * 0.5
                 rho = math.hypot(t, g01)
-                if (rho - t) * 0.5 <= gain:
+                if not ((rho - t) * 0.5 > gain):
                     continue
                 if t >= 0.0:
                     x, y = rho + t, g01
@@ -1237,7 +1237,7 @@ def _jacobi(A: np.ndarray, QT: np.ndarray, sweeps: int, gain: float, rel_tol: fl
                     g11 += h1 * h1
                 t = (g00 - g11) * 0.5
                 rho = math.hypot(t, g01)
-                if (rho - t) * 0.5 <= gain:
+                if not ((rho - t) * 0.5 > gain):
                     continue
                 if t >= 0.0:
                     x, y = rho + t, g01
@@ -1347,10 +1347,11 @@ def _order(Q: np.ndarray, run: Run, W: dict[str, np.ndarray] | torch.Tensor | np
     energy = e_t.detach().cpu().to(torch.float64).numpy()
     sk = sk_t.detach().cpu().to(torch.float64).numpy()
 
+    energy = np.nan_to_num(energy, nan=0.0, posinf=0.0, neginf=0.0)
     perm = np.lexsort((-energy, first))
     m, sk = m[perm], sk[perm]
     sign = np.where(np.abs(m) > 1e-3, np.sign(m), np.sign(sk))
-    return Q[:, perm] * np.where(sign == 0, 1.0, sign)
+    return Q[:, perm] * np.where((sign == 0) | (~np.isfinite(sign)), 1.0, sign)
 
 
 @torch.no_grad()
