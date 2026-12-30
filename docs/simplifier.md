@@ -22,9 +22,9 @@ flowchart LR
     B --> C["Stage 1: RelP<br/>(unit, wire & conv-tap scores)"]
     C --> D["Stage 2a–2b: Bottom-Up Drop<br/>(coarse & routers -> unit/wire/conv drop)"]
     D --> E["Stage 3a–3d: Snap & Merge<br/>(snap -> realign -> heads -> units)"]
-    E --> F["Stage 4a–4b: Reframe & Compact<br/>(slots -> nullspace -> sparsify -> compact)"]
+    E --> F["Stage 4a: Reframe & Nullspace<br/>(slots -> nullspace)"]
     F -->|"units/wires/slots/nnz shrank"| C
-    F -->|"converged"| G["Stage 4c: Prune Width<br/>(nullspace -> d -> k)"]
+    F -->|"converged"| G["Stage 4b–4c: Sparsify, Compact & Width<br/>(sparsify -> compact -> d -> k)"]
 ```
 
 Every candidate edit is accepted only if the resulting listing still meets **all** active fidelity bounds against the **original** unsimplified logits on the calibration batch `x`:
@@ -63,7 +63,7 @@ Runs one (automatically microbatched on large models) forward + RelP backward pa
 
 Because transformers are feedforward, pruning proceeds **bottom-up (`L0 → L(L-1)`)**:
 
-- **Stage 2a (`_stage_coarse_drop` & `_simplify_routers`):** Conservative Round-1 budget (`f_coarse = 0.02`, tight step KL cap) so Round 1 only removes truly dead structure, opening to `0.95` on Round 2+. Handles:
+- **Stage 2a (`_stage_coarse_drop` & `_simplify_routers`):** Uses a conservative `f_coarse = 0.02` (with tight step KL cap) on Round 1 so Round 1 only removes truly dead structure before fine unit dropping runs, opening to `0.50` on Round 2+. Handles:
   - Constant/median `pos` folding into `embed`/`val_bias`, whole-`pos` drop, and per-position `pos` pruning (preserving load-bearing positions such as BOS `pos[0]`).
   - `val_bias → 0` pruning on NoPE continuous models.
   - RelP-ordered dead sublayers (and adjacent cancelling sublayer pairs), uniform `btga` heads (`Q = K = 0`, `B = I`), constant-QK `bgdn` head collapse (`±one_slot`), and dead heads (using RelP probe-1 + bisection at high head counts).
@@ -85,8 +85,8 @@ All four sub-stages run bottom-up across layers `0..L-1`:
 ### Stage 4a–4c: Reframe, nullspace cleanup, sparsify, compact, and minimal width
 
 - **Stage 4a (`_stage_reframe_slots` & `_prune_downstream_nullspace_writes`):** RelP-weighted canonical re-framing (`frame.py`: streaming rank-32 GPU compression, parallel Numba FP32 round-robin Jacobi on CPU/MPS or Triton Jacobi on CUDA, and non-equalized RelP-weighted `slot_imp`), dead-slot bisection + bounded `O(16)` skip-over via zero-copy `slot_mask` evaluation, and downstream-nullspace write pruning (zeroing write coordinates unread by any downstream consumer).
-- **Stage 4b (`_stage_sparsify_compact`):** Streaming layer-by-layer relative weight sparsification across embeddings, reads (including softmax-nullspace near-constant columns), `B_h`, `bgdn` convs, and routers, followed by dead-write zombie cleanup, gauge re-canonicalization, and exact contiguous head/unit/slot compaction (permuting `B_h` rows/columns alongside Q/K).
-- **Convergence:** Repeats Stages 1–4b up to `max_rounds` (always running at least Round 2 after Round 1's conservative `f_coarse = 0.02`) until `(units, b_nnz, slots, nnz)` stops improving.
+- **Convergence:** Structural rounds (Stages 1–4a) use a single monotone round budget (`0.70` on Round 1 when `max_rounds > 1`, `0.95` on Rounds 2+ or `max_rounds == 1`) and repeat up to `max_rounds` until `(layers, heads, units, b_nnz, slots, nnz)` stops improving.
+- **Stage 4b (`_stage_sparsify_compact`):** Runs **once** after structural convergence (with budget `1.0`) so lossy weight zeroing never starves later rounds of unit-drop headroom: streaming layer-by-layer relative weight sparsification across embeddings, reads (including softmax-nullspace near-constant columns), `B_h`, `bgdn` convs, and routers, followed by dead-write zombie cleanup, gauge re-canonicalization, and exact contiguous head/unit/slot compaction (permuting `B_h` rows/columns alongside Q/K).
 - **Stage 4c (`_prune_width_d`):** Final downstream-nullspace write cleanup followed by minimal-width residual pruning (`d -> k`, `prune_width=True` default), permuting active slots to `0..k-1` with exact $\sqrt{d/k}$ read and router rescaling.
 
 ---

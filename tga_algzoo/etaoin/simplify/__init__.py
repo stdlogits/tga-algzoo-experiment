@@ -142,12 +142,10 @@ def simplify(
     max_tail_kl: float | str | None = "auto",
     min_score: float | None = 0.985,
     scalar: bool = False,
-    tv_tol: float = 0.06,
     max_rounds: int = 3,
     prune_width: bool = True,
     compact: bool = True,
     layers: tuple[int, int] | list[int] | None = None,
-    coarse_frac_r0: float | None = None,
     inject_resid: dict[tuple[int, str], torch.Tensor] | None = None,
     ref_logits: torch.Tensor | None = None,
     ref_hidden: torch.Tensor | None = None,
@@ -164,6 +162,10 @@ def simplify(
     - `max_tail_kl`: maximum worst-1% mean KL (`CVaR_99`) in nats; `'auto'` scales as `20 * max_kl`
       (`None` disables; ignored when `scalar=True`).
     - `min_score`: minimum `1 - RMSE/sd` fidelity for scalar regression (`scalar=True`).
+    - `max_rounds`: maximum number of structural rounds (2a–4a) before final Stage 4b sparsification
+      and Stage 4c width compaction. Round 0 uses a conservative `0.70` round budget when `max_rounds > 1`
+      (`0.95` on subsequent rounds or `max_rounds == 1`), and Stage 4b runs once after the structural
+      loop converges so weight zeroing never starves later rounds of unit-drop headroom.
     - `prune_width`: when True (default), permutes active residual slots to `0..k-1` and shrinks
       `d -> k` with exact `sqrt(d / k)` read/router rescaling for minimal-width `.etaoin`
       (automatically skipped when `inject_resid` or `layers` is provided so residual coordinates stay aligned).
@@ -173,8 +175,6 @@ def simplify(
     - `layers`: optional `(lo, hi)` half-open layer range (2-tuple) or explicit list of layer indices
       restricting all pruning/dropping/merging/sparsification stages to those target layers while
       preserving all other layers and IO weights untouched.
-    - `coarse_frac_r0`: optional Round-0 coarse-drop budget fraction (default `None` preserves `0.02`
-      with conservative `0.01 * max_kl` step cap; pass e.g. `0.50` for aggressive single-round drop).
     - `inject_resid`: optional `{(layer, "attn"|"mlp"): tensor}` residual injections kept live during
       every evaluation (e.g. committed `peel.py` bridges during mid-loop remainder simplification).
     - `ref_logits` / `ref_hidden`: optional external reference outputs/post-norm hidden states to
@@ -263,28 +263,29 @@ def simplify(
     def _stats_key(st: dict[str, int]) -> tuple[int, int, int, int, int, int]:
         return (st["layers"], st["heads"], st["units"], st["b_nnz"], st["slots"], st["nnz"])
 
-    # Iterative simplification loop until (layers, heads, units, b_nnz, slots, nnz) converges
+    # Iterative structural simplification loop (Stages 1–4a) until (layers, heads, units, b_nnz, slots, nnz)
+    # converges, followed by a single final Stage 4b weight-sparsification + compaction pass so weight zeroing
+    # never starves later structural rounds of KL/tail-KL headroom.
+    n_rounds = max(1, max_rounds)
     rounds_run = 0
-    for rnd in range(max(1, max_rounds)):
+    for rnd in range(n_rounds):
         if layer_set is not None and not layer_set:
             break
         rounds_run = rnd + 1
         before = listing_stats(out, _io_cache=io_stats_cache)
         key_before = _stats_key(before)
 
-        f_coarse = (0.02 if coarse_frac_r0 is None else float(coarse_frac_r0)) if rnd == 0 else 0.50
-        f_mid = 0.8 if rnd == 0 else 0.95
-        f_late = 0.95
+        f_round = 0.70 if (rnd == 0 and n_rounds > 1) else 0.95
+        f_coarse = 0.02 if rnd == 0 else 0.50
         tag = f"r{rnd + 1}"
 
         step_kl_cap = (
             (0.01 * max_kl)
-            if (rnd == 0 and coarse_frac_r0 is None and max_kl is not None and not scalar)
+            if (rnd == 0 and max_kl is not None and not scalar)
             else None
         )
         ok_coarse = ev.bind(f_coarse, max_step_kl=step_kl_cap)
-        ok_mid = ev.bind(f_mid)
-        ok_late = ev.bind(f_late)
+        ok_round = ev.bind(f_round)
 
         # Stage 1: RelP attribution (reuses GPU weights via PreparedListing)
         scores = relp_attribution(
@@ -325,12 +326,16 @@ def simplify(
                 target_ls = sorted(layer_set)
                 if len(target_ls) > 1:
                     rank = {li: idx for idx, li in enumerate(target_ls)}
-                    r0_layer_frac = lambda l, _r=rank, _nl=len(target_ls): 0.25 + 0.55 * (_r[l] + 1) / _nl
+                    r0_layer_frac = lambda l, _r=rank, _nl=len(target_ls), _fr=f_round: (
+                        0.25 + 0.75 * (_r[l] + 1) / _nl
+                    ) * _fr
                 else:
                     r0_layer_frac = None
             elif out.n_layers > 1:
                 n_layers_out = out.n_layers
-                r0_layer_frac = lambda l, _nl=n_layers_out: 0.25 + 0.55 * (l + 1) / _nl
+                r0_layer_frac = lambda l, _nl=n_layers_out, _fr=f_round: (
+                    0.25 + 0.75 * (l + 1) / _nl
+                ) * _fr
             else:
                 r0_layer_frac = None
         else:
@@ -339,7 +344,7 @@ def simplify(
             out,
             ev.x,
             scores,
-            ok_mid,
+            ok_round,
             probe_last=(rnd > 0),
             layer_set=layer_set,
             layer_frac_fn=r0_layer_frac,
@@ -348,18 +353,18 @@ def simplify(
 
         # Stage 3a: Snap units (always-closed, key-constant K, constant-open OV/MLP, constant Q/V/up,
         # gamma≈1, collinear SwiGLU, bGDN constant alpha/beta & single-tap convs, and routers)
-        nxt = _stage_snap_units(out, ev.x, ok_mid, layer_set=layer_set)
+        nxt = _stage_snap_units(out, ev.x, ok_round, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             if ev.cur_lst is not out:
                 ev.set_current(out)
         if out is not after_2a:
             router_failed_cache.clear()
-        out = _simplify_routers(out, ev.x, ok_mid, failed_cache=router_failed_cache, layer_set=layer_set)
+        out = _simplify_routers(out, ev.x, ok_round, failed_cache=router_failed_cache, layer_set=layer_set)
         record(f"{tag}_3a_snap_units", out)
 
         # Stage 3b: Kurtosis-guarded SVD realignment of structurally constant-open OV & MLP subsets
-        nxt = _stage_realign_subsets(out, ev.x, ok_mid, allow_same_rank=(rnd == 0), layer_set=layer_set)
+        nxt = _stage_realign_subsets(out, ev.x, ok_round, allow_same_rank=(rnd == 0), layer_set=layer_set)
         if nxt is not out:
             out = nxt
             if ev.cur_lst is not out:
@@ -367,7 +372,7 @@ def simplify(
         record(f"{tag}_3b_realign_subsets", out)
 
         # Stage 3c: Generalized twin-head merge on bTGA & bGDN layers
-        nxt = _stage_merge_heads(out, ev.x, ok_mid, tv_tol=tv_tol, layer_set=layer_set)
+        nxt = _stage_merge_heads(out, ev.x, ok_round, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             if ev.cur_lst is not out:
@@ -389,7 +394,7 @@ def simplify(
                 inject_resid=ev.inject_resid,
             )
             scores_key = key_3c
-        nxt = _stage_merge_units(out, ev.x, ok_mid, scores=scores, layer_set=layer_set)
+        nxt = _stage_merge_units(out, ev.x, ok_round, scores=scores, layer_set=layer_set)
         if nxt is not out:
             out = nxt
             if ev.cur_lst is not out:
@@ -415,18 +420,26 @@ def simplify(
             out = _stage_reframe_slots(
                 out,
                 ev.x,
-                ok_late,
+                ok_round,
                 force_reframe=(rnd == 0),
                 scores=scores,
                 probe_last=(rnd > 0),
                 io_cache=io_stats_cache,
             )
-        out = _prune_downstream_nullspace_writes(out, ok_late, layer_set=layer_set)
-        record(f"{tag}_4a_reframe_slots", out)
+        out = _prune_downstream_nullspace_writes(out, ok_round, layer_set=layer_set)
+        after = record(f"{tag}_4a_reframe_slots", out)
 
-        # Stage 4b: Weight sparsification & optional exact index compaction
+        key_after = _stats_key(after)
+        # Always allow Round 1 (`f_round = 0.95`, `f_coarse = 0.50`) after Round 0's conservative budget.
+        if rnd > 0 and key_after >= key_before:
+            break
+
+    # Final Stage 4b weight sparsification & index compaction (runs once after structural convergence),
+    # followed by final nullspace write cleanup and Stage 4c minimal-width residual pruning (`d -> k`).
+    ok_final = ev.bind(1.0)
+    if layer_set is None or layer_set:
         ev.invalidate_run()
-        out = _stage_sparsify_compact(out, ok_late, compact=eff_compact, layer_set=layer_set)
+        out = _stage_sparsify_compact(out, ok_final, compact=eff_compact, layer_set=layer_set)
         if ev.cur_lst is not out or ev._metrics_stale:
             ev.cur_lst = out
             ev.cur_prep = None
@@ -434,16 +447,7 @@ def simplify(
             ev.cur_logits = None
             ev.cur_hidden = None
             ev._metrics_stale = True
-        after = record(f"{tag}_4b_sparsify_compact", out)
-
-        key_after = _stats_key(after)
-        # Always allow Round 1 (`f_coarse = 0.50`) after Round 0's conservative `f_coarse = 0.02`!
-        if rnd > 0 and key_after >= key_before:
-            break
-
-    # Final nullspace write cleanup (catches writes newly orphaned by final round's 4b sparsification)
-    # followed by Stage 4c minimal-width residual pruning (`d -> k`, skipped when `inject_resid` or `layers` is live)
-    ok_final = ev.bind(1.0)
+        record("4b_sparsify_compact", out)
     out = _prune_downstream_nullspace_writes(out, ok_final, layer_set=layer_set)
     if prune_width and not has_inject and layer_set is None:
         out = _prune_width_d(out, ev.x, ok_final)

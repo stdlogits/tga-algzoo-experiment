@@ -2256,9 +2256,10 @@ def test_simplify_router_failed_cache_invalidated_after_stage2b():
     assert simp._router_is_nondefault(after_2a_rt.readout_router)
     assert any(v >= 0.8 for v in failed_cache.values())
 
-    # Full Round-1 simplify with coarse_frac_r0=0.8: Stage 2a caches 0.8 and keeps L0 (ov=2),
-    # Stage 2b drops ov[0,1] (ov=1), and Stage 3a invalidates the stale cache and zeroes readout_router!
-    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, max_rounds=1, coarse_frac_r0=0.8)
+    # Full single-round simplify: Stage 2a tries readout_router and caches failure (`>= 1.0` since
+    # dropping it before ov[0,1] exceeds full max_kl) while keeping L0 (ov=2), Stage 2b drops ov[0,1]
+    # (ov=1), and Stage 3a invalidates the stale cache and zeroes readout_router!
+    res = simp.simplify(lst, x, max_kl=0.05, max_tail_kl=0.5, max_rounds=1)
     by_stage = {row["stage"]: row for row in res.report["stages"]}
     assert by_stage["r1_2a_coarse_drop"]["ov"] == 2
     assert by_stage["r1_2b_unit_drop"]["ov"] == 1
