@@ -146,7 +146,29 @@ On `hybrid_argmax_h16_n8` (`seed=0`), the same arc compresses into steps `0–30
 - `ov1_PR`: `7.38 (s0)` $\to$ peaks **`10.73 (s50)`** $\to$ drops to `4.11–6.11`.
 - Label-free expected-logits CSE beats MC by **`4.63×`** over the full 3000-step trajectory (`18.2×` at `s100`, `15.3×` at `s300`, `39.6×` at `s3000`), and accuracy reaches `53.1×–166.2×` at `s0–s10` (`var=T`) and `16.2×` at `s3000` (`var=F`).
 
-### 3c. Local weight-noise across training phases (`hybrid`, raw unsimplified, `nstd=0.05`, 10 draws)
+### 3c. Multi-seed error bars, width scaling (`d = 8, 16, 32, 64`), and `argmedian` control
+
+To check whether the Page curve is robust across seeds, tasks, and scale, we trained 5-seed ensembles (`seeds 0..4` via `BatchedModel`, 4000 steps, dense checkpoints around the peak) of pure `btga` on `2nd_argmax` (`n = 10`) across a ~55× parameter span (`d = 8, 16, 32, 64`: `1,740` to `96,268` parameters), plus a 5-seed `btga` control on `argmedian` (`d = 16, n = 7`), where the target is the middle rank (no `argmax` heuristic).
+
+#### Cross-scale Page curve summary (`btga`, 5 seeds, mean $\pm$ std across per-seed init $\to$ peak $\to$ step-4000 values)
+
+| Run (`btga`, 5 seeds) | Params | `unexp` (`1-maxR2`) init $\to$ peak $\to$ final | `q1_er` init $\to$ peak (step) $\to$ final | `mlp0_PR` init $\to$ peak $\to$ final | `mlp1_PR` init $\to$ peak $\to$ final | `acc>=0.90` step | `lg_m0_adv` med (init $\to$ valley $\to$ `s750`) |
+|---|---:|---|---|---|---|---:|---|
+| `2nd_argmax d=8, n=10` | 1,740 | `0.32±0.14` $\to$ `0.50±0.03` $\to$ `0.052±0.029` | `2.32±0.61` $\to$ `3.26±0.43` $\to$ `1.90±0.59` | `3.7` $\to$ `6.4±0.7` (40%) $\to$ `2.1±1.4` (13%) | `5.9` $\to$ `10.0±0.5` (62%) $\to$ `5.6±2.5` (35%) | 500 | `5.09×` $\to$ `0.50×` $\to$ `0.50×`\* |
+| `2nd_argmax d=16, n=10` | 6,412 | `0.31±0.05` $\to$ `0.46±0.03` $\to$ `0.025±0.002` | `2.36±0.52` $\to$ `4.07±0.79` $\to$ `2.74±0.55` | `6.7` $\to$ `9.7±2.3` (30%) $\to$ `2.2±0.6` (7%) | `8.9` $\to$ `15.2±1.6` (47%) $\to$ `3.2±1.5` (10%) | 350 | `7.11×` $\to$ `0.73×` $\to$ `5.87×` |
+| `2nd_argmax d=32, n=10` | 24,588 | `0.36±0.10` $\to$ `0.47±0.02` $\to$ `0.020±0.002` | `2.03±0.14` $\to$ `4.71±0.70` (`70±19`) $\to$ `2.23±0.39` | `9.7` $\to$ `16.5±2.2` (26%) $\to$ `3.9±0.6` (6%) | `12.3` $\to$ `22.0±3.8` (34%) $\to$ `2.9±3.9` (5%) | 200 | `4.43×` $\to$ `0.72×` $\to$ `10.50×` |
+| `2nd_argmax d=64, n=10` | 96,268 | `0.24±0.04` $\to$ `0.42±0.04` $\to$ `0.019±0.001` | `2.38±0.25` $\to$ **`7.50±1.66` (`50±0`)** $\to$ `2.30±0.74` | `19.4` $\to$ **`32.1±6.7` (25%)** $\to$ **`4.3±3.9` (3%)** | `21.0` $\to$ **`40.8±4.1` (32%)** $\to$ **`5.9±7.5` (5%)** | **150** | `8.90×` $\to$ `0.67×` $\to$ **`15.88×`** |
+| `argmedian d=16, n=7` | 6,316 | `0.38±0.17` $\to$ **`0.82±0.04`** $\to$ `0.046±0.005` | `2.60±0.32` $\to$ `3.99±0.15` $\to$ `2.01±0.46` | `8.2` $\to$ `11.1±1.5` (35%) $\to$ `4.6±1.7` (14%) | `8.7` $\to$ `16.0±2.2` (50%) $\to$ `9.5±1.7` (30%) | 200 | `9.80×` $\to$ `0.73×` $\to$ `6.79×` |
+
+(\*At `d = 8`, the narrow bottleneck never fully exits superposition and `lg_m0_adv` stays below `1×` at most checkpoints; at `d = 16, 32, 64`, every seed exits the valley cleanly and post-valley `lg_m0_adv` scales up monotonically: `5.87× -> 10.50× -> 15.88×` at step 750, with per-seed post-valley peaks of `16.0×`, `12.7×`, and `27.1×`.)
+
+#### Key scaling & cross-task findings
+
+1. **Both endpoints are $O(1)$ scale-invariant, while the Page peak scales linearly with width.** On `2nd_argmax`, both initial (`~2.0–2.4`) and converged (`~1.9–2.3`) `q1_er` stay essentially constant from `d = 8` to `d = 64`, and converged `mlp0_PR` stays at ~`2–4` active units whether the layer has 16 or 128 neurons (`13% -> 3%` of layer width). At the **Page peak**, however, the model temporarily recruits a macroscopic $O(d)$ slice of its width: `q1_er` peak climbs `3.26 -> 4.07 -> 4.71 -> 7.50`, `mlp0_PR` peak climbs `6.4 -> 9.7 -> 16.5 -> 32.1` (~25% of neurons), and `mlp1_PR` peak climbs `10.0 -> 15.2 -> 22.0 -> 40.8` (~32% of neurons).
+2. **Wider models cross the Page peak faster, more synchronously, and crystallize cleaner.** Reaching `acc >= 0.90` accelerates from `s=500` (`d=8`) to `s=150` (`d=64`); at `d=64`, all 5 seeds hit their `q1_er` peak at step `50 ± 0`, final `unexp` drops to `0.019 ± 0.001` (vs. `0.052 ± 0.029` at `d=8`), and post-peak `lg_m0_adv` improves strongly with scale (`0.5× -> 5.9× -> 10.5× -> 15.9×` at `s750`). Thus scaling makes the **endpoints** cleaner while making the **mid-training Page barrier taller in rank/unit count and sharper in time**.
+3. **Not specific to `argmax` / `2nd_argmax`:** On `argmedian` (`d=16, n=7`, 5 seeds), `acc_1` drops monotonically from `0.161 -> 0.000` (no transient `argmax` heuristic), yet the Page peak in `unexp` is even stronger (`0.38 ± 0.17 -> 0.78 ± 0.04` at `s50`, per-seed peak `0.82 ± 0.04`, collapsing `18.1×` to `0.046 ± 0.005` at `s4000`), and `lg_m0_adv` traces the same curve (`9.80× -> 0.73× -> 6.86×`).
+
+### 3d. Local weight-noise across training phases (`hybrid`, raw unsimplified, `nstd=0.05`, 10 draws)
 
 | Checkpoint | $m$ | Equiv fwd | Est RMSE | MC RMSE | Acc adv | CE adv | Logits adv | $R^2$ | $r$ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -176,7 +198,10 @@ Two distinct effects combine in the `hybrid` mid-training valley:
 - **Smooth-`L1` / heavy-`L0` seeds:** Some trained seeds (`2nd_argmax/h4_n3/seed2`, `2nd_argmax/h16_n6/seed0`, and several `khybrid` seeds) keep `L1` attention nearly constant/smooth and execute the nonlinear multi-token comparison inside `L0` recurrence + conv, where pivot-based `L1` factorization does not apply.
 - **Dense $O(d^3)$ covariance cost for `var=T`:** Enabling full bulk variance currently costs `500–765` equiv fwd on `m = 2`; low-rank covariance factors $U \in \mathbb{R}^{d \times r}$ plus coherent 4-tap `bGDN` conv variance are needed to make `var=T` competitive with MC in mid-training.
 - **Light-noise pooled contender on dual-head models:** `contender_mode="pooled"` improved `h16_n10` at `nstd=0.02` (`RMSE 0.0526 -> 0.0377`) but hurt dual-sharp-head `h32_n10` (`0.0198 -> 0.0388`) by overestimating tie interference at a single median-score position.
-- **Rare tails and generalization beyond 1D continuous inputs:** Rare tail calibration ($p \sim 10^{-3}$–$10^{-4}$) has not yet been systematically benchmarked, and extending scalar Gaussian order-statistic conditioning to discrete tokens or high-dimensional embeddings in larger language models remains open.
+- **Rare tails and generalization beyond 1D continuous inputs:** Direct 100,000-sample MC checks of confident-wrong tail probabilities (`margin < -tau` for `tau in {0, 2, 5}`) on converged simplified `hybrid` models confirm that coarse 2–3-node global order-statistic quadratures do **not** yet resolve $10^{-3}$–$10^{-4}$ tails reliably:
+  - `argmax/h8_n8/seed2` & `argmax/h32_n8/seed0`: ground truth `0.00435` / `0.00272` (`margin < 0`) and `0.00013` / `0.00021` (`margin < -5`), whereas `q_piv1 = 3` gives `0.00000` (`0.00018` with `var=T` on `h32_n8`) because all three global nodes lie safely away from the $X_{(1)} \approx X_{(2)}$ tie boundary.
+  - `2nd_argmax/h16_n10/seed4`: `q_piv = 2x2` (`var=F`) gives the right order of magnitude at `margin < 0` (`0.0387` vs. `0.0221`), but overestimates the `margin < -5` tail (`0.00587` vs. `0.00046`), while `h32_n10/seed4` (`var=F`) underestimates it (`0.00000` vs. `0.00075`).
+  Resolving rare $10^{-4}$ failures in continuous space requires boundary-targeted / importance quadrature near $X_{(1)} \approx X_{(2)}$ or $X_{(2)} \approx X_{(3)}$, and extending pivot-style factorization beyond continuous 1D inputs to discrete tokens or high-dimensional embeddings in larger language models remains open.
 
 ---
 
