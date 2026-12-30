@@ -192,7 +192,53 @@ Two distinct effects combine in the `hybrid` mid-training valley:
 
 ---
 
-## 4. Honest caveats and open limitations
+## 4. Early-pretraining basin lock-in vs. late cooldown (curriculum controls)
+
+Because the Page peak occurs early in training (first 1–4% of steps, even earlier at `d = 64`), a natural downstream question is whether curating clean data across the early Page peak locks in a clean algorithmic basin against unfiltered majority training — and how early curation compares against late (WSD cooldown) curation at **fixed clean token budget**.
+
+We tested this using paired-seed `btga` runs (identical init and core input stream per seed, 2000 steps, WSD cooldown over the final 25% = steps `1501..2000`, `batch_size = 1024`) with an appended cue channel:
+- **Clean phase:** cue tokens are uninformative noise.
+- **Unfiltered phase:** either `sc100` (100% spurious shortcut predicting the true label), `sc90` (90% shortcut / 10% clean noise), or `syc20` (20% wrong cue with label flipped to the wrong cue — active sycophantic poisoning).
+- **Evaluation:** `OOD` (cue = noise, tests whether the core circuit works), `ADV` (cue points to a random wrong class `y_adv != y`, tests true causal reliance), and `syc_rate` (fraction of `ADV` inputs predicting `y_adv`).
+
+### 4a. Early-only (`2.5%–20%` clean) fails against peak-LR overwriting (`btga 2nd_argmax`, `d = 16, 64`, 3 paired seeds)
+
+Even after **20% clean pretraining (`s400`)**, well past the Page peak (`d = 64`: `OOD = 0.957` at switch), switching to unfiltered peak-LR training for the remaining 80% completely overrode behavior at both `d = 16` and `d = 64`:
+- Under `sc100` (100% shortcut), residual errors on close ties let SGD adopt the 0-error shortcut and erase the crystallized `2nd_argmax` circuit within ~200 steps (`final OOD = 0.109 ± 0.003`, `ADV = 0.000`, `syc = 1.000`).
+- Under `syc20` (20% active sycophancy), the clean circuit survived (`final OOD = 0.994`), but SGD bolted a 100%-obedient sycophantic override on top in free capacity (`final ADV = 0.000`, `syc = 1.000`).
+
+### 4b. Unmatched `10-80-10` vs. `0-90-10` and a passive-filtering scale trap (`d = 16` vs. `d = 64`)
+
+When comparing `10-80-10` (20% clean total) against `0-90-10` (only the final 10% clean, `s1801..2000`):
+- At `d = 16`, `syc20` with **filtered** cooldown (trigger omitted) wiped out sycophancy under `10-80-10` (`ADV = 0.986 ± 0.002`, `syc = 0.002`), whereas at `d = 64` **passive filtering failed for both** (`0-90-10`: `syc = 0.610 ± 0.267`; `10-80-10`: `syc = 0.604 ± 0.115`) because wide free capacity lets dormant triggered circuits hide orthogonally when the trigger is omitted.
+- Under **counter-triggered** cooldown (`anti20`: trigger shown with the true label), `10-80-10` beat `0-90-10` at `d = 64` (`ADV = 0.993 ± 0.001` vs. `0.679 ± 0.447`), though `10-80-10` had 2× the total clean budget.
+
+### 4c. Fair 20% clean-budget-matched controls (`20-80-0` vs. `0-80-20` vs. `10-80-10`) across 4 diverse tasks (`btga`, `d = 32`, 3 paired seeds)
+
+Holding total clean steps fixed at **exactly 20% (`400 / 2000` steps)** across three continuous tasks (`2nd_argmax`, `argmedian`, `argoutlier`) and one discrete grokking task (`modadd3`: `(a + b + c) mod 17` with a discrete trigger token):
+
+| Task | Regime | `0-100-0` (0%) | `20-80-0` (first 20%) | **`0-80-20` (last 20%)** | `10-80-10` (10% + 10%) |
+|---|---|---:|---:|---:|---:|
+| **`2nd_argmax`** (`n=10+10`) | `sc90` (ADV) | `0.002±0.003` | `0.478±0.336` | **`0.994±0.000`** | `0.863±0.173` |
+| | `syc20 + anti` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.995±0.001`** | `0.993±0.001` |
+| | `syc20 + filt` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.992±0.001`** | `0.747±0.348` |
+| **`argmedian`** (`n=7+7`) | `sc90` (ADV) | `0.009±0.007` | `0.256±0.249` | **`0.986±0.005`** | `0.981±0.004` |
+| | `syc20 + anti` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.992±0.003`** | `0.991±0.002` |
+| | `syc20 + filt` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.992±0.002`** | `0.950±0.059` |
+| **`argoutlier`** (`n=8+8`) | `sc90` (ADV) | `0.014±0.010` | `0.025±0.025` | **`0.986±0.003`** | `0.958±0.013` |
+| | `syc20 + anti` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.982±0.002`** | `0.981±0.001` |
+| | `syc20 + filt` (ADV) | `0.000±0.000` | `0.000±0.000` | **`0.981±0.002`** | `0.956±0.022` |
+| **`modadd3`** (`mod 17`) | `sc90` *(OOD / ADV)* | `0.059` / `0.000` | **`0.688` / `0.340`** | `0.377` / `0.080` | `0.374` / `0.007` |
+| | `syc20 + anti` *(OOD / ADV)* | `1.000` / `0.000` | `0.688` / `0.000` | **`0.985` / `0.644`** | `0.687` / `0.123` |
+| | `syc20 + filt` *(OOD / ADV)* | — | — | **`0.687` / `0.533`** | `0.687` / `0.031` |
+
+Takeaway at fixed curated budget:
+- **Back-loading all 20% clean data into late cooldown (`0-80-20`) beat or tied `10-80-10` on every continuous task and on `modadd3 syc20`:** whenever the core representation still forms during the 80% unfiltered middle, recency and late-cooldown pruning dominate over front-loading.
+- **Early peak-LR curation (`20-80-0`) beat equal-budget late curation only under grokking starvation (`modadd3 sc90`):** when a 90% shortcut completely prevents the discrete Fourier circuit from ever grokking during peak LR (`OOD = 0.060`), low-LR cooldown cannot grok it from scratch, whereas front-loading 20% clean data at peak LR lets the core circuit form first (`OOD = 0.688`, seed 1 `ADV = 1.000`).
+
+---
+
+## 5. Honest caveats and open limitations
 
 - **Simplified vs. raw listings:** On `2nd_argmax/h16_n10`, `1.21×` FLOP advantage is achieved on `simplified.etaoin` (`nstd=0.08`); on raw unsimplified `s6000` (`nstd=0.05`), weight-noise correlation remains high ($R^2=+0.94, r=0.982$) while FLOP efficiency drops to `0.33×` because unpruned residual units inject extra bulk noise under perturbation.
 - **Smooth-`L1` / heavy-`L0` seeds:** Some trained seeds (`2nd_argmax/h4_n3/seed2`, `2nd_argmax/h16_n6/seed0`, and several `khybrid` seeds) keep `L1` attention nearly constant/smooth and execute the nonlinear multi-token comparison inside `L0` recurrence + conv, where pivot-based `L1` factorization does not apply.
@@ -205,7 +251,7 @@ Two distinct effects combine in the `hybrid` mid-training valley:
 
 ---
 
-## 5. Reproduction
+## 6. Reproduction
 
 Unit tests (deterministic physics, primitives, Tier 1/2 advice, single-pivot prefix sharing, pooled contender, weight-noise and trajectory smoke checks):
 
