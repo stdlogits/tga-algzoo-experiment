@@ -14,7 +14,7 @@ authors = [{ name = "a9lim", email = "mx@a9l.im" }, { name = "treetowntree" }]
 dependencies = [
     "numba",
     "numpy",
-    "relp-lm>=1.1.1",
+    "relp-lm>=1.1.2",
     "rslens>=1.1.4",
     "safetensors",
     "sprout-lm>=1.1.1",
